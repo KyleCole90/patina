@@ -2425,24 +2425,6 @@ fn user_token(id: i64, uuid: &str) -> String {
     format!("{id}_{hex}")
 }
 
-fn parse_simple_user_list(raw: &str) -> Result<Vec<String>, Fallback> {
-    let mut out = Vec::new();
-    for line in raw.split(|c| c == ',' || c == '\n' || c == '\r') {
-        let t = line.trim();
-        if t.is_empty() {
-            continue;
-        }
-        // Quoted display names like `"Bob" <bob@example.com>` use full RFC parser in Ruby
-        if t.contains('"') || t.contains('<') || t.contains('>') {
-            return Err(Fallback("user_list RFC name-addr parsing"));
-        }
-        if !out.iter().any(|x: &String| x.eq_ignore_ascii_case(t)) {
-            out.push(t.to_string());
-        }
-    }
-    Ok(out)
-}
-
 async fn user_lists_create_action(call: Call, ctx_kind: UserListContext) -> Outcome {
     if !call.params.boolean("v2") {
         return Err(Fallback("user_lists v1 parser"));
@@ -2536,25 +2518,22 @@ async fn user_lists_create_action(call: Call, ctx_kind: UserListContext) -> Outc
         return Ok(unauthorized(&call));
     }
 
-    let addresses = match call.params.value("user_list") {
+    // `UserList::Parsing#parse_list`
+    let (mut parsed, mut parse_errors) = (Vec::new(), Vec::new());
+    match call.params.value("user_list") {
         Some(Param::List(items)) => {
-            let mut out = Vec::new();
             for item in items {
-                let Some(s) = item.text() else {
+                let Some(t) = item.text() else {
                     return Err(Fallback("user_list non-text array item"));
                 };
-                for a in parse_simple_user_list(s)? {
-                    if !out.iter().any(|x: &String| x.eq_ignore_ascii_case(&a)) {
-                        out.push(a);
-                    }
-                }
+                parse_single_user(rb_strip(t), &mut parsed, &mut parse_errors)?;
             }
-            out
         }
-        Some(Param::Str(s)) => parse_simple_user_list(s)?,
-        None | Some(Param::Null) => Vec::new(),
+        Some(Param::Str(t)) => parse_user_list_str(t, &mut parsed, &mut parse_errors)?,
+        None | Some(Param::Null) => return Err(Fallback("user_list missing")),
         Some(_) => return Err(Fallback("user_list non-string/array param")),
-    };
+    }
+    let addresses: Vec<String> = parsed.iter().map(|a| a.address.clone()).collect();
     if search_type == "cc_path" && addresses.iter().any(|a| !a.contains('@')) {
         return Err(Fallback("user_list cc_path non-email/sms"));
     }
@@ -2611,23 +2590,15 @@ async fn user_lists_create_action(call: Call, ctx_kind: UserListContext) -> Outc
         }
     }
     let mut missing = Vec::new();
-    for addr in &addresses {
-        let key = if lowercase { addr.to_lowercase() } else { addr.clone() };
+    for a in &parsed {
+        let key = if lowercase { a.address.to_lowercase() } else { a.address.clone() };
         if !grouped.contains_key(&key) {
             let mut m = Map::new();
-            m.insert("address".into(), json!(addr));
-            let addr_type = if addr.chars().filter(|c| c.is_ascii_digit()).count() == 10
-                && addr
-                    .chars()
-                    .all(|c| c.is_ascii_digit() || (!c.is_ascii_alphanumeric() && c != '_'))
-            {
-                "sms"
-            } else if addr.contains('@') {
-                "email"
-            } else {
-                "pseudonym"
-            };
-            m.insert("type".into(), json!(addr_type));
+            m.insert("address".into(), json!(a.address));
+            m.insert("type".into(), json!(a.kind));
+            if let Some(name) = &a.name {
+                m.insert("user_name".into(), json!(name));
+            }
             missing.push(Value::Object(m));
         }
     }
@@ -2636,7 +2607,7 @@ async fn user_lists_create_action(call: Call, ctx_kind: UserListContext) -> Outc
         "users": resolved,
         "duplicates": [],
         "missing": missing,
-        "errors": [],
+        "errors": parse_errors,
     })))
 }
 
@@ -2721,3 +2692,243 @@ fn securish_uuid() -> String {
     getrandom::fill(&mut buf).expect("OS randomness");
     buf.iter().map(|&b| ALPHABET[(b as usize) % ALPHABET.len()] as char).collect()
 }
+
+// ============================================================================
+// `UserList::Parsing` (lib/user_list.rb), shared by UserListV2
+// ============================================================================
+
+/// One parsed address: `{ name:, address:, type: }`.
+#[derive(Debug, Clone, PartialEq)]
+struct ParsedAddr {
+    name: Option<String>,
+    address: String,
+    kind: &'static str,
+}
+
+/// Ruby's `\s` (ASCII only).
+fn rb_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r')
+}
+
+/// `\S+?@\S+?>` matched at `start`, lazily: the end of the address (index of `>`).
+fn match_addr_gt(s: &[char], start: usize) -> Option<usize> {
+    let mut a = start + 1;
+    while a < s.len() && !rb_space(s[a - 1]) {
+        if s[a] == '@' {
+            let mut b = a + 2;
+            while b < s.len() && !rb_space(s[b - 1]) {
+                if s[b] == '>' {
+                    return Some(b);
+                }
+                b += 1;
+            }
+        }
+        a += 1;
+    }
+    None
+}
+
+fn collect(s: &[char], from: usize, to: usize) -> String {
+    s[from..to].iter().collect()
+}
+
+/// `UserList::Parsing#parse_email`: `[name, address]` or `nil`.
+fn parse_email(email: &str) -> Option<(Option<String>, String)> {
+    let s: Vec<char> = email.chars().collect();
+    let n = s.len();
+    // /^(["'])(.*?[^\\])\1\s*<(\S+?@\S+?)>/
+    if let Some(&q) = s.first().filter(|c| **c == '"' || **c == '\'') {
+        let mut k = 2;
+        while k < n && s[k - 1] != '\n' {
+            if s[k] == q && s[k - 1] != '\\' {
+                let mut j = k + 1;
+                while j < n && rb_space(s[j]) {
+                    j += 1;
+                }
+                if j < n && s[j] == '<' {
+                    if let Some(b) = match_addr_gt(&s, j + 1) {
+                        let raw = collect(&s, 1, k);
+                        let name = raw.replace("\\\"", "\"").replace("\\'", "'");
+                        return Some((Some(name), collect(&s, j + 1, b)));
+                    }
+                }
+            }
+            k += 1;
+        }
+    }
+    // /\s*(.+?)\s*<(\S+?@\S+?)>/
+    for p in 0..n {
+        let mut e0 = p;
+        while e0 < n && rb_space(s[e0]) {
+            e0 += 1;
+        }
+        // greedy `\s*` may give back spaces to `(.+?)`
+        for start in (p..=e0).rev() {
+            let mut e = start + 1;
+            while e <= n && s[e - 1] != '\n' {
+                let mut j = e;
+                while j < n && rb_space(s[j]) {
+                    j += 1;
+                }
+                if j < n && s[j] == '<' {
+                    if let Some(b) = match_addr_gt(&s, j + 1) {
+                        return Some((Some(collect(&s, start, e)), collect(&s, j + 1, b)));
+                    }
+                }
+                e += 1;
+            }
+        }
+    }
+    // /<(\S+?@\S+?)>/
+    for p in 0..n {
+        if s[p] == '<' {
+            if let Some(b) = match_addr_gt(&s, p + 1) {
+                return Some((None, collect(&s, p + 1, b)));
+            }
+        }
+    }
+    // /(\S+?@\S+)/
+    for p in 0..n {
+        let mut a = p + 1;
+        while a < n && !rb_space(s[a - 1]) {
+            if s[a] == '@' && a + 1 < n && !rb_space(s[a + 1]) {
+                let mut b = a + 1;
+                while b < n && !rb_space(s[b]) {
+                    b += 1;
+                }
+                return Some((None, collect(&s, p, b)));
+            }
+            a += 1;
+        }
+    }
+    None
+}
+
+/// `/^([^\d\w]*\d[^\d\w]*){10}$/` on a single line: ten digits, no `[A-Za-z_]`.
+fn is_sms_path(path: &str) -> bool {
+    !path.chars().any(|c| c.is_ascii_alphabetic() || c == '_')
+        && path.chars().filter(char::is_ascii_digit).count() == 10
+}
+
+/// `UserList::Parsing#parse_single_user`.
+fn parse_single_user(path: &str, out: &mut Vec<ParsedAddr>, errors: &mut Vec<Value>) -> Result<(), Fallback> {
+    if path.chars().all(char::is_whitespace) {
+        return Ok(());
+    }
+    if path.contains('\n') {
+        return Err(Fallback("user_list multi-line address"));
+    }
+    if is_sms_path(path) {
+        out.push(ParsedAddr { name: None, address: path.into(), kind: "sms" });
+        return Ok(());
+    }
+    if path.contains('@') {
+        if let Some((name, address)) = parse_email(path) {
+            out.push(ParsedAddr { name, address, kind: "email" });
+            return Ok(());
+        }
+    }
+    // `Pseudonym` unique_id format: /\A[[:print:]]+\z/
+    if !path.is_ascii() {
+        return Err(Fallback("user_list non-ascii pseudonym"));
+    }
+    if path.chars().all(|c| (' '..='~').contains(&c)) {
+        out.push(ParsedAddr { name: None, address: path.into(), kind: "pseudonym" });
+    } else {
+        errors.push(json!({ "address": path, "details": "unparseable" }));
+    }
+    Ok(())
+}
+
+/// Ruby `String#strip` (whitespace and NUL).
+fn rb_strip(s: &str) -> &str {
+    s.trim_matches(|c: char| rb_space(c) || c == '\0')
+}
+
+/// `UserList::Parsing#parse_list` for a String.
+fn parse_user_list_str(list_in: &str, out: &mut Vec<ParsedAddr>, errors: &mut Vec<Value>) -> Result<(), Fallback> {
+    // strip, “” -> ", /\n+/ -> ",", /\s+/ -> " ", ; -> ","
+    let mut norm = String::with_capacity(list_in.len() + 1);
+    let mut prev_nl = false;
+    let mut prev_ws = false;
+    for c in rb_strip(list_in).chars() {
+        let c = if c == '\u{201C}' || c == '\u{201D}' { '"' } else { c };
+        if c == '\n' {
+            if !prev_nl {
+                norm.push(',');
+            }
+            (prev_nl, prev_ws) = (true, false);
+        } else if rb_space(c) {
+            if !prev_ws {
+                norm.push(' ');
+            }
+            (prev_nl, prev_ws) = (false, true);
+        } else {
+            norm.push(if c == ';' { ',' } else { c });
+            (prev_nl, prev_ws) = (false, false);
+        }
+    }
+    norm.push(',');
+    let chars: Vec<char> = norm.chars().collect();
+    let quote_ends = |mut i: usize| loop {
+        i += 1;
+        if i >= chars.len() || chars[i] == '@' {
+            return false;
+        }
+        if chars[i] == '"' {
+            return true;
+        }
+    };
+    let mut user_start = 0;
+    let mut in_quotes = false;
+    for (i, &c) in chars.iter().enumerate() {
+        if in_quotes {
+            if c == '"' {
+                in_quotes = false;
+            }
+        } else if c == ',' {
+            let line = collect(&chars, user_start, i);
+            parse_single_user(rb_strip(&line), out, errors)?;
+            user_start = i + 1;
+        } else if c == '"' && quote_ends(i) {
+            in_quotes = true;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod user_list_parse_tests {
+    use super::*;
+
+    fn parse(s: &str) -> (Vec<ParsedAddr>, Vec<Value>) {
+        let (mut out, mut errors) = (Vec::new(), Vec::new());
+        parse_user_list_str(s, &mut out, &mut errors).unwrap();
+        (out, errors)
+    }
+
+    #[test]
+    fn rfc_name_addr() {
+        let (out, _) = parse(r#""Bob \"B\" Jones" <bob@example.com>, Ann Lee <ann@example.com>; <x@y.com>
+carl@example.com 1234567890, login_name"#);
+        let got: Vec<_> = out.iter().map(|a| (a.name.as_deref(), a.address.as_str(), a.kind)).collect();
+        assert_eq!(
+            got,
+            vec![
+                (Some(r#"Bob "B" Jones"#), "bob@example.com", "email"),
+                (Some("Ann Lee"), "ann@example.com", "email"),
+                (None, "x@y.com", "email"),
+                (None, "carl@example.com", "email"),
+                (None, "login_name", "pseudonym"),
+            ]
+        );
+    }
+
+    #[test]
+    fn quoted_comma_and_sms() {
+        let (out, _) = parse(r#""Doe, Jane" <jane@example.com>, (801) 555-1234"#);
+        assert_eq!(out[0].name.as_deref(), Some("Doe, Jane"));
+        assert_eq!(out[1], ParsedAddr { name: None, address: "(801) 555-1234".into(), kind: "sms" });
+    }
+}
+
