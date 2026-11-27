@@ -12,7 +12,9 @@ use std::collections::{HashMap, HashSet};
 use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
+use canvas_db::grade_calculator::{self, RecomputeOptions};
 use canvas_db::speedgrader_rows as db;
+use canvas_db::submissions_grading;
 use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
 use canvas_serializers::{Need, Rows, View};
@@ -647,18 +649,190 @@ async fn publish_action(
         }
     }
 
-    // When graded submissions exist, publishing updates submissions (with versioning,
-    // comment/rubric copying, notifications) and calls `@context.recompute_student_scores`
-    // (GradeCalculator inline in test mode). Hand that write to Rails until GradeCalculator
-    // lands in Rust.
+    let now = call.ctx.clock.now_naive();
+
     if !grades_to_publish.is_empty() {
-        return Err(Fallback("provisional_grades#publish score recomputation"));
+        // Pre-write guards before any DB mutation
+        if db::has_complex_grade_side_effects(pool, assignment.id).await?
+            || db::any_notifications_exist(pool).await?
+            || db::has_late_policy_for_course(pool, course.id).await?
+        {
+            return Err(Fallback("provisional_grades#publish complex side effects"));
+        }
+        let audit_part = canvas_db::auditors::partition("auditor_grade_change_records", now);
+        let mut conn = pool.acquire().await.map_err(canvas_db::Error::from)?;
+        let has_part = canvas_db::auditors::partition_exists(&mut conn, &audit_part)
+            .await
+            .map_err(canvas_db::Error::from)?;
+        drop(conn);
+        if !has_part {
+            return Err(Fallback("provisional_grades#publish missing audit partition"));
+        }
+        for sub in &graded_submissions {
+            if sub.quiz_submission_id.is_some()
+                || (sub.group_id.is_some()
+                    && !assignment.grade_group_students_individually.unwrap_or(false))
+            {
+                return Err(Fallback("provisional_grades#publish complex submission"));
+            }
+        }
+        for pg in &grades_to_publish {
+            let ras = db::rubric_assessments_for_provisional_grade(pool, pg.id).await?;
+            let mut lo_ids = Vec::new();
+            for ra in &ras {
+                if let Some(raw) = ra.data.as_deref() {
+                    if let Ok(parsed) = canvas_core::yaml::decode(raw) {
+                        if let Some(arr) = super::common::yaml_to_json(&parsed).as_array() {
+                            for item in arr {
+                                if let Some(lid) = item.get("learning_outcome_id").and_then(Value::as_i64) {
+                                    lo_ids.push(lid);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !lo_ids.is_empty()
+                && !db::assignment_outcome_alignments(pool, assignment.id, &unique_i64s(lo_ids))
+                    .await?
+                    .is_empty()
+            {
+                return Err(Fallback("provisional_grades#publish rubric outcome tracking"));
+            }
+        }
+
+        // Publish each selected provisional grade (`ProvisionalGrade#publish!(skip_grade_calc: true)`)
+        let mut graded_user_ids: Vec<i64> = Vec::with_capacity(graded_submissions.len());
+        for (sub, pg) in graded_submissions.iter().zip(grades_to_publish.iter()) {
+            graded_user_ids.push(sub.user_id);
+            let previously_graded = sub.grade.is_some() || sub.excused.unwrap_or(false);
+            let wf_state = if (pg.score.is_some() && pg.grade.is_some())
+                || sub.excused.unwrap_or(false)
+            {
+                "graded"
+            } else if pg.score.is_none() && sub.attempt.unwrap_or(0) == 0 {
+                "unsubmitted"
+            } else {
+                sub.workflow_state.as_str()
+            };
+
+            db::apply_provisional_grade_to_submission(
+                pool,
+                sub.id,
+                pg.grade.as_deref(),
+                pg.score,
+                pg.graded_anonymously,
+                pg.scorer_id,
+                wf_state,
+                now,
+            )
+            .await?;
+
+            let ver_num = if let Some(full) =
+                submissions_grading::load_submission_by_id(pool, sub.id).await?
+            {
+                let yaml_body = full.to_version_yaml();
+                if previously_graded {
+                    db::insert_submission_version(pool, sub.id, &yaml_body, now).await?
+                } else {
+                    let cur = db::max_submission_version_number(pool, sub.id).await?;
+                    if cur == 0 {
+                        db::insert_submission_version(pool, sub.id, &yaml_body, now).await?
+                    } else {
+                        cur
+                    }
+                }
+            } else {
+                db::max_submission_version_number(pool, sub.id).await?
+            };
+
+            if pg.score.is_some() || sub.excused.unwrap_or(false) {
+                let uuid = random_uuid_v4();
+                db::insert_grade_change_record(
+                    pool,
+                    &uuid,
+                    course.account_id,
+                    course.root_account_id,
+                    assignment.id,
+                    course.id,
+                    sub.user_id,
+                    sub.id,
+                    ver_num,
+                    Some(pg.scorer_id),
+                    pg.graded_anonymously.unwrap_or(false),
+                    sub.grade.as_deref(),
+                    pg.grade.as_deref(),
+                    sub.score,
+                    pg.score,
+                    sub.excused.unwrap_or(false),
+                    sub.excused.unwrap_or(false),
+                    assignment.points_possible,
+                    sub.grading_period_id,
+                    now,
+                )
+                .await?;
+            }
+
+            db::publish_provisional_comments(pool, pg.id, now).await?;
+            db::publish_provisional_rubric_assessments(pool, pg.id, sub.id, sub.user_id, now)
+                .await?;
+        }
+
+        // `@context.recompute_student_scores(graded_users_ids)` (`delay_if_production`)
+        if call.ctx.app.test_mode {
+            grade_calculator::recompute_final_score(
+                pool,
+                &graded_user_ids,
+                course.id,
+                now,
+                RecomputeOptions::default(),
+            )
+            .await?;
+        } else {
+            let default_shard = canvas_db::default_shard_id(pool).await?;
+            let shard_id = canvas_jobs::ruby::shard_id_from_default(default_shard);
+            let (job, opts) = canvas_jobs::ruby::course_recompute_student_scores(
+                course.id,
+                course.id,
+                Some(graded_user_ids),
+                None,
+                true,
+                shard_id,
+            );
+            let mut conn = pool.acquire().await.map_err(canvas_db::Error::from)?;
+            canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
+                .await
+                .map_err(|_| Fallback("provisional_grades#publish enqueue recompute"))?;
+        }
     }
 
-    // No graded submissions to publish: publish the assignment directly and record audit event!
-    let now = call.ctx.clock.now_naive();
+    // Mark assignment grades published & record `grades_posted` audit event
     db::mark_assignment_grades_published(pool, assignment.id, now).await?;
+    let payload = json!({
+        "grades_published_at": [Value::Null, crate::api::json::time(now.and_utc())]
+    })
+    .to_string();
+    db::create_moderation_event(
+        pool,
+        assignment.id,
+        None,
+        me,
+        "grades_posted",
+        &payload,
+        now,
+    )
+    .await?;
     Ok(call.json(json!({ "message": "OK" })))
+}
+
+fn random_uuid_v4() -> String {
+    let mut b = super::super::auth::crypto::random_bytes::<16>();
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+    )
 }
 
 // ============================================================================
