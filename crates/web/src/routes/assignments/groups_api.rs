@@ -82,9 +82,6 @@ pub async fn reorder_assignments(
 
 async fn show_action(call: Call, raw_course: String, raw_group: String, lang: Option<String>) -> Outcome {
     let params = &call.params;
-    if params.get("grading_period_id").is_some_and(|g| !g.is_empty()) {
-        return Err(Fallback("assignment_groups_api show grading_period_id"));
-    }
     english(&call, lang.as_deref()).await?;
     if let Some(res) = require_user(&call)? {
         return Ok(res);
@@ -130,6 +127,21 @@ async fn show_action(call: Call, raw_course: String, raw_group: String, lang: Op
     if !allowed {
         return Ok(unauthorized(&call));
     }
+    // `GradingPeriod.for(@context).find_by(id:).assignments(...)`; a missing period
+    // is a NoMethodError (500) in Rails, so it stays there
+    let gp_filter = match params.get("grading_period_id").filter(|g| !g.is_empty()) {
+        None => None,
+        Some(raw) => {
+            let gp_id = raw
+                .parse::<i64>()
+                .map_err(|_| Fallback("assignment_groups_api show unknown grading_period_id"))?;
+            Some(
+                super::period_assignment_ids(pool, course.id, gp_id)
+                    .await?
+                    .ok_or(Fallback("assignment_groups_api show unknown grading_period_id"))?,
+            )
+        }
+    };
 
     let mut includes = ruby_array(params, "include").unwrap_or_default();
     if !can_include_vis {
@@ -143,6 +155,9 @@ async fn show_action(call: Call, raw_course: String, raw_group: String, lang: Op
         let mut list = adb::course_active_assignments(pool, course.id).await?;
         list.retain(|a| {
             if a.assignment_group_id != Some(group_id) {
+                return false;
+            }
+            if gp_filter.as_ref().is_some_and(|ids| !ids.contains(&a.id)) {
                 return false;
             }
             if !can_read_all_asgs && a.workflow_state != "published" {
@@ -477,8 +492,34 @@ async fn update_action(call: Call, raw_course: String, raw_group: String, lang: 
     let weight_changed = existing.group_weight != Some(new_weight);
 
     let cmeta = store::course_write_meta(pool, course.id).await?;
+    // `can_update_assignment_group?`: account members may; others not when a
+    // published assignment of the group is in a closed grading period
     if (weight_changed || rules_changed) && store::course_has_grading_periods(pool, course.id, cmeta.enrollment_term_id).await? {
-        return Err(Fallback("assignment_group update closed grading period check"));
+        let chain = canvas_db::page_env_store::account_chain_settings(pool, course.account_id).await?;
+        let chain_ids: Vec<i64> = chain.iter().map(|a| a.id).collect();
+        let Some(uid) = me else {
+            return Err(Fallback("assignment_group update closed grading period check"));
+        };
+        if store::user_has_account_membership(pool, uid, &chain_ids).await? {
+            return Err(Fallback("assignment_group update closed grading period account member"));
+        }
+        let published: Vec<i64> = adb::course_active_assignments(pool, course.id)
+            .await?
+            .into_iter()
+            .filter(|a| a.assignment_group_id == Some(group_id) && a.workflow_state == "published")
+            .map(|a| a.id)
+            .collect();
+        let closed = adb::assignment_group_in_closed_grading_period_ids(
+            pool,
+            course.id,
+            cmeta.enrollment_term_id.unwrap_or(0),
+            &published,
+            now,
+        )
+        .await?;
+        if !closed.is_empty() {
+            return Ok(unauthorized(&call));
+        }
     }
     let needs_recompute =
         (weight_changed || rules_changed) && store::course_has_student_enrollments(pool, course.id).await?;

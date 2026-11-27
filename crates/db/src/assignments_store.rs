@@ -5045,3 +5045,20 @@ pub async fn course_student_user_ids_not_fake(pool: &PgPool, course_id: i64) -> 
     .fetch_all(pool)
     .await
 }
+
+/// Whether `user_id` has an active `AccountUser` on any of `account_ids`
+/// (`Course#account_membership_allows(user)` with no permission).
+pub async fn user_has_account_membership(
+    pool: &PgPool,
+    user_id: i64,
+    account_ids: &[i64],
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.account_users \
+         WHERE user_id = $1 AND account_id = ANY($2) AND workflow_state = 'active')",
+    )
+    .bind(user_id)
+    .bind(account_ids)
+    .fetch_one(pool)
+    .await
+}

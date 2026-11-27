@@ -62,7 +62,7 @@ const SHOW_RIGHTS: &[&'static str] = &[
     "participate_as_student",
     "read_syllabus",
     "manage_tags_add",
-    "manage_tags_edit",
+    "manage_tags_manage",
     "manage_tags_delete",
     "manage_files_add",
     "manage_files_edit",
@@ -231,7 +231,8 @@ pub async fn show_assignment(
     Path((course, id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| show_assignment_inner(req, course, id)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| show_assignment_inner(req, course, id, headers)).await
 }
 
 pub async fn new_assignment(
@@ -656,6 +657,205 @@ async fn peer_reviews_inner(
     }
 
     peer_reviews_classic(&req, &shell, ctx, &fenv, course_id, &asg).await
+}
+
+/// `conditional_release_js_env(@assignment, includes: :rule)` on `#show`:
+/// `assignment` (when unlocked for the viewer), `course_id`, `stats_url`, and
+/// `rule`, the active rule `rule_triggered_by` finds for this assignment.
+#[allow(clippy::too_many_arguments)]
+async fn insert_show_conditional_release_env(
+    env: &mut Map<String, Value>,
+    pool: &canvas_db::PgPool,
+    course_env: &penv::CourseEnvRow,
+    account_chain: &[penv::AccountSettingRow],
+    account_ids: &[i64],
+    course_grading_standard_id: Option<i64>,
+    a_row: &adb::Assignment,
+    asg_id: i64,
+    unlocked: bool,
+) -> Result<bool, Fallback> {
+    insert_conditional_release_js_env(
+        env,
+        pool,
+        course_env,
+        account_chain,
+        true,
+        &ConditionalReleaseOpts {
+            include_active_rules: true,
+            can_read_or_manage_assignments: true,
+        },
+    )
+    .await?;
+    let Some(Value::Object(mut cyoe)) = env.remove("CONDITIONAL_RELEASE_ENV") else {
+        return Ok(false);
+    };
+    if unlocked
+        && (a_row.grading_standard_id.is_some()
+            || course_grading_standard_id.is_some()
+            || store::account_chain_has_default_grading_standard(pool, account_ids).await?)
+    {
+        return Err(Fallback("assignments#show conditional_release custom grading scheme"));
+    }
+    let rules = cyoe.shift_remove("active_rules");
+    let rule = rules
+        .as_ref()
+        .and_then(Value::as_array)
+        .and_then(|rs| {
+            rs.iter().find(|r| {
+                let t = r.get("trigger_assignment_id");
+                t.and_then(Value::as_i64) == Some(asg_id)
+                    || t.and_then(Value::as_str) == Some(asg_id.to_string().as_str())
+            })
+        })
+        .cloned()
+        .unwrap_or(Value::Null);
+    let mut m = Map::new();
+    if unlocked {
+        m.insert("assignment".into(), cr_assignment_attributes(asg_id, a_row));
+    }
+    m.extend(cyoe);
+    let triggers = !rule.is_null();
+    m.insert("rule".into(), rule);
+    env.insert("CONDITIONAL_RELEASE_ENV".into(), Value::Object(m));
+    Ok(triggers)
+}
+
+/// The `filter_speed_grader_by_student_group?` part of `assignments#show`:
+/// `env[:group_categories]` (eligible categories with their groups) and the
+/// user's saved `selected_student_group_id`.
+async fn student_group_filter_env(
+    req: &Req,
+    shell: &Shell,
+    ctx: &CourseShell,
+    course_id: i64,
+    root_account_id: i64,
+    group_category_id: Option<i64>,
+) -> Result<(Value, Option<Value>), Fallback> {
+    use canvas_db::groups_collab_store as gdb;
+    use canvas_serializers::Rows;
+    use canvas_serializers::group::{GroupNeed, GroupRows, group_category_json};
+    let pool = req.ctx.app.db.default_pool();
+    let me = shell.user.id;
+    let can_view_tags = ["manage_tags_add", "manage_tags_manage", "manage_tags_delete"]
+        .iter()
+        .any(|r| ctx.can(r));
+    // `active_combined_group_and_differentiation_tag_categories` or `group_categories.active`
+    let mut cats =
+        gdb::list_context_group_categories(pool, "Course", course_id, (!can_view_tags).then_some(false)).await?;
+    if let Some(gc) = group_category_id {
+        cats.retain(|c| c.id == gc);
+    }
+    // Rails lists these categories without an ORDER BY
+    if cats.len() > 1 {
+        return Err(Fallback("assignments#show student group filter unordered categories"));
+    }
+    let need = GroupNeed {
+        categories: cats.clone(),
+        include_category_groups: true,
+        viewer: Some(me),
+        ..Default::default()
+    };
+    let gr = GroupRows::load(pool, &need).await?;
+    let rows = Rows::load(pool, &gr.serializer_need(None), shell.root.id).await?;
+    let mut scope = gr.policy_scope(Some(me), shell.root.id);
+    let r_scope = rows.policy_scope(Some(me), shell.root.id);
+    scope.users.extend(r_scope.users);
+    scope.accounts.extend(r_scope.accounts);
+    scope.accounts.push(AccountId(shell.site_admin));
+    scope.accounts.push(AccountId(root_account_id));
+    scope.courses.extend(r_scope.courses);
+    let facts = load_groups(pool, &scope).await?;
+    let fenv = flag_env(req, shell);
+    let now = req.ctx.clock.now_naive();
+    let origin = req.base_url();
+    let includes = vec!["groups".to_string()];
+    let mut pflags = PolicyFlags::new(&req.ctx.app.flags);
+    let list = pflags
+        .settle(&fenv, |features| {
+            let p = Policy::new(&facts, features, now);
+            let v = View { p: &p, rows: &rows, viewer: Some(me), domain_root: shell.root.id, origin: &origin };
+            cats.iter()
+                .map(|c| group_category_json(&v, &gr, c.id, &includes, now).map(Value::Object))
+                .collect::<Result<Vec<Value>, Unported>>()
+        })
+        .await??;
+
+    // `get_preference(:gradebook_settings, @context.global_id).dig("filter_rows_by", "student_group_id")`,
+    // kept when it names an active group of an eligible category
+    let shard = canvas_db::default_shard_id(pool).await?;
+    let settings = crate::routes::gradebook::get_gradebook_settings_map(
+        pool,
+        me,
+        &crate::routes::gradebook::PrefSubKey::Int(crate::routes::gradebook::global_id(shard, course_id)),
+    )
+    .await?;
+    let selected = settings
+        .get("filter_rows_by")
+        .and_then(|f| f.get("student_group_id"))
+        .filter(|v| !v.is_null() && v.as_str() != Some(""))
+        .cloned()
+        .filter(|v| {
+            let as_id = v.as_i64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()));
+            as_id.is_some_and(|gid| gr.category_groups.values().flatten().any(|g| *g == gid))
+        });
+    Ok((Value::Array(list), selected))
+}
+
+/// `ConditionalRelease::Service.assignment_attributes`, for callers that already
+/// ruled out a non-default grading standard.
+fn cr_assignment_attributes(id: i64, a: &adb::Assignment) -> Value {
+    json!({
+        "id": id,
+        "title": a.title,
+        "description": a.description,
+        "points_possible": a.points_possible,
+        "grading_type": a.grading_type,
+        "submission_types": a.submission_types,
+        "grading_scheme": DEFAULT_GRADING_SCHEME
+            .iter()
+            .map(|(label, bound)| ((*label).to_string(), json!(bound)))
+            .collect::<Map<String, Value>>(),
+    })
+}
+
+/// `flash.now[:notice] = "Assignment successfully submitted." if params[:submitted]`
+fn show_flash_now(req: &Req) -> Vec<(&'static str, String)> {
+    if req.params.has("submitted") {
+        vec![("notice", "Assignment successfully submitted.".to_string())]
+    } else {
+        vec![]
+    }
+}
+
+/// `flash[key] = msg; redirect_to loc`: the flash rides in the session cookie.
+fn redirect_with_flash(
+    req: &Req,
+    headers: &axum::http::HeaderMap,
+    loc: &str,
+    flash_key: &str,
+    msg: &str,
+) -> Result<Response, Fallback> {
+    use crate::routes::auth::session_cookie::{SessionHash, SessionVal, marshal_hash};
+    if !req.ctx.app.test_mode {
+        return Err(Fallback("assignments flash redirect outside test mode"));
+    }
+    let Some(key) = req.ctx.app.cookie_key.as_ref() else {
+        return Err(Fallback("assignments flash redirect without cookie key"));
+    };
+    let now = req.ctx.clock.now().timestamp();
+    let mut sess = SessionHash::from_headers(key, headers, now);
+    let val = SessionVal::Str(msg.as_bytes().to_vec(), canvas_core::marshal::Encoding::Utf8);
+    sess.set(
+        "flash",
+        marshal_hash(vec![
+            ("discard", SessionVal::Array(Vec::new())),
+            ("flashes", marshal_hash(vec![(flash_key, val)])),
+        ]),
+    );
+    let cookie = sess.to_set_cookie(key, now);
+    let mut res = crate::routes::modules::redirect_302(loc, true)?;
+    res.headers_mut().append(axum::http::header::SET_COOKIE, cookie);
+    Ok(res)
 }
 
 /// The classic `assignments/peer_reviews.html.erb` page.
@@ -1274,6 +1474,7 @@ async fn show_assignment_inner(
     req: Req,
     raw_course: String,
     raw_asg: String,
+    headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
     if raw_asg.contains('.') {
         return Err(Fallback("assignments#show format suffix"));
@@ -1369,7 +1570,8 @@ async fn show_assignment_inner(
                 jwt_key,
             };
             let a_row = &rows.assignments[&asg_id];
-            let visible = av.assignment_visible_to_user(a_row, Some(me));
+            // `visible_to_user?`: `DifferentiableAssignment.filter` counts observed students
+            let visible = av.assignment_visible_to_viewer_with_observed(a_row, Some(me));
             let lock = av.assignment_lock_info(a_row)?;
             let eff_dates = av.overridden_dates_for(a_row, Some(me));
             let can_update = p.grants(a_fact, Some(UserId(me)), "update");
@@ -1420,9 +1622,16 @@ async fn show_assignment_inner(
         return Err(Fallback("assignments#show unauthorized HTML"));
     }
     if !visible {
-        return Err(Fallback("assignments#show not visible flash redirect"));
-    }    if req.params.has("submitted") || req.params.has("confetti") {
-        return Err(Fallback("assignments#show flash or confetti param"));
+        let loc = format!("{}/courses/{course_id}/assignments", shell.base_url);
+        return redirect_with_flash(
+            &req,
+            &headers,
+            &loc,
+            "error",
+            "The assignment you requested is not available to your course section.",
+        );
+    }    if req.params.has("confetti") {
+        return Err(Fallback("assignments#show confetti param"));
     }
 
     // Redirect linked quiz / discussion_topic (before view rendering).
@@ -1793,6 +2002,7 @@ async fn show_assignment_inner(
         let page = ctx.page_k5_mode(
             &shell,
             Page {
+                flash_now: show_flash_now(&req),
                 title: Some(title.clone()),
                 js_bundles: vec!["assignments_show_student"],
                 css_bundles: vec!["assignments_2_student"],
@@ -1871,14 +2081,16 @@ async fn show_assignment_inner(
             "filter_speed_grader_by_student_group",
         )
         && !(a_row.group_category_id.is_some() && !a_row.grade_group_students_individually);
-    if filter_sg_enabled {
-        return Err(Fallback("assignments#show filter_speed_grader_by_student_group"));
-    }
+    let student_group_filter = if filter_sg_enabled {
+        Some(student_group_filter_env(&req, &shell, &ctx, course_id, course_env.root_account_id, a_row.group_category_id).await?)
+    } else {
+        None
+    };
 
     let assign_to_tags =
         account_inherited_bool(&account_chain, "allow_assign_to_differentiation_tags", false);
     let can_manage_tags = ctx.can("manage_tags_add")
-        || ctx.can("manage_tags_edit")
+        || ctx.can("manage_tags_manage")
         || ctx.can("manage_tags_delete");
     let post_grades_flag = fenv.feature_enabled(&course_target, "post_grades").await?;
     let post_to_sis = post_grades_flag
@@ -1967,9 +2179,15 @@ async fn show_assignment_inner(
             "show_sections_in_course_tray": shell.root_settings.not_false("show_sections_in_course_tray"),
             "enable_content_a11y_checker": a11y_checker,
             "suppress_assignments": shell.root_settings.truthy("suppress_assignments"),
-            "filter_speed_grader_by_student_group": false,
+            "filter_speed_grader_by_student_group": filter_sg_enabled,
         }),
     );
+    if let Some((cats, selected)) = student_group_filter {
+        env.insert("group_categories".into(), cats);
+        if let Some(sel) = selected {
+            env.insert("selected_student_group_id".into(), sel);
+        }
+    }
     if can_view_sg_link && a_row.workflow_state != "unpublished" {
         env.insert(
             "speed_grader_url".into(),
@@ -2029,6 +2247,7 @@ async fn show_assignment_inner(
         let page = ctx.page_k5_mode(
             &shell,
             Page {
+                flash_now: show_flash_now(&req),
                 title: Some(title.clone()),
                 js_bundles: vec!["assignments_show_teacher_deprecated"],
                 css_bundles: vec!["assignments_2_teacher"],
@@ -2056,6 +2275,7 @@ async fn show_assignment_inner(
         let page = ctx.page_k5_mode(
             &shell,
             Page {
+                flash_now: show_flash_now(&req),
                 title: Some(title.clone()),
                 js_bundles: vec!["assignments_show_teacher"],
                 css_bundles: vec!["assignment_enhancements_teacher_view"],
@@ -2274,21 +2494,20 @@ async fn show_assignment_inner(
         env.insert("MASTER_COURSE_DATA".into(), mc);
     }
 
-    insert_conditional_release_js_env(
+    // the teacher can update, so the assignment is unlocked;
+    // `ConditionalRelease::Service.triggers_mastery_paths?` for the sidebar
+    let triggers_mastery_paths = insert_show_conditional_release_env(
         &mut env,
         pool,
         &course_env,
         &account_chain,
+        &account_ids,
+        index_meta.grading_standard_id,
+        a_row,
+        asg_id,
         true,
-        &ConditionalReleaseOpts {
-            include_active_rules: false,
-            can_read_or_manage_assignments: true,
-        },
     )
     .await?;
-    if env.contains_key("CONDITIONAL_RELEASE_ENV") {
-        return Err(Fallback("assignments#show conditional_release rule"));
-    }
 
     // Build OverrideListPresenter rows
     let adhoc_counts: HashMap<i64, i64> = if active_ovs
@@ -2438,10 +2657,6 @@ async fn show_assignment_inner(
         st.contains("online_upload") || st.contains("online_text_entry") || st.contains("online_url")
     });
     let show_download_submissions = submitted_count > 0 && st_supports_dl && downloadable;
-    if show_download_submissions && can_grade {
-        // `_grade_assignment.html.erb` renders a full CSRF `form_tag` when downloadable + can_grade.
-        return Err(Fallback("assignments#show download reupload form"));
-    }
     let submissions_downloaded = if show_download_submissions {
         store::assignment_submissions_downloads(pool, asg_id).await? > 0
     } else {
@@ -2598,6 +2813,14 @@ async fn show_assignment_inner(
         })
         .map_err(|_| Fallback("show_teacher render"))?;
 
+    let ajax_loader_small_url = if show_download_submissions {
+        assets::get()
+            .map_err(Fallback)?
+            .url_for("images/ajax-loader-small.gif")
+            .ok_or(Fallback("ajax-loader-small.gif asset"))?
+    } else {
+        String::new()
+    };
     let right_side = templates()
         .get_template("show_sidebar.html")
         .map_err(|_| Fallback("show_sidebar template"))?
@@ -2609,15 +2832,17 @@ async fn show_assignment_inner(
             can_view_speed_grader_link => can_view_sg_link,
             show_download_submissions => show_download_submissions,
             submissions_downloaded => submissions_downloaded,
+            ajax_loader_small_url => ajax_loader_small_url,
+            csrf_input => syllabus_csrf_input(&req),
             show_legacy_peer_reviews_link => show_legacy_pr_link,
             submitted_count => submitted_count,
             graded_count => graded_count,
             resubmitted_count => resubmitted_count,
-            show_crs_graphs => false,
+            show_crs_graphs => ctx.can("view_all_grades") && triggers_mastery_paths,
         })
         .map_err(|_| Fallback("show_sidebar render"))?;
 
-    let (js_bundles, css_bundles) = if enhanced_rubrics {
+    let (mut js_bundles, css_bundles) = if enhanced_rubrics {
         (vec!["assignment_show"], vec!["assignments"])
     } else if can_update {
         (
@@ -2630,10 +2855,15 @@ async fn show_assignment_inner(
             vec!["assignments", "learning_outcomes"],
         )
     };
+    // `submissions/_submission_download` (in the sidebar) calls `js_bundle :submission_download`
+    if show_download_submissions {
+        js_bundles.insert(1, "submission_download");
+    }
 
     let page = ctx.page_k5_mode(
         &shell,
         Page {
+            flash_now: show_flash_now(&req),
             title: Some(title.clone()),
             js_bundles,
             css_bundles,
@@ -2901,9 +3131,11 @@ async fn show_classic_student_view(
             "filter_speed_grader_by_student_group",
         )
         && !(a_row.group_category_id.is_some() && !a_row.grade_group_students_individually);
-    if filter_sg_enabled {
-        return Err(Fallback("assignments#show filter_speed_grader_by_student_group"));
-    }
+    let student_group_filter = if filter_sg_enabled {
+        Some(student_group_filter_env(req, shell, &ctx, course_id, course_env.root_account_id, a_row.group_category_id).await?)
+    } else {
+        None
+    };
 
     let tool_ctx = ToolContext::Course(course_id);
     let can_right = |r: &str| ctx.try_can(r);
@@ -2998,7 +3230,7 @@ async fn show_classic_student_view(
     let assign_to_tags =
         account_inherited_bool(account_chain, "allow_assign_to_differentiation_tags", false);
     let can_manage_tags = ctx.can("manage_tags_add")
-        || ctx.can("manage_tags_edit")
+        || ctx.can("manage_tags_manage")
         || ctx.can("manage_tags_delete");
     let post_grades_flag = fenv.feature_enabled(course_target, "post_grades").await?;
     let post_to_sis = post_grades_flag
@@ -3077,9 +3309,15 @@ async fn show_classic_student_view(
             "show_sections_in_course_tray": shell.root_settings.not_false("show_sections_in_course_tray"),
             "enable_content_a11y_checker": a11y_checker,
             "suppress_assignments": shell.root_settings.truthy("suppress_assignments"),
-            "filter_speed_grader_by_student_group": false,
+            "filter_speed_grader_by_student_group": filter_sg_enabled,
         }),
     );
+    if let Some((cats, selected)) = student_group_filter {
+        env.insert("group_categories".into(), cats);
+        if let Some(sel) = selected {
+            env.insert("selected_student_group_id".into(), sel);
+        }
+    }
 
     let files_tab_enabled = ctx.tab_enabled(page::nav::TAB_FILES);
     insert_rce_js_env(
@@ -3196,21 +3434,21 @@ async fn show_classic_student_view(
         json!("https://inst.bid/ai/feedback"),
     );
 
-    insert_conditional_release_js_env(
+    let course_gs = store::course_index_meta(pool, course_id)
+        .await?
+        .and_then(|m| m.grading_standard_id);
+    let _ = insert_show_conditional_release_env(
         &mut env,
         pool,
         course_env,
         account_chain,
-        false,
-        &ConditionalReleaseOpts {
-            include_active_rules: false,
-            can_read_or_manage_assignments: false,
-        },
+        account_ids,
+        course_gs,
+        a_row,
+        asg_id,
+        lock.is_none(),
     )
     .await?;
-    if env.contains_key("CONDITIONAL_RELEASE_ENV") {
-        return Err(Fallback("assignments#show conditional_release rule"));
-    }
 
     // Log asset access just like Rails `log_asset_access(@assignment, "assignments", @assignment.assignment_group)`
     let title = a_row.title.clone().unwrap_or_default();
@@ -3640,6 +3878,7 @@ async fn show_classic_student_view(
     let page = ctx.page_k5_mode(
         shell,
         Page {
+            flash_now: show_flash_now(&req),
             title: Some(title.clone()),
             js_bundles,
             css_bundles,
@@ -4250,7 +4489,7 @@ async fn render_classic_edit_or_new(
     let assign_to_tags =
         account_inherited_bool(&account_chain, "allow_assign_to_differentiation_tags", false);
     let can_manage_tags = ctx.can("manage_tags_add")
-        || ctx.can("manage_tags_edit")
+        || ctx.can("manage_tags_manage")
         || ctx.can("manage_tags_delete");
 
     let nq_build_btn = fenv
@@ -4644,21 +4883,7 @@ async fn render_classic_edit_or_new(
     if let (Some(aid), Some(Value::Object(cyoe))) = (asg_id, env.get("CONDITIONAL_RELEASE_ENV")) {
         let a = rows.assignments.get(&aid).ok_or(Fallback("assignments#edit cr assignment row"))?;
         let mut m = Map::new();
-        m.insert(
-            "assignment".into(),
-            json!({
-                "id": aid,
-                "title": a.title,
-                "description": a.description,
-                "points_possible": a.points_possible,
-                "grading_type": a.grading_type,
-                "submission_types": a.submission_types,
-                "grading_scheme": DEFAULT_GRADING_SCHEME
-                    .iter()
-                    .map(|(label, bound)| ((*label).to_string(), json!(bound)))
-                    .collect::<Map<String, Value>>(),
-            }),
-        );
+        m.insert("assignment".into(), cr_assignment_attributes(aid, a));
         m.extend(cyoe.clone());
         env.insert("CONDITIONAL_RELEASE_ENV".into(), Value::Object(m));
     }

@@ -714,11 +714,49 @@ pub(super) async fn enqueue_slm_recompute(
     Ok(())
 }
 
+/// The assignment ids `params[:grading_period_id]` keeps, or `None` when Rails
+/// doesn't filter: no param, "0" (all periods), or no such period.
+async fn grading_period_assignment_ids(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    params: &crate::api::Params,
+) -> Result<Option<Vec<i64>>, Fallback> {
+    let Some(raw) = params.get("grading_period_id").filter(|g| !g.is_empty() && *g != "0") else {
+        return Ok(None);
+    };
+    let Ok(gp_id) = raw.parse::<i64>() else {
+        return Ok(None);
+    };
+    period_assignment_ids(pool, course_id, gp_id).await
+}
+
+/// `GradingPeriod.for(course).find_by(id:)&.assignments(course, ...)` ids, with
+/// `GradebookGradingPeriodAssignments`' default settings; `None` if no such period.
+async fn period_assignment_ids(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    gp_id: i64,
+) -> Result<Option<Vec<i64>>, Fallback> {
+    let term = canvas_db::assignments_store::course_index_meta(pool, course_id)
+        .await?
+        .and_then(|m| m.enrollment_term_id)
+        .unwrap_or(0);
+    let (_, periods) = canvas_db::gradebook_rows::course_grading_periods(pool, course_id, term).await?;
+    if !periods.iter().any(|p| p.id == gp_id) {
+        return Ok(None);
+    }
+    let by_period = canvas_db::gradebook_rows::grading_period_assignments(pool, course_id, false, false).await?;
+    Ok(Some(
+        by_period
+            .into_iter()
+            .find(|(pid, _)| *pid == Some(gp_id))
+            .map(|(_, ids)| ids)
+            .unwrap_or_default(),
+    ))
+}
+
 async fn assignment_groups_action(call: Call, raw: String, lang: Option<String>) -> Outcome {
     let params = &call.params;
-    if params.get("grading_period_id").is_some_and(|g| !g.is_empty() && g != "0") {
-        return Err(Fallback("assignment_groups grading_period_id"));
-    }
     if params.boolean("scope_assignments_to_student") {
         return Err(Fallback("assignment_groups scope_assignments_to_student"));
     }
@@ -824,6 +862,10 @@ async fn assignment_groups_action(call: Call, raw: String, lang: Option<String>)
             }
             true
         });
+        // `filter_assignments_by_grading_period` (`grading_period.assignments(course, assignments)`)
+        if let Some(gp_ids) = grading_period_assignment_ids(pool, course.id, params).await? {
+            list.retain(|a| gp_ids.contains(&a.id));
+        }
         list.sort_by(|a, b| {
             a.title
                 .as_deref()

@@ -1200,16 +1200,27 @@ async fn update_assignment_inner(
     };
     let cmeta = store::course_write_meta(pool, course.id).await?;
     if existing.has_sub_assignments
-        || has_non_null_param("peer_review")
         || has_non_null_param("reply_to_topic_due_at")
         || has_non_null_param("required_replies_due_at")
-        || store::course_has_grading_periods(pool, course.id, cmeta.enrollment_term_id).await?
-        || store::course_is_blueprint_child(pool, course.id).await?
-        || store::is_master_course_child_content(pool, "Assignment", asg_id).await?
-        || store::any_notifications_exist(pool).await?
-        || cmeta.time_zone.as_deref().is_some_and(|tz| tz != "UTC")
     {
-        return Err(Fallback("learning_object_dates update assignment complex"));
+        return Err(Fallback("learning_object_dates update assignment checkpoints"));
+    }
+    if has_non_null_param("peer_review") {
+        return Err(Fallback("learning_object_dates update assignment peer_review"));
+    }
+    if store::course_has_grading_periods(pool, course.id, cmeta.enrollment_term_id).await? {
+        return Err(Fallback("learning_object_dates update assignment grading periods"));
+    }
+    if store::course_is_blueprint_child(pool, course.id).await?
+        || store::is_master_course_child_content(pool, "Assignment", asg_id).await?
+    {
+        return Err(Fallback("learning_object_dates update assignment blueprint"));
+    }
+    if store::any_notifications_exist(pool).await? {
+        return Err(Fallback("learning_object_dates update assignment notifications"));
+    }
+    if cmeta.time_zone.as_deref().is_some_and(|tz| tz != "UTC") {
+        return Err(Fallback("learning_object_dates update assignment time zone"));
     }
 
     let parse_dt = |key: &str, cur: Option<NaiveDateTime>| -> Result<Option<NaiveDateTime>, Fallback> {
