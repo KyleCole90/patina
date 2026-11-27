@@ -150,6 +150,9 @@ pub struct Page {
     /// `layout: "borderless_lti"`: renders `layouts/borderless_lti.html.erb`
     /// (`_head`, `yield`, `_foot` — no `<body>` or `#application` chrome).
     pub borderless_lti: bool,
+    /// `layout: "mobile_embed"`: renders `layouts/mobile_embed.html.erb`
+    /// (`_head`, notices, minimal `<body>` with `#content`, `_foot`).
+    pub mobile_embed: bool,
 }
 
 /// Runs a page handler. A [`Fallback`] from it, or a context the port can't

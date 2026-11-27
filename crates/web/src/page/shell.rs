@@ -170,10 +170,19 @@ impl Shell {
         Ok(shell)
     }
 
+    /// Like [`Shell::load`] for actions that handle `?embed=true` (`mobile_embed` layout).
+    pub async fn load_allow_embed(req: &Req) -> Result<Shell, Fallback> {
+        let shell = Self::load_inner(req, false, None, None, true).await?;
+        if shell.k5_user {
+            return Err(Fallback("k5 user"));
+        }
+        Ok(shell)
+    }
+
     /// Like [`Shell::load`] but also for K-5 users; the page must render
     /// what `k5_user?` changes.
     pub async fn load_k5(req: &Req) -> Result<Shell, Fallback> {
-        Self::load_inner(req, false, None, None).await
+        Self::load_inner(req, false, None, None, false).await
     }
 
     /// Like [`Shell::load_k5`] for pages that handle observers with
@@ -183,7 +192,7 @@ impl Shell {
         course_id: Option<i64>,
         cookie_hdr: Option<&str>,
     ) -> Result<Shell, Fallback> {
-        Self::load_inner(req, true, course_id, cookie_hdr).await
+        Self::load_inner(req, true, course_id, cookie_hdr, false).await
     }
 
     async fn load_inner(
@@ -191,6 +200,7 @@ impl Shell {
         allow_observer_links: bool,
         observed_course_id: Option<i64>,
         cookie_hdr: Option<&str>,
+        allow_embed: bool,
     ) -> Result<Shell, Fallback> {
         let ctx = &req.ctx;
         let login = ctx.login.as_ref().ok_or(Fallback("page without a login"))?;
@@ -204,7 +214,10 @@ impl Shell {
         if ctx.session.as_ref().is_some_and(|s| s.page_state_besides_flash) {
             return Err(Fallback("session state"));
         }
-        if UNPORTED_PARAMS.iter().any(|p| req.params.get(p).is_some()) {
+        if UNPORTED_PARAMS
+            .iter()
+            .any(|p| !(allow_embed && *p == "embed") && req.params.get(p).is_some())
+        {
             return Err(Fallback("layout param"));
         }
         let pool = ctx.app.db.default_pool();

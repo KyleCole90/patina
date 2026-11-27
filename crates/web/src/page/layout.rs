@@ -27,6 +27,8 @@ fn templates() -> &'static Environment<'static> {
         e.add_template("layout.html", include_str!("templates/layout.html")).expect("layout template");
         e.add_template("borderless_lti.html", include_str!("templates/borderless_lti.html"))
             .expect("borderless_lti template");
+        e.add_template("mobile_embed.html", include_str!("templates/mobile_embed.html"))
+            .expect("mobile_embed template");
         e.add_template("nav_header.html", include_str!("templates/nav_header.html"))
             .expect("nav header template");
         e
@@ -157,7 +159,9 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     };
     let key = req.ctx.app.encryption_keys.first().ok_or(Fallback("no encryption key"))?;
     let top_nav = shell.flag(Owner::Root, "top_navigation_placement");
-    let tutorials_enabled = if !page.borderless_lti && shell.flag(Owner::Root, "new_user_tutorial") {
+    let tutorials_enabled =
+        if !page.borderless_lti && !page.mobile_embed && shell.flag(Owner::Root, "new_user_tutorial")
+        {
         let fenv = canvas_flags::Env {
             pool,
             registry: &req.ctx.app.flags,
@@ -223,11 +227,12 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     for (k, v) in course.iter().flat_map(|c| c.features.iter()) {
         js_env["FEATURES"][*k] = v.clone();
     }
-    if top_nav && !page.borderless_lti {
+    let minimal_layout = page.borderless_lti || page.mobile_embed;
+    if top_nav && !minimal_layout {
         js_env.insert("INIT_DRAWER_LAYOUT_MUTEX".into(), json!("init-drawer-layout"));
     }
-    // load_blueprint_courses_ui, skipped when the action set the key itself or in borderless_lti
-    let blueprint = (!page.borderless_lti).then(|| {
+    // load_blueprint_courses_ui, skipped when the action set the key itself or in minimal layouts
+    let blueprint = (!minimal_layout).then(|| {
         course
             .and_then(|c| c.blueprint.as_ref())
             .filter(|_| !js_env.get("BLUEPRINT_COURSES_DATA").is_some_and(|v| !v.is_null() && v != &json!(false)))
@@ -241,8 +246,10 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
         }
     }
     if !page.borderless_lti {
-        if let Some(c) = course {
-            js_env.insert("badge_counts".into(), json!({ "submissions": c.badge }));
+        if !page.mobile_embed {
+            if let Some(c) = course {
+                js_env.insert("badge_counts".into(), json!({ "submissions": c.badge }));
+            }
         }
         js_env.insert("notices".into(), flash_notices(req));
     }
@@ -261,7 +268,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
         .map(|b| (b, "window.deferredBundles"))
         .chain(page.js_bundles.iter().copied().map(|b| (b, "window.bundles")))
         .chain((!page.no_headers).then_some(("navigation_header", "window.bundles")))
-        .chain((top_nav && !page.borderless_lti).then_some(("top_navigation_tools", "window.bundles")))
+        .chain((top_nav && !minimal_layout).then_some(("top_navigation_tools", "window.bundles")))
         .chain(blueprint.map(|bp| {
             (
                 if bp.is_master { "blueprint_course_master" } else { "blueprint_course_child" },
@@ -282,7 +289,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     // `_new_nav_header` adds nav_tourpoints after the head's
     // include_js_bundles ran, so `_foot`'s second call emits it.
     let foot_bundles: Vec<&str> =
-        (tours && !page.no_headers && !page.borderless_lti && !bundles.iter().any(|(b, _)| *b == "nav_tourpoints"))
+        (tours && !page.no_headers && !minimal_layout && !bundles.iter().any(|(b, _)| *b == "nav_tourpoints"))
             .then_some("nav_tourpoints")
             .into_iter()
             .collect();
@@ -320,43 +327,49 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     let collapse_course_menu = page.collapse_course_menu || shell.collapse_course_nav();
     let collapse_global_nav = shell.collapse_global_nav();
     let mut body: Vec<String> = page.body_classes.into_iter().map(str::to_string).collect();
-    if page.tabs.is_some() {
-        body.push("with-left-side".to_string());
-        if !collapse_course_menu {
-            body.push("course-menu-expanded".into());
+    if page.mobile_embed {
+        if shell.flag(Owner::User, "underline_all_links") {
+            body.push("Underline-All-Links__enabled".into());
         }
-    }
-    if right_side.is_some() {
-        body.push("with-right-side".into());
-    }
-    if page.padless {
-        body.push("padless-content".into());
-    }
-    if js_env.get("WIKI_PAGE").is_some_and(|v| !v.is_null()) {
-        body.push("pages".into());
-    }
-    if page.no_headers {
-        body.push("no-headers".into());
-    }
-    body.push(page.active_tab.unwrap_or_default().to_string());
-    if shell.flag(Owner::User, "underline_all_links") {
-        body.push("Underline-All-Links__enabled".into());
-    }
-    if collapse_global_nav {
-        body.push("primary-nav-transitions".into());
     } else {
-        body.push("primary-nav-expanded".into());
-    }
-    if shell.flag(Owner::Root, "full_width_everywhere")
-        || shell.flag(Owner::Root, "new_user_tutorial")
-    {
-        body.push("full-width".into());
-    }
-    if let Some(asset) = &page.context_asset {
-        body.push(format!("context-{asset}"));
-    }
-    if shell.flag(Owner::Root, "responsive_student_grades_page") {
-        body.push("responsive_student_grades_page".into());
+        if page.tabs.is_some() {
+            body.push("with-left-side".to_string());
+            if !collapse_course_menu {
+                body.push("course-menu-expanded".into());
+            }
+        }
+        if right_side.is_some() {
+            body.push("with-right-side".into());
+        }
+        if page.padless {
+            body.push("padless-content".into());
+        }
+        if js_env.get("WIKI_PAGE").is_some_and(|v| !v.is_null()) {
+            body.push("pages".into());
+        }
+        if page.no_headers {
+            body.push("no-headers".into());
+        }
+        body.push(page.active_tab.unwrap_or_default().to_string());
+        if shell.flag(Owner::User, "underline_all_links") {
+            body.push("Underline-All-Links__enabled".into());
+        }
+        if collapse_global_nav {
+            body.push("primary-nav-transitions".into());
+        } else {
+            body.push("primary-nav-expanded".into());
+        }
+        if shell.flag(Owner::Root, "full_width_everywhere")
+            || shell.flag(Owner::Root, "new_user_tutorial")
+        {
+            body.push("full-width".into());
+        }
+        if let Some(asset) = &page.context_asset {
+            body.push(format!("context-{asset}"));
+        }
+        if shell.flag(Owner::Root, "responsive_student_grades_page") {
+            body.push("responsive_student_grades_page".into());
+        }
     }
     let mut seen = std::collections::HashSet::new();
     body.retain(|c| seen.insert(c.clone()));
@@ -385,7 +398,13 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     let favicon = a
         .url_for(if req.ctx.app.test_mode { "images/favicon-yellow.ico" } else { "images/favicon.ico" })
         .ok_or(missing("favicon"))?;
-    let template_name = if page.borderless_lti { "borderless_lti.html" } else { "layout.html" };
+    let template_name = if page.borderless_lti {
+        "borderless_lti.html"
+    } else if page.mobile_embed {
+        "mobile_embed.html"
+    } else {
+        "layout.html"
+    };
     let html = templates()
         .get_template(template_name)
         .and_then(|t| {
