@@ -25,6 +25,7 @@ mod ops_discussions;
 mod ops_grading;
 mod ops_inbox_outcomes;
 mod ops_w12_outcomes;
+mod ops_w12_writes;
 
 use axum::Router;
 use axum::extract::{Request, State};
