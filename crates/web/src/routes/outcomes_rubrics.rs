@@ -12,7 +12,7 @@
 //! - `LiveAssessments::{Assessments,Results}Controller` (`index`, `create`)
 
 mod academic_benchmark;
-mod common;
+pub(crate) mod common;
 mod html;
 mod live_assessments;
 mod lmgb;
