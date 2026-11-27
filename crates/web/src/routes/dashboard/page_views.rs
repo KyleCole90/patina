@@ -2360,7 +2360,7 @@ fn fmt_score_num(n: f64) -> String {
     }
 }
 
-fn format_readable_grade(
+pub(crate) fn format_readable_grade(
     grade: Option<&str>,
     workflow_state: &str,
     grading_type: Option<&str>,

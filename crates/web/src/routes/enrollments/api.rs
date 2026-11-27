@@ -2223,7 +2223,7 @@ fn is_course_concluded(c: &CourseRow, now: NaiveDateTime) -> bool {
 }
 
 /// Computes `EnrollmentState#recalculate_state` for an enrollment.
-pub(super) fn compute_enrollment_state(
+pub(crate) fn compute_enrollment_state(
     wf_state: &str,
     kind: &str,
     e_start: Option<NaiveDateTime>,

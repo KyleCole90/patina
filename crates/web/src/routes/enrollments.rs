@@ -5,6 +5,7 @@
 //! - `TemporaryEnrollmentPairingsApiController` (`pairings.rs`)
 
 mod api;
+pub(crate) use api::compute_enrollment_state;
 mod pairings;
 mod sections;
 mod terms;
