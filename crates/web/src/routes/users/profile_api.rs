@@ -1365,12 +1365,67 @@ async fn user_profile_action(call: Call, user_id_raw: String) -> Outcome {
     if includes.iter().any(|s| s == "user_services") {
         return Err(Fallback("user_profile include user_services"));
     }
-    if target_id == me {
-        // Check if k5 could be active on any account
-        if perm.ask(|p| p.account(AccountId(root_id)).settings.truthy("enable_as_k5_account")).await? {
-            return Err(Fallback("user_profile k5 account"));
+    let (k5_user, use_classic_font_in_k5) = if target_id == me {
+        let k5_roots = canvas_db::dashboard_rows::k5_root_account_settings(pool).await?;
+        if k5_roots.is_empty() {
+            (false, false)
+        } else {
+            if canvas_db::dashboard_rows::has_linked_observer_enrollments(pool, me).await? {
+                return Err(Fallback("user_profile k5 observer"));
+            }
+            let mut k5_ids: Vec<i64> = Vec::new();
+            let mut classic_ids: Vec<i64> = Vec::new();
+            for raw in &k5_roots {
+                let s = canvas_policy::facts::Settings::parse(Some(raw.as_str()));
+                if let Some(yaml_rust2::Yaml::Array(arr)) = s.get("k5_accounts") {
+                    for v in arr {
+                        if let Some(id) = v.as_i64() {
+                            k5_ids.push(id);
+                        }
+                    }
+                }
+                if let Some(yaml_rust2::Yaml::Array(arr)) = s.get("k5_classic_font_accounts") {
+                    for v in arr {
+                        if let Some(id) = v.as_i64() {
+                            classic_ids.push(id);
+                        }
+                    }
+                }
+            }
+            let assoc = canvas_db::dashboard_rows::user_k5_associated_account_ids(pool, me).await?;
+            let has_k5 = assoc.iter().any(|id| k5_ids.contains(id));
+            let prefs = canvas_policy::facts::Settings::parse(user.preferences.as_deref());
+            let elem_disabled = prefs.truthy("elementary_dashboard_disabled");
+            let disabled = if has_k5 && elem_disabled {
+                let roles = perm
+                    .ask(|p| {
+                        let u = UserId(me);
+                        let is_admin = p.facts.account_users.iter().any(|au| {
+                            au.active
+                                && au.user == u
+                                && (au.account == AccountId(root_id)
+                                    || p.root_of(au.account) == AccountId(root_id))
+                        });
+                        let is_teacher = p.facts.enrollments.iter().any(|e| {
+                            e.user == u
+                                && e.root_account == AccountId(root_id)
+                                && e.workflow_state == "active"
+                                && e.kind == canvas_policy::facts::EnrollmentType::Teacher
+                        });
+                        is_admin || is_teacher
+                    })
+                    .await?;
+                roles
+            } else {
+                false
+            };
+            let is_k5 = has_k5 && !disabled;
+            let classic = is_k5 && assoc.iter().any(|id| classic_ids.contains(id));
+            (is_k5, classic)
         }
-    }
+    } else {
+        (false, false)
+    };
 
     let origin = call.origin.as_str();
     let (mut json, pseudo_unique_id, pseudo_sis_id, pseudo_integration_id) = perm
@@ -1491,8 +1546,8 @@ async fn user_profile_action(call: Call, user_id_raw: String) -> Outcome {
         if let Some(lti) = user.lti_context_id.as_deref().filter(|s| !s.is_empty()) {
             json.insert("lti_user_id".into(), Value::String(lti.to_string()));
         }
-        json.insert("k5_user".into(), Value::Bool(false));
-        json.insert("use_classic_font_in_k5".into(), Value::Bool(false));
+        json.insert("k5_user".into(), Value::Bool(k5_user));
+        json.insert("use_classic_font_in_k5".into(), Value::Bool(use_classic_font_in_k5));
     }
 
     if has(&includes, "links") {
