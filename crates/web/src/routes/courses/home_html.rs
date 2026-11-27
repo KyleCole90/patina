@@ -256,7 +256,7 @@ async fn course_show_page(
         return Err(Fallback("courses#show non-feed view param"));
     }
 
-    let shell = Shell::load_k5(&req).await?;
+    let shell = Shell::load_k5_observed(&req, Some(cid), cookie_header.as_deref()).await?;
     let pool = req.ctx.app.db.default_pool();
     let Some(course) = cdb::course_by_id(pool, cid).await? else {
         if shell.k5_user {
@@ -276,6 +276,9 @@ async fn course_show_page(
             )
             .await;
         }
+    }
+    if shell.facts.observation_links.iter().any(|&(o, _)| o == shell.me()) {
+        return Err(Fallback("observer links"));
     }
     if shell.k5_user {
         return Err(Fallback("k5 user"));

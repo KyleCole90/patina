@@ -131,7 +131,7 @@ async fn user_dashboard_action(req: Req, cookie_hdr: Option<String>) -> Outcome 
             }
         }
     }
-    let shell = Shell::load_k5(&req).await?;
+    let shell = Shell::load_k5_observed(&req, None, cookie_hdr.as_deref()).await?;
     let k5 = shell.k5_user;
     let pool = req.ctx.app.db.default_pool();
     let me = shell.user.id;
