@@ -745,6 +745,267 @@ async fn external_tool_show_html_action(
 }
 
 // ============================================================================
+// `GET /courses/{course_id}/external_tools/{id}/resource_selection`
+// ============================================================================
+
+pub async fn course_resource_selection_html(
+    State(app): State<AppState>,
+    Path((course_id, tool_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    page::serve(app, req, move |req| async move {
+        resource_selection_action(req, course_id, tool_id).await
+    })
+    .await
+}
+
+/// `ExternalToolsController#resource_selection` for LTI 1.1 tools without
+/// assignment, secure_params, or content-item launches.
+async fn resource_selection_action(
+    req: page::Req,
+    raw_course_id: String,
+    raw_tool_id: String,
+) -> Result<Response, Fallback> {
+    let shard = canvas_db::default_shard_id(req.ctx.app.db.default_pool()).await?;
+    let cid = parse_local_id(&raw_course_id, shard)?;
+    let tid = parse_local_id(&raw_tool_id, shard)?;
+    for complex in [
+        "assignment_id",
+        "student_id",
+        "secure_params",
+        "resource_link_lookup_id",
+        "resource_link_lookup_uuid",
+        "resource_link_id",
+        "launch_token",
+        "context_module_id",
+        "parent_frame_context",
+        "selection",
+        "url",
+    ] {
+        if req.params.get(complex).is_some() {
+            return Err(Fallback("resource_selection complex param"));
+        }
+    }
+    let mut selection_type = req
+        .params
+        .get("placement")
+        .or_else(|| req.params.get("launch_type"))
+        .unwrap_or("resource_selection")
+        .to_string();
+    if req.params.get("editor").is_some() {
+        selection_type = "editor_button".into();
+    }
+    if req.params.get("homework").is_some() {
+        selection_type = "homework_submission".into();
+    }
+    let selection_type = selection_type.as_str();
+    if !matches!(
+        selection_type,
+        "resource_selection" | "editor_button" | "migration_selection" | "homework_submission"
+    ) {
+        return Err(Fallback("resource_selection placement"));
+    }
+
+    let shell = Shell::load(&req).await?;
+    let cshell = CourseShell::load_any_root(&req, &shell, cid, &["read"]).await?;
+    if !cshell.can("read") {
+        return Err(Fallback("external_tool_show unauthorized"));
+    }
+    if shell.root_settings.truthy("require_confirmed_email") {
+        return Err(Fallback("require_confirmed_email"));
+    }
+    let pool = req.ctx.app.db.default_pool();
+    let Some(course) = db::find_course(pool, cid).await? else {
+        return Err(Fallback("course not found"));
+    };
+    let chain = db::account_chain(pool, course.account_id).await?;
+    let account_ids: Vec<i64> = chain.iter().map(|a| a.id).collect();
+    let tools = db::list_active_tools_for_contexts(pool, &[course.id], &account_ids, &[]).await?;
+    let Some(tool) = tools.into_iter().find(|t| t.id == tid) else {
+        return Err(Fallback("external tool not found redirect"));
+    };
+    if tool.lti_version == "1.3" {
+        return Err(Fallback("lti 1.3 html launch"));
+    }
+    let placement_rows = db::placements_for_tools(pool, &[tool.id]).await?;
+    let tp: Vec<String> = placement_rows.into_iter().map(|(_, p)| p).collect();
+    if !has_placement(&tool, &tp, selection_type) {
+        return Err(Fallback("external tool not found redirect"));
+    }
+    let settings = parse_settings(tool.settings.as_deref())?;
+    let msg_type = extension_setting_prop(&tool, &settings, selection_type, "message_type");
+    if matches!(
+        msg_type.as_str(),
+        Some("ContentItemSelectionRequest" | "ContentItemSelectionResponse" | "ContentItemSelection")
+    ) {
+        return Err(Fallback("lti content item html launch"));
+    }
+    if extension_setting_prop(&tool, &settings, selection_type, "required_permissions")
+        .as_str()
+        .is_some_and(|s| !s.is_empty())
+    {
+        return Err(Fallback("lti required_permissions"));
+    }
+    if has_unported_variables(&settings, Some(selection_type)) {
+        return Err(Fallback("lti custom variable expansion"));
+    }
+    if tool.tool_id.as_deref() == Some("quizzes-2") {
+        return Err(Fallback("lti quizzes_next borderless launch"));
+    }
+
+    let placement_url = extension_setting_prop(&tool, &settings, selection_type, "url")
+        .as_str()
+        .map(str::to_string)
+        .filter(|s| !s.is_empty());
+    let effective_url = placement_url
+        .or_else(|| tool.url.clone().filter(|s| !s.is_empty()))
+        .ok_or(Fallback("missing tool launch url"))?;
+
+    let base_url = req.base_url();
+    let return_url = format!("{base_url}/courses/{}/external_content/success/external_tool_dialog", course.id);
+    let key = req
+        .ctx
+        .app
+        .encryption_keys
+        .first()
+        .ok_or(Fallback("missing encryption key"))?;
+    let global_course_id = shard * IDS_PER_SHARD + course.id;
+    let link_code = match course.lti_context_id.clone() {
+        Some(id) => id,
+        None => {
+            let computed = hmac_sha1_hex(&format!("course_{global_course_id}"), key);
+            db::set_course_lti_context_id(pool, course.id, &computed, req.ctx.clock.now_naive()).await?;
+            computed
+        }
+    };
+
+    let mut lti_params = build_lti1_html_params(
+        &req,
+        &shell,
+        &course,
+        &tool,
+        &settings,
+        &effective_url,
+        &link_code,
+        &return_url,
+        selection_type,
+        shard,
+    )
+    .await?;
+    // `LtiOutbound::ToolLaunch#set_resource_type_keys`
+    let rt: &[(&str, &str)] = match selection_type {
+        "editor_button" => &[
+            ("selection_directive", "embed_content"),
+            ("ext_content_intended_use", "embed"),
+            ("ext_content_return_types", "oembed,lti_launch_url,url,image_url,iframe"),
+        ],
+        "resource_selection" => &[
+            ("selection_directive", "select_link"),
+            ("ext_content_intended_use", "navigation"),
+            ("ext_content_return_types", "lti_launch_url"),
+        ],
+        "homework_submission" => &[("ext_content_intended_use", "homework")],
+        _ => &[
+            ("ext_content_intended_use", "content_package"),
+            ("ext_content_return_types", "file"),
+            ("ext_content_file_extensions", "zip,imscc"),
+        ],
+    };
+    for (k, v) in rt {
+        lti_params.insert((*k).into(), (*v).into());
+    }
+    lti_params.insert("ext_content_return_url".into(), return_url.clone());
+
+    let disable_post_only = page_flag_enabled(
+        &req,
+        &shell,
+        canvas_db::feature_flags::ContextRef::Account(course.root_account_id),
+        "disable_lti_post_only",
+    )
+    .await?
+        || settings
+            .get("oauth_compliant")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+    let now = req.ctx.clock.now().timestamp();
+    let nonce = random_hex(24);
+    let signed = sign_lti1_post_params(
+        lti_params,
+        &effective_url,
+        &tool.consumer_key,
+        &tool.shared_secret,
+        disable_post_only,
+        now,
+        &nonce,
+    )
+    .ok_or(Fallback("invalid lti launch url"))?;
+    let post_only = settings
+        .get("post_only")
+        .is_some_and(|v| !v.is_null() && *v != Value::Bool(false));
+    let resource_url = if post_only && !disable_post_only {
+        effective_url.split('?').next().unwrap_or(&effective_url).to_string()
+    } else {
+        effective_url.clone()
+    };
+
+    if let Some(ref login) = req.ctx.login {
+        let _ = db::log_asset_user_access(
+            pool,
+            login.user.id,
+            course.id,
+            course.root_account_id,
+            &format!("context_external_tool_{}", tool.id),
+            "external_tools",
+            "external_tools",
+            req.ctx.clock.now_naive(),
+        )
+        .await;
+    }
+
+    let label = label_for(&tool, &settings, Some(selection_type), "en");
+    let tool_form_id = (u32::from_str_radix(&random_hex(4), 16).unwrap_or(0) % 1000).to_string();
+    let post_message_token = random_uuid_v4();
+    let analytics_id = tool
+        .tool_id
+        .clone()
+        .unwrap_or_else(|| host_of_url(&resource_url).unwrap_or_else(|| "unknown".into()));
+    let resource_path = path_of_url(&resource_url);
+    let delay_key = format!("interop_8200_delay_form_submit_{}", shell.global_id(shell.root.id));
+    let form_submit_delay = canvas_db::settings::get(pool, &delay_key).await?;
+    let html = render_lti_message_html(
+        &resource_url,
+        &signed,
+        Some(&tool_form_id),
+        &post_message_token,
+        "self",
+        &analytics_id,
+        &resource_path,
+        "tool_launch",
+        &label,
+        "100%",
+        "100%",
+    );
+
+    let mut page = Page::default();
+    page.title = Some(label);
+    page.js_bundles.push("external_tools_show");
+    let enhanced_rubrics_assignments =
+        page_flag_enabled(&req, &shell, canvas_db::feature_flags::ContextRef::Account(shell.site_admin), "enhanced_rubrics_assignments").await?
+            && page_flag_enabled(&req, &shell, canvas_db::feature_flags::ContextRef::Course(course.id), "enhanced_rubrics").await?;
+    if !enhanced_rubrics_assignments {
+        page.js_bundles.push("edit_rubric");
+    }
+    let mut page = cshell.page(page);
+    page.borderless_lti = true;
+    page.env.insert("LTI_TOOL_FORM_ID".into(), json!(tool_form_id));
+    if let Some(delay) = form_submit_delay.filter(|s| !s.is_empty()) {
+        page.env.insert("LTI_FORM_SUBMIT_DELAY".into(), json!(delay));
+    }
+    page.content = html;
+    page::render(&req, &shell, page).await
+}
+
+// ============================================================================
 // Helpers
 // ============================================================================
 
@@ -1049,6 +1310,14 @@ async fn build_lti1_html_params(
     out.insert("resource_link_title".into(), tool.name.clone());
     out.insert("context_id".into(), link_code.to_string());
     out.insert("context_title".into(), course.name.clone());
+    if let Some(code) = &course.course_code {
+        out.insert("context_label".into(), code.clone());
+    }
+    // `HostUrl.outgoing_email_address` with no `outgoing_mail.yml`
+    out.insert(
+        "tool_consumer_instance_contact_email".into(),
+        "notifications@unknowndomain.example.com".into(),
+    );
 
     let privacy = tool.workflow_state.as_str();
     let is_public = privacy == "public";

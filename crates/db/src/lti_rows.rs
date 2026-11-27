@@ -55,6 +55,7 @@ pub struct CourseRow {
     pub is_public: Option<bool>,
     pub template: Option<bool>,
     pub allow_student_forum_attachments: Option<bool>,
+    pub course_code: Option<String>,
 }
 
 #[derive(Clone, Debug, FromRow)]
@@ -83,7 +84,7 @@ pub async fn find_course(pool: impl PgExecutor<'_>, id: i64) -> Result<Option<Co
     sqlx::query_as(
         "SELECT id, COALESCE(name, '') AS name, account_id, root_account_id,
                 workflow_state, settings, tab_configuration, lti_context_id,
-                locale, is_public, template, allow_student_forum_attachments
+                locale, is_public, template, allow_student_forum_attachments, course_code
          FROM public.courses WHERE id = $1",
     )
     .bind(id)
@@ -98,7 +99,7 @@ pub async fn find_courses_by_ids(pool: &PgPool, ids: &[i64]) -> Result<Vec<Cours
     sqlx::query_as(
         "SELECT id, COALESCE(name, '') AS name, account_id, root_account_id,
                 workflow_state, settings, tab_configuration, lti_context_id,
-                locale, is_public, template, allow_student_forum_attachments
+                locale, is_public, template, allow_student_forum_attachments, course_code
          FROM public.courses WHERE id = ANY($1) AND workflow_state <> 'deleted'",
     )
     .bind(ids)

@@ -118,6 +118,10 @@ pub fn routes() -> Router<AppState> {
             ported(get(launches::course_external_tool_show_html)),
         )
         .route(
+            "/courses/{course_id}/external_tools/{id}/resource_selection",
+            ported(get(launches::course_resource_selection_html)),
+        )
+        .route(
             "/api/v1/courses/{course_id}/external_tools",
             ported(get(external_tools::course_index).post(external_tools::course_create)),
         )
