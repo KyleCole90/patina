@@ -647,3 +647,115 @@ pub async fn assigned_assessments(pool: &PgPool, submission_id: i64) -> Result<V
     .fetch_all(pool)
     .await
 }
+
+/// `CourseOutcomeAlignmentStatsLoader` counts: (total_outcomes, aligned_outcomes,
+/// total_alignments, total_artifacts, aligned_artifacts, artifact_alignments, bank_alignments).
+pub async fn course_alignment_stats(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<(i64, i64, i64, i64, i64, i64, i64), sqlx::Error> {
+    sqlx::query_as(
+        "SELECT
+           (SELECT COUNT(*) FROM public.content_tags WHERE context_type = 'Course' AND context_id = $1
+              AND workflow_state <> 'deleted' AND tag_type = 'learning_outcome_association'
+              AND associated_asset_type = 'LearningOutcomeGroup' AND content_type = 'LearningOutcome'),
+           (SELECT COUNT(DISTINCT learning_outcome_id) FROM public.content_tags WHERE context_type = 'Course'
+              AND context_id = $1 AND workflow_state <> 'deleted' AND tag_type = 'learning_outcome'
+              AND content_type IN ('Rubric', 'Assignment', 'AssessmentQuestionBank')),
+           (SELECT COUNT(*) FROM public.content_tags WHERE context_type = 'Course' AND context_id = $1
+              AND workflow_state <> 'deleted' AND tag_type = 'learning_outcome'
+              AND content_type IN ('Rubric', 'Assignment', 'AssessmentQuestionBank')),
+           (SELECT COUNT(*) FROM public.assignments WHERE context_type = 'Course' AND context_id = $1
+              AND type = 'Assignment' AND workflow_state <> 'deleted'),
+           (SELECT COUNT(DISTINCT content_id) FROM public.content_tags WHERE context_type = 'Course'
+              AND context_id = $1 AND workflow_state <> 'deleted' AND tag_type = 'learning_outcome'
+              AND content_type = 'Assignment'),
+           (SELECT COUNT(*) FROM public.content_tags WHERE context_type = 'Course' AND context_id = $1
+              AND workflow_state <> 'deleted' AND tag_type = 'learning_outcome' AND content_type = 'Assignment'),
+           (SELECT COUNT(*) FROM public.content_tags WHERE context_type = 'Course' AND context_id = $1
+              AND workflow_state <> 'deleted' AND tag_type = 'learning_outcome'
+              AND content_type = 'AssessmentQuestionBank')",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// Direct alignment rows of `OutcomeAlignmentLoader` (Rubric and Assignment tags),
+/// one per module the aligned assignment, quiz or discussion sits in.
+#[derive(Clone, Debug, FromRow)]
+pub struct DirectAlignmentRow {
+    pub id: i64,
+    pub learning_outcome_id: i64,
+    pub content_id: i64,
+    pub content_type: String,
+    pub context_id: i64,
+    pub context_type: String,
+    pub title: Option<String>,
+    pub assignment_id: Option<i64>,
+    pub assignment_submission_types: Option<String>,
+    pub assignment_workflow_state: Option<String>,
+    pub discussion_id: Option<i64>,
+    pub quiz_id: Option<i64>,
+    pub module_id: Option<i64>,
+    pub module_name: Option<String>,
+    pub module_workflow_state: Option<String>,
+}
+
+pub async fn direct_alignments(
+    pool: &PgPool,
+    course_id: i64,
+    outcome_ids: &[i64],
+) -> Result<Vec<DirectAlignmentRow>, sqlx::Error> {
+    sqlx::query_as(
+        "WITH asg AS (
+           SELECT a.id AS assignment_id, a.submission_types AS assignment_submission_types,
+                  a.workflow_state AS assignment_workflow_state, dt.id AS discussion_id, q.id AS quiz_id
+           FROM public.assignments a
+           LEFT JOIN public.discussion_topics dt ON dt.assignment_id = a.id AND dt.root_topic_id IS NULL
+           LEFT JOIN public.quizzes q ON q.assignment_id = a.id
+           WHERE a.context_type = 'Course' AND a.context_id = $1 AND a.type = 'Assignment'
+             AND a.workflow_state <> 'deleted'),
+         mods AS (
+           SELECT cm.id AS module_id, cm.name AS module_name, cm.workflow_state AS module_workflow_state,
+                  mt.content_id AS assignment_content_id, mt.content_type AS assignment_content_type
+           FROM public.context_modules cm
+           JOIN public.content_tags mt ON mt.context_module_id = cm.id
+           WHERE cm.context_type = 'Course' AND cm.context_id = $1 AND cm.workflow_state <> 'deleted'
+             AND mt.workflow_state <> 'deleted')
+         SELECT ct.id, ct.learning_outcome_id, ct.content_id, ct.content_type, ct.context_id, ct.context_type,
+                CASE WHEN ct.content_type = 'Rubric' THEN r.title ELSE ct.title END AS title,
+                asg.assignment_id, asg.assignment_submission_types, asg.assignment_workflow_state,
+                asg.discussion_id, asg.quiz_id, mods.module_id, mods.module_name, mods.module_workflow_state
+         FROM public.content_tags ct
+         LEFT JOIN asg ON ct.content_type = 'Assignment' AND ct.content_id = asg.assignment_id
+         LEFT JOIN public.rubrics r ON ct.content_type = 'Rubric' AND r.id = ct.content_id
+         LEFT JOIN mods ON (asg.quiz_id = mods.assignment_content_id AND mods.assignment_content_type = 'Quizzes::Quiz')
+                        OR (asg.discussion_id = mods.assignment_content_id AND mods.assignment_content_type = 'DiscussionTopic')
+                        OR (asg.assignment_id = mods.assignment_content_id AND mods.assignment_content_type = 'Assignment')
+         WHERE ct.tag_type = 'learning_outcome' AND ct.workflow_state <> 'deleted'
+           AND ct.context_type = 'Course' AND ct.context_id = $1
+           AND ct.learning_outcome_id = ANY($2) AND ct.content_type IN ('Rubric', 'Assignment')",
+    )
+    .bind(course_id)
+    .bind(outcome_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// Outcome ids with an alignment tag of any supported type in the course, and
+/// whether any of them is a question bank alignment.
+pub async fn course_aligned_outcome_ids(pool: &PgPool, course_id: i64) -> Result<Vec<(i64, bool)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT learning_outcome_id, BOOL_OR(content_type = 'AssessmentQuestionBank')
+         FROM public.content_tags
+         WHERE tag_type = 'learning_outcome' AND workflow_state <> 'deleted'
+           AND context_type = 'Course' AND context_id = $1
+           AND content_type IN ('Rubric', 'Assignment', 'AssessmentQuestionBank')
+           AND learning_outcome_id IS NOT NULL
+         GROUP BY learning_outcome_id",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}

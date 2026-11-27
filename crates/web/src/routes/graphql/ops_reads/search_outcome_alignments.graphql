@@ -1,0 +1,53 @@
+query SearchOutcomeAlignmentsQuery($id: ID!, $outcomesCursor: String, $outcomesContextId: ID!, $outcomesContextType: String!, $searchQuery: String, $searchFilter: String) {
+  group: legacyNode(type: LearningOutcomeGroup, _id: $id) {
+    ... on LearningOutcomeGroup {
+      _id
+      outcomesCount(searchQuery: $searchQuery)
+      outcomes(
+        searchQuery: $searchQuery
+        filter: $searchFilter
+        first: 10
+        after: $outcomesCursor
+      ) {
+        pageInfo {
+          hasNextPage
+          endCursor
+          __typename
+        }
+        edges {
+          node {
+            ... on LearningOutcome {
+              _id
+              title
+              description
+              alignments(contextId: $outcomesContextId, contextType: $outcomesContextType) {
+                _id
+                title
+                contentType
+                assignmentContentType
+                assignmentWorkflowState
+                url
+                moduleName
+                moduleUrl
+                moduleWorkflowState
+                quizItems {
+                  _id
+                  title
+                  __typename
+                }
+                alignmentsCount
+                __typename
+              }
+              __typename
+            }
+            __typename
+          }
+          __typename
+        }
+        __typename
+      }
+      __typename
+    }
+    __typename
+  }
+}

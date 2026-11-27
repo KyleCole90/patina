@@ -36,6 +36,8 @@ const DOC_GET_PROGRESS_OVERVIEW: &str = include_str!("ops_reads/get_progress_ove
 const DOC_GET_EDUCATOR_CONTENT_QUALITY: &str = include_str!("ops_reads/get_educator_content_quality.graphql");
 const DOC_STUDENT_CONTEXT_CARD: &str = include_str!("ops_reads/student_context_card.graphql");
 const DOC_GET_STUDENT_ASSIGNMENT: &str = include_str!("ops_reads/get_student_assignment.graphql");
+const DOC_SEARCH_OUTCOME_ALIGNMENTS: &str = include_str!("ops_reads/search_outcome_alignments.graphql");
+const DOC_GET_COURSE_ALIGNMENT_STATS: &str = include_str!("ops_reads/get_course_alignment_stats.graphql");
 const DOC_GET_STUDENT_ASSIGNMENT_REVIEWER: &str =
     include_str!("ops_reads/get_student_assignment_with_reviewer.graphql");
 
@@ -46,6 +48,8 @@ struct Hashes {
     student_context_card: String,
     get_student_assignment: String,
     get_student_assignment_reviewer: String,
+    get_course_alignment_stats: String,
+    search_outcome_alignments: String,
 }
 
 fn hashes() -> &'static Hashes {
@@ -57,6 +61,8 @@ fn hashes() -> &'static Hashes {
         student_context_card: doc_hash(DOC_STUDENT_CONTEXT_CARD),
         get_student_assignment: doc_hash(DOC_GET_STUDENT_ASSIGNMENT),
         get_student_assignment_reviewer: doc_hash(DOC_GET_STUDENT_ASSIGNMENT_REVIEWER),
+        get_course_alignment_stats: doc_hash(DOC_GET_COURSE_ALIGNMENT_STATS),
+        search_outcome_alignments: doc_hash(DOC_SEARCH_OUTCOME_ALIGNMENTS),
     })
 }
 
@@ -82,6 +88,12 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
         && (op.is_empty() || op == "GetStudentAssignmentWithReviewerSubmission")
     {
         return Some(get_student_assignment(req, true).await);
+    }
+    if req.doc_hash == h.get_course_alignment_stats && (op.is_empty() || op == "GetCourseAlignmentStatsQuery") {
+        return Some(get_course_alignment_stats(req).await);
+    }
+    if req.doc_hash == h.search_outcome_alignments && (op.is_empty() || op == "SearchOutcomeAlignmentsQuery") {
+        return Some(search_outcome_alignments(req).await);
     }
     None
 }
@@ -2014,4 +2026,250 @@ async fn student_rubric(
         "RubricAssociation",
     );
     Ok((rubric, assoc))
+}
+
+/// `GetCourseAlignmentStatsQuery`: `course.outcomeAlignmentStats`
+/// (`CourseOutcomeAlignmentStatsLoader`).
+async fn get_course_alignment_stats(req: &GqlRequest) -> Outcome {
+    let pool = req.call.ctx.app.db.default_pool();
+    let raw = var_id_str(req, "id")?.ok_or(Fallback("graphql: GetCourseAlignmentStats missing id"))?;
+    let course_id = legacy_id(&raw).ok_or(Fallback("graphql: GetCourseAlignmentStats non-numeric id"))?;
+    let Some(course) = gdb::find_course(pool, course_id).await.map_err(db_err)? else {
+        let mut data = Map::new();
+        data.insert("course".into(), Value::Null);
+        return Ok(req.call.json(data_response(data)));
+    };
+    let (can_read, can_manage) = course_rights_pair(req, course_id, "read", "manage_outcomes").await?;
+    if !can_read {
+        let mut data = Map::new();
+        data.insert("course".into(), Value::Null);
+        return Ok(req.call.json(data_response(data)));
+    }
+    let stats = if !can_manage || !flag_on(req, course.root_account_id, "improved_outcomes_management").await? {
+        Value::Null
+    } else {
+        if flag_on_course(req, course_id, "outcome_alignment_summary_with_new_quizzes").await?
+            && outcomes_service_provisioned(req, course.root_account_id).await?
+        {
+            return Err(Fallback("graphql: GetCourseAlignmentStats outcomes service alignments"));
+        }
+        let (to, ao, ta, tart, aart, artal, banks) =
+            rdb::course_alignment_stats(pool, course_id).await.map_err(db_err)?;
+        if banks > 0 {
+            return Err(Fallback("graphql: GetCourseAlignmentStats question bank alignments"));
+        }
+        obj(
+            vec![
+                ("totalOutcomes", json!(to)),
+                ("alignedOutcomes", json!(ao)),
+                ("totalAlignments", json!(ta)),
+                ("totalArtifacts", json!(tart)),
+                ("alignedArtifacts", json!(aart)),
+                ("artifactAlignments", json!(artal)),
+            ],
+            "CourseOutcomeAlignmentStats",
+        )
+    };
+    let mut data = Map::new();
+    data.insert("course".into(), obj(vec![("outcomeAlignmentStats", stats)], "Course"));
+    Ok(req.call.json(data_response(data)))
+}
+
+/// Two course rights of the current user.
+async fn course_rights_pair(req: &GqlRequest, course_id: i64, r1: &str, r2: &str) -> Result<(bool, bool), Fallback> {
+    let pool = req.call.ctx.app.db.default_pool();
+    let me = UserId(req.user_id);
+    let scope = GroupScope { users: vec![me], courses: vec![CourseId(course_id)], ..Default::default() };
+    let facts = load_groups(pool, &scope)
+        .await
+        .map_err(|_| Fallback("graphql: policy load error"))?;
+    let env = flag_env(&req.call).await?;
+    let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
+    let now = req.call.ctx.clock.now_naive();
+    flags
+        .settle(&env, |f| {
+            let p = Policy::new(&facts, f, now);
+            match facts.courses.get(&CourseId(course_id)) {
+                Some(c) => (p.grants(c, Some(me), r1), p.grants(c, Some(me), r2)),
+                None => (false, false),
+            }
+        })
+        .await
+        .map_err(|_| Fallback("graphql: policy eval error"))
+}
+
+/// `SearchOutcomeAlignmentsQuery` (outcomes management alignment summary) for a
+/// course, without a search query: direct alignments only.
+async fn search_outcome_alignments(req: &GqlRequest) -> Outcome {
+    use canvas_db::graphql_inbox_outcomes as gio;
+    let pool = req.call.ctx.app.db.default_pool();
+    if var_str(&req.variables, "searchQuery").is_some() {
+        return Err(Fallback("graphql: SearchOutcomeAlignments search query"));
+    }
+    let raw = var_id_str(req, "id")?.ok_or(Fallback("graphql: SearchOutcomeAlignments missing id"))?;
+    let group_id = legacy_id(&raw).ok_or(Fallback("graphql: SearchOutcomeAlignments non-numeric id"))?;
+    if var_str(&req.variables, "outcomesContextType") != Some("Course") {
+        return Err(Fallback("graphql: SearchOutcomeAlignments non-course context"));
+    }
+    let ctx_raw = var_id_str(req, "outcomesContextId")?.ok_or(Fallback("graphql: SearchOutcomeAlignments context id"))?;
+    let course_id = legacy_id(&ctx_raw).ok_or(Fallback("graphql: SearchOutcomeAlignments context id"))?;
+    let filter = var_str(&req.variables, "searchFilter");
+    let cursor = var_str(&req.variables, "outcomesCursor");
+
+    let Some(group) = gio::find_outcome_group_by_id(pool, group_id).await.map_err(db_err)? else {
+        let mut data = Map::new();
+        data.insert("group".into(), Value::Null);
+        return Ok(req.call.json(data_response(data)));
+    };
+    if group.context_type.as_deref() != Some("Course") || group.context_id != Some(course_id) {
+        return Err(Fallback("graphql: SearchOutcomeAlignments group context"));
+    }
+    if !super::ops_inbox_outcomes::authorize_outcome_group_read(req, &group).await? {
+        let mut data = Map::new();
+        data.insert("group".into(), Value::Null);
+        return Ok(req.call.json(data_response(data)));
+    }
+    let Some(course) = gdb::find_course(pool, course_id).await.map_err(db_err)? else {
+        return Err(Fallback("graphql: SearchOutcomeAlignments missing course"));
+    };
+    if course.workflow_state == "deleted" {
+        return Err(Fallback("graphql: SearchOutcomeAlignments deleted course"));
+    }
+    let improved = flag_on(req, course.root_account_id, "improved_outcomes_management").await?;
+    if improved
+        && flag_on_course(req, course_id, "outcome_alignment_summary_with_new_quizzes").await?
+        && outcomes_service_provisioned(req, course.root_account_id).await?
+    {
+        return Err(Fallback("graphql: SearchOutcomeAlignments outcomes service alignments"));
+    }
+    let (_, can_manage) = course_rights_pair(req, course_id, "read", "manage_outcomes").await?;
+
+    let group_ids = gio::recursive_outcome_group_ids(pool, group.id).await.map_err(db_err)?;
+    let rows = gio::search_group_outcomes(pool, &group_ids, None, None).await.map_err(db_err)?;
+    let total = rows.len();
+    let aligned = rdb::course_aligned_outcome_ids(pool, course_id).await.map_err(db_err)?;
+    if aligned.iter().any(|(_, bank)| *bank) {
+        return Err(Fallback("graphql: SearchOutcomeAlignments question bank alignments"));
+    }
+    let aligned_ids: HashSet<i64> = aligned.iter().map(|(o, _)| *o).collect();
+    let filtered: Vec<_> = match filter {
+        Some("WITH_ALIGNMENTS") if improved => rows.into_iter().filter(|r| aligned_ids.contains(&r.outcome_id)).collect(),
+        Some("NO_ALIGNMENTS") if improved => rows.into_iter().filter(|r| !aligned_ids.contains(&r.outcome_id)).collect(),
+        _ => rows,
+    };
+    let page = paginate_connection(&filtered, Some(10), cursor, None, None, DEFAULT_MAX_PAGE_SIZE);
+    let page_ids: Vec<i64> = page.edges.iter().map(|(_, r)| r.outcome_id).collect();
+
+    // `alignments(contextId:, contextType:)`: nil without manage_outcomes or the flag.
+    let show_alignments = can_manage && improved;
+    let mut by_outcome: HashMap<i64, Vec<rdb::DirectAlignmentRow>> = HashMap::new();
+    if show_alignments && !page_ids.is_empty() {
+        for r in rdb::direct_alignments(pool, course_id, &page_ids).await.map_err(db_err)? {
+            by_outcome.entry(r.learning_outcome_id).or_default().push(r);
+        }
+    }
+    let mut edges = Vec::with_capacity(page.edges.len());
+    for (_, r) in &page.edges {
+        let alignments = if !show_alignments {
+            Value::Null
+        } else {
+            let mut list = by_outcome.remove(&r.outcome_id).unwrap_or_default();
+            let mut seen = HashSet::new();
+            let mut titles = HashSet::new();
+            for a in &list {
+                let art = (a.content_type.clone(), a.content_id, a.module_id);
+                if !seen.insert(art) {
+                    return Err(Fallback("graphql: SearchOutcomeAlignments duplicate artifact"));
+                }
+                let t = a.title.clone().ok_or(Fallback("graphql: SearchOutcomeAlignments nil title"))?;
+                if !titles.insert(t) {
+                    return Err(Fallback("graphql: SearchOutcomeAlignments title tie"));
+                }
+            }
+            list.sort_by(|x, y| x.title.cmp(&y.title));
+            let vals: Vec<Value> = list
+                .iter()
+                .map(|a| {
+                    let base = format!("/{}s/{}", a.context_type.to_ascii_lowercase(), a.context_id);
+                    let url = match a.content_type.as_str() {
+                        "Rubric" => format!("{base}/rubrics/{}", a.content_id),
+                        "Assignment" => format!("{base}/assignments/{}", a.content_id),
+                        _ => base.clone(),
+                    };
+                    let id = match a.module_id {
+                        Some(m) => format!("D_{}_{m}", a.id),
+                        None => format!("D_{}", a.id),
+                    };
+                    let act = if a.quiz_id.is_some() {
+                        Some("quiz")
+                    } else if a.discussion_id.is_some() {
+                        Some("discussion")
+                    } else if a.assignment_id.is_some() && a.assignment_submission_types.as_deref() == Some("external_tool") {
+                        Some("new_quiz")
+                    } else if a.assignment_id.is_some() {
+                        Some("assignment")
+                    } else {
+                        None
+                    };
+                    obj(
+                        vec![
+                            ("_id", Value::String(id)),
+                            ("title", str_val(a.title.as_deref())),
+                            ("contentType", Value::String(a.content_type.clone())),
+                            ("assignmentContentType", str_val(act)),
+                            ("assignmentWorkflowState", str_val(a.assignment_workflow_state.as_deref())),
+                            ("url", Value::String(url)),
+                            ("moduleName", str_val(a.module_name.as_deref())),
+                            ("moduleUrl", a.module_id.map(|m| Value::String(format!("{base}/modules/{m}"))).unwrap_or(Value::Null)),
+                            ("moduleWorkflowState", str_val(a.module_workflow_state.as_deref())),
+                            ("quizItems", Value::Null),
+                            ("alignmentsCount", json!(1)),
+                        ],
+                        "OutcomeAlignment",
+                    )
+                })
+                .collect();
+            Value::Array(vals)
+        };
+        let node = obj(
+            vec![
+                ("_id", Value::String(r.outcome_id.to_string())),
+                ("title", Value::String(r.outcome_short_description.clone())),
+                ("description", str_val(r.outcome_description.as_deref())),
+                ("alignments", alignments),
+            ],
+            "LearningOutcome",
+        );
+        edges.push(obj(vec![("node", node)], "ContentTag"));
+    }
+    let page_info = obj(
+        vec![
+            ("hasNextPage", Value::Bool(page.has_next_page)),
+            ("endCursor", str_val(page.end_cursor.as_deref())),
+        ],
+        "PageInfo",
+    );
+    let outcomes = obj(vec![("pageInfo", page_info), ("edges", Value::Array(edges))], "ContentTagConnection");
+    let g = obj(
+        vec![
+            ("_id", Value::String(group.id.to_string())),
+            ("outcomesCount", json!(total)),
+            ("outcomes", outcomes),
+        ],
+        "LearningOutcomeGroup",
+    );
+    let mut data = Map::new();
+    data.insert("group".into(), g);
+    Ok(req.call.json(data_response(data)))
+}
+
+/// `extract_domain_jwt` finds outcomes service credentials only under the root
+/// account's `settings[:provision]["outcomes"]`; without them
+/// `get_active_os_alignments` is `{}`.
+async fn outcomes_service_provisioned(req: &GqlRequest, root_account_id: i64) -> Result<bool, Fallback> {
+    let pool = req.call.ctx.app.db.default_pool();
+    let acct = canvas_db::accounts::layout(pool, root_account_id).await.map_err(db_err)?;
+    Ok(acct
+        .and_then(|a| a.settings)
+        .is_some_and(|s| s.contains("provision")))
 }
