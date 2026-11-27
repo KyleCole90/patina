@@ -23,7 +23,7 @@ use canvas_policy::Policy;
 use canvas_serializers::assignment::{AssignmentNeed, AssignmentRows, AssignmentView};
 use canvas_serializers::attachment::mime_class;
 use canvas_serializers::submissions_ext::assignment_anonymize_students;
-use chrono::{Datelike, NaiveDate, NaiveDateTime, Timelike};
+use chrono::{Datelike, NaiveDateTime, Timelike};
 use minijinja::{Environment, Value as Tpl, context};
 use serde_json::{Map, Value, json};
 
@@ -173,48 +173,23 @@ async fn preview_show_action(
 
     let target_uid = target_user.id;
 
-    // If `version` param is supplied for a non-quiz assignment, verify whether Rails'
-    // `submission_history[version.to_i]` selects a different historical version.
-    if let Some(ver_raw) = req.params.get("version") {
+    // Match `AbstractSubmissionForShow#submission`: when `version` param is supplied
+    // for a non-quiz assignment, select `root_submission.submission_history[version.to_i] || root_submission`.
+    let root_sub = if let Some(ver_raw) = req.params.get("version") {
         if asg.quiz_id.is_none() {
-            if let Some(ref sub) = root_sub {
+            if let Some(sub) = root_sub {
                 let versions = sdb::submission_versions_for_submissions(pool, &[sub.id]).await?;
-                if !versions.is_empty() {
-                    let ver_idx: i64 = ver_raw.parse().unwrap_or(0);
-                    // Only safe when `submission_history[ver_idx]` is nil (out of bounds -> root_submission)
-                    // or there is at most 1 submitted version matching root_submission.
-                    let mut distinct_submitted: Vec<i64> = Vec::new();
-                    for v in versions.iter().rev() {
-                        if let Some(ref y) = v.yaml {
-                            if let Some(ts) = extract_yaml_submitted_at(y) {
-                                if !distinct_submitted.contains(&ts) {
-                                    distinct_submitted.push(ts);
-                                }
-                            }
-                        }
-                    }
-                    let hist_len = if distinct_submitted.is_empty() {
-                        1
-                    } else {
-                        distinct_submitted.len()
-                    };
-                    if ver_idx >= 0 && (ver_idx as usize) < hist_len && hist_len > 1 {
-                        return Err(Fallback("submissions/previews#show historical version"));
-                    }
-                    // Even with 1 version, if versioned yaml differs in submission_type/body/url/attachments
-                    // from root (e.g. root was modified without versioning), fall back if ver_idx == 0 and
-                    // distinct_submitted is non-empty and differs from root.
-                    if ver_idx == 0 && hist_len == 1 {
-                        if let Some(sub_at) = sub.submitted_at {
-                            if !distinct_submitted.is_empty() && distinct_submitted[0] != sub_at.and_utc().timestamp() {
-                                return Err(Fallback("submissions/previews#show historical version"));
-                            }
-                        }
-                    }
-                }
+                let selected = select_versioned_preview_submission(&sub, &versions, ver_raw);
+                Some(selected)
+            } else {
+                None
             }
+        } else {
+            root_sub
         }
-    }
+    } else {
+        root_sub
+    };
 
     // Load assessment request for viewer (for peer review checks & author name)
     let assessment_req = if let Some(ref sub) = root_sub {
@@ -302,41 +277,43 @@ async fn preview_show_action(
     let root_sub_id = root_sub.as_ref().map(|s| s.id);
     let base_url = req.base_url();
 
-    let (asg_anonymize, can_read_sub, visible_to_viewer, can_read_assessment_user) = flags
-        .settle(&env, |features| {
-            let p = Policy::new(&facts, features, now);
-            let v = canvas_serializers::View {
-                p: &p,
-                rows: &rows.base,
-                viewer: Some(viewer),
-                origin: &base_url,
-                domain_root,
-            };
-            let av = AssignmentView {
-                view: &v,
-                rows: &rows,
-                encryption_key: &ek,
-                jwt_key: jk,
-            };
-            let anon = assignment_anonymize_students(&av, asg_row);
-            let sub_fact = root_sub_id
-                .and_then(|id| p.facts.coursework.submissions.get(&id))
-                .unwrap_or(&synth_sub);
-            let can_read = p.grants(sub_fact, Some(UserId(viewer)), "read");
-            let vis = av.assignment_visible_to_user(asg_row, Some(viewer));
-            let can_read_ar_user = match assessment_req.as_ref() {
-                None => true,
-                Some(_) => {
-                    // `AssessmentRequest#grants_right?(user, :read_assessment_user)`:
-                    // `!assignment.anonymous_peer_reviews? || course.grants_right?(user, :view_all_grades)`
-                    !asg.anonymous_peer_reviews
-                        || course_shell.can("view_all_grades")
-                        || course_shell.can("manage_grades")
-                }
-            };
-            (anon, can_read, vis, can_read_ar_user)
-        })
-        .await?;
+    let (asg_anonymize, can_read_sub, visible_to_viewer, can_read_assessment_user, can_view_turnitin) =
+        flags
+            .settle(&env, |features| {
+                let p = Policy::new(&facts, features, now);
+                let v = canvas_serializers::View {
+                    p: &p,
+                    rows: &rows.base,
+                    viewer: Some(viewer),
+                    origin: &base_url,
+                    domain_root,
+                };
+                let av = AssignmentView {
+                    view: &v,
+                    rows: &rows,
+                    encryption_key: &ek,
+                    jwt_key: jk,
+                };
+                let anon = assignment_anonymize_students(&av, asg_row);
+                let sub_fact = root_sub_id
+                    .and_then(|id| p.facts.coursework.submissions.get(&id))
+                    .unwrap_or(&synth_sub);
+                let can_read = p.grants(sub_fact, Some(UserId(viewer)), "read");
+                let can_tii = p.grants(sub_fact, Some(UserId(viewer)), "view_turnitin_report");
+                let vis = av.assignment_visible_to_user(asg_row, Some(viewer));
+                let can_read_ar_user = match assessment_req.as_ref() {
+                    None => true,
+                    Some(_) => {
+                        // `AssessmentRequest#grants_right?(user, :read_assessment_user)`:
+                        // `!assignment.anonymous_peer_reviews? || course.grants_right?(user, :view_all_grades)`
+                        !asg.anonymous_peer_reviews
+                            || course_shell.can("view_all_grades")
+                            || course_shell.can("manage_grades")
+                    }
+                };
+                (anon, can_read, vis, can_read_ar_user, can_tii)
+            })
+            .await?;
 
     // `PreviewsBaseController#anonymize_students?`
     let anonymize_students = if current_user_is_student {
@@ -357,10 +334,8 @@ async fn preview_show_action(
         return Err(Fallback("submissions/previews#show unauthorized"));
     }
 
-    // If `!@assignment.visible_to_user?(@current_user)`, Rails sets `flash.now[:notice]` / `flash[:notice]`
-    if !visible_to_viewer {
-        return Err(Fallback("submissions/previews#show flash notice"));
-    }
+    let flash_notice = (!visible_to_viewer)
+        .then(|| "This assignment will no longer count towards your grade.".to_string());
 
     // Check Kaltura SIS (rare; only if configured)
     if sdb::plugin_setting_enabled(pool, "kaltura").await? {
@@ -384,6 +359,9 @@ async fn preview_show_action(
         !redirect_to_quiz && sub_type == "online_quiz" && quiz_sub_version.is_some();
 
     if (redirect_to_quiz || redirect_to_quiz_history) && asg.quiz_id.is_some() {
+        if flash_notice.is_some() {
+            return Err(Fallback("submissions/previews#show redirect flash notice"));
+        }
         let quiz_id = asg.quiz_id.unwrap();
         let loc = if redirect_to_quiz {
             format!("{}/courses/{cid}/quizzes/{quiz_id}?headless=1", shell.base_url)
@@ -419,20 +397,27 @@ async fn preview_show_action(
         return Err(Fallback("submissions/previews#show basic_lti_launch"));
     }
 
-    // Originality / plagiarism checks for text/upload views
-    if matches!(sub_type, "online_text_entry" | "online_upload") {
+    // Originality / plagiarism score data for text/upload views
+    let root_target = Target::load(&env, canvas_db::feature_flags::ContextRef::Account(domain_root))
+        .await?
+        .ok_or(Fallback("root flag target"))?;
+    let show_updated_plagiarism_icons = env
+        .feature_enabled(&root_target, "new_gradebook_plagiarism_indicator")
+        .await?;
+    let originality_ctx = if matches!(sub_type, "online_text_entry" | "online_upload") {
         if let Some(ref sub) = root_sub {
-            if sub
-                .turnitin_data
-                .as_deref()
-                .is_some_and(|t| !t.trim().is_empty() && t.trim() != "{}" && t.trim() != "--- {}")
-                || sdb::submission_has_originality_reports(pool, sub.id).await?
-                || sdb::plugin_setting_enabled(pool, "vericite").await?
-            {
+            if sdb::plugin_setting_enabled(pool, "vericite").await? {
                 return Err(Fallback("submissions/previews#show originality_score"));
             }
+            let cpf_migrated = sdb::assignment_has_cpf_migrated_processor(pool, asg.id).await?;
+            let reports = sdb::originality_reports_for_submission(pool, sub.id).await?;
+            Some(build_originality_ctx(sub, &reports, cpf_migrated))
+        } else {
+            None
         }
-    }
+    } else {
+        None
+    };
 
     // Course feature flags for ENV and view
     let course_target = Target::load(&env, canvas_db::feature_flags::ContextRef::Course(cid))
@@ -506,6 +491,7 @@ async fn preview_show_action(
     let mut url_image_preview_url = String::new();
 
     let mut body_html = String::new();
+    let mut text_originality_html = String::new();
     let mut attachments_ctx: Vec<Tpl> = Vec::new();
     let mut quiz_history_url = String::new();
     let mut media_comment_id = String::new();
@@ -584,7 +570,17 @@ async fn preview_show_action(
 
             mode = "discussion_entries";
             let esc_user = escape_html(&user_name);
-            discussion_intro_html = if for_group && group_id.is_some() {
+            discussion_intro_html = if !visible_to_viewer {
+                if for_group && group_id.is_some() {
+                    format!(
+                        "The submissions for this assignment are posts in the assignment&#39;s discussion for this group. Below are the discussion posts for {esc_user}."
+                    )
+                } else {
+                    format!(
+                        "The submissions for this assignment are posts in the assignment&#39;s discussion. Below are the discussion posts for {esc_user}."
+                    )
+                }
+            } else if for_group && group_id.is_some() {
                 let gid = group_id.unwrap();
                 if discussion_checkpoints_enabled && use_discussion_toggle_link {
                     format!(
@@ -819,6 +815,19 @@ async fn preview_show_action(
         } else {
             safe_user_content(raw_body, rows.has_brand_overrides)?
         };
+        if let Some(ref octx) = originality_ctx {
+            text_originality_html = render_originality_score_html(
+                octx,
+                can_view_turnitin,
+                show_updated_plagiarism_icons,
+                &shell.base_url,
+                cid,
+                asg.id,
+                sub,
+                is_anon,
+                None,
+            )?;
+        }
     } else if sub_type == "online_upload" {
         mode = "online_upload";
         js_bundles.push("submissions_show_preview_upload");
@@ -864,12 +873,28 @@ async fn preview_show_action(
                             asg.id, target_uid, att.id
                         )
                     };
+                    let originality_html = if let Some(ref octx) = originality_ctx {
+                        render_originality_score_html(
+                            octx,
+                            can_view_turnitin,
+                            show_updated_plagiarism_icons,
+                            &shell.base_url,
+                            cid,
+                            asg.id,
+                            sub,
+                            is_anon,
+                            Some(att.id),
+                        )?
+                    } else {
+                        String::new()
+                    };
                     attachments_ctx.push(context! {
                         id => att.id,
                         preview_url,
                         mime_class => mime_class(att.content_type.as_deref()),
                         display_name => att.display_name.as_deref().unwrap_or(""),
                         human_size => att.size.map(number_to_human_size).unwrap_or_default(),
+                        originality_html => Tpl::from_safe_string(originality_html),
                     });
                 }
             }
@@ -934,6 +959,7 @@ async fn preview_show_action(
                 submission_id => sub_id_str,
                 submission_type => sub_type,
                 body_html => Tpl::from_safe_string(body_html),
+                text_originality_html => Tpl::from_safe_string(text_originality_html),
                 attachments => attachments_ctx,
                 quiz_history_url,
                 media_comment_id,
@@ -959,8 +985,453 @@ async fn preview_show_action(
     });
     page.tabs = None;
     page.crumbs.clear();
-
+    if flash_notice.is_some() {
+        return Err(Fallback("submissions/previews#show flash notice"));
+    }
     page::render(&req, &shell, page).await
+}
+
+struct OriginalityScoreEntry {
+    similarity_score: Option<f64>,
+    state: String,
+    status: Option<String>,
+    error_message: Option<String>,
+}
+
+struct OriginalityCtx {
+    data: HashMap<String, OriginalityScoreEntry>,
+    has_provider: bool,
+    has_any_reports: bool,
+    has_versioned_reports: bool,
+}
+
+fn turnitin_state_from_score(score: f64) -> &'static str {
+    if score == 0.0 {
+        "none"
+    } else if score < 25.0 {
+        "acceptable"
+    } else if score < 50.0 {
+        "warning"
+    } else if score < 75.0 {
+        "problem"
+    } else {
+        "failure"
+    }
+}
+
+fn originality_report_matches_version(
+    sub: &sdb::PreviewSubmissionRow,
+    rep: &sdb::OriginalityReportRow,
+    att_id_strs: &[String],
+) -> bool {
+    let Some(sub_at) = sub.submitted_at else {
+        return false;
+    };
+    if let Some(st) = rep.submission_time {
+        if st.format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string()
+            == sub_at.format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string()
+        {
+            return true;
+        }
+    }
+    if let Some(aid) = rep.attachment_id {
+        if att_id_strs.iter().any(|s| s == &aid.to_string()) {
+            return true;
+        }
+    }
+    if rep.submission_time.is_none() && rep.created_at > sub_at {
+        let aid_s = rep.attachment_id.map(|a| a.to_string()).unwrap_or_default();
+        if att_id_strs.is_empty() {
+            return aid_s.is_empty();
+        }
+        return att_id_strs.iter().any(|s| s == &aid_s);
+    }
+    false
+}
+
+fn build_originality_ctx(
+    sub: &sdb::PreviewSubmissionRow,
+    reports: &[sdb::OriginalityReportRow],
+    cpf_migrated: bool,
+) -> OriginalityCtx {
+    let att_id_strs: Vec<String> = sub
+        .attachment_ids
+        .as_deref()
+        .map(|s| s.split(',').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect())
+        .unwrap_or_default();
+    let mut versioned: Vec<&sdb::OriginalityReportRow> = if sub.submitted_at.is_none() {
+        vec![]
+    } else {
+        reports
+            .iter()
+            .filter(|r| originality_report_matches_version(sub, r, &att_id_strs))
+            .collect()
+    };
+    let has_versioned_reports = !versioned.is_empty();
+    let has_any_reports = !reports.is_empty();
+    if cpf_migrated {
+        return OriginalityCtx {
+            data: HashMap::new(),
+            has_provider: false,
+            has_any_reports,
+            has_versioned_reports,
+        };
+    }
+
+    let mut data: HashMap<String, OriginalityScoreEntry> = HashMap::new();
+    let mut has_provider = false;
+    if let Some(raw) = sub.turnitin_data.as_deref().filter(|s| !s.trim().is_empty()) {
+        if let Ok(y) = yaml::decode(raw) {
+            if let Value::Object(map) = yaml_to_json(&y) {
+                if map.get("provider").is_some_and(|v| !v.is_null()) {
+                    has_provider = true;
+                }
+                for (k, v) in map {
+                    if matches!(k.as_str(), "webhook_info" | "provider" | "last_processed_attempt") {
+                        continue;
+                    }
+                    if let Value::Object(em) = v {
+                        let similarity_score = em.get("similarity_score").and_then(Value::as_f64);
+                        let state = em
+                            .get("state")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let status = em.get("status").and_then(Value::as_str).map(str::to_string);
+                        let error_message = em
+                            .get("error_message")
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        data.insert(
+                            k,
+                            OriginalityScoreEntry {
+                                similarity_score,
+                                state,
+                                status,
+                                error_message,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    versioned.sort_by(|a, b| {
+        let rank = |s: &str| match s {
+            "pending" => 0,
+            "error" => 1,
+            "scored" => 2,
+            _ => -1,
+        };
+        rank(&a.workflow_state)
+            .cmp(&rank(&b.workflow_state))
+            .then_with(|| a.updated_at.cmp(&b.updated_at))
+    });
+    for r in versioned {
+        let asset_key = if let Some(aid) = r.attachment_id {
+            format!("attachment_{aid}")
+        } else if let Some(st) = r.submission_time {
+            format!("submission_{}_{}", r.submission_id, st.format("%Y-%m-%dT%H:%M:%SZ"))
+        } else {
+            format!("submission_{}", r.submission_id)
+        };
+        let sim = r
+            .originality_score
+            .map(|s| canvas_db::grade_calculator::ruby_round(s, 2));
+        let state = if r.workflow_state != "scored" {
+            r.workflow_state.clone()
+        } else {
+            turnitin_state_from_score(r.originality_score.unwrap_or(0.0)).to_string()
+        };
+        data.insert(
+            asset_key,
+            OriginalityScoreEntry {
+                similarity_score: sim,
+                state,
+                status: Some(r.workflow_state.clone()),
+                error_message: r.error_message.clone(),
+            },
+        );
+    }
+
+    OriginalityCtx {
+        data,
+        has_provider,
+        has_any_reports,
+        has_versioned_reports,
+    }
+}
+
+fn format_similarity_score(score: f64) -> String {
+    if (score - score.trunc()).abs() < 1e-9 {
+        format!("{}", score.trunc() as i64)
+    } else {
+        format!("{score}")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_originality_score_html(
+    octx: &OriginalityCtx,
+    can_view_turnitin: bool,
+    show_updated_icons: bool,
+    base_url: &str,
+    cid: i64,
+    asg_id: i64,
+    sub: &sdb::PreviewSubmissionRow,
+    is_anon: bool,
+    attachment_id: Option<i64>,
+) -> Result<String, Fallback> {
+    if !can_view_turnitin {
+        return Ok(String::new());
+    }
+    if octx.has_provider && !octx.has_any_reports {
+        return Ok(String::new());
+    }
+    let att_key = attachment_id.map(|aid| format!("attachment_{aid}"));
+    let sub_key = sub
+        .submitted_at
+        .map(|st| format!("submission_{}_{}", sub.id, st.format("%Y-%m-%dT%H:%M:%SZ")));
+    let entry = att_key
+        .as_deref()
+        .and_then(|k| octx.data.get(k))
+        .or_else(|| sub_key.as_deref().and_then(|k| octx.data.get(k)));
+    let Some(entry) = entry else {
+        return Ok(String::new());
+    };
+    if entry.similarity_score.is_none() && entry.state != "pending" {
+        return Ok(String::new());
+    }
+    let asset_string = attachment_id
+        .map(|aid| format!("attachment_{aid}"))
+        .unwrap_or_else(|| format!("submission_{}", sub.id));
+    let sub_path = if is_anon {
+        format!(
+            "anonymous_submissions/{}",
+            cgi_escape(sub.anonymous_id.as_deref().unwrap_or(""))
+        )
+    } else {
+        format!("submissions/{}", sub.user_id)
+    };
+    let attempt_qs = sub.attempt.map(|a| format!("?attempt={a}")).unwrap_or_default();
+    let orig_report_url = format!(
+        "{base_url}/courses/{cid}/assignments/{asg_id}/{sub_path}/originality_report/{asset_string}{attempt_qs}"
+    );
+    let orig_report_url_no_attempt = format!(
+        "{base_url}/courses/{cid}/assignments/{asg_id}/{sub_path}/originality_report/{asset_string}"
+    );
+
+    if show_updated_icons {
+        let (report_url, report_title) = if !octx.has_versioned_reports {
+            let Some(aid) = attachment_id else {
+                return Err(Fallback("submissions/previews#show originality_score legacy no attachment"));
+            };
+            (
+                format!(
+                    "{base_url}/courses/{cid}/assignments/{asg_id}/submissions/{}/vericite/attachment_{aid}",
+                    sub.user_id
+                ),
+                "Similarity score".to_string(),
+            )
+        } else if let Some(ref em) = entry.error_message.as_deref().filter(|s| !s.is_empty()) {
+            (orig_report_url_no_attempt, (*em).to_string())
+        } else {
+            (orig_report_url, "Similarity score".to_string())
+        };
+        let status = entry.status.as_deref().unwrap_or("");
+        let score = if status == "scored" {
+            entry.similarity_score
+        } else {
+            None
+        };
+        let icon_class = match status {
+            "error" => Some("icon-warning"),
+            "pending" => Some("icon-clock"),
+            "scored" => score.map(|sc| {
+                if sc > 60.0 {
+                    "icon-empty icon-Solid"
+                } else if sc > 20.0 {
+                    "icon-oval-half icon-Solid"
+                } else {
+                    "icon-certified icon-Solid"
+                }
+            }),
+            _ => None,
+        };
+        let Some(ic) = icon_class else {
+            return Ok(String::new());
+        };
+        let mut out = format!(
+            "<a class=\"turnitin_score_container tooltip\" href=\"{}\" title=\"{}\">\n    <i class=\"{ic}\"></i>",
+            escape_html(&report_url),
+            escape_html(&report_title),
+        );
+        if let Some(sc) = score {
+            // `I18n.n(score, precision: 1)`
+            out.push_str(&format!(
+                "\n      <span class=\"turnitin_similarity_score\">{sc:.1}%</span>"
+            ));
+        }
+        out.push_str("\n</a>");
+        Ok(out)
+    } else {
+        let st_esc = escape_html(&entry.state);
+        if !octx.has_versioned_reports {
+            let Some(aid) = attachment_id else {
+                return Err(Fallback("submissions/previews#show originality_score legacy no attachment"));
+            };
+            let tii_url = format!(
+                "{base_url}/courses/{cid}/assignments/{asg_id}/submissions/{}/turnitin/attachment_{aid}",
+                sub.user_id
+            );
+            let score_str = entry
+                .similarity_score
+                .map(|s| format!("{}%", format_similarity_score(s)))
+                .unwrap_or_else(|| "%".to_string());
+            Ok(format!(
+                "<span class=\"turnitin_score_container\">\n        <span class=\"turnitin_score_container_caret {st_esc}_score\"></span>\n          <a href=\"{}\"\n            title=\"Similarity score -- more information\"\n            target=\"_blank\"\n            class=\"not_external turnitin_similarity_score {st_esc}_score\">\n            {score_str}</a>\n      </span>",
+                escape_html(&tii_url)
+            ))
+        } else if let Some(em) = entry.error_message.as_deref().filter(|s| !s.is_empty()) {
+            let assets_ref = assets::get().map_err(Fallback)?;
+            let img_name = format!("images/turnitin_{}_score.png", entry.state);
+            let img_url = assets_ref
+                .url_for(&img_name)
+                .ok_or(Fallback("turnitin error score image asset"))?;
+            Ok(format!(
+                "<span class=\"turnitin_score_container\">\n        <span class=\"turnitin_score_container_caret {st_esc}_score\"></span>\n            <a title=\"{}\"\n               href=\"{}\"\n               data-tooltip=\"left\"\n               target=\"_blank\" >\n              <img alt=\"{}\" src=\"{}\" />\n            </a>\n      </span>",
+                escape_html(em),
+                escape_html(&orig_report_url),
+                escape_html(em),
+                escape_html(&img_url),
+            ))
+        } else {
+            let score_str = entry
+                .similarity_score
+                .map(|s| format!("{}%", format_similarity_score(s)))
+                .unwrap_or_else(|| " ".to_string());
+            Ok(format!(
+                "<span class=\"turnitin_score_container\">\n        <span class=\"turnitin_score_container_caret {st_esc}_score\"></span>\n            <a href=\"{}\"\n              target=\"_blank\"\n              title=\"Similarity score\"\n              class=\"not_external turnitin_similarity_score {st_esc}_score\"\n              data-tooltip=\"left\">\n              {score_str}\n            </a>\n      </span>",
+                escape_html(&orig_report_url)
+            ))
+        }
+    }
+}
+
+fn select_versioned_preview_submission(
+    root: &sdb::PreviewSubmissionRow,
+    versions: &[sdb::SubmissionVersionRow],
+    ver_raw: &str,
+) -> sdb::PreviewSubmissionRow {
+    if versions.is_empty() {
+        return root.clone();
+    }
+    let parse_ver = |v: &sdb::SubmissionVersionRow| -> sdb::PreviewSubmissionRow {
+        let parsed = v
+            .yaml
+            .as_deref()
+            .map(super::super::speedgrader::common::parse_yaml_object)
+            .unwrap_or_default();
+        let mut s = root.clone();
+        s.submitted_at = parsed
+            .get("submitted_at")
+            .and_then(super::super::speedgrader::json::parse_version_time);
+        s.workflow_state = parsed
+            .get("workflow_state")
+            .and_then(Value::as_str)
+            .unwrap_or("unsubmitted")
+            .to_string();
+        s.submission_type = parsed
+            .get("submission_type")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        s.body = parsed.get("body").and_then(Value::as_str).map(str::to_string);
+        s.url = parsed.get("url").and_then(Value::as_str).map(str::to_string);
+        s.attachment_id = parsed.get("attachment_id").and_then(Value::as_i64);
+        s.attachment_ids = parsed
+            .get("attachment_ids")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        s.processed = parsed.get("processed").and_then(Value::as_bool);
+        s.attempt = parsed.get("attempt").and_then(Value::as_i64).map(|n| n as i32);
+        s.media_comment_id = parsed
+            .get("media_comment_id")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        s.media_comment_type = parsed
+            .get("media_comment_type")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        s.grade = parsed.get("grade").and_then(Value::as_str).map(str::to_string);
+        s.score = parsed.get("score").and_then(Value::as_f64);
+        s.graded_at = parsed
+            .get("graded_at")
+            .and_then(super::super::speedgrader::json::parse_version_time);
+        s.posted_at = parsed
+            .get("posted_at")
+            .and_then(super::super::speedgrader::json::parse_version_time);
+        s.excused = parsed.get("excused").and_then(Value::as_bool);
+        s.grade_matches_current_submission = parsed
+            .get("grade_matches_current_submission")
+            .and_then(Value::as_bool);
+        s.grader_id = parsed.get("grader_id").and_then(Value::as_i64);
+        s.grading_period_id = parsed.get("grading_period_id").and_then(Value::as_i64);
+        s.cached_due_date = parsed
+            .get("cached_due_date")
+            .and_then(super::super::speedgrader::json::parse_version_time);
+        s.group_id = parsed.get("group_id").and_then(Value::as_i64);
+        s
+    };
+
+    let mut seen_ts = std::collections::HashSet::new();
+    let mut history: Vec<sdb::PreviewSubmissionRow> = Vec::new();
+    for v in versions.iter().rev() {
+        let vs = parse_ver(v);
+        if let Some(ts) = vs.submitted_at.map(|t| t.and_utc().timestamp()) {
+            if seen_ts.insert(ts) {
+                history.push(vs);
+            }
+        }
+    }
+    if history.is_empty() {
+        history.push(parse_ver(&versions[0]));
+    }
+    history.sort_by_key(|v| v.submitted_at);
+
+    // Ruby `String#to_i`: parse leading optional sign + digits, else 0
+    let ver_idx: isize = parse_ruby_to_i(ver_raw);
+    let picked = if ver_idx >= 0 {
+        history.get(ver_idx as usize)
+    } else {
+        history
+            .len()
+            .checked_sub((-ver_idx) as usize)
+            .and_then(|i| history.get(i))
+    };
+    picked.cloned().unwrap_or_else(|| root.clone())
+}
+
+fn parse_ruby_to_i(s: &str) -> isize {
+    let trimmed = s.trim_start();
+    let mut chars = trimmed.chars().peekable();
+    let neg = match chars.peek() {
+        Some('-') => {
+            chars.next();
+            true
+        }
+        Some('+') => {
+            chars.next();
+            false
+        }
+        _ => false,
+    };
+    let digits: String = chars.take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return 0;
+    }
+    let val = digits.parse::<isize>().unwrap_or(0);
+    if neg { -val } else { val }
 }
 
 fn context_user_name_display(u: &sdb::PreviewUserRow) -> String {
@@ -1006,7 +1477,7 @@ fn format_datetime_event(dt: NaiveDateTime, now: NaiveDateTime) -> String {
     format!("{date_str} at {time_str}")
 }
 
-fn number_to_human_size(size: i64) -> String {
+pub(super) fn number_to_human_size(size: i64) -> String {
     if size < 0 {
         return format!("{size} Bytes");
     }
@@ -1085,42 +1556,6 @@ fn safe_user_content(html: &str, has_brand_overrides: bool) -> Result<String, Fa
         return Err(Fallback("submissions/previews#show user_content rewrite"));
     }
     Ok(html.to_string())
-}
-
-fn extract_yaml_submitted_at(raw: &str) -> Option<i64> {
-    let y = yaml::decode(raw).ok()?;
-    let entries = match y {
-        Yaml::Hash(e) | Yaml::HashWithIndifferentAccess(e) => e,
-        _ => return None,
-    };
-    for (k, v) in entries {
-        let ks = match k {
-            Yaml::Str(s) | Yaml::Symbol(s) => s,
-            _ => continue,
-        };
-        if ks == "submitted_at" {
-            return yaml_time_secs(v);
-        }
-    }
-    None
-}
-
-fn yaml_time_secs(v: Yaml) -> Option<i64> {
-    match v {
-        Yaml::Object { class, ivars } if class == "ActiveSupport::TimeWithZone" => ivars
-            .into_iter()
-            .find(|(k, _)| matches!(k, Yaml::Str(s) | Yaml::Symbol(s) if s == "utc"))
-            .and_then(|(_, val)| yaml_time_secs(val)),
-        Yaml::Time(t) | Yaml::DateTime(t) => {
-            let d = NaiveDate::from_ymd_opt(t.year as i32, t.month as u32, t.day as u32)?;
-            let dt = d.and_hms_opt(t.hour as u32, t.min as u32, t.sec as u32)?;
-            Some(dt.and_utc().timestamp())
-        }
-        Yaml::Str(t) => chrono::DateTime::parse_from_rfc3339(&t)
-            .ok()
-            .map(|dt| dt.timestamp()),
-        _ => None,
-    }
 }
 
 async fn find_quiz_submission_finished_version(

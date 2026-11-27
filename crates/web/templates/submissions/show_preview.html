@@ -159,7 +159,7 @@
       <option value="paper">Paper View</option>
       <option value="plain_text">Plain Text View</option>
     </select>
-    
+    {{ text_originality_html }}
   </div>
   <div id="submission_preview" class="paper user_content" data-resource-type="assignment.submission" data-resource-id="{{ submission_id }}" tabindex="0" role="document">
     {{ body_html }}
@@ -191,7 +191,7 @@
               <span class="file-upload-submission-info__filesize">{{ att.human_size }}</span>
             </td>
             <td class="file-upload-submission-turnitin">
-              
+              {{ att.originality_html }}
             </td>
             <td class="asset-report-status-container"
               data-attachment-id="{{ att.id }}"

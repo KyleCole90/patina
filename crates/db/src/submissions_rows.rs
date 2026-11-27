@@ -3256,3 +3256,204 @@ pub async fn assignment_has_active_overrides(
     .await
 }
 
+// ============================================================================
+// Originality reports & submission zip helpers
+// ============================================================================
+
+#[derive(Clone, Debug, FromRow)]
+pub struct OriginalityReportRow {
+    pub id: i64,
+    pub submission_id: i64,
+    pub attachment_id: Option<i64>,
+    pub originality_score: Option<f64>,
+    pub workflow_state: String,
+    pub error_message: Option<String>,
+    pub originality_report_url: Option<String>,
+    pub submission_time: Option<NaiveDateTime>,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+}
+
+pub async fn originality_reports_for_submission(
+    pool: &PgPool,
+    submission_id: i64,
+) -> Result<Vec<OriginalityReportRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, submission_id, attachment_id,
+                originality_score::float8 AS originality_score,
+                workflow_state, error_message, originality_report_url,
+                submission_time, created_at, updated_at
+         FROM public.originality_reports
+         WHERE submission_id = $1 AND workflow_state <> 'deleted'
+         ORDER BY id ASC",
+    )
+    .bind(submission_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn assignment_has_cpf_migrated_processor(
+    pool: &PgPool,
+    assignment_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1 FROM public.lti_asset_processors
+             WHERE assignment_id = $1
+               AND workflow_state <> 'deleted'
+               AND custom->>'migrated_from_cpf' = 'true'
+         )",
+    )
+    .bind(assignment_id)
+    .fetch_one(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct SubmissionZipAttachmentRow {
+    pub id: i64,
+    pub context_id: Option<i64>,
+    pub context_type: Option<String>,
+    pub size: Option<i64>,
+    pub folder_id: Option<i64>,
+    pub content_type: Option<String>,
+    pub filename: Option<String>,
+    pub uuid: Option<String>,
+    pub display_name: Option<String>,
+    pub created_at: Option<NaiveDateTime>,
+    pub updated_at: Option<NaiveDateTime>,
+    pub workflow_state: Option<String>,
+    pub user_id: Option<i64>,
+    pub locked: Option<bool>,
+    pub file_state: Option<String>,
+    pub deleted_at: Option<NaiveDateTime>,
+    pub position: Option<i32>,
+    pub lock_at: Option<NaiveDateTime>,
+    pub unlock_at: Option<NaiveDateTime>,
+    pub could_be_locked: Option<bool>,
+    pub root_attachment_id: Option<i64>,
+    pub cloned_item_id: Option<i64>,
+    pub migration_id: Option<String>,
+    pub media_entry_id: Option<String>,
+    pub md5: Option<String>,
+    pub encoding: Option<String>,
+    pub need_notify: Option<bool>,
+    pub upload_error_message: Option<String>,
+    pub replacement_attachment_id: Option<i64>,
+    pub usage_rights_id: Option<i64>,
+    pub modified_at: Option<NaiveDateTime>,
+    pub viewed_at: Option<NaiveDateTime>,
+    pub instfs_uuid: Option<String>,
+    pub root_account_id: Option<i64>,
+    pub category: String,
+    pub word_count: Option<i32>,
+    pub visibility_level: String,
+    pub only_visible_to_overrides: bool,
+}
+
+const ZIP_ATT_COLS: &str = "id, context_id, context_type, size, folder_id, content_type,
+    filename, uuid, display_name, created_at, updated_at, workflow_state, user_id, locked,
+    file_state, deleted_at, position, lock_at, unlock_at, could_be_locked,
+    root_attachment_id, cloned_item_id, migration_id, media_entry_id, md5, encoding,
+    need_notify, upload_error_message, replacement_attachment_id, usage_rights_id,
+    modified_at, viewed_at, instfs_uuid, root_account_id, category, word_count,
+    visibility_level, only_visible_to_overrides";
+
+pub async fn find_submission_zip_attachments(
+    pool: &PgPool,
+    assignment_id: i64,
+    user_id: i64,
+) -> Result<Vec<SubmissionZipAttachmentRow>, sqlx::Error> {
+    let sql = format!(
+        "SELECT {ZIP_ATT_COLS}
+         FROM public.attachments
+         WHERE context_type = 'Assignment'
+           AND context_id = $1
+           AND display_name = 'submissions.zip'
+           AND workflow_state IN ('to_be_zipped', 'zipping', 'zipped', 'errored', 'unattached')
+           AND user_id = $2
+         ORDER BY created_at ASC, id ASC"
+    );
+    sqlx::query_as(&sql)
+        .bind(assignment_id)
+        .bind(user_id)
+        .fetch_all(pool)
+        .await
+}
+
+pub async fn delete_attachments_permanently(
+    pool: &PgPool,
+    ids: &[i64],
+) -> Result<(), sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    sqlx::query("DELETE FROM public.attachments WHERE id = ANY($1)")
+        .bind(ids)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn assignment_max_submission_submitted_at(
+    pool: &PgPool,
+    assignment_id: i64,
+) -> Result<Option<NaiveDateTime>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT MAX(submitted_at) FROM public.submissions WHERE assignment_id = $1",
+    )
+    .bind(assignment_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn course_user_max_enrollment_updated_at(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<Option<NaiveDateTime>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT MAX(updated_at) FROM public.enrollments WHERE course_id = $1 AND user_id = $2",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn create_submission_zip_attachment(
+    pool: &PgPool,
+    assignment_id: i64,
+    user_id: i64,
+    root_account_id: i64,
+    locked: bool,
+    uuid: &str,
+    now: NaiveDateTime,
+) -> Result<SubmissionZipAttachmentRow, sqlx::Error> {
+    let namespace = format!("account_{root_account_id}");
+    let sql = format!(
+        "INSERT INTO public.attachments (
+             context_id, context_type, content_type, display_name, uuid,
+             created_at, updated_at, modified_at, workflow_state, file_state,
+             user_id, locked, namespace, root_account_id, category,
+             visibility_level, only_visible_to_overrides
+         ) VALUES (
+             $1, 'Assignment', 'unknown/unknown', 'submissions.zip', $2,
+             $3, $3, $3, 'to_be_zipped', '0',
+             $4, $5, $6, $7, 'uncategorized',
+             'inherit', FALSE
+         )
+         RETURNING {ZIP_ATT_COLS}"
+    );
+    sqlx::query_as(&sql)
+        .bind(assignment_id)
+        .bind(uuid)
+        .bind(now)
+        .bind(user_id)
+        .bind(locked)
+        .bind(&namespace)
+        .bind(root_account_id)
+        .fetch_one(pool)
+        .await
+}
+
