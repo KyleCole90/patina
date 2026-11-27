@@ -2540,3 +2540,13 @@ pub async fn enrollment_type(pool: &PgPool, id: i64) -> Result<Option<String>, s
         .fetch_optional(pool)
         .await
 }
+
+/// `InstAccessToken.find_user_by_uuid_prefer_local`: `User.active.where(uuid:).order(:id).first`.
+pub async fn active_user_id_by_uuid(pool: &PgPool, uuid: &str) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM public.users WHERE uuid = $1 AND workflow_state <> 'deleted' ORDER BY id LIMIT 1",
+    )
+    .bind(uuid)
+    .fetch_optional(pool)
+    .await
+}

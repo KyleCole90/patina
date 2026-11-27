@@ -25,6 +25,8 @@ use chrono::{DateTime, NaiveDateTime};
 use serde_json::{Map, Value, json};
 
 use super::ported;
+
+mod rce_linked;
 use crate::api::{self, ApiError, Call, Fallback, Page, Param, Params};
 use crate::file_store::{self, LocalStore, PreflightOpts};
 use crate::policy_flags::PolicyFlags;
@@ -267,6 +269,10 @@ pub fn routes() -> Router<AppState> {
         // ---- Local Upload & Downloads ----
         .route("/files_api", ported(post(files_api_upload)))
         .route("/files/pending", ported(post(files_create_pending)))
+        .route(
+            "/api/v1/rce_linked_file_instfs_ids",
+            ported(post(rce_linked::rce_linked_file_instfs_ids)),
+        )
         .route("/files/{file_id}/download", ported(get(file_download)))
         .route(
             "/courses/{course_id}/files/{file_id}/download",
