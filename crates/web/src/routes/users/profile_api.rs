@@ -1946,9 +1946,29 @@ async fn manageable_courses_action(call: Call, user_id_raw: String) -> Outcome {
     if courses.len() > 1 && courses.iter().any(|c| !c.name.is_ascii()) {
         return Err(Fallback("manageable_courses non-ASCII ICU sort"));
     }
-    if courses.iter().any(|c| c.start_at.is_some() || c.conclude_at.is_some()) {
-        return Err(Fallback("manageable_courses verbose datetime formatting"));
-    }
+    // `datetime_string(.., :verbose)` runs in the request's `Time.zone` and locale
+    let tz = if courses.iter().any(|c| c.start_at.is_some() || c.conclude_at.is_some()) {
+        let me_row = db::find_user(pool, me).await?.ok_or(Fallback("current user row"))?;
+        let root = canvas_db::accounts::layout(pool, call.ctx.domain_root_account.id)
+            .await?
+            .ok_or(Fallback("root account row"))?;
+        let english = |l: Option<&str>| l.is_none_or(|l| l.is_empty() || l == "en");
+        if !english(me_row.locale.as_deref()) || !english(root.default_locale.as_deref()) {
+            return Err(Fallback("manageable_courses verbose datetime locale"));
+        }
+        Some(crate::routes::calendar::tz::CalTz::for_request(
+            me_row.time_zone.as_deref(),
+            root.default_time_zone.as_deref(),
+        )?)
+    } else {
+        None
+    };
+    let verbose = |dt: Option<NaiveDateTime>| -> Value {
+        match (dt, &tz) {
+            (Some(dt), Some(tz)) => verbose_datetime(tz.utc_to_local(dt)).into(),
+            _ => Value::Null,
+        }
+    };
 
     courses.sort_by(|a, b| {
         // Default term first (`!a.is_default_term` => false < true),
@@ -2024,8 +2044,8 @@ async fn manageable_courses_action(call: Call, user_id_raw: String) -> Outcome {
                 "enrollment_start": opt_time(c.term_start_at),
                 "account_name": c.account_name,
                 "account_id": c.term_root_account_id,
-                "start_at": Value::Null,
-                "end_at": Value::Null,
+                "start_at": verbose(c.start_at),
+                "end_at": verbose(c.conclude_at),
                 "blueprint": blueprints.contains(&c.id),
                 "start_at_locale": Value::Null,
                 "end_at_locale": Value::Null,
@@ -2932,3 +2952,10 @@ carl@example.com 1234567890, login_name"#);
     }
 }
 
+/// `datetime_string(local, :verbose)` in English: `"%b %-d, %Y at %l:%M%P"`,
+/// with `:%M` dropped on the hour (`TimePresenter`).
+fn verbose_datetime(local: NaiveDateTime) -> String {
+    use chrono::Timelike;
+    let time = if local.minute() == 0 { local.format("%-l%P") } else { local.format("%-l:%M%P") };
+    format!("{} at {time}", local.format("%b %-d, %Y"))
+}
