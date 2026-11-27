@@ -1011,12 +1011,10 @@ async fn course_topic_show_inner(
     if raw_course.contains('.') || raw_id.contains('.') {
         return Err(Fallback("discussion_topics#show format suffix"));
     }
-    if req.params.get("embed") == Some("true") {
-        return Err(Fallback("discussion_topics#show mobile_embed"));
-    }
+    let is_mobile_embed = req.params.get("embed") == Some("true");
     let course_id = parse_local_id(&raw_course, "course_id")?;
     let topic_id = parse_local_id(&raw_id, "topic_id")?;
-    let shell = Shell::load(&req).await?;
+    let shell = Shell::load_allow_embed(&req).await?;
     let ctx = CourseShell::load(&req, &shell, course_id, EXTRA_RIGHTS).await?;
     if !ctx.can("read") {
         return render_course_unauthorized(
@@ -1650,6 +1648,12 @@ async fn course_topic_show_inner(
         title: Some(format!("Topic: {topic_title}")),
         js_bundles: vec!["discussion_topics_post"],
         css_bundles: vec!["discussions_index", "learning_outcomes", "enhanced_rubrics"],
+        body_classes: if is_mobile_embed {
+            vec!["mobile-embed"]
+        } else {
+            vec![]
+        },
+        mobile_embed: is_mobile_embed,
         env,
         crumbs: vec![section_crumb, topic_crumb],
         active_tab: Some(active_tab),

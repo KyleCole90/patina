@@ -108,16 +108,14 @@ pub(crate) async fn course_topic_edit_or_new_inner(
     if raw_course.contains('.') || raw_id.as_deref().is_some_and(|s| s.contains('.')) {
         return Err(Fallback("discussion_topics#edit format suffix"));
     }
-    if req.params.get("embed") == Some("true") {
-        return Err(Fallback("discussion_topics#edit mobile_embed"));
-    }
+    let is_mobile_embed = req.params.get("embed") == Some("true");
     let course_id = parse_local_id(&raw_course, "course_id")?;
     let topic_id = match raw_id {
         Some(ref s) => Some(parse_local_id(s, "topic_id")?),
         None => None,
     };
 
-    let shell = Shell::load(&req).await?;
+    let shell = Shell::load_allow_embed(&req).await?;
     let ctx = CourseShell::load(&req, &shell, course_id, EDIT_EXTRA_RIGHTS).await?;
     if !ctx.can("read") {
         return super::pages::render_course_unauthorized(
@@ -333,10 +331,7 @@ pub(crate) async fn course_topic_edit_or_new_inner(
     let mut hash = Map::new();
     hash.insert(
         "URL_ROOT".into(),
-        json!(format!(
-            "{}/api/v1/courses/{course_id}/discussion_topics",
-            shell.base_url
-        )),
+        json!(format!("/api/v1/courses/{course_id}/discussion_topics")),
     );
     hash.insert(
         "PERMISSIONS".into(),
@@ -911,6 +906,7 @@ pub(crate) async fn course_topic_edit_or_new_inner(
             "learning_outcomes",
             "conditional_release_editor",
         ],
+        mobile_embed: is_mobile_embed,
         env,
         crumbs,
         active_tab: Some(active_tab),
