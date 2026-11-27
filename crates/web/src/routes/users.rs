@@ -106,7 +106,11 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/users/{user_id}/avatars.json", ported(get(profile_api::profile_pics)))
         .route(
             "/images/users/{user_id}",
-            ported(get(profile_api::avatar_image).put(profile_api::update_avatar_image)),
+            ported(
+                get(profile_api::avatar_image)
+                    .put(profile_api::update_avatar_image)
+                    .post(profile_api::post_avatar_image),
+            ),
         )
         .route("/images/users/{user_id}/report", ported(post(profile_api::report_avatar_image)))
         .route("/services", ported(get(profile_api::services)))

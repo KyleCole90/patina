@@ -1871,7 +1871,7 @@ fn fmt_dt(t: Option<chrono::NaiveDateTime>) -> Value {
     })
 }
 
-async fn known_user_json(pool: &canvas_db::PgPool, user_id: i64) -> Result<Value, Fallback> {
+pub(crate) async fn known_user_json(pool: &canvas_db::PgPool, user_id: i64) -> Result<Value, Fallback> {
     let row = db::find_known_user_row(pool, user_id).await?;
     let prefs_val = match row.preferences.as_deref().filter(|s| !s.trim().is_empty()) {
         Some(s) => match yaml::decode(s) {

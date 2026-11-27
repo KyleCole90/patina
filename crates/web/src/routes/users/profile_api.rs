@@ -118,13 +118,72 @@ pub async fn avatar_image(
 
 pub async fn update_avatar_image(
     State(app): State<AppState>,
-    Path(_user_id): Path<String>,
+    Path(user_id): Path<String>,
     req: Request,
 ) -> Response {
-    api::serve_json(app, req, |_call| async {
-        Err(Fallback("update_avatar_image full AR serialization"))
+    api::serve_json(app, req, move |call| update_avatar_image_action(call, user_id)).await
+}
+
+/// `POST /images/users/:id` reaches Rails' PUT route only via `_method=put`.
+pub async fn post_avatar_image(
+    State(app): State<AppState>,
+    Path(user_id): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, move |call| async move {
+        match call.params.get("_method").map(str::to_ascii_lowercase).as_deref() {
+            Some("put") => update_avatar_image_action(call, user_id).await,
+            _ => Err(Fallback("POST /images/users/:id without _method=put")),
+        }
     })
     .await
+}
+
+/// `users#update_avatar_image`: find, `authorized_action(:remove_avatar)`,
+/// `avatar_state = params[:avatar][:state]`, save, `as_json(include_root: false)`.
+async fn update_avatar_image_action(call: Call, user_id: String) -> Outcome {
+    let target_id = parse_local_id(&user_id)?;
+    let pool = call.ctx.app.db.default_pool();
+    if db::find_user(pool, target_id).await?.is_none() {
+        // the web (non-API) 404 body
+        return Err(Fallback("update_avatar_image missing user"));
+    }
+    let Some(me) = call.ctx.login.as_ref().map(|l| l.user.id) else {
+        return Ok(unauthorized(&call));
+    };
+    let scope = GroupScope {
+        users: vec![UserId(me), UserId(target_id)],
+        ..GroupScope::default()
+    };
+    let mut perm = Perm::load(&call, &scope).await?;
+    let allowed = perm
+        .ask(|p| p.grants(&p.facts.users[&UserId(target_id)], Some(UserId(me)), "remove_avatar"))
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+    let Some(state) = call.params.get("avatar[state]") else {
+        return Err(Fallback("update_avatar_image without avatar[state]"));
+    };
+    let name = db::user_name(pool, target_id).await?;
+    let Some(name) = name.filter(|n| n != "User") else {
+        return Err(Fallback("update_avatar_image save infers name"));
+    };
+    let now = chrono::Utc::now().naive_utc();
+    if ["none", "submitted", "approved", "locked", "reported", "re_reported"].contains(&state) {
+        db::save_user_avatar_state(pool, target_id, state, now).await?;
+    }
+    // `User.last_name_first(name)`
+    let (given, surname, suffix) = name_parts(Some(&name), false);
+    let given = [given, suffix].into_iter().flatten().collect::<Vec<_>>().join(" ");
+    let sortable = match surname {
+        Some(s) => format!("{s}, {given}").trim().to_string(),
+        None => given,
+    };
+    db::apply_user_save_defaults(pool, target_id, &sortable, &random_uuid_v4(), &securish_uuid(), now)
+        .await?;
+    let mut body = super::profile_settings::known_user_json(pool, target_id).await?;
+    Ok(axum::Json(body["user"].take()).into_response())
 }
 
 pub async fn report_avatar_image(
@@ -2643,4 +2702,22 @@ fn ruby_to_i(s: &str) -> i64 {
         }
     }
     if neg { -n } else { n }
+}
+
+/// `SecureRandom.uuid`.
+fn random_uuid_v4() -> String {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b).expect("OS randomness");
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
+}
+
+/// `CanvasSlug.generate_securish_uuid`: 40 random alphanumerics.
+fn securish_uuid() -> String {
+    const ALPHABET: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let mut buf = [0u8; 40];
+    getrandom::fill(&mut buf).expect("OS randomness");
+    buf.iter().map(|&b| ALPHABET[(b as usize) % ALPHABET.len()] as char).collect()
 }

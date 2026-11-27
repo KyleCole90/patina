@@ -107,6 +107,71 @@ pub async fn update_user_avatar_state(
         .map(drop)
 }
 
+/// `User#avatar_state=` then `save` (users#update_avatar_image). "none" also
+/// clears the image and stamps `avatar_image_updated_at`, so it always writes;
+/// any other state writes only when it changes (AR dirty tracking).
+pub async fn save_user_avatar_state(
+    pool: &PgPool,
+    user_id: i64,
+    state: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let sql = if state == "none" {
+        "UPDATE public.users SET avatar_state = $1, avatar_image_url = NULL,
+                avatar_image_source = 'no_pic', avatar_image_updated_at = $2, updated_at = $2
+         WHERE id = $3"
+    } else {
+        "UPDATE public.users SET avatar_state = $1, updated_at = $2
+         WHERE id = $3 AND avatar_state IS DISTINCT FROM $1"
+    };
+    sqlx::query(sql).bind(state).bind(now).bind(user_id).execute(pool).await.map(drop)
+}
+
+/// `users.name`, for `User#infer_defaults`.
+pub async fn user_name(pool: &PgPool, user_id: i64) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT name FROM public.users WHERE id = $1")
+        .bind(user_id)
+        .fetch_one(pool)
+        .await
+}
+
+/// The column fills `User#infer_defaults` / `assign_uuid` / `ensure_lti_id`
+/// make on save when `name` is already set (bulk-inserted rows lack them).
+/// Writes, and stamps `updated_at`, only when one of them changes.
+pub async fn apply_user_save_defaults(
+    pool: &PgPool,
+    user_id: i64,
+    sortable_name: &str,
+    lti_id: &str,
+    uuid: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.users SET
+                short_name = COALESCE(NULLIF(short_name, ''), name),
+                sortable_name = COALESCE(NULLIF(sortable_name, ''), $2),
+                reminder_time_for_due_dates = COALESCE(reminder_time_for_due_dates, 172800),
+                reminder_time_for_grading = COALESCE(reminder_time_for_grading, 0),
+                initial_enrollment_type = CASE WHEN initial_enrollment_type IN
+                    ('student','teacher','ta','observer') THEN initial_enrollment_type END,
+                lti_id = COALESCE(lti_id, $3), uuid = COALESCE(uuid, $4), updated_at = $5
+         WHERE id = $1 AND (short_name IS NULL OR short_name = ''
+                OR sortable_name IS NULL OR sortable_name = ''
+                OR reminder_time_for_due_dates IS NULL OR reminder_time_for_grading IS NULL
+                OR (initial_enrollment_type IS NOT NULL
+                    AND initial_enrollment_type NOT IN ('student','teacher','ta','observer'))
+                OR lti_id IS NULL OR uuid IS NULL)",
+    )
+    .bind(user_id)
+    .bind(sortable_name)
+    .bind(lti_id)
+    .bind(uuid)
+    .bind(now)
+    .execute(pool)
+    .await
+    .map(drop)
+}
+
 pub async fn update_user_basic_fields(
     pool: &PgPool,
     user_id: i64,
