@@ -587,6 +587,21 @@ pub async fn user_pref_bool(
     let Some(entry) = val.get(key) else {
         return Ok(false);
     };
+    // `get_preference` reads the `user_preference_values` row for `:external`
+    if matches!(entry, canvas_core::yaml::Value::Symbol(s) if s == "external") {
+        let row: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT value FROM public.user_preference_values \
+             WHERE user_id = $1 AND key = $2 AND sub_key IS NULL LIMIT 1",
+        )
+        .bind(user_id)
+        .bind(key)
+        .fetch_optional(pool)
+        .await?;
+        let Some(v) = row.flatten().and_then(|r| canvas_core::yaml::decode(&r).ok()) else {
+            return Ok(false);
+        };
+        return Ok(matches!(v, canvas_core::yaml::Value::Bool(true)));
+    }
     Ok(matches!(entry, canvas_core::yaml::Value::Bool(true))
         || entry.as_str().is_some_and(|s| s == "true" || s == "1"))
 }

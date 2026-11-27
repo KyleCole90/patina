@@ -112,7 +112,8 @@ pub async fn user_preference_values(pool: &PgPool, user_id: i64) -> Result<bool,
                 'learner_dashboard_tab_selection', 'widget_dashboard_config',
                 'educator_dashboard_config', 'custom_colors', 'dashboard_positions',
                 'split_screen_view_deeply_nested_alert', 'send_scores_in_emails_override',
-                'unread_submission_annotations', 'unread_rubric_comments'
+                'unread_submission_annotations', 'unread_rubric_comments',
+                'module_links_default_new_tab', 'new_user_tutorial_statuses'
               )
         )",
         Some(user_id),
