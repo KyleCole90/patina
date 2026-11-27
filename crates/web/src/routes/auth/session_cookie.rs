@@ -117,6 +117,16 @@ impl SessionHash {
     /// Decode an incoming `_normandy_session` cookie through `canvas_core::cookie`
     /// and `canvas_core::marshal`. Returns an empty hash if missing/expired/invalid.
     pub fn from_headers(key: &CookieKey, headers: &HeaderMap, now: i64) -> Self {
+        Self::from_headers_with_expiry(key, headers, now, EXPIRE_AFTER_SECS)
+    }
+
+    /// Like [`Self::from_headers`], with an explicit `expire_after` window in seconds.
+    pub fn from_headers_with_expiry(
+        key: &CookieKey,
+        headers: &HeaderMap,
+        now: i64,
+        expire_after: i64,
+    ) -> Self {
         let Some(raw) = cookie_raw(headers, COOKIE) else {
             return Self::default();
         };
@@ -128,7 +138,7 @@ impl SessionHash {
         };
         if opened
             .timestamp
-            .is_none_or(|ts| now > i64::from(ts) + EXPIRE_AFTER_SECS)
+            .is_none_or(|ts| now > i64::from(ts).saturating_add(expire_after))
         {
             return Self::default();
         }

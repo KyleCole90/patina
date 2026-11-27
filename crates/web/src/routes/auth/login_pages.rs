@@ -300,7 +300,12 @@ async fn canvas_new_action(ctx: Ctx, parts: axum::http::request::Parts) -> Outco
     let mut logged_out_flash = false;
     let mut flash_notices = Vec::new();
     if let Some(cookie_key) = ctx.app.cookie_key.as_ref() {
-        let mut sess = SessionHash::from_headers(cookie_key, &parts.headers, now_ts);
+        let mut sess = SessionHash::from_headers_with_expiry(
+            cookie_key,
+            &parts.headers,
+            now_ts,
+            ctx.session_expire_after,
+        );
         used_remember_me = matches!(sess.get("used_remember_me_token"), Some(SessionVal::Bool(true)));
         if let Some(flash) = sess.get("flash").cloned() {
             let Some((notices, lo)) = extract_flash_notices(&flash) else {
@@ -1387,7 +1392,12 @@ async fn oauth2_confirm_page(
         hdrs.insert(header::COOKIE, c);
     }
     let now_ts = req.ctx.clock.now().timestamp();
-    let mut sess = SessionHash::from_headers(cookie_key, &hdrs, now_ts);
+    let mut sess = SessionHash::from_headers_with_expiry(
+        cookie_key,
+        &hdrs,
+        now_ts,
+        req.ctx.session_expire_after,
+    );
 
     let Some(oauth2_val) = sess.get("oauth2").cloned() else {
         // Rails sets `flash[:error] = "Must submit new OAuth2 request"` and redirects to login_url

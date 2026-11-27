@@ -262,7 +262,12 @@ async fn login_new_action(
         return Err(Fallback("no session cookie key"));
     };
     let now_ts = ctx.clock.now().timestamp();
-    let mut sess = SessionHash::from_headers(cookie_key, &parts.headers, now_ts);
+    let mut sess = SessionHash::from_headers_with_expiry(
+        cookie_key,
+        &parts.headers,
+        now_ts,
+        ctx.session_expire_after,
+    );
     let mut sess_dirty = false;
 
     // Check flash[:delegated_message]
@@ -415,7 +420,12 @@ async fn canvas_create_action(
     let now_dt = ctx.clock.now();
     let now_ts = now_dt.timestamp();
     let now = now_dt.naive_utc();
-    let mut sess = SessionHash::from_headers(cookie_key, &parts.headers, now_ts);
+    let mut sess = SessionHash::from_headers_with_expiry(
+        cookie_key,
+        &parts.headers,
+        now_ts,
+        ctx.session_expire_after,
+    );
 
     // 1. CSRF check (`Login::CanvasController#create` lines 57-63)
     //    If authenticity_token param is present OR referer is NOT trusted, verify CSRF!
@@ -1013,7 +1023,12 @@ async fn logout_destroy_action(
     let now_dt = ctx.clock.now();
     let now_ts = now_dt.timestamp();
     let now = now_dt.naive_utc();
-    let incoming = SessionHash::from_headers(cookie_key, &parts.headers, now_ts);
+    let incoming = SessionHash::from_headers_with_expiry(
+        cookie_key,
+        &parts.headers,
+        now_ts,
+        ctx.session_expire_after,
+    );
 
     // Check if logged in via external IdP with SLO redirect
     if let Some(aac_id) = incoming.get_i64("login_aac")
@@ -1077,7 +1092,12 @@ async fn logout_landing_action(
         return Err(Fallback("logout_confirm HTML page"));
     }
     let has_flash_logged_out = ctx.app.cookie_key.as_ref().is_some_and(|k| {
-        let sess = SessionHash::from_headers(k, &parts.headers, ctx.clock.now().timestamp());
+        let sess = SessionHash::from_headers_with_expiry(
+            k,
+            &parts.headers,
+            ctx.clock.now().timestamp(),
+            ctx.session_expire_after,
+        );
         sess.get("flash")
             .and_then(|f| hash_get(f, "flashes"))
             .and_then(|fl| hash_get(fl, "logged_out"))

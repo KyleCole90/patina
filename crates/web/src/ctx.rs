@@ -24,6 +24,7 @@ pub struct Ctx {
     pub api: bool,
     pub domain_root_account: Account,
     pub session: Option<Session>,
+    pub session_expire_after: i64,
     pub login: Option<Login>,
     pub csrf: Csrf,
     /// `@context_enrollment` from `ApplicationController#get_context` for
@@ -198,8 +199,17 @@ impl Ctx {
         // `Account.default` creates the account when it's missing; Rails does that
         .ok_or(CtxError::Unsupported("Account.default creation"))?;
 
-        let session = match (&app.cookie_key, cookie(&parts.headers, session::COOKIE)) {
-            (Some(key), Some(raw)) => session::read(key, raw, clock.now().timestamp()),
+        let raw_session_cookie = cookie(&parts.headers, session::COOKIE);
+        let session_expire_after = if raw_session_cookie.is_some() {
+            let row = canvas_db::settings::plugin_setting(pool, "sessions").await?;
+            session::expire_after_from_plugin(row)
+        } else {
+            session::EXPIRE_AFTER_SECS
+        };
+        let session = match (&app.cookie_key, raw_session_cookie) {
+            (Some(key), Some(raw)) => {
+                session::read_with_expiry(key, raw, clock.now().timestamp(), session_expire_after)
+            }
             _ => None,
         };
 
@@ -274,6 +284,7 @@ impl Ctx {
             api,
             domain_root_account,
             session,
+            session_expire_after,
             login,
             csrf,
             context_enrollment,

@@ -91,12 +91,92 @@ fn flash_pairs(v: &Value) -> Option<Vec<(String, String)>> {
     Some(out)
 }
 
+/// `SessionsTimeout#get_cookie`: reads `session_timeout` (minutes) from the
+/// `sessions` plugin setting when enabled, else falls back to [`EXPIRE_AFTER_SECS`].
+pub fn expire_after_from_plugin(row: Option<(Option<String>, Option<bool>)>) -> i64 {
+    let Some((Some(raw), disabled)) = row else {
+        return EXPIRE_AFTER_SECS;
+    };
+    if disabled.unwrap_or(false) {
+        return EXPIRE_AFTER_SECS;
+    }
+    let Ok(doc) = canvas_core::yaml::decode(&raw) else {
+        return EXPIRE_AFTER_SECS;
+    };
+    let entries = match &doc {
+        canvas_core::yaml::Value::Hash(e)
+        | canvas_core::yaml::Value::HashWithIndifferentAccess(e) => e,
+        _ => return EXPIRE_AFTER_SECS,
+    };
+    let val = entries.iter().find_map(|(k, v)| match k {
+        canvas_core::yaml::Value::Str(s) | canvas_core::yaml::Value::Symbol(s)
+            if s == "session_timeout" =>
+        {
+            Some(v)
+        }
+        _ => None,
+    });
+    match val {
+        Some(canvas_core::yaml::Value::Int(n)) => n.saturating_mul(60),
+        Some(canvas_core::yaml::Value::Float(f)) if f.is_finite() => (f * 60.0) as i64,
+        Some(canvas_core::yaml::Value::Str(s)) if !s.trim().is_empty() => {
+            (ruby_to_f(s) * 60.0) as i64
+        }
+        _ => EXPIRE_AFTER_SECS,
+    }
+}
+
+/// Ruby `String#to_f`: parses leading optional sign + digits/decimal/exponent, else `0.0`.
+fn ruby_to_f(s: &str) -> f64 {
+    let t = s.trim_start();
+    if let Ok(v) = t.parse::<f64>()
+        && v.is_finite()
+    {
+        return v;
+    }
+    let bytes = t.as_bytes();
+    let mut i = 0;
+    if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
+        i += 1;
+    }
+    let start_digits = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        let dot = i;
+        i += 1;
+        let frac_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == frac_start {
+            i = dot;
+        }
+    }
+    if i == start_digits {
+        return 0.0;
+    }
+    t[..i].parse::<f64>().ok().filter(|v| v.is_finite()).unwrap_or(0.0)
+}
+
 /// `None` wherever Rails would see no session: bad crypto, no timestamp,
 /// expired, or a payload that isn't a hash of supported values.
 pub fn read(key: &CookieKey, raw_cookie: &str, now: i64) -> Option<Session> {
+    read_with_expiry(key, raw_cookie, now, EXPIRE_AFTER_SECS)
+}
+
+/// Like [`read`], using an explicit `expire_after` window in seconds
+/// (`SessionsTimeout` middleware override).
+pub fn read_with_expiry(
+    key: &CookieKey,
+    raw_cookie: &str,
+    now: i64,
+    expire_after: i64,
+) -> Option<Session> {
     let opened = key.open(&rack_unescape(raw_cookie)?).ok()?;
     let ts = i64::from(opened.timestamp?);
-    if now > ts + EXPIRE_AFTER_SECS {
+    if now > ts.saturating_add(expire_after) {
         return None;
     }
     let Value::Hash(hash) = marshal::decode(&opened.plain).ok()? else {
@@ -143,4 +223,30 @@ pub fn read(key: &CookieKey, raw_cookie: &str, now: i64) -> Option<Session> {
         flash,
         page_state_besides_flash,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expire_after_from_plugin_parses_sessions_timeout() {
+        assert_eq!(expire_after_from_plugin(None), EXPIRE_AFTER_SECS);
+        assert_eq!(
+            expire_after_from_plugin(Some((Some("---\nsession_timeout: '1'\n".into()), Some(false)))),
+            60
+        );
+        assert_eq!(
+            expire_after_from_plugin(Some((Some("---\n:session_timeout: 2.5\n".into()), None))),
+            150
+        );
+        assert_eq!(
+            expire_after_from_plugin(Some((Some("---\nsession_timeout: '1'\n".into()), Some(true)))),
+            EXPIRE_AFTER_SECS
+        );
+        assert_eq!(
+            expire_after_from_plugin(Some((Some("---\nsession_timeout: ''\n".into()), Some(false)))),
+            EXPIRE_AFTER_SECS
+        );
+    }
 }
