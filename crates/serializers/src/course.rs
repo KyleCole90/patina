@@ -16,15 +16,8 @@ const UNPORTED_INCLUDES: &[(&str, &str)] = &[
     ("favorites", "course_json favorites"),
     ("tabs", "course_json tabs"),
     ("post_manually", "course_json post_manually"),
-    ("syllabus_versions", "course_json syllabus_versions"),
-    (
-        "accessibility_course_statistic",
-        "course_json accessibility_course_statistic",
-    ),
     ("needs_grading_count", "course_json needs_grading_count"),
     ("html_url", "course_json html_url"),
-    ("storage_quota_used_mb", "course_json storage_quota_used_mb"),
-    ("global_id", "course_json global_id"),
 ];
 
 /// `BASE_ATTRIBUTES`, the `only:` list before the includes.
@@ -287,8 +280,16 @@ impl View<'_> {
         if has_i("hide_final_grades") && self.course_can(id, "update") {
             json.insert("hide_final_grades".into(), hide_final_grades.into());
         }
+        if has_i("storage_quota_used_mb") {
+            let bytes = self.rows.storage_quota_used_bytes.get(&id).copied().unwrap_or(0);
+            json.insert("storage_quota_used_mb".into(), ((bytes as f64) / 1_000_000.0).into());
+        }
         if has_i("account_name") {
             json.insert("account_name".into(), opt(self.account_row(account).name.clone()));
+        }
+        if has_i("global_id") {
+            let gid = self.rows.default_shard_id * 10_000_000_000_000 + id;
+            json.insert("global_id".into(), gid.into());
         }
         if has_i("permissions") {
             let create_discussion_topic = (self.course_can(id, "create_forum")
@@ -320,10 +321,31 @@ impl View<'_> {
             );
         }
         if has_i("grading_periods") {
-            if term.grading_period_group_id.is_some() {
-                return Err(Unported("course_json grading_periods with a grading period group"));
-            }
-            json.insert("grading_periods".into(), Value::Null);
+            let val = match term.grading_period_group_id {
+                None => Value::Null,
+                Some(gid) => {
+                    let list = self
+                        .rows
+                        .term_grading_periods
+                        .get(&gid)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    Value::Array(
+                        list.iter()
+                            .map(|gp| {
+                                let mut m = Map::new();
+                                m.insert("id".into(), gp.id.into());
+                                m.insert("title".into(), opt(gp.title.clone()));
+                                m.insert("start_date".into(), time(Some(gp.start_date)));
+                                m.insert("end_date".into(), time(Some(gp.end_date)));
+                                m.insert("workflow_state".into(), gp.workflow_state.clone().into());
+                                Value::Object(m)
+                            })
+                            .collect(),
+                    )
+                }
+            };
+            json.insert("grading_periods".into(), val);
         }
         json.insert(
             "apply_assignment_group_weights".into(),
@@ -463,6 +485,75 @@ impl View<'_> {
                 return Err(Unported("restrict_quantitative_data on"));
             }
             json.insert("restrict_quantitative_data".into(), false.into());
+        }
+        if has_i("syllabus_versions") {
+            let flag_on = *self
+                .rows
+                .syllabus_versioning_enabled
+                .get(&account)
+                .ok_or(Unported("course_json syllabus_versioning flag"))?;
+            if flag_on && self.course_can(id, "manage_course_content_edit") {
+                let list = self
+                    .rows
+                    .syllabus_versions
+                    .get(&id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let mut out = Vec::with_capacity(list.len());
+                for v in list {
+                    let body = crate::assignment::api_user_content(
+                        v.syllabus_body.as_deref(),
+                        self.rows.has_brand_overrides,
+                    )?;
+                    let updated_at = match (&v.updated_at, &v.updated_at_raw) {
+                        (Some(dt), _) => time(Some(*dt)),
+                        (None, Some(s)) => Value::String(s.clone()),
+                        (None, None) => Value::Null,
+                    };
+                    let mut m = Map::new();
+                    m.insert("version".into(), v.number.into());
+                    m.insert("syllabus_body".into(), opt(body));
+                    m.insert("created_at".into(), time(Some(v.created_at)));
+                    m.insert("updated_at".into(), updated_at);
+                    if let Some(uid) = v.user_id {
+                        if let Some(uname) = self.rows.syllabus_version_users.get(&uid) {
+                            let mut eb = Map::new();
+                            eb.insert("id".into(), uid.into());
+                            eb.insert("name".into(), opt(uname.clone()));
+                            m.insert("edited_by".into(), Value::Object(eb));
+                        }
+                    }
+                    out.push(Value::Object(m));
+                }
+                json.insert("syllabus_versions".into(), Value::Array(out));
+            }
+        }
+        if has_i("accessibility_course_statistic")
+            && self.viewer.is_some()
+            && self.account_can(account, "read_course_list")
+        {
+            let flag_on = *self
+                .rows
+                .a11y_checker_stats_enabled
+                .get(&account)
+                .ok_or(Unported("course_json a11y_checker_account_statistics flag"))?;
+            if flag_on {
+                let val = match self.rows.accessibility_course_statistics.get(&id) {
+                    None => Value::Null,
+                    Some(st) => {
+                        let mut m = Map::new();
+                        m.insert("id".into(), st.id.into());
+                        m.insert("course_id".into(), st.course_id.into());
+                        m.insert("active_issue_count".into(), opt(st.active_issue_count));
+                        m.insert("resolved_issue_count".into(), opt(st.resolved_issue_count));
+                        m.insert("workflow_state".into(), st.workflow_state.clone().into());
+                        m.insert("created_at".into(), time(Some(st.created_at)));
+                        m.insert("updated_at".into(), time(Some(st.updated_at)));
+                        Value::Object(m)
+                    }
+                };
+                json.insert("accessibility_course_statistic".into(), val);
+            }
         }
 
         // CourseJson#to_hash

@@ -1,7 +1,8 @@
 //! The columns `course_json` and `account_json` (`lib/api/v1/{course,account}.rb`)
 //! read beyond `serializer_rows`, loaded by id in one query per table.
 
-use chrono::NaiveDateTime;
+use canvas_core::yaml::{self, Value as Yaml};
+use chrono::{Duration, NaiveDate, NaiveDateTime};
 use sqlx::{FromRow, PgPool};
 
 #[derive(Clone, Debug, FromRow)]
@@ -262,4 +263,200 @@ pub async fn active_grading_periods(pool: &PgPool, group_ids: &[i64]) -> Result<
     .bind(group_ids)
     .fetch_all(pool)
     .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct TermGradingPeriod {
+    pub id: i64,
+    pub grading_period_group_id: i64,
+    pub title: Option<String>,
+    pub start_date: NaiveDateTime,
+    pub end_date: NaiveDateTime,
+    pub workflow_state: String,
+}
+
+/// All grading periods for `group_ids` (`group.grading_periods`), for `include[]=grading_periods`.
+pub async fn all_grading_periods(pool: &PgPool, group_ids: &[i64]) -> Result<Vec<TermGradingPeriod>, sqlx::Error> {
+    if group_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, grading_period_group_id, title, start_date, end_date, workflow_state
+         FROM public.grading_periods
+         WHERE grading_period_group_id = ANY($1)
+         ORDER BY id",
+    )
+    .bind(group_ids)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct AccessibilityCourseStatistic {
+    pub id: i64,
+    pub course_id: i64,
+    pub active_issue_count: Option<i32>,
+    pub resolved_issue_count: Option<i32>,
+    pub workflow_state: String,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+}
+
+/// `course.accessibility_course_statistic` per course.
+pub async fn accessibility_course_statistics(
+    pool: &PgPool,
+    course_ids: &[i64],
+) -> Result<Vec<AccessibilityCourseStatistic>, sqlx::Error> {
+    if course_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, course_id, active_issue_count, resolved_issue_count, workflow_state,
+                created_at, updated_at
+         FROM public.accessibility_course_statistics
+         WHERE course_id = ANY($1)",
+    )
+    .bind(course_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// `Attachment.get_quota(course)[:quota_used]` bytes per course.
+pub async fn storage_quota_used_bytes(
+    pool: &PgPool,
+    course_ids: &[i64],
+) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+    if course_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT context_id,
+                SUM(COALESCE(CASE WHEN size < 512 THEN 512 ELSE size END, 0))::bigint
+         FROM public.attachments
+         WHERE context_type = 'Course'
+           AND context_id = ANY($1)
+           AND file_state = 'available'
+           AND root_attachment_id IS NULL
+         GROUP BY context_id",
+    )
+    .bind(course_ids)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug)]
+pub struct SyllabusVersionRow {
+    pub course_id: i64,
+    pub number: i32,
+    pub syllabus_body: Option<String>,
+    pub created_at: NaiveDateTime,
+    pub updated_at: Option<NaiveDateTime>,
+    pub updated_at_raw: Option<String>,
+    pub user_id: Option<i64>,
+}
+
+fn yaml_time_to_naive_utc(t: yaml::Time) -> Option<NaiveDateTime> {
+    let dt = NaiveDate::from_ymd_opt(t.year, u32::from(t.month), u32::from(t.day))?
+        .and_hms_opt(u32::from(t.hour), u32::from(t.min), u32::from(t.sec))?;
+    Some(if t.utc || t.utc_offset == 0 {
+        dt
+    } else {
+        dt - Duration::seconds(i64::from(t.utc_offset))
+    })
+}
+
+fn extract_yaml_field<'a>(pairs: &'a [(Yaml, Yaml)], key: &str) -> Option<&'a Yaml> {
+    pairs.iter().find_map(|(k, v)| match k {
+        Yaml::Str(s) | Yaml::Symbol(s) if s == key => Some(v),
+        _ => None,
+    })
+}
+
+/// Latest 5 `course.versions` per course (`syllabus_versions_json`).
+pub async fn syllabus_versions(
+    pool: &PgPool,
+    course_ids: &[i64],
+) -> Result<Vec<SyllabusVersionRow>, sqlx::Error> {
+    if course_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    let raw: Vec<(i64, i32, Option<String>, NaiveDateTime)> = sqlx::query_as(
+        "SELECT versionable_id, number, yaml, created_at
+         FROM (
+           SELECT versionable_id, number, yaml, created_at,
+                  ROW_NUMBER() OVER (PARTITION BY versionable_id ORDER BY number DESC) AS rn
+           FROM public.versions
+           WHERE versionable_type = 'Course' AND versionable_id = ANY($1)
+         ) t
+         WHERE rn <= 5
+         ORDER BY versionable_id, number DESC",
+    )
+    .bind(course_ids)
+    .fetch_all(pool)
+    .await?;
+
+    let mut out = Vec::with_capacity(raw.len());
+    for (course_id, number, yaml_str, created_at) in raw {
+        let mut syllabus_body = None;
+        let mut updated_at = None;
+        let mut updated_at_raw = None;
+        let mut user_id = None;
+        if let Some(y) = yaml_str.as_deref() {
+            if let Ok(val) = yaml::decode(y) {
+                let pairs = match &val {
+                    Yaml::Hash(p) | Yaml::HashWithIndifferentAccess(p) => Some(p.as_slice()),
+                    _ => None,
+                };
+                if let Some(pairs) = pairs {
+                    if let Some(Yaml::Str(s)) = extract_yaml_field(pairs, "syllabus_body") {
+                        syllabus_body = Some(s.clone());
+                    }
+                    if let Some(Yaml::Int(uid)) = extract_yaml_field(pairs, "user_id") {
+                        user_id = Some(*uid);
+                    }
+                    if let Some(u) = extract_yaml_field(pairs, "updated_at") {
+                        match u {
+                            Yaml::Time(t) | Yaml::DateTime(t) => {
+                                updated_at = yaml_time_to_naive_utc(*t);
+                            }
+                            Yaml::Object { class, ivars }
+                                if class == "ActiveSupport::TimeWithZone" =>
+                            {
+                                if let Some(Yaml::Time(t) | Yaml::DateTime(t)) =
+                                    extract_yaml_field(ivars, "utc")
+                                {
+                                    updated_at = yaml_time_to_naive_utc(*t);
+                                }
+                            }
+                            Yaml::Str(s) => {
+                                updated_at_raw = Some(s.clone());
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        out.push(SyllabusVersionRow {
+            course_id,
+            number,
+            syllabus_body,
+            created_at,
+            updated_at,
+            updated_at_raw,
+            user_id,
+        });
+    }
+    Ok(out)
+}
+
+/// `(id, name)` for `syllabus_versions_json`'s `edited_by`.
+pub async fn user_names(pool: &PgPool, user_ids: &[i64]) -> Result<Vec<(i64, Option<String>)>, sqlx::Error> {
+    if user_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as("SELECT id, name FROM public.users WHERE id = ANY($1)")
+        .bind(user_ids)
+        .fetch_all(pool)
+        .await
 }

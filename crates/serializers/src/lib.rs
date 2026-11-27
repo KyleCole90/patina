@@ -121,6 +121,22 @@ pub struct Rows {
     pub final_grades_override: HashMap<i64, bool>,
     /// True when any `brand_configs` row has mobile CSS/JS overrides (for `api_user_content`).
     pub has_brand_overrides: bool,
+    /// Course -> its `accessibility_course_statistics` row.
+    pub accessibility_course_statistics: HashMap<i64, cdb::AccessibilityCourseStatistic>,
+    /// Course -> total bytes used for `storage_quota_used_mb`.
+    pub storage_quota_used_bytes: HashMap<i64, i64>,
+    /// Term grading period group -> all grading periods (`include[]=grading_periods`).
+    pub term_grading_periods: HashMap<i64, Vec<cdb::TermGradingPeriod>>,
+    /// Course -> latest 5 syllabus versions (`include[]=syllabus_versions`).
+    pub syllabus_versions: HashMap<i64, Vec<cdb::SyllabusVersionRow>>,
+    /// User -> name for `syllabus_versions` `edited_by`.
+    pub syllabus_version_users: HashMap<i64, Option<String>>,
+    /// Account -> `a11y_checker_account_statistics?` flag state (filled by callers).
+    pub a11y_checker_stats_enabled: HashMap<i64, bool>,
+    /// Account -> `syllabus_versioning` flag state (filled by callers).
+    pub syllabus_versioning_enabled: HashMap<i64, bool>,
+    /// Default shard id (`switchman_shards.id WHERE "default"`), or 0 when single-shard.
+    pub default_shard_id: i64,
 }
 
 fn uniq(ids: impl IntoIterator<Item = i64>) -> Vec<i64> {
@@ -157,6 +173,7 @@ impl Rows {
                 rows.viewer_nicknames = cdb::has_course_nicknames(pool, viewer).await?;
             }
             rows.has_brand_overrides = canvas_db::discussions_store::has_brand_overrides(pool).await?;
+            rows.default_shard_id = canvas_db::default_shard_id(pool).await?;
         }
         let teachers = rows.teachers.values().flatten().map(|(u, _)| *u);
         let enrolled = enrollments.iter().map(|e| e.user_id);
@@ -191,6 +208,31 @@ impl Rows {
             }
             rows.grading_period_courses =
                 cdb::courses_with_grading_period_groups(pool, &course_json).await?.into_iter().collect();
+            for st in cdb::accessibility_course_statistics(pool, &course_json).await? {
+                rows.accessibility_course_statistics.insert(st.course_id, st);
+            }
+            rows.storage_quota_used_bytes =
+                cdb::storage_quota_used_bytes(pool, &course_json).await?.into_iter().collect();
+            let term_gpg_ids = uniq(rows.terms.values().filter_map(|t| t.grading_period_group_id));
+            if !term_gpg_ids.is_empty() {
+                for gp in cdb::all_grading_periods(pool, &term_gpg_ids).await? {
+                    rows.term_grading_periods
+                        .entry(gp.grading_period_group_id)
+                        .or_default()
+                        .push(gp);
+                }
+            }
+            let mut sv_uids = Vec::new();
+            for sv in cdb::syllabus_versions(pool, &course_json).await? {
+                if let Some(uid) = sv.user_id {
+                    sv_uids.push(uid);
+                }
+                rows.syllabus_versions.entry(sv.course_id).or_default().push(sv);
+            }
+            let sv_uids = uniq(sv_uids);
+            if !sv_uids.is_empty() {
+                rows.syllabus_version_users = cdb::user_names(pool, &sv_uids).await?.into_iter().collect();
+            }
         }
         let students: Vec<i64> = enrollments.iter().filter(|e| enrollment::is_student(&e.kind)).map(|e| e.id).collect();
         for s in db::course_scores(pool, &students).await? {
