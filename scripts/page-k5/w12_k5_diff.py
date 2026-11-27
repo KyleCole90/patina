@@ -85,6 +85,10 @@ CASES = [
     ("cal_event_new_user_teacher", f"/users/self/calendar_events/new", "teacher", "html_env"),
     ("submission_show_student", f"/courses/{S}/assignments/{ASG}/submissions/{STU}", "student", "html_env"),
     ("submission_show_teacher", f"/courses/{S}/assignments/{ASG}/submissions/{STU}", "teacher", "html_env"),
+    ("submission_preview_student", f"/courses/{S}/assignments/{ASG}/submissions/{STU}?preview=1", "student", "html_env"),
+    ("submission_preview_teacher", f"/courses/{S}/assignments/{ASG}/submissions/{STU}?preview=1", "teacher", "html_env"),
+    ("submission_preview_outsider_refused", f"/courses/{S}/assignments/{ASG}/submissions/{STU}?preview=1", "outsider", "status"),
+    ("classic_preview_control", f"/courses/{s['classic']}/assignments/{s['classic_assignment']}/submissions/{STU}?preview=1", "student", "html_env"),
     ("submission_show_outsider_refused", f"/courses/{S}/assignments/{ASG}/submissions/{STU}", "outsider", "status"),
 ]
 

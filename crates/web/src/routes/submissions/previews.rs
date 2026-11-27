@@ -129,8 +129,10 @@ async fn preview_show_action(
         return Err(Fallback("submissions/previews#show invalid assignment id"));
     };
 
-    let shell = Shell::load(&req).await?;
-    let course_shell = CourseShell::load(
+    // PreviewsBaseController has no K5Mode, and the frame renders without
+    // headers: a K-5 user or course only changes the layout's ENV.
+    let shell = Shell::load_k5(&req).await?;
+    let course_shell = CourseShell::load_k5(
         &req,
         &shell,
         cid,

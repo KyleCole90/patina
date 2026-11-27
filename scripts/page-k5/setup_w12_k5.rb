@@ -47,7 +47,13 @@ subj.enroll_student(s_user, enrollment_state: "active")
 asg = subj.assignments.create!(title: "K Assignment", submission_types: "online_text_entry", points_possible: 10)
 asg.submit_homework(s_user, body: "my answer")
 
+cl = root.courses.create!(name: "Classic", course_code: "CL-1", workflow_state: "available")
+cl.enroll_student(s_user, enrollment_state: "active")
+cl_asg = cl.assignments.create!(title: "C Assignment", submission_types: "online_text_entry", points_possible: 10)
+cl_asg.submit_homework(s_user, body: "classic answer")
+
 puts JSON.generate({
+  classic: cl.id, classic_assignment: cl_asg.id,
   users: { teacher:, student:, outsider: },
   subject: subj.id, assignment: asg.id,
 })
