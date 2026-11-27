@@ -191,10 +191,19 @@ where
     }
 }
 
+/// Response extension indicating the handler already rewrote `_normandy_session`
+/// (sweeping or replacing `flash`), so [`sweep_flash`] should not run again.
+#[derive(Clone, Copy)]
+pub(crate) struct FlashSwept;
+
 /// The flash Rails loads is discarded when the request ends: the response
 /// rewrites the session without it. A handler that wrote the session itself
-/// goes to Rails instead (no `flash.keep` or second cookie).
+/// goes to Rails instead (no `flash.keep` or second cookie), unless it marks
+/// the response with [`FlashSwept`].
 fn sweep_flash(app: &AppState, parts: &Parts, mut res: Response, now: i64) -> Result<Response, Fallback> {
+    if res.extensions().get::<FlashSwept>().is_some() {
+        return Ok(res);
+    }
     use axum::http::header::SET_COOKIE;
     let prefix = format!("{}=", crate::session::COOKIE);
     if res.headers().get_all(SET_COOKIE).iter().any(|v| v.to_str().is_ok_and(|c| c.starts_with(&prefix))) {

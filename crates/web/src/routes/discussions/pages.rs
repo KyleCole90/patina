@@ -261,9 +261,6 @@ pub(crate) async fn render_course_unauthorized(
         .cookie_key
         .as_ref()
         .ok_or(Fallback("unauthorized without cookie key"))?;
-    if req.ctx.session.as_ref().is_some_and(|s| s.flash.is_some()) {
-        return Err(Fallback("unauthorized with flash"));
-    }
     if !req.path.starts_with('/') || req.fullpath.contains(['\r', '\n']) {
         return Err(Fallback("unauthorized return_to"));
     }
@@ -319,6 +316,7 @@ pub(crate) async fn render_course_unauthorized(
     let mut sess = SessionHash::from_headers(key, headers, now);
     let return_to = format!("{}://{}{}", req.scheme, req.host, req.fullpath);
     sess.set_str("return_to", &return_to);
+    sess.delete("flash");
     let set_cookie = sess.to_set_cookie(key, now);
 
     let mut body_classes = Vec::with_capacity(2);
@@ -353,6 +351,7 @@ pub(crate) async fn render_course_unauthorized(
         res.headers_mut().remove(header::PRAGMA);
     }
     res.headers_mut().append(header::SET_COOKIE, set_cookie);
+    res.extensions_mut().insert(page::FlashSwept);
     Ok(res)
 }
 
