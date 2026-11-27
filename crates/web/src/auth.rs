@@ -51,6 +51,9 @@ pub struct Real {
 
 pub struct Request<'a> {
     pub api: bool,
+    /// `request.method` and `request.path`, for token scopes.
+    pub method: &'a str,
+    pub path: &'a str,
     pub authorization: Option<&'a str>,
     pub query: &'a str,
     pub params: Option<&'a crate::api::Params>,
@@ -96,7 +99,7 @@ pub async fn load_user(
 ) -> Result<Option<Login>, CtxError> {
     let pool = app.db.default_pool();
     let mut login = match req.access_token().filter(|_| req.api) {
-        Some(tok) => Some(token_login(app, pool, clock, root, &tok).await?),
+        Some(tok) => Some(token_login(app, pool, clock, root, &tok, req).await?),
         None => session_login(pool, clock, root, session, req.test_pseudonym).await?,
     };
     if login.as_ref().is_some_and(|l| l.user.unavailable()) {
@@ -118,6 +121,7 @@ async fn token_login(
     clock: &Clock,
     root: &Account,
     tok: &str,
+    req: &Request<'_>,
 ) -> Result<Login, CtxError> {
     let now = clock.now_naive();
     let hashes: Vec<String> = app
@@ -153,9 +157,6 @@ async fn token_login(
     if !authorized_for_account(pool, &key, root).await? {
         return Err(unauthorized("Invalid access token."));
     }
-    if key.require_scopes {
-        return Err(CtxError::Unsupported("scoped access tokens"));
-    }
 
     let user = match token.user_id {
         Some(id) => users::find(pool, id).await?,
@@ -185,6 +186,9 @@ async fn token_login(
     if pseudonym.is_none() {
         return Err(unauthorized("Invalid access token."));
     }
+    if key.require_scopes {
+        validate_scopes(&token, req)?;
+    }
     access_tokens::touch(pool, &token, now).await?;
     Ok(Login {
         user,
@@ -192,6 +196,88 @@ async fn token_login(
         source: Source::Token(token),
         real,
     })
+}
+
+/// `AuthenticationMethods#validate_scopes` for a key that requires scopes.
+/// A refusal raises `AccessTokenScopeError`, which Rails answers with a 401
+/// and an `ErrorReport` row, so it stays with Rails.
+fn validate_scopes(token: &AccessToken, req: &Request<'_>) -> Result<(), CtxError> {
+    // `graphql_type_authorized?` forbids every type but `Query`
+    if req.path == "/api/graphql" {
+        return Err(CtxError::Unsupported("scoped access tokens on graphql"));
+    }
+    if ["include", "includes", "include[]", "includes[]"].iter().any(|k| req.param(k).is_some())
+        || req.query.contains("include")
+    {
+        return Err(CtxError::Unsupported("scoped access tokens with includes"));
+    }
+    let method = if req.method.eq_ignore_ascii_case("HEAD") { "GET".to_string() } else { req.method.to_ascii_uppercase() };
+    let scopes = parse_scopes(token.scopes.as_deref()).ok_or(CtxError::Unsupported("scoped access token scopes yaml"))?;
+    let prefix = format!("url:{method}|");
+    let mut unmodeled = false;
+    for scope in scopes.iter().filter_map(|s| s.strip_prefix(prefix.as_str())) {
+        let path = scope.rsplit('|').next().unwrap_or_default();
+        match scope_matches(path, req.path) {
+            Some(true) => return Ok(()),
+            Some(false) => {}
+            None => unmodeled = true,
+        }
+    }
+    if req.path == "/login/oauth2/token" {
+        return Ok(());
+    }
+    Err(CtxError::Unsupported(if unmodeled { "scoped access token route pattern" } else { "insufficient scopes on access token" }))
+}
+
+/// A YAML array of plain strings, as `serialize :scopes, type: Array` writes it.
+fn parse_scopes(yaml: Option<&str>) -> Option<Vec<String>> {
+    let Some(yaml) = yaml else {
+        return Some(vec![]);
+    };
+    let mut lines = yaml.lines();
+    match lines.next()?.trim_end() {
+        "--- []" => return Some(vec![]),
+        "---" => {}
+        _ => return None,
+    }
+    lines
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            let v = l.strip_prefix("- ")?;
+            (!v.starts_with(['"', '\'', '&', '*', '!', '|', '>', '[', '{']) && !v.contains(" #")).then(|| v.to_string())
+        })
+        .collect()
+}
+
+/// `AccessToken#url_scopes_for_method`'s regexp for a route path with only
+/// literal and `:param` segments: `^path(?:\.[^/]+|)$`. `None` for optional
+/// groups, globs and file downloads, which the port doesn't model.
+fn scope_matches(pattern: &str, path: &str) -> Option<bool> {
+    if pattern.contains(['(', ')', '*', '.', '?', '+', '[', ']', '\\', '^', '$']) || pattern.contains("/download") {
+        return None;
+    }
+    let pat: Vec<&str> = pattern.split('/').collect();
+    let got: Vec<&str> = path.split('/').collect();
+    if pat.len() != got.len() {
+        return Some(false);
+    }
+    for (i, (p, g)) in pat.iter().zip(&got).enumerate() {
+        let last = i + 1 == pat.len();
+        if let Some(rest) = p.strip_prefix(':') {
+            if rest.contains(':') || g.is_empty() {
+                return if rest.contains(':') { None } else { Some(false) };
+            }
+        } else if p.contains(':') {
+            return None;
+        } else if p != g {
+            // the format suffix: `.json` and the like after the last segment
+            let with_format = last && g.strip_prefix(p).and_then(|r| r.strip_prefix('.')).is_some_and(|ext| !ext.is_empty());
+            if !with_format {
+                return Some(false);
+            }
+        }
+    }
+    Some(true)
 }
 
 /// `DeveloperKey#authorized_for_account?` for the domain root account. Rails
@@ -419,6 +505,8 @@ mod tests {
         let form = Params::from_query("").with_form(b"user_id=2&access_token=1~bodytok");
         let req = Request {
             api: true,
+            method: "GET",
+            path: "/api/v1/users/self",
             authorization: None,
             query: "",
             params: Some(&form),
@@ -435,6 +523,8 @@ mod tests {
         let both = Params::from_query("access_token=1~querytok").with_form(b"access_token=1~bodytok");
         let req_both = Request {
             api: true,
+            method: "GET",
+            path: "/api/v1/users/self",
             authorization: None,
             query: "access_token=1~querytok",
             params: Some(&both),
@@ -445,6 +535,8 @@ mod tests {
         let blank = Params::from_query("").with_form(b"access_token=%20");
         let req_blank = Request {
             api: true,
+            method: "GET",
+            path: "/api/v1/users/self",
             authorization: None,
             query: "",
             params: Some(&blank),
@@ -456,6 +548,8 @@ mod tests {
         let json_params = Params::from_query("").with_json(body.as_object().unwrap().clone());
         let req_json = Request {
             api: true,
+            method: "GET",
+            path: "/api/v1/users/self",
             authorization: None,
             query: "",
             params: Some(&json_params),
@@ -463,5 +557,21 @@ mod tests {
         };
         assert_eq!(req_json.access_token().as_deref(), Some("1~jsontok"));
         assert_eq!(req_json.param("as_user_id").as_deref(), Some("42"));
+    }
+
+    #[test]
+    fn scope_patterns_match_like_url_scopes_for_method() {
+        assert_eq!(scope_matches("/api/v1/courses/:course_id/quizzes", "/api/v1/courses/5/quizzes"), Some(true));
+        assert_eq!(scope_matches("/api/v1/courses/:course_id/quizzes", "/api/v1/courses/5/quizzes.json"), Some(true));
+        assert_eq!(scope_matches("/api/v1/courses/:course_id/quizzes", "/api/v1/courses/5/quizzes/1"), Some(false));
+        assert_eq!(scope_matches("/api/v1/courses/:id", "/api/v1/courses/"), Some(false));
+        assert_eq!(scope_matches("/api/v1/files/:id/download", "/api/v1/files/1/download"), None);
+        assert_eq!(scope_matches("/api/v1/courses(/:id)", "/api/v1/courses"), None);
+        assert_eq!(
+            parse_scopes(Some("---\n- url:GET|/api/v1/courses\n- url:POST|/api/v1/courses/:course_id/quizzes\n")),
+            Some(vec!["url:GET|/api/v1/courses".to_string(), "url:POST|/api/v1/courses/:course_id/quizzes".to_string()])
+        );
+        assert_eq!(parse_scopes(Some("--- []\n")), Some(vec![]));
+        assert_eq!(parse_scopes(Some("---\n- \"x\"\n")), None);
     }
 }

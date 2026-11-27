@@ -11,6 +11,8 @@ pub struct AccessToken {
     pub expires_at: Option<NaiveDateTime>,
     pub permanent_expires_at: Option<NaiveDateTime>,
     pub last_used_at: Option<NaiveDateTime>,
+    /// `serialize :scopes, type: Array` (YAML).
+    pub scopes: Option<String>,
 }
 
 /// `AccessToken.authenticate(..., load_pseudonym_from_access_token: true)`:
@@ -21,7 +23,7 @@ pub async fn find_by_crypted(
 ) -> Result<Option<AccessToken>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, developer_key_id, user_id, real_user_id, workflow_state, expires_at,
-                permanent_expires_at, last_used_at
+                permanent_expires_at, last_used_at, scopes
          FROM public.access_tokens WHERE crypted_token = ANY($1)
          ORDER BY workflow_state = 'active' DESC, workflow_state LIMIT 1",
     )

@@ -229,6 +229,8 @@ impl Ctx {
 
         let request = auth::Request {
             api,
+            method: parts.method.as_str(),
+            path: parts.uri.path(),
             authorization: parts
                 .headers
                 .get(header::AUTHORIZATION)
