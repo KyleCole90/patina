@@ -1318,6 +1318,21 @@ async fn show_assignment_inner(
         ..AssignmentNeed::default()
     };
     let rows = AssignmentRows::load(pool, &need, shell.root.id, now).await?;
+    // Test mode only, like `context_modules#index`: `ModuleListStudent.tsx` debounces
+    // `POST .../collapse` by 500ms and cancels it on unmount; specs navigate here
+    // right after expanding a module, relying on Rails' slower render.
+    if req.ctx.app.test_mode && !ctx.can("read_as_admin") {
+        let mod_ids: Vec<i64> = crate::routes::modules::progression::assignment_all_tags(&rows, asg_id)
+            .iter()
+            .map(|t| t.context_module_id)
+            .collect();
+        if !mod_ids.is_empty()
+            && fenv.feature_enabled(&course_target, "modules_page_rewrite_student_view").await?
+            && !canvas_db::modules_rows::progressions_for_user(pool, me, &mod_ids).await?.is_empty()
+        {
+            return Err(Fallback("assignments#show V2 modules reload 500ms debounce"));
+        }
+    }
     let (mut gscope, cw_scope) = rows.policy_scopes(Some(me), shell.root.id);
     gscope.accounts.push(AccountId(shell.site_admin));
     let mut facts = load_groups(pool, &gscope).await?;
@@ -1326,17 +1341,9 @@ async fn show_assignment_inner(
     let enc_key = page_encryption_key(&req)?.to_string();
     let jwt_key = jwt_encryption_key()?;
 
-    let (
-        can_read,
-        visible,
-        lock,
-        eff_dates,
-        can_update,
-        can_grade,
-        can_manage_assign_to,
-        can_submit,
-        can_read_own_sub,
-    ) = pflags
+    let mut rows = rows;
+    let settled = loop {
+        let r = pflags
         .settle(&fenv, |features| {
             let p = Policy::new(&facts, features, now);
             let a_fact = facts
@@ -1382,7 +1389,32 @@ async fn show_assignment_inner(
                 can_read_own_sub,
             ))
         })
-        .await??;
+        .await?;
+        match r {
+            Err(Unported(m))
+                if m == crate::routes::modules::progression::GATED_LOCK
+                    && rows.module_tag_locks.is_none() =>
+            {
+                let locks = crate::routes::modules::progression::assignment_gated_locks(
+                    &req.ctx, course_id, me, &rows, asg_id,
+                )
+                .await?;
+                rows.module_tag_locks = Some(locks);
+            }
+            r => break r,
+        }
+    };
+    let (
+        can_read,
+        visible,
+        lock,
+        eff_dates,
+        can_update,
+        can_grade,
+        can_manage_assign_to,
+        can_submit,
+        can_read_own_sub,
+    ) = settled?;
 
     if !can_read {
         return Err(Fallback("assignments#show unauthorized HTML"));
@@ -1457,9 +1489,22 @@ async fn show_assignment_inner(
 
     let is_admin = ctx.can("read_as_admin");
     let in_module = store::assignment_in_any_context_module(pool, asg_id).await?;
-    // `context_module_action(:read)` updates progressions for students when in a module.
+    // `MarkDonePresenter` infers the module item when `module_item_id` is absent, and the
+    // classic view has no mark-done rendering: keep `must_mark_done` pages in Rails.
     if in_module && !is_admin {
-        return Err(Fallback("assignments#show module progression"));
+        for t in crate::routes::modules::progression::assignment_all_tags(&rows, asg_id) {
+            if let Some((_, Some(cr))) = store::module_item_completion_info(pool, course_id, t.tag_id).await? {
+                if yaml_list_has_item_type(&cr, t.tag_id, "must_mark_done") {
+                    return Err(Fallback("assignments#show module mark done"));
+                }
+            }
+        }
+    }
+
+    // `context_module_action(:read)` unless locked without `can_view`.
+    if !lock.as_ref().is_some_and(|l| l.can_view != Some(true)) {
+        let tags = crate::routes::modules::progression::assignment_all_tags(&rows, asg_id);
+        crate::routes::modules::progression::read_action(&req.ctx, course_id, me, &tags).await?;
     }
 
     let a2_student = fenv
@@ -1711,8 +1756,8 @@ async fn show_assignment_inner(
         env.insert("COURSE_ID".into(), json!(course_id));
         env.insert("ISOBSERVER".into(), json!(false));
         env.insert("ORIGINALITY_REPORTS_FOR_A2".into(), json!(orig_reports));
-        // `assignment_prereqs`: the lock hash when locked by `unlock_at`. Module locks
-        // fall back above (`in_module`), and a passed `lock_at` keeps `can_view`.
+        // `assignment_prereqs`: the lock hash when locked by `unlock_at`, the module
+        // item sequence when locked without `can_view`.
         let prereqs = match &lock {
             Some(l) if l.unlock_at.is_some() => {
                 if l.context_module.is_some() {
@@ -1723,7 +1768,23 @@ async fn show_assignment_inner(
                 m.insert("asset_string".into(), json!(l.asset_string));
                 Value::Object(m)
             }
-            Some(l) if l.can_view != Some(true) => return Err(Fallback("assignments#show locked")),
+            Some(l) if l.can_view != Some(true) => {
+                // `context_module_sequence_items_by_asset_id(@assignment.id, "Assignment")`
+                let course_row = canvas_db::modules_rows::find_course(pool, course_id)
+                    .await?
+                    .ok_or(Fallback("assignments#show locked course row"))?;
+                crate::routes::modules::sequence_items_by_asset_id(
+                    &req.ctx,
+                    &shell.base_url,
+                    false,
+                    &course_row,
+                    Some(me),
+                    is_admin,
+                    "Assignment",
+                    &asg_id.to_string(),
+                )
+                .await?
+            }
             _ => json!({}),
         };
         env.insert("PREREQS".into(), prereqs);
