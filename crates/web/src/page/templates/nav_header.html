@@ -132,6 +132,18 @@
           </div>
         </a>
       </li>
+{%- if page_views_enabled %}
+      <li class="menu-item ic-app-header__menu-list-item"{% if active.history %} ic-app-header__menu-list-item--active{% endif %}>
+        <a id="global_nav_history_link" role="button" href="#" class="ic-app-header__menu-list-link">
+          <div class="menu-item-icon-container" aria-hidden="true">
+            {{ svg.history }}
+          </div>
+          <div class="menu-item__text">
+            History
+          </div>
+        </a>
+      </li>
+{%- endif %}
 
       <li class="ic-app-header__menu-list-item">
         <a id="global_nav_help_link" role="button" class="ic-app-header__menu-list-link" data-track-category="help system" data-track-label="help button" href="#">

@@ -167,6 +167,9 @@
     </div>
 {%- endif %}
     <div style="display:none;"><!-- Everything inside of this should always stay hidden -->
+{%- if page_view_id %}
+        <div id="page_view_id">{{ page_view_id }}</div>
+{%- endif %}
     </div>
   <div id='aria_alerts' class='hide-text affix' role="alert" aria-live="assertive"></div>
   <div id='StudentTray__Container'></div>

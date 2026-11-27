@@ -84,6 +84,8 @@ pub struct Inputs<'a> {
     /// `Setting.get("rce_auto_save_max_age_ms", 1.day in ms)`.
     pub rce_auto_save_max_age_ms: i64,
     pub context: Option<&'a ContextEnv>,
+    /// `page_view_path(@page_view.id, page_view_token: @page_view.token)`.
+    pub page_view_update_url: Option<&'a str>,
 }
 
 pub fn base(i: &Inputs) -> Result<Map<String, Value>, &'static str> {
@@ -203,6 +205,9 @@ pub fn base(i: &Inputs) -> Result<Map<String, Value>, &'static str> {
     let course = cx.and_then(|c| c.course.as_ref());
     if let Some(c) = course {
         put("current_user_is_admin", json!(c.is_admin));
+    }
+    if let Some(url) = i.page_view_update_url {
+        put("page_view_update_url", json!(url));
     }
     put("context_asset_string", cx.map_or(Value::Null, |c| json!(c.asset_string)));
     if let Some(c) = course {

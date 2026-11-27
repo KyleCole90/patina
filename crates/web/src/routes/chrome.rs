@@ -56,18 +56,13 @@ pub fn routes() -> Router<AppState> {
 
 type Outcome = Result<Response, Fallback>;
 
-/// `ApplicationController`'s `require_user` (a user and a pseudonym), after
-/// `set_page_view`, which the port doesn't write.
+/// `ApplicationController`'s `require_user` (a user and a pseudonym).
 async fn require_user(call: &Call) -> Result<Result<&Login, ApiError>, Fallback> {
     let Some(login) = &call.ctx.login else {
         return Ok(Err(ApiError::Unauthenticated));
     };
     if login.pseudonym.is_none() {
         return Err(Fallback("require_user without a pseudonym"));
-    }
-    let pool = call.ctx.app.db.default_pool();
-    if canvas_db::settings::get(pool, "enable_page_views").await?.is_some_and(|v| v != "false") {
-        return Err(Fallback("page views"));
     }
     Ok(Ok(login))
 }

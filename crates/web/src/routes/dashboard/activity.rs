@@ -1790,10 +1790,11 @@ async fn history_index_action(call: Call, raw_uid: String) -> Outcome {
         Err(res) => return Ok(res),
     };
     let pool = call.ctx.app.db.default_pool();
-    // If PV4 plugin is enabled in settings, fallback to Rails.
-    if canvas_db::settings::get(pool, "pv4_base_url")
-        .await?
-        .is_some_and(|v| !v.trim().is_empty())
+    // If PV4/unsupported page views mode is enabled, fallback to Rails.
+    if canvas_db::page_views::mode(pool).await? == canvas_db::page_views::PageViewMode::Unsupported
+        || canvas_db::settings::get(pool, "pv4_base_url")
+            .await?
+            .is_some_and(|v| !v.trim().is_empty())
     {
         return Err(Fallback("pv4 page views service"));
     }

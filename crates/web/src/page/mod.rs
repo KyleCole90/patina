@@ -231,3 +231,4 @@ fn before_actions(ctx: &Ctx, parts: &Parts) -> Result<(), Fallback> {
 }
 
 pub use layout::render;
+pub(crate) use layout::uuid_v4;
