@@ -18,6 +18,7 @@ pub mod quizzes_api;
 mod show_page;
 mod stats_reports_api;
 mod submissions_api;
+mod submit;
 mod take_page;
 mod web_mutations;
 
@@ -383,6 +384,10 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/courses/{course_id}/quizzes/{id}/submission_versions",
             ported(get(show_page::submission_versions)),
+        )
+        .route(
+            "/courses/{course_id}/quizzes/{quiz_id}/submissions",
+            ported(post(submit::create_web)),
         )
         .route(
             "/courses/{course_id}/quizzes/{quiz_id}/submissions/backup",

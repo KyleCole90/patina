@@ -2115,3 +2115,48 @@ pub async fn load_quiz_submission_for_attempt(
         .into_iter()
         .find(|(_, qs)| qs.attempt == Some(attempt)))
 }
+
+/// `session[:quiz_access_code][quiz.id]` (an Integer-keyed Hash in the Rails session).
+pub fn session_access_code(
+    sess: &crate::routes::auth::session_cookie::SessionHash,
+    quiz_id: i64,
+) -> Option<String> {
+    use crate::routes::auth::session_cookie::SessionVal;
+    let Some(SessionVal::Hash(entries, _)) = sess.get("quiz_access_code") else {
+        return None;
+    };
+    entries
+        .iter()
+        .find(|(k, _)| k.as_i64() == Some(quiz_id))
+        .and_then(|(_, v)| v.as_str())
+}
+
+/// `QuizEligibility#store_session_access_code`.
+pub fn store_session_access_code(
+    sess: &mut crate::routes::auth::session_cookie::SessionHash,
+    quiz_id: i64,
+    code: &str,
+) {
+    use crate::routes::auth::session_cookie::SessionVal;
+    let mut entries = match sess.get("quiz_access_code") {
+        Some(SessionVal::Hash(e, _)) => e.clone(),
+        _ => Vec::new(),
+    };
+    entries.retain(|(k, _)| k.as_i64() != Some(quiz_id));
+    entries.push((SessionVal::Int(quiz_id), SessionVal::str_utf8(code)));
+    sess.set("quiz_access_code", SessionVal::Hash(entries, None));
+}
+
+/// `QuizSubmissionsController#delete_session_access_key!`.
+pub fn delete_session_access_code(
+    sess: &mut crate::routes::auth::session_cookie::SessionHash,
+    quiz_id: i64,
+) {
+    use crate::routes::auth::session_cookie::SessionVal;
+    if let Some(SessionVal::Hash(e, d)) = sess.get("quiz_access_code") {
+        let mut e = e.clone();
+        let d = d.clone();
+        e.retain(|(k, _)| k.as_i64() != Some(quiz_id));
+        sess.set("quiz_access_code", SessionVal::Hash(e, d));
+    }
+}

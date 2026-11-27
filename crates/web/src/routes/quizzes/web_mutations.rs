@@ -28,7 +28,7 @@ use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback};
 use crate::redirect;
 
-fn parse_raw_incoming_map(
+pub(super) fn parse_raw_incoming_map(
     query: Option<&str>,
     content_type: Option<&str>,
     body: &[u8],

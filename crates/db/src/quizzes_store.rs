@@ -4115,6 +4115,8 @@ pub async fn update_quiz_submission_extension(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// The `UPDATE` `SubmissionGrader#grade_submission`'s save issues (changed
+/// attributes only; `mark_completed` already set `has_seen_results`).
 pub async fn complete_quiz_submission_row(
     pool: &PgPool,
     qs_id: i64,
@@ -4129,11 +4131,9 @@ pub async fn complete_quiz_submission_row(
 ) -> Result<QuizSubmissionRow, sqlx::Error> {
     let sql = format!(
         "UPDATE public.quiz_submissions \
-         SET submission_id = COALESCE($2, submission_id), \
-             score = $3, kept_score = $4, submission_data = $5, workflow_state = $6, \
-             finished_at = $7, quiz_points_possible = $8, manually_scored = false, \
-             has_seen_results = false, score_before_regrade = NULL, \
-             manually_unlocked = NULL, question_references_fixed = COALESCE(question_references_fixed, true), \
+         SET submission_id = $2, score = $3, kept_score = $4, submission_data = $5, \
+             workflow_state = $6, finished_at = $7, quiz_points_possible = $8, \
+             manually_scored = false, score_before_regrade = NULL, manually_unlocked = NULL, \
              updated_at = $9 \
          WHERE id = $1 \
          RETURNING {QS_COLS}"
@@ -4150,6 +4150,182 @@ pub async fn complete_quiz_submission_row(
         .bind(now)
         .fetch_one(pool)
         .await
+}
+
+/// `QuizSubmission#mark_completed` (`update_all`, no callbacks).
+pub async fn mark_quiz_submission_completed(pool: &PgPool, qs_id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.quiz_submissions SET workflow_state = 'complete', has_seen_results = false \
+         WHERE id = $1",
+    )
+    .bind(qs_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Whether the quiz or its assignment is a module item (`Quiz#context_module_action`
+/// would touch progressions).
+pub async fn quiz_in_any_module(
+    pool: &PgPool,
+    quiz_id: i64,
+    assignment_id: Option<i64>,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.content_tags \
+           WHERE tag_type = 'context_module' AND workflow_state <> 'deleted' \
+             AND ((content_type IN ('Quizzes::Quiz', 'Quiz') AND content_id = $1) \
+               OR (content_type = 'Assignment' AND content_id = $2)))",
+    )
+    .bind(quiz_id)
+    .bind(assignment_id.unwrap_or(0))
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn quiz_has_regrades(pool: &PgPool, quiz_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM public.quiz_regrades WHERE quiz_id = $1)")
+        .bind(quiz_id)
+        .fetch_one(pool)
+        .await
+}
+
+/// Whether any bank behind the submission's questions is aligned to an outcome
+/// (`SubmissionGrader#track_outcomes` would queue outcome results).
+pub async fn quiz_submission_questions_aligned(
+    pool: &PgPool,
+    qs_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.content_tags ct \
+           JOIN public.assessment_questions aq ON aq.assessment_question_bank_id = ct.content_id \
+           JOIN public.quiz_questions qq ON qq.assessment_question_id = aq.id \
+           JOIN public.quiz_submissions qs ON qs.quiz_id = qq.quiz_id \
+          WHERE qs.id = $1 AND ct.content_type = 'AssessmentQuestionBank' \
+            AND ct.tag_type = 'learning_outcome' AND ct.workflow_state <> 'deleted')",
+    )
+    .bind(qs_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// `Quiz#for_assignment?` (the assignment's `submission_types == "online_quiz"`).
+pub async fn assignment_is_online_quiz(pool: &PgPool, assignment_id: i64) -> Result<bool, sqlx::Error> {
+    let st: Option<Option<String>> =
+        sqlx::query_scalar("SELECT submission_types FROM public.assignments WHERE id = $1")
+            .bind(assignment_id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(st.flatten().as_deref() == Some("online_quiz"))
+}
+
+pub async fn submission_workflow_state(
+    pool: &PgPool,
+    assignment_id: i64,
+    user_id: i64,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT workflow_state FROM public.submissions WHERE assignment_id = $1 AND user_id = $2",
+    )
+    .bind(assignment_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `question_answered` events an extractor compares against, newest first.
+pub async fn question_answered_events(
+    pool: &PgPool,
+    qs_id: i64,
+    attempt: i32,
+    started_at: NaiveDateTime,
+    created_at: NaiveDateTime,
+) -> Result<Vec<Option<String>>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT event_data FROM public.quiz_submission_events \
+         WHERE created_at >= $3 AND created_at <= $4 AND quiz_submission_id = $1 \
+           AND attempt = $2 AND event_type = 'question_answered' \
+         ORDER BY created_at DESC",
+    )
+    .bind(qs_id)
+    .bind(attempt)
+    .bind(started_at)
+    .bind(created_at)
+    .fetch_all(pool)
+    .await
+}
+
+/// `PlannerHelper.complete_planner_override_for_quiz_submission`.
+pub async fn complete_quiz_planner_override(
+    pool: &PgPool,
+    quiz_id: i64,
+    user_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO public.planner_overrides \
+           (plannable_type, plannable_id, user_id, workflow_state, marked_complete, created_at, updated_at) \
+         VALUES ('Quizzes::Quiz', $1, $2, 'active', true, $3, $3) \
+         ON CONFLICT (plannable_type, plannable_id, user_id) DO UPDATE \
+           SET marked_complete = true, \
+               updated_at = CASE WHEN planner_overrides.marked_complete THEN planner_overrides.updated_at ELSE $3 END",
+    )
+    .bind(quiz_id)
+    .bind(user_id)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// `PlannerHelper.complete_planner_override_for_submission` for an
+/// `online_quiz` submission: the quiz's override, else the assignment's.
+pub async fn complete_existing_planner_override(
+    pool: &PgPool,
+    quiz_id: i64,
+    assignment_id: i64,
+    user_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let id: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM public.planner_overrides WHERE user_id = $3 AND \
+           ((plannable_type = 'Quizzes::Quiz' AND plannable_id = $1) \
+            OR (plannable_type = 'Assignment' AND plannable_id = $2)) \
+         ORDER BY (plannable_type = 'Quizzes::Quiz') DESC LIMIT 1",
+    )
+    .bind(quiz_id)
+    .bind(assignment_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?;
+    if let Some(id) = id {
+        sqlx::query(
+            "UPDATE public.planner_overrides SET marked_complete = true, updated_at = $2 \
+             WHERE id = $1 AND NOT marked_complete",
+        )
+        .bind(id)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}
+
+/// `QuizSubmission#delete_ignores`.
+pub async fn delete_quiz_submitting_ignores(
+    pool: &PgPool,
+    quiz_id: i64,
+    user_id: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "DELETE FROM public.ignores WHERE asset_type = 'Quizzes::Quiz' AND asset_id = $1 \
+           AND user_id = $2 AND purpose = 'submitting'",
+    )
+    .bind(quiz_id)
+    .bind(user_id)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 pub async fn insert_quiz_submission_version(
@@ -4178,4 +4354,22 @@ pub async fn insert_quiz_submission_version(
     .execute(pool)
     .await?;
     Ok(())
+}
+
+/// Whether `Time.zone` for a request is UTC: the user's `time_zone`, else the
+/// domain root account's `default_time_zone`.
+pub async fn request_time_zone_is_utc(
+    pool: &PgPool,
+    user_id: Option<i64>,
+    root_account_id: i64,
+) -> Result<bool, sqlx::Error> {
+    let tz: Option<String> = sqlx::query_scalar(
+        "SELECT COALESCE((SELECT NULLIF(time_zone, '') FROM public.users WHERE id = $1), \
+                         (SELECT NULLIF(default_time_zone, '') FROM public.accounts WHERE id = $2))",
+    )
+    .bind(user_id.unwrap_or(0))
+    .bind(root_account_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(matches!(tz.as_deref(), None | Some("UTC" | "Etc/UTC")))
 }

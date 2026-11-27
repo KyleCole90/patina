@@ -620,12 +620,13 @@ pub fn score_question(
                 None => String::new(),
                 Some(v) => value_to_ruby_str(v),
             };
-            // Plain text without HTML tags or entities passes through `Sanitize.clean`
-            // unchanged; complex HTML falls back so Rails' CanvasSanitize handles it.
-            if raw.contains('<') || raw.contains('>') || raw.contains('&') {
-                return Err(GradeError::NeedsHtmlSanitize);
-            }
-            details.insert("text".into(), Value::String(raw));
+            // `Sanitize.clean(answer, CanvasSanitize::SANITIZE)`
+            let clean = if raw.contains('<') || raw.contains('>') || raw.contains('&') {
+                canvas_a11y::sanitize::clean_canvas(&raw).map_err(|_| GradeError::NeedsHtmlSanitize)?
+            } else {
+                raw
+            };
+            details.insert("text".into(), Value::String(clean));
             correct_parts_opt = None;
         }
         "file_upload_question" => {
