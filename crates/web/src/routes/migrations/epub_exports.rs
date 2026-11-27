@@ -36,6 +36,7 @@ use crate::routes::ported;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
+        .route("/epub_exports", ported(get(index_html)))
         .route("/api/v1/epub_exports", ported(get(index)))
         .route("/api/v1/epub_exports.json", ported(get(index)))
         .route("/api/v1/courses/{course_id}/epub_exports", ported(post(create)))
@@ -418,4 +419,54 @@ async fn show_action(call: Call, course_id_raw: String, id_raw: String) -> Outco
         "name": course.name,
         "epub_export": ej,
     })))
+}
+
+/// `GET /epub_exports` (`epub_exports#index`, HTML): a static page the
+/// `epub_exports` bundle fills from the JSON API.
+async fn index_html(State(app): State<AppState>, req: Request) -> Response {
+    crate::page::serve(app, req, index_html_page).await
+}
+
+async fn index_html_page(req: crate::page::Req) -> Result<Response, Fallback> {
+    use crate::page::{Crumb, Page, Shell};
+    let shell = Shell::load(&req).await?;
+    let pool = req.ctx.app.db.default_pool();
+    let fenv = canvas_flags::Env {
+        pool,
+        registry: &req.ctx.app.flags,
+        site_admin_id: Some(shell.site_admin),
+        domain_root_account_id: Some(shell.root.id),
+        local: req.ctx.app.test_mode,
+    };
+    let root = canvas_flags::Target::load(&fenv, ContextRef::Account(shell.root.id))
+        .await
+        .map_err(|_| Fallback("epub_exports root flag target"))?
+        .ok_or(Fallback("epub_exports root flag target"))?;
+    let allowed = fenv
+        .feature_allowed(&root, "epub_export")
+        .await
+        .map_err(|_| Fallback("epub_exports flag"))?;
+    if !allowed || shell.root_settings.truthy("enable_offline_web_export") {
+        return Err(Fallback("epub_exports feature off 404 page"));
+    }
+    let body = concat!(
+        "\n<div>\n  <h1>Download Course Content</h1>\n  <p>\n  ",
+        "Downloading course content allows access to content while offline. ",
+        "Content may include files, pages, assignments, discussion topics or ",
+        "quizzes. Click \"Generate ePub\" for each course and open with any ",
+        "eReader software to view.\n  </p>\n\n",
+        "  <div class=\"item-group-container\">\n    <div class=\"item-group-condensed\">\n",
+        "      <div class=\"ig-header\">\n        <h2 class=\"ig-header-title\">\n",
+        "          Current Courses\n        </h2>\n      </div>\n\n",
+        "      <div class=\"course-epub-exports-app\"></div>\n    </div>\n  </div>\n</div>\n",
+    );
+    let page = Page {
+        title: Some("Download Course Content".into()),
+        css_bundles: vec!["epub_exports"],
+        js_bundles: vec!["epub_exports"],
+        crumbs: vec![Crumb::text("Download Course Content")],
+        content: body.into(),
+        ..Page::default()
+    };
+    crate::page::render(&req, &shell, page).await
 }
