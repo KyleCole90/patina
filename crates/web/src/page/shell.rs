@@ -173,6 +173,25 @@ impl Shell {
     /// Like [`Shell::load`] but also for K-5 users; the page must render
     /// what `k5_user?` changes.
     pub async fn load_k5(req: &Req) -> Result<Shell, Fallback> {
+        Self::load_inner(req, false, None, None).await
+    }
+
+    /// Like [`Shell::load_k5`] for pages that handle observers with
+    /// `UserObservationLink`s (`GET /` and K-5 subject `GET /courses/:id`).
+    pub async fn load_k5_observed(
+        req: &Req,
+        course_id: Option<i64>,
+        cookie_hdr: Option<&str>,
+    ) -> Result<Shell, Fallback> {
+        Self::load_inner(req, true, course_id, cookie_hdr).await
+    }
+
+    async fn load_inner(
+        req: &Req,
+        allow_observer_links: bool,
+        observed_course_id: Option<i64>,
+        cookie_hdr: Option<&str>,
+    ) -> Result<Shell, Fallback> {
         let ctx = &req.ctx;
         let login = ctx.login.as_ref().ok_or(Fallback("page without a login"))?;
         if login.real.is_some() {
@@ -294,7 +313,7 @@ impl Shell {
             },
         )
         .await?;
-        if facts.observation_links.iter().any(|&(o, _)| o == UserId(me)) {
+        if !allow_observer_links && facts.observation_links.iter().any(|&(o, _)| o == UserId(me)) {
             return Err(Fallback("observer links"));
         }
 
@@ -437,10 +456,25 @@ impl Shell {
             k5_classic_font: false,
             k5_disabled_user: false,
         };
-        if k5_association {
-            let (k5, classic) = shell.k5_state(pool).await?;
-            let roles = shell.roles();
-            let can_disable = roles.iter().any(|r| ["admin", "teacher"].contains(r));
+        let roles = shell.roles();
+        let selected_observed_id = if allow_observer_links && roles.contains(&"observer") {
+            shell
+                .selected_observed_user_id(pool, observed_course_id, cookie_hdr)
+                .await?
+        } else {
+            None
+        };
+        let currently_observing = selected_observed_id.is_some_and(|oid| oid != me);
+        if k5_association || currently_observing {
+            let (k5, classic) = if currently_observing {
+                shell
+                    .k5_state_observed(pool, selected_observed_id.unwrap())
+                    .await?
+            } else {
+                shell.k5_state(pool).await?
+            };
+            let can_disable =
+                !currently_observing && roles.iter().any(|r| ["admin", "teacher"].contains(r));
             if can_disable && shell.prefs.truthy("elementary_dashboard_disabled") {
                 shell.k5_disabled_user = k5;
             } else {
@@ -450,10 +484,9 @@ impl Shell {
         Ok(shell)
     }
 
-    /// `K5::UserService#k5_user?(check_disabled: false)` and
-    /// `#use_classic_font?` for a user who observes no one (`observer links`
-    /// fell back above).
-    async fn k5_state(&self, pool: &canvas_db::PgPool) -> Result<(bool, bool), Fallback> {
+    async fn load_k5_account_lists(
+        pool: &canvas_db::PgPool,
+    ) -> Result<(Vec<i64>, Vec<i64>), Fallback> {
         let mut k5 = Vec::new();
         let mut classic = Vec::new();
         for raw in canvas_db::dashboard_rows::k5_root_account_settings(pool).await? {
@@ -467,6 +500,13 @@ impl Shell {
                 }
             }
         }
+        Ok((k5, classic))
+    }
+
+    /// `K5::UserService#k5_user?(check_disabled: false)` and
+    /// `#use_classic_font?` when not observing another student.
+    async fn k5_state(&self, pool: &canvas_db::PgPool) -> Result<(bool, bool), Fallback> {
+        let (k5, classic) = Self::load_k5_account_lists(pool).await?;
         if k5.is_empty() {
             return Ok((false, false));
         }
@@ -474,6 +514,78 @@ impl Shell {
         let k5_user = assoc.iter().any(|a| k5.contains(a));
         let classic = k5_user && assoc.iter().any(|a| classic.contains(a) && k5.contains(a));
         Ok((k5_user, classic))
+    }
+
+    /// `K5::UserService` when `currently_observing?` is true.
+    async fn k5_state_observed(
+        &self,
+        pool: &canvas_db::PgPool,
+        observed_uid: i64,
+    ) -> Result<(bool, bool), Fallback> {
+        let (k5, classic) = Self::load_k5_account_lists(pool).await?;
+        if k5.is_empty() {
+            return Ok((false, false));
+        }
+        let assoc = match canvas_db::dashboard_rows::observer_k5_course_account_ids(
+            pool,
+            self.user.id,
+            observed_uid,
+        )
+        .await?
+        {
+            Some(ids) => ids,
+            None => {
+                canvas_db::dashboard_rows::user_k5_associated_account_ids(pool, observed_uid).await?
+            }
+        };
+        let k5_user = assoc.iter().any(|a| k5.contains(a));
+        let classic = k5_user && assoc.iter().any(|a| classic.contains(a) && k5.contains(a));
+        Ok((k5_user, classic))
+    }
+
+    async fn selected_observed_user_id(
+        &self,
+        pool: &canvas_db::PgPool,
+        course_id: Option<i64>,
+        cookie_hdr: Option<&str>,
+    ) -> Result<Option<i64>, Fallback> {
+        let me = self.user.id;
+        let (has_own, mut obs_rows) = match course_id {
+            Some(cid) => canvas_db::k5_rows::observed_users_for_course(pool, me, cid).await?,
+            None => canvas_db::dashboard_rows::observer_k5_users(pool, me).await?,
+        };
+        if obs_rows.len() > 1 {
+            let mut keyed = Vec::with_capacity(obs_rows.len());
+            for (uid, sname) in obs_rows.drain(..) {
+                let raw = sname.as_deref().unwrap_or("");
+                if !raw.is_ascii() {
+                    return Err(Fallback("non-ASCII observed user sort"));
+                }
+                keyed.push((raw.to_ascii_lowercase(), uid, sname));
+            }
+            keyed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            obs_rows = keyed.into_iter().map(|(_, uid, sname)| (uid, sname)).collect();
+        }
+        let mut uids: Vec<i64> = Vec::with_capacity(obs_rows.len() + usize::from(has_own));
+        if has_own {
+            uids.push(me);
+        }
+        for (uid, _) in &obs_rows {
+            if !uids.contains(uid) {
+                uids.push(*uid);
+            }
+        }
+        let cookie_name = format!("k5_observed_user_for_{me}");
+        let cookie_val = cookie_hdr.and_then(|hdr| {
+            hdr.split(';').find_map(|part| {
+                let (k, v) = part.trim().split_once('=')?;
+                (k.trim() == cookie_name).then_some(v.trim())
+            })
+        });
+        Ok(cookie_val
+            .and_then(|v| v.parse::<i64>().ok())
+            .filter(|id| uids.contains(id))
+            .or_else(|| uids.first().copied()))
     }
 
     pub fn flag(&self, owner: Owner, name: &str) -> bool {
