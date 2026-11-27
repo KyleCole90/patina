@@ -319,6 +319,10 @@ pub const SUPPORTED_TOOL_PLACEMENTS: &[&str] = &[
     "post_grades",
     "module_index_menu",
     "module_group_menu",
+    "module_menu",
+    "module_menu_modal",
+    "module_index_menu_modal",
+    "submission_type_selection",
     "migration_selection",
 ];
 
@@ -450,6 +454,28 @@ pub async fn external_tools_display_hashes(
                 "external_url".into(),
                 tool.url.as_deref().map_or(Value::Null, |u| Value::String(u.to_string())),
             );
+        }
+        if placement == "submission_type_selection" {
+            if let Some(p) = placement_hash(&s, placement) {
+                if let Some(desc) = hash_lookup(p, "description") {
+                    let v = yaml_to_json(desc);
+                    if !matches!(&v, Value::Null) && !matches!(&v, Value::String(st) if st.trim().is_empty()) {
+                        h.insert("description".into(), v);
+                    }
+                }
+                if let Some(req_sel) = hash_lookup(p, "require_resource_selection") {
+                    let v = yaml_to_json(req_sel);
+                    if !v.is_null() {
+                        h.insert("require_resource_selection".into(), v);
+                    }
+                }
+            }
+        }
+        if let Some(launch_method) = ext_setting_yaml(&s, placement, "launch_method") {
+            let v = yaml_to_json(launch_method);
+            if !matches!(&v, Value::Null | Value::Bool(false)) {
+                h.insert("launch_method".into(), v);
+            }
         }
         out.push(Value::Object(h));
     }

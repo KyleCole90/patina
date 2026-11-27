@@ -946,7 +946,7 @@ mod tests {
         assert!(tools_supported(&[mk(None, &["quiz_index_menu", "discussion_topic_index_menu"])]));
         assert!(!tools_supported(&[mk(Some("chat"), &[])]));
         assert!(!tools_supported(&[mk(None, &["global_navigation"])]));
-        assert!(!tools_supported(&[mk(None, &["module_menu"])]));
+        assert!(tools_supported(&[mk(None, &["module_menu", "module_menu_modal", "module_index_menu_modal", "submission_type_selection"])]));
         assert!(!tools_supported(&[mk(None, &["file_menu"])]));
     }
 }
