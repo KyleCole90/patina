@@ -9,6 +9,7 @@
 mod content_exports;
 mod content_imports;
 mod content_migrations;
+mod content_shares;
 mod epub_exports;
 mod import_page;
 mod master_courses;
@@ -59,6 +60,7 @@ pub fn routes() -> Router<AppState> {
         .merge(content_exports::routes())
         .merge(master_courses::routes())
         .merge(epub_exports::routes())
+        .merge(content_shares::routes())
         .merge(import_page::routes())
 }
 

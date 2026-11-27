@@ -168,7 +168,7 @@ async fn web_course_destroy(State(app): State<AppState>, Path((cid, id)): Path<(
 // ContentExport serializer
 // ---------------------------------------------------------------------------
 
-async fn serialize_content_exports(
+pub(super) async fn serialize_content_exports(
     call: &Call,
     exports: &[ContentExportRow],
     includes: &[&str],

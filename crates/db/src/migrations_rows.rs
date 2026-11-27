@@ -4649,3 +4649,90 @@ pub async fn course_active_folders_by_name(
     .fetch_all(pool)
     .await
 }
+
+/// One `content_shares` row.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ContentShareRow {
+    pub id: i64,
+    pub name: String,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+    pub user_id: i64,
+    pub content_export_id: i64,
+    pub sender_id: Option<i64>,
+    pub read_state: String,
+    pub r#type: String,
+}
+
+const CS_COLS: &str =
+    "id, name, created_at, updated_at, user_id, content_export_id, sender_id, read_state, type";
+
+/// `user.{received,sent}_content_shares.by_date` (`created_at DESC`), one page, and the total.
+pub async fn content_shares_page(
+    pool: &PgPool,
+    user_id: i64,
+    share_type: &str,
+    limit: i64,
+    offset: i64,
+) -> Result<(Vec<ContentShareRow>, i64), sqlx::Error> {
+    let total: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM content_shares WHERE user_id = $1 AND type = $2")
+            .bind(user_id)
+            .bind(share_type)
+            .fetch_one(pool)
+            .await?;
+    let rows = sqlx::query_as(&format!(
+        "SELECT {CS_COLS} FROM content_shares WHERE user_id = $1 AND type = $2
+         ORDER BY created_at DESC LIMIT $3 OFFSET $4"
+    ))
+    .bind(user_id)
+    .bind(share_type)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(pool)
+    .await?;
+    Ok((rows, total))
+}
+
+/// `user.content_shares.find(id)`.
+pub async fn content_share_for_user(
+    pool: &PgPool,
+    user_id: i64,
+    id: i64,
+) -> Result<Option<ContentShareRow>, sqlx::Error> {
+    sqlx::query_as(&format!("SELECT {CS_COLS} FROM content_shares WHERE user_id = $1 AND id = $2"))
+        .bind(user_id)
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+}
+
+/// `SentContentShare#receivers`: the users of the export's received shares.
+pub async fn content_share_receiver_ids(pool: &PgPool, content_export_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT user_id FROM content_shares WHERE content_export_id = $1 AND type = 'ReceivedContentShare'",
+    )
+    .bind(content_export_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn update_content_share_read_state(
+    pool: &PgPool,
+    id: i64,
+    read_state: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE content_shares SET read_state = $2, updated_at = $3 WHERE id = $1")
+        .bind(id)
+        .bind(read_state)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn delete_content_share(pool: &PgPool, id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM content_shares WHERE id = $1").bind(id).execute(pool).await?;
+    Ok(())
+}
