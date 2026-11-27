@@ -48,6 +48,7 @@ pub mod notifications;
 pub mod outcomes_rubrics_rows;
 pub mod outcomes_rubrics_writes;
 pub mod pages_store;
+pub mod user_content_store;
 pub mod page_env_store;
 pub mod page_views;
 pub mod pacing_rows;
