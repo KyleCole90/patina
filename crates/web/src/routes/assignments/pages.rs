@@ -366,8 +366,8 @@ async fn show_moderate_inner(
     }
     let course_id = parse_id(&raw_course, "course_id")?;
     let asg_id = parse_id(&raw_asg, "assignment_id")?;
-    let shell = Shell::load(&req).await?;
-    let ctx = CourseShell::load(&req, &shell, course_id, SHOW_RIGHTS).await?;
+    let shell = Shell::load_k5(&req).await?;
+    let ctx = CourseShell::load_k5(&req, &shell, course_id, SHOW_RIGHTS).await?;
 
     let pool = req.ctx.app.db.default_pool();
     let Some(asg) = store::find_assignment_for_page(pool, course_id, asg_id).await? else {
@@ -494,27 +494,30 @@ async fn show_moderate_inner(
     env.insert("FINAL_GRADER".into(), final_grader_val);
     env.insert("GRADERS".into(), Value::Array(graders_json));
 
-    let page = ctx.page(Page {
-        title: Some(title.clone()),
-        js_bundles: vec!["assignment_grade_summary"],
-        css_bundles: vec!["assignment_grade_summary"],
-        env,
-        crumbs: vec![
-            Crumb::link(
-                "Assignments",
-                format!("{}/courses/{course_id}/assignments", shell.base_url),
-            ),
-            Crumb::link(
-                title,
-                format!("{}/courses/{course_id}/assignments/{}", shell.base_url, asg.id),
-            ),
-            Crumb::text("Moderate"),
-        ],
-        active_tab: Some("assignments"),
-        context_in_env: true,
-        content: String::new(),
-        ..Page::default()
-    });
+    let page = ctx.page_k5_mode(
+        &shell,
+        Page {
+            title: Some(title.clone()),
+            js_bundles: vec!["assignment_grade_summary"],
+            css_bundles: vec!["assignment_grade_summary"],
+            env,
+            crumbs: vec![
+                Crumb::link(
+                    "Assignments",
+                    format!("{}/courses/{course_id}/assignments", shell.base_url),
+                ),
+                Crumb::link(
+                    title,
+                    format!("{}/courses/{course_id}/assignments/{}", shell.base_url, asg.id),
+                ),
+                Crumb::text("Moderate"),
+            ],
+            active_tab: Some("assignments"),
+            context_in_env: true,
+            content: String::new(),
+            ..Page::default()
+        },
+    );
     page::render(&req, &shell, page).await
 }
 
@@ -532,8 +535,8 @@ async fn peer_reviews_inner(
     }
     let course_id = parse_id(&raw_course, "course_id")?;
     let asg_id = parse_id(&raw_asg, "assignment_id")?;
-    let shell = Shell::load(&req).await?;
-    let ctx = CourseShell::load(&req, &shell, course_id, SHOW_RIGHTS).await?;
+    let shell = Shell::load_k5(&req).await?;
+    let ctx = CourseShell::load_k5(&req, &shell, course_id, SHOW_RIGHTS).await?;
 
     let pool = req.ctx.app.db.default_pool();
     let Some(asg) = store::find_assignment_for_page(pool, course_id, asg_id).await? else {
@@ -607,18 +610,21 @@ async fn peer_reviews_inner(
             crumbs.push(Crumb::text("Peer Reviews"));
         }
 
-        let page = ctx.page(Page {
-            title: Some(format!("{title} Peer Review")),
-            js_bundles: vec!["assignments_peer_reviews_student"],
-            css_bundles: vec!["assignments_2_student"],
-            env,
-            body_classes: vec!["full-width"],
-            crumbs,
-            active_tab: Some("assignments"),
-            context_in_env: true,
-            content: String::new(),
-            ..Page::default()
-        });
+        let page = ctx.page_k5_mode(
+            &shell,
+            Page {
+                title: Some(format!("{title} Peer Review")),
+                js_bundles: vec!["assignments_peer_reviews_student"],
+                css_bundles: vec!["assignments_2_student"],
+                env,
+                body_classes: vec!["full-width"],
+                crumbs,
+                active_tab: Some("assignments"),
+                context_in_env: true,
+                content: String::new(),
+                ..Page::default()
+            },
+        );
         return page::render(&req, &shell, page).await;
     }
 
@@ -982,8 +988,8 @@ async fn show_assignment_inner(
     }
     let course_id = parse_id(&raw_course, "course_id")?;
     let asg_id = parse_id(&raw_asg, "assignment_id")?;
-    let shell = Shell::load(&req).await?;
-    let ctx = CourseShell::load(&req, &shell, course_id, SHOW_RIGHTS).await?;
+    let shell = Shell::load_k5(&req).await?;
+    let ctx = CourseShell::load_k5(&req, &shell, course_id, SHOW_RIGHTS).await?;
     let pool = req.ctx.app.db.default_pool();
     let fenv = flag_env(&req, &shell);
     let course_target = Target::load(&fenv, ContextRef::Course(course_id))
@@ -1434,26 +1440,29 @@ async fn show_assignment_inner(
         env.insert("PREREQS".into(), prereqs);
         env.insert("SUBMISSION_ID".into(), graphql_sub_id);
 
-        let page = ctx.page(Page {
-            title: Some(title.clone()),
-            js_bundles: vec!["assignments_show_student"],
-            css_bundles: vec!["assignments_2_student"],
-            env,
-            crumbs: vec![
-                Crumb::link(
-                    "Assignments",
-                    format!("{}/courses/{course_id}/assignments", shell.base_url),
-                ),
-                Crumb::link(
-                    title,
-                    format!("{}/courses/{course_id}/assignments/{asg_id}", shell.base_url),
-                ),
-            ],
-            active_tab: Some("assignments"),
-            context_in_env: true,
-            content: String::new(),
-            ..Page::default()
-        });
+        let page = ctx.page_k5_mode(
+            &shell,
+            Page {
+                title: Some(title.clone()),
+                js_bundles: vec!["assignments_show_student"],
+                css_bundles: vec!["assignments_2_student"],
+                env,
+                crumbs: vec![
+                    Crumb::link(
+                        "Assignments",
+                        format!("{}/courses/{course_id}/assignments", shell.base_url),
+                    ),
+                    Crumb::link(
+                        title,
+                        format!("{}/courses/{course_id}/assignments/{asg_id}", shell.base_url),
+                    ),
+                ],
+                active_tab: Some("assignments"),
+                context_in_env: true,
+                content: String::new(),
+                ..Page::default()
+            },
+        );
         return page::render(&req, &shell, page).await;
     }
 
@@ -1667,51 +1676,57 @@ async fn show_assignment_inner(
 
     // --- Branch B: A2 Teacher View ---
     if a2_teacher && a2_param_ok {
-        let page = ctx.page(Page {
-            title: Some(title.clone()),
-            js_bundles: vec!["assignments_show_teacher_deprecated"],
-            css_bundles: vec!["assignments_2_teacher"],
-            env,
-            crumbs: vec![
-                Crumb::link(
-                    "Assignments",
-                    format!("{}/courses/{course_id}/assignments", shell.base_url),
-                ),
-                Crumb::link(
-                    title,
-                    format!("{}/courses/{course_id}/assignments/{asg_id}", shell.base_url),
-                ),
-            ],
-            active_tab: Some("assignments"),
-            context_in_env: true,
-            content: String::new(),
-            student_view_button,
-            ..Page::default()
-        });
+        let page = ctx.page_k5_mode(
+            &shell,
+            Page {
+                title: Some(title.clone()),
+                js_bundles: vec!["assignments_show_teacher_deprecated"],
+                css_bundles: vec!["assignments_2_teacher"],
+                env,
+                crumbs: vec![
+                    Crumb::link(
+                        "Assignments",
+                        format!("{}/courses/{course_id}/assignments", shell.base_url),
+                    ),
+                    Crumb::link(
+                        title,
+                        format!("{}/courses/{course_id}/assignments/{asg_id}", shell.base_url),
+                    ),
+                ],
+                active_tab: Some("assignments"),
+                context_in_env: true,
+                content: String::new(),
+                student_view_button,
+                ..Page::default()
+            },
+        );
         return page::render(&req, &shell, page).await;
     }
     if a2_enh_teacher {
-        let page = ctx.page(Page {
-            title: Some(title.clone()),
-            js_bundles: vec!["assignments_show_teacher"],
-            css_bundles: vec!["assignment_enhancements_teacher_view"],
-            env,
-            crumbs: vec![
-                Crumb::link(
-                    "Assignments",
-                    format!("{}/courses/{course_id}/assignments", shell.base_url),
-                ),
-                Crumb::link(
-                    title,
-                    format!("{}/courses/{course_id}/assignments/{asg_id}", shell.base_url),
-                ),
-            ],
-            active_tab: Some("assignments"),
-            context_in_env: true,
-            content: String::new(),
-            student_view_button,
-            ..Page::default()
-        });
+        let page = ctx.page_k5_mode(
+            &shell,
+            Page {
+                title: Some(title.clone()),
+                js_bundles: vec!["assignments_show_teacher"],
+                css_bundles: vec!["assignment_enhancements_teacher_view"],
+                env,
+                crumbs: vec![
+                    Crumb::link(
+                        "Assignments",
+                        format!("{}/courses/{course_id}/assignments", shell.base_url),
+                    ),
+                    Crumb::link(
+                        title,
+                        format!("{}/courses/{course_id}/assignments/{asg_id}", shell.base_url),
+                    ),
+                ],
+                active_tab: Some("assignments"),
+                context_in_env: true,
+                content: String::new(),
+                student_view_button,
+                ..Page::default()
+            },
+        );
         return page::render(&req, &shell, page).await;
     }
 
@@ -2263,28 +2278,31 @@ async fn show_assignment_inner(
         )
     };
 
-    let page = ctx.page(Page {
-        title: Some(title.clone()),
-        js_bundles,
-        css_bundles,
-        env,
-        crumbs: vec![
-            Crumb::link(
-                "Assignments",
-                format!("{}/courses/{course_id}/assignments", shell.base_url),
-            ),
-            Crumb::link(
-                title,
-                format!("{}/courses/{course_id}/assignments/{asg_id}", shell.base_url),
-            ),
-        ],
-        active_tab: Some("assignments"),
-        context_in_env: true,
-        content,
-        right_side: Some(right_side),
-        student_view_button,
-        ..Page::default()
-    });
+    let page = ctx.page_k5_mode(
+        &shell,
+        Page {
+            title: Some(title.clone()),
+            js_bundles,
+            css_bundles,
+            env,
+            crumbs: vec![
+                Crumb::link(
+                    "Assignments",
+                    format!("{}/courses/{course_id}/assignments", shell.base_url),
+                ),
+                Crumb::link(
+                    title,
+                    format!("{}/courses/{course_id}/assignments/{asg_id}", shell.base_url),
+                ),
+            ],
+            active_tab: Some("assignments"),
+            context_in_env: true,
+            content,
+            right_side: Some(right_side),
+            student_view_button,
+            ..Page::default()
+        },
+    );
     page::render(&req, &shell, page).await
 }
 
@@ -3266,27 +3284,30 @@ async fn show_classic_student_view(
         css_bundles.push("side_tabs_table");
     }
 
-    let page = ctx.page(Page {
-        title: Some(title.clone()),
-        js_bundles,
-        css_bundles,
-        env,
-        crumbs: vec![
-            Crumb::link(
-                "Assignments",
-                format!("{}/courses/{course_id}/assignments", shell.base_url),
-            ),
-            Crumb::link(
-                title,
-                format!("{}/courses/{course_id}/assignments/{asg_id}", shell.base_url),
-            ),
-        ],
-        active_tab: Some("assignments"),
-        context_in_env: true,
-        content,
-        right_side: Some(right_side),
-        ..Page::default()
-    });
+    let page = ctx.page_k5_mode(
+        shell,
+        Page {
+            title: Some(title.clone()),
+            js_bundles,
+            css_bundles,
+            env,
+            crumbs: vec![
+                Crumb::link(
+                    "Assignments",
+                    format!("{}/courses/{course_id}/assignments", shell.base_url),
+                ),
+                Crumb::link(
+                    title,
+                    format!("{}/courses/{course_id}/assignments/{asg_id}", shell.base_url),
+                ),
+            ],
+            active_tab: Some("assignments"),
+            context_in_env: true,
+            content,
+            right_side: Some(right_side),
+            ..Page::default()
+        },
+    );
     page::render(req, shell, page).await
 }
 
@@ -3330,8 +3351,8 @@ async fn new_assignment_inner(req: Req, raw_course: String) -> Result<Response, 
         return Err(Fallback("assignments#new format suffix"));
     }
     let course_id = parse_id(&raw_course, "course_id")?;
-    let shell = Shell::load(&req).await?;
-    let ctx = CourseShell::load(&req, &shell, course_id, SHOW_RIGHTS).await?;
+    let shell = Shell::load_k5(&req).await?;
+    let ctx = CourseShell::load_k5(&req, &shell, course_id, SHOW_RIGHTS).await?;
 
     if req.params.has("quiz_lti") {
         return Err(Fallback("assignments#new quiz_lti"));
@@ -3367,15 +3388,18 @@ async fn new_assignment_inner(req: Req, raw_course: String) -> Result<Response, 
         env.insert("ASSIGNMENT_EDIT_ENHANCEMENTS_TEACHER_VIEW".into(), json!(true));
         env.insert("ASSIGNMENT_ID".into(), Value::Null);
         env.insert("COURSE_ID".into(), json!(course_id));
-        let page = ctx.page(Page {
-            title: Some("Assignments".into()),
-            css_bundles: vec!["assignment_enhancements_teacher_view"],
-            env,
-            active_tab: Some("assignments"),
-            context_in_env: true,
-            content: String::new(),
-            ..Page::default()
-        });
+        let page = ctx.page_k5_mode(
+            &shell,
+            Page {
+                title: Some("Assignments".into()),
+                css_bundles: vec!["assignment_enhancements_teacher_view"],
+                env,
+                active_tab: Some("assignments"),
+                context_in_env: true,
+                content: String::new(),
+                ..Page::default()
+            },
+        );
         return page::render(&req, &shell, page).await;
     }
 
@@ -3392,8 +3416,8 @@ async fn edit_assignment_inner(
     }
     let course_id = parse_id(&raw_course, "course_id")?;
     let asg_id = parse_id(&raw_asg, "assignment_id")?;
-    let shell = Shell::load(&req).await?;
-    let ctx = CourseShell::load(&req, &shell, course_id, SHOW_RIGHTS).await?;
+    let shell = Shell::load_k5(&req).await?;
+    let ctx = CourseShell::load_k5(&req, &shell, course_id, SHOW_RIGHTS).await?;
 
     let pool = req.ctx.app.db.default_pool();
     let Some(asg) = store::find_assignment_for_page(pool, course_id, asg_id).await? else {
@@ -3423,15 +3447,18 @@ async fn edit_assignment_inner(
         env.insert("ASSIGNMENT_EDIT_ENHANCEMENTS_TEACHER_VIEW".into(), json!(true));
         env.insert("ASSIGNMENT_ID".into(), json!(raw_asg));
         env.insert("COURSE_ID".into(), json!(course_id));
-        let page = ctx.page(Page {
-            title: asg.title.clone(),
-            css_bundles: vec!["assignment_enhancements_teacher_view"],
-            env,
-            active_tab: Some("assignments"),
-            context_in_env: true,
-            content: String::new(),
-            ..Page::default()
-        });
+        let page = ctx.page_k5_mode(
+            &shell,
+            Page {
+                title: asg.title.clone(),
+                css_bundles: vec!["assignment_enhancements_teacher_view"],
+                env,
+                active_tab: Some("assignments"),
+                context_in_env: true,
+                content: String::new(),
+                ..Page::default()
+            },
+        );
         return page::render(&req, &shell, page).await;
     }
 
@@ -4338,25 +4365,28 @@ async fn render_classic_edit_or_new(
         }
     }
 
-    let page = ctx.page(Page {
-        title: Some(page_title),
-        js_bundles: vec!["select_content_dialog"],
-        css_bundles: vec![
-            "assignments",
-            "assignments_edit",
-            "conditional_release_editor",
-            "tinymce",
-            "select_content_dialog",
-            "react_files",
-            "side_tabs_table",
-        ],
-        env,
-        crumbs,
-        active_tab: Some("assignments"),
-        context_in_env: true,
-        content,
-        ..Page::default()
-    });
+    let page = ctx.page_k5_mode(
+        shell,
+        Page {
+            title: Some(page_title),
+            js_bundles: vec!["select_content_dialog"],
+            css_bundles: vec![
+                "assignments",
+                "assignments_edit",
+                "conditional_release_editor",
+                "tinymce",
+                "select_content_dialog",
+                "react_files",
+                "side_tabs_table",
+            ],
+            env,
+            crumbs,
+            active_tab: Some("assignments"),
+            context_in_env: true,
+            content,
+            ..Page::default()
+        },
+    );
     page::render(req, shell, page).await
 }
 
@@ -4513,8 +4543,8 @@ async fn syllabus_inner(req: Req, raw_course: String) -> Result<Response, Fallba
         return Err(Fallback("assignments#syllabus format suffix"));
     }
     let course_id = parse_id(&raw_course, "course_id")?;
-    let shell = Shell::load(&req).await?;
-    let ctx = CourseShell::load(&req, &shell, course_id, SYLLABUS_RIGHTS).await?;
+    let shell = Shell::load_k5(&req).await?;
+    let ctx = CourseShell::load_k5(&req, &shell, course_id, SYLLABUS_RIGHTS).await?;
     if !ctx.can("read") && !ctx.can("read_syllabus") {
         return Err(Fallback("assignments#syllabus unauthorized HTML"));
     }
@@ -4524,6 +4554,9 @@ async fn syllabus_inner(req: Req, raw_course: String) -> Result<Response, Fallba
     }
     if !ctx.tab_enabled(page::nav::TAB_SYLLABUS) {
         return Err(Fallback("assignments#syllabus tab disabled"));
+    }
+    if ctx.elementary_homeroom() && !ctx.can("read_announcements") {
+        return Err(Fallback("assignments#syllabus homeroom course home right side"));
     }
     let pool = req.ctx.app.db.default_pool();
     let course = store::syllabus_course(pool, course_id).await?;
@@ -4630,14 +4663,20 @@ async fn syllabus_inner(req: Req, raw_course: String) -> Result<Response, Fallba
             })
         })
         .collect();
-    let help_text_html = "<p>The syllabus page shows a table-oriented view of the course schedule, and the basics of\ncourse grading.  You can add any other comments, notes, or thoughts you have about the course\nstructure, course policies or anything else.</p>\n\n<p>To add some comments, click the &quot;Edit&quot; link at the top.</p>";
+    let k5 = ctx.elementary_enabled();
+    let show_summary = summary && !k5;
+    let help_text_html = if k5 {
+        "You can add important information here that you want to display under the Resources tab."
+    } else {
+        "<p>The syllabus page shows a table-oriented view of the course schedule, and the basics of\ncourse grading.  You can add any other comments, notes, or thoughts you have about the course\nstructure, course policies or anything else.</p>\n\n<p>To add some comments, click the &quot;Edit&quot; link at the top.</p>"
+    };
     let tpl = templates();
     let content = tpl
         .get_template("syllabus.html")
         .and_then(|t| {
             t.render(context! {
-                header_content => "Course Syllabus",
-                show_summary => summary,
+                header_content => if k5 { "Important Info" } else { "Course Syllabus" },
+                show_summary,
                 can_edit,
                 syllabus_versioning => versioning,
                 course_id,
@@ -4645,33 +4684,38 @@ async fn syllabus_inner(req: Req, raw_course: String) -> Result<Response, Fallba
                 show_help_text => can_manage_content && body.is_none_or(|b| b.trim().is_empty()),
                 help_text_html,
                 csrf_input => syllabus_csrf_input(&req),
-                description_label => "Syllabus Description",
-                show_summary_checkbox => true,
+                description_label => if k5 { "Important Info Description" } else { "Syllabus Description" },
+                show_summary_checkbox => !k5,
                 syllabus_course_summary => summary,
-                submit_btn_text => "Update Syllabus",
+                submit_btn_text => if k5 { "Update Important Info" } else { "Update Syllabus" },
             })
         })
         .map_err(|_| Fallback("syllabus template"))?;
-    let right_side = tpl
-        .get_template("syllabus_right_side.html")
-        .and_then(|t| {
-            t.render(context! {
-                syllabus_course_summary => summary,
-                month_name,
-                year_number => year,
-                month_number => today.month(),
-                day_names => DAY_NAMES,
-                weeks,
-                weighted,
-                groups => groups_ctx,
-                total_weight_display => percentage(tally),
-            })
-        })
-        .map_err(|_| Fallback("syllabus right side template"))?;
+    let right_side = if k5 {
+        None
+    } else {
+        Some(
+            tpl.get_template("syllabus_right_side.html")
+                .and_then(|t| {
+                    t.render(context! {
+                        syllabus_course_summary => summary,
+                        month_name,
+                        year_number => year,
+                        month_number => today.month(),
+                        day_names => DAY_NAMES,
+                        weeks,
+                        weighted,
+                        groups => groups_ctx,
+                        total_weight_display => percentage(tally),
+                    })
+                })
+                .map_err(|_| Fallback("syllabus right side template"))?,
+        )
+    };
 
     let name = ctx.course.name.clone().unwrap_or_default();
     let mut css_bundles = vec!["tinymce"];
-    if summary {
+    if show_summary {
         css_bundles.push("syllabus");
     }
     let mut prefetches = String::new();
@@ -4686,18 +4730,28 @@ async fn syllabus_inner(req: Req, raw_course: String) -> Result<Response, Fallba
         }
     }
     prefetches.push_str("<script>\n//<![CDATA[\n(window.deferredBundles || (window.deferredBundles = [])).push('syllabus');\n//]]>\n</script>");
-    let page = ctx.page(Page {
-        title: Some(format!("Syllabus for {name}")),
-        css_bundles,
-        env,
-        crumbs: vec![Crumb::link("Syllabus", format!("/courses/{course_id}/assignments/syllabus"))],
-        active_tab: Some("syllabus"),
-        context_in_env: true,
-        content,
-        right_side: Some(right_side),
-        prefetches,
-        ..Page::default()
-    });
+    let page = ctx.page_k5_mode(
+        &shell,
+        Page {
+            title: Some(if k5 {
+                format!("Important Info for {name}")
+            } else {
+                format!("Syllabus for {name}")
+            }),
+            css_bundles,
+            env,
+            crumbs: vec![Crumb::link(
+                if k5 { "Important Info" } else { "Syllabus" },
+                format!("/courses/{course_id}/assignments/syllabus"),
+            )],
+            active_tab: Some("syllabus"),
+            context_in_env: true,
+            content,
+            right_side,
+            prefetches,
+            ..Page::default()
+        },
+    );
     page::render(&req, &shell, page).await
 }
 
