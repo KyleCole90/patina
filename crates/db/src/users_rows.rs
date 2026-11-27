@@ -2150,6 +2150,38 @@ pub async fn user_messages_count(pool: &PgPool, user_id: i64) -> Result<i64, sql
         .await
 }
 
+/// A `messages` row as `messages/_message.html.erb` shows it.
+#[derive(Debug, Clone, FromRow)]
+pub struct UserMessageRow {
+    pub id: i64,
+    pub user_id: Option<i64>,
+    pub subject: Option<String>,
+    pub to: Option<String>,
+    pub from_name: Option<String>,
+    pub body: Option<String>,
+    pub html_body: Option<String>,
+    pub created_at: NaiveDateTime,
+    pub sent_at: Option<NaiveDateTime>,
+    pub delay_for: Option<i32>,
+    pub path_type: Option<String>,
+    pub notification_name: Option<String>,
+    pub workflow_state: String,
+    pub context_type: Option<String>,
+}
+
+/// `@context.messages.order(created_at: :desc).limit(limit)` (messages#index).
+pub async fn user_messages_page(pool: &PgPool, user_id: i64, limit: i64) -> Result<Vec<UserMessageRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, user_id, subject, \"to\", from_name, body, html_body, created_at, sent_at,
+                delay_for, path_type, notification_name, workflow_state, context_type
+         FROM public.messages WHERE user_id = $1 ORDER BY created_at DESC LIMIT $2",
+    )
+    .bind(user_id)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+}
+
 // ============================================================================
 // Account Users Search (`UserSearch.for_user_in_context` on Account)
 // ============================================================================

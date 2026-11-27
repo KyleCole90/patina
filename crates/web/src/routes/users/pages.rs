@@ -598,20 +598,46 @@ async fn user_messages_page(req: Req, user_id_raw: String) -> Result<Response, F
     let Some(target) = db::find_user(pool, target_id).await? else {
         return Err(Fallback("messages#index user not found"));
     };
-    if db::user_messages_count(pool, target_id).await? > 0 {
-        return Err(Fallback("messages#index non-empty message list"));
+    if req.params.get("page").is_some_and(|p| p != "1") {
+        return Err(Fallback("messages#index paginated page"));
     }
-
+    // `paginate(per_page: 20)`; `will_paginate` renders nothing for one page
+    let messages = db::user_messages_page(pool, target_id, 21).await?;
+    if messages.len() > 20 {
+        return Err(Fallback("messages#index will_paginate"));
+    }
+    if messages.windows(2).any(|w| w[0].created_at == w[1].created_at) {
+        return Err(Fallback("messages#index created_at ties"));
+    }
     let user_name = html_escape(target.name.as_deref().unwrap_or(""));
-    let content = format!(
-        "<div id=\"messages_mount_point\" data-user-name=\"{user_name}\"></div>\n"
+    let mut content = format!(
+        "<div id=\"messages_mount_point\" data-user-name=\"{user_name}\"></div>\n\n"
+    );
+    for m in &messages {
+        content.push_str(&message_partial(&req, m)?);
+    }
+    // `get_context` makes the user the context: its crumb and `current_context`
+    let target_name = target.name.clone().unwrap_or_default();
+    let mut env = Map::new();
+    env.insert(
+        "current_context".into(),
+        json!({
+            "id": target_id.to_string(),
+            "name": target_name,
+            "type": "User",
+            "url": format!("{}/users/{target_id}", req.base_url()),
+        }),
     );
     let page = Page {
         title: Some("Messages".into()),
         css_bundles: vec!["messages"],
-        crumbs: vec![Crumb::text("Messages")],
+        crumbs: vec![Crumb::link(target_name.clone(), format!("/users/{target_id}")), Crumb::text("Messages")],
         instui_topnav: true,
         context_asset: Some(format!("user_{target_id}")),
+        context_in_env: true,
+        env,
+        // course/account flags a User context never enables
+        extra_features: vec![("canvas_k6_theme", json!(false)), ("lti_asset_processor_course", json!(false))],
         content,
         ..Page::default()
     };
@@ -634,4 +660,117 @@ async fn register_from_website_page(req: Req) -> Result<Response, Fallback> {
         return Ok(resp);
     }
     Err(Fallback("users#new anonymous registration form"))
+}
+
+/// `Time#to_s` in UTC (`Shell::load` keeps non-UTC users on Rails).
+fn ruby_time_utc(t: NaiveDateTime) -> String {
+    t.format("%Y-%m-%d %H:%M:%S UTC").to_string()
+}
+
+/// `messages/_message.html.erb`.
+fn message_partial(req: &Req, m: &db::UserMessageRow) -> Result<String, Fallback> {
+    if m.context_type.as_deref() == Some("ErrorReport") {
+        return Err(Fallback("messages#index ErrorReport reply address"));
+    }
+    let key = req.ctx.app.encryption_keys.first().ok_or(Fallback("no encryption key"))?;
+    // `IncomingMail::ReplyToAddress`: the pool is the test server's outgoing address
+    let mut secure_id = canvas_core::token::hashed(&m.id.to_string(), key);
+    secure_id.truncate(16);
+    let address = if m.path_type.as_deref() == Some("sms") {
+        String::new()
+    } else {
+        format!(
+            "notifications+{secure_id}-{}-{}@unknowndomain.example.com",
+            m.id,
+            m.created_at.and_utc().timestamp()
+        )
+    };
+    let e = |s: &Option<String>| html_escape(s.as_deref().unwrap_or(""));
+    let uid = m.user_id.ok_or(Fallback("message without user"))?;
+    let html_url = format!("/users/{uid}/messages/{}/html_message", m.id);
+    let open_link = if m.html_body.as_deref().is_some_and(|b| !b.trim().is_empty()) {
+        format!("\n                <a target=\"_blank\" class=\"icon-off small\" href=\"{html_url}\">Open in new window</a>")
+    } else {
+        String::new()
+    };
+    Ok(format!(
+        r##"<div
+  style="display: none;"
+  class="message list-view border border-trbl"
+  data-message-id="{id}"
+  data-secure-id="{secure_id}"
+  data-subject="{subject}"
+  data-workflow-state="{state}"
+>
+
+    <div class="message-meta-data">
+        <table class="ic-Table ic-Table--condensed grid">
+            <tbody>
+            <tr>
+                <td class="td-label"><div>id</div></td>
+                <td>{id}</td>
+            </tr>
+            <tr>
+                <td class="td-label"><div>Subject</div></td>
+                <td>{subject}</td>
+            </tr>
+            <tr>
+                <td class="td-label"><div>To</div></td>
+                <td class="message-to">{to}</td>
+            </tr>
+            <tr>
+                <td class="td-label"><div>From Name</div></td>
+                <td>{from_name}</td>
+            </tr>
+            <tr>
+                <td class="td-label"><div>Reply to</div></td>
+                <td><span class="message-reply">{address}</span>
+                    (<a class="reply-button" href="#" role="button">Reply</a>)</td>
+            </tr>
+            <tr>
+                <td class="td-label"><div>Created at</div></td>
+                <td>{created}</td>
+            </tr>
+            <tr>
+                <td class="td-label"><div>Sent at</div></td>
+                <td>{sent}</td>
+            </tr>
+            <tr>
+                <td class="td-label"><div>Delay for</div></td>
+                <td>{delay}</td>
+            </tr>
+            <tr>
+                <td class="td-label"><div>Path type</div></td>
+                <td>{path_type}</td>
+            </tr>
+            <tr>
+                <td class="td-label"><div>Notification Name</div></td>
+                <td>{notification}</td>
+            </tr>
+            </tbody>
+        </table>
+    </div>
+    <div class="message-plain">
+        <pre class="message-body">{body}</pre>
+    </div>
+    <div class="message-html">
+        <div>
+            <iframe class="message-html-body" src="{html_url}" title="Message Body"></iframe>{open_link}
+        </div>
+    </div>
+</div>
+"##,
+        id = m.id,
+        subject = e(&m.subject),
+        state = html_escape(&m.workflow_state),
+        to = e(&m.to),
+        from_name = e(&m.from_name),
+        address = html_escape(&address),
+        created = ruby_time_utc(m.created_at),
+        sent = m.sent_at.map(ruby_time_utc).unwrap_or_default(),
+        delay = m.delay_for.map(|d| d.to_string()).unwrap_or_default(),
+        path_type = e(&m.path_type),
+        notification = e(&m.notification_name),
+        body = e(&m.body),
+    ))
 }
