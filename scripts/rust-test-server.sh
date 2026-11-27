@@ -22,7 +22,7 @@ target=x86_64-unknown-linux-musl
 bin=${CANVAS_RUST_BIN:-}
 if [[ -z $bin ]]; then
   (cd rust && CC_x86_64_unknown_linux_musl=gcc LIBZ_SYS_STATIC=1 \
-    mise exec rust@stable -- cargo build --quiet --release --target $target -p canvas-server)
+    nice mise exec rust@stable -- cargo build --quiet --release --target $target -p canvas-server)
   bin=rust/target/$target/release/canvas-server
 fi
 sha=$( (cat "$bin" rust/config/test-mode.env; echo "${CANVAS_RUST_SERVER_ARGS:-}") | sha256sum | cut -c1-16)

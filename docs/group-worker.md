@@ -23,7 +23,7 @@ If you need to wait for a build, a spec run, a job or another worker, run one bl
 If the shared checkout doesn't build because of someone else's file, build from a private `git worktree add /scratch/wt/<name> HEAD` instead of waiting. New crates go into `rust/Cargo.toml` only through `register-line.sh` after the crate is committed.
 
 ## Before every gate
-- Run `cargo test -p canvas-web --lib table_tests`. It fails if your routes collide with another group's (same path registered twice). Never register a path another group already owns; grep `crates/web/src/routes` first.
+- Run `CARGO_PROFILE_DEV_DEBUG=0 cargo test -p canvas-web --lib table_tests` (no debug info: ~5x faster to build). It fails if your routes collide with another group's (same path registered twice). Never register a path another group already owns; grep `crates/web/src/routes` first.
 - Your final gates run on a build of current HEAD plus your own commits, with every group's routes in it. A private worktree pinned to an older commit is fine while you work, but rebase it onto HEAD before the final gates, and confirm the Rust server answers `/health_check` before trusting a result.
 - A parity diff that only differs in the order of a list Rails builds without ORDER BY is not a pass by luck: normalize that one field in the diff and say so in the report.
 
@@ -33,7 +33,7 @@ If the shared checkout doesn't build because of someone else's file, build from 
 
 ## Infrastructure
 - Your slot number `n` is in your brief. Use DB `canvas_test_<n>`, Redis DB `<n>+1`, Rails server `canvas-test-server-<n>`, Rust server `canvas-rust-test-server-<n>` (`rust/scripts/rust-test-server.sh` with `CANVAS_RUST_SERVER_ARGS`, `rust/scripts/both-modes.sh` with `SLOT=<n>`).
-- Build with `CARGO_TARGET_DIR=/scratch/cargo/<group> mise exec rust@stable -- cargo ...`.
+- Build with `CARGO_TARGET_DIR=/scratch/cargo/<group> nice mise exec rust@stable -- cargo ...` (`rust-test-server.sh` already nices its build). `nice` keeps the commit guard, which every queued commit waits on, ahead of worker builds.
 - Don't touch `canvas_bench`, `bench-*` containers, other slots, or `*_spec.rb` files. Keep load moderate (no more than 2 spec processes at once).
 
 ## Gates (all required, run them yourself and read the real output)

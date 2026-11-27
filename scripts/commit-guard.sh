@@ -34,9 +34,11 @@ else
   git -C "$wt" apply --index "$patch"
 fi
 cd "$wt/rust"
-# one shared target dir: cargo's lock queues concurrent guards instead of
-# rebuilding the workspace once per worker
-if ! out=$(CARGO_TARGET_DIR=/scratch/cargo/guard nice mise exec rust@stable -- \
+# Every queued commit waits on this build, so keep it cheap: normal
+# priority (worker builds are niced) and no debug info (measured ~20s
+# instead of ~100s per wave 10 commit). One shared target dir: cargo's
+# lock queues concurrent guards instead of rebuilding per worker.
+if ! out=$(CARGO_PROFILE_DEV_DEBUG=0 CARGO_TARGET_DIR=/scratch/cargo/guard mise exec rust@stable -- \
   cargo test -q -p canvas-web --lib table_tests 2>&1); then
   echo "commit-guard: HEAD plus this commit does not build or its route table collides:" >&2
   echo "$out" | grep -E '^(error|warning: unused)|-->|panicked' | head -20 >&2
