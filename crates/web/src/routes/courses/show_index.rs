@@ -171,6 +171,7 @@ async fn api_show_action(
     let mut rows = Rows::load(pool, &need, call.ctx.domain_root_account.id).await?;
     apply_test_mode_default_tz(&call, &mut rows);
     super::load_final_grades_override(&call, &mut rows).await?;
+    super::load_course_json_flags(&call, &mut rows, &includes).await?;
     let mut perm = Perm::load(
         &call,
         &rows.policy_scope(me, call.ctx.domain_root_account.id),
@@ -285,12 +286,8 @@ async fn courses_for_user_response(call: &Call, subject_user_id: i64, paginate_p
         "favorites",
         "tabs",
         "post_manually",
-        "syllabus_versions",
-        "accessibility_course_statistic",
         "needs_grading_count",
         "html_url",
-        "storage_quota_used_mb",
-        "global_id",
     ] {
         if includes.iter().any(|i| i == unported_inc) {
             return Err(Fallback("courses_for_user unported include"));
@@ -585,6 +582,7 @@ async fn courses_for_user_response(call: &Call, subject_user_id: i64, paginate_p
     let mut rows = Rows::load(pool, &need, call.ctx.domain_root_account.id).await?;
     apply_test_mode_default_tz(&call, &mut rows);
     super::load_final_grades_override(&call, &mut rows).await?;
+    super::load_course_json_flags(&call, &mut rows, &includes).await?;
     let mut perm = Perm::load(
         &call,
         &rows.policy_scope(me, call.ctx.domain_root_account.id),

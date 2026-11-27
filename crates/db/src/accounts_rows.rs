@@ -837,7 +837,7 @@ fn push_courses_from_and_where(qb: &mut QueryBuilder<'_, sqlx::Postgres>, f: &Co
         if teachers.is_empty() {
             qb.push(" AND 1 = 0");
         } else {
-            qb.push(" AND EXISTS (SELECT 1 FROM public.enrollments WHERE enrollments.workflow_state = 'active' AND enrollments.course_id = public.courses.id AND enrollments.type = 'TeacherEnrollment' AND enrollments.user_id = ANY(");
+            qb.push(" AND EXISTS (SELECT 1 FROM public.enrollments WHERE enrollments.workflow_state <> 'deleted' AND enrollments.course_id = public.courses.id AND enrollments.type = 'TeacherEnrollment' AND enrollments.user_id = ANY(");
             qb.push_bind(teachers.clone());
             qb.push("))");
         }
@@ -995,6 +995,67 @@ pub async fn find_enrollment_term_by_sis(
     .bind(sis_source_id)
     .fetch_optional(pool)
     .await
+}
+
+/// Resolve a user id from `sis_user_id:` / `sis_login_id:` / `sis_integration_id:`
+/// on `root_account_id` (`Api.map_ids(..., User, ...)`).
+pub async fn resolve_user_id_by_sis(
+    pool: &PgPool,
+    root_account_id: i64,
+    kind: &str,
+    value: &str,
+) -> Result<Option<i64>, sqlx::Error> {
+    let sql = match kind {
+        "sis_user_id" => {
+            "SELECT user_id FROM public.pseudonyms
+             WHERE account_id = $1 AND sis_user_id = $2 AND workflow_state <> 'deleted'
+             ORDER BY id LIMIT 1"
+        }
+        "sis_login_id" => {
+            "SELECT user_id FROM public.pseudonyms
+             WHERE account_id = $1 AND LOWER(unique_id) = LOWER($2) AND workflow_state <> 'deleted'
+             ORDER BY id LIMIT 1"
+        }
+        "sis_integration_id" => {
+            "SELECT user_id FROM public.pseudonyms
+             WHERE account_id = $1 AND integration_id = $2 AND workflow_state <> 'deleted'
+             ORDER BY id LIMIT 1"
+        }
+        _ => return Ok(None),
+    };
+    sqlx::query_scalar(sql)
+        .bind(root_account_id)
+        .bind(value)
+        .fetch_optional(pool)
+        .await
+}
+
+/// Resolve an account id from `sis_account_id:` / `sis_integration_id:`
+/// on `root_account_id` (`Api.map_ids(..., Account, ...)`).
+pub async fn resolve_account_id_by_sis(
+    pool: &PgPool,
+    root_account_id: i64,
+    kind: &str,
+    value: &str,
+) -> Result<Option<i64>, sqlx::Error> {
+    let sql = match kind {
+        "sis_account_id" => {
+            "SELECT id FROM public.accounts
+             WHERE root_account_id = $1 AND sis_source_id = $2 AND workflow_state <> 'deleted'
+             ORDER BY id LIMIT 1"
+        }
+        "sis_integration_id" => {
+            "SELECT id FROM public.accounts
+             WHERE root_account_id = $1 AND integration_id = $2 AND workflow_state <> 'deleted'
+             ORDER BY id LIMIT 1"
+        }
+        _ => return Ok(None),
+    };
+    sqlx::query_scalar(sql)
+        .bind(root_account_id)
+        .bind(value)
+        .fetch_optional(pool)
+        .await
 }
 
 /// Check if user is associated with `account_id` via `user_account_associations`.

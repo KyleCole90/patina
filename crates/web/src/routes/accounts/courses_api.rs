@@ -268,7 +268,10 @@ async fn courses_api_action(call: Call, raw_account: String, lang: Option<String
         None
     };
 
-    // `by_teachers[]`
+    let domain_root_id = call.ctx.domain_root_account.id;
+    let mut checked_domain_sis: Option<bool> = None;
+
+    // `by_teachers[]` (`Api.map_ids(params[:by_teachers], User, @domain_root_account, @current_user)`)
     let by_teachers = match params.value("by_teachers") {
         Some(crate::api::Param::List(list)) => {
             let mut ids = Vec::with_capacity(list.len());
@@ -284,8 +287,30 @@ async fn courses_api_action(call: Call, raw_account: String, lang: Option<String
                         return Err(Fallback("cross-shard by_teachers"));
                     }
                     ids.push(gid.0);
-                } else {
-                    return Err(Fallback("courses_api non-numeric by_teachers"));
+                } else if let Some((kind, val)) = raw.split_once(':') {
+                    if matches!(kind, "sis_user_id" | "sis_login_id" | "sis_integration_id") {
+                        let allowed = match checked_domain_sis {
+                            Some(b) => b,
+                            None => {
+                                let b = perm
+                                    .ask(|p| {
+                                        let r = p.account(AccountId(domain_root_id));
+                                        p.grants(r, Some(UserId(me)), "read_sis")
+                                            || p.grants(r, Some(UserId(me)), "manage_sis")
+                                    })
+                                    .await?;
+                                checked_domain_sis = Some(b);
+                                b
+                            }
+                        };
+                        if allowed {
+                            if let Some(uid) =
+                                adb::resolve_user_id_by_sis(pool, domain_root_id, kind, val).await?
+                            {
+                                ids.push(uid);
+                            }
+                        }
+                    }
                 }
             }
             Some(ids)
@@ -293,7 +318,7 @@ async fn courses_api_action(call: Call, raw_account: String, lang: Option<String
         _ => None,
     };
 
-    // `by_subaccounts[]`
+    // `by_subaccounts[]` (`Api.map_ids(params[:by_subaccounts], Account, @domain_root_account, @current_user)`)
     let by_subaccounts = match params.value("by_subaccounts") {
         Some(crate::api::Param::List(list)) => {
             let mut ids = Vec::with_capacity(list.len());
@@ -307,8 +332,31 @@ async fn courses_api_action(call: Call, raw_account: String, lang: Option<String
                         return Err(Fallback("cross-shard by_subaccounts"));
                     }
                     ids.push(gid.0);
-                } else {
-                    return Err(Fallback("courses_api non-numeric by_subaccounts"));
+                } else if let Some((kind, val)) = raw.split_once(':') {
+                    if matches!(kind, "sis_account_id" | "sis_integration_id") {
+                        let allowed = match checked_domain_sis {
+                            Some(b) => b,
+                            None => {
+                                let b = perm
+                                    .ask(|p| {
+                                        let r = p.account(AccountId(domain_root_id));
+                                        p.grants(r, Some(UserId(me)), "read_sis")
+                                            || p.grants(r, Some(UserId(me)), "manage_sis")
+                                    })
+                                    .await?;
+                                checked_domain_sis = Some(b);
+                                b
+                            }
+                        };
+                        if allowed {
+                            if let Some(aid) =
+                                adb::resolve_account_id_by_sis(pool, domain_root_id, kind, val)
+                                    .await?
+                            {
+                                ids.push(aid);
+                            }
+                        }
+                    }
                 }
             }
             Some(ids)
@@ -413,11 +461,7 @@ async fn courses_api_action(call: Call, raw_account: String, lang: Option<String
         "favorites",
         "tabs",
         "post_manually",
-        "syllabus_versions",
-        "accessibility_course_statistic",
         "html_url",
-        "storage_quota_used_mb",
-        "global_id",
         "access_restricted_by_date",
     ] {
         if includes.iter().any(|i| i == unported) {
@@ -493,6 +537,7 @@ async fn courses_api_action(call: Call, raw_account: String, lang: Option<String
     };
     let mut rows = Rows::load(pool, &need, call.ctx.domain_root_account.id).await?;
     apply_test_mode_default_tz(&call, &mut rows);
+    crate::routes::courses::load_course_json_flags(&call, &mut rows, &includes).await?;
     let mut perm = Perm::load(
         &call,
         &rows.policy_scope(Some(me), call.ctx.domain_root_account.id),
@@ -507,6 +552,8 @@ async fn courses_api_action(call: Call, raw_account: String, lang: Option<String
     } else {
         None
     };
+    let no_avatar_fallback = param_to_bool(params.value("no_avatar_fallback"))?;
+    let fallback_avatar_url = format!("{}/images/messages/avatar-50.png", call.origin);
 
     let body = perm
         .ask(|p| {
@@ -520,6 +567,19 @@ async fn courses_api_action(call: Call, raw_account: String, lang: Option<String
                         enrollments: None,
                         prefer_friendly_name: false,
                     })?;
+                    if no_avatar_fallback {
+                        if let Some(Value::Array(list)) = obj.get_mut("teachers") {
+                            for t in list {
+                                if let Some(m) = t.as_object_mut() {
+                                    if m.get("avatar_image_url").and_then(Value::as_str)
+                                        == Some(fallback_avatar_url.as_str())
+                                    {
+                                        m.insert("avatar_image_url".into(), Value::Null);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if let Some(limit) = teacher_limit {
                         let count = obj
                             .get("teachers")

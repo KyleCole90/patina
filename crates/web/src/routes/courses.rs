@@ -461,6 +461,87 @@ pub(crate) async fn load_final_grades_override(
     Ok(())
 }
 
+/// Resolves per-account feature flags that `course_json` inspects for
+/// `accessibility_course_statistic` and `syllabus_versions`.
+pub(crate) async fn load_course_json_flags(
+    call: &Call,
+    rows: &mut canvas_serializers::Rows,
+    includes: &[String],
+) -> Result<(), Fallback> {
+    let want_a11y = includes.iter().any(|i| i == "accessibility_course_statistic");
+    let want_sv = includes.iter().any(|i| i == "syllabus_versions");
+    if !want_a11y && !want_sv {
+        return Ok(());
+    }
+    let acct_ids: Vec<i64> = rows
+        .courses
+        .values()
+        .map(|c| c.row.account_id)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if acct_ids.is_empty() {
+        return Ok(());
+    }
+    let pool = call.ctx.app.db.default_pool();
+    let site_admin = canvas_db::accounts::special(pool, "site_admin")
+        .await?
+        .ok_or(Fallback("no site admin"))?
+        .id;
+    let fenv = canvas_flags::Env {
+        pool,
+        registry: &call.ctx.app.flags,
+        site_admin_id: Some(site_admin),
+        domain_root_account_id: Some(call.ctx.domain_root_account.id),
+        local: call.ctx.app.test_mode,
+    };
+    let (sa_stats, sa_ga2) = if want_a11y {
+        let sa_target = canvas_flags::Target::load(
+            &fenv,
+            canvas_db::feature_flags::ContextRef::Account(site_admin),
+        )
+        .await?;
+        match sa_target {
+            Some(t) => (
+                fenv.feature_enabled(&t, "a11y_checker_account_statistics")
+                    .await?,
+                fenv.feature_enabled(&t, "a11y_checker_ga2_features").await?,
+            ),
+            None => (false, false),
+        }
+    } else {
+        (false, false)
+    };
+    for aid in acct_ids {
+        let target = canvas_flags::Target::load(
+            &fenv,
+            canvas_db::feature_flags::ContextRef::Account(aid),
+        )
+        .await?;
+        if want_a11y {
+            let on = if !sa_stats {
+                false
+            } else if sa_ga2 {
+                true
+            } else {
+                match &target {
+                    Some(t) => fenv.feature_enabled(t, "a11y_checker").await?,
+                    None => false,
+                }
+            };
+            rows.a11y_checker_stats_enabled.insert(aid, on);
+        }
+        if want_sv {
+            let on = match &target {
+                Some(t) => fenv.feature_enabled(t, "syllabus_versioning").await?,
+                None => false,
+            };
+            rows.syllabus_versioning_enabled.insert(aid, on);
+        }
+    }
+    Ok(())
+}
+
 impl From<Unported> for Fallback {
     fn from(Unported(why): Unported) -> Fallback {
         Fallback(why)
