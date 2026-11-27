@@ -1,7 +1,7 @@
 //! `GET /courses/{course_id}/gradebook/speed_grader.json`
 //! (`GradebooksController#speed_grader` `format.json` / `SpeedGrader::Assignment#json`).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use axum::extract::{Path, Request, State};
 use axum::response::Response;
@@ -110,9 +110,6 @@ pub(crate) async fn speed_grader_json_action(call: Call, course_raw: String) -> 
     }
     if db::has_non_migrated_plagiarism_tool(pool, assignment.id).await? {
         return Err(Fallback("speed_grader.json plagiarism tool"));
-    }
-    if db::has_active_grading_periods(pool).await? {
-        return Err(Fallback("speed_grader.json multiple_grading_periods"));
     }
 
     // Side effect: ensure current user has a moderation_grader row on moderated assignments
@@ -301,9 +298,6 @@ pub(crate) async fn speed_grader_json_action(call: Call, course_raw: String) -> 
                 return Err(Fallback("speed_grader.json turnitin_data"));
             }
         }
-        if s.proxy_submitter_id.is_some() {
-            return Err(Fallback("speed_grader.json proxy_submitter"));
-        }
     }
     if db::any_originality_reports_for_submissions(pool, &sub_ids).await? {
         return Err(Fallback("speed_grader.json originality reports"));
@@ -315,6 +309,25 @@ pub(crate) async fn speed_grader_json_action(call: Call, course_raw: String) -> 
     for v in &versions {
         versions_by_sub.entry(v.versionable_id).or_default().push(v);
     }
+    // `proxy_submitter&.short_name` for submissions and their versions
+    let proxy_ids: Vec<i64> = submissions
+        .iter()
+        .filter_map(|s| s.proxy_submitter_id)
+        .chain(versions.iter().filter_map(|v| {
+            v.yaml
+                .as_deref()
+                .map(super::common::parse_yaml_object)
+                .and_then(|m| m.get("proxy_submitter_id").and_then(Value::as_i64))
+        }))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let proxy_names: HashMap<i64, Value> = db::users_by_ids(pool, &proxy_ids)
+        .await?
+        .into_iter()
+        .map(|u| (u.id, json!(u.short_name.or(u.name))))
+        .collect();
+    let proxy_name = |id: Option<i64>| id.and_then(|i| proxy_names.get(&i).cloned()).unwrap_or(Value::Null);
 
     // Preload attachments across current submissions and their historical versions
     let mut all_att_ids: Vec<i64> = Vec::new();
@@ -716,6 +729,14 @@ pub(crate) async fn speed_grader_json_action(call: Call, course_raw: String) -> 
                             &mut sub_history_att_ids,
                         )
                     };
+                    let mut history = history;
+                    for e in &mut history {
+                        if let Some(Value::Object(inner)) = e.get_mut("submission") {
+                            if let Some(id) = inner.get("proxy_submitter_id").and_then(Value::as_i64) {
+                                inner.insert("proxy_submitter".into(), proxy_name(Some(id)));
+                            }
+                        }
+                    }
                     obj.insert("submission_history".into(), Value::Array(history));
 
                     let (late, seconds_late, missing, lp_status) =
@@ -780,8 +801,8 @@ pub(crate) async fn speed_grader_json_action(call: Call, course_raw: String) -> 
 
                     let has_postable = raw_comments.iter().any(|c| c.hidden && !c.draft);
                     obj.insert("has_postable_comments".into(), json!(has_postable));
-                    obj.insert("proxy_submitter".into(), Value::Null);
-                    obj.insert("proxy_submitter_id".into(), Value::Null);
+                    obj.insert("proxy_submitter".into(), proxy_name(sub.proxy_submitter_id));
+                    obj.insert("proxy_submitter_id".into(), json!(sub.proxy_submitter_id));
                     let sub_atts: Vec<Value> =
                         parse_sub_attachment_ids(sub.attachment_id, sub.attachment_ids.as_deref())
                             .into_iter()
@@ -1435,7 +1456,7 @@ fn build_submission_history(
         inner.insert("has_plagiarism_tool".into(), json!(false));
         inner.insert("has_originality_score".into(), json!(false));
         inner.insert("proxy_submitter".into(), Value::Null);
-        inner.insert("proxy_submitter_id".into(), Value::Null);
+        inner.insert("proxy_submitter_id".into(), json!(sub.proxy_submitter_id));
         return vec![json!({ "submission": Value::Object(inner) })];
     }
 
@@ -1479,6 +1500,7 @@ fn build_submission_history(
             vsub.updated_at = Some(t);
         }
         vsub.attempt = parsed.get("attempt").and_then(Value::as_i64).map(|n| n as i32);
+        vsub.proxy_submitter_id = parsed.get("proxy_submitter_id").and_then(Value::as_i64);
         vsub.posted_at = parsed.get("posted_at").and_then(parse_version_time);
         vsub.body = parsed.get("body").and_then(Value::as_str).map(str::to_string);
         vsub.body_word_count = parsed
@@ -1564,7 +1586,7 @@ fn build_submission_history(
             inner.insert("has_plagiarism_tool".into(), json!(false));
             inner.insert("has_originality_score".into(), json!(false));
             inner.insert("proxy_submitter".into(), Value::Null);
-            inner.insert("proxy_submitter_id".into(), Value::Null);
+            inner.insert("proxy_submitter_id".into(), json!(vsub.proxy_submitter_id));
             json!({ "submission": Value::Object(inner) })
         })
         .collect()

@@ -249,9 +249,6 @@ async fn speed_grader_page_action(
     if perm.account_flag(shell.root.id, "kaltura").await? {
         return Err(Fallback("speed_grader kaltura feature"));
     }
-    if db::has_active_grading_periods(pool).await? {
-        return Err(Fallback("speed_grader multiple_grading_periods"));
-    }
 
     // Side effect: ensure current user has a moderation_grader row on moderated assignments
     let now = req.ctx.clock.now_naive();
