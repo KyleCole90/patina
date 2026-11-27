@@ -412,13 +412,134 @@ pub(crate) async fn course_announcements_index(
 
 pub(crate) async fn group_announcements_index(
     State(app): State<AppState>,
-    Path(_group): Path<String>,
+    Path(group): Path<String>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, |_| async {
-        Err(Fallback("announcements#index group HTML"))
-    })
-    .await
+    if wants_non_html(&req) {
+        return page::serve(app, req, |_| async {
+            Err(Fallback("announcements#index non-html"))
+        })
+        .await;
+    }
+    page::serve(app, req, move |req| group_announcements_index_inner(req, group)).await
+}
+
+const GROUP_ANN_RIGHTS: &[&'static str] = &[
+    "read",
+    "manage",
+    "create_forum",
+    "read_announcements",
+    "moderate_forum",
+    "manage_course_content_edit",
+    "manage_course_content_delete",
+];
+
+async fn group_announcements_index_inner(req: Req, raw_group: String) -> Result<Response, Fallback> {
+    if raw_group.contains('.') {
+        return Err(Fallback("announcements#index format suffix"));
+    }
+    let group_id = parse_local_id(&raw_group, "group_id")?;
+    let shell = Shell::load(&req).await?;
+    let ctx = page::GroupShell::load(&req, &shell, group_id, GROUP_ANN_RIGHTS).await?;
+    if !ctx.can("read") {
+        return Err(Fallback("announcements#index group unauthorized"));
+    }
+    if !ctx.tab_enabled(page::nav::GROUP_TAB_ANNOUNCEMENTS) {
+        return Err(Fallback("announcements#index group tab disabled"));
+    }
+
+    let pool = req.ctx.app.db.default_pool();
+    let me = shell.user.id;
+    let now = req.ctx.clock.now_naive();
+    let membership_uuid = ddb::user_group_membership_uuid(pool, group_id, me).await?;
+    let has_membership = ctx.has_membership_row;
+    ddb::log_asset_access(
+        pool,
+        me,
+        "Group",
+        group_id,
+        ctx.group.root_account_id,
+        &format!("announcements:group_{group_id}"),
+        "announcements",
+        "other",
+        Some("announcements"),
+        has_membership.then_some("GroupMembership"),
+        now,
+    )
+    .await?;
+
+    let group_feed = format!("group_{}", ctx.group.uuid);
+    let member_feed = if has_membership {
+        Some(format!(
+            "group_membership_{}",
+            membership_uuid.as_deref().ok_or(Fallback("group membership uuid"))?
+        ))
+    } else {
+        None
+    };
+    let atom_feed_code = member_feed.clone().unwrap_or_else(|| group_feed.clone());
+
+    let can_create = ctx.can("create_forum")
+        || (ctx.can("read_announcements") && ctx.can("moderate_forum"));
+    let mut env = Map::new();
+    env.insert(
+        "permissions".into(),
+        json!({
+            "create": can_create,
+            "moderate": can_create,
+            "manage_course_content_edit": ctx.can("manage_course_content_edit"),
+            "manage_course_content_delete": ctx.can("manage_course_content_delete"),
+        }),
+    );
+    env.insert("is_showing_announcements".into(), json!(true));
+    env.insert(
+        "atom_feed_url".into(),
+        json!(format!("/feeds/announcements/{atom_feed_code}.atom")),
+    );
+    env.insert("ANNOUNCEMENTS_LOCKED".into(), json!(false));
+
+    let fenv = flag_env(&req, &shell);
+    insert_tutorial_js_env(&mut env, pool, &fenv, &shell, true, ctx.can("manage")).await?;
+
+    let feed_key = if member_feed.is_some() {
+        member_feed
+    } else if ctx.can("manage") {
+        Some(group_feed)
+    } else if ctx.group.workflow_state == "available" && ctx.group.is_public.unwrap_or(false) {
+        Some(format!("group_{group_id}"))
+    } else {
+        None
+    };
+    let mut head_extra = String::new();
+    if let Some(fk) = feed_key {
+        head_extra.push_str(&auto_discovery_link(
+            "atom",
+            &format!("/feeds/announcements/{fk}.atom"),
+            "Group Announcements Atom Feed",
+        ));
+        head_extra.push_str("  ");
+        head_extra.push_str(&auto_discovery_link(
+            "rss",
+            &format!("/feeds/announcements/{fk}.rss"),
+            "Group Announcements Podcast Feed",
+        ));
+    }
+
+    let group_name = ctx.group.name.clone().unwrap_or_default();
+    let page = ctx.page(Page {
+        title: Some(format!("Announcements: {group_name}")),
+        js_bundles: vec!["announcements"],
+        css_bundles: vec!["announcements_index"],
+        env,
+        crumbs: vec![Crumb::text("Announcements")],
+        active_tab: Some("announcements"),
+        context_in_env: true,
+        instui_topnav: true,
+        head_extra,
+        content: String::new(),
+        ..Page::default()
+    });
+    page::render(&req, &shell, page).await
 }
 
 async fn course_announcements_index_inner(
@@ -584,13 +705,393 @@ pub(crate) async fn course_topics_index(
 
 pub(crate) async fn group_topics_index(
     State(app): State<AppState>,
-    Path(_group): Path<String>,
+    Path(group): Path<String>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, |_| async {
-        Err(Fallback("discussion_topics#index group HTML"))
-    })
-    .await
+    if wants_non_html(&req) {
+        return page::serve(app, req, |_| async {
+            Err(Fallback("discussion_topics#index non-html"))
+        })
+        .await;
+    }
+    page::serve(app, req, move |req| group_topics_index_inner(req, group)).await
+}
+
+const GROUP_TOPIC_RIGHTS: &[&'static str] = &[
+    "read",
+    "read_forum",
+    "manage",
+    "read_as_admin",
+    "moderate_forum",
+    "create_forum",
+    "post_to_forum",
+    "read_announcements",
+    "manage_course_content_edit",
+    "manage_files_add",
+    "manage_files_edit",
+    "manage_tags_add",
+    "manage_tags_edit",
+    "manage_tags_delete",
+];
+
+fn is_utc_zone(tz: &str) -> bool {
+    matches!(tz, "UTC" | "Etc/UTC")
+}
+
+/// `topic.locked? || topic.locked_for?(user)` folded through `[:can_view]`, as
+/// `DiscussionTopicsController#index` partitions a group's topics.
+fn group_topic_in_locked_list(
+    t: &Value,
+    roots: &std::collections::HashMap<i64, Value>,
+    now: chrono::NaiveDateTime,
+) -> Result<bool, Fallback> {
+    if t["locked"].as_bool() == Some(true) {
+        return Ok(true);
+    }
+    Ok(topic_lock_can_view(t, roots, now)?.unwrap_or(false))
+}
+
+/// `low_level_locked_for?` without overrides or module locks: `None` when unlocked,
+/// `Some(can_view)` otherwise.
+fn topic_lock_can_view(
+    t: &Value,
+    roots: &std::collections::HashMap<i64, Value>,
+    now: chrono::NaiveDateTime,
+) -> Result<Option<bool>, Fallback> {
+    let at = |k: &str| -> Option<chrono::NaiveDateTime> {
+        t[k].as_str()
+            .and_then(|s| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%SZ").ok())
+    };
+    if !t["assignment_id"].is_null() {
+        return Err(Fallback("group topic assignment lock dates"));
+    }
+    if let Some(u) = at("unlock_at").or_else(|| at("delayed_post_at")) {
+        if u > now {
+            return Ok(Some(false));
+        }
+    }
+    if at("lock_at").is_some_and(|l| l < now) {
+        return Ok(Some(true));
+    }
+    if t["could_be_locked"].as_bool() == Some(true) {
+        return Err(Fallback("group topic module lock"));
+    }
+    if t["locked"].as_bool() == Some(true) {
+        return Ok(Some(true));
+    }
+    if let Some(rid) = t["root_topic_id"].as_i64() {
+        let root = roots.get(&rid).ok_or(Fallback("group topic root row"))?;
+        return topic_lock_can_view(root, roots, now);
+    }
+    Ok(None)
+}
+
+async fn group_topics_index_inner(req: Req, raw_group: String) -> Result<Response, Fallback> {
+    if raw_group.contains('.') {
+        return Err(Fallback("discussion_topics#index format suffix"));
+    }
+    if req.params.has("only_announcements")
+        || req.params.has("search_term")
+        || req.params.has("filter_by")
+        || req.params.has("scope")
+        || req.params.has("order_by")
+        || req.params.has("page")
+        || req.params.has("per_page")
+        || req.params.has("exclude_context_module_locked_topics")
+    {
+        return Err(Fallback("discussion_topics#index filtered HTML params"));
+    }
+    let group_id = parse_local_id(&raw_group, "group_id")?;
+    let shell = Shell::load(&req).await?;
+    if !is_utc_zone(&shell.time_zone) {
+        return Err(Fallback("non-UTC user time zone"));
+    }
+    let ctx = page::GroupShell::load(&req, &shell, group_id, GROUP_TOPIC_RIGHTS).await?;
+    if !ctx.can("read_forum") {
+        return Err(Fallback("discussion_topics#index group unauthorized"));
+    }
+    let pool = req.ctx.app.db.default_pool();
+    let me = shell.user.id;
+    let now = req.ctx.clock.now_naive();
+
+    let course_id = ctx.parent_course.as_ref().map(|c| c.id);
+    if let Some(raw_root) = req.params.get("root_discussion_topic_id") {
+        let cid = course_id.ok_or(Fallback("child_topic account group"))?;
+        let root_id: i64 = raw_root.parse().map_err(|_| Fallback("child_topic root id"))?;
+        if !req.params.to_query(&["root_discussion_topic_id"]).is_empty() {
+            return Err(Fallback("child_topic extra params"));
+        }
+        let child = ddb::group_child_topic_id(pool, cid, root_id, group_id)
+            .await?
+            .ok_or(Fallback("child_topic root not found"))?
+            .ok_or(Fallback("child_topic ensure_child_topic_for create"))?;
+        return crate::routes::modules::redirect_302(
+            &format!("{}/groups/{group_id}/discussion_topics/{child}", shell.base_url),
+            true,
+        );
+    }
+
+    // ScopedToUser: a group in a course hides children of roots the user can't see.
+    let mut visible_roots: Option<Vec<i64>> = None;
+    if let Some(cid) = course_id {
+        let course_admin = if ctx.facts.courses.contains_key(&CourseId(cid)) {
+            let fenv = flag_env(&req, &shell);
+            let facts = &ctx.facts;
+            PolicyFlags::new(&req.ctx.app.flags)
+                .settle(&fenv, |features| {
+                    let p = Policy::new(facts, features, now);
+                    let c = &facts.courses[&CourseId(cid)];
+                    p.grants(c, Some(UserId(me)), "manage")
+                        || p.grants(c, Some(UserId(me)), "read_as_admin")
+                })
+                .await
+                .map_err(|_| Fallback("group course admin policy"))?
+        } else {
+            false
+        };
+        let full_obs = !ddb::user_is_observing_full_course(pool, me, &[cid]).await?.is_empty();
+        if !course_admin && !full_obs {
+            let obs = ddb::user_observer_associated_ids(pool, me, &[cid]).await?;
+            let mut uids = vec![me];
+            for (_, sid) in obs {
+                if !uids.contains(&sid) {
+                    uids.push(sid);
+                }
+            }
+            let mut combined: std::collections::BTreeSet<i64> =
+                ddb::ungraded_discussion_topics_visible(pool, &uids, &[cid]).await?.into_iter().collect();
+            combined.extend(ddb::graded_discussion_topics_visible(pool, &uids, cid).await?);
+            visible_roots = Some(combined.into_iter().collect());
+        }
+    }
+    let per_page: i64 = 100;
+    let (rows, total) = ddb::list_context_topics(
+        pool,
+        &ddb::TopicsIndexQuery {
+            context_type: "Group",
+            context_id: group_id,
+            only_announcements: false,
+            order_by: ddb::TopicOrderBy::Position,
+            pinned: ddb::PinnedFilter::Any,
+            filter_unread_for: None,
+            restrict_announcement_dates_now: None,
+            restrict_to_ids: None,
+            restrict_sections_for_user: None,
+            group_course_visible_root_ids: visible_roots.as_deref(),
+            search_pattern: None,
+            limit: per_page,
+            offset: 0,
+        },
+    )
+    .await?;
+    let ids: Vec<i64> = rows.iter().map(|t| t.id).collect();
+    let root_ids: Vec<i64> = rows.iter().filter_map(|t| t.root_topic_id).collect();
+    let mut all_ids = ids.clone();
+    all_ids.extend(&root_ids);
+    if !all_ids.is_empty() && ddb::topics_have_overrides(pool, &all_ids).await? {
+        return Err(Fallback("group topic overrides"));
+    }
+    let mut by_id: std::collections::HashMap<i64, Value> = std::collections::HashMap::new();
+    for (id, raw) in ddb::topics_ar_json(pool, &all_ids).await? {
+        let v: Value = serde_json::from_str(&raw).map_err(|_| Fallback("topic as_json"))?;
+        by_id.insert(id, v);
+    }
+    if let Some(cid) = course_id {
+        if !root_ids.is_empty() {
+            let cenv = penv::course_env(pool, cid).await?.ok_or(Fallback("group course row"))?;
+            if Settings::parse(cenv.settings.as_deref()).truthy("enable_course_paces") {
+                return Err(Fallback("group topic course paces"));
+            }
+        }
+    }
+    let mut open_topics = Vec::new();
+    let mut locked_topics = Vec::new();
+    for id in &ids {
+        let t = by_id.get(id).ok_or(Fallback("topic as_json row"))?;
+        let entry = json!({ "discussion_topic": t });
+        if group_topic_in_locked_list(t, &by_id, now)? {
+            locked_topics.push(entry);
+        } else {
+            open_topics.push(entry);
+        }
+    }
+
+    ddb::log_asset_access(
+        pool,
+        me,
+        "Group",
+        group_id,
+        ctx.group.root_account_id,
+        &format!("topics:group_{group_id}"),
+        "topics",
+        "other",
+        Some("topics"),
+        ctx.has_membership_row.then_some("GroupMembership"),
+        now,
+    )
+    .await?;
+
+    let fenv = flag_env(&req, &shell);
+    let root_target = Target::load(&fenv, ContextRef::Account(shell.root.id))
+        .await?
+        .ok_or(Fallback("discussion_topics#index root flag target"))?;
+    let site_admin_target = Target::load(&fenv, ContextRef::Account(shell.site_admin))
+        .await?
+        .ok_or(Fallback("discussion_topics#index site_admin flag target"))?;
+    if fenv.feature_enabled(&root_target, "default_discussion_options").await? {
+        return Err(Fallback("discussion_topics#index default_discussion_options"));
+    }
+    if fenv.feature_enabled(&site_admin_target, "disallow_threaded_replies_manage").await? {
+        return Err(Fallback("discussion_topics#index group side comments"));
+    }
+    let account_chain = penv::account_chain_settings(pool, ctx.account_id).await?;
+    let account_target = Target::load(&fenv, ContextRef::Account(ctx.account_id))
+        .await?
+        .ok_or(Fallback("discussion_topics#index account flag target"))?;
+    let (disc_checkpoints, disc_anonymity, feature_flags_url) = match course_id {
+        Some(cid) => {
+            let ct = Target::load(&fenv, ContextRef::Course(cid))
+                .await?
+                .ok_or(Fallback("discussion_topics#index course flag target"))?;
+            (
+                fenv.feature_enabled(&account_target, "discussion_checkpoints").await?,
+                fenv.feature_enabled(&ct, "react_discussions_post").await?,
+                json!(format!("/courses/{cid}/settings#tab-features")),
+            )
+        }
+        None => return Err(Fallback("discussion_topics#index account group")),
+    };
+    let post_grades = {
+        let ct = Target::load(&fenv, ContextRef::Course(course_id.unwrap()))
+            .await?
+            .ok_or(Fallback("discussion_topics#index course flag target"))?;
+        fenv.feature_enabled(&ct, "post_grades").await?
+    };
+    if post_grades {
+        return Err(Fallback("discussion_topics#index append_sis_data"));
+    }
+
+    let mut env = Map::new();
+    let domain = shell.base_url.split("://").nth(1).unwrap_or(&shell.base_url);
+    insert_rce_js_env(
+        &mut env,
+        &RceInputs {
+            pool,
+            test_mode: req.ctx.app.test_mode,
+            domain,
+            has_user: true,
+            context: ctx.rce_context(),
+            account_chain: Some(&account_chain),
+        },
+    )
+    .await?;
+    env.insert("openTopics".into(), Value::Array(open_topics));
+    env.insert("lockedTopics".into(), Value::Array(locked_topics));
+    env.insert(
+        "newTopicURL".into(),
+        json!(format!("/groups/{group_id}/discussion_topics/new")),
+    );
+    let can_create = ctx.can("create_forum") || ctx.can("moderate_forum");
+    let moderate = ctx.can("moderate_forum");
+    env.insert(
+        "USER_SETTINGS_URL".into(),
+        json!(format!("{}/api/v1/users/{me}/settings", shell.base_url)),
+    );
+    env.insert("FEATURE_FLAGS_URL".into(), feature_flags_url);
+    env.insert(
+        "ALLOW_ASSIGN_TO_DIFFERENTIATION_TAGS".into(),
+        json!(account_inherited_bool(&account_chain, "allow_assign_to_differentiation_tags", false)),
+    );
+    env.insert(
+        "CAN_MANAGE_DIFFERENTIATION_TAGS".into(),
+        json!(ctx.can("manage_tags_add") || ctx.can("manage_tags_edit") || ctx.can("manage_tags_delete")),
+    );
+    env.insert("DISCUSSION_CHECKPOINTS_ENABLED".into(), json!(disc_checkpoints));
+    env.insert("HAS_SIDE_COMMENT_DISCUSSIONS".into(), json!(false));
+    env.insert("AMOUNT_OF_SIDE_COMMENT_DISCUSSIONS".into(), json!(0));
+    env.insert("totalDiscussions".into(), json!(total));
+    env.insert(
+        "permissions".into(),
+        json!({
+            "create": can_create,
+            "moderate": moderate,
+            "change_settings": false,
+            "manage_content": ctx.can("manage_course_content_edit"),
+            "publish": moderate,
+            "read_as_admin": ctx.can("read_as_admin"),
+            "edit_discussion_anonymity": true,
+            "edit_discussion_options": true,
+            "edit_discussion_views": true,
+            "apply_default_discussion_options": false,
+        }),
+    );
+    env.insert("discussion_topic_menu_tools".into(), json!([]));
+    env.insert(
+        "student_reporting_enabled".into(),
+        json!(shell.flag(Owner::Root, "discussions_reporting")),
+    );
+    env.insert("discussion_anonymity_enabled".into(), json!(disc_anonymity));
+    env.insert("discussion_topic_index_menu_tools".into(), json!([]));
+    env.insert(
+        "show_additional_speed_grader_links".into(),
+        json!(fenv.feature_enabled(&site_admin_target, "additional_speedgrader_links").await?),
+    );
+    env.insert("PER_PAGE".into(), json!(per_page));
+    if let Some(cid) = course_id {
+        let cenv = penv::course_env(pool, cid).await?.ok_or(Fallback("group course row"))?;
+        let course_chain = penv::account_chain_settings(pool, cenv.account_id).await?;
+        insert_conditional_release_js_env(
+            &mut env,
+            pool,
+            &cenv,
+            &course_chain,
+            true,
+            &ConditionalReleaseOpts {
+                include_active_rules: true,
+                can_read_or_manage_assignments: false,
+            },
+        )
+        .await?;
+    }
+    insert_tutorial_js_env(&mut env, pool, &fenv, &shell, true, ctx.can("manage")).await?;
+
+    let mut prefetches = String::new();
+    let pages_count = (total.max(0) as usize).div_ceil(per_page as usize);
+    for i in 0..pages_count {
+        let url = format!(
+            "/api/v1/groups/{group_id}/discussion_topics?exclude_assignment_descriptions=true&exclude_context_module_locked_topics=true&include_assignment=true&page={}&per_page={per_page}&plain_messages=true",
+            i + 1
+        );
+        prefetches.push_str(&build_prefetch_script(
+            &format!("prefetched_discussion_topic_page_{i}"),
+            &url,
+        ));
+    }
+    let head_extra = auto_discovery_link(
+        "atom",
+        &format!("/feeds/forums/group_{}.atom", ctx.group.uuid),
+        "Course Discussions Atom Feed",
+    );
+    let group_name = ctx.group.name.clone().unwrap_or_default();
+    let page = ctx.page(Page {
+        title: Some(format!("Discussions: {group_name}")),
+        js_bundles: vec!["discussion_topics_index"],
+        css_bundles: vec!["discussions_index"],
+        env,
+        crumbs: vec![Crumb::link(
+            "Discussions",
+            format!("/groups/{group_id}/discussion_topics"),
+        )],
+        active_tab: Some("discussions"),
+        context_in_env: true,
+        instui_topnav: true,
+        head_extra,
+        prefetches,
+        raw_env_keys: vec!["openTopics", "lockedTopics"],
+        content: String::new(),
+        ..Page::default()
+    });
+    page::render(&req, &shell, page).await
 }
 
 async fn course_topics_index_inner(
@@ -975,11 +1476,18 @@ pub(crate) async fn course_topic_show(
 
 pub(crate) async fn group_topic_show(
     State(app): State<AppState>,
-    Path((_group, _id)): Path<(String, String)>,
+    Path((group, id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, |_| async {
-        Err(Fallback("discussion_topics#show group HTML"))
+    if wants_non_html(&req) {
+        return page::serve(app, req, |_| async {
+            Err(Fallback("discussion_topics#show non-html"))
+        })
+        .await;
+    }
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| {
+        super::group_show::group_topic_show_inner(req, group, id, headers)
     })
     .await
 }
@@ -1874,11 +2382,17 @@ pub(crate) async fn course_topics_new(
 
 pub(crate) async fn group_topics_new(
     State(app): State<AppState>,
-    Path(_group): Path<String>,
+    Path(group): Path<String>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, |_| async {
-        Err(Fallback("discussion_topics#new group HTML"))
+    if wants_non_html(&req) {
+        return page::serve(app, req, |_| async {
+            Err(Fallback("discussion_topics#new non-html"))
+        })
+        .await;
+    }
+    page::serve(app, req, move |req| {
+        super::group_edit::group_topic_edit_or_new_inner(req, group, None)
     })
     .await
 }
@@ -1903,11 +2417,17 @@ pub(crate) async fn course_topic_edit(
 
 pub(crate) async fn group_topic_edit(
     State(app): State<AppState>,
-    Path((_group, _id)): Path<(String, String)>,
+    Path((group, id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, |_| async {
-        Err(Fallback("discussion_topics#edit group HTML"))
+    if wants_non_html(&req) {
+        return page::serve(app, req, |_| async {
+            Err(Fallback("discussion_topics#edit non-html"))
+        })
+        .await;
+    }
+    page::serve(app, req, move |req| {
+        super::group_edit::group_topic_edit_or_new_inner(req, group, Some(id))
     })
     .await
 }

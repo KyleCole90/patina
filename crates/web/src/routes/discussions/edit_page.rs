@@ -86,7 +86,7 @@ fn uuid_v4() -> String {
 }
 
 /// `AbstractAssignment.secure_params`: HS256 JWT with `{ "lti_assignment_id": "<uuid>" }`.
-fn assignment_secure_params_jwt(jwt_key: &str) -> String {
+pub(crate) fn assignment_secure_params_jwt(jwt_key: &str) -> String {
     let header = URL_SAFE_NO_PAD.encode(br#"{"typ":"JWT","alg":"HS256"}"#);
     let payload_json = format!(r#"{{"lti_assignment_id":"{}"}}"#, uuid_v4());
     let payload = URL_SAFE_NO_PAD.encode(payload_json.as_bytes());

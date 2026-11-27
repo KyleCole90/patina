@@ -7,6 +7,8 @@
 mod a11y_rules;
 mod announcements;
 pub(crate) mod edit_page;
+mod group_edit;
+mod group_show;
 pub(crate) mod entries;
 mod external_feeds;
 pub(crate) mod pages;

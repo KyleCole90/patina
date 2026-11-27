@@ -4439,3 +4439,101 @@ pub async fn sync_attachment_publish_state(
     }
     Ok(())
 }
+
+/// `@context.group_memberships.where(user_id: @current_user).first` → `uuid`
+/// (any workflow state, as `get_context` loads it).
+pub async fn user_group_membership_uuid(
+    pool: &PgPool,
+    group_id: i64,
+    user_id: i64,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT uuid FROM public.group_memberships \
+         WHERE group_id = $1 AND user_id = $2 ORDER BY id ASC LIMIT 1",
+    )
+    .bind(group_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+    .map(|o: Option<Option<String>>| o.flatten())
+}
+
+/// `DiscussionTopic#as_json` (every column but `type`, in table order, times in UTC
+/// with second precision) for `ids`, keyed by id. Callers order the result.
+pub async fn topics_ar_json(
+    pool: &PgPool,
+    ids: &[i64],
+) -> Result<Vec<(i64, String)>, sqlx::Error> {
+    const T: &str = "YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"";
+    let cols = [
+        "id", "title", "message", "context_id", "context_type", "user_id", "workflow_state",
+        "@last_reply_at", "@created_at", "@updated_at", "@delayed_post_at", "@posted_at",
+        "assignment_id", "attachment_id", "@deleted_at", "root_topic_id", "could_be_locked",
+        "cloned_item_id", "context_code", "position", "migration_id", "old_assignment_id",
+        "@subtopics_refreshed_at", "last_assignment_id", "external_feed_id", "editor_id",
+        "podcast_enabled", "podcast_has_student_posts", "require_initial_post", "discussion_type",
+        "@lock_at", "pinned", "locked", "group_category_id", "allow_rating",
+        "only_graders_can_rate", "sort_by_rating", "@todo_date", "is_section_specific",
+        "root_account_id", "anonymous_state", "is_anonymous_author",
+        "reply_to_entry_required_count", "@unlock_at", "only_visible_to_overrides",
+        "summary_enabled", "@edited_at", "sort_order", "sort_order_locked", "expanded",
+        "expanded_locked", "ordered_pinned_posts",
+    ];
+    let sel: Vec<String> = cols
+        .iter()
+        .map(|c| match c.strip_prefix('@') {
+            Some(c) => format!("to_char(dt.{c} AT TIME ZONE 'UTC', '{T}') AS {c}"),
+            None => format!("dt.{c}"),
+        })
+        .collect();
+    let sql = format!(
+        "SELECT x.id, row_to_json(x)::text FROM (SELECT {} FROM public.discussion_topics dt \
+         WHERE dt.id = ANY($1)) x",
+        sel.join(", ")
+    );
+    sqlx::query_as(&sql).bind(ids).fetch_all(pool).await
+}
+
+/// `root_topic.child_topics.where(context: group)` → active child id, for
+/// `DiscussionTopicsController#child_topic` (`None` when Rails would create one).
+pub async fn group_child_topic_id(
+    pool: &PgPool,
+    course_id: i64,
+    root_topic_id: i64,
+    group_id: i64,
+) -> Result<Option<Option<i64>>, sqlx::Error> {
+    let root: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM public.discussion_topics \
+         WHERE id = $1 AND context_type = 'Course' AND context_id = $2",
+    )
+    .bind(root_topic_id)
+    .bind(course_id)
+    .fetch_optional(pool)
+    .await?;
+    if root.is_none() {
+        return Ok(None);
+    }
+    let child: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM public.discussion_topics \
+         WHERE root_topic_id = $1 AND context_type = 'Group' AND context_id = $2 \
+         ORDER BY id LIMIT 1",
+    )
+    .bind(root_topic_id)
+    .bind(group_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(Some(child))
+}
+
+/// Whether any of `topic_ids` has assignment or discussion-topic overrides.
+pub async fn topics_have_overrides(pool: &PgPool, topic_ids: &[i64]) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.assignment_overrides ao \
+         LEFT JOIN public.discussion_topics dt ON dt.assignment_id = ao.assignment_id \
+         WHERE ao.workflow_state = 'active' \
+           AND (ao.discussion_topic_id = ANY($1) OR dt.id = ANY($1)))",
+    )
+    .bind(topic_ids)
+    .fetch_one(pool)
+    .await
+}
