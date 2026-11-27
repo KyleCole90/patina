@@ -395,7 +395,7 @@ async fn launch_definitions_action(e: &Env<'_>, ctx: ContextKind) -> Outcome {
     Ok(res)
 }
 
-fn lti1_launch_definition(
+pub(crate) fn lti1_launch_definition(
     tool: &ExternalToolRow,
     tool_placements: &[String],
     placements: &[String],
