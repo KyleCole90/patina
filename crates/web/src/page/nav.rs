@@ -724,6 +724,119 @@ pub fn elementary_course_nav_tabs(c: &CourseFacts, can: &dyn Fn(&str) -> bool) -
     tabs
 }
 
+/// `Course#tabs_available(user, include_external: false, include_hidden_unused: true)`
+/// for a K-5 homeroom course (`Course.default_homeroom_tabs`), then
+/// `AvailableSectionTabs`' filter.
+pub fn elementary_homeroom_nav_tabs(c: &CourseFacts, can: &dyn Fn(&str) -> bool) -> Vec<Tab> {
+    use rights::*;
+    let any = |rights: &[&[&str]]| rights.iter().flat_map(|r| r.iter()).any(|r| can(r));
+    let p = |s: &str| format!("/courses/{}{s}", c.id);
+    let mut defaults: Vec<Tab> = [
+        TAB_ANNOUNCEMENTS,
+        TAB_SYLLABUS,
+        TAB_PEOPLE,
+        TAB_FILES,
+        TAB_SETTINGS,
+    ]
+    .into_iter()
+    .filter_map(|id| {
+        course_defaults(c.id, c.content.conference_tab_name())
+            .into_iter()
+            .find(|t| t.is(id))
+            .map(|mut t| {
+                if t.is(TAB_SYLLABUS) {
+                    t.label = "Important Info".into();
+                }
+                t
+            })
+    })
+    .collect();
+    if c.a11y_checker && any(&[GRANULAR_MANAGE_COURSE_CONTENT]) {
+        defaults.push(Tab::link(TAB_ACCESSIBILITY, "Accessibility", "accessibility", p("/accessibility")));
+    }
+    if c.ai_experiences {
+        let at = defaults.iter().position(|t| t.is(TAB_SETTINGS)).unwrap_or(defaults.len());
+        defaults.insert(at, Tab::link(TAB_AI_EXPERIENCES, "AI Experiences", "ai_experiences", p("/ai_experiences")));
+    }
+    if c.notebook {
+        let mut t = Tab::link(TAB_NOTEBOOK, "Notebook", "notebook", p("/notebook"));
+        t.visibility = Some("members".into());
+        defaults.push(t);
+    }
+    let settings = defaults.iter().find(|t| t.is(TAB_SETTINGS)).cloned();
+
+    // `include_external = false` and `start_from_tab_config = true` for K-5 homeroom.
+    let mut tabs = vec![];
+    for (id, hidden) in &c.config {
+        let found = defaults.iter().find(|t| &t.id == id).cloned();
+        let Some(mut tab) = found else { continue };
+        tab.hidden = *hidden;
+        defaults.retain(|t| &t.id != id);
+        tabs.push(tab);
+    }
+    if let Some(at) = defaults.iter().position(|t| t.is(TAB_AI_EXPERIENCES))
+        && !tabs.is_empty()
+    {
+        let ai = defaults.remove(at);
+        let at = tabs.iter().position(|t| t.is(TAB_SETTINGS)).unwrap_or(tabs.len());
+        tabs.insert(at, ai);
+    }
+    tabs.append(&mut defaults);
+    tabs.retain(|t| !t.is(TAB_SETTINGS));
+    tabs.extend(settings);
+
+    let content = &c.content;
+    let unused = [
+        (TAB_FILES, content.files),
+        (TAB_ANNOUNCEMENTS, content.announcements),
+    ];
+    for (id, has) in unused {
+        if !has && let Some(t) = tabs.iter_mut().find(|t| t.is(id)) {
+            t.unused = true;
+        }
+    }
+
+    let delete_unless = |tabs: &mut Vec<Tab>, ids: &[i64], rights: &[&[&str]]| {
+        if tabs.iter().any(|t| ids.iter().any(|&i| t.is(i))) && !any(rights) {
+            tabs.retain(|t| !ids.iter().any(|&i| t.is(i)));
+        }
+    };
+    let read = &["read"][..];
+    delete_unless(&mut tabs, &[TAB_ANNOUNCEMENTS], &[read, GRANULAR_MANAGE_COURSE_CONTENT]);
+    if !any(&[&["participate_as_student", "read_as_admin"]]) {
+        tabs.retain(|t| t.visibility.as_deref() != Some("members"));
+    }
+    delete_unless(
+        &mut tabs,
+        &[TAB_SYLLABUS],
+        &[&["read", "read_syllabus"], GRANULAR_MANAGE_COURSE_CONTENT, GRANULAR_MANAGE_ASSIGNMENT],
+    );
+    if !can("read_as_admin") {
+        tabs.retain(|t| t.visibility.as_deref() != Some("admins"));
+    }
+    delete_unless(&mut tabs, &[TAB_PEOPLE], &[&["read_roster"]]);
+    delete_unless(&mut tabs, &[TAB_NOTEBOOK], &[&["participate_as_student"]]);
+    delete_unless(&mut tabs, &[TAB_SETTINGS], &[&["read_as_admin"]]);
+    delete_unless(&mut tabs, &[TAB_ANNOUNCEMENTS], &[&["read_announcements"]]);
+    delete_unless(&mut tabs, &[TAB_FILES], &[&["read_files"], GRANULAR_FILE]);
+
+    let staff = any(&[GRANULAR_MANAGE_COURSE_CONTENT, &["read_as_admin"]]);
+    tabs.retain(|t| {
+        let extra: &[&[&str]] = match t.id {
+            TabId::Builtin(TAB_SYLLABUS) => &[GRANULAR_MANAGE_COURSE_CONTENT, GRANULAR_MANAGE_ASSIGNMENT],
+            TabId::Builtin(TAB_FILES) => &[GRANULAR_FILE],
+            TabId::Builtin(TAB_PEOPLE) => &[GRANULAR_MANAGE_USER],
+            _ => &[],
+        };
+        !((t.hidden || t.unused) && !staff && (extra.is_empty() || !any(extra)))
+    });
+    tabs.retain(|t| match t.id {
+        TabId::Builtin(TAB_PEOPLE) => !c.template,
+        _ => true,
+    });
+    tabs
+}
+
 /// `Course#tabs_available(user, course_subject_tabs: true)` serialized as
 /// Rails passes it to `js_env({ TABS: ... })` on `courses#show` for K-5
 /// subject courses.
@@ -1039,5 +1152,9 @@ mod tests {
         let nav_tabs = elementary_course_nav_tabs(&c, &teacher);
         assert!(nav_tabs.iter().all(|t| !t.is(TAB_HOME)));
         assert_eq!(nav_tabs.iter().find(|t| t.is(TAB_SYLLABUS)).unwrap().label, "Important Info");
+
+        // Elementary homeroom nav keeps Announcements, Important Info, People, Files, Settings (no external tools)
+        let hr_tabs = elementary_homeroom_nav_tabs(&c, &teacher);
+        assert_eq!(labels(&hr_tabs), ["Announcements", "Important Info", "People", "Files", "Settings"]);
     }
 }

@@ -35,7 +35,9 @@ pub struct CourseShell {
     hidden_tabs: Vec<TabId>,
     k5_enabled: bool,
     k5_subject: bool,
+    k5_homeroom: bool,
     use_classic_font_in_k5: bool,
+    k5_display_name: String,
     course_facts: CourseFacts,
     config_opt: Vec<(TabId, Option<bool>)>,
 }
@@ -86,6 +88,16 @@ impl CourseShell {
     /// `course.elementary_subject_course?`.
     pub fn elementary_subject(&self) -> bool {
         self.k5_subject
+    }
+
+    /// `course.elementary_homeroom_course?`.
+    pub fn elementary_homeroom(&self) -> bool {
+        self.k5_homeroom
+    }
+
+    /// `course.nickname_for(user)` for K-5 courses (friendly name -> user nickname -> course name).
+    pub fn k5_display_name(&self) -> &str {
+        &self.k5_display_name
     }
 
     /// `course.account.use_classic_font_in_k5?`.
@@ -141,8 +153,9 @@ impl CourseShell {
     }
 
     /// Like [`CourseShell::page`] with `K5Mode#set_k5_mode` applied for K-5 subject
-    /// subpages: prepends K-5 CSS bundles, hides left nav for non-admins
-    /// (`@k5_details_view`), and sets `#back_to_subject` / `.k5-heading-course-name`.
+    /// and homeroom subpages: prepends K-5 CSS bundles, hides left nav for non-admins
+    /// (`@k5_details_view`) on subject courses, and sets `#back_to_subject` /
+    /// `.k5-heading-course-name`.
     pub fn page_with_k5_mode(self, shell: &Shell, mut page: Page, nickname: String) -> Page {
         let k5_css = self.k5_css_bundles(shell);
         if !k5_css.is_empty() {
@@ -163,12 +176,19 @@ impl CourseShell {
         page
     }
 
+    /// Convenience wrapper around [`CourseShell::page_with_k5_mode`] using the
+    /// course's resolved K-5 display name (`friendly_name` -> user nickname -> course name).
+    pub fn page_k5_mode(self, shell: &Shell, page: Page) -> Page {
+        let nick = self.k5_display_name.clone();
+        self.page_with_k5_mode(shell, page, nick)
+    }
+
     pub async fn load(req: &Req, shell: &Shell, id: i64, extra: &[&'static str]) -> Result<CourseShell, Fallback> {
         Self::load_with(req, shell, id, extra, false, false).await
     }
 
-    /// Like [`CourseShell::load`], allowing K-5 subject courses (not homerooms).
-    /// Callers must apply `K5Mode` (via `page_k5_subject_home` or `page_with_k5_mode`).
+    /// Like [`CourseShell::load`], allowing K-5 subject and homeroom courses.
+    /// Callers must apply `K5Mode` (via `page_k5_subject_home`, `page_with_k5_mode`, or `page_k5_mode`).
     pub async fn load_k5(req: &Req, shell: &Shell, id: i64, extra: &[&'static str]) -> Result<CourseShell, Fallback> {
         Self::load_with(req, shell, id, extra, false, true).await
     }
@@ -198,7 +218,7 @@ impl CourseShell {
         if !allow_k5 && canvas_db::unported::k5_course(pool, id).await? {
             return Err(Fallback("k5 course"));
         }
-        if course.horizon_course || course.homeroom_course {
+        if course.horizon_course || (course.homeroom_course && !allow_k5) {
             return Err(Fallback("horizon or homeroom course"));
         }
         if course.time_zone.as_deref().is_some_and(|z| z != "UTC" && z != "Etc/UTC") {
@@ -277,8 +297,11 @@ impl CourseShell {
         } else {
             (false, false)
         };
+        let k5_homeroom = k5_enabled && course.homeroom_course;
         let k5_subject = k5_enabled && !course.homeroom_course;
-        let tabs = if k5_subject {
+        let tabs = if k5_homeroom {
+            nav::elementary_homeroom_nav_tabs(&cf, &can)
+        } else if k5_subject {
             nav::elementary_course_nav_tabs(&cf, &can)
         } else {
             nav::course_tabs(&cf, &can)
@@ -371,7 +394,7 @@ impl CourseShell {
                 observer_picker: is_observer,
                 master_course: is_master,
                 blueprint,
-                k5_homeroom: false,
+                k5_homeroom,
                 k5_subject,
                 use_classic_font_in_k5,
             }),
@@ -381,7 +404,19 @@ impl CourseShell {
                 json!({ "id": id, "name": name, "type": "Course", "url": format!("{}/courses/{id}", shell.base_url) })
             }),
         };
-        let crumb_name = course.course_code.clone().unwrap_or_default();
+        let k5_nick = if k5_enabled {
+            match settings.str("alt_name").filter(|s| !s.is_empty()) {
+                Some(f) => Some(f.to_string()),
+                None => canvas_db::courses_rows::course_nickname_for_user(pool, me, id).await?,
+            }
+        } else {
+            None
+        };
+        let k5_display_name = k5_nick
+            .clone()
+            .unwrap_or_else(|| course.name.clone().unwrap_or_default());
+        let crumb_name = k5_nick
+            .unwrap_or_else(|| course.course_code.clone().unwrap_or_default());
         let crumb = if can("read") {
             Crumb::link(crumb_name, format!("/courses/{id}"))
         } else {
@@ -413,7 +448,9 @@ impl CourseShell {
             hidden_tabs,
             k5_enabled,
             k5_subject,
+            k5_homeroom,
             use_classic_font_in_k5,
+            k5_display_name,
             course_facts: cf,
             config_opt,
         })
