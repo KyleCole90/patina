@@ -1660,7 +1660,7 @@ async fn serialize_content_tag_alignments(
             "Quizzes::Quiz" => {
                 if let Some(q) = quizzes.get(&cid) {
                     out.push(json!({
-                        "id": format!("quizzes_quiz_{}", q.id),
+                        "id": format!("quizzes:quiz_{}", q.id),
                         "name": q.title,
                         "html_url": format!("{}/courses/{}/quizzes/{}", call.origin, q.context_id, q.id),
                     }));
@@ -1678,7 +1678,7 @@ async fn serialize_content_tag_alignments(
             "LiveAssessments::Assessment" => {
                 if let Some(l) = las.get(&cid) {
                     out.push(json!({
-                        "id": format!("live_assessments_assessment_{}", l.id),
+                        "id": format!("live_assessments/assessment_{}", l.id),
                         "name": l.title,
                         "html_url": "",
                     }));
@@ -1803,7 +1803,7 @@ async fn serialize_result_assignments(
             "LiveAssessments::Assessment" => {
                 if let Some(l) = las.get(&cid) {
                     out.push(json!({
-                        "id": format!("live_assessments_assessment_{}", l.id),
+                        "id": format!("live_assessments/assessment_{}", l.id),
                         "name": l.title,
                         "html_url": "",
                         "submission_types": "magic_marker",
@@ -2216,9 +2216,9 @@ async fn index_action(call: Call, raw_course_id: String) -> Outcome {
 fn asset_string(class_name: &str, id: i64) -> String {
     let prefix = match class_name {
         "Assignment" => "assignment",
-        "Quizzes::Quiz" => "quizzes_quiz",
+        "Quizzes::Quiz" => "quizzes:quiz",
         "AssessmentQuestionBank" => "assessment_question_bank",
-        "LiveAssessments::Assessment" => "live_assessments_assessment",
+        "LiveAssessments::Assessment" => "live_assessments/assessment",
         "Rubric" => "rubric",
         other => other,
     };
