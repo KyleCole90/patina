@@ -1611,7 +1611,7 @@ fn render_show_content(a: ShowContentArgs<'_>) -> String {
         if q.is_published() && can_publish {
             let _ = write!(
                 out,
-                "<div>\n<form class=\"edit_quiz\" id=\"edit_quiz_{qid}\" action=\"{base}/courses/{cid}/quizzes/{qid}\" accept-charset=\"UTF-8\" method=\"post\">\
+                "<div>\n<form class=\"edit_quizzes_quiz\" id=\"edit_quizzes_quiz_{qid}\" action=\"{base}/courses/{cid}/quizzes/{qid}\" accept-charset=\"UTF-8\" method=\"post\">\
                  <input type=\"hidden\" name=\"_method\" value=\"put\" autocomplete=\"off\" />\
                  <input type=\"hidden\" name=\"authenticity_token\" value=\"{}\" autocomplete=\"off\" />\
                  <input type=\"hidden\" name=\"quizzes[]\" id=\"quizzes_\" value=\"{qid}\" autocomplete=\"off\" />\
