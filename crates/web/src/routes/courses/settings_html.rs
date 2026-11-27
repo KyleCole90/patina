@@ -15,6 +15,7 @@ use canvas_db::accounts_ext_rows as aedb;
 use canvas_db::courses_rows as cdb;
 use canvas_db::courses_settings_rows as sdb;
 use canvas_db::feature_flags::ContextRef;
+use canvas_db::k5_rows as k5db;
 use canvas_db::page_env_store as pedb;
 use canvas_db::unported;
 use canvas_flags::{Env as FlagEnv, Target as FlagTarget};
@@ -30,7 +31,10 @@ use crate::api::Fallback;
 use crate::page::env_helpers::{
     account_inherited_bool, course_inherited_bool, insert_tutorial_js_env,
 };
-use crate::page::nav::{Crumb, TAB_DISCUSSIONS, TAB_GRADES, TAB_HOME, TAB_SETTINGS, TabId};
+use crate::page::nav::{
+    Crumb, TAB_ACCESSIBILITY, TAB_COURSE_PACES, TAB_DISCUSSIONS, TAB_GRADES, TAB_GROUPS, TAB_HOME,
+    TAB_MODULES, TAB_NOTEBOOK, TAB_SCHEDULE, TAB_SETTINGS, TabId,
+};
 use crate::page::{self, CourseShell, Page, Req, Shell};
 use crate::policy_flags::PolicyFlags;
 
@@ -575,7 +579,7 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
     }
     let cid = gid.0;
 
-    let shell = Shell::load(&req).await?;
+    let shell = Shell::load_k5(&req).await?;
     if shell.fake_student() {
         return Err(Fallback("student view masquerade bar"));
     }
@@ -585,7 +589,7 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
     }
 
     // Authorize `read_as_admin` BEFORE loading sensitive details or taking fast paths
-    let ctx = CourseShell::load(&req, &shell, cid, SETTINGS_COURSE_RIGHTS).await?;
+    let ctx = CourseShell::load_k5(&req, &shell, cid, SETTINGS_COURSE_RIGHTS).await?;
     if !ctx.can("read_as_admin") {
         return Err(Fallback("courses#settings not authorized"));
     }
@@ -593,12 +597,12 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
     let Some(course) = cdb::course_by_id(pool, cid).await? else {
         return Err(Fallback("course not found"));
     };
-    if course.horizon_course || course.homeroom_course {
-        return Err(Fallback("courses#settings horizon or homeroom course"));
+    if course.horizon_course {
+        return Err(Fallback("courses#settings horizon course"));
     }
-    if flag_on(&req, &shell, ContextRef::Account(course.account_id), "canvas_for_elementary").await? {
-        return Err(Fallback("courses#settings k5 elementary course"));
-    }
+    let elementary_enabled = ctx.elementary_enabled();
+    let elementary_subject = ctx.elementary_subject();
+    let elementary_homeroom = ctx.elementary_homeroom();
     if flag_on(&req, &shell, ContextRef::Account(course.account_id), "intelligent_insights_modernisation").await? {
         return Err(Fallback("courses#settings intelligent_insights_modernisation"));
     }
@@ -657,9 +661,22 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
         domain_root_account_id: Some(shell.root.id),
         local: req.ctx.app.test_mode,
     };
+    let mcc_from_settings = shell
+        .root_settings
+        .get("manually_created_courses_account_id")
+        .and_then(|v| v.as_i64());
+    let mcc_id = crate::routes::dashboard::page_views::find_or_create_mcc_account(
+        pool,
+        shell.root.id,
+        shell.root.settings.as_deref(),
+        mcc_from_settings,
+        now,
+    )
+    .await?;
     let mut acct_scope_ids = vec![
         AccountId(shell.site_admin),
         AccountId(shell.root.id),
+        AccountId(mcc_id),
         AccountId(course.account_id),
         AccountId(course.root_account_id),
     ];
@@ -679,6 +696,7 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
             let p = Policy::new(&facts, fl, now);
             let a = &facts.accounts[&AccountId(course.account_id)];
             let ra = &facts.accounts[&AccountId(course.root_account_id)];
+            let mcc = &facts.accounts[&AccountId(mcc_id)];
             let sa = &facts.accounts[&AccountId(shell.site_admin)];
             let chain_manage: Vec<(i64, bool)> = account_chain
                 .iter()
@@ -696,7 +714,8 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
                 p.grants(a, Some(UserId(me)), "manage_master_courses"),
                 p.grants(a, Some(UserId(me)), "manage_storage_quotas"),
                 p.grants(a, Some(UserId(me)), "read"),
-                p.grants(a, Some(UserId(me)), "create_courses"),
+                p.grants(a, Some(UserId(me)), "create_courses")
+                    || p.grants(mcc, Some(UserId(me)), "create_courses"),
                 p.grants(ra, Some(UserId(me)), "manage_sis"),
                 p.grants(sa, Some(UserId(me)), "manage_courses_admin"),
                 chain_manage,
@@ -748,7 +767,38 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
         .or_else(|| sections.first())
         .map(|s| s.id);
 
-    let facts_home = cdb::course_home_facts(pool, cid, course.account_id, me, now).await?;
+    let _facts_home = cdb::course_home_facts(pool, cid, course.account_id, me, now).await?;
+    let homeroom_courses: Vec<(i64, String)> = if elementary_subject && course.sis_batch_id.is_none() {
+        if can_manage_courses {
+            k5db::account_active_homeroom_courses(pool, course.account_id).await?
+        } else {
+            k5db::teacher_homeroom_courses(pool, me).await?
+        }
+    } else {
+        vec![]
+    };
+    let latest_sync_progress = if elementary_subject && course.sis_batch_id.is_none() {
+        k5db::latest_sync_homeroom_progress(pool, cid).await?
+    } else {
+        None
+    };
+    let mut synced_subjects: Vec<(i64, String)> = if elementary_homeroom {
+        let raw = k5db::homeroom_synced_subjects(pool, cid).await?;
+        let mut out = Vec::new();
+        for (sid, sname, sacct) in raw {
+            let schain = pedb::account_chain_settings(pool, sacct).await?;
+            if account_inherited_bool(&schain, "enable_as_k5_account", false) {
+                let key = crate::routes::calendar::ascii_collation_key(&sname)
+                    .ok_or(Fallback("courses#settings non-ASCII synced subject sort"))?;
+                out.push((key, sid, sname));
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        out.into_iter().map(|(_, id, name)| (id, name)).collect()
+    } else {
+        vec![]
+    };
+    synced_subjects.shrink_to_fit();
     let unpublished = matches!(course.workflow_state.as_str(), "created" | "claimed");
     let unpublishable = sdb::unpublishable(pool, cid).await?;
     let show_publish_controls = ctx.can("manage_courses_publish") && (unpublished || unpublishable);
@@ -1064,9 +1114,17 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
         json!(membership_service_flag),
     );
     env.insert("CONTEXT_BASE_URL".into(), json!(format!("/courses/{cid}")));
-    env.insert("COURSE_COLOR".into(), json!(false));
+    let course_color_env = if elementary_enabled {
+        course_settings
+            .str("course_color")
+            .filter(|s| !s.is_empty())
+            .map_or(Value::Null, |s| json!(s))
+    } else {
+        json!(false)
+    };
+    env.insert("COURSE_COLOR".into(), course_color_env);
     env.insert("PUBLISHING_ENABLED".into(), json!(false));
-    env.insert("COURSE_COLORS_ENABLED".into(), json!(false));
+    env.insert("COURSE_COLORS_ENABLED".into(), json!(elementary_enabled));
     env.insert(
         "COURSE_VISIBILITY_OPTION_DESCRIPTIONS".into(),
         json!({
@@ -1116,63 +1174,164 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
     // Build sortable_tabs if user can update course navigation
     let can_update = ctx.can("update");
     let mut sortable_tabs_json: Vec<Value> = Vec::new();
-    if can_update {
-        let raw_tabs = ctx.tabs();
-        for t in raw_tabs {
-            if t.id == TabId::Builtin(TAB_SETTINGS) {
-                continue;
-            }
-            let disabled_msg = if t.external {
-                "Page disabled, won't appear in navigation"
-            } else if matches!(t.id, TabId::Builtin(TAB_GRADES) | TabId::Builtin(TAB_DISCUSSIONS)) {
-                "This page can't be disabled, only hidden"
-            } else {
-                "Page disabled, will redirect to course home page"
-            };
-            // Rails serializes the raw `tabs_available` hashes: the route
-            // helper name as `href`, plus `icon`, `visibility`, `hidden_unused`.
-            let TabId::Builtin(n) = t.id else {
+    if can_update && !elementary_homeroom {
+        if elementary_subject {
+            if ctx.tabs().iter().any(|t| t.external) {
                 return Err(Fallback("courses#settings external tool nav tab"));
-            };
-            let (href_name, icon) = match n {
-                0 => ("course_path", None),
-                14 => ("course_announcements_path", Some("icon-announcement")),
-                3 => ("course_assignments_path", Some("icon-assignment")),
-                8 => ("course_discussion_topics_path", Some("icon-discussion")),
-                5 => ("course_grades_path", None),
-                6 => ("course_users_path", None),
-                2 => ("course_wiki_path", None),
-                11 => ("course_files_path", Some("icon-folder")),
-                1 => ("syllabus_course_assignments_path", None),
-                15 => ("course_outcomes_path", None),
-                18 => ("course_rubrics_path", None),
-                4 => ("course_quizzes_path", None),
-                10 => ("course_context_modules_path", None),
-                25 => ("course_ai_experiences_path", None),
-                _ => return Err(Fallback("courses#settings unmapped nav tab")),
-            };
-            let mut obj = Map::new();
-            obj.insert("id".into(), json!(n.to_string()));
-            obj.insert("label".into(), json!(t.label));
-            obj.insert("css_class".into(), json!(t.css_class));
-            obj.insert("href".into(), json!(href_name));
-            if let Some(icon) = icon {
-                obj.insert("icon".into(), json!(icon));
             }
-            if let Some(v) = &t.visibility {
-                obj.insert("visibility".into(), json!(v));
+            let disabled_msg = "Tab disabled, won't appear in subject navigation";
+            // `Course#tabs_available(user, for_reordering: true, course_subject_tabs: true)`
+            let mut defaults: Vec<(i64, &'static str, &'static str, &'static str, Option<&'static str>)> = vec![
+                (TAB_HOME, "Home", "home", "course_path", None),
+                (TAB_SCHEDULE, "Schedule", "schedule", "course_path", None),
+                (TAB_MODULES, "Modules", "modules", "course_context_modules_path", None),
+                (TAB_GRADES, "Grades", "grades", "course_grades_path", None),
+                (TAB_GROUPS, "Groups", "groups", "course_groups_path", None),
+            ];
+            let can_content_any = ctx.can("manage_course_content_add")
+                || ctx.can("manage_course_content_edit")
+                || ctx.can("manage_course_content_delete");
+            if course_paces_enabled && can_content_any {
+                if let Some(pos) = defaults.iter().position(|t| t.0 == TAB_MODULES) {
+                    defaults.insert(pos + 1, (TAB_COURSE_PACES, "Course Pacing", "course_paces", "course_course_pacing_path", None));
+                }
             }
-            if t.hidden {
-                obj.insert("hidden".into(), json!(true));
+            if ctx.tabs().iter().any(|t| t.id == TabId::Builtin(TAB_ACCESSIBILITY)) {
+                defaults.push((TAB_ACCESSIBILITY, "Accessibility", "accessibility", "course_accessibility_index_path", None));
             }
-            if t.unused {
-                obj.insert("hidden_unused".into(), json!(true));
+            if ctx.tabs().iter().any(|t| t.id == TabId::Builtin(TAB_NOTEBOOK)) {
+                defaults.push((TAB_NOTEBOOK, "Notebook", "notebook", "course_notebook_path", Some("members")));
             }
-            if t.id == TabId::Builtin(TAB_HOME) {
-                obj.insert("immovable".into(), json!(true));
+            // Parse saved `tab_configuration` order & hidden flags
+            let mut cfg_entries: Vec<(i64, Option<bool>)> = Vec::new();
+            if let Some(raw_cfg) = course.tab_configuration.as_deref().filter(|s| !s.trim().is_empty()) {
+                if let Ok(YamlVal::Array(items)) = yaml::decode(raw_cfg) {
+                    for item in items {
+                        if let YamlVal::Hash(entries) | YamlVal::HashWithIndifferentAccess(entries) = item {
+                            let mut id_val: Option<i64> = None;
+                            let mut hidden_val: Option<bool> = None;
+                            for (k, v) in entries {
+                                match k {
+                                    YamlVal::Symbol(s) | YamlVal::Str(s) if s == "id" => {
+                                        if let YamlVal::Int(i) = v {
+                                            id_val = Some(i);
+                                        }
+                                    }
+                                    YamlVal::Symbol(s) | YamlVal::Str(s) if s == "hidden" => {
+                                        if let YamlVal::Bool(b) = v {
+                                            hidden_val = Some(b);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if let Some(id) = id_val {
+                                cfg_entries.push((id, hidden_val));
+                            }
+                        }
+                    }
+                }
             }
-            obj.insert("disabled_message".into(), json!(disabled_msg));
-            sortable_tabs_json.push(Value::Object(obj));
+            let mut ordered: Vec<(i64, &'static str, &'static str, &'static str, Option<&'static str>, Option<bool>, bool)> = Vec::new();
+            for (cid_tab, hid) in &cfg_entries {
+                if let Some(pos) = defaults.iter().position(|t| t.0 == *cid_tab) {
+                    let (id, lbl, cls, href, vis) = defaults.remove(pos);
+                    ordered.push((id, lbl, cls, href, vis, *hid, true));
+                }
+            }
+            if let Some(pos) = defaults.iter().position(|t| t.0 == TAB_SCHEDULE)
+                && !ordered.is_empty()
+            {
+                let (id, lbl, cls, href, vis) = defaults.remove(pos);
+                ordered.insert(1, (id, lbl, cls, href, vis, None, false));
+            }
+            for (id, lbl, cls, href, vis) in defaults {
+                ordered.push((id, lbl, cls, href, vis, None, false));
+            }
+            for (id, lbl, cls, href, vis, hid, from_cfg) in ordered {
+                let mut obj = Map::new();
+                if from_cfg {
+                    obj.insert("id".into(), json!(id.to_string()));
+                    if let Some(h) = hid {
+                        obj.insert("hidden".into(), json!(h));
+                    }
+                    obj.insert("label".into(), json!(lbl));
+                    obj.insert("href".into(), json!(href));
+                    obj.insert("css_class".into(), json!(cls));
+                    obj.insert("args".into(), Value::Null);
+                    obj.insert("visibility".into(), vis.map_or(Value::Null, |v| json!(v)));
+                    obj.insert("external".into(), Value::Null);
+                    obj.insert("icon".into(), Value::Null);
+                } else {
+                    obj.insert("id".into(), json!(id.to_string()));
+                    obj.insert("label".into(), json!(lbl));
+                    obj.insert("css_class".into(), json!(cls));
+                    obj.insert("href".into(), json!(href));
+                    if let Some(v) = vis {
+                        obj.insert("visibility".into(), json!(v));
+                    }
+                }
+                obj.insert("disabled_message".into(), json!(disabled_msg));
+                sortable_tabs_json.push(Value::Object(obj));
+            }
+        } else {
+            let raw_tabs = ctx.tabs();
+            for t in raw_tabs {
+                if t.id == TabId::Builtin(TAB_SETTINGS) {
+                    continue;
+                }
+                let disabled_msg = if t.external {
+                    "Page disabled, won't appear in navigation"
+                } else if matches!(t.id, TabId::Builtin(TAB_GRADES) | TabId::Builtin(TAB_DISCUSSIONS)) {
+                    "This page can't be disabled, only hidden"
+                } else {
+                    "Page disabled, will redirect to course home page"
+                };
+                // Rails serializes the raw `tabs_available` hashes: the route
+                // helper name as `href`, plus `icon`, `visibility`, `hidden_unused`.
+                let TabId::Builtin(n) = t.id else {
+                    return Err(Fallback("courses#settings external tool nav tab"));
+                };
+                let (href_name, icon) = match n {
+                    0 => ("course_path", None),
+                    14 => ("course_announcements_path", Some("icon-announcement")),
+                    3 => ("course_assignments_path", Some("icon-assignment")),
+                    8 => ("course_discussion_topics_path", Some("icon-discussion")),
+                    5 => ("course_grades_path", None),
+                    6 => ("course_users_path", None),
+                    2 => ("course_wiki_path", None),
+                    11 => ("course_files_path", Some("icon-folder")),
+                    1 => ("syllabus_course_assignments_path", None),
+                    15 => ("course_outcomes_path", None),
+                    18 => ("course_rubrics_path", None),
+                    4 => ("course_quizzes_path", None),
+                    10 => ("course_context_modules_path", None),
+                    25 => ("course_ai_experiences_path", None),
+                    _ => return Err(Fallback("courses#settings unmapped nav tab")),
+                };
+                let mut obj = Map::new();
+                obj.insert("id".into(), json!(n.to_string()));
+                obj.insert("label".into(), json!(t.label));
+                obj.insert("css_class".into(), json!(t.css_class));
+                obj.insert("href".into(), json!(href_name));
+                if let Some(icon) = icon {
+                    obj.insert("icon".into(), json!(icon));
+                }
+                if let Some(v) = &t.visibility {
+                    obj.insert("visibility".into(), json!(v));
+                }
+                if t.hidden {
+                    obj.insert("hidden".into(), json!(true));
+                }
+                if t.unused {
+                    obj.insert("hidden_unused".into(), json!(true));
+                }
+                if t.id == TabId::Builtin(TAB_HOME) {
+                    obj.insert("immovable".into(), json!(true));
+                }
+                obj.insert("disabled_message".into(), json!(disabled_msg));
+                sortable_tabs_json.push(Value::Object(obj));
+            }
         }
         if course_settings_nav_react {
             env.insert(
@@ -1284,11 +1443,13 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
         json!({ "id": "details", "title": "Course Details", "contentMount": "tab-details-mount" }),
         json!({ "id": "sections", "title": "Sections", "contentMount": "tab-sections-mount" }),
     ];
-    if can_update {
+    if can_update && !elementary_homeroom {
         tabs_props.push(json!({ "id": "navigation", "title": "Navigation", "contentMount": "tab-navigation-mount" }));
     }
-    tabs_props.push(json!({ "id": "tools", "title": "Apps", "contentMount": "tab-tools-mount" }));
-    if ctx.can("view_feature_flags") {
+    if !elementary_homeroom {
+        tabs_props.push(json!({ "id": "tools", "title": "Apps", "contentMount": "tab-tools-mount" }));
+    }
+    if ctx.can("view_feature_flags") && !elementary_homeroom {
         tabs_props.push(json!({ "id": "features", "title": "Feature Options", "contentMount": "tab-features-mount" }));
     }
     if can_update && msft_sync_flag {
@@ -1324,9 +1485,15 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
         content,
         "    <form id=\"course_form\" class=\"formtable\"{form_dis} action=\"/courses/{cid}\" accept-charset=\"UTF-8\" method=\"post\"><input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" /><input type=\"hidden\" name=\"_method\" value=\"patch\" autocomplete=\"off\" />{csrf}\n    <div class=\"coursesettings\">\n"
     );
-    content.push_str(
-        "      <div class=\"form-row\">\n        <div class=\"form-label\"><label for=\"course_image\">Image:</label></div>\n        <div><div class=\"CourseImageSelector__Container\"></div></div>\n      </div>\n",
-    );
+    if elementary_enabled {
+        content.push_str(
+            "      <div class=\"form-row\">\n        <div class=\"form-label\"><label for=\"course_card_image\">Card Image:</label></div>\n        <div><div class=\"CourseImageSelector__Container\"></div></div>\n      </div>\n      <div class=\"form-row\">\n        <div class=\"form-label\"><label for=\"course_banner_image\">Wide Banner Image:</label><p class=\"form-label-info\">The image will be cropped to a 5:1 aspect ratio</p></div>\n        <div><div id=\"course_banner_image_selector_container\"></div></div>\n      </div>\n      <div class=\"form-row\">\n        <div class=\"form-label nobr\"><label for=\"course_course_color\">Color:</label></div>\n        <div><div id=\"course_color_picker_container\"></div></div>\n      </div>\n",
+        );
+    } else {
+        content.push_str(
+            "      <div class=\"form-row\">\n        <div class=\"form-label\"><label for=\"course_image\">Image:</label></div>\n        <div><div class=\"CourseImageSelector__Container\"></div></div>\n      </div>\n",
+        );
+    }
     // Name
     let esc_name = html_escape(course_name);
     let esc_code = html_escape(course_code);
@@ -1345,6 +1512,20 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
         let _ = write!(content, "<span id=\"course_course_code\">{esc_code}</span>");
     }
     content.push_str("</div>\n      </div>\n");
+    // Friendly Name (K-5)
+    if elementary_enabled {
+        let friendly_val = course_settings.str("alt_name").filter(|s| !s.is_empty());
+        content.push_str("      <div class=\"form-row friendly-name-row\">\n        <div class=\"form-label nobr\"><label for=\"course_friendly_name\">Friendly Name:</label></div>\n        <div class=\"tall-row\">");
+        if can_manage {
+            let val_attr = friendly_val
+                .map(|v| format!(" value=\"{}\"", html_escape(v)))
+                .unwrap_or_default();
+            let _ = write!(content, "<input maxlength=\"255\" size=\"255\" type=\"text\"{val_attr} name=\"course[friendly_name]\" id=\"course_friendly_name\" />");
+        } else {
+            let _ = write!(content, "<span id=\"course_friendly_name\">{}</span>", html_escape(friendly_val.unwrap_or("")));
+        }
+        content.push_str("<div class=\"aside palign\">If provided, this name will be used in preference to the course&#39;s actual name on the dashboard and in notifications.</div></div>\n      </div>\n");
+    }
     // Blueprint Course
     content.push_str("      <div class=\"form-row\">\n        <div class=\"form-label nobr\"><label for=\"course_blueprint_course\">Blueprint Course:</label></div>\n        <div class=\"nobr\">");
     if let Some(sub) = blueprint_subscription {
@@ -1499,6 +1680,73 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
         content.push_str("</span>");
     }
     content.push_str("</div>\n      </div>\n");
+    // Enrollments sync (K-5 subject / homeroom)
+    if (elementary_subject && course.sis_batch_id.is_none())
+        || (elementary_homeroom && !synced_subjects.is_empty())
+    {
+        content.push_str("      <div class=\"form-row\">\n        <div class=\"form-label nobr\"><label for=\"course_enrollments_from_homeroom\">Enrollments:</label></div>\n        <div class=\"tall-row\">");
+        if elementary_subject && course.sis_batch_id.is_none() {
+            let _ = write!(
+                content,
+                "<div class=\"nobr\">{}<label for=\"course_sync_enrollments_from_homeroom\">Sync enrollments and subject start/end dates from homeroom</label><br/></div><div class=\"sync_enrollments_from_homeroom_select\">",
+                render_checkbox(
+                    "course_sync_enrollments_from_homeroom",
+                    "course[sync_enrollments_from_homeroom]",
+                    course.sync_enrollments_from_homeroom,
+                    !can_manage || course.homeroom_course,
+                    Some("sync_enrollments_from_homeroom_checkbox"),
+                )
+            );
+            if can_manage {
+                content.push_str("<select name=\"course[homeroom_course_id]\" id=\"course_homeroom_course_id\">");
+                for (hid, hname) in &homeroom_courses {
+                    let sel = if course.homeroom_course_id == Some(*hid) {
+                        " selected=\"selected\""
+                    } else {
+                        ""
+                    };
+                    let _ = write!(content, "<option{sel} value=\"{hid}\">{}</option>", html_escape(hname));
+                }
+                content.push_str("</select>");
+            } else if let Some((_, hname)) = course
+                .homeroom_course_id
+                .and_then(|hid| homeroom_courses.iter().find(|(id, _)| *id == hid))
+            {
+                let _ = write!(content, "{}", html_escape(hname));
+            }
+            content.push_str("<div class=\"aside palign\">");
+            if let Some((pid, ref pstate, pupd)) = latest_sync_progress {
+                if pstate == "completed" {
+                    let dt_str = pupd.format("%B %e, %Y at %l:%M %p").to_string();
+                    let _ = write!(content, "Last synced: {dt_str}");
+                } else if matches!(pstate.as_str(), "queued" | "running") {
+                    let loader_img = page::assets::get()
+                        .ok()
+                        .and_then(|a| a.url_for("images/ajax-loader-small.gif"))
+                        .unwrap_or_else(|| "/images/ajax-loader-small.gif".into());
+                    let _ = write!(
+                        content,
+                        "<span class=\"sync_enrollments_from_homeroom_progress\" data-url=\"{base_url}/api/v1/progress/{pid}\"><img class=\"status_loader\" alt=\"Loading\" src=\"{loader_img}\" /> Sync in progress</span>"
+                    );
+                }
+            }
+            content.push_str("</div></div>");
+        } else if elementary_homeroom && !synced_subjects.is_empty() {
+            content.push_str("<div class=\"palign\">This homeroom syncs enrollments and subject start/end dates to: ");
+            for (idx, (sid, sname)) in synced_subjects.iter().enumerate() {
+                if idx > 0 {
+                    content.push_str(", ");
+                }
+                let _ = write!(
+                    content,
+                    "<a href=\"{base_url}/courses/{sid}\">{}</a>",
+                    html_escape(sname)
+                );
+            }
+            content.push_str("</div>");
+        }
+        content.push_str("</div>\n      </div>\n");
+    }
     // Term
     content.push_str("      <div class=\"form-row\">\n        <div class=\"form-label\"><label for=\"course_enrollment_term_id\">Term:</label></div>\n        <div>");
     if can_manage && can_manage_courses {
@@ -1789,11 +2037,24 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
             render_checkbox("course_enable_offline_web_export", "course[enable_offline_web_export]", off_exp, !can_manage, None)
         );
     }
+    if elementary_enabled {
+        let _ = write!(
+            content,
+            "      <div class=\"form-row\">\n        <div class=\"form-label nobr\"><label for=\"course_homeroom_course_header\">Homeroom Course:</label></div>\n        <div class=\"nobr\">{}<label for=\"course_homeroom_course\">Enable as homeroom course</label><a class=\"icon-question disabled-warning\" id=\"homeroom_disabled_tooltip\" data-tooltip title=\"Homeroom Course cannot be used with Course Pacing\"></a><br/></div>\n      </div>\n",
+            render_checkbox(
+                "course_homeroom_course",
+                "course[homeroom_course]",
+                course.homeroom_course,
+                !can_manage || course_paces_enabled,
+                None,
+            )
+        );
+    }
     if !course_pace_from_acct_flag || acct_course_paces || course_paces_enabled {
         let _ = write!(
             content,
             "      <div class=\"form-row course-paces-row\">\n        <div class=\"form-label nobr\"><label for=\"course_course_paces\">Course Pacing:</label></div>\n        <div class=\"tall-row\"><div class=\"nobr\">{}<label for=\"course_enable_course_paces\">Enable Course Pacing</label><a class=\"icon-question disabled-warning\" id=\"pacing_disabled_tooltip\" data-tooltip title=\"Course Pacing cannot be used with Homeroom Course\"></a><br/></div></div>\n      </div>\n",
-            render_checkbox("course_enable_course_paces", "course[enable_course_paces]", course_paces_enabled, !can_manage, None)
+            render_checkbox("course_enable_course_paces", "course[enable_course_paces]", course_paces_enabled, !can_manage || course.homeroom_course, None)
         );
     }
 
@@ -1814,132 +2075,148 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
     }
     let _ = write!(
         content,
-        "      <div class=\"form-row\">\n        <div></div>\n        <div colspan=\"3\">\n          <span class=\"self_enrollment_message\" style=\"display: none;\">This course has enabled open enrollment. Students can\nself-enroll in the course once you share with them this URL:\n<b>{base_url}/enroll/%7B%7B%20self_enrollment_code%20%7D%7D</b>\n</span>\n          <div class=\"course_form_more_options\" style=\"padding-left: 20px;\">\n"
+        "      <div class=\"form-row\">\n        <div></div>\n        <div colspan=\"3\">\n          <span class=\"self_enrollment_message\" style=\"display: none;\">This course has enabled open enrollment. Students can\nself-enroll in the course once you share with them this URL:\n<b>{base_url}/enroll/%7B%7B%20self_enrollment_code%20%7D%7D</b>\n</span>\n"
     );
-    if self_enrollment_allowed {
-        let open_enr = course.open_enrollment.unwrap_or(false);
-        let se_lbl = if self_registration {
-            "Let students self-enroll by sharing with them a secret URL or code"
-        } else {
-            "Let students self-enroll by sharing with them a secret URL"
+    if !elementary_homeroom {
+        content.push_str("          <div class=\"course_form_more_options\" style=\"padding-left: 20px;\">\n");
+        if self_enrollment_allowed {
+            let open_enr = course.open_enrollment.unwrap_or(false);
+            let se_lbl = if self_registration {
+                "Let students self-enroll by sharing with them a secret URL or code"
+            } else {
+                "Let students self-enroll by sharing with them a secret URL"
+            };
+            let _ = write!(
+                content,
+                "            <div class=\"checkbox-flex-container\">{}<label for=\"course_self_enrollment\">{se_lbl}</label></div><br/>\n            <div class=\"open_enrollment_holder checkbox-flex-container\" style=\"display: none;\">{}<label for=\"course_open_enrollment\">Add a &quot;Join this Course&quot; link to the course home page</label><br/></div>\n",
+                render_checkbox("course_self_enrollment", "course[self_enrollment]", false, !can_manage, Some("self_enrollment_checkbox")),
+                render_checkbox("course_open_enrollment", "course[open_enrollment]", open_enr, !can_manage, None),
+            );
+        }
+        if !elementary_subject {
+            let show_ann = course.show_announcements_on_home_page.unwrap_or(false);
+            let ann_limit = course.home_page_announcement_limit.unwrap_or(3);
+            let _ = write!(
+                content,
+                "            <div class=\"checkbox-flex-container\">{}<label for=\"course_show_announcements_on_home_page\">Show recent announcements on Course home page</label><br/></div>\n            <select style=\"width: 75px\"{} name=\"course[home_page_announcement_limit]\" id=\"course_home_page_announcement_limit\">",
+                render_checkbox("course_show_announcements_on_home_page", "course[show_announcements_on_home_page]", show_ann, !can_manage, None),
+                if !can_manage || !show_ann { " disabled=\"disabled\"" } else { "" },
+            );
+            for n in 1..=15 {
+                let sel = if n == ann_limit { " selected=\"selected\"" } else { "" };
+                let _ = write!(content, "<option{sel} value=\"{n}\">{n}</option>");
+            }
+            content.push_str("</select><label for=\"course_home_page_announcement_limit\">Number of announcements shown on the homepage</label><br/>\n");
+        }
+
+        let forum_att = !course_settings.get("allow_student_forum_attachments").is_some_and(|v| !matches!(v, yaml_rust2::Yaml::Boolean(true)));
+        let disc_topics = !course_settings.get("allow_student_discussion_topics").is_some_and(|v| matches!(v, yaml_rust2::Yaml::Boolean(false)));
+        let disc_edit = !course_settings.get("allow_student_discussion_editing").is_some_and(|v| matches!(v, yaml_rust2::Yaml::Boolean(false)));
+        let org_groups = !course_settings.get("allow_student_organized_groups").is_some_and(|v| matches!(v, yaml_rust2::Yaml::Boolean(false)));
+        let hide_final = course_settings.truthy("hide_final_grades");
+        let hide_dist = course_settings.truthy("hide_distribution_graphs");
+        let hide_sec = course_settings.truthy("hide_sections_on_course_users_page");
+        let lock_ann = course_inherited_bool(course.settings.as_deref(), &account_chain, "lock_all_announcements", false);
+
+        let _ = write!(
+            content,
+            "            <div class=\"checkbox-flex-container\">{}<label for=\"course_allow_student_forum_attachments\">Let students attach files to discussions</label><br/></div>\n",
+            render_checkbox("course_allow_student_forum_attachments", "course[allow_student_forum_attachments]", forum_att, !can_manage, None),
+        );
+        if !elementary_subject {
+            let _ = write!(
+                content,
+                "            <div class=\"checkbox-flex-container\">{}<label for=\"course_allow_student_discussion_topics\">Let students create discussion topics</label><br/></div>\n",
+                render_checkbox("course_allow_student_discussion_topics", "course[allow_student_discussion_topics]", disc_topics, !can_manage, None),
+            );
+        }
+        let _ = write!(
+            content,
+            concat!(
+                "            <div class=\"checkbox-flex-container\">{}<label for=\"course_allow_student_discussion_editing\">Let students edit or delete their own discussion replies</label><br/></div>\n",
+                "            <div class=\"checkbox-flex-container\">{}<label for=\"course_allow_student_organized_groups\">Let students organize their own groups</label><br/></div>\n",
+                "            <div class=\"checkbox-flex-container\">{}<label for=\"course_hide_final_grades\">Hide totals in student grades summary</label><br/></div>\n",
+            ),
+            render_checkbox("course_allow_student_discussion_editing", "course[allow_student_discussion_editing]", disc_edit, !can_manage, None),
+            render_checkbox("course_allow_student_organized_groups", "course[allow_student_organized_groups]", org_groups, !can_manage, None),
+            render_checkbox("course_hide_final_grades", "course[hide_final_grades]", hide_final, !can_manage, None),
+        );
+        if outcome_gb_flag && student_outcome_gb_flag && default_lmgb_flag {
+            let def_lmgb = course_settings.truthy("default_student_gradebook_view");
+            let _ = write!(
+                content,
+                "            <div class=\"checkbox-flex-container\">{}<label for=\"course_default_student_gradebook_view\">Default students to Learning Mastery tab</label><br/></div>\n",
+                render_checkbox("course_default_student_gradebook_view", "course[default_student_gradebook_view]", def_lmgb, !can_manage, None),
+            );
+        }
+        if !elementary_subject && !(course_rqd && rqd_flag) {
+            let _ = write!(
+                content,
+                "            <div class=\"checkbox-flex-container\">{}<label for=\"course_hide_distribution_graphs\">Hide grade distribution graphs from students</label><br/></div>\n",
+                render_checkbox("course_hide_distribution_graphs", "course[hide_distribution_graphs]", hide_dist, !can_manage, None),
+            );
+        }
+        if has_multiple_sections {
+            let _ = write!(
+                content,
+                "            <div class=\"checkbox-flex-container\">{}<label for=\"course_hide_sections_on_course_users_page\">Hide sections on the People page from students</label><br/></div>\n",
+                render_checkbox("course_hide_sections_on_course_users_page", "course[hide_sections_on_course_users_page]", hide_sec, !can_manage, None),
+            );
+        }
+        if !elementary_subject {
+            if !can_manage || lock_ann_locked {
+                let _ = write!(
+                    content,
+                    "            <div class=\"checkbox-flex-container\"><span data-tooltip title=\"This setting is locked on account level\" class='checkbox-flex-container' style=\"color: #767676;\">{}<label for=\"course_lock_all_announcements\">Disable comments on announcements</label><br /></span></div>\n",
+                    render_checkbox("course_lock_all_announcements", "course[lock_all_announcements]", lock_ann, true, None),
+                );
+            } else {
+                let _ = write!(
+                    content,
+                    "            <div class=\"checkbox-flex-container\">{}<label for=\"course_lock_all_announcements\">Disable comments on announcements</label><br /></div>\n",
+                    render_checkbox("course_lock_all_announcements", "course[lock_all_announcements]", lock_ann, false, None),
+                );
+            }
+        }
+
+        let wiki_roles = course.default_wiki_editing_roles.as_deref().unwrap_or("teachers");
+        let readable_wiki = match wiki_roles {
+            "teachers,students" => "Teacher and Students",
+            "teachers,students,public" => "Anyone",
+            _ => "Only Teachers",
         };
         let _ = write!(
             content,
-            "            <div class=\"checkbox-flex-container\">{}<label for=\"course_self_enrollment\">{se_lbl}</label></div><br/>\n            <div class=\"open_enrollment_holder checkbox-flex-container\" style=\"display: none;\">{}<label for=\"course_open_enrollment\">Add a &quot;Join this Course&quot; link to the course home page</label><br/></div>\n",
-            render_checkbox("course_self_enrollment", "course[self_enrollment]", false, !can_manage, Some("self_enrollment_checkbox")),
-            render_checkbox("course_open_enrollment", "course[open_enrollment]", open_enr, !can_manage, None),
+            "            <select{} name=\"course[default_wiki_editing_roles]\" id=\"course_default_wiki_editing_roles\">",
+            if can_manage { "" } else { " disabled=\"disabled\"" }
         );
-    }
-    let show_ann = course.show_announcements_on_home_page.unwrap_or(false);
-    let ann_limit = course.home_page_announcement_limit.unwrap_or(3);
-    let _ = write!(
-        content,
-        "            <div class=\"checkbox-flex-container\">{}<label for=\"course_show_announcements_on_home_page\">Show recent announcements on Course home page</label><br/></div>\n            <select style=\"width: 75px\"{} name=\"course[home_page_announcement_limit]\" id=\"course_home_page_announcement_limit\">",
-        render_checkbox("course_show_announcements_on_home_page", "course[show_announcements_on_home_page]", show_ann, !can_manage, None),
-        if !can_manage || !show_ann { " disabled=\"disabled\"" } else { "" },
-    );
-    for n in 1..=15 {
-        let sel = if n == ann_limit { " selected=\"selected\"" } else { "" };
-        let _ = write!(content, "<option{sel} value=\"{n}\">{n}</option>");
-    }
-    content.push_str("</select><label for=\"course_home_page_announcement_limit\">Number of announcements shown on the homepage</label><br/>\n");
+        for &(lbl, val) in &[
+            ("Only Teachers", "teachers"),
+            ("Teacher and Students", "teachers,students"),
+            ("Anyone", "teachers,students,public"),
+        ] {
+            let sel = if course.default_wiki_editing_roles.as_deref() == Some(val) { " selected=\"selected\"" } else { "" };
+            let _ = write!(content, "<option{sel} value=\"{val}\">{lbl}</option>");
+        }
+        let _ = write!(
+            content,
+            "</select><label for=\"course_default_wiki_editing_roles\">can create, rename, and edit course pages by default</label><br/>\n            <div class=\"changed_default_wiki_editing_roles\" style=\"display: none; padding-left: 20px; font-size: 0.8em;\"><input type=\"checkbox\" name=\"update_default_pages\" id=\"update_default_pages\"/><label for=\"update_default_pages\">Change pages currently editable by &quot;<span>{readable_wiki}</span>&quot; to &quot;<span class=\"default_wiki_editing_roles_change\">&nbsp;</span>&quot;.</label></div>\n"
+        );
 
-    let forum_att = !course_settings.get("allow_student_forum_attachments").is_some_and(|v| !matches!(v, yaml_rust2::Yaml::Boolean(true)));
-    let disc_topics = !course_settings.get("allow_student_discussion_topics").is_some_and(|v| matches!(v, yaml_rust2::Yaml::Boolean(false)));
-    let disc_edit = !course_settings.get("allow_student_discussion_editing").is_some_and(|v| matches!(v, yaml_rust2::Yaml::Boolean(false)));
-    let org_groups = !course_settings.get("allow_student_organized_groups").is_some_and(|v| matches!(v, yaml_rust2::Yaml::Boolean(false)));
-    let hide_final = course_settings.truthy("hide_final_grades");
-    let hide_dist = course_settings.truthy("hide_distribution_graphs");
-    let hide_sec = course_settings.truthy("hide_sections_on_course_users_page");
-    let lock_ann = course_inherited_bool(course.settings.as_deref(), &account_chain, "lock_all_announcements", false);
+        // CSP setting if `javascript_csp` feature flag is enabled on account
+        if javascript_csp_flag {
+            let csp_disabled = course_settings.truthy("csp_disabled");
+            let can_update_csp = can_manage_account_settings;
+            let _ = write!(
+                content,
+                "            <div class=\"checkbox-flex-container\">{}<label for=\"course_disable_csp\">Disable Content Security Policy</label></div>\n",
+                render_checkbox("course_disable_csp", "course[disable_csp]", csp_disabled, !can_update_csp, None)
+            );
+        }
 
-    let _ = write!(
-        content,
-        concat!(
-            "            <div class=\"checkbox-flex-container\">{}<label for=\"course_allow_student_forum_attachments\">Let students attach files to discussions</label><br/></div>\n",
-            "            <div class=\"checkbox-flex-container\">{}<label for=\"course_allow_student_discussion_topics\">Let students create discussion topics</label><br/></div>\n",
-            "            <div class=\"checkbox-flex-container\">{}<label for=\"course_allow_student_discussion_editing\">Let students edit or delete their own discussion replies</label><br/></div>\n",
-            "            <div class=\"checkbox-flex-container\">{}<label for=\"course_allow_student_organized_groups\">Let students organize their own groups</label><br/></div>\n",
-            "            <div class=\"checkbox-flex-container\">{}<label for=\"course_hide_final_grades\">Hide totals in student grades summary</label><br/></div>\n",
-        ),
-        render_checkbox("course_allow_student_forum_attachments", "course[allow_student_forum_attachments]", forum_att, !can_manage, None),
-        render_checkbox("course_allow_student_discussion_topics", "course[allow_student_discussion_topics]", disc_topics, !can_manage, None),
-        render_checkbox("course_allow_student_discussion_editing", "course[allow_student_discussion_editing]", disc_edit, !can_manage, None),
-        render_checkbox("course_allow_student_organized_groups", "course[allow_student_organized_groups]", org_groups, !can_manage, None),
-        render_checkbox("course_hide_final_grades", "course[hide_final_grades]", hide_final, !can_manage, None),
-    );
-    if outcome_gb_flag && student_outcome_gb_flag && default_lmgb_flag {
-        let def_lmgb = course_settings.truthy("default_student_gradebook_view");
-        let _ = write!(
-            content,
-            "            <div class=\"checkbox-flex-container\">{}<label for=\"course_default_student_gradebook_view\">Default students to Learning Mastery tab</label><br/></div>\n",
-            render_checkbox("course_default_student_gradebook_view", "course[default_student_gradebook_view]", def_lmgb, !can_manage, None),
-        );
+        content.push_str("          </div>\n");
     }
-    if !(course_rqd && rqd_flag) {
-        let _ = write!(
-            content,
-            "            <div class=\"checkbox-flex-container\">{}<label for=\"course_hide_distribution_graphs\">Hide grade distribution graphs from students</label><br/></div>\n",
-            render_checkbox("course_hide_distribution_graphs", "course[hide_distribution_graphs]", hide_dist, !can_manage, None),
-        );
-    }
-    if has_multiple_sections {
-        let _ = write!(
-            content,
-            "            <div class=\"checkbox-flex-container\">{}<label for=\"course_hide_sections_on_course_users_page\">Hide sections on the People page from students</label><br/></div>\n",
-            render_checkbox("course_hide_sections_on_course_users_page", "course[hide_sections_on_course_users_page]", hide_sec, !can_manage, None),
-        );
-    }
-    if !can_manage || lock_ann_locked {
-        let _ = write!(
-            content,
-            "            <div class=\"checkbox-flex-container\"><span data-tooltip title=\"This setting is locked on account level\" class='checkbox-flex-container' style=\"color: #767676;\">{}<label for=\"course_lock_all_announcements\">Disable comments on announcements</label><br /></span></div>\n",
-            render_checkbox("course_lock_all_announcements", "course[lock_all_announcements]", lock_ann, true, None),
-        );
-    } else {
-        let _ = write!(
-            content,
-            "            <div class=\"checkbox-flex-container\">{}<label for=\"course_lock_all_announcements\">Disable comments on announcements</label><br /></div>\n",
-            render_checkbox("course_lock_all_announcements", "course[lock_all_announcements]", lock_ann, false, None),
-        );
-    }
-
-    let wiki_roles = course.default_wiki_editing_roles.as_deref().unwrap_or("teachers");
-    let readable_wiki = match wiki_roles {
-        "teachers,students" => "Teacher and Students",
-        "teachers,students,public" => "Anyone",
-        _ => "Only Teachers",
-    };
-    let _ = write!(
-        content,
-        "            <select{} name=\"course[default_wiki_editing_roles]\" id=\"course_default_wiki_editing_roles\">",
-        if can_manage { "" } else { " disabled=\"disabled\"" }
-    );
-    for &(lbl, val) in &[
-        ("Only Teachers", "teachers"),
-        ("Teacher and Students", "teachers,students"),
-        ("Anyone", "teachers,students,public"),
-    ] {
-        let sel = if course.default_wiki_editing_roles.as_deref() == Some(val) { " selected=\"selected\"" } else { "" };
-        let _ = write!(content, "<option{sel} value=\"{val}\">{lbl}</option>");
-    }
-    let _ = write!(
-        content,
-        "</select><label for=\"course_default_wiki_editing_roles\">can create, rename, and edit course pages by default</label><br/>\n            <div class=\"changed_default_wiki_editing_roles\" style=\"display: none; padding-left: 20px; font-size: 0.8em;\"><input type=\"checkbox\" name=\"update_default_pages\" id=\"update_default_pages\"/><label for=\"update_default_pages\">Change pages currently editable by &quot;<span>{readable_wiki}</span>&quot; to &quot;<span class=\"default_wiki_editing_roles_change\">&nbsp;</span>&quot;.</label></div>\n"
-    );
-
-    // CSP setting if `javascript_csp` feature flag is enabled on account
-    if javascript_csp_flag {
-        let csp_disabled = course_settings.truthy("csp_disabled");
-        let can_update_csp = can_manage_account_settings;
-        let _ = write!(
-            content,
-            "            <div class=\"checkbox-flex-container\">{}<label for=\"course_disable_csp\">Disable Content Security Policy</label></div>\n",
-            render_checkbox("course_disable_csp", "course[disable_csp]", csp_disabled, !can_update_csp, None)
-        );
-    }
-
-    content.push_str("          </div>\n        </div>\n      </div>\n");
+    content.push_str("        </div>\n      </div>\n");
     if can_manage {
         content.push_str(
             "      <footer class=\"sticky-footer\">\n        <div>\n          <span class=\"course_form\"><div class=\"form-actions-sticky-footer\"><button type=\"submit\" class=\"btn btn-primary\">Update Course Details</button></div></span>\n        </div>\n      </footer>\n",
@@ -2023,7 +2300,7 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
     );
 
     // `#tab-navigation-mount`
-    if can_update {
+    if can_update && !elementary_homeroom {
         content.push_str("  <div id=\"tab-navigation-mount\">\n    <h2 class=\"screenreader-only\">Course Navigation</h2>\n    <div class=\"screenreader-only drag_and_drop_warning\" tabindex=\"0\">Warning: For improved accessibility in reordering Course Navigation elements, please use the Move To Dialog option found in the menu.</div>\n");
         if course_settings_nav_react {
             let _ = write!(
@@ -2031,9 +2308,19 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
                 "    <form id=\"course_navigation_settings_form\" title=\"Edit Course Navigation\" action=\"/courses/{cid}/update_nav\" accept-charset=\"UTF-8\" method=\"post\"><input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" />{csrf}<input type=\"hidden\" name=\"tabs_json\" id=\"tabs_json\" value=\"[]\" /></form>\n    <div id=\"course_navigation_settings_container\"></div>\n"
             );
         } else {
+            let nav_help = if elementary_subject {
+                "Drag and drop items to reorder them in the subject navigation."
+            } else {
+                "Drag and drop items to reorder them in the course navigation."
+            };
+            let nav_help_k5 = if elementary_subject {
+                "<p style=\"font-size: 0.8em; margin: 6px 0 0\">If enabled, LTI tools will always appear last under the Resources tab in the order you choose.</p>"
+            } else {
+                ""
+            };
             let _ = write!(
                 content,
-                "    <form id=\"nav_form\" title=\"Edit Course Navigation\" action=\"/courses/{cid}/update_nav\" accept-charset=\"UTF-8\" method=\"post\"><input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" />{csrf}<input type=\"hidden\" name=\"tabs_json\" id=\"tabs_json\" value=\"[]\" />\n      <div style=\"width: 400px; padding-top: 10px\"><p style=\"margin: 0\">Drag and drop items to reorder them in the course navigation.</p></div>\n      <h3 class=\"screenreader-only\">Enabled Links</h3>\n      <ul id=\"nav_enabled_list\" class=\"nav_list connectedSortable\"><li class=\"disabled\" aria-hidden=\"true\" style=\"height: 1px\"></li>\n"
+                "    <form id=\"nav_form\" title=\"Edit Course Navigation\" action=\"/courses/{cid}/update_nav\" accept-charset=\"UTF-8\" method=\"post\"><input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" />{csrf}<input type=\"hidden\" name=\"tabs_json\" id=\"tabs_json\" value=\"[]\" />\n      <div style=\"width: 400px; padding-top: 10px\"><p style=\"margin: 0\">{nav_help}</p>{nav_help_k5}</div>\n      <h3 class=\"screenreader-only\">Enabled Links</h3>\n      <ul id=\"nav_enabled_list\" class=\"nav_list connectedSortable\"><li class=\"disabled\" aria-hidden=\"true\" style=\"height: 1px\"></li>\n"
             );
             for t in &sortable_tabs_json {
                 if t.get("hidden").and_then(Value::as_bool) == Some(true) {
@@ -2061,7 +2348,15 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
                 }
                 content.push_str("</li>\n");
             }
-            content.push_str("      </ul>\n      <h3 class=\"screenreader-only\">Disabled Links</h3>\n      <ul id=\"nav_disabled_list\" class=\"nav_list connectedSortable\"><li class=\"disabled\">Drag items here to hide them from students.<div style=\"font-size: 0.8em;\">Disabling most pages will cause students who visit those pages to be redirected to the course home page.</div></li>\n");
+            let drag_details = if elementary_subject {
+                ""
+            } else {
+                "Disabling most pages will cause students who visit those pages to be redirected to the course home page."
+            };
+            let _ = write!(
+                content,
+                "      </ul>\n      <h3 class=\"screenreader-only\">Disabled Links</h3>\n      <ul id=\"nav_disabled_list\" class=\"nav_list connectedSortable\"><li class=\"disabled\">Drag items here to hide them from students.<div style=\"font-size: 0.8em;\">{drag_details}</div></li>\n"
+            );
             for t in &sortable_tabs_json {
                 if t.get("hidden").and_then(Value::as_bool) != Some(true) {
                     continue;
@@ -2084,11 +2379,13 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
     }
 
     // `#tab-tools-mount`, `#tab-features-mount`, `#tab-integrations-mount`
-    content.push_str("  <div id=\"tab-tools-mount\">\n    <div id=\"external_tools\"></div>\n  </div>\n");
-    if ctx.can("view_feature_flags") {
+    if !elementary_homeroom {
+        content.push_str("  <div id=\"tab-tools-mount\">\n    <div id=\"external_tools\"></div>\n  </div>\n");
+    }
+    if ctx.can("view_feature_flags") && !elementary_homeroom {
         content.push_str("  <div id=\"tab-features-mount\"></div>\n");
     }
-    if can_update && msft_sync_flag {
+    if can_update && msft_sync_flag && !elementary_homeroom {
         content.push_str("  <div id=\"tab-integrations-mount\"></div>\n");
     }
     content.push_str("</div>\n");
@@ -2207,24 +2504,29 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
     if can_manage {
         js_bundles.push("locale");
     }
-    js_bundles.push("external_apps");
+    if !elementary_homeroom {
+        js_bundles.push("external_apps");
+    }
 
     let mut remotes = Map::new();
     remotes.insert("ams".into(), json!({ "launch_url": Value::Null, "api_url": Value::Null }));
 
-    let mut page = ctx.page(Page {
-        title: Some(format!("Course Details: {course_name}")),
-        js_bundles,
-        css_bundles,
-        env,
-        remotes: Some(Value::Object(remotes)),
-        crumbs: vec![Crumb::link("Settings", format!("/courses/{cid}/details"))],
-        active_tab: Some("settings"),
-        context_in_env: true,
-        content,
-        right_side: Some(right),
-        ..Page::default()
-    });
+    let page = ctx.page_k5_mode(
+        &shell,
+        Page {
+            title: Some(format!("Course Details: {course_name}")),
+            js_bundles,
+            css_bundles,
+            env,
+            remotes: Some(Value::Object(remotes)),
+            crumbs: vec![Crumb::link("Settings", format!("/courses/{cid}/details"))],
+            active_tab: Some("settings"),
+            context_in_env: true,
+            content,
+            right_side: Some(right),
+            ..Page::default()
+        },
+    );
     page::render(&req, &shell, page).await
 }
 
