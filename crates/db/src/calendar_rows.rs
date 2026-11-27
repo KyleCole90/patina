@@ -2218,3 +2218,25 @@ pub async fn soft_delete_section_timetable_events(
     .await
     .map(drop)
 }
+
+/// True if any active `media_object` with `media_id` in `media_ids` has a `media_tracks` row.
+pub async fn any_media_tracks_for_media_ids(
+    pool: &PgPool,
+    media_ids: &[String],
+) -> Result<bool, sqlx::Error> {
+    if media_ids.is_empty() {
+        return Ok(false);
+    }
+    let row: Option<i32> = sqlx::query_scalar(
+        "SELECT 1
+         FROM public.media_objects mo
+         JOIN public.media_tracks mt ON mt.media_object_id = mo.id
+         WHERE mo.media_id = ANY($1)
+           AND mo.workflow_state <> 'deleted'
+         LIMIT 1",
+    )
+    .bind(media_ids)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.is_some())
+}

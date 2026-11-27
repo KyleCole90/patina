@@ -227,6 +227,13 @@ fn toplevel_regex(ctx_table: &str, ctx_id: i64) -> Result<Regex, Unsupported> {
     Regex::new(&pat).map_err(|_| Unsupported("toplevel-regex"))
 }
 
+/// A media comment anchor (`a.instructure_inline_media_comment`) found in stage 1.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaCommentRef {
+    pub media_id: String,
+    pub media_type: String,
+}
+
 /// Stage 1: parse HTML5 fragment, add `loading="lazy"` to matching `<img>`/`<iframe>`,
 /// serialize, and collect all `files`/`media_attachments_iframe` URL matches.
 pub fn prepare_api_user_content(
@@ -234,11 +241,33 @@ pub fn prepare_api_user_content(
     ctx_table: &str,
     ctx_id: i64,
 ) -> Result<(String, Vec<FileUrlMatch>), Unsupported> {
+    let (stage1, matches, media) = prepare_api_user_content_inner(html, ctx_table, ctx_id, false)?;
+    debug_assert!(media.is_empty());
+    Ok((stage1, matches))
+}
+
+/// Like [`prepare_api_user_content`], but also accepts `a.instructure_inline_media_comment`
+/// anchors and returns their `media_id`s so callers can check for `media_tracks`.
+pub fn prepare_api_user_content_with_media(
+    html: &str,
+    ctx_table: &str,
+    ctx_id: i64,
+) -> Result<(String, Vec<FileUrlMatch>, Vec<MediaCommentRef>), Unsupported> {
+    prepare_api_user_content_inner(html, ctx_table, ctx_id, true)
+}
+
+fn prepare_api_user_content_inner(
+    html: &str,
+    ctx_table: &str,
+    ctx_id: i64,
+    allow_media: bool,
+) -> Result<(String, Vec<FileUrlMatch>, Vec<MediaCommentRef>), Unsupported> {
     if html.chars().all(char::is_whitespace) {
-        return Ok((html.to_string(), Vec::new()));
+        return Ok((html.to_string(), Vec::new(), Vec::new()));
     }
     let re = toplevel_regex(ctx_table, ctx_id)?;
     let mut frag = Frag::parse(html)?;
+    let mut media_refs = Vec::new();
 
     // Check for unsupported constructs and add `loading="lazy"` (`add_lazy_loading`).
     for node in &mut frag.nodes {
@@ -247,7 +276,28 @@ pub fn prepare_api_user_content(
                 return Err(Unsupported("api_user_content special element"));
             }
             if name == "a" && has_class(attrs, "instructure_inline_media_comment") {
-                return Err(Unsupported("api_user_content media comment"));
+                if !allow_media {
+                    return Err(Unsupported("api_user_content media comment"));
+                }
+                if let Some(id_val) = get_attr(attrs, "id") {
+                    if let Some(mid) = id_val.strip_prefix("media_comment_").filter(|s| !s.is_empty()) {
+                        if !mid
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+                        {
+                            return Err(Unsupported("api_user_content media comment id"));
+                        }
+                        let mtype = if has_class(attrs, "audio_comment") {
+                            "audio"
+                        } else {
+                            "video"
+                        };
+                        media_refs.push(MediaCommentRef {
+                            media_id: mid.to_string(),
+                            media_type: mtype.to_string(),
+                        });
+                    }
+                }
             }
             if name == "img" && has_class(attrs, "equation_image") {
                 return Err(Unsupported("api_user_content equation image"));
@@ -318,7 +368,7 @@ pub fn prepare_api_user_content(
         });
     }
 
-    Ok((stage1, matches))
+    Ok((stage1, matches, media_refs))
 }
 
 /// Stage 2: substitute resolved file URLs into stage-1 HTML, then run
@@ -327,6 +377,39 @@ pub fn finish_api_user_content(
     stage1: &str,
     ctx_table: &str,
     ctx_id: i64,
+    origin: &str,
+    replacements: &HashMap<String, String>,
+) -> Result<String, Unsupported> {
+    finish_api_user_content_inner(stage1, ctx_table, ctx_id, None, origin, replacements)
+}
+
+/// Like [`finish_api_user_content`], but also rewrites `a.instructure_inline_media_comment`
+/// into HTML5 `<video>` / `<audio>` elements (`Api::Html::MediaTag#as_html5_node`) using
+/// `(media_ctx_table, media_ctx_id)` for `media_redirect_url`.
+pub fn finish_api_user_content_with_media(
+    stage1: &str,
+    ctx_table: &str,
+    ctx_id: i64,
+    media_ctx_table: &str,
+    media_ctx_id: i64,
+    origin: &str,
+    replacements: &HashMap<String, String>,
+) -> Result<String, Unsupported> {
+    finish_api_user_content_inner(
+        stage1,
+        ctx_table,
+        ctx_id,
+        Some((media_ctx_table, media_ctx_id)),
+        origin,
+        replacements,
+    )
+}
+
+fn finish_api_user_content_inner(
+    stage1: &str,
+    ctx_table: &str,
+    ctx_id: i64,
+    media_ctx: Option<(&str, i64)>,
     origin: &str,
     replacements: &HashMap<String, String>,
 ) -> Result<String, Unsupported> {
@@ -348,6 +431,50 @@ pub fn finish_api_user_content(
     };
 
     let mut frag = Frag::parse(&substituted)?;
+    if let Some((m_table, m_id)) = media_ctx {
+        for node in &mut frag.nodes {
+            if let FKind::Element { name, attrs } = &mut node.kind {
+                if name == "a" && has_class(attrs, "instructure_inline_media_comment") {
+                    let mid = get_attr(attrs, "id")
+                        .and_then(|s| s.strip_prefix("media_comment_"))
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let Some(media_id) = mid else {
+                        continue;
+                    };
+                    let media_type = if has_class(attrs, "audio_comment") {
+                        "audio"
+                    } else {
+                        "video"
+                    };
+                    let data_alt = get_attr(attrs, "data-alt").map(str::to_string);
+                    *name = media_type.to_string();
+                    let mut new_attrs = Vec::with_capacity(8);
+                    new_attrs.push(("preload".into(), "none".into()));
+                    new_attrs.push(("class".into(), "instructure_inline_media_comment".into()));
+                    new_attrs.push(("data-media_comment_id".into(), media_id.clone()));
+                    new_attrs.push(("data-media_comment_type".into(), media_type.into()));
+                    new_attrs.push(("controls".into(), "controls".into()));
+                    if media_type == "video" {
+                        new_attrs.push((
+                            "poster".into(),
+                            format!(
+                                "{origin}/media_objects/{media_id}/thumbnail?height=448&type=3&width=550"
+                            ),
+                        ));
+                    }
+                    new_attrs.push((
+                        "src".into(),
+                        format!(
+                            "{origin}/{m_table}/{m_id}/media_download?entryId={media_id}&media_type={media_type}&redirect=1"
+                        ),
+                    ));
+                    new_attrs.push(("data-alt".into(), data_alt.unwrap_or_default()));
+                    *attrs = new_attrs;
+                }
+            }
+        }
+    }
     for node in &mut frag.nodes {
         if let FKind::Element { name, attrs } = &mut node.kind {
             let url_attr = match name.as_str() {
@@ -571,6 +698,31 @@ mod tests {
         assert_eq!(
             out4,
             "<p><img src=\"http://www.example.com/courses/42/files/12\" loading=\"lazy\" data-api-endpoint=\"http://www.example.com/api/v1/courses/42/files/12\" data-api-returntype=\"File\"></p>"
+        );
+    }
+
+    #[test]
+    fn media_comment_rewrite_matches_rails() {
+        let origin = "http://www.example.com";
+        let inp = r#"<p><a href="/media_objects/qwerty" class="instructure_inline_media_comment video_comment" id="media_comment_qwerty"><img></a></p>"#;
+        let (s1, fm, mr) = prepare_api_user_content_with_media(inp, "courses", 7).unwrap();
+        assert!(fm.is_empty());
+        assert_eq!(mr.len(), 1);
+        assert_eq!(mr[0].media_id, "qwerty");
+        assert_eq!(mr[0].media_type, "video");
+        let out = finish_api_user_content_with_media(&s1, "courses", 7, "courses", 7, origin, &HashMap::new()).unwrap();
+        assert_eq!(
+            out,
+            r#"<p><video preload="none" class="instructure_inline_media_comment" data-media_comment_id="qwerty" data-media_comment_type="video" controls="controls" poster="http://www.example.com/media_objects/qwerty/thumbnail?height=448&amp;type=3&amp;width=550" src="http://www.example.com/courses/7/media_download?entryId=qwerty&amp;media_type=video&amp;redirect=1" data-alt=""><img></video></p>"#
+        );
+
+        let inp_audio = r#"<a href="/media_objects/abcde" class="instructure_inline_media_comment audio_comment" id="media_comment_abcde" data-alt="clip"><img></a>"#;
+        let (s1, _, mr) = prepare_api_user_content_with_media(inp_audio, "courses", 7).unwrap();
+        assert_eq!(mr[0].media_type, "audio");
+        let out_a = finish_api_user_content_with_media(&s1, "courses", 7, "courses", 7, origin, &HashMap::new()).unwrap();
+        assert_eq!(
+            out_a,
+            r#"<audio preload="none" class="instructure_inline_media_comment" data-media_comment_id="abcde" data-media_comment_type="audio" controls="controls" src="http://www.example.com/courses/7/media_download?entryId=abcde&amp;media_type=audio&amp;redirect=1" data-alt="clip"><img></audio>"#
         );
     }
 }
