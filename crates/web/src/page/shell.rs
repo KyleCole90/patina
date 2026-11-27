@@ -283,12 +283,6 @@ impl Shell {
             return Err(Fallback("brand_config"));
         }
         let k5_association = unported::k5_user_association(pool, me).await?;
-        // `User#create_courses_right` reads `active_k5_enrollments?` and pages
-        // like courses#index render the create-course button from it
-        let creation = ["teachers_can_create_courses", "students_can_create_courses", "no_enrollments_can_create_courses"];
-        if creation.iter().any(|k| root_settings.truthy(k)) && accounts::any_k5(pool).await? {
-            return Err(Fallback("k5 account with course creation settings"));
-        }
         if unported::user_preference_values(pool, me).await? {
             return Err(Fallback("user_preference_values"));
         }

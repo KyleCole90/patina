@@ -10,7 +10,7 @@
 
 pub(crate) mod activity;
 mod cards;
-mod page_views;
+pub(crate) mod page_views;
 mod planner;
 
 use axum::Router;

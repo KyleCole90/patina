@@ -1302,7 +1302,7 @@ async fn fetch_courses_with_grades(
     Ok(items.into_iter().map(|(_, v)| v).collect())
 }
 
-fn create_courses_right(
+pub(crate) fn create_courses_right(
     p: &Policy,
     account_id: i64,
     mcc_id: i64,
@@ -1342,6 +1342,7 @@ fn create_courses_right(
         }
     };
 
+    let has_active_k5 = p.active_k5_enrollments(user);
     let teacher_right = root.settings.truthy("teachers_can_create_courses");
     let teacher_enrs: Vec<_> = active_enrs
         .iter()
@@ -1349,7 +1350,7 @@ fn create_courses_right(
         .collect();
     if teacher_right
         && teacher_enrs.iter().any(|e| in_course_scope(e.course))
-        && root.settings.not_false("teachers_can_create_courses_anywhere")
+        && (root.settings.not_false("teachers_can_create_courses_anywhere") || has_active_k5)
     {
         return Some("teacher");
     }
@@ -1364,7 +1365,7 @@ fn create_courses_right(
         .collect();
     if student_right
         && student_enrs.iter().any(|e| in_course_scope(e.course))
-        && root.settings.not_false("students_can_create_courses_anywhere")
+        && (root.settings.not_false("students_can_create_courses_anywhere") || has_active_k5)
     {
         return Some("student");
     }
@@ -2965,7 +2966,7 @@ async fn show_k5_dashboard_action(call: Call, cookie_hdr: Option<String>) -> Out
     finish(show_k5, use_classic)
 }
 
-async fn find_or_create_mcc_account(
+pub(crate) async fn find_or_create_mcc_account(
     pool: &canvas_db::PgPool,
     root_id: i64,
     root_settings_raw: Option<&str>,
