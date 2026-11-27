@@ -101,6 +101,21 @@ pub async fn put_settings(
     api::serve_json(app, req, move |call| put_settings_action(call, id)).await
 }
 
+pub async fn post_settings(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Response {
+    let header = super::method_override_header(&req);
+    api::serve_json(app, req, move |call| async move {
+        if !super::post_is_put(&call, header.as_deref()) {
+            return Err(Fallback("POST /api/v1/users/:id/settings without _method=put"));
+        }
+        put_settings_action(call, id).await
+    })
+    .await
+}
+
 pub async fn set_text_editor_preference(
     State(app): State<AppState>,
     Path(id): Path<String>,

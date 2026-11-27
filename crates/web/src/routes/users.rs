@@ -48,7 +48,7 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/api/v1/users/{id}/settings",
-            ported(get(prefs::get_settings).put(prefs::put_settings)),
+            ported(get(prefs::get_settings).put(prefs::put_settings).post(prefs::post_settings)),
         )
         .route(
             "/api/v1/users/{id}/text_editor_preference",
@@ -97,7 +97,11 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/api/v1/users/{id}",
-            ported(get(profile_api::api_show).put(profile_api::api_update)),
+            ported(
+                get(profile_api::api_show)
+                    .put(profile_api::api_update)
+                    .post(profile_api::post_api_update),
+            ),
         )
         .route("/api/v1/users/{id}/sessions", ported(delete(profile_api::terminate_sessions)))
         .route("/api/v1/users/{user_id}/profile", ported(get(profile_api::user_profile)))
@@ -331,6 +335,22 @@ pub(crate) async fn require_session_user(call: &Call) -> Result<i64, Fallback> {
 }
 
 /// `render_unauthorized_action`.
+/// Rack::MethodOverride: a POST is a PUT when `_method` (form body) or
+/// `X-HTTP-Method-Override` says so; Rails has no POST route otherwise.
+pub(crate) fn post_is_put(call: &Call, header: Option<&str>) -> bool {
+    call.params
+        .get("_method")
+        .or(header)
+        .is_some_and(|m| m.trim().eq_ignore_ascii_case("put"))
+}
+
+pub(crate) fn method_override_header(req: &axum::extract::Request) -> Option<String> {
+    req.headers()
+        .get("x-http-method-override")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+}
+
 pub(crate) fn unauthorized(call: &Call) -> Response {
     call.error(if call.ctx.login.is_some() {
         ApiError::Unauthorized
