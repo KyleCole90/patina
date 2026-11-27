@@ -175,6 +175,19 @@ impl<'a> Policy<'a> {
             .any(|&(u, a, _)| u == user && a == account)
     }
 
+    /// `User#active_k5_enrollments?`: user has a current (`active`/`completed`)
+    /// `active_by_date` enrollment in a course whose account has `enable_as_k5_account`.
+    pub fn active_k5_enrollments(&self, user: UserId) -> bool {
+        self.enrollments_of(user).any(|e| {
+            matches!(e.workflow_state.as_str(), "active" | "completed")
+                && e.active_by_date()
+                && self.facts.courses.get(&e.course).is_some_and(|c| {
+                    self.inherited_setting(c.account, "enable_as_k5_account", false)
+                        .0
+                })
+        })
+    }
+
     /// `User#create_courses_right(account).present?`
     fn can_create_courses(&self, account: AccountId, user: UserId) -> bool {
         if admin_allows(self, account, user, perm("manage_courses_add")) {
@@ -202,10 +215,11 @@ impl<'a> Policy<'a> {
         let here =
             |e: &&&crate::facts::Enrollment| self.facts.courses[&e.course].account == account;
         let at_mcc = Some(account) == mcc;
+        let has_active_k5 = self.active_k5_enrollments(user);
         let check = |setting: &str, anywhere: &str, kinds: &[EnrollmentType]| {
             let of_kind: Vec<_> = scope.iter().filter(|e| kinds.contains(&e.kind)).collect();
             root.truthy(setting)
-                && ((of_kind.iter().any(here) && root.not_false(anywhere))
+                && ((of_kind.iter().any(here) && (root.not_false(anywhere) || has_active_k5))
                     || (!of_kind.is_empty() && at_mcc))
         };
         check(

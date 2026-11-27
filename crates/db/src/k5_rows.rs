@@ -402,3 +402,82 @@ pub async fn observer_course_ids_for_user(
     .fetch_all(pool)
     .await
 }
+
+/// Active homeroom courses directly under `account_id` (`@context.account.courses.active.homeroom`).
+pub async fn account_active_homeroom_courses(
+    pool: &PgPool,
+    account_id: i64,
+) -> Result<Vec<(i64, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, COALESCE(name, '') AS name
+         FROM public.courses
+         WHERE account_id = $1
+           AND workflow_state <> 'deleted'
+           AND homeroom_course = true
+         ORDER BY id ASC",
+    )
+    .bind(account_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Active homeroom courses where `user_id` has a `TeacherEnrollment`
+/// (`@current_user.courses_for_enrollments(@current_user.teacher_enrollments).homeroom`).
+pub async fn teacher_homeroom_courses(
+    pool: &PgPool,
+    user_id: i64,
+) -> Result<Vec<(i64, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT DISTINCT c.id, COALESCE(c.name, '') AS name
+         FROM public.courses c
+         JOIN public.enrollments e ON e.course_id = c.id
+         WHERE e.user_id = $1
+           AND e.type = 'TeacherEnrollment'
+           AND e.workflow_state NOT IN ('deleted', 'rejected', 'inactive')
+           AND c.workflow_state <> 'deleted'
+           AND c.homeroom_course = true
+         ORDER BY c.id ASC",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Subjects syncing from `homeroom_course_id` (`Course.where(homeroom_course_id:).syncing_subjects.limit(100)`).
+pub async fn homeroom_synced_subjects(
+    pool: &PgPool,
+    homeroom_course_id: i64,
+) -> Result<Vec<(i64, String, i64)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, COALESCE(name, '') AS name, account_id
+         FROM public.courses
+         WHERE homeroom_course_id = $1
+           AND sync_enrollments_from_homeroom = true
+           AND homeroom_course = false
+           AND workflow_state NOT IN ('deleted', 'completed')
+         ORDER BY id ASC
+         LIMIT 100",
+    )
+    .bind(homeroom_course_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Latest `sync_homeroom_enrollments` progress row for a course.
+pub async fn latest_sync_homeroom_progress(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<Option<(i64, String, NaiveDateTime)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, workflow_state, updated_at
+         FROM public.progresses
+         WHERE context_type = 'Course'
+           AND context_id = $1
+           AND tag = 'sync_homeroom_enrollments'
+         ORDER BY id DESC
+         LIMIT 1",
+    )
+    .bind(course_id)
+    .fetch_optional(pool)
+    .await
+}
