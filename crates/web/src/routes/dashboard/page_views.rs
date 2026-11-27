@@ -132,6 +132,10 @@ async fn user_dashboard_action(req: Req, cookie_hdr: Option<String>) -> Outcome 
         }
     }
     let shell = Shell::load_k5_observed(&req, None, cookie_hdr.as_deref()).await?;
+    // `reject_student_view_student` on `users#user_dashboard`
+    if shell.fake_student() {
+        return Err(Fallback("student view user"));
+    }
     let k5 = shell.k5_user;
     let pool = req.ctx.app.db.default_pool();
     let me = shell.user.id;

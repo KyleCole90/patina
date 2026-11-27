@@ -56,7 +56,7 @@
         <li class="menu-item ic-app-header__menu-list-item {% if active.profile %} ic-app-header__menu-list-item--active{% endif %}">
           <a id="global_nav_profile_link" role="button" href="/profile/settings" class="ic-app-header__menu-list-link">
             <div class="menu-item-icon-container">
-              <div aria-hidden="true" class="fs-exclude ic-avatar ">
+              <div aria-hidden="true" class="fs-exclude ic-avatar {% if masquerade %}ic-avatar--fake-student{% endif %}">
                 <img src="{{ avatar_url }}" alt="{{ user_short_name }}" />
               </div>
               <span class="menu-item__badge"></span>

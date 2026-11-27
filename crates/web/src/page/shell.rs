@@ -65,6 +65,17 @@ pub struct Shell {
     pub k5_disabled_user: bool,
     /// Resolved IANA timezone name for `Time.zone` (`ENV.TIMEZONE`), e.g. `"Etc/UTC"`.
     pub time_zone: String,
+    /// `@real_current_user` when it isn't `@current_user`.
+    pub masquerade: Option<Masquerade>,
+}
+
+/// What the layout shows while `@real_current_user` acts as `@current_user`.
+pub struct Masquerade {
+    pub real_user_id: i64,
+    /// `@real_current_user != @current_user`: the bar and body classes.
+    pub acting: bool,
+    /// `@current_user.fake_student?`, with `@current_user.all_courses.first`.
+    pub student_view_course: Option<i64>,
 }
 
 /// Whose flag: `Account.site_admin`, `@domain_root_account`, or `@current_user`.
@@ -136,7 +147,7 @@ const USER_FLAGS: &[&str] = &[
 /// `users.preferences` keys whose every value the port renders (or that do not
 /// affect the shared page layout shell).
 const KNOWN_PREFERENCES: &[&str] = &[
-    "send_scores_in_emails", "read_notification_privacy_info", "accepted_terms", "disable_inbox",
+    "send_scores_in_emails", "fake_student", "read_notification_privacy_info", "accepted_terms", "disable_inbox",
     "dashboard_view", "hide_dashcard_color_overlays", "recent_activity_dashboard",
     "course_nicknames", "dashboard_positions", "custom_colors",
     "selected_calendar_contexts", "viewed_auto_subscribed_account_calendars",
@@ -224,9 +235,6 @@ impl Shell {
     ) -> Result<Shell, Fallback> {
         let ctx = &req.ctx;
         let login = ctx.login.as_ref().ok_or(Fallback("page without a login"))?;
-        if login.real.is_some() {
-            return Err(Fallback("masquerading"));
-        }
         if !matches!(login.source, Source::Session) {
             return Err(Fallback("page with token auth"));
         }
@@ -243,15 +251,39 @@ impl Shell {
         let pool = ctx.app.db.default_pool();
         let me = login.user.id;
 
+        let mut masquerade = None;
+        if let Some(real) = login.real.as_ref() {
+            let (prefs, has_student_view) = canvas_db::chrome_counts::fake_student_facts(pool, me).await?;
+            let student_view_course = if has_student_view && Settings::parse(prefs.as_deref()).truthy("fake_student") {
+                match canvas_db::auth_rows::all_course_ids(pool, me).await?.as_slice() {
+                    [c] => Some(*c),
+                    _ => return Err(Fallback("student view user course")),
+                }
+            } else {
+                None
+            };
+            masquerade = Some(Masquerade { real_user_id: real.user.id, acting: real.user.id != me, student_view_course });
+        }
+        // `not_fake_student_user` picks the locale and time zone
+        let locale_user = match &masquerade {
+            Some(Masquerade { real_user_id, student_view_course: Some(_), .. }) => *real_user_id,
+            _ => me,
+        };
         let mut user = users::profile(pool, me).await?.ok_or(Fallback("user row"))?;
+        let tz_user = if locale_user == me {
+            None
+        } else {
+            Some(users::profile(pool, locale_user).await?.ok_or(Fallback("user row"))?)
+        };
+        let tz_user = tz_user.as_ref().unwrap_or(&user);
         if user.uuid.is_none() {
             return Err(Fallback("user without a uuid"));
         }
-        let user_locale_en = matches!(user.locale.as_deref(), Some("en"));
-        if user.locale.as_deref().is_some_and(|l| !l.is_empty() && l != "en") {
+        let user_locale_en = matches!(tz_user.locale.as_deref(), Some("en"));
+        if [&user, tz_user].iter().any(|u| u.locale.as_deref().is_some_and(|l| !l.is_empty() && l != "en")) {
             return Err(Fallback("user locale, time zone or pronouns"));
         }
-        let user_tz = crate::routes::calendar::tz::CalTz::resolve(user.time_zone.as_deref())?;
+        let user_tz = crate::routes::calendar::tz::CalTz::resolve(tz_user.time_zone.as_deref())?;
         if !allow_user_tz && !user_tz.is_utc() {
             return Err(Fallback("user locale, time zone or pronouns"));
         }
@@ -275,9 +307,9 @@ impl Shell {
         }
         if !user_locale_en
             && !root_locale_en
-            && english_only(req.accept_language.as_deref(), user.browser_locale.as_deref())?
+            && english_only(req.accept_language.as_deref(), tz_user.browser_locale.as_deref())?
         {
-            if !users::set_browser_locale(pool, me, "en", ctx.clock.now_naive()).await? {
+            if !users::set_browser_locale(pool, locale_user, "en", ctx.clock.now_naive()).await? {
                 return Err(Fallback("browser_locale save with callbacks"));
             }
             // the save may have renamed the user
@@ -485,6 +517,7 @@ impl Shell {
             k5_classic_font: false,
             k5_disabled_user: false,
             time_zone,
+            masquerade,
         };
         let roles = shell.roles();
         let selected_observed_id = if allow_observer_links && roles.contains(&"observer") {
@@ -627,6 +660,10 @@ impl Shell {
 
     pub fn me(&self) -> UserId {
         UserId(self.user.id)
+    }
+
+    pub fn acting_as(&self) -> Option<&Masquerade> {
+        self.masquerade.as_ref().filter(|m| m.acting)
     }
 
     pub fn global_id(&self, id: i64) -> i64 {

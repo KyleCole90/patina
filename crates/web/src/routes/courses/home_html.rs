@@ -299,9 +299,6 @@ async fn course_show_page(
     if shell.k5_user {
         return Err(Fallback("k5 user"));
     }
-    if shell.fake_student() {
-        return Err(Fallback("student view masquerade bar"));
-    }
     if unported::account_notifications(pool).await? {
         return Err(Fallback("courses#show global announcements"));
     }
@@ -2460,9 +2457,6 @@ async fn courses_index_page(req: Req) -> Result<Response, Fallback> {
 async fn confirm_action_page(req: Req, raw_course: String) -> Result<Response, Fallback> {
     let cid = parse_course_id(&raw_course)?;
     let shell = Shell::load(&req).await?;
-    if shell.fake_student() {
-        return Err(Fallback("student view masquerade bar"));
-    }
     let ctx = CourseShell::load(&req, &shell, cid, CONFIRM_ACTION_RIGHTS).await?;
     let pool = req.ctx.app.db.default_pool();
     let Some(course) = cdb::course_by_id(pool, cid).await? else {
@@ -2510,9 +2504,6 @@ async fn confirm_action_page(req: Req, raw_course: String) -> Result<Response, F
 async fn prior_users_page(req: Req, raw_course: String) -> Result<Response, Fallback> {
     let cid = parse_course_id(&raw_course)?;
     let shell = Shell::load(&req).await?;
-    if shell.fake_student() {
-        return Err(Fallback("student view masquerade bar"));
-    }
     let ctx = CourseShell::load(&req, &shell, cid, PRIOR_USERS_RIGHTS).await?;
     if !ctx.can("manage_students")
         || !ctx.can("allow_course_admin_actions")
@@ -2567,9 +2558,6 @@ async fn prior_users_page(req: Req, raw_course: String) -> Result<Response, Fall
 async fn course_user_services_page(req: Req, raw_course: String) -> Result<Response, Fallback> {
     let cid = parse_course_id(&raw_course)?;
     let shell = Shell::load(&req).await?;
-    if shell.fake_student() {
-        return Err(Fallback("student view masquerade bar"));
-    }
     let ctx = CourseShell::load(&req, &shell, cid, &["read_roster"]).await?;
     if !ctx.can("read_roster") {
         return Err(Fallback("roster_user_services not authorized"));

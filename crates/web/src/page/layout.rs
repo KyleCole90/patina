@@ -121,6 +121,14 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     if ["ipod", "iphone", "ipad", "android"].iter().any(|m| ua.contains(m)) {
         return Err(Fallback("mobile_device?"));
     }
+    if let Some(m) = shell.acting_as() {
+        if page.borderless_lti || page.mobile_embed {
+            return Err(Fallback("masquerading outside the application layout"));
+        }
+        if m.student_view_course.is_none() && shell.avatars_enabled {
+            return Err(Fallback("masquerade bar avatar"));
+        }
+    }
     let dashboard_env = dashboard_env(shell)?;
     let pool = req.ctx.app.db.default_pool();
     if canvas_db::settings::get(pool, "deferred_js_bundles").await?.is_some_and(|v| !v.is_empty()) {
@@ -355,6 +363,9 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
         if page.padless {
             body.push("padless-content".into());
         }
+        if shell.acting_as().is_some() && !page.no_headers {
+            body.push("with-fixed-bottom".into());
+        }
         if js_env.get("WIKI_PAGE").is_some_and(|v| !v.is_null()) {
             body.push("pages".into());
         }
@@ -364,6 +375,9 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
         body.push(page.active_tab.unwrap_or_default().to_string());
         if shell.flag(Owner::User, "underline_all_links") {
             body.push("Underline-All-Links__enabled".into());
+        }
+        if shell.acting_as().is_some() {
+            body.push("is-masquerading-or-student-view".into());
         }
         if collapse_global_nav {
             body.push("primary-nav-transitions".into());
@@ -483,6 +497,10 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 adminable => shell.adminable(),
                 has_groups => shell.has_groups,
                 k5_user => shell.k5_user,
+                masquerade => shell.acting_as().map(|m| context! {
+                    real_user_id => m.real_user_id,
+                    student_view_course => m.student_view_course,
+                }),
                 collapse_global_nav,
                 page_views_enabled,
                 page_view_id => pv_record.as_ref().map(|(id, _)| id.as_str()),
@@ -551,6 +569,9 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     set(h, "x-permitted-cross-domain-policies", "none");
     set(h, "referrer-policy", "no-referrer-when-downgrade");
     set(h, "x-canvas-user-id", &shell.global_id(shell.user.id).to_string());
+    if let Some(m) = &shell.masquerade {
+        set(h, "x-canvas-real-user-id", &shell.global_id(m.real_user_id).to_string());
+    }
     // set_response_headers: `HostUrl.context_hosts` is the default host
     set(h, "content-security-policy", &format!("frame-ancestors 'self' {};", shell.default_host));
     let masked = canvas_core::csrf::mask(&req.ctx.csrf.token, random_pad());

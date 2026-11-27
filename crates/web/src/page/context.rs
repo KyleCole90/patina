@@ -531,12 +531,19 @@ impl AccountShell {
     }
 
     pub async fn load(req: &Req, shell: &Shell, id: i64, extra: &[&'static str]) -> Result<AccountShell, Fallback> {
+        // `AccountsController` runs `reject_student_view_student` first
+        if shell.fake_student() {
+            return Err(Fallback("student view user"));
+        }
         Self::load_with(req, shell, id, extra, false).await
     }
 
     /// [`AccountShell::load`] for an account under another root account. Only
     /// for handlers that read the account's own root account (not `shell.root`).
     pub async fn load_any_root(req: &Req, shell: &Shell, id: i64, extra: &[&'static str]) -> Result<AccountShell, Fallback> {
+        if shell.fake_student() {
+            return Err(Fallback("student view user"));
+        }
         Self::load_with(req, shell, id, extra, true).await
     }
 

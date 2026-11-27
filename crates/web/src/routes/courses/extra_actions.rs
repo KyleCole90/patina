@@ -314,9 +314,6 @@ async fn course_statistics_page(req: Req, raw_course: String) -> Result<Response
         .parse()
         .map_err(|_| Fallback("non-numeric course_id"))?;
     let shell = Shell::load(&req).await?;
-    if shell.fake_student() {
-        return Err(Fallback("student view masquerade bar"));
-    }
     let ctx = CourseShell::load(&req, &shell, cid, STATS_RIGHTS).await?;
     if !ctx.can("read_reports") {
         return Err(Fallback("statistics not authorized"));

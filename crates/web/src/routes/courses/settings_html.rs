@@ -580,9 +580,6 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
     let cid = gid.0;
 
     let shell = Shell::load_k5(&req).await?;
-    if shell.fake_student() {
-        return Err(Fallback("student view masquerade bar"));
-    }
     let pool = req.ctx.app.db.default_pool();
     if unported::account_notifications(pool).await? {
         return Err(Fallback("courses#settings global announcements"));

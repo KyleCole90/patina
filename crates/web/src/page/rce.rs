@@ -265,6 +265,9 @@ pub async fn apply_rcs_test_host(
     payload.insert("sub".into(), json!(shell.global_id(me)));
     payload.insert("user_uuid".into(), json!(shell.user.uuid.as_deref().unwrap_or_default()));
     payload.insert("domain".into(), json!(shell.host));
+    if let Some(m) = &shell.masquerade {
+        payload.insert("masq_sub".into(), json!(shell.global_id(m.real_user_id)));
+    }
     payload.insert("workflows".into(), json!(["rich_content", "ui"]));
     payload.insert(
         "workflow_state".into(),

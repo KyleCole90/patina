@@ -1855,3 +1855,11 @@ pub async fn soft_delete_pseudonyms_for_auth_provider(
     .await?;
     Ok(())
 }
+
+/// `User#all_courses` ids (`has_many through: :enrollments`, no state filter).
+pub async fn all_course_ids(pool: &PgPool, user_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar("SELECT DISTINCT course_id FROM public.enrollments WHERE user_id = $1 ORDER BY course_id")
+        .bind(user_id)
+        .fetch_all(pool)
+        .await
+}

@@ -43,6 +43,15 @@
 </head>
 
 <body class="{{ body_class }}">
+{%- if masquerade %}
+  <div role="alert" class="screenreader-only">
+{%- if masquerade.student_view_course %}
+        You are currently logged into Student View
+{%- else %}
+        You are currently acting as {{ user_short_name }}
+{%- endif %}
+  </div>
+{%- endif %}
 
 <noscript>
   <div role="alert" class="ic-flash-static ic-flash-error">
@@ -169,6 +178,40 @@
 </footer>
 {%- endif %}
   </div>
+{%- if masquerade and not no_headers %}
+<div id="fixed_bottom">
+{%- if masquerade.student_view_course %}
+    <div id="masquerade_bar" class="ic-alert-masquerade-student-view">
+      <div class="ic-alert-masquerade-student-view-module ic-alert-masquerade-student-view-module--header">
+        <div class="ic-image-text-combo">
+          <i class="icon-student-view"></i>
+          <div class="ic-image-text-combo__text">You are currently logged into Student View</div>
+        </div>
+      </div>
+      <div class="button-explanation ic-alert-masquerade-student-view-module ic-alert-masquerade-student-view-module--description">
+        Resetting the test student will clear all history for this student, allowing you to view the course as a brand new student.
+      </div>
+      <div class="buttons ic-alert-masquerade-student-view-module ic-alert-masquerade-student-view-module--buttons">
+        <a data-method="delete" rel="nofollow" class="Button reset_test_student" href="/courses/{{ masquerade.student_view_course }}/test_student">Reset Student</a>
+        <a data-method="delete" rel="nofollow" class="Button leave_student_view" href="/courses/{{ masquerade.student_view_course }}/student_view">Leave Student View</a>
+      </div>
+    </div>
+{%- else %}
+    <div id="masquerade_bar" class="ic-alert-masquerade-student-view">
+      <div class="ic-alert-masquerade-student-view-module ic-alert-masquerade-student-view-module--header">
+        <div class="ic-image-text-combo">
+          <div class="ic-image-text-combo__text">
+            You are currently acting as {{ user_short_name }}
+          </div>
+        </div>
+      </div>
+      <div class="buttons ic-fixed-bottom-module ic-fixed-bottom-module--buttons">
+        <a data-method="post" rel="nofollow" class="Button stop_masquerading" href="{{ dashboard_url }}users/{{ masquerade.real_user_id }}/masquerade">Stop Acting as User</a>
+      </div>
+    </div>
+{%- endif %}
+</div>
+{%- endif %}
 
 {%- if keyboard_navigation %}
     <div id="keyboard_navigation">

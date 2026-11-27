@@ -325,7 +325,13 @@ async fn masquerade(
         return if api { Err(invalid()) } else { Ok(None) };
     };
     if login.user.id == target.id {
-        return Ok(Some(login));
+        // `can_masquerade?` is true for oneself, so a session sets
+        // `@real_current_user` to the same user (`X-Canvas-Real-User-Id`)
+        if api {
+            return Ok(Some(login));
+        }
+        let real = Real { user: login.user.clone(), pseudonym: login.pseudonym.clone() };
+        return Ok(Some(Login { real: Some(real), ..login }));
     }
     if target.unavailable() {
         return Err(CtxError::Unsupported("masquerade deleted target"));
@@ -336,13 +342,10 @@ async fn masquerade(
     let is_fake_student = has_student_view && Settings::parse(target_prefs.as_deref()).truthy("fake_student");
     let target_pseudonym = pseudonyms::sis_for(pool, target.id, root.id).await?;
     if !is_fake_student {
-        // Session masquerade hands `users#masquerade` (stop masquerading) a
-        // masqueraded current user that its port doesn't model yet.
-        if !api {
-            return Err(CtxError::Unsupported("masquerade permission check"));
-        }
         if target_pseudonym.is_none() {
-            return if api { Err(invalid()) } else { Ok(Some(login)) };
+            // `SisPseudonym.for(type: :implicit)` also finds pseudonyms in
+            // trusted accounts; only the API answer is already ported
+            return if api { Err(invalid()) } else { Err(CtxError::Unsupported("masquerade target sis_pseudonym check")) };
         }
         let site_admin_id = accounts::special(pool, "site_admin").await?.map(|a| a.id);
         let mut scope_accounts = vec![AccountId(root.id)];

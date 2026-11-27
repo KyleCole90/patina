@@ -299,9 +299,6 @@ async fn load_menu_tools_for_course(
 async fn progressions_page(req: Req, raw_course: String) -> Result<Response, Fallback> {
     let cid = parse_id(&raw_course, "non-numeric course_id")?;
     let shell = Shell::load(&req).await?;
-    if shell.fake_student() {
-        return Err(Fallback("student view masquerade bar"));
-    }
     let pool = req.ctx.app.db.default_pool();
     if unported::account_notifications(pool).await? {
         return Err(Fallback("progressions global announcements"));
@@ -730,9 +727,6 @@ async fn index_page(
     }
     let cid = parse_id(&raw_course, "non-numeric course_id")?;
     let shell = Shell::load(&req).await?;
-    if shell.fake_student() {
-        return Err(Fallback("student view masquerade bar"));
-    }
     let pool = req.ctx.app.db.default_pool();
     if unported::account_notifications(pool).await? {
         return Err(Fallback("context_modules#index global announcements"));
