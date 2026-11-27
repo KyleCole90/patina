@@ -2126,9 +2126,9 @@ pub async fn create_default_course_assignment_group(
     let context_code = format!("course_{course_id}");
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO public.assignment_groups ( \
-           name, position, group_weight, context_id, context_type, context_code, \
-           root_account_id, workflow_state, created_at, updated_at \
-         ) VALUES ('Assignments', 1, 0.0, $1, 'Course', $2, $3, 'available', NOW(), NOW()) \
+           name, default_assignment_name, position, group_weight, context_id, context_type, \
+           context_code, root_account_id, workflow_state, created_at, updated_at \
+         ) VALUES ('Assignments', 'Assignment', 1, 0.0, $1, 'Course', $2, $3, 'available', NOW(), NOW()) \
          RETURNING id",
     )
     .bind(course_id)
@@ -2833,12 +2833,12 @@ pub async fn insert_quiz_linked_assignment(
         "INSERT INTO public.assignments \
            (context_id, context_type, root_account_id, assignment_group_id, \
             title, description, due_at, lock_at, unlock_at, points_possible, \
-            submission_types, grading_type, workflow_state, \
+            submission_types, grading_type, workflow_state, muted, \
             only_visible_to_overrides, allowed_attempts, position, \
             created_at, updated_at) \
          VALUES ($1, 'Course', $2, $3, \
                  $4, $5, $6, $7, $8, $9, \
-                 'online_quiz', 'points', $10, \
+                 'online_quiz', 'points', $10, true, \
                  $11, $12, $13, \
                  $14, $14) \
          RETURNING id",
@@ -3771,4 +3771,411 @@ pub async fn soft_delete_assessment_question(
         .bind(now)
         .fetch_one(pool)
         .await
+}
+
+// ============================================================================
+// Classic Quiz Web Writes helpers
+// ============================================================================
+
+#[derive(Debug, Clone, FromRow)]
+pub struct AssignmentGroupArRow {
+    pub id: i64,
+    pub name: Option<String>,
+    pub rules: Option<String>,
+    pub default_assignment_name: Option<String>,
+    pub position: Option<i32>,
+    pub assignment_weighting_scheme: Option<String>,
+    pub group_weight: Option<f64>,
+    pub context_id: i64,
+    pub context_type: String,
+    pub workflow_state: String,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+    pub cloned_item_id: Option<i64>,
+    pub context_code: Option<String>,
+    pub migration_id: Option<String>,
+    pub sis_source_id: Option<String>,
+    pub integration_data: Option<String>,
+    pub root_account_id: Option<i64>,
+}
+
+pub async fn find_assignment_group_ar(
+    pool: &PgPool,
+    group_id: i64,
+) -> Result<Option<AssignmentGroupArRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, name, rules, default_assignment_name, position, \
+                assignment_weighting_scheme, group_weight, context_id, context_type, \
+                workflow_state, created_at, updated_at, cloned_item_id, context_code, \
+                migration_id, sis_source_id, integration_data, root_account_id \
+         FROM public.assignment_groups WHERE id = $1 LIMIT 1",
+    )
+    .bind(group_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn find_active_course_assignment_group_id(
+    pool: &PgPool,
+    course_id: i64,
+    group_id: i64,
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM public.assignment_groups \
+         WHERE context_id = $1 AND context_type = 'Course' AND id = $2 \
+           AND workflow_state <> 'deleted' LIMIT 1",
+    )
+    .bind(course_id)
+    .bind(group_id)
+    .fetch_optional(pool)
+    .await
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct AssignmentArRow {
+    pub id: i64,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub due_at: Option<NaiveDateTime>,
+    pub unlock_at: Option<NaiveDateTime>,
+    pub lock_at: Option<NaiveDateTime>,
+    pub points_possible: Option<f64>,
+    pub min_score: Option<f64>,
+    pub max_score: Option<f64>,
+    pub mastery_score: Option<f64>,
+    pub grading_type: Option<String>,
+    pub submission_types: Option<String>,
+    pub workflow_state: String,
+    pub context_id: i64,
+    pub context_type: String,
+    pub assignment_group_id: Option<i64>,
+    pub grading_standard_id: Option<i64>,
+    pub created_at: Option<NaiveDateTime>,
+    pub updated_at: Option<NaiveDateTime>,
+    pub submissions_downloads: Option<i32>,
+    pub peer_review_count: Option<i32>,
+    pub peer_reviews_due_at: Option<NaiveDateTime>,
+    pub peer_reviews_assigned: bool,
+    pub peer_reviews: bool,
+    pub automatic_peer_reviews: bool,
+    pub all_day: bool,
+    pub all_day_date: Option<chrono::NaiveDate>,
+    pub could_be_locked: bool,
+    pub cloned_item_id: Option<i64>,
+    pub position: Option<i32>,
+    pub migration_id: Option<String>,
+    pub grade_group_students_individually: bool,
+    pub anonymous_peer_reviews: bool,
+    pub time_zone_edited: Option<String>,
+    pub turnitin_enabled: bool,
+    pub allowed_extensions: Option<String>,
+    pub turnitin_settings: Option<String>,
+    pub muted: bool,
+    pub group_category_id: Option<i64>,
+    pub freeze_on_copy: bool,
+    pub copied: bool,
+    pub only_visible_to_overrides: bool,
+    pub post_to_sis: bool,
+    pub integration_id: Option<String>,
+    pub integration_data: Option<String>,
+    pub turnitin_id: Option<i64>,
+    pub moderated_grading: bool,
+    pub grades_published_at: Option<NaiveDateTime>,
+    pub omit_from_final_grade: bool,
+    pub vericite_enabled: bool,
+    pub intra_group_peer_reviews: bool,
+    pub lti_context_id: Option<String>,
+    pub anonymous_instructor_annotations: bool,
+    pub duplicate_of_id: Option<i64>,
+    pub anonymous_grading: Option<bool>,
+    pub graders_anonymous_to_graders: Option<bool>,
+    pub grader_count: Option<i32>,
+    pub grader_comments_visible_to_graders: Option<bool>,
+    pub grader_section_id: Option<i64>,
+    pub final_grader_id: Option<i64>,
+    pub grader_names_visible_to_final_grader: Option<bool>,
+    pub duplication_started_at: Option<NaiveDateTime>,
+    pub importing_started_at: Option<NaiveDateTime>,
+    pub allowed_attempts: Option<i32>,
+    pub root_account_id: i64,
+    pub sis_source_id: Option<String>,
+    pub migrate_from_id: Option<i64>,
+    pub settings: Option<String>,
+    pub annotatable_attachment_id: Option<i64>,
+    pub important_dates: bool,
+    pub hide_in_gradebook: bool,
+    pub ab_guid: Vec<String>,
+    pub parent_assignment_id: Option<i64>,
+    pub sub_assignment_tag: Option<String>,
+    pub has_sub_assignments: bool,
+    pub rubric_self_assessment_enabled: bool,
+    pub suppress_assignment: bool,
+    pub peer_review_submission_required: bool,
+    pub peer_review_across_sections: bool,
+}
+
+pub async fn find_assignment_ar(
+    pool: &PgPool,
+    assignment_id: i64,
+) -> Result<Option<AssignmentArRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, title, description, due_at, unlock_at, lock_at, points_possible, \
+                min_score, max_score, mastery_score, grading_type, submission_types, \
+                workflow_state, context_id, context_type, assignment_group_id, \
+                grading_standard_id, created_at, updated_at, submissions_downloads, \
+                peer_review_count, peer_reviews_due_at, peer_reviews_assigned, peer_reviews, \
+                automatic_peer_reviews, all_day, all_day_date, could_be_locked, \
+                cloned_item_id, position, migration_id, grade_group_students_individually, \
+                anonymous_peer_reviews, time_zone_edited, turnitin_enabled, \
+                allowed_extensions, turnitin_settings, muted, group_category_id, \
+                freeze_on_copy, copied, only_visible_to_overrides, post_to_sis, \
+                integration_id, integration_data, turnitin_id, moderated_grading, \
+                grades_published_at, omit_from_final_grade, vericite_enabled, \
+                intra_group_peer_reviews, lti_context_id, anonymous_instructor_annotations, \
+                duplicate_of_id, anonymous_grading, graders_anonymous_to_graders, \
+                grader_count, grader_comments_visible_to_graders, grader_section_id, \
+                final_grader_id, grader_names_visible_to_final_grader, \
+                duplication_started_at, importing_started_at, allowed_attempts, \
+                root_account_id, sis_source_id, migrate_from_id, settings::text AS settings, \
+                annotatable_attachment_id, important_dates, hide_in_gradebook, ab_guid, \
+                parent_assignment_id, sub_assignment_tag, has_sub_assignments, \
+                rubric_self_assessment_enabled, suppress_assignment, \
+                peer_review_submission_required, peer_review_across_sections \
+         FROM public.assignments WHERE id = $1 LIMIT 1",
+    )
+    .bind(assignment_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn update_assignment_post_sis_and_important_dates(
+    pool: &PgPool,
+    assignment_id: i64,
+    post_to_sis: Option<bool>,
+    important_dates: Option<bool>,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.assignments \
+         SET post_to_sis = COALESCE($2, post_to_sis), \
+             important_dates = COALESCE($3, important_dates), \
+             updated_at = $4 \
+         WHERE id = $1",
+    )
+    .bind(assignment_id)
+    .bind(post_to_sis)
+    .bind(important_dates)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn update_quiz_counts_and_last_edited(
+    pool: &PgPool,
+    quiz_id: i64,
+    question_count: i32,
+    unpublished_question_count: i32,
+    last_edited_at: Option<NaiveDateTime>,
+    last_assignment_id: Option<i64>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.quizzes \
+         SET question_count = $2, \
+             unpublished_question_count = $3, \
+             last_edited_at = COALESCE($4, last_edited_at), \
+             last_assignment_id = COALESCE($5, last_assignment_id) \
+         WHERE id = $1",
+    )
+    .bind(quiz_id)
+    .bind(question_count)
+    .bind(unpublished_question_count)
+    .bind(last_edited_at)
+    .bind(last_assignment_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn is_current_course_student(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS( \
+           SELECT 1 FROM public.enrollments \
+           WHERE course_id = $1 AND user_id = $2 \
+             AND type IN ('StudentEnrollment', 'StudentViewEnrollment') \
+             AND workflow_state IN ('active', 'invited', 'creation_pending', 'completed', 'inactive') \
+         )",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn insert_settings_only_quiz_submission(
+    pool: &PgPool,
+    quiz_id: i64,
+    user_id: i64,
+    submission_id: Option<i64>,
+    quiz_points_possible: Option<f64>,
+    root_account_id: i64,
+    now: NaiveDateTime,
+) -> Result<QuizSubmissionRow, sqlx::Error> {
+    let sql = format!(
+        "INSERT INTO public.quiz_submissions \
+           (quiz_id, user_id, submission_id, quiz_points_possible, workflow_state, \
+            root_account_id, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, 'settings_only', $5, $6, $6) \
+         RETURNING {QS_COLS}"
+    );
+    sqlx::query_as(&sql)
+        .bind(quiz_id)
+        .bind(user_id)
+        .bind(submission_id)
+        .bind(quiz_points_possible)
+        .bind(root_account_id)
+        .bind(now)
+        .fetch_one(pool)
+        .await
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct BankOutcomeAlignmentRow {
+    pub learning_outcome_id: i64,
+    pub short_description: String,
+    pub mastery_score: Option<f64>,
+}
+
+pub async fn list_bank_outcome_alignments(
+    pool: &PgPool,
+    bank_id: i64,
+) -> Result<Vec<BankOutcomeAlignmentRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT ct.learning_outcome_id, \
+                COALESCE(lo.short_description, '') AS short_description, \
+                ct.mastery_score \
+         FROM public.content_tags ct \
+         INNER JOIN public.learning_outcomes lo ON lo.id = ct.learning_outcome_id \
+         WHERE ct.content_type = 'AssessmentQuestionBank' \
+           AND ct.content_id = $1 \
+           AND ct.tag_type = 'learning_outcome' \
+           AND ct.workflow_state <> 'deleted' \
+           AND ct.learning_outcome_id IS NOT NULL \
+         ORDER BY LOWER(COALESCE(lo.short_description, '')) ASC, ct.id ASC",
+    )
+    .bind(bank_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn list_completed_quiz_submissions_for_quiz(
+    pool: &PgPool,
+    quiz_id: i64,
+) -> Result<Vec<QuizSubmissionRow>, sqlx::Error> {
+    let sql = format!(
+        "SELECT {QS_COLS} FROM public.quiz_submissions \
+         WHERE quiz_id = $1 AND workflow_state IN ('complete', 'pending_review') \
+         ORDER BY id ASC"
+    );
+    sqlx::query_as(&sql).bind(quiz_id).fetch_all(pool).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn update_quiz_submission_extension(
+    pool: &PgPool,
+    qs_id: i64,
+    extra_attempts: i32,
+    extra_time: Option<i32>,
+    manually_unlocked: Option<bool>,
+    has_seen_results: Option<bool>,
+    end_at: Option<NaiveDateTime>,
+    now: NaiveDateTime,
+) -> Result<QuizSubmissionRow, sqlx::Error> {
+    let sql = format!(
+        "UPDATE public.quiz_submissions \
+         SET extra_attempts = $2, extra_time = $3, manually_unlocked = $4, \
+             has_seen_results = $5, end_at = $6, updated_at = $7 \
+         WHERE id = $1 \
+         RETURNING {QS_COLS}"
+    );
+    sqlx::query_as(&sql)
+        .bind(qs_id)
+        .bind(extra_attempts)
+        .bind(extra_time)
+        .bind(manually_unlocked)
+        .bind(has_seen_results)
+        .bind(end_at)
+        .bind(now)
+        .fetch_one(pool)
+        .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn complete_quiz_submission_row(
+    pool: &PgPool,
+    qs_id: i64,
+    submission_id: Option<i64>,
+    score: f64,
+    kept_score: f64,
+    submission_data: &str,
+    workflow_state: &str,
+    finished_at: NaiveDateTime,
+    quiz_points_possible: Option<f64>,
+    now: NaiveDateTime,
+) -> Result<QuizSubmissionRow, sqlx::Error> {
+    let sql = format!(
+        "UPDATE public.quiz_submissions \
+         SET submission_id = COALESCE($2, submission_id), \
+             score = $3, kept_score = $4, submission_data = $5, workflow_state = $6, \
+             finished_at = $7, quiz_points_possible = $8, manually_scored = false, \
+             has_seen_results = false, score_before_regrade = NULL, \
+             manually_unlocked = NULL, question_references_fixed = COALESCE(question_references_fixed, true), \
+             updated_at = $9 \
+         WHERE id = $1 \
+         RETURNING {QS_COLS}"
+    );
+    sqlx::query_as(&sql)
+        .bind(qs_id)
+        .bind(submission_id)
+        .bind(score)
+        .bind(kept_score)
+        .bind(submission_data)
+        .bind(workflow_state)
+        .bind(finished_at)
+        .bind(quiz_points_possible)
+        .bind(now)
+        .fetch_one(pool)
+        .await
+}
+
+pub async fn insert_quiz_submission_version(
+    pool: &PgPool,
+    qs_id: i64,
+    yaml: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let next_num: i32 = sqlx::query_scalar::<_, Option<i32>>(
+        "SELECT MAX(number) FROM public.versions \
+         WHERE versionable_type = 'Quizzes::QuizSubmission' AND versionable_id = $1",
+    )
+    .bind(qs_id)
+    .fetch_one(pool)
+    .await?
+    .unwrap_or(0)
+        + 1;
+    sqlx::query(
+        "INSERT INTO public.versions (versionable_id, versionable_type, number, yaml, created_at) \
+         VALUES ($1, 'Quizzes::QuizSubmission', $2, $3, $4)",
+    )
+    .bind(qs_id)
+    .bind(next_num)
+    .bind(yaml)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
 }

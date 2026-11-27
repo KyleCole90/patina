@@ -1,0 +1,1890 @@
+//! Classic Quiz web write routes (`Quizzes::QuizzesController` & `QuizSubmissionsController`):
+//! - `POST /courses/{course_id}/quizzes` (`Quizzes::QuizzesController#create`)
+//! - `POST/PUT /courses/{course_id}/quizzes/{id}` (`Quizzes::QuizzesController#update` & `#destroy`)
+//! - `POST /courses/{course_id}/quizzes/publish` (`Quizzes::QuizzesController#publish`)
+//! - `POST /courses/{course_id}/quizzes/unpublish` (`Quizzes::QuizzesController#unpublish`)
+//! - `POST /courses/{course_id}/quizzes/{quiz_id}/extensions/{user_id}` (`QuizSubmissionsController#extensions`)
+//!
+//! Security: every handler enforces full Canvas quiz/course/submission authorization
+//! before any write, checks Content-Type before reading `_method` tunneling, enforces
+//! non-section-limited `manage_grades` + visible student check on extensions, and uses
+//! `crate::redirect::found`.
+
+use axum::extract::{Path, Request, State};
+use axum::http::StatusCode;
+use axum::http::header::{ACCEPT, CONTENT_TYPE};
+use axum::response::Response;
+use canvas_core::yaml;
+use canvas_db::quizzes_store::{
+    self as qdb, AssignmentArRow, AssignmentGroupArRow, QuizGroupRow, QuizQuestionRow, QuizRow,
+    QuizSubmissionRow,
+};
+use chrono::{NaiveDateTime, TimeDelta};
+use serde_json::{Map, Value, json};
+
+use super::super::courses::{
+    Outcome, accept_language, english, english_context, find_course, require_user, ruby_array,
+    unauthorized,
+};
+use super::common::{
+    decode_yaml_json, eval_course_perms, eval_quiz_rights, fmt_time, json_to_yaml,
+    load_course_perm, load_observer_context, parse_id,
+};
+use super::index_page;
+use super::quizzes_api::{parse_quiz_datetime, valid_ip_filter};
+use crate::AppState;
+use crate::api::{self, ApiError, Call, Fallback, Param};
+use crate::redirect;
+
+fn wants_json(accept: Option<&str>, is_xhr: bool) -> bool {
+    if let Some(a) = accept {
+        let lower = a.to_ascii_lowercase();
+        if lower.contains("application/json") || lower.contains("+json") {
+            return true;
+        }
+        if lower.contains("text/html") {
+            return false;
+        }
+    }
+    is_xhr
+}
+
+fn add_web_no_store(mut resp: Response, is_xhr: bool) -> Response {
+    if !is_xhr && resp.status().is_success() {
+        resp.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-store"),
+        );
+        resp.headers_mut().insert(
+            axum::http::header::PRAGMA,
+            axum::http::HeaderValue::from_static("no-cache"),
+        );
+    }
+    resp
+}
+
+fn is_safe_plain_description(s: &str) -> bool {
+    !s.contains('<') && !s.contains('>') && !s.contains('&') && !s.contains("/files/")
+}
+
+fn param_bool_opt(h: &indexmap::IndexMap<String, Param>, key: &str) -> Option<bool> {
+    h.get(key).and_then(|p| match p {
+        Param::Bool(b) => Some(*b),
+        Param::Str(s) | Param::Num(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(matches!(t, "1" | "true" | "t" | "yes" | "on"))
+            }
+        }
+        _ => None,
+    })
+}
+
+fn param_str_opt(h: &indexmap::IndexMap<String, Param>, key: &str) -> Option<String> {
+    h.get(key).and_then(|p| match p {
+        Param::Str(s) | Param::Num(s) => Some(s.clone()),
+        Param::Bool(b) => Some(b.to_string()),
+        Param::Null => Some(String::new()),
+        _ => None,
+    })
+}
+
+fn param_truthy(p: Option<&Param>) -> bool {
+    match p {
+        None | Some(Param::Null) | Some(Param::Bool(false)) => false,
+        Some(Param::Bool(true)) => true,
+        Some(Param::Str(s) | Param::Num(s)) => {
+            let t = s.trim();
+            !t.is_empty() && !matches!(t, "0" | "false" | "f" | "no" | "off")
+        }
+        _ => true,
+    }
+}
+
+fn is_empty_overrides_param(p: Option<&Param>) -> bool {
+    match p {
+        None | Some(Param::Null) | Some(Param::Bool(false)) => true,
+        Some(Param::List(v)) => v.is_empty(),
+        Some(Param::Hash(m)) => m.is_empty(),
+        Some(Param::Str(s)) => matches!(s.trim(), "" | "[]" | "false" | "null"),
+        _ => false,
+    }
+}
+
+fn opt_f64_json(v: Option<f64>) -> Value {
+    match v {
+        Some(f) => serde_json::Number::from_f64(f)
+            .map(Value::Number)
+            .unwrap_or(Value::Null),
+        None => Value::Null,
+    }
+}
+
+fn opt_i64_json(v: Option<i64>) -> Value {
+    v.map(|n| Value::Number(n.into())).unwrap_or(Value::Null)
+}
+
+fn opt_i32_json(v: Option<i32>) -> Value {
+    v.map(|n| Value::Number(n.into())).unwrap_or(Value::Null)
+}
+
+fn opt_str_json(v: &Option<String>) -> Value {
+    v.clone().map(Value::String).unwrap_or(Value::Null)
+}
+
+fn opt_bool_json(v: Option<bool>) -> Value {
+    v.map(Value::Bool).unwrap_or(Value::Null)
+}
+
+// ============================================================================
+// ActiveRecord `as_json` serializers
+// ============================================================================
+
+fn serialize_assignment_group_ar(ag: &AssignmentGroupArRow) -> Result<Value, Fallback> {
+    let rules = match ag.rules.as_deref() {
+        Some(s) if !s.is_empty() => decode_yaml_json(Some(s))?.unwrap_or(Value::Null),
+        _ => Value::Null,
+    };
+    let integration_data = match ag.integration_data.as_deref() {
+        Some(s) if !s.is_empty() => {
+            decode_yaml_json(Some(s))?.unwrap_or_else(|| Value::Object(Map::new()))
+        }
+        _ => Value::Object(Map::new()),
+    };
+    let mut m = Map::new();
+    m.insert("id".into(), json!(ag.id));
+    m.insert("name".into(), opt_str_json(&ag.name));
+    m.insert("rules".into(), rules);
+    m.insert(
+        "default_assignment_name".into(),
+        opt_str_json(&ag.default_assignment_name),
+    );
+    m.insert("position".into(), opt_i32_json(ag.position));
+    m.insert(
+        "assignment_weighting_scheme".into(),
+        opt_str_json(&ag.assignment_weighting_scheme),
+    );
+    m.insert("group_weight".into(), opt_f64_json(ag.group_weight));
+    m.insert("context_id".into(), json!(ag.context_id));
+    m.insert("context_type".into(), json!(ag.context_type));
+    m.insert("workflow_state".into(), json!(ag.workflow_state));
+    m.insert("created_at".into(), fmt_time(Some(ag.created_at)));
+    m.insert("updated_at".into(), fmt_time(Some(ag.updated_at)));
+    m.insert("cloned_item_id".into(), opt_i64_json(ag.cloned_item_id));
+    m.insert("context_code".into(), opt_str_json(&ag.context_code));
+    m.insert("migration_id".into(), opt_str_json(&ag.migration_id));
+    m.insert("sis_source_id".into(), opt_str_json(&ag.sis_source_id));
+    m.insert("integration_data".into(), integration_data);
+    m.insert("root_account_id".into(), opt_i64_json(ag.root_account_id));
+    Ok(json!({ "assignment_group": Value::Object(m) }))
+}
+
+fn serialize_assignment_ar(
+    a: &AssignmentArRow,
+    ag: Option<&AssignmentGroupArRow>,
+) -> Result<Value, Fallback> {
+    let allowed_extensions = match a.allowed_extensions.as_deref() {
+        Some(s) if !s.is_empty() => decode_yaml_json(Some(s))?.unwrap_or_else(|| json!([])),
+        _ => json!([]),
+    };
+    let turnitin_settings = match a.turnitin_settings.as_deref() {
+        Some(s) if !s.is_empty() => decode_yaml_json(Some(s))?.unwrap_or_else(|| {
+            json!({
+                "originality_report_visibility": "immediate",
+                "s_paper_check": "1",
+                "internet_check": "1",
+                "journal_check": "1",
+                "exclude_biblio": "1",
+                "exclude_quoted": "1",
+                "exclude_type": "0",
+                "exclude_value": "",
+                "submit_papers_to": "1"
+            })
+        }),
+        _ => json!({
+            "originality_report_visibility": "immediate",
+            "s_paper_check": "1",
+            "internet_check": "1",
+            "journal_check": "1",
+            "exclude_biblio": "1",
+            "exclude_quoted": "1",
+            "exclude_type": "0",
+            "exclude_value": "",
+            "submit_papers_to": "1"
+        }),
+    };
+    let integration_data = match a.integration_data.as_deref() {
+        Some(s) if !s.is_empty() => {
+            decode_yaml_json(Some(s))?.unwrap_or_else(|| Value::Object(Map::new()))
+        }
+        _ => Value::Object(Map::new()),
+    };
+    let mut m = Map::new();
+    m.insert("id".into(), json!(a.id));
+    m.insert("title".into(), opt_str_json(&a.title));
+    m.insert("description".into(), opt_str_json(&a.description));
+    m.insert("due_at".into(), fmt_time(a.due_at));
+    m.insert("unlock_at".into(), fmt_time(a.unlock_at));
+    m.insert("lock_at".into(), fmt_time(a.lock_at));
+    m.insert("points_possible".into(), opt_f64_json(a.points_possible));
+    m.insert("min_score".into(), opt_f64_json(a.min_score));
+    m.insert("max_score".into(), opt_f64_json(a.max_score));
+    m.insert("mastery_score".into(), opt_f64_json(a.mastery_score));
+    m.insert("grading_type".into(), opt_str_json(&a.grading_type));
+    m.insert("submission_types".into(), opt_str_json(&a.submission_types));
+    m.insert("workflow_state".into(), json!(a.workflow_state));
+    m.insert("context_id".into(), json!(a.context_id));
+    m.insert("context_type".into(), json!(a.context_type));
+    m.insert("assignment_group_id".into(), opt_i64_json(a.assignment_group_id));
+    m.insert("grading_standard_id".into(), opt_i64_json(a.grading_standard_id));
+    m.insert("created_at".into(), fmt_time(a.created_at));
+    m.insert("updated_at".into(), fmt_time(a.updated_at));
+    m.insert(
+        "submissions_downloads".into(),
+        opt_i32_json(a.submissions_downloads),
+    );
+    m.insert("peer_review_count".into(), opt_i32_json(a.peer_review_count));
+    m.insert("peer_reviews_due_at".into(), fmt_time(a.peer_reviews_due_at));
+    m.insert("peer_reviews_assigned".into(), json!(a.peer_reviews_assigned));
+    m.insert("peer_reviews".into(), json!(a.peer_reviews));
+    m.insert("automatic_peer_reviews".into(), json!(a.automatic_peer_reviews));
+    m.insert("all_day".into(), json!(a.all_day));
+    m.insert(
+        "all_day_date".into(),
+        a.all_day_date
+            .map(|d| Value::String(d.format("%Y-%m-%d").to_string()))
+            .unwrap_or(Value::Null),
+    );
+    m.insert("could_be_locked".into(), json!(a.could_be_locked));
+    m.insert("cloned_item_id".into(), opt_i64_json(a.cloned_item_id));
+    m.insert("position".into(), opt_i32_json(a.position));
+    m.insert("migration_id".into(), opt_str_json(&a.migration_id));
+    m.insert(
+        "grade_group_students_individually".into(),
+        json!(a.grade_group_students_individually),
+    );
+    m.insert(
+        "anonymous_peer_reviews".into(),
+        json!(a.anonymous_peer_reviews),
+    );
+    m.insert(
+        "time_zone_edited".into(),
+        Value::String(a.time_zone_edited.clone().unwrap_or_default()),
+    );
+    m.insert("turnitin_enabled".into(), json!(a.turnitin_enabled));
+    m.insert("allowed_extensions".into(), allowed_extensions);
+    m.insert("turnitin_settings".into(), turnitin_settings);
+    m.insert("muted".into(), json!(a.muted));
+    m.insert("group_category_id".into(), opt_i64_json(a.group_category_id));
+    m.insert("freeze_on_copy".into(), json!(a.freeze_on_copy));
+    m.insert("copied".into(), json!(a.copied));
+    m.insert(
+        "only_visible_to_overrides".into(),
+        json!(a.only_visible_to_overrides),
+    );
+    m.insert("post_to_sis".into(), json!(a.post_to_sis));
+    m.insert("integration_id".into(), opt_str_json(&a.integration_id));
+    m.insert("integration_data".into(), integration_data);
+    m.insert("turnitin_id".into(), opt_i64_json(a.turnitin_id));
+    m.insert("moderated_grading".into(), json!(a.moderated_grading));
+    m.insert("grades_published_at".into(), fmt_time(a.grades_published_at));
+    m.insert("omit_from_final_grade".into(), json!(a.omit_from_final_grade));
+    m.insert("vericite_enabled".into(), json!(a.vericite_enabled));
+    m.insert(
+        "intra_group_peer_reviews".into(),
+        json!(a.intra_group_peer_reviews),
+    );
+    m.insert("lti_context_id".into(), opt_str_json(&a.lti_context_id));
+    m.insert(
+        "anonymous_instructor_annotations".into(),
+        json!(a.anonymous_instructor_annotations),
+    );
+    m.insert("duplicate_of_id".into(), opt_i64_json(a.duplicate_of_id));
+    m.insert("anonymous_grading".into(), opt_bool_json(a.anonymous_grading));
+    m.insert(
+        "graders_anonymous_to_graders".into(),
+        opt_bool_json(a.graders_anonymous_to_graders),
+    );
+    m.insert("grader_count".into(), opt_i32_json(a.grader_count));
+    m.insert(
+        "grader_comments_visible_to_graders".into(),
+        opt_bool_json(a.grader_comments_visible_to_graders),
+    );
+    m.insert("grader_section_id".into(), opt_i64_json(a.grader_section_id));
+    m.insert("final_grader_id".into(), opt_i64_json(a.final_grader_id));
+    m.insert(
+        "grader_names_visible_to_final_grader".into(),
+        opt_bool_json(a.grader_names_visible_to_final_grader),
+    );
+    m.insert(
+        "duplication_started_at".into(),
+        fmt_time(a.duplication_started_at),
+    );
+    m.insert(
+        "importing_started_at".into(),
+        fmt_time(a.importing_started_at),
+    );
+    m.insert("allowed_attempts".into(), opt_i32_json(a.allowed_attempts));
+    m.insert("root_account_id".into(), json!(a.root_account_id));
+    m.insert("sis_source_id".into(), opt_str_json(&a.sis_source_id));
+    m.insert("migrate_from_id".into(), opt_i64_json(a.migrate_from_id));
+    let settings_val = a
+        .settings
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .unwrap_or(Value::Null);
+    m.insert("settings".into(), settings_val);
+    m.insert(
+        "annotatable_attachment_id".into(),
+        opt_i64_json(a.annotatable_attachment_id),
+    );
+    m.insert("important_dates".into(), json!(a.important_dates));
+    m.insert("hide_in_gradebook".into(), json!(a.hide_in_gradebook));
+    m.insert("ab_guid".into(), json!(a.ab_guid));
+    m.insert(
+        "parent_assignment_id".into(),
+        opt_i64_json(a.parent_assignment_id),
+    );
+    m.insert(
+        "sub_assignment_tag".into(),
+        opt_str_json(&a.sub_assignment_tag),
+    );
+    m.insert("has_sub_assignments".into(), json!(a.has_sub_assignments));
+    m.insert(
+        "rubric_self_assessment_enabled".into(),
+        json!(a.rubric_self_assessment_enabled),
+    );
+    m.insert("suppress_assignment".into(), json!(a.suppress_assignment));
+    m.insert(
+        "peer_review_submission_required".into(),
+        json!(a.peer_review_submission_required),
+    );
+    m.insert(
+        "peer_review_across_sections".into(),
+        json!(a.peer_review_across_sections),
+    );
+    m.insert("lti_resource_link_custom_params".into(), Value::Null);
+    m.insert("lti_resource_link_lookup_uuid".into(), Value::Null);
+    m.insert("lti_resource_link_url".into(), Value::Null);
+    m.insert("lti_resource_link_title".into(), Value::Null);
+    m.insert("line_item_resource_id".into(), Value::Null);
+    m.insert("line_item_tag".into(), Value::Null);
+    if let Some(grp) = ag {
+        m.insert("assignment_group".into(), serialize_assignment_group_ar(grp)?);
+    } else {
+        m.insert("assignment_group".into(), Value::Null);
+    }
+    Ok(json!({ "assignment": Value::Object(m) }))
+}
+
+async fn serialize_quiz_ar_json(
+    pool: &canvas_db::PgPool,
+    quiz: &QuizRow,
+) -> Result<Value, Fallback> {
+    let quiz_data = match quiz.quiz_data.as_deref() {
+        Some(s) if !s.is_empty() => decode_yaml_json(Some(s))?.unwrap_or(Value::Null),
+        _ => Value::Null,
+    };
+    let mut m = Map::new();
+    m.insert("id".into(), json!(quiz.id));
+    m.insert("title".into(), opt_str_json(&quiz.title));
+    m.insert("description".into(), opt_str_json(&quiz.description));
+    m.insert("quiz_data".into(), quiz_data);
+    m.insert("points_possible".into(), opt_f64_json(quiz.points_possible));
+    m.insert("context_id".into(), json!(quiz.context_id));
+    m.insert("context_type".into(), json!(quiz.context_type));
+    m.insert("assignment_id".into(), opt_i64_json(quiz.assignment_id));
+    m.insert("workflow_state".into(), json!(quiz.workflow_state));
+    m.insert("shuffle_answers".into(), json!(quiz.shuffle_answers));
+    m.insert("show_correct_answers".into(), json!(quiz.show_correct_answers));
+    m.insert("time_limit".into(), opt_i32_json(quiz.time_limit));
+    m.insert("allowed_attempts".into(), opt_i32_json(quiz.allowed_attempts));
+    m.insert("scoring_policy".into(), opt_str_json(&quiz.scoring_policy));
+    m.insert("quiz_type".into(), opt_str_json(&quiz.quiz_type));
+    m.insert("created_at".into(), fmt_time(Some(quiz.created_at)));
+    m.insert("updated_at".into(), fmt_time(Some(quiz.updated_at)));
+    m.insert("lock_at".into(), fmt_time(quiz.lock_at));
+    m.insert("unlock_at".into(), fmt_time(quiz.unlock_at));
+    m.insert("deleted_at".into(), fmt_time(quiz.deleted_at));
+    m.insert("could_be_locked".into(), json!(quiz.could_be_locked));
+    m.insert("cloned_item_id".into(), opt_i64_json(quiz.cloned_item_id));
+    // Note: Quiz#as_json intentionally omits `access_code` (Rails excludes secret attrs).
+    m.insert("migration_id".into(), opt_str_json(&quiz.migration_id));
+    m.insert(
+        "unpublished_question_count".into(),
+        opt_i32_json(quiz.unpublished_question_count),
+    );
+    m.insert("due_at".into(), fmt_time(quiz.due_at));
+    m.insert("question_count".into(), opt_i32_json(quiz.question_count));
+    m.insert("last_assignment_id".into(), opt_i64_json(quiz.last_assignment_id));
+    m.insert("published_at".into(), fmt_time(quiz.published_at));
+    m.insert("last_edited_at".into(), fmt_time(quiz.last_edited_at));
+    m.insert(
+        "anonymous_submissions".into(),
+        json!(quiz.anonymous_submissions),
+    );
+    m.insert(
+        "assignment_group_id".into(),
+        opt_i64_json(quiz.assignment_group_id),
+    );
+    m.insert("hide_results".into(), opt_str_json(&quiz.hide_results));
+    m.insert("ip_filter".into(), opt_str_json(&quiz.ip_filter));
+    m.insert(
+        "require_lockdown_browser".into(),
+        json!(quiz.require_lockdown_browser),
+    );
+    m.insert(
+        "require_lockdown_browser_for_results".into(),
+        json!(quiz.require_lockdown_browser_for_results),
+    );
+    m.insert(
+        "one_question_at_a_time".into(),
+        json!(quiz.one_question_at_a_time),
+    );
+    m.insert("cant_go_back".into(), json!(quiz.cant_go_back));
+    m.insert(
+        "show_correct_answers_at".into(),
+        fmt_time(quiz.show_correct_answers_at),
+    );
+    m.insert(
+        "hide_correct_answers_at".into(),
+        fmt_time(quiz.hide_correct_answers_at),
+    );
+    m.insert(
+        "require_lockdown_browser_monitor".into(),
+        json!(quiz.require_lockdown_browser_monitor),
+    );
+    m.insert(
+        "lockdown_browser_monitor_data".into(),
+        opt_str_json(&quiz.lockdown_browser_monitor_data),
+    );
+    m.insert(
+        "only_visible_to_overrides".into(),
+        json!(quiz.only_visible_to_overrides),
+    );
+    m.insert("one_time_results".into(), json!(quiz.one_time_results));
+    m.insert(
+        "show_correct_answers_last_attempt".into(),
+        json!(quiz.show_correct_answers_last_attempt),
+    );
+    m.insert("root_account_id".into(), opt_i64_json(quiz.root_account_id));
+    m.insert(
+        "disable_timer_autosubmission".into(),
+        json!(quiz.disable_timer_autosubmission),
+    );
+
+    if let Some(aid) = quiz.assignment_id {
+        if let Some(asg) = qdb::find_assignment_ar(pool, aid).await? {
+            let ag = match asg.assignment_group_id {
+                Some(gid) => qdb::find_assignment_group_ar(pool, gid).await?,
+                None => None,
+            };
+            m.insert("assignment".into(), serialize_assignment_ar(&asg, ag.as_ref())?);
+        } else {
+            m.insert("assignment".into(), Value::Null);
+        }
+    } else {
+        m.insert("assignment".into(), Value::Null);
+    }
+
+    Ok(json!({ "quiz": Value::Object(m) }))
+}
+
+fn finished_in_words(
+    started_at: Option<NaiveDateTime>,
+    finished_at: Option<NaiveDateTime>,
+) -> Value {
+    let (Some(s), Some(f)) = (started_at, finished_at) else {
+        return Value::Null;
+    };
+    let secs = (f - s).num_seconds().abs();
+    let mins = (secs + 30) / 60;
+    let text = match mins {
+        0 => "less than a minute".to_string(),
+        1 => "1 minute".to_string(),
+        2..=44 => format!("{mins} minutes"),
+        45..=89 => "about 1 hour".to_string(),
+        90..=1439 => format!("about {} hours", (mins + 30) / 60),
+        1440..=2519 => "1 day".to_string(),
+        _ => format!("{} days", (mins + 720) / 1440),
+    };
+    Value::String(text)
+}
+
+fn serialize_qs_extension_json(
+    quiz: &QuizRow,
+    sub: &QuizSubmissionRow,
+    now: NaiveDateTime,
+) -> Result<Value, Fallback> {
+    let submission_data = match sub.submission_data.as_deref() {
+        Some(s) if !s.is_empty() => decode_yaml_json(Some(s))?.unwrap_or(Value::Null),
+        _ => Value::Null,
+    };
+    let quiz_data = match sub.quiz_data.as_deref() {
+        Some(s) if !s.is_empty() => decode_yaml_json(Some(s))?.unwrap_or(Value::Null),
+        _ => Value::Null,
+    };
+    let extendable = sub.workflow_state == "untaken"
+        && quiz.time_limit.is_some()
+        && sub
+            .end_at
+            .is_some_and(|e| e + TimeDelta::hours(1) > now);
+    let allowed = quiz.allowed_attempts.unwrap_or(1);
+    let attempts_left = if allowed < 0 {
+        -1
+    } else {
+        (allowed - sub.attempt.unwrap_or(0) + sub.extra_attempts.unwrap_or(0)).max(0)
+    };
+
+    let mut m = Map::new();
+    m.insert("id".into(), json!(sub.id));
+    m.insert("quiz_id".into(), json!(sub.quiz_id));
+    m.insert("quiz_version".into(), opt_i32_json(sub.quiz_version));
+    m.insert("user_id".into(), opt_i64_json(sub.user_id));
+    m.insert("submission_data".into(), submission_data);
+    m.insert("submission_id".into(), opt_i64_json(sub.submission_id));
+    m.insert("score".into(), opt_f64_json(sub.score));
+    m.insert("kept_score".into(), opt_f64_json(sub.kept_score));
+    m.insert("quiz_data".into(), quiz_data);
+    m.insert("started_at".into(), fmt_time(sub.started_at));
+    m.insert("end_at".into(), fmt_time(sub.end_at));
+    m.insert("finished_at".into(), fmt_time(sub.finished_at));
+    m.insert("attempt".into(), opt_i32_json(sub.attempt));
+    m.insert("workflow_state".into(), json!(sub.workflow_state));
+    m.insert("created_at".into(), fmt_time(Some(sub.created_at)));
+    m.insert("updated_at".into(), fmt_time(Some(sub.updated_at)));
+    m.insert("fudge_points".into(), opt_f64_json(sub.fudge_points));
+    m.insert(
+        "quiz_points_possible".into(),
+        opt_f64_json(sub.quiz_points_possible),
+    );
+    m.insert("extra_attempts".into(), opt_i32_json(sub.extra_attempts));
+    m.insert(
+        "temporary_user_code".into(),
+        opt_str_json(&sub.temporary_user_code),
+    );
+    m.insert("extra_time".into(), opt_i32_json(sub.extra_time));
+    m.insert("manually_unlocked".into(), opt_bool_json(sub.manually_unlocked));
+    m.insert("manually_scored".into(), opt_bool_json(sub.manually_scored));
+    m.insert(
+        "validation_token".into(),
+        opt_str_json(&sub.validation_token),
+    );
+    m.insert(
+        "score_before_regrade".into(),
+        opt_f64_json(sub.score_before_regrade),
+    );
+    m.insert("was_preview".into(), opt_bool_json(sub.was_preview));
+    m.insert("has_seen_results".into(), opt_bool_json(sub.has_seen_results));
+    m.insert(
+        "question_references_fixed".into(),
+        opt_bool_json(sub.question_references_fixed),
+    );
+    m.insert("root_account_id".into(), opt_i64_json(sub.root_account_id));
+    m.insert("extendable?".into(), json!(extendable));
+    m.insert(
+        "finished_in_words".into(),
+        finished_in_words(sub.started_at, sub.finished_at),
+    );
+    m.insert("attempts_left".into(), json!(attempts_left));
+    Ok(Value::Object(m))
+}
+
+// ============================================================================
+// Quiz `generate_quiz_data` helper (matches `Quizzes::Quiz#generate_quiz_data`)
+// ============================================================================
+
+fn quiz_question_data_value(qq: &QuizQuestionRow) -> Result<Map<String, Value>, Fallback> {
+    let mut obj = match decode_yaml_json(qq.question_data.as_deref())? {
+        Some(Value::Object(m)) => m,
+        _ => Map::new(),
+    };
+    obj.insert("id".into(), json!(qq.id));
+    obj.insert(
+        "assessment_question_id".into(),
+        opt_i64_json(qq.assessment_question_id),
+    );
+    let qname_blank = obj
+        .get("question_name")
+        .and_then(Value::as_str)
+        .is_none_or(|s| s.trim().is_empty());
+    if qname_blank {
+        obj.insert("question_name".into(), json!("Question"));
+    }
+    obj.insert("position".into(), json!(qq.position.unwrap_or(0)));
+    Ok(obj)
+}
+
+fn quiz_group_data_value(
+    grp: &QuizGroupRow,
+    group_questions: &[&QuizQuestionRow],
+) -> Result<Map<String, Value>, Fallback> {
+    let mut m = Map::new();
+    m.insert("id".into(), json!(grp.id));
+    m.insert("quiz_id".into(), json!(grp.quiz_id));
+    m.insert("name".into(), opt_str_json(&grp.name));
+    m.insert("pick_count".into(), opt_i32_json(grp.pick_count));
+    m.insert("question_points".into(), opt_f64_json(grp.question_points));
+    m.insert("position".into(), json!(grp.position.unwrap_or(0)));
+    m.insert(
+        "assessment_question_bank_id".into(),
+        opt_i64_json(grp.assessment_question_bank_id),
+    );
+    m.insert("migration_id".into(), opt_str_json(&grp.migration_id));
+    m.insert("entry_type".into(), json!("quiz_group"));
+    let mut q_vals = Vec::new();
+    if grp.assessment_question_bank_id.is_none() {
+        let mut sorted: Vec<&QuizQuestionRow> = group_questions.to_vec();
+        sorted.sort_by_key(|q| (q.position.is_none(), q.position.unwrap_or(0), q.id));
+        for qq in sorted {
+            q_vals.push(Value::Object(quiz_question_data_value(qq)?));
+        }
+    }
+    m.insert("questions".into(), Value::Array(q_vals));
+    Ok(m)
+}
+
+/// Build `quiz_data` YAML, `points_possible`, and `question_count` from active questions & groups.
+pub(super) async fn build_quiz_data_for_publish(
+    pool: &canvas_db::PgPool,
+    quiz: &QuizRow,
+    now: NaiveDateTime,
+) -> Result<(String, Option<f64>, i32), Fallback> {
+    let questions = qdb::list_active_quiz_questions(pool, quiz.id).await?;
+    let groups = qdb::list_quiz_groups(pool, quiz.id).await?;
+
+    enum RootItem<'a> {
+        Question(&'a QuizQuestionRow),
+        Group(&'a QuizGroupRow),
+    }
+    let mut items: Vec<(bool, i32, i64, RootItem<'_>)> = Vec::new();
+    for qq in &questions {
+        if qq.quiz_group_id.is_none() {
+            items.push((qq.position.is_none(), qq.position.unwrap_or(0), qq.id, RootItem::Question(qq)));
+        }
+    }
+    for grp in &groups {
+        items.push((grp.position.is_none(), grp.position.unwrap_or(0), grp.id, RootItem::Group(grp)));
+    }
+    items.sort_by_key(|(is_none, pos, id, _)| (*is_none, *pos, *id));
+
+    let pub_ts = fmt_time(Some(now));
+    let mut entries: Vec<Value> = Vec::with_capacity(items.len());
+    let mut points_sum: f64 = 0.0;
+    let mut q_count: i32 = 0;
+
+    for (_, _, _, item) in items {
+        match item {
+            RootItem::Question(qq) => {
+                let mut m = quiz_question_data_value(qq)?;
+                let qtype = m.get("question_type").and_then(Value::as_str).unwrap_or("");
+                if qtype != "text_only_question" {
+                    q_count += 1;
+                    let pts = m
+                        .get("points_possible")
+                        .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                        .unwrap_or(0.0);
+                    points_sum += pts;
+                }
+                m.insert("published_at".into(), pub_ts.clone());
+                entries.push(Value::Object(m));
+            }
+            RootItem::Group(grp) => {
+                let gqs: Vec<&QuizQuestionRow> = questions
+                    .iter()
+                    .filter(|q| q.quiz_group_id == Some(grp.id))
+                    .collect();
+                let mut m = quiz_group_data_value(grp, &gqs)?;
+                let pick = grp.pick_count.unwrap_or(0);
+                q_count += pick;
+                points_sum += f64::from(pick) * grp.question_points.unwrap_or(0.0);
+                m.insert("published_at".into(), pub_ts.clone());
+                entries.push(Value::Object(m));
+            }
+        }
+    }
+
+    let pts = if quiz.is_survey() {
+        quiz.points_possible
+    } else {
+        Some(points_sum.max(0.0))
+    };
+    let yaml_str = yaml::encode(&json_to_yaml(&Value::Array(entries)));
+    Ok((yaml_str, pts, q_count))
+}
+
+// ============================================================================
+// POST /courses/{course_id}/quizzes (`Quizzes::QuizzesController#create`)
+// ============================================================================
+
+pub async fn classic_quizzes_create(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    let is_xhr = req
+        .headers()
+        .get("x-requested-with")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
+    api::serve_json(app, req, move |call| {
+        classic_quizzes_create_action(call, course_id, lang, is_xhr)
+    })
+    .await
+}
+
+async fn classic_quizzes_create_action(
+    call: Call,
+    raw_course_id: String,
+    lang: Option<String>,
+    is_xhr: bool,
+) -> Outcome {
+    if let Some(resp) = require_user(&call)? {
+        return Ok(resp);
+    }
+    english(&call, lang.as_deref()).await?;
+    let course = match find_course(&call, &raw_course_id).await? {
+        Ok(c) => c,
+        Err(resp) => return Ok(resp),
+    };
+    english_context(&call, &course).await?;
+
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let mut perm = load_course_perm(&call, course.id, &[]).await?;
+    let cp = eval_course_perms(&mut perm, &course, me).await?;
+    if !cp.manage_assignments_add {
+        return Ok(unauthorized(&call));
+    }
+
+    let pool = call.ctx.app.db.default_pool();
+    if qdb::course_has_master_course(pool, course.id).await?
+        || qdb::course_has_grading_periods(pool, course.id).await?
+    {
+        return Err(Fallback("classic quizzes#create master course or grading periods"));
+    }
+    if !is_empty_overrides_param(call.params.value("assignment_overrides")) {
+        return Err(Fallback("classic quizzes#create assignment_overrides"));
+    }
+
+    let qhash = match call.params.value("quiz") {
+        Some(Param::Hash(h)) => h,
+        None => {
+            static EMPTY: std::sync::OnceLock<indexmap::IndexMap<String, Param>> =
+                std::sync::OnceLock::new();
+            EMPTY.get_or_init(indexmap::IndexMap::new)
+        }
+        _ => return Err(Fallback("classic quizzes#create non-hash quiz param")),
+    };
+    if !is_empty_overrides_param(qhash.get("assignment_overrides")) {
+        return Err(Fallback("classic quizzes#create nested assignment_overrides"));
+    }
+
+    let mut title = match param_str_opt(qhash, "title") {
+        Some(t) if t == "undefined" || t.is_empty() => "New Quiz".to_string(),
+        Some(t) => t,
+        None => "New Quiz".to_string(),
+    };
+    let description = match param_str_opt(qhash, "description") {
+        Some(d) => {
+            if !is_safe_plain_description(&d) {
+                return Err(Fallback("classic quizzes#create description html"));
+            }
+            Some(d)
+        }
+        None => None,
+    };
+    let quiz_type = match param_str_opt(qhash, "quiz_type").as_deref() {
+        None | Some("") => "assignment".to_string(),
+        Some(qt @ ("assignment" | "practice_quiz" | "survey" | "graded_survey")) => {
+            qt.to_string()
+        }
+        Some(_) => return Err(Fallback("classic quizzes#create unknown quiz_type")),
+    };
+    let due_at = match qhash.get("due_at") {
+        Some(p) => parse_quiz_datetime(p, "classic quizzes#create unparseable due_at")?,
+        None => None,
+    };
+    let lock_at = match qhash.get("lock_at") {
+        Some(p) => parse_quiz_datetime(p, "classic quizzes#create unparseable lock_at")?,
+        None => None,
+    };
+    let unlock_at = match qhash.get("unlock_at") {
+        Some(p) => parse_quiz_datetime(p, "classic quizzes#create unparseable unlock_at")?,
+        None => None,
+    };
+    let show_correct_answers_at = match qhash.get("show_correct_answers_at") {
+        Some(p) => parse_quiz_datetime(p, "classic quizzes#create unparseable show_at")?,
+        None => None,
+    };
+    let hide_correct_answers_at = match qhash.get("hide_correct_answers_at") {
+        Some(p) => parse_quiz_datetime(p, "classic quizzes#create unparseable hide_at")?,
+        None => None,
+    };
+    let time_limit = match param_str_opt(qhash, "time_limit") {
+        Some(s) if s.trim().is_empty() => None,
+        Some(s) => match s.trim().parse::<i32>() {
+            Ok(v) if v > 0 => Some(v),
+            Ok(0) => None,
+            _ => return Err(Fallback("classic quizzes#create invalid time_limit")),
+        },
+        None => None,
+    };
+    let disable_timer_autosubmission = if time_limit.is_none() {
+        false
+    } else {
+        param_bool_opt(qhash, "disable_timer_autosubmission").unwrap_or(false)
+    };
+    let shuffle_answers = param_bool_opt(qhash, "shuffle_answers").unwrap_or(false);
+    let show_correct_answers = param_bool_opt(qhash, "show_correct_answers").unwrap_or(true);
+    let allowed_attempts = match param_str_opt(qhash, "allowed_attempts") {
+        Some(s) if !s.trim().is_empty() => s.trim().parse::<i32>().unwrap_or(1),
+        _ => 1,
+    };
+    let show_correct_answers_last_attempt = if show_correct_answers && allowed_attempts > 1 {
+        param_bool_opt(qhash, "show_correct_answers_last_attempt").unwrap_or(false)
+    } else {
+        false
+    };
+    let scoring_policy = param_str_opt(qhash, "scoring_policy")
+        .filter(|s| matches!(s.as_str(), "keep_highest" | "keep_latest" | "keep_average"))
+        .unwrap_or_else(|| "keep_highest".to_string());
+    let hide_results = param_str_opt(qhash, "hide_results").filter(|s| !s.trim().is_empty());
+    let one_question_at_a_time = param_bool_opt(qhash, "one_question_at_a_time").unwrap_or(false);
+    let cant_go_back = if one_question_at_a_time {
+        param_bool_opt(qhash, "cant_go_back").unwrap_or(false)
+    } else {
+        false
+    };
+    let access_code = param_str_opt(qhash, "access_code").filter(|s| !s.is_empty());
+    let ip_filter = match param_str_opt(qhash, "ip_filter") {
+        Some(s) if !s.trim().is_empty() => {
+            if !valid_ip_filter(&s) {
+                return Err(Fallback("classic quizzes#create invalid ip_filter"));
+            }
+            Some(s)
+        }
+        _ => None,
+    };
+    let one_time_results = param_bool_opt(qhash, "one_time_results").unwrap_or(false);
+    let only_visible_to_overrides =
+        param_bool_opt(qhash, "only_visible_to_overrides").unwrap_or(false);
+    let anonymous_submissions = param_bool_opt(qhash, "anonymous_submissions").unwrap_or(false);
+    let points_possible = if quiz_type == "graded_survey" {
+        param_str_opt(qhash, "points_possible")
+            .and_then(|s| s.trim().parse::<f64>().ok())
+    } else {
+        None
+    };
+
+    let now = call.ctx.clock.now_naive();
+    let is_graded = matches!(quiz_type.as_str(), "assignment" | "graded_survey");
+    let mut assignment_group_id: Option<i64> = None;
+    let mut assignment_id: Option<i64> = None;
+
+    if is_graded {
+        let req_ag = param_str_opt(qhash, "assignment_group_id")
+            .and_then(|s| s.trim().parse::<i64>().ok());
+        let resolved_ag = match req_ag {
+            Some(id) => qdb::find_active_course_assignment_group_id(pool, course.id, id).await?,
+            None => Some(
+                qdb::ensure_default_assignment_group_id(pool, course.id, course.root_account_id)
+                    .await?,
+            ),
+        };
+        if let Some(ag_id) = resolved_ag {
+            assignment_group_id = Some(ag_id);
+            // Rails `create` builds assignment with `due_at: quiz_params[:lock_at]`, then
+            // `@quiz.update!(quiz_params)` syncs `due_at` from quiz.
+            let aid = qdb::insert_quiz_linked_assignment(
+                pool,
+                course.id,
+                course.root_account_id,
+                ag_id,
+                &title,
+                description.as_deref(),
+                due_at.or(lock_at),
+                lock_at,
+                unlock_at,
+                points_possible,
+                "unpublished",
+                only_visible_to_overrides,
+                None,
+                now,
+            )
+            .await?;
+            if title.is_empty() {
+                title = "Unnamed Assignment".to_string();
+            }
+            let post_to_sis = call.params.get("post_to_sis").map(|s| s == "1");
+            let important_dates = call
+                .params
+                .value("important_dates")
+                .map(|p| param_truthy(Some(p)));
+            if post_to_sis.is_some() || important_dates.is_some() {
+                qdb::update_assignment_post_sis_and_important_dates(
+                    pool,
+                    aid,
+                    post_to_sis,
+                    important_dates,
+                    now,
+                )
+                .await?;
+            }
+            assignment_id = Some(aid);
+        }
+    }
+
+    let mut quiz = qdb::insert_api_quiz(
+        pool,
+        course.id,
+        course.root_account_id,
+        &title,
+        description.as_deref(),
+        &quiz_type,
+        assignment_group_id,
+        time_limit,
+        disable_timer_autosubmission,
+        shuffle_answers,
+        hide_results.as_deref(),
+        show_correct_answers,
+        show_correct_answers_last_attempt,
+        show_correct_answers_at,
+        hide_correct_answers_at,
+        allowed_attempts,
+        &scoring_policy,
+        one_question_at_a_time,
+        cant_go_back,
+        access_code.as_deref(),
+        ip_filter.as_deref(),
+        due_at,
+        lock_at,
+        unlock_at,
+        one_time_results,
+        only_visible_to_overrides,
+        anonymous_submissions,
+        points_possible,
+        now,
+    )
+    .await?;
+
+    // Rails `@quiz.did_edit if @quiz.created?` transitions `created` -> `edited`.
+    quiz.workflow_state = "edited".to_string();
+    quiz.assignment_id = assignment_id;
+    quiz.last_edited_at = Some(now);
+    quiz.question_count = Some(0);
+    quiz.unpublished_question_count = Some(0);
+    qdb::update_quiz_full_fields(
+        pool,
+        quiz.id,
+        quiz.title.as_deref(),
+        quiz.description.as_deref(),
+        quiz.quiz_type.as_deref(),
+        quiz.assignment_group_id,
+        quiz.assignment_id,
+        &quiz.workflow_state,
+        quiz.published_at,
+        quiz.points_possible,
+        quiz.due_at,
+        quiz.lock_at,
+        quiz.unlock_at,
+        quiz.time_limit,
+        quiz.disable_timer_autosubmission,
+        quiz.shuffle_answers,
+        quiz.hide_results.as_deref(),
+        quiz.show_correct_answers,
+        quiz.show_correct_answers_last_attempt,
+        quiz.show_correct_answers_at,
+        quiz.hide_correct_answers_at,
+        quiz.allowed_attempts,
+        quiz.scoring_policy.as_deref(),
+        quiz.one_question_at_a_time,
+        quiz.cant_go_back,
+        quiz.access_code.as_deref(),
+        quiz.ip_filter.as_deref(),
+        quiz.one_time_results,
+        quiz.only_visible_to_overrides,
+        quiz.anonymous_submissions,
+        quiz.require_lockdown_browser,
+        quiz.require_lockdown_browser_for_results,
+        quiz.require_lockdown_browser_monitor,
+        quiz.lockdown_browser_monitor_data.as_deref(),
+        None,
+        now,
+    )
+    .await?;
+    let _ = qdb::insert_initial_quiz_version(pool, quiz.id, now).await;
+    qdb::update_quiz_counts_and_last_edited(pool, quiz.id, 0, 0, Some(now), assignment_id).await?;
+
+    let fresh = qdb::find_course_quiz(pool, course.id, quiz.id)
+        .await?
+        .unwrap_or(quiz);
+    let body = serialize_quiz_ar_json(pool, &fresh).await?;
+    Ok(add_web_no_store(call.json(body), is_xhr))
+}
+
+// ============================================================================
+// POST /courses/{course_id}/quizzes/publish & unpublish
+// ============================================================================
+
+pub async fn classic_quizzes_publish(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    let accept = req
+        .headers()
+        .get(ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let is_xhr = req
+        .headers()
+        .get("x-requested-with")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
+    api::serve_json(app, req, move |call| {
+        classic_quizzes_publish_action(call, course_id, lang, accept, is_xhr, true)
+    })
+    .await
+}
+
+pub async fn classic_quizzes_unpublish(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    let accept = req
+        .headers()
+        .get(ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let is_xhr = req
+        .headers()
+        .get("x-requested-with")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
+    api::serve_json(app, req, move |call| {
+        classic_quizzes_publish_action(call, course_id, lang, accept, is_xhr, false)
+    })
+    .await
+}
+
+async fn classic_quizzes_publish_action(
+    call: Call,
+    raw_course_id: String,
+    lang: Option<String>,
+    accept: Option<String>,
+    is_xhr: bool,
+    publish: bool,
+) -> Outcome {
+    if let Some(resp) = require_user(&call)? {
+        return Ok(resp);
+    }
+    english(&call, lang.as_deref()).await?;
+    let course = match find_course(&call, &raw_course_id).await? {
+        Ok(c) => c,
+        Err(resp) => return Ok(resp),
+    };
+    english_context(&call, &course).await?;
+
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let mut perm = load_course_perm(&call, course.id, &[]).await?;
+    let cp = eval_course_perms(&mut perm, &course, me).await?;
+    if !cp.manage_assignments_edit {
+        return Ok(unauthorized(&call));
+    }
+
+    let pool = call.ctx.app.db.default_pool();
+    if qdb::course_has_master_course(pool, course.id).await? {
+        return Err(Fallback("quizzes publish master course"));
+    }
+
+    let raw_ids = ruby_array(&call.params, "quizzes").unwrap_or_default();
+    let mut quiz_ids = Vec::new();
+    for raw in raw_ids {
+        if let Ok(id) = raw.trim().parse::<i64>() {
+            quiz_ids.push(id);
+        }
+    }
+
+    let now = call.ctx.clock.now_naive();
+    let mut targets: Vec<QuizRow> = Vec::new();
+    for qid in &quiz_ids {
+        if let Some(q) = qdb::find_course_quiz(pool, course.id, *qid).await? {
+            if !q.is_deleted() {
+                if qdb::quiz_has_student_submissions(pool, q.id).await? {
+                    return Err(Fallback("quizzes bulk publish/unpublish with submissions"));
+                }
+                targets.push(q);
+            }
+        }
+    }
+
+    for q in &targets {
+        if publish {
+            let (qdata_yaml, pts, qcount) = build_quiz_data_for_publish(pool, q, now).await?;
+            qdb::update_quiz_full_fields(
+                pool,
+                q.id,
+                q.title.as_deref(),
+                q.description.as_deref(),
+                q.quiz_type.as_deref(),
+                q.assignment_group_id,
+                q.assignment_id,
+                "available",
+                Some(now),
+                pts,
+                q.due_at,
+                q.lock_at,
+                q.unlock_at,
+                q.time_limit,
+                q.disable_timer_autosubmission,
+                q.shuffle_answers,
+                q.hide_results.as_deref(),
+                q.show_correct_answers,
+                q.show_correct_answers_last_attempt,
+                q.show_correct_answers_at,
+                q.hide_correct_answers_at,
+                q.allowed_attempts,
+                q.scoring_policy.as_deref(),
+                q.one_question_at_a_time,
+                q.cant_go_back,
+                q.access_code.as_deref(),
+                q.ip_filter.as_deref(),
+                q.one_time_results,
+                q.only_visible_to_overrides,
+                q.anonymous_submissions,
+                q.require_lockdown_browser,
+                q.require_lockdown_browser_for_results,
+                q.require_lockdown_browser_monitor,
+                q.lockdown_browser_monitor_data.as_deref(),
+                Some(&qdata_yaml),
+                now,
+            )
+            .await?;
+            qdb::update_quiz_counts_and_last_edited(pool, q.id, qcount, qcount, Some(now), None)
+                .await?;
+            if let Some(aid) = q.assignment_id {
+                qdb::sync_quiz_linked_assignment(
+                    pool,
+                    aid,
+                    q.title.as_deref(),
+                    q.description.as_deref(),
+                    q.due_at,
+                    q.lock_at,
+                    q.unlock_at,
+                    pts,
+                    q.assignment_group_id,
+                    "published",
+                    q.only_visible_to_overrides,
+                    None,
+                    now,
+                )
+                .await?;
+            }
+        } else if q.is_published() {
+            qdb::update_quiz_full_fields(
+                pool,
+                q.id,
+                q.title.as_deref(),
+                q.description.as_deref(),
+                q.quiz_type.as_deref(),
+                q.assignment_group_id,
+                q.assignment_id,
+                "unpublished",
+                q.published_at,
+                q.points_possible,
+                q.due_at,
+                q.lock_at,
+                q.unlock_at,
+                q.time_limit,
+                q.disable_timer_autosubmission,
+                q.shuffle_answers,
+                q.hide_results.as_deref(),
+                q.show_correct_answers,
+                q.show_correct_answers_last_attempt,
+                q.show_correct_answers_at,
+                q.hide_correct_answers_at,
+                q.allowed_attempts,
+                q.scoring_policy.as_deref(),
+                q.one_question_at_a_time,
+                q.cant_go_back,
+                q.access_code.as_deref(),
+                q.ip_filter.as_deref(),
+                q.one_time_results,
+                q.only_visible_to_overrides,
+                q.anonymous_submissions,
+                q.require_lockdown_browser,
+                q.require_lockdown_browser_for_results,
+                q.require_lockdown_browser_monitor,
+                q.lockdown_browser_monitor_data.as_deref(),
+                None,
+                now,
+            )
+            .await?;
+            if let Some(aid) = q.assignment_id {
+                qdb::sync_quiz_linked_assignment(
+                    pool,
+                    aid,
+                    q.title.as_deref(),
+                    q.description.as_deref(),
+                    q.due_at,
+                    q.lock_at,
+                    q.unlock_at,
+                    q.points_possible,
+                    q.assignment_group_id,
+                    "unpublished",
+                    q.only_visible_to_overrides,
+                    None,
+                    now,
+                )
+                .await?;
+            }
+        }
+    }
+
+    if wants_json(accept.as_deref(), is_xhr) {
+        Ok(add_web_no_store(call.json(json!({})), is_xhr))
+    } else {
+        let loc = format!("{}/courses/{}/quizzes", call.origin, course.id);
+        Ok(redirect::found(&loc))
+    }
+}
+
+// ============================================================================
+// POST /courses/{course_id}/quizzes/{id} & PUT /courses/{course_id}/quizzes/{id}
+// ============================================================================
+
+pub async fn classic_quizzes_post_item(
+    State(app): State<AppState>,
+    Path((course_id, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    let accept = req
+        .headers()
+        .get(ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let is_xhr = req
+        .headers()
+        .get("x-requested-with")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
+    let form = req
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| {
+            ct.starts_with("application/x-www-form-urlencoded")
+                || ct.starts_with("multipart/form-data")
+        });
+    api::serve(app, req, move |call| async move {
+        if !form {
+            return Err(Fallback("classic quizzes POST item without form body"));
+        }
+        let method = call
+            .params
+            .get("_method")
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        match method.as_str() {
+            "delete" => {
+                let json_resp = wants_json(accept.as_deref(), is_xhr);
+                index_page::quizzes_web_destroy_action(call, course_id, id, lang, json_resp).await
+            }
+            "put" | "patch" => {
+                classic_quizzes_update_action(call, course_id, id, lang, accept, is_xhr).await
+            }
+            _ => Err(Fallback("classic quizzes POST item unknown _method")),
+        }
+    })
+    .await
+}
+
+pub async fn classic_quizzes_put_item(
+    State(app): State<AppState>,
+    Path((course_id, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    let accept = req
+        .headers()
+        .get(ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let is_xhr = req
+        .headers()
+        .get("x-requested-with")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
+    api::serve(app, req, move |call| {
+        classic_quizzes_update_action(call, course_id, id, lang, accept, is_xhr)
+    })
+    .await
+}
+
+async fn classic_quizzes_update_action(
+    call: Call,
+    raw_course_id: String,
+    raw_quiz_id: String,
+    lang: Option<String>,
+    accept: Option<String>,
+    is_xhr: bool,
+) -> Outcome {
+    if let Some(resp) = require_user(&call)? {
+        return Ok(resp);
+    }
+    english(&call, lang.as_deref()).await?;
+    let course = match find_course(&call, &raw_course_id).await? {
+        Ok(c) => c,
+        Err(resp) => return Ok(resp),
+    };
+    english_context(&call, &course).await?;
+
+    let Some(quiz_id) = parse_id(&raw_quiz_id)? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let pool = call.ctx.app.db.default_pool();
+    let Some(mut quiz) = qdb::find_course_quiz(pool, course.id, quiz_id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let mut perm = load_course_perm(&call, course.id, &[]).await?;
+    let mut cp = eval_course_perms(&mut perm, &course, me).await?;
+    load_observer_context(pool, course.id, me, &mut cp).await?;
+    let has_gp = qdb::course_has_grading_periods(pool, course.id).await?;
+    let now = call.ctx.clock.now_naive();
+    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, true, has_gp, now).await?;
+    if !rights.update {
+        return Ok(unauthorized(&call));
+    }
+
+    if qdb::course_has_master_course(pool, course.id).await? || has_gp {
+        return Err(Fallback("classic quizzes#update master course or grading periods"));
+    }
+    if !is_empty_overrides_param(call.params.value("assignment_overrides"))
+        || call.params.get("suppress_assignment").is_some_and(|s| s == "1")
+    {
+        return Err(Fallback("classic quizzes#update overrides or suppress_assignment"));
+    }
+
+    let qhash = match call.params.value("quiz") {
+        Some(Param::Hash(h)) => h,
+        None => {
+            static EMPTY: std::sync::OnceLock<indexmap::IndexMap<String, Param>> =
+                std::sync::OnceLock::new();
+            EMPTY.get_or_init(indexmap::IndexMap::new)
+        }
+        _ => return Err(Fallback("classic quizzes#update non-hash quiz param")),
+    };
+    if !is_empty_overrides_param(qhash.get("assignment_overrides"))
+        || qhash.contains_key("all_dates")
+        || param_bool_opt(qhash, "notify_of_update") == Some(true)
+    {
+        return Err(Fallback("classic quizzes#update overrides or notify"));
+    }
+    if qhash.contains_key("assignment_overrides") {
+        let aids: Vec<i64> = quiz.assignment_id.into_iter().collect();
+        if !qdb::active_overrides_for_quizzes(pool, &[quiz.id], &aids)
+            .await?
+            .is_empty()
+        {
+            return Err(Fallback("classic quizzes#update clearing existing overrides"));
+        }
+    }
+
+    // If student submissions already exist, updating a published quiz or time_limit can trigger
+    // `check_if_submissions_need_review`, `update_quiz_submission_end_at_times`, or gradebook recompute.
+    let has_subs = qdb::quiz_has_student_submissions(pool, quiz.id).await?;
+    let want_publish = param_truthy(call.params.value("publish"));
+    if has_subs && (quiz.is_published() || want_publish || qhash.contains_key("time_limit")) {
+        return Err(Fallback("classic quizzes#update with student submissions"));
+    }
+
+    // Parse all fields
+    let new_title = match param_str_opt(qhash, "title") {
+        Some(t) if t == "undefined" => Some("New Quiz".to_string()),
+        Some(t) if t.trim().is_empty() => Some("Unnamed Quiz".to_string()),
+        Some(t) => Some(t),
+        None => quiz.title.clone(),
+    };
+    let new_desc = match param_str_opt(qhash, "description") {
+        Some(d) => {
+            if !is_safe_plain_description(&d) {
+                return Err(Fallback("classic quizzes#update description html"));
+            }
+            Some(d)
+        }
+        None => quiz.description.clone(),
+    };
+    let new_quiz_type = match param_str_opt(qhash, "quiz_type") {
+        Some(qt) if !qt.trim().is_empty() => {
+            if !matches!(
+                qt.as_str(),
+                "assignment" | "practice_quiz" | "survey" | "graded_survey"
+            ) {
+                return Err(Fallback("classic quizzes#update invalid quiz_type"));
+            }
+            Some(qt)
+        }
+        _ => quiz.quiz_type.clone(),
+    };
+
+    // Changing between graded and ungraded creates/destroys linked assignment and triggers
+    // SubmissionLifecycleManager recompute; handle same-class changes directly and fall back on transitions.
+    let old_graded = quiz.is_graded();
+    let new_graded = matches!(
+        new_quiz_type.as_deref(),
+        Some("assignment" | "graded_survey")
+    );
+    if old_graded != new_graded {
+        return Err(Fallback("classic quizzes#update graded type transition"));
+    }
+
+    let new_ag_id = if new_graded {
+        match param_str_opt(qhash, "assignment_group_id")
+            .and_then(|s| s.trim().parse::<i64>().ok())
+        {
+            Some(req_id) => {
+                match qdb::find_active_course_assignment_group_id(pool, course.id, req_id).await? {
+                    Some(valid) => Some(valid),
+                    None => quiz.assignment_group_id,
+                }
+            }
+            None => quiz.assignment_group_id,
+        }
+    } else {
+        quiz.assignment_group_id
+    };
+
+    let new_due_at = match qhash.get("due_at") {
+        Some(p) => parse_quiz_datetime(p, "classic quizzes#update unparseable due_at")?,
+        None => quiz.due_at,
+    };
+    let new_unlock_at = match qhash.get("unlock_at") {
+        Some(p) => parse_quiz_datetime(p, "classic quizzes#update unparseable unlock_at")?,
+        None => quiz.unlock_at,
+    };
+    let new_lock_at = if param_str_opt(qhash, "do_lock_at").as_deref() == Some("false") {
+        None
+    } else {
+        match qhash.get("lock_at") {
+            Some(p) => parse_quiz_datetime(p, "classic quizzes#update unparseable lock_at")?,
+            None => quiz.lock_at,
+        }
+    };
+    // If due/unlock/lock dates changed on a graded quiz, Rails runs `SubmissionLifecycleManager.recompute`
+    // and `assignment.do_notifications!`; fall back when dates actually change on a graded quiz.
+    if quiz.assignment_id.is_some()
+        && (new_due_at != quiz.due_at
+            || new_lock_at != quiz.lock_at
+            || new_unlock_at != quiz.unlock_at)
+    {
+        return Err(Fallback("classic quizzes#update graded quiz dates changed"));
+    }
+
+    let new_show_at = match qhash.get("show_correct_answers_at") {
+        Some(p) => parse_quiz_datetime(p, "classic quizzes#update unparseable show_at")?,
+        None => quiz.show_correct_answers_at,
+    };
+    let new_hide_at = match qhash.get("hide_correct_answers_at") {
+        Some(p) => parse_quiz_datetime(p, "classic quizzes#update unparseable hide_at")?,
+        None => quiz.hide_correct_answers_at,
+    };
+    if let (Some(sa), Some(ha)) = (new_show_at, new_hide_at) {
+        if ha <= sa {
+            return Err(Fallback("classic quizzes#update invalid show/hide date range"));
+        }
+    }
+
+    let new_access_code = match param_str_opt(qhash, "access_code") {
+        Some(s) if s.is_empty() => None,
+        Some(s) => Some(s),
+        None => quiz.access_code.clone(),
+    };
+    let new_ip_filter = match param_str_opt(qhash, "ip_filter") {
+        Some(s) if s.trim().is_empty() => None,
+        Some(s) => {
+            if !valid_ip_filter(&s) {
+                return Err(Fallback("classic quizzes#update invalid ip_filter"));
+            }
+            Some(s)
+        }
+        None => quiz.ip_filter.clone(),
+    };
+    let new_time_limit = match param_str_opt(qhash, "time_limit") {
+        Some(s) if s.trim().is_empty() => None,
+        Some(s) => match s.trim().parse::<i32>() {
+            Ok(v) if v > 0 => Some(v),
+            Ok(0) => None,
+            _ => return Err(Fallback("classic quizzes#update invalid time_limit")),
+        },
+        None => quiz.time_limit,
+    };
+    let new_shuffle = param_bool_opt(qhash, "shuffle_answers").unwrap_or(quiz.shuffle_answers);
+    let new_show_correct =
+        param_bool_opt(qhash, "show_correct_answers").unwrap_or(quiz.show_correct_answers);
+    let new_allowed_attempts = match param_str_opt(qhash, "allowed_attempts") {
+        Some(s) if s.trim().is_empty() => Some(1),
+        Some(s) => match s.trim().parse::<i32>() {
+            Ok(v) if v >= -1 => Some(v),
+            _ => return Err(Fallback("classic quizzes#update invalid allowed_attempts")),
+        },
+        None => quiz.allowed_attempts,
+    };
+    let eff_attempts = new_allowed_attempts.unwrap_or(1);
+    let new_show_last = if new_show_correct && eff_attempts != 1 {
+        param_bool_opt(qhash, "show_correct_answers_last_attempt")
+            .unwrap_or(quiz.show_correct_answers_last_attempt)
+    } else {
+        false
+    };
+    let new_one_q =
+        param_bool_opt(qhash, "one_question_at_a_time").unwrap_or(quiz.one_question_at_a_time);
+    let new_cant_go_back = if new_one_q {
+        param_bool_opt(qhash, "cant_go_back").unwrap_or(quiz.cant_go_back)
+    } else {
+        false
+    };
+    let new_one_time =
+        param_bool_opt(qhash, "one_time_results").unwrap_or(quiz.one_time_results);
+    let new_anon =
+        param_bool_opt(qhash, "anonymous_submissions").unwrap_or(quiz.anonymous_submissions);
+    let new_hide_results = match param_str_opt(qhash, "hide_results") {
+        Some(s) if s.trim().is_empty() => None,
+        Some(s) => Some(s),
+        None => quiz.hide_results.clone(),
+    };
+    let new_scoring_policy = param_str_opt(qhash, "scoring_policy")
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| quiz.scoring_policy.clone());
+    let new_disable_auto = if new_time_limit.is_none() {
+        false
+    } else {
+        param_bool_opt(qhash, "disable_timer_autosubmission")
+            .unwrap_or(quiz.disable_timer_autosubmission)
+    };
+    let new_ldb = param_bool_opt(qhash, "require_lockdown_browser")
+        .unwrap_or(quiz.require_lockdown_browser);
+    let new_ldb_res = if new_ldb {
+        param_bool_opt(qhash, "require_lockdown_browser_for_results")
+            .unwrap_or(quiz.require_lockdown_browser_for_results)
+    } else {
+        false
+    };
+    let new_ldb_mon = param_bool_opt(qhash, "require_lockdown_browser_monitor")
+        .unwrap_or(quiz.require_lockdown_browser_monitor);
+    let new_ldb_mon_data = param_str_opt(qhash, "lockdown_browser_monitor_data")
+        .or_else(|| quiz.lockdown_browser_monitor_data.clone());
+    let new_only_overrides = param_bool_opt(qhash, "only_visible_to_overrides")
+        .unwrap_or(quiz.only_visible_to_overrides);
+
+    // Points possible
+    let mut new_points = quiz.points_possible;
+    if new_quiz_type.as_deref() == Some("survey") {
+        new_points = None;
+    } else if new_quiz_type.as_deref() == Some("graded_survey") {
+        if let Some(s) = param_str_opt(qhash, "points_possible") {
+            new_points = s.trim().parse::<f64>().ok();
+        }
+    }
+
+    let auto_publish = quiz.is_published() || want_publish;
+    let (new_ws, new_published_at, new_quiz_data, new_q_count) = if auto_publish {
+        quiz.quiz_type = new_quiz_type.clone();
+        quiz.points_possible = new_points;
+        let (qdata_yaml, pts, qcount) = build_quiz_data_for_publish(pool, &quiz, now).await?;
+        new_points = pts;
+        ("available", Some(now), Some(qdata_yaml), Some(qcount))
+    } else {
+        let ws = if quiz.workflow_state == "created" {
+            "edited"
+        } else {
+            quiz.workflow_state.as_str()
+        };
+        (ws, quiz.published_at, None, None)
+    };
+
+    qdb::update_quiz_full_fields(
+        pool,
+        quiz.id,
+        new_title.as_deref(),
+        new_desc.as_deref(),
+        new_quiz_type.as_deref(),
+        new_ag_id,
+        quiz.assignment_id,
+        new_ws,
+        new_published_at,
+        new_points,
+        new_due_at,
+        new_lock_at,
+        new_unlock_at,
+        new_time_limit,
+        new_disable_auto,
+        new_shuffle,
+        new_hide_results.as_deref(),
+        new_show_correct,
+        new_show_last,
+        if new_show_correct { new_show_at } else { None },
+        if new_show_correct { new_hide_at } else { None },
+        new_allowed_attempts,
+        new_scoring_policy.as_deref(),
+        new_one_q,
+        new_cant_go_back,
+        new_access_code.as_deref(),
+        new_ip_filter.as_deref(),
+        new_one_time,
+        new_only_overrides,
+        new_anon,
+        new_ldb,
+        new_ldb_res,
+        new_ldb_mon,
+        new_ldb_mon_data.as_deref(),
+        new_quiz_data.as_deref(),
+        now,
+    )
+    .await?;
+
+    if let Some(qcount) = new_q_count {
+        qdb::update_quiz_counts_and_last_edited(pool, quiz.id, qcount, qcount, Some(now), None)
+            .await?;
+    }
+
+    if let Some(aid) = quiz.assignment_id {
+        let asg_ws = if new_ws == "available" {
+            "published"
+        } else {
+            "unpublished"
+        };
+        qdb::sync_quiz_linked_assignment(
+            pool,
+            aid,
+            new_title.as_deref(),
+            new_desc.as_deref(),
+            new_due_at,
+            new_lock_at,
+            new_unlock_at,
+            new_points,
+            new_ag_id,
+            asg_ws,
+            new_only_overrides,
+            None,
+            now,
+        )
+        .await?;
+        let post_to_sis = call.params.get("post_to_sis").map(|s| s == "1");
+        let important_dates = call
+            .params
+            .value("important_dates")
+            .map(|p| param_truthy(Some(p)));
+        if post_to_sis.is_some() || important_dates.is_some() {
+            qdb::update_assignment_post_sis_and_important_dates(
+                pool,
+                aid,
+                post_to_sis,
+                important_dates,
+                now,
+            )
+            .await?;
+        }
+    }
+
+    if wants_json(accept.as_deref(), is_xhr) {
+        let fresh = qdb::find_course_quiz(pool, course.id, quiz.id)
+            .await?
+            .unwrap_or(quiz);
+        let body = serialize_quiz_ar_json(pool, &fresh).await?;
+        Ok(add_web_no_store(call.json(body), is_xhr))
+    } else {
+        let loc = format!("{}/courses/{}/quizzes/{}", call.origin, course.id, quiz.id);
+        Ok(redirect::found(&loc))
+    }
+}
+
+// ============================================================================
+// POST /courses/{course_id}/quizzes/{quiz_id}/extensions/{user_id}
+// ============================================================================
+
+pub async fn classic_extensions_create(
+    State(app): State<AppState>,
+    Path((course_id, quiz_id, user_id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    let accept = req
+        .headers()
+        .get(ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let is_xhr = req
+        .headers()
+        .get("x-requested-with")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
+    api::serve(app, req, move |call| {
+        classic_extensions_create_action(call, course_id, quiz_id, user_id, lang, accept, is_xhr)
+    })
+    .await
+}
+
+async fn classic_extensions_create_action(
+    call: Call,
+    raw_course_id: String,
+    raw_quiz_id: String,
+    raw_user_id: String,
+    lang: Option<String>,
+    accept: Option<String>,
+    is_xhr: bool,
+) -> Outcome {
+    if let Some(resp) = require_user(&call)? {
+        return Ok(resp);
+    }
+    english(&call, lang.as_deref()).await?;
+    let course = match find_course(&call, &raw_course_id).await? {
+        Ok(c) => c,
+        Err(resp) => return Ok(resp),
+    };
+    english_context(&call, &course).await?;
+
+    let Some(quiz_id) = parse_id(&raw_quiz_id)? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let Some(student_id) = parse_id(&raw_user_id)? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let pool = call.ctx.app.db.default_pool();
+    let Some(quiz) = qdb::find_course_quiz(pool, course.id, quiz_id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    // Rails looks up target with `@context.users_visible_to(@current_user, include_inactive: true)`
+    // (404 when out of scope), then `authorized_action(@submission, :add_attempts)` (`manage_grades`).
+    let Some(me) = call.ctx.login.as_ref().map(|l| l.user.id) else {
+        return Err(Fallback("classic quiz extensions anonymous"));
+    };
+    let mut perm = load_course_perm(&call, course.id, &[]).await?;
+    let cp = eval_course_perms(&mut perm, &course, Some(me)).await?;
+    if !cp.manage_grades {
+        if !qdb::is_current_course_student(pool, course.id, student_id).await? {
+            return Err(Fallback("classic quiz extensions target visibility"));
+        }
+        return Ok(unauthorized(&call));
+    }
+    let mut vis = canvas_db::serializer_rows::visibilities(pool, course.id, me).await?;
+    vis.retain(|(_, _, _, _, temporary, state)| !temporary || state.as_deref() == Some("active"));
+    if vis.iter().any(|v| v.1) {
+        return Err(Fallback("classic quiz extensions section-limited caller"));
+    }
+    if !qdb::is_current_course_student(pool, course.id, student_id).await? {
+        return Err(Fallback("classic quiz extensions target not a current student"));
+    }
+
+    let now = call.ctx.clock.now_naive();
+    let existing = qdb::find_quiz_submission_for_user(pool, quiz.id, student_id, false).await?;
+    let sub = match existing {
+        Some(s) => s,
+        None => {
+            let linked_sub_id = if let Some(aid) = quiz.assignment_id {
+                Some(
+                    canvas_db::submissions_rows::find_or_create_submission_minimal(
+                        pool,
+                        course.id,
+                        aid,
+                        student_id,
+                        course.root_account_id,
+                        now,
+                    )
+                    .await?,
+                )
+            } else {
+                None
+            };
+            qdb::insert_settings_only_quiz_submission(
+                pool,
+                quiz.id,
+                student_id,
+                linked_sub_id,
+                quiz.points_possible,
+                quiz.root_account_id.unwrap_or(course.root_account_id),
+                now,
+            )
+            .await?
+        }
+    };
+
+    let extra_attempts = match call.params.get("extra_attempts") {
+        Some(s) => s.trim().parse::<i32>().unwrap_or(0),
+        None => sub.extra_attempts.unwrap_or(0),
+    };
+    let extra_time = match call.params.get("extra_time") {
+        Some(s) => Some(s.trim().parse::<i32>().unwrap_or(0)),
+        None => sub.extra_time,
+    };
+    let has_seen_results = if call.params.get("reset_has_seen_results") == Some("1") {
+        Some(false)
+    } else {
+        sub.has_seen_results
+    };
+    let manually_unlocked = match call.params.get("manually_unlocked") {
+        Some(s) => Some(s == "1"),
+        None => sub.manually_unlocked,
+    };
+
+    let extendable = sub.workflow_state == "untaken"
+        && quiz.time_limit.is_some()
+        && sub
+            .end_at
+            .is_some_and(|e| e + TimeDelta::hours(1) > now);
+    let mut end_at = sub.end_at;
+    if extendable {
+        let ext_now = call
+            .params
+            .get("extend_from_now")
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .unwrap_or(0);
+        let ext_end = call
+            .params
+            .get("extend_from_end_at")
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .unwrap_or(0);
+        if ext_now > 0 {
+            end_at = Some(now + TimeDelta::minutes(ext_now));
+        } else if ext_end > 0 {
+            if let Some(e) = end_at {
+                end_at = Some(e + TimeDelta::minutes(ext_end));
+            }
+        }
+    }
+
+    let updated = qdb::update_quiz_submission_extension(
+        pool,
+        sub.id,
+        extra_attempts,
+        extra_time,
+        manually_unlocked,
+        has_seen_results,
+        end_at,
+        now,
+    )
+    .await?;
+
+    if wants_json(accept.as_deref(), is_xhr) {
+        let body = serialize_qs_extension_json(&quiz, &updated, now)?;
+        Ok(add_web_no_store(call.json(body), is_xhr))
+    } else {
+        let loc = format!(
+            "{}/courses/{}/quizzes/{}/history?user_id={student_id}",
+            call.origin, course.id, quiz.id
+        );
+        Ok(redirect::found(&loc))
+    }
+}
+
+#[allow(dead_code)]
+fn _status_unused(_: StatusCode) {}

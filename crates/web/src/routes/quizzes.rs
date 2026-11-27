@@ -3,6 +3,7 @@
 //! extensions, IP filters, assignment overrides, and quiz HTML pages.
 
 mod answer_serializers;
+mod classic_writes;
 pub mod common;
 mod edit_page;
 mod extra_pages;
@@ -318,7 +319,9 @@ pub fn routes() -> Router<AppState> {
         // HTML Pages & Web Actions (`Quizzes::QuizzesController`)
         .route(
             "/courses/{course_id}/quizzes",
-            ported(get(index_page::quizzes_index)),
+            ported(
+                get(index_page::quizzes_index).post(classic_writes::classic_quizzes_create),
+            ),
         )
         .route(
             "/courses/{course_id}/quizzes/",
@@ -329,8 +332,25 @@ pub fn routes() -> Router<AppState> {
             ported(post(index_page::quizzes_new)),
         )
         .route(
+            "/courses/{course_id}/quizzes/publish",
+            ported(post(classic_writes::classic_quizzes_publish)),
+        )
+        .route(
+            "/courses/{course_id}/quizzes/unpublish",
+            ported(post(classic_writes::classic_quizzes_unpublish)),
+        )
+        .route(
             "/courses/{course_id}/quizzes/{id}",
-            ported(get(show_page::quizzes_show).delete(index_page::quizzes_web_destroy)),
+            ported(
+                get(show_page::quizzes_show)
+                    .post(classic_writes::classic_quizzes_post_item)
+                    .put(classic_writes::classic_quizzes_put_item)
+                    .delete(index_page::quizzes_web_destroy),
+            ),
+        )
+        .route(
+            "/courses/{course_id}/quizzes/{quiz_id}/extensions/{user_id}",
+            ported(post(classic_writes::classic_extensions_create)),
         )
         .route(
             "/courses/{course_id}/quizzes/{id}/",

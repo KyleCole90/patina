@@ -583,6 +583,10 @@ async fn quizzes_new_action(
         .unwrap_or("Unnamed Quiz");
 
     let pool = call.ctx.app.db.default_pool();
+    let chain = penv::account_chain_settings(pool, course.account_id).await?;
+    if account_inherited_bool(&chain, "sis_default_grade_export", false) {
+        return Err(Fallback("quizzes#new sis_default_grade_export"));
+    }
     let now = call.ctx.clock.now_naive();
     let quiz_id = qdb::insert_draft_quiz(pool, course.id, course.root_account_id, title, now).await?;
 
@@ -615,7 +619,7 @@ pub async fn quizzes_web_destroy(
     .await
 }
 
-async fn quizzes_web_destroy_action(
+pub(super) async fn quizzes_web_destroy_action(
     call: Call,
     raw_course_id: String,
     raw_quiz_id: String,

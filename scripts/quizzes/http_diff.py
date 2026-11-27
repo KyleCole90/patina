@@ -51,8 +51,10 @@ def norm_json(val, strip_ids=False):
     if isinstance(val, dict):
         out = {}
         for k, v in val.items():
-            if strip_ids and k in ("id", "quiz_id", "quiz_submission_id", "course_id", "assignment_id", "assignment_group_id", "assessment_question_id", "assessment_question_bank_id", "context_id", "asset_string", "created_at", "updated_at", "published_at", "url", "progress_url", "html_url", "mobile_url", "preview_url", "speed_grader_url", "message_students_url", "quiz_reports_url", "quiz_statistics_url", "quiz_submission_versions_html_url", "validation_token", "client_timestamp", "end_at", "started_at", "time_left", "hard_time_left"):
+            if strip_ids and k in ("id", "quiz_id", "quiz_submission_id", "course_id", "assignment_id", "assignment_group_id", "assessment_question_id", "assessment_question_bank_id", "context_id", "context_code", "asset_string", "created_at", "updated_at", "published_at", "last_edited_at", "last_assignment_id", "lti_context_id", "url", "progress_url", "html_url", "mobile_url", "preview_url", "speed_grader_url", "message_students_url", "quiz_reports_url", "quiz_statistics_url", "quiz_submission_versions_html_url", "validation_token", "client_timestamp", "end_at", "started_at", "time_left", "hard_time_left"):
                 out[k] = "<NORM>"
+            elif strip_ids and k == "submission_id":
+                out[k] = "<NORM>" if v is not None else None
             elif strip_ids and k == "quiz_submission_questions" and isinstance(v, list):
                 # Rails queries `quiz_questions.where(id: answers.keys)` without ORDER BY.
                 out[k] = sorted([norm_json(x, strip_ids) for x in v], key=lambda item: item.get("position") or 0)
@@ -1021,6 +1023,122 @@ if ra_bc[0] == 200 and rb_bc[0] == 200:
     probs = compare_resp("qb_delete_teacher", ra_bd, rb_bd, strip_ids=True)
     if probs or ra_bd[0] != 200:
         failed.append(("qb_delete_teacher", probs or [f"status={ra_bd[0]}"]))
+    else:
+        passed += 1
+
+# --- Classic Quiz Web Writes parity (create, update, publish/unpublish, extensions, _method=delete) ---
+cw_r = fx["twin_rails"]
+cw_u = fx["twin_rust"]
+s1_id = fx["student1_id"]
+
+# Refused student create
+ra_cc_ref = send(rails, "POST", f"/courses/{cw_r['course_id']}/quizzes", pseudonym=s1p, json_body={"quiz": {"title": "No"}})
+rb_cc_ref = send(rust, "POST", f"/courses/{cw_u['course_id']}/quizzes", pseudonym=s1p, json_body={"quiz": {"title": "No"}})
+probs = compare_resp("classic_quiz_create_student1_refused", ra_cc_ref, rb_cc_ref, strip_ids=True)
+if probs or ra_cc_ref[0] not in (401, 403):
+    failed.append(("classic_quiz_create_student1_refused", probs or [f"status={ra_cc_ref[0]}"]))
+else:
+    passed += 1
+
+# Teacher create classic quiz (JSON)
+ra_cc = send(rails, "POST", f"/courses/{cw_r['course_id']}/quizzes", pseudonym=tp, json_body={"quiz": {"title": "Classic Parity Quiz", "quiz_type": "assignment"}})
+rb_cc = send(rust, "POST", f"/courses/{cw_u['course_id']}/quizzes", pseudonym=tp, json_body={"quiz": {"title": "Classic Parity Quiz", "quiz_type": "assignment"}})
+probs = compare_resp("classic_quiz_create_teacher", ra_cc, rb_cc, strip_ids=True)
+if probs or ra_cc[0] != 200:
+    failed.append(("classic_quiz_create_teacher", probs or [f"status={ra_cc[0]}"]))
+else:
+    passed += 1
+
+if ra_cc[0] == 200 and rb_cc[0] == 200:
+    cq_r = json.loads(ra_cc[2])["quiz"]["id"]
+    cq_u = json.loads(rb_cc[2])["quiz"]["id"]
+
+    # Refused student update
+    ra_cu_ref = send(rails, "POST", f"/courses/{cw_r['course_id']}/quizzes/{cq_r}", pseudonym=s1p, json_body="_method=put&quiz[title]=Hack", xhr=True)
+    rb_cu_ref = send(rust, "POST", f"/courses/{cw_u['course_id']}/quizzes/{cq_u}", pseudonym=s1p, json_body="_method=put&quiz[title]=Hack", xhr=True)
+    probs = compare_resp("classic_quiz_update_student1_refused", ra_cu_ref, rb_cu_ref, strip_ids=True)
+    if probs or ra_cu_ref[0] not in (401, 403):
+        failed.append(("classic_quiz_update_student1_refused", probs or [f"status={ra_cu_ref[0]}"]))
+    else:
+        passed += 1
+
+    # Teacher update via POST _method=put (JSON XHR)
+    upd_body = "_method=put&quiz[title]=Classic+Updated&quiz[time_limit]=15&quiz[allowed_attempts]=3&quiz[shuffle_answers]=1"
+    ra_cu = send(rails, "POST", f"/courses/{cw_r['course_id']}/quizzes/{cq_r}", pseudonym=tp, json_body=upd_body, xhr=True)
+    rb_cu = send(rust, "POST", f"/courses/{cw_u['course_id']}/quizzes/{cq_u}", pseudonym=tp, json_body=upd_body, xhr=True)
+    probs = compare_resp("classic_quiz_update_teacher_json", ra_cu, rb_cu, strip_ids=True)
+    if probs or ra_cu[0] != 200:
+        failed.append(("classic_quiz_update_teacher_json", probs or [f"status={ra_cu[0]}"]))
+    else:
+        passed += 1
+
+    # Teacher Save & Publish via POST _method=put&publish=1 (JSON XHR)
+    pub_body = "_method=put&publish=1&quiz[title]=Classic+Published"
+    ra_cp = send(rails, "POST", f"/courses/{cw_r['course_id']}/quizzes/{cq_r}", pseudonym=tp, json_body=pub_body, xhr=True)
+    rb_cp = send(rust, "POST", f"/courses/{cw_u['course_id']}/quizzes/{cq_u}", pseudonym=tp, json_body=pub_body, xhr=True)
+    probs = compare_resp("classic_quiz_update_publish_json", ra_cp, rb_cp, strip_ids=True)
+    if probs or ra_cp[0] != 200:
+        failed.append(("classic_quiz_update_publish_json", probs or [f"status={ra_cp[0]}"]))
+    else:
+        passed += 1
+
+    # Teacher update HTML redirect
+    ra_cuh = send(rails, "POST", f"/courses/{cw_r['course_id']}/quizzes/{cq_r}", pseudonym=tp, accept="text/html", json_body="_method=put&quiz[title]=Classic+HTML+Saved")
+    rb_cuh = send(rust, "POST", f"/courses/{cw_u['course_id']}/quizzes/{cq_u}", pseudonym=tp, accept="text/html", json_body="_method=put&quiz[title]=Classic+HTML+Saved")
+    probs = compare_resp("classic_quiz_update_teacher_html", ra_cuh, rb_cuh, html=True)
+    if probs or ra_cuh[0] != 302:
+        failed.append(("classic_quiz_update_teacher_html", probs or [f"status={ra_cuh[0]}"]))
+    else:
+        passed += 1
+
+    # Bulk unpublish + publish JSON
+    ra_unp = send(rails, "POST", f"/courses/{cw_r['course_id']}/quizzes/unpublish", pseudonym=tp, json_body={"quizzes": [cq_r]}, xhr=True)
+    rb_unp = send(rust, "POST", f"/courses/{cw_u['course_id']}/quizzes/unpublish", pseudonym=tp, json_body={"quizzes": [cq_u]}, xhr=True)
+    probs = compare_resp("classic_quiz_unpublish_json", ra_unp, rb_unp)
+    if probs or ra_unp[0] != 200:
+        failed.append(("classic_quiz_unpublish_json", probs or [f"status={ra_unp[0]}"]))
+    else:
+        passed += 1
+
+    ra_pub = send(rails, "POST", f"/courses/{cw_r['course_id']}/quizzes/publish", pseudonym=tp, json_body={"quizzes": [cq_r]}, xhr=True)
+    rb_pub = send(rust, "POST", f"/courses/{cw_u['course_id']}/quizzes/publish", pseudonym=tp, json_body={"quizzes": [cq_u]}, xhr=True)
+    probs = compare_resp("classic_quiz_publish_json", ra_pub, rb_pub)
+    if probs or ra_pub[0] != 200:
+        failed.append(("classic_quiz_publish_json", probs or [f"status={ra_pub[0]}"]))
+    else:
+        passed += 1
+
+    # Extensions: student refused, teacher JSON, teacher HTML redirect
+    ra_ex_ref = send(rails, "POST", f"/courses/{cw_r['course_id']}/quizzes/{cq_r}/extensions/{s1_id}", pseudonym=s1p, json_body="extra_attempts=2")
+    rb_ex_ref = send(rust, "POST", f"/courses/{cw_u['course_id']}/quizzes/{cq_u}/extensions/{s1_id}", pseudonym=s1p, json_body="extra_attempts=2")
+    probs = compare_resp("classic_quiz_ext_student1_refused", ra_ex_ref, rb_ex_ref, strip_ids=True)
+    if probs or ra_ex_ref[0] not in (401, 403):
+        failed.append(("classic_quiz_ext_student1_refused", probs or [f"status={ra_ex_ref[0]}"]))
+    else:
+        passed += 1
+
+    ra_ex = send(rails, "POST", f"/courses/{cw_r['course_id']}/quizzes/{cq_r}/extensions/{s1_id}", pseudonym=tp, json_body="extra_attempts=2&extra_time=10", xhr=True)
+    rb_ex = send(rust, "POST", f"/courses/{cw_u['course_id']}/quizzes/{cq_u}/extensions/{s1_id}", pseudonym=tp, json_body="extra_attempts=2&extra_time=10", xhr=True)
+    probs = compare_resp("classic_quiz_ext_teacher_json", ra_ex, rb_ex, strip_ids=True)
+    if probs or ra_ex[0] != 200:
+        failed.append(("classic_quiz_ext_teacher_json", probs or [f"status={ra_ex[0]}"]))
+    else:
+        passed += 1
+
+    ra_exh = send(rails, "POST", f"/courses/{cw_r['course_id']}/quizzes/{cq_r}/extensions/{s1_id}", pseudonym=tp, accept="text/html", json_body="extra_attempts=3")
+    rb_exh = send(rust, "POST", f"/courses/{cw_u['course_id']}/quizzes/{cq_u}/extensions/{s1_id}", pseudonym=tp, accept="text/html", json_body="extra_attempts=3")
+    probs = compare_resp("classic_quiz_ext_teacher_html", ra_exh, rb_exh, html=True)
+    if probs or ra_exh[0] != 302:
+        failed.append(("classic_quiz_ext_teacher_html", probs or [f"status={ra_exh[0]}"]))
+    else:
+        passed += 1
+
+    # Delete via POST _method=delete
+    ra_cd = send(rails, "POST", f"/courses/{cw_r['course_id']}/quizzes/{cq_r}", pseudonym=tp, json_body="_method=delete", xhr=True)
+    rb_cd = send(rust, "POST", f"/courses/{cw_u['course_id']}/quizzes/{cq_u}", pseudonym=tp, json_body="_method=delete", xhr=True)
+    probs = compare_resp("classic_quiz_delete_post_method", ra_cd, rb_cd, strip_ids=True)
+    if probs or ra_cd[0] != 200:
+        failed.append(("classic_quiz_delete_post_method", probs or [f"status={ra_cd[0]}"]))
     else:
         passed += 1
 

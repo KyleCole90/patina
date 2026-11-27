@@ -48,7 +48,7 @@ fn render_quiz_errors(
 }
 
 /// Validate a comma-separated IP/CIDR/netmask filter like Ruby's `IPAddr.new`.
-fn valid_ip_filter(raw: &str) -> bool {
+pub(super) fn valid_ip_filter(raw: &str) -> bool {
     if raw.trim().is_empty() {
         return true;
     }
@@ -86,7 +86,7 @@ fn valid_ip_filter(raw: &str) -> bool {
     true
 }
 
-fn parse_quiz_datetime(p: &Param, fallback_label: &'static str) -> Result<Option<chrono::NaiveDateTime>, Fallback> {
+pub(super) fn parse_quiz_datetime(p: &Param, fallback_label: &'static str) -> Result<Option<chrono::NaiveDateTime>, Fallback> {
     match p {
         Param::Null => Ok(None),
         _ => {
