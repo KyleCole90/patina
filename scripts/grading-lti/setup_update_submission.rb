@@ -52,6 +52,14 @@ asg_pf = course.assignments.create!(
   submission_types: "online_text_entry",
   workflow_state: "published"
 )
+asg_past = course.assignments.create!(
+  title: "Past Due Asg",
+  points_possible: 10,
+  grading_type: "points",
+  submission_types: "online_text_entry",
+  due_at: 2.days.ago,
+  workflow_state: "published"
+)
 
 t0 = 1.hour.ago
 sub_r = asg_pts.submission_for_student(s1_rails)
@@ -73,6 +81,7 @@ puts JSON.generate(
   asg_pts_id: asg_pts.id,
   asg_pct_id: asg_pct.id,
   asg_pf_id: asg_pf.id,
+  asg_past_id: asg_past.id,
   s1_rails_anon: sub_r.anonymous_id,
   s1_rust_anon: sub_u.anonymous_id
 )

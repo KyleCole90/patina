@@ -61,6 +61,20 @@ path = f"/courses/{cid}/gradebook/update_submission"
 # so both servers mutate identical starting DB state.
 cases = [
     (
+        "default_grade_missing",
+        "teacher",
+        path,
+        [("submission[assignment_id]", s["asg_past_id"]), ("submission[user_id]", s["s2_rails_id"]), ("submission[grade]", "7"), ("submission[set_by_default_grade]", "true")],
+        [("submission[assignment_id]", s["asg_past_id"]), ("submission[user_id]", s["s2_rust_id"]), ("submission[grade]", "7"), ("submission[set_by_default_grade]", "true")],
+    ),
+    (
+        "default_grade_not_missing",
+        "teacher",
+        path,
+        [("submission[assignment_id]", s["asg_pct_id"]), ("submission[user_id]", s["s2_rails_id"]), ("submission[grade]", "70"), ("submission[set_by_default_grade]", "true")],
+        [("submission[assignment_id]", s["asg_pct_id"]), ("submission[user_id]", s["s2_rust_id"]), ("submission[grade]", "70"), ("submission[set_by_default_grade]", "true")],
+    ),
+    (
         "points_single",
         "teacher",
         path,

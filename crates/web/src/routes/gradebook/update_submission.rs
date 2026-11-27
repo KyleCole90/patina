@@ -346,13 +346,6 @@ async fn handle_update_submission(
         {
             return Err(Fallback("gradebooks#update_submission async_grade_group"));
         }
-        if param_bool(e.raw.get("set_by_default_grade")) {
-            if let Some(ex) = existing {
-                if ex.late_policy_status.is_none() {
-                    return Err(Fallback("gradebooks#update_submission default_grade_for_missing"));
-                }
-            }
-        }
         if let Some(ex) = existing {
             if ex.quiz_submission_id.is_some() {
                 return Err(Fallback("gradebooks#update_submission quiz submission"));
@@ -466,6 +459,11 @@ async fn handle_update_submission(
                     false
                 };
 
+                // `is_default_grade_for_missing`: grade with no grader
+                let no_grader = param_bool(e.raw.get("set_by_default_grade"))
+                    && existing.is_some_and(|ex| {
+                        ex.late_policy_status.is_none() && ex.missing(asg, now, None)
+                    });
                 let opts = GradeStudentOpts {
                     grader_id: viewer,
                     grade: percent_grade.as_deref(),
@@ -481,7 +479,7 @@ async fn handle_update_submission(
                     grader_is_account_admin: is_account_admin,
                     request_id: "MISSING",
                 };
-                match sg::grade_student(pool, e.assignment_id, e.user_id, &opts, now).await {
+                match sg::grade_student_as(pool, e.assignment_id, e.user_id, &opts, (!no_grader).then_some(viewer), now).await {
                     Ok(ids) => {
                         graded_just_now = true;
                         result_sub_ids.extend(ids);
