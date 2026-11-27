@@ -25,7 +25,7 @@ use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value};
 
-pub use context::{AccountShell, CourseShell};
+pub use context::{AccountShell, CourseShell, GroupShell};
 pub use env::stringify_ids;
 pub use nav::{Crumb, Tab};
 pub use shell::{Owner, Shell};

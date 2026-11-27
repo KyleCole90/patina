@@ -126,6 +126,9 @@
           style="display: {{ left_side_display }}"
           >
           <div id="sticky-container" class="ic-sticky-frame">
+{%- if group_switch %}
+            <span id="group-switch-mount-point"></span>
+{%- endif %}
 {%- if term_subtitle %}
             <span id="section-tabs-header-subtitle" class="ellipsis">{{ term_subtitle }}</span>
 {%- endif %}

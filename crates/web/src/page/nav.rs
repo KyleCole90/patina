@@ -257,6 +257,9 @@ pub mod rights {
         }
         all
     }
+
+    /// Every right `GroupShell` and `group_tabs` ask for.
+    pub const GROUP: &[&str] = &["read", "read_as_admin", "manage"];
 }
 
 /// `Account#tabs_available(user)` for an account below site admin, after
@@ -341,6 +344,68 @@ pub const TAB_COURSE_PACES: i64 = 20;
 pub const TAB_ACCESSIBILITY: i64 = 22;
 pub const TAB_AI_EXPERIENCES: i64 = 25;
 pub const TAB_NOTEBOOK: i64 = 26;
+
+pub const GROUP_TAB_HOME: i64 = 1;
+pub const GROUP_TAB_PAGES: i64 = 2;
+pub const GROUP_TAB_PEOPLE: i64 = 3;
+pub const GROUP_TAB_DISCUSSIONS: i64 = 4;
+pub const GROUP_TAB_FILES: i64 = 5;
+pub const GROUP_TAB_CONFERENCES: i64 = 6;
+pub const GROUP_TAB_ANNOUNCEMENTS: i64 = 7;
+pub const GROUP_TAB_PROFILE: i64 = 8;
+pub const GROUP_TAB_SETTINGS: i64 = 9;
+pub const GROUP_TAB_COLLABORATIONS: i64 = 10;
+pub const GROUP_TAB_COLLABORATIONS_NEW: i64 = 11;
+
+/// What `Group#tabs_available` and `AvailableSectionTabs` read besides the
+/// user's rights on the group (`can`).
+pub struct GroupFacts {
+    pub id: i64,
+    /// `group.feature_enabled?(:new_collaborations)`.
+    pub new_collaborations: bool,
+    pub content: canvas_db::nav_tabs::GroupContent,
+}
+
+/// `Group#tabs_available(user)` filtered through `AvailableSectionTabs`.
+pub fn group_tabs(g: &GroupFacts, can: &dyn Fn(&str) -> bool) -> Vec<Tab> {
+    let base = format!("/groups/{}", g.id);
+    let p = |s: &str| format!("{base}{s}");
+    let mut tabs = vec![
+        Tab::link(GROUP_TAB_HOME, "Home", "home", base.clone()),
+        Tab::link(GROUP_TAB_ANNOUNCEMENTS, "Announcements", "announcements", p("/announcements")),
+        Tab::link(GROUP_TAB_PAGES, "Pages", "pages", p("/wiki")),
+        Tab::link(GROUP_TAB_PEOPLE, "People", "people", p("/users")),
+        Tab::link(GROUP_TAB_DISCUSSIONS, "Discussions", "discussions", p("/discussion_topics")),
+        Tab::link(GROUP_TAB_FILES, "Files", "files", p("/files")),
+    ];
+    if can("read") {
+        if g.content.has_conference_plugin() {
+            tabs.push(Tab::link(
+                GROUP_TAB_CONFERENCES,
+                g.content.conference_tab_name(),
+                "conferences",
+                p("/conferences"),
+            ));
+        }
+        if !g.new_collaborations && g.content.has_collaborations {
+            tabs.push(Tab::link(
+                GROUP_TAB_COLLABORATIONS,
+                "Collaborations",
+                "collaborations",
+                p("/collaborations"),
+            ));
+        }
+        if g.new_collaborations {
+            tabs.push(Tab::link(
+                GROUP_TAB_COLLABORATIONS_NEW,
+                "Collaborations",
+                "collaborations",
+                p("/lti_collaborations"),
+            ));
+        }
+    }
+    tabs
+}
 
 /// What `Course#tabs_available` reads for a course that isn't K-5,
 /// Horizon, or searchable, besides the user's rights on it (`can`).

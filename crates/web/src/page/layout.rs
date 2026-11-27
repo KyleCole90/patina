@@ -219,6 +219,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     }
     js_env["FEATURES"]["new_math_equation_handling"] = math;
     let course = page.context.as_ref().and_then(|c| c.course.as_ref());
+    let group = page.context.as_ref().and_then(|c| c.group.as_ref());
     for (k, v) in course.iter().flat_map(|c| c.features.iter()) {
         js_env["FEATURES"][*k] = v.clone();
     }
@@ -422,6 +423,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 student_view_href => page.student_view_button,
                 blueprint_button => course.is_some_and(|c| c.master_course),
                 tabs => (!tabs.is_empty()).then_some(tabs),
+                group_switch => group.is_some_and(|g| g.group_information.is_some()),
                 term_subtitle => page.term_subtitle,
                 nav_name => nav::nav_name(path),
                 hide_menu_text => if collapse_course_menu { nav::show_menu_text(path) } else { nav::hide_menu_text(path) },

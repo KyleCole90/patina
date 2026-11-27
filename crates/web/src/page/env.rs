@@ -18,7 +18,7 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// What a course or account `@context` changes in the base `ENV`.
+/// What a course, account, or group `@context` changes in the base `ENV`.
 pub struct ContextEnv {
     pub asset_string: String,
     /// `current_user_is_student`.
@@ -29,14 +29,22 @@ pub struct ContextEnv {
     /// `FEATURES.canvas_k6_theme`, `FEATURES.lti_asset_processor_course`.
     pub k6_theme: Value,
     pub asset_processor_course: Value,
-    /// `ACCOUNT_ID`: the account, or the course's account.
+    /// `ACCOUNT_ID`: the account, or the course/group's effective account.
     pub account_id: i64,
     /// The crumbs' `ic-app-crumbs-enhanced-rubrics` class.
     pub enhanced_rubrics: bool,
     pub course: Option<CourseEnv>,
     pub account: Option<AccountEnv>,
+    pub group: Option<GroupEnv>,
     /// `current_context`, for a user who can read the context.
     pub current_context: Option<Value>,
+}
+
+pub struct GroupEnv {
+    /// `ENV.group_information`: sibling active groups in the same category when
+    /// `can_do(group, user, :manage) && group.group_category`. Also renders
+    /// `<span id="group-switch-mount-point"></span>` in `#left-side`.
+    pub group_information: Option<Vec<Value>>,
 }
 
 pub struct CourseEnv {
@@ -158,7 +166,12 @@ pub fn base(i: &Inputs) -> Result<Map<String, Value>, &'static str> {
     put("current_user_visited_tabs", Value::Null);
     put("discussions_reporting", json!(s.flag(Owner::Root, "discussions_reporting")));
     put("files_domain", json!(s.default_host));
-    put("group_information", Value::Null);
+    put(
+        "group_information",
+        cx.and_then(|c| c.group.as_ref())
+            .and_then(|g| g.group_information.as_ref())
+            .map_or(Value::Null, |v| Value::Array(v.clone())),
+    );
     put("DOMAIN_ROOT_ACCOUNT_ID", json!(s.global_id(s.root.id).to_string()));
     put("DOMAIN_ROOT_ACCOUNT_UUID", json!(s.root.uuid));
     put("CAREER_THEME_URL", Value::Null);
@@ -240,7 +253,14 @@ pub fn base(i: &Inputs) -> Result<Map<String, Value>, &'static str> {
         put("has_courses", json!(a.has_courses));
         put("horizon_account_locked", json!(a.horizon_locked));
     }
-    put("HORIZON_ACCOUNT", if cx.is_some() { json!(false) } else { Value::Null });
+    put(
+        "HORIZON_ACCOUNT",
+        if cx.is_some_and(|c| c.course.is_some() || c.account.is_some()) {
+            json!(false)
+        } else {
+            Value::Null
+        },
+    );
     if let Some(c) = cx.and_then(|c| c.current_context.clone()) {
         put("current_context", c);
     }

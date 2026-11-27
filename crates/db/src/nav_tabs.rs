@@ -403,3 +403,126 @@ pub async fn accessibility_resource_count(pool: &PgPool, course: i64) -> Result<
     .fetch_one(pool)
     .await
 }
+
+/// The `groups` columns a group page shell and group HTML views read.
+#[derive(Clone, Debug, FromRow)]
+pub struct NavGroup {
+    pub id: i64,
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub context_type: String,
+    pub context_id: i64,
+    pub account_id: i64,
+    pub root_account_id: i64,
+    pub group_category_id: Option<i64>,
+    pub workflow_state: String,
+    pub join_level: Option<String>,
+    pub is_public: Option<bool>,
+    pub non_collaborative: bool,
+    pub leader_id: Option<i64>,
+    pub max_membership: Option<i32>,
+    pub wiki_id: Option<i64>,
+    pub storage_quota: Option<i64>,
+    pub uuid: String,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+    pub default_view: Option<String>,
+    pub sis_source_id: Option<String>,
+    pub sis_batch_id: Option<i64>,
+    pub avatar_attachment_id: Option<i64>,
+}
+
+pub async fn group(pool: &PgPool, id: i64) -> Result<Option<NavGroup>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, name, description, context_type, context_id, account_id, root_account_id,
+                group_category_id, workflow_state, join_level, is_public, non_collaborative,
+                leader_id, max_membership, wiki_id, storage_quota, uuid, created_at, updated_at,
+                default_view, sis_source_id, sis_batch_id, avatar_attachment_id
+         FROM public.groups WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Enabled collaboration and conference plugins for `Group#tabs_available` and
+/// `AvailableSectionTabs`.
+#[derive(Clone, Copy, Debug, Default, FromRow)]
+pub struct GroupContent {
+    pub has_collaborations: bool,
+    pub wimba_plugin: bool,
+    pub bbb_plugin: bool,
+}
+
+impl GroupContent {
+    pub fn has_conference_plugin(&self) -> bool {
+        self.bbb_plugin || self.wimba_plugin
+    }
+
+    /// `WebConference.conference_tab_name` (`Canvas::Plugin.all_for_tag` sorts by id: `big_blue_button` before `wimba`).
+    pub fn conference_tab_name(&self) -> &'static str {
+        match (self.bbb_plugin, self.wimba_plugin) {
+            (true, true) => "BigBlueButton Wimba",
+            (true, false) => "BigBlueButton",
+            (false, true) => "Wimba",
+            (false, false) => "Conferences",
+        }
+    }
+}
+
+pub async fn group_content(
+    pool: &PgPool,
+    group_id: i64,
+    context_type: &str,
+    context_id: i64,
+    account_chain: &[i64],
+) -> Result<GroupContent, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT
+           (EXISTS (SELECT 1 FROM public.plugin_settings WHERE disabled IS NOT TRUE AND name IN ('etherpad', 'google_drive'))
+            OR EXISTS (SELECT 1 FROM public.context_external_tools t
+                       JOIN public.context_external_tool_placements p ON p.context_external_tool_id = t.id
+                       WHERE p.placement_type = 'collaboration' AND t.workflow_state NOT IN ('deleted', 'disabled')
+                         AND ((t.context_type = 'Group' AND t.context_id = $1)
+                              OR (t.context_type = 'Course' AND $2 = 'Course' AND t.context_id = $3)
+                              OR (t.context_type = 'Account' AND t.context_id = ANY($4))))) AS has_collaborations,
+           EXISTS (SELECT 1 FROM public.plugin_settings WHERE disabled IS NOT TRUE AND name = 'wimba') AS wimba_plugin,
+           EXISTS (SELECT 1 FROM public.plugin_settings WHERE disabled IS NOT TRUE AND name = 'big_blue_button') AS bbb_plugin",
+    )
+    .bind(group_id)
+    .bind(context_type)
+    .bind(context_id)
+    .bind(account_chain)
+    .fetch_one(pool)
+    .await
+}
+
+/// Active groups in a `GroupCategory` for `ApplicationController#group_information`.
+pub async fn group_category_active_groups(
+    pool: &PgPool,
+    group_category_id: i64,
+) -> Result<Vec<(i64, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, COALESCE(name, '') FROM public.groups
+         WHERE group_category_id = $1 AND workflow_state <> 'deleted'",
+    )
+    .bind(group_category_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Whether `user` has any `group_memberships` row for `group_id` (matching
+/// `get_context`'s `@context_membership = @context.group_memberships.where(user_id: @current_user).first`).
+pub async fn user_has_group_membership_row(
+    pool: &PgPool,
+    group_id: i64,
+    user_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.group_memberships WHERE group_id = $1 AND user_id = $2)",
+    )
+    .bind(group_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}

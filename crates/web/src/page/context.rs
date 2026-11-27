@@ -7,8 +7,9 @@
 use std::collections::HashMap;
 
 use canvas_db::feature_flags::ContextRef;
-use canvas_db::nav_tabs::{self as db, NavAccount, NavCourse, NavTool};
+use canvas_db::nav_tabs::{self as db, NavAccount, NavCourse, NavGroup, NavTool};
 use canvas_flags::{Env, Target};
+use canvas_policy::enrollment_facts::{GroupScope, load_groups};
 use canvas_policy::facts::{EnrollmentType, Facts, Settings};
 use canvas_policy::ids::{AccountId, CourseId, UserId};
 use canvas_policy::load::{Scope, load};
@@ -17,7 +18,7 @@ use serde_json::json;
 use yaml_rust2::Yaml;
 
 use super::env::{BlueprintUi, ContextEnv};
-use super::nav::{self, AccountFacts, CourseFacts, Crumb, Tab, TabId, ToolTab};
+use super::nav::{self, AccountFacts, CourseFacts, Crumb, GroupFacts, Tab, TabId, ToolTab};
 use super::{Owner, Page, Req, Shell};
 use crate::api::Fallback;
 use crate::policy_flags::PolicyFlags;
@@ -375,6 +376,7 @@ impl CourseShell {
                 use_classic_font_in_k5,
             }),
             account: None,
+            group: None,
             current_context: (can("read") || can("read_as_admin")).then(|| {
                 json!({ "id": id, "name": name, "type": "Course", "url": format!("{}/courses/{id}", shell.base_url) })
             }),
@@ -590,6 +592,7 @@ impl AccountShell {
                 has_courses: db::account_has_courses(pool, id, is_root).await?,
                 horizon_locked: false,
             }),
+            group: None,
             current_context: (can("read") || can("read_as_admin")).then(|| {
                 json!({ "id": id, "name": name, "type": "Account", "url": format!("{}/accounts/{id}", shell.base_url) })
             }),
@@ -609,6 +612,266 @@ impl AccountShell {
             vec![]
         };
         Ok(AccountShell { account, rights, tabs, crumbs, crumb_ids, env, editor_buttons })
+    }
+}
+
+/// A group page's `@context`.
+pub struct GroupShell {
+    pub group: NavGroup,
+    pub parent_course: Option<NavCourse>,
+    pub parent_account: Option<NavAccount>,
+    /// Effective account id (`effective_account_attribute(@context, :id)`).
+    pub account_id: i64,
+    /// `Facts` loaded via `load_groups` for this group, its parent context, and the user.
+    pub facts: Facts,
+    /// Whether the user has a `group_memberships` row for this group (`@context_membership`).
+    pub has_membership_row: bool,
+    rights: HashMap<&'static str, bool>,
+    tabs: Vec<Tab>,
+    crumb: Crumb,
+    parent_crumb: Option<Crumb>,
+    env: ContextEnv,
+}
+
+impl GroupShell {
+    /// `group.grants_right?(user, right)`, for a right in
+    /// `nav::rights::GROUP` or `extra` of [`GroupShell::load`].
+    pub fn can(&self, right: &str) -> bool {
+        *self.rights.get(right).unwrap_or_else(|| panic!("group right {right} was not loaded"))
+    }
+
+    /// Checked version of [`GroupShell::can`]: returns `None` if `right` was not loaded.
+    pub fn try_can(&self, right: &str) -> Option<bool> {
+        self.rights.get(right).copied()
+    }
+
+    /// The tabs `tab_enabled?` reads.
+    pub fn tabs(&self) -> &[Tab] {
+        &self.tabs
+    }
+
+    /// `tab_enabled?(id, no_render: true)` for a built-in `GROUP_TAB_*` constant.
+    pub fn tab_enabled(&self, id: i64) -> bool {
+        self.tabs.iter().any(|t| t.id == TabId::Builtin(id))
+    }
+
+    /// `RceContext::Group` for handlers that call `rce_js_env`.
+    pub fn rce_context(&self) -> super::rce::RceContext {
+        super::rce::RceContext::Group {
+            account_id: Some(self.account_id),
+            can_upload_files: self.try_can("manage_files_add").unwrap_or(false),
+            can_edit_files: self.try_can("manage_files_edit").unwrap_or(false),
+        }
+    }
+
+    /// `page` with the group's tabs, its crumb first (matching `get_context`), and its `ENV`.
+    pub fn page(self, mut page: Page) -> Page {
+        page.crumbs.insert(0, self.crumb);
+        if !page.crumb_ids.is_empty() {
+            page.crumb_ids.insert(0, None);
+        }
+        page.tabs = Some(self.tabs);
+        page.context_asset = Some(self.env.asset_string.clone());
+        page.context = Some(self.env);
+        page
+    }
+
+    /// Like [`GroupShell::page`], prepending the parent course/account crumb
+    /// before the group crumb (matching `GroupsController#show`).
+    pub fn page_with_parent_crumb(self, mut page: Page) -> Page {
+        let mut prefix = Vec::with_capacity(2);
+        if let Some(pc) = self.parent_crumb {
+            prefix.push(pc);
+        }
+        prefix.push(self.crumb);
+        let n = prefix.len();
+        prefix.append(&mut page.crumbs);
+        page.crumbs = prefix;
+        if !page.crumb_ids.is_empty() {
+            let mut ids = vec![None; n];
+            ids.append(&mut page.crumb_ids);
+            page.crumb_ids = ids;
+        }
+        page.tabs = Some(self.tabs);
+        page.context_asset = Some(self.env.asset_string.clone());
+        page.context = Some(self.env);
+        page
+    }
+
+    pub async fn load(req: &Req, shell: &Shell, id: i64, extra: &[&'static str]) -> Result<GroupShell, Fallback> {
+        Self::load_with(req, shell, id, extra, false).await
+    }
+
+    pub async fn load_any_root(req: &Req, shell: &Shell, id: i64, extra: &[&'static str]) -> Result<GroupShell, Fallback> {
+        Self::load_with(req, shell, id, extra, true).await
+    }
+
+    async fn load_with(
+        req: &Req,
+        shell: &Shell,
+        id: i64,
+        extra: &[&'static str],
+        any_root: bool,
+    ) -> Result<GroupShell, Fallback> {
+        let pool = req.ctx.app.db.default_pool();
+        let me = shell.user.id;
+        let group = db::group(pool, id).await?.ok_or(Fallback("group row"))?;
+        if group.workflow_state == "deleted" || (!any_root && group.root_account_id != shell.root.id) {
+            return Err(Fallback("group state or root"));
+        }
+        if db::unported_tab_sources(pool).await? {
+            return Err(Fallback("LTI 2 apps or plugin settings"));
+        }
+
+        let (parent_course, parent_account, account_id, parent_ctx_ref, parent_crumb) =
+            match group.context_type.as_str() {
+                "Course" => {
+                    let c = db::course(pool, group.context_id)
+                        .await?
+                        .ok_or(Fallback("group parent course"))?;
+                    if c.workflow_state == "deleted" {
+                        return Err(Fallback("group parent course state"));
+                    }
+                    if c.time_zone.as_deref().is_some_and(|z| z != "UTC" && z != "Etc/UTC") {
+                        return Err(Fallback("group time zone"));
+                    }
+                    let crumb = Crumb::link(
+                        c.course_code.clone().unwrap_or_default(),
+                        format!("/courses/{}", c.id),
+                    );
+                    let aid = c.account_id;
+                    let cref = ContextRef::Course(c.id);
+                    (Some(c), None, aid, cref, Some(crumb))
+                }
+                "Account" => {
+                    let a = db::account(pool, group.context_id)
+                        .await?
+                        .ok_or(Fallback("group parent account"))?;
+                    if a.workflow_state != "active" {
+                        return Err(Fallback("group parent account state"));
+                    }
+                    if a.default_time_zone.as_deref().is_some_and(|z| z != "UTC" && z != "Etc/UTC") {
+                        return Err(Fallback("group time zone"));
+                    }
+                    let crumb = Crumb::link(
+                        a.name.clone().unwrap_or_default(),
+                        format!("/accounts/{}", a.id),
+                    );
+                    let aid = a.id;
+                    let cref = ContextRef::Account(a.id);
+                    (None, Some(a), aid, cref, Some(crumb))
+                }
+                _ => return Err(Fallback("group parent context")),
+            };
+
+        let mut accounts = vec![
+            AccountId(shell.root.id),
+            AccountId(shell.site_admin),
+            AccountId(group.root_account_id),
+            AccountId(account_id),
+        ];
+        let mut courses = vec![];
+        if let Some(c) = &parent_course {
+            accounts.push(AccountId(c.root_account_id));
+            courses.push(CourseId(c.id));
+        } else if let Some(a) = &parent_account {
+            if let Some(r) = a.root_account_id.filter(|&r| r != 0) {
+                accounts.push(AccountId(r));
+            }
+        }
+
+        let facts = load_groups(
+            pool,
+            &GroupScope {
+                users: vec![UserId(me)],
+                accounts,
+                courses,
+                groups: vec![id],
+                ..Default::default()
+            },
+        )
+        .await?;
+        let pg = facts.group_facts.groups.get(&id).ok_or(Fallback("group facts"))?;
+
+        let env = flag_env(req, shell);
+        let mut flags = Flags::new(&env).await?;
+        let now = req.ctx.clock.now_naive();
+
+        let mut names: Vec<&'static str> = nav::rights::GROUP.to_vec();
+        names.extend_from_slice(extra);
+        let rights = flags.rights(&facts, pg, me, &names, now).await?;
+        let can = |r: &str| rights[r];
+
+        let account_chain = chain(&facts, account_id);
+        let content =
+            db::group_content(pool, id, &group.context_type, group.context_id, &account_chain).await?;
+        let new_collaborations = flags.get(parent_ctx_ref, "new_collaborations").await?;
+        let gf = GroupFacts { id, new_collaborations, content };
+        let tabs = nav::group_tabs(&gf, &can);
+
+        let k6_theme = flags.get(parent_ctx_ref, "canvas_k6_theme").await?;
+        let asset_processor_course = flags.get(parent_ctx_ref, "lti_asset_processor_course").await?;
+
+        let group_information = if can("manage") {
+            if let Some(cat_id) = group.group_category_id {
+                let mut rows = db::group_category_active_groups(pool, cat_id).await?;
+                rows.sort_by(|a, b| a.1.cmp(&b.1));
+                Some(
+                    rows.into_iter()
+                        .map(|(gid, label)| json!({ "id": gid, "label": label }))
+                        .collect(),
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let has_membership_row = db::user_has_group_membership_row(pool, id, me).await?;
+
+        let gname = group.name.clone().unwrap_or_default();
+        let crumb = if can("read") {
+            Crumb::link(gname.clone(), format!("/groups/{id}"))
+        } else {
+            Crumb::text(gname.clone())
+        };
+
+        let env = ContextEnv {
+            asset_string: format!("group_{id}"),
+            is_student: false,
+            a11y_checker: false,
+            direct_share: false,
+            k6_theme: json!(k6_theme),
+            asset_processor_course: json!(asset_processor_course),
+            account_id,
+            enhanced_rubrics: false,
+            course: None,
+            account: None,
+            group: Some(super::env::GroupEnv { group_information }),
+            current_context: (can("read") || can("read_as_admin")).then(|| {
+                json!({
+                    "id": id,
+                    "name": gname,
+                    "type": "Group",
+                    "url": format!("{}/groups/{id}", shell.base_url),
+                })
+            }),
+        };
+
+        Ok(GroupShell {
+            group,
+            parent_course,
+            parent_account,
+            account_id,
+            facts,
+            has_membership_row,
+            rights,
+            tabs,
+            crumb,
+            parent_crumb,
+            env,
+        })
     }
 }
 
