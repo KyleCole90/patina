@@ -12,6 +12,10 @@ name=${CANVAS_RUST_SERVER_NAME:-canvas-rust-test-server}
 port=3000
 
 if [[ "${1:-}" == "--stop" ]]; then
+  # a bare --stop would remove the shared default server, and two cp11
+  # fixers did that by forgetting their slot
+  [[ -n ${CANVAS_RUST_SERVER_NAME:-} || ${2:-} == --default ]] ||
+    { echo "--stop: set CANVAS_RUST_SERVER_NAME to your slot's server, or pass --stop --default" >&2; exit 1; }
   docker rm -f "$name" >/dev/null 2>&1 || true
   exit 0
 fi
