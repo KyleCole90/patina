@@ -18,6 +18,7 @@ mod ops_modules;
 mod ops_wave6;
 mod ops_wave7;
 mod ops_wave10;
+mod ops_people;
 mod ops_dashboard;
 mod ops_discussions;
 mod ops_grading;
@@ -170,6 +171,9 @@ async fn execute_action(call: Call, accept_json: bool) -> Outcome {
         return res;
     }
     if let Some(res) = ops_wave10::dispatch(&gql).await {
+        return res;
+    }
+    if let Some(res) = ops_people::dispatch(&gql).await {
         return res;
     }
 
