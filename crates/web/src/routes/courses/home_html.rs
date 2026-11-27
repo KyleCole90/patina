@@ -163,7 +163,7 @@ pub async fn course_show(
 }
 
 pub async fn courses_index(State(app): State<AppState>, req: Request) -> Response {
-    page::serve(app, req, courses_index_page).await
+    crate::routes::auth::login_redirect::serve_user(app, req, courses_index_page).await
 }
 
 pub async fn confirm_action(

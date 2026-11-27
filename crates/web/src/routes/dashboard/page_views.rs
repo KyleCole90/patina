@@ -101,7 +101,7 @@ pub async fn user_dashboard(State(app): State<AppState>, req: Request) -> Respon
         .get(header::COOKIE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    page::serve(app, req, move |req| user_dashboard_action(req, cookie_hdr)).await
+    crate::routes::auth::login_redirect::serve_user(app, req, move |req| user_dashboard_action(req, cookie_hdr)).await
 }
 
 async fn user_dashboard_action(req: Req, cookie_hdr: Option<String>) -> Outcome {

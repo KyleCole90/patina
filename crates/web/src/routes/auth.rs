@@ -12,6 +12,7 @@ mod auth_providers_page;
 mod communication_channels;
 pub mod crypto;
 mod login;
+pub(crate) mod login_redirect;
 mod login_pages;
 mod oauth2;
 mod providers;

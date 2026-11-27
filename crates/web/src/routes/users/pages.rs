@@ -36,7 +36,7 @@ pub async fn admin_merge(
 }
 
 pub async fn grades(State(app): State<AppState>, req: Request) -> Response {
-    page::serve(app, req, grades_page).await
+    crate::routes::auth::login_redirect::serve_user(app, req, grades_page).await
 }
 
 pub async fn user_messages(
