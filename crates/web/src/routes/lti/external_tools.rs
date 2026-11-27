@@ -494,7 +494,7 @@ async fn create_action(e: &Env<'_>, ctx: ContextKind) -> Outcome {
     {
         return Err(Fallback("external_tool XML/URL config or verify_uniqueness"));
     }
-    if has_key("estimated_duration_attributes") || has_key("message_settings") {
+    if has_key("estimated_duration_attributes") {
         return Err(Fallback("external_tool estimated_duration or message_settings"));
     }
 
@@ -639,7 +639,6 @@ async fn update_action(e: &Env<'_>, ctx: ContextKind, tool_id: i64) -> Outcome {
         || get_str("config_url").is_some()
         || get_str("config_xml").is_some()
         || has_key("estimated_duration_attributes")
-        || has_key("message_settings")
     {
         return Err(Fallback("external_tool update XML/URL/estimated_duration"));
     }
@@ -1300,6 +1299,35 @@ async fn apply_settings_params(
             }
         }
         settings.insert("custom_fields".into(), Value::Object(m));
+    }
+
+    // `ContextExternalTool#message_settings=`
+    match get_param("message_settings") {
+        None => {}
+        Some(Param::List(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let Param::Hash(_) = item else {
+                    return Err(Fallback("message_settings non-hash entry"));
+                };
+                let mut v = param_to_json(item);
+                if let (Value::Object(m), Param::Hash(h)) = (&mut v, item) {
+                    if let Some(en) = h.get("enabled") {
+                        let b = match en {
+                            Param::Bool(b) => *b,
+                            other => other.text().is_some_and(str_to_bool),
+                        };
+                        m.insert("enabled".into(), json!(b));
+                    }
+                }
+                out.push(v);
+            }
+            settings.insert("message_settings".into(), Value::Array(out));
+        }
+        Some(p @ (Param::Null | Param::Str(_))) if p.text().is_none_or(|t| t.trim().is_empty()) => {
+            settings.insert("message_settings".into(), param_to_json(p));
+        }
+        Some(_) => return Err(Fallback("message_settings must be an Array")),
     }
 
     let conf_flag = e.site_admin_flag("conference_selection_lti_placement").await?;
