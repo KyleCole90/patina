@@ -638,9 +638,7 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
         .first()
         .map(|a| Settings::parse(a.settings.as_deref()))
         .unwrap_or_else(|| Settings::parse(None));
-    if root_settings.truthy("enable_alerts") {
-        return Err(Fallback("courses#settings enable_alerts"));
-    }
+    let enable_alerts = root_settings.truthy("enable_alerts");
     if root_settings.truthy("course_visibility_overrides") {
         return Err(Fallback("courses#settings course_visibility_overrides"));
     }
@@ -1157,7 +1155,61 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
     env.insert("COURSE_PACES_ENABLED".into(), json!(course_paces_enabled));
     env.insert("ARCHIVED_GRADING_SCHEMES_ENABLED".into(), json!(archived_gs_flag));
     env.insert("COURSE_PUBLISHED".into(), json!(course_available));
-    env.insert("ALERTS".into(), json!({ "data": [] }));
+    let alerts_data: Vec<Value> = {
+        let (alert_rows, crit_rows) = sdb::course_alerts(pool, cid).await?;
+        let mut by_alert: HashMap<i64, Vec<Value>> = HashMap::new();
+        for c in crit_rows {
+            by_alert.entry(c.alert_id).or_default().push(json!({
+                "id": c.id,
+                "alert_id": c.alert_id,
+                "criterion_type": c.criterion_type,
+                "threshold": c.threshold,
+            }));
+        }
+        let mut out = Vec::with_capacity(alert_rows.len());
+        for a in alert_rows {
+            let parsed = yaml::decode(&a.recipients)
+                .map_err(|_| Fallback("courses#settings alert recipients yaml"))?;
+            let items = match parsed {
+                YamlVal::Array(arr) => arr,
+                YamlVal::Nil => vec![],
+                _ => return Err(Fallback("courses#settings alert recipients non-array")),
+            };
+            let mut recips = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    YamlVal::Symbol(s) => recips.push(json!(format!(":{s}"))),
+                    YamlVal::Hash(entries) | YamlVal::HashWithIndifferentAccess(entries) => {
+                        let rid = entries.iter().find_map(|(k, v)| match (k, v) {
+                            (YamlVal::Symbol(s) | YamlVal::Str(s), YamlVal::Int(n))
+                                if s == "role_id" =>
+                            {
+                                Some(*n)
+                            }
+                            _ => None,
+                        });
+                        if let Some(id) = rid {
+                            recips.push(json!(id));
+                        } else {
+                            return Err(Fallback("courses#settings alert hash recipient"));
+                        }
+                    }
+                    YamlVal::Str(_) => {
+                        return Err(Fallback("courses#settings alert string role recipient"));
+                    }
+                    _ => return Err(Fallback("courses#settings alert recipient type")),
+                }
+            }
+            out.push(json!({
+                "id": a.id,
+                "criteria": by_alert.remove(&a.id).unwrap_or_default(),
+                "recipients": recips,
+                "repetition": a.repetition,
+            }));
+        }
+        out
+    };
+    env.insert("ALERTS".into(), json!({ "data": alerts_data }));
     if grading_scheme_updates {
         env.insert("COURSE_DEFAULT_GRADING_SCHEME_ID".into(), json!(default_gs_id));
     }
@@ -1448,6 +1500,10 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
     }
     if !elementary_homeroom {
         tabs_props.push(json!({ "id": "tools", "title": "Apps", "contentMount": "tab-tools-mount" }));
+    }
+    let show_alerts_tab = enable_alerts && ctx.can("manage_interaction_alerts");
+    if show_alerts_tab {
+        tabs_props.push(json!({ "id": "alerts", "title": "Alerts", "contentMount": "tab-alerts-mount" }));
     }
     if ctx.can("view_feature_flags") && !elementary_homeroom {
         tabs_props.push(json!({ "id": "features", "title": "Feature Options", "contentMount": "tab-features-mount" }));
@@ -2382,6 +2438,9 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
     if !elementary_homeroom {
         content.push_str("  <div id=\"tab-tools-mount\">\n    <div id=\"external_tools\"></div>\n  </div>\n");
     }
+    if show_alerts_tab {
+        content.push_str("  <div id=\"tab-alerts-mount\">\n    <div id=\"alerts_mount_point\"></div>\n  </div>\n");
+    }
     if ctx.can("view_feature_flags") && !elementary_homeroom {
         content.push_str("  <div id=\"tab-features-mount\"></div>\n");
     }
@@ -2524,6 +2583,7 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
             context_in_env: true,
             content,
             right_side: Some(right),
+            raw_env_keys: vec!["ALERTS"],
             ..Page::default()
         },
     );
