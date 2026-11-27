@@ -13,6 +13,7 @@ use canvas_core::yaml::{self, Value as YVal};
 use canvas_db::dashboard_rows as ddb;
 use canvas_db::graphql_discussions as gdisc;
 use canvas_db::graphql_wave7 as gw7;
+use canvas_db::graphql_wave10 as gw10;
 use canvas_policy::Policy;
 use canvas_policy::coursework_facts::{self, CourseworkScope, DiscussionEntry as PolicyEntry};
 use canvas_policy::enrollment_facts::{GroupScope, load_groups};
@@ -1563,6 +1564,177 @@ pub(super) fn parse_id_var(
     }
 }
 
+/// Returns true if any HTML tag in `s` appears to contain an `id=` attribute
+/// (`DiscussionEntry.sanitize_config` removes `id` from all elements except
+/// `a.instructure_inline_media_comment`).
+fn has_html_id_attr(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            i += 1;
+            let mut in_quote: Option<u8> = None;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if let Some(q) = in_quote {
+                    if b == q {
+                        in_quote = None;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if b == b'>' {
+                    i += 1;
+                    break;
+                }
+                if b == b'"' || b == b'\'' {
+                    in_quote = Some(b);
+                    i += 1;
+                    continue;
+                }
+                if (b == b'i' || b == b'I')
+                    && i > 0
+                    && bytes[i - 1].is_ascii_whitespace()
+                    && i + 1 < bytes.len()
+                    && (bytes[i + 1] == b'd' || bytes[i + 1] == b'D')
+                {
+                    let mut j = i + 2;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b'=' {
+                        return true;
+                    }
+                }
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+/// Sanitizes a `DiscussionEntry` message matching `Api::Html::Content.process_incoming`
+/// + `DiscussionEntry.sanitize_config` (`CanvasSanitize::SANITIZE` without `id`).
+/// Falls back when `Api::Html::Content` or `LinkedAttachmentHandler` would rewrite links
+/// or when `id=` attributes or unsupported HTML/CSS are present.
+fn sanitize_entry_html(s: &str, req_host: &str) -> Result<String, Fallback> {
+    if s.len() > 65_535 {
+        return Err(Fallback("graphql: CreateDiscussionEntry html sanitize"));
+    }
+    let lower = s.to_ascii_lowercase();
+    if lower.contains("verifier=")
+        || lower.contains("'/files")
+        || lower.contains("\"/files")
+        || lower.contains("/files/")
+        || lower.contains("/media_attachments_iframe/")
+        || lower.contains("instructure_inline_media_comment")
+        || (!req_host.is_empty() && s.contains(req_host))
+        || has_html_id_attr(s)
+    {
+        return Err(Fallback("graphql: CreateDiscussionEntry html sanitize"));
+    }
+    canvas_a11y::sanitize::clean_canvas(s)
+        .map_err(|_| Fallback("graphql: CreateDiscussionEntry html sanitize"))
+}
+
+/// Extracts `data-mention="<user_id>"` values from `clean_canvas` output
+/// (`Nokogiri::HTML.fragment(message).search("[data-mention]").pluck("data-mention")`).
+fn extract_data_mention_ids(sanitized_html: &str) -> Result<Vec<i64>, Fallback> {
+    if !sanitized_html.contains("data-mention") {
+        return Ok(Vec::new());
+    }
+    let mut ids = Vec::new();
+    let mut rest = sanitized_html;
+    while let Some(pos) = rest.find("data-mention") {
+        let after = &rest[pos + "data-mention".len()..];
+        let trimmed = after.trim_start();
+        if let Some(after_eq) = trimmed.strip_prefix('=') {
+            let val_part = after_eq.trim_start();
+            let (raw, advance) = if let Some(q) = val_part.strip_prefix('"') {
+                let Some(end) = q.find('"') else {
+                    return Err(Fallback("graphql: CreateDiscussionEntry mention parse"));
+                };
+                (&q[..end], end + 1)
+            } else if let Some(q) = val_part.strip_prefix('\'') {
+                let Some(end) = q.find('\'') else {
+                    return Err(Fallback("graphql: CreateDiscussionEntry mention parse"));
+                };
+                (&q[..end], end + 1)
+            } else {
+                return Err(Fallback("graphql: CreateDiscussionEntry mention parse"));
+            };
+            let trimmed_raw = raw.trim();
+            if !trimmed_raw.is_empty() && trimmed_raw.bytes().all(|b| b.is_ascii_digit()) {
+                let uid = trimmed_raw
+                    .parse::<i64>()
+                    .map_err(|_| Fallback("graphql: CreateDiscussionEntry mention parse"))?;
+                if !ids.contains(&uid) {
+                    ids.push(uid);
+                }
+            } else if !trimmed_raw.is_empty() {
+                return Err(Fallback("graphql: CreateDiscussionEntry mention non-int"));
+            }
+            rest = &val_part[advance..];
+        } else {
+            rest = after;
+        }
+    }
+    Ok(ids)
+}
+
+fn build_entry_stream_item_yaml(
+    entry: &gw7::StreamEntryRow,
+    topic_title: Option<&str>,
+    user_ids_can_see: Option<&[i64]>,
+    context_short_name: &str,
+) -> String {
+    let mut out = String::with_capacity(1024);
+    out.push_str("---\n");
+    let _ = writeln!(out, "id: {}", entry.id);
+    let msg = entry.message.as_deref().map(truncate_4k_bytes);
+    push_yaml_opt_str(&mut out, "", "message", msg);
+    push_yaml_opt_i64(&mut out, "", "discussion_topic_id", entry.discussion_topic_id);
+    push_yaml_opt_i64(&mut out, "", "user_id", entry.user_id);
+    push_yaml_opt_i64(&mut out, "", "parent_id", entry.parent_id);
+    push_yaml_opt_dt(&mut out, "", "created_at", Some(entry.created_at));
+    push_yaml_opt_dt(&mut out, "", "updated_at", Some(entry.updated_at));
+    push_yaml_opt_i64(&mut out, "", "attachment_id", entry.attachment_id);
+    push_yaml_opt_str(&mut out, "", "workflow_state", entry.workflow_state.as_deref());
+    push_yaml_opt_dt(&mut out, "", "deleted_at", entry.deleted_at);
+    push_yaml_opt_str(&mut out, "", "migration_id", entry.migration_id.as_deref());
+    push_yaml_opt_i64(&mut out, "", "editor_id", entry.editor_id);
+    push_yaml_opt_i64(&mut out, "", "root_entry_id", entry.root_entry_id);
+    push_yaml_opt_i32(&mut out, "", "depth", entry.depth);
+    push_yaml_opt_i32(&mut out, "", "rating_count", entry.rating_count);
+    push_yaml_opt_i32(&mut out, "", "rating_sum", entry.rating_sum);
+    let _ = writeln!(out, "root_account_id: {}", entry.root_account_id);
+    let _ = writeln!(out, "legacy: {}", entry.legacy);
+    let _ = writeln!(out, "include_reply_preview: {}", entry.include_reply_preview);
+    let _ = writeln!(out, "is_anonymous_author: {}", entry.is_anonymous_author);
+    push_yaml_opt_i64(&mut out, "", "quoted_entry_id", entry.quoted_entry_id);
+    push_yaml_opt_dt(&mut out, "", "edited_at", entry.edited_at);
+    push_yaml_opt_str(&mut out, "", "pin_type", entry.pin_type.as_deref());
+    push_yaml_opt_i64(&mut out, "", "pinned_by_id", entry.pinned_by_id);
+    push_yaml_opt_str(&mut out, "", "lti_id", entry.lti_id.as_deref());
+    if let Some(uids) = user_ids_can_see {
+        if uids.is_empty() {
+            out.push_str("user_ids_that_can_see_responses: []\n");
+        } else {
+            out.push_str("user_ids_that_can_see_responses:\n");
+            for uid in uids {
+                let _ = writeln!(out, "- {uid}");
+            }
+        }
+    }
+    push_yaml_opt_str(&mut out, "", "title", topic_title);
+    push_yaml_opt_str(&mut out, "", "user_short_name", entry.user_short_name.as_deref());
+    push_yaml_opt_str(&mut out, "", "context_short_name", Some(context_short_name));
+    let _ = writeln!(out, "type: {}", yaml_quote_str("DiscussionEntry"));
+    out
+}
+
 /// Conservative check that `CanvasSanitize` + `Api::Html::Content.process_incoming`
 /// + `parse_and_create_mentions` + `LinkedAttachmentHandler` are identity / no-ops.
 pub(super) fn safe_entry_html(s: &str, req_host: &str) -> bool {
@@ -1708,6 +1880,26 @@ pub(super) fn build_topic_stream_item_yaml(
     entries: &[gw7::StreamEntryRow],
     context_short_name: &str,
 ) -> String {
+    build_topic_stream_item_yaml_ext(
+        topic,
+        extra,
+        total_root_entries,
+        entries,
+        context_short_name,
+        None,
+        None,
+    )
+}
+
+fn build_topic_stream_item_yaml_ext(
+    topic: &gdisc::DiscussionTopicFullRow,
+    extra: &gw7::StreamTopicExtraRow,
+    total_root_entries: i64,
+    entries: &[gw7::StreamEntryRow],
+    context_short_name: &str,
+    user_ids_can_see: Option<&[i64]>,
+    attachment: Option<(i64, Option<&str>)>,
+) -> String {
     let mut out = String::with_capacity(2048);
     out.push_str("---\n");
     let _ = writeln!(out, "id: {}", topic.id);
@@ -1782,6 +1974,16 @@ pub(super) fn build_topic_stream_item_yaml(
             out.push_str("ordered_pinned_posts: []\n");
         }
     }
+    if let Some(uids) = user_ids_can_see {
+        if uids.is_empty() {
+            out.push_str("user_ids_that_can_see_responses: []\n");
+        } else {
+            out.push_str("user_ids_that_can_see_responses:\n");
+            for uid in uids {
+                let _ = writeln!(out, "- {uid}");
+            }
+        }
+    }
     let _ = writeln!(out, "total_root_discussion_entries: {total_root_entries}");
     if entries.is_empty() {
         out.push_str(":root_discussion_entries: []\n");
@@ -1818,6 +2020,11 @@ pub(super) fn build_topic_stream_item_yaml(
                 push_yaml_opt_str(&mut out, "  ", "user_short_name", Some(sn));
             }
         }
+    }
+    if let Some((att_id, att_name)) = attachment {
+        out.push_str(":attachment:\n");
+        let _ = writeln!(out, "  id: {att_id}");
+        push_yaml_opt_str(&mut out, "  ", "display_name", att_name);
     }
     push_yaml_opt_str(&mut out, "", "context_short_name", Some(context_short_name));
     push_yaml_opt_str(&mut out, "", "user_short_name", extra.user_short_name.as_deref());
@@ -1889,8 +2096,19 @@ async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
     let mut facts = load_groups(pool, &scope)
         .await
         .map_err(|_| Fallback("graphql: policy load error"))?;
+    let mut cw_topic_ids = vec![topic.id];
+    cw_topic_ids.extend(topic.root_topic_id);
+    let root_assignment = match topic.root_topic_id {
+        Some(rt) => gdisc::find_topic(pool, rt)
+            .await
+            .map_err(db_err)?
+            .and_then(|t| t.assignment_id),
+        None => None,
+    };
+    let effective_assignment_id = topic.assignment_id.or(root_assignment);
     let cw_scope = CourseworkScope {
-        discussion_topics: vec![topic.id],
+        discussion_topics: cw_topic_ids,
+        assignments: effective_assignment_id.into_iter().collect(),
         ..Default::default()
     };
     coursework_facts::load(pool, &mut facts, &cw_scope)
@@ -1901,7 +2119,7 @@ async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
 
-    let (can_read, can_create, can_attach) = flags
+    let (can_read, can_create, can_attach, is_student_participant) = flags
         .settle(&env, |f| {
             let p = Policy::new(&facts, f, now);
             let uid = UserId(req.user_id);
@@ -1915,7 +2133,13 @@ async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
             let cr = p.grants(dt, Some(uid), "read");
             let cc = p.grants(&draft, Some(uid), "create");
             let ca = p.grants(dt, Some(uid), "attach") || p.grants(&draft, Some(uid), "attach");
-            (cr, cc, ca)
+            let stud = ctx.course.as_ref().is_some_and(|c| {
+                facts
+                    .courses
+                    .get(&CourseId(c.id))
+                    .is_some_and(|cf| p.grants(cf, Some(uid), "participate_as_student"))
+            });
+            (cr, cc, ca, stud)
         })
         .await
         .map_err(|_| Fallback("graphql: policy eval error"))?;
@@ -1980,12 +2204,71 @@ async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
         .split(':')
         .next()
         .unwrap_or("");
-    if !safe_entry_html(message, req_host) {
-        return Err(Fallback("graphql: CreateDiscussionEntry html sanitize"));
+    let cleaned_message = sanitize_entry_html(message, req_host)?;
+    // Precheck `view_entries` / `safe_entry_message` attachment-link fallback BEFORE writing.
+    if cleaned_message.contains("/files/")
+        || cleaned_message.contains("data-api-endpoint")
+        || cleaned_message.contains("instructure_file_link")
+        || cleaned_message.contains("media_comment")
+    {
+        return Err(Fallback("graphql: CreateDiscussionEntry attachment links"));
     }
-    if topic.assignment_id.is_some() {
-        return Err(Fallback("graphql: CreateDiscussionEntry graded topic"));
+    let raw_mention_ids = extract_data_mention_ids(&cleaned_message)?;
+    let mentioned_user_ids = if raw_mention_ids.is_empty() {
+        Vec::new()
+    } else {
+        gw7::existing_user_ids(pool, &raw_mention_ids)
+            .await
+            .map_err(db_err)?
+    };
+
+    // Graded topic handling: non-students never create/update submissions; students
+    // who already have an active `discussion_topic` submission only sync `attachment_ids`.
+    let mut existing_graded_sub: Option<(i64, Option<String>)> = None;
+    if let Some(aid) = effective_assignment_id {
+        if gdisc::assignment_has_lti_asset_processors(pool, aid)
+            .await
+            .map_err(db_err)?
+        {
+            return Err(Fallback("graphql: CreateDiscussionEntry lti asset processor"));
+        }
+        let Some(asgn) = gw7::find_graded_topic_assignment(pool, aid)
+            .await
+            .map_err(db_err)?
+        else {
+            return Err(Fallback("graphql: CreateDiscussionEntry graded topic"));
+        };
+        if asgn.has_sub_assignments
+            || asgn.only_visible_to_overrides
+            || gw7::has_context_module_tags_for_assignment(pool, aid)
+                .await
+                .map_err(db_err)?
+            || gw7::has_active_overrides_for_assignment(pool, aid)
+                .await
+                .map_err(db_err)?
+        {
+            return Err(Fallback("graphql: CreateDiscussionEntry graded topic"));
+        }
+        if is_student_participant {
+            if asgn.group_category_id.is_some() || topic.root_topic_id.is_some() {
+                return Err(Fallback("graphql: CreateDiscussionEntry graded topic"));
+            }
+            let sub = gw7::find_active_submission_for_user(pool, aid, req.user_id)
+                .await
+                .map_err(db_err)?;
+            match sub {
+                Some((sub_id, Some(st), ws, att_ids))
+                    if st == "discussion_topic" && ws != "unsubmitted" =>
+                {
+                    existing_graded_sub = Some((sub_id, att_ids));
+                }
+                _ => {
+                    return Err(Fallback("graphql: CreateDiscussionEntry graded topic"));
+                }
+            }
+        }
     }
+
     let mut tag_topic_ids = vec![topic.id];
     if let Some(rtid) = topic.root_topic_id {
         tag_topic_ids.push(rtid);
@@ -1996,7 +2279,12 @@ async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
     {
         return Err(Fallback("graphql: CreateDiscussionEntry module tag"));
     }
-    if gw7::has_any_notification(pool, &["New Discussion Entry", "Announcement Reply"])
+    let notif_names: &[&str] = if mentioned_user_ids.is_empty() {
+        &["New Discussion Entry", "Announcement Reply"]
+    } else {
+        &["New Discussion Entry", "Announcement Reply", "Discussion Mention"]
+    };
+    if gw7::has_any_notification(pool, notif_names)
         .await
         .map_err(db_err)?
     {
@@ -2012,10 +2300,7 @@ async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
 
     // Check StreamItem preconditions for top-level entries (`root_entry_id.is_none()`).
     let stream_recipients: Option<Vec<i64>> = if root_entry_id.is_none() {
-        if topic.is_section_specific
-            || topic.require_initial_post
-            || topic.attachment_id.is_some()
-            || topic.workflow_state != "active"
+        if topic.workflow_state != "active"
             || (now - topic.created_at).num_days() >= 14
             || topic.delayed_post_at.is_some_and(|d| d > now)
             || topic.unlock_at.is_some_and(|d| d > now)
@@ -2032,11 +2317,24 @@ async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
                 if c.workflow_state != "available" || c.conclude_at.is_some_and(|d| d < now) {
                     return Err(Fallback("graphql: CreateDiscussionEntry inactive course stream"));
                 }
-                gw7::active_course_participant_ids(pool, c.id, now)
+                let base = gw7::active_course_participant_ids(pool, c.id, now)
                     .await
-                    .map_err(db_err)?
+                    .map_err(db_err)?;
+                if topic.is_section_specific {
+                    let sids = gw7::topic_section_visibility_ids(pool, topic.id)
+                        .await
+                        .map_err(db_err)?;
+                    gw10::filter_users_with_section_visibility(pool, c.id, &sids, &base)
+                        .await
+                        .map_err(db_err)?
+                } else {
+                    base
+                }
             }
             "Group" => {
+                if topic.is_section_specific {
+                    return Err(Fallback("graphql: CreateDiscussionEntry complex stream item"));
+                }
                 let g = ctx.group.as_ref().unwrap();
                 if g.workflow_state != "available" {
                     return Err(Fallback("graphql: CreateDiscussionEntry inactive group stream"));
@@ -2085,7 +2383,7 @@ async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
             root_topic_id: topic.root_topic_id,
             user_id: req.user_id,
             root_account_id: topic.root_account_id,
-            message,
+            message: &cleaned_message,
             parent_id: parent_entry_id,
             root_entry_id,
             depth,
@@ -2098,6 +2396,12 @@ async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
     )
     .await
     .map_err(db_err)?;
+
+    if !mentioned_user_ids.is_empty() {
+        gw7::insert_mentions(pool, entry_id, &mentioned_user_ids, topic.root_account_id, now)
+            .await
+            .map_err(db_err)?;
+    }
 
     // Post-commit side effects: enqueue DiscussionTopic::MaterializedView#update_materialized_view.
     {
@@ -2140,10 +2444,66 @@ async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
     .await
     .map_err(db_err)?;
 
-    if root_entry_id.is_some() && topic.todo_date.is_some() {
+    if let Some((sub_id, current_att_ids)) = existing_graded_sub {
+        gw7::sync_discussion_submission_attachments(
+            pool,
+            topic.id,
+            req.user_id,
+            sub_id,
+            current_att_ids.as_deref(),
+            now,
+        )
+        .await
+        .map_err(db_err)?;
+    }
+
+    if root_entry_id.is_some() && (topic.assignment_id.is_some() || topic.todo_date.is_some()) {
         gw7::touch_topic_participant_users(pool, topic.id, now)
             .await
             .map_err(db_err)?;
+    }
+
+    let ctx_short_name = match topic.context_type.as_str() {
+        "Course" => ctx.course.as_ref().and_then(|c| c.name.as_deref()).unwrap_or(""),
+        "Group" => ctx.group.as_ref().and_then(|g| g.name.as_deref()).unwrap_or(""),
+        _ => "",
+    };
+    let user_ids_can_see: Option<Vec<i64>> = if topic.require_initial_post
+        && (stream_recipients.is_some() || !mentioned_user_ids.is_empty())
+    {
+        let cid = (topic.context_type == "Course").then_some(topic.context_id);
+        Some(
+            gw7::topic_user_ids_who_have_posted_and_admins(pool, topic.id, cid)
+                .await
+                .map_err(db_err)?,
+        )
+    } else {
+        None
+    };
+
+    if !mentioned_user_ids.is_empty() {
+        if let Some(se) = gw7::stream_entry_by_id(pool, entry_id).await.map_err(db_err)? {
+            let entry_yaml = build_entry_stream_item_yaml(
+                &se,
+                topic.title.as_deref(),
+                user_ids_can_see.as_deref(),
+                ctx_short_name,
+            );
+            let mut read_states = std::collections::HashMap::new();
+            read_states.insert(req.user_id, "read".to_string());
+            gw7::upsert_discussion_entry_stream_item(
+                pool,
+                entry_id,
+                &topic.context_type,
+                topic.context_id,
+                &entry_yaml,
+                &mentioned_user_ids,
+                &read_states,
+                now,
+            )
+            .await
+            .map_err(db_err)?;
+        }
     }
 
     if let Some(recips) = stream_recipients {
@@ -2156,17 +2516,20 @@ async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
                 let (total_root, latest_entries) = gw7::latest_root_entries_for_stream(pool, topic.id, 3)
                     .await
                     .map_err(db_err)?;
-                let ctx_short_name = match topic.context_type.as_str() {
-                    "Course" => ctx.course.as_ref().and_then(|c| c.name.as_deref()).unwrap_or(""),
-                    "Group" => ctx.group.as_ref().and_then(|g| g.name.as_deref()).unwrap_or(""),
-                    _ => "",
+                let topic_att = match fresh_topic.attachment_id {
+                    Some(att_id) => gw7::topic_attachment_summary(pool, att_id)
+                        .await
+                        .map_err(db_err)?,
+                    None => None,
                 };
-                let yaml = build_topic_stream_item_yaml(
+                let yaml = build_topic_stream_item_yaml_ext(
                     &fresh_topic,
                     &extra,
                     total_root,
                     &latest_entries,
                     ctx_short_name,
+                    user_ids_can_see.as_deref(),
+                    topic_att.as_ref().map(|(id, name)| (*id, name.as_deref())),
                 );
                 let read_states = gw7::topic_participant_read_states(pool, topic.id, &recips)
                     .await

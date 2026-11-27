@@ -675,3 +675,290 @@ pub async fn upsert_discussion_topic_stream_item(
 
     Ok(())
 }
+
+pub async fn existing_user_ids(pool: &PgPool, user_ids: &[i64]) -> Result<Vec<i64>, sqlx::Error> {
+    if user_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_scalar("SELECT id FROM public.users WHERE id = ANY($1) ORDER BY id")
+        .bind(user_ids)
+        .fetch_all(pool)
+        .await
+}
+
+pub async fn insert_mentions(
+    pool: &PgPool,
+    entry_id: i64,
+    user_ids: &[i64],
+    root_account_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    if user_ids.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO public.mentions \
+         (discussion_entry_id, user_id, root_account_id, workflow_state, created_at, updated_at) \
+         SELECT $1, u.uid, $2, 'active', $3, $3 \
+         FROM UNNEST($4::bigint[]) AS u(uid)",
+    )
+    .bind(entry_id)
+    .bind(root_account_id)
+    .bind(now)
+    .bind(user_ids)
+    .execute(pool)
+    .await
+    .map(drop)
+}
+
+pub async fn stream_entry_by_id(
+    pool: &PgPool,
+    entry_id: i64,
+) -> Result<Option<StreamEntryRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT de.id, de.message, de.discussion_topic_id, de.user_id, de.parent_id, \
+                de.created_at, de.updated_at, de.attachment_id, de.workflow_state, \
+                de.deleted_at, de.migration_id, de.editor_id, de.root_entry_id, de.depth, \
+                de.rating_count, de.rating_sum, de.root_account_id, de.legacy, \
+                de.include_reply_preview, de.is_anonymous_author, de.quoted_entry_id, \
+                de.edited_at, de.pin_type, de.pinned_by_id, de.lti_id, \
+                u.short_name AS user_short_name \
+         FROM public.discussion_entries de \
+         LEFT JOIN public.users u ON u.id = de.user_id \
+         WHERE de.id = $1",
+    )
+    .bind(entry_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn upsert_discussion_entry_stream_item(
+    pool: &PgPool,
+    entry_id: i64,
+    context_type: &str,
+    context_id: i64,
+    data_yaml: &str,
+    user_ids: &[i64],
+    read_states: &HashMap<i64, String>,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    if user_ids.is_empty() {
+        return Ok(());
+    }
+    let stream_item_id: i64 = sqlx::query_scalar(
+        "INSERT INTO public.stream_items \
+         (asset_type, asset_id, context_type, context_id, data, created_at, updated_at) \
+         VALUES ('DiscussionEntry', $1, $2, $3, $4, $5, $5) \
+         ON CONFLICT (asset_type, asset_id) \
+         DO UPDATE SET data = EXCLUDED.data, updated_at = EXCLUDED.updated_at \
+         RETURNING id",
+    )
+    .bind(entry_id)
+    .bind(context_type)
+    .bind(context_id)
+    .bind(data_yaml)
+    .bind(now)
+    .fetch_one(pool)
+    .await?;
+
+    let mut sorted = user_ids.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+
+    sqlx::query(
+        "DELETE FROM public.stream_item_instances \
+         WHERE stream_item_id = $1 AND user_id = ANY($2)",
+    )
+    .bind(stream_item_id)
+    .bind(&sorted)
+    .execute(pool)
+    .await?;
+
+    let states: Vec<&str> = sorted
+        .iter()
+        .map(|uid| read_states.get(uid).map_or("unread", String::as_str))
+        .collect();
+
+    sqlx::query(
+        "INSERT INTO public.stream_item_instances \
+         (stream_item_id, user_id, hidden, workflow_state, context_type, context_id) \
+         SELECT $1, u.uid, false, u.ws, $2, $3 \
+         FROM UNNEST($4::bigint[], $5::varchar[]) AS u(uid, ws)",
+    )
+    .bind(stream_item_id)
+    .bind(context_type)
+    .bind(context_id)
+    .bind(&sorted)
+    .bind(&states)
+    .execute(pool)
+    .await?;
+
+    sqlx::query("UPDATE public.users SET updated_at = $1 WHERE id = ANY($2)")
+        .bind(now)
+        .bind(&sorted)
+        .execute(pool)
+        .await?;
+
+    Ok(())
+}
+
+/// `DiscussionTopic#user_ids_who_have_posted_and_admins`.
+pub async fn topic_user_ids_who_have_posted_and_admins(
+    pool: &PgPool,
+    topic_id: i64,
+    course_id: Option<i64>,
+) -> Result<Vec<i64>, sqlx::Error> {
+    let mut ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT user_id FROM public.discussion_entries \
+         WHERE discussion_topic_id = $1 AND workflow_state <> 'deleted' AND user_id IS NOT NULL \
+         ORDER BY user_id",
+    )
+    .bind(topic_id)
+    .fetch_all(pool)
+    .await?;
+    if let Some(cid) = course_id {
+        let admins: Vec<i64> = sqlx::query_scalar(
+            "SELECT user_id FROM public.enrollments \
+             WHERE course_id = $1 AND workflow_state = 'active' \
+               AND type IN ('TeacherEnrollment', 'TaEnrollment', 'DesignerEnrollment')",
+        )
+        .bind(cid)
+        .fetch_all(pool)
+        .await?;
+        ids.extend(admins);
+    }
+    Ok(ids)
+}
+
+pub async fn topic_attachment_summary(
+    pool: &PgPool,
+    attachment_id: i64,
+) -> Result<Option<(i64, Option<String>)>, sqlx::Error> {
+    sqlx::query_as("SELECT id, display_name FROM public.attachments WHERE id = $1")
+        .bind(attachment_id)
+        .fetch_optional(pool)
+        .await
+}
+
+pub async fn topic_section_visibility_ids(
+    pool: &PgPool,
+    topic_id: i64,
+) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT course_section_id FROM public.discussion_topic_section_visibilities \
+         WHERE discussion_topic_id = $1 AND workflow_state <> 'deleted'",
+    )
+    .bind(topic_id)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Debug, FromRow)]
+pub struct GradedTopicAssignmentRow {
+    pub id: i64,
+    pub workflow_state: String,
+    pub has_sub_assignments: bool,
+    pub only_visible_to_overrides: bool,
+    pub group_category_id: Option<i64>,
+}
+
+pub async fn find_graded_topic_assignment(
+    pool: &PgPool,
+    assignment_id: i64,
+) -> Result<Option<GradedTopicAssignmentRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, workflow_state, COALESCE(has_sub_assignments, false) AS has_sub_assignments, \
+                COALESCE(only_visible_to_overrides, false) AS only_visible_to_overrides, \
+                group_category_id \
+         FROM public.assignments WHERE id = $1",
+    )
+    .bind(assignment_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn has_context_module_tags_for_assignment(
+    pool: &PgPool,
+    assignment_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS ( \
+           SELECT 1 FROM public.content_tags \
+           WHERE content_type = 'Assignment' \
+             AND content_id = $1 \
+             AND tag_type = 'context_module' \
+             AND workflow_state <> 'deleted' \
+         )",
+    )
+    .bind(assignment_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn has_active_overrides_for_assignment(
+    pool: &PgPool,
+    assignment_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS ( \
+           SELECT 1 FROM public.assignment_overrides \
+           WHERE assignment_id = $1 AND workflow_state = 'active' \
+         )",
+    )
+    .bind(assignment_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn find_active_submission_for_user(
+    pool: &PgPool,
+    assignment_id: i64,
+    user_id: i64,
+) -> Result<Option<(i64, Option<String>, String, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, submission_type, workflow_state, attachment_ids \
+         FROM public.submissions \
+         WHERE assignment_id = $1 AND user_id = $2 AND workflow_state <> 'deleted' \
+         ORDER BY id ASC LIMIT 1",
+    )
+    .bind(assignment_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn sync_discussion_submission_attachments(
+    pool: &PgPool,
+    topic_id: i64,
+    user_id: i64,
+    submission_id: i64,
+    current_attachment_ids: Option<&str>,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let att_ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT attachment_id FROM public.discussion_entries \
+         WHERE discussion_topic_id = $1 AND user_id = $2 \
+           AND workflow_state <> 'deleted' AND attachment_id IS NOT NULL \
+         ORDER BY attachment_id ASC",
+    )
+    .bind(topic_id)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?;
+    let joined = att_ids
+        .iter()
+        .map(i64::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    if current_attachment_ids.unwrap_or("") != joined {
+        sqlx::query(
+            "UPDATE public.submissions SET attachment_ids = $1, updated_at = $2 WHERE id = $3",
+        )
+        .bind(&joined)
+        .bind(now)
+        .bind(submission_id)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}

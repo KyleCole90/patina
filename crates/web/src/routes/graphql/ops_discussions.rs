@@ -352,18 +352,122 @@ fn safe_topic_message(msg: Option<&str>) -> Result<Value, Fallback> {
     Err(Fallback("graphql: discussion message user_content"))
 }
 
-/// `DiscussionEntryType#message`: returns nil for deleted entries; otherwise
-/// untouched unless mentions or Canvas attachment links require processing.
-fn safe_entry_message(entry: &ddb::DiscussionEntryFullRow) -> Result<Value, Fallback> {
+/// Collect numeric `data-mention="ID"` user IDs from entry HTML that triggers
+/// `DiscussionEntryType#message`'s mention-name refresh.
+fn collect_mention_ids_from_html(msg: &str, out: &mut HashSet<i64>) {
+    if !msg.contains("<span class=\"mceNonEditable mention\"") {
+        return;
+    }
+    let bytes = msg.as_bytes();
+    let needle = b"data-mention=\"";
+    let mut i = 0;
+    while let Some(pos) = msg[i..].find("data-mention=\"") {
+        let start = i + pos + needle.len();
+        if let Some(end_rel) = msg[start..].find('"') {
+            if let Ok(uid) = msg[start..start + end_rel].trim().parse::<i64>() {
+                if uid > 0 {
+                    out.insert(uid);
+                }
+            }
+            i = start + end_rel + 1;
+        } else {
+            break;
+        }
+        let _ = bytes;
+    }
+}
+
+fn escape_html_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Mirror `DiscussionEntryType#message` mention refresh:
+/// when `msg` contains `<span class="mceNonEditable mention"`, rewrite the `@...`
+/// text inside every `<span ... data-mention="ID">...</span>` to `@<user.name>`.
+fn rewrite_mention_spans(
+    msg: &str,
+    users: &HashMap<i64, ddb::DiscussionUserRow>,
+) -> Result<String, Fallback> {
+    let mut out = String::with_capacity(msg.len() + 32);
+    let mut pos = 0;
+    while let Some(rel) = msg[pos..].find("<span") {
+        let tag_start = pos + rel;
+        let after_span = tag_start + 5;
+        // Must be a `<span` tag followed by whitespace or `>`.
+        if !msg[after_span..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_whitespace() || c == '>')
+        {
+            out.push_str(&msg[pos..after_span]);
+            pos = after_span;
+            continue;
+        }
+        let Some(gt_rel) = msg[after_span..].find('>') else {
+            return Err(Fallback("graphql: discussion entry mentions"));
+        };
+        let tag_end = after_span + gt_rel + 1;
+        let open_tag = &msg[tag_start..tag_end];
+        let Some(dm_rel) = open_tag.find("data-mention=\"") else {
+            out.push_str(&msg[pos..tag_end]);
+            pos = tag_end;
+            continue;
+        };
+        let val_start = dm_rel + "data-mention=\"".len();
+        let Some(val_end_rel) = open_tag[val_start..].find('"') else {
+            return Err(Fallback("graphql: discussion entry mentions"));
+        };
+        let uid: i64 = open_tag[val_start..val_start + val_end_rel]
+            .trim()
+            .parse()
+            .map_err(|_| Fallback("graphql: discussion entry mentions"))?;
+        let Some(close_rel) = msg[tag_end..].find("</span>") else {
+            return Err(Fallback("graphql: discussion entry mentions"));
+        };
+        let inner = &msg[tag_end..tag_end + close_rel];
+        if inner.contains('<') {
+            return Err(Fallback("graphql: discussion entry mentions"));
+        }
+        out.push_str(&msg[pos..tag_end]);
+        if inner.starts_with('@') {
+            if let Some(name) = users.get(&uid).and_then(|u| u.name.as_deref()) {
+                out.push('@');
+                out.push_str(&escape_html_text(name));
+            } else {
+                out.push_str(inner);
+            }
+        } else {
+            out.push_str(inner);
+        }
+        out.push_str("</span>");
+        pos = tag_end + close_rel + "</span>".len();
+    }
+    out.push_str(&msg[pos..]);
+    Ok(out)
+}
+
+/// `DiscussionEntryType#message`: returns nil for deleted entries; refreshes
+/// `@mention` display names when `<span class="mceNonEditable mention"` is present;
+/// falls back only when Canvas attachment/media link rewriting is required.
+fn safe_entry_message(
+    entry: &ddb::DiscussionEntryFullRow,
+    users: &HashMap<i64, ddb::DiscussionUserRow>,
+) -> Result<Value, Fallback> {
     if entry.deleted() {
         return Ok(Value::Null);
     }
     let Some(msg) = entry.message.as_deref() else {
         return Ok(Value::Null);
     };
-    if msg.contains("mceNonEditable mention") || msg.contains("data-mention") {
-        return Err(Fallback("graphql: discussion entry mentions"));
-    }
     // `Api::Html::Content.collect_attachment_ids` matches file URLs / data-api-endpoint / instructure_file_link.
     if msg.contains("/files/")
         || msg.contains("data-api-endpoint")
@@ -371,6 +475,10 @@ fn safe_entry_message(entry: &ddb::DiscussionEntryFullRow) -> Result<Value, Fall
         || msg.contains("media_comment")
     {
         return Err(Fallback("graphql: discussion entry attachment links"));
+    }
+    if msg.contains("<span class=\"mceNonEditable mention\"") {
+        let rewritten = rewrite_mention_spans(msg, users)?;
+        return Ok(Value::String(rewritten));
     }
     Ok(Value::String(msg.to_string()))
 }
@@ -1243,6 +1351,9 @@ async fn load_entry_serializer_context(
             if let Some(qid) = e.quoted_entry_id {
                 quoted_ids.push(qid);
             }
+            if let Some(msg) = e.message.as_deref() {
+                collect_mention_ids_from_html(msg, &mut user_id_set);
+            }
         }
         if let Some(u) = e.user_id {
             user_id_set.insert(u);
@@ -1267,6 +1378,11 @@ async fn load_entry_serializer_context(
         }
         if let Some(u) = qe.editor_id {
             user_id_set.insert(u);
+        }
+        if !qe.deleted() {
+            if let Some(msg) = qe.message.as_deref() {
+                collect_mention_ids_from_html(msg, &mut user_id_set);
+            }
         }
     }
 
@@ -1394,7 +1510,7 @@ fn serialize_discussion_entry(
     with_typename: bool,
 ) -> Result<Value, Fallback> {
     let course_id = ctx.course.as_ref().map(|c| c.id);
-    let msg = safe_entry_message(entry)?;
+    let msg = safe_entry_message(entry, &ec.users)?;
 
     // Author visibility with anonymity
     let show_author_user = |u_id: i64, is_anon_author: bool, is_author_field: bool| -> bool {
@@ -1546,7 +1662,7 @@ fn serialize_discussion_entry(
         Value::Null
     } else if let Some(qid) = entry.quoted_entry_id {
         if let Some(qe) = ec.quoted_entries.get(&qid) {
-            let q_msg = safe_entry_message(qe)?;
+            let q_msg = safe_entry_message(qe, &ec.users)?;
             let short_user = |u_id: Option<i64>, is_author: bool| -> Value {
                 match u_id {
                     Some(id) if show_author_user(id, qe.is_anonymous_author, is_author) => match ec
