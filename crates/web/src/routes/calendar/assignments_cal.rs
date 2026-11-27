@@ -1269,11 +1269,20 @@ fn build_sub_assignment_event_json(
         sub_hash = insert_user_submitted(sub_hash, us);
     }
 
-    // `sub_assignment.title_with_required_replies` fallback if reply_to_entry (needs reply count)
-    if sub_a.sub_assignment_tag.as_deref() == Some("reply_to_entry") {
-        return Err(Fallback("sub_assignment title_with_required_replies"));
-    }
-    let title = sub_a.title.clone().unwrap_or_default();
+    // `SubAssignment#title_with_required_replies`
+    let base_title = sub_a.title.clone().unwrap_or_default();
+    let title = match sub_a.sub_assignment_tag.as_deref() {
+        Some("reply_to_topic") => format!("{base_title} Reply to Topic"),
+        Some("reply_to_entry") => {
+            let required_replies = parent_hash
+                .get("discussion_topic")
+                .and_then(|dt| dt.get("reply_to_entry_required_count"))
+                .and_then(Value::as_i64)
+                .unwrap_or(1);
+            format!("{base_title} Required Replies ({required_replies})")
+        }
+        _ => base_title,
+    };
 
     let mut h = Map::new();
     h.insert("created_at".into(), fmt_time(sub_a.created_at));
