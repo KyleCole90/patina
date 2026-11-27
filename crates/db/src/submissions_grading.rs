@@ -1861,6 +1861,7 @@ struct SaveOpts<'a> {
     graded_anonymously_set: bool,
     post_manually: bool,
     discussion_checkpoints_enabled: bool,
+    suspend_delete_submission_drafts: bool,
     request_id: &'a str,
 }
 
@@ -2105,10 +2106,21 @@ async fn save_submission_with_callbacks(
         || sub.body != before.body
         || sub.group_id != before.group_id
         || sub.submitted_at != before.submitted_at
-        || sub.attempt != before.attempt;
+        || sub.attempt != before.attempt
+        || sub.attachment_id != before.attachment_id
+        || sub.attachment_ids != before.attachment_ids
+        || sub.media_comment_id != before.media_comment_id
+        || sub.media_comment_type != before.media_comment_type
+        || sub.media_object_id != before.media_object_id
+        || sub.turnitin_data != before.turnitin_data
+        || sub.lti_user_id != before.lti_user_id
+        || sub.proxy_submitter_id != before.proxy_submitter_id
+        || sub.real_submitter_id != before.real_submitter_id
+        || sub.resource_link_lookup_uuid != before.resource_link_lookup_uuid;
 
     let any_changed = versionable_changed
         || posted_at_changed
+        || sub.processed != before.processed
         || sub.grade_matches_current_submission != before.grade_matches_current_submission
         || sub.published_score != before.published_score
         || sub.published_grade != before.published_grade
@@ -2145,7 +2157,18 @@ async fn save_submission_with_callbacks(
                 custom_grade_status_id = $26,
                 sticker = $27,
                 body_word_count = $28,
-                lti_id = $29
+                lti_id = $29,
+                attachment_id = $30,
+                attachment_ids = $31,
+                processed = $32,
+                media_comment_id = $33,
+                media_comment_type = $34,
+                media_object_id = $35,
+                turnitin_data = $36,
+                lti_user_id = $37,
+                proxy_submitter_id = $38,
+                real_submitter_id = $39,
+                resource_link_lookup_uuid = $40::uuid
              WHERE id = $1",
         )
         .bind(sub.id)
@@ -2177,6 +2200,17 @@ async fn save_submission_with_callbacks(
         .bind(&sub.sticker)
         .bind(sub.body_word_count)
         .bind(&sub.lti_id)
+        .bind(sub.attachment_id)
+        .bind(&sub.attachment_ids)
+        .bind(sub.processed)
+        .bind(&sub.media_comment_id)
+        .bind(&sub.media_comment_type)
+        .bind(sub.media_object_id)
+        .bind(&sub.turnitin_data)
+        .bind(&sub.lti_user_id)
+        .bind(sub.proxy_submitter_id)
+        .bind(sub.real_submitter_id)
+        .bind(&sub.resource_link_lookup_uuid)
         .execute(pool)
         .await?;
     }
@@ -2299,7 +2333,15 @@ async fn save_submission_with_callbacks(
         }
     }
 
-    // 14. after_save :grade_change_audit
+    // 14. after_save :delete_submission_drafts!, if: :saved_change_to_attempt?
+    if !opts.suspend_delete_submission_drafts && sub.attempt != before.attempt {
+        sqlx::query("DELETE FROM public.submission_drafts WHERE submission_id = $1")
+            .bind(sub.id)
+            .execute(pool)
+            .await?;
+    }
+
+    // 15. after_save :grade_change_audit
     let audit_grade_changed =
         grade_changed || score_changed || excused_changed || (wf_changed && sub.workflow_state == "graded");
     if audit_grade_changed {
@@ -2554,6 +2596,7 @@ pub async fn grade_student(
                 graded_anonymously_set: false,
                 post_manually: opts.post_manually,
                 discussion_checkpoints_enabled: opts.discussion_checkpoints_enabled,
+                suspend_delete_submission_drafts: false,
                 request_id: opts.request_id,
             },
             now,
@@ -2708,6 +2751,7 @@ pub async fn apply_status_and_sticker(
                 graded_anonymously_set: false,
                 post_manually: opts.post_manually,
                 discussion_checkpoints_enabled: opts.discussion_checkpoints_enabled,
+                suspend_delete_submission_drafts: false,
                 request_id: opts.request_id,
             },
             now,
@@ -2996,8 +3040,1046 @@ pub async fn is_course_instructor(
 }
 
 // ---------------------------------------------------------------------------
+// Target 2: `AbstractAssignment#submit_homework` & helpers
+// ---------------------------------------------------------------------------
+
+/// Port of `CanvasHttp.validate_url(value, allowed_schemes: %w[http https])`
+/// as used by `Submission`'s `validates_as_url :url`.
+pub fn validate_and_normalize_url(raw: &str) -> Result<String, ()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(());
+    }
+    if !trimmed.is_ascii() {
+        return Err(());
+    }
+    if trimmed.bytes().any(|b| {
+        b <= 0x20 || b >= 0x7f || matches!(b, b'"' | b'<' | b'>' | b'\\' | b'^' | b'`' | b'{' | b'|' | b'}')
+    }) {
+        return Err(());
+    }
+
+    let normalized = if let Some(idx) = trimmed.find("://") {
+        let scheme = &trimmed[..idx];
+        if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+            return Err(());
+        }
+        trimmed.to_string()
+    } else {
+        // Check for a `scheme:...` without `//` before any `/`, `?`, `#`.
+        let head_end = trimmed.find(['/', '?', '#']).unwrap_or(trimmed.len());
+        let head = &trimmed[..head_end];
+        if let Some(colon) = head.find(':') {
+            let before = &head[..colon];
+            let after = &head[colon + 1..];
+            // `host:port` is allowed (all-digit port); any other `scheme:...` is rejected
+            // (e.g., `javascript:...`, `mailto:...`, `ftp:...`).
+            let is_port = !before.is_empty()
+                && !after.is_empty()
+                && after.bytes().all(|b| b.is_ascii_digit());
+            if !is_port {
+                return Err(());
+            }
+        }
+        format!("http://{trimmed}")
+    };
+
+    let after_scheme = normalized
+        .split_once("://")
+        .map(|(_, r)| r)
+        .ok_or(())?;
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    // Strip optional userinfo@ and :port
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    let host = if host_port.starts_with('[') {
+        host_port.split(']').next().unwrap_or("").trim_start_matches('[')
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    if host.trim().is_empty() {
+        return Err(());
+    }
+    Ok(normalized)
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct AssignmentSubmitMeta {
+    pub annotatable_attachment_id: Option<i64>,
+    pub allowed_extensions: Option<String>,
+    pub turnitin_enabled: bool,
+    pub has_tool_lookup: bool,
+    pub has_asset_processors: bool,
+}
+
+pub async fn load_assignment_submit_meta(
+    pool: &PgPool,
+    assignment_id: i64,
+) -> Result<Option<AssignmentSubmitMeta>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT a.annotatable_attachment_id,
+                a.allowed_extensions,
+                COALESCE(a.turnitin_enabled, FALSE) AS turnitin_enabled,
+                EXISTS(
+                    SELECT 1 FROM public.assignment_configuration_tool_lookups l
+                    WHERE l.assignment_id = a.id
+                ) AS has_tool_lookup,
+                EXISTS(
+                    SELECT 1 FROM public.lti_asset_processors ap
+                    WHERE ap.assignment_id = a.id AND ap.workflow_state <> 'deleted'
+                ) AS has_asset_processors
+         FROM public.assignments a
+         WHERE a.id = $1",
+    )
+    .bind(assignment_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn lti_resource_link_exists(
+    pool: &PgPool,
+    course_id: i64,
+    lookup_uuid: &str,
+) -> Result<bool, sqlx::Error> {
+    // Reject non-UUID strings cleanly before binding to uuid column.
+    let valid_uuid = lookup_uuid.len() == 36
+        && lookup_uuid
+            .bytes()
+            .enumerate()
+            .all(|(i, b)| match i {
+                8 | 13 | 18 | 23 => b == b'-',
+                _ => b.is_ascii_hexdigit(),
+            });
+    if !valid_uuid {
+        return Ok(false);
+    }
+    sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM public.lti_resource_links
+            WHERE context_type = 'Course' AND context_id = $1 AND lookup_uuid = $2::uuid
+         )",
+    )
+    .bind(course_id)
+    .bind(lookup_uuid)
+    .fetch_one(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct SubmitAttachmentRow {
+    pub id: i64,
+    pub context_type: Option<String>,
+    pub context_id: Option<i64>,
+    pub content_type: Option<String>,
+    pub display_name: Option<String>,
+    pub filename: Option<String>,
+    pub size: Option<i64>,
+    pub md5: Option<String>,
+    pub namespace: Option<String>,
+    pub encoding: Option<String>,
+    pub media_entry_id: Option<String>,
+    pub root_account_id: Option<i64>,
+    pub user_id: Option<i64>,
+    pub folder_id: Option<i64>,
+    pub root_attachment_id: Option<i64>,
+    pub folder_submission_context_code: Option<String>,
+}
+
+/// Mirror `SubmissionsController#lookup_existing_attachments`:
+/// preserves requested order, matching active (`file_state = 'available'`) attachments
+/// belonging to `@submission_user` or `@group`.
+pub async fn lookup_submission_attachments(
+    pool: &PgPool,
+    user_id: i64,
+    group_id: Option<i64>,
+    ids: &[i64],
+) -> Result<Vec<SubmitAttachmentRow>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    let rows: Vec<SubmitAttachmentRow> = sqlx::query_as(
+        "SELECT a.id, a.context_type, a.context_id, a.content_type, a.display_name,
+                a.filename, a.size, a.md5, a.namespace, a.encoding, a.media_entry_id,
+                a.root_account_id, a.user_id, a.folder_id, a.root_attachment_id,
+                f.submission_context_code AS folder_submission_context_code
+         FROM public.attachments a
+         LEFT JOIN public.folders f ON f.id = a.folder_id
+         WHERE a.id = ANY($1)
+           AND a.file_state = 'available'
+           AND ((a.context_type = 'User' AND a.context_id = $2)
+                OR ($3::bigint IS NOT NULL AND a.context_type = 'Group' AND a.context_id = $3))",
+    )
+    .bind(ids)
+    .bind(user_id)
+    .bind(group_id)
+    .fetch_all(pool)
+    .await?;
+
+    let by_id: HashMap<i64, SubmitAttachmentRow> = rows.into_iter().map(|r| (r.id, r)).collect();
+    let mut out = Vec::with_capacity(ids.len());
+    let mut seen = HashSet::new();
+    for &id in ids {
+        if seen.insert(id) {
+            if let Some(row) = by_id.get(&id) {
+                out.push(row.clone());
+            }
+        }
+    }
+    Ok(out)
+}
+
+async fn attachment_used_in_submission_history(
+    pool: &PgPool,
+    course_id: i64,
+    att: &SubmitAttachmentRow,
+) -> Result<bool, sqlx::Error> {
+    let att_id_str = att.id.to_string();
+    let in_current: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM public.submissions
+            WHERE attachment_id = $1
+               OR $2 = ANY(string_to_array(COALESCE(attachment_ids, ''), ','))
+         )",
+    )
+    .bind(att.id)
+    .bind(&att_id_str)
+    .fetch_one(pool)
+    .await?;
+    if in_current {
+        return Ok(true);
+    }
+    let att_user_id = if att.context_type.as_deref() == Some("User") {
+        att.context_id
+    } else {
+        att.user_id
+    };
+    let Some(uid) = att_user_id else {
+        return Ok(false);
+    };
+    let versions: Vec<Option<String>> = sqlx::query_scalar(
+        "SELECT v.yaml
+         FROM public.versions v
+         INNER JOIN public.submissions s ON s.id = v.versionable_id
+         WHERE v.versionable_type = 'Submission'
+           AND s.course_id = $1 AND s.user_id = $2",
+    )
+    .bind(course_id)
+    .bind(uid)
+    .fetch_all(pool)
+    .await?;
+    for yaml_raw in versions.into_iter().flatten() {
+        if let Ok(Yaml::Hash(entries)) = yaml::decode(&yaml_raw) {
+            for (k, v) in entries {
+                let key = match k {
+                    Yaml::Str(s) | Yaml::Symbol(s) => s,
+                    _ => continue,
+                };
+                if key == "attachment_id" {
+                    if matches!(v, Yaml::Int(n) if n == att.id) {
+                        return Ok(true);
+                    }
+                } else if key == "attachment_ids" {
+                    if let Yaml::Str(s) = v {
+                        if s.split(',').any(|part| part.trim() == att_id_str) {
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+async fn get_or_create_submissions_folder(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+    root_account_id: i64,
+    course_id: i64,
+    course_name: &str,
+    now: NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    let root = crate::files_store::get_or_create_root_folder(
+        pool,
+        context_type,
+        context_id,
+        root_account_id,
+        now,
+    )
+    .await?;
+    let root_full = root
+        .full_name
+        .as_deref()
+        .unwrap_or(if context_type == "User" { "my files" } else { "group files" });
+
+    // 1. `<root>/Submissions` (`submission_context_code = 'root'`)
+    let subs_root_id: i64 = if let Some(id) = sqlx::query_scalar::<_, i64>(
+        "SELECT id FROM public.folders
+         WHERE context_type = $1 AND context_id = $2
+           AND parent_folder_id = $3 AND submission_context_code = 'root'
+           AND workflow_state <> 'deleted'
+         ORDER BY id ASC LIMIT 1",
+    )
+    .bind(context_type)
+    .bind(context_id)
+    .bind(root.id)
+    .fetch_optional(pool)
+    .await?
+    {
+        id
+    } else {
+        let pos = crate::files_store::next_folder_position(pool, root.id).await?;
+        let full_name = format!("{root_full}/Submissions");
+        sqlx::query_scalar(
+            "INSERT INTO public.folders
+                (name, full_name, context_type, context_id, parent_folder_id,
+                 submission_context_code, root_account_id, workflow_state, position, locked, created_at, updated_at)
+             VALUES ('Submissions', $1, $2, $3, $4, 'root', $5, 'visible', $6, FALSE, $7, $7)
+             RETURNING id",
+        )
+        .bind(&full_name)
+        .bind(context_type)
+        .bind(context_id)
+        .bind(root.id)
+        .bind(root_account_id)
+        .bind(pos)
+        .bind(now)
+        .fetch_one(pool)
+        .await?
+    };
+
+    if context_type != "User" {
+        return Ok(subs_root_id);
+    }
+
+    // 2. For User: `<root>/Submissions/<course.name>` (`submission_context_code = 'course_<id>'`)
+    let code = format!("course_{course_id}");
+    if let Some(id) = sqlx::query_scalar::<_, i64>(
+        "SELECT id FROM public.folders
+         WHERE context_type = 'User' AND context_id = $1
+           AND parent_folder_id = $2 AND submission_context_code = $3
+           AND workflow_state <> 'deleted'
+         ORDER BY id ASC LIMIT 1",
+    )
+    .bind(context_id)
+    .bind(subs_root_id)
+    .bind(&code)
+    .fetch_optional(pool)
+    .await?
+    {
+        return Ok(id);
+    }
+    let pos = crate::files_store::next_folder_position(pool, subs_root_id).await?;
+    let name = if course_name.is_empty() {
+        format!("Course {course_id}")
+    } else {
+        course_name.to_string()
+    };
+    let full_name = format!("{root_full}/Submissions/{name}");
+    sqlx::query_scalar(
+        "INSERT INTO public.folders
+            (name, full_name, context_type, context_id, parent_folder_id,
+             submission_context_code, root_account_id, workflow_state, position, locked, created_at, updated_at)
+         VALUES ($1, $2, 'User', $3, $4, $5, $6, 'visible', $7, FALSE, $8, $8)
+         RETURNING id",
+    )
+    .bind(&name)
+    .bind(&full_name)
+    .bind(context_id)
+    .bind(subs_root_id)
+    .bind(&code)
+    .bind(root_account_id)
+    .bind(pos)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
+
+async fn deduplicate_attachment_display_name(
+    pool: &PgPool,
+    folder_id: i64,
+    desired: &str,
+) -> Result<String, sqlx::Error> {
+    let existing: Vec<String> = sqlx::query_scalar(
+        "SELECT display_name FROM public.attachments
+         WHERE folder_id = $1 AND file_state <> 'deleted' AND display_name IS NOT NULL",
+    )
+    .bind(folder_id)
+    .fetch_all(pool)
+    .await?;
+    let existing_lower: HashSet<String> = existing.into_iter().map(|s| s.to_lowercase()).collect();
+    if !existing_lower.contains(&desired.to_lowercase()) {
+        return Ok(desired.to_string());
+    }
+    let (stem, ext) = match desired.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s, format!(".{e}")),
+        _ => (desired, String::new()),
+    };
+    for n in 1..10_000 {
+        let candidate = format!("{stem}-{n}{ext}");
+        if !existing_lower.contains(&candidate.to_lowercase()) {
+            return Ok(candidate);
+        }
+    }
+    Ok(format!("{stem}-{}{ext}", generate_uuid_v4()))
+}
+
+/// Port of `Attachment.copy_attachments_to_submissions_folder(course, attachments)`.
+pub async fn copy_attachments_to_submissions_folder(
+    pool: &PgPool,
+    course_id: i64,
+    course_name: &str,
+    fallback_root_account_id: i64,
+    attachments: &[SubmitAttachmentRow],
+    now: NaiveDateTime,
+) -> Result<Vec<i64>, sqlx::Error> {
+    let mut out = Vec::with_capacity(attachments.len());
+    for att in attachments {
+        let in_subs_folder = att
+            .folder_submission_context_code
+            .as_deref()
+            .is_some_and(|s| !s.is_empty());
+        if in_subs_folder && !attachment_used_in_submission_history(pool, course_id, att).await? {
+            out.push(att.id);
+            continue;
+        }
+        let Some(ctx_type) = att.context_type.as_deref() else {
+            out.push(att.id);
+            continue;
+        };
+        let Some(ctx_id) = att.context_id else {
+            out.push(att.id);
+            continue;
+        };
+        if ctx_type != "User" && ctx_type != "Group" {
+            out.push(att.id);
+            continue;
+        }
+        let target_folder_id = get_or_create_submissions_folder(
+            pool,
+            ctx_type,
+            ctx_id,
+            att.root_account_id.unwrap_or(fallback_root_account_id),
+            course_id,
+            course_name,
+            now,
+        )
+        .await?;
+        let base_name = att
+            .display_name
+            .as_deref()
+            .or(att.filename.as_deref())
+            .unwrap_or("file");
+        let display_name = deduplicate_attachment_display_name(pool, target_folder_id, base_name).await?;
+        let pos = crate::files_store::next_attachment_position(pool, target_folder_id).await?;
+        let root_att_id = att.root_attachment_id.or(Some(att.id));
+        let new_uuid = {
+            let b = random_bytes::<20>();
+            let mut s = String::with_capacity(40);
+            for byte in b {
+                s.push_str(&format!("{byte:02x}"));
+            }
+            s
+        };
+        let new_id: i64 = sqlx::query_scalar(
+            "INSERT INTO public.attachments
+                (context_type, context_id, content_type, display_name, filename, size, md5,
+                 namespace, encoding, media_entry_id, root_account_id, user_id, folder_id,
+                 root_attachment_id, uuid, position, file_state, workflow_state, locked,
+                 category, visibility_level, only_visible_to_overrides,
+                 modified_at, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
+                     'available', 'available', FALSE, 'uncategorized', 'inherit', FALSE,
+                     $17, $17, $17)
+             RETURNING id",
+        )
+        .bind(ctx_type)
+        .bind(ctx_id)
+        .bind(&att.content_type)
+        .bind(&display_name)
+        .bind(&att.filename)
+        .bind(att.size)
+        .bind(&att.md5)
+        .bind(&att.namespace)
+        .bind(&att.encoding)
+        .bind(&att.media_entry_id)
+        .bind(att.root_account_id)
+        .bind(att.user_id)
+        .bind(target_folder_id)
+        .bind(root_att_id)
+        .bind(&new_uuid)
+        .bind(pos)
+        .bind(now)
+        .fetch_one(pool)
+        .await?;
+        out.push(new_id);
+    }
+    Ok(out)
+}
+
+/// Port of `Lti::V1p1::Asset.opaque_identifier_for(student)` for a `User`.
+pub async fn opaque_user_lti_id(
+    pool: &PgPool,
+    user_id: i64,
+    encryption_key: &str,
+    now: NaiveDateTime,
+) -> Result<String, sqlx::Error> {
+    let existing: Option<Option<String>> =
+        sqlx::query_scalar("SELECT lti_context_id FROM public.users WHERE id = $1")
+            .bind(user_id)
+            .fetch_optional(pool)
+            .await?;
+    if let Some(Some(id)) = existing {
+        if !id.is_empty() {
+            return Ok(id);
+        }
+    }
+    let shard = crate::default_shard_id(pool).await?;
+    let global_id = if shard == 0 {
+        user_id
+    } else {
+        shard * 10_000_000_000_000 + user_id
+    };
+    let candidate = canvas_core::token::hashed(&format!("user_{global_id}"), encryption_key);
+    let updated = sqlx::query(
+        "UPDATE public.users SET lti_context_id = $2, updated_at = $3
+         WHERE id = $1 AND lti_context_id IS NULL",
+    )
+    .bind(user_id)
+    .bind(&candidate)
+    .bind(now)
+    .execute(pool)
+    .await;
+    match updated {
+        Ok(_) => {
+            let saved: Option<String> =
+                sqlx::query_scalar("SELECT lti_context_id FROM public.users WHERE id = $1")
+                    .bind(user_id)
+                    .fetch_optional(pool)
+                    .await?
+                    .flatten();
+            Ok(saved.unwrap_or(candidate))
+        }
+        Err(_) => {
+            let fallback = generate_uuid_v4();
+            let _ = sqlx::query(
+                "UPDATE public.users SET lti_context_id = $2, updated_at = $3
+                 WHERE id = $1 AND lti_context_id IS NULL",
+            )
+            .bind(user_id)
+            .bind(&fallback)
+            .bind(now)
+            .execute(pool)
+            .await;
+            Ok(fallback)
+        }
+    }
+}
+
+pub struct SubmitHomeworkOpts<'a> {
+    pub submission_type: Option<&'a str>,
+    pub body: Option<&'a str>,
+    pub url: Option<&'a str>,
+    pub attachment_ids: Vec<i64>,
+    pub media_comment_id: Option<&'a str>,
+    pub media_comment_type: Option<&'a str>,
+    pub submitted_at: Option<NaiveDateTime>,
+    pub comment: Option<&'a str>,
+    pub group_comment: bool,
+    pub eula_agreement_timestamp: Option<&'a str>,
+    pub resource_link_lookup_uuid: Option<&'a str>,
+    pub annotatable_attachment_id: Option<i64>,
+    pub effective_due_date: Option<NaiveDateTime>,
+    pub post_manually: bool,
+    pub discussion_checkpoints_enabled: bool,
+    pub encryption_key: &'a str,
+    pub request_id: &'a str,
+}
+
+pub struct SubmitHomeworkResult {
+    pub primary_sub_id: i64,
+    pub all_sub_ids: Vec<i64>,
+    pub primary_late: bool,
+    pub primary_cached_due_date: Option<NaiveDateTime>,
+}
+
+/// Port of `AbstractAssignment#submit_homework(original_student, opts)`.
+pub async fn submit_homework(
+    pool: &PgPool,
+    assignment_id: i64,
+    original_student_id: i64,
+    opts: &SubmitHomeworkOpts<'_>,
+    now: NaiveDateTime,
+) -> Result<SubmitHomeworkResult, GradeError> {
+    let Some(asg) = load_grading_assignment(pool, assignment_id).await? else {
+        return Err(GradeError::NotFound);
+    };
+    let Some(course) = load_grading_course(pool, asg.context_id).await? else {
+        return Err(GradeError::NotFound);
+    };
+    let Some(meta) = load_assignment_submit_meta(pool, assignment_id).await? else {
+        return Err(GradeError::NotFound);
+    };
+    if meta.turnitin_enabled || meta.has_tool_lookup || meta.has_asset_processors {
+        return Err(GradeError::Fallback("submit_homework turnitin/tool/asset_processor"));
+    }
+
+    if opts.submission_type == Some("student_annotation") {
+        let Some(req_att) = opts.annotatable_attachment_id else {
+            return Err(GradeError::Fallback("submit_homework missing annotatable_attachment_id"));
+        };
+        if meta.annotatable_attachment_id != Some(req_att) {
+            return Err(GradeError::Fallback("submit_homework annotatable_attachment_id mismatch"));
+        }
+    }
+
+    // Validate & normalize URL if provided (mirrors `validates_as_url :url`).
+    let normalized_url = match opts.url {
+        Some(raw) => match validate_and_normalize_url(raw) {
+            Ok(u) => Some(u),
+            Err(()) => {
+                return Err(GradeError::BadRequest("is not a valid URL".to_string()));
+            }
+        },
+        None => None,
+    };
+
+    let (group_id, students) =
+        group_students(pool, asg.context_id, asg.group_category_id, original_student_id).await?;
+    check_write_guards(pool, asg.id, &students, now).await?;
+
+    let gs = resolve_grading_standard_or_default(pool, &asg, &course, now).await?;
+    let late_policy = load_late_policy(pool, course.id).await?;
+
+    let submitted = match opts.submission_type {
+        Some("online_text_entry") => opts.body.is_some_and(|b| !b.trim().is_empty()),
+        Some("online_url") | Some("basic_lti_launch") => {
+            normalized_url.as_deref().is_some_and(|u| !u.trim().is_empty())
+        }
+        Some("online_upload") => !opts.attachment_ids.is_empty(),
+        _ => true,
+    };
+    let target_wf = if submitted { "submitted" } else { "unsubmitted" };
+    let homework_submitted_at = opts.submitted_at.unwrap_or(now);
+    let att_ids_csv = Some(
+        opts.attachment_ids
+            .iter()
+            .map(|id| id.to_string())
+            .collect::<Vec<_>>()
+            .join(","),
+    );
+    let clean_media_id = opts
+        .media_comment_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut lti_ids: HashMap<i64, String> = HashMap::with_capacity(students.len());
+    for &uid in &students {
+        let lid = opaque_user_lti_id(pool, uid, opts.encryption_key, now).await?;
+        lti_ids.insert(uid, lid);
+    }
+
+    let mut submissions = Vec::with_capacity(students.len());
+    for &uid in &students {
+        let s = find_or_create_submission_full(
+            pool,
+            asg.context_id,
+            asg.id,
+            uid,
+            asg.root_account_id,
+            now,
+        )
+        .await?;
+        submissions.push(s);
+    }
+    submissions.sort_by_key(|s| s.id);
+
+    let mut primary_sub: Option<SubmissionFullRow> = None;
+    let mut all_subs: Vec<SubmissionFullRow> = Vec::with_capacity(submissions.len());
+
+    for mut sub in submissions {
+        let before = sub.clone();
+        let is_primary = sub.user_id == original_student_id;
+
+        if sub.cached_due_date.is_none() && opts.effective_due_date.is_some() && is_primary {
+            // Seed cached_due_date if newly created without SubmissionLifecycleManager
+            sqlx::query("UPDATE public.submissions SET cached_due_date = $2 WHERE id = $1 AND cached_due_date IS NULL")
+                .bind(sub.id)
+                .bind(opts.effective_due_date)
+                .execute(pool)
+                .await?;
+            sub.cached_due_date = opts.effective_due_date;
+        }
+
+        if opts.submission_type.is_some() {
+            sub.body = None;
+            sub.url = None;
+            sub.submission_type = None;
+            sub.media_comment_id = None;
+            sub.media_comment_type = None;
+            sub.submitted_at = None;
+            sub.attachment_ids = None;
+            sub.attachment_id = None;
+            sub.late_policy_status = None;
+            sub.seconds_late_override = None;
+            sub.proxy_submitter_id = None;
+        }
+
+        sub.grade_matches_current_submission = Some(sub.score.is_none());
+        sub.submission_type = opts.submission_type.map(str::to_string);
+        sub.body = opts.body.map(str::to_string);
+        sub.url = normalized_url.clone();
+        sub.attachment_id = None;
+        sub.attachment_ids = att_ids_csv.clone();
+        sub.media_comment_id = clean_media_id.map(str::to_string);
+        sub.media_comment_type = opts.media_comment_type.map(str::to_string);
+        sub.processed = Some(false);
+        sub.workflow_state = target_wf.to_string();
+        sub.group_id = group_id;
+        sub.submitted_at = Some(homework_submitted_at);
+        sub.lti_user_id = lti_ids.get(&sub.user_id).cloned();
+        sub.resource_link_lookup_uuid = opts.resource_link_lookup_uuid.map(str::to_string);
+        if group_id.is_some() {
+            sub.real_submitter_id = Some(original_student_id);
+        }
+
+        if let Some(eula) = opts.eula_agreement_timestamp.filter(|s| !s.is_empty()) {
+            let mut map = match sub
+                .turnitin_data
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .and_then(|s| yaml::decode(s).ok())
+            {
+                Some(Yaml::Hash(entries)) => entries,
+                _ => vec![],
+            };
+            map.retain(|(k, _)| {
+                !matches!(k, Yaml::Symbol(s) | Yaml::Str(s) if s == "eula_agreement_timestamp")
+            });
+            map.push((
+                Yaml::Symbol("eula_agreement_timestamp".into()),
+                Yaml::Str(eula.to_string()),
+            ));
+            sub.turnitin_data = Some(yaml::encode(&Yaml::Hash(map)));
+        }
+
+        // `infer_values` media_object lookup
+        let mut found_media = false;
+        if let Some(mid) = clean_media_id {
+            if let Some(mo) = crate::inbox_store::find_media_object_by_media_id(pool, mid).await? {
+                found_media = true;
+                sub.media_object_id = Some(mo.id);
+                if opts.submission_type == Some("media_recording") && mo.attachment_id.is_some() {
+                    sub.attachment_id = mo.attachment_id;
+                }
+            } else {
+                sub.media_object_id = None;
+            }
+        }
+
+        let save_opts = SaveOpts {
+            regraded: false,
+            audit_grade_changes: false,
+            explicit_versioning: opts.submission_type != Some("discussion_topic"),
+            graded_anonymously_set: false,
+            post_manually: opts.post_manually,
+            discussion_checkpoints_enabled: opts.discussion_checkpoints_enabled,
+            suspend_delete_submission_drafts: group_id.is_some(),
+            request_id: opts.request_id,
+        };
+        save_submission_with_callbacks(
+            pool,
+            &course,
+            &asg,
+            &gs,
+            late_policy.as_ref(),
+            &before,
+            &mut sub,
+            &save_opts,
+            now,
+        )
+        .await?;
+
+        // `after_save :check_for_media_object`
+        if let Some(mid) = clean_media_id {
+            if !found_media && before.media_comment_id.as_deref() != Some(mid) {
+                let mtype = opts.media_comment_type.unwrap_or("video");
+                let _ = crate::inbox_store::create_media_object_for_user(
+                    pool,
+                    mid,
+                    mtype,
+                    sub.user_id,
+                    asg.root_account_id,
+                    now,
+                )
+                .await?;
+            }
+        }
+
+        // Ensure `attachment_associations` rows exist for `opts.attachment_ids` and `sub.attachment_id`
+        // (mirrors `Submission#after_save` attachment association tracking).
+        let mut assoc_att_ids: Vec<i64> = opts.attachment_ids.to_vec();
+        if let Some(aid) = sub.attachment_id {
+            if !assoc_att_ids.contains(&aid) {
+                assoc_att_ids.push(aid);
+            }
+        }
+        for aid in assoc_att_ids {
+            let exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                     SELECT 1 FROM public.attachment_associations
+                     WHERE context_type = 'Submission' AND context_id = $1
+                       AND attachment_id = $2 AND context_concern IS NULL
+                 )",
+            )
+            .bind(sub.id)
+            .bind(aid)
+            .fetch_one(pool)
+            .await?;
+            if !exists {
+                sqlx::query(
+                    "INSERT INTO public.attachment_associations
+                        (context_type, context_id, attachment_id, user_id, context_concern,
+                         root_account_id, created_at, updated_at)
+                     VALUES ('Submission', $1, $2, NULL, NULL, $3, $4, $4)",
+                )
+                .bind(sub.id)
+                .bind(aid)
+                .bind(sub.root_account_id)
+                .bind(now)
+                .execute(pool)
+                .await?;
+            }
+        }
+
+        // `student_annotation` draft annotation_context -> stamp submission_attempt
+        if opts.submission_type == Some("student_annotation") && group_id.is_none() {
+            if let Some(ann_att_id) = meta.annotatable_attachment_id {
+                let draft_ctx_id: Option<i64> = sqlx::query_scalar(
+                    "SELECT id FROM public.canvadocs_annotation_contexts
+                     WHERE submission_id = $1 AND attachment_id = $2 AND submission_attempt IS NULL
+                     ORDER BY id ASC LIMIT 1",
+                )
+                .bind(sub.id)
+                .bind(ann_att_id)
+                .fetch_optional(pool)
+                .await?;
+                let ctx_id = match draft_ctx_id {
+                    Some(id) => id,
+                    None => {
+                        sqlx::query_scalar(
+                            "INSERT INTO public.canvadocs_annotation_contexts
+                                (attachment_id, submission_id, root_account_id, launch_id,
+                                 submission_attempt, created_at, updated_at)
+                             VALUES ($1, $2, $3, $4, NULL, $5, $5)
+                             RETURNING id",
+                        )
+                        .bind(ann_att_id)
+                        .bind(sub.id)
+                        .bind(asg.root_account_id)
+                        .bind(generate_uuid_v4())
+                        .bind(now)
+                        .fetch_one(pool)
+                        .await?
+                    }
+                };
+                sqlx::query(
+                    "UPDATE public.canvadocs_annotation_contexts
+                     SET submission_attempt = $2, updated_at = $3
+                     WHERE id = $1",
+                )
+                .bind(ctx_id)
+                .bind(sub.attempt)
+                .bind(now)
+                .execute(pool)
+                .await?;
+            }
+        }
+
+        if is_primary {
+            primary_sub = Some(sub.clone());
+        }
+        all_subs.push(sub);
+    }
+
+    let primary = primary_sub.or_else(|| all_subs.first().cloned()).ok_or(GradeError::NotFound)?;
+
+    // `AttachmentAssociation.copy_associations(primary_homework, homeworks.excluding(primary_homework))`
+    if all_subs.len() > 1 {
+        let other_ids: Vec<i64> = all_subs
+            .iter()
+            .filter(|s| s.id != primary.id)
+            .map(|s| s.id)
+            .collect();
+        sqlx::query(
+            "DELETE FROM public.attachment_associations
+             WHERE context_type = 'Submission' AND context_id = ANY($1) AND context_concern IS NULL",
+        )
+        .bind(&other_ids)
+        .execute(pool)
+        .await?;
+
+        let source_assocs: Vec<(Option<i64>, Option<i64>)> = sqlx::query_as(
+            "SELECT attachment_id, user_id FROM public.attachment_associations
+             WHERE context_type = 'Submission' AND context_id = $1 AND context_concern IS NULL",
+        )
+        .bind(primary.id)
+        .fetch_all(pool)
+        .await?;
+        for (att_id, uid) in source_assocs {
+            for s in all_subs.iter().filter(|s| s.id != primary.id) {
+                sqlx::query(
+                    "INSERT INTO public.attachment_associations
+                        (context_type, context_id, attachment_id, user_id, context_concern,
+                         root_account_id, created_at, updated_at)
+                     VALUES ('Submission', $1, $2, $3, NULL, $4, $5, $5)",
+                )
+                .bind(s.id)
+                .bind(att_id)
+                .bind(uid)
+                .bind(s.root_account_id)
+                .bind(now)
+                .execute(pool)
+                .await?;
+            }
+        }
+    }
+
+    // Optional initial comment (`homework.add_comment`)
+    if let Some(raw_comment) = opts.comment {
+        let trimmed_comment = raw_comment.trim();
+        if !trimmed_comment.is_empty() {
+            let author_name = sdb::find_active_user_short_name(pool, original_student_id).await?;
+            let group_comment_id = if opts.group_comment && group_id.is_some() {
+                Some(generate_uuid_v4())
+            } else {
+                None
+            };
+            for s in &all_subs {
+                if !opts.group_comment && s.id != primary.id {
+                    continue;
+                }
+                let cid = sdb::insert_submission_comment(
+                    pool,
+                    s.id,
+                    asg.context_id,
+                    asg.root_account_id,
+                    original_student_id,
+                    author_name.as_deref(),
+                    trimmed_comment,
+                    false,
+                    asg.anonymous_peer_reviews,
+                    now,
+                )
+                .await?;
+                if let Some(ref gcid) = group_comment_id {
+                    set_submission_comment_group_id(pool, cid, gcid).await?;
+                }
+                if s.attempt.is_some() {
+                    sdb::set_submission_comment_attempt(pool, cid, s.attempt).await?;
+                }
+                sdb::refresh_submission_comments_count(pool, s.id).await?;
+                if original_student_id != s.user_id {
+                    let content_posted = if opts.post_manually {
+                        s.posted_at.is_some()
+                    } else {
+                        true
+                    };
+                    sdb::participate_submission(
+                        pool,
+                        s.id,
+                        asg.context_id,
+                        s.user_id,
+                        asg.root_account_id,
+                        "comment",
+                        "unread",
+                        content_posted,
+                        now,
+                    )
+                    .await?;
+                }
+            }
+        }
+    }
+
+    // `touch_context`
+    sqlx::query("UPDATE public.courses SET updated_at = $2 WHERE id = $1")
+        .bind(course.id)
+        .bind(now)
+        .execute(pool)
+        .await?;
+
+    let primary_late = primary.late(now, None);
+    let primary_cached_due_date = primary.cached_due_date;
+    let all_sub_ids = all_subs.into_iter().map(|s| s.id).collect();
+    Ok(SubmitHomeworkResult {
+        primary_sub_id: primary.id,
+        all_sub_ids,
+        primary_late,
+        primary_cached_due_date,
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Unit tests
 // ---------------------------------------------------------------------------
+
+/// Update optional `attachment_ids`, `media_comment_id`, `media_comment_type`,
+/// and `provisional_grade_id` on an inserted `submission_comments` row.
+pub async fn update_submission_comment_extras(
+    pool: &PgPool,
+    comment_id: i64,
+    attachment_ids: Option<&str>,
+    media_comment_id: Option<&str>,
+    media_comment_type: Option<&str>,
+    provisional_grade_id: Option<i64>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.submission_comments
+         SET attachment_ids = COALESCE($2, attachment_ids),
+             media_comment_id = COALESCE($3, media_comment_id),
+             media_comment_type = COALESCE($4, media_comment_type),
+             provisional_grade_id = COALESCE($5, provisional_grade_id)
+         WHERE id = $1",
+    )
+    .bind(comment_id)
+    .bind(attachment_ids)
+    .bind(media_comment_id)
+    .bind(media_comment_type)
+    .bind(provisional_grade_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Checks `Attachment#set_policy :attach_to_submission_comment` (`context_type == 'Assignment' && user_id == viewer`)
+/// for all existing attachments matching `ids`, returning `(all_attachable, found_ids)`.
+pub async fn check_comment_file_ids_attachable(
+    pool: &PgPool,
+    ids: &[i64],
+    viewer_id: i64,
+) -> Result<(bool, Vec<i64>), sqlx::Error> {
+    if ids.is_empty() {
+        return Ok((true, vec![]));
+    }
+    let rows: Vec<(i64, Option<String>, Option<i64>)> = sqlx::query_as(
+        "SELECT id, context_type, user_id
+         FROM public.attachments
+         WHERE id = ANY($1)
+         ORDER BY id ASC",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await?;
+    let all_ok = rows
+        .iter()
+        .all(|(_, ct, uid)| ct.as_deref() == Some("Assignment") && *uid == Some(viewer_id));
+    let found_ids = rows.into_iter().map(|(id, _, _)| id).collect();
+    Ok((all_ok, found_ids))
+}
 
 /// `Progress#reset!` sets `completion = 0.0` (whereas `canvas_jobs::progress::create` leaves it NULL).
 pub async fn set_progress_completion(
@@ -3171,5 +4253,25 @@ mod tests {
         let (g, s) = compute_grade_and_score(Some(""), None, Some(10.0), "points", &gs, false);
         assert!(g.is_none());
         assert!(s.is_none());
+    }
+
+    #[test]
+    fn test_validate_and_normalize_url() {
+        assert_eq!(
+            validate_and_normalize_url("www.example.com/a/b?q=1").unwrap(),
+            "http://www.example.com/a/b?q=1"
+        );
+        assert_eq!(
+            validate_and_normalize_url("https://example.com/path").unwrap(),
+            "https://example.com/path"
+        );
+        assert_eq!(
+            validate_and_normalize_url("  example.com:8080/x ").unwrap(),
+            "http://example.com:8080/x"
+        );
+        assert!(validate_and_normalize_url("ftp://example.com/file").is_err());
+        assert!(validate_and_normalize_url("javascript:alert(1)").is_err());
+        assert!(validate_and_normalize_url("").is_err());
+        assert!(validate_and_normalize_url("http://").is_err());
     }
 }

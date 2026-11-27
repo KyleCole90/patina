@@ -116,6 +116,28 @@ pub(super) async fn web_comment_destroy(
     api::serve_json(app, req, move |call| web_comment_destroy_action(call, id, lang)).await
 }
 
+/// `POST /submission_comments/:id` with Rack::MethodOverride `_method=delete|patch|put`.
+pub(super) async fn web_comment_post_override(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| async move {
+        match call
+            .params
+            .get("_method")
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("delete") => web_comment_destroy_action(call, id, lang).await,
+            Some("patch") | Some("put") => web_comment_update_action(call, id, lang).await,
+            _ => Err(Fallback("POST /submission_comments/:id without _method")),
+        }
+    })
+    .await
+}
+
 pub(super) async fn course_bulk_update(
     State(app): State<AppState>,
     Path(course_id): Path<String>,
@@ -1698,6 +1720,44 @@ async fn comment_api_destroy_action(
 // 4. `submission_comments#update` & `#destroy` (`PATCH/DELETE /submission_comments/:id`)
 // ---------------------------------------------------------------------------
 
+fn submission_comment_as_json(
+    c: &sdb::SubmissionCommentRow,
+    avatars_on: bool,
+    ek: &str,
+) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("id".into(), c.id.into());
+    obj.insert("comment".into(), c.comment.clone().into());
+    obj.insert("submission_id".into(), c.submission_id.into());
+    obj.insert("author_id".into(), c.author_id.into());
+    obj.insert("author_name".into(), c.author_name.clone().into());
+    obj.insert("group_comment_id".into(), c.group_comment_id.clone().into());
+    obj.insert("created_at".into(), canvas_serializers::time(c.created_at));
+    obj.insert("updated_at".into(), canvas_serializers::time(c.updated_at));
+    obj.insert("attachment_ids".into(), c.attachment_ids.clone().into());
+    obj.insert("assessment_request_id".into(), c.assessment_request_id.into());
+    obj.insert("media_comment_id".into(), c.media_comment_id.clone().into());
+    obj.insert("media_comment_type".into(), c.media_comment_type.clone().into());
+    obj.insert("context_id".into(), c.context_id.into());
+    obj.insert("context_type".into(), c.context_type.clone().into());
+    obj.insert("cached_attachments".into(), json!([]));
+    obj.insert("anonymous".into(), c.anonymous.into());
+    obj.insert("teacher_only_comment".into(), c.teacher_only_comment.into());
+    obj.insert("hidden".into(), c.hidden.into());
+    obj.insert("provisional_grade_id".into(), c.provisional_grade_id.into());
+    obj.insert("draft".into(), c.draft.into());
+    obj.insert("edited_at".into(), canvas_serializers::time(c.edited_at));
+    obj.insert("attempt".into(), c.attempt.into());
+    obj.insert("root_account_id".into(), c.root_account_id.into());
+    obj.insert("workflow_state".into(), c.workflow_state.clone().into());
+    if avatars_on {
+        let avatar_path =
+            canvas_serializers::submissions_ext::comment_avatar_path(ek, c.author_id);
+        obj.insert("avatar_path".into(), Value::String(avatar_path));
+    }
+    json!({ "submission_comment": Value::Object(obj) })
+}
+
 async fn web_comment_update_action(
     call: Call,
     raw_id: String,
@@ -1707,12 +1767,141 @@ async fn web_comment_update_action(
     if call.ctx.login.is_none() {
         return Err(Fallback("submission_comments#update web unauthenticated"));
     }
-    let Some(_cid) = parse_local_id(&raw_id)? else {
+    let Some(cid) = parse_local_id(&raw_id)? else {
         return Ok(call.error(ApiError::NotFound));
     };
-    // `SubmissionCommentsController#update` can transition `draft: true -> false`
-    // (which broadcasts notifications, posts submission, updates group comments).
-    Err(Fallback("submission_comments#update draft/notification callbacks"))
+
+    let viewer = call.ctx.login.as_ref().unwrap().user.id;
+    let pool = call.ctx.app.db.default_pool();
+    let domain_root = call.ctx.domain_root_account.id;
+    let now = call.ctx.clock.now_naive();
+
+    let Some(comment) = sdb::submission_comment_by_id(pool, cid).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let Some(sub_id) = comment.submission_id else {
+        return Err(Fallback("submission_comment missing submission_id"));
+    };
+
+    let need = AssignmentNeed {
+        submissions: vec![sub_id],
+        users: comment.author_id.into_iter().collect(),
+        viewer: Some(viewer),
+        ..AssignmentNeed::default()
+    };
+    let rows = AssignmentRows::load(pool, &need, domain_root, now).await?;
+    let sub = &rows.submissions[&sub_id];
+    let asg = &rows.assignments[&sub.assignment_id];
+    let course_id = asg.context_id;
+    let root_account_id = comment.root_account_id.unwrap_or(asg.root_account_id);
+
+    let (gs, cw) = rows.policy_scopes(Some(viewer), domain_root);
+    let mut perm = SubPerm::load(&call, &gs, &cw, None).await?;
+    let ek = sub_encryption_key(&call)?.to_string();
+    let jk = sub_jwt_key()?;
+    let (can_update, post_manually, author_is_acct_admin) = perm
+        .ask(|p| {
+            let c = &p.facts.courses[&CourseId(course_id)];
+            let me = Some(UserId(viewer));
+            let is_author = comment.author_id == Some(viewer);
+            let ok = (is_author && comment.draft) || (is_author && p.grants(c, me, "manage_grades"));
+            let v = view(&call, p, &rows.base);
+            let av = AssignmentView {
+                view: &v,
+                rows: &rows,
+                encryption_key: &ek,
+                jwt_key: jk,
+            };
+            let pm = assignment_post_manually(&av, asg);
+            let acct_adm = comment.author_id.is_some_and(|aid| {
+                crate::routes::speedgrader::common::course_account_membership_allows(
+                    p,
+                    c,
+                    UserId(aid),
+                    None,
+                )
+            });
+            (ok, pm, acct_adm)
+        })
+        .await?;
+    if !can_update {
+        return Ok(unauthorized(&call));
+    }
+
+    let Some(Param::Hash(sc_map)) = call.params.value("submission_comment") else {
+        return Err(Fallback("submission_comments#update missing submission_comment param"));
+    };
+    let new_text = sc_map.get("comment").and_then(Param::text);
+    let new_draft: Option<bool> = match sc_map.get("draft") {
+        None => None,
+        Some(Param::Bool(b)) => Some(*b),
+        Some(Param::Null) => Some(false),
+        Some(other) => Some(value_to_boolean(other.text())),
+    };
+    let effective_draft = new_draft.unwrap_or(comment.draft);
+    let publishing_draft = comment.draft && !effective_draft;
+
+    if comment.group_comment_id.is_some()
+        || (!effective_draft && (asg.moderated_grading || asg.anonymous_grading.unwrap_or(false)))
+        || new_text.is_some_and(|t| t.contains('<') || t.len() > 16_384)
+        || comment
+            .cached_attachments
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty() && s.trim() != "--- []")
+        || (publishing_draft && sdb::any_notifications_exist(pool).await?)
+    {
+        return Err(Fallback("submission_comments#update draft/notification callbacks"));
+    }
+
+    let text_changed = new_text.is_some_and(|txt| comment.comment.as_deref() != Some(txt));
+    let draft_changed = new_draft.is_some_and(|d| d != comment.draft);
+    let mut updated = comment.clone();
+    if text_changed || draft_changed {
+        let set_edited =
+            text_changed && comment.comment.as_deref().is_some_and(|s| !s.is_empty());
+        sdb::update_submission_comment(pool, cid, new_text, new_draft, set_edited, now).await?;
+        if let Some(txt) = new_text {
+            updated.comment = Some(txt.to_string());
+        }
+        if let Some(d) = new_draft {
+            updated.draft = d;
+        }
+        if set_edited {
+            updated.edited_at = Some(now);
+        }
+        updated.updated_at = Some(now);
+    }
+
+    if publishing_draft {
+        if !updated.hidden.unwrap_or(false) && updated.provisional_grade_id.is_none() {
+            sdb::refresh_submission_comments_count(pool, sub_id).await?;
+        }
+        if sub.posted_at.is_none() && !post_manually {
+            if let Some(aid) = updated.author_id {
+                let is_instructor = author_is_acct_admin
+                    || canvas_db::submissions_grading::is_course_instructor(pool, course_id, aid)
+                        .await?;
+                if is_instructor {
+                    canvas_db::submissions_grading::post_submission_for_comment(
+                        pool, asg.id, course_id, sub_id, now,
+                    )
+                    .await
+                    .map_err(|_| Fallback("submission_comments#update post submission error"))?;
+                }
+            }
+        }
+    }
+
+    let avatars_on = rows
+        .base
+        .accounts
+        .get(&root_account_id)
+        .map_or(true, |a| {
+            canvas_serializers::submissions_ext::avatars_service_enabled(
+                a.row.allowed_services.as_deref(),
+            )
+        });
+    Ok(call.json(submission_comment_as_json(&updated, avatars_on, &ek)))
 }
 
 async fn web_comment_destroy_action(
@@ -1724,10 +1913,102 @@ async fn web_comment_destroy_action(
     if call.ctx.login.is_none() {
         return Err(Fallback("submission_comments#destroy web unauthenticated"));
     }
-    let Some(_cid) = parse_local_id(&raw_id)? else {
+    let Some(cid) = parse_local_id(&raw_id)? else {
         return Ok(call.error(ApiError::NotFound));
     };
-    // `SubmissionCommentsController#destroy` uses ActiveModel::Serializers root-wrapped JSON
-    // (`{ "submission_comment": ... }`) + group/audit callbacks.
-    Err(Fallback("submission_comments#destroy web json response"))
+
+    let viewer = call.ctx.login.as_ref().unwrap().user.id;
+    let pool = call.ctx.app.db.default_pool();
+    let domain_root = call.ctx.domain_root_account.id;
+    let now = call.ctx.clock.now_naive();
+
+    let Some(comment) = sdb::submission_comment_by_id(pool, cid).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let Some(sub_id) = comment.submission_id else {
+        return Err(Fallback("submission_comment missing submission_id"));
+    };
+
+    let need = AssignmentNeed {
+        submissions: vec![sub_id],
+        users: comment.author_id.into_iter().collect(),
+        viewer: Some(viewer),
+        ..AssignmentNeed::default()
+    };
+    let rows = AssignmentRows::load(pool, &need, domain_root, now).await?;
+    let sub = &rows.submissions[&sub_id];
+    let asg = &rows.assignments[&sub.assignment_id];
+    let course_id = asg.context_id;
+    let root_account_id = comment.root_account_id.unwrap_or(asg.root_account_id);
+
+    let (gs, cw) = rows.policy_scopes(Some(viewer), domain_root);
+    let mut perm = SubPerm::load(&call, &gs, &cw, None).await?;
+    let ek = sub_encryption_key(&call)?.to_string();
+    let jk = sub_jwt_key()?;
+    let (can_delete, post_manually) = perm
+        .ask(|p| {
+            let c = &p.facts.courses[&CourseId(course_id)];
+            let me = Some(UserId(viewer));
+            let is_author = comment.author_id == Some(viewer);
+            let ok = (is_author && comment.draft) || p.grants(c, me, "manage_grades");
+            let v = view(&call, p, &rows.base);
+            let av = AssignmentView {
+                view: &v,
+                rows: &rows,
+                encryption_key: &ek,
+                jwt_key: jk,
+            };
+            (ok, assignment_post_manually(&av, asg))
+        })
+        .await?;
+    if !can_delete {
+        return Ok(unauthorized(&call));
+    }
+
+    if comment.group_comment_id.is_some()
+        || (!comment.draft && (asg.moderated_grading || asg.anonymous_grading.unwrap_or(false)))
+        || comment
+            .cached_attachments
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty() && s.trim() != "--- []")
+    {
+        return Err(Fallback("submission_comments#destroy web json response"));
+    }
+
+    let avatars_on = rows
+        .base
+        .accounts
+        .get(&root_account_id)
+        .map_or(true, |a| {
+            canvas_serializers::submissions_ext::avatars_service_enabled(
+                a.row.allowed_services.as_deref(),
+            )
+        });
+    let resp_json = submission_comment_as_json(&comment, avatars_on, &ek);
+
+    sdb::delete_submission_comment(
+        pool,
+        cid,
+        comment.submission_id,
+        comment.hidden.unwrap_or(false),
+        comment.provisional_grade_id,
+    )
+    .await?;
+
+    let has_unread = sdb::submission_has_unread_comments(pool, sub_id, sub.user_id).await?;
+    let content_posted = if post_manually { sub.posted_at.is_some() } else { true };
+    sdb::participate_submission(
+        pool,
+        sub_id,
+        course_id,
+        sub.user_id,
+        root_account_id,
+        "comment",
+        if has_unread { "unread" } else { "read" },
+        content_posted,
+        now,
+    )
+    .await?;
+
+    Ok(call.json(resp_json))
 }

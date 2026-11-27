@@ -167,7 +167,15 @@ pub fn routes() -> Router<AppState> {
             ported(get(reads::course_show).put(updates::course_api_update)),
         )
         .route(
+            "/api/v1/courses/{course_id}/assignments/{assignment_id}/submissions/{user_id}/",
+            ported(get(reads::course_show).put(updates::course_api_update)),
+        )
+        .route(
             "/api/v1/sections/{id}/assignments/{assignment_id}/submissions/{user_id}",
+            ported(get(reads::section_show).put(updates::section_api_update)),
+        )
+        .route(
+            "/api/v1/sections/{id}/assignments/{assignment_id}/submissions/{user_id}/",
             ported(get(reads::section_show).put(updates::section_api_update)),
         )
         // --- submissions_api: anonymous show & update ---
@@ -372,7 +380,9 @@ pub fn routes() -> Router<AppState> {
             "/submission_comments/{id}",
             ported(
                 patch(files_and_comments::web_comment_update)
-                    .delete(files_and_comments::web_comment_destroy),
+                    .put(files_and_comments::web_comment_update)
+                    .delete(files_and_comments::web_comment_destroy)
+                    .post(files_and_comments::web_comment_post_override),
             ),
         )
         // --- web submissions actions (index, create, preview show, update, redo, turnitin resubmit) ---
