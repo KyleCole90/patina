@@ -369,6 +369,10 @@ pub fn routes() -> Router<AppState> {
             ported(get(extra_pages::quizzes_statistics_page)),
         )
         .route(
+            "/courses/{course_id}/quizzes/{id}/moderate",
+            ported(get(extra_pages::quizzes_moderate)),
+        )
+        .route(
             "/courses/{course_id}/quizzes/{id}/take",
             ported(get(take_page::quizzes_take_get).post(take_page::quizzes_take_post)),
         )
@@ -420,7 +424,8 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/courses/{course_id}/question_banks/{question_bank_id}",
             ported(
-                put(question_banks::course_bank_put)
+                get(question_banks::course_bank_show)
+                    .put(question_banks::course_bank_put)
                     .delete(question_banks::course_bank_delete)
                     .post(question_banks::course_bank_post_item),
             ),
@@ -428,7 +433,8 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/accounts/{account_id}/question_banks/{question_bank_id}",
             ported(
-                put(question_banks::account_bank_put)
+                get(question_banks::account_bank_show)
+                    .put(question_banks::account_bank_put)
                     .delete(question_banks::account_bank_delete)
                     .post(question_banks::account_bank_post_item),
             ),

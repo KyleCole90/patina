@@ -598,12 +598,14 @@ async fn quizzes_take_get_inner(
         return Err(Fallback("quizzes#take module item"));
     }
 
-    let Some(sub) = qdb::find_quiz_submission_for_user(pool, quiz.id, me, false).await? else {
-        return Err(Fallback("quizzes#take no submission"));
+    let sub = match qdb::find_quiz_submission_for_user(pool, quiz.id, me, false).await? {
+        Some(s) if s.is_untaken() => s,
+        _ if req_question_id.is_none() => {
+            return super::show_page::quizzes_show_inner(req, raw_course, raw_quiz).await;
+        }
+        None => return Err(Fallback("quizzes#take no submission")),
+        Some(_) => return Err(Fallback("quizzes#take submission not untaken")),
     };
-    if !sub.is_untaken() {
-        return Err(Fallback("quizzes#take submission not untaken"));
-    }
 
     let now = req.ctx.clock.now_naive();
     let in_paced = qdb::course_enable_paces(pool, course_id).await?;

@@ -454,7 +454,7 @@ pub async fn quizzes_show(
     page::serve(app, req, move |req| quizzes_show_inner(req, course, id)).await
 }
 
-async fn quizzes_show_inner(
+pub(super) async fn quizzes_show_inner(
     req: Req,
     raw_course: String,
     raw_quiz: String,
@@ -480,7 +480,7 @@ async fn quizzes_show_inner(
     }
 
     let shell = Shell::load(&req).await?;
-    let ctx = CourseShell::load_any_root(&req, &shell, course_id, SHOW_RIGHTS).await?;
+    let ctx = CourseShell::load(&req, &shell, course_id, SHOW_RIGHTS).await?;
 
     let pool = req.ctx.app.db.default_pool();
     let course_env = penv::course_env(pool, course_id)
@@ -613,9 +613,8 @@ async fn quizzes_show_inner(
     }
 
     // Check file upload download partial for graders/reviewers.
-    if rights.review_grades && qdb::quiz_has_file_upload_question(pool, quiz.id).await? {
-        return Err(Fallback("quizzes#show file_upload_question"));
-    }
+    let has_file_upload_download =
+        rights.review_grades && qdb::quiz_has_file_upload_question(pool, quiz.id).await?;
 
     // Resolve overridden dates for student & override list table for teacher.
     let active_sections_count = qdb::course_active_section_count(pool, course_id).await?;
@@ -658,13 +657,15 @@ async fn quizzes_show_inner(
             (quiz.due_at, quiz.unlock_at, quiz.lock_at, false)
         };
 
-    // Course conclusion check for students.
-    let course_concluded = course_row.workflow_state == "completed"
-        || course_env.conclude_at.is_some_and(|c| c <= now && course_env.restrict_enrollments_to_course_dates.unwrap_or(false))
-        || course_env.term_end_at.is_some_and(|c| c <= now);
-    if course_concluded && !rights.update {
-        return Err(Fallback("quizzes#show concluded course student"));
-    }
+    // Course conclusion check (`Course#soft_concluded?`).
+    let course_soft_concluded = course_row.workflow_state == "completed"
+        || if course_env.conclude_at.is_some()
+            && course_env.restrict_enrollments_to_course_dates.unwrap_or(false)
+        {
+            course_env.conclude_at.is_some_and(|c| c < now)
+        } else {
+            course_env.term_end_at.is_some_and(|c| c < now)
+        };
 
     let in_paced = qdb::course_enable_paces(pool, course_id).await?;
     let lock_info = eval_quiz_lock(
@@ -1020,6 +1021,9 @@ async fn quizzes_show_inner(
     let mut completed_results_html: Option<String> = None;
     let mut completed_right_side_html: Option<String> = None;
     let mut js_bundles = vec!["quiz_show"];
+    if has_file_upload_download {
+        js_bundles.push("submission_download");
+    }
     let mut lock_results_sub_id: Option<i64> = None;
     if let Some(ref sub) = submission {
         if sub.is_completed() {
@@ -1094,6 +1098,7 @@ async fn quizzes_show_inner(
             &rights,
             submitted_student_count,
             can_view_speed_grader,
+            has_file_upload_download,
         );
         if let Some(sub_rs) = completed_right_side_html {
             rs.push_str(&sub_rs);
@@ -1139,6 +1144,7 @@ async fn quizzes_show_inner(
         submission: submission.as_ref(),
         completed_results_html: completed_results_html.as_deref(),
         can_take,
+        course_soft_concluded,
         excused,
         locked,
         lock_info: lock_info.as_ref(),
@@ -1192,6 +1198,7 @@ fn render_show_right_side(
     rights: &super::common::QuizRights,
     submitted_student_count: i64,
     can_view_speed_grader: bool,
+    has_file_upload_download: bool,
 ) -> String {
     let qos_stats = if quiz.is_survey() {
         "Survey Statistics"
@@ -1259,6 +1266,19 @@ fn render_show_right_side(
         }
     }
 
+    if has_file_upload_download {
+        let _ = write!(
+            out,
+            "<li>\n<div id=\"download_submissions_dialog\" style=\"display: none;\">\n\
+             <i class=\"icon-download\" aria-hidden=\"true\"></i> <strong>Your student submissions are being gathered</strong> and compressed into a zip file. This may take some time, depending on the size and number of submission files.\n\
+             <div class=\"progress\" style=\"margin: 10px 5px;\">\n</div>\n\
+             <div class=\"status_box\" style=\"text-align: center;\">\n\
+             <img style=\"visibility: hidden;\" class=\"status_loader\" alt=\"Loading\" src=\"/images/ajax-loader-small.gif\" />&nbsp;<span class=\"status\">Gathering Files...</span>\n\
+             </div>\n</div>\n\
+             <a href=\"{base_url}/courses/{course_id}/quizzes/{qid}/submissions?zip=1\" id=\"download_submission_button\" class=\"download_submissions_link icon-download\">Download All Files</a>\n</li>\n"
+        );
+    }
+
     out.push_str("</ul>\n</div>\n");
     out
 }
@@ -1290,6 +1310,7 @@ struct ShowContentArgs<'a> {
     submission: Option<&'a QuizSubmissionRow>,
     completed_results_html: Option<&'a str>,
     can_take: bool,
+    course_soft_concluded: bool,
     excused: bool,
     locked: bool,
     lock_info: Option<&'a LockInfo>,
@@ -1690,6 +1711,11 @@ fn render_show_content(a: ShowContentArgs<'_>) -> String {
                     );
                 }
             }
+        } else if a.course_soft_concluded && !a.cp.participate_as_student && !a.rights.update {
+            out.push_str(
+                "<div class=\"alert alert-danger lock_explanation\" role=\"alert\">\n\
+                 This quiz is no longer available as the course has been concluded.\n</div>\n",
+            );
         }
     } else if !a.rights.update {
         out.push_str(
@@ -2149,7 +2175,7 @@ async fn submission_versions_inner(
     };
 
     let shell = Shell::load(&req).await?;
-    let ctx = CourseShell::load_any_root(&req, &shell, course_id, SHOW_RIGHTS).await?;
+    let ctx = CourseShell::load(&req, &shell, course_id, SHOW_RIGHTS).await?;
     let pool = req.ctx.app.db.default_pool();
 
     let Some(quiz) = qdb::find_course_quiz(pool, course_id, quiz_id).await? else {
@@ -2368,7 +2394,7 @@ async fn submission_events_log_inner(
         return Err(Fallback("quiz_submission_events#index non-numeric id"));
     };
     let shell = Shell::load(&req).await?;
-    let ctx = CourseShell::load_any_root(&req, &shell, course_id, SHOW_RIGHTS).await?;
+    let ctx = CourseShell::load(&req, &shell, course_id, SHOW_RIGHTS).await?;
     let pool = req.ctx.app.db.default_pool();
     let Some(quiz) = qdb::find_course_quiz(pool, course_id, quiz_id).await? else {
         return Err(Fallback("quiz_submission_events#index quiz not found"));

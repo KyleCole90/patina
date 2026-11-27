@@ -154,7 +154,7 @@ async fn quizzes_edit_inner(
     };
 
     let shell = Shell::load(&req).await?;
-    let ctx = CourseShell::load_any_root(&req, &shell, course_id, EDIT_RIGHTS).await?;
+    let ctx = CourseShell::load(&req, &shell, course_id, EDIT_RIGHTS).await?;
     let pool = req.ctx.app.db.default_pool();
 
     let Some(quiz) = qdb::find_course_quiz(pool, course_id, quiz_id).await? else {
@@ -616,11 +616,11 @@ async fn quizzes_edit_inner(
     let current_group_id = asg_meta
         .and_then(|m| m.assignment_group_id)
         .or(quiz.assignment_group_id);
-    // Rails' clean_return_to rebuilds the URL on the request host; not modeled.
-    if req.params.get("return_to").is_some_and(|s| !s.trim().is_empty()) {
-        return Err(Fallback("quizzes#edit return_to"));
-    }
-    let cancel_url = format!("/courses/{course_id}/quizzes/{quiz_id}");
+    let cancel_url = match req.params.get("return_to").map(str::trim).filter(|s| !s.is_empty()) {
+        Some(rt) => clean_return_to(rt, &shell.base_url)
+            .unwrap_or_else(|| format!("/courses/{course_id}/quizzes/{quiz_id}")),
+        None => format!("/courses/{course_id}/quizzes/{quiz_id}"),
+    };
 
     let content = render_edit_content(EditContentArgs {
         course_id,
@@ -1431,7 +1431,24 @@ fn render_edit_questions(out: &mut String, a: &EditContentArgs<'_>) {
     out.push_str("</div>\n</div>\n");
 }
 
-fn render_move_handle(out: &mut String) {
+fn clean_return_to(raw: &str, base_url: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('/') && !trimmed.starts_with("//") {
+        return Some(format!("{base_url}{trimmed}"));
+    }
+    if trimmed.starts_with(base_url) {
+        let rest = &trimmed[base_url.len()..];
+        if rest.is_empty() || rest.starts_with('/') || rest.starts_with('?') {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
+pub(super) fn render_move_handle(out: &mut String) {
     out.push_str(
         "<div class=\"move\">\n\
            <a tabindex=\"0\" class=\"draggable-handle\" role=\"button\">\n\
@@ -1752,7 +1769,109 @@ fn json_num_str(v: Option<&Value>, default: &str) -> String {
     }
 }
 
-fn render_display_answer(
+pub(super) fn render_display_question_for_bank(
+    out: &mut String,
+    ctx_prefix: &str,
+    bank_id: i64,
+    question: Option<(i64, &Value)>,
+) {
+    let is_some = question.is_some();
+    let q_id_str = question
+        .map(|(id, _)| id.to_string())
+        .unwrap_or_else(|| "new".to_string());
+    let anchor_id = question
+        .map(|(id, _)| id.to_string())
+        .unwrap_or_else(|| "blank".to_string());
+    let url_id = question
+        .map(|(id, _)| id.to_string())
+        .unwrap_or_else(|| "{{ id }}".to_string());
+    let qtype = question
+        .and_then(|(_, qd)| qd.get("question_type").and_then(Value::as_str))
+        .unwrap_or("");
+    let (entry_type, _disp_ans, ans_type) = question_type_info(qtype);
+    let qname = question
+        .and_then(|(_, qd)| qd.get("question_name").and_then(Value::as_str))
+        .unwrap_or("");
+    let qtext = question
+        .and_then(|(_, qd)| qd.get("question_text").and_then(Value::as_str))
+        .unwrap_or("");
+    let text_after = question
+        .and_then(|(_, qd)| qd.get("text_after_answers").and_then(Value::as_str))
+        .unwrap_or("");
+    let pts = question
+        .and_then(|(_, qd)| qd.get("points_possible").and_then(Value::as_f64))
+        .unwrap_or(0.0);
+    let pts_str = render_score(Some(pts));
+    let aq_id = question
+        .map(|(id, _)| id.to_string())
+        .unwrap_or_else(|| "&nbsp;".to_string());
+    let holder_id = if is_some { "" } else { "question_template" };
+    let holder_style = if is_some { "" } else { "display: none;" };
+    let pts_hide = if entry_type == "none" {
+        "display: none;"
+    } else {
+        ""
+    };
+
+    let _ = write!(
+        out,
+        "<div role=\"region\" aria-label=\"Question\" class=\"quiz_sortable question_holder \" id=\"{holder_id}\" style=\"{holder_style}\" data-group-id=\"\">\n\
+           <div style=\"display: block; height: 1px; overflow: hidden;\">&nbsp;</div>\n\
+           <a name=\"question_{anchor_id}\"></a>\n\
+           <div class=\"display_question question {qtype}\" id=\"question_{q_id_str}\">\n"
+    );
+    render_move_handle(out);
+    let _ = write!(
+        out,
+        "    <div class=\"header\">\n\
+               <span class=\"name question_name\" role=\"heading\" aria-level=\"2\">{}</span>\n\
+               <span class=\"question_points_holder\" style=\"{pts_hide}\">\n\
+                 <span class=\"points question_points\">{pts_str}</span> pts\n\
+               </span>\n\
+             </div>\n\
+             <div class=\"links\">\n\
+               <a href=\"#\" class=\"edit_question_link no-hover\" title=\"Edit this Question\"><i class=\"icon-edit standalone-icon\"><span class=\"screenreader-only\">Edit this Question</span></i></a>\n\
+               <a href=\"#\" class=\"delete_question_link no-hover\" title=\"Delete this Question\"><i class=\"icon-end standalone-icon\"><span class=\"screenreader-only\">Delete this Question</span></i></a>\n\
+             </div>\n\
+             <div style=\"display: none;\">\n\
+               <span class=\"regrade_option\"></span>\n\
+               <span class=\"regrade_disabled\">0</span>\n\
+               <span class=\"question_type\">{qtype}</span>\n\
+               <span class=\"answer_selection_type\"></span>\n\
+               <a href=\"{ctx_prefix}/question_banks/{bank_id}/assessment_questions/{url_id}\" class=\"update_question_url\">&nbsp;</a>\n\
+               <span class=\"assessment_question_id\">{aq_id}</span>\n\
+             </div>\n\
+             <div class=\"text\">\n\
+               <div class=\"original_question_text\" style=\"display: none;\">\n\
+                 <textarea disabled style=\"display: none;\" name=\"text_after_answers\" class=\"textarea_text_after_answers\">{}</textarea>\n\
+                 <textarea disabled style=\"display: none;\" name=\"question_text\" class=\"textarea_question_text\">{}</textarea>\n\
+               </div>\n\
+               <div id=\"question_{q_id_str}_question_text\" class=\"question_text user_content\">{qtext}</div>\n\
+               <div class=\"answers\">\n",
+        html_escape(qname),
+        html_escape(text_after),
+        html_escape(qtext),
+    );
+    if let Some((qid, qd)) = question {
+        out.push_str("        <div class=\"answers_wrapper\">\n");
+        if let Some(arr) = qd.get("answers").and_then(Value::as_array) {
+            let is_matching = qtype == "matching_question";
+            for ans in arr {
+                render_display_answer(out, Some(qid), Some(ans), ans_type, entry_type, is_matching);
+            }
+        }
+        out.push_str("        </div>\n");
+    }
+    out.push_str(
+        "      </div>\n      <div class=\"after_answers\"></div>\n    </div>\n\
+         <div class=\"bottom_links\">\n\
+           <a href=\"#\" class=\"move_question_link\">move/copy question to another bank</a>\n\
+         </div>\n\
+         <div class=\"clear\"></div>\n  </div>\n</div>\n",
+    );
+}
+
+pub(super) fn render_display_answer(
     out: &mut String,
     question_id: Option<i64>,
     answer: Option<&Value>,
@@ -2060,7 +2179,7 @@ fn render_question_group(
     );
 }
 
-fn render_form_answer_template(out: &mut String) {
+pub(super) fn render_form_answer_template(out: &mut String) {
     out.push_str(
 r##"<div class="answer" id="form_answer_template" style="display: none; _width: 100%;">
   <table style="width: 100%; position: relative; _height: 10px; min-height: 10px;">
@@ -2157,7 +2276,7 @@ r##"<div class="answer" id="form_answer_template" style="display: none; _width: 
     );
 }
 
-fn render_form_question_template(out: &mut String) {
+pub(super) fn render_form_question_template(out: &mut String) {
     out.push_str(
 r##"<form id="question_form_template" class="question_form" style="display: none;">
 <div class="question">
@@ -2487,7 +2606,7 @@ r##"<form id="move_quiz_item_form" style="display:none" class="form-dialog" titl
     );
 }
 
-fn render_equations_help(out: &mut String) {
+pub(super) fn render_equations_help(out: &mut String) {
     out.push_str(
 r##"<div id="help_with_equations_dialog" style="display: none;">
   <div id="equations_dialog_tabs">

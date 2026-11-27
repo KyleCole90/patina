@@ -513,7 +513,7 @@ fn finished_in_words(
     Value::String(text)
 }
 
-fn serialize_qs_extension_json(
+pub(super) fn serialize_qs_extension_json(
     quiz: &QuizRow,
     sub: &QuizSubmissionRow,
     now: NaiveDateTime,
@@ -789,10 +789,13 @@ async fn classic_quizzes_create_action(
     };
     let description = match param_str_opt(qhash, "description") {
         Some(d) => {
-            if !is_safe_plain_description(&d) {
-                return Err(Fallback("classic quizzes#create description html"));
-            }
-            Some(d)
+            let clean = if is_safe_plain_description(&d) {
+                d
+            } else {
+                canvas_a11y::sanitize::clean_canvas(&d)
+                    .map_err(|_| Fallback("classic quizzes#create description html"))?
+            };
+            Some(clean)
         }
         None => None,
     };
@@ -1416,10 +1419,13 @@ async fn classic_quizzes_update_action(
     };
     let new_desc = match param_str_opt(qhash, "description") {
         Some(d) => {
-            if !is_safe_plain_description(&d) {
-                return Err(Fallback("classic quizzes#update description html"));
-            }
-            Some(d)
+            let clean = if is_safe_plain_description(&d) {
+                d
+            } else {
+                canvas_a11y::sanitize::clean_canvas(&d)
+                    .map_err(|_| Fallback("classic quizzes#update description html"))?
+            };
+            Some(clean)
         }
         None => quiz.description.clone(),
     };

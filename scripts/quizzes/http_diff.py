@@ -1008,6 +1008,32 @@ if ra_bc[0] == 200 and rb_bc[0] == 200:
             else:
                 passed += 1
 
+        # Bank show HTML parity (teacher + ENV + student refused)
+        ra_bsh = send(rails, "GET", f"/courses/{qb_r['course_id']}/question_banks/{bid_r}", pseudonym=tp, accept="text/html")
+        rb_bsh = send(rust, "GET", f"/courses/{qb_u['course_id']}/question_banks/{bid_u}", pseudonym=tp, accept="text/html")
+        probs = compare_resp("qb_course_show_html_teacher", ra_bsh, rb_bsh, html=True, html_markers=[b"ENV = ", b"ROOT_OUTCOME_GROUP", b"question_bank", b"move_question_dialog", b"aligned_outcomes_list"])
+        if probs or ra_bsh[0] != 200:
+            failed.append(("qb_course_show_html_teacher", probs or [f"status={ra_bsh[0]}"]))
+        else:
+            passed += 1
+
+        ra_bsh_ref = send(rails, "GET", f"/courses/{qb_r['course_id']}/question_banks/{bid_r}", pseudonym=s1p, accept="text/html")
+        rb_bsh_ref = send(rust, "GET", f"/courses/{qb_u['course_id']}/question_banks/{bid_u}", pseudonym=s1p, accept="text/html")
+        probs = compare_resp("qb_course_show_html_student_refused", ra_bsh_ref, rb_bsh_ref, html=True, html_markers=[])
+        if probs or ra_bsh_ref[0] not in (401, 403):
+            failed.append(("qb_course_show_html_student_refused", probs or [f"status={ra_bsh_ref[0]}"]))
+        else:
+            passed += 1
+
+        # Add existing_questions from bank to quiz
+        ra_eq = send(rails, "POST", f"/courses/{qb_r['course_id']}/quizzes/{qb_r['quiz_id']}/questions", pseudonym=tp, json_body=f"existing_questions=1&assessment_question_bank_id={bid_r}&assessment_questions_ids={aqid_r}", xhr=True)
+        rb_eq = send(rust, "POST", f"/courses/{qb_u['course_id']}/quizzes/{qb_u['quiz_id']}/questions", pseudonym=tp, json_body=f"existing_questions=1&assessment_question_bank_id={bid_u}&assessment_questions_ids={aqid_u}", xhr=True)
+        probs = compare_resp("qq_create_existing_questions", ra_eq, rb_eq, strip_ids=True)
+        if probs or ra_eq[0] != 200:
+            failed.append(("qq_create_existing_questions", probs or [f"status={ra_eq[0]}"]))
+        else:
+            passed += 1
+
         # Destroy assessment question
         ra_aqd = send(rails, "DELETE", f"/courses/{qb_r['course_id']}/question_banks/{bid_r}/assessment_questions/{aqid_r}", pseudonym=tp)
         rb_aqd = send(rust, "DELETE", f"/courses/{qb_u['course_id']}/question_banks/{bid_u}/assessment_questions/{aqid_u}", pseudonym=tp)
@@ -1130,6 +1156,47 @@ if ra_cc[0] == 200 and rb_cc[0] == 200:
     probs = compare_resp("classic_quiz_ext_teacher_html", ra_exh, rb_exh, html=True)
     if probs or ra_exh[0] != 302:
         failed.append(("classic_quiz_ext_teacher_html", probs or [f"status={ra_exh[0]}"]))
+    else:
+        passed += 1
+
+    # Moderate page (HTML + JSON + student refused) + Edit with return_to + Take without submission
+    ra_mod_ref = send(rails, "GET", f"/courses/{cw_r['course_id']}/quizzes/{cq_r}/moderate", pseudonym=s1p)
+    rb_mod_ref = send(rust, "GET", f"/courses/{cw_u['course_id']}/quizzes/{cq_u}/moderate", pseudonym=s1p)
+    probs = compare_resp("classic_quiz_moderate_student_refused", ra_mod_ref, rb_mod_ref, strip_ids=True)
+    if probs or ra_mod_ref[0] not in (401, 403):
+        failed.append(("classic_quiz_moderate_student_refused", probs or [f"status={ra_mod_ref[0]}"]))
+    else:
+        passed += 1
+
+    ra_mod_j = send(rails, "GET", f"/courses/{cw_r['course_id']}/quizzes/{cq_r}/moderate", pseudonym=tp, xhr=True)
+    rb_mod_j = send(rust, "GET", f"/courses/{cw_u['course_id']}/quizzes/{cq_u}/moderate", pseudonym=tp, xhr=True)
+    probs = compare_resp("classic_quiz_moderate_teacher_json", ra_mod_j, rb_mod_j, strip_ids=True)
+    if probs or ra_mod_j[0] != 200:
+        failed.append(("classic_quiz_moderate_teacher_json", probs or [f"status={ra_mod_j[0]}"]))
+    else:
+        passed += 1
+
+    ra_mod_h = send(rails, "GET", f"/courses/{cw_r['course_id']}/quizzes/{cq_r}/moderate", pseudonym=tp, accept="text/html")
+    rb_mod_h = send(rust, "GET", f"/courses/{cw_u['course_id']}/quizzes/{cq_u}/moderate", pseudonym=tp, accept="text/html")
+    probs = compare_resp("classic_quiz_moderate_teacher_html", ra_mod_h, rb_mod_h, html=True, html_markers=[b"moderate_quiz", b"moderate_student_dialog", b"outstanding_quiz_submissions_found"])
+    if probs or ra_mod_h[0] != 200:
+        failed.append(("classic_quiz_moderate_teacher_html", probs or [f"status={ra_mod_h[0]}"]))
+    else:
+        passed += 1
+
+    ra_ert = send(rails, "GET", f"/courses/{cw_r['course_id']}/quizzes/{cq_r}/edit?return_to=/courses/{cw_r['course_id']}/modules", pseudonym=tp, accept="text/html")
+    rb_ert = send(rust, "GET", f"/courses/{cw_u['course_id']}/quizzes/{cq_u}/edit?return_to=/courses/{cw_u['course_id']}/modules", pseudonym=tp, accept="text/html")
+    probs = compare_resp("classic_quiz_edit_return_to_html", ra_ert, rb_ert, html=True, html_markers=[b"ENV = ", b"/modules"])
+    if probs or ra_ert[0] != 200:
+        failed.append(("classic_quiz_edit_return_to_html", probs or [f"status={ra_ert[0]}"]))
+    else:
+        passed += 1
+
+    ra_tns = send(rails, "GET", f"/courses/{cw_r['course_id']}/quizzes/{cq_r}/take", pseudonym=s1p, accept="text/html")
+    rb_tns = send(rust, "GET", f"/courses/{cw_u['course_id']}/quizzes/{cq_u}/take", pseudonym=s1p, accept="text/html")
+    probs = compare_resp("classic_quiz_take_no_submission_html", ra_tns, rb_tns, html=True, html_markers=[b"ENV = ", b"quiz_show", b"take_quiz_link"])
+    if probs or ra_tns[0] != 200:
+        failed.append(("classic_quiz_take_no_submission_html", probs or [f"status={ra_tns[0]}"]))
     else:
         passed += 1
 

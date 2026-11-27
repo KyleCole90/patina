@@ -29,7 +29,13 @@ use axum::http::StatusCode;
 use axum::http::header::ACCEPT;
 use axum::response::Response;
 use canvas_core::yaml;
+use canvas_db::feature_flags::ContextRef;
+use canvas_db::outcomes_rubrics_rows::{
+    self as ordb, LearningOutcomeGroupRow, OutcomeCalculationMethodRow, OutcomeProficiencyRatingRow,
+};
+use canvas_db::outcomes_rubrics_writes as orw;
 use canvas_db::quizzes_store::{self as qdb, AssessmentQuestionBankRow, AssessmentQuestionRow};
+use canvas_flags::{Env as FlagEnv, Target};
 use canvas_policy::ids::{AccountId, CourseId, UserId};
 use serde_json::{Map, Value, json};
 
@@ -40,10 +46,16 @@ use super::super::courses::{
 use super::common::{
     decode_yaml_json, eval_course_perms, fmt_time, json_to_yaml, load_course_perm, parse_id,
 };
+use super::edit_page::{
+    render_display_answer, render_display_question_for_bank, render_equations_help,
+    render_form_answer_template, render_form_question_template, render_move_handle,
+};
 use super::questions_crud::{build_question_data_pub, param_to_json_pub};
 use super::show_page::{datetime_string_utc, html_escape, is_utc_tz, masked_csrf_token};
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Page as ApiPage, Param};
+use crate::page::nav;
+use crate::page::rce::{RceContext, RceInputs, insert_rce_js_env};
 use crate::page::{self, AccountShell, CourseShell, Crumb, Page, Req, Shell};
 use crate::redirect;
 
@@ -590,6 +602,9 @@ const BANK_HTML_RIGHTS: &[&'static str] = &[
     "manage_assignments_add",
     "manage_assignments_edit",
     "manage_assignments_delete",
+    "manage_files_add",
+    "manage_files_edit",
+    "manage_outcomes",
 ];
 
 #[allow(clippy::too_many_arguments)]
@@ -852,6 +867,700 @@ async fn banks_index_html_inner(
         ctx.page(raw_page)
     } else {
         return Err(Fallback("question_banks#index missing shell"));
+    };
+    page::render(&req, &shell, page).await
+}
+
+// ============================================================================
+// GET /{courses,accounts}/{id}/question_banks/{question_bank_id} (`show` HTML)
+// ============================================================================
+
+pub async fn course_bank_show(
+    State(app): State<AppState>,
+    Path((course_id, bank_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    page::serve(app, req, move |req| {
+        bank_show_html_inner(req, BankCtxKind::Course, course_id, bank_id)
+    })
+    .await
+}
+
+pub async fn account_bank_show(
+    State(app): State<AppState>,
+    Path((account_id, bank_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    page::serve(app, req, move |req| {
+        bank_show_html_inner(req, BankCtxKind::Account, account_id, bank_id)
+    })
+    .await
+}
+
+fn qb_outcome_group_json(group: &LearningOutcomeGroupRow, can_edit: bool) -> Value {
+    let prefix = match (group.context_type.as_deref(), group.context_id) {
+        (Some("Account"), Some(id)) => format!("/api/v1/accounts/{id}"),
+        (Some("Course"), Some(id)) => format!("/api/v1/courses/{id}"),
+        _ => "/api/v1/global".to_string(),
+    };
+    let mut h = Map::new();
+    h.insert("id".into(), json!(group.id));
+    h.insert("title".into(), Value::String(group.title.clone()));
+    h.insert(
+        "vendor_guid".into(),
+        group
+            .vendor_guid
+            .clone()
+            .map(Value::String)
+            .unwrap_or(Value::Null),
+    );
+    h.insert(
+        "url".into(),
+        Value::String(format!("{prefix}/outcome_groups/{}", group.id)),
+    );
+    h.insert(
+        "subgroups_url".into(),
+        Value::String(format!("{prefix}/outcome_groups/{}/subgroups", group.id)),
+    );
+    h.insert(
+        "outcomes_url".into(),
+        Value::String(format!("{prefix}/outcome_groups/{}/outcomes", group.id)),
+    );
+    h.insert("can_edit".into(), json!(can_edit));
+    h.insert(
+        "import_url".into(),
+        Value::String(format!("{prefix}/outcome_groups/{}/import", group.id)),
+    );
+    h.insert(
+        "context_id".into(),
+        group.context_id.map(|v| json!(v)).unwrap_or(Value::Null),
+    );
+    h.insert(
+        "context_type".into(),
+        group
+            .context_type
+            .clone()
+            .map(Value::String)
+            .unwrap_or(Value::Null),
+    );
+    h.insert(
+        "description".into(),
+        group
+            .description
+            .clone()
+            .map(Value::String)
+            .unwrap_or(Value::Null),
+    );
+    Value::Object(h)
+}
+
+fn qb_proficiency_json(ratings: &[OutcomeProficiencyRatingRow]) -> Value {
+    let arr: Vec<Value> = ratings
+        .iter()
+        .map(|r| {
+            let pts = if r.points.fract() == 0.0 {
+                json!(r.points as i64)
+            } else {
+                json!(r.points)
+            };
+            json!({
+                "description": r.description,
+                "points": pts,
+                "mastery": r.mastery,
+                "color": r.color,
+            })
+        })
+        .collect();
+    json!({ "ratings": arr })
+}
+
+fn qb_calc_method_json(m: &OutcomeCalculationMethodRow) -> Value {
+    json!({
+        "id": m.id,
+        "context_id": m.context_id,
+        "context_type": m.context_type,
+        "calculation_method": m.calculation_method,
+        "calculation_int": m.calculation_int,
+    })
+}
+
+fn render_bank_question_teaser_html(
+    out: &mut String,
+    origin: &str,
+    prefix: &str,
+    bank_id: i64,
+    aq: Option<(&AssessmentQuestionRow, &Value)>,
+) {
+    let id_attr = aq
+        .map(|(a, _)| a.id.to_string())
+        .unwrap_or_else(|| "blank".into());
+    let url_id = aq
+        .map(|(a, _)| a.id.to_string())
+        .unwrap_or_else(|| "%7B%7B%20id%20%7D%7D".into());
+    let hide_style = if aq.is_some() { "" } else { "display: none;" };
+    let qname = aq
+        .and_then(|(_, qd)| qd.get("question_name").and_then(Value::as_str))
+        .unwrap_or("");
+    let qtext = aq
+        .and_then(|(_, qd)| qd.get("question_text").and_then(Value::as_str))
+        .unwrap_or("");
+    let aq_id_span = aq.map(|(a, _)| a.id.to_string()).unwrap_or_default();
+
+    let _ = write!(
+        out,
+        "<div class=\"quiz_sortable question_holder question_teaser\" id=\"question_teaser_{id_attr}\" style=\"{hide_style}\">\n\
+           <div class=\"display_question question\">\n"
+    );
+    render_move_handle(out);
+    let _ = write!(
+        out,
+        "    <div class=\"header\">\n\
+               <a href=\"#\" class=\"question_name question_teaser_link\" title=\"Click to show full question details\">{}</a>\n\
+             </div>\n\
+             <div class=\"links\">\n\
+               <a href=\"#\" class=\"edit_teaser_link no-hover\" title=\"Edit this Question\"><img alt=\"Edit this Question\" src=\"/images/edit.png\" /></a>\n\
+               <a href=\"#\" class=\"delete_question_link no-hover\" title=\"Delete this Question\"><img alt=\"Delete this Question\" src=\"/images/delete.png\" /></a>\n\
+               <a href=\"{origin}{prefix}/question_banks/{bank_id}/assessment_questions/{url_id}\" class=\"update_question_url\" tabindex=\"-1\" aria-hidden=\"true\">&nbsp;</a>\n\
+             </div>\n\
+             <div class=\"text\">\n\
+               <div class=\"teaser question_text user_content\">{qtext}</div>\n\
+             </div>\n\
+             <div class=\"bottom_links\">\n\
+               <a href=\"#\" class=\"move_question_link\">move/copy question to another bank</a>\n\
+               <span class=\"assessment_question_id id\" style=\"display: none;\">{aq_id_span}</span>\n\
+             </div>\n\
+             <div class=\"clear\"></div>\n\
+           </div>\n\
+         </div>\n",
+        html_escape(qname)
+    );
+}
+
+fn render_find_outcome_dialog(out: &mut String, origin: &str, prefix: &str) {
+    let _ = write!(
+        out,
+        "<div id=\"find_outcome_criterion_dialog\" style=\"display: none;\" class=\"find_outcome\">\n\
+           <div class=\"loading_message\" style=\"margin: 10px; text-align: center;\"></div>\n\
+           <table style=\"border-collapse: collapse;\" class=\"outcomes_holder side_tabs_table\" style=\"display: none;\">\n\
+             <tr>\n\
+               <td class=\"left\">\n\
+                 <ul class=\"outcomes_selects unstyled_list side_tabs\" style=\"max-height: 350px; width: 200px;\">\n\
+                   <li class=\"outcomes_select blank\" style=\"display: none;\">\n\
+                     <a href=\"#\">\n\
+                       <span class=\"title\">&nbsp;</span>\n\
+                       <span class=\"id\" style=\"display: none;\">&nbsp;</span>\n\
+                     </a>\n\
+                     <div class=\"display_name\" style=\"font-size: 0.8em;\">&nbsp;</div>\n\
+                   </li>\n\
+                 </ul>\n\
+               </td>\n\
+               <td class=\"right\">\n\
+                 <div class=\"side_tabs_content outcomes_list\" style=\"max-height: 350px;\">\n\
+                   <div class=\"outcome blank\" style=\"display: none; cursor: pointer;\" title=\"Select and Add Criterion\">\n\
+                     <div class=\"learning_outcome_id\" style=\"display: none;\"></div>\n\
+                     <div class=\"header short_description\" style=\"font-weight: bold; font-size: 1.2em;\"></div>\n\
+                     <div class=\"body description\" style=\"margin: 10px 0; font-size: 0.8em;\"></div>\n\
+                     <div class=\"button-container\">\n\
+                       <button type=\"button\" class=\"btn select_outcome_link\" style=\"float: right; margin: 0 0.5em 0.5em 0.5em;\">Add Outcome</button>\n\
+                       <div style=\"float: right; margin-top: 0.5em;\">\n\
+                         <label for=\"outcome_question_bank_mastery\" class=\"mastery_level_text\">set mastery for any score at or above:</label>\n\
+                         <input type=\"text\" class=\"mastery_level\" id=\"outcome_question_bank_mastery\" title=\"percent above which to set mastery\" style=\"width: 40px;\"/>%\n\
+                       </div>\n\
+                     </div>\n\
+                   </div>\n\
+                 </div>\n\
+               </td>\n\
+             </tr>\n\
+           </table>\n\
+           <a href=\"{origin}{prefix}/outcomes\" style=\"display: none;\" class=\"outcomes_list_url\">&nbsp;</a>\n\
+         </div>\n"
+    );
+}
+
+fn qb_text_needs_rewrite(s: Option<&str>) -> bool {
+    let Some(t) = s else {
+        return false;
+    };
+    t.contains("/files/")
+        || t.contains("$CANVAS_")
+        || t.contains("equation_image")
+        || t.contains("<iframe")
+        || t.contains("<script")
+        || t.contains("math_equation_latex")
+}
+
+async fn bank_show_html_inner(
+    req: Req,
+    kind: BankCtxKind,
+    raw_ctx_id: String,
+    raw_bank_id: String,
+) -> Result<Response, Fallback> {
+    if raw_ctx_id.contains('.') || raw_bank_id.contains('.') {
+        return Err(Fallback("question_banks#show format suffix"));
+    }
+    if req.params.get("fixup_quiz_math_questions") == Some("1") {
+        return Err(Fallback("question_banks#show fixup_quiz_math_questions"));
+    }
+    let Some(ctx_id) = parse_id(&raw_ctx_id)? else {
+        return Err(Fallback("question_banks#show non-numeric ctx_id"));
+    };
+    let Some(bank_id) = parse_id(&raw_bank_id)? else {
+        return Err(Fallback("question_banks#show non-numeric bank_id"));
+    };
+
+    let shell = Shell::load(&req).await?;
+    let pool = req.ctx.app.db.default_pool();
+    let me = shell.user.id;
+
+    let (
+        can_read_ctx,
+        can_add,
+        can_edit,
+        can_delete,
+        can_manage_outcomes,
+        can_upload_files,
+        can_edit_files,
+        read_as_admin,
+        files_tab_enabled,
+        ctx_name,
+        account_id,
+        root_account_id,
+        course_ctx,
+        acct_ctx,
+    ) = match kind {
+        BankCtxKind::Course => {
+            let ctx = CourseShell::load(&req, &shell, ctx_id, BANK_HTML_RIGHTS).await?;
+            let r = ctx.can("read_question_banks");
+            let add = r && ctx.can("manage_assignments_add");
+            let edit = r && ctx.can("manage_assignments_edit");
+            let del = r && ctx.can("manage_assignments_delete");
+            let mo = ctx.can("manage_outcomes");
+            let mf_add = ctx.can("manage_files_add");
+            let mf_edit = ctx.can("manage_files_edit");
+            let raa = ctx.can("read_as_admin");
+            let ftab = ctx.tab_enabled(nav::TAB_FILES);
+            let cname = ctx.course.name.clone().unwrap_or_else(|| "ROOT".into());
+            let aid = ctx.course.account_id;
+            let rid = ctx.course.root_account_id;
+            (r, add, edit, del, mo, mf_add, mf_edit, raa, ftab, cname, aid, rid, Some(ctx), None)
+        }
+        BankCtxKind::Account => {
+            let ctx = AccountShell::load(&req, &shell, ctx_id, BANK_HTML_RIGHTS).await?;
+            let r = ctx.can("read_question_banks");
+            let add = r && ctx.can("manage_assignments_add");
+            let edit = r && ctx.can("manage_assignments_edit");
+            let del = r && ctx.can("manage_assignments_delete");
+            let mo = ctx.can("manage_outcomes");
+            let mf_add = ctx.can("manage_files_add");
+            let mf_edit = ctx.can("manage_files_edit");
+            let raa = ctx.can("read_as_admin");
+            let aname = ctx.account.name.clone().unwrap_or_else(|| "ROOT".into());
+            let aid = ctx.account.id;
+            let rid = ctx
+                .account
+                .root_account_id
+                .filter(|&id| id != 0)
+                .unwrap_or(ctx.account.id);
+            (r, add, edit, del, mo, mf_add, mf_edit, raa, true, aname, aid, rid, None, Some(ctx))
+        }
+        BankCtxKind::User => return Err(Fallback("question_banks#show user context")),
+    };
+
+    let Some(bank) = qdb::find_assessment_question_bank(pool, bank_id).await? else {
+        return Err(Fallback("question_banks#show bank not found"));
+    };
+    if bank.workflow_state == "deleted"
+        || bank.context_type.as_deref() != Some(kind.db_type())
+        || bank.context_id != Some(ctx_id)
+    {
+        return Err(Fallback("question_banks#show bank not in context"));
+    }
+
+    let bookmarked = qdb::user_has_bookmarked_bank(pool, bank.id, me).await?;
+    if !can_read_ctx && !bookmarked {
+        return Err(Fallback("question_banks#show unauthorized html"));
+    }
+
+    let all_aqs = qdb::list_active_assessment_questions(pool, bank.id).await?;
+    let total_pages = if all_aqs.is_empty() {
+        1
+    } else {
+        all_aqs.len().div_ceil(50)
+    };
+    let page_aqs: Vec<&AssessmentQuestionRow> = all_aqs.iter().take(50).collect();
+
+    let mut decoded_aqs: Vec<(&AssessmentQuestionRow, Value)> = Vec::with_capacity(page_aqs.len());
+    for aq in page_aqs {
+        let qd = decode_yaml_json(aq.question_data.as_deref())?.unwrap_or_else(|| json!({}));
+        if qb_text_needs_rewrite(qd.get("question_text").and_then(Value::as_str)) {
+            return Err(Fallback("question_banks#show question_text user_content"));
+        }
+        if let Some(arr) = qd.get("answers").and_then(Value::as_array) {
+            for a in arr {
+                if qb_text_needs_rewrite(a.get("html").and_then(Value::as_str))
+                    || qb_text_needs_rewrite(a.get("comments_html").and_then(Value::as_str))
+                {
+                    return Err(Fallback("question_banks#show answer user_content"));
+                }
+            }
+        }
+        decoded_aqs.push((aq, qd));
+    }
+
+    let mut alignments = qdb::list_bank_outcome_alignments(pool, bank.id).await?;
+    alignments.sort_by(|a, b| {
+        a.short_description
+            .to_lowercase()
+            .cmp(&b.short_description.to_lowercase())
+            .then_with(|| a.learning_outcome_id.cmp(&b.learning_outcome_id))
+    });
+
+    let now = req.ctx.clock.now_naive();
+    let root_group =
+        match ordb::find_root_outcome_group(pool, Some((kind.db_type(), ctx_id))).await? {
+            Some(g) => g,
+            None => {
+                orw::create_outcome_group(
+                    pool,
+                    Some((kind.db_type(), ctx_id)),
+                    None,
+                    None,
+                    &ctx_name,
+                    None,
+                    None,
+                    root_account_id,
+                    now,
+                )
+                .await?
+            }
+        };
+
+    let fenv = FlagEnv {
+        pool,
+        registry: &req.ctx.app.flags,
+        site_admin_id: Some(shell.site_admin),
+        domain_root_account_id: Some(shell.root.id),
+        local: req.ctx.app.test_mode,
+    };
+    let root_t = Target::load(&fenv, ContextRef::Account(root_account_id))
+        .await?
+        .ok_or(Fallback("question_banks#show root flag target"))?;
+    let new_decaying = fenv
+        .feature_enabled(&root_t, "outcomes_new_decaying_average_calculation")
+        .await?;
+    let mastery_scales = fenv
+        .feature_enabled(&root_t, "account_level_mastery_scales")
+        .await?;
+
+    let prefix = kind.url_prefix(ctx_id);
+    let origin = &shell.base_url;
+    let mut env = Map::new();
+    env.insert("CONTEXT_URL_ROOT".into(), Value::String(prefix.clone()));
+    env.insert(
+        "ROOT_OUTCOME_GROUP".into(),
+        qb_outcome_group_json(&root_group, can_manage_outcomes),
+    );
+    env.insert(
+        "OUTCOMES_NEW_DECAYING_AVERAGE_CALCULATION".into(),
+        json!(new_decaying),
+    );
+    if mastery_scales {
+        let chain = ordb::account_chain_ids(pool, account_id).await?;
+        let mut prof_json = Value::Null;
+        if kind == BankCtxKind::Course {
+            if let Some(p) = ordb::find_outcome_proficiency(pool, "Course", ctx_id, true).await? {
+                let ratings = ordb::proficiency_ratings(pool, p.id).await?;
+                prof_json = qb_proficiency_json(&ratings);
+            }
+        }
+        if prof_json.is_null() {
+            for &aid in &chain {
+                if let Some(p) = ordb::find_outcome_proficiency(pool, "Account", aid, true).await? {
+                    let ratings = ordb::proficiency_ratings(pool, p.id).await?;
+                    prof_json = qb_proficiency_json(&ratings);
+                    break;
+                }
+            }
+        }
+        if prof_json.is_null() {
+            let rid = chain.last().copied().unwrap_or(account_id);
+            let (_, ratings) =
+                orw::find_or_create_default_outcome_proficiency(pool, "Account", rid, rid, now)
+                    .await?;
+            prof_json = qb_proficiency_json(&ratings);
+        }
+        let mut calc_json = Value::Null;
+        if kind == BankCtxKind::Course {
+            if let Some(cm) = ordb::find_outcome_calculation_method(pool, "Course", ctx_id).await? {
+                calc_json = qb_calc_method_json(&cm);
+            }
+        }
+        if calc_json.is_null() {
+            for &aid in &chain {
+                if let Some(cm) = ordb::find_outcome_calculation_method(pool, "Account", aid).await?
+                {
+                    calc_json = qb_calc_method_json(&cm);
+                    break;
+                }
+            }
+        }
+        if calc_json.is_null() {
+            let rid = chain.last().copied().unwrap_or(account_id);
+            let cm = orw::find_or_create_default_outcome_calculation_method(
+                pool, "Account", rid, rid, now,
+            )
+            .await?;
+            calc_json = qb_calc_method_json(&cm);
+        }
+        env.insert("ACCOUNT_LEVEL_MASTERY_SCALES".into(), json!(true));
+        env.insert(
+            "MASTERY_SCALE".into(),
+            json!({
+                "outcome_proficiency": prof_json,
+                "outcome_calculation_method": calc_json,
+            }),
+        );
+    }
+
+    insert_rce_js_env(
+        &mut env,
+        &RceInputs {
+            pool,
+            test_mode: req.ctx.app.test_mode,
+            domain: &req.host,
+            has_user: true,
+            context: if kind == BankCtxKind::Course {
+                RceContext::Course {
+                    account_id,
+                    can_upload_files,
+                    can_edit_files,
+                    read_as_admin,
+                    files_tab_enabled,
+                }
+            } else {
+                RceContext::Account {
+                    account_id,
+                    can_upload_files,
+                    can_edit_files,
+                }
+            },
+            account_chain: None,
+        },
+    )
+    .await?;
+
+    // Right sidebar HTML (`provide :right_side`)
+    let mut right = String::with_capacity(2048);
+    right.push_str("<div class=\"rs-margin-bottom\">\n");
+    if can_add {
+        right.push_str(
+            "  <button class=\"add_question_link btn button-sidebar-wide\"><i class=\"icon-add\"></i> Add a Question</button>\n",
+        );
+    }
+    if can_edit {
+        let _ = write!(
+            right,
+            "  <a href=\"{origin}{prefix}/question_banks/{bank_id}\" class=\"btn button-sidebar-wide edit_bank_link\"><i class=\"icon-edit\"></i> Edit Bank Details</a>\n\
+               <button type=\"button\" class=\"btn button-sidebar-wide move_questions_link\"><i class=\"icon-arrow-right\" role=\"presentation\"></i> Move Multiple Questions</button>\n"
+        );
+    }
+    if can_delete {
+        let _ = write!(
+            right,
+            "  <a href=\"{origin}{prefix}/question_banks/{bank_id}\" class=\"btn button-sidebar-wide delete_bank_link\"><i class=\"icon-end\" role=\"presentation\"></i> Delete Bank</a>\n"
+        );
+    }
+    if !bookmarked {
+        let _ = write!(
+            right,
+            "  <a href=\"{origin}{prefix}/question_banks/{bank_id}/bookmark\" class=\"btn button-sidebar-wide bookmark_bank_link\"><i class=\"icon-bookmark\" role=\"presentation\"></i> <span class=\"message\">Bookmark this Bank</span></a>\n"
+        );
+    } else {
+        right.push_str(
+            "  <button class=\"btn button-sidebar-wide disabled\" disabled=\"true\"><i class=\"icon-bookmark\" role=\"presentation\"></i>Already Bookmarked</button>\n",
+        );
+    }
+    right.push_str(
+        "</div>\n<h2 id=\"aligned_outcomes\">Aligned Outcomes</h2>\n<div class=\"rs-margin-bottom\">\n  <ul class=\"unstyled_list\" id=\"aligned_outcomes_list\">\n",
+    );
+    for al in &alignments {
+        let pct = al.mastery_score.unwrap_or(0.0) * 100.0;
+        let _ = write!(
+            right,
+            "    <li class=\"outcome\" data-id=\"{}\">\n\
+                   <span class=\"short_description\">{}</span>\n\
+                   <button type=\"button\" class=\"delete_outcome_link Button--link\"><i class=\"icon-end\"></i></button>\n\
+                   <span class=\"clear\"></span>\n\
+                   <span class=\"content\">mastery at <span class=\"mastery_threshold\">{pct}</span>%</span>\n\
+                 </li>\n",
+            al.learning_outcome_id,
+            html_escape(&al.short_description)
+        );
+    }
+    right.push_str(
+        "    <li class=\"blank outcome\" style=\"display: none;\">\n\
+               <span class=\"short_description\">&nbsp;</span>\n\
+               <button type=\"button\" class=\"delete_outcome_link Button--link\"><i class=\"icon-end\"></i></button>\n\
+               <span class=\"clear\"></span>\n\
+               <span class=\"content\">mastery at <span class=\"mastery_threshold\">&nbsp;</span>%</span>\n\
+             </li>\n\
+           </ul>\n\
+           <button type=\"button\" class=\"btn button-sidebar-wide add_outcome_link\"><i class=\"icon-paperclip\"></i> <span class=\"add_outcome_text\">Align Outcome</span></button>\n\
+         </div>\n",
+    );
+    render_find_outcome_dialog(&mut right, origin, &prefix);
+
+    // Main content HTML (`question_banks/show.html.erb`)
+    let bank_title = bank.title.as_deref().unwrap_or("");
+    let bank_title_esc = html_escape(bank_title);
+    let csrf = html_escape(&masked_csrf_token(&req));
+    let can_manage = can_edit;
+    let uneditable_cls = if can_manage { "" } else { "uneditable" };
+    let multi_page = total_pages > 1;
+    let details_hide = if multi_page { "display: none;" } else { "" };
+    let details_chk = if multi_page { "checked" } else { "" };
+
+    let mut body = String::with_capacity(16384);
+    let _ = write!(
+        body,
+        "<div class=\"quiz-header\">\n\
+           <form class=\"edit_assessment_question_bank\" id=\"edit_bank_form\" action=\"{origin}{prefix}/question_banks/{bank_id}\" accept-charset=\"UTF-8\" method=\"post\">\n\
+             <input type=\"hidden\" name=\"_method\" value=\"put\" autocomplete=\"off\" />\n\
+             <input type=\"hidden\" name=\"authenticity_token\" value=\"{csrf}\" autocomplete=\"off\" />\n\
+             <div class=\"displaying\">\n\
+               <h1>{bank_title_esc}</h1>\n\
+             </div>\n\
+             <div class=\"editing\" style=\"display: none;\">\n\
+               <b><label for=\"assessment_question_bank_title\">Bank Name</label></b>\n\
+               <input class=\"bank_name_box\" type=\"text\" value=\"{bank_title_esc}\" name=\"assessment_question_bank[title]\" id=\"assessment_question_bank_title\" />\n\
+             </div>\n\
+           </form>\n\
+           <p>Remember, changes to question templates won't automatically update quizzes that are already using those questions.</p>\n\
+           <div style=\"margin-bottom: 5px; {details_hide}\">\n\
+             <input type=\"checkbox\" id=\"show_question_details\" {details_chk} /><label for=\"show_question_details\"> Show Question Details</label>\n\
+           </div>\n\
+           <div id=\"bank_urls\" style=\"display: none;\">\n\
+             <a href=\"{origin}{prefix}/question_banks/{bank_id}/questions?page=%7B%7B%20page%20%7D%7D\" class=\"more_questions_url\">&nbsp;</a>\n\
+             <a href=\"{origin}{prefix}/question_banks/{bank_id}/assessment_questions\" class=\"add_question_url\">&nbsp;</a>\n\
+             <a href=\"{origin}{prefix}/question_banks/{bank_id}/move_questions\" class=\"move_questions_url\">&nbsp;</a>\n\
+             <a href=\"{origin}{prefix}/question_banks\" class=\"assessment_question_banks_url\">&nbsp;</a>\n\
+             <a href=\"{origin}{prefix}/question_banks?managed=1\" class=\"managed_banks_url\">&nbsp;</a>\n\
+             <a href=\"{origin}{prefix}/question_banks/{bank_id}/reorder\" class=\"reorder_questions_url\" style=\"display: none;\">&nbsp;</a>\n\
+             <span class=\"current_question_bank_id\">{bank_id}</span>\n\
+           </div>\n\
+         </div>\n\
+         <div id=\"questions\" class=\"{uneditable_cls} question_editing brief question_bank show_correct_answers mathjax_ignore\">\n"
+    );
+    if !multi_page {
+        for (aq, qd) in &decoded_aqs {
+            render_display_question_for_bank(&mut body, &prefix, bank.id, Some((aq.id, qd)));
+        }
+    } else {
+        for (aq, qd) in &decoded_aqs {
+            render_bank_question_teaser_html(&mut body, origin, &prefix, bank.id, Some((aq, qd)));
+        }
+    }
+    body.push_str("</div>\n");
+    if multi_page {
+        let _ = write!(
+            body,
+            "<div id=\"more_questions\" data-current-page=\"1\" data-total-pages=\"{total_pages}\" style=\"font-size: 1.2em; font-weight: bold; text-align: center;\">\n\
+               <a href=\"{origin}{prefix}/question_banks/{bank_id}/questions?page=%7B%7B%20page%20%7D%7D\" class=\"more_questions_link\">more questions</a>\n\
+             </div>\n"
+        );
+    }
+
+    render_bank_question_teaser_html(&mut body, origin, &prefix, bank.id, None);
+    body.push_str(&render_bank_item_html(
+        None,
+        &prefix,
+        true,
+        false,
+        can_edit || can_delete,
+        can_edit,
+        can_delete,
+        0,
+        origin,
+        now,
+    ));
+    render_display_question_for_bank(&mut body, &prefix, bank.id, None);
+    render_display_answer(&mut body, None, None, "", "", false);
+    render_form_answer_template(&mut body);
+    render_form_question_template(&mut body);
+    let _ = write!(
+        body,
+        "<span class=\"question_bank_id\" style=\"display: none;\">{bank_id}</span>\n\
+         <div style=\"display: none;\">\n\
+           <div id=\"move_question_dialog\">\n\
+             <input type=\"hidden\" name=\"multiple_questions\" class=\"multiple_questions\" value=\"0\"/>\n\
+             <div style=\"font-weight: bold;\">Move/Copy <span class=\"question_name\">&nbsp;</span></div>\n\
+             <div class=\"question_text\"></div>\n\
+             <ul class=\"unstyled_list questions\" style=\"display: none;\">\n\
+               <li class=\"list_question blank\" style=\"display: none;\">\n\
+                 <input type=\"checkbox\" id=\"list_question\" class=\"list_question_checkbox\"/>\n\
+                 <label for=\"list_question\" class=\"list_question_name\"></label>\n\
+                 <div class=\"list_question_text\"></div>\n\
+               </li>\n\
+             </ul>\n\
+             <div style=\"margin-top: 10px;\">Select the destination question bank for this question:</div>\n\
+             <ul class=\"unstyled_list banks\">\n\
+               <li class=\"message\">Loading banks...</li>\n\
+               <li class=\"bank blank\" style=\"display: none;\">\n\
+                 <input type=\"radio\" class=\"bank_radio\" name=\"assessment_question_bank_id\" value=\"new\" id=\"bank_new\"/>\n\
+                 <label for=\"bank_new\" class=\"bank_label\">\n\
+                   <span class=\"bank_name\">[ New Question Bank ]</span>\n\
+                   <span class=\"context_name\">&nbsp;</span>\n\
+                 </label>\n\
+                 <div class=\"clear\"></div>\n\
+               </li>\n\
+             </ul>\n\
+             <div class=\"new_question_bank_name\" style=\"display: none;\">\n\
+               <label for=\"new_question_bank_name\">New Bank Name:</label>\n\
+               <input type=\"text\" name=\"assessment_question_bank_name\" value=\"\" id=\"new_question_bank_name\">\n\
+             </div>\n\
+             <div class=\"copy_option\">\n\
+               <input type=\"checkbox\" name=\"copy\" id=\"copy_question\" value=\"1\" checked />\n\
+               <label for=\"copy_question\">Keep a copy in this question bank as well</label>\n\
+             </div>\n\
+             <div class=\"move_question_dialog_actions\">\n\
+               <button type=\"button\" class=\"Button cancel_button\">Cancel</button>\n\
+               <button type=\"button\" class=\"Button Button--primary submit_button\">Move/Copy Question</button>\n\
+             </div>\n\
+           </div>\n\
+         </div>\n\
+         <div id=\"assessment_question_bank_id\" style=\"display: none;\">{bank_id}</div>\n"
+    );
+    render_equations_help(&mut body);
+
+    let raw_page = Page {
+        title: Some(bank_title.to_string()),
+        js_bundles: vec!["quizzes", "question_bank"],
+        css_bundles: vec![
+            "quizzes",
+            "learning_outcomes",
+            "tinymce",
+            "question_bank",
+            "aligned_outcomes",
+            "side_tabs_table",
+        ],
+        env,
+        crumbs: vec![
+            Crumb::link("Question Banks", format!("{prefix}/question_banks")),
+            Crumb::text(bank_title.to_string()),
+        ],
+        active_tab: Some("question_banks"),
+        context_in_env: true,
+        content: body,
+        right_side: Some(right),
+        ..Page::default()
+    };
+
+    let page = if let Some(ctx) = course_ctx {
+        ctx.page(raw_page)
+    } else if let Some(ctx) = acct_ctx {
+        ctx.page(raw_page)
+    } else {
+        return Err(Fallback("question_banks#show missing shell"));
     };
     page::render(&req, &shell, page).await
 }

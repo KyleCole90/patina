@@ -63,7 +63,13 @@ pub async fn web_questions_create(
     path: Path<(String, String)>,
     req: Request,
 ) -> Response {
-    add_web_no_store(questions_create(state, path, req).await)
+    let is_xhr = req
+        .headers()
+        .get("x-requested-with")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
+    let res = questions_create(state, path, req).await;
+    if is_xhr { res } else { add_web_no_store(res) }
 }
 
 pub async fn web_questions_update(
@@ -377,10 +383,11 @@ fn fetch_sanitized_enforced(
     max_len: usize,
 ) -> Result<String, Fallback> {
     let s = fetch_str_enforced(map, keys, default, max_len)?;
-    if !is_safe_question_html(&s) {
-        return Err(Fallback("quiz_questions html sanitization"));
+    if is_safe_question_html(&s) {
+        return Ok(s);
     }
-    Ok(s)
+    canvas_a11y::sanitize::clean_canvas(&s)
+        .map_err(|_| Fallback("quiz_questions html sanitization"))
 }
 
 fn extract_answers_list(raw: Option<&Value>) -> Result<Vec<Map<String, Value>>, Fallback> {
@@ -716,10 +723,13 @@ fn build_question_data(
                 m.insert("weight".into(), f64_val(weight));
                 let raw_html = fetch_str(ans, &["answer_html"], "");
                 if !raw_html.trim().is_empty() {
-                    if !is_safe_question_html(&raw_html) {
-                        return Err(Fallback("quiz_questions multiple_answers html sanitize"));
-                    }
-                    m.insert("html".into(), Value::String(raw_html));
+                    let clean_html = if is_safe_question_html(&raw_html) {
+                        raw_html
+                    } else {
+                        canvas_a11y::sanitize::clean_canvas(&raw_html)
+                            .map_err(|_| Fallback("quiz_questions multiple_answers html sanitize"))?
+                    };
+                    m.insert("html".into(), Value::String(clean_html));
                 }
                 parsed_answers.push(m);
             }
@@ -1059,6 +1069,148 @@ async fn render_created_or_updated_question(
     Ok(call.json(val))
 }
 
+async fn add_existing_questions_action(
+    call: &Call,
+    course: &canvas_db::serializer_rows::Course,
+    quiz: &canvas_db::quizzes_store::QuizRow,
+    me: i64,
+) -> Outcome {
+    let pool = call.ctx.app.db.default_pool();
+    let Some(raw_bank_id) = call.params.get("assessment_question_bank_id") else {
+        return Err(Fallback("quiz_questions existing_questions missing bank_id"));
+    };
+    let Some(bank_id) = parse_id(raw_bank_id)? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let Some(bank) = qdb::find_assessment_question_bank(pool, bank_id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    if bank.workflow_state == "deleted" {
+        return Ok(call.error(ApiError::NotFound));
+    }
+
+    // Authorize bank readability: same course, bookmarked by user, or inherited account bank.
+    let same_course =
+        bank.context_type.as_deref() == Some("Course") && bank.context_id == Some(course.id);
+    let bookmarked = qdb::user_has_bookmarked_bank(pool, bank.id, me).await?;
+    let inherited = if !same_course && !bookmarked && bank.context_type.as_deref() == Some("Account")
+    {
+        let chain = qdb::account_chain_for_ip_filters(pool, course.account_id).await?;
+        bank.context_id
+            .is_some_and(|cid| chain.iter().any(|a| a.id == cid))
+    } else {
+        false
+    };
+    if !same_course && !bookmarked && !inherited {
+        return Err(Fallback("quiz_questions existing_questions bank scope"));
+    }
+
+    // If bank has outcome alignments, fall back so `LearningOutcome.ensure_presence_in_context` runs.
+    if !qdb::list_bank_outcome_alignments(pool, bank.id)
+        .await?
+        .is_empty()
+    {
+        return Err(Fallback("quiz_questions existing_questions bank alignments"));
+    }
+
+    let raw_ids = call
+        .params
+        .get("assessment_questions_ids")
+        .unwrap_or("");
+    let wanted_ids: std::collections::HashSet<i64> = raw_ids
+        .split(',')
+        .filter_map(|s| s.trim().parse::<i64>().ok())
+        .collect();
+    if wanted_ids.is_empty() {
+        return Ok(call.json(Value::Array(Vec::new())));
+    }
+
+    let quiz_group_id = match call
+        .params
+        .get("quiz_group_id")
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .filter(|&id| id > 0)
+    {
+        Some(gid) => {
+            if qdb::find_quiz_group(pool, quiz.id, gid).await?.is_some() {
+                Some(gid)
+            } else {
+                None
+            }
+        }
+        None => None,
+    };
+
+    let all_aqs = qdb::list_active_assessment_questions(pool, bank.id).await?;
+    let aqs: Vec<AssessmentQuestionRow> = all_aqs
+        .into_iter()
+        .filter(|aq| wanted_ids.contains(&aq.id))
+        .collect();
+    let aq_ids: Vec<i64> = aqs.iter().map(|a| a.id).collect();
+    let versions = qdb::version_numbers_batch(pool, "AssessmentQuestion", &aq_ids).await?;
+
+    let include_bank_id =
+        site_admin_feature_enabled(call, "ams_add_question_bank_to_quiz_question").await?;
+    let now = call.ctx.clock.now_naive();
+    let root_account_id = quiz.root_account_id.unwrap_or(course.root_account_id);
+    let mut pos = match quiz_group_id {
+        Some(gid) => qdb::max_question_position_in_group(pool, gid).await?,
+        None => qdb::root_entries_max_position(pool, quiz.id).await?,
+    };
+
+    let mut out = Vec::with_capacity(aqs.len());
+    for aq in &aqs {
+        pos += 1;
+        let mut qdata = match decode_yaml_json(aq.question_data.as_deref())? {
+            Some(Value::Object(m)) => m,
+            _ => Map::new(),
+        };
+        qdata.insert("assessment_question_id".into(), Value::Number(aq.id.into()));
+        let qq_yaml = yaml::encode(&json_to_yaml(&Value::Object(qdata.clone())));
+        let aq_ver = versions.get(&aq.id).copied().unwrap_or(0) as i32;
+        let qq = qdb::insert_quiz_question(
+            pool,
+            quiz.id,
+            quiz_group_id,
+            Some(aq.id),
+            Some(aq_ver),
+            pos,
+            &qq_yaml,
+            root_account_id,
+            now,
+        )
+        .await?;
+        let mut val = serialize_question_json(
+            &qq,
+            None,
+            false,
+            include_bank_id,
+            aq.assessment_question_bank_id,
+            false,
+        )?;
+        if let Value::Object(ref mut m) = val {
+            m.insert(
+                "assessment_question".into(),
+                serialize_assessment_question_json(
+                    aq,
+                    &qdata,
+                    bank.context_type.as_deref().unwrap_or("Course"),
+                    bank.context_id.unwrap_or(course.id),
+                ),
+            );
+        }
+        out.push(val);
+    }
+
+    if !out.is_empty() {
+        qdb::mark_quiz_edited(pool, quiz.id, now).await?;
+        if quiz.workflow_state == "created" {
+            qdb::mark_quiz_did_edit(pool, quiz.id, now).await?;
+        }
+    }
+    Ok(call.json(Value::Array(out)))
+}
+
 // ============================================================================
 // POST /questions (`create`)
 // ============================================================================
@@ -1098,11 +1250,11 @@ async fn questions_create_action(
     if !rights.update {
         return Ok(unauthorized(&call));
     }
-    if call.params.get("existing_questions").is_some() {
-        return Err(Fallback("quiz_questions create existing_questions"));
-    }
     if qdb::course_has_master_course(pool, course.id).await? {
         return Err(Fallback("quiz_questions create master course"));
+    }
+    if call.params.get("existing_questions").is_some() {
+        return add_existing_questions_action(&call, &course, &quiz, me.unwrap_or(0)).await;
     }
 
     let incoming: Map<String, Value> = match call.params.value("question") {

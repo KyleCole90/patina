@@ -245,3 +245,444 @@ async fn quizzes_statistics_page_inner(
     });
     page::render(&req, &shell, page).await
 }
+
+// ============================================================================
+// GET /courses/{course_id}/quizzes/{quiz_id}/moderate (`quizzes#moderate`)
+// ============================================================================
+
+pub async fn quizzes_moderate(
+    State(app): State<AppState>,
+    Path((course_id, quiz_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let accept = req
+        .headers()
+        .get(axum::http::header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_json = accept.contains("application/json")
+        || accept.contains("+json")
+        || (!accept.contains("text/html")
+            && req
+                .headers()
+                .get("x-requested-with")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest")));
+    if is_json {
+        let lang = accept_language(&req);
+        api::serve(app, req, move |call| {
+            quizzes_moderate_json_action(call, course_id, quiz_id, lang)
+        })
+        .await
+    } else {
+        page::serve(app, req, move |req| {
+            quizzes_moderate_html_inner(req, course_id, quiz_id)
+        })
+        .await
+    }
+}
+
+async fn quizzes_moderate_json_action(
+    call: Call,
+    raw_course_id: String,
+    raw_quiz_id: String,
+    lang: Option<String>,
+) -> Outcome {
+    if let Some(resp) = require_user(&call)? {
+        return Ok(resp);
+    }
+    english(&call, lang.as_deref()).await?;
+    let course = match find_course(&call, &raw_course_id).await? {
+        Ok(c) => c,
+        Err(resp) => return Ok(resp),
+    };
+    english_context(&call, &course).await?;
+    let Some(quiz_id) = parse_id(&raw_quiz_id)? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let pool = call.ctx.app.db.default_pool();
+    let Some(quiz) = qdb::find_course_quiz(pool, course.id, quiz_id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let mut perm = load_course_perm(&call, course.id, &[]).await?;
+    let cp = eval_course_perms(&mut perm, &course, me).await?;
+    if !cp.manage_grades {
+        return Ok(unauthorized(&call));
+    }
+    if call.params.get("search_term").is_some_and(|s| !s.trim().is_empty())
+        || call.params.get("last_updated_at").is_some_and(|s| !s.trim().is_empty())
+    {
+        return Err(Fallback("quizzes#moderate json filtered"));
+    }
+    let me_id = me.unwrap_or(0);
+    let mut vis = canvas_db::serializer_rows::visibilities(pool, course.id, me_id).await?;
+    vis.retain(|(_, _, _, _, temporary, state)| !temporary || state.as_deref() == Some("active"));
+    if vis.iter().any(|v| v.1) {
+        return Err(Fallback("quizzes#moderate section-limited caller"));
+    }
+
+    let students = qdb::course_students_ordered_with_inactive(pool, course.id, None).await?;
+    let page_num = call
+        .params
+        .get("page")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(1)
+        .max(1);
+    let offset = (page_num - 1) * 50;
+    let total_students = students.len();
+    let total_pages = total_students.max(1).div_ceil(50);
+    let uids: Vec<i64> = students.into_iter().skip(offset).take(50).collect();
+    let subs = qdb::list_quiz_submissions_for_users(pool, quiz.id, &uids).await?;
+    let now = call.ctx.clock.now_naive();
+    let mut out = Vec::with_capacity(subs.len());
+    for sub in &subs {
+        let mut obj = super::classic_writes::serialize_qs_extension_json(&quiz, sub, now)?;
+        if let Value::Object(ref mut m) = obj {
+            m.remove("submission_data");
+            m.remove("quiz_data");
+        }
+        out.push(obj);
+    }
+    let base_url = format!("{}/courses/{}/quizzes/{}/moderate", call.origin, course.id, quiz.id);
+    let mut links = vec![format!("<{base_url}?page={page_num}&per_page=50>; rel=\"current\"")];
+    if page_num < total_pages {
+        links.push(format!("<{base_url}?page={}&per_page=50>; rel=\"next\"", page_num + 1));
+    }
+    if page_num > 1 {
+        links.push(format!("<{base_url}?page={}&per_page=50>; rel=\"prev\"", page_num - 1));
+    }
+    links.push(format!("<{base_url}?page=1&per_page=50>; rel=\"first\""));
+    links.push(format!("<{base_url}?page={total_pages}&per_page=50>; rel=\"last\""));
+    let mut resp = call.json(Value::Array(out));
+    if let Ok(hv) = axum::http::HeaderValue::from_str(&links.join(",")) {
+        resp.headers_mut().insert(axum::http::header::LINK, hv);
+    }
+    Ok(resp)
+}
+
+async fn quizzes_moderate_html_inner(
+    req: Req,
+    raw_course_id: String,
+    raw_quiz_id: String,
+) -> Result<Response, Fallback> {
+    use std::collections::HashMap;
+    use std::fmt::Write as _;
+    use super::show_page::{html_escape, masked_csrf_token, render_score};
+
+    if raw_course_id.contains('.') || raw_quiz_id.contains('.') {
+        return Err(Fallback("quizzes#moderate format suffix"));
+    }
+    if req.params.get("search_term").is_some_and(|s| !s.trim().is_empty()) {
+        return Err(Fallback("quizzes#moderate search_term"));
+    }
+    let Some(course_id) = parse_id(&raw_course_id)? else {
+        return Err(Fallback("quizzes#moderate non-numeric course_id"));
+    };
+    let Some(quiz_id) = parse_id(&raw_quiz_id)? else {
+        return Err(Fallback("quizzes#moderate non-numeric quiz_id"));
+    };
+
+    let shell = Shell::load(&req).await?;
+    let ctx = CourseShell::load(&req, &shell, course_id, EXTRA_PAGE_RIGHTS).await?;
+    let pool = req.ctx.app.db.default_pool();
+    let Some(quiz) = qdb::find_course_quiz(pool, course_id, quiz_id).await? else {
+        return Err(Fallback("quizzes#moderate quiz not found"));
+    };
+    let me = shell.user.id;
+    let course_env = penv::course_env(pool, course_id)
+        .await?
+        .ok_or(Fallback("quizzes#moderate course env"))?;
+    let cp = course_perms_from_shell(
+        pool,
+        &ctx,
+        course_id,
+        course_env.is_public.unwrap_or(false),
+        me,
+    )
+    .await?;
+    if !cp.manage_grades {
+        return Err(Fallback("quizzes#moderate unauthorized html"));
+    }
+    let mut vis = canvas_db::serializer_rows::visibilities(pool, course_id, me).await?;
+    vis.retain(|(_, _, _, _, temporary, state)| !temporary || state.as_deref() == Some("active"));
+    if vis.iter().any(|v| v.1) {
+        return Err(Fallback("quizzes#moderate section-limited html"));
+    }
+
+    let uids = qdb::course_students_ordered_with_inactive(pool, course_id, None).await?;
+    if uids.len() > 50 {
+        return Err(Fallback("quizzes#moderate paginated html"));
+    }
+    let user_rows = canvas_db::serializer_rows::users(pool, &uids).await?;
+    let users_by_id: HashMap<i64, &canvas_db::serializer_rows::User> =
+        user_rows.iter().map(|u| (u.id, u)).collect();
+    let subs = qdb::list_quiz_submissions_for_users(pool, quiz.id, &uids).await?;
+    let subs_by_uid: HashMap<i64, &qdb::QuizSubmissionRow> =
+        subs.iter().filter_map(|s| s.user_id.map(|u| (u, s))).collect();
+
+    let now = req.ctx.clock.now_naive();
+    let origin = &shell.base_url;
+    let qid = quiz.id;
+    let title = quiz.title.as_deref().unwrap_or("Unnamed Quiz");
+    let allowed = quiz.allowed_attempts.unwrap_or(1);
+    let can_add_cls = if allowed < 0 { "can_add_attempts" } else { "" };
+    let att_left_hide = if allowed < 0 { "display: none;" } else { "" };
+    let csrf = html_escape(&masked_csrf_token(&req));
+
+    let mut body = String::with_capacity(8192);
+    let _ = write!(
+        body,
+        "<div class=\"alert\" id=\"outstanding_quiz_submissions_found\" style=\"display: none\">\n\
+           There are outstanding quiz submissions.\n\
+           <a href=\"#\" role=\"button\" class=\"icon-not-graded outstanding_link\" id=\"check_outstanding\">Check on outstanding quiz submissions</a>\n\
+         </div>\n\
+         <div class=\"moderate_header\">\n\
+           <h1>Moderate Quiz</h1>\n\
+         </div>\n\
+         <form action=\"{origin}/courses/{course_id}/quizzes/{qid}/moderate\" accept-charset=\"UTF-8\" method=\"get\">\n\
+           <div class=\"ic-Form-control\">\n\
+             <div class=\"ic-Input-group\">\n\
+               <input type=\"text\" name=\"search_term\" id=\"search_term\" class=\"ic-Input\" placeholder=\"Search People\" aria-label=\"Search people. As you type in this field, the list of people will be automatically filtered to only include those whose names match your input.\" />\n\
+               <input type=\"submit\" name=\"commit\" value=\"Filter\" class=\"Button\" data-disable-with=\"Filter\" />\n\
+             </div>\n\
+           </div>\n\
+         </form>\n\
+         <table id=\"students\" class=\"ic-Table ic-Table--striped {can_add_cls}\">\n\
+           <thead>\n\
+             <tr>\n\
+               <th scope=\"col\" class=\"check\"><input type=\"checkbox\" id=\"check_all\" title=\"Select/Deselect All\"/></th>\n\
+               <th scope=\"col\" class=\"name\">Student</th>\n\
+               <th scope=\"col\">Attempt</th>\n\
+               <th scope=\"col\">Time</th>\n\
+               <th scope=\"col\" style=\"{att_left_hide}\">Attempts Left</th>\n\
+               <th scope='col'>Score</th>\n\
+               <th scope=\"col\" class=\"unlocked_col\"><span class=\"screenreader-only\">Manually Unlocked</span>&nbsp;</th>\n\
+               <th scope=\"col\" class=\"edit\"><a href=\"#\" class=\"reload_link\" role=\"button\"><img alt=\"Reload student table\" src=\"/images/ajax-reload.gif\" /></a></th>\n\
+             </tr>\n\
+           </thead>\n\
+           <tbody>\n"
+    );
+
+    let anon = quiz.is_survey() && quiz.anonymous_submissions;
+    for (idx, &stu_id) in uids.iter().enumerate() {
+        let sub = subs_by_uid.get(&stu_id).copied();
+        let stu_user = users_by_id.get(&stu_id).copied();
+        let stu_name = if anon {
+            format!("Student {}", idx + 1)
+        } else {
+            stu_user
+                .and_then(|u| u.sortable_name.as_deref().filter(|s| !s.is_empty()).or(u.name.as_deref()))
+                .unwrap_or("")
+                .to_string()
+        };
+        let stu_esc = html_escape(&stu_name);
+        let extendable = sub.is_some_and(|s| {
+            s.workflow_state == "untaken"
+                && quiz.time_limit.is_some()
+                && s.end_at
+                    .is_some_and(|e| e + chrono::TimeDelta::hours(1) > now)
+        });
+        let in_prog = sub.is_some_and(|s| s.workflow_state == "untaken");
+        let man_unl = sub.is_some_and(|s| s.manually_unlocked.unwrap_or(false));
+        let started_attr = sub
+            .and_then(|s| s.started_at)
+            .map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+            .unwrap_or_default();
+        let end_attr = sub
+            .and_then(|s| s.end_at)
+            .map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+            .unwrap_or_default();
+        let extra_time = sub.and_then(|s| s.extra_time).unwrap_or(0);
+        let extra_time_hide = if extra_time == 0 { "display: none;" } else { "" };
+        let extra_time_txt = if extra_time == 1 {
+            "gets 1 extra minute on each attempt".to_string()
+        } else {
+            format!("gets {extra_time} extra minutes on each attempt")
+        };
+        let name_html = if let Some(s) = sub {
+            format!(
+                "<a class=\"student_name\" href=\"{origin}/courses/{course_id}/quizzes/{qid}/history?quiz_submission_id={}\">{stu_esc}</a>",
+                s.id
+            )
+        } else {
+            stu_esc.clone()
+        };
+        let attempt_txt = match sub {
+            Some(s) if !s.is_settings_only() => s.attempt.unwrap_or(0).to_string(),
+            _ => "--".to_string(),
+        };
+        let time_txt = match sub {
+            Some(s) if !s.is_settings_only() => {
+                if s.is_completed() {
+                    let secs = match (s.started_at, s.finished_at) {
+                        (Some(st), Some(fi)) => (fi - st).num_seconds().abs(),
+                        _ => 0,
+                    };
+                    let mins = (secs + 30) / 60;
+                    let w = match mins {
+                        0 => "less than a minute".to_string(),
+                        1 => "1 minute".to_string(),
+                        2..=44 => format!("{mins} minutes"),
+                        45..=89 => "about 1 hour".to_string(),
+                        _ => format!("about {} hours", (mins + 30) / 60),
+                    };
+                    format!("finished in {w}")
+                } else if s.end_at.is_some_and(|e| e <= now) {
+                    "--".to_string()
+                } else {
+                    "in progress".to_string()
+                }
+            }
+            _ => String::new(),
+        };
+        let att_left_txt = if allowed < 0 {
+            "--".to_string()
+        } else if let Some(s) = sub {
+            (allowed - s.attempt.unwrap_or(0) + s.extra_attempts.unwrap_or(0))
+                .max(0)
+                .to_string()
+        } else {
+            allowed.to_string()
+        };
+        let score_txt = sub
+            .and_then(|s| s.kept_score)
+            .map(|sc| render_score(Some(sc)))
+            .unwrap_or_default();
+        let unl_hide = if man_unl { "" } else { "display: none;" };
+        let extra_att_txt = sub
+            .and_then(|s| s.extra_attempts)
+            .map(|n| n.to_string())
+            .unwrap_or_default();
+
+        let _ = write!(
+            body,
+            "<tr class=\"student {} {} {}\" id=\"student_{}\" data-started-at=\"{started_attr}\" data-end-at=\"{end_attr}\" data-user-id=\"{}\">\n\
+               <td class=\"check\"><input type=\"checkbox\" class=\"student_check\" data-id=\"{}\" title=\"Select {stu_esc}\"/></td>\n\
+               <td class=\"name\">{name_html} <div class='extra_time_allowed' style=\"{extra_time_hide}\">{extra_time_txt}</div></td>\n\
+               <td class=\"attempt number\">{attempt_txt}</td>\n\
+               <td class=\"time_holder\"><span class=\"time\">{time_txt}</span> <a href=\"#\" class=\"extend_time_link no-hover\"><img alt=\"Add Time\" src=\"/images/history.png\" /></a></td>\n\
+               <td class=\"attempts_left number\" style=\"{att_left_hide}\">{att_left_txt}</td>\n\
+               <td class=\"score_holder\"><span class=\"score\">{score_txt}</span></td>\n\
+               <td class=\"unlocked_col\"><span class=\"unlocked\" title=\"Manually Unlocked\" style=\"{unl_hide}\"><i class=\"icon-unlock standalone-icon\" alt=\"Manually Unlocked\"><span class=\"screenreader-only\">Manually Unlocked</span></i></span></td>\n\
+               <td class=\"edit links\"><span class=\"extra_attempts\" style=\"display: none;\">{extra_att_txt}</span><a href=\"#\" class=\"moderate_student_link no-hover\" title=\"Change user extensions\"><i class=\"icon-edit standalone-icon\"><span class=\"screenreader-only\">Change user extensions</span></i></a></td>\n\
+             </tr>\n",
+            if extendable { "extendable" } else { "" },
+            if in_prog { "in_progress" } else { "" },
+            if man_unl { "manually_unlocked" } else { "" },
+            stu_id,
+            stu_id,
+            stu_id,
+        );
+    }
+
+    body.push_str(
+        "  </tbody>\n</table>\n\
+         <a href=\"#\" class=\"icon-edit moderate_multiple_link\" role=\"button\" style=\"display: none;\">Change Extensions for <span id=\"checked_count\">X</span> Selected Students</a>\n\
+         <div id=\"extend_time_dialog\" class=\"student_extension_dialog\" style=\"display: none;\">\n\
+           <p>You can give this student extra time on their current quiz attempt. How much time would you like to give them?</p>\n\
+           <dl class=\"clearfix\"><dt>Started:</dt><dd class=\"started_at\"></dd><dt>Ending:</dt><dd class=\"end_at\"></dd></dl>\n\
+           <div class=\"relative_time\">\n\
+             <label for=\"extend_quiz_mins\">End the quiz</label>\n\
+             <input type=\"text\" name=\"time\" title=\"minutes to add\" />\n\
+             <label for=\"extend_from_time\">minutes from</label>\n\
+             <select name=\"time_type\"><option value=\"extend_from_now\">now</option><option value=\"extend_from_end_at\">the current end time</option></select>\n\
+             <p class=\"note\">Maximum of 1440 minutes (24 hours)</p>\n\
+           </div>\n\
+           <div class=\"button-container\">\n\
+             <button type=\"button\" class=\"btn cancel_button\">Cancel</button>\n\
+             <button type=\"button\" class=\"btn btn-primary save_button\">Extend Time</button>\n\
+           </div>\n\
+         </div>\n\
+         <div id=\"moderate_student_dialog\" class=\"student_extension_dialog\" style=\"display: none;\">\n\
+           <h2>Student Extensions</h2>\n",
+    );
+    let _ = write!(
+        body,
+        "  <form id=\"moderate_student_form\" action=\"\" accept-charset=\"UTF-8\" method=\"post\">\n\
+             <input type=\"hidden\" name=\"authenticity_token\" value=\"{csrf}\" autocomplete=\"off\" />\n"
+    );
+    if allowed > 0 {
+        let _ = write!(
+            body,
+            "    <div class=\"field extra_attempts\">\n\
+                   <label for=\"extension_extra_attempts\">Extra Attempts: <em class=\"note\">everyone already gets {allowed}</em></label>\n\
+                   <span class=\"input\"><input id=\"extension_extra_attempts\" type=\"text\" name=\"extra_attempts\" title=\"additional extra attempts\"/> <span class=\"units\">attempts</span></span>\n\
+                 </div>\n"
+        );
+    }
+    if let Some(tl) = quiz.time_limit {
+        let _ = write!(
+            body,
+            "    <div class=\"field extra_time\">\n\
+                   <label for=\"extra_time\">Extra time on every attempt: <em class=\"note\">everyone already gets {tl} minutes</em></label>\n\
+                   <span class=\"input\"><input id=\"extension_extra_time\" type=\"text\" name=\"extra_time\" title=\"additional minutes on each attempt\"/> <span class=\"units\">minutes</span></span>\n\
+                 </div>\n\
+                 <div class=\"field cutoff_warning\"><span class=\"cutoff_warning\"><p class=\"note\">Quiz attempts whose availability dates have passed will still auto-submit even if the extended time has not expired.</p></span></div>\n"
+        );
+    }
+    if quiz.one_time_results {
+        body.push_str(
+            "    <div class=\"field one_time_results\">\n\
+                   <input type=\"hidden\" name=\"reset_has_seen_results\" value=\"0\"/>\n\
+                   <input type=\"checkbox\" name=\"reset_has_seen_results\" id=\"extension_reset_has_seen_results\" value=\"1\" />\n\
+                   <label for=\"extension_reset_has_seen_results\">Let the student see the results one more time</label>\n\
+                 </div>\n",
+        );
+    }
+    let last_upd = subs
+        .iter()
+        .map(|s| s.updated_at)
+        .max()
+        .map(|t| (t - chrono::TimeDelta::minutes(5)).format("%Y-%m-%dT%H:%M:%SZ").to_string())
+        .unwrap_or_default();
+    let now_str = now.format("%Y-%m-%d %H:%M:%S UTC").to_string();
+    let _ = write!(
+        body,
+        "    <div class=\"field manually_unlock\">\n\
+               <input type=\"hidden\" aria-hidden='true' name=\"manually_unlocked\" value=\"0\"/>\n\
+               <input type=\"checkbox\" name=\"manually_unlocked\" id=\"extension_manually_unlocked\" value=\"1\"/>\n\
+               <label for=\"extension_manually_unlocked\">Manually unlock the quiz for the next attempt</label>\n\
+             </div>\n\
+             <div class=\"button-container\">\n\
+               <button type=\"button\" class=\"btn dialog_closer cancel_button\">Cancel</button>\n\
+               <button type=\"submit\" class=\"btn btn-primary save_button\">Save</button>\n\
+             </div>\n\
+           </form>\n\
+         </div>\n\
+         <div class=\"student-extension-dialog\" id=\"autosubmit_form\" tabindex=\"0\" style=\"display: none;\">\n\
+           <div id=\"autosubmit_content_description_things_to_do\" style=\"display: none\">These quiz submissions are outstanding, likely because a student left the quiz page prior to submission.  If you would like to grade them, please press 'Submit' below. </div>\n\
+           <div id=\"autosubmit_content\" class=\"autosubmit_form_dialog_content with-scrolling-right-side\"><div class='child_container'><dl class=\"outstanding_submissions_list\"><dt class=\"example_autosubmit_row autosubmit_data_row\" style=\"display: none;\"><input type=\"checkbox\" name=\"quiz_submission_ids[]\" class=\"autosubmit_selection_checkbox\" value=\"\"/><label for=\"student_selection\">student_name</label></dt></dl></div></div>\n\
+           <div class=\"button-container autosubmit_form_controls\">\n\
+             <button type=\"button\" id=\"autosubmit_form_cancel_btn\" class=\"btn dialog_closer cancel_button\">Cancel</button>\n\
+             <button id=\"autosubmit_form_submit_btn\" class=\"btn btn-primary submit-btn\" data-text-while-loading='Submitting...' type=\"submit\" disabled>Submit</button>\n\
+           </div>\n\
+         </div>\n\
+         <div style=\"display: none;\">\n\
+           <span class=\"now\">{now_str}</span>\n\
+           <a href=\"{origin}/courses/{course_id}/quizzes/{qid}/moderate?last_updated_at=%7B%7B%20update%20%7D%7D\" class=\"update_url\">&nbsp;</a>\n\
+           <span class=\"last_updated_at\">{last_upd}</span>\n\
+           <a href=\"{origin}/courses/{course_id}/quizzes/{qid}/extensions/%7B%7B%20user_id%20%7D%7D\" class=\"extension_url\">&nbsp;</a>\n\
+           <a href=\"{origin}/api/v1/courses/{course_id}/quizzes/{qid}/outstanding_quiz_submissions\" class=\"outstanding_index_url\">&nbsp;</a>\n\
+           <a href=\"{origin}/api/v1/courses/{course_id}/quizzes/{qid}/outstanding_quiz_submissions/grade\" class=\"outstanding_grade_url\">&nbsp;</a>\n\
+         </div>\n"
+    );
+
+    let quiz_path = format!("/courses/{course_id}/quizzes/{qid}");
+    let page = ctx.page(Page {
+        title: Some(format!("{title}: Moderate")),
+        js_bundles: vec!["moderate_quiz"],
+        css_bundles: vec!["moderate_quiz"],
+        crumbs: vec![
+            Crumb::link("Quizzes", format!("/courses/{course_id}/quizzes")),
+            Crumb::link(title.to_string(), quiz_path),
+            Crumb::text("Moderate Quiz"),
+        ],
+        active_tab: Some("quizzes"),
+        context_in_env: true,
+        content: body,
+        ..Page::default()
+    });
+    page::render(&req, &shell, page).await
+}
