@@ -9,6 +9,7 @@ pub mod ctx;
 pub mod file_store;
 pub mod page;
 mod policy_flags;
+pub mod user_content;
 pub mod proxy;
 pub mod redirect;
 mod routes;
