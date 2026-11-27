@@ -367,17 +367,24 @@ pub async fn user_has_account_users_in_root(
     .await
 }
 
-/// LTI 2 message handlers (`Lti::MessageHandler.lti_apps_tabs`), LTI
+/// LTI 2 navigation handlers (`Lti::MessageHandler.lti_apps_tabs`), LTI
 /// conference selection placements, or an enabled plugin setting outside the
-/// ported collaboration/conference plugins: tabs the port doesn't build.
+/// ported/non-tab plugins: tabs the port doesn't build.
 pub async fn unported_tab_sources(pool: &PgPool) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM public.lti_message_handlers)
+        "SELECT EXISTS (
+                  SELECT 1 FROM public.lti_message_handlers mh
+                  JOIN public.lti_resource_placements rp ON rp.message_handler_id = mh.id
+                  WHERE rp.placement IN ('course_navigation', 'account_navigation')
+                )
              OR EXISTS (SELECT 1 FROM public.context_external_tool_placements
                         WHERE placement_type = 'conference_selection')
              OR EXISTS (SELECT 1 FROM public.plugin_settings
                         WHERE disabled IS NOT TRUE
-                          AND name NOT IN ('etherpad', 'google_drive', 'wimba', 'big_blue_button'))",
+                          AND name NOT IN (
+                            'etherpad', 'google_drive', 'wimba', 'big_blue_button',
+                            'grade_export', 'canvadocs'
+                          ))",
     )
     .fetch_one(pool)
     .await
