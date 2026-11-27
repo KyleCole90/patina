@@ -17,6 +17,7 @@ mod lti_api;
 mod lti_apps;
 mod originality_reports;
 pub mod settings;
+mod tool_settings;
 
 use axum::Router;
 use axum::response::Response;
@@ -247,6 +248,63 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/api/lti/v1/turnitin/outcomes_placement/{tool_id}",
             ported(post(lti_api::turnitin_outcomes_placement)),
+        )
+        // LTI 2 Tool Settings (`lti/ims/tool_setting`)
+        .route(
+            "/api/lti/tool_settings/{tool_setting_id}",
+            ported(get(tool_settings::show_by_id).put(tool_settings::update_by_id)),
+        )
+        .route(
+            "/api/lti/tool_proxy/{tool_proxy_guid}/tool_setting",
+            ported(get(tool_settings::show_by_proxy).put(tool_settings::update_by_proxy)),
+        )
+        .route(
+            "/api/lti/tool_proxy/{tool_proxy_guid}/tool_setting.json",
+            ported(get(tool_settings::show_by_proxy).put(tool_settings::update_by_proxy)),
+        )
+        .route(
+            "/api/lti/tool_proxy/{tool_proxy_guid}/accounts/{account_id}/tool_setting",
+            ported(get(tool_settings::show_by_account).put(tool_settings::update_by_account)),
+        )
+        .route(
+            "/api/lti/tool_proxy/{tool_proxy_guid}/accounts/{account_id}/tool_setting.json",
+            ported(get(tool_settings::show_by_account).put(tool_settings::update_by_account)),
+        )
+        .route(
+            "/api/lti/tool_proxy/{tool_proxy_guid}/courses/{course_id}/tool_setting",
+            ported(get(tool_settings::show_by_course).put(tool_settings::update_by_course)),
+        )
+        .route(
+            "/api/lti/tool_proxy/{tool_proxy_guid}/courses/{course_id}/tool_setting.json",
+            ported(get(tool_settings::show_by_course).put(tool_settings::update_by_course)),
+        )
+        .route(
+            "/api/lti/tool_proxy/{tool_proxy_guid}/accounts/{account_id}/resource_link_id/{resource_link_id}/tool_setting",
+            ported(
+                get(tool_settings::show_by_account_link)
+                    .put(tool_settings::update_by_account_link),
+            ),
+        )
+        .route(
+            "/api/lti/tool_proxy/{tool_proxy_guid}/accounts/{account_id}/resource_link_id/{resource_link_id}/tool_setting.json",
+            ported(
+                get(tool_settings::show_by_account_link)
+                    .put(tool_settings::update_by_account_link),
+            ),
+        )
+        .route(
+            "/api/lti/tool_proxy/{tool_proxy_guid}/courses/{course_id}/resource_link_id/{resource_link_id}/tool_setting",
+            ported(
+                get(tool_settings::show_by_course_link)
+                    .put(tool_settings::update_by_course_link),
+            ),
+        )
+        .route(
+            "/api/lti/tool_proxy/{tool_proxy_guid}/courses/{course_id}/resource_link_id/{resource_link_id}/tool_setting.json",
+            ported(
+                get(tool_settings::show_by_course_link)
+                    .put(tool_settings::update_by_course_link),
+            ),
         )
 }
 

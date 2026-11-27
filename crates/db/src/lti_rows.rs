@@ -1979,3 +1979,80 @@ pub async fn user_lti_role_facts(
         has_root_account_admin,
     })
 }
+
+// ============================================================================
+// LTI 2 Tool Settings (`lti_tool_settings`)
+// ============================================================================
+
+#[derive(Debug, Clone, FromRow)]
+pub struct ToolSettingRow {
+    pub id: i64,
+    pub tool_proxy_id: i64,
+    pub context_type: Option<String>,
+    pub context_id: Option<i64>,
+    pub resource_link_id: Option<String>,
+    pub custom: Option<String>,
+}
+
+pub async fn find_tool_setting_by_id(
+    pool: &PgPool,
+    tool_proxy_id: i64,
+    id: i64,
+) -> Result<Option<ToolSettingRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, COALESCE(tool_proxy_id, 0) AS tool_proxy_id,
+                context_type, context_id, resource_link_id, custom
+         FROM public.lti_tool_settings
+         WHERE tool_proxy_id = $1 AND id = $2
+         LIMIT 1",
+    )
+    .bind(tool_proxy_id)
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn find_tool_setting_by_scope(
+    pool: &PgPool,
+    tool_proxy_id: i64,
+    context_type: Option<&str>,
+    context_id: Option<i64>,
+    resource_link_id: Option<&str>,
+) -> Result<Option<ToolSettingRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, COALESCE(tool_proxy_id, 0) AS tool_proxy_id,
+                context_type, context_id, resource_link_id, custom
+         FROM public.lti_tool_settings
+         WHERE tool_proxy_id = $1
+           AND context_type IS NOT DISTINCT FROM $2
+           AND context_id IS NOT DISTINCT FROM $3
+           AND resource_link_id IS NOT DISTINCT FROM $4
+         ORDER BY id ASC
+         LIMIT 1",
+    )
+    .bind(tool_proxy_id)
+    .bind(context_type)
+    .bind(context_id)
+    .bind(resource_link_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn update_tool_setting_custom(
+    pool: &PgPool,
+    id: i64,
+    custom: Option<&str>,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.lti_tool_settings
+         SET custom = $2, updated_at = $3
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(custom)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
