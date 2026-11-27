@@ -905,7 +905,7 @@ async fn avatar_url_no_fallback(
 }
 
 /// `Submission::Tardiness#seconds_late`, `#late?`, `#missing?`, `#graded?`
-fn submission_seconds_late(
+pub(super) fn submission_seconds_late(
     cached_due_date: Option<NaiveDateTime>,
     submitted_at: Option<NaiveDateTime>,
     late_policy_status: Option<&str>,
@@ -966,7 +966,7 @@ fn assignment_expects_submission(submission_types: Option<&str>) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn submission_is_missing(
+pub(super) fn submission_is_missing(
     excused: Option<bool>,
     custom_grade_status_id: Option<i64>,
     grader_id: Option<i64>,
@@ -1037,7 +1037,7 @@ fn submission_matches_missing_scope(
     true
 }
 
-fn submission_is_graded(excused: Option<bool>, score: Option<f64>, workflow_state: &str) -> bool {
+pub(super) fn submission_is_graded(excused: Option<bool>, score: Option<f64>, workflow_state: &str) -> bool {
     excused == Some(true) || (score.is_some() && workflow_state == "graded")
 }
 

@@ -1735,7 +1735,7 @@ fn parse_allowed_services(raw: Option<&str>) -> HashSet<String> {
     set
 }
 
-async fn avatar_url_for_user(
+pub(super) async fn avatar_url_for_user(
     req: &GqlRequest,
     avatar_image_url: Option<&str>,
     avatar_image_source: Option<&str>,
