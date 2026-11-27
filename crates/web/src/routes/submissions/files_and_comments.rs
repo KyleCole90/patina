@@ -182,8 +182,14 @@ pub(super) async fn web_submissions_index(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
+    let wants_json = req
+        .headers()
+        .get("accept")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|a| a.contains("application/json"))
+        || req.uri().path().ends_with(".json");
     api::serve(app, req, move |call| {
-        web_submissions_index_action(call, course_id, assignment_id, lang)
+        web_submissions_index_action(call, course_id, assignment_id, lang, wants_json)
     })
     .await
 }
@@ -707,6 +713,7 @@ async fn web_submissions_index_action(
     raw_course: String,
     raw_asg: String,
     lang: Option<String>,
+    wants_json: bool,
 ) -> Outcome {
     english(&call, lang.as_deref()).await?;
     let ctx = match resolve_course_or_section(&call, Some(&raw_course), None).await? {
@@ -720,6 +727,8 @@ async fn web_submissions_index_action(
 
     let viewer = call.ctx.login.as_ref().unwrap().user.id;
     let pool = call.ctx.app.db.default_pool();
+    let domain_root = call.ctx.domain_root_account.id;
+    let now = call.ctx.clock.now_naive();
     let Some(asg_id) = parse_local_id(&raw_asg)? else {
         return Ok(call.error(ApiError::NotFound));
     };
@@ -746,11 +755,196 @@ async fn web_submissions_index_action(
     }
 
     if call.params.get("zip").is_some_and(|s| !s.is_empty()) {
-        return Err(Fallback("submissions#index zip download"));
+        if !wants_json {
+            return Err(Fallback("submissions#index zip html/file"));
+        }
+        // Compute `assignment.anonymize_students?`
+        let need = AssignmentNeed {
+            course: Some(ctx.course.id),
+            assignments: vec![asg.id],
+            users: vec![viewer],
+            viewer: Some(viewer),
+            ..AssignmentNeed::default()
+        };
+        let rows = AssignmentRows::load(pool, &need, domain_root, now).await?;
+        let asg_row = &rows.assignments[&asg.id];
+        let (mut agscope, cw_scope) = rows.policy_scopes(Some(viewer), domain_root);
+        agscope.accounts.push(AccountId(domain_root));
+        let mut aperm = SubPerm::load(&call, &agscope, &cw_scope, None).await?;
+        let ek = sub_encryption_key(&call)?;
+        let jk = sub_jwt_key()?;
+        let anonymous = aperm
+            .ask(|p| {
+                let v = view(&call, p, &rows.base);
+                let av = AssignmentView {
+                    view: &v,
+                    rows: &rows,
+                    encryption_key: &ek,
+                    jwt_key: jk,
+                };
+                canvas_serializers::submissions_ext::assignment_anonymize_students(&av, asg_row)
+            })
+            .await?;
+
+        let mut atts = sdb::find_submission_zip_attachments(pool, asg.id, viewer).await?;
+        let mut attachment = atts.pop();
+        if !atts.is_empty() {
+            if atts.iter().any(|a| a.filename.is_some()) {
+                return Err(Fallback("submissions#index zip destroy stored file"));
+            }
+            let old_ids: Vec<i64> = atts.iter().map(|a| a.id).collect();
+            sdb::delete_attachments_permanently(pool, &old_ids).await?;
+        }
+
+        if let Some(ref att) = attachment {
+            let mut stale = att.locked.unwrap_or(false) != anonymous;
+            if let Some(created) = att.created_at {
+                if created < now - chrono::Duration::days(1) {
+                    stale = true;
+                }
+                if !stale {
+                    if let Some(max_sub) =
+                        sdb::assignment_max_submission_submitted_at(pool, asg.id).await?
+                    {
+                        if created < max_sub {
+                            stale = true;
+                        }
+                    }
+                }
+                if !stale {
+                    if let Some(max_enr) =
+                        sdb::course_user_max_enrollment_updated_at(pool, ctx.course.id, viewer)
+                            .await?
+                    {
+                        if created < max_enr {
+                            stale = true;
+                        }
+                    }
+                }
+            }
+            if stale {
+                if att.filename.is_some() {
+                    return Err(Fallback("submissions#index zip destroy stale stored file"));
+                }
+                sdb::delete_attachments_permanently(pool, &[att.id]).await?;
+                attachment = None;
+            }
+        }
+
+        let att = match attachment {
+            Some(a) => a,
+            None => {
+                let uuid = random_attachment_token();
+                let root_acct = asg.root_account_id.unwrap_or(ctx.course.root_account_id);
+                let created = sdb::create_submission_zip_attachment(
+                    pool,
+                    asg.id,
+                    viewer,
+                    root_acct,
+                    anonymous,
+                    &uuid,
+                    now,
+                )
+                .await?;
+                let default_shard = canvas_db::default_shard_id(pool).await?;
+                let shard_id = shard_id_from_default(default_shard);
+                let (job, opts) = ruby_jobs::content_zipper_process_attachment(created.id, shard_id);
+                let mut conn = pool.acquire().await.map_err(canvas_db::Error::from)?;
+                ruby_jobs::enqueue(&mut conn, &job, &opts, now)
+                    .await
+                    .map_err(|_| Fallback("submissions#index enqueue ContentZipper"))?;
+                created
+            }
+        };
+
+        return Ok(call.json(zip_attachment_json(&att, now)));
     }
 
     let loc = format!("{}/courses/{}/assignments/{}", call.origin, ctx.course.id, asg.id);
     Ok(crate::redirect::found(&loc))
+}
+
+fn random_attachment_token() -> String {
+    const CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    let bytes = super::super::auth::crypto::random_bytes::<40>();
+    bytes
+        .iter()
+        .map(|b| CHARS[(*b as usize) % CHARS.len()] as char)
+        .collect()
+}
+
+fn zip_human_size(size: i64) -> String {
+    if size < 0 { return format!("{size} Bytes"); }
+    if size == 1 { return "1 Byte".to_string(); }
+    if size < 1024 { return format!("{size} Bytes"); }
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    let mut val = size as f64 / 1024.0;
+    let mut idx = 0;
+    while val >= 1024.0 && idx + 1 < UNITS.len() { val /= 1024.0; idx += 1; }
+    let formatted = if val >= 100.0 { format!("{val:.0}") } else if val >= 10.0 { format!("{val:.1}") } else { format!("{val:.2}") };
+    let trimmed = if formatted.contains(".") { formatted.trim_end_matches("0").trim_end_matches(".").to_string() } else { formatted };
+    format!("{trimmed} {}", UNITS[idx])
+}
+
+fn zip_attachment_json(att: &sdb::SubmissionZipAttachmentRow, now: chrono::NaiveDateTime) -> Value {
+    let opt_t = |dt: Option<chrono::NaiveDateTime>| {
+        dt.map(|d| Value::String(crate::api::json::time(d.and_utc())))
+            .unwrap_or(Value::Null)
+    };
+    let locked = att.locked.unwrap_or(false)
+        || att.lock_at.is_some_and(|la| la <= now)
+        || att.unlock_at.is_some_and(|ua| ua > now);
+    let mut m = serde_json::Map::new();
+    m.insert("id".into(), json!(att.id));
+    m.insert("context_id".into(), json!(att.context_id));
+    m.insert("context_type".into(), json!(att.context_type));
+    m.insert("size".into(), json!(att.size));
+    m.insert("folder_id".into(), json!(att.folder_id));
+    m.insert("content_type".into(), json!(att.content_type));
+    m.insert("filename".into(), json!(att.filename));
+    m.insert("display_name".into(), json!(att.display_name));
+    m.insert("created_at".into(), opt_t(att.created_at));
+    m.insert("updated_at".into(), opt_t(att.updated_at));
+    m.insert("workflow_state".into(), json!(att.workflow_state));
+    m.insert("user_id".into(), json!(att.user_id));
+    m.insert("locked".into(), json!(att.locked));
+    m.insert("file_state".into(), json!(att.file_state));
+    m.insert("deleted_at".into(), opt_t(att.deleted_at));
+    m.insert("position".into(), json!(att.position));
+    m.insert("lock_at".into(), opt_t(att.lock_at));
+    m.insert("unlock_at".into(), opt_t(att.unlock_at));
+    m.insert("could_be_locked".into(), json!(att.could_be_locked));
+    m.insert("root_attachment_id".into(), json!(att.root_attachment_id));
+    m.insert("cloned_item_id".into(), json!(att.cloned_item_id));
+    m.insert("migration_id".into(), json!(att.migration_id));
+    m.insert("media_entry_id".into(), json!(att.media_entry_id));
+    m.insert("md5".into(), json!(att.md5));
+    m.insert("encoding".into(), json!(att.encoding));
+    m.insert("need_notify".into(), json!(att.need_notify));
+    m.insert("upload_error_message".into(), json!(att.upload_error_message));
+    m.insert("replacement_attachment_id".into(), json!(att.replacement_attachment_id));
+    m.insert("usage_rights_id".into(), json!(att.usage_rights_id));
+    m.insert("modified_at".into(), opt_t(att.modified_at));
+    m.insert("viewed_at".into(), opt_t(att.viewed_at));
+    m.insert("instfs_uuid".into(), json!(att.instfs_uuid));
+    m.insert("root_account_id".into(), json!(att.root_account_id));
+    m.insert("category".into(), json!(att.category));
+    m.insert("word_count".into(), json!(att.word_count));
+    m.insert("visibility_level".into(), json!(att.visibility_level));
+    m.insert("only_visible_to_overrides".into(), json!(att.only_visible_to_overrides));
+    m.insert(
+        "mime_class".into(),
+        json!(canvas_serializers::attachment::mime_class(att.content_type.as_deref())),
+    );
+    m.insert("currently_locked".into(), json!(locked));
+    if att.workflow_state.as_deref() == Some("zipped") {
+        let readable = att
+            .size
+            .map(zip_human_size)
+            .unwrap_or_else(|| "size unknown".to_string());
+        m.insert("readable_size".into(), json!(readable));
+    }
+    json!({ "attachment": Value::Object(m) })
 }
 
 async fn web_redo_submission_action(
