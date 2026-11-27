@@ -79,7 +79,7 @@ async fn quizzes_index_inner(req: Req, raw_course: String) -> Result<Response, F
         return Err(Fallback("quizzes#index non-numeric course_id"));
     };
     let shell = Shell::load(&req).await?;
-    let ctx = CourseShell::load(&req, &shell, course_id, EXTRA_RIGHTS).await?;
+    let ctx = CourseShell::load_any_root(&req, &shell, course_id, EXTRA_RIGHTS).await?;
     if !ctx.can("read") {
         return Err(Fallback("quizzes#index unauthorized HTML"));
     }

@@ -154,7 +154,7 @@ async fn quizzes_edit_inner(
     };
 
     let shell = Shell::load(&req).await?;
-    let ctx = CourseShell::load(&req, &shell, course_id, EDIT_RIGHTS).await?;
+    let ctx = CourseShell::load_any_root(&req, &shell, course_id, EDIT_RIGHTS).await?;
     let pool = req.ctx.app.db.default_pool();
 
     let Some(quiz) = qdb::find_course_quiz(pool, course_id, quiz_id).await? else {
@@ -307,7 +307,9 @@ async fn quizzes_edit_inner(
     } else {
         0
     };
+    // `Assignment.sis_grade_export_enabled?`: the `post_grades` flag or a tool
     let sis_grade_export_enabled = sis_syncing
+        || fenv.feature_enabled(&course_target, "post_grades").await?
         || qdb::has_post_grades_lti_tool(
             pool,
             course_id,
