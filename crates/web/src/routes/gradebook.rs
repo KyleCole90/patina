@@ -16,6 +16,7 @@ mod history_api;
 mod pages;
 mod rubrics;
 mod settings_and_filters;
+mod update_submission;
 mod uploads;
 
 use axum::Router;
@@ -153,6 +154,14 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/courses/{course_id}/gradebook/save_gradebook_column_order",
             ported(post(settings_and_filters::save_gradebook_column_order)),
+        )
+        .route(
+            "/courses/{course_id}/gradebook/update_submission",
+            ported(post(update_submission::update_submission)),
+        )
+        .route(
+            "/courses/{course_id}/gradebook/update_submission.json",
+            ported(post(update_submission::update_submission_json)),
         )
         .route(
             "/courses/{course_id}/save_assignment_order",

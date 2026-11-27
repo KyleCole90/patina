@@ -3163,3 +3163,53 @@ pub async fn user_time_zone(pool: &PgPool, user_id: i64) -> Result<Option<String
         .await
         .map(|o| o.flatten())
 }
+
+/// Maps `(user_id, anonymous_id)` for submissions in `course_id` matching `anonymous_ids`.
+pub async fn submission_user_ids_by_anonymous_ids(
+    pool: &PgPool,
+    course_id: i64,
+    anonymous_ids: &[String],
+) -> Result<Vec<(i64, String)>, sqlx::Error> {
+    if anonymous_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT s.user_id, s.anonymous_id
+         FROM public.submissions s
+         JOIN public.assignments a ON a.id = s.assignment_id
+         WHERE a.context_id = $1 AND a.context_type = 'Course'
+           AND s.anonymous_id = ANY($2)",
+    )
+    .bind(course_id)
+    .bind(anonymous_ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn submission_has_active_lti_result(
+    pool: &PgPool,
+    submission_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM public.lti_results
+            WHERE submission_id = $1 AND workflow_state <> 'deleted'
+         )",
+    )
+    .bind(submission_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn submission_version_yamls(
+    pool: &PgPool,
+    submission_id: i64,
+) -> Result<Vec<Option<String>>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT yaml FROM public.versions
+         WHERE versionable_type = 'Submission' AND versionable_id = $1",
+    )
+    .bind(submission_id)
+    .fetch_all(pool)
+    .await
+}
