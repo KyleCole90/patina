@@ -467,6 +467,21 @@ pub(crate) async fn resolve_course_or_section(
             section_id: Some(sec.id),
         }))
     } else if let Some(cid_raw) = raw_course {
+        let sis_id;
+        let cid_raw = match strip_json_suffix(cid_raw).strip_prefix("sis_course_id:") {
+            Some(sis) => {
+                // `api_find(Course, "sis_course_id:...")` within the domain root account
+                let root = call.ctx.domain_root_account.id;
+                let pool = call.ctx.app.db.default_pool();
+                let Some(c) = canvas_db::audit_rows::find_course_by_sis(pool, "sis_source_id", sis, Some(root)).await?
+                else {
+                    return Ok(Err(call.error(ApiError::NotFound)));
+                };
+                sis_id = c.id.to_string();
+                sis_id.as_str()
+            }
+            None => cid_raw,
+        };
         let course = match find_course(call, cid_raw).await? {
             Ok(c) => c,
             Err(r) => return Ok(Err(r)),
@@ -495,6 +510,21 @@ pub(crate) fn parse_local_id(raw: &str) -> Result<Option<i64>, Fallback> {
         return Err(Fallback("cross-shard id"));
     }
     Ok(Some(id.0))
+}
+
+/// `api_find` with a `sis_user_id:` / `sis_login_id:` / `sis_integration_id:` id in
+/// the domain root account: `None` when the id isn't one, `Some(None)` when nothing matches.
+pub(crate) async fn sis_user_id(call: &Call, raw: &str) -> Result<Option<Option<i64>>, Fallback> {
+    let raw = strip_json_suffix(raw);
+    let Some((kind, value)) = raw.split_once(':') else {
+        return Ok(None);
+    };
+    if !matches!(kind, "sis_user_id" | "sis_login_id" | "sis_integration_id") {
+        return Ok(None);
+    }
+    let pool = call.ctx.app.db.default_pool();
+    let root = call.ctx.domain_root_account.id;
+    Ok(Some(canvas_db::accounts_rows::resolve_user_id_by_sis(pool, root, kind, value).await?))
 }
 
 /// Resolves `params[:user_id]` (`"self"` -> viewer, else local numeric ID).
@@ -863,7 +893,11 @@ pub(crate) async fn get_user_considering_section(
     ctx: &CourseOrSection,
     raw_user_id: &str,
 ) -> Result<Result<i64, axum::response::Response>, Fallback> {
-    let uid = parse_user_id_param(call, raw_user_id)?;
+    let uid = match sis_user_id(call, raw_user_id).await? {
+        Some(Some(uid)) => uid,
+        Some(None) => return Ok(Err(call.error(ApiError::NotFound))),
+        None => parse_user_id_param(call, raw_user_id)?,
+    };
     let viewer = call
         .ctx
         .login

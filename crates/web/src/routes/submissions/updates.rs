@@ -1235,7 +1235,8 @@ async fn api_update_action(
             None
         };
         let is_group_comment = param_bool(cp.get("group_comment"));
-        let has_attempt_key = cp.contains_key("attempt");
+        // the API builds the comment hash with `attempt: comment[:attempt]`, so the key is always set
+        let has_attempt_key = true;
         let explicit_attempt = parse_i64_param(cp.get("attempt")).map(|n| n as i32);
 
         let is_instructor =

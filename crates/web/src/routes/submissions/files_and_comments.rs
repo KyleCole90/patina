@@ -545,7 +545,13 @@ async fn annotation_notification_action(
         return Ok(unauthorized(&call));
     }
 
-    let Some(asg_id) = parse_local_id(&raw_asg)? else {
+    // `api_find`: an id that is neither numeric nor `sis_*:` form matches nothing
+    let asg_id = match parse_local_id(&raw_asg) {
+        Ok(id) => id,
+        Err(_) if !raw_asg.contains(':') => None,
+        Err(e) => return Err(e),
+    };
+    let Some(asg_id) = asg_id else {
         return Ok(call.error(ApiError::NotFound));
     };
     let Some(asg) = sdb::find_active_assignment(pool, ctx.course.id, asg_id, false).await? else {
@@ -1218,7 +1224,13 @@ async fn submission_create_file_action(
         return Ok(unauthorized(&call));
     }
 
-    let Some(asg_id) = parse_local_id(&raw_asg)? else {
+    // `api_find`: an id that is neither numeric nor `sis_*:` form matches nothing
+    let asg_id = match parse_local_id(&raw_asg) {
+        Ok(id) => id,
+        Err(_) if !raw_asg.contains(':') => None,
+        Err(e) => return Err(e),
+    };
+    let Some(asg_id) = asg_id else {
         return Ok(call.error(ApiError::NotFound));
     };
     let Some(asg) = sdb::find_active_assignment(pool, ctx.course.id, asg_id, false).await? else {
@@ -1372,7 +1384,13 @@ async fn comment_create_file_action(
     let viewer = call.ctx.login.as_ref().unwrap().user.id;
     let pool = call.ctx.app.db.default_pool();
 
-    let Some(asg_id) = parse_local_id(&raw_asg)? else {
+    // `api_find`: an id that is neither numeric nor `sis_*:` form matches nothing
+    let asg_id = match parse_local_id(&raw_asg) {
+        Ok(id) => id,
+        Err(_) if !raw_asg.contains(':') => None,
+        Err(e) => return Err(e),
+    };
+    let Some(asg_id) = asg_id else {
         return Ok(call.error(ApiError::NotFound));
     };
     let Some(asg) = sdb::find_active_assignment(pool, ctx.course.id, asg_id, false).await? else {

@@ -2531,8 +2531,8 @@ pub async fn grade_student_as(
     for &uid in &students {
         let sub = load_submission_any_state(pool, asg.id, uid).await?;
         if let Some(ref s) = sub {
-            if s.quiz_submission_id.is_some() {
-                return Err(GradeError::Fallback("grade_student quiz submission"));
+            if let Some(qs_id) = s.quiz_submission_id {
+                check_quiz_sync(pool, qs_id).await?;
             }
             let has_lti_result: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM public.lti_results WHERE submission_id = $1 AND workflow_state <> 'deleted')",
@@ -2654,6 +2654,8 @@ pub async fn grade_student_as(
             now,
         )
         .await?;
+        // after_save :update_quiz_submission
+        sync_quiz_submission_score(pool, &sub, now).await?;
 
         result_sub_ids.push(sub.id);
     }
@@ -4338,6 +4340,216 @@ pub async fn account_limited_access_for_user(
     .bind(account_id)
     .fetch_one(pool)
     .await
+}
+
+// ---------------------------------------------------------------------------
+// `Submission#update_quiz_submission` -> `Quizzes::QuizSubmission#set_final_score`
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, sqlx::FromRow)]
+struct QuizSyncRow {
+    quiz_id: i64,
+    user_id: Option<i64>,
+    kept_score: Option<f64>,
+    workflow_state: String,
+    submission_data: Option<String>,
+    scoring_policy: Option<String>,
+    in_module: bool,
+}
+
+async fn load_quiz_sync(pool: &PgPool, qs_id: i64) -> Result<Option<QuizSyncRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT qs.quiz_id, qs.user_id, qs.kept_score, qs.workflow_state, qs.submission_data,
+                q.scoring_policy,
+                EXISTS(SELECT 1 FROM public.content_tags t
+                        WHERE t.content_type = 'Quizzes::Quiz' AND t.content_id = q.id
+                          AND t.tag_type = 'context_module' AND t.workflow_state <> 'deleted') AS in_module
+         FROM public.quiz_submissions qs JOIN public.quizzes q ON q.id = qs.quiz_id
+         WHERE qs.id = $1",
+    )
+    .bind(qs_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `Submission#entered_score`.
+fn entered_score(sub: &SubmissionFullRow) -> Option<f64> {
+    sub.score.map(|s| s + sub.points_deducted.unwrap_or(0.0))
+}
+
+/// Refuses, before any write, a quiz submission whose score sync Rust doesn't model:
+/// an attempt in progress (`reload unless completed?`), a quiz in a module
+/// (`context_module_action`), or essay answers `sanitize_responses` could rewrite.
+async fn check_quiz_sync(pool: &PgPool, qs_id: i64) -> Result<(), GradeError> {
+    let Some(qs) = load_quiz_sync(pool, qs_id).await? else {
+        return Err(GradeError::Fallback("grade_student quiz submission missing"));
+    };
+    if !matches!(qs.workflow_state.as_str(), "complete" | "pending_review") {
+        return Err(GradeError::Fallback("grade_student quiz submission in progress"));
+    }
+    if qs.in_module {
+        return Err(GradeError::Fallback("grade_student quiz in a module"));
+    }
+    let data = qs.submission_data.as_deref().unwrap_or("");
+    if data.contains('<') || data.contains('&') || data.contains('>') {
+        return Err(GradeError::Fallback("grade_student quiz essay html"));
+    }
+    Ok(())
+}
+
+/// One scalar as Psych writes it after `key:` (nil is `key: `).
+fn psych_scalar(v: &canvas_core::yaml::Value) -> String {
+    if matches!(v, canvas_core::yaml::Value::Nil) {
+        return String::new();
+    }
+    let s = canvas_core::yaml::encode(v);
+    let s = s.strip_prefix("--- ").unwrap_or(&s);
+    s.strip_suffix("\n...\n").or_else(|| s.strip_suffix('\n')).unwrap_or(s).to_string()
+}
+
+/// Replaces top-level `key: value` lines of a version YAML.
+fn replace_top_level(yaml: &str, edits: &[(&str, String)]) -> String {
+    let mut out = String::with_capacity(yaml.len() + 64);
+    for line in yaml.split_inclusive('\n') {
+        let hit = edits.iter().find(|(k, _)| {
+            line.strip_prefix(k).is_some_and(|rest| rest.starts_with(':'))
+        });
+        match hit {
+            Some((k, v)) => {
+                out.push_str(k);
+                out.push_str(": ");
+                out.push_str(v);
+                out.push('\n');
+            }
+            None => out.push_str(line),
+        }
+    }
+    out
+}
+
+/// Ruby `Float#to_s` / `nil.to_s` inside string interpolation.
+fn ruby_to_s(v: Option<f64>) -> String {
+    v.map(|x| psych_scalar(&canvas_core::yaml::Value::Float(x))).unwrap_or_default()
+}
+
+async fn sync_quiz_submission_score(
+    pool: &PgPool,
+    sub: &SubmissionFullRow,
+    now: NaiveDateTime,
+) -> Result<(), GradeError> {
+    use canvas_core::yaml::Value as Y;
+    let Some(qs_id) = sub.quiz_submission_id else {
+        return Ok(());
+    };
+    let Some(qs) = load_quiz_sync(pool, qs_id).await? else {
+        return Ok(());
+    };
+    if entered_score(sub) == qs.kept_score {
+        return Ok(());
+    }
+    let Some(final_score) = sub.score else {
+        return Ok(());
+    };
+    // `versions.current`
+    let versions: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT id, yaml FROM public.versions
+         WHERE versionable_type = 'Quizzes::QuizSubmission' AND versionable_id = $1
+         ORDER BY number DESC",
+    )
+    .bind(qs_id)
+    .fetch_all(pool)
+    .await?;
+    let Some((version_id, version_yaml)) = versions.first().cloned() else {
+        return Ok(());
+    };
+    let doc = canvas_core::yaml::decode(&version_yaml)
+        .map_err(|_| GradeError::Fallback("quiz submission version yaml"))?;
+    let num = |d: &Y, k: &str| d.get(k).and_then(|v| v.as_f64());
+    let old_score = num(&doc, "score").ok_or(GradeError::Fallback("quiz submission version without score"))?;
+    let old_fudge = num(&doc, "fudge_points").unwrap_or(0.0);
+    let new_fudge = final_score - (old_score - old_fudge);
+
+    // keep_highest: `to_be_kept_score < highest_score_so_far(version.id)`
+    let mut manually_scored = false;
+    if qs.scoring_policy.as_deref() == Some("keep_highest") {
+        // `scores[attempt] = score` (already `final_score`), then the newest version per attempt
+        let attempt: Option<i32> = sqlx::query_scalar("SELECT attempt FROM public.quiz_submissions WHERE id = $1")
+            .bind(qs_id)
+            .fetch_one(pool)
+            .await?;
+        let mut scores: Vec<(i64, f64)> = Vec::new();
+        if let Some(a) = attempt {
+            scores.push((a.into(), final_score));
+        }
+        for (_, y) in versions.iter().filter(|(id, _)| *id != version_id) {
+            let d = canvas_core::yaml::decode(y).map_err(|_| GradeError::Fallback("quiz submission version yaml"))?;
+            let a = d.get("attempt").and_then(|v| v.as_i64()).unwrap_or(0);
+            if !scores.iter().any(|(x, _)| *x == a) {
+                scores.push((a, num(&d, "score").unwrap_or(0.0)));
+            }
+        }
+        if scores.iter().map(|(_, s)| *s).fold(None, |m: Option<f64>, s| Some(m.map_or(s, |m| m.max(s))))
+            .is_some_and(|h| final_score < h)
+        {
+            manually_scored = true;
+        }
+    }
+
+    // `update_submission_version(version, %i[score fudge_points manually_scored])`
+    let stamp = now.and_utc().format("%Y-%m-%d %H:%M:%S UTC");
+    let code = format!("was {} until {stamp}", ruby_to_s(Some(old_score)));
+    let new_yaml = replace_top_level(
+        &version_yaml,
+        &[
+            ("temporary_user_code", psych_scalar(&Y::Str(code))),
+            ("score", psych_scalar(&Y::Float(final_score))),
+            ("fudge_points", psych_scalar(&Y::Float(new_fudge))),
+            ("manually_scored", psych_scalar(&Y::Bool(manually_scored))),
+        ],
+    );
+    sqlx::query("UPDATE public.versions SET yaml = $2 WHERE id = $1")
+        .bind(version_id)
+        .bind(&new_yaml)
+        .execute(pool)
+        .await?;
+
+    let completing = qs.workflow_state == "pending_review";
+    sqlx::query(
+        "UPDATE public.quiz_submissions
+         SET score = $2, fudge_points = $3, manually_scored = $4, kept_score = $2,
+             workflow_state = CASE WHEN $5 THEN 'complete' ELSE workflow_state END,
+             has_seen_results = CASE WHEN $5 THEN FALSE ELSE has_seen_results END,
+             updated_at = $6
+         WHERE id = $1",
+    )
+    .bind(qs_id)
+    .bind(final_score)
+    .bind(new_fudge)
+    .bind(manually_scored)
+    .bind(completing)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    // `delete_ignores` (completed)
+    if let Some(uid) = qs.user_id {
+        sqlx::query(
+            "DELETE FROM public.ignores
+             WHERE asset_type = 'Quizzes::Quiz' AND asset_id = $1 AND user_id = $2 AND purpose = 'submitting'",
+        )
+        .bind(qs.quiz_id)
+        .bind(uid)
+        .execute(pool)
+        .await?;
+    }
+    // `grade_submission!` when just completed
+    if completing && sub.workflow_state != "graded" {
+        sqlx::query("UPDATE public.submissions SET workflow_state = 'graded', updated_at = $2 WHERE id = $1")
+            .bind(sub.id)
+            .bind(now)
+            .execute(pool)
+            .await?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
