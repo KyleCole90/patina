@@ -4388,3 +4388,130 @@ pub async fn update_course_homeroom_sync_dates(
     .await
     .map(drop)
 }
+
+/// `EnrollmentState.invalidate_states(course.enrollments)`: bump the lock and
+/// mark invalidateable states stale. Returns the number of rows touched.
+pub async fn invalidate_course_enrollment_states(conn: &mut PgConnection, course_id: i64) -> Result<u64, sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.enrollment_states
+         SET lock_version = COALESCE(lock_version, 0) + 1, state_is_current = FALSE
+         WHERE enrollment_id IN (SELECT id FROM public.enrollments WHERE course_id = $1)
+           AND state IN ('pending_invited', 'pending_active', 'invited', 'active', 'completed', 'inactive')",
+    )
+    .bind(course_id)
+    .execute(conn)
+    .await
+    .map(|r| r.rows_affected())
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct EnrollmentNeedingStateCalc {
+    pub id: i64,
+    pub user_id: i64,
+    pub course_section_id: i64,
+    pub workflow_state: String,
+    #[sqlx(rename = "type")]
+    pub kind: String,
+    pub start_at: Option<NaiveDateTime>,
+    pub end_at: Option<NaiveDateTime>,
+    pub temporary_enrollment_pairing_id: Option<i64>,
+    pub state: Option<String>,
+    pub state_is_current: bool,
+    pub access_is_current: bool,
+    pub restricted_access: bool,
+}
+
+/// `EnrollmentState.enrollments_needing_calculation(course.enrollments)`.
+pub async fn course_enrollments_needing_state_calc(
+    conn: &mut PgConnection,
+    course_id: i64,
+) -> Result<Vec<EnrollmentNeedingStateCalc>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT e.id, e.user_id, e.course_section_id, e.workflow_state, e.type, e.start_at, e.end_at,
+                e.temporary_enrollment_pairing_id, es.state,
+                COALESCE(es.state_is_current, FALSE) AS state_is_current,
+                COALESCE(es.access_is_current, FALSE) AS access_is_current,
+                COALESCE(es.restricted_access, FALSE) AS restricted_access
+         FROM public.enrollments e
+         INNER JOIN public.enrollment_states es ON es.enrollment_id = e.id
+         WHERE e.course_id = $1 AND (es.state_is_current = FALSE OR es.access_is_current = FALSE)
+         ORDER BY e.id",
+    )
+    .bind(course_id)
+    .fetch_all(conn)
+    .await
+}
+
+/// `EnrollmentState#save!` after `recalculate_state`/`recalculate_access`.
+#[allow(clippy::too_many_arguments)]
+pub async fn save_recalculated_enrollment_state(
+    conn: &mut PgConnection,
+    enrollment_id: i64,
+    state: &str,
+    state_started_at: Option<NaiveDateTime>,
+    state_valid_until: Option<NaiveDateTime>,
+    restricted_access: bool,
+    access_is_current: bool,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.enrollment_states
+         SET state = $2, state_is_current = TRUE, state_started_at = $3, state_valid_until = $4,
+             restricted_access = $5, access_is_current = $6,
+             lock_version = COALESCE(lock_version, 0) + 1, updated_at = $7
+         WHERE enrollment_id = $1",
+    )
+    .bind(enrollment_id)
+    .bind(state)
+    .bind(state_started_at)
+    .bind(state_valid_until)
+    .bind(restricted_access)
+    .bind(access_is_current)
+    .bind(now)
+    .execute(conn)
+    .await
+    .map(drop)
+}
+
+pub async fn touch_users(conn: &mut PgConnection, user_ids: &[i64], now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.users SET updated_at = $2 WHERE id = ANY($1)")
+        .bind(user_ids)
+        .bind(now)
+        .execute(conn)
+        .await
+        .map(drop)
+}
+
+/// True when the course has a temporary enrollment or an enrollment state
+/// whose access is already stale (paths the course update recalc leaves to Rails).
+pub async fn course_enrollment_state_precheck(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.enrollments e
+                        LEFT JOIN public.enrollment_states es ON es.enrollment_id = e.id
+                        WHERE e.course_id = $1
+                          AND (e.temporary_enrollment_pairing_id IS NOT NULL OR es.access_is_current = FALSE
+                               OR es.state_is_current = FALSE))",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// `Enrollment.where(course_id:).touch_all` plus
+/// `User.touch_and_clear_cache_keys(user_ids, :enrollments)`.
+pub async fn touch_course_enrollments_and_users(pool: &PgPool, course_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.enrollments SET updated_at = $2 WHERE course_id = $1")
+        .bind(course_id)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    sqlx::query(
+        "UPDATE public.users SET updated_at = $2
+         WHERE id IN (SELECT DISTINCT user_id FROM public.enrollments WHERE course_id = $1)",
+    )
+    .bind(course_id)
+    .bind(now)
+    .execute(pool)
+    .await
+    .map(drop)
+}

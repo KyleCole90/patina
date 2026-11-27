@@ -243,6 +243,23 @@ pub async fn reset_test_student(
     .await
 }
 
+/// `POST /courses/:id/test_student` with `_method=delete` (Rack::MethodOverride).
+pub async fn post_reset_test_student(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| async move {
+        if call.params.get("_method").is_some_and(|m| m.eq_ignore_ascii_case("delete")) {
+            reset_test_student_action(call, course_id, lang).await
+        } else {
+            Err(Fallback("POST test_student without _method=delete"))
+        }
+    })
+    .await
+}
+
 pub async fn enrollment_invitation(
     State(app): State<AppState>,
     Path(course_id): Path<String>,

@@ -251,48 +251,48 @@ async fn run_course_update(
     // Check for truly complex/callback-heavy fields that require Rails.
     // Form submissions often send no-op values (e.g. account_id == current,
     // locale == "", blueprint == "0", disable_csp == "0"); don't fall back on no-ops.
-    for complex_key in [
-        "image_id",
-        "image_url",
-        "banner_image_id",
-        "banner_image_url",
-        "blueprint_restrictions",
-        "use_blueprint_restrictions_by_object_type",
-        "blueprint_restrictions_by_object_type",
-        "homeroom_course_id",
-        "sync_enrollments_from_homeroom",
+    for (complex_key, reason) in [
+        ("image_id", "course update complex field image"),
+        ("image_url", "course update complex field image"),
+        ("banner_image_id", "course update complex field banner image"),
+        ("banner_image_url", "course update complex field banner image"),
+        ("blueprint_restrictions", "course update complex field blueprint restrictions"),
+        ("use_blueprint_restrictions_by_object_type", "course update complex field blueprint restrictions"),
+        ("blueprint_restrictions_by_object_type", "course update complex field blueprint restrictions"),
+        ("homeroom_course_id", "course update complex field homeroom"),
+        ("sync_enrollments_from_homeroom", "course update complex field homeroom"),
     ] {
         if cm.contains_key(complex_key) {
-            return Err(Fallback("course update complex field"));
+            return Err(Fallback(reason));
         }
     }
     if cm.contains_key("remove_image") && param_to_bool(cm.get("remove_image"))? {
-        return Err(Fallback("course update complex field"));
+        return Err(Fallback("course update complex field image"));
     }
     if cm.contains_key("remove_banner_image") && param_to_bool(cm.get("remove_banner_image"))? {
-        return Err(Fallback("course update complex field"));
+        return Err(Fallback("course update complex field banner image"));
     }
     if cm.contains_key("disable_csp") && param_to_bool(cm.get("disable_csp"))? {
-        return Err(Fallback("course update complex field"));
+        return Err(Fallback("course update complex field disable_csp"));
     }
     if cm.contains_key("syllabus_body") {
         let sb = get_str("syllabus_body").unwrap_or_default();
         if !sb.is_empty() && course.syllabus_body.as_deref() != Some(sb.as_str()) {
-            return Err(Fallback("course update complex field"));
+            return Err(Fallback("course update complex field syllabus_body"));
         }
     }
     if let Some(aid_s) = get_str("account_id").filter(|s| !s.is_empty()) {
         if aid_s.parse::<i64>().ok() != Some(course.account_id) {
-            return Err(Fallback("course update complex field"));
+            return Err(Fallback("course update complex field account_id"));
         }
     }
     if let Some(raid_s) = get_str("root_account_id").filter(|s| !s.is_empty()) {
         if raid_s.parse::<i64>().ok() != Some(course.root_account_id) {
-            return Err(Fallback("course update complex field"));
+            return Err(Fallback("course update complex field root_account_id"));
         }
     }
     if get_str("locale").is_some_and(|s| !s.is_empty() && s != "en") {
-        return Err(Fallback("course update complex field"));
+        return Err(Fallback("course update complex field locale"));
     }
 
     let pool = call.ctx.app.db.default_pool();
@@ -300,7 +300,7 @@ async fn run_course_update(
         let want_bp = param_to_bool(cm.get("blueprint"))?;
         let is_bp = !cdb::master_course_ids(pool, &[course.id]).await?.is_empty();
         if want_bp != is_bp {
-            return Err(Fallback("course update complex field"));
+            return Err(Fallback("course update complex field blueprint"));
         }
     }
     let chain = cdb::account_chain(pool, course.account_id).await?;
@@ -343,7 +343,7 @@ async fn run_course_update(
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         if want_cr != cur_cr {
-            return Err(Fallback("course update complex field"));
+            return Err(Fallback("course update complex field conditional_release"));
         }
     }
 
@@ -769,6 +769,7 @@ async fn run_course_update(
         audit_changes.insert("conclude_at".into(), json!([fmt_dt(course.conclude_at), fmt_dt(fields.conclude_at)]));
     }
     let availability_changed = start_changed || end_changed || restrict_changed;
+    let mut invalidate_enrollment_states = false;
     if (availability_changed || (term_changed && term_param_sent))
         && cdb::course_has_course_paces(pool, course.id).await?
     {
@@ -777,7 +778,13 @@ async fn run_course_update(
     if (restrict_changed || term_changed || (effective_restrict && (start_changed || end_changed)))
         && cdb::course_has_any_enrollments(pool, course.id).await?
     {
-        return Err(Fallback("course update invalidate enrollment states"));
+        if cdb::course_enrollment_state_precheck(pool, course.id).await? {
+            return Err(Fallback("course update invalidate temporary or stale access states"));
+        }
+        if chain.iter().any(|a| a.settings.as_deref().is_some_and(|s| s.contains("restrict_student_"))) {
+            return Err(Fallback("course update recalc inherited view restriction"));
+        }
+        invalidate_enrollment_states = true;
     }
 
     let old_is_public = fields.is_public;
@@ -1282,10 +1289,107 @@ async fn run_course_update(
     cdb::touch_user(&mut tx, me, now)
         .await
         .map_err(|_| Fallback("touch user"))?;
+    // `Course#update_enrollments_later` -> `update_enrolled_users` (after commit)
+    let touch_enrolled = fields.name != course.name
+        || fields.course_code != course.course_code
+        || fields.start_at != course.start_at
+        || fields.conclude_at != course.conclude_at
+        || fields.enrollment_term_id != course.enrollment_term_id
+        || fields.workflow_state != course.workflow_state;
     tx.commit().await.map_err(|_| Fallback("db commit"))?;
+    if touch_enrolled {
+        cdb::touch_course_enrollments_and_users(pool, course.id, now).await?;
+    }
+    if invalidate_enrollment_states {
+        recalculate_course_enrollment_states(pool, course.id, now).await?;
+    }
 
     render_course_update_success(&call, course.id, me, api_req, headers_opt.as_ref(), accept_json).await
 }
+
+/// `Course#update_enrollment_states_if_necessary` (inline in tests):
+/// `EnrollmentState.invalidate_states_for_course_or_section(course)`.
+async fn recalculate_course_enrollment_states(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    use canvas_db::enrollments_store as es;
+    let course = es::course_by_id(pool, course_id)
+        .await?
+        .ok_or(Fallback("course update recalc course missing"))?;
+    let cs = Settings::parse(course.settings.as_deref());
+    let restrict_future = cs.truthy("restrict_student_future_view");
+    let restrict_past = cs.truthy("restrict_student_past_view");
+    let term = es::term_by_id(pool, course.root_account_id, course.enrollment_term_id).await?;
+    let overrides = es::term_overrides(pool, &[course.enrollment_term_id]).await?;
+    let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+    if cdb::invalidate_course_enrollment_states(&mut tx, course_id).await? == 0 {
+        tx.commit().await.map_err(|_| Fallback("db commit"))?;
+        return Ok(());
+    }
+    let rows = cdb::course_enrollments_needing_state_calc(&mut tx, course_id).await?;
+    let mut sections: std::collections::HashMap<i64, es::SectionRow> = std::collections::HashMap::new();
+    let mut touch: Vec<i64> = Vec::new();
+    for e in &rows {
+        if !sections.contains_key(&e.course_section_id) {
+            let sec = es::section_by_id(pool, e.course_section_id)
+                .await?
+                .ok_or(Fallback("course update recalc section missing"))?;
+            sections.insert(e.course_section_id, sec);
+        }
+        let sec = &sections[&e.course_section_id];
+        let mut state = e.state.clone().unwrap_or_default();
+        let (mut started, mut until) = (None, None);
+        let mut access_current = e.access_is_current;
+        let mut restricted = e.restricted_access;
+        let mut changed = false;
+        if !e.state_is_current {
+            let (st, s0, s1) = crate::routes::enrollments::compute_enrollment_state(
+                &e.workflow_state,
+                &e.kind,
+                e.start_at,
+                e.end_at,
+                &course,
+                sec,
+                term.as_ref(),
+                &overrides,
+                now,
+            );
+            changed = st != state;
+            (state, started, until) = (st, s0, s1);
+        }
+        let restrictable = matches!(e.kind.as_str(), "StudentEnrollment" | "ObserverEnrollment");
+        if changed && restrictable {
+            access_current = false;
+        }
+        if changed {
+            touch.push(e.user_id);
+        }
+        if !access_current {
+            restricted = if !restrictable {
+                false
+            } else if matches!(state.as_str(), "pending_invited" | "pending_active") {
+                restrict_future
+            } else if state == "completed" {
+                restrict_past
+            } else {
+                false
+            };
+            access_current = true;
+        }
+        cdb::save_recalculated_enrollment_state(&mut tx, e.id, &state, started, until, restricted, access_current, now)
+            .await?;
+    }
+    if !touch.is_empty() {
+        touch.sort_unstable();
+        touch.dedup();
+        cdb::touch_users(&mut tx, &touch, now).await?;
+    }
+    tx.commit().await.map_err(|_| Fallback("db commit"))?;
+    Ok(())
+}
+
 
 async fn render_course_update_success(
     call: &Call,

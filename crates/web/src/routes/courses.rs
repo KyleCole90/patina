@@ -40,6 +40,8 @@ use crate::{AppState, Source};
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/courses/{id}/settings", ported(get(settings_html::course_settings)))
+        // `get "details" => "courses#settings"`
+        .route("/courses/{id}/details", ported(get(settings_html::course_settings)))
         // Settings & New Quizzes selection
         .route(
             "/api/v1/courses/{course_id}/settings",
@@ -307,6 +309,7 @@ pub fn routes() -> Router<AppState> {
             "/courses/{course_id}/test_student",
             ported(
                 axum::routing::delete(extra_actions::reset_test_student)
+                    .post(extra_actions::post_reset_test_student),
             ),
         )
         .route(

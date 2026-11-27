@@ -215,6 +215,87 @@ fn html_escape(s: &str) -> String {
     out
 }
 
+/// `shared/_event_list` with `is_recent_feedback` for one course
+/// (`User#recent_feedback(contexts: [course])` + `courses/_recent_feedback`,
+/// `show_context: false`).
+async fn recent_feedback_html(
+    req: &Req,
+    shell: &Shell,
+    cid: i64,
+    me: i64,
+    now: NaiveDateTime,
+) -> Result<String, Fallback> {
+    let head = "<div class=\"events_list\n  recent_feedback\"\n>\n  <div class=\"h2 shared-space\">\n    <h2>Recent Feedback</h2>\n  </div>\n  <ul class=\"right-side-list events\">\n";
+    let pool = req.ctx.app.db.default_pool();
+    let rows = canvas_db::dashboard_rows::recent_feedback_rows(pool, me, &[cid], now - chrono::Duration::days(28), 20).await?;
+    if rows.is_empty() {
+        return Ok(format!("{head}    <li>\n      <small>\n          Nothing for now\n      </small>\n    </li>\n  </ul>\n</div>\n"));
+    }
+    let rqd = flag_enabled_on(req, shell, ContextRef::Account(shell.root.id), "restrict_quantitative_data").await?;
+    for r in &rows {
+        // media thumbnails, `strip_and_truncate`, `restrict_quantitative_data?` and A2 links stay in Rails
+        if r.last_comment_media_id.is_some()
+            || r.last_comment_text
+                .as_deref()
+                .is_some_and(|t| t.contains('<') || t.contains('&') || t.chars().count() > 120)
+            || (rqd && Settings::parse(r.course_settings.as_deref()).truthy("restrict_quantitative_data"))
+            || Settings::parse(r.assignment_settings.as_deref()).truthy("a2_enabled")
+        {
+            return Err(Fallback("courses#show recent feedback items"));
+        }
+    }
+    let mut out = head.to_string();
+    let mut display_count = 3usize;
+    if rows.len() == display_count + 1 {
+        display_count += 1;
+    }
+    for (idx, r) in rows.iter().enumerate() {
+        let hidden = if idx >= display_count { "display: none;" } else { "" };
+        let is_sub = r.assignment_type.as_deref() == Some("SubAssignment");
+        let link_aid = if is_sub { r.parent_assignment_id.unwrap_or(r.assignment_id) } else { r.assignment_id };
+        let base_title = r.assignment_title.as_deref().unwrap_or("");
+        let title = match (is_sub, r.sub_assignment_tag.as_deref()) {
+            (true, Some("reply_to_topic")) => format!("{base_title} Reply to Topic"),
+            (true, Some("reply_to_entry")) => format!("{base_title} Required Replies ({})", r.required_replies.unwrap_or(1)),
+            _ => base_title.to_string(),
+        };
+        let icon_class = if r.workflow_state != "unsubmitted" {
+            "icon-check"
+        } else {
+            match r.submission_types.as_deref() {
+                Some("online_quiz") => "icon-quiz",
+                Some("discussion_topic") => "icon-discussion",
+                Some("peer_review") => "icon-peer-review",
+                _ => "icon-assignment",
+            }
+        };
+        out.push_str(&format!(
+            "    <li style=\"{hidden}\" class=\"event\">\n  <a\n    data-track-category=\"dashboard\"\n    data-track-label=\"recent feedback\"\n    class=\"recent_feedback_icon\" href=\"/courses/{}/assignments/{link_aid}/submissions/{me}\"\n  >\n    <i class=\"{icon_class}\"></i>\n    <div class=\"event-details\">\n      <b class=\"event-details__title recent_feedback_title\">\n        {}\n      </b>\n",
+            r.course_id,
+            html_escape(&title),
+        ));
+        if let Some(g) = crate::routes::dashboard::page_views::format_readable_grade(
+            r.grade.as_deref(),
+            &r.workflow_state,
+            r.grading_type.as_deref(),
+            r.points_possible,
+        ) {
+            out.push_str(&format!("          <p><strong>{}</strong></p>\n", html_escape(&g)));
+        }
+        if let Some(cmt) = &r.last_comment_text {
+            out.push_str(&format!("        <p>\"{}\"</p>\n", html_escape(cmt)));
+        }
+        out.push_str("    </div>\n    <div class=\"clear\"></div>\n  </a>\n  <div class=\"clear\"></div>\n</li>\n");
+    }
+    if rows.len() > display_count {
+        let more = rows.len() - display_count;
+        let txt = if rows.len() >= 20 { format!("at least {more} more") } else { format!("{more} more") };
+        out.push_str(&format!("    <li>\n      <a href=\"#\" class=\"more_link\">\n        {txt}\n        &hellip;</a>\n    </li>\n"));
+    }
+    out.push_str("  </ul>\n</div>\n");
+    Ok(out)
+}
+
 fn iso8601(dt: NaiveDateTime) -> String {
     dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
@@ -258,7 +339,6 @@ async fn course_show_page(
     if req.params.get("invitation").is_some()
         || req.params.get("verification").is_some()
         || req.params.get("embed").is_some()
-        || req.params.get("for_reload").is_some()
     {
         return Err(Fallback("courses#show special query param"));
     }
@@ -266,6 +346,7 @@ async fn course_show_page(
         return Err(Fallback("courses#show non-feed view param"));
     }
 
+    let for_reload = req.params.get("for_reload").is_some();
     let shell = Shell::load_k5_observed(&req, Some(cid), cookie_header.as_deref()).await?;
     let pool = req.ctx.app.db.default_pool();
     let Some(course) = cdb::course_by_id(pool, cid).await? else {
@@ -277,6 +358,9 @@ async fn course_show_page(
     if !course.horizon_course {
         let acct_chain = pedb::account_chain_settings(pool, course.account_id).await?;
         if account_inherited_bool(&acct_chain, "enable_as_k5_account", false) {
+            if for_reload {
+                return Err(Fallback("courses#show k5 for_reload notice"));
+            }
             if course.homeroom_course {
                 return crate::routes::k5_subject::course_show_k5_homeroom(
                     req, shell, cid, course,
@@ -448,14 +532,20 @@ async fn course_show_page(
         .is_some_and(|e| matches!(e.r#type.as_str(), "StudentEnrollment" | "StudentViewEnrollment"));
 
     let facts = cdb::course_home_facts(pool, cid, course.account_id, me, now).await?;
-    if facts.has_pending_enrollment
-        || (!is_non_feed && facts.has_stream_items)
-        || facts.has_sub_nav_tools
-        || (is_student && facts.has_recent_feedback)
-        || (!enrollment_is_student && !is_syllabus_home && !(is_assignments_home && ctx.can("participate_as_student")) && facts.has_upcoming_events)
-        || (!enrollment_is_student && facts.has_todo_items)
-    {
-        return Err(Fallback("courses#show dynamic stream/events/todos/tools"));
+    if facts.has_pending_enrollment {
+        return Err(Fallback("courses#show pending enrollment invitation"));
+    }
+    if !is_non_feed && facts.has_stream_items {
+        return Err(Fallback("courses#show dynamic stream items"));
+    }
+    if facts.has_sub_nav_tools {
+        return Err(Fallback("courses#show course_home_sub_navigation tools"));
+    }
+    if !enrollment_is_student && !is_syllabus_home && !(is_assignments_home && ctx.can("participate_as_student")) && facts.has_upcoming_events {
+        return Err(Fallback("courses#show coming up events"));
+    }
+    if !enrollment_is_student && facts.has_todo_items {
+        return Err(Fallback("courses#show teacher to do items"));
     }
 
     let course_name = course.name.clone().unwrap_or_default();
@@ -735,16 +825,6 @@ async fn course_show_page(
     if is_modules_classic
         && !mdb::course_modules(pool, cid, can_read_as_admin).await?.is_empty()
     {
-        if is_student {
-            let mods = mdb::course_modules(pool, cid, can_read_as_admin).await?;
-            let mod_ids: Vec<i64> = mods.iter().map(|m| m.id).collect();
-            let progs = mdb::progressions_for_user(pool, me, &mod_ids).await?;
-            let prog_mids: HashSet<i64> =
-                progs.iter().filter_map(|p| p.context_module_id).collect();
-            if mod_ids.iter().any(|mid| !prog_mids.contains(mid)) {
-                return Err(Fallback("courses#show modules student progression"));
-            }
-        }
         let m: crate::routes::modules::progression::CourseHomeModules =
             crate::routes::modules::progression::course_home_classic(&req, &shell, cid).await?;
         env.extend(m.env);
@@ -797,13 +877,6 @@ async fn course_show_page(
         }
         let modules = mdb::course_modules(pool, cid, can_read_as_admin).await?;
         let mod_ids: Vec<i64> = modules.iter().map(|m| m.id).collect();
-        if !is_modules_v2 && is_student && !modules.is_empty() {
-            let progs = mdb::progressions_for_user(pool, me, &mod_ids).await?;
-            let prog_mids: HashSet<i64> = progs.iter().filter_map(|p| p.context_module_id).collect();
-            if mod_ids.iter().any(|mid| !prog_mids.contains(mid)) {
-                return Err(Fallback("courses#show modules student progression"));
-            }
-        }
         // Match context_modules#index V2 student test-mode 500ms collapse debounce guard
         if is_modules_v2 && !can_read_as_admin && req.ctx.app.test_mode && !mod_ids.is_empty() {
             let existing_progs = mdb::progressions_for_user(pool, me, &mod_ids).await?;
@@ -1365,6 +1438,7 @@ async fn course_show_page(
             .and_then(|t| {
                 t.render(jinja_ctx! {
                     syllabus_course_summary => summary,
+                    mini_calendar => !course.horizon_course,
                     month_name,
                     year_number => year,
                     month_number => today.month(),
@@ -1805,9 +1879,7 @@ async fn course_show_page(
         ));
     }
     if is_student {
-        right.push_str(
-            "<div class=\"events_list\n  recent_feedback\"\n>\n  <div class=\"h2 shared-space\">\n    <h2>Recent Feedback</h2>\n  </div>\n  <ul class=\"right-side-list events\">\n    <li>\n      <small>\n          Nothing for now\n      </small>\n    </li>\n  </ul>\n</div>\n",
-        );
+        right.push_str(&recent_feedback_html(&req, &shell, cid, me, now).await?);
     }
 
     // Atom feed `<link>` in `<head>`
@@ -1925,6 +1997,7 @@ async fn course_show_page(
         keyboard_navigation: classic_kb_nav,
         padless: is_wiki_home,
         student_view_button,
+        flash_now: if for_reload { vec![("notice", "Course was successfully updated.".to_string())] } else { vec![] },
         ..Page::default()
     });
     let crumb_href = format!("{base_url}/courses/{cid}");
