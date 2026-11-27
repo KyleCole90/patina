@@ -1,0 +1,14 @@
+query GetCourseAlignmentStatsQuery($id: ID!) {
+  course(id: $id) {
+    outcomeAlignmentStats {
+      totalOutcomes
+      alignedOutcomes
+      totalAlignments
+      totalArtifacts
+      alignedArtifacts
+      artifactAlignments
+      __typename
+    }
+    __typename
+  }
+}

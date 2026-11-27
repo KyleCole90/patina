@@ -484,6 +484,7 @@ pub struct StudentAsgRow {
     pub anonymous_grading: Option<bool>,
     pub peer_reviews: Option<bool>,
     pub has_sub_assignments: Option<bool>,
+    pub anonymous_peer_reviews: Option<bool>,
     pub ag_name: Option<String>,
 }
 
@@ -494,7 +495,7 @@ pub async fn student_assignment(pool: &PgPool, id: i64) -> Result<Option<Student
                 a.allowed_attempts, a.allowed_extensions, a.grade_group_students_individually,
                 a.group_category_id, a.turnitin_settings, a.rubric_self_assessment_enabled,
                 a.workflow_state, a.could_be_locked, a.moderated_grading, a.anonymous_grading,
-                a.peer_reviews, a.has_sub_assignments, ag.name AS ag_name
+                a.peer_reviews, a.has_sub_assignments, a.anonymous_peer_reviews, ag.name AS ag_name
          FROM public.assignments a
          LEFT JOIN public.assignment_groups ag ON ag.id = a.assignment_group_id
          WHERE a.id = $1",
@@ -618,5 +619,31 @@ pub async fn closest_turnitin_originality(pool: &PgPool, account_id: i64) -> Res
     )
     .bind(account_id)
     .fetch_optional(pool)
+    .await
+}
+
+/// `submission.assigned_assessments`: requests where this submission is the assessor's.
+#[derive(Clone, Debug, FromRow)]
+pub struct AssignedAssessmentRow {
+    pub user_id: i64,
+    pub user_name: Option<String>,
+    pub user_short_name: Option<String>,
+    pub workflow_state: String,
+    pub asset_id: i64,
+    pub asset_type: String,
+    pub asset_submission_type: Option<String>,
+}
+
+pub async fn assigned_assessments(pool: &PgPool, submission_id: i64) -> Result<Vec<AssignedAssessmentRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT ar.user_id, u.name AS user_name, u.short_name AS user_short_name, ar.workflow_state,
+                ar.asset_id, ar.asset_type, s.submission_type AS asset_submission_type
+         FROM public.assessment_requests ar
+         LEFT JOIN public.users u ON u.id = ar.user_id
+         LEFT JOIN public.submissions s ON ar.asset_type = 'Submission' AND s.id = ar.asset_id
+         WHERE ar.assessor_asset_id = $1 AND ar.assessor_asset_type = 'Submission'",
+    )
+    .bind(submission_id)
+    .fetch_all(pool)
     .await
 }

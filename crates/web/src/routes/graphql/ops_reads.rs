@@ -36,6 +36,8 @@ const DOC_GET_PROGRESS_OVERVIEW: &str = include_str!("ops_reads/get_progress_ove
 const DOC_GET_EDUCATOR_CONTENT_QUALITY: &str = include_str!("ops_reads/get_educator_content_quality.graphql");
 const DOC_STUDENT_CONTEXT_CARD: &str = include_str!("ops_reads/student_context_card.graphql");
 const DOC_GET_STUDENT_ASSIGNMENT: &str = include_str!("ops_reads/get_student_assignment.graphql");
+const DOC_GET_STUDENT_ASSIGNMENT_REVIEWER: &str =
+    include_str!("ops_reads/get_student_assignment_with_reviewer.graphql");
 
 struct Hashes {
     get_assignments: String,
@@ -43,6 +45,7 @@ struct Hashes {
     get_educator_content_quality: String,
     student_context_card: String,
     get_student_assignment: String,
+    get_student_assignment_reviewer: String,
 }
 
 fn hashes() -> &'static Hashes {
@@ -53,6 +56,7 @@ fn hashes() -> &'static Hashes {
         get_educator_content_quality: doc_hash(DOC_GET_EDUCATOR_CONTENT_QUALITY),
         student_context_card: doc_hash(DOC_STUDENT_CONTEXT_CARD),
         get_student_assignment: doc_hash(DOC_GET_STUDENT_ASSIGNMENT),
+        get_student_assignment_reviewer: doc_hash(DOC_GET_STUDENT_ASSIGNMENT_REVIEWER),
     })
 }
 
@@ -72,7 +76,12 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
         return Some(handle_student_context_card(req, true).await);
     }
     if req.doc_hash == h.get_student_assignment && (op.is_empty() || op == "GetStudentAssignment") {
-        return Some(get_student_assignment(req).await);
+        return Some(get_student_assignment(req, false).await);
+    }
+    if req.doc_hash == h.get_student_assignment_reviewer
+        && (op.is_empty() || op == "GetStudentAssignmentWithReviewerSubmission")
+    {
+        return Some(get_student_assignment(req, true).await);
     }
     None
 }
@@ -1384,7 +1393,7 @@ const ALLOWED_GRADING_TYPES: &[&str] =
     &["pass_fail", "percent", "letter_grade", "gpa_scale", "points", "not_graded"];
 const LATE_POLICY_STATUSES: &[&str] = &["late", "missing", "extended", "none"];
 
-async fn get_student_assignment(req: &GqlRequest) -> Outcome {
+async fn get_student_assignment(req: &GqlRequest, with_reviewer: bool) -> Outcome {
     let pool = req.call.ctx.app.db.default_pool();
     let me = req.user_id;
     let now = req.call.ctx.clock.now_naive();
@@ -1401,11 +1410,26 @@ async fn get_student_assignment(req: &GqlRequest) -> Outcome {
         .await
         .map_err(db_err)?
         .ok_or(Fallback("graphql: GetStudentAssignment missing submission"))?;
+    let reviewer_sub = if with_reviewer {
+        let raw = var_id_str(req, "reviewerSubmissionID")?
+            .ok_or(Fallback("graphql: GetStudentAssignment missing reviewerSubmissionID"))?;
+        let rid = decode_submission_id(&raw).ok_or(Fallback("graphql: GetStudentAssignment submission id"))?;
+        let r = rdb::student_submission(pool, rid)
+            .await
+            .map_err(db_err)?
+            .ok_or(Fallback("graphql: GetStudentAssignment missing submission"))?;
+        if r.user_id != me || r.assignment_id != aid || r.workflow_state == "deleted" {
+            return Err(Fallback("graphql: GetStudentAssignment reviewer submission owner"));
+        }
+        Some(r)
+    } else {
+        None
+    };
     if a.context_type != "Course" || a.kind.as_deref() != Some("Assignment") || a.workflow_state != "published" {
         return Err(Fallback("graphql: GetStudentAssignment assignment state"));
     }
-    if s.user_id != me || s.assignment_id != a.id || s.workflow_state == "deleted" {
-        return Err(Fallback("graphql: GetStudentAssignment not own submission"));
+    if s.assignment_id != a.id || s.workflow_state == "deleted" {
+        return Err(Fallback("graphql: GetStudentAssignment submission assignment"));
     }
     let course_id = a.context_id;
     let course = gdb::find_course(pool, course_id)
@@ -1427,7 +1451,7 @@ async fn get_student_assignment(req: &GqlRequest) -> Outcome {
     if a.has_sub_assignments == Some(true)
         || a.moderated_grading == Some(true)
         || a.anonymous_grading == Some(true)
-        || a.peer_reviews == Some(true)
+        || a.anonymous_peer_reviews == Some(true)
         || a.group_category_id.is_some()
     {
         return Err(Fallback("graphql: GetStudentAssignment assignment kind"));
@@ -1442,8 +1466,15 @@ async fn get_student_assignment(req: &GqlRequest) -> Outcome {
     if Settings::parse(course.settings.as_deref()).truthy("enable_course_paces") {
         return Err(Fallback("graphql: GetStudentAssignment course paces"));
     }
-    if !rdb::active_rubric_assignment_ids(pool, &[a.id]).await.map_err(db_err)?.is_empty() {
-        return Err(Fallback("graphql: GetStudentAssignment rubric"));
+    if a.peer_reviews == Some(true)
+        && flag_on_course(req, course_id, "peer_review_allocation_and_grading").await?
+    {
+        return Err(Fallback("graphql: GetStudentAssignment peer review grading"));
+    }
+    // A peer reviewer reads someone else's submission (`Submission` policy).
+    let (sub_readable, sub_read_grade) = submission_rights(req, course_id, a.id, &s).await?;
+    if !sub_readable {
+        return Err(Fallback("graphql: GetStudentAssignment unreadable submission"));
     }
     if a.turnitin_settings.as_deref().is_some_and(|t| {
         let t = t.trim();
@@ -1455,14 +1486,25 @@ async fn get_student_assignment(req: &GqlRequest) -> Outcome {
         || has_ids(s.attachment_ids.as_deref())
         || s.media_comment_id.as_deref().is_some_and(|m| !m.is_empty())
         || s.proxy_submitter_id.is_some()
-        || s.has_drafts
-        || s.has_assigned_assessments
+        || (s.has_drafts && s.user_id == me)
         || s.has_originality_reports
         || s.turnitin_data.as_deref().is_some_and(|t| !t.trim().is_empty() && t.trim() != "--- {}")
-        || s.body.as_deref().is_some_and(|b| !b.is_empty())
     {
         return Err(Fallback("graphql: GetStudentAssignment submission content"));
     }
+    if let Some(r) = &reviewer_sub {
+        if r.attachment_id.is_some()
+            || has_ids(r.attachment_ids.as_deref())
+            || r.media_comment_id.as_deref().is_some_and(|m| !m.is_empty())
+            || r.proxy_submitter_id.is_some()
+            || r.has_drafts
+            || r.has_originality_reports
+            || r.turnitin_data.as_deref().is_some_and(|t| !t.trim().is_empty() && t.trim() != "--- {}")
+        {
+            return Err(Fallback("graphql: GetStudentAssignment submission content"));
+        }
+    }
+    let (rubric, rubric_assoc) = student_rubric(pool, &a, &course).await?;
 
     // `low_level_locked_for?(current_user, check_policies: true)`
     let lock = if a.unlock_at.is_some_and(|u| u > now) {
@@ -1558,8 +1600,8 @@ async fn get_student_assignment(req: &GqlRequest) -> Outcome {
             ("submissionTypes", Value::Array(submission_types)),
             ("unlockAt", opt_iso8601_utc(a.unlock_at)),
             ("rubricSelfAssessmentEnabled", a.rubric_self_assessment_enabled.map(Value::Bool).unwrap_or(Value::Null)),
-            ("rubric", Value::Null),
-            ("rubricAssociation", Value::Null),
+            ("rubric", rubric),
+            ("rubricAssociation", rubric_assoc),
         ],
         "Assignment",
     );
@@ -1567,10 +1609,13 @@ async fn get_student_assignment(req: &GqlRequest) -> Outcome {
         return Err(Fallback("graphql: GetStudentAssignment missing assignment group"));
     }
 
-    let submission = student_submission_json(req, &a, &s).await?;
+    let submission = student_submission_json(req, &a, &s, s.user_id == me || sub_read_grade).await?;
     let mut data = Map::new();
     data.insert("assignment".into(), assignment);
     data.insert("submission".into(), submission);
+    if let Some(r) = &reviewer_sub {
+        data.insert("reviewerSubmission".into(), student_submission_json(req, &a, r, true).await?);
+    }
     Ok(req.call.json(data_response(data)))
 }
 
@@ -1613,7 +1658,14 @@ fn student_needs_grading(s: &rdb::StudentSubRow) -> bool {
                 && (s.score.is_none() || s.grade_matches_current_submission != Some(true))))
 }
 
-async fn student_submission_json(req: &GqlRequest, a: &rdb::StudentAsgRow, s: &rdb::StudentSubRow) -> Result<Value, Fallback> {
+/// `grants_right?(read_grade)` is `may_read_grade` (always true for the owner);
+/// `user_can_read_grade?` additionally hides grades not yet posted.
+async fn student_submission_json(
+    req: &GqlRequest,
+    a: &rdb::StudentAsgRow,
+    s: &rdb::StudentSubRow,
+    may_read_grade: bool,
+) -> Result<Value, Fallback> {
     let pool = req.call.ctx.app.db.default_pool();
     let me = req.user_id;
     let now = req.call.ctx.clock.now_naive();
@@ -1632,7 +1684,7 @@ async fn student_submission_json(req: &GqlRequest, a: &rdb::StudentAsgRow, s: &r
     let graded = excused || (s.score.is_some() && s.workflow_state == "graded");
     let resubmitted = student_needs_grading(s) && s.grade_matches_current_submission == Some(false);
     let hidden = if pm { s.posted_at.is_none() } else { (graded || resubmitted) && s.posted_at.is_none() };
-    let can_read_grade = !hidden;
+    let can_read_grade = !hidden && may_read_grade;
     let protect = |v: Value| if can_read_grade { v } else { Value::Null };
 
     // `entered_grade`
@@ -1750,12 +1802,61 @@ async fn student_submission_json(req: &GqlRequest, a: &rdb::StudentAsgRow, s: &r
             .count()
     };
 
+    let body = match s.body.as_deref() {
+        None => Value::Null,
+        Some(b) if b.chars().all(char::is_whitespace) => Value::String(b.to_string()),
+        Some(b) => {
+            let location = format!("submission_{}", s.id);
+            let c = crate::user_content::Content {
+                ctx_type: "Course",
+                ctx_id: a.context_id,
+                media_ctx: Some(("courses", a.context_id)),
+                location: Some(&location),
+                viewer: Some(me),
+                is_public: false,
+            };
+            Value::String(crate::user_content::rewrite(&req.call, b, &c).await?)
+        }
+    };
+    let ars = if s.has_assigned_assessments {
+        rdb::assigned_assessments(pool, s.id).await.map_err(db_err)?
+    } else {
+        vec![]
+    };
+    if ars.len() > 1 {
+        // `has_many :assigned_assessments` has no ORDER BY.
+        return Err(Fallback("graphql: GetStudentAssignment several assigned assessments"));
+    }
+    let mut assessed = Vec::with_capacity(ars.len());
+    for r in &ars {
+        if r.asset_type != "Submission" {
+            return Err(Fallback("graphql: GetStudentAssignment assessment asset type"));
+        }
+        let short = r.user_short_name.clone().or_else(|| r.user_name.clone());
+        assessed.push(obj(
+            vec![
+                (
+                    "anonymizedUser",
+                    obj(
+                        vec![("_id", Value::String(r.user_id.to_string())), ("displayName", str_val(short.as_deref()))],
+                        "User",
+                    ),
+                ),
+                ("anonymousId", Value::Null),
+                ("workflowState", Value::String(r.workflow_state.clone())),
+                ("assetSubmissionType", str_val(r.asset_submission_type.as_deref())),
+                ("assetId", Value::String(r.asset_id.to_string())),
+            ],
+            "AssessmentRequest",
+        ));
+    }
+
     Ok(obj(
         vec![
             ("attachment", Value::Null),
             ("attachments", Value::Array(vec![])),
             ("attempt", json!(attempt)),
-            ("body", Value::Null),
+            ("body", body),
             ("deductedPoints", protect(f64_val(s.points_deducted))),
             ("enteredGrade", protect(entered_grade)),
             ("gradedAnonymously", s.graded_anonymously.map(Value::Bool).unwrap_or(Value::Null)),
@@ -1773,7 +1874,7 @@ async fn student_submission_json(req: &GqlRequest, a: &rdb::StudentAsgRow, s: &r
             ("score", protect(f64_val(s.score))),
             ("state", Value::String(s.workflow_state.clone())),
             ("sticker", protect(str_val(s.sticker.as_deref()))),
-            ("submissionDraft", Value::Null),
+            ("submissionDraft", Value::Null), // owner drafts fall back; others see nil
             ("submissionStatus", Value::String(submission_status.into())),
             ("submissionType", str_val(s.submission_type.as_deref())),
             ("submittedAt", opt_iso8601_utc(s.submitted_at)),
@@ -1781,11 +1882,136 @@ async fn student_submission_json(req: &GqlRequest, a: &rdb::StudentAsgRow, s: &r
             ("feedbackForCurrentAttempt", Value::Bool(feedback)),
             ("unreadCommentCount", json!(unread_comment_count)),
             ("url", str_val(s.url.as_deref())),
-            ("assignedAssessments", Value::Array(vec![])),
+            ("assignedAssessments", Value::Array(assessed)),
             ("_id", Value::String(s.id.to_string())),
             ("id", Value::String(encode_relay_id("Submission", s.id))),
             ("autoGradeResultPresent", Value::Bool(s.auto_grade_result_present)),
         ],
         "Submission",
     ))
+}
+
+async fn flag_on_course(req: &GqlRequest, course_id: i64, flag: &str) -> Result<bool, Fallback> {
+    let env = flag_env(&req.call).await?;
+    let Some(t) = Target::load(&env, canvas_db::feature_flags::ContextRef::Course(course_id))
+        .await
+        .map_err(|_| Fallback("graphql: flag eval error"))?
+    else {
+        return Ok(false);
+    };
+    env.feature_enabled(&t, flag)
+        .await
+        .map_err(|_| Fallback("graphql: flag eval error"))
+}
+
+/// `submission.grants_right?(current_user, :read / :read_grade)`.
+async fn submission_rights(
+    req: &GqlRequest,
+    course_id: i64,
+    assignment_id: i64,
+    s: &rdb::StudentSubRow,
+) -> Result<(bool, bool), Fallback> {
+    use canvas_policy::coursework_facts::{self, CourseworkScope};
+    let pool = req.call.ctx.app.db.default_pool();
+    let me = UserId(req.user_id);
+    let scope = GroupScope {
+        users: vec![me, UserId(s.user_id)],
+        courses: vec![CourseId(course_id)],
+        ..Default::default()
+    };
+    let mut facts = load_groups(pool, &scope)
+        .await
+        .map_err(|_| Fallback("graphql: policy load error"))?;
+    let cw = CourseworkScope { submissions: vec![s.id], assignments: vec![assignment_id], ..Default::default() };
+    coursework_facts::load(pool, &mut facts, &cw)
+        .await
+        .map_err(|_| Fallback("graphql: coursework policy load error"))?;
+    let env = flag_env(&req.call).await?;
+    let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
+    let now = req.call.ctx.clock.now_naive();
+    flags
+        .settle(&env, |f| {
+            let p = Policy::new(&facts, f, now);
+            match facts.coursework.submissions.get(&s.id) {
+                Some(sf) => (p.grants(sf, Some(me), "read"), p.grants(sf, Some(me), "read_grade")),
+                None => (false, false),
+            }
+        })
+        .await
+        .map_err(|_| Fallback("graphql: policy eval error"))
+}
+
+/// `assignment.rubric` / `rubric_association` (`{_id hidePoints}`) as in `GetRubric`.
+async fn student_rubric(
+    pool: &canvas_db::PgPool,
+    a: &rdb::StudentAsgRow,
+    course: &gdb::CourseRow,
+) -> Result<(Value, Value), Fallback> {
+    use super::ops_grading::{course_has_restrict_quantitative_data, parse_rubric_criteria};
+    let Some(rr) = ggdb::find_active_rubric_for_assignment(pool, a.id).await.map_err(db_err)? else {
+        return Ok((Value::Null, Value::Null));
+    };
+    if !rr.hide_points && course_has_restrict_quantitative_data(pool, course.id, course.account_id).await? {
+        return Err(Fallback("graphql: restrict_quantitative_data rubric hide_points"));
+    }
+    let criteria = parse_rubric_criteria(rr.rubric_data.as_deref())?;
+    let crit: Vec<Value> = criteria
+        .iter()
+        .map(|c| {
+            let ratings: Vec<Value> = c
+                .ratings
+                .iter()
+                .map(|r| {
+                    obj(
+                        vec![
+                            ("_id", Value::String(r.id.clone())),
+                            ("description", Value::String(r.description.clone())),
+                            ("long_description", str_val(r.long_description.as_deref())),
+                            ("points", json!(r.points)),
+                            ("rubricId", Value::String(rr.rubric_id.to_string())),
+                        ],
+                        "RubricRating",
+                    )
+                })
+                .collect();
+            obj(
+                vec![
+                    ("_id", Value::String(c.id.clone())),
+                    ("criterion_use_range", Value::Bool(c.criterion_use_range)),
+                    ("description", str_val(c.description.as_deref())),
+                    ("ignore_for_scoring", Value::Bool(c.ignore_for_scoring)),
+                    ("long_description", str_val(c.long_description.as_deref())),
+                    ("mastery_points", f64_val(c.mastery_points)),
+                    (
+                        "outcome",
+                        match &c.learning_outcome_id {
+                            Some(oid) => obj(vec![("_id", Value::String(oid.clone()))], "LearningOutcome"),
+                            None => Value::Null,
+                        },
+                    ),
+                    ("points", f64_val(c.points)),
+                    ("ratings", Value::Array(ratings)),
+                ],
+                "RubricCriterion",
+            )
+        })
+        .collect();
+    let rubric = obj(
+        vec![
+            ("criteria", Value::Array(crit)),
+            ("_id", Value::String(rr.rubric_id.to_string())),
+            ("free_form_criterion_comments", Value::Bool(rr.free_form_criterion_comments)),
+            ("hide_score_total", Value::Bool(rr.rubric_hide_score_total)),
+            ("points_possible", f64_val(rr.points_possible)),
+            ("ratingOrder", Value::String(rr.rating_order.clone().unwrap_or_else(|| "descending".into()))),
+            ("title", str_val(rr.rubric_title.as_deref())),
+            ("button_display", Value::String(rr.button_display.clone().unwrap_or_else(|| "points".into()))),
+        ],
+        "Rubric",
+    );
+    let assoc = obj(
+        vec![("_id", Value::String(rr.association_id.to_string())), ("hidePoints", Value::Bool(rr.hide_points))],
+        "RubricAssociation",
+    );
+    Ok((rubric, assoc))
 }
