@@ -50,6 +50,8 @@ pub fn routes() -> Router<AppState> {
         .route("/help_links", ported(get(help_links)))
         .route("/favicon.ico", ported(get(favicon)))
         .route("/api/v1/error_reports", ported(post(error_reports_create)))
+        .route("/api/v1/jwts/refresh", ported(post(jwts_refresh)))
+        .route("/api/v1/jwts/refresh.json", ported(post(jwts_refresh)))
         .route("/courses/{course_id}/canvas_career_validation", ported(get(horizon_validate_course)))
         .route("/api/session", ported(get(api_session_not_found)))
 }
@@ -1031,6 +1033,80 @@ pub async fn api_session_not_found(State(app): State<AppState>, req: Request) ->
         Ok(res)
     })
     .await
+}
+
+/// `JwtsController#refresh` (`POST /api/v1/jwts/refresh`).
+///
+/// Handles unauthenticated (401), missing/null `jwt` (400 `required`), and
+/// syntactically invalid tokens that `JSON::JWT.decode` rejects with
+/// `InvalidFormat` (400 `invalid refresh`), including `"InvalidJwtKey"` sent by
+/// editors when RCS secrets are unconfigured. Tokens with a 3- or 5-part compact
+/// JWS/JWE shape fall back to Rails for decryption and refresh.
+pub async fn jwts_refresh(State(app): State<AppState>, req: Request) -> Response {
+    api::serve_json(app, req, |call| async move {
+        let Some(login) = &call.ctx.login else {
+            return Ok(call.error(ApiError::Unauthenticated));
+        };
+        if login.pseudonym.is_none() {
+            return Err(Fallback("require_user without a pseudonym"));
+        }
+        let jwt = match call.params.value("jwt") {
+            None | Some(Param::Null) => {
+                return Ok(call.error(ApiError::Json(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "errors": { "jwt": "required" } }),
+                )));
+            }
+            Some(Param::Str(s)) => s,
+            Some(_) => return Err(Fallback("jwts refresh non-string jwt")),
+        };
+        let decoded = ruby_base64_decode(jwt);
+        let dots = decoded.iter().filter(|&&b| b == b'.').count();
+        if dots != 2 && dots != 4 {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({ "errors": { "jwt": "invalid refresh" } }),
+            )));
+        }
+        Err(Fallback("jwts refresh token"))
+    })
+    .await
+}
+
+/// Decodes standard Base64 matching Ruby's `Base64.decode64` (ignores
+/// non-alphabet characters and stops at `=`).
+fn ruby_base64_decode(input: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf = [0u8; 4];
+    let mut n = 0usize;
+    for b in input.bytes() {
+        if b == b'=' {
+            break;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => continue,
+        };
+        buf[n] = val;
+        n += 1;
+        if n == 4 {
+            out.push((buf[0] << 2) | (buf[1] >> 4));
+            out.push((buf[1] << 4) | (buf[2] >> 2));
+            out.push((buf[2] << 6) | buf[3]);
+            n = 0;
+        }
+    }
+    if n >= 2 {
+        out.push((buf[0] << 2) | (buf[1] >> 4));
+    }
+    if n >= 3 {
+        out.push((buf[1] << 4) | (buf[2] >> 2));
+    }
+    out
 }
 
 #[cfg(test)]
