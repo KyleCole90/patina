@@ -2199,7 +2199,8 @@ async fn save_submission_with_callbacks(
                 lti_user_id = $37,
                 proxy_submitter_id = $38,
                 real_submitter_id = $39,
-                resource_link_lookup_uuid = $40::uuid
+                resource_link_lookup_uuid = $40::uuid,
+                quiz_submission_id = $41
              WHERE id = $1",
         )
         .bind(sub.id)
@@ -2242,6 +2243,7 @@ async fn save_submission_with_callbacks(
         .bind(sub.proxy_submitter_id)
         .bind(sub.real_submitter_id)
         .bind(&sub.resource_link_lookup_uuid)
+        .bind(sub.quiz_submission_id)
         .execute(pool)
         .await?;
     }
@@ -2657,6 +2659,124 @@ pub async fn grade_student_as(
     }
 
     Ok(result_sub_ids)
+}
+
+/// What `Quizzes::QuizSubmission#update_assignment_submission` copies onto the
+/// assignment submission before `grade_submission!` saves it.
+pub struct QuizGradeFields<'a> {
+    pub quiz_id: i64,
+    pub quiz_submission_id: i64,
+    pub qs_score: Option<f64>,
+    pub kept_score: Option<f64>,
+    pub finished_at: Option<NaiveDateTime>,
+    pub pending_review: bool,
+    pub attempt: i32,
+    pub post_manually: bool,
+    pub request_id: &'a str,
+}
+
+/// The fallbacks `save_quiz_submission_grade` can raise, checked before the
+/// caller writes anything else.
+pub async fn quiz_grade_guards(
+    pool: &PgPool,
+    assignment_id: i64,
+    user_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), GradeError> {
+    let asg = load_grading_assignment(pool, assignment_id)
+        .await?
+        .ok_or(GradeError::NotFound)?;
+    if asg.auditable() || asg.has_sub_assignments {
+        return Err(GradeError::Fallback("quiz grade anonymous or moderated"));
+    }
+    check_write_guards(pool, asg.id, &[user_id], now).await
+}
+
+/// The assignment submission save a classic quiz completion triggers
+/// (`update_assignment_submission`, `grade_submission!`, `update_if_pending`),
+/// through the same `Submission` callbacks as `grade_student`.
+pub async fn save_quiz_submission_grade(
+    pool: &PgPool,
+    assignment_id: i64,
+    user_id: i64,
+    f: &QuizGradeFields<'_>,
+    now: NaiveDateTime,
+) -> Result<SubmissionFullRow, GradeError> {
+    let asg = load_grading_assignment(pool, assignment_id)
+        .await?
+        .ok_or(GradeError::NotFound)?;
+    let course = load_grading_course(pool, asg.context_id)
+        .await?
+        .ok_or(GradeError::NotFound)?;
+    if asg.auditable() || asg.has_sub_assignments {
+        return Err(GradeError::Fallback("quiz grade anonymous or moderated"));
+    }
+    check_write_guards(pool, asg.id, &[user_id], now).await?;
+    let gs = resolve_grading_standard_or_default(pool, &asg, &course, now).await?;
+    let late_policy = load_late_policy(pool, course.id).await?;
+    let before =
+        find_or_create_submission_full(pool, course.id, asg.id, user_id, asg.root_account_id, now)
+            .await?;
+
+    let mut sub = before.clone();
+    if f.kept_score.is_some() {
+        sub.score = f.kept_score;
+    }
+    sub.submitted_at = f.finished_at;
+    sub.grade_matches_current_submission = Some(!f.pending_review || f.attempt == 1);
+    let regraded = f.pending_review && f.attempt != 1;
+    sub.quiz_submission_id = Some(f.quiz_submission_id);
+    sub.graded_at = Some(now);
+    sub.grader_id = Some(-f.quiz_id);
+    let score_str = f.qs_score.map(ruby_float_to_s).unwrap_or_default();
+    sub.body = Some(format!(
+        "user: {user_id}, quiz: {}, score: {score_str}, time: {} UTC",
+        f.quiz_id,
+        now.format("%Y-%m-%d %H:%M:%S")
+    ));
+    sub.user_id = user_id;
+    sub.submission_type = Some("online_quiz".to_string());
+    if before.posted_at.is_none() && !f.post_manually {
+        sub.posted_at = sub.graded_at;
+    }
+    // `grade_submission!` then `update_if_pending`
+    sub.workflow_state = if sub.score == f.qs_score && f.pending_review {
+        "pending_review".to_string()
+    } else {
+        "graded".to_string()
+    };
+
+    save_submission_with_callbacks(
+        pool,
+        &course,
+        &asg,
+        &gs,
+        late_policy.as_ref(),
+        &before,
+        &mut sub,
+        &SaveOpts {
+            regraded,
+            audit_grade_changes: false,
+            versioning: Versioning::Save,
+            graded_anonymously_set: false,
+            post_manually: f.post_manually,
+            discussion_checkpoints_enabled: false,
+            suspend_delete_submission_drafts: false,
+            request_id: f.request_id,
+        },
+        now,
+    )
+    .await?;
+    Ok(sub)
+}
+
+/// Ruby `Float#to_s` for the scores a quiz produces (`6.5`, `2.0`, `1.0e-05`).
+fn ruby_float_to_s(v: f64) -> String {
+    if v.fract() == 0.0 && v.abs() < 1e16 {
+        format!("{v:.1}")
+    } else {
+        format!("{v}")
+    }
 }
 
 #[derive(Clone, Debug, Default)]
