@@ -3931,15 +3931,59 @@ async fn get_course_modules_for_peer_reviews(req: &GqlRequest, include_typename:
         .map_err(|_| Fallback("graphql: db error"))?;
 
     let env = flag_env(&req.call).await?;
+    let mut da_users: Option<Vec<i64>> = None;
+    if !can_view_unpub || !is_admin {
+        let has_da_admin_perm = is_admin
+            || course_has_any_right(
+                req,
+                &facts,
+                course.id,
+                &[
+                    "manage_grades",
+                    "manage_assignments_add",
+                    "manage_assignments_edit",
+                    "manage_assignments_delete",
+                    "manage_course_content_add",
+                    "manage_course_content_edit",
+                    "manage_course_content_delete",
+                ],
+            )
+            .await?;
+        if !has_da_admin_perm
+            && mdb::course_includes_user(pool, course.id, req.user_id)
+                .await
+                .map_err(|_| Fallback("graphql: db error"))?
+        {
+            let is_observer = mdb::course_user_has_been_observer(pool, course.id, req.user_id)
+                .await
+                .map_err(|_| Fallback("graphql: db error"))?;
+            if !is_observer {
+                da_users = Some(vec![req.user_id]);
+            } else {
+                let observed = mdb::observed_student_ids(pool, course.id, req.user_id)
+                    .await
+                    .map_err(|_| Fallback("graphql: db error"))?;
+                if !observed.is_empty() {
+                    let mut ids = vec![req.user_id];
+                    ids.extend(observed);
+                    da_users = Some(ids);
+                }
+            }
+        }
+    }
+
     if !can_view_unpub {
-        let mod_ids_all: Vec<i64> = modules.iter().map(|m| m.id).collect();
-        let mods_with_ov = gdb::modules_with_active_overrides(pool, &mod_ids_all)
-            .await
-            .map_err(|_| Fallback("graphql: db error"))?;
-        if !mods_with_ov.is_empty() {
-            return Err(Fallback(
-                "graphql: GetCourseModulesForPeerReviews student module overrides",
-            ));
+        if let Some(ref users) = da_users {
+            let mod_ids_all: Vec<i64> = modules.iter().map(|m| m.id).collect();
+            let mods_with_ov = gdb::modules_with_active_overrides(pool, &mod_ids_all)
+                .await
+                .map_err(|_| Fallback("graphql: db error"))?;
+            if !mods_with_ov.is_empty() {
+                let vis_mods = mdb::visible_module_ids_for_students(pool, course.id, users)
+                    .await
+                    .map_err(|_| Fallback("graphql: db error"))?;
+                modules.retain(|m| vis_mods.contains(&m.id));
+            }
         }
         if !is_admin {
             let acct_target = Target::account(&env, course.account_id)
@@ -3977,7 +4021,7 @@ async fn get_course_modules_for_peer_reviews(req: &GqlRequest, include_typename:
         .await
         .map_err(|_| Fallback("graphql: db error"))?;
 
-    let visible_tags: Vec<gdb::ModuleTagRow> = if can_view_unpub {
+    let mut visible_tags: Vec<gdb::ModuleTagRow> = if is_admin {
         all_tags
     } else {
         all_tags
@@ -3986,29 +4030,93 @@ async fn get_course_modules_for_peer_reviews(req: &GqlRequest, include_typename:
             .collect()
     };
 
-    let mut asgn_ids = Vec::new();
-    let mut page_ids = Vec::new();
-    let mut disc_ids = Vec::new();
-    let mut quiz_ids = Vec::new();
-    for t in &visible_tags {
-        match (t.content_type.as_deref(), t.content_id) {
-            (Some("Assignment"), Some(cid)) if cid > 0 => asgn_ids.push(cid),
-            (Some("WikiPage"), Some(cid)) if cid > 0 => page_ids.push(cid),
-            (Some("DiscussionTopic"), Some(cid)) if cid > 0 => disc_ids.push(cid),
-            (Some("Quizzes::Quiz"), Some(cid)) if cid > 0 => quiz_ids.push(cid),
-            _ => {}
+    // Mirror `ContextModule#content_tags_visible_to` -> `filter_tags_for_da`.
+    if !is_admin && !visible_tags.is_empty() {
+        if let Some(ref users) = da_users {
+            if mdb::course_has_selective_release_overrides(pool, course.id)
+                .await
+                .map_err(|_| Fallback("graphql: db error"))?
+            {
+                let has_asg = visible_tags
+                    .iter()
+                    .any(|t| t.content_type.as_deref() == Some("Assignment"));
+                let has_wp = visible_tags
+                    .iter()
+                    .any(|t| t.content_type.as_deref() == Some("WikiPage"));
+                let has_quiz = visible_tags
+                    .iter()
+                    .any(|t| matches!(t.content_type.as_deref(), Some("Quizzes::Quiz" | "Quiz")));
+                let has_disc = visible_tags
+                    .iter()
+                    .any(|t| t.content_type.as_deref() == Some("DiscussionTopic"));
+
+                let vis_asgs = if has_asg || has_disc || has_wp {
+                    mdb::visible_assignment_ids_for_students(pool, course.id, users)
+                        .await
+                        .map_err(|_| Fallback("graphql: db error"))?
+                } else {
+                    HashSet::new()
+                };
+                let (vis_wps, wp_meta) = if has_wp {
+                    let mut wp_ids: Vec<i64> = visible_tags
+                        .iter()
+                        .filter(|t| t.content_type.as_deref() == Some("WikiPage"))
+                        .filter_map(|t| t.content_id)
+                        .collect();
+                    wp_ids.sort_unstable();
+                    wp_ids.dedup();
+                    let vis = mdb::visible_wiki_page_ids_for_students(pool, course.id, users)
+                        .await
+                        .map_err(|_| Fallback("graphql: db error"))?;
+                    let meta = mdb::wiki_pages_meta(pool, &wp_ids)
+                        .await
+                        .map_err(|_| Fallback("graphql: db error"))?;
+                    (vis, meta)
+                } else {
+                    (HashSet::new(), HashMap::new())
+                };
+                let vis_quizzes = if has_quiz {
+                    mdb::visible_quiz_ids_for_students(pool, course.id, users)
+                        .await
+                        .map_err(|_| Fallback("graphql: db error"))?
+                } else {
+                    HashSet::new()
+                };
+                let vis_discs = if has_disc {
+                    mdb::visible_discussion_ids_for_students(pool, course.id, users, &vis_asgs)
+                        .await
+                        .map_err(|_| Fallback("graphql: db error"))?
+                } else {
+                    HashSet::new()
+                };
+
+                visible_tags.retain(|t| match t.content_type.as_deref() {
+                    Some("Assignment") => t.content_id.is_some_and(|id| vis_asgs.contains(&id)),
+                    Some("WikiPage") => t.content_id.is_some_and(|id| {
+                        match wp_meta.get(&id).and_then(|w| w.assignment_id) {
+                            Some(aid) => vis_asgs.contains(&aid),
+                            None => vis_wps.contains(&id),
+                        }
+                    }),
+                    Some("Quizzes::Quiz" | "Quiz") => {
+                        t.content_id.is_some_and(|id| vis_quizzes.contains(&id))
+                    }
+                    Some("DiscussionTopic") => {
+                        t.content_id.is_some_and(|id| vis_discs.contains(&id))
+                    }
+                    _ => true,
+                });
+            }
         }
     }
 
-    if !can_view_unpub
-        && gmdb::module_tags_have_da_overrides(pool, &asgn_ids, &page_ids, &disc_ids, &quiz_ids)
-            .await
-            .map_err(|_| Fallback("graphql: db error"))?
-    {
-        return Err(Fallback(
-            "graphql: GetCourseModulesForPeerReviews student DA item overrides",
-        ));
-    }
+    let asgn_ids: Vec<i64> = visible_tags
+        .iter()
+        .filter_map(|t| match (t.content_type.as_deref(), t.content_id) {
+            (Some("Assignment"), Some(cid)) if cid > 0 => Some(cid),
+            _ => None,
+        })
+        .collect();
 
     let assignments: HashMap<i64, gmdb::PeerReviewAssignmentRow> =
         gmdb::peer_review_assignments(pool, &asgn_ids)
