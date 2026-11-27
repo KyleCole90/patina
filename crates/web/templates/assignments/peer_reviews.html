@@ -1,0 +1,51 @@
+
+
+
+
+<h1 class="ic-Action-header-title" style="margin-bottom: 0.75rem">{{ title }} Peer Reviews</h1>
+<div style="margin-bottom: 2.25rem">
+{% if has_rubric %}    <div class="ic-Action-header-secondary-title">
+      Peer reviews will be considered complete when students have filled out the rubric for the assignment.
+    </div>
+{% else %}    <div class="ic-Action-header-secondary-title">
+      Peer reviews will be considered complete when students have commented
+        at least once on the page.
+    </div>
+{% endif %}</div>
+<div id="filter_peer_review"></div>
+<ul class="unstyled_list" style="margin-left: 20px;">
+  <li style="{% if students %}display: none;{% endif %}" class="no_students_message">No Students Found</li>
+{% for st in students %}    <li style="font-size: 1.2em; margin-bottom: 10px;" class="student_reviews">
+      <a
+        title="{% if st.has_submission %}submitted{% else %}not yet submitted{% endif %}"
+        href="/courses/{{ course_id }}/assignments/{{ assignment_id }}/submissions/{{ st.id }}"
+      >
+        <span class="assessor_name">{{ st.last_name_first }} </span>
+        <span class="user_id student_review_id" style="display: none;">{{ st.id }}</span>
+      </a>
+      <ul class="unstyled_list peer_reviews" style="padding-left: 21px; font-size: 0.8em; width: 50%;">
+        <li class="peer_review no_requests_message" style="{% if st.requests %}display: none;{% endif %}">None Assigned</li>
+{% if st.has_sub %}{% for request in st.requests %}              {% include "peer_review_assignment.html" %}
+{% endfor %}{% endif %}      </ul>
+      <div style="margin-left: 25px; font-size: 0.7em;" class="assign_box">
+        <a href="#" class="assign_peer_review_link">Give {{ st.name }} another submission to assess 
+          <i class="icon-add" role="presentation"></i>
+        </a>
+        <div class="form_content">
+        </div>
+      </div>
+    </li>
+{% endfor %}</ul>
+<form id="assign_peer_review_form" style="display: none;" action="." accept-charset="UTF-8" method="post"><input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" />{{ csrf_input|safe }}
+  <select name="reviewee_id" id="reviewee_id" style="margin:0px;">
+    <option value="">[ Select Student ]</option>
+{% for st in dropdown %}      <option value="{{ st.id }}" class="student_{{ st.id }}">{{ st.last_name_first }}</option>
+{% endfor %}  </select>
+  <div id="reviewee_errors"></div>
+  <button type="submit" class="Button Button--small" style="margin-top:11px;">Add</button>
+</form><a href="/courses/{{ course_id }}/assignments/{{ assignment_id }}/peer_reviews/users/%7B%7B%20reviewer_id%20%7D%7D" style="display: none;" class="assign_peer_review_url">&nbsp;</a>
+<ul style="display: none;">
+{% with request = none %}{% include "peer_review_assignment.html" %}{% endwith %}
+</ul>
+{{ pagination|safe }}
+

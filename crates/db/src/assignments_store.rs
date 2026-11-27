@@ -4880,3 +4880,168 @@ pub async fn module_progression_requirements_met(
     .await
     .map(Option::flatten)
 }
+
+/// `(migration_id, submission_types)` for `set_master_course_js_env_data`.
+pub async fn assignment_blueprint_meta(
+    pool: &PgPool,
+    assignment_id: i64,
+) -> Result<Option<(Option<String>, Option<String>)>, sqlx::Error> {
+    sqlx::query_as("SELECT migration_id, submission_types FROM assignments WHERE id = $1")
+        .bind(assignment_id)
+        .fetch_optional(pool)
+        .await
+}
+
+/// Assignment columns `assignments#peer_reviews` (classic) reads.
+#[derive(Clone, Debug, FromRow)]
+pub struct PeerReviewsPageMeta {
+    pub peer_review_count: Option<i32>,
+    pub group_category_id: Option<i64>,
+    pub intra_group_peer_reviews: bool,
+    pub automatic_peer_reviews: bool,
+    pub peer_reviews_assign_at: Option<NaiveDateTime>,
+    pub only_visible_to_overrides: bool,
+}
+
+pub async fn peer_reviews_page_meta(
+    pool: &PgPool,
+    assignment_id: i64,
+) -> Result<Option<PeerReviewsPageMeta>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT peer_review_count, \
+                (SELECT gc.id FROM public.group_categories gc WHERE gc.id = a.group_category_id) AS group_category_id, \
+                COALESCE(intra_group_peer_reviews, false) AS intra_group_peer_reviews, \
+                COALESCE(automatic_peer_reviews, false) AS automatic_peer_reviews, \
+                peer_reviews_due_at AS peer_reviews_assign_at, \
+                COALESCE(only_visible_to_overrides, false) AS only_visible_to_overrides \
+         FROM public.assignments a WHERE a.id = $1",
+    )
+    .bind(assignment_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `assignment.rubric_association&.active?` (the first `purpose: "grading"` association).
+pub async fn assignment_grading_rubric_association_active(
+    pool: &PgPool,
+    assignment_id: i64,
+) -> Result<bool, sqlx::Error> {
+    let state: Option<String> = sqlx::query_scalar(
+        "SELECT workflow_state FROM public.rubric_associations \
+         WHERE association_type = 'Assignment' AND association_id = $1 AND purpose = 'grading' \
+         ORDER BY created_at, id LIMIT 1",
+    )
+    .bind(assignment_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(state.as_deref() == Some("active"))
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct PeerReviewStudentRow {
+    pub id: i64,
+    pub name: String,
+    pub sortable_name: Option<String>,
+    pub pronouns: Option<String>,
+}
+
+/// `course.students_visible_to(user).not_fake_student` joined to the assignment's
+/// active submissions, `distinct.order_by_sortable_name`. `section_ids`/`user_ids`
+/// narrow it like `apply_enrollment_visibility`.
+pub async fn peer_review_students(
+    pool: &PgPool,
+    course_id: i64,
+    assignment_id: i64,
+    section_ids: Option<&[i64]>,
+    user_ids: Option<&[i64]>,
+) -> Result<Vec<PeerReviewStudentRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT u.id, u.name, u.sortable_name, u.pronouns FROM public.users u \
+         WHERE u.id IN ( \
+           SELECT e.user_id FROM public.enrollments e \
+           JOIN public.submissions s ON s.user_id = e.user_id AND s.assignment_id = $2 AND s.workflow_state <> 'deleted' \
+           WHERE e.course_id = $1 AND e.type = 'StudentEnrollment' \
+             AND e.workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive') \
+             AND ($3::int8[] IS NULL OR e.course_section_id = ANY($3)) \
+             AND ($4::int8[] IS NULL OR e.user_id = ANY($4))) \
+         ORDER BY (u.sortable_name COLLATE public.\"und-u-kn-true\"), u.id",
+    )
+    .bind(course_id)
+    .bind(assignment_id)
+    .bind(section_ids)
+    .bind(user_ids)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct PeerReviewSubmissionRow {
+    pub id: i64,
+    pub user_id: i64,
+    pub submission_type: Option<String>,
+    pub cached_due_date: Option<NaiveDateTime>,
+}
+
+/// `assignment.submissions` (active).
+pub async fn peer_review_submissions(
+    pool: &PgPool,
+    assignment_id: i64,
+) -> Result<Vec<PeerReviewSubmissionRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, user_id, submission_type, cached_due_date FROM public.submissions \
+         WHERE assignment_id = $1 AND workflow_state <> 'deleted' ORDER BY id",
+    )
+    .bind(assignment_id)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct AssignedAssessmentRow {
+    pub id: i64,
+    pub assessor_asset_id: i64,
+    pub workflow_state: String,
+    pub updated_at: NaiveDateTime,
+    pub asset_user_id: Option<i64>,
+    pub asset_user_sortable_name: Option<String>,
+    pub asset_user_pronouns: Option<String>,
+    pub assessor_name: Option<String>,
+}
+
+/// `submission.assigned_assessments.for_active_users(course)` for each submission:
+/// requests whose reviewee (`user_id`) has a current enrollment in the course.
+pub async fn assigned_assessments_for_active_users(
+    pool: &PgPool,
+    course_id: i64,
+    submission_ids: &[i64],
+) -> Result<Vec<AssignedAssessmentRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT ar.id, ar.assessor_asset_id, ar.workflow_state, ar.updated_at, \
+                s.user_id AS asset_user_id, au.sortable_name AS asset_user_sortable_name, \
+                au.pronouns AS asset_user_pronouns, ru.name AS assessor_name \
+         FROM public.assessment_requests ar \
+         LEFT JOIN public.submissions s ON ar.asset_type = 'Submission' AND s.id = ar.asset_id \
+         LEFT JOIN public.users au ON au.id = s.user_id \
+         LEFT JOIN public.users ru ON ru.id = ar.assessor_id \
+         WHERE ar.assessor_asset_type = 'Submission' AND ar.assessor_asset_id = ANY($2) \
+           AND ar.user_id IN (SELECT e.user_id FROM public.enrollments e WHERE e.course_id = $1 \
+                AND e.workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive')) \
+         ORDER BY ar.id",
+    )
+    .bind(course_id)
+    .bind(submission_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// `context.students.not_fake_student` user ids.
+pub async fn course_student_user_ids_not_fake(pool: &PgPool, course_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT user_id FROM public.enrollments \
+         WHERE course_id = $1 AND type = 'StudentEnrollment' \
+           AND workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive')",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}

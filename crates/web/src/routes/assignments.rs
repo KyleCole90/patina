@@ -7,6 +7,7 @@
 //! - `learning_object_dates#{show,update}` across assignments, pages, discussion_topics, quizzes
 
 mod api_crud;
+mod blueprint;
 mod date_details;
 mod groups_api;
 mod index_page;

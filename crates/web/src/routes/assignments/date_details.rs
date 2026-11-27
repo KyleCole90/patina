@@ -222,14 +222,9 @@ fn blueprint_date_locks(raw_restrictions: Option<&str>) -> Vec<Value> {
 /// Emits `Some(vec)` (possibly empty) whenever `learning_object.is_child_content?` is true.
 async fn blueprint_date_locks_for_migration_id(
     pool: &canvas_db::PgPool,
-    course_id: i64,
     migration_id: Option<&str>,
 ) -> Result<Option<Vec<Value>>, Fallback> {
-    // wave 6 port of child-course locks broke blueprint_assignments_spec
-    if store::course_is_blueprint_child(pool, course_id).await? {
-        return Err(Fallback("date_details blueprint child course"));
-    }
-    let Some(mid) = migration_id.filter(|m| m.starts_with("master_course_")) else {
+    let Some(mid) = migration_id.filter(|m| m.starts_with("mastercourse_")) else {
         return Ok(None);
     };
     let raw = store::master_course_restrictions_by_migration_id(pool, mid).await?;
@@ -748,7 +743,7 @@ async fn build_assignment_date_details_response(
     } else {
         asset_migration_id
     };
-    if let Some(locks) = blueprint_date_locks_for_migration_id(pool, course.id, eff_mid).await? {
+    if let Some(locks) = blueprint_date_locks_for_migration_id(pool, eff_mid).await? {
         hash.insert("blueprint_date_locks".into(), Value::Array(locks));
     }
 
@@ -905,7 +900,7 @@ async fn show_page_action(
         compute_visible_to_everyone(page.only_visible_to_overrides, false, &module_ids, &all_ovs).into(),
     );
     hash.insert("graded".into(), false.into());
-    if let Some(locks) = blueprint_date_locks_for_migration_id(pool, course.id, page.migration_id.as_deref()).await? {
+    if let Some(locks) = blueprint_date_locks_for_migration_id(pool, page.migration_id.as_deref()).await? {
         hash.insert("blueprint_date_locks".into(), Value::Array(locks));
     }
     hash.insert("overrides".into(), Value::Array(overrides_json));
@@ -1052,7 +1047,7 @@ async fn show_discussion_action(
         topic.group_category_id.map_or(Value::Null, Value::from),
     );
     hash.insert("graded".into(), false.into());
-    if let Some(locks) = blueprint_date_locks_for_migration_id(pool, course.id, topic.migration_id.as_deref()).await? {
+    if let Some(locks) = blueprint_date_locks_for_migration_id(pool, topic.migration_id.as_deref()).await? {
         hash.insert("blueprint_date_locks".into(), Value::Array(locks));
     }
     hash.insert("overrides".into(), Value::Array(overrides_json));
@@ -1154,7 +1149,7 @@ async fn show_quiz_action(
     };
     hash.insert("group_category_id".into(), gc_id.map_or(Value::Null, Value::from));
     hash.insert("graded".into(), true.into());
-    if let Some(locks) = blueprint_date_locks_for_migration_id(pool, course.id, quiz.migration_id.as_deref()).await? {
+    if let Some(locks) = blueprint_date_locks_for_migration_id(pool, quiz.migration_id.as_deref()).await? {
         hash.insert("blueprint_date_locks".into(), Value::Array(locks));
     }
     hash.insert("overrides".into(), Value::Array(overrides_json));

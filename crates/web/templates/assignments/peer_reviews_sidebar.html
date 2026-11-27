@@ -1,0 +1,24 @@
+  <a href="/courses/{{ course_id }}/assignments/{{ assignment_id }}" class='btn button-sidebar-wide'>
+    <i class="icon-arrow-left"></i>
+    Back to Assignment
+  </a>
+  <p>To the left you can see the list of students for this assignment, and also
+  which student submissions (if any) they have been assigned to review.</p>
+{% if has_submissions %}{% if has_current_submissions %}      <form id="assign_peer_reviews_form" action="/courses/{{ course_id }}/assignments/{{ assignment_id }}/assign_peer_reviews" accept-charset="UTF-8" method="post"><input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" />{{ csrf_input|safe }}
+        <h3 style="margin-bottom: 0;" id="automatically_assign_reviews">Automatically Assign Reviews</h3>
+        <p>You can assign peer reviews to those users who have submitted but don&#39;t already have
+        reviews assigned by clicking the button below.</p>
+{% if has_group_category %}          <div>
+            <input type="checkbox" name="intra_group_peer_reviews" id="intra_group_peer_reviews" value="1"{% if intra_group_peer_reviews %} checked="checked"{% endif %} />
+            <label for="intra_group_peer_reviews">Allow intra-group peer reviews</label>
+          </div>
+{% endif %}        <input type="hidden" name="peer_review_count" id="peer_review_count" value="{{ peer_review_count }}" autocomplete="off" />
+        <div id="reviews_per_user_container" data-count="{{ peer_review_count }}" ></div>
+        <div class='button-container button-container-right-aligned'>
+          <button id="submit_assign_peer_reviews" type="submit" class="btn btn-large">Assign Peer Reviews</button>
+        </div>
+</form>{% else %}      <h3 style="margin-bottom: 0;" id="automatically_assign_reviews">Automatically Assign Reviews</h3>
+      <p>Peer reviews can be assigned to users who have submitted but don&#39;t already have
+      reviews assigned. To enable and configure automatically assigning peer reviews, click the button below.</p>
+      <div id="redirect_to_edit_button" class="redirect_to_edit_button" data-courseid="{{ course_id }}" data-assignmentid="{{ assignment_id }}"></div>
+{% endif %}{% endif %}

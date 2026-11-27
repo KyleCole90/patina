@@ -193,8 +193,7 @@ async fn show_action(
         include_peer_review: has_str(&includes, "peer_review"),
         ..AssignmentNeed::default()
     };
-    let mut rows = AssignmentRows::load(pool, &need, call.ctx.domain_root_account.id, now).await?;
-    crate::user_content::prerender_assignments(&call, &mut rows, me).await?;
+    let rows = AssignmentRows::load(pool, &need, call.ctx.domain_root_account.id, now).await?;
     let (gscope, cw_scope) = rows.policy_scopes(me, call.ctx.domain_root_account.id);
     let mut perm = CwPerm::load(&call, &gscope, &cw_scope).await?;
     let enc_key = encryption_key(&call)?.to_string();
@@ -537,7 +536,7 @@ fn check_complex_assignment_params(
 ) -> Result<(), Fallback> {
     // `quiz_lti` triggers `assignment.quiz_lti!` whenever the key is present in Rails.
     if ap.contains_key("quiz_lti") {
-        return Err(Fallback("assignment complex param"));
+        return Err(Fallback("assignment complex param quiz_lti"));
     }
     const ALWAYS_COMPLEX_NON_NULL: &[&str] = &[
         "new_quizzes_quiz_type",
@@ -553,7 +552,7 @@ fn check_complex_assignment_params(
     for key in ALWAYS_COMPLEX_NON_NULL {
         if let Some(v) = ap.get(*key) {
             if !matches!(v, Param::Null) {
-                return Err(Fallback("assignment complex param"));
+                return Err(Fallback("assignment complex param always_complex"));
             }
         }
     }
@@ -572,53 +571,53 @@ fn check_complex_assignment_params(
     for key in FALSE_OR_BLANK_KEYS {
         if let Some(v) = ap.get(*key) {
             if !is_false_or_blank(v) {
-                return Err(Fallback("assignment complex param"));
+                return Err(Fallback(match *key { "moderated_grading" => "assignment complex param moderated_grading", "anonymous_grading" => "assignment complex param anonymous_grading", _ => "assignment complex param false_or_blank" }));
             }
         }
     }
     if let Some(v) = ap.get("grader_count") {
         if !is_blank_param(v) && param_to_i32(v) != Some(0) {
-            return Err(Fallback("assignment complex param"));
+            return Err(Fallback("assignment complex param grader_count"));
         }
     }
     if let Some(v) = ap.get("final_grader_id") {
         if !is_blank_param(v) {
-            return Err(Fallback("assignment complex param"));
+            return Err(Fallback("assignment complex param final_grader_id"));
         }
     }
     if let Some(v) = ap.get("annotatable_attachment_id") {
         if !is_blank_param(v) {
-            return Err(Fallback("assignment complex param"));
+            return Err(Fallback("assignment complex param annotatable_attachment_id"));
         }
     }
     if let Some(v) = ap.get("grader_comments_visible_to_graders") {
         let cur = existing.map_or(true, |e| e.grader_comments_visible_to_graders);
         if !matches!(v, Param::Null) && param_to_bool(v) != cur {
-            return Err(Fallback("assignment complex param"));
+            return Err(Fallback("assignment complex param grader_comments_visible_to_graders"));
         }
     }
     if let Some(v) = ap.get("graders_anonymous_to_graders") {
         let cur = existing.map_or(false, |e| e.graders_anonymous_to_graders);
         if !matches!(v, Param::Null) && param_to_bool(v) != cur {
-            return Err(Fallback("assignment complex param"));
+            return Err(Fallback("assignment complex param graders_anonymous_to_graders"));
         }
     }
     if let Some(v) = ap.get("grader_names_visible_to_final_grader") {
         let cur = existing.map_or(true, |e| e.grader_names_visible_to_final_grader);
         if !matches!(v, Param::Null) && param_to_bool(v) != cur {
-            return Err(Fallback("assignment complex param"));
+            return Err(Fallback("assignment complex param grader_names_visible_to_final_grader"));
         }
     }
     if let Some(v) = ap.get("sis_assignment_id") {
         let ex_blank = existing.is_none_or(|e| e.sis_source_id.as_deref().is_none_or(str::is_empty));
         if !is_blank_param(v) || !ex_blank {
-            return Err(Fallback("assignment complex param"));
+            return Err(Fallback("assignment complex param sis_assignment_id"));
         }
     }
     if let Some(v) = ap.get("integration_id") {
         let ex_blank = existing.is_none_or(|e| e.integration_id.as_deref().is_none_or(str::is_empty));
         if !is_blank_param(v) || !ex_blank {
-            return Err(Fallback("assignment complex param"));
+            return Err(Fallback("assignment complex param integration_id"));
         }
     }
     if let Some(v) = ap.get("integration_data") {
@@ -629,22 +628,22 @@ fn check_complex_assignment_params(
             })
         });
         if !is_empty_collection_param(v) || !ex_empty {
-            return Err(Fallback("assignment complex param"));
+            return Err(Fallback("assignment complex param integration_data"));
         }
     }
     if let Some(v) = ap.get("asset_processors") {
         if has_active_asset_processors || !is_empty_collection_param(v) {
-            return Err(Fallback("assignment complex param"));
+            return Err(Fallback("assignment complex param asset_processors"));
         }
     }
     if let Some(v) = ap.get("ab_guid") {
         if !is_empty_collection_param(v) || existing_has_ab_guid {
-            return Err(Fallback("assignment complex param"));
+            return Err(Fallback("assignment complex param ab_guid"));
         }
     }
     if let Some(v) = ap.get("external_tool_tag_attributes") {
         if sub_types_has_external_tool || !is_blank_external_tool_attrs(v) {
-            return Err(Fallback("assignment complex param"));
+            return Err(Fallback("assignment complex param external_tool_tag_attributes"));
         }
     }
     if let Some(desc) = ap.get("description").and_then(Param::text) {

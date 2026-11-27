@@ -1,0 +1,30 @@
+
+<li class="peer_review {% if request %}{{ request.workflow_state }}{% else %}assigned{% endif %}" id="review_request_{% if request %}{{ request.id }}{% else %}blank{% endif %}" style="{% if not request %}display: none;{% endif %}">
+  <span class="pull-left">
+{% if request and request.completed %}      <i class="icon-check" aria-hidden="true"></i>
+      <span class="screenreader-only">Finished</span>
+{% endif %}{% if not request or not request.completed %}      <i class="icon-warning" aria-hidden="true"></i>
+      <span class="screenreader-only">Assessment not yet Completed</span>
+{% endif %}    <a href="/courses/{{ course_id }}/assignments/{{ assignment_id }}/submissions/{% if request %}{{ request.asset_user_id }}{% else %}%7B%7B%20user_id%20%7D%7D{% endif %}">
+      <span class="asset_user_name">{% if request %}{{ request.asset_user_name }}{% else %}&nbsp;{% endif %} </span>
+    </a>
+  </span>
+  <span class="user_id" style="display: none;">{% if request %}{{ request.asset_user_id }}{% else %}&nbsp;{% endif %}</span>
+  <div style="float: right;" class="review_links">
+    <a
+      class="remind_peer_review_link no-hover"
+      style="{% if request and request.completed %}display: none;{% endif %}"
+      href="/courses/{{ course_id }}/assignments/{{ assignment_id }}/peer_reviews/{% if request %}{{ request.id }}{% else %}%7B%7B%20id%20%7D%7D{% endif %}">
+      <span class="screenreader-only">{% if request %}{{ request.reminder }}{% else %}Remind User about Assessment{% endif %}</span>
+      <i class="icon-alerts" aria-hidden="true" title="{% if request %}{{ request.reminder }}{% else %}Remind User about Assessment{% endif %}"></i>
+    </a>
+    <a
+      class="delete_review_link no-hover"
+      href="/courses/{{ course_id }}/assignments/{{ assignment_id }}/peer_reviews/{% if request %}{{ request.id }}{% else %}%7B%7B%20id%20%7D%7D{% endif %}">
+      <span class="screenreader-only">Delete</span>
+      <i class="icon-trash" aria-hidden="true" title="Delete"></i>
+    </a>
+  </div>
+  <div class="clear"></div>
+</li>
+
