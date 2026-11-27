@@ -492,6 +492,87 @@ async fn generate_criteria(
     })
 }
 
+/// `Rubric#will_change_with_update?(params)`.
+async fn will_change_with_update(
+    pool: &canvas_db::PgPool,
+    r: &RubricFullRow,
+    rparam: &Param,
+    ctx: &ContextObj,
+) -> Result<bool, Fallback> {
+    if let Some(ff) = rparam.get("free_form_criterion_comments").filter(|p| !matches!(p, Param::Null)) {
+        if r.free_form_criterion_comments.unwrap_or(false) != (ff.text() == Some("1")) {
+            return Ok(true);
+        }
+    }
+    let generated = generate_criteria(pool, rparam, ctx, r.rubric_id.unwrap_or(r.id)).await?;
+    if Some(generated.title.as_str()) != r.title.as_deref() || Some(generated.points_possible) != r.points_possible {
+        return Ok(true);
+    }
+    let parse = |raw: &str| yaml::decode(raw).map_err(|_| Fallback("rubric data YAML"));
+    let new = normalize_criteria(&parse(&criteria_to_yaml(&generated.criteria))?)?;
+    let old = match r.data.as_deref().filter(|d| !d.trim().is_empty()) {
+        Some(d) => normalize_criteria(&parse(d)?)?,
+        None => Norm::Nil,
+    };
+    Ok(new != old)
+}
+
+/// A criteria tree as `Rubric.normalize` compares it (Ruby `==`: `5 == 5.0`).
+#[derive(Debug, PartialEq)]
+enum Norm {
+    Nil,
+    Bool(bool),
+    Num(f64),
+    Str(String),
+    Arr(Vec<Norm>),
+    Map(std::collections::BTreeMap<String, Norm>),
+}
+
+fn is_blank(v: &Yaml) -> bool {
+    match v {
+        Yaml::Nil | Yaml::Bool(false) => true,
+        Yaml::Str(s) => s.trim().is_empty(),
+        Yaml::Array(a) => a.is_empty(),
+        Yaml::Hash(h) | Yaml::HashWithIndifferentAccess(h) => h.is_empty(),
+        _ => false,
+    }
+}
+
+/// `Rubric.normalize`: `compact_blank`, drop `title` equal to `description`,
+/// and `long_description` with `\r\n` as `\n`.
+fn normalize_criteria(v: &Yaml) -> Result<Norm, Fallback> {
+    Ok(match v {
+        Yaml::Nil => Norm::Nil,
+        Yaml::Bool(b) => Norm::Bool(*b),
+        Yaml::Int(n) => Norm::Num(*n as f64),
+        Yaml::Float(f) => Norm::Num(*f),
+        Yaml::Str(s) => Norm::Str(s.clone()),
+        Yaml::Array(a) => Norm::Arr(a.iter().map(normalize_criteria).collect::<Result<_, _>>()?),
+        Yaml::Hash(h) | Yaml::HashWithIndifferentAccess(h) => {
+            let mut m = std::collections::BTreeMap::new();
+            for (k, val) in h {
+                let key = match k {
+                    Yaml::Str(s) | Yaml::Symbol(s) => s.clone(),
+                    _ => return Err(Fallback("rubric data non-string key")),
+                };
+                if is_blank(val) {
+                    continue;
+                }
+                let n = match (key.as_str(), val) {
+                    ("long_description", Yaml::Str(s)) => Norm::Str(s.replace("\r\n", "\n")),
+                    _ => normalize_criteria(val)?,
+                };
+                m.insert(key, n);
+            }
+            if m.get("title").is_some() && m.get("title") == m.get("description") {
+                m.remove("title");
+            }
+            Norm::Map(m)
+        }
+        _ => return Err(Fallback("rubric data YAML value")),
+    })
+}
+
 fn criteria_to_yaml(criteria: &[CriterionSpec]) -> String {
     let items: Vec<Yaml> = criteria
         .iter()
@@ -1009,9 +1090,9 @@ async fn create_or_update(
 
     // Decide whether to build a brand new rubric or update existing
     let rubric_param = call.params.value("rubric");
-    let creating_new = existing_rubric.is_none();
-    let original_rubric_id: Option<i64> = None;
-    if let Some(ref r) = existing_rubric {
+    let mut creating_new = existing_rubric.is_none();
+    let mut original_rubric_id: Option<i64> = None;
+    if let Some(r) = existing_rubric.clone() {
         let can_update_r = perm
             .ask(|p| {
                 p.facts
@@ -1024,9 +1105,15 @@ async fn create_or_update(
         let diff_account_ctx =
             r.context_type == "Account" && (r.context_type != ct || r.context_id != cid);
         if !can_update_r || diff_account_ctx {
-            // If read_only or shared across contexts, cloning a rubric on update is subtle
-            // (depends on exact `will_change_with_update?`); hand off that rare clone branch.
-            return Err(Fallback("rubric clone on read-only/cross-context update"));
+            let Some(rparam) = rubric_param else {
+                return Err(Fallback("rubric clone on read-only/cross-context update"));
+            };
+            if will_change_with_update(pool, &r, rparam, &ctx).await? {
+                // `@context.rubrics.build` with `rubric_id = original_rubric_id`
+                original_rubric_id = Some(r.id);
+                existing_rubric = None;
+                creating_new = true;
+            }
         }
     }
 
@@ -1354,8 +1441,12 @@ async fn create_or_update(
 
             let (acnt, ro) =
                 writes::update_rubric_association_count(pool, final_rubric.id, now).await?;
-            final_rubric.association_count = Some(acnt);
-            final_rubric.read_only = Some(ro);
+            // An existing association moved onto another rubric (a clone) updates
+            // the count on a different in-memory rubric; Rails renders the stale one.
+            if !matched.as_ref().is_some_and(|m| m.rubric_id != final_rubric.id) {
+                final_rubric.association_count = Some(acnt);
+                final_rubric.read_only = Some(ro);
+            }
             final_assoc = Some(saved_assoc);
         }
 
