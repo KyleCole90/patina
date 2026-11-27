@@ -480,7 +480,7 @@ async fn quizzes_show_inner(
     }
 
     let shell = Shell::load(&req).await?;
-    let ctx = CourseShell::load(&req, &shell, course_id, SHOW_RIGHTS).await?;
+    let ctx = CourseShell::load_any_root(&req, &shell, course_id, SHOW_RIGHTS).await?;
 
     let pool = req.ctx.app.db.default_pool();
     let course_env = penv::course_env(pool, course_id)
@@ -2149,7 +2149,7 @@ async fn submission_versions_inner(
     };
 
     let shell = Shell::load(&req).await?;
-    let ctx = CourseShell::load(&req, &shell, course_id, SHOW_RIGHTS).await?;
+    let ctx = CourseShell::load_any_root(&req, &shell, course_id, SHOW_RIGHTS).await?;
     let pool = req.ctx.app.db.default_pool();
 
     let Some(quiz) = qdb::find_course_quiz(pool, course_id, quiz_id).await? else {
@@ -2368,7 +2368,7 @@ async fn submission_events_log_inner(
         return Err(Fallback("quiz_submission_events#index non-numeric id"));
     };
     let shell = Shell::load(&req).await?;
-    let ctx = CourseShell::load(&req, &shell, course_id, SHOW_RIGHTS).await?;
+    let ctx = CourseShell::load_any_root(&req, &shell, course_id, SHOW_RIGHTS).await?;
     let pool = req.ctx.app.db.default_pool();
     let Some(quiz) = qdb::find_course_quiz(pool, course_id, quiz_id).await? else {
         return Err(Fallback("quiz_submission_events#index quiz not found"));

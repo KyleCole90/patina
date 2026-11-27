@@ -473,7 +473,7 @@ async fn course_copy_page(req: Req, raw_course: String) -> Result<Response, Fall
         .parse()
         .map_err(|_| Fallback("non-numeric course_id"))?;
     let shell = Shell::load(&req).await?;
-    let ctx = CourseShell::load(&req, &shell, cid, COPY_RIGHTS).await?;
+    let ctx = CourseShell::load_any_root(&req, &shell, cid, COPY_RIGHTS).await?;
     if !ctx.can("read_as_admin") {
         return Err(Fallback("courses#copy not authorized"));
     }

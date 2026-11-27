@@ -52,7 +52,7 @@ async fn index_page(req: crate::page::Req, raw_cid: String) -> Result<Response, 
         "manage_course_content_delete",
         "manage",
     ];
-    let ctx = CourseShell::load(&req, &shell, cid, extra).await?;
+    let ctx = CourseShell::load_any_root(&req, &shell, cid, extra).await?;
     // `authorized_action(@context, @current_user, GRANULAR_MANAGE_COURSE_CONTENT_PERMISSIONS)`
     if !(ctx.can("manage_course_content_add")
         || ctx.can("manage_course_content_edit")
@@ -114,7 +114,12 @@ async fn index_page(req: crate::page::Req, raw_cid: String) -> Result<Response, 
             pool,
             &Scope {
                 users: vec![me],
-                accounts: vec![AccountId(shell.root.id), AccountId(shell.site_admin), account],
+                accounts: vec![
+                    AccountId(shell.root.id),
+                    AccountId(course.root_account_id),
+                    AccountId(shell.site_admin),
+                    account,
+                ],
                 courses: vec![],
             },
         )
