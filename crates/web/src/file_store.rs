@@ -2112,3 +2112,27 @@ mod tests {
         assert_eq!(decode_local_policy(&p, "bad", &[key.into()], now), None);
     }
 }
+
+/// `ActiveSupport::NumberHelper.number_to_human_size` (en, precision 3,
+/// insignificant zeros stripped): `Attachment#readable_size`, quota text.
+pub fn number_to_human_size(size: i64) -> String {
+    match size {
+        i64::MIN..=0 => return "0 Bytes".into(),
+        1 => return "1 Byte".into(),
+        2..=1023 => return format!("{size} Bytes"),
+        _ => {}
+    }
+    const UNITS: [&str; 7] = ["Bytes", "KB", "MB", "GB", "TB", "PB", "EB"];
+    let (mut val, mut unit) = (size as f64, 0);
+    while val >= 1024.0 && unit + 1 < UNITS.len() {
+        val /= 1024.0;
+        unit += 1;
+    }
+    let before = (val.log10().floor() as usize) + 1;
+    let decimals = 3usize.saturating_sub(before);
+    let mut s = format!("{val:.decimals$}");
+    if s.contains('.') {
+        s = s.trim_end_matches('0').trim_end_matches('.').to_string();
+    }
+    format!("{s} {}", UNITS[unit])
+}

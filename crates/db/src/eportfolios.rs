@@ -545,3 +545,22 @@ pub async fn active_attachment_exists_for_user(
     .fetch_one(pool)
     .await
 }
+
+/// `user.attachments.exists?` (any file state): the owner's file list and
+/// `file_uuid_*` divs, which Rails renders in no fixed order.
+pub async fn user_has_any_attachment(pool: &PgPool, user_id: i64) -> Result<bool, Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM attachments WHERE context_type = 'User' AND context_id = $1)",
+    )
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// `entry.page_comments.exists?`.
+pub async fn entry_has_page_comments(pool: &PgPool, entry_id: i64) -> Result<bool, Error> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM page_comments WHERE page_type = 'EportfolioEntry' AND page_id = $1)")
+        .bind(entry_id)
+        .fetch_one(pool)
+        .await
+}

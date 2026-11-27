@@ -23,6 +23,8 @@ use serde_json::{Map, Value, json};
 use yaml_rust2::{Yaml, YamlLoader};
 
 use super::ported;
+
+mod show_html;
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Page};
 use crate::policy_flags::PolicyFlags;
@@ -208,7 +210,7 @@ async fn web_show(
     req: Request,
 ) -> Response {
     if !wants_json(&req) {
-        return fallback_req(app, req, "eportfolio HTML page (show + rce_js_env)").await;
+        return show_html::html_show(State(app), Path(params), req).await;
     }
     let xhr = is_xhr(&req);
     api::serve(app, req, move |call| async move {
