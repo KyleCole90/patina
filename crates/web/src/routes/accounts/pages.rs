@@ -6,6 +6,7 @@
 //! - `GET /accounts/{account_id}/avatars` (`AccountsController#avatars`)
 //! - `GET /accounts/{account_id}/admin_tools` (`AccountsController#admin_tools`)
 //! - `GET /accounts/{account_id}/calendar_settings` (`AccountsController#account_calendar_settings`)
+//! - `GET /accounts/{account_id}/statistics` (`AccountsController#statistics`)
 
 use axum::extract::{Path, Request, State};
 use axum::response::Response;
@@ -61,6 +62,14 @@ pub async fn avatars(
     req: Request,
 ) -> Response {
     page::serve(app, req, move |req| avatars_page(req, account_id)).await
+}
+
+pub async fn statistics(
+    State(app): State<AppState>,
+    Path(account_id): Path<String>,
+    req: Request,
+) -> Response {
+    page::serve(app, req, move |req| statistics_page(req, account_id)).await
 }
 
 pub async fn admin_tools(
@@ -986,6 +995,111 @@ async fn avatars_page(req: Req, account_raw: String) -> Result<Response, Fallbac
         js_bundles: vec!["manage_avatars"],
         crumbs: vec![Crumb::text("Profile Pictures")],
         content,
+        ..Page::default()
+    });
+    page::render(&req, &shell, page).await
+}
+
+/// `AccountsController#statistics` (`accounts/statistics.html.erb`).
+async fn statistics_page(req: Req, account_raw: String) -> Result<Response, Fallback> {
+    use canvas_db::accounts_ext_rows as xdb;
+    use canvas_serializers::locked_for::datetime_string_event as dt_s;
+    let shell = Shell::load(&req).await?;
+    let account_id = parse_account_id(&account_raw, &shell)?;
+    if account_id == shell.site_admin {
+        return Err(Fallback("statistics on site_admin"));
+    }
+    let ctx = AccountShell::load(&req, &shell, account_id, &["view_statistics", "read_course_list", "read_roster"])
+        .await?;
+    if !ctx.can("view_statistics") {
+        return Err(Fallback("not authorized for statistics"));
+    }
+    let pool = req.ctx.app.db.default_pool();
+    if xdb::account_has_detailed_snapshot(pool, account_id).await? {
+        return Err(Fallback("statistics counts_report snapshot"));
+    }
+    let now = chrono::Utc::now().naive_utc();
+    let none_li = "\n    <li>None to show</li>\n";
+    let mut c = String::from("\n<h1>Account Statistics</h1>\n\n");
+    if ctx.can("read_course_list") {
+        let is_root = ctx.account.root_account_id.filter(|&r| r != 0).is_none();
+        let mut lists = Vec::new();
+        for kind in ["created", "started", "ended"] {
+            let rows = xdb::account_recent_courses(pool, account_id, is_root, kind, now).await?;
+            // ties in the ORDER BY column leave Rails' order to the planner
+            let key = |r: &xdb::StatsCourseRow| if kind == "created" { Some(r.created_at) } else { r.start_at };
+            if rows.windows(2).any(|w| key(&w[0]) == key(&w[1])) {
+                return Err(Fallback("statistics course order ties"));
+            }
+            if kind == "created" && rows.iter().any(|r| r.teacher_count > 0) {
+                return Err(Fallback("statistics created course teacher"));
+            }
+            lists.push(rows);
+        }
+        let titles = [
+            ("Recently Created Courses", "recently_created_item_list"),
+            ("Recently Started Courses", "recently_started_item_list"),
+            ("Recently Ended Courses", "recently_ended_item_list"),
+        ];
+        for (i, rows) in lists.iter().enumerate() {
+            let (title, id) = titles[i];
+            if i > 0 {
+                c.push_str("\n\n");
+            }
+            c.push_str(&format!("<h2>{title}</h2>\n<ul id=\"{id}\" class=\"item_list\">\n"));
+            for r in rows {
+                let sub = match i {
+                    // the erb if/else leaves whitespace around this one
+                    0 => format!("\n          created {}\n        ", dt_s(r.created_at, now)),
+                    1 => format!("started {}", r.start_at.map(|d| dt_s(d, now)).unwrap_or_default()),
+                    _ => format!("concluded {}", r.conclude_at.map(|d| dt_s(d, now)).unwrap_or_default()),
+                };
+                c.push_str(&format!(
+                    "    <li>\n      <a href=\"/courses/{}\" class=\"header\">{}</a>\n      <div class=\"sub_header\">{}</div>\n    </li>\n",
+                    r.id,
+                    html_esc(r.name.as_deref().unwrap_or("")),
+                    html_esc(&sub)
+                ));
+            }
+            if rows.is_empty() {
+                c.push_str(none_li);
+            }
+            c.push_str("</ul>\n");
+        }
+    }
+    if ctx.can("read_roster") {
+        let rows = xdb::account_recent_logins(pool, account_id, now).await?;
+        let mut seen = std::collections::HashSet::new();
+        if rows.iter().any(|r| !seen.insert(r.id)) || rows.len() > 25 {
+            return Err(Fallback("statistics users with several logins"));
+        }
+        if rows.windows(2).any(|w| w[0].current_login_at == w[1].current_login_at) {
+            return Err(Fallback("statistics login order ties"));
+        }
+        c.push_str("\n<h2>Recently Logged-In Users</h2>\n<ul id=\"recently_logged_in_item_list\" class=\"item_list\">\n");
+        for r in &rows {
+            let at = r.last_login_at.map_or(r.current_login_at, |l| l.max(r.current_login_at));
+            c.push_str(&format!(
+                "    <li>\n      <a href=\"/users/{}\" class=\"header\">{}</a>\n      <div class=\"sub_header\">{}</div>\n    </li>\n",
+                r.id,
+                html_esc(r.name.as_deref().unwrap_or("")),
+                html_esc(&format!("last logged in {}", dt_s(at, now)))
+            ));
+        }
+        if rows.is_empty() {
+            c.push_str(none_li);
+        }
+        c.push_str("</ul>\n");
+    }
+    c.push_str("<div id=\"over-time-modal\"></div>\n\n<script type=\"text/javascript\" src=\"//www.google.com/jsapi\"></script>\n<script> google.load('visualization', '1', {'packages':['annotatedtimeline']}); </script>\n");
+    let name = ctx.account.name.clone().unwrap_or_default();
+    let page = ctx.page(Page {
+        title: Some(format!("Statistics for {name}")),
+        crumbs: vec![Crumb::text("Statistics")],
+        active_tab: Some("statistics"),
+        instui_topnav: true,
+        css_bundles: vec!["statistics"],
+        content: c,
         ..Page::default()
     });
     page::render(&req, &shell, page).await

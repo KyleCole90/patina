@@ -329,6 +329,7 @@ pub fn routes() -> Router<AppState> {
         .route("/accounts/{account_id}/users", get(pages::users))
         .route("/accounts/{account_id}/permissions", ported(get(pages::permissions)))
         .route("/accounts/{account_id}/avatars", ported(get(pages::avatars)))
+        .route("/accounts/{account_id}/statistics", ported(get(pages::statistics)))
         .route(
             "/accounts/{account_id}/admin_tools",
             ported(get(pages::admin_tools)),

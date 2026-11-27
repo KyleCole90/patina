@@ -1527,3 +1527,90 @@ pub async fn account_settings_announcements_full(
     .fetch_all(pool)
     .await?)
 }
+
+/// `@account.report_snapshots.detailed.exists?` (accounts#statistics).
+pub async fn account_has_detailed_snapshot(pool: &PgPool, account_id: i64) -> Result<bool, DbError> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.report_snapshots
+                        WHERE account_id = $1 AND report_type = 'counts_detailed')",
+    )
+    .bind(account_id)
+    .fetch_one(pool)
+    .await?)
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct StatsCourseRow {
+    pub id: i64,
+    pub name: Option<String>,
+    pub created_at: NaiveDateTime,
+    pub start_at: Option<NaiveDateTime>,
+    pub conclude_at: Option<NaiveDateTime>,
+    pub teacher_count: i64,
+}
+
+/// `@account.associated_courses.active.recently_{created,started,ended}`:
+/// `kind` picks the window column and order. Root accounts use
+/// `all_courses`; sub-accounts the section-less course account associations.
+pub async fn account_recent_courses(
+    pool: &PgPool,
+    account_id: i64,
+    is_root: bool,
+    kind: &str,
+    now: NaiveDateTime,
+) -> Result<Vec<StatsCourseRow>, DbError> {
+    let (col, order, limit) = match kind {
+        "created" => ("created_at", "created_at", 50),
+        "started" => ("start_at", "start_at", 10),
+        _ => ("conclude_at", "start_at", 10),
+    };
+    let scope = if is_root {
+        "c.root_account_id = $1"
+    } else {
+        "EXISTS (SELECT 1 FROM public.course_account_associations caa
+                 WHERE caa.account_id = $1 AND caa.course_section_id IS NULL
+                   AND caa.course_id = c.id)"
+    };
+    let sql = format!(
+        "SELECT c.id, c.name, c.created_at, c.start_at, c.conclude_at,
+                (SELECT COUNT(*) FROM public.enrollments e
+                 WHERE e.course_id = c.id AND e.type = 'TeacherEnrollment'
+                   AND e.workflow_state NOT IN ('rejected', 'deleted')) AS teacher_count
+         FROM public.courses c
+         WHERE {scope} AND c.workflow_state <> 'deleted'
+           AND c.{col} BETWEEN $2 - interval '1 month' AND $2
+         ORDER BY c.{order} DESC LIMIT {limit}"
+    );
+    Ok(sqlx::query_as(&sql).bind(account_id).bind(now).fetch_all(pool).await?)
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct StatsLoginRow {
+    pub id: i64,
+    pub name: Option<String>,
+    pub current_login_at: NaiveDateTime,
+    pub last_login_at: Option<NaiveDateTime>,
+}
+
+/// `@account.all_users.recently_logged_in` (eager-loaded pseudonyms whose
+/// `current_login_at` is within a month, newest first, 25 users): one row per
+/// matching pseudonym, so callers can detect users with several.
+pub async fn account_recent_logins(
+    pool: &PgPool,
+    account_id: i64,
+    now: NaiveDateTime,
+) -> Result<Vec<StatsLoginRow>, DbError> {
+    Ok(sqlx::query_as(
+        "SELECT u.id, u.name, p.current_login_at, p.last_login_at
+         FROM public.users u
+         JOIN public.pseudonyms p ON p.user_id = u.id
+         WHERE EXISTS (SELECT 1 FROM public.user_account_associations uaa
+                       WHERE uaa.account_id = $1 AND uaa.user_id = u.id)
+           AND p.current_login_at > $2 - interval '1 month'
+         ORDER BY p.current_login_at DESC LIMIT 26",
+    )
+    .bind(account_id)
+    .bind(now)
+    .fetch_all(pool)
+    .await?)
+}
