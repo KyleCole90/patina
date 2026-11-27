@@ -1,0 +1,595 @@
+255	graphql: unported operation	spec/selenium/grades/student_grades_page/students_grades_page_arrange_by_spec.rb spec/selenium/assignments_v2/student_comment_spec.rb spec/selenium/conversations/conversations_search_and_select_spec.rb spec/selenium/outcomes/account_admin_state_outcomes_spec.rb spec/selenium/grades/student_grades_page/student_grades_page_assignment_details_spec.rb spec/selenium/discussions/rcs/discussions_show_page_specific_user_spec.rb spec/selenium/discussions/discussions_new_page_spec.rb spec/selenium/conversations/conversations_message_sending_spec.rb
+117	submission discussion_entries	spec/selenium/assignments/assignments_student_spec.rb spec/selenium/assignments/speed_grader/graded_discussion_nav_buttons_spec.rb spec/selenium/grades/speedgrader/speedgrader_teacher_spec.rb spec/selenium/widget_dashboard/student_experience/course_tab_spec.rb spec/selenium/differentiated_assignments/refactored_specs/assignments_da_index_student_observer_spec.rb spec/selenium/grades/gradebook/gradebook_grade_detail_spec.rb spec/selenium/rubrics/speedgrader_rubrics_spec.rb spec/selenium/grades/gradebook/excuse_assignment_spec.rb
+54	user locale, time zone or pronouns	spec/selenium/profile/profile_spec.rb spec/selenium/calendar/calendar2_general_spec.rb spec/selenium/assignments/assignments_spec.rb spec/selenium/wiki/wiki_pages_spec.rb spec/selenium/calendar/calendar2_event_create_spec.rb spec/selenium/dashboard/planner/student_planner_spec.rb spec/selenium/dashboard/planner/student_planner_assignments_spec.rb spec/selenium/syllabus/syllabus_teacher_spec.rb
+42	api_user_content	spec/apis/v1/discussion_topics_api_spec.rb spec/apis/v1/assignment_groups_api_spec.rb spec/apis/user_content_spec.rb spec/apis/v1/submissions_api_spec.rb spec/apis/v1/courses_api_spec.rb
+33	LTI tools	spec/selenium/admin/analytics_2/analytics_2.0_spec.rb spec/selenium/files_v2/files_tools_spec.rb spec/selenium/lti/ims/asset_processor_spec.rb spec/selenium/assignments/assignments_external_tool_spec.rb spec/selenium/files/new_files_tools_spec.rb spec/selenium/admin/analytics_2/student_context_tray_spec.rb spec/selenium/assignments/assignments_spec.rb spec/selenium/content_migrations/course_copy_spec.rb
+26	eportfolio HTML page (show + rce_js_env)	spec/selenium/rcs/eportfolios_spec.rb spec/selenium/rcs/eportfolios_content_spec.rb
+25	announcements#index group HTML	spec/selenium/groups/groups_pages_student_spec.rb spec/selenium/groups/groups_pages_teacher_spec.rb
+25	course state or root	spec/selenium/assignments/assignments_spec.rb spec/selenium/quizzes/quizzes_edit_assign_to_no_tray_spec.rb spec/selenium/content_migrations/course_copy_spec.rb spec/selenium/people/people_spec.rb spec/selenium/wiki/wiki_pages_spec.rb spec/selenium/quizzes/quizzes_create_quiz_teacher_spec.rb spec/selenium/content_migrations/new_course_copy_spec.rb spec/selenium/course_wiki_pages/wiki_page_accessibility_spec.rb
+24	wiki_page assignment_json overrides	spec/selenium/course_wiki_pages/course_wiki_page_assign_to_spec.rb spec/apis/v1/pages_api_spec.rb spec/selenium/course_wiki_pages/course_wiki_page_create_edit_assign_to_spec.rb
+23	locked_for module prerequisites or sequential progress	spec/selenium/context_modules/performance_update/context_modules_student_spec.rb spec/selenium/assignments_v2/assignment_locked_spec.rb
+23	group page shell not ported	spec/selenium/groups/groups_pages_student_spec.rb spec/selenium/course_wiki_pages/course_wiki_page_assign_to_spec.rb spec/selenium/course_wiki_pages/course_wiki_page_index_assign_to_spec.rb spec/selenium/groups/groups_pages_teacher_spec.rb spec/selenium/course_wiki_pages/course_wiki_page_create_edit_assign_to_spec.rb
+23	page without a login	spec/selenium/syllabus/syllabus_features_spec.rb spec/selenium/grades/student_grades_summary/grades_public_spec.rb spec/selenium/courses/all_courses_spec.rb spec/selenium/files_v2/files_spec.rb spec/selenium/assignments/assignments_spec.rb spec/selenium/context_modules/context_modules_spec.rb spec/apis/auth_spec.rb spec/selenium/plugins/sessions_timeout_spec.rb
+23	courses#show dynamic stream/events/todos/tools	spec/selenium/widget_dashboard/student_experience/dashboard_course_work_spec.rb spec/selenium/discussions/discussions_overrides_spec.rb spec/selenium/courses/courses_spec.rb spec/selenium/widget_dashboard/student_experience/dashboard_todo_spec.rb spec/selenium/master_courses/blueprint_teacher_history_spec.rb spec/selenium/miscellaneous/content_participation_counts_spec.rb spec/selenium/dashboard/recent_activity/dashboard_spec.rb spec/selenium/dashboard/planner/teacher_planner_spec.rb
+22	masquerading	spec/selenium/miscellaneous/student_view_toggle_spec.rb spec/selenium/context_modules_v2/teachers/course_modules2_teacher_spec.rb spec/selenium/courses/course_settings_spec.rb spec/selenium/assignments/assignments_submissions_teacher_spec.rb spec/selenium/dashboard/elementary/k5_course_dashboard_teacher_spec.rb spec/selenium/announcements/announcements_teacher_spec.rb spec/selenium/quizzes/quizzes_teacher_students_spec.rb spec/selenium/admin/assignments_admin_spec.rb
+22	discussion_topics#show group HTML	spec/selenium/discussions/discussion_topic_show_spec.rb spec/selenium/groups/groups_pages_student_spec.rb spec/selenium/groups/groups_navigation_spec.rb spec/selenium/discussions/discussions_new_page_spec.rb spec/selenium/groups/groups_pages_teacher_spec.rb spec/selenium/discussions/discussion_group_submit_spec.rb spec/selenium/rcs/discussion_group_submit_spec.rb spec/selenium/grades/speedgrader/speedgrader_discussion_submissions_spec.rb
+21	graphql: CreateDiscussionTopic assignment	spec/selenium/discussions/discussions_index_page_student_v2_spec.rb spec/selenium/discussions/discussions_new_page_spec.rb spec/selenium/discussions/discussion_group_submit_spec.rb spec/selenium/discussions/discussions_edit_page_spec.rb
+20	discussion_topics#index group HTML	spec/selenium/groups/groups_pages_student_spec.rb spec/selenium/groups/groups_navigation_spec.rb spec/selenium/discussions/discussions_index_page_teacher_v2_spec.rb spec/selenium/groups/groups_pages_teacher_spec.rb spec/selenium/discussions/discussion_group_submit_spec.rb spec/selenium/admin/duplications/discussion_duplications_spec.rb spec/selenium/rcs/discussion_group_submit_spec.rb
+19	legacy rubric outcome long_description sanitize	spec/selenium/assignments/assignments_student_spec.rb spec/selenium/assignments/assignments_rubrics_spec.rb spec/selenium/grades/rubric/rubrics_teacher_spec.rb
+17	conferences web write / BBB plugin	spec/selenium/groups/groups_pages_student_spec.rb spec/selenium/conferences/big_blue_button_conference_spec.rb spec/selenium/dashboard/dashboard_spec.rb spec/selenium/conferences/conference_spec.rb
+17	public calendar iCal/Atom feed	spec/apis/v1/calendar_events_api_spec.rb
+17	unauthorized with flash	spec/selenium/context_modules/performance_update/context_modules_student_spec.rb spec/selenium/discussions/discussion_permission_spec.rb spec/selenium/announcements/announcement_permission_spec.rb
+16	masquerade permission check	spec/selenium/browser_operations/communication_channels_spec.rb spec/selenium/collaborations/collaborations_teacher_spec.rb spec/selenium/admin/assignments_admin_spec.rb spec/selenium/people/users_spec.rb
+15	non-HTML format	spec/selenium/grades/student_grades_page/students_grades_page_arrange_by_spec.rb spec/selenium/context_modules/context_modules_spec.rb spec/selenium/rcs/rce_next_spec.rb spec/selenium/context_modules/context_modules_teacher_spec.rb
+15	assignment complex param	spec/selenium/assignments/assignments_external_tool_spec.rb spec/selenium/assignments/assignments_spec.rb spec/selenium/assignments/assignments_moderated_spec.rb spec/selenium/assignments/assignments_quiz_lti_spec.rb spec/selenium/assignments/assignment_edit_spec.rb spec/selenium/assignments/assignments_create_edit_no_tray_assign_to_spec.rb
+15	context#roster_user HTML view	spec/selenium/profile/profile_spec.rb spec/selenium/people/people_settings_spec.rb spec/selenium/people/people_spec.rb
+14	quizzes#take special query param	spec/selenium/quizzes/quizzes_term_course_section_hierarchy_spec.rb spec/selenium/quizzes/quizzes_stats_spec.rb spec/selenium/quizzes/quizzes_restrictions_teacher_spec.rb spec/selenium/quizzes/quizzes_one_question_at_a_time_spec.rb
+14	discussion_topics#show student module progression	spec/selenium/context_modules/performance_update/context_modules_student_spec.rb spec/selenium/discussions/discussion_topic_show_spec.rb spec/selenium/context_modules/context_modules_progressions_spec.rb spec/selenium/differentiated_assignments/da_modules_spec.rb spec/selenium/context_modules/context_modules_spec.rb
+14	jobs#index HTML page (site_admin layout)	spec/selenium/admin/site_admin_jobs_spec.rb
+14	discussion_topic#update assignment params	spec/apis/v1/discussion_topics_api_spec.rb
+13	users#update complex field	spec/apis/v1/users_api_spec.rb spec/selenium/people/users_spec.rb
+13	create_pending non-upload intent	spec/selenium/assignments/assignments_student_spec.rb spec/selenium/discussions/discussions_new_page_spec.rb spec/selenium/grades/gradebook/gradebook_spec.rb spec/selenium/discussions/discussions_edit_page_spec.rb spec/selenium/discussions/discussions_reply_attachment_spec.rb
+13	non-numeric id	spec/apis/v1/users_api_spec.rb spec/selenium/outcomes/account_admin_state_outcomes_spec.rb spec/apis/v1/todo_items_api_spec.rb spec/apis/v1/calendar_events_api_spec.rb spec/selenium/admin/account_admin_developer_keys_spec.rb spec/apis/v1/outcome_results_api_spec.rb
+13	profile#show HTML page	spec/selenium/profile/profile_spec.rb spec/selenium/rcs/eportfolios_spec.rb spec/selenium/profile/profile_admin_spec.rb spec/selenium/profile/profile_teacher_spec.rb spec/selenium/profile/profile_student_spec.rb
+13	graphql: CreateStudentSubmissionComment peer review	spec/selenium/assignments_peer_reviews_student/assignments_peer_reviews_student_spec.rb
+13	session state	spec/selenium/authorization/oauth_spec.rb spec/apis/v1/external_tools_api_spec.rb spec/selenium/miscellaneous/terms_of_use_spec.rb
+12	course update complex field	spec/selenium/syllabus/syllabus_features_spec.rb spec/selenium/courses/course_settings_spec.rb spec/selenium/courses/courses_original_spec.rb spec/selenium/dashboard/elementary/k5_course_dashboard_teacher_spec.rb spec/selenium/master_courses/blueprint_setting_spec.rb spec/selenium/master_courses/blueprint_course_settings_spec.rb spec/apis/v1/courses_api_spec.rb
+12	assignments#peer_reviews classic html	spec/selenium/assignments/assignments_peer_reviews_spec.rb spec/selenium/assignments/assignments_peer_review_widget_spec.rb
+12	assignments#show external_tool or wiki_page	spec/selenium/assignments/assignments_external_tool_spec.rb spec/selenium/assignments/submission_types_spec.rb spec/selenium/assignments/assignments_quiz_lti_spec.rb spec/selenium/assignments/assignment_edit_spec.rb spec/selenium/assignments/assignments_create_edit_no_tray_assign_to_spec.rb
+12	context_modules modal menu_tools	spec/selenium/context_modules/context_modules_menu_tools_spec.rb spec/selenium/context_modules/context_modules_external_tools_spec.rb
+11	quizzes#take restricted quiz	spec/selenium/quizzes/quizzes_restrictions_student_spec.rb spec/selenium/quizzes/quizzes_take_quiz_student_spec.rb
+11	discussion_topics#new group HTML	spec/selenium/groups/groups_pages_student_spec.rb spec/selenium/discussions/discussions_new_page_spec.rb spec/selenium/groups/groups_pages_teacher_spec.rb spec/selenium/discussions/discussion_group_submit_spec.rb
+11	account_report with attachment serializer	spec/apis/v1/account_reports_api_spec.rb
+11	users#create web form	spec/selenium/new_login/registration/teacher_registration_page_spec.rb spec/selenium/new_login/registration/parent_registration_page_spec.rb spec/selenium/enrollment/self_enrollment_spec.rb spec/selenium/people/users_spec.rb spec/selenium/new_login/registration/student_registration_page_spec.rb spec/selenium/admin/new_user_search_spec.rb
+11	user_list RFC name-addr parsing	spec/selenium/people/people_settings_spec.rb spec/selenium/add_people/add_people_spec.rb spec/selenium/people/people_spec.rb spec/selenium/enrollment/new_enrollment_ui_spec.rb
+11	group_weighting_scheme recompute student scores	spec/apis/v1/courses_api_spec.rb
+11	group_weighting_scheme with grading periods	spec/apis/v1/courses_api_spec.rb
+11	context_module_items_api duplicate deep copy	spec/selenium/context_modules_v2/teachers/course_modules2_items_teacher_spec.rb spec/apis/v1/context_module_items_api_spec.rb spec/selenium/context_modules/performance_update/context_modules_teacher_spec.rb spec/selenium/context_modules/context_modules_estimated_duration_spec.rb
+11	user preferences	spec/selenium/context_modules/context_modules_spec.rb spec/selenium/context_modules/performance_update/context_modules_teacher_spec.rb spec/selenium/context_modules/context_modules_teacher_spec.rb spec/selenium/miscellaneous/new_user_tutorial_spec.rb
+11	horizon or homeroom course	spec/selenium/discussions/discussion_topic_show_spec.rb spec/selenium/courses/course_settings_spec.rb spec/selenium/discussions/discussions_new_page_spec.rb spec/selenium/course_wiki_pages/course_wiki_page_teacher_spec.rb spec/selenium/discussions/discussions_edit_page_spec.rb spec/selenium/context_modules/context_modules_estimated_duration_spec.rb spec/selenium/syllabus/syllabus_teacher_spec.rb
+10	quiz_statistics aggregate calculation	spec/selenium/client_apps/canvas_quizzes_spec.rb spec/selenium/quizzes/quizzes_stats_spec.rb spec/apis/v1/quizzes/quiz_statistics_api_spec.rb
+10	POST without _method override	spec/selenium/files/new_files_folders_spec.rb spec/selenium/groups/groups_pages_student_spec.rb spec/selenium/files/new_files_spec.rb spec/selenium/groups/groups_pages_teacher_spec.rb
+10	membership create triggers SubmissionLifecycleManager	spec/selenium/groups/groups_teacher_spec.rb
+10	gradebooks#update_submission discussion checkpoints	spec/selenium/grades/gradebook/gradebook_grade_edit_spec.rb spec/selenium/grades/enhanced_srgb/srgb_grading_spec.rb
+10	context_modules_api duplicate deep copy	spec/selenium/context_modules/context_modules_spec.rb spec/apis/v1/context_modules_api_spec.rb spec/selenium/context_modules/performance_update/context_modules_teacher_spec.rb spec/selenium/context_modules/context_modules_teacher_spec.rb
+10	discussion_entry#add_entry broadcasts/streams/submissions	spec/apis/v1/discussion_topics_api_spec.rb
+10	courses#settings enable_alerts	spec/selenium/rcs/alerts_spec.rb spec/selenium/browser_operations/alerts_spec.rb
+10	users#create advanced registration mode	spec/apis/v1/users_api_spec.rb
+9	api_find with a non-numeric id	spec/apis/v1/submission_comments_api_spec.rb spec/apis/v1/external_tools_api_spec.rb spec/apis/v1/submissions_api_spec.rb spec/apis/v1/courses_api_spec.rb
+9	discussion_entry#add_reply broadcasts/streams/submissions	spec/apis/v1/discussion_topics_api_spec.rb
+9	date_details blueprint child course	spec/selenium/master_courses/child_course_assignments_spec.rb spec/selenium/master_courses/blueprint_assignments_spec.rb spec/selenium/conditional_release/conditional_release_spec.rb spec/selenium/master_courses/blueprint_banner_spec.rb
+9	assignments#edit blueprint course	spec/selenium/master_courses/child_course_assignments_spec.rb spec/selenium/master_courses/blueprint_assignments_spec.rb spec/selenium/conditional_release/conditional_release_spec.rb spec/selenium/master_courses/blueprint_banner_spec.rb
+9	group_category auto_create_groups with assign_unassigned_members	spec/apis/v1/group_categories_api_spec.rb
+9	assignments#create web quiz_lti	spec/selenium/context_modules_v2/teachers/course_modules2_teacher_spec.rb spec/selenium/context_modules/selective_release/module_selective_release_item_assign_to_spec.rb spec/selenium/context_modules_v2/teachers/course_modules2_add_module_items_spec.rb spec/selenium/context_modules/performance_update/context_modules_teacher_spec.rb spec/selenium/context_modules/context_modules_teacher_spec.rb
+9	courses#show modules student progression	spec/selenium/context_modules/performance_update/context_modules_student_spec.rb spec/selenium/context_modules/context_modules_menu_tools_spec.rb
+9	quizzes#show special query param	spec/selenium/context_modules/performance_update/context_modules_student_spec.rb spec/selenium/context_modules/context_modules_progressions_spec.rb spec/selenium/differentiated_assignments/da_modules_spec.rb spec/selenium/quizzes/quizzes_stats_spec.rb spec/selenium/quizzes/quizzes_restrictions_teacher_spec.rb spec/selenium/quizzes/quizzes_one_question_at_a_time_spec.rb
+9	discussion_topics#edit sis_settings	spec/selenium/discussions/discussions_new_page_spec.rb spec/selenium/discussions/discussions_edit_page_spec.rb
+9	quiz results complex question type	spec/selenium/grades/speedgrader/speedgrader_teacher_spec.rb spec/selenium/grades/speedgrader/speedgrader_spec.rb spec/selenium/quizzes/quizzes_student_spec.rb
+9	gradebooks#update_submission provisional grading	spec/selenium/grades/moderation/moderated_marking_spec.rb spec/selenium/grades/speedgrader/speedgrader_moderated_grading_spec.rb spec/selenium/grades/speedgrader/speedgrader_anonymous_moderated_marking_spec.rb spec/selenium/grades/moderation/moderate_submissions_with_graded_rubrics_spec.rb
+9	messages#index non-empty message list	spec/selenium/miscellaneous/notifications_spec.rb
+9	scoped access tokens	spec/apis/v1/token_scoping_api_spec.rb
+8	users#new anonymous registration form	spec/selenium/new_login/registration/registration_landing_page_spec.rb spec/selenium/people/users_spec.rb
+8	submission_json quiz submission_history	spec/selenium/grades/speedgrader/speedgrader_teacher_spec.rb spec/selenium/grades/speedgrader/speedgrader_quiz_submissions_spec.rb spec/selenium/grades/speedgrader/speedgrader_spec.rb spec/apis/v1/submissions_api_spec.rb
+8	CanvasSanitize HTML sanitization	spec/apis/v1/groups_api_spec.rb spec/selenium/rcs/eportfolios_spec.rb spec/selenium/rcs/eportfolios_content_spec.rb
+8	web_conference create	spec/selenium/conferences/big_blue_button_conference_spec.rb spec/apis/v1/calendar_events_api_spec.rb
+8	course update invalidate enrollment states	spec/selenium/admin/account_admin_settings_spec.rb spec/selenium/courses/course_settings_spec.rb spec/selenium/admin/sub_accounts/settings_spec.rb spec/apis/v1/courses_api_spec.rb
+8	courses#show special query param	spec/selenium/context_modules/context_modules_teacher_homepage_spec.rb spec/selenium/courses/courses_spec.rb spec/selenium/courses/courses_original_spec.rb
+8	quizzes#take POST preview or special param	spec/selenium/quizzes/quizzes_term_course_section_hierarchy_spec.rb spec/selenium/quizzes/quizzes_stats_spec.rb spec/selenium/quizzes/quizzes_restrictions_teacher_spec.rb spec/selenium/quizzes/quizzes_one_question_at_a_time_spec.rb
+8	graphql: CreateDiscussionEntry graded topic	spec/selenium/discussions/discussion_topic_show_spec.rb spec/selenium/context_modules/context_modules_progressions_spec.rb spec/selenium/calendar/calendar2_month_spec.rb spec/selenium/discussions/discussions_split_screen_spec.rb spec/selenium/discussions/discussions_reply_attachment_spec.rb
+8	manageable_courses verbose datetime formatting	spec/selenium/content_migrations/content_migrations_spec.rb spec/selenium/content_migrations/new_content_migrations_spec.rb
+8	grade_change override custom grading_standard	spec/selenium/grades/grade_override/grade_override_spec.rb
+8	enroll_users custom role_id	spec/selenium/people/people_settings_spec.rb spec/selenium/add_people/add_people_spec.rb spec/selenium/enrollment/new_enrollment_ui_spec.rb
+8	submission turnitin_data	spec/selenium/grades/gradebook/gradebook_turnitin_spec.rb spec/apis/v1/submissions_api_spec.rb
+8	migration_selection external tools	spec/selenium/content_migrations/content_migrations_spec.rb spec/selenium/content_migrations/new_content_migrations_spec.rb
+8	course locale	spec/selenium/assignments/assignments_spec.rb spec/apis/v1/courses_api_spec.rb
+8	safer files domain redirect	spec/selenium/grades/gradebook/gradebook_a11y_spec.rb spec/selenium/grades/speedgrader/speedgrader_teacher_submission_spec.rb spec/apis/v1/submissions_api_spec.rb spec/selenium/dashboard/planner/student_planner_spec.rb
+8	api_user_content file link	spec/apis/v1/discussion_topics_api_spec.rb spec/apis/user_content_spec.rb
+8	assignments#show module progression	spec/selenium/context_modules/performance_update/context_modules_student_spec.rb spec/selenium/context_modules/context_modules_progressions_spec.rb spec/selenium/dashboard/elementary/k5_course_dashboard_student_spec.rb spec/selenium/context_modules_v2/students/course_modules2_student_spec.rb
+8	external/specialized login provider	spec/selenium/new_login/sign_in_page_spec.rb spec/selenium/new_login/otp_page_spec.rb spec/apis/auth_spec.rb
+7	update_api parent_account_id reparenting	spec/apis/v1/accounts_api_spec.rb
+7	assignment update linked submittable or module tag	spec/selenium/assignments/assignments_quizzes_spec.rb spec/selenium/assignments/assignments_discussion_spec.rb spec/selenium/assignments/assignments_create_edit_no_tray_assign_to_spec.rb spec/selenium/calendar/calendar2_agenda_spec.rb
+7	assignments#index course has grading periods	spec/selenium/grades/gradebook/multiple_grading_periods_spec.rb spec/selenium/assignments/assignments_multiple_grading_periods_spec.rb
+7	add_item external tool	spec/selenium/context_modules_v2/teachers/course_modules2_add_module_items_spec.rb spec/selenium/context_modules/performance_update/context_modules_teacher_spec.rb spec/selenium/context_modules/context_modules_teacher_spec.rb
+7	users#masquerade GET bare layout	spec/selenium/browser_operations/communication_channels_spec.rb spec/selenium/collaborations/collaborations_teacher_spec.rb spec/selenium/admin/assignments_admin_spec.rb spec/selenium/people/users_spec.rb spec/selenium/admin/new_user_search_spec.rb
+7	observees create via credentials or access_token	spec/apis/v1/user_observees_api_spec.rb
+7	content_details for ungraded discussion	spec/apis/v1/context_module_items_api_spec.rb spec/apis/v1/context_modules_api_spec.rb
+7	submission_json peer_review_submissions	spec/apis/v1/submissions_api_spec.rb
+7	context_modules#index V2 student reload 500ms debounce	spec/selenium/context_modules_v2/students/course_modules2_student_spec.rb
+7	file_association_access	spec/apis/v1/calendar_events_api_spec.rb
+7	quizzes#edit master course	spec/selenium/master_courses/blueprint_quizzes_spec.rb spec/selenium/master_courses/child_course_quizzes_spec.rb
+7	discussion_topic message rewrite	spec/apis/v1/discussion_topics_api_spec.rb
+7	quizzes#show not visible to user	spec/selenium/differentiated_assignments/da_quizzes_spec.rb
+6	planner peer_reviews in range	spec/selenium/dashboard/planner/student_planner_spec.rb
+6	blueprint child course folder lock	spec/selenium/master_courses/blueprint_files_spec.rb
+6	web_conference calendar_event update	spec/selenium/conferences/big_blue_button_conference_spec.rb spec/apis/v1/calendar_events_api_spec.rb
+6	submissions#show checkpoints_parent	spec/selenium/assignments/assignments_submissions_student_spec.rb spec/selenium/assignments/assignments_submissions_teacher_spec.rb
+6	quizzes#index master course	spec/selenium/master_courses/blueprint_quizzes_spec.rb spec/selenium/master_courses/blueprint_lock_spec.rb
+6	quizzes#show master course	spec/selenium/master_courses/blueprint_quizzes_spec.rb spec/selenium/master_courses/blueprint_lock_spec.rb spec/selenium/master_courses/blueprint_banner_spec.rb
+6	CourseSection override section not loaded	spec/selenium/discussions/discussions_edit_page_spec.rb
+6	item_redirect html/external content type	spec/selenium/context_modules/performance_update/context_modules_student_spec.rb spec/selenium/context_modules/context_modules_progressions_spec.rb
+6	gradebooks#update_submission default_grade_for_missing	spec/selenium/grades/enhanced_srgb/srgb_spec.rb spec/selenium/grades/gradebook/gradebook_enhanced_filters_spec.rb spec/selenium/grades/gradebook/gradebook_grade_edit_spec.rb
+6	sessionless launch session_token	spec/apis/v1/external_tools_api_spec.rb
+6	assignments#show download reupload form	spec/selenium/grades/gradebook/gradebook_grade_detail_spec.rb spec/selenium/assignments/assignments_spec.rb spec/selenium/assignments/assignments_peer_review_widget_spec.rb
+6	assignments#show cross-context rubric	spec/selenium/grades/gradebook/gradebook_a11y_spec.rb spec/selenium/assignments/assignments_rubrics_spec.rb spec/selenium/assignments/assignments_peer_reviews_spec.rb
+6	quizzes#edit has student submissions	spec/selenium/quizzes/quizzes_edit_quiz_teacher_spec.rb spec/selenium/quizzes/quizzes_grading_teacher_spec.rb
+6	users#create pseudonym password/confirmation/auth_provider	spec/apis/v1/users_api_spec.rb
+6	todo_items ungraded_quizzes quiz_json	spec/apis/v1/todo_items_api_spec.rb
+6	account users unsupported sort	spec/apis/v1/users_api_spec.rb spec/selenium/admin/admin_tools_spec.rb
+6	speed_grader.json turnitin_data	spec/selenium/grades/speedgrader/speedgrader_teacher_submission_spec.rb
+6	assignments#show complex override table	spec/selenium/assignments/assignments_show_assign_to_spec.rb spec/selenium/assignments/assignment_edit_spec.rb spec/selenium/assignments/assignments_create_edit_no_tray_assign_to_spec.rb
+6	dashboard_sidebar moderated grading	spec/selenium/dashboard/dashboard_teacher_spec.rb
+6	non-form request body	spec/apis/v1/discussion_topics_api_spec.rb spec/selenium/calendar/calendar2_with_planner_notes_spec.rb spec/selenium/grades/speedgrader/speedgrader_comments_spec.rb
+6	group_category create_group_count singularization	spec/apis/v1/group_categories_api_spec.rb spec/selenium/groups/manage_new_groups_spec.rb spec/selenium/assignments/assignments_submissions_teacher_groups_spec.rb spec/selenium/people/people_spec.rb
+6	quizzes#take POST restricted quiz	spec/selenium/quizzes/quizzes_restrictions_student_spec.rb spec/selenium/quizzes/quizzes_take_quiz_student_spec.rb
+6	submission preview_url with quiz_submission_version	spec/apis/v1/quizzes/quiz_submissions_api_spec.rb
+6	gradebook_csvs#create runs GradebookExporter	spec/selenium/grades/gradebook/gradebook_a11y_spec.rb spec/selenium/grades/gradebook/gradebook_spec.rb
+5	assignments#show conditional_release rule	spec/selenium/assignments/assignments_show_assign_to_spec.rb spec/selenium/conditional_release/conditional_release_spec.rb spec/selenium/assignments/assignment_edit_spec.rb
+5	add_item discussion stream items	spec/selenium/context_modules_v2/teachers/course_modules2_add_module_items_spec.rb spec/selenium/context_modules/performance_update/context_modules_teacher_spec.rb spec/selenium/context_modules/context_modules_teacher_spec.rb
+5	speed_grader assignment overrides	spec/selenium/grades/speedgrader/speedgrader_teacher_submission_spec.rb spec/selenium/differentiated_assignments/da_assignments_spec.rb spec/selenium/grades/speedgrader/speedgrader_spec.rb
+5	speed_grader.json assignment overrides	spec/selenium/grades/speedgrader/speedgrader_teacher_submission_spec.rb spec/selenium/differentiated_assignments/da_assignments_spec.rb spec/selenium/grades/speedgrader/speedgrader_spec.rb
+5	context_modules#reorder_items with course_paces	spec/selenium/course_paces/coursepaces_modal_blackout_spec.rb spec/selenium/course_paces/coursepaces_modal_spec.rb
+5	assignment_groups grading_period_id	spec/apis/v1/assignment_groups_api_spec.rb spec/selenium/dashboard/elementary/k5_course_grades_student_spec.rb
+5	horizon course wiki page	spec/selenium/course_wiki_pages/course_wiki_page_teacher_spec.rb spec/apis/v1/wiki_pages_api_spec.rb
+5	flash with a session write	spec/selenium/authorization/oauth_spec.rb spec/selenium/course_wiki_pages/course_wiki_page_student_spec.rb spec/selenium/wiki/wiki_pages_spec.rb
+5	calendar broadcast notifications	spec/apis/v1/calendar_events_api_spec.rb
+5	assignments#show module overrides	spec/selenium/assignments/assignments_show_assign_to_spec.rb spec/selenium/assignments/assignments_create_edit_no_tray_assign_to_spec.rb
+5	content_details for quiz non-admin	spec/apis/v1/context_module_items_api_spec.rb spec/apis/v1/context_modules_api_spec.rb
+5	module_items_api mastery_paths	spec/apis/v1/context_module_items_api_spec.rb
+5	courses#show modules selective release	spec/selenium/differentiated_assignments/da_calendar_dashboard_spec.rb spec/selenium/courses/courses_original_spec.rb
+5	account users temporary_enrollment filters	spec/apis/v1/users_api_spec.rb
+5	discussion_topic#duplicate model duplication	spec/apis/v1/discussion_topics_api_spec.rb spec/selenium/discussions/discussions_index_page_teacher_v2_spec.rb spec/selenium/admin/duplications/discussion_duplications_spec.rb
+5	appointment group groups without ORDER BY	spec/apis/v1/appointment_groups_api_spec.rb
+5	assignments#show not visible flash redirect	spec/selenium/differentiated_assignments/da_assignments_spec.rb
+5	discussion_topic#create complex params	spec/apis/v1/discussion_topics_api_spec.rb
+5	assignments#show flash or confetti param	spec/selenium/assignments/assignments_student_spec.rb spec/selenium/assignments/assignments_spec.rb spec/selenium/assignments/assignments_submissions_student_spec.rb
+5	learning_object_dates update assignment complex	spec/selenium/discussions/discussion_topic_show_spec.rb spec/selenium/context_modules/selective_release/module_selective_release_item_assign_to_spec.rb
+5	roster custom links from an admin analytics tool	spec/selenium/admin/analytics_2/analytics_2.0_spec.rb spec/selenium/admin/analytics_2/student_context_tray_spec.rb spec/apis/v1/courses_api_spec.rb
+5	batch_update_context_modules content item sync	spec/apis/v1/context_modules_api_spec.rb
+5	account users bookmarked id sort	spec/apis/v1/users_api_spec.rb
+5	attachment blueprint course restrictions	spec/selenium/master_courses/blueprint_files_spec.rb spec/apis/v1/files_controller_api_spec.rb
+5	discussion_topic#update clear stream items	spec/apis/v1/discussion_topics_api_spec.rb spec/selenium/discussions/discussions_index_page_teacher_v2_spec.rb
+5	users#create unauthenticated self_registration	spec/apis/v1/users_api_spec.rb
+5	login/canvas custom brand_config	spec/selenium/new_login/sign_in_page_spec.rb spec/selenium/miscellaneous/theme_editor_spec.rb
+5	api_user_content url/media rewrite	spec/selenium/miscellaneous/enhanceable_content_spec.rb spec/apis/user_content_spec.rb spec/selenium/rcs/user_content_post_processing_spec.rb
+5	quiz_submissions backup preview or leaving	spec/selenium/quizzes/quizzes_one_question_at_a_time_spec.rb
+5	assignments#show blueprint course	spec/selenium/master_courses/blueprint_lock_spec.rb spec/selenium/master_courses/blueprint_banner_spec.rb
+4	groups#show stream items	spec/selenium/groups/groups_pages_student_spec.rb spec/selenium/groups/groups_pages_teacher_spec.rb
+4	MessageableUser::Calculator	spec/apis/v1/discussion_topic_users_controller_spec.rb
+4	logout_service Rails.cache callback store	spec/apis/lti/logout_service_spec.rb
+4	TimetableEventBuilder delayed job	spec/apis/v1/calendar_events_api_spec.rb
+4	assignments#show filter_speed_grader_by_student_group	spec/selenium/grades/speedgrader/speedgrader_student_group_filter_spec.rb
+4	grade_student quiz submission	spec/selenium/grades/gradebook/gradebook_spec.rb spec/selenium/grades/gradebook/gradebook_grade_edit_spec.rb
+4	submissions#show missing submission row	spec/selenium/grades/speedgrader/speedgrader_student_group_filter_spec.rb
+4	graphql: getCoursePeopleQuery non-deterministic asc tie	spec/selenium/people/people_spec.rb
+4	BigBlueButton external API call	spec/selenium/conferences/big_blue_button_conference_spec.rb
+4	all_dates for observer with observed students	spec/selenium/differentiated_assignments/refactored_specs/assignments_da_index_student_observer_spec.rb spec/selenium/differentiated_assignments/da_assignments_spec.rb spec/selenium/differentiated_assignments/da_quizzes_spec.rb
+4	gradebooks#show with exported CSV attachment	spec/selenium/grades/gradebook/gradebook_a11y_spec.rb
+4	dashboard_sidebar peer review sub assignments	spec/selenium/dashboard/dashboard_coming_up_spec.rb spec/selenium/assignments/assignments_peer_reviews_spec.rb
+4	MFA login	spec/selenium/new_login/otp_page_spec.rb
+4	assignment_group update closed grading period check	spec/apis/v1/assignment_groups_api_spec.rb
+4	module_items_api update external_tool url	spec/apis/v1/context_module_items_api_spec.rb
+4	users#teacher_activity HTML report	spec/selenium/grades/student_grades_summary/global_grades_spec.rb spec/selenium/people/people_spec.rb spec/selenium/miscellaneous/interactions_report_student_spec.rb
+4	discussion_topic lock_info with assignment overrides	spec/selenium/assignments/assignments_student_spec.rb spec/selenium/differentiated_assignments/refactored_specs/assignments_da_index_student_observer_spec.rb
+4	user_lists v1 parser	spec/selenium/admin/account_admin_settings_spec.rb spec/selenium/admin/sub_accounts/settings_spec.rb
+4	group create with invitees	spec/selenium/groups/groups_student_spec.rb spec/selenium/groups/manage_new_groups_spec.rb
+4	root locale, time zone or services	spec/selenium/courses/course_sections_spec.rb spec/selenium/admin/admin_settings_tab_spec.rb
+4	classic quizzes#update graded quiz dates changed	spec/selenium/quizzes/quizzes_edit_assign_to_no_tray_spec.rb spec/selenium/quizzes/quizzes_create_quiz_teacher_spec.rb
+4	deleted user api_show	spec/apis/v1/users_api_spec.rb
+4	microfrontend release tag override	spec/selenium/microfrontends_release_tag_override/microfrontends_release_tag_override_spec.rb
+4	assignment_overrides batch_update write	spec/apis/v1/assignment_overrides_spec.rb
+4	submissions/previews#show flash notice	spec/selenium/differentiated_assignments/da_assignments_spec.rb
+4	activity_stream submission item	spec/apis/v1/stream_items_api_spec.rb
+4	assignments#toggle_mute active_record as_json and notifications	spec/selenium/grades/moderation/moderated_marking_spec.rb
+4	speed_grader.json originality reports	spec/selenium/grades/speedgrader/speedgrader_teacher_submission_spec.rb
+4	rubric clone on read-only/cross-context update	spec/selenium/assignments/assignments_rubrics_spec.rb
+4	brand account below the root	spec/selenium/calendar/calendar2_month_spec.rb
+4	assignment destroy cascading submissions or linked items	spec/selenium/calendar/calendar2_month_spec.rb spec/selenium/groups/groups_teacher_spec.rb spec/selenium/calendar/calendar2_agenda_spec.rb
+3	assignments#show_moderate unauthorized HTML	spec/selenium/grades/moderation/moderated_marking_spec.rb spec/selenium/assignments/assignments_spec.rb
+3	conference recording_ready plugin JWT	spec/apis/v1/conferences_api_spec.rb
+3	user_preference_values	spec/selenium/courses/course_index_spec.rb spec/selenium/master_courses/course_picker_spec.rb
+3	assignments#edit deleted group_category with submissions	spec/selenium/assignments/assignments_spec.rb
+3	courses_for_user unported include	spec/apis/v1/courses_api_spec.rb
+3	courses#destroy conclude with enrollments	spec/apis/v1/courses_api_spec.rb
+3	CourseProgress missing progression evaluation	spec/apis/v1/courses_api_spec.rb
+3	batch_update sis or cross-shard course_id	spec/apis/v1/courses_api_spec.rb
+3	courses#update web non-api json	spec/selenium/syllabus/syllabus_teacher_spec.rb
+3	Account.site_admin creation	spec/apis/lti/lti_app_api_spec.rb
+3	wiki_page linked assignment	spec/selenium/course_wiki_pages/course_wiki_page_create_edit_assign_to_spec.rb
+3	quiz question html user_content rewrite	spec/apis/v1/quizzes/quiz_questions_api_spec.rb
+3	graphql: CreateDiscussionTopic groupCategoryId	spec/selenium/discussions/discussions_new_page_spec.rb spec/selenium/discussions/discussion_group_submit_spec.rb
+3	account_notification html link rewrite	spec/apis/v1/account_notifications_api_spec.rb
+3	quiz answer html user_content rewrite	spec/apis/v1/quizzes/quiz_questions_api_spec.rb
+3	assignments#show plagiarism or annotation or asset_processor	spec/selenium/assignments/assignments_spec.rb
+3	assignment update complex existing assignment	spec/selenium/assignments/assignments_spec.rb
+3	assignments#edit complex assignment settings	spec/selenium/assignments/assignments_spec.rb
+3	assignment description HTML sanitization	spec/selenium/assignments/assignments_spec.rb spec/selenium/assignments/assignments_submissions_teacher_groups_spec.rb
+3	assignment_json all_dates with sub_assignments	spec/selenium/assignments/assignments_spec.rb
+3	root account locale	spec/selenium/courses/course_sections_spec.rb
+3	non-numeric as_user_id	spec/apis/auth_spec.rb
+3	concluded course roster	spec/selenium/people/people_settings_spec.rb spec/selenium/people/people_spec.rb
+3	copy_course date_shift_options	spec/selenium/content_migrations/course_copy_spec.rb
+3	SNS push notification endpoint creation	spec/apis/v1/communication_channels_api_spec.rb
+3	web_conference serializer	spec/apis/v1/calendar_events_api_spec.rb
+3	admins#destroy role not in policy facts	spec/apis/v1/admins_api_spec.rb
+3	courses#show wiki complex body/flags	spec/selenium/courses/courses_original_spec.rb spec/selenium/accessibility_checker/accessibility_checker_app_spec.rb
+3	context_modules#index unauthorized	spec/selenium/context_modules_v2/students/course_modules2_pagination_student_spec.rb spec/selenium/context_modules_v2/teachers/course_modules2_pagination_teacher_spec.rb
+3	no site admin	spec/apis/v1/shared_brand_configs_api_spec.rb
+3	discussion_topics#edit conditional release assignment	spec/selenium/discussions/discussions_edit_page_spec.rb
+3	assignments#new quiz_lti	spec/selenium/assignments/assignments_quizzes_spec.rb spec/selenium/assignments/assignments_quiz_lti_spec.rb
+3	dashboard_sidebar discussion checkpoints	spec/selenium/dashboard/dashboard_coming_up_spec.rb spec/selenium/dashboard/dashboard_sidebar_spec.rb
+3	quizzes#history grade_by_question pref	spec/selenium/grades/speedgrader/speedgrader_spec.rb
+3	membership destroy triggers SubmissionLifecycleManager	spec/selenium/groups/groups_teacher_spec.rb
+3	dashboard announcements	spec/selenium/dashboard/dashboard_spec.rb
+3	submission media_comment	spec/apis/v1/submissions_api_spec.rb
+3	non-numeric student_id (e.g. sis_user_id)	spec/apis/v1/submissions_api_spec.rb
+3	limited access for students	spec/apis/v1/files_controller_api_spec.rb
+3	quizzes#destroy master course or linked assignment	spec/selenium/quizzes/quizzes_edit_quiz_teacher_spec.rb
+3	learning_object_dates update page mastery paths noop	spec/selenium/course_wiki_pages/course_wiki_page_assign_to_spec.rb spec/selenium/course_wiki_pages/course_wiki_page_create_edit_assign_to_spec.rb
+3	quizzes_api update unparseable datetime	spec/apis/v1/quizzes/quizzes_api_spec.rb
+3	UserList email invite and notifications	spec/apis/v1/groups_api_spec.rb
+3	quizzes#show module overrides	spec/selenium/quizzes/quizzes_show_assign_to_spec.rb
+3	report_avatar_image session mutation	spec/selenium/profile/profile_spec.rb
+3	groups#users admin/pseudonym context differs from course	spec/apis/v1/groups_api_spec.rb
+3	pandata_events_token credential signing	spec/apis/v1/users_api_spec.rb
+3	discussion_topic#create announcement broadcasts	spec/apis/v1/discussion_topics_api_spec.rb
+3	todo_items educator_dashboard grading_counts	spec/apis/v1/todo_items_api_spec.rb
+3	discussion_topic lock_info with ungraded overrides	spec/apis/v1/discussion_topics_api_spec.rb
+3	graphql: GetDiscussionQuery student assignment overrides	spec/selenium/discussions/discussion_topic_show_spec.rb spec/selenium/differentiated_assignments/da_modules_spec.rb
+3	discussion_topic#find_or_create_summary LLM call	spec/selenium/discussions/discussion_topic_show_spec.rb
+3	k5 user	spec/selenium/dashboard/elementary/k5_important_dates_teacher_spec.rb spec/selenium/assignments/assignments_submissions_student_spec.rb
+3	quizzes#show regraded submission	spec/selenium/quizzes/quizzes_grading_student_spec.rb
+3	question_banks#update with alignments	spec/selenium/admin/account_admin_question_bank_content_spec.rb
+3	quizzes#show student module item	spec/selenium/context_modules/performance_update/context_modules_student_spec.rb spec/selenium/context_modules/context_modules_progressions_spec.rb
+3	users#merge_into UserMerge	spec/apis/v1/users_api_spec.rb spec/selenium/people/users_spec.rb
+3	group appointment reservation	spec/selenium/calendar/calendar2_scheduler_student_spec.rb spec/apis/v1/calendar_events_api_spec.rb
+3	not authorized	spec/selenium/context_modules/performance_update/context_modules_student_spec.rb spec/selenium/accessibility_checker/accessibility_checker_app_spec.rb
+3	discussion_topics#show section/override visibility	spec/selenium/announcements/announcements_student_spec.rb spec/selenium/announcements/announcements_teacher_spec.rb
+2	User#remove_from_root_account full cascade	spec/apis/v1/users_api_spec.rb
+2	quiz_submissions create module lock check	spec/apis/v1/quizzes/quiz_submissions_api_spec.rb
+2	submissions#show unpersisted submission	spec/selenium/differentiated_assignments/da_assignments_spec.rb
+2	peer_reviews#allocate assignment locked date formatting	spec/apis/v1/peer_reviews_api_spec.rb
+2	users#update name without sortable_name	spec/apis/v1/users_api_spec.rb
+2	logout_confirm HTML page	spec/selenium/files_v2/files_toggle_spec.rb spec/selenium/authorization/auth_spec.rb
+2	non-HTML format on login/canvas	spec/selenium/files_v2/files_toggle_spec.rb spec/selenium/authorization/application_spec.rb
+2	quiz_submission_events nil started_at	spec/apis/v1/quizzes/quiz_submission_events_api_spec.rb spec/selenium/quizzes/quizzes_log_auditing_spec.rb
+2	sis or special id lookup	spec/apis/v1/users_api_spec.rb
+2	duplicate account_report with attachment	spec/apis/v1/account_reports_api_spec.rb
+2	discussion_topic#create active broadcasts/streams	spec/apis/v1/discussion_topics_api_spec.rb
+2	pagination_override_key_list	spec/apis/v1/enrollments_api_spec.rb
+2	discussion_topic#view mobile brand overrides	spec/apis/v1/discussion_topics_api_spec.rb
+2	discussion_topic#update group params	spec/apis/v1/discussion_topics_api_spec.rb
+2	quizzes#history not visible notice	spec/selenium/differentiated_assignments/da_quizzes_spec.rb
+2	javascript_csp on course root account	spec/selenium/miscellaneous/content_security_policy_spec.rb
+2	create_success preview_url (canvadoc)	spec/apis/v1/files_controller_api_spec.rb
+2	deleted course with a token	spec/apis/v1/sections_api_spec.rb spec/apis/v1/courses_api_spec.rb
+2	external_tool update XML/URL/estimated_duration	spec/apis/v1/external_tools_api_spec.rb
+2	external_tool estimated_duration or message_settings	spec/apis/v1/external_tools_api_spec.rb
+2	anonymous request	spec/selenium/grades/gradebook/gradebook_grade_detail_spec.rb
+2	graphql: unauthenticated non-json accept	spec/selenium/grades/gradebook/gradebook_grade_detail_spec.rb
+2	account context_code in planner	spec/selenium/calendar/calendar2_other_calendars_spec.rb
+2	login unknown authentication_provider 404	spec/selenium/new_login/sign_in_page_spec.rb
+2	grades restrict_quantitative_data	spec/selenium/grades/student_grades_summary/global_grades_spec.rb
+2	profile#settings non-empty access_tokens	spec/selenium/profile/profile_spec.rb
+2	remove_account_user format dispatch	spec/selenium/admin/account_admin_settings_spec.rb spec/selenium/admin/sub_accounts/settings_spec.rb
+2	discussion_topics#edit group HTML	spec/selenium/groups/groups_pages_teacher_spec.rb
+2	context_modules_api unlock_at format	spec/apis/v1/context_modules_api_spec.rb
+2	public horizon modules index	spec/apis/v1/context_modules_api_spec.rb
+2	assignments#show homework_submission external tools	spec/selenium/assignments/assignments_submissions_student_spec.rb
+2	submissions/previews#show canvadocs	spec/selenium/assignments/assignments_submissions_student_spec.rb
+2	group update with members or sis stickiness	spec/selenium/groups/groups_student_spec.rb
+2	create_file limited access for students	spec/apis/v1/users_api_spec.rb spec/apis/v1/courses_api_spec.rb
+2	eportfolio HTML page (user_index + rce_js_env)	spec/selenium/rcs/eportfolios_spec.rb
+2	submissions/show_preview HTML template	spec/selenium/rcs/eportfolios_spec.rb
+2	classic quizzes#update overrides or notify	spec/selenium/quizzes/quizzes_edit_assign_to_no_tray_spec.rb
+2	graphql: CreateDiscussionTopic not found	spec/selenium/widget_dashboard/educator_experience/educator_announcement_creation_spec.rb
+2	file destroy with replace=true	spec/apis/v1/files_controller_api_spec.rb
+2	group activity_stream non-empty stream_item_json	spec/apis/v1/groups_api_spec.rb spec/apis/v1/stream_items_api_spec.rb
+2	assignment create broadcast notifications	spec/selenium/dashboard/dashboard_teacher_spec.rb
+2	grading periods	spec/apis/v1/courses_api_spec.rb
+2	course nicknames	spec/apis/v1/courses_api_spec.rb spec/selenium/master_courses/course_picker_spec.rb
+2	restore_version creates new version row	spec/apis/v1/courses_api_spec.rb
+2	CanvasSanitize + api_user_content in preview_html	spec/apis/v1/courses_api_spec.rb
+2	courses#destroy delete with enrollments	spec/apis/v1/courses_api_spec.rb
+2	context_module_action contributed	spec/selenium/context_modules/context_modules_progressions_spec.rb spec/apis/v1/pages_api_spec.rb
+2	term enrollment date overrides	spec/apis/v1/courses_api_spec.rb
+2	quizzes#take module item	spec/selenium/context_modules/context_modules_progressions_spec.rb
+2	quizzes#take POST module item	spec/selenium/context_modules/context_modules_progressions_spec.rb
+2	assignment update grading_standard or group_category	spec/selenium/assignments/assignments_create_edit_no_tray_assign_to_spec.rb
+2	graphql: gradebook assignments with grading periods	spec/selenium/grades/enhanced_srgb/srgb_grading_spec.rb
+2	graphql: gradebook student with grading periods	spec/selenium/grades/enhanced_srgb/srgb_grading_spec.rb
+2	courses#show self enrollment option	spec/selenium/people/users_spec.rb spec/selenium/new_login/registration/student_registration_page_spec.rb
+2	observees destroy linked enrollments	spec/apis/v1/user_observees_api_spec.rb
+2	non-admin course roster counts	spec/selenium/people/differentiation_tag_management_spec.rb spec/selenium/people/people_spec.rb
+2	rubric_assessments#create peer_review_sub_assignment	spec/selenium/assignments_peer_reviews_student/assignments_peer_reviews_student_spec.rb
+2	context_module_action must_view	spec/selenium/context_modules/performance_update/context_modules_student_spec.rb spec/selenium/context_modules/context_modules_progressions_spec.rb
+2	unsupported yaml object	spec/selenium/grades/gradebook/gradebook_anonymous_moderated_spec.rb
+2	outcome group description attachment associations	spec/apis/v1/outcome_groups_api_spec.rb
+2	grading period routing 404	spec/apis/v1/grading_periods_api_spec.rb
+2	gradebooks#show unauthorized HTML	spec/selenium/grades/gradebook/gradebook_permissions_spec.rb
+2	speed_grader.json group grading	spec/selenium/assignments/assignments_submissions_teacher_groups_spec.rb spec/selenium/grades/speedgrader/speedgrader_spec.rb
+2	_method override	spec/selenium/context_modules/performance_update/context_modules_teacher_spec.rb spec/selenium/context_modules/context_modules_teacher_spec.rb
+2	ungraded_discussion_overrides non-empty	spec/selenium/discussions/discussions_edit_page_spec.rb
+2	mark_topic_read context_module_action	spec/apis/v1/discussion_topics_api_spec.rb
+2	speed_grader.json proxy_submitter	spec/selenium/grades/speedgrader/speedgrader_spec.rb
+2	OverrideConverterService	spec/selenium/context_modules_v2/teachers/course_modules2_teacher_spec.rb spec/selenium/context_modules/selective_release/module_selective_release_teacher_spec.rb
+2	quizzes#index new quizzes present	spec/selenium/quizzes/quizzes_index_assign_to_spec.rb
+2	quizzes#take POST retake submission	spec/selenium/quizzes/quizzes_taking_spec.rb spec/selenium/quizzes/quizzes_teacher_students_spec.rb
+2	speed_grader multiple_grading_periods	spec/selenium/grades/speedgrader/speedgrader_mgp_spec.rb
+2	speed_grader.json multiple_grading_periods	spec/selenium/grades/speedgrader/speedgrader_mgp_spec.rb
+2	courses#show web conferences	spec/selenium/dashboard/dashboard_spec.rb
+2	calendars#show groups	spec/selenium/calendar/calendar2_student_spec.rb spec/selenium/calendar/calendar2_scheduler_student_spec.rb
+2	courses#index invited or k5/horizon enrollment	spec/selenium/dashboard/dashboard_spec.rb
+2	calendar_events#show HTML	spec/selenium/calendar/calendar2_student_spec.rb
+2	temporary enrollment destroy	spec/selenium/enrollment/temporary_enrollment_spec.rb
+2	assignment create grading_standard	spec/selenium/assignments/assignments_grading_type_spec.rb
+2	ai_experiences unauthorized html	spec/selenium/ai_experiences/ai_experiences_create_edit_page_spec.rb
+2	courses#enrollment_invitation accept/reject	spec/selenium/courses/courses_spec.rb
+2	session enrollment_uuid	spec/selenium/courses/courses_spec.rb
+2	assignments_api order_by	spec/selenium/miscellaneous/student_view_toggle_spec.rb spec/selenium/assignments/assignments_batch_edit_dates_spec.rb
+2	submissions index grouped representatives	spec/apis/v1/submissions_api_spec.rb
+2	submission_json provisional_grades	spec/apis/v1/submissions_api_spec.rb
+2	calendar_events#edit event or rights	spec/selenium/calendar/calendar2_event_create_spec.rb
+2	quiz locked_for module check	spec/apis/v1/quizzes/quizzes_api_spec.rb
+2	file destroy with replace=true (user context)	spec/selenium/grades/speedgrader/speedgrader_teacher_submission_spec.rb spec/apis/v1/files_controller_api_spec.rb
+2	outstanding_quiz_submissions grade_by_ids write	spec/apis/v1/quizzes/outstanding_quiz_submissions_spec.rb
+2	graphql: section-limited course users	spec/selenium/discussions/discussions_new_page_spec.rb spec/selenium/discussions/discussions_edit_page_spec.rb
+2	file_preview rendered template	spec/selenium/files/new_files_spec.rb
+2	graphql: Selective_Release_GetStudentsQuery section-limited	spec/selenium/discussions/discussions_new_page_spec.rb spec/selenium/discussions/discussions_edit_page_spec.rb
+2	submissions#show course unauthorized	spec/selenium/assignments/assignments_anonymous_moderated_spec.rb
+2	graphql: CreateDiscussionTopic overrides	spec/selenium/discussions/discussions_new_page_spec.rb
+2	courses#settings self_enrollment	spec/selenium/courses/course_settings_spec.rb
+2	assignments#show teacher can_submit	spec/selenium/dashboard/dashboard_coming_up_spec.rb spec/selenium/admin/assignments_admin_spec.rb
+2	dashboard_stream_items special topic visibility	spec/selenium/dashboard/recent_activity/dashboard_spec.rb
+2	collaborations HTML page / LTI redirect	spec/selenium/collaborations/collaborations_teacher_spec.rb
+2	assignment create non-simple submission_types	spec/selenium/assignments/assignments_external_tool_spec.rb spec/selenium/assignments/assignments_quizzes_spec.rb
+2	incoming HTML content rewrite	spec/apis/v1/calendar_events_api_spec.rb
+2	observer assignment overrides in calendar	spec/apis/v1/calendar_events_api_spec.rb
+2	module_items_api create external tool	spec/apis/v1/context_module_items_api_spec.rb
+2	quizzes#edit query override params	spec/selenium/assignments/assignments_quick_add_spec.rb spec/selenium/assignments/assignments_quizzes_spec.rb
+2	quizzes2_build_assignment synchronous flow	spec/apis/v1/content_exports_api_controller_spec.rb
+2	groups#show upcoming events	spec/selenium/groups/groups_pages_student_spec.rb spec/selenium/groups/groups_pages_teacher_spec.rb
+2	groups#show concluded course	spec/selenium/groups/groups_pages_student_spec.rb
+2	turnitin_outcomes_placement sourcedid + processor	spec/apis/lti/lti_api_spec.rb
+2	oauth2 confirm commons special message	spec/selenium/authorization/oauth_spec.rb
+2	admins#create role not in policy facts	spec/apis/v1/admins_api_spec.rb
+2	files#react_files not authorized or tab disabled	spec/selenium/groups/groups_pages_student_spec.rb
+2	complex rrule parameter	spec/selenium/calendar/calendar2_recurring_events_spec.rb
+2	oauth2 oob HTML page	spec/selenium/authorization/oauth_spec.rb
+2	context#roster_user_services group HTML view	spec/selenium/groups/groups_pages_student_spec.rb spec/selenium/groups/groups_pages_teacher_spec.rb
+2	submissions#update web comment not grader	spec/selenium/grades/speedgrader/speedgrader_moderated_grading_spec.rb
+2	lti_apps master course restrictions	spec/selenium/master_courses/blueprint_external_tools_spec.rb
+2	assignment_groups_api show grading_period_id	spec/apis/v1/assignment_groups_api_spec.rb
+2	quizzes_api index jsonapi	spec/apis/v1/quizzes/quizzes_api_spec.rb
+2	external_content#success html view	spec/selenium/content_migrations/content_migrations_spec.rb spec/selenium/content_migrations/new_content_migrations_spec.rb
+2	context_modules#index grading_periods	spec/selenium/dashboard/elementary/k5_course_grades_student_spec.rb
+2	question_banks#index user html shell	spec/selenium/admin/sub_accounts/question_banks_spec.rb spec/selenium/admin/account_admin_question_banks_spec.rb
+2	course nav_menu_links	spec/apis/v1/tabs_api_spec.rb
+2	calendars#show extra include_contexts	spec/selenium/calendar/calendar2_general_spec.rb spec/selenium/calendar/calendar2_event_create_spec.rb
+2	graphql: moderated submission comments	spec/selenium/grades/enhanced_srgb/srgb_anonymous_moderated_spec.rb
+2	assignment_group destroy cascading active assignments	spec/apis/v1/assignment_groups_api_spec.rb spec/selenium/assignments/assignments_group_spec.rb
+2	todo_items multi-page bookmark	spec/apis/v1/todo_items_api_spec.rb
+2	todo_items bookmark pagination page	spec/apis/v1/todo_items_api_spec.rb
+2	graphql: CreateDiscussionTopic non-admin locked msg	spec/selenium/discussions/discussions_new_page_spec.rb
+1	courses#settings external tool nav tab	spec/selenium/dashboard/elementary/k5_course_dashboard_teacher_spec.rb
+1	mark_submission_item_read invalid item	spec/apis/v1/submissions_api_spec.rb
+1	submissions#create html rewrite	spec/apis/v1/submissions_api_spec.rb
+1	submissions_clear_unread site-admin error capture	spec/apis/v1/submissions_api_spec.rb
+1	for_students grading_period_id	spec/apis/v1/submissions_api_spec.rb
+1	grades observer enrollments	spec/selenium/widget_dashboard/student_experience/dashboard_observer_spec.rb
+1	module_items_api create discussion	spec/selenium/context_modules_v2/teachers/course_modules2_add_module_items_spec.rb
+1	move event to section/AG	spec/selenium/calendar/calendar2_event_create_spec.rb
+1	classic quizzes#update invalid ip_filter	spec/selenium/quizzes/quizzes_restrictions_teacher_spec.rb
+1	calendars#show web conference plugin	spec/selenium/conferences/big_blue_button_conference_spec.rb
+1	restrict_quantitative_data on	spec/selenium/dashboard/planner/student_planner_spec.rb
+1	estimated_duration_attributes	spec/apis/v1/files_controller_api_spec.rb
+1	provisional_grades#publish rubric outcome tracking	spec/selenium/grades/moderation/moderate_submissions_with_graded_rubrics_spec.rb
+1	graphql: GetTotalRecipients differentiation tag	spec/selenium/conversations/conversations_message_sending_spec.rb
+1	files api_show view=true	spec/apis/v1/files_controller_api_spec.rb
+1	bulk diff tag create with active assignment_overrides	spec/apis/v1/groups_api_spec.rb
+1	attachment access via location	spec/apis/v1/files_controller_api_spec.rb
+1	quizzes#take quiz not available	spec/selenium/quizzes/quizzes_student_with_draft_state_spec.rb
+1	users invalid page	spec/apis/v1/courses_api_spec.rb
+1	quizzes#new sis_default_grade_export	spec/selenium/quizzes/quizzes_create_quiz_teacher_spec.rb
+1	notify_of_update broadcast	spec/apis/v1/pages_api_spec.rb
+1	question_banks#index unauthorized html	spec/selenium/quizzes/quizzes_question_banks_spec.rb
+1	question_banks#show unauthorized html	spec/selenium/quizzes/quizzes_question_banks_spec.rb
+1	non-ASCII course name ICU sort	spec/selenium/dashboard/dashcards_spec.rb
+1	activity_stream submission asset_type filter	spec/apis/v1/stream_items_api_spec.rb
+1	quiz answer lockdown browser check	spec/apis/v1/quizzes/quiz_submission_questions_api_spec.rb
+1	non-ASCII planner course sort	spec/selenium/dashboard/dashcards_spec.rb
+1	formatted_answer non-standard numerical format	spec/apis/v1/quizzes/quiz_submission_questions_api_spec.rb
+1	plagiarism assignment overrides	spec/apis/lti/plagiarism_assignments_api_controller_spec.rb
+1	graphql: CreateDiscussionTopic broadcast notification	spec/selenium/announcements/announcements_teacher_spec.rb
+1	submission_comment media_comment	spec/apis/v1/submissions_api_spec.rb
+1	process_incoming_html_content rewrite	spec/apis/v1/pages_api_spec.rb
+1	users#media_download Kaltura client	spec/apis/v1/submissions_api_spec.rb
+1	dashboard_stream_items conversation	spec/selenium/dashboard/dashboard_spec.rb
+1	dashboard invitations or conferences	spec/selenium/dashboard/dashboard_spec.rb
+1	quizzes_api update publish with questions	spec/apis/v1/quizzes/quizzes_api_spec.rb
+1	safe files verifier	spec/apis/v1/submissions_api_spec.rb
+1	submission_summary grouped representatives	spec/apis/v1/submissions_api_spec.rb
+1	quizzes_api update html description	spec/apis/v1/quizzes/quizzes_api_spec.rb
+1	context_module_action read	spec/apis/v1/pages_api_spec.rb
+1	gradebooks#grade_summary discussion checkpoints	spec/selenium/grades/student_grades_page/student_grades_page_assignment_details_spec.rb
+1	submission_json webhook_info	spec/apis/v1/submissions_api_spec.rb
+1	dashboard_sidebar overridden assignment	spec/selenium/discussions/discussions_overrides_spec.rb
+1	module_item show DA visibility check	spec/apis/v1/context_module_items_api_spec.rb
+1	Course#reset_content cloning and enrollment migration	spec/apis/v1/courses_api_spec.rb
+1	courses#user non-numeric user id	spec/apis/v1/courses_api_spec.rb
+1	horizon show context_module_action read	spec/apis/v1/context_module_items_api_spec.rb
+1	courses#create syllabus_body HTML processing	spec/apis/v1/courses_api_spec.rb
+1	accounts#settings provisioned services	spec/selenium/admin/admin_settings_tab_spec.rb
+1	accounts#settings external_integration_keys	spec/selenium/admin/admin_settings_tab_spec.rb
+1	quizzes#edit complex question type	spec/selenium/quizzes/quizzes_question_creation_spec.rb
+1	quizzes#edit over detail limit	spec/selenium/quizzes/quizzes_question_creation_spec.rb
+1	empty string integration_data	spec/apis/v1/assignment_groups_api_spec.rb
+1	dates_hash_visible_to with group/noop overrides	spec/apis/v1/quizzes/quiz_assignment_overrides_spec.rb
+1	require_registered_user non-registered	spec/selenium/people/users_spec.rb
+1	user_profile include user_services	spec/apis/v1/user_profiles_api_spec.rb
+1	bulk_manage tag limit validation error	spec/selenium/people/differentiation_tag_management_spec.rb
+1	user_profile non-default locale	spec/apis/v1/user_profiles_api_spec.rb
+1	assignments#syllabus immersive reader	spec/selenium/syllabus/syllabus_teacher_spec.rb
+1	ims/authorize reg_key cache lookup	spec/apis/lti/ims/authorization_api_spec.rb
+1	lti_apps multi-page bookmarked Link	spec/apis/lti/lti_app_api_spec.rb
+1	lti_apps bookmarked pagination page	spec/apis/lti/lti_app_api_spec.rb
+1	unrecognized account_notification datetime	spec/apis/v1/account_notifications_api_spec.rb
+1	lti_apps index multi-page bookmarked Link	spec/apis/lti/lti_app_api_spec.rb
+1	lti_apps index bookmarked pagination page	spec/apis/lti/lti_app_api_spec.rb
+1	graphql: discussion message user_content	spec/selenium/discussions/discussions_reply_attachment_spec.rb
+1	graphql: gradebook student moderated submission	spec/selenium/grades/enhanced_srgb/srgb_anonymous_moderated_spec.rb
+1	lti html show complex param	spec/selenium/context_modules/context_modules_external_tools_spec.rb
+1	graphql: gradebook unpublished moderated submission	spec/selenium/grades/enhanced_srgb/srgb_anonymous_moderated_spec.rb
+1	module_redirect empty module flash	spec/selenium/context_modules/performance_update/context_modules_student_spec.rb
+1	csp_settings with external tools	spec/apis/v1/csp_settings_spec.rb
+1	course csp_settings with external tools	spec/apis/v1/csp_settings_spec.rb
+1	unported attachment context_type	spec/apis/v1/files_controller_api_spec.rb
+1	attachment locked by module prerequisites	spec/apis/v1/files_controller_api_spec.rb
+1	layout param	spec/selenium/conversations/conversations_message_sending_spec.rb
+1	group_json tabs	spec/apis/v1/groups_api_spec.rb
+1	quiz_questions regrade_option	spec/selenium/quizzes/quizzes_grading_teacher_spec.rb
+1	conferences HTML page / BBB plugin	spec/selenium/conferences/big_blue_button_conference_spec.rb
+1	courses#show observer enrollment	spec/selenium/context_modules/context_modules_menu_tools_spec.rb
+1	courses#index create course button / admin permissions	spec/selenium/courses/course_index_spec.rb
+1	group update cannot change public to private	spec/apis/v1/groups_api_spec.rb
+1	rubric criterion HTML format_message	spec/apis/v1/rubrics_api_spec.rb
+1	item_sequence mastery_paths active rule	spec/apis/v1/context_module_items_api_spec.rb
+1	group sis_source_id uniqueness error format	spec/apis/v1/groups_api_spec.rb
+1	lti_collaborations unauthorized or tab disabled	spec/selenium/collaborations/collaborations_student_spec.rb
+1	duplicate wiki page with assignment	spec/apis/v1/wiki_pages_api_spec.rb
+1	api_user_content file_association_access	spec/apis/v1/wiki_pages_api_spec.rb
+1	quiz_report abort destroys csv attachment	spec/apis/v1/quizzes/quiz_reports_api_spec.rb
+1	conferences#for_user bookmarked Link header	spec/apis/v1/conferences_api_spec.rb
+1	bookmarked pagination on conferences#for_user	spec/apis/v1/conferences_api_spec.rb
+1	assignments#show unauthorized HTML	spec/selenium/assignments/assignments_student_spec.rb
+1	effective_due_dates with assignment overrides	spec/apis/v1/courses_api_spec.rb
+1	external_url redirect progression write	spec/apis/v1/context_module_items_api_spec.rb
+1	update_course_activity on ping	spec/apis/v1/courses_api_spec.rb
+1	submissions#create web multipart attachments	spec/selenium/assignments/assignments_student_spec.rb
+1	non-numeric student_id	spec/apis/v1/context_module_items_api_spec.rb
+1	assignments#syllabus html view	spec/selenium/syllabus/syllabus_features_spec.rb
+1	outcome description attachment associations	spec/apis/v1/outcomes_api_spec.rb
+1	module_items_api invalid completion_requirement	spec/apis/v1/context_module_items_api_spec.rb
+1	courses_for_user non-numeric root_account_id	spec/apis/v1/courses_api_spec.rb
+1	course_json tabs	spec/apis/v1/courses_api_spec.rb
+1	update_settings complex param	spec/apis/v1/courses_api_spec.rb
+1	submissions#show plagiarism	spec/selenium/assignments/assignments_peer_reviews_spec.rb
+1	content_details attachment usage_rights	spec/apis/v1/context_modules_api_spec.rb
+1	accounts#settings encrypted_slack_key	spec/selenium/admin/account_admin_settings_spec.rb
+1	legacy rubrics#index cross-context rubric	spec/selenium/assignments/assignments_rubrics_spec.rb
+1	conversations#unread_count (owned by chrome)	spec/apis/v1/conversations_api_spec.rb
+1	public horizon modules show	spec/apis/v1/context_modules_api_spec.rb
+1	assignments#show classic student rqd grade	spec/selenium/assignments/assignments_submissions_student_spec.rb
+1	submissions#show restrict_quantitative_data	spec/selenium/assignments/assignments_submissions_student_spec.rb
+1	submissions#show mobile_embed	spec/selenium/assignments/assignments_submissions_student_spec.rb
+1	collaborations HTML unauthorized or tab disabled	spec/selenium/groups/groups_pages_student_spec.rb
+1	groups/index HTML view	spec/selenium/groups/groups_pages_student_spec.rb
+1	accounts#update slack_api_key encryption	spec/selenium/admin/account_admin_settings_spec.rb
+1	groups HTML unauthorized	spec/selenium/groups/groups_student_spec.rb
+1	root account setting	spec/selenium/admin/account_admin_settings_spec.rb
+1	groups#show unauthorized	spec/selenium/groups/groups_pages_student_spec.rb
+1	session eportfolio_ids	spec/selenium/rcs/eportfolios_spec.rb
+1	eportfolio HTML form	spec/selenium/rcs/eportfolios_spec.rb
+1	ContentZipper delayed job	spec/selenium/rcs/eportfolios_spec.rb
+1	submission_json serializer	spec/selenium/rcs/eportfolios_spec.rb
+1	assignment due_at update via calendar	spec/apis/v1/calendar_events_api_spec.rb
+1	users#create_file other user	spec/apis/v1/users_api_spec.rb
+1	initiate_session_from_token	spec/apis/auth_spec.rb
+1	unsupported yaml value in timetable_data	spec/apis/v1/calendar_events_api_spec.rb
+1	masquerade deleted target	spec/apis/auth_spec.rb
+1	override create duplicate set validation	spec/apis/v1/assignment_overrides_spec.rb
+1	override create duplicate adhoc student validation	spec/apis/v1/assignment_overrides_spec.rb
+1	accounts#remove_user non-numeric user id	spec/apis/v1/users_api_spec.rb
+1	override update module progression relock	spec/apis/v1/assignment_overrides_spec.rb
+1	override update duplicate adhoc student validation	spec/apis/v1/assignment_overrides_spec.rb
+1	override update graded submissions score recomputation	spec/apis/v1/assignment_overrides_spec.rb
+1	conferences HTML unauthorized or tab disabled	spec/selenium/groups/groups_pages_student_spec.rb
+1	assign_unassigned_members sync distribution notifications	spec/apis/v1/group_categories_api_spec.rb
+1	delete_peer_review json active_model serialization	spec/selenium/assignments/assignments_peer_reviews_spec.rb
+1	assignments#assign_peer_reviews creates assessment requests and reminders	spec/selenium/assignments/assignments_peer_reviews_spec.rb
+1	group_category update restricted self_signup heterogeneity check	spec/apis/v1/group_categories_api_spec.rb
+1	group_category update with sis_group_category_id	spec/apis/v1/group_categories_api_spec.rb
+1	group_category validation error (account self_signup)	spec/apis/v1/group_categories_api_spec.rb
+1	course tabs with hidden external tool	spec/apis/v1/tabs_api_spec.rb
+1	unmapped IANA time zone	spec/apis/v1/accounts_api_spec.rb
+1	accounts#settings paginated announcements	spec/selenium/admin/admin_settings_announcements_spec.rb
+1	update_api account[services]	spec/apis/v1/accounts_api_spec.rb
+1	course_subject_tabs	spec/apis/v1/tabs_api_spec.rb
+1	assignment update grading_type	spec/selenium/assignments/assignments_spec.rb
+1	assignment create account SIS/name/due_date setting	spec/selenium/assignments/assignments_spec.rb
+1	accounts#settings >10 announcements	spec/selenium/admin/admin_settings_announcements_spec.rb
+1	submissions#resubmit_to_turnitin external turnitin job	spec/selenium/grades/speedgrader/speedgrader_teacher_submission_spec.rb
+1	visible account calendars	spec/selenium/calendar/calendar2_other_calendars_spec.rb
+1	remember_me SessionPersistenceToken	spec/selenium/new_login/sign_in_page_spec.rb
+1	assignments#edit custom grading standard	spec/selenium/assignments/assignments_spec.rb
+1	assignment create non-UTC course time zone	spec/selenium/assignments/assignments_spec.rb
+1	non-hash entry in column_data	spec/apis/v1/custom_gradebook_column_data_api_spec.rb
+1	graphql: submission has active lti asset processors	spec/selenium/lti/ims/asset_processor_spec.rb
+1	assignments#edit default_assignment_tool	spec/selenium/assignments/assignments_spec.rb
+1	assignments HTML 404 error page	spec/selenium/assignments/assignments_spec.rb
+1	assignment_groups#create web active_model as_json	spec/selenium/assignments/assignments_spec.rb
+1	graphql: assignment has active lti asset processors	spec/selenium/lti/ims/asset_processor_spec.rb
+1	graphql: entry participant report	spec/selenium/discussions/discussions_threaded_spec.rb
+1	convert_tag_overrides checkpointed discussion	spec/selenium/context_modules/selective_release/module_selective_release_item_assign_to_spec.rb
+1	site_admin read_messages on admin_tools	spec/selenium/admin/admin_tools_spec.rb
+1	replace existing grading rubric_association	spec/selenium/assignments/assignments_rubrics_spec.rb
+1	content_details wiki_page locked_for non-admin	spec/apis/v1/context_modules_api_spec.rb
+1	discussion_topic#destroy with attachment	spec/apis/v1/discussion_topics_api_spec.rb
+1	discussion_topic#update publish broadcasts/streams	spec/apis/v1/discussion_topics_api_spec.rb
+1	courses#index visible groups table	spec/selenium/courses/courses_original_spec.rb
+1	section restricted course roster	spec/selenium/courses/courses_original_spec.rb
+1	offer with invited enrollments notification	spec/selenium/courses/courses_original_spec.rb
+1	courses#show public license banner	spec/selenium/courses/courses_original_spec.rb
+1	dashboard_sidebar unauthorized HTML	spec/selenium/dashboard/dashboard_sidebar_spec.rb
+1	discussion_topic#insight PromptPresenter	spec/selenium/discussions/insight/discussion_insight_spec.rb
+1	javascript_csp	spec/selenium/courses/course_settings_spec.rb
+1	quizzes#edit question bank group	spec/selenium/quizzes/quizzes_teacher_spec.rb
+1	discussion_topic#update active content stream	spec/apis/v1/discussion_topics_api_spec.rb
+1	global announcements to render	spec/selenium/announcements/global_announcements_spec.rb
+1	tool_proxy navigation cache invalidation	spec/apis/lti/tool_proxy_api_spec.rb
+1	discussion_topic#update attachment associations	spec/apis/v1/discussion_topics_api_spec.rb
+1	immersive_reader_wiki_pages	spec/selenium/course_wiki_pages/course_wiki_page_teacher_spec.rb
+1	quizzes_api create jsonapi	spec/apis/v1/quizzes/quizzes_api_spec.rb
+1	non-UTC user time zone	spec/apis/v1/discussion_topics_api_spec.rb
+1	quizzes_api create html description	spec/apis/v1/quizzes/quizzes_api_spec.rb
+1	mark_all_read context_module_action	spec/apis/v1/discussion_topics_api_spec.rb
+1	confirm_action not authorized	spec/selenium/people/people_spec.rb
+1	prior_users not authorized	spec/selenium/people/people_spec.rb
+1	LTI developer key	spec/apis/v1/developer_keys_spec.rb
+1	courses#show claim created course	spec/selenium/admin/new_course_search_spec.rb
+1	graphql: UpdateDiscussionEntry invalid pinType	spec/selenium/discussions/discussion_pin_post_spec.rb
+1	graphql: AcceptEnrollmentInvitation student score recompute	spec/selenium/widget_dashboard/student_experience/dashboard_enrollment_state_spec.rb
+1	quiz_submissions backup anonymous	spec/selenium/quizzes/quizzes_student_spec.rb
+1	appointment_group event update	spec/selenium/calendar/calendar2_general_spec.rb
+1	CSRF token	spec/selenium/grades/speedgrader/speedgrader_comment_library_spec.rb
+1	graphql: commentBankItemsCount other user	spec/selenium/grades/speedgrader/speedgrader_comment_library_spec.rb
+1	quizzes#edit unauthorized HTML	spec/selenium/quizzes/quizzes_student_with_draft_state_spec.rb
+1	users#update session state	spec/apis/v1/users_api_spec.rb
+1	quiz_submissions create retry attempt	spec/apis/v1/quizzes/quiz_submissions_api_spec.rb
+1	quiz_submissions create lockdown browser	spec/apis/v1/quizzes/quiz_submissions_api_spec.rb
+1	quiz_submissions create preview	spec/apis/v1/quizzes/quiz_submissions_api_spec.rb
+1	quiz_submissions complete full callbacks	spec/apis/v1/quizzes/quiz_submissions_api_spec.rb
+1	quiz complete lockdown browser check	spec/apis/v1/quizzes/quiz_submissions_api_spec.rb
+1	user_json uuid	spec/apis/v1/admins_api_spec.rb
+1	context#roster group unauthorized	spec/selenium/groups/groups_pages_student_spec.rb
+1	account users search_term length validation	spec/apis/v1/users_api_spec.rb
+1	appointment_group context update	spec/selenium/calendar/calendar2_new_scheduler_teacher_spec.rb
+1	appointment_group users normalize_recipients with context_code	spec/selenium/calendar/calendar2_new_scheduler_teacher_spec.rb
+1	account users include_deleted_users	spec/apis/v1/users_api_spec.rb
+1	ai_experiences feature disabled html 404	spec/selenium/ai_experiences/ai_experiences_index_spec.rb
+1	assignments#edit unauthorized HTML	spec/selenium/assignments/assignments_moderated_spec.rb
+1	login/canvas non-en locale	spec/selenium/browser_operations/cdn_spec.rb
+1	users#invite_users user creation	spec/selenium/add_people/add_people_spec.rb
+1	users#create missing pseudonym unique_id	spec/apis/v1/users_api_spec.rb
+1	course update Rails short time_zone name	spec/selenium/courses/course_settings_spec.rb
+1	available_reports html partials	spec/apis/v1/account_reports_api_spec.rb
+1	discussion_entry#update attachment or plaintext	spec/apis/v1/discussion_topics_api_spec.rb
+1	lti custom variable expansion	spec/apis/lti/logout_service_spec.rb
+1	course time zone	spec/selenium/courses/course_settings_spec.rb
+1	observees create linked enrollments	spec/selenium/dashboard/elementary/k5_dashboard_observer_spec.rb
+1	enroll_user with notify=true	spec/apis/v1/enrollments_api_spec.rb
+1	role not found (BadRequest)	spec/apis/v1/enrollments_api_spec.rb
+1	a Rails time zone name	spec/selenium/courses/course_settings_spec.rb
+1	discussion_topic non-rfc3339 date	spec/apis/v1/discussion_topics_api_spec.rb
+1	wiki_pages#show non-canonical fallback	spec/selenium/wiki/wiki_and_tiny_student_spec.rb
+1	courses#settings custom course roles	spec/selenium/courses/course_settings_spec.rb
+1	quizzes#new with due_at or assignment_group_id	spec/selenium/assignments/assignments_quick_add_spec.rb

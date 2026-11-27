@@ -1,0 +1,595 @@
+?	117	submission discussion_entries
+?	42	api_user_content
+?	26	eportfolio HTML page (show + rce_js_env)
+?	23	locked_for module prerequisites or sequential progress
+?	17	conferences web write / BBB plugin
+?	16	masquerade permission check
+?	14	jobs#index HTML page (site_admin layout)
+?	9	scoped access tokens
+?	9	group_category auto_create_groups with assign_unassigned_members
+?	8	api_user_content file link
+?	8	external/specialized login provider
+?	8	submission_json quiz submission_history
+?	8	submission turnitin_data
+?	7	content_details for ungraded discussion
+?	7	context_modules#index V2 student reload 500ms debounce
+?	7	submission_json peer_review_submissions
+?	6	group_category create_group_count singularization
+?	6	sessionless launch session_token
+?	6	submission preview_url with quiz_submission_version
+?	6	CourseSection override section not loaded
+?	5	attachment blueprint course restrictions
+?	5	roster custom links from an admin analytics tool
+?	5	content_details for quiz non-admin
+?	4	discussion_topic lock_info with assignment overrides
+?	4	all_dates for observer with observed students
+?	4	assignment_overrides batch_update write
+?	4	graphql: getCoursePeopleQuery non-deterministic asc tie
+?	3	graphql: GetDiscussionQuery student assignment overrides
+?	3	UserList email invite and notifications
+?	3	discussion_topic lock_info with ungraded overrides
+?	3	quizzes_api update unparseable datetime
+?	3	assignment_json all_dates with sub_assignments
+?	3	non-numeric as_user_id
+?	3	submission media_comment
+?	3	conference recording_ready plugin JWT
+?	2	collaborations HTML page / LTI redirect
+?	2	graphql: Selective_Release_GetStudentsQuery section-limited
+?	2	complex rrule parameter
+?	2	eportfolio HTML page (user_index + rce_js_env)
+?	2	submissions/show_preview HTML template
+?	2	ungraded_discussion_overrides non-empty
+?	2	submission_json provisional_grades
+?	2	grading periods
+?	2	course nicknames
+?	2	term enrollment date overrides
+?	1	group_json tabs
+?	1	groups/index HTML view
+?	1	a Rails time zone name
+?	1	conferences HTML page / BBB plugin
+?	1	non-numeric student_id
+?	1	user_json uuid
+?	1	conversations#unread_count (owned by chrome)
+?	1	content_details wiki_page locked_for non-admin
+?	1	content_details attachment usage_rights
+?	1	eportfolio HTML form
+?	1	ContentZipper delayed job
+?	1	masquerade deleted target
+?	1	submission_comment media_comment
+?	1	submission_json webhook_info
+?	1	restrict_quantitative_data on
+?	1	attachment locked by module prerequisites
+?	1	course_json tabs
+api	6	non-form request body
+api	1	CSRF token
+file_store.rs	3	no site admin
+file_store.rs	2	create_success preview_url (canvadoc)
+file_store.rs	1	estimated_duration_attributes
+file_store.rs	1	attachment access via location
+page	54	user locale, time zone or pronouns
+page	33	LTI tools
+page	25	course state or root
+page	23	page without a login
+page	22	masquerading
+page	15	non-HTML format
+page	13	session state
+page	11	horizon or homeroom course
+page	11	user preferences
+page	5	flash with a session write
+page	4	brand account below the root
+page	4	root locale, time zone or services
+page	3	k5 user
+page	3	user_preference_values
+page	1	root account setting
+page	1	course time zone
+page	1	javascript_csp
+page	1	layout param
+page	1	initiate_session_from_token
+routes	255	graphql: unported operation
+routes	13	create_pending non-upload intent
+routes	13	non-numeric id
+routes	10	POST without _method override
+routes	9	api_find with a non-numeric id
+routes	8	CanvasSanitize HTML sanitization
+routes	8	safer files domain redirect
+routes	8	course locale
+routes	6	blueprint child course folder lock
+routes	5	assignment_groups grading_period_id
+routes	5	horizon course wiki page
+routes	3	root account locale
+routes	3	non-numeric student_id (e.g. sis_user_id)
+routes	3	limited access for students
+routes	3	Account.site_admin creation
+routes	2	assignments_api order_by
+routes	2	sis or special id lookup
+routes	2	create_file limited access for students
+routes	2	files#react_files not authorized or tab disabled
+routes	2	incoming HTML content rewrite
+routes	2	file_preview rendered template
+routes	2	file destroy with replace=true (user context)
+routes	2	deleted course with a token
+routes	2	anonymous request
+routes	2	graphql: unauthenticated non-json accept
+routes	2	_method override
+routes	2	file destroy with replace=true
+routes	2	courses#show self enrollment option
+routes	2	unsupported yaml object
+routes	1	courses#show claim created course
+routes	1	non-UTC user time zone
+routes	1	users#create_file other user
+routes	1	unmapped IANA time zone
+routes	1	session eportfolio_ids
+routes	1	submission_json serializer
+routes	1	courses#show public license banner
+routes	1	global announcements to render
+routes	1	safe files verifier
+routes	1	files api_show view=true
+routes	1	unported attachment context_type
+routes	1	courses#show observer enrollment
+routes	1	users invalid page
+routes/accounts	11	account_report with attachment serializer
+routes/accounts	7	update_api parent_account_id reparenting
+routes/accounts	3	account_notification html link rewrite
+routes/accounts	3	admins#destroy role not in policy facts
+routes/accounts	2	User#remove_from_root_account full cascade
+routes/accounts	2	remove_account_user format dispatch
+routes/accounts	2	admins#create role not in policy facts
+routes/accounts	2	duplicate account_report with attachment
+routes/accounts	1	accounts#remove_user non-numeric user id
+routes/accounts	1	accounts#update slack_api_key encryption
+routes/accounts	1	accounts#settings encrypted_slack_key
+routes/accounts	1	accounts#settings >10 announcements
+routes/accounts	1	accounts#settings paginated announcements
+routes/accounts	1	unrecognized account_notification datetime
+routes/accounts	1	update_api account[services]
+routes/accounts	1	site_admin read_messages on admin_tools
+routes/accounts	1	available_reports html partials
+routes/accounts	1	accounts#settings provisioned services
+routes/accounts	1	accounts#settings external_integration_keys
+routes/accounts	1	csp_settings with external tools
+routes/accounts	1	course csp_settings with external tools
+routes/assignments	19	legacy rubric outcome long_description sanitize
+routes/assignments	15	assignment complex param
+routes/assignments	12	assignments#show external_tool or wiki_page
+routes/assignments	12	assignments#peer_reviews classic html
+routes/assignments	9	assignments#create web quiz_lti
+routes/assignments	9	assignments#edit blueprint course
+routes/assignments	9	date_details blueprint child course
+routes/assignments	8	assignments#show module progression
+routes/assignments	7	assignment update linked submittable or module tag
+routes/assignments	7	assignments#index course has grading periods
+routes/assignments	6	assignments#show cross-context rubric
+routes/assignments	6	assignments#show complex override table
+routes/assignments	6	assignments#show download reupload form
+routes/assignments	5	learning_object_dates update assignment complex
+routes/assignments	5	assignments#show flash or confetti param
+routes/assignments	5	assignments#show conditional_release rule
+routes/assignments	5	assignments#show module overrides
+routes/assignments	5	assignments#show not visible flash redirect
+routes/assignments	5	assignments#show blueprint course
+routes/assignments	4	assignment destroy cascading submissions or linked items
+routes/assignments	4	assignment_group update closed grading period check
+routes/assignments	4	assignments#toggle_mute active_record as_json and notifications
+routes/assignments	4	assignments#show filter_speed_grader_by_student_group
+routes/assignments	3	learning_object_dates update page mastery paths noop
+routes/assignments	3	assignments#show_moderate unauthorized HTML
+routes/assignments	3	assignments#new quiz_lti
+routes/assignments	3	assignments#show plagiarism or annotation or asset_processor
+routes/assignments	3	assignments#edit deleted group_category with submissions
+routes/assignments	3	assignment update complex existing assignment
+routes/assignments	3	assignments#edit complex assignment settings
+routes/assignments	3	assignment description HTML sanitization
+routes/assignments	2	assignment create non-simple submission_types
+routes/assignments	2	assignment_groups_api show grading_period_id
+routes/assignments	2	assignment_group destroy cascading active assignments
+routes/assignments	2	external_content#success html view
+routes/assignments	2	assignments#show teacher can_submit
+routes/assignments	2	assignments#show homework_submission external tools
+routes/assignments	2	assignment create grading_standard
+routes/assignments	2	assignment create broadcast notifications
+routes/assignments	2	assignment update grading_standard or group_category
+routes/assignments	1	assignments#syllabus html view
+routes/assignments	1	assignments#show unauthorized HTML
+routes/assignments	1	convert_tag_overrides checkpointed discussion
+routes/assignments	1	empty string integration_data
+routes/assignments	1	delete_peer_review json active_model serialization
+routes/assignments	1	assignments#assign_peer_reviews creates assessment requests and reminders
+routes/assignments	1	assignment update grading_type
+routes/assignments	1	assignment create account SIS/name/due_date setting
+routes/assignments	1	assignments#edit custom grading standard
+routes/assignments	1	assignment create non-UTC course time zone
+routes/assignments	1	assignments#edit default_assignment_tool
+routes/assignments	1	assignments HTML 404 error page
+routes/assignments	1	assignment_groups#create web active_model as_json
+routes/assignments	1	assignments#show classic student rqd grade
+routes/assignments	1	override create duplicate set validation
+routes/assignments	1	override create duplicate adhoc student validation
+routes/assignments	1	override update module progression relock
+routes/assignments	1	override update duplicate adhoc student validation
+routes/assignments	1	override update graded submissions score recomputation
+routes/assignments	1	assignments#edit unauthorized HTML
+routes/assignments	1	assignments#syllabus immersive reader
+routes/audit	8	grade_change override custom grading_standard
+routes/auth	5	login/canvas custom brand_config
+routes/auth	4	MFA login
+routes/auth	3	SNS push notification endpoint creation
+routes/auth	2	login unknown authentication_provider 404
+routes/auth	2	oauth2 confirm commons special message
+routes/auth	2	oauth2 oob HTML page
+routes/auth	2	logout_confirm HTML page
+routes/auth	2	non-HTML format on login/canvas
+routes/auth	1	remember_me SessionPersistenceToken
+routes/auth	1	login/canvas non-en locale
+routes/auth	1	require_registered_user non-registered
+routes/calendar	17	public calendar iCal/Atom feed
+routes/calendar	8	web_conference create
+routes/calendar	7	file_association_access
+routes/calendar	6	web_conference calendar_event update
+routes/calendar	5	calendar broadcast notifications
+routes/calendar	5	appointment group groups without ORDER BY
+routes/calendar	4	TimetableEventBuilder delayed job
+routes/calendar	3	group appointment reservation
+routes/calendar	3	web_conference serializer
+routes/calendar	2	calendar_events#show HTML
+routes/calendar	2	calendars#show groups
+routes/calendar	2	calendars#show extra include_contexts
+routes/calendar	2	observer assignment overrides in calendar
+routes/calendar	2	calendar_events#edit event or rights
+routes/calendar	1	calendars#show web conference plugin
+routes/calendar	1	appointment_group event update
+routes/calendar	1	unsupported yaml value in timetable_data
+routes/calendar	1	assignment due_at update via calendar
+routes/calendar	1	appointment_group context update
+routes/calendar	1	appointment_group users normalize_recipients with context_code
+routes/calendar	1	move event to section/AG
+routes/courses	23	courses#show dynamic stream/events/todos/tools
+routes/courses	15	context#roster_user HTML view
+routes/courses	12	course update complex field
+routes/courses	11	group_weighting_scheme recompute student scores
+routes/courses	11	group_weighting_scheme with grading periods
+routes/courses	10	courses#settings enable_alerts
+routes/courses	9	courses#show modules student progression
+routes/courses	8	courses#show special query param
+routes/courses	8	course update invalidate enrollment states
+routes/courses	8	enroll_users custom role_id
+routes/courses	5	courses#show modules selective release
+routes/courses	3	not authorized
+routes/courses	3	concluded course roster
+routes/courses	3	copy_course date_shift_options
+routes/courses	3	courses#show wiki complex body/flags
+routes/courses	3	courses_for_user unported include
+routes/courses	3	courses#destroy conclude with enrollments
+routes/courses	3	CourseProgress missing progression evaluation
+routes/courses	3	batch_update sis or cross-shard course_id
+routes/courses	3	courses#update web non-api json
+routes/courses	2	non-admin course roster counts
+routes/courses	2	courses#enrollment_invitation accept/reject
+routes/courses	2	course nav_menu_links
+routes/courses	2	context#roster_user_services group HTML view
+routes/courses	2	courses#settings self_enrollment
+routes/courses	2	courses#show web conferences
+routes/courses	2	courses#index invited or k5/horizon enrollment
+routes/courses	2	restore_version creates new version row
+routes/courses	2	CanvasSanitize + api_user_content in preview_html
+routes/courses	2	courses#destroy delete with enrollments
+routes/courses	1	course tabs with hidden external tool
+routes/courses	1	course_subject_tabs
+routes/courses	1	course update Rails short time_zone name
+routes/courses	1	courses#settings custom course roles
+routes/courses	1	courses#index visible groups table
+routes/courses	1	section restricted course roster
+routes/courses	1	offer with invited enrollments notification
+routes/courses	1	confirm_action not authorized
+routes/courses	1	prior_users not authorized
+routes/courses	1	courses#settings external tool nav tab
+routes/courses	1	courses#index create course button / admin permissions
+routes/courses	1	effective_due_dates with assignment overrides
+routes/courses	1	update_course_activity on ping
+routes/courses	1	courses_for_user non-numeric root_account_id
+routes/courses	1	update_settings complex param
+routes/courses	1	Course#reset_content cloning and enrollment migration
+routes/courses	1	courses#user non-numeric user id
+routes/courses	1	courses#create syllabus_body HTML processing
+routes/dashboard	6	todo_items ungraded_quizzes quiz_json
+routes/dashboard	6	planner peer_reviews in range
+routes/dashboard	6	dashboard_sidebar moderated grading
+routes/dashboard	4	dashboard_sidebar peer review sub assignments
+routes/dashboard	4	activity_stream submission item
+routes/dashboard	4	microfrontend release tag override
+routes/dashboard	3	todo_items educator_dashboard grading_counts
+routes/dashboard	3	dashboard_sidebar discussion checkpoints
+routes/dashboard	3	dashboard announcements
+routes/dashboard	2	session enrollment_uuid
+routes/dashboard	2	account context_code in planner
+routes/dashboard	2	todo_items multi-page bookmark
+routes/dashboard	2	todo_items bookmark pagination page
+routes/dashboard	2	dashboard_stream_items special topic visibility
+routes/dashboard	1	dashboard_sidebar overridden assignment
+routes/dashboard	1	visible account calendars
+routes/dashboard	1	dashboard_sidebar unauthorized HTML
+routes/dashboard	1	dashboard invitations or conferences
+routes/dashboard	1	dashboard_stream_items conversation
+routes/dashboard	1	non-ASCII planner course sort
+routes/dashboard	1	non-ASCII course name ICU sort
+routes/dashboard	1	activity_stream submission asset_type filter
+routes/dev_keys	1	LTI developer key
+routes/discussions	25	announcements#index group HTML
+routes/discussions	22	discussion_topics#show group HTML
+routes/discussions	20	discussion_topics#index group HTML
+routes/discussions	17	unauthorized with flash
+routes/discussions	14	discussion_topics#show student module progression
+routes/discussions	14	discussion_topic#update assignment params
+routes/discussions	11	discussion_topics#new group HTML
+routes/discussions	10	discussion_entry#add_entry broadcasts/streams/submissions
+routes/discussions	9	discussion_entry#add_reply broadcasts/streams/submissions
+routes/discussions	9	discussion_topics#edit sis_settings
+routes/discussions	7	discussion_topic message rewrite
+routes/discussions	5	discussion_topic#update clear stream items
+routes/discussions	5	discussion_topic#duplicate model duplication
+routes/discussions	5	discussion_topic#create complex params
+routes/discussions	4	MessageableUser::Calculator
+routes/discussions	3	discussion_topic#find_or_create_summary LLM call
+routes/discussions	3	discussion_topic#create announcement broadcasts
+routes/discussions	3	discussion_topics#show section/override visibility
+routes/discussions	3	discussion_topics#edit conditional release assignment
+routes/discussions	2	mark_topic_read context_module_action
+routes/discussions	2	discussion_topic#update group params
+routes/discussions	2	discussion_topic#view mobile brand overrides
+routes/discussions	2	discussion_topic#create active broadcasts/streams
+routes/discussions	2	discussion_topics#edit group HTML
+routes/discussions	1	mark_all_read context_module_action
+routes/discussions	1	discussion_topic#update attachment associations
+routes/discussions	1	discussion_topic#update active content stream
+routes/discussions	1	discussion_topic#update publish broadcasts/streams
+routes/discussions	1	discussion_topic#destroy with attachment
+routes/discussions	1	discussion_topic non-rfc3339 date
+routes/discussions	1	discussion_entry#update attachment or plaintext
+routes/discussions	1	discussion_topic#insight PromptPresenter
+routes/enrollments	2	pagination_override_key_list
+routes/enrollments	2	temporary enrollment destroy
+routes/enrollments	1	enroll_user with notify=true
+routes/enrollments	1	role not found (BadRequest)
+routes/gradebook	10	gradebooks#update_submission discussion checkpoints
+routes/gradebook	9	gradebooks#update_submission provisional grading
+routes/gradebook	6	gradebook_csvs#create runs GradebookExporter
+routes/gradebook	6	gradebooks#update_submission default_grade_for_missing
+routes/gradebook	4	gradebooks#show with exported CSV attachment
+routes/gradebook	2	gradebooks#show unauthorized HTML
+routes/gradebook	1	non-hash entry in column_data
+routes/gradebook	1	gradebooks#grade_summary discussion checkpoints
+routes/grading_config	2	grading period routing 404
+routes/graphql	21	graphql: CreateDiscussionTopic assignment
+routes/graphql	13	graphql: CreateStudentSubmissionComment peer review
+routes/graphql	8	graphql: CreateDiscussionEntry graded topic
+routes/graphql	3	graphql: CreateDiscussionTopic groupCategoryId
+routes/graphql	2	graphql: moderated submission comments
+routes/graphql	2	graphql: CreateDiscussionTopic non-admin locked msg
+routes/graphql	2	graphql: section-limited course users
+routes/graphql	2	graphql: CreateDiscussionTopic overrides
+routes/graphql	2	graphql: CreateDiscussionTopic not found
+routes/graphql	2	graphql: gradebook assignments with grading periods
+routes/graphql	2	graphql: gradebook student with grading periods
+routes/graphql	1	graphql: UpdateDiscussionEntry invalid pinType
+routes/graphql	1	graphql: assignment has active lti asset processors
+routes/graphql	1	graphql: submission has active lti asset processors
+routes/graphql	1	graphql: gradebook unpublished moderated submission
+routes/graphql	1	graphql: gradebook student moderated submission
+routes/graphql	1	graphql: entry participant report
+routes/graphql	1	graphql: AcceptEnrollmentInvitation student score recompute
+routes/graphql	1	graphql: commentBankItemsCount other user
+routes/graphql	1	graphql: CreateDiscussionTopic broadcast notification
+routes/graphql	1	graphql: discussion message user_content
+routes/groups_collab	10	membership create triggers SubmissionLifecycleManager
+routes/groups_collab	4	groups#show stream items
+routes/groups_collab	4	BigBlueButton external API call
+routes/groups_collab	4	group create with invitees
+routes/groups_collab	3	groups#users admin/pseudonym context differs from course
+routes/groups_collab	3	membership destroy triggers SubmissionLifecycleManager
+routes/groups_collab	2	group activity_stream non-empty stream_item_json
+routes/groups_collab	2	groups#show upcoming events
+routes/groups_collab	2	groups#show concluded course
+routes/groups_collab	2	group update with members or sis stickiness
+routes/groups_collab	1	bulk_manage tag limit validation error
+routes/groups_collab	1	group sis_source_id uniqueness error format
+routes/groups_collab	1	group update cannot change public to private
+routes/groups_collab	1	bulk diff tag create with active assignment_overrides
+routes/groups_collab	1	assign_unassigned_members sync distribution notifications
+routes/groups_collab	1	group_category update restricted self_signup heterogeneity check
+routes/groups_collab	1	group_category update with sis_group_category_id
+routes/groups_collab	1	group_category validation error (account self_signup)
+routes/groups_collab	1	collaborations HTML unauthorized or tab disabled
+routes/groups_collab	1	groups#show unauthorized
+routes/groups_collab	1	conferences HTML unauthorized or tab disabled
+routes/groups_collab	1	context#roster group unauthorized
+routes/groups_collab	1	groups HTML unauthorized
+routes/groups_collab	1	lti_collaborations unauthorized or tab disabled
+routes/groups_collab	1	conferences#for_user bookmarked Link header
+routes/groups_collab	1	bookmarked pagination on conferences#for_user
+routes/inbox	1	graphql: GetTotalRecipients differentiation tag
+routes/lti	4	logout_service Rails.cache callback store
+routes/lti	2	lti_apps master course restrictions
+routes/lti	2	turnitin_outcomes_placement sourcedid + processor
+routes/lti	2	external_tool update XML/URL/estimated_duration
+routes/lti	2	external_tool estimated_duration or message_settings
+routes/lti	1	lti custom variable expansion
+routes/lti	1	tool_proxy navigation cache invalidation
+routes/lti	1	plagiarism assignment overrides
+routes/lti	1	ims/authorize reg_key cache lookup
+routes/lti	1	lti_apps multi-page bookmarked Link
+routes/lti	1	lti_apps bookmarked pagination page
+routes/lti	1	lti_apps index multi-page bookmarked Link
+routes/lti	1	lti_apps index bookmarked pagination page
+routes/lti	1	lti html show complex param
+routes/migrations	8	migration_selection external tools
+routes/migrations	2	quizzes2_build_assignment synchronous flow
+routes/modules	12	context_modules modal menu_tools
+routes/modules	11	context_module_items_api duplicate deep copy
+routes/modules	10	context_modules_api duplicate deep copy
+routes/modules	7	add_item external tool
+routes/modules	6	item_redirect html/external content type
+routes/modules	5	module_items_api mastery_paths
+routes/modules	5	add_item discussion stream items
+routes/modules	5	context_modules#reorder_items with course_paces
+routes/modules	5	batch_update_context_modules content item sync
+routes/modules	4	module_items_api update external_tool url
+routes/modules	3	context_modules#index unauthorized
+routes/modules	2	OverrideConverterService
+routes/modules	2	module_items_api create external tool
+routes/modules	2	context_modules#index grading_periods
+routes/modules	2	context_modules_api unlock_at format
+routes/modules	2	public horizon modules index
+routes/modules	1	module_redirect empty module flash
+routes/modules	1	horizon show context_module_action read
+routes/modules	1	module_item show DA visibility check
+routes/modules	1	module_items_api invalid completion_requirement
+routes/modules	1	external_url redirect progression write
+routes/modules	1	item_sequence mastery_paths active rule
+routes/modules	1	module_items_api create discussion
+routes/modules	1	public horizon modules show
+routes/outcomes_rubrics	4	rubric clone on read-only/cross-context update
+routes/outcomes_rubrics	2	outcome group description attachment associations
+routes/outcomes_rubrics	1	outcome description attachment associations
+routes/outcomes_rubrics	1	legacy rubrics#index cross-context rubric
+routes/outcomes_rubrics	1	replace existing grading rubric_association
+routes/outcomes_rubrics	1	rubric criterion HTML format_message
+routes/pages	24	wiki_page assignment_json overrides
+routes/pages	23	group page shell not ported
+routes/pages	5	api_user_content url/media rewrite
+routes/pages	3	wiki_page linked assignment
+routes/pages	2	context_module_action must_view
+routes/pages	2	context_module_action contributed
+routes/pages	2	javascript_csp on course root account
+routes/pages	1	context_module_action read
+routes/pages	1	process_incoming_html_content rewrite
+routes/pages	1	notify_of_update broadcast
+routes/pages	1	immersive_reader_wiki_pages
+routes/pages	1	wiki_pages#show non-canonical fallback
+routes/pages	1	duplicate wiki page with assignment
+routes/pages	1	api_user_content file_association_access
+routes/polls_ai	2	ai_experiences unauthorized html
+routes/polls_ai	1	ai_experiences feature disabled html 404
+routes/quizzes	14	quizzes#take special query param
+routes/quizzes	11	quizzes#take restricted quiz
+routes/quizzes	10	quiz_statistics aggregate calculation
+routes/quizzes	9	quizzes#show special query param
+routes/quizzes	9	quiz results complex question type
+routes/quizzes	8	quizzes#take POST preview or special param
+routes/quizzes	7	quizzes#edit master course
+routes/quizzes	7	quizzes#show not visible to user
+routes/quizzes	6	quizzes#index master course
+routes/quizzes	6	quizzes#show master course
+routes/quizzes	6	quizzes#take POST restricted quiz
+routes/quizzes	6	quizzes#edit has student submissions
+routes/quizzes	5	quiz_submissions backup preview or leaving
+routes/quizzes	4	classic quizzes#update graded quiz dates changed
+routes/quizzes	3	quizzes#show student module item
+routes/quizzes	3	question_banks#update with alignments
+routes/quizzes	3	quizzes#show module overrides
+routes/quizzes	3	quizzes#show regraded submission
+routes/quizzes	3	quizzes#history grade_by_question pref
+routes/quizzes	3	quizzes#destroy master course or linked assignment
+routes/quizzes	3	quiz question html user_content rewrite
+routes/quizzes	3	quiz answer html user_content rewrite
+routes/quizzes	2	quizzes#take POST module item
+routes/quizzes	2	quizzes#take module item
+routes/quizzes	2	outstanding_quiz_submissions grade_by_ids write
+routes/quizzes	2	quizzes_api index jsonapi
+routes/quizzes	2	quiz locked_for module check
+routes/quizzes	2	question_banks#index user html shell
+routes/quizzes	2	quizzes#edit query override params
+routes/quizzes	2	classic quizzes#update overrides or notify
+routes/quizzes	2	quiz_submissions create module lock check
+routes/quizzes	2	quiz_submission_events nil started_at
+routes/quizzes	2	quizzes#history not visible notice
+routes/quizzes	2	quizzes#index new quizzes present
+routes/quizzes	2	quizzes#take POST retake submission
+routes/quizzes	1	quizzes#edit question bank group
+routes/quizzes	1	quizzes_api create jsonapi
+routes/quizzes	1	quizzes_api create html description
+routes/quizzes	1	quizzes_api update html description
+routes/quizzes	1	quizzes_api update publish with questions
+routes/quizzes	1	dates_hash_visible_to with group/noop overrides
+routes/quizzes	1	question_banks#index unauthorized html
+routes/quizzes	1	question_banks#show unauthorized html
+routes/quizzes	1	quizzes#new with due_at or assignment_group_id
+routes/quizzes	1	quiz_submissions create retry attempt
+routes/quizzes	1	quiz_submissions create lockdown browser
+routes/quizzes	1	quiz_submissions create preview
+routes/quizzes	1	quiz_submissions complete full callbacks
+routes/quizzes	1	quiz complete lockdown browser check
+routes/quizzes	1	quiz_submissions backup anonymous
+routes/quizzes	1	quizzes#edit unauthorized HTML
+routes/quizzes	1	quizzes#take quiz not available
+routes/quizzes	1	quizzes#new sis_default_grade_export
+routes/quizzes	1	quiz answer lockdown browser check
+routes/quizzes	1	formatted_answer non-standard numerical format
+routes/quizzes	1	classic quizzes#update invalid ip_filter
+routes/quizzes	1	quiz_questions regrade_option
+routes/quizzes	1	quiz_report abort destroys csv attachment
+routes/quizzes	1	quizzes#edit complex question type
+routes/quizzes	1	quizzes#edit over detail limit
+routes/speedgrader	6	speed_grader.json turnitin_data
+routes/speedgrader	5	speed_grader assignment overrides
+routes/speedgrader	5	speed_grader.json assignment overrides
+routes/speedgrader	4	speed_grader.json originality reports
+routes/speedgrader	2	rubric_assessments#create peer_review_sub_assignment
+routes/speedgrader	2	speed_grader.json group grading
+routes/speedgrader	2	speed_grader.json proxy_submitter
+routes/speedgrader	2	speed_grader multiple_grading_periods
+routes/speedgrader	2	speed_grader.json multiple_grading_periods
+routes/speedgrader	1	provisional_grades#publish rubric outcome tracking
+routes/submissions	6	submissions#show checkpoints_parent
+routes/submissions	4	submissions/previews#show flash notice
+routes/submissions	4	submissions#show missing submission row
+routes/submissions	2	peer_reviews#allocate assignment locked date formatting
+routes/submissions	2	submissions#show course unauthorized
+routes/submissions	2	submissions#update web comment not grader
+routes/submissions	2	submissions/previews#show canvadocs
+routes/submissions	2	submissions#show unpersisted submission
+routes/submissions	2	submissions index grouped representatives
+routes/submissions	1	submissions#create web multipart attachments
+routes/submissions	1	submissions#resubmit_to_turnitin external turnitin job
+routes/submissions	1	submissions#show plagiarism
+routes/submissions	1	submissions#show restrict_quantitative_data
+routes/submissions	1	submissions#show mobile_embed
+routes/submissions	1	submission_summary grouped representatives
+routes/submissions	1	for_students grading_period_id
+routes/submissions	1	mark_submission_item_read invalid item
+routes/submissions	1	submissions#create html rewrite
+routes/submissions	1	submissions_clear_unread site-admin error capture
+routes/users	13	users#update complex field
+routes/users	13	profile#show HTML page
+routes/users	11	users#create web form
+routes/users	11	user_list RFC name-addr parsing
+routes/users	10	users#create advanced registration mode
+routes/users	9	messages#index non-empty message list
+routes/users	8	manageable_courses verbose datetime formatting
+routes/users	8	users#new anonymous registration form
+routes/users	7	users#masquerade GET bare layout
+routes/users	7	observees create via credentials or access_token
+routes/users	6	users#create pseudonym password/confirmation/auth_provider
+routes/users	6	account users unsupported sort
+routes/users	5	users#create unauthenticated self_registration
+routes/users	5	account users bookmarked id sort
+routes/users	5	account users temporary_enrollment filters
+routes/users	4	deleted user api_show
+routes/users	4	user_lists v1 parser
+routes/users	4	users#teacher_activity HTML report
+routes/users	3	pandata_events_token credential signing
+routes/users	3	users#merge_into UserMerge
+routes/users	3	report_avatar_image session mutation
+routes/users	2	users#update name without sortable_name
+routes/users	2	profile#settings non-empty access_tokens
+routes/users	2	grades restrict_quantitative_data
+routes/users	2	observees destroy linked enrollments
+routes/users	1	users#create missing pseudonym unique_id
+routes/users	1	account users include_deleted_users
+routes/users	1	account users search_term length validation
+routes/users	1	users#update session state
+routes/users	1	user_profile non-default locale
+routes/users	1	user_profile include user_services
+routes/users	1	users#invite_users user creation
+routes/users	1	observees create linked enrollments
+routes/users	1	users#media_download Kaltura client
+routes/users	1	grades observer enrollments
+submissions_grading.rs	4	grade_student quiz submission
