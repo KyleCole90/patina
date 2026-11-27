@@ -378,3 +378,174 @@ pub async fn manually_created_courses_account_id(
     .fetch_optional(pool)
     .await
 }
+
+pub async fn course_abstract_course_id(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar("SELECT abstract_course_id FROM public.courses WHERE id = $1")
+        .bind(course_id)
+        .fetch_optional(pool)
+        .await
+        .map(Option::flatten)
+}
+
+pub async fn set_course_abstract_course_id(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    course_id: i64,
+    abstract_course_id: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.courses SET abstract_course_id = $1 WHERE id = $2")
+        .bind(abstract_course_id)
+        .bind(course_id)
+        .execute(&mut **tx)
+        .await
+        .map(drop)
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ArEnrollmentRow {
+    pub id: i64,
+    pub user_id: i64,
+    pub course_id: i64,
+    pub workflow_state: String,
+    pub created_at: Option<NaiveDateTime>,
+    pub updated_at: Option<NaiveDateTime>,
+    pub associated_user_id: Option<i64>,
+    pub sis_batch_id: Option<i64>,
+    pub start_at: Option<NaiveDateTime>,
+    pub end_at: Option<NaiveDateTime>,
+    pub course_section_id: i64,
+    pub root_account_id: i64,
+    pub completed_at: Option<NaiveDateTime>,
+    pub self_enrolled: Option<bool>,
+    pub grade_publishing_status: Option<String>,
+    pub last_publish_attempt_at: Option<NaiveDateTime>,
+    pub stuck_sis_fields: Option<String>,
+    pub grade_publishing_message: Option<String>,
+    pub limit_privileges_to_course_section: Option<bool>,
+    pub last_activity_at: Option<NaiveDateTime>,
+    pub total_activity_time: Option<i32>,
+    pub role_id: i64,
+    pub sis_pseudonym_id: Option<i64>,
+    pub last_attended_at: Option<NaiveDateTime>,
+    pub temporary_enrollment_source_user_id: Option<i64>,
+    pub temporary_enrollment_pairing_id: Option<i64>,
+    pub archived_at: Option<NaiveDateTime>,
+}
+
+pub async fn load_ar_enrollment(
+    pool: &PgPool,
+    eid: i64,
+) -> Result<ArEnrollmentRow, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, user_id, course_id, workflow_state, created_at, updated_at,
+                associated_user_id, sis_batch_id, start_at, end_at, course_section_id,
+                root_account_id, completed_at, self_enrolled, grade_publishing_status,
+                last_publish_attempt_at, stuck_sis_fields, grade_publishing_message,
+                limit_privileges_to_course_section, last_activity_at, total_activity_time,
+                role_id, sis_pseudonym_id, last_attended_at,
+                temporary_enrollment_source_user_id, temporary_enrollment_pairing_id, archived_at
+         FROM public.enrollments WHERE id = $1",
+    )
+    .bind(eid)
+    .fetch_one(pool)
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn create_test_student_for_course(
+    pool: &PgPool,
+    course_id: i64,
+    root_account_id: i64,
+    course_name: &str,
+    sv_role_id: i64,
+    section_ids: &[i64],
+    enc_key: &str,
+    u_uuid: &str,
+    lti_id: &str,
+    p_tok: &str,
+    s_tok: &str,
+    per_tok: &str,
+    enr_uuids: &[String],
+    now: NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let new_fake_id: i64 = sqlx::query_scalar(
+        "INSERT INTO public.users (
+            name, short_name, sortable_name, workflow_state, uuid, lti_context_id,
+            preferences, root_account_ids, created_at, updated_at
+         ) VALUES ('Test Student', 'Test Student', 'Student, Test', 'registered', $1, $2,
+            E'---\\n:fake_student: true\\n', '{}'::bigint[], $3, $3)
+         RETURNING id",
+    )
+    .bind(u_uuid)
+    .bind(lti_id)
+    .bind(now)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    let unique_id = canvas_core::token::hashed(&format!("Test Student_{new_fake_id}"), enc_key);
+    sqlx::query(
+        "INSERT INTO public.pseudonyms (
+            user_id, account_id, workflow_state, unique_id, unique_id_normalized,
+            crypted_password, password_salt, persistence_token, single_access_token,
+            perishable_token, position, created_at, updated_at
+         ) VALUES ($1, $2, 'active', $3, $3, '', '', $4, $5, $6, 1, $7, $7)",
+    )
+    .bind(new_fake_id)
+    .bind(root_account_id)
+    .bind(&unique_id)
+    .bind(p_tok)
+    .bind(s_tok)
+    .bind(per_tok)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+
+    let mut secs = section_ids.to_vec();
+    if secs.is_empty() {
+        let sec_id = crate::courses_rows::find_or_create_default_section(
+            &mut tx,
+            course_id,
+            root_account_id,
+            course_name,
+            now,
+        )
+        .await?;
+        secs.push(sec_id);
+    }
+    for (idx, sec_id) in secs.into_iter().enumerate() {
+        let e_uuid = enr_uuids.get(idx).map(String::as_str).unwrap_or(u_uuid);
+        let enr_id: i64 = sqlx::query_scalar(
+            "INSERT INTO public.enrollments (
+                user_id, course_id, course_section_id, type, workflow_state,
+                role_id, root_account_id, uuid, limit_privileges_to_course_section,
+                created_at, updated_at
+             ) VALUES ($1, $2, $3, 'StudentViewEnrollment', 'active', $4, $5, $6, false, $7, $7)
+             RETURNING id",
+        )
+        .bind(new_fake_id)
+        .bind(course_id)
+        .bind(sec_id)
+        .bind(sv_role_id)
+        .bind(root_account_id)
+        .bind(e_uuid)
+        .bind(now)
+        .fetch_one(&mut *tx)
+        .await?;
+        crate::enrollments_store::upsert_enrollment_state(
+            &mut *tx,
+            enr_id,
+            root_account_id,
+            "active",
+            None,
+            None,
+            false,
+            now,
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(new_fake_id)
+}

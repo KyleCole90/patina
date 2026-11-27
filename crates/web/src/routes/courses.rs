@@ -272,12 +272,14 @@ pub fn routes() -> Router<AppState> {
             "/courses/{course_id}/unenroll/{id}",
             ported(
                 axum::routing::delete(extra_actions::unenroll_user)
+                    .post(extra_actions::unenroll_user_post),
             ),
         )
         .route(
             "/courses/{course_id}/conclude_user/{id}",
             ported(
                 axum::routing::delete(extra_actions::conclude_user)
+                    .post(extra_actions::conclude_user_post),
             ),
         )
         .route(

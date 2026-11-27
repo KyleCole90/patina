@@ -826,9 +826,7 @@ async fn student_view_student_action(
     }
 
     let pool = call.ctx.app.db.default_pool();
-    let Some(test_uid) = cdb::existing_test_student_id(pool, course.id).await? else {
-        return Err(Fallback("create test student"));
-    };
+    let test_uid = super::extra_actions::ensure_test_student(&call, &course).await?;
     let need = Need {
         course: Some(course.id),
         users: vec![test_uid],
