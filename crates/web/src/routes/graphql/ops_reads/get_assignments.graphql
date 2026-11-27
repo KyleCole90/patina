@@ -1,0 +1,268 @@
+query GetAssignments($courseID: ID!, $gradingPeriodID: ID, $studentId: ID!, $after: String) {
+  legacyNode(_id: $courseID, type: Course) {
+    ... on Course {
+      assignmentsConnection(
+        filter: {gradingPeriodId: $gradingPeriodID, userId: $studentId}
+        after: $after
+      ) {
+        nodes {
+          ...Assignment
+          submissionsConnection(filter: {userId: $studentId, includeUnsubmitted: true}) {
+            nodes {
+              ...Submission
+              submittedAt
+            }
+          }
+        }
+        pageInfo {
+          endCursor
+          hasPreviousPage
+          hasNextPage
+          startCursor
+        }
+      }
+    }
+  }
+}
+
+fragment Assignment on Assignment {
+  _id
+  allowedAttempts
+  createdAt
+  htmlUrl
+  assignmentGroupId
+  dueAt
+  gradeGroupStudentsIndividually
+  gradesPublished
+  gradingPeriodId
+  gradingType
+  gradingStandard {
+    ...GradingStandard
+  }
+  groupCategoryId
+  hasSubmittedSubmissions
+  lockAt
+  name
+  omitFromFinalGrade
+  suppressAssignment
+  pointsPossible
+  position
+  published
+  state
+  unlockAt
+  updatedAt
+  assignmentGroup {
+    _id
+    name
+    groupWeight
+  }
+  scoreStatistic {
+    count
+    lowerQ
+    maximum
+    mean
+    median
+    minimum
+    upperQ
+  }
+  modules {
+    _id
+    name
+    position
+    moduleItems {
+      content {
+        ... on Assignment {
+          _id
+          name
+        }
+      }
+    }
+  }
+  rubric {
+    ...Rubric
+  }
+  rubricAssociation {
+    ...RubricAssociation
+  }
+  ltiAssetProcessorsConnection(first: 20) {
+    nodes {
+      ...LtiAssetProcessorFragment
+    }
+  }
+}
+
+fragment GradingStandard on GradingStandard {
+  data {
+    letterGrade
+    baseValue
+  }
+  title
+}
+
+fragment Rubric on Rubric {
+  criteria {
+    ...RubricCriterion
+  }
+  _id
+  free_form_criterion_comments: freeFormCriterionComments
+  hide_score_total: hideScoreTotal
+  points_possible: pointsPossible
+  ratingOrder
+  title
+  button_display: buttonDisplay
+}
+
+fragment RubricCriterion on RubricCriterion {
+  _id
+  criterion_use_range: criterionUseRange
+  description
+  ignore_for_scoring: ignoreForScoring
+  long_description: longDescription
+  mastery_points: masteryPoints
+  outcome {
+    _id
+  }
+  points
+  ratings {
+    ...RubricRating
+  }
+}
+
+fragment RubricRating on RubricRating {
+  _id
+  description
+  long_description: longDescription
+  points
+  rubricId
+}
+
+fragment RubricAssociation on RubricAssociation {
+  _id
+  hide_points: hidePoints
+  hide_score_total: hideScoreTotal
+  use_for_grading: useForGrading
+}
+
+fragment Submission on Submission {
+  _id
+  autoGradeResultPresent
+  customGradeStatus
+  gradingStatus
+  grade
+  score
+  gradingPeriodId
+  hasUnreadRubricAssessment
+  hideGradeFromStudent
+  readState
+  late
+  updatedAt
+  excused
+  studentEnteredScore
+  state
+  submissionType
+  commentsConnection {
+    nodes {
+      ...SubmissionComment
+    }
+  }
+  rubricAssessmentsConnection {
+    nodes {
+      ...RubricAssessment
+    }
+  }
+  ltiAssetReportsConnection(first: 10, latest: true) {
+    nodes {
+      ...LtiAssetReportForStudent
+    }
+  }
+}
+
+fragment RubricAssessment on RubricAssessment {
+  _id
+  artifactAttempt
+  assessment_type: assessmentType
+  assessor {
+    _id
+    name
+    shortName
+    enrollments(courseId: $courseID) {
+      type
+    }
+  }
+  data: assessmentRatings {
+    ...RubricAssessmentRating
+  }
+  rubric_association: rubricAssociation {
+    ...RubricAssociation
+  }
+  score
+}
+
+fragment RubricAssessmentRating on RubricAssessmentRating {
+  _id
+  criterion {
+    _id
+  }
+  comments
+  comments_html: commentsHtml
+  description
+  outcome {
+    _id
+  }
+  points
+  artifactAttempt
+  rubricAssessmentId
+}
+
+fragment SubmissionComment on SubmissionComment {
+  _id
+  comment
+  createdAt
+  author {
+    name
+    shortName
+  }
+}
+
+fragment LtiAssetReportForStudent on LtiAssetReport {
+  ...LtiAssetReportCommonFields
+  asset {
+    attachmentName
+  }
+}
+
+fragment LtiAssetReportCommonFields on LtiAssetReport {
+  _id
+  comment
+  errorCode
+  indicationAlt
+  indicationColor
+  launchUrlPath
+  priority
+  processingProgress
+  processorId
+  resubmitAvailable
+  result
+  resultTruncated
+  title
+  asset {
+    attachmentId
+    submissionAttempt
+    discussionEntryVersion {
+      _id
+      messageIntro
+      createdAt
+    }
+  }
+}
+
+fragment LtiAssetProcessorFragment on LtiAssetProcessor {
+  _id
+  title
+  iconOrToolIconUrl
+  externalTool {
+    _id
+    name
+    labelFor(placement: ActivityAssetProcessor)
+  }
+}

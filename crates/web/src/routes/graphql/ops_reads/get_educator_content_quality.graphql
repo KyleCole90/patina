@@ -1,0 +1,8 @@
+
+  query GetEducatorContentQuality {
+    educatorContentQuality {
+      issues { category activeCount resolvedCount subIssues { ruleTypeId count } }
+      courses { id name courseCode published activeIssueCount resolvedIssueCount }
+      lastUpdatedAt
+    }
+  }

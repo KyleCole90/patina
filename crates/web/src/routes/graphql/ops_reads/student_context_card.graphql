@@ -1,0 +1,109 @@
+query StudentContextCard($courseId: ID!, $studentId: ID!) {
+  course(id: $courseId) {
+    _id
+    name
+    allowFinalGradeOverride
+    permissions {
+      become_user: becomeUser
+      manage_grades: manageGrades
+      send_messages: sendMessages
+      view_all_grades: viewAllGrades
+      view_analytics: viewAnalytics
+      __typename
+    }
+    submissionsConnection(
+      first: 10
+      orderBy: [{field: gradedAt, direction: descending}]
+      studentIds: [$studentId]
+    ) {
+      edges {
+        submission: node {
+          id
+          score
+          grade
+          excused
+          user {
+            _id
+            __typename
+          }
+          assignment {
+            name
+            html_url: htmlUrl
+            points_possible: pointsPossible
+            __typename
+          }
+          __typename
+        }
+        __typename
+      }
+      __typename
+    }
+    __typename
+  }
+  user: legacyNode(type: User, _id: $studentId) {
+    ... on User {
+      _id
+      pronouns
+      short_name: shortName
+      avatar_url: avatarUrl
+      enrollments(courseId: $courseId) {
+        last_activity_at: lastActivityAt
+        state
+        section {
+          name
+          __typename
+        }
+        grades {
+          current_grade: currentGrade
+          current_score: currentScore
+          override_grade: overrideGrade
+          override_score: overrideScore
+          __typename
+        }
+        __typename
+      }
+      differentiationTagsConnection(courseId: $courseId) {
+        edges {
+          node {
+            group {
+              _id
+              name
+              groupCategory {
+                name
+                singleTag
+                __typename
+              }
+              __typename
+            }
+            __typename
+          }
+          __typename
+        }
+        __typename
+      }
+      analytics: summaryAnalytics(courseId: $courseId) {
+        page_views: pageViews {
+          total
+          max
+          level
+          __typename
+        }
+        participations {
+          total
+          max
+          level
+          __typename
+        }
+        tardiness_breakdown: tardinessBreakdown {
+          late
+          missing
+          on_time: onTime
+          __typename
+        }
+        __typename
+      }
+      __typename
+    }
+    __typename
+  }
+}

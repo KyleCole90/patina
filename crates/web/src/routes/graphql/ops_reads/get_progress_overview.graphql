@@ -1,0 +1,13 @@
+query GetProgressOverview($courseIds: [ID!]!, $observedUserId: ID) {
+  courses(ids: $courseIds) {
+    _id
+    name
+    courseCode
+    submissionStatistics(observedUserId: $observedUserId) {
+      submittedAndGradedCount
+      submittedNotGradedCount
+      missingSubmissionsCount
+      submissionsDueCount
+    }
+  }
+}
