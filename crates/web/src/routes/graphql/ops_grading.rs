@@ -5127,23 +5127,23 @@ async fn allocation_rules(req: &GqlRequest, with_typename: bool) -> Outcome {
 // Shared helpers for Batch 2 (Rubrics, AssessmentRatings, GradingStandards)
 // ============================================================================
 
-struct ParsedRubricRating {
-    id: String,
-    description: String,
-    long_description: Option<String>,
-    points: f64,
+pub(super) struct ParsedRubricRating {
+    pub(super) id: String,
+    pub(super) description: String,
+    pub(super) long_description: Option<String>,
+    pub(super) points: f64,
 }
 
-struct ParsedRubricCriterion {
-    id: String,
-    description: Option<String>,
-    long_description: Option<String>,
-    points: Option<f64>,
-    mastery_points: Option<f64>,
-    learning_outcome_id: Option<String>,
-    ignore_for_scoring: bool,
-    criterion_use_range: bool,
-    ratings: Vec<ParsedRubricRating>,
+pub(super) struct ParsedRubricCriterion {
+    pub(super) id: String,
+    pub(super) description: Option<String>,
+    pub(super) long_description: Option<String>,
+    pub(super) points: Option<f64>,
+    pub(super) mastery_points: Option<f64>,
+    pub(super) learning_outcome_id: Option<String>,
+    pub(super) ignore_for_scoring: bool,
+    pub(super) criterion_use_range: bool,
+    pub(super) ratings: Vec<ParsedRubricRating>,
 }
 
 fn yaml_as_id_str(v: &Yaml) -> Option<String> {
@@ -5181,7 +5181,7 @@ fn yaml_as_truthy(v: &Yaml) -> bool {
     }
 }
 
-fn parse_rubric_criteria(data: Option<&str>) -> Result<Vec<ParsedRubricCriterion>, Fallback> {
+pub(super) fn parse_rubric_criteria(data: Option<&str>) -> Result<Vec<ParsedRubricCriterion>, Fallback> {
     let Some(raw) = data.filter(|s| !s.trim().is_empty()) else {
         return Ok(vec![]);
     };
@@ -5366,7 +5366,7 @@ fn html_needs_user_content_rewrite(s: &str) -> bool {
         || s.contains("<a ")
 }
 
-async fn course_has_restrict_quantitative_data(
+pub(super) async fn course_has_restrict_quantitative_data(
     pool: &canvas_db::PgPool,
     course_id: i64,
     account_id: i64,
