@@ -36,6 +36,7 @@ pub mod graphql_grading;
 pub mod graphql_wave6;
 pub mod graphql_wave7;
 pub mod graphql_wave10;
+pub mod graphql_people;
 pub mod groups_collab_store;
 pub mod inbox_store;
 pub mod k5_rows;
