@@ -25,6 +25,7 @@ use super::{
 };
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Param};
+use crate::ctx::Ctx;
 
 const VALID_SERVICES: &[&str] = &["account_survey_notifications"];
 
@@ -204,14 +205,14 @@ async fn user_index_inner(
         {
             return Ok(unauthorized(&call));
         }
-        let list = notifications_for_account(&call, &account, None, false, true).await?;
+        let list = notifications_for_account(&call.ctx, &account, None, false, true).await?;
         (list, true)
     } else {
         let domain_root = adb::find_account(pool, call.ctx.domain_root_account.id)
             .await?
             .ok_or(Fallback("missing domain root account"))?;
         let list =
-            notifications_for_user_and_account(&call, me, &domain_root, include_near_past).await?;
+            notifications_for_user_and_account(&call.ctx, me, &domain_root, include_near_past).await?;
         (list, false)
     };
 
@@ -264,7 +265,7 @@ async fn show_inner(
     let domain_root = adb::find_account(pool, call.ctx.domain_root_account.id)
         .await?
         .ok_or(Fallback("missing domain root account"))?;
-    let notifications = notifications_for_user_and_account(&call, me, &domain_root, false).await?;
+    let notifications = notifications_for_user_and_account(&call.ctx, me, &domain_root, false).await?;
 
     let Some(target) = edb::find_active_notification(pool, nid).await? else {
         return Ok(call.error(ApiError::NotFound));
@@ -1123,13 +1124,13 @@ async fn resolve_notification_roles(
 }
 
 async fn notifications_for_account(
-    call: &Call,
+    ctx: &Ctx,
     root_account: &AccountRow,
     all_visible_account_ids: Option<&[i64]>,
     include_near_past: bool,
     include_all: bool,
 ) -> Result<Vec<AccountNotificationRow>, Fallback> {
-    let pool = call.ctx.app.db.default_pool();
+    let pool = ctx.app.db.default_pool();
     let site_admin = canvas_db::accounts::special(pool, "site_admin")
         .await?
         .map(|s| s.id);
@@ -1152,7 +1153,7 @@ async fn notifications_for_account(
         }
     }
 
-    let now = call.ctx.clock.now_naive();
+    let now = ctx.clock.now_naive();
     let start_at_max = if include_near_past {
         now
     } else {
@@ -1192,13 +1193,14 @@ async fn notifications_for_account(
     Ok(rows)
 }
 
-async fn notifications_for_user_and_account(
-    call: &Call,
+/// `AccountNotification.for_user_and_account(user, root_account)`.
+pub(crate) async fn notifications_for_user_and_account(
+    ctx: &Ctx,
     user_id: i64,
     root_account: &AccountRow,
     include_near_past: bool,
 ) -> Result<Vec<AccountNotificationRow>, Fallback> {
-    let pool = call.ctx.app.db.default_pool();
+    let pool = ctx.app.db.default_pool();
     let site_admin_id = canvas_db::accounts::special(pool, "site_admin")
         .await?
         .map(|s| s.id);
@@ -1208,7 +1210,7 @@ async fn notifications_for_user_and_account(
     let account_users = edb::user_active_account_roles(pool, user_id).await?;
 
     let mut current = if is_site_admin {
-        notifications_for_account(call, root_account, None, include_near_past, false).await?
+        notifications_for_account(ctx, root_account, None, include_near_past, false).await?
     } else {
         let mut seed_ids: Vec<i64> = Vec::new();
         for e in &enrollments {
@@ -1232,7 +1234,7 @@ async fn notifications_for_user_and_account(
                 }
             }
         }
-        notifications_for_account(call, root_account, Some(&all_visible), include_near_past, false)
+        notifications_for_account(ctx, root_account, Some(&all_visible), include_near_past, false)
             .await?
     };
 
@@ -1345,7 +1347,7 @@ async fn notifications_for_user_and_account(
                     .copied()
                     .filter(|id| current_ids.contains(id))
                     .collect();
-                save_closed_notification_ids(pool, user_id, &kept, call.ctx.clock.now_naive())
+                save_closed_notification_ids(pool, user_id, &kept, ctx.clock.now_naive())
                     .await?;
             }
             let closed_set: HashSet<i64> = closed.into_iter().collect();
