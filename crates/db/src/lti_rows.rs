@@ -2057,3 +2057,14 @@ pub async fn update_tool_setting_custom(
     .await?;
     Ok(())
 }
+
+/// `context_external_tools.migration_id` for blueprint child restrictions.
+pub async fn tool_migration_ids(pool: &PgPool, ids: &[i64]) -> Result<Vec<(i64, Option<String>)>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as("SELECT id, migration_id FROM public.context_external_tools WHERE id = ANY($1)")
+        .bind(ids)
+        .fetch_all(pool)
+        .await
+}

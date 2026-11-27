@@ -584,6 +584,68 @@ impl AppItem {
     }
 }
 
+/// `setup_master_course_restrictions` plus each tool's
+/// `master_course_api_restriction_data`, keyed by tool id.
+async fn master_course_restriction_data(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    tool_ids: &[i64],
+) -> Result<HashMap<i64, Map<String, Value>>, Fallback> {
+    use canvas_db::discussions_store as ddb;
+    use canvas_db::page_env_store::{self as pedb, BlueprintStatus};
+    use crate::routes::discussions::edit_page::parse_mc_restrictions;
+
+    let mut out = HashMap::new();
+    match pedb::course_blueprint_status(pool, course_id).await? {
+        BlueprintStatus::Master => {
+            let Some(tpl) = ddb::find_full_master_template(pool, course_id).await? else {
+                return Ok(out);
+            };
+            let raw: HashMap<i64, Option<String>> =
+                ddb::master_content_tag_restrictions_by_content(pool, tpl.id, "ContextExternalTool", tool_ids)
+                    .await?
+                    .into_iter()
+                    .collect();
+            for &id in tool_ids {
+                let r = parse_mc_restrictions(raw.get(&id).and_then(|o| o.as_deref()));
+                let restricted = r.values().any(|v| !v.is_null() && *v != Value::Bool(false));
+                let mut m = Map::new();
+                m.insert("is_master_course_master_content".into(), json!(true));
+                m.insert("restricted_by_master_course".into(), json!(restricted));
+                if restricted {
+                    m.insert("master_course_restrictions".into(), Value::Object(r));
+                }
+                out.insert(id, m);
+            }
+        }
+        BlueprintStatus::Child => {
+            let mids: Vec<(i64, String)> = db::tool_migration_ids(pool, tool_ids)
+                .await?
+                .into_iter()
+                .filter_map(|(id, m)| m.filter(|m| m.starts_with("mastercourse_")).map(|m| (id, m)))
+                .collect();
+            let keys: Vec<String> = mids.iter().map(|(_, m)| m.clone()).collect();
+            let raw: HashMap<String, Option<String>> =
+                ddb::child_content_restrictions_by_migration_ids(pool, &keys).await?.into_iter().collect();
+            let on = |r: &Map<String, Value>, k: &str| r.get(k).is_some_and(|v| !v.is_null() && *v != Value::Bool(false));
+            for (id, mid) in mids {
+                let r = parse_mc_restrictions(raw.get(&mid).and_then(|o| o.as_deref()));
+                // `editing_restricted?(:any)` over `restrict_columns :content, :settings`
+                let restricted = on(&r, "all") || on(&r, "content") || on(&r, "settings");
+                let mut m = Map::new();
+                m.insert("is_master_course_child_content".into(), json!(true));
+                m.insert("restricted_by_master_course".into(), json!(restricted));
+                if restricted {
+                    m.insert("master_course_restrictions".into(), Value::Object(r));
+                }
+                out.insert(id, m);
+            }
+        }
+        BlueprintStatus::None => {}
+    }
+    Ok(out)
+}
+
 async fn lti_apps_index_action(e: &Env<'_>, ctx: ContextKind) -> Outcome {
     if let Some(page) = e.call.params.get("page") {
         if !page.is_empty() && page != "first" {
@@ -592,11 +654,6 @@ async fn lti_apps_index_action(e: &Env<'_>, ctx: ContextKind) -> Outcome {
     }
     if !e.grants_context(&ctx, "read_as_admin").await? {
         return e.render(ApiError::Unauthorized);
-    }
-    if let ContextKind::Course(ref c) = ctx {
-        if db::is_master_course_or_child(e.pool, c.id).await? {
-            return Err(Fallback("lti_apps master course restrictions"));
-        }
     }
 
     let account_chain = db::account_chain(e.pool, ctx.account_id()).await?;
@@ -647,6 +704,11 @@ async fn lti_apps_index_action(e: &Env<'_>, ctx: ContextKind) -> Outcome {
     let rce_fav_ids = account_chain_i64_list(&account_chain, "rce_favorite_tool_ids");
     let top_nav_fav_ids = account_chain_i64_list(&account_chain, "top_nav_favorite_tool_ids");
     let lti2_rereg = e.account_flag(root_account_id, "lti2_rereg").await?;
+
+    let mc_data = match &ctx {
+        ContextKind::Course(c) => master_course_restriction_data(e.pool, c.id, &tool_ids).await?,
+        ContextKind::Account(_) => HashMap::new(),
+    };
 
     let mut out = Vec::with_capacity(items.len());
     for it in &items {
@@ -714,6 +776,9 @@ async fn lti_apps_index_action(e: &Env<'_>, ctx: ContextKind) -> Outcome {
                         .as_ref()
                         .is_some_and(|ids| ids.contains(&global_tool_id));
                     obj.insert("is_top_nav_favorite".into(), json!(fav));
+                }
+                if let Some(m) = mc_data.get(&t.id) {
+                    obj.extend(m.clone());
                 }
                 out.push(Value::Object(obj));
             }
