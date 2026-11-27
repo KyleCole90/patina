@@ -1543,7 +1543,7 @@ async fn update_entry_participant(req: &GqlRequest, apollo: bool) -> Outcome {
     Ok(req.call.json(data_response(data)))
 }
 
-fn parse_id_var(
+pub(super) fn parse_id_var(
     val: Option<&Value>,
     expected_type: &str,
     err_reason: &'static str,
@@ -1565,7 +1565,7 @@ fn parse_id_var(
 
 /// Conservative check that `CanvasSanitize` + `Api::Html::Content.process_incoming`
 /// + `parse_and_create_mentions` + `LinkedAttachmentHandler` are identity / no-ops.
-fn safe_entry_html(s: &str, req_host: &str) -> bool {
+pub(super) fn safe_entry_html(s: &str, req_host: &str) -> bool {
     if s.len() > 65_535 {
         return false;
     }
@@ -1701,7 +1701,7 @@ fn truncate_4k_bytes(s: &str) -> &str {
     &s[..end]
 }
 
-fn build_topic_stream_item_yaml(
+pub(super) fn build_topic_stream_item_yaml(
     topic: &gdisc::DiscussionTopicFullRow,
     extra: &gw7::StreamTopicExtraRow,
     total_root_entries: i64,

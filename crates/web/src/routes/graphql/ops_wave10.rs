@@ -1,0 +1,1256 @@
+//! Wave 10 GraphQL operations owned by the graphql worker.
+//!
+//! 1. `CreateDiscussionTopic` (edit_v2 + educator widget dashboard variants)
+
+use std::sync::OnceLock;
+
+use canvas_core::yaml::{self, Value as YVal};
+use canvas_db::dashboard_rows as ddb;
+use canvas_db::graphql_discussions as gdisc;
+use canvas_db::graphql_wave7 as gw7;
+use canvas_db::graphql_wave10 as gw10;
+use canvas_flags::Target;
+use canvas_policy::Policy;
+use canvas_policy::coursework_facts::{
+    self, CourseworkScope, DiscussionTopic as PolicyTopic, TopicContext,
+};
+use canvas_policy::enrollment_facts::{GroupScope, load_groups};
+use canvas_policy::ids::{AccountId, CourseId, UserId};
+use chrono::{NaiveDateTime, Timelike};
+use serde_json::{Map, Value, json};
+
+use crate::api::Fallback;
+use crate::policy_flags::PolicyFlags;
+
+use super::doc::doc_hash;
+use super::helpers::{data_response, encode_relay_id, opt_iso8601_utc};
+use super::ops_wave7::{build_topic_stream_item_yaml, parse_id_var, safe_entry_html};
+use super::{GqlRequest, Outcome, flag_env};
+
+const DOC_CREATE_TOPIC_PLAIN: &str = r#"
+mutation CreateDiscussionTopic($contextId: ID!, $contextType: DiscussionTopicContextType!, $title: String, $message: String, $published: Boolean, $requireInitialPost: Boolean, $anonymousState: DiscussionTopicAnonymousStateType, $delayedPostAt: DateTime, $lockAt: DateTime, $isAnonymousAuthor: Boolean, $allowRating: Boolean, $onlyGradersCanRate: Boolean, $onlyVisibleToOverrides: Boolean, $todoDate: DateTime, $podcastEnabled: Boolean, $podcastHasStudentPosts: Boolean, $locked: Boolean, $expanded: Boolean, $expandedLocked: Boolean, $sortOrder: DiscussionSortOrderType, $sortOrderLocked: Boolean, $discussionType: DiscussionTopicDiscussionType, $isAnnouncement: Boolean, $specificSections: String, $groupCategoryId: ID, $assignment: AssignmentCreate, $checkpoints: [DiscussionCheckpoints!], $fileId: ID, $ungradedDiscussionOverrides: [AssignmentOverrideCreateOrUpdate!]) {
+  createDiscussionTopic(
+    input: {contextId: $contextId, contextType: $contextType, title: $title, message: $message, published: $published, requireInitialPost: $requireInitialPost, anonymousState: $anonymousState, delayedPostAt: $delayedPostAt, lockAt: $lockAt, discussionType: $discussionType, isAnonymousAuthor: $isAnonymousAuthor, allowRating: $allowRating, onlyGradersCanRate: $onlyGradersCanRate, onlyVisibleToOverrides: $onlyVisibleToOverrides, todoDate: $todoDate, podcastEnabled: $podcastEnabled, podcastHasStudentPosts: $podcastHasStudentPosts, locked: $locked, expanded: $expanded, expandedLocked: $expandedLocked, sortOrder: $sortOrder, sortOrderLocked: $sortOrderLocked, isAnnouncement: $isAnnouncement, specificSections: $specificSections, groupCategoryId: $groupCategoryId, assignment: $assignment, checkpoints: $checkpoints, fileId: $fileId, ungradedDiscussionOverrides: $ungradedDiscussionOverrides}
+  ) {
+    discussionTopic {
+      _id
+      contextType
+      title
+      message
+      published
+      requireInitialPost
+      anonymousState
+      delayedPostAt
+      lockAt
+      discussionType
+      isAnonymousAuthor
+      allowRating
+      onlyGradersCanRate
+      onlyVisibleToOverrides
+      todoDate
+      podcastEnabled
+      podcastHasStudentPosts
+      isAnnouncement
+      replyToEntryRequiredCount
+      expanded
+      expandedLocked
+      sortOrder
+      sortOrderLocked
+      assignment {
+        _id
+        name
+        pointsPossible
+        gradingType
+        importantDates
+        assignmentGroupId
+        canDuplicate
+        canUnpublish
+        courseId
+        description
+        dueAt
+        groupCategoryId
+        id
+        published
+        restrictQuantitativeData
+        sisId
+        state
+        suppressAssignment
+        peerReviews {
+          automaticReviews
+          count
+          dueAt
+          enabled
+        }
+        checkpoints {
+          dueAt
+          name
+          onlyVisibleToOverrides
+          pointsPossible
+          tag
+        }
+        gradingStandard {
+          _id
+        }
+      }
+      attachment {
+        ...EditV2Attachment
+      }
+    }
+    errors {
+      ...Error
+    }
+  }
+}
+
+fragment EditV2Attachment on File {
+  id
+  _id
+  displayName
+  url
+  usageRights {
+    ...EditV2UsageRights
+  }
+}
+
+fragment EditV2UsageRights on UsageRights {
+  id
+  legalCopyright
+  license
+  useJustification
+  _id
+}
+
+fragment Error on ValidationError {
+  attribute
+  message
+}
+"#;
+
+const DOC_CREATE_TOPIC_APOLLO: &str = r#"
+mutation CreateDiscussionTopic($contextId: ID!, $contextType: DiscussionTopicContextType!, $title: String, $message: String, $published: Boolean, $requireInitialPost: Boolean, $anonymousState: DiscussionTopicAnonymousStateType, $delayedPostAt: DateTime, $lockAt: DateTime, $isAnonymousAuthor: Boolean, $allowRating: Boolean, $onlyGradersCanRate: Boolean, $onlyVisibleToOverrides: Boolean, $todoDate: DateTime, $podcastEnabled: Boolean, $podcastHasStudentPosts: Boolean, $locked: Boolean, $expanded: Boolean, $expandedLocked: Boolean, $sortOrder: DiscussionSortOrderType, $sortOrderLocked: Boolean, $discussionType: DiscussionTopicDiscussionType, $isAnnouncement: Boolean, $specificSections: String, $groupCategoryId: ID, $assignment: AssignmentCreate, $checkpoints: [DiscussionCheckpoints!], $fileId: ID, $ungradedDiscussionOverrides: [AssignmentOverrideCreateOrUpdate!]) {
+  createDiscussionTopic(
+    input: {contextId: $contextId, contextType: $contextType, title: $title, message: $message, published: $published, requireInitialPost: $requireInitialPost, anonymousState: $anonymousState, delayedPostAt: $delayedPostAt, lockAt: $lockAt, discussionType: $discussionType, isAnonymousAuthor: $isAnonymousAuthor, allowRating: $allowRating, onlyGradersCanRate: $onlyGradersCanRate, onlyVisibleToOverrides: $onlyVisibleToOverrides, todoDate: $todoDate, podcastEnabled: $podcastEnabled, podcastHasStudentPosts: $podcastHasStudentPosts, locked: $locked, expanded: $expanded, expandedLocked: $expandedLocked, sortOrder: $sortOrder, sortOrderLocked: $sortOrderLocked, isAnnouncement: $isAnnouncement, specificSections: $specificSections, groupCategoryId: $groupCategoryId, assignment: $assignment, checkpoints: $checkpoints, fileId: $fileId, ungradedDiscussionOverrides: $ungradedDiscussionOverrides}
+  ) {
+    discussionTopic {
+      _id
+      contextType
+      title
+      message
+      published
+      requireInitialPost
+      anonymousState
+      delayedPostAt
+      lockAt
+      discussionType
+      isAnonymousAuthor
+      allowRating
+      onlyGradersCanRate
+      onlyVisibleToOverrides
+      todoDate
+      podcastEnabled
+      podcastHasStudentPosts
+      isAnnouncement
+      replyToEntryRequiredCount
+      expanded
+      expandedLocked
+      sortOrder
+      sortOrderLocked
+      assignment {
+        _id
+        name
+        pointsPossible
+        gradingType
+        importantDates
+        assignmentGroupId
+        canDuplicate
+        canUnpublish
+        courseId
+        description
+        dueAt
+        groupCategoryId
+        id
+        published
+        restrictQuantitativeData
+        sisId
+        state
+        suppressAssignment
+        peerReviews {
+          automaticReviews
+          count
+          dueAt
+          enabled
+          __typename
+        }
+        checkpoints {
+          dueAt
+          name
+          onlyVisibleToOverrides
+          pointsPossible
+          tag
+          __typename
+        }
+        gradingStandard {
+          _id
+          __typename
+        }
+        __typename
+      }
+      attachment {
+        ...EditV2Attachment
+        __typename
+      }
+      __typename
+    }
+    errors {
+      ...Error
+      __typename
+    }
+    __typename
+  }
+}
+
+fragment EditV2Attachment on File {
+  id
+  _id
+  displayName
+  url
+  usageRights {
+    ...EditV2UsageRights
+    __typename
+  }
+  __typename
+}
+
+fragment EditV2UsageRights on UsageRights {
+  id
+  legalCopyright
+  license
+  useJustification
+  _id
+  __typename
+}
+
+fragment Error on ValidationError {
+  attribute
+  message
+  __typename
+}
+"#;
+
+const DOC_CREATE_TOPIC_WIDGET_PLAIN: &str = r#"
+mutation CreateDiscussionTopic($input: CreateDiscussionTopicInput!) {
+  createDiscussionTopic(input: $input) {
+    discussionTopic {
+      _id
+      title
+    }
+    errors {
+      attribute
+      message
+    }
+  }
+}
+"#;
+
+const DOC_CREATE_TOPIC_WIDGET_APOLLO: &str = r#"
+mutation CreateDiscussionTopic($input: CreateDiscussionTopicInput!) {
+  createDiscussionTopic(input: $input) {
+    discussionTopic {
+      _id
+      title
+      __typename
+    }
+    errors {
+      attribute
+      message
+      __typename
+    }
+    __typename
+  }
+}
+"#;
+
+struct Hashes {
+    create_topic_plain: String,
+    create_topic_apollo: String,
+    create_topic_widget_plain: String,
+    create_topic_widget_apollo: String,
+}
+
+fn hashes() -> &'static Hashes {
+    static H: OnceLock<Hashes> = OnceLock::new();
+    H.get_or_init(|| Hashes {
+        create_topic_plain: doc_hash(DOC_CREATE_TOPIC_PLAIN),
+        create_topic_apollo: doc_hash(DOC_CREATE_TOPIC_APOLLO),
+        create_topic_widget_plain: doc_hash(DOC_CREATE_TOPIC_WIDGET_PLAIN),
+        create_topic_widget_apollo: doc_hash(DOC_CREATE_TOPIC_WIDGET_APOLLO),
+    })
+}
+
+pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
+    let h = hashes();
+    let dh = req.doc_hash.as_str();
+    match req.op_name.as_str() {
+        "CreateDiscussionTopic" => {
+            if dh == h.create_topic_plain {
+                Some(create_discussion_topic(req, false, false).await)
+            } else if dh == h.create_topic_apollo {
+                Some(create_discussion_topic(req, true, false).await)
+            } else if dh == h.create_topic_widget_plain {
+                Some(create_discussion_topic(req, false, true).await)
+            } else if dh == h.create_topic_widget_apollo {
+                Some(create_discussion_topic(req, true, true).await)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn db_err<E>(_: E) -> Fallback {
+    Fallback("graphql: db error")
+}
+
+fn typename(map: &mut Map<String, Value>, include: bool, name: &str) {
+    if include {
+        map.insert("__typename".into(), Value::String(name.into()));
+    }
+}
+
+fn opt_bool_map(vars: &Map<String, Value>, key: &str) -> Result<Option<bool>, Fallback> {
+    match vars.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(Fallback("graphql: CreateDiscussionTopic non-boolean var")),
+    }
+}
+
+fn opt_str_map<'a>(vars: &'a Map<String, Value>, key: &str) -> Result<Option<&'a str>, Fallback> {
+    match vars.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(Fallback("graphql: CreateDiscussionTopic non-string var")),
+    }
+}
+
+fn opt_dt_map(
+    vars: &Map<String, Value>,
+    key: &str,
+) -> Result<Option<NaiveDateTime>, Fallback> {
+    match vars.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            chrono::DateTime::parse_from_rfc3339(trimmed)
+                .map(|dt| Some(dt.naive_utc()))
+                .map_err(|_| Fallback("graphql: CreateDiscussionTopic non-rfc3339 date"))
+        }
+        Some(_) => Err(Fallback("graphql: CreateDiscussionTopic invalid date var")),
+    }
+}
+
+fn is_utc_tz(tz: Option<&str>) -> bool {
+    match tz {
+        None => true,
+        Some(s) => {
+            let t = s.trim();
+            t.is_empty()
+                || t.eq_ignore_ascii_case("utc")
+                || t.eq_ignore_ascii_case("etc/utc")
+                || t == "GMT"
+        }
+    }
+}
+
+fn create_topic_validation_error(req: &GqlRequest, apollo: bool, msg: &str) -> Outcome {
+    let mut err = Map::new();
+    err.insert("attribute".into(), Value::String("message".into()));
+    err.insert("message".into(), Value::String(msg.into()));
+    typename(&mut err, apollo, "ValidationError");
+    let mut payload = Map::new();
+    payload.insert("discussionTopic".into(), Value::Null);
+    payload.insert("errors".into(), Value::Array(vec![Value::Object(err)]));
+    typename(&mut payload, apollo, "CreateDiscussionTopicPayload");
+    let mut data = Map::new();
+    data.insert("createDiscussionTopic".into(), Value::Object(payload));
+    Ok(req.call.json(data_response(data)))
+}
+
+async fn update_user_ann_lock_pref(
+    req: &GqlRequest,
+    unlocked: bool,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    let pool = req.call.ctx.app.db.default_pool();
+    let row = ddb::user_prefs(pool, req.user_id)
+        .await
+        .map_err(db_err)?
+        .ok_or(Fallback("graphql: CreateDiscussionTopic user not found"))?;
+    let mut pairs: Vec<(YVal, YVal)> = match row.preferences.as_deref() {
+        Some(s) if !s.trim().is_empty() => match yaml::decode(s) {
+            Ok(YVal::Hash(h)) => h,
+            _ => return Err(Fallback("graphql: CreateDiscussionTopic prefs yaml")),
+        },
+        _ => Vec::new(),
+    };
+    let key = "create_announcements_unlocked";
+    if pairs.iter().any(|(k, _)| matches!(k, YVal::Str(s) if s == key)) {
+        return Err(Fallback("graphql: CreateDiscussionTopic string pref key"));
+    }
+    let new_val = YVal::Bool(unlocked);
+    match pairs
+        .iter()
+        .position(|(k, _)| matches!(k, YVal::Symbol(s) if s == key))
+    {
+        Some(i) => pairs[i].1 = new_val,
+        None => pairs.push((YVal::Symbol(key.into()), new_val)),
+    }
+    let dumped = yaml::encode(&YVal::Hash(pairs));
+    ddb::update_user_preferences(pool, req.user_id, &dumped, now)
+        .await
+        .map_err(db_err)?;
+    Ok(())
+}
+
+async fn enqueue_delayed_post_job(
+    pool: &canvas_db::PgPool,
+    topic_id: i64,
+    run_at: NaiveDateTime,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    let default_shard_id = canvas_db::default_shard_id(pool).await.map_err(db_err)?;
+    let job = canvas_jobs::ruby::RubyJob::PerformableMethod(
+        canvas_jobs::ruby::PerformableMethod::on_record(
+            "DiscussionTopic",
+            topic_id,
+            "update_based_on_date",
+        )
+        .kwargs(vec![(
+            "for_blueprint".into(),
+            canvas_jobs::ruby::RubyValue::Nil,
+        )]),
+    );
+    let opts = canvas_jobs::ruby::RubyOptions {
+        run_at: Some(run_at),
+        shard_id: canvas_jobs::ruby::shard_id_from_default(default_shard_id),
+        ..canvas_jobs::ruby::RubyOptions::default()
+    };
+    let mut conn = pool.acquire().await.map_err(db_err)?;
+    canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
+        .await
+        .map_err(|_| Fallback("graphql: CreateDiscussionTopic delayed_post job"))?;
+    Ok(())
+}
+
+async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -> Outcome {
+    let vars: &Map<String, Value> = if widget {
+        match req.variables.get("input") {
+            Some(Value::Object(m)) => m,
+            _ => return Err(Fallback("graphql: CreateDiscussionTopic missing input")),
+        }
+    } else {
+        &req.variables
+    };
+
+    // Unsupported complex features fall back cleanly before any write.
+    if vars.get("assignment").is_some_and(|v| !v.is_null()) {
+        return Err(Fallback("graphql: CreateDiscussionTopic assignment"));
+    }
+    if match vars.get("checkpoints") {
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(v) if !v.is_null() => true,
+        _ => false,
+    } {
+        return Err(Fallback("graphql: CreateDiscussionTopic checkpoints"));
+    }
+    if match vars.get("groupCategoryId") {
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(v) if !v.is_null() => true,
+        _ => false,
+    } {
+        return Err(Fallback("graphql: CreateDiscussionTopic groupCategoryId"));
+    }
+    if match vars.get("ungradedDiscussionOverrides") {
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(v) if !v.is_null() => true,
+        _ => false,
+    } {
+        return Err(Fallback("graphql: CreateDiscussionTopic overrides"));
+    }
+
+    let Some(context_id) = parse_id_var(
+        vars.get("contextId"),
+        "Context",
+        "graphql: CreateDiscussionTopic invalid contextId",
+    )? else {
+        return Err(Fallback("graphql: CreateDiscussionTopic missing contextId"));
+    };
+    let Some(context_type) = opt_str_map(vars, "contextType")? else {
+        return Err(Fallback("graphql: CreateDiscussionTopic missing contextType"));
+    };
+    if !matches!(context_type, "Course" | "Group") {
+        return Err(Fallback("graphql: CreateDiscussionTopic invalid contextType"));
+    }
+
+    let is_announcement = opt_bool_map(vars, "isAnnouncement")?.unwrap_or(false);
+    let published = opt_bool_map(vars, "published")?.unwrap_or(false);
+    let require_initial_post = opt_bool_map(vars, "requireInitialPost")?.unwrap_or(false);
+    let allow_rating = opt_bool_map(vars, "allowRating")?.unwrap_or(false);
+    let only_graders_can_rate = opt_bool_map(vars, "onlyGradersCanRate")?.unwrap_or(false);
+    let only_visible_to_overrides = opt_bool_map(vars, "onlyVisibleToOverrides")?.unwrap_or(false);
+    let podcast_enabled = opt_bool_map(vars, "podcastEnabled")?.unwrap_or(false);
+    let podcast_has_student_posts = opt_bool_map(vars, "podcastHasStudentPosts")?.unwrap_or(false);
+    let input_locked = opt_bool_map(vars, "locked")?;
+    let has_expanded = vars.contains_key("expanded");
+    let has_expanded_locked = vars.contains_key("expandedLocked");
+    let expanded = opt_bool_map(vars, "expanded")?.unwrap_or(false);
+    let expanded_locked = opt_bool_map(vars, "expandedLocked")?.unwrap_or(false);
+    let sort_order_locked = opt_bool_map(vars, "sortOrderLocked")?.unwrap_or(false);
+    let is_anonymous_author_in = opt_bool_map(vars, "isAnonymousAuthor")?.unwrap_or(false);
+
+    let raw_anon = opt_str_map(vars, "anonymousState")?;
+    let anonymous_state: Option<&str> = match raw_anon {
+        Some(s @ ("partial_anonymity" | "full_anonymity")) => Some(s),
+        _ => None,
+    };
+
+    let discussion_type = match opt_str_map(vars, "discussionType")? {
+        None => "threaded",
+        Some(s @ ("not_threaded" | "threaded" | "flat" | "side_comment")) => s,
+        Some(_) => return Err(Fallback("graphql: CreateDiscussionTopic discussionType")),
+    };
+    let sort_order = match opt_str_map(vars, "sortOrder")? {
+        Some(s @ ("asc" | "desc" | "inherit")) => s,
+        _ => "desc",
+    };
+
+    let delayed_post_at = opt_dt_map(vars, "delayedPostAt")?;
+    let lock_at = opt_dt_map(vars, "lockAt")?;
+    let todo_date = opt_dt_map(vars, "todoDate")?;
+    if lock_at.is_some_and(|dt| dt.hour() == 0 && dt.minute() == 0 && dt.second() == 0) {
+        return Err(Fallback("graphql: CreateDiscussionTopic fancy_midnight lock_at"));
+    }
+
+    let file_id = parse_id_var(
+        vars.get("fileId"),
+        "Attachment",
+        "graphql: CreateDiscussionTopic invalid fileId",
+    )?;
+    let raw_title = opt_str_map(vars, "title")?;
+    if raw_title.is_some_and(|t| t.chars().count() > 255) {
+        return Err(Fallback("graphql: CreateDiscussionTopic title too long"));
+    }
+    let stored_title = match raw_title {
+        Some(t) if !t.trim().is_empty() => t,
+        _ => "No Title",
+    };
+    let raw_message = opt_str_map(vars, "message")?;
+    let specific_sections = opt_str_map(vars, "specificSections")?;
+
+    let pool = req.call.ctx.app.db.default_pool();
+    let (course_meta, group_ctx, root_account_id) = if context_type == "Course" {
+        let Some(c) = gdisc::find_course_meta(pool, context_id)
+            .await
+            .map_err(db_err)?
+        else {
+            return Err(Fallback("graphql: CreateDiscussionTopic course not found"));
+        };
+        let raid = c.root_account_id;
+        (Some(c), None, raid)
+    } else {
+        let Some(g) = gdisc::find_group_context(pool, context_id)
+            .await
+            .map_err(db_err)?
+        else {
+            return Err(Fallback("graphql: CreateDiscussionTopic group not found"));
+        };
+        let parent_c = if g.context_type == "Course" {
+            gdisc::find_course_meta(pool, g.context_id)
+                .await
+                .map_err(db_err)?
+        } else {
+            None
+        };
+        let raid = g.root_account_id;
+        (parent_c, Some(g), raid)
+    };
+
+    // UTC timezone check (for lock_at / delayed_post_at / todo_date consistency).
+    let user_tz = canvas_db::graphql_rows::user_time_zone(pool, req.user_id)
+        .await
+        .map_err(db_err)?;
+    let acct_tz = gdisc::root_account_default_time_zone(pool, root_account_id)
+        .await
+        .map_err(db_err)?;
+    if !is_utc_tz(user_tz.as_deref())
+        || !is_utc_tz(acct_tz.as_deref())
+        || !is_utc_tz(course_meta.as_ref().and_then(|c| c.time_zone.as_deref()))
+    {
+        return Err(Fallback("graphql: CreateDiscussionTopic non-utc timezone"));
+    }
+
+    // Load policy facts.
+    let scope = GroupScope {
+        users: vec![UserId(req.user_id)],
+        courses: course_meta.iter().map(|c| CourseId(c.id)).collect(),
+        groups: group_ctx.iter().map(|g| g.id).collect(),
+        accounts: vec![AccountId(root_account_id)],
+        ..Default::default()
+    };
+    let mut facts = load_groups(pool, &scope)
+        .await
+        .map_err(|_| Fallback("graphql: policy load error"))?;
+    coursework_facts::load(pool, &mut facts, &CourseworkScope::default())
+        .await
+        .map_err(|_| Fallback("graphql: coursework policy load error"))?;
+
+    let env = flag_env(&req.call).await?;
+    let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
+    let now = req.call.ctx.clock.now_naive();
+
+    let initial_ws = if published || is_announcement {
+        "active"
+    } else {
+        "unpublished"
+    };
+    let topic_ctx = if context_type == "Course" {
+        TopicContext::Course(CourseId(context_id))
+    } else {
+        TopicContext::Group(context_id)
+    };
+
+    let (
+        can_manage_ctx,
+        can_manage_content_add,
+        allow_student_anon,
+        lock_all_announcements,
+        can_create,
+        can_attach,
+        can_read_as_admin,
+        course_files_admin,
+        group_files_admin,
+        disable_uuid_verifier,
+        has_read_roster,
+        has_roster_admin,
+    ) = flags
+        .settle(&env, |f| {
+            let p = Policy::new(&facts, f, now);
+            let uid = Some(UserId(req.user_id));
+            let draft = PolicyTopic {
+                id: 0,
+                context: topic_ctx,
+                is_announcement,
+                user_id: uid,
+                workflow_state: initial_ws.to_string(),
+                delayed_post_at,
+                unlock_at: delayed_post_at,
+                lock_at,
+                locked: input_locked.unwrap_or(false),
+                could_be_locked: false,
+                assignment_id: None,
+                root_topic_id: None,
+                group_category_id: None,
+                allow_rating,
+                only_graders_can_rate,
+                is_section_specific: false,
+                only_visible_to_overrides,
+            };
+            let (cm, cmca, asa, laa, hrr, hra) = match topic_ctx {
+                TopicContext::Course(cid) => {
+                    let cf = &facts.courses[&cid];
+                    (
+                        p.grants(cf, uid, "manage"),
+                        p.grants(cf, uid, "manage_course_content_add"),
+                        cf.settings.truthy("allow_student_anonymous_discussion_topics"),
+                        cf.settings.truthy("lock_all_announcements"),
+                        p.grants(cf, uid, "read_roster"),
+                        p.grants(cf, uid, "read_as_admin")
+                            || p.grants(cf, uid, "view_all_grades")
+                            || p.grants(cf, uid, "manage_grades")
+                            || p.grants(cf, uid, "manage_students")
+                            || p.grants(cf, uid, "allow_course_admin_actions"),
+                    )
+                }
+                TopicContext::Group(gid) => {
+                    let gf = facts.group_facts.groups.get(&gid);
+                    (
+                        gf.is_some_and(|g| p.grants(g, uid, "manage")),
+                        gf.is_some_and(|g| p.grants(g, uid, "manage_course_content_add")),
+                        false,
+                        false,
+                        false,
+                        false,
+                    )
+                }
+                TopicContext::Other => (false, false, false, false, false, false),
+            };
+            let c_fadmin = course_meta.as_ref().is_some_and(|c| {
+                let cf = &facts.courses[&CourseId(c.id)];
+                p.grants(cf, uid, "read_as_admin") || p.grants(cf, uid, "manage_files_add")
+            });
+            let g_fadmin = group_ctx.as_ref().is_some_and(|g| {
+                facts.group_facts.groups.get(&g.id).is_some_and(|gf| {
+                    p.grants(gf, uid, "read_as_admin") || p.grants(gf, uid, "manage_files_add")
+                })
+            });
+            let domain_aid = AccountId(req.call.ctx.domain_root_account.id);
+            let dis_ver = p.feature_enabled(domain_aid, "disable_adding_uuid_verifier_in_api");
+            (
+                cm,
+                cmca,
+                asa,
+                laa,
+                p.grants(&draft, uid, "create"),
+                p.grants(&draft, uid, "attach"),
+                p.grants(&draft, uid, "read_as_admin"),
+                c_fadmin,
+                g_fadmin,
+                dis_ver,
+                hrr,
+                hra,
+            )
+        })
+        .await
+        .map_err(|_| Fallback("graphql: policy eval error"))?;
+
+    // Check site_admin a11y_checker_additional_resources flag (rare, triggers scan job).
+    if let Some(sa_id) = env.site_admin_id {
+        let sa_target = Target::account(&env, sa_id)
+            .await
+            .map_err(|_| Fallback("graphql: flag eval error"))?;
+        if env
+            .feature_enabled(&sa_target, "a11y_checker_additional_resources")
+            .await
+            .unwrap_or(false)
+        {
+            return Err(Fallback("graphql: CreateDiscussionTopic a11y scan"));
+        }
+    }
+
+    // 1. Pre-authorization validations (exact order from CreateDiscussionTopic#resolve).
+    if anonymous_state.is_some()
+        && context_type == "Course"
+        && !allow_student_anon
+        && !can_manage_ctx
+    {
+        return create_topic_validation_error(
+            req,
+            apollo,
+            "You are not able to create an anonymous discussion",
+        );
+    }
+    if anonymous_state.is_some() && context_type == "Group" {
+        return create_topic_validation_error(
+            req,
+            apollo,
+            "You are not able to create a group anonymous discussion",
+        );
+    }
+    if todo_date.is_some() && !can_manage_content_add {
+        return create_topic_validation_error(
+            req,
+            apollo,
+            "You do not have permission to add this topic to the student to-do list.",
+        );
+    }
+
+    // 2. Authorization check (`verify_authorized_action!(discussion_topic, :create)`).
+    if !can_create {
+        return Err(Fallback("graphql: CreateDiscussionTopic not found"));
+    }
+
+    // 3. Announcement specific_sections handling.
+    let (is_section_specific, section_ids): (bool, Vec<i64>) = if is_announcement {
+        if let Some(spec) = specific_sections.filter(|s| !s.is_empty() && *s != "all") {
+            if context_type != "Course" {
+                return Err(Fallback(
+                    "graphql: CreateDiscussionTopic group specific_sections",
+                ));
+            }
+            let mut sids = Vec::new();
+            for part in spec.split(',') {
+                let p = part.trim();
+                if p.is_empty() {
+                    continue;
+                }
+                let Ok(id) = p.parse::<i64>() else {
+                    return Err(Fallback("graphql: CreateDiscussionTopic bad section id"));
+                };
+                sids.push(id);
+            }
+            sids.sort_unstable();
+            sids.dedup();
+            if sids.is_empty() {
+                return Err(Fallback("graphql: CreateDiscussionTopic empty sections"));
+            }
+            let found = gw10::existing_course_section_ids(pool, &sids)
+                .await
+                .map_err(db_err)?;
+            if found.len() != sids.len() {
+                return Err(Fallback("graphql: CreateDiscussionTopic section not found"));
+            }
+            // verify_specific_section_visibilities
+            let active_sids = gw10::active_course_section_ids_in(pool, context_id, &sids)
+                .await
+                .map_err(db_err)?;
+            let user_enrs = gw10::user_course_enrollment_sections(pool, context_id, req.user_id)
+                .await
+                .map_err(db_err)?;
+            if user_enrs.iter().any(|(_, _, _, is_temp)| *is_temp) {
+                return Err(Fallback("graphql: CreateDiscussionTopic temp enrollment"));
+            }
+            let limited_to_sec = !user_enrs.is_empty()
+                && user_enrs.iter().all(|(_, lim, _, _)| *lim);
+            let all_student_obs = !user_enrs.is_empty()
+                && user_enrs.iter().all(|(_, _, ty, _)| {
+                    matches!(
+                        ty.as_str(),
+                        "StudentEnrollment" | "StudentViewEnrollment" | "ObserverEnrollment"
+                    )
+                });
+            let restricted = !(has_read_roster || has_roster_admin);
+            let invalid: Vec<i64> = if restricted || limited_to_sec || all_student_obs {
+                let vis: Vec<i64> = user_enrs.iter().map(|(sid, _, _, _)| *sid).collect();
+                active_sids
+                    .into_iter()
+                    .filter(|sid| !vis.contains(sid))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if !invalid.is_empty() {
+                let joined = invalid
+                    .iter()
+                    .map(i64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return create_topic_validation_error(
+                    req,
+                    apollo,
+                    &format!(
+                        "You do not have permissions to modify discussion for section(s) {joined}"
+                    ),
+                );
+            }
+            (true, sids)
+        } else {
+            (false, Vec::new())
+        }
+    } else {
+        (false, Vec::new())
+    };
+
+    // 4. Expanded lock validation (`create_discussion_topic.rb:124-126`).
+    if has_expanded && has_expanded_locked && !expanded && expanded_locked {
+        return create_topic_validation_error(
+            req,
+            apollo,
+            "Cannot set default thread state locked, when threads are collapsed",
+        );
+    }
+    if expanded_locked && !expanded {
+        return Err(Fallback("graphql: CreateDiscussionTopic collapsed locked"));
+    }
+
+    // 5. Message presence + safe HTML check.
+    let req_host = req
+        .call
+        .origin
+        .split("://")
+        .nth(1)
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("");
+    let stored_message: Option<&str> = match raw_message {
+        Some(m) if !m.trim().is_empty() => {
+            if !safe_entry_html(m, req_host) {
+                return Err(Fallback("graphql: CreateDiscussionTopic html sanitize"));
+            }
+            Some(m)
+        }
+        _ => None,
+    };
+    if is_announcement && stored_message.is_none() {
+        return Err(Fallback("graphql: CreateDiscussionTopic blank announcement"));
+    }
+
+    // 6. Attachment ownership + attach permission check.
+    if let Some(fid) = file_id {
+        let Some(owner_id) = gw7::find_attachment_owner(pool, fid).await.map_err(db_err)? else {
+            return Err(Fallback("graphql: CreateDiscussionTopic attachment not found"));
+        };
+        if owner_id != Some(req.user_id) {
+            return Err(Fallback(
+                "graphql: CreateDiscussionTopic attachment wrong owner",
+            ));
+        }
+        if !can_attach {
+            return create_topic_validation_error(req, apollo, "Insufficient attach permissions");
+        }
+    }
+
+    // 7. Compute final workflow_state and locked.
+    let should_not_post_yet = delayed_post_at.is_some_and(|d| d > now);
+    let should_lock_yet = lock_at.is_some_and(|d| d < now);
+    let final_ws = if should_not_post_yet && initial_ws == "active" {
+        "post_delayed"
+    } else {
+        initial_ws
+    };
+    let mut final_locked = input_locked.unwrap_or(false);
+    if is_announcement && !final_locked && context_type == "Course" && lock_all_announcements {
+        final_locked = true;
+    }
+
+    // If non-admin creates a delayed/locked topic, message field may render lock_explanation -> fallback.
+    if !can_read_as_admin && (should_not_post_yet || should_lock_yet) {
+        return Err(Fallback("graphql: CreateDiscussionTopic non-admin locked msg"));
+    }
+
+    // 8. Broadcast & observer-alert side-effect guards BEFORE writing.
+    if gw7::has_any_notification(
+        pool,
+        &[
+            "New Discussion Topic",
+            "New Announcement",
+            "Announcement Created By You",
+        ],
+    )
+    .await
+    .map_err(db_err)?
+    {
+        return Err(Fallback("graphql: CreateDiscussionTopic broadcast notification"));
+    }
+    if is_announcement
+        && context_type == "Course"
+        && final_ws == "active"
+        && gw10::course_has_active_assigned_observers(pool, context_id)
+            .await
+            .map_err(db_err)?
+    {
+        return Err(Fallback("graphql: CreateDiscussionTopic observer alerts"));
+    }
+
+    // 9. Compute stream & announcement participant recipients BEFORE writing.
+    let effective_published = is_announcement || final_ws != "unpublished";
+    let should_send_to_stream = effective_published && !should_not_post_yet;
+    let mut stream_recips: Vec<i64> = Vec::new();
+    let mut ann_part_ids: Vec<i64> = Vec::new();
+    if should_send_to_stream {
+        if context_type == "Course" {
+            let c = course_meta.as_ref().unwrap();
+            if c.workflow_state != "available"
+                || c.conclude_at.is_some_and(|d| d < now)
+                || should_lock_yet
+            {
+                return Err(Fallback("graphql: CreateDiscussionTopic inactive course stream"));
+            }
+            let base = gw7::active_course_participant_ids(pool, c.id, now)
+                .await
+                .map_err(db_err)?;
+            let visible = if is_section_specific {
+                gw10::filter_users_with_section_visibility(pool, c.id, &section_ids, &base)
+                    .await
+                    .map_err(db_err)?
+            } else {
+                base
+            };
+            if is_announcement {
+                ann_part_ids = visible.clone();
+            }
+            stream_recips = visible;
+        } else {
+            let g = group_ctx.as_ref().unwrap();
+            if g.workflow_state != "available" || should_lock_yet {
+                return Err(Fallback("graphql: CreateDiscussionTopic inactive group stream"));
+            }
+            if let Some(c) = &course_meta {
+                if c.workflow_state != "available" || c.conclude_at.is_some_and(|d| d < now) {
+                    return Err(Fallback("graphql: CreateDiscussionTopic inactive course stream"));
+                }
+            }
+            stream_recips = gw7::active_group_participant_ids(
+                pool,
+                g.id,
+                course_meta.as_ref().map(|c| c.id),
+                now,
+            )
+            .await
+            .map_err(db_err)?;
+        }
+        if !stream_recips.contains(&req.user_id) {
+            stream_recips.push(req.user_id);
+        }
+        stream_recips.sort_unstable();
+        stream_recips.dedup();
+    }
+
+    // Check attachment serialization preconditions BEFORE writing.
+    let att_row = if let Some(fid) = file_id {
+        let atts = gdisc::attachments_by_ids(pool, &[fid])
+            .await
+            .map_err(db_err)?;
+        let Some(att) = atts.get(&fid).cloned() else {
+            return Err(Fallback("graphql: CreateDiscussionTopic att load"));
+        };
+        Some(att)
+    } else {
+        None
+    };
+
+    // 10. Perform DB writes.
+    if is_announcement {
+        update_user_ann_lock_pref(req, !input_locked.unwrap_or(false), now).await?;
+    }
+
+    let sync_attachment_locked =
+        (!is_announcement && final_ws == "unpublished") || should_not_post_yet || should_lock_yet;
+    let author_subscribed = !is_announcement; // author has no initial-post hold on own new topic
+
+    let topic_id = gw10::insert_gql_discussion_topic(
+        pool,
+        &gw10::CreateGqlTopicInput {
+            context_type,
+            context_id,
+            root_account_id,
+            user_id: req.user_id,
+            is_announcement,
+            title: stored_title,
+            message: stored_message,
+            workflow_state: final_ws,
+            discussion_type,
+            delayed_post_at,
+            lock_at,
+            todo_date: if is_announcement { None } else { todo_date },
+            attachment_id: file_id,
+            sync_attachment_locked,
+            podcast_enabled,
+            podcast_has_student_posts,
+            require_initial_post,
+            locked: final_locked,
+            allow_rating,
+            only_graders_can_rate,
+            only_visible_to_overrides,
+            sort_order,
+            sort_order_locked,
+            expanded,
+            expanded_locked,
+            anonymous_state: if is_announcement { None } else { anonymous_state },
+            is_anonymous_author: !is_announcement && is_anonymous_author_in,
+            is_section_specific,
+            section_ids: &section_ids,
+            author_subscribed,
+            announcement_participant_ids: &ann_part_ids,
+            now,
+        },
+    )
+    .await
+    .map_err(db_err)?;
+
+    if let Some(run_at) = delayed_post_at {
+        enqueue_delayed_post_job(pool, topic_id, run_at, now).await?;
+    }
+
+    if should_send_to_stream && !stream_recips.is_empty() {
+        if let Some(fresh_topic) = gdisc::find_topic(pool, topic_id).await.map_err(db_err)? {
+            if let Some(extra) = gw7::stream_topic_extra(pool, topic_id).await.map_err(db_err)? {
+                let ctx_short_name = match context_type {
+                    "Course" => course_meta
+                        .as_ref()
+                        .and_then(|c| c.name.as_deref())
+                        .unwrap_or(""),
+                    "Group" => group_ctx
+                        .as_ref()
+                        .and_then(|g| g.name.as_deref())
+                        .unwrap_or(""),
+                    _ => "",
+                };
+                let yaml = build_topic_stream_item_yaml(
+                    &fresh_topic,
+                    &extra,
+                    0,
+                    &[],
+                    ctx_short_name,
+                );
+                let read_states = gw7::topic_participant_read_states(pool, topic_id, &stream_recips)
+                    .await
+                    .map_err(db_err)?;
+                gw7::upsert_discussion_topic_stream_item(
+                    pool,
+                    topic_id,
+                    context_type,
+                    context_id,
+                    &yaml,
+                    &stream_recips,
+                    &read_states,
+                    now,
+                )
+                .await
+                .map_err(db_err)?;
+            }
+        }
+    }
+
+    // 11. Build GraphQL response.
+    let mut dt_obj = Map::new();
+    dt_obj.insert("_id".into(), Value::String(topic_id.to_string()));
+    if widget {
+        dt_obj.insert("title".into(), Value::String(stored_title.to_string()));
+        typename(&mut dt_obj, apollo, "Discussion");
+    } else {
+        dt_obj.insert("contextType".into(), Value::String(context_type.to_string()));
+        dt_obj.insert("title".into(), Value::String(stored_title.to_string()));
+        dt_obj.insert(
+            "message".into(),
+            stored_message.map_or(Value::Null, |m| Value::String(m.to_string())),
+        );
+        dt_obj.insert("published".into(), Value::Bool(effective_published));
+        dt_obj.insert("requireInitialPost".into(), Value::Bool(require_initial_post));
+        dt_obj.insert(
+            "anonymousState".into(),
+            if is_announcement {
+                Value::Null
+            } else {
+                anonymous_state.map_or(Value::Null, |s| Value::String(s.to_string()))
+            },
+        );
+        dt_obj.insert("delayedPostAt".into(), opt_iso8601_utc(delayed_post_at));
+        dt_obj.insert("lockAt".into(), opt_iso8601_utc(lock_at));
+        dt_obj.insert(
+            "discussionType".into(),
+            Value::String(discussion_type.to_string()),
+        );
+        dt_obj.insert(
+            "isAnonymousAuthor".into(),
+            Value::Bool(!is_announcement && is_anonymous_author_in),
+        );
+        dt_obj.insert("allowRating".into(), Value::Bool(allow_rating));
+        dt_obj.insert(
+            "onlyGradersCanRate".into(),
+            Value::Bool(only_graders_can_rate),
+        );
+        dt_obj.insert(
+            "onlyVisibleToOverrides".into(),
+            Value::Bool(only_visible_to_overrides),
+        );
+        dt_obj.insert(
+            "todoDate".into(),
+            opt_iso8601_utc(if is_announcement { None } else { todo_date }),
+        );
+        dt_obj.insert("podcastEnabled".into(), Value::Bool(podcast_enabled));
+        dt_obj.insert(
+            "podcastHasStudentPosts".into(),
+            Value::Bool(podcast_has_student_posts),
+        );
+        dt_obj.insert("isAnnouncement".into(), Value::Bool(is_announcement));
+        dt_obj.insert("replyToEntryRequiredCount".into(), json!(0));
+        dt_obj.insert("expanded".into(), Value::Bool(expanded));
+        dt_obj.insert("expandedLocked".into(), Value::Bool(expanded_locked));
+        dt_obj.insert("sortOrder".into(), Value::String(sort_order.to_string()));
+        dt_obj.insert("sortOrderLocked".into(), Value::Bool(sort_order_locked));
+        dt_obj.insert("assignment".into(), Value::Null);
+
+        let att_val = if let Some(att) = att_row {
+            let is_att_admin = match att.context_type.as_str() {
+                "Course" if course_meta.as_ref().is_some_and(|c| c.id == att.context_id) => {
+                    course_files_admin
+                }
+                "Group" if group_ctx.as_ref().is_some_and(|g| g.id == att.context_id) => {
+                    group_files_admin
+                }
+                "User" if att.context_id == req.user_id => true,
+                _ => false,
+            };
+            let blocked = !is_att_admin
+                && (sync_attachment_locked
+                    || att.locked
+                    || att.unlock_at.is_some_and(|u| u > now)
+                    || att.lock_at.is_some_and(|l| l < now));
+            let url = if blocked {
+                Value::Null
+            } else {
+                let mut params = vec![("download_frd", "1".to_string())];
+                if !disable_uuid_verifier {
+                    if let Some(uuid) = att.uuid.as_deref() {
+                        params.push(("verifier", uuid.to_string()));
+                    }
+                }
+                params.sort_by(|a, b| a.0.cmp(b.0));
+                let qs = params
+                    .into_iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join("&");
+                Value::String(format!("{}/files/{}/download?{qs}", req.call.origin, att.id))
+            };
+            let ur_val = if let Some(ur_id) = att.usage_rights_id {
+                let urs = gdisc::usage_rights_by_ids(pool, &[ur_id])
+                    .await
+                    .map_err(db_err)?;
+                match urs.get(&ur_id) {
+                    Some(ur) => {
+                        let mut urm = Map::new();
+                        urm.insert(
+                            "id".into(),
+                            Value::String(encode_relay_id("UsageRights", ur.id)),
+                        );
+                        urm.insert(
+                            "legalCopyright".into(),
+                            ur.legal_copyright
+                                .as_ref()
+                                .map_or(Value::Null, |s| Value::String(s.clone())),
+                        );
+                        urm.insert(
+                            "license".into(),
+                            ur.license
+                                .as_ref()
+                                .map_or(Value::Null, |s| Value::String(s.clone())),
+                        );
+                        urm.insert(
+                            "useJustification".into(),
+                            ur.use_justification
+                                .as_ref()
+                                .map_or(Value::Null, |s| Value::String(s.clone())),
+                        );
+                        urm.insert("_id".into(), Value::String(ur.id.to_string()));
+                        typename(&mut urm, apollo, "UsageRights");
+                        Value::Object(urm)
+                    }
+                    None => Value::Null,
+                }
+            } else {
+                Value::Null
+            };
+            let mut am = Map::new();
+            am.insert("id".into(), Value::String(encode_relay_id("File", att.id)));
+            am.insert("_id".into(), Value::String(att.id.to_string()));
+            am.insert(
+                "displayName".into(),
+                att.display_name
+                    .as_ref()
+                    .map_or(Value::Null, |s| Value::String(s.clone())),
+            );
+            am.insert("url".into(), url);
+            am.insert("usageRights".into(), ur_val);
+            typename(&mut am, apollo, "File");
+            Value::Object(am)
+        } else {
+            Value::Null
+        };
+        dt_obj.insert("attachment".into(), att_val);
+        typename(&mut dt_obj, apollo, "Discussion");
+    }
+
+    let mut payload = Map::new();
+    payload.insert("discussionTopic".into(), Value::Object(dt_obj));
+    payload.insert("errors".into(), Value::Null);
+    typename(&mut payload, apollo, "CreateDiscussionTopicPayload");
+    let mut data = Map::new();
+    data.insert("createDiscussionTopic".into(), Value::Object(payload));
+    Ok(req.call.json(data_response(data)))
+}
