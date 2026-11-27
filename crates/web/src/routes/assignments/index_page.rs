@@ -98,9 +98,8 @@ async fn assignments_index_inner(req: Req, raw_course: String) -> Result<Respons
         )
         .await?;
     }
-    if store::course_has_grading_periods(pool, course_id, index_meta.enrollment_term_id).await? {
-        return Err(Fallback("assignments#index course has grading periods"));
-    }
+    let (gp_group, gp_rows) =
+        canvas_db::gradebook_rows::course_grading_periods(pool, course_id, index_meta.enrollment_term_id.unwrap_or(0)).await?;
 
     let account_chain = penv::account_chain_settings(pool, course_env.account_id).await?;
     let account_ids: Vec<i64> = account_chain.iter().map(|a| a.id).collect();
@@ -279,7 +278,7 @@ async fn assignments_index_inner(req: Req, raw_course: String) -> Result<Respons
     );
     env.insert("POST_TO_SIS".into(), json!(post_to_sis));
     env.insert("PERMISSIONS".into(), Value::Object(permissions));
-    env.insert("HAS_GRADING_PERIODS".into(), json!(false));
+    env.insert("HAS_GRADING_PERIODS".into(), json!(!gp_rows.is_empty()));
     env.insert("VALID_DATE_RANGE".into(), date_range);
     env.insert("assignment_menu_tools".into(), Value::Array(assignment_menu_tools));
     env.insert("assignment_index_menu_tools".into(), Value::Array(assignment_index_menu_tools));
@@ -310,6 +309,21 @@ async fn assignments_index_inner(req: Req, raw_course: String) -> Result<Respons
         },
     )
     .await?;
+    // `GradingPeriod.json_for(@context, @current_user)`
+    if !gp_rows.is_empty() {
+        let now = req.ctx.clock.now_naive();
+        let (periods, _) = crate::routes::gradebook::build_grading_periods_json(
+            pool,
+            &fenv,
+            &shell,
+            &ctx,
+            gp_group.as_ref(),
+            &gp_rows,
+            now,
+        )
+        .await?;
+        env.insert("active_grading_periods".into(), Value::Array(periods));
+    }
 
     insert_tutorial_js_env(&mut env, pool, &fenv, &shell, true, ctx.can("manage")).await?;
 
@@ -428,13 +442,10 @@ async fn assignments_index_inner(req: Req, raw_course: String) -> Result<Respons
             env,
             body_classes: vec!["with_item_groups"],
             keyboard_navigation: Some("true".into()),
-            crumbs: vec![Crumb::link(
-                "Assignments",
-                format!("{}/courses/{course_id}/assignments", shell.base_url),
-            )],
+            crumbs: vec![Crumb::link("Assignments", format!("/courses/{course_id}/assignments"))],
             active_tab: Some("assignments"),
             context_in_env: true,
-            content: "<div id=\"hidden\"></div>\n".into(),
+            content: "\n<div id=\"hidden\"></div>\n".into(),
             prefetches,
             padless: true,
             student_view_button,
