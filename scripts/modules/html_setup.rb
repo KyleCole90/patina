@@ -48,6 +48,16 @@ pm3 = plain.context_modules.create!(name: "P Draft Secret", position: 3, workflo
 pm3.add_item(type: "external_url", title: "Draft Secret Link", url: "https://example.org/ds").publish!
 pm4 = plain.context_modules.create!(name: "P Later", position: 4, workflow_state: "active", unlock_at: 2.days.from_now.change(usec: 0))
 pm4.add_item(type: "external_url", title: "Later Secret", url: "https://example.org/ls").publish!
+# A V2 student-view course (modules_page_rewrite_student_view enabled).
+v2 = Course.create!(name: "V2 Student Course", account: course.root_account, root_account: course.root_account, workflow_state: "available")
+v2.enable_feature!(:modules_page_rewrite_student_view)
+v2.enroll_teacher(User.find(s["teacher_id"]), enrollment_state: "active")
+v2.enroll_student(User.find(s["student1_id"]), enrollment_state: "active")
+v2.enroll_user(User.find(s["observer_id"]), "ObserverEnrollment", enrollment_state: "active")
+v2m1 = v2.context_modules.create!(name: "V2 Mod 1", position: 1, workflow_state: "active")
+v2a = v2.assignments.create!(title: "V2 HW", points_possible: 5, workflow_state: "published", submission_types: "online_text_entry")
+v2m1.add_item(type: "assignment", id: v2a.id)
+
 s.merge!("m_x" => m_x.id, "m_lock" => m_lock.id, "plain" => plain.id,
-         "pm" => [pm1.id, pm2.id, pm3.id, pm4.id])
+         "pm" => [pm1.id, pm2.id, pm3.id, pm4.id], "v2" => v2.id)
 puts s.to_json

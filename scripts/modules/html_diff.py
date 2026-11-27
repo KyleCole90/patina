@@ -108,9 +108,16 @@ pids = "&".join(f"module_ids[]={m}" for m in s["pm"])
 for w in ["teacher", "student1"]:
     cases.append((f"/courses/{pl}/modules/bulk_items_html?per_page=50&{pids}", w))
 
+v2 = s["v2"]
+for w in ["student1", "observer", "teacher", "outsider", None]:
+    cases.append((f"/courses/{v2}/modules", w))
+
 same = diffs = 0
 for i, (path, who) in enumerate(cases):
-    a, b = send(rails, path, who), send(rust, path, who)
+    if f"/courses/{v2}/" in path:
+        b, a = send(rust, path, who), send(rails, path, who)
+    else:
+        a, b = send(rails, path, who), send(rust, path, who)
     ha = {k: a[1].get(k) for k in HEADERS}
     hb = {k: b[1].get(k) for k in HEADERS}
     if hb.get("link"):
