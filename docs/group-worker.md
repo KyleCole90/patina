@@ -33,7 +33,7 @@ If the shared checkout doesn't build because of someone else's file, build from 
 
 ## Infrastructure
 - Your slot number `n` is in your brief. Use DB `canvas_test_<n>`, Redis DB `<n>+1`, Rails server `canvas-test-server-<n>`, Rust server `canvas-rust-test-server-<n>` (`rust/scripts/rust-test-server.sh` with `CANVAS_RUST_SERVER_ARGS`, `rust/scripts/both-modes.sh` with `SLOT=<n>`).
-- Build with `CARGO_TARGET_DIR=/scratch/cargo/<group> nice mise exec rust@stable -- cargo ...` (`rust-test-server.sh` already nices its build). `nice` keeps the commit guard, which every queued commit waits on, ahead of worker builds.
+- Build with `/home/kyle/dev/canvas-lms/rust/scripts/cargo-slot.sh nice mise exec rust@stable -- cargo ...` and `CARGO_TARGET_DIR=/scratch/cargo/<group>`. `cargo-slot.sh` lets only 6 builds run at once, because 16 at once exhausted memory in wave 12 (`rust-test-server.sh` already nices its build). `nice` keeps the commit guard, which every queued commit waits on, ahead of worker builds.
 - Don't touch `canvas_bench`, `bench-*` containers, other slots, or `*_spec.rb` files. Keep load moderate (no more than 2 spec processes at once).
 
 ## Gates (all required, run them yourself and read the real output)
