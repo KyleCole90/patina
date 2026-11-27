@@ -4,7 +4,7 @@
 mod accessibility;
 mod accounts;
 mod assignments;
-mod calendar;
+pub(crate) mod calendar;
 mod audit;
 mod auth;
 mod chrome;

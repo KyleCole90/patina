@@ -63,6 +63,8 @@ pub struct Shell {
     pub k5_classic_font: bool,
     /// `k5_disabled? && k5_user?(check_disabled: false)`.
     pub k5_disabled_user: bool,
+    /// Resolved IANA timezone name for `Time.zone` (`ENV.TIMEZONE`), e.g. `"Etc/UTC"`.
+    pub time_zone: String,
 }
 
 /// Whose flag: `Account.site_admin`, `@domain_root_account`, or `@current_user`.
@@ -172,7 +174,17 @@ impl Shell {
 
     /// Like [`Shell::load`] for actions that handle `?embed=true` (`mobile_embed` layout).
     pub async fn load_allow_embed(req: &Req) -> Result<Shell, Fallback> {
-        let shell = Self::load_inner(req, false, None, None, true).await?;
+        let shell = Self::load_inner(req, false, None, None, true, false).await?;
+        if shell.k5_user {
+            return Err(Fallback("k5 user"));
+        }
+        Ok(shell)
+    }
+
+    /// Like [`Shell::load`], allowing non-UTC user time zones when the handler
+    /// formats all server-side times in `shell.time_zone` (or delegates to JS).
+    pub async fn load_tz(req: &Req) -> Result<Shell, Fallback> {
+        let shell = Self::load_k5_tz(req).await?;
         if shell.k5_user {
             return Err(Fallback("k5 user"));
         }
@@ -182,7 +194,12 @@ impl Shell {
     /// Like [`Shell::load`] but also for K-5 users; the page must render
     /// what `k5_user?` changes.
     pub async fn load_k5(req: &Req) -> Result<Shell, Fallback> {
-        Self::load_inner(req, false, None, None, false).await
+        Self::load_inner(req, false, None, None, false, false).await
+    }
+
+    /// Like [`Shell::load_k5`], allowing non-UTC user time zones.
+    pub async fn load_k5_tz(req: &Req) -> Result<Shell, Fallback> {
+        Self::load_inner(req, false, None, None, false, true).await
     }
 
     /// Like [`Shell::load_k5`] for pages that handle observers with
@@ -192,7 +209,7 @@ impl Shell {
         course_id: Option<i64>,
         cookie_hdr: Option<&str>,
     ) -> Result<Shell, Fallback> {
-        Self::load_inner(req, true, course_id, cookie_hdr, false).await
+        Self::load_inner(req, true, course_id, cookie_hdr, false, false).await
     }
 
     async fn load_inner(
@@ -201,6 +218,7 @@ impl Shell {
         observed_course_id: Option<i64>,
         cookie_hdr: Option<&str>,
         allow_embed: bool,
+        allow_user_tz: bool,
     ) -> Result<Shell, Fallback> {
         let ctx = &req.ctx;
         let login = ctx.login.as_ref().ok_or(Fallback("page without a login"))?;
@@ -228,19 +246,21 @@ impl Shell {
             return Err(Fallback("user without a uuid"));
         }
         let user_locale_en = matches!(user.locale.as_deref(), Some("en"));
-        if user.locale.as_deref().is_some_and(|l| !l.is_empty() && l != "en")
-            || user
-                .time_zone
-                .as_deref()
-                .is_some_and(|z| !z.is_empty() && z != "UTC" && z != "Etc/UTC")
-            || user.pronouns.as_deref().is_some_and(|p| !p.is_empty())
-        {
+        if user.locale.as_deref().is_some_and(|l| !l.is_empty() && l != "en") {
             return Err(Fallback("user locale, time zone or pronouns"));
         }
+        let user_tz = crate::routes::calendar::tz::CalTz::resolve(user.time_zone.as_deref())?;
+        if !allow_user_tz && !user_tz.is_utc() {
+            return Err(Fallback("user locale, time zone or pronouns"));
+        }
+        let time_zone = user_tz.iana;
         let root = accounts::layout(pool, ctx.domain_root_account.id)
             .await?
             .ok_or(Fallback("root account row"))?;
         let root_settings = Settings::parse(root.settings.as_deref());
+        if user.pronouns.is_some() && root_settings.truthy("can_add_pronouns") {
+            return Err(Fallback("user locale, time zone or pronouns"));
+        }
         let root_locale_en = matches!(root.default_locale.as_deref(), Some("en"));
         if root.default_locale.as_deref().is_some_and(|l| !l.is_empty() && l != "en")
             || root
@@ -462,6 +482,7 @@ impl Shell {
             k5_user: false,
             k5_classic_font: false,
             k5_disabled_user: false,
+            time_zone,
         };
         let roles = shell.roles();
         let selected_observed_id = if allow_observer_links && roles.contains(&"observer") {

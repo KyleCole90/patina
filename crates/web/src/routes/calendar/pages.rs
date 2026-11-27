@@ -48,7 +48,7 @@ pub async fn calendars_show(State(app): State<AppState>, req: Request) -> Respon
 }
 
 async fn calendars_show_page(req: Req) -> Result<Response, Fallback> {
-    let shell = Shell::load_k5(&req).await?;
+    let shell = Shell::load_k5_tz(&req).await?;
     let pool = req.ctx.app.db.default_pool();
     if cdb::multiple_shards(pool).await? {
         return Err(Fallback("multi-shard environment"));
@@ -226,8 +226,9 @@ async fn calendars_show_page(req: Req) -> Result<Response, Fallback> {
         if let Ok(eid) = parse_id(raw_eid) {
             if let Some(ev) = cdb::calendar_event_by_id(pool, eid).await? {
                 if let Some(sa) = ev.start_at {
+                    let tz = super::tz::CalTz::resolve(Some(&shell.time_zone))?;
                     active_event_id = json!(ev.id);
-                    view_start = json!(sa.format("%Y-%m-%d").to_string());
+                    view_start = json!(tz.utc_to_local(sa).format("%Y-%m-%d").to_string());
                 }
             }
         }
@@ -787,6 +788,9 @@ async fn calendars_show_page(req: Req) -> Result<Response, Fallback> {
             "url": format!("{}/about/{me}", shell.base_url),
         }),
     );
+    if shell.user.time_zone.as_deref().is_some_and(|s| !s.is_empty()) {
+        js_env.insert("CONTEXT_TIMEZONE".into(), json!(shell.time_zone));
+    }
 
     let escaped_feed = html_escape(&feed_url);
     let head_extra = format!(
@@ -1109,7 +1113,7 @@ async fn calendar_event_form_page(
         None if req.params.has("return_to") => return Err(Fallback("calendar_events form return_to")),
         None => None,
     };
-    let shell = Shell::load(&req).await?;
+    let shell = Shell::load_tz(&req).await?;
     let pool = req.ctx.app.db.default_pool();
     // add_conference_types_to_js_env: no conference plugin or LTI
     // conference tool means an empty conference_types list.

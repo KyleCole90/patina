@@ -315,11 +315,15 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
         .iter()
         .map(|w| a.url_for(&format!("fonts/lato/extended/Lato-{w}.woff2")).ok_or(missing("font")))
         .collect::<Result<Vec<_>, _>>()?;
-    let zone = a.url_for("timezone/Etc/UTC.js").ok_or(missing("timezone js"))?;
-    let mut head_scripts = vec![a.default_brand_url("js", hc), zone.clone()];
-    // CONTEXT_TIMEZONE's file, the same zone again
-    if page.context.is_some() {
-        head_scripts.push(zone);
+    let user_zone = a
+        .url_for(&format!("timezone/{}.js", shell.time_zone))
+        .ok_or(missing("timezone js"))?;
+    let mut head_scripts = vec![a.default_brand_url("js", hc), user_zone];
+    if let Some(ctx_tz) = js_env.get("CONTEXT_TIMEZONE").and_then(Value::as_str) {
+        head_scripts.push(
+            a.url_for(&format!("timezone/{ctx_tz}.js"))
+                .ok_or(missing("timezone js"))?,
+        );
     }
     head_scripts.push(a.url_for("timezone/en_US.js").ok_or(missing("locale js"))?);
 

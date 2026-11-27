@@ -129,7 +129,7 @@ pub fn base(i: &Inputs) -> Result<Map<String, Value>, &'static str> {
         "display_name": s.user.short_name(),
         "avatar_image_url": s.avatar_url,
         "html_url": format!("{}/about/{}", s.base_url, s.user.id),
-        "pronouns": null,
+        "pronouns": if s.root_settings.truthy("can_add_pronouns") { s.user.pronouns.as_deref() } else { None },
     });
     if s.avatars_enabled {
         current_user["avatar_is_fallback"] = json!(s.avatar_is_fallback);
@@ -226,7 +226,7 @@ pub fn base(i: &Inputs) -> Result<Map<String, Value>, &'static str> {
     if let Some(c) = course {
         put("ping_url", json!(c.ping_url));
     }
-    put("TIMEZONE", json!("Etc/UTC"));
+    put("TIMEZONE", json!(s.time_zone));
     put("CONTEXT_TIMEZONE", if cx.is_some() { json!("Etc/UTC") } else { Value::Null });
     put("LOCALES", json!(["en"]));
     put("BIGEASY_LOCALE", json!("en_US"));
