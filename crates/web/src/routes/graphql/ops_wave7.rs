@@ -1401,27 +1401,61 @@ async fn load_entry_and_topic(
     Ok((entry, topic))
 }
 
-/// `Mutations::UpdateDiscussionEntriesReadState` for a single entry. With
-/// several ids Rails returns (and offsets from) an unordered relation.
+/// `Mutations::UpdateDiscussionEntriesReadState` for one or more active entries
+/// in the same topic.
 async fn update_entries_read_state(req: &GqlRequest, apollo: bool) -> Outcome {
     let Some(Value::Array(raw_ids)) = req.variables.get("discussionEntryIds") else {
         return Err(Fallback("graphql: entries read state ids not a list"));
     };
-    let [raw] = raw_ids.as_slice() else {
-        return Err(Fallback("graphql: entries read state not exactly one id"));
-    };
-    let Some(entry_id) = legacy_entry_id(raw) else {
-        return Err(Fallback("graphql: entries read state non-legacy id"));
-    };
+    if raw_ids.is_empty() {
+        return Err(Fallback("graphql: entries read state empty ids"));
+    }
+    let mut entry_ids = Vec::with_capacity(raw_ids.len());
+    for raw in raw_ids {
+        let Some(eid) = legacy_entry_id(raw) else {
+            return Err(Fallback("graphql: entries read state non-legacy id"));
+        };
+        if !entry_ids.contains(&eid) {
+            entry_ids.push(eid);
+        }
+    }
     let Some(Value::Bool(read)) = req.variables.get("read") else {
         return Err(Fallback("graphql: entries read state non-boolean read"));
     };
     let pool = req.call.ctx.app.db.default_pool();
-    if gw7::active_entry_ids(pool, &[entry_id]).await.map_err(db_err)?.is_empty() {
+    let active_ids = gw7::active_entry_ids(pool, &entry_ids)
+        .await
+        .map_err(db_err)?;
+    if active_ids.is_empty() {
         return Err(Fallback("graphql: entries read state no active entry"));
     }
-    let (entry, topic) = load_entry_and_topic(req, entry_id).await?;
-    if view_entries(req, &topic, &[&entry], "read", false, false, apollo).await?.is_none() {
+    let mut entries_map = gdisc::entries_by_ids(pool, &active_ids)
+        .await
+        .map_err(db_err)?;
+    let entries: Vec<gdisc::DiscussionEntryFullRow> = active_ids
+        .iter()
+        .filter_map(|id| entries_map.remove(id))
+        .collect();
+    if entries.is_empty() {
+        return Err(Fallback("graphql: entries read state no active entry"));
+    }
+    let Some(topic_id) = entries[0].discussion_topic_id else {
+        return Err(Fallback("graphql: entry participant entry without topic"));
+    };
+    if entries.iter().any(|e| e.discussion_topic_id != Some(topic_id)) {
+        return Err(Fallback("graphql: entries read state mixed topics"));
+    }
+    let Some(topic) = gdisc::find_topic(pool, topic_id).await.map_err(db_err)? else {
+        return Err(Fallback("graphql: entry participant topic not found"));
+    };
+    if topic.workflow_state == "deleted" {
+        return Err(Fallback("graphql: entry participant deleted topic"));
+    }
+    let entry_refs: Vec<&gdisc::DiscussionEntryFullRow> = entries.iter().collect();
+    if view_entries(req, &topic, &entry_refs, "read", false, false, apollo)
+        .await?
+        .is_none()
+    {
         // GraphQL::ExecutionError "not found" carries locations from the sent text
         return Err(Fallback("graphql: entries read state not found"));
     }
@@ -1429,21 +1463,31 @@ async fn update_entries_read_state(req: &GqlRequest, apollo: bool) -> Outcome {
 
     let state = if *read { "read" } else { "unread" };
     let now = req.call.ctx.clock.now_naive();
-    let changed = gw7::upsert_entry_state(
-        pool,
-        entry.id,
-        req.user_id,
-        entry.root_account_id,
-        state,
-        Some(true),
-        now,
+    let mut changed_count: i32 = 0;
+    for entry in &entries {
+        let changed = gw7::upsert_entry_state(
+            pool,
+            entry.id,
+            req.user_id,
+            entry.root_account_id,
+            state,
+            Some(true),
+            now,
+        )
+        .await
+        .map_err(db_err)?;
+        changed_count += i32::from(changed);
+    }
+    apply_topic_offset(
+        req,
+        &topic,
+        exists,
+        if *read { -changed_count } else { changed_count },
     )
-    .await
-    .map_err(db_err)?;
-    let n = i32::from(changed);
-    apply_topic_offset(req, &topic, exists, if *read { -n } else { n }).await?;
+    .await?;
 
-    let Some(nodes) = view_entries(req, &topic, &[&entry], "read", true, false, apollo).await? else {
+    let Some(nodes) = view_entries(req, &topic, &entry_refs, "read", true, false, apollo).await?
+    else {
         return Err(Fallback("graphql: entries read state lost read"));
     };
     let mut payload = Map::new();
