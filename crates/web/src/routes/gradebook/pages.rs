@@ -457,9 +457,7 @@ async fn handle_gradebook_show(req: Req, raw_course_id: String) -> Result<Respon
     // Note: `performance_improvements_for_gradebook` flag is on by default in Canvas,
     // while `Services::PlatformServiceGradebook.use_graphql?` is false unless configured
     // via private DynamicSettings (`platform_service_gradebook.yml`, default `{}`).
-    if db::plugin_setting_enabled(pool, "grade_export").await? {
-        return Err(Fallback("gradebooks#show grade_export plugin enabled"));
-    }
+    let allows_grade_publishing = course_allows_grade_publishing(pool).await?;
 
     // Grading periods
     let (gp_group, gp_rows) =
@@ -802,12 +800,18 @@ async fn handle_gradebook_show(req: Req, raw_course_id: String) -> Result<Respon
             "submissions_per_page": 100,
         }),
     );
-    gb_options.insert("post_grades_feature".into(), json!(false));
+    let post_grades_feature = flag_on(&fenv, course_ref, "post_grades").await?
+        && allows_grade_publishing
+        && gradebook_is_editable;
+    let publish_to_sis_enabled = course.sis_source_id.is_some()
+        && allows_grade_publishing
+        && gradebook_is_editable;
+    gb_options.insert("post_grades_feature".into(), json!(post_grades_feature));
     gb_options.insert("post_grades_enhanced_modal".into(), json!(post_grades_enhanced));
     gb_options.insert("post_grades_ltis".into(), Value::Array(post_grades_ltis));
     gb_options.insert("post_manually".into(), json!(post_manually));
     gb_options.insert("proxy_submissions_allowed".into(), json!(proxy_uploads));
-    gb_options.insert("publish_to_sis_enabled".into(), json!(false));
+    gb_options.insert("publish_to_sis_enabled".into(), json!(publish_to_sis_enabled));
     gb_options.insert(
         "publish_to_sis_url".into(),
         json!(format!("/courses/{cid}/details#tab-grade-publishing")),
@@ -1254,9 +1258,7 @@ async fn render_enhanced_individual_gradebook(
     if last_csv.as_ref().is_some_and(|(c, _)| c.attachment_id.is_some()) {
         return Err(Fallback("gradebooks#show with exported CSV attachment"));
     }
-    if db::plugin_setting_enabled(pool, "grade_export").await? {
-        return Err(Fallback("gradebooks#show grade_export plugin enabled"));
-    }
+    let allows_grade_publishing = course_allows_grade_publishing(pool).await?;
 
     let (gp_group, gp_rows) =
         db::course_grading_periods(pool, cid, course.enrollment_term_id).await?;
@@ -1375,7 +1377,10 @@ async fn render_enhanced_individual_gradebook(
         json!(format!("{base}/api/v1/courses/{cid}/outcome_rollups?per_page=100")),
     );
     gb_options.insert("proxy_submissions_allowed".into(), json!(proxy_uploads));
-    gb_options.insert("publish_to_sis_enabled".into(), json!(false));
+    let publish_to_sis_enabled = course.sis_source_id.is_some()
+        && allows_grade_publishing
+        && gradebook_is_editable;
+    gb_options.insert("publish_to_sis_enabled".into(), json!(publish_to_sis_enabled));
     gb_options.insert(
         "publish_to_sis_url".into(),
         json!(format!("/courses/{cid}/details#tab-grade-publishing")),
@@ -1866,4 +1871,24 @@ async fn load_post_grades_ltis(
         }
     }
     Ok(out)
+}
+
+async fn course_allows_grade_publishing(pool: &canvas_db::PgPool) -> Result<bool, Fallback> {
+    let Some((enabled, raw_settings)) = db::plugin_setting_with_yaml(pool, "grade_export").await? else {
+        return Ok(false);
+    };
+    if !enabled {
+        return Ok(false);
+    }
+    let format_type = raw_settings
+        .as_deref()
+        .and_then(|s| canvas_core::yaml::decode(s).ok())
+        .and_then(|y| {
+            y.get("format_type")
+                .or_else(|| y.get(":format_type"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "instructure_csv".to_string());
+    Ok(format_type == "instructure_csv")
 }

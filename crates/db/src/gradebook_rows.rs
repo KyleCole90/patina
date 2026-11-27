@@ -3213,3 +3213,19 @@ pub async fn submission_version_yamls(
     .fetch_all(pool)
     .await
 }
+
+pub async fn plugin_setting_with_yaml(
+    pool: &PgPool,
+    name: &str,
+) -> Result<Option<(bool, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT NOT COALESCE(disabled, false), settings
+         FROM public.plugin_settings
+         WHERE name = $1
+         LIMIT 1",
+    )
+    .bind(name)
+    .fetch_optional(pool)
+    .await
+}
+
