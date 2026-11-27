@@ -55,6 +55,8 @@ pub(crate) struct EventRenderData {
     pub ag_event_user_codes: HashMap<(i64, i64), Vec<String>>,
     /// Current request timestamp for `group_json`.
     pub now: NaiveDateTime,
+    /// Pre-rewritten `api_user_content` descriptions keyed by `calendar_event.id`.
+    pub rewritten_descriptions: HashMap<i64, Result<String, &'static str>>,
 }
 
 impl EventRenderData {
@@ -150,13 +152,21 @@ pub(crate) fn calendar_event_json(
         .ok_or(Fallback("unknown event context_type"))?;
 
     let exclude_desc = opts.excludes.iter().any(|e| e == "description");
-    if !exclude_desc {
-        if let Some(desc) = event.description.as_deref() {
-            if !desc.is_empty() && html_needs_ruby_rewrite(desc) {
-                return Err(Fallback("api_user_content HTML rewrite"));
-            }
+    let desc_val: Option<String> = if exclude_desc {
+        None
+    } else if let Some(res) = data.rewritten_descriptions.get(&event.id) {
+        match res {
+            Ok(s) => Some(s.clone()),
+            Err(reason) => return Err(Fallback(reason)),
         }
-    }
+    } else if let Some(desc) = event.description.as_deref() {
+        if !desc.is_empty() && html_needs_ruby_rewrite(desc) {
+            return Err(Fallback("api_user_content HTML rewrite"));
+        }
+        Some(desc.to_string())
+    } else {
+        None
+    };
 
     let parent_event = event
         .parent_calendar_event_id
@@ -216,7 +226,7 @@ pub(crate) fn calendar_event_json(
 
     h.insert("type".into(), Value::String("event".into()));
     if !exclude_desc {
-        h.insert("description".into(), opt_str(&event.description));
+        h.insert("description".into(), opt_str(&desc_val));
     }
 
     let mut include_child_events = opts.includes.iter().any(|i| i == "child_events");

@@ -590,6 +590,50 @@ pub(crate) async fn load_render_data<'a>(
         }
     }
 
+    // 5. Pre-rewrite HTML descriptions (`api_user_content`) for all loaded events.
+    for ev in &all_events {
+        if data.rewritten_descriptions.contains_key(&ev.id) {
+            continue;
+        }
+        let Some(desc) = ev.description.as_deref() else {
+            continue;
+        };
+        if desc.is_empty() || !html_needs_ruby_rewrite(desc) {
+            continue;
+        }
+        let (eff_ct, eff_cid): (&str, i64) = if ev.context_type == "CourseSection" {
+            match data.sections.get(&ev.context_id) {
+                Some(sec) => ("Course", sec.course_id),
+                None => ("CourseSection", ev.context_id),
+            }
+        } else {
+            (ev.context_type.as_str(), ev.context_id)
+        };
+        let media_ctx: Option<(&str, i64)> = match eff_ct {
+            "Course" => Some(("courses", eff_cid)),
+            "User" => Some(("users", eff_cid)),
+            "Account" => Some(("accounts", eff_cid)),
+            "Group" => data.groups.get(&eff_cid).and_then(|g| {
+                (g.context_type == "Course").then_some(("courses", g.context_id))
+            }),
+            _ => None,
+        };
+        let loc = format!("calendar_event_{}", ev.id);
+        let res = super::rewrite_api_user_content(
+            call,
+            desc,
+            eff_ct,
+            eff_cid,
+            media_ctx,
+            Some(&loc),
+            viewer,
+            false,
+        )
+        .await
+        .map_err(|Fallback(why)| why);
+        data.rewritten_descriptions.insert(ev.id, res);
+    }
+
     Ok((data, perm))
 }
 
@@ -1604,15 +1648,10 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    let description = call
-        .params
-        .get("calendar_event[description]")
-        .map(str::to_string);
-    if let Some(d) = description.as_deref() {
-        if !d.is_empty() && html_needs_ruby_rewrite(d) {
-            return Err(Fallback("CanvasSanitize HTML sanitization"));
-        }
-    }
+    let description = match call.params.get("calendar_event[description]") {
+        Some(d) if !d.is_empty() => Some(super::sanitize_incoming_html(&call, d)?),
+        other => other.map(str::to_string),
+    };
 
     // Authorize :create on event context
     let mut scope = GroupScope {
@@ -2030,11 +2069,15 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
     if has_nonempty_web_conference(&call.params) || event.web_conference_id.is_some() {
         return Err(Fallback("web_conference calendar_event update"));
     }
-    if let Some(d) = call.params.get("calendar_event[description]") {
-        if !d.is_empty() && html_needs_ruby_rewrite(d) {
-            return Err(Fallback("CanvasSanitize HTML sanitization"));
-        }
-    }
+    let sanitized_desc: Option<Option<String>> = match call.params.value("calendar_event[description]") {
+        None => None,
+        Some(Param::Null) => Some(None),
+        Some(v) => match v.text() {
+            None => Some(None),
+            Some(d) if d.is_empty() => Some(Some(String::new())),
+            Some(d) => Some(Some(super::sanitize_incoming_html(&call, d)?)),
+        },
+    };
     let user_row = cdb::users_by_ids(pool, &[viewer_id]).await?.pop();
     let root_tz = canvas_db::accounts::layout(pool, call.ctx.domain_root_account.id).await?;
     let req_tz = CalTz::for_request(
@@ -2070,6 +2113,19 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
         .await?;
     if !can_update {
         return Ok(unauthorized(&call));
+    }
+
+    if sanitized_desc.is_some() {
+        let raid = event
+            .root_account_id
+            .filter(|&id| id > 0)
+            .unwrap_or(call.ctx.domain_root_account.id);
+        if perm
+            .feature_enabled_account(raid, "file_association_access")
+            .await?
+        {
+            return Err(Fallback("file_association_access"));
+        }
     }
 
     let orig_ctx = ContextRef::from_type_id(&event.context_type, event.context_id);
@@ -2201,6 +2257,7 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
             moved_ctx,
             orig_ctx,
             remove_child_events,
+            sanitized_desc.as_ref(),
         )
         .await;
     }
@@ -2212,11 +2269,8 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
             _ => v.text().map(str::to_string),
         };
     }
-    if let Some(v) = call.params.value("calendar_event[description]") {
-        event.description = match v {
-            Param::Null => None,
-            _ => v.text().map(str::to_string),
-        };
+    if let Some(desc) = sanitized_desc {
+        event.description = desc;
     }
     if let Some(v) = call.params.value("calendar_event[location_name]") {
         event.location_name = match v {
@@ -2407,18 +2461,19 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
 }
 
 /// Applies non-date mutable params from `calendar_event[...]` onto `ev`.
-fn apply_mutable_non_date_fields(call: &Call, ev: &mut CalendarEventRow) {
+fn apply_mutable_non_date_fields(
+    call: &Call,
+    ev: &mut CalendarEventRow,
+    sanitized_desc: Option<&Option<String>>,
+) {
     if let Some(v) = call.params.value("calendar_event[title]") {
         ev.title = match v {
             Param::Null => None,
             _ => v.text().map(str::to_string),
         };
     }
-    if let Some(v) = call.params.value("calendar_event[description]") {
-        ev.description = match v {
-            Param::Null => None,
-            _ => v.text().map(str::to_string),
-        };
+    if let Some(desc) = sanitized_desc {
+        ev.description = desc.clone();
     }
     if let Some(v) = call.params.value("calendar_event[location_name]") {
         ev.location_name = match v {
@@ -2461,6 +2516,7 @@ async fn update_series_event(
     moved_ctx: Option<(ContextRef, Option<i64>)>,
     orig_ctx: Option<ContextRef>,
     remove_child_events: bool,
+    sanitized_desc: Option<&Option<String>>,
 ) -> Outcome {
     let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
@@ -2567,7 +2623,7 @@ async fn update_series_event(
                 json!({ "message": "You may not update a locked event" }),
             )));
         }
-        apply_mutable_non_date_fields(call, &mut target_event);
+        apply_mutable_non_date_fields(call, &mut target_event, sanitized_desc);
         let dates_changed = Some(eff_start) != target_event.start_at || Some(eff_end) != target_event.end_at;
         let all_day_changed = explicit_all_day.is_some_and(|b| Some(b) != target_event.all_day);
         target_event.start_at = Some(eff_start);
@@ -2746,7 +2802,7 @@ async fn update_series_event(
     let mut updated_events: Vec<CalendarEventRow> = Vec::with_capacity(dtstart_list.len().max(1));
     if change_to_single_event {
         let mut single = target_event.clone();
-        apply_mutable_non_date_fields(call, &mut single);
+        apply_mutable_non_date_fields(call, &mut single, sanitized_desc);
         let dates_changed = Some(eff_start) != single.start_at || Some(eff_end) != single.end_at;
         let all_day_changed = explicit_all_day.is_some_and(|b| Some(b) != single.all_day);
         single.start_at = Some(eff_start);
@@ -2781,7 +2837,7 @@ async fn update_series_event(
             let s0 = Some(dts);
             let e0 = Some(dts + duration);
             if let Some(mut ev) = events.get(i).cloned() {
-                apply_mutable_non_date_fields(call, &mut ev);
+                apply_mutable_non_date_fields(call, &mut ev, sanitized_desc);
                 if let Some((new_ctx, _)) = moved_ctx {
                     ev.context_type = new_ctx.context_type().into();
                     ev.context_id = new_ctx.id();
@@ -2819,7 +2875,7 @@ async fn update_series_event(
                 if let Some((_, new_root)) = moved_ctx {
                     template.root_account_id = new_root;
                 }
-                apply_mutable_non_date_fields(call, &mut template);
+                apply_mutable_non_date_fields(call, &mut template, sanitized_desc);
                 let (s, e, ad, add) = apply_date_defaults(
                     s0,
                     e0,

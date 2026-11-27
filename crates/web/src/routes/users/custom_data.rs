@@ -703,11 +703,11 @@ async fn html_message_action(call: Call, user_id_raw: String, message_id_raw: St
     };
     let body = match html_opt {
         Some(html) if !html.trim().is_empty() => {
-            // Only serve simple safe HTML inline; fall back for complex HTML needing CanvasSanitize
-            if html.contains('<') {
-                return Err(Fallback("html_message needs CanvasSanitize"));
+            if html.contains("<%") {
+                return Err(Fallback("html_message erb template"));
             }
-            html
+            canvas_a11y::sanitize::clean_canvas(&html)
+                .map_err(|_| Fallback("html_message needs CanvasSanitize"))?
         }
         _ => return Err(Fallback("html_message empty template")),
     };

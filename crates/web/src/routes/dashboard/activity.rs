@@ -396,13 +396,10 @@ pub(crate) async fn render_activity_stream(
 
         match at {
             "DiscussionTopic" | "Announcement" => {
-                let msg = yv.get("message").and_then(|v| v.as_str());
-                if stream_text_needs_rewrite(msg) {
-                    return Err(Fallback("activity_stream api_user_content"));
-                }
-                h.insert("message".into(), json!(msg));
-
-                let Some(ct) = r.context_type.as_deref().and_then(context_plural_path) else {
+                let Some(ct_name) = r.context_type.as_deref() else {
+                    return Err(Fallback("activity_stream dt context"));
+                };
+                let Some(ct) = context_plural_path(ct_name) else {
                     return Err(Fallback("activity_stream dt context"));
                 };
                 let Some(cid) = r.context_id else {
@@ -411,6 +408,43 @@ pub(crate) async fn render_activity_stream(
                 let Some(aid) = r.asset_id else {
                     return Err(Fallback("activity_stream dt asset_id"));
                 };
+                let stream_loc = format!("stream_item_{si_id}");
+                let resolve_media_ctx = async |html_str: &str| -> Result<Option<(&'static str, i64)>, Fallback> {
+                    if !html_str.contains("instructure_inline_media_comment") {
+                        return Ok(None);
+                    }
+                    match ct_name {
+                        "Course" => Ok(Some(("courses", cid))),
+                        "User" => Ok(Some(("users", cid))),
+                        "Account" => Ok(Some(("accounts", cid))),
+                        "Group" => {
+                            let grp = canvas_db::calendar_rows::groups_by_ids(pool, &[cid]).await?.pop();
+                            Ok(grp.and_then(|g| (g.context_type == "Course").then_some(("courses", g.context_id))))
+                        }
+                        _ => Ok(None),
+                    }
+                };
+                let raw_msg = yv.get("message").and_then(|v| v.as_str());
+                let msg_val = match raw_msg {
+                    Some(m) if stream_text_needs_rewrite(Some(m)) => {
+                        let mctx = resolve_media_ctx(m).await?;
+                        let rw = crate::routes::calendar::rewrite_api_user_content(
+                            call,
+                            m,
+                            ct_name,
+                            cid,
+                            mctx,
+                            Some(&stream_loc),
+                            Some(me),
+                            false,
+                        )
+                        .await?;
+                        Value::String(rw)
+                    }
+                    Some(m) => Value::String(m.to_string()),
+                    None => Value::Null,
+                };
+                h.insert("message".into(), msg_val);
                 if data_type == "DiscussionTopic" {
                     h.insert("discussion_topic_id".into(), json!(aid));
                     h.insert(
@@ -452,10 +486,26 @@ pub(crate) async fn render_activity_stream(
                 if !hide_entries {
                     if let Some(entries) = yv.get("root_discussion_entries").and_then(|v| v.as_array()) {
                         for entry in entries.iter().take(3) {
-                            let emsg = entry.get("message").and_then(|v| v.as_str());
-                            if stream_text_needs_rewrite(emsg) {
-                                return Err(Fallback("activity_stream api_user_content"));
-                            }
+                            let raw_emsg = entry.get("message").and_then(|v| v.as_str());
+                            let emsg_val = match raw_emsg {
+                                Some(m) if stream_text_needs_rewrite(Some(m)) => {
+                                    let mctx = resolve_media_ctx(m).await?;
+                                    let rw = crate::routes::calendar::rewrite_api_user_content(
+                                        call,
+                                        m,
+                                        ct_name,
+                                        cid,
+                                        mctx,
+                                        Some(&stream_loc),
+                                        Some(me),
+                                        false,
+                                    )
+                                    .await?;
+                                    Value::String(rw)
+                                }
+                                Some(m) => Value::String(m.to_string()),
+                                None => Value::Null,
+                            };
                             let e_uid = entry.get("user_id").and_then(|v| v.as_i64());
                             let e_uname = entry.get("user_short_name").and_then(|v| v.as_str());
                             entries_json.push(json!({
@@ -463,7 +513,7 @@ pub(crate) async fn render_activity_stream(
                                     "user_id": e_uid,
                                     "user_name": e_uname,
                                 },
-                                "message": emsg,
+                                "message": emsg_val,
                             }));
                         }
                     }
@@ -1653,6 +1703,29 @@ async fn upcoming_events_action(call: Call) -> Outcome {
         .collect();
     if !chosen_aids.is_empty() {
         let rows = asg_rows_opt.as_ref().unwrap();
+        let mut asg_rewritten_descs: HashMap<i64, Result<String, &'static str>> = HashMap::new();
+        for &aid in &chosen_aids {
+            if let Some(a) = rows.assignments.get(&aid) {
+                if let Some(desc) = a.description.as_deref() {
+                    if !desc.is_empty() && crate::routes::calendar::html_needs_ruby_rewrite(desc) {
+                        let loc = format!("assignment_{}", a.id);
+                        let res = crate::routes::calendar::rewrite_api_user_content(
+                            &call,
+                            desc,
+                            "Course",
+                            a.context_id,
+                            Some(("courses", a.context_id)),
+                            Some(&loc),
+                            Some(me),
+                            false,
+                        )
+                        .await
+                        .map_err(|Fallback(why)| why);
+                        asg_rewritten_descs.insert(a.id, res);
+                    }
+                }
+            }
+        }
         let (gscope, cw_scope) = rows.policy_scopes(Some(me), domain_root);
         let mut perm = CwCalPerm::load(&call, &gscope, &cw_scope).await?;
         let enc_key = encryption_key(&call)?.to_string();
@@ -1686,6 +1759,7 @@ async fn upcoming_events_action(call: Call) -> Outcome {
                         pr_courses.contains(&a.context_id),
                         &[],
                         &call.origin,
+                        Some(&asg_rewritten_descs),
                     )?;
                     map.insert(aid, val);
                 }
