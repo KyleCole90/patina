@@ -2999,6 +2999,91 @@ pub async fn is_course_instructor(
 // Unit tests
 // ---------------------------------------------------------------------------
 
+/// `Progress#reset!` sets `completion = 0.0` (whereas `canvas_jobs::progress::create` leaves it NULL).
+pub async fn set_progress_completion(
+    conn: &mut sqlx::PgConnection,
+    progress_id: i64,
+    completion: f64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE progresses SET completion = $2 WHERE id = $1")
+        .bind(progress_id)
+        .bind(completion)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Checks whether an `Assignment` row exists by id (`Assignment.find_by(id: ...)`).
+pub async fn assignment_exists(pool: &PgPool, assignment_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM assignments WHERE id = $1)")
+        .bind(assignment_id)
+        .fetch_one(pool)
+        .await
+}
+
+/// `Account#limited_access_for_user?(user)` (given `allow_limited_access_for_students` is enabled on root account):
+/// checks `account.workflow_state != 'deleted'`, `account.settings[:enable_limited_access_for_students]`,
+/// and `user.active_student_enrollments_in_account?(account)`.
+pub async fn account_limited_access_for_user(
+    pool: &PgPool,
+    account_id: i64,
+    user_id: i64,
+) -> Result<bool, sqlx::Error> {
+    let row: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT workflow_state, settings FROM accounts WHERE id = $1",
+    )
+    .bind(account_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some((workflow_state, settings_raw)) = row else {
+        return Ok(false);
+    };
+    if workflow_state == "deleted" {
+        return Ok(false);
+    }
+    let enabled = settings_raw
+        .as_deref()
+        .and_then(|s| canvas_core::yaml::decode(s).ok())
+        .and_then(|v| match v {
+            canvas_core::yaml::Value::Hash(entries) => entries.into_iter().find_map(|(k, val)| {
+                let key_matches = matches!(
+                    k,
+                    canvas_core::yaml::Value::Symbol(ref s) | canvas_core::yaml::Value::Str(ref s)
+                        if s == "enable_limited_access_for_students"
+                );
+                if key_matches {
+                    Some(match val {
+                        canvas_core::yaml::Value::Bool(b) => b,
+                        canvas_core::yaml::Value::Nil => false,
+                        _ => true,
+                    })
+                } else {
+                    None
+                }
+            }),
+            _ => None,
+        })
+        .unwrap_or(false);
+    if !enabled {
+        return Ok(false);
+    }
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1
+             FROM enrollments e
+             JOIN courses c ON c.id = e.course_id
+             WHERE e.user_id = $1
+               AND e.type = 'StudentEnrollment'
+               AND e.workflow_state = 'active'
+               AND c.account_id = $2
+         )",
+    )
+    .bind(user_id)
+    .bind(account_id)
+    .fetch_one(pool)
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

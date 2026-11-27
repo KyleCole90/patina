@@ -241,19 +241,36 @@ pub struct PreflightOutcome {
     pub json_body: Option<Value>,
 }
 
+/// Optional context for `params[:url]` uploads (`Services::SubmitHomeworkService`).
+#[derive(Clone, Debug, Default)]
+pub struct UrlUploadOpts {
+    /// `opts[:assignment]` when passed (e.g. `submissions_api#create_file`).
+    pub assignment_id: Option<i64>,
+    /// `opts[:submit_assignment]` (auto-submits after download when `progress.context` is an `Assignment`).
+    pub submit_assignment: bool,
+}
+
 /// `Api::V1::Attachment#api_attachment_preflight` for local storage.
-/// Falls back to Rails for `params[:url]` uploads, InstFS, or non-local storage.
+/// Falls back to Rails for InstFS or non-local storage.
 pub async fn preflight(
     call: &Call,
     store: &LocalStore,
     opts: &PreflightOpts<'_>,
     override_params: Option<&Params>,
 ) -> Result<PreflightOutcome, Fallback> {
+    preflight_with_url_opts(call, store, opts, override_params, UrlUploadOpts::default()).await
+}
+
+/// `Api::V1::Attachment#api_attachment_preflight` with explicit URL-upload options.
+pub async fn preflight_with_url_opts(
+    call: &Call,
+    store: &LocalStore,
+    opts: &PreflightOpts<'_>,
+    override_params: Option<&Params>,
+    url_opts: UrlUploadOpts,
+) -> Result<PreflightOutcome, Fallback> {
     let params = override_params.unwrap_or(&call.params);
 
-    if params.get("url").is_some_and(|s| !s.is_empty()) {
-        return Err(Fallback("upload via url"));
-    }
     if params.has("estimated_duration_attributes") {
         return Err(Fallback("estimated_duration_attributes"));
     }
@@ -460,6 +477,128 @@ pub async fn preflight(
         },
     )
     .await?;
+
+    // URL upload path (`params[:url]`): create `Progress` + enqueue `SubmitHomeworkService` job.
+    if let Some(url_str) = params.get("url").filter(|s| !s.is_empty()) {
+        use canvas_jobs::progress;
+        use canvas_jobs::queue::{Strand, priority};
+        use canvas_jobs::ruby::{
+            self as ruby_jobs, RubyJob, RubyOptions, RubyValue, shard_id_from_default,
+        };
+
+        let current_user_id = call.ctx.login.as_ref().map(|l| l.user.id).or(opts.user_id);
+        let (prog_ctx_type, prog_ctx_id) = if let Some(asg_id) = url_opts.assignment_id {
+            ("Assignment", asg_id)
+        } else if opts.context_type == "Assignment" {
+            ("Assignment", opts.context_id)
+        } else if let Some(raw_asg_id) = params.get("assignment_id").filter(|s| !s.is_empty()) {
+            let asg_id = raw_asg_id
+                .parse::<i64>()
+                .map_err(|_| Fallback("upload via url non-numeric assignment_id"))?;
+            if !canvas_db::submissions_grading::assignment_exists(pool, asg_id).await? {
+                return Err(Fallback("upload via url missing assignment"));
+            }
+            ("Assignment", asg_id)
+        } else {
+            let uid = current_user_id.ok_or(Fallback("upload via url missing user"))?;
+            ("User", uid)
+        };
+
+        let default_shard = canvas_db::default_shard_id(pool).await?;
+        let shard_id = shard_id_from_default(default_shard);
+
+        let mut tx = pool.begin().await?;
+        let mut prog = progress::create(
+            &mut tx,
+            "upload_via_url",
+            prog_ctx_type,
+            prog_ctx_id,
+            current_user_id,
+            now,
+        )
+        .await?;
+        canvas_db::submissions_grading::set_progress_completion(&mut tx, prog.id, 0.0).await?;
+        prog.completion = Some(0.0);
+        tx.commit().await?;
+
+        let on_dup = on_duplicate.unwrap_or("overwrite");
+        let executor = RubyValue::Struct {
+            class: "Services::SubmitHomeworkService::CloneUrlExecutor".into(),
+            fields: vec![
+                (RubyValue::Str("url".into()), RubyValue::Str(url_str.to_string())),
+                (
+                    RubyValue::Str("duplicate_handling".into()),
+                    RubyValue::Str(on_dup.to_string()),
+                ),
+                (RubyValue::Str("check_quota".into()), RubyValue::Bool(opts.check_quota)),
+                (
+                    RubyValue::Str("opts".into()),
+                    RubyValue::Hash(vec![(
+                        RubyValue::Symbol("progress".into()),
+                        RubyValue::ActiveRecord {
+                            class: "Progress".into(),
+                            id: prog.id,
+                        },
+                    )]),
+                ),
+            ],
+        };
+
+        let job = if prog_ctx_type == "Assignment" && url_opts.submit_assignment {
+            let eula = params
+                .get("eula_agreement_timestamp")
+                .map(|s| RubyValue::Str(s.to_string()))
+                .unwrap_or(RubyValue::Nil);
+            let comment = params
+                .get("comment")
+                .map(|s| RubyValue::Str(s.to_string()))
+                .unwrap_or(RubyValue::Nil);
+            RubyJob::Struct {
+                class: "Services::SubmitHomeworkService::SubmitWorker".into(),
+                fields: vec![
+                    ("attachment_id".into(), RubyValue::Int(att.id)),
+                    ("progress_id".into(), RubyValue::Int(prog.id)),
+                    ("eula_agreement_timestamp".into(), eula),
+                    ("comment".into(), comment),
+                    ("clone_url_executor".into(), executor),
+                ],
+                tag: None,
+            }
+        } else {
+            RubyJob::Struct {
+                class: "Services::SubmitHomeworkService::CopyWorker".into(),
+                fields: vec![
+                    ("attachment_id".into(), RubyValue::Int(att.id)),
+                    ("progress_id".into(), RubyValue::Int(prog.id)),
+                    ("clone_url_executor".into(), executor),
+                ],
+                tag: None,
+            }
+        };
+
+        let strand = match clone_url_strand_suffix(url_str) {
+            Some(host_part) => Strand::N("file_download".into(), Some(host_part)),
+            None => Strand::N("file_download".into(), None),
+        };
+        let job_opts = RubyOptions {
+            priority: priority::HIGH,
+            strand,
+            shard_id,
+            ..RubyOptions::default()
+        };
+
+        let mut conn = pool.acquire().await?;
+        ruby_jobs::enqueue(&mut conn, &job, &job_opts, now)
+            .await
+            .map_err(|_| Fallback("upload via url job enqueue"))?;
+
+        let body_val = json!({ "progress": prog.json(None, &call.origin) });
+        return Ok(PreflightOutcome {
+            response: call.json(body_val.clone()),
+            attachment: Some(att),
+            json_body: Some(body_val),
+        });
+    }
 
     // Build ajax_upload_params
     let od_for_url = match on_duplicate {
@@ -1332,11 +1471,101 @@ pub fn sanitize_filename(filename: &str) -> String {
     truncate_filename(filename, 255).replace(['/', ' '], "_")
 }
 
+/// `Api::V1::Attachment#infer_filename_from_url`.
+pub fn infer_filename_from_url(url: &str) -> Option<String> {
+    if url.trim().is_empty() {
+        return Some(url.to_string());
+    }
+    // Reject obvious invalid URI characters that Ruby `URI.parse` rejects.
+    if url.bytes().any(|b| {
+        b <= 0x20 || matches!(b, b'<' | b'>' | b'"' | b'{' | b'}' | b'|' | b'\\' | b'^' | b'`')
+    }) {
+        return None;
+    }
+    if url.bytes().filter(|&b| b == b'#').count() > 1 {
+        return None;
+    }
+    let without_frag = url.split('#').next().unwrap_or(url);
+    let without_query = without_frag.split('?').next().unwrap_or(without_frag);
+    let path = if let Some((_, rest)) = without_query.split_once("://") {
+        match rest.find('/') {
+            Some(idx) => &rest[idx..],
+            None => "",
+        }
+    } else {
+        without_query
+    };
+    if path.is_empty() {
+        return Some(String::new());
+    }
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Some("/".to_string());
+    }
+    Some(
+        trimmed
+            .rsplit('/')
+            .next()
+            .unwrap_or(trimmed)
+            .to_string(),
+    )
+}
+
+/// `Attachment.clone_url_strand(url)`: returns `Some(host_suffix)` for
+/// `["file_download", host_suffix]`, or `None` for plain `"file_download"`.
+fn clone_url_strand_suffix(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.bytes().any(|b| {
+        b <= 0x20 || matches!(b, b'<' | b'>' | b'"' | b'{' | b'}' | b'|' | b'\\' | b'^' | b'`')
+    }) {
+        return None;
+    }
+    if trimmed.bytes().filter(|&b| b == b'#').count() > 1 {
+        return None;
+    }
+    let normalized = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else if trimmed.starts_with('/') || trimmed.starts_with('#') || trimmed.starts_with('?') {
+        return None;
+    } else {
+        format!("http://{trimmed}")
+    };
+    let (scheme, rest) = normalized.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(after_open) = host_port.strip_prefix('[') {
+        after_open.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    if host.is_empty()
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':'))
+    {
+        return None;
+    }
+    let first_dot = host.rfind('.');
+    let second_dot = first_dot.and_then(|idx| host[..idx].rfind('.'));
+    let suffix = match second_dot {
+        Some(idx) => &host[idx + 1..],
+        None => host,
+    };
+    Some(suffix.to_string())
+}
+
 pub fn infer_upload_filename(params: &Params) -> Option<String> {
     params
         .get("name")
         .or_else(|| params.get("filename"))
         .map(str::to_string)
+        .or_else(|| params.get("url").and_then(infer_filename_from_url))
 }
 
 pub fn infer_upload_content_type(params: &Params, default: &str) -> String {
@@ -1346,9 +1575,14 @@ pub fn infer_upload_content_type(params: &Params, default: &str) -> String {
     {
         return ct.to_string();
     }
-    for key in ["name", "filename"] {
+    for key in ["name", "filename", "url"] {
         if let Some(f) = params.get(key) {
-            let m = mimetype(f);
+            let candidate = if key == "url" {
+                f.split(['?', '#']).next().unwrap_or(f)
+            } else {
+                f
+            };
+            let m = mimetype(candidate);
             if m != "unknown/unknown" {
                 return m.to_string();
             }
