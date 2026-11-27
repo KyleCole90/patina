@@ -115,6 +115,7 @@ pub fn routes() -> Router<AppState> {
         .route("/images/users/{user_id}/report", ported(post(profile_api::report_avatar_image)))
         .route("/services", ported(get(profile_api::services)))
         .route("/users/{user_id}/manageable_courses", ported(get(profile_api::manageable_courses)))
+        .route("/users/{user_id}/manageable_courses.json", ported(get(profile_api::manageable_courses)))
         .route("/users/{user_id}/user_for_merge", ported(get(profile_api::user_for_merge)))
         .route("/grades_for_student", ported(get(profile_api::grades_for_student)))
         // ---- Custom Data, Comm Messages, Page Views, Messages HTML ----
