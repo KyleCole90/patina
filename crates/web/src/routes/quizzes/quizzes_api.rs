@@ -86,6 +86,41 @@ pub(super) fn valid_ip_filter(raw: &str) -> bool {
     true
 }
 
+/// A date with no time (`"Sat, 17 Mar 2018"`), as `Time.zone.parse` reads it in UTC.
+fn parse_date_only(s: &str) -> Option<chrono::NaiveDateTime> {
+    for fmt in ["%a, %d %b %Y", "%Y-%m-%d", "%d %b %Y", "%b %d, %Y", "%B %d, %Y", "%a %b %d %Y"] {
+        if let Ok(d) = chrono::NaiveDate::parse_from_str(s, fmt) {
+            return d.and_hms_opt(0, 0, 0);
+        }
+    }
+    None
+}
+
+/// `CanvasTime.fancy_midnight`: a midnight time moves to 23:59:59.
+fn fancy_midnight(t: Option<chrono::NaiveDateTime>) -> Option<chrono::NaiveDateTime> {
+    t.map(|t| {
+        if t.time() == chrono::NaiveTime::MIN {
+            t.date().and_hms_opt(23, 59, 59).unwrap_or(t)
+        } else {
+            t
+        }
+    })
+}
+
+/// A date-only string for `due_at`/`lock_at`, which `Quiz#due_at=` and
+/// `#lock_at=` push to fancy midnight. Only read in a UTC `Time.zone`.
+fn date_only_param(p: &Param, utc: bool) -> Result<Option<chrono::NaiveDateTime>, Fallback> {
+    let Some(s) = p.text().map(str::trim).filter(|s| !s.is_empty() && !s.contains(':')) else {
+        return Ok(None);
+    };
+    if !utc {
+        return Err(Fallback("quizzes_api update date-only in a non-UTC zone"));
+    }
+    parse_date_only(s)
+        .map(Some)
+        .ok_or(Fallback("quizzes_api update unparseable datetime"))
+}
+
 pub(super) fn parse_quiz_datetime(p: &Param, fallback_label: &'static str) -> Result<Option<chrono::NaiveDateTime>, Fallback> {
     match p {
         Param::Null => Ok(None),
@@ -1066,7 +1101,18 @@ async fn update_action(
     let now = call.ctx.clock.now_naive();
     let old_due_at = quiz.due_at;
     let old_ov_only = quiz.only_visible_to_overrides;
-    let proposed_due_at = if let Some(p) = obj.get("due_at") {
+    let utc_zone = qdb::request_time_zone_is_utc(pool, me, call.ctx.domain_root_account.id).await?;
+    let due_date_only = match obj.get("due_at") {
+        Some(p) => date_only_param(p, utc_zone)?,
+        None => None,
+    };
+    let lock_date_only = match obj.get("lock_at") {
+        Some(p) => date_only_param(p, utc_zone)?,
+        None => None,
+    };
+    let proposed_due_at = if due_date_only.is_some() {
+        fancy_midnight(due_date_only)
+    } else if let Some(p) = obj.get("due_at") {
         parse_quiz_datetime(p, "quizzes_api update unparseable datetime")?
     } else {
         old_due_at
@@ -1187,10 +1233,20 @@ async fn update_action(
         quiz.due_at = proposed_due_at;
     }
     if let Some(p) = obj.get("lock_at") {
-        quiz.lock_at = parse_quiz_datetime(p, "quizzes_api update unparseable datetime")?;
+        quiz.lock_at = match lock_date_only {
+            Some(d) => fancy_midnight(Some(d)),
+            None => parse_quiz_datetime(p, "quizzes_api update unparseable datetime")?,
+        };
+    }
+    if due_date_only.is_some() {
+        // `Quiz#infer_times`
+        quiz.lock_at = fancy_midnight(quiz.lock_at);
     }
     if let Some(p) = obj.get("unlock_at") {
-        quiz.unlock_at = parse_quiz_datetime(p, "quizzes_api update unparseable datetime")?;
+        quiz.unlock_at = match date_only_param(p, utc_zone)? {
+            Some(d) => Some(d),
+            None => parse_quiz_datetime(p, "quizzes_api update unparseable datetime")?,
+        };
     }
     if let Some(p) = obj.get("assignment_group_id") {
         quiz.assignment_group_id = match p.text().and_then(|s| s.trim().parse::<i64>().ok()) {
