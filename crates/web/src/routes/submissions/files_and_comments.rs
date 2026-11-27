@@ -29,7 +29,7 @@ use super::{
 };
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Param, Params};
-use crate::file_store::{self, LocalStore, PreflightOpts};
+use crate::file_store::{self, LocalStore, PreflightOpts, UrlUploadOpts};
 use crate::routes::courses::{
     Outcome, accept_language, english, english_context, require_user, unauthorized, view,
 };
@@ -976,8 +976,7 @@ async fn submission_create_file_action(
     let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
 
-    // `before_action :check_limited_access_for_students`:
-    // If `allow_limited_access_for_students` is enabled on root account, let Rails check it.
+    // `before_action :check_limited_access_for_students`
     let gscope0 = GroupScope {
         users: vec![UserId(viewer)],
         courses: vec![CourseId(ctx.course.id)],
@@ -992,8 +991,15 @@ async fn submission_create_file_action(
             )
         })
         .await?;
-    if limited_flag {
-        return Err(Fallback("submissions#create_file limited_access_for_students"));
+    if limited_flag
+        && canvas_db::submissions_grading::account_limited_access_for_user(
+            pool,
+            ctx.course.account_id,
+            viewer,
+        )
+        .await?
+    {
+        return Ok(unauthorized(&call));
     }
 
     let Some(asg_id) = parse_local_id(&raw_asg)? else {
@@ -1082,19 +1088,10 @@ async fn submission_create_file_action(
         return Ok(unauthorized(&call));
     }
 
-    // Notice `submit_assignment` param (defaults to true in Rails).
-    // When `submit_assignment` is true and `assignment` is passed to `api_attachment_preflight`,
-    // `upload_params` in Canvas includes `submit_assignment` or attaches on `create_success`?
-    // Let's check: `api_attachment_preflight` creates the Attachment in `@user.submissions_folder(@context)`.
-    // Only if `submit_assignment` is explicitly passed or `assignment` triggers auto-submit on success,
-    // wait: `file_store::preflight` sets `context_type: "User", context_id: target_uid, default_folder_id`.
     let submit_assignment = call
         .params
         .get("submit_assignment")
         .map_or(true, |v| value_to_boolean(Some(v)));
-    if submit_assignment && call.params.get("url").is_some() {
-        return Err(Fallback("submissions#create_file url upload"));
-    }
 
     let store = LocalStore::from_env(call.ctx.app.test_mode)?;
     let course_name = sdb::course_name(pool, ctx.course.id)
@@ -1114,14 +1111,24 @@ async fn submission_create_file_action(
         context_type: "User",
         context_id: target_uid,
         root_account_id: asg.root_account_id,
-        user_id: Some(target_uid),
+        user_id: Some(viewer),
         default_folder_id: folder_id,
         check_quota: false,
         temporary: false,
         file_param: None,
         usage_rights_required: false,
     };
-    let outcome = file_store::preflight(&call, &store, &opts, None).await?;
+    let outcome = file_store::preflight_with_url_opts(
+        &call,
+        &store,
+        &opts,
+        None,
+        UrlUploadOpts {
+            assignment_id: Some(asg.id),
+            submit_assignment,
+        },
+    )
+    .await?;
     Ok(outcome.response)
 }
 
@@ -1177,8 +1184,7 @@ async fn comment_create_file_action(
                 .assignments
                 .get(&asg.id)
                 .is_some_and(|pa| p.grants(pa, me, "attach_submission_comment_files"));
-            let adm = p.grants(p.account(c.account), me, "read_as_admin")
-                || p.grants(p.account(c.account), me, "manage_admin_users");
+            let adm = p.grants(p.account(c.account), me, "read_as_admin");
             (ok, adm)
         })
         .await?;

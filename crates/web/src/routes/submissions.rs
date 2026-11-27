@@ -884,7 +884,7 @@ pub(crate) async fn get_user_considering_section(
             ]
             .iter()
             .any(|r| p.grants(c, me, r));
-            (p.grants(acct, me, "read_as_admin") || p.grants(acct, me, "manage_admin_users"), restricted)
+            (p.grants(acct, me, "read_as_admin"), restricted)
         })
         .await?;
     // `:restricted` still sees the viewer and the users they observe.
