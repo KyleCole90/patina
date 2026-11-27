@@ -2380,9 +2380,6 @@ pub async fn destroy(call: Call, raw_course: String, raw_id: String, lang: Optio
     if store::has_enrollment_write_side_effects(pool, course.id, e.user_id).await? {
         return Err(Fallback("enrollment destroy/conclude/deactivate with side effects"));
     }
-    if e.temporary_enrollment_source_user_id.is_some() {
-        return Err(Fallback("temporary enrollment destroy"));
-    }
 
     let now = call.ctx.clock.now_naive();
     let (new_wf, completed_at) = match task {
