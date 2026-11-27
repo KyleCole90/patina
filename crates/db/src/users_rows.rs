@@ -2069,7 +2069,7 @@ pub async fn course_score_statistics_for_courses(
         return Ok(vec![]);
     }
     sqlx::query_as(
-        "SELECT course_id, average::double precision AS average, count
+        "SELECT course_id, average::double precision AS average, score_count AS count
          FROM public.course_score_statistics
          WHERE course_id = ANY($1)",
     )
