@@ -379,7 +379,7 @@ async fn settings_page(req: Req, account_raw: String) -> Result<Response, Fallba
     {
         return Err(Fallback("accounts#settings paginated announcements"));
     }
-    let shell = Shell::load(&req).await?;
+    let shell = Shell::load_k5(&req).await?;
     let account_id = parse_account_id(&account_raw, &shell)?;
     if account_id == shell.site_admin {
         return Err(Fallback("accounts#settings on site_admin"));

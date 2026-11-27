@@ -48,7 +48,7 @@ pub async fn calendars_show(State(app): State<AppState>, req: Request) -> Respon
 }
 
 async fn calendars_show_page(req: Req) -> Result<Response, Fallback> {
-    let shell = Shell::load(&req).await?;
+    let shell = Shell::load_k5(&req).await?;
     let pool = req.ctx.app.db.default_pool();
     if cdb::multiple_shards(pool).await? {
         return Err(Fallback("multi-shard environment"));
@@ -470,12 +470,15 @@ async fn calendars_show_page(req: Req) -> Result<Response, Fallback> {
                 };
 
                 let c_settings = course_settings(c);
-                let display_name = course_friendly_name(c)
-                    .or_else(|| nicknames.get(&c.id).cloned())
-                    .or_else(|| c.name.clone());
                 let elem_enabled = p
                     .inherited_setting(AccountId(c.account_id), "enable_as_k5_account", false)
                     .0;
+                let display_name = elem_enabled
+                    .then(|| c_settings.str("alt_name").filter(|s| !s.is_empty()).map(str::to_string))
+                    .flatten()
+                    .or_else(|| course_friendly_name(c))
+                    .or_else(|| nicknames.get(&c.id).cloned())
+                    .or_else(|| c.name.clone());
                 let allow_obs = observer_ag_flag
                     && p.inherited_setting(
                         AccountId(c.account_id),
