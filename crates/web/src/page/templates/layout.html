@@ -84,7 +84,7 @@
       </div>
 {%- elif crumbs %}
         <div class="ic-app-nav-toggle-and-crumbs no-print">
-{%- if tabs %}
+{%- if tabs or left_side %}
             <button type="button" id="courseMenuToggle" class="Button Button--link ic-app-course-nav-toggle" aria-live="polite" aria-label="{{ hide_menu_text }}">
               <i class="icon-hamburger" aria-hidden="true"></i>
             </button>
@@ -135,7 +135,16 @@
 {%- if not no_headers %}
         <div class="ic-Layout-watermark" aria-hidden="true"></div>
 {%- endif %}
-{%- if tabs %}
+{%- if left_side %}
+        <div id="left-side"
+          class="ic-app-course-menu ic-sticky-on "
+          style="display: {{ left_side_display }}"
+          >
+          <div id="sticky-container" class="ic-sticky-frame">
+            {{ left_side }}
+          </div>
+        </div>
+{%- elif tabs %}
         <div id="left-side"
           class="ic-app-course-menu ic-sticky-on list-view"
           style="display: {{ left_side_display }}"
@@ -213,6 +222,16 @@
 </div>
 {%- endif %}
 
+{%- if wizard_box %}
+    <div id="wizard_box" tabindex="-1">
+      <div class="wizard_content">
+        <div class="links">
+          <a href="#" class="close_wizard_link"><i class="icon-x"></i><span class="screenreader-only">Close</span></a>
+        </div>
+        {{ wizard_box }}
+      </div>
+    </div>
+{%- endif %}
 {%- if keyboard_navigation %}
     <div id="keyboard_navigation">
       {{ keyboard_navigation }}

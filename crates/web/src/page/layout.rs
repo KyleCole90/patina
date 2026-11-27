@@ -343,6 +343,8 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     head_scripts.push(a.url_for("timezone/en_US.js").ok_or(missing("locale js"))?);
 
     let right_side = page.right_side.filter(|r| !r.trim().is_empty());
+    let left_side = page.left_side.filter(|l| !l.trim().is_empty());
+    let wizard_box = page.wizard_box.filter(|w| !w.trim().is_empty());
     let collapse_course_menu = page.collapse_course_menu || shell.collapse_course_nav();
     let collapse_global_nav = shell.collapse_global_nav();
     let mut body: Vec<String> = page.body_classes.into_iter().map(str::to_string).collect();
@@ -351,7 +353,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
             body.push("Underline-All-Links__enabled".into());
         }
     } else {
-        if page.tabs.is_some() {
+        if page.tabs.is_some() || left_side.is_some() {
             body.push("with-left-side".to_string());
             if !collapse_course_menu {
                 body.push("course-menu-expanded".into());
@@ -485,6 +487,8 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 content => Tpl::from_safe_string(page.content),
                 right_side => Tpl::from_safe_string(right_side.unwrap_or_default()),
                 keyboard_navigation => page.keyboard_navigation.map(Tpl::from_safe_string),
+                left_side => left_side.map(Tpl::from_safe_string),
+                wizard_box => wizard_box.map(Tpl::from_safe_string),
                 show_footer => page.show_footer,
                 forwarding_url => format!(
                     "{}/post_message_forwarding?rev={}&token={}",

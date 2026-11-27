@@ -116,6 +116,11 @@ pub struct Page {
     pub content: String,
     /// `provide :right_side`.
     pub right_side: Option<String>,
+    /// `provide :left_side`: HTML in place of the section tabs (eportfolios).
+    /// Shows the left side, without the `list-view` class.
+    pub left_side: Option<String>,
+    /// `provide :wizard_box`, rendered in `#wizard_box` after the footer.
+    pub wizard_box: Option<String>,
     /// `<script>` tags emitted by `prefetch_xhr` in `<head>`.
     pub prefetches: String,
     /// `@show_footer`.
