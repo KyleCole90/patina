@@ -83,7 +83,6 @@ async fn api_settings_action(call: Call, raw: String, lang: Option<String>) -> O
         Ok(c) => c,
         Err(res) => return Ok(res),
     };
-    english_context_full(&call, &course).await?;
 
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
     let scope = GroupScope {
@@ -97,6 +96,7 @@ async fn api_settings_action(call: Call, raw: String, lang: Option<String>) -> O
         .ask(|p| p.grants(&p.facts.courses[&CourseId(course.id)], me.map(UserId), "read"))
         .await?;
     if !can_read {
+        english_context_full(&call, &course).await?;
         return Ok(unauthorized(&call));
     }
 
@@ -678,7 +678,7 @@ pub(crate) async fn build_course_settings_json(call: &Call, course: &CourseFull)
 // ============================================================================
 
 pub(crate) async fn english_context_full(call: &Call, course: &CourseFull) -> Result<(), Fallback> {
-    if course.locale.is_some() {
+    if course.locale.as_deref().is_some_and(|l| !l.is_empty() && l != "en") {
         return Err(Fallback("course locale"));
     }
     let pool = call.ctx.app.db.default_pool();

@@ -291,7 +291,7 @@ async fn run_course_update(
             return Err(Fallback("course update complex field"));
         }
     }
-    if get_str("locale").is_some_and(|s| !s.is_empty()) {
+    if get_str("locale").is_some_and(|s| !s.is_empty() && s != "en") {
         return Err(Fallback("course update complex field"));
     }
 
@@ -394,10 +394,11 @@ async fn run_course_update(
     };
 
     if cm.contains_key("locale") {
-        // Non-empty locale fell back above; blank sets nil.
-        if fields.locale.is_some() {
-            audit_changes.insert("locale".into(), json!([fields.locale, Value::Null]));
-            fields.locale = None;
+        // Non-English locale fell back above; blank sets nil, "en" sets Some("en").
+        let next = get_str("locale").filter(|s| !s.is_empty());
+        if fields.locale != next {
+            audit_changes.insert("locale".into(), json!([fields.locale, next]));
+            fields.locale = next;
         }
     }
     if cm.contains_key("syllabus_body") && get_str("syllabus_body").is_some_and(|s| s.is_empty()) {

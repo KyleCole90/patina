@@ -6,6 +6,7 @@
 //! - `GET /courses/{course_id}/user_services` (`context#roster_user_services` — 1 req)
 
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
 use axum::extract::{Path, Request, State};
 use axum::response::Response;
@@ -20,22 +21,28 @@ use canvas_db::page_env_store as pedb;
 use canvas_db::pages_store as pgdb;
 use canvas_db::unported;
 use canvas_flags::{Env as FlagEnv, Target as FlagTarget};
+use canvas_policy::coursework_facts::{CourseworkScope, load as load_coursework};
 use canvas_policy::enrollment_facts::{GroupScope, load_groups};
 use canvas_policy::facts::Settings;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
 use canvas_policy::wiki_page::{WikiScope, load_wiki};
 use canvas_policy::Policy;
 use canvas_serializers::{Need, Rows, Unported, View};
-use chrono::NaiveDateTime;
+use chrono::{Datelike, NaiveDate, NaiveDateTime};
+use minijinja::{Environment as JinjaEnv, context as jinja_ctx};
 use serde_json::{Map, Value, json};
 
 use crate::AppState;
 use crate::api::Fallback;
+use crate::page::assets;
 use crate::page::env_helpers::{
     ConditionalReleaseOpts, account_inherited_bool, course_date_range_json, course_inherited_bool,
     insert_conditional_release_js_env, insert_js_rights, insert_tutorial_js_env, section_list_json,
 };
-use crate::page::nav::{Crumb, TAB_ACCESSIBILITY, TAB_PEOPLE};
+use crate::page::nav::{Crumb, TAB_ACCESSIBILITY, TAB_FILES, TAB_PEOPLE};
+use crate::page::rce::{
+    RceContext, RceInputs, ToolContext, external_tools_display_hashes, insert_rce_js_env,
+};
 use crate::page::wiki_env::{WikiDataInputs, WikiPageData, insert_js_wiki_data};
 use crate::page::{self, CourseShell, Owner, Page, Req, Shell};
 use crate::policy_flags::PolicyFlags;
@@ -53,8 +60,10 @@ const SHOW_RIGHTS: &[&str] = &[
     "manage_assignments_add",
     "manage_assignments_edit",
     "manage_assignments_delete",
+    "manage_files_add",
     "manage_files_edit",
     "manage_grades",
+    "read_grades",
     "view_all_grades",
     "direct_share",
     "view_unpublished_items",
@@ -65,6 +74,7 @@ const SHOW_RIGHTS: &[&str] = &[
     "manage_groups_manage",
     "manage_groups_delete",
     "manage_tags_add",
+    "manage_tags_edit",
     "manage_tags_delete",
     "manage_tags_manage",
     "use_student_view",
@@ -247,8 +257,8 @@ async fn course_show_page(
     let has_reg_success = req.params.get("registration_success").is_some();
     if req.params.get("invitation").is_some()
         || req.params.get("verification").is_some()
-        || req.params.get("for_reload").is_some()
         || req.params.get("embed").is_some()
+        || req.params.get("for_reload").is_some()
     {
         return Err(Fallback("courses#show special query param"));
     }
@@ -341,38 +351,43 @@ async fn course_show_page(
         home_view = "modules";
     }
 
-    let (is_modules_v2, is_modules_classic, is_wiki_home) = if home_view == "modules" {
-        let use_rewrite = if can_read_as_admin {
-            flag_enabled_on(
-                &req,
-                &shell,
-                ContextRef::Account(course.root_account_id),
-                "modules_page_rewrite",
-            )
-            .await?
+    let (is_modules_v2, is_modules_classic, is_wiki_home, is_syllabus_home, is_assignments_home) =
+        if home_view == "modules" {
+            let use_rewrite = if can_read_as_admin {
+                flag_enabled_on(
+                    &req,
+                    &shell,
+                    ContextRef::Account(course.root_account_id),
+                    "modules_page_rewrite",
+                )
+                .await?
+            } else {
+                flag_enabled_on(
+                    &req,
+                    &shell,
+                    ContextRef::Course(cid),
+                    "modules_page_rewrite_student_view",
+                )
+                .await?
+            };
+            if use_rewrite {
+                (true, false, false, false, false)
+            } else {
+                (false, true, false, false, false)
+            }
+        } else if home_view == "wiki" {
+            (false, false, true, false, false)
+        } else if home_view == "syllabus" {
+            (false, false, false, true, false)
+        } else if home_view == "assignments" {
+            (false, false, false, false, true)
+        } else if home_view == "feed" {
+            (false, false, false, false, false)
         } else {
-            flag_enabled_on(
-                &req,
-                &shell,
-                ContextRef::Course(cid),
-                "modules_page_rewrite_student_view",
-            )
-            .await?
+            return Err(Fallback("courses#show non-feed home view"));
         };
-        if use_rewrite {
-            (true, false, false)
-        } else {
-            (false, true, false)
-        }
-    } else if home_view == "wiki" {
-        (false, false, true)
-    } else if home_view == "feed" {
-        (false, false, false)
-    } else {
-        return Err(Fallback("courses#show non-feed home view"));
-    };
     let is_modules_home = is_modules_v2 || is_modules_classic;
-    let is_non_feed = is_modules_home || is_wiki_home;
+    let is_non_feed = is_modules_home || is_wiki_home || is_syllabus_home || is_assignments_home;
 
     if flag_enabled_on(
         &req,
@@ -387,19 +402,43 @@ async fn course_show_page(
     if !is_non_feed && cdb::course_has_web_conferences(pool, cid).await? {
         return Err(Fallback("courses#show web conferences"));
     }
-    if cdb::course_has_tag_overrides(pool, cid).await? {
-        return Err(Fallback("courses#show differentiation tag converter"));
-    }
+    let acct_chain_top = pedb::account_chain_settings(pool, course.account_id).await?;
+    let allow_diff_tags_top =
+        account_inherited_bool(&acct_chain_top, "allow_assign_to_differentiation_tags", false);
+    let can_manage_tags_top = ctx.can("manage_tags_add")
+        || ctx.can("manage_tags_manage")
+        || ctx.can("manage_tags_delete");
+    let display_tag_converter = !allow_diff_tags_top
+        && can_manage_tags_top
+        && cdb::course_has_tag_overrides(pool, cid).await?;
+    let active_tag_conversion_job = if display_tag_converter {
+        cdb::has_active_course_progress(pool, cid, "convert_tag_overrides_to_adhoc_overrides")
+            .await?
+    } else {
+        false
+    };
 
     let enrollment = cdb::first_course_enrollment_for_user(pool, cid, me).await?;
     let is_observer_enrolled = enrollment
         .as_ref()
         .is_some_and(|e| e.r#type == "ObserverEnrollment");
-    if is_observer_enrolled {
-        return Err(Fallback("courses#show observer enrollment"));
-    }
     let is_student = cdb::user_is_student_in_course(pool, cid, me).await?;
     let is_instructor = cdb::course_user_is_instructor(pool, cid, me).await? || can_read_as_admin;
+    let observed_rows = if is_observer_enrolled {
+        let has_obs_cookie = cookie_header
+            .as_deref()
+            .is_some_and(|c| c.contains(&format!("k5_observed_user_for_{me}=")));
+        if has_obs_cookie || is_student || is_instructor || avatars_service_enabled(shell.root.allowed_services.as_deref()) {
+            return Err(Fallback("courses#show observer enrollment"));
+        }
+        let rows = cdb::course_observed_users_for_observer(pool, cid, me).await?;
+        if rows.len() != 1 {
+            return Err(Fallback("courses#show observer enrollment"));
+        }
+        rows
+    } else {
+        vec![]
+    };
     let is_published = course.workflow_state == "available";
     let enrollment_is_student = enrollment
         .as_ref()
@@ -410,7 +449,7 @@ async fn course_show_page(
         || (!is_non_feed && facts.has_stream_items)
         || facts.has_sub_nav_tools
         || (is_student && facts.has_recent_feedback)
-        || (!enrollment_is_student && !matches!(home_view, "syllabus" | "assignments") && facts.has_upcoming_events)
+        || (!enrollment_is_student && !is_syllabus_home && !(is_assignments_home && ctx.can("participate_as_student")) && facts.has_upcoming_events)
         || (!enrollment_is_student && facts.has_todo_items)
     {
         return Err(Fallback("courses#show dynamic stream/events/todos/tools"));
@@ -436,7 +475,22 @@ async fn course_show_page(
     let user_sortable = cdb::user_sortable_name(pool, me)
         .await?
         .unwrap_or_else(|| shell.user.name.clone().unwrap_or_default());
-    let observed_list = if enrollment.is_some() {
+    let observed_list = if is_observer_enrolled {
+        let list: Vec<Value> = observed_rows
+            .iter()
+            .map(|(uid, name, short_name, sortable_name, created_at)| {
+                let n = name.as_deref().unwrap_or("");
+                json!({
+                    "id": uid.to_string(),
+                    "name": n,
+                    "created_at": iso8601(*created_at),
+                    "sortable_name": sortable_name.as_deref().unwrap_or(n),
+                    "short_name": short_name.as_deref().unwrap_or(n),
+                })
+            })
+            .collect();
+        Value::Array(list)
+    } else if enrollment.is_some() {
         json!([{
             "id": me.to_string(),
             "name": shell.user.name.as_deref().unwrap_or(""),
@@ -501,6 +555,9 @@ async fn course_show_page(
             "ANNOUNCEMENT_LIMIT".into(),
             json!(course.home_page_announcement_limit.unwrap_or(5)),
         );
+    }
+    if active_tag_conversion_job {
+        env.insert("ACTIVE_TAG_CONVERSION_JOB".into(), json!(true));
     }
 
     // Populate `set_js_rights [:wiki, :page]` + `set_js_wiki_data(course_home: true)` when `home_view == "wiki"`
@@ -737,11 +794,18 @@ async fn course_show_page(
         }
         let modules = mdb::course_modules(pool, cid, can_read_as_admin).await?;
         let mod_ids: Vec<i64> = modules.iter().map(|m| m.id).collect();
-        if is_student && !modules.is_empty() {
+        if !is_modules_v2 && is_student && !modules.is_empty() {
             let progs = mdb::progressions_for_user(pool, me, &mod_ids).await?;
             let prog_mids: HashSet<i64> = progs.iter().filter_map(|p| p.context_module_id).collect();
             if mod_ids.iter().any(|mid| !prog_mids.contains(mid)) {
                 return Err(Fallback("courses#show modules student progression"));
+            }
+        }
+        // Match context_modules#index V2 student test-mode 500ms collapse debounce guard
+        if is_modules_v2 && !can_read_as_admin && req.ctx.app.test_mode && !mod_ids.is_empty() {
+            let existing_progs = mdb::progressions_for_user(pool, me, &mod_ids).await?;
+            if !existing_progs.is_empty() {
+                return Err(Fallback("courses#show modules V2 student reload 500ms debounce"));
             }
         }
         let mod_id_set: HashSet<i64> = mod_ids.iter().copied().collect();
@@ -1029,7 +1093,7 @@ async fn course_show_page(
                         "exportCourseContent": {
                             "label": "Export Course Content",
                             "url": format!("/courses/{cid}/start_offline_web_export"),
-                            "visible": false,
+                            "visible": serde_json::Value::Null,
                         },
                     },
                     "lastExport": {
@@ -1053,11 +1117,28 @@ async fn course_show_page(
                     "canManageSpeedGrader": can_manage_speed_grader,
                 }),
             );
+            let observed_student_val = if is_observer_enrolled {
+                if let Some((ouid, oname, _, _, _)) = observed_rows.first() {
+                    let active_obs = cdb::observed_enrollments_in_course(pool, cid, &[*ouid]).await?;
+                    if !active_obs.is_empty() {
+                        json!({
+                            "id": ouid.to_string(),
+                            "name": oname.as_deref().unwrap_or(""),
+                        })
+                    } else {
+                        Value::Null
+                    }
+                } else {
+                    Value::Null
+                }
+            } else {
+                Value::Null
+            };
             env.insert(
                 "MODULES_OBSERVER_INFO".into(),
                 json!({
-                    "isObserver": false,
-                    "observedStudent": Value::Null,
+                    "isObserver": is_observer_enrolled,
+                    "observedStudent": observed_student_val,
                     "courseName": course_name,
                 }),
             );
@@ -1180,6 +1261,328 @@ async fn course_show_page(
         }
     }
 
+    // Populate `syllabus` or `assignments` home view ENV / HTML / prefetches
+    let mut syllabus_html: Option<String> = None;
+    let mut syllabus_right_html: Option<String> = None;
+    let mut prefetches = String::new();
+    if is_syllabus_home {
+        let body = course.syllabus_body.as_deref();
+        if body.is_some_and(|b| !syllabus_body_is_plain(b)) {
+            return Err(Fallback("courses#show syllabus rich body"));
+        }
+        let summary = Settings::parse(course.settings.as_deref())
+            .get("syllabus_course_summary")
+            .map_or(true, |v| {
+                !matches!(v, yaml_rust2::Yaml::Boolean(false))
+                    && !matches!(v, yaml_rust2::Yaml::String(s) if s == "false" || s == "0")
+            });
+        let weighted = course.group_weighting_scheme.as_deref() == Some("percent");
+        let groups = if summary {
+            if astore::course_has_grading_periods(pool, cid, Some(course.enrollment_term_id)).await? {
+                return Err(Fallback("courses#show syllabus grading periods"));
+            }
+            let g = astore::syllabus_assignment_groups(pool, cid).await?;
+            if weighted && g.windows(2).any(|w| w[0].0 == w[1].0) {
+                return Err(Fallback("courses#show syllabus group tie"));
+            }
+            g
+        } else {
+            vec![]
+        };
+        if flag_enabled_on(&req, &shell, ContextRef::Account(course.root_account_id), "immersive_reader_wiki_pages").await?
+            || flag_enabled_on(&req, &shell, ContextRef::User(me), "user_immersive_reader_wiki_pages").await?
+        {
+            return Err(Fallback("courses#show syllabus immersive reader"));
+        }
+        let versioning = flag_enabled_on(&req, &shell, ContextRef::Account(course.account_id), "syllabus_versioning").await?;
+        let files_tab_enabled = ctx.tab_enabled(TAB_FILES);
+        insert_rce_js_env(
+            &mut env,
+            &RceInputs {
+                pool,
+                test_mode: req.ctx.app.test_mode,
+                domain: &req.host,
+                has_user: true,
+                context: RceContext::Course {
+                    account_id: course.account_id,
+                    can_upload_files: ctx.can("manage_files_add"),
+                    can_edit_files: ctx.can("manage_files_edit"),
+                    read_as_admin: can_read_as_admin,
+                    files_tab_enabled,
+                },
+                account_chain: Some(&acct_chain_top),
+            },
+        )
+        .await?;
+        env.insert("CAN_READ".into(), json!(true));
+        env.insert("SYLLABUS_BODY".into(), json!(body.unwrap_or("")));
+
+        let today = now.date();
+        let weeks = mini_calendar_weeks(today);
+        let (month_name, year) = (SYL_MONTH_NAMES[today.month0() as usize], today.year());
+        let mut tally = 0.0;
+        let groups_ctx: Vec<Value> = groups
+            .iter()
+            .map(|(_, name, w)| {
+                tally += w.unwrap_or(0.0);
+                json!({
+                    "name": name.clone().unwrap_or_else(|| "Group".into()),
+                    "weight_display": w.map_or_else(|| "none".to_string(), syl_percentage),
+                })
+            })
+            .collect();
+        let can_edit_syl = ctx.can("manage_course_content_edit");
+        let can_manage_content_syl = ctx.can("manage_course_content_add")
+            || can_edit_syl
+            || ctx.can("manage_course_content_delete");
+        let help_text_html = "<p>The syllabus page shows a table-oriented view of the course schedule, and the basics of\ncourse grading.  You can add any other comments, notes, or thoughts you have about the course\nstructure, course policies or anything else.</p>\n\n<p>To add some comments, click the &quot;Edit&quot; link at the top.</p>";
+        let tpl = syllabus_templates();
+        let s_content = tpl
+            .get_template("syllabus.html")
+            .and_then(|t| {
+                t.render(jinja_ctx! {
+                    header_content => display_name,
+                    show_summary => summary,
+                    can_edit => can_edit_syl,
+                    syllabus_versioning => versioning,
+                    course_id => cid,
+                    syllabus_body_html => body.unwrap_or(""),
+                    show_help_text => can_manage_content_syl && body.is_none_or(|b| b.trim().is_empty()),
+                    help_text_html,
+                    csrf_input => syllabus_csrf_input(&req),
+                    description_label => "Syllabus Description",
+                    show_summary_checkbox => true,
+                    syllabus_course_summary => summary,
+                    submit_btn_text => "Update Syllabus",
+                })
+            })
+            .map_err(|_| Fallback("courses#show syllabus template"))?;
+        let s_right = tpl
+            .get_template("syllabus_right_side.html")
+            .and_then(|t| {
+                t.render(jinja_ctx! {
+                    syllabus_course_summary => summary,
+                    month_name,
+                    year_number => year,
+                    month_number => today.month(),
+                    day_names => SYL_DAY_NAMES,
+                    weeks,
+                    weighted,
+                    groups => groups_ctx,
+                    total_weight_display => syl_percentage(tally),
+                })
+            })
+            .map_err(|_| Fallback("courses#show syllabus right template"))?;
+        syllabus_html = Some(s_content);
+        syllabus_right_html = Some(s_right);
+
+        let a = assets::get().map_err(Fallback)?;
+        let entries = a.entries();
+        for url in a.scripts_for("syllabus") {
+            if !entries.contains(&url) {
+                prefetches.push_str(&format!(
+                    "<link rel=\"preload\" href=\"{}\" as=\"script\" type=\"text/javascript\">\n",
+                    crate::redirect::html_escape(&url)
+                ));
+            }
+        }
+        prefetches.push_str("<script>\n//<![CDATA[\n(window.deferredBundles || (window.deferredBundles = [])).push('syllabus');\n//]]>\n</script>");
+    } else if is_assignments_home {
+        if astore::course_has_grading_periods(pool, cid, Some(course.enrollment_term_id)).await? {
+            return Err(Fallback("courses#show assignments grading periods"));
+        }
+        let course_env = pedb::course_env(pool, cid)
+            .await?
+            .ok_or(Fallback("courses#show assignments course_env"))?;
+        let account_ids: Vec<i64> = acct_chain_top.iter().map(|a| a.id).collect();
+        let root_settings = acct_chain_top
+            .first()
+            .map(|a| Settings::parse(a.settings.as_deref()))
+            .unwrap_or_else(|| Settings::parse(None));
+
+        let post_grades_flag = flag_enabled_on(&req, &shell, ContextRef::Course(cid), "post_grades").await?;
+        let post_to_sis = post_grades_flag
+            || astore::has_post_grades_lti_tool(pool, cid, &account_ids).await?;
+        let discussion_checkpoints =
+            flag_enabled_on(&req, &shell, ContextRef::Account(course.account_id), "discussion_checkpoints").await?;
+        let peer_review_a2 = ctx.can("participate_as_student")
+            && flag_enabled_on(&req, &shell, ContextRef::Course(cid), "assignments_2_student").await?;
+        let peer_review_alloc =
+            flag_enabled_on(&req, &shell, ContextRef::Course(cid), "peer_review_allocation_and_grading").await?;
+        let newquizzes_on_quiz_page =
+            flag_enabled_on(&req, &shell, ContextRef::Account(course.root_account_id), "newquizzes_on_quiz_page").await?;
+        let show_additional_sg =
+            flag_enabled_on(&req, &shell, ContextRef::Account(shell.site_admin), "additional_speedgrader_links").await?;
+        let quizzes_next = flag_enabled_on(&req, &shell, ContextRef::Course(cid), "quizzes_next").await?;
+        let quiz_lti_enabled = !newquizzes_on_quiz_page
+            && quizzes_next
+            && astore::has_quiz_lti_tool(pool, cid, &account_ids).await?;
+
+        let all_assignment_ids = astore::course_all_assignment_ids(pool, cid).await?;
+        let mut by_assignment_id = Map::new();
+        if !all_assignment_ids.is_empty() {
+            let gscope = GroupScope {
+                users: vec![UserId(me)],
+                accounts: vec![AccountId(shell.site_admin), AccountId(shell.root.id)],
+                courses: vec![CourseId(cid)],
+                ..Default::default()
+            };
+            let mut cw_facts = load_groups(pool, &gscope).await?;
+            load_coursework(
+                pool,
+                &mut cw_facts,
+                &CourseworkScope {
+                    assignments: all_assignment_ids.clone(),
+                    ..Default::default()
+                },
+            )
+            .await?;
+            by_assignment_id = PolicyFlags::new(&req.ctx.app.flags)
+                .settle(&fenv, |features| {
+                    let p = Policy::new(&cw_facts, features, now);
+                    let mut map = Map::new();
+                    for &aid in &all_assignment_ids {
+                        if let Some(a) = cw_facts.coursework.assignments.get(&aid) {
+                            let mut m = Map::new();
+                            m.insert("update".into(), json!(p.grants(a, Some(UserId(me)), "update")));
+                            m.insert("delete".into(), json!(p.grants(a, Some(UserId(me)), "delete")));
+                            m.insert("manage_assign_to".into(), json!(p.grants(a, Some(UserId(me)), "manage_assign_to")));
+                            map.insert(aid.to_string(), Value::Object(m));
+                        }
+                    }
+                    map
+                })
+                .await?;
+        }
+        let mut permissions = Map::new();
+        permissions.insert("manage_assignments_add".into(), json!(ctx.can("manage_assignments_add")));
+        permissions.insert("manage_assignments_edit".into(), json!(ctx.can("manage_assignments_edit")));
+        permissions.insert("manage_assignments_delete".into(), json!(ctx.can("manage_assignments_delete")));
+        permissions.insert("manage_grades".into(), json!(ctx.can("manage_grades")));
+        permissions.insert("read_grades".into(), json!(ctx.can("read_grades")));
+        permissions.insert("manage".into(), json!(ctx.can("manage_assignments_edit")));
+        permissions.insert("moderate_forum".into(), json!(ctx.can("moderate_forum")));
+        permissions.insert("manage_course".into(), json!(ctx.can("manage")));
+        permissions.insert("by_assignment_id".into(), Value::Object(by_assignment_id));
+
+        let (has_been_observer, observed_student_ids) = astore::observer_info(pool, cid, me).await?;
+        let can_manage_asg = ctx.can("manage_assignments_edit");
+        let prefetch_url = build_asg_groups_prefetch_url(
+            &shell.base_url,
+            cid,
+            discussion_checkpoints,
+            can_manage_asg,
+            has_been_observer,
+            peer_review_a2,
+            peer_review_alloc,
+        );
+        prefetches = build_asg_prefetch_script("assignment_groups_url", &prefetch_url);
+
+        let tool_ctx = ToolContext::Course(cid);
+        let can_right = |r: &str| ctx.try_can(r);
+        let assignment_menu_tools = external_tools_display_hashes(
+            pool, &shell.base_url, "assignment_menu", tool_ctx, &account_ids, &[], can_right,
+        ).await?;
+        let assignment_index_menu_tools = external_tools_display_hashes(
+            pool, &shell.base_url, "assignment_index_menu", tool_ctx, &account_ids, &[], can_right,
+        ).await?;
+        let assignment_group_menu_tools = external_tools_display_hashes(
+            pool, &shell.base_url, "assignment_group_menu", tool_ctx, &account_ids, &[], can_right,
+        ).await?;
+        let discussion_topic_menu_tools = external_tools_display_hashes(
+            pool, &shell.base_url, "discussion_topic_menu", tool_ctx, &account_ids, &[], can_right,
+        ).await?;
+        let quiz_menu_tools = external_tools_display_hashes(
+            pool, &shell.base_url, "quiz_menu", tool_ctx, &account_ids, &[], can_right,
+        ).await?;
+
+        let apply_weights = course.group_weighting_scheme.as_deref() == Some("percent");
+        env.insert("COURSE_ID".into(), json!(cid.to_string()));
+        env.insert(
+            "URLS".into(),
+            json!({
+                "new_assignment_url": format!("{}/courses/{cid}/assignments/new", shell.base_url),
+                "new_quiz_url": format!("/courses/{cid}/quizzes/new"),
+                "course_url": format!("{}/api/v1/courses/{cid}", shell.base_url),
+                "sort_url": format!("{}/courses/{cid}/assignment_groups/reorder", shell.base_url),
+                "assignment_sort_base_url": format!("{}/courses/{cid}/assignment_groups", shell.base_url),
+                "context_modules_url": format!("/api/v1/courses/{cid}/modules"),
+                "course_student_submissions_url": format!("{}/api/v1/courses/{cid}/students/submissions", shell.base_url),
+            }),
+        );
+        env.insert("POST_TO_SIS".into(), json!(post_to_sis));
+        env.insert("PERMISSIONS".into(), Value::Object(permissions));
+        env.insert("HAS_GRADING_PERIODS".into(), json!(false));
+        env.insert("VALID_DATE_RANGE".into(), course_date_range_json(&course_env));
+        env.insert("assignment_menu_tools".into(), Value::Array(assignment_menu_tools));
+        env.insert("assignment_index_menu_tools".into(), Value::Array(assignment_index_menu_tools));
+        env.insert("assignment_group_menu_tools".into(), Value::Array(assignment_group_menu_tools));
+        env.insert("discussion_topic_menu_tools".into(), Value::Array(discussion_topic_menu_tools));
+        env.insert("quiz_menu_tools".into(), Value::Array(quiz_menu_tools));
+        env.insert("current_user_has_been_observer_in_this_course".into(), json!(has_been_observer));
+        env.insert("observed_student_ids".into(), json!(observed_student_ids));
+        env.insert("apply_assignment_group_weights".into(), json!(apply_weights));
+        env.insert("DISCUSSION_CHECKPOINTS_ENABLED".into(), json!(discussion_checkpoints));
+
+        let can_read_or_manage_asg = ctx.can("read")
+            || ctx.can("manage_assignments_add")
+            || ctx.can("manage_assignments_edit")
+            || ctx.can("manage_assignments_delete");
+        insert_conditional_release_js_env(
+            &mut env,
+            pool,
+            &course_env,
+            &acct_chain_top,
+            true,
+            &ConditionalReleaseOpts {
+                include_active_rules: true,
+                can_read_or_manage_assignments: can_read_or_manage_asg,
+            },
+        )
+        .await?;
+
+        let sis_name = root_settings
+            .get("sis_name")
+            .and_then(|v| match v {
+                yaml_rust2::Yaml::String(s) if !s.is_empty() => Some(s.as_str()),
+                _ => None,
+            })
+            .unwrap_or("SIS");
+        let large_roster_default = account_inherited_bool(&acct_chain_top, "large_course_rosters", false);
+        let large_roster = course_inherited_bool(
+            course.settings.as_deref(),
+            &acct_chain_top,
+            "large_roster",
+            large_roster_default,
+        );
+        let show_speed_grader = !large_roster && (ctx.can("manage_grades") || ctx.can("view_all_grades"));
+        env.insert("SIS_NAME".into(), json!(sis_name));
+        env.insert("SHOW_SPEED_GRADER_LINK".into(), json!(show_speed_grader));
+        env.insert("QUIZ_LTI_ENABLED".into(), json!(quiz_lti_enabled));
+        env.insert("PEER_REVIEW_ALLOCATION_AND_GRADING_ENABLED".into(), json!(peer_review_alloc));
+        env.insert(
+            "FLAGS".into(),
+            json!({
+                "newquizzes_on_quiz_page": newquizzes_on_quiz_page,
+                "show_additional_speed_grader_link": show_additional_sg,
+            }),
+        );
+        env.insert("COURSE_HOME".into(), json!(true));
+        let _ = cdb::log_course_asset_access(
+            pool,
+            me,
+            cid,
+            course.root_account_id,
+            &format!("assignments:course_{cid}"),
+            "assignments",
+            "other",
+            enrollment.as_ref().map(|e| e.r#type.as_str()),
+            Some(&course_name),
+            now,
+        )
+        .await;
+    }
+
     // Log AssetUserAccess (`home:course_{cid}`)
     let _ = cdb::log_course_asset_access(
         pool,
@@ -1212,7 +1615,7 @@ async fn course_show_page(
     let show_welcome = !facts.has_user_active_enrollment;
 
     // Build `#content`
-    let mut content = if is_wiki_home {
+    let mut content = if is_wiki_home || is_syllabus_home {
         String::new()
     } else {
         format!(
@@ -1223,16 +1626,23 @@ async fn course_show_page(
     if course.show_announcements_on_home_page.unwrap_or(false) {
         content.push_str("<div id=\"announcements_on_home_page\"></div>\n");
     }
+    let tag_conv_div = if display_tag_converter {
+        "<div id=\"differentiation-tag-converter-message-root\"></div>\n"
+    } else {
+        ""
+    };
     if is_wiki_home {
-        content.push_str("<div id=\"course_home_content\">\n<div id=\"wiki_page_show\"></div>\n</div>\n<div id=\"wizard_box\"></div>");
-    } else if is_modules_v2 {
-        content.push_str("<div id=\"course_home_content\">\n</div>\n<div id=\"wizard_box\"></div>");
+        content.push_str(&format!("<div id=\"course_home_content\">\n{tag_conv_div}<div id=\"wiki_page_show\"></div>\n</div>\n<div id=\"wizard_box\"></div>"));
+    } else if is_modules_v2 || is_assignments_home {
+        content.push_str(&format!("<div id=\"course_home_content\">\n{tag_conv_div}</div>\n<div id=\"wizard_box\"></div>"));
+    } else if let Some(syl_html) = syllabus_html {
+        content.push_str(&format!("<div id=\"course_home_content\">\n{tag_conv_div}{syl_html}\n</div>\n<div id=\"wizard_box\"></div>"));
     } else if let Some(cm_html) = classic_modules_html {
-        content.push_str("<div id=\"course_home_content\">\n");
+        content.push_str(&format!("<div id=\"course_home_content\">\n{tag_conv_div}"));
         content.push_str(&cm_html);
         content.push_str("\n</div>\n<div id=\"wizard_box\"></div>");
     } else {
-        content.push_str("<div id=\"course_home_content\">\n<div id='announcementWrapper'>\n</div>\n");
+        content.push_str(&format!("<div id=\"course_home_content\">\n{tag_conv_div}<div id='announcementWrapper'>\n</div>\n"));
         if show_welcome {
             let msg = if facts.has_user_future_enrollment {
                 "You've enrolled in one or more courses that have not started yet. Once\nthose courses are available, you will see information about them here\nand in the navigation on the left side. In the meantime, feel free to sign up for\nmore courses or set up your profile."
@@ -1378,7 +1788,15 @@ async fn course_show_page(
     }
     right.push_str("  </div>\n");
 
-    if !enrollment_is_student {
+    if is_assignments_home {
+        if !ctx.can("participate_as_student") {
+            right.push_str(&format!(
+                "<div class=\"events_list\n  coming_up\"\n>\n  <div class=\"h2 shared-space\">\n    <h2>Upcoming Assignments</h2>\n      <a\n        class='event-list-view-calendar icon-calendar-day standalone-icon element_toggler_inst_focus_ring'\n        href='{base_url}/calendar?include_contexts=course_{cid}'\n      >\n        View Calendar\n      </a>\n  </div>\n  <ul class=\"right-side-list events\">\n    <li>\n      <small>\n          Nothing for now\n      </small>\n    </li>\n  </ul>\n</div>\n"
+            ));
+        }
+    } else if let Some(sr) = syllabus_right_html {
+        right.push_str(&sr);
+    } else if !enrollment_is_student {
         right.push_str(&format!(
             "<div class=\"events_list\n  coming_up\"\n>\n  <div class=\"h2 shared-space\">\n    <h2>Coming Up</h2>\n      <a\n        class='event-list-view-calendar icon-calendar-day standalone-icon element_toggler_inst_focus_ring'\n        href='{base_url}/calendar?include_contexts=course_{cid}'\n      >\n        View Calendar\n      </a>\n  </div>\n  <ul class=\"right-side-list events\">\n    <li>\n      <small>\n          Nothing for the next week\n      </small>\n    </li>\n  </ul>\n</div>\n"
         ));
@@ -1420,6 +1838,11 @@ async fn course_show_page(
     } else if is_modules_classic {
         css_bundles.push("content_next");
         css_bundles.push("context_modules2");
+    } else if is_assignments_home {
+        css_bundles.push("new_assignments");
+    } else if is_syllabus_home {
+        css_bundles.push("syllabus");
+        css_bundles.push("tinymce");
     }
     css_bundles.push("course_show");
     css_bundles.push("course_show_secondary");
@@ -1440,6 +1863,10 @@ async fn course_show_page(
         vec!["context_modules_v2", "course", "course_show", "course_show_secondary"]
     } else if is_modules_classic {
         vec!["context_modules", "course", "course_show", "course_show_secondary"]
+    } else if is_assignments_home {
+        vec!["assignment_index", "course", "course_show", "course_show_secondary"]
+    } else if is_syllabus_home {
+        vec!["course", "course_show", "course_show_secondary"]
     } else {
         vec!["dashboard", "course", "course_show", "course_show_secondary"]
     };
@@ -1473,14 +1900,24 @@ async fn course_show_page(
         js_bundles,
         css_bundles,
         env,
-        crumbs: if is_modules_home {
-            vec![Crumb::text("Modules")]
+        body_classes: if is_assignments_home {
+            vec!["with_item_groups"]
         } else {
             vec![]
         },
-        active_tab: Some("home"),
+        crumbs: if is_modules_home {
+            vec![Crumb::text("Modules")]
+        } else if is_assignments_home {
+            vec![Crumb::text("Assignments")]
+        } else if is_syllabus_home {
+            vec![Crumb::text("Syllabus")]
+        } else {
+            vec![]
+        },
+        active_tab: Some(if is_syllabus_home { "syllabus" } else { "home" }),
         content,
         right_side: Some(right),
+        prefetches,
         head_extra,
         keyboard_navigation: classic_kb_nav,
         padless: is_wiki_home,
@@ -2221,7 +2658,7 @@ fn render_classic_empty_modules_html(a: &ClassicEmptyModulesArgs<'_>) -> String 
                 "exportCourseContent": {
                     "label": "Export Course Content",
                     "url": format!("{abs_ctx_url}/start_offline_web_export"),
-                    "visible": false,
+                    "visible": serde_json::Value::Null,
                 },
             },
             "lastExport": {
@@ -2506,4 +2943,176 @@ fn render_classic_empty_modules_html(a: &ClassicEmptyModulesArgs<'_>) -> String 
     ));
 
     html
+}
+
+const SYL_MONTH_NAMES: [&str; 12] = [
+    "January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
+    "November", "December",
+];
+const SYL_DAY_NAMES: [&str; 7] = [
+    "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday",
+];
+
+fn syllabus_templates() -> &'static JinjaEnv<'static> {
+    static ENV: OnceLock<JinjaEnv<'static>> = OnceLock::new();
+    ENV.get_or_init(|| {
+        let mut e = JinjaEnv::new();
+        e.add_template(
+            "syllabus.html",
+            include_str!("../../../templates/assignments/syllabus.html"),
+        )
+        .expect("syllabus.html template");
+        e.add_template(
+            "syllabus_right_side.html",
+            include_str!("../../../templates/assignments/syllabus_right_side.html"),
+        )
+        .expect("syllabus_right_side.html template");
+        e
+    })
+}
+
+fn syllabus_body_is_plain(b: &str) -> bool {
+    let mut rest = b;
+    if b.contains('&') {
+        return false;
+    }
+    while let Some(i) = rest.find('<') {
+        let Some(j) = rest[i..].find('>') else {
+            return false;
+        };
+        let tag = &rest[i + 1..i + j];
+        if !matches!(tag, "p" | "/p" | "strong" | "/strong" | "em" | "/em" | "br") {
+            return false;
+        }
+        rest = &rest[i + j + 1..];
+    }
+    !rest.contains('>')
+}
+
+fn syl_percentage(x: f64) -> String {
+    let s = format!("{x:.5}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    format!("{s}%")
+}
+
+fn syllabus_csrf_input(req: &Req) -> String {
+    if !req.ctx.csrf.protect {
+        return String::new();
+    }
+    let mut pad = [0u8; canvas_core::csrf::TOKEN_LEN];
+    getrandom::fill(&mut pad).expect("OS randomness");
+    let tok = canvas_core::csrf::mask(&req.ctx.csrf.token, pad);
+    format!(
+        "<input type=\"hidden\" name=\"authenticity_token\" value=\"{}\" autocomplete=\"off\" />",
+        crate::redirect::html_escape(&tok)
+    )
+}
+
+fn mini_calendar_weeks(today: NaiveDate) -> Vec<Vec<Value>> {
+    let first = today.with_day(1).expect("day 1");
+    let last_prev = first.pred_opt().expect("prev day");
+    let mut day =
+        last_prev - chrono::Duration::days(i64::from(last_prev.weekday().num_days_from_sunday()));
+    let cur = first.month();
+    // Match Rails `_mini_calendar.html.erb`: `(cur + 1) % 12` (so in Nov, Dec days get previous_month).
+    let next_m = (cur + 1) % 12;
+    let mut weeks = vec![];
+    for _ in 0..6 {
+        let mut week = vec![];
+        for _ in 0..7 {
+            let month_class = if day.month() == cur {
+                "current_month".to_string()
+            } else if day.month() == next_m {
+                "other_month next_month".to_string()
+            } else {
+                "other_month previous_month".to_string()
+            };
+            let today_class = if day == today { " today" } else { "" };
+            week.push(json!({
+                "id": day.format("mini_day_%Y_%m_%d").to_string(),
+                "class_attr": format!("mini_calendar_day day {month_class}{today_class} {}", day.format("date_%m_%d_%Y")),
+                "sr_date": day.format("%e %B %Y").to_string(),
+                "day": day.day(),
+            }));
+            day = day.succ_opt().expect("next day");
+        }
+        weeks.push(week);
+    }
+    weeks
+}
+
+fn build_asg_groups_prefetch_url(
+    base_url: &str,
+    course_id: i64,
+    checkpoints: bool,
+    manage: bool,
+    observer: bool,
+    peer_reviews_a2: bool,
+    peer_review_alloc: bool,
+) -> String {
+    let mut includes = vec!["assignments", "discussion_topic"];
+    if checkpoints {
+        includes.push("checkpoints");
+    }
+    if manage || observer {
+        includes.push("all_dates");
+    }
+    if manage {
+        includes.push("module_ids");
+    }
+    if peer_reviews_a2 {
+        includes.push("assessment_requests");
+    }
+    if peer_review_alloc {
+        includes.push("peer_review");
+    }
+    let mut parts = vec![
+        "exclude_assignment_submission_types%5B%5D=wiki_page".to_string(),
+        "exclude_response_fields%5B%5D=description".to_string(),
+        "exclude_response_fields%5B%5D=rubric".to_string(),
+    ];
+    for inc in includes {
+        parts.push(format!("include%5B%5D={inc}"));
+    }
+    parts.push(format!("override_assignment_dates={}", !manage));
+    parts.push("per_page=50".to_string());
+    format!(
+        "{base_url}/api/v1/courses/{course_id}/assignment_groups?{}",
+        parts.join("&")
+    )
+}
+
+fn build_asg_prefetch_script(id: &str, url: &str) -> String {
+    let id_json = serde_json::to_string(id).expect("string");
+    let url_json = serde_json::to_string(url)
+        .expect("string")
+        .replace('&', "\\u0026")
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e");
+    let opts_json = r#"{"credentials":"same-origin","headers":{"Accept":"application/json+canvas-string-ids, application/json","X-Requested-With":"XMLHttpRequest"}}"#;
+    format!(
+        "<script>\n//<![CDATA[\n(window.prefetched_xhrs = (window.prefetched_xhrs || {{}}))[{id_json}] = fetch({url_json}, {opts_json})\n//]]>\n</script>"
+    )
+}
+
+fn avatars_service_enabled(allowed_services: Option<&str>) -> bool {
+    let mut on = false;
+    for (i, switch) in allowed_services
+        .unwrap_or("")
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .enumerate()
+    {
+        let (flag, name) = match switch.as_bytes()[0] {
+            b'+' | b'-' => (&switch[..1], &switch[1..]),
+            _ => ("", switch),
+        };
+        if i == 0 && flag.is_empty() {
+            on = false;
+        }
+        if name == "avatars" {
+            on = flag != "-";
+        }
+    }
+    on
 }

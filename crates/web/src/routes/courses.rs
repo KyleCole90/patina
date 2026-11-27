@@ -232,11 +232,13 @@ pub fn routes() -> Router<AppState> {
                     .patch(writes::web_update),
             ),
         )
+        .route("/courses/{id}/", ported(get(home_html::course_show)))
         .route(
             "/courses/{course_id}/update_nav",
             ported(post(writes::update_nav)),
         )
         .route("/courses/{course_id}/users", ported(get(html::course_roster)))
+        .route("/courses/{course_id}/users/", ported(get(html::course_roster)))
         .route("/courses/{course_id}/users/prior", ported(get(home_html::prior_users)))
         .route(
             "/courses/{course_id}/user_services",
@@ -409,7 +411,7 @@ pub(crate) async fn english(call: &Call, accept_language: Option<&str>) -> Resul
 /// `infer_locale(context: @context)`: a course or account locale wins.
 pub(crate) async fn english_context(call: &Call, course: &db::Course) -> Result<(), Fallback> {
     let pool = call.ctx.app.db.default_pool();
-    if course.locale.is_some() {
+    if course.locale.as_deref().is_some_and(|l| !l.is_empty() && l != "en") {
         return Err(Fallback("course locale"));
     }
     if db::accounts_with_chain(pool, &[course.account_id]).await?.iter().any(|a| a.default_locale.is_some()) {
