@@ -845,7 +845,3 @@ pub async fn collaborations_html(State(app): State<AppState>, req: Request) -> R
 pub async fn conferences_html(State(app): State<AppState>, req: Request) -> Response {
     proxy_with_reason(app, req, "conferences HTML page / BBB plugin").await
 }
-
-pub async fn conferences_write_fallback(State(app): State<AppState>, req: Request) -> Response {
-    proxy_with_reason(app, req, "conferences web write / BBB plugin").await
-}

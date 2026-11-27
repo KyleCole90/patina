@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../../../.."
 slot=${SLOT:-18}
 ip() { docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$1"; }
-slot_env="-e PARALLEL_INDEX=$((slot + 1)) -e CANVAS_DATABASE_TEST=canvas_test_$slot"
+slot_env="-e PARALLEL_INDEX=$((slot + 1)) -e CANVAS_DATABASE_TEST=canvas_test_$slot -e USE_OPTIMIZED_JS=true"
 export CANVAS_TEST_SERVER_NAME=canvas-test-server-$slot CANVAS_TEST_SERVER_ARGS="$slot_env"
 export CANVAS_RUST_SERVER_NAME=canvas-rust-test-server-$slot CANVAS_RUST_UPSTREAM=http://canvas-test-server-$slot:3000
 export CANVAS_RUST_SERVER_ARGS="$slot_env"

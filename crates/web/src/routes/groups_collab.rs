@@ -6,6 +6,7 @@ mod categories;
 mod collab_conf;
 mod collab_conf_html;
 mod collab_writes;
+mod conf_writes;
 mod groups;
 mod inflect;
 mod memberships;
@@ -261,17 +262,17 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/courses/{course_id}/conferences",
-            ported(get(collab_conf_html::course_conferences_html).post(pages::conferences_write_fallback)),
+            ported(get(collab_conf_html::course_conferences_html).post(conf_writes::course_create)),
         )
         .route(
             "/courses/{course_id}/conferences/{id}",
             ported(get(collab_conf_html::course_conference_show)),
         )
         .route("/courses/{course_id}/conferences/{conference_id}/join", ported(get(pages::conferences_html)))
-        .route("/courses/{course_id}/conferences/{conference_id}/close", ported(post(pages::conferences_write_fallback)))
+        .route("/courses/{course_id}/conferences/{conference_id}/close", ported(post(conf_writes::course_close)))
         .route(
             "/groups/{group_id}/conferences",
-            ported(get(collab_conf_html::group_conferences_html).post(pages::conferences_write_fallback)),
+            ported(get(collab_conf_html::group_conferences_html).post(conf_writes::group_create)),
         )
         .route(
             "/groups/{group_id}/conferences/{id}",

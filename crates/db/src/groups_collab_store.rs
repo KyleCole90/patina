@@ -3520,3 +3520,325 @@ pub async fn notification_exists(pool: &PgPool, name: &str) -> Result<bool, Erro
         .await
 }
 
+// ---------------------------------------------------------------------------
+// Conference web writes (`ConferencesController#create` / `#close`)
+// ---------------------------------------------------------------------------
+
+pub struct NewConference<'a> {
+    pub title: &'a str,
+    pub conference_type: &'a str,
+    pub class_name: &'a str,
+    pub context_type: &'a str,
+    pub context_id: i64,
+    pub user_id: i64,
+    pub description: Option<&'a str>,
+    pub duration: Option<f64>,
+    pub uuid: &'a str,
+    pub context_code: &'a str,
+    pub settings: &'a str,
+    pub root_account_id: i64,
+    pub now: NaiveDateTime,
+}
+
+/// The first `save`: `web_conferences` row plus `touch_context`.
+pub async fn insert_web_conference(conn: &mut PgConnection, c: &NewConference<'_>) -> Result<i64, Error> {
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO public.web_conferences \
+         (title, conference_type, context_id, context_type, added_user_ids, user_id, description, duration, \
+          created_at, updated_at, uuid, context_code, type, settings, root_account_id) \
+         VALUES ($1, $2, $3, $4, '', $5, $6, $7, $8, $8, $9, $10, $11, $12, $13) RETURNING id",
+    )
+    .bind(c.title)
+    .bind(c.conference_type)
+    .bind(c.context_id)
+    .bind(c.context_type)
+    .bind(c.user_id)
+    .bind(c.description)
+    .bind(c.duration)
+    .bind(c.now)
+    .bind(c.uuid)
+    .bind(c.context_code)
+    .bind(c.class_name)
+    .bind(c.settings)
+    .bind(c.root_account_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    touch_context_table(conn, c.context_type, c.context_id, c.now).await?;
+    Ok(id)
+}
+
+async fn touch_context_table(conn: &mut PgConnection, context_type: &str, context_id: i64, now: NaiveDateTime) -> Result<(), Error> {
+    let sql = match context_type {
+        "Course" => "UPDATE public.courses SET updated_at = $2 WHERE id = $1",
+        _ => "UPDATE public.groups SET updated_at = $2 WHERE id = $1",
+    };
+    sqlx::query(sql).bind(context_id).bind(now).execute(conn).await.map(drop)
+}
+
+/// `StreamItem.generate_all(conference, [user_id])`: one item and the author's instance
+/// (`workflow_state` nil), then `User.touch_all`.
+pub async fn insert_conference_stream_item(
+    conn: &mut PgConnection,
+    conference_id: i64,
+    context_type: &str,
+    context_id: i64,
+    data: &str,
+    user_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), Error> {
+    let item: i64 = sqlx::query_scalar(
+        "INSERT INTO public.stream_items (data, created_at, updated_at, context_type, context_id, asset_type, asset_id) \
+         VALUES ($1, $2, $2, $3, $4, 'WebConference', $5) RETURNING id",
+    )
+    .bind(data)
+    .bind(now)
+    .bind(context_type)
+    .bind(context_id)
+    .bind(conference_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    sqlx::query(
+        "INSERT INTO public.stream_item_instances (user_id, stream_item_id, hidden, workflow_state, context_type, context_id) \
+         VALUES ($1, $2, false, NULL, $3, $4)",
+    )
+    .bind(user_id)
+    .bind(item)
+    .bind(context_type)
+    .bind(context_id)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query("UPDATE public.users SET updated_at = $2 WHERE id = $1")
+        .bind(user_id)
+        .bind(now)
+        .execute(conn)
+        .await
+        .map(drop)
+}
+
+/// `WebConference#add_user`: create the participant, or change an existing one's type.
+pub async fn upsert_conference_participant(
+    conn: &mut PgConnection,
+    conference_id: i64,
+    user_id: i64,
+    participation_type: &str,
+    root_account_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), Error> {
+    let updated = sqlx::query(
+        "UPDATE public.web_conference_participants SET participation_type = $3, updated_at = $4 \
+         WHERE web_conference_id = $1 AND user_id = $2 AND participation_type IS DISTINCT FROM $3",
+    )
+    .bind(conference_id)
+    .bind(user_id)
+    .bind(participation_type)
+    .bind(now)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.web_conference_participants WHERE web_conference_id = $1 AND user_id = $2)",
+    )
+    .bind(conference_id)
+    .bind(user_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    if updated == 0 && !exists {
+        sqlx::query(
+            "INSERT INTO public.web_conference_participants \
+             (user_id, web_conference_id, participation_type, created_at, updated_at, root_account_id) \
+             VALUES ($1, $2, $3, $4, $4, $5)",
+        )
+        .bind(user_id)
+        .bind(conference_id)
+        .bind(participation_type)
+        .bind(now)
+        .bind(root_account_id)
+        .execute(conn)
+        .await?;
+    }
+    Ok(())
+}
+
+/// The second `save` (settings gained `invite_all`), with `touch_context`.
+pub async fn update_conference_settings(
+    conn: &mut PgConnection,
+    conference_id: i64,
+    settings: &str,
+    context_type: &str,
+    context_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), Error> {
+    sqlx::query("UPDATE public.web_conferences SET settings = $2, updated_at = $3 WHERE id = $1")
+        .bind(conference_id)
+        .bind(settings)
+        .bind(now)
+        .execute(&mut *conn)
+        .await?;
+    touch_context_table(conn, context_type, context_id, now).await
+}
+
+/// `@context.user_ids` for a course: users with a non-deleted enrollment.
+pub async fn course_user_ids(pool: &PgPool, course_id: i64) -> Result<Vec<i64>, Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT user_id FROM public.enrollments WHERE course_id = $1 AND workflow_state <> 'deleted'",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `@context.observers.pluck(:id)` for a course.
+pub async fn course_observer_ids(pool: &PgPool, course_id: i64) -> Result<Vec<i64>, Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT e.user_id FROM public.enrollments e \
+         WHERE e.course_id = $1 AND e.type = 'ObserverEnrollment' AND e.workflow_state <> 'deleted'",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `course.participating_users(user_ids)`, in the order Rails' unordered query returns them.
+pub async fn course_participating_user_ids(pool: &PgPool, course_id: i64, user_ids: &[i64]) -> Result<Vec<i64>, Error> {
+    sqlx::query_scalar(
+        "SELECT users.id FROM public.users WHERE users.id IN ( \
+           SELECT enrollments.user_id FROM public.enrollments \
+           INNER JOIN public.enrollment_states ON enrollment_states.enrollment_id = enrollments.id \
+           WHERE enrollments.course_id = $1 AND enrollments.workflow_state <> 'deleted' \
+             AND enrollment_states.state = 'active' AND enrollments.user_id = ANY($2))",
+    )
+    .bind(course_id)
+    .bind(user_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// `group.user_ids`: users of non-deleted memberships.
+pub async fn group_user_ids(pool: &PgPool, group_id: i64) -> Result<Vec<i64>, Error> {
+    sqlx::query_scalar(
+        "SELECT gm.user_id FROM public.group_memberships gm JOIN public.users u ON u.id = gm.user_id \
+         WHERE gm.group_id = $1 AND gm.workflow_state <> 'deleted' AND u.workflow_state <> 'deleted'",
+    )
+    .bind(group_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `group.participating_users_in_context(user_ids)` for a group in a course.
+pub async fn group_participating_user_ids_in_course(
+    pool: &PgPool,
+    group_id: i64,
+    course_id: i64,
+    user_ids: &[i64],
+) -> Result<Vec<i64>, Error> {
+    sqlx::query_scalar(
+        "SELECT users.id FROM public.users WHERE users.id IN ( \
+           SELECT enrollments.user_id FROM public.enrollments \
+           INNER JOIN public.enrollment_states ON enrollment_states.enrollment_id = enrollments.id \
+           WHERE enrollments.course_id = $2 AND enrollments.workflow_state <> 'deleted' \
+             AND enrollment_states.restricted_access = false \
+             AND enrollment_states.state IN ('active', 'invited', 'pending_invited', 'pending_active') \
+             AND enrollments.user_id IN ( \
+               SELECT u.id FROM public.users u \
+               INNER JOIN public.group_memberships gm ON gm.user_id = u.id \
+               WHERE gm.group_id = $1 AND gm.workflow_state = 'accepted' AND u.workflow_state <> 'deleted' \
+                 AND u.id = ANY($3)))",
+    )
+    .bind(group_id)
+    .bind(course_id)
+    .bind(user_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// `web_conference_participants.pluck(:user_id)` and the invitee/attendee user ids.
+pub async fn conference_participants(pool: &PgPool, conference_id: i64) -> Result<Vec<(i64, Option<String>)>, Error> {
+    sqlx::query_as(
+        "SELECT user_id, participation_type FROM public.web_conference_participants WHERE web_conference_id = $1",
+    )
+    .bind(conference_id)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct ConferenceRow {
+    pub id: i64,
+    pub title: String,
+    pub conference_type: Option<String>,
+    pub conference_key: Option<String>,
+    pub context_id: i64,
+    pub context_type: String,
+    pub user_id: Option<i64>,
+    pub started_at: Option<NaiveDateTime>,
+    pub description: Option<String>,
+    pub duration: Option<f64>,
+    pub ended_at: Option<NaiveDateTime>,
+    pub start_at: Option<NaiveDateTime>,
+    pub end_at: Option<NaiveDateTime>,
+    pub context_code: Option<String>,
+    pub kind: Option<String>,
+    pub settings: Option<String>,
+    pub has_calendar_event: bool,
+}
+
+/// `@context.web_conferences.find(id)`.
+pub async fn find_context_conference(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+    id: i64,
+) -> Result<Option<ConferenceRow>, Error> {
+    sqlx::query_as(
+        "SELECT w.id, w.title, w.conference_type, w.conference_key, w.context_id, w.context_type, w.user_id, \
+                w.started_at, w.description, w.duration, w.ended_at, w.start_at, w.end_at, w.context_code, \
+                w.type AS kind, w.settings, \
+                EXISTS(SELECT 1 FROM public.calendar_events ce WHERE ce.web_conference_id = w.id \
+                       AND ce.workflow_state <> 'deleted') AS has_calendar_event \
+         FROM public.web_conferences w WHERE w.id = $1 AND w.context_type = $2 AND w.context_id = $3",
+    )
+    .bind(id)
+    .bind(context_type)
+    .bind(context_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `WebConference#close`: `ended_at = now; start_at ||= started_at; end_at ||= ended_at; save`.
+pub async fn close_conference(
+    pool: &PgPool,
+    conference_id: i64,
+    context_type: &str,
+    context_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "UPDATE public.web_conferences SET ended_at = $2, start_at = COALESCE(start_at, started_at), \
+         end_at = COALESCE(end_at, $2), updated_at = $2 WHERE id = $1",
+    )
+    .bind(conference_id)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+    touch_context_table(&mut tx, context_type, context_id, now).await?;
+    tx.commit().await
+}
+
+/// `short_name` of the conference author.
+pub async fn user_short_name(pool: &PgPool, user_id: i64) -> Result<Option<String>, Error> {
+    sqlx::query_scalar("SELECT COALESCE(short_name, name) FROM public.users WHERE id = $1")
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await
+        .map(Option::flatten)
+}
+
+/// `Course#short_name` (`course_code`).
+pub async fn course_code(pool: &PgPool, course_id: i64) -> Result<Option<String>, Error> {
+    sqlx::query_scalar("SELECT course_code FROM public.courses WHERE id = $1")
+        .bind(course_id)
+        .fetch_optional(pool)
+        .await
+        .map(Option::flatten)
+}

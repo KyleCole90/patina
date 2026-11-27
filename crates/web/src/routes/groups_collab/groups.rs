@@ -1406,7 +1406,9 @@ async fn activity_stream_action(call: Call, raw_id: String, lang: Option<String>
     )
     .await?
     {
-        return Err(Fallback("group activity_stream non-empty stream_item_json"));
+        let base = format!("{}/api/v1/groups/{}/activity_stream", call.origin, group.id);
+        return crate::routes::dashboard::activity::render_activity_stream(&call, me, Some(("Group", group.id)), &base)
+            .await;
     }
     let per_page = call
         .params
