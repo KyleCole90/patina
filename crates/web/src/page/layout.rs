@@ -256,8 +256,15 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     if page.active_tab.is_some() || !js_env.contains_key("active_context_tab") {
         js_env.insert("active_context_tab".into(), json!(page.active_tab));
     }
+    let raw: Vec<(&str, Value)> =
+        page.raw_env_keys.iter().filter_map(|&k| js_env.get(k).map(|v| (k, v.clone()))).collect();
     let mut js_env = Value::Object(js_env);
     env::stringify_ids(&mut js_env);
+    if let Value::Object(m) = &mut js_env {
+        for (k, v) in raw {
+            m.insert(k.into(), v);
+        }
+    }
 
     // bundles: the action's (deferred first, then normal), then the layout's
     let mut bundles: Vec<(&str, &str)> = vec![];
