@@ -3369,3 +3369,154 @@ pub async fn user_has_section_restricted_enrollment(
     .fetch_one(pool)
     .await
 }
+
+// ---------------------------------------------------------------------------
+// Collaboration web writes (`CollaborationsController#destroy`)
+// ---------------------------------------------------------------------------
+
+/// Every `collaborations` column `Collaboration#as_json` emits (all but `uuid`, `type`),
+/// plus the STI `type` and `uuid` the write needs.
+#[derive(Clone, Debug, FromRow)]
+pub struct CollaborationFullRow {
+    pub id: i64,
+    pub collaboration_type: Option<String>,
+    pub document_id: Option<String>,
+    pub user_id: Option<i64>,
+    pub context_id: i64,
+    pub context_type: String,
+    pub url: Option<String>,
+    pub uuid: Option<String>,
+    pub data: Option<String>,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+    pub description: Option<String>,
+    pub title: String,
+    pub workflow_state: String,
+    pub deleted_at: Option<NaiveDateTime>,
+    pub context_code: Option<String>,
+    pub kind: Option<String>,
+    pub resource_link_lookup_uuid: Option<String>,
+    pub root_account_id: i64,
+}
+
+/// `@context.collaborations.find(id)` (any workflow_state).
+pub async fn find_context_collaboration(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+    id: i64,
+) -> Result<Option<CollaborationFullRow>, Error> {
+    sqlx::query_as(
+        "SELECT id, collaboration_type, document_id, user_id, context_id, context_type, url, uuid, \
+                data, created_at, updated_at, description, title, workflow_state, deleted_at, \
+                context_code, type AS kind, resource_link_lookup_uuid::text AS resource_link_lookup_uuid, \
+                root_account_id \
+         FROM public.collaborations \
+         WHERE id = $1 AND context_type = $2 AND context_id = $3",
+    )
+    .bind(id)
+    .bind(context_type)
+    .bind(context_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Whether the author already has a `collaborators` row (`include_author_as_collaborator`).
+pub async fn collaboration_has_author_row(pool: &PgPool, collab_id: i64, user_id: i64) -> Result<bool, Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.collaborators WHERE collaboration_id = $1 AND user_id = $2)",
+    )
+    .bind(collab_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// Whether the user has a `StudentViewEnrollment` (a candidate for `User#fake_student?`).
+pub async fn user_has_student_view_enrollment(pool: &PgPool, user_id: i64) -> Result<bool, Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.enrollments WHERE user_id = $1 AND type = 'StudentViewEnrollment')",
+    )
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// `Collaboration#destroy` (soft delete with `save!`): sets `deleted`, then the after_save
+/// hooks: `clear_stream_items_on_destroy` (`StreamItem.delete_all_for`, inline outside
+/// production) and `touch_context`.
+pub async fn soft_delete_collaboration(
+    pool: &PgPool,
+    collab_id: i64,
+    context_type: &str,
+    context_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "UPDATE public.collaborations SET workflow_state = 'deleted', deleted_at = $2, updated_at = $2 \
+         WHERE id = $1",
+    )
+    .bind(collab_id)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "DELETE FROM public.stream_item_instances WHERE stream_item_id IN ( \
+             SELECT id FROM public.stream_items WHERE asset_type = 'Collaboration' AND asset_id = $1)",
+    )
+    .bind(collab_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM public.stream_items WHERE asset_type = 'Collaboration' AND asset_id = $1")
+        .bind(collab_id)
+        .execute(&mut *tx)
+        .await?;
+    let touch = match context_type {
+        "Course" => "UPDATE public.courses SET updated_at = $2 WHERE id = $1",
+        _ => "UPDATE public.groups SET updated_at = $2 WHERE id = $1",
+    };
+    sqlx::query(touch).bind(context_id).bind(now).execute(&mut *tx).await?;
+    tx.commit().await
+}
+
+/// `user.user_services.where(service: "google_drive").first` exists (any state).
+pub async fn user_has_any_google_drive_service(pool: &PgPool, user_id: i64) -> Result<bool, Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.user_services WHERE user_id = $1 AND service = 'google_drive')",
+    )
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// `Collaboration#touch`.
+pub async fn touch_collaboration(pool: &PgPool, id: i64, now: NaiveDateTime) -> Result<(), Error> {
+    sqlx::query("UPDATE public.collaborations SET updated_at = $2 WHERE id = $1")
+        .bind(id)
+        .bind(now)
+        .execute(pool)
+        .await
+        .map(drop)
+}
+
+/// `context.users.where(id:)` for a course: users with a non-deleted enrollment.
+pub async fn course_user_exists(pool: &PgPool, course_id: i64, user_id: i64) -> Result<bool, Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.enrollments \
+         WHERE course_id = $1 AND user_id = $2 AND workflow_state <> 'deleted')",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// Whether a `notifications` row with this name exists (`BroadcastPolicy` dispatches only then).
+pub async fn notification_exists(pool: &PgPool, name: &str) -> Result<bool, Error> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM public.notifications WHERE name = $1)")
+        .bind(name)
+        .fetch_one(pool)
+        .await
+}
+

@@ -570,9 +570,24 @@ async fn create_action(call: Call, src: CreateSource, lang: Option<String>) -> O
     if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
         return Ok(res);
     }
-    if call.params.has("invitees") {
-        return Err(Fallback("group create with invitees"));
-    }
+    // `Group#invitees=`: `params[:invitees].each { |key, val| ... if val != "0" }`
+    let invitee_ids: Vec<i64> = match call.params.value("invitees") {
+        None | Some(Param::Null) => Vec::new(),
+        Some(Param::Hash(h)) => h
+            .iter()
+            .filter(|(_, v)| v.text() != Some("0"))
+            .map(|(k, _)| api::paginate::ruby_to_i(k))
+            .collect(),
+        // an array yields `key` = the element and `val` = nil, so every element is invited
+        Some(Param::List(items)) => items
+            .iter()
+            .map(|p| match p {
+                Param::Str(t) | Param::Num(t) => Ok(api::paginate::ruby_to_i(t)),
+                _ => Err(Fallback("group create with invitees")),
+            })
+            .collect::<Result<_, _>>()?,
+        Some(_) => return Err(Fallback("group create with invitees")),
+    };
     let pool = call.ctx.app.db.default_pool();
     let me = viewer_id(&call).expect("require_user");
     let now = call.ctx.clock.now_naive();
@@ -822,6 +837,33 @@ async fn create_action(call: Call, src: CreateSource, lang: Option<String>) -> O
         other => other,
     };
 
+    // Invitees join through `add_user(user, "invited")`; port only the cases with no
+    // validation, notification or SubmissionLifecycleManager side effects.
+    let mut invitees: Vec<i64> = Vec::new();
+    if !invitee_ids.is_empty() {
+        let ContextObj::Course(course) = &ctx else {
+            return Err(Fallback("group create with invitees"));
+        };
+        if is_communities || effective_max.is_some() {
+            return Err(Fallback("group create with invitees (membership limit)"));
+        }
+        if let Some(c) = &cat {
+            if c.self_signup.as_deref() == Some("restricted")
+                || gdb::category_has_course_assignments(pool, "Course", course.id, c.id).await?
+            {
+                return Err(Fallback("group create with invitees (validation or due dates)"));
+            }
+        }
+        if gdb::notification_exists(pool, "New Context Group Membership").await? {
+            return Err(Fallback("group create with invitees (notification)"));
+        }
+        for uid in &invitee_ids {
+            if gdb::course_user_exists(pool, course.id, *uid).await? {
+                invitees.push(*uid);
+            }
+        }
+    }
+
     let mut tx = pool.begin().await?;
     let group = gdb::insert_group(
         &mut tx,
@@ -872,10 +914,36 @@ async fn create_action(call: Call, src: CreateSource, lang: Option<String>) -> O
         )
         .await?;
     }
+    let added_invitees = !invitees.is_empty();
+    for uid in invitees {
+        if should_add && uid == me {
+            continue;
+        }
+        let gm_uuid = generate_uuid();
+        gdb::insert_group_membership(&mut tx, group.id, uid, "accepted", false, group.root_account_id, &gm_uuid, now)
+            .await?;
+        let auto_leader = cat.as_ref().and_then(|c| c.auto_leader.as_deref());
+        let mut touched = vec![group.id];
+        if !(is_communities || is_student_organized) {
+            if let Some(cat_id) = group.group_category_id {
+                for pid in gdb::delete_peer_group_memberships(&mut tx, group.id, cat_id, uid, now).await? {
+                    gdb::sync_group_leadership(&mut tx, pid, auto_leader, super::random_u64(), now).await?;
+                    touched.push(pid);
+                }
+            }
+        }
+        gdb::touch_groups(&mut tx, &touched, now).await?;
+        gdb::sync_group_leadership(&mut tx, group.id, auto_leader, super::random_u64(), now).await?;
+    }
     gdb::touch_context(&mut tx, ctx.kind(), ctx.id(), now).await?;
     tx.commit().await?;
 
-    let group = gdb::find_group(pool, group.id).await?.unwrap_or(group);
+    let mut group = gdb::find_group(pool, group.id).await?.unwrap_or(group);
+    if added_invitees {
+        // Rails renders the in-memory `@group`, whose leader `GroupLeadership` (which
+        // reloads the group) never wrote back: still the leader it was saved with.
+        group.leader_id = None;
+    }
     let includes = vec![
         "users".to_string(),
         "group_category".to_string(),

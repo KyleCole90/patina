@@ -5,7 +5,9 @@
 mod categories;
 mod collab_conf;
 mod collab_conf_html;
+mod collab_writes;
 mod groups;
+mod inflect;
 mod memberships;
 pub(crate) mod pages;
 
@@ -227,7 +229,11 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/courses/{course_id}/collaborations/{id}",
-            ported(get(pages::collaborations_html).delete(pages::collaborations_write_fallback)),
+            ported(
+                get(collab_writes::course_show)
+                    .delete(collab_writes::course_destroy)
+                    .post(collab_writes::course_method_override),
+            ),
         )
         .route(
             "/courses/{course_id}/lti_collaborations",
@@ -240,6 +246,14 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/groups/{group_id}/collaborations/",
             ported(get(collab_conf_html::group_collaborations_html)),
+        )
+        .route(
+            "/groups/{group_id}/collaborations/{id}",
+            ported(
+                get(pages::collaborations_html)
+                    .delete(collab_writes::group_destroy)
+                    .post(collab_writes::group_method_override),
+            ),
         )
         .route(
             "/groups/{group_id}/lti_collaborations",

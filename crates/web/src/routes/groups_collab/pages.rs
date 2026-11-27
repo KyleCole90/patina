@@ -842,10 +842,6 @@ pub async fn collaborations_html(State(app): State<AppState>, req: Request) -> R
     proxy_with_reason(app, req, "collaborations HTML page / LTI redirect").await
 }
 
-pub async fn collaborations_write_fallback(State(app): State<AppState>, req: Request) -> Response {
-    proxy_with_reason(app, req, "collaborations web write").await
-}
-
 pub async fn conferences_html(State(app): State<AppState>, req: Request) -> Response {
     proxy_with_reason(app, req, "conferences HTML page / BBB plugin").await
 }

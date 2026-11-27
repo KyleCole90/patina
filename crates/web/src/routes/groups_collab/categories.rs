@@ -438,6 +438,8 @@ struct ParsedCatParams {
     auto_leader: Option<String>,
     group_limit: Option<i32>,
     non_collaborative: bool,
+    /// `create_group_count=` (`auto_create_groups` after save).
+    create_group_count: Option<i64>,
     needs_fallback: Option<&'static str>,
 }
 
@@ -540,9 +542,8 @@ fn parse_cat_params(call: &Call, is_course: bool, deadline_enabled: bool) -> Res
         Some("group_category create_group_member_count")
     } else if assign_unassigned {
         Some("group_category auto_create_groups with assign_unassigned_members")
-    } else if create_group_count.is_some() {
-        // ActiveSupport singularize + auto_create_groups: delegate to Rails for exact singularization
-        Some("group_category create_group_count singularization")
+    } else if create_group_count.is_some_and(|c| c > 200) {
+        Some("group_category create_group_count over max_groups_in_new_category")
     } else if p.boolean("group_by_section") {
         Some("group_category group_by_section")
     } else {
@@ -556,8 +557,58 @@ fn parse_cat_params(call: &Call, is_course: bool, deadline_enabled: bool) -> Res
         auto_leader,
         group_limit,
         non_collaborative,
+        create_group_count,
         needs_fallback,
     })
+}
+
+/// `GroupCategory#create_groups(num)` from the `auto_create_groups` after_save hook:
+/// `groups.create(name: "#{name.singularize} #{idx + 1}", context:)`.
+#[allow(clippy::too_many_arguments)]
+async fn create_groups(
+    tx: &mut canvas_db::PgConnection,
+    ctx: &ContextObj,
+    category_id: i64,
+    category_name: &str,
+    group_limit: Option<i32>,
+    count: i64,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    let base = super::inflect::singularize(category_name)
+        .ok_or(Fallback("group_category create_group_count non-ASCII singularize"))?;
+    for idx in 0..count {
+        let name = format!("{base} {}", idx + 1);
+        let uuid = generate_uuid();
+        gdb::insert_group(
+            tx,
+            &NewGroup {
+                name: &name,
+                description: None,
+                context_type: ctx.kind(),
+                context_id: ctx.id(),
+                account_id: ctx.account_id(),
+                root_account_id: ctx.root_account_id(),
+                group_category_id: Some(category_id),
+                join_level: "invitation_only",
+                is_public: false,
+                max_membership: group_limit,
+                storage_quota: None,
+                sis_source_id: None,
+                non_collaborative: false,
+                uuid: &uuid,
+                now,
+            },
+        )
+        .await?;
+        gdb::touch_context(tx, ctx.kind(), ctx.id(), now).await?;
+    }
+    Ok(())
+}
+
+/// The name validation's `max_len -= create_group_count.to_s.length + 1`.
+fn name_fits(name: &str, count: Option<i64>) -> bool {
+    let max = 255 - count.map_or(0, |c| c.to_string().len() + 1);
+    name.chars().count() <= max
 }
 
 async fn create_action(call: Call, input: ContextInput, lang: Option<String>) -> Outcome {
@@ -608,7 +659,7 @@ async fn create_action(call: Call, input: ContextInput, lang: Option<String>) ->
 
     // Validations matching `app/models/group_category.rb`
     let name = parsed.name.as_deref().unwrap_or("");
-    if name.trim().is_empty() || name.chars().count() > 255 {
+    if name.trim().is_empty() || !name_fits(name, parsed.create_group_count) {
         return Err(Fallback("group_category validation error (name)"));
     }
     if !parsed.non_collaborative {
@@ -661,6 +712,9 @@ async fn create_action(call: Call, input: ContextInput, lang: Option<String>) ->
         },
     )
     .await?;
+    if let Some(count) = parsed.create_group_count {
+        create_groups(&mut tx, &ctx, cat.id, name, parsed.group_limit, count, now).await?;
+    }
     tx.commit().await?;
 
     let mut includes = vec![
@@ -743,6 +797,10 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
     if effective_name.trim().is_empty() || effective_name.chars().count() > 255 {
         return Err(Fallback("group_category validation error (name)"));
     }
+    let name_changed = parsed.name.is_some() && parsed.name.as_deref() != cat.name.as_deref();
+    if name_changed && !name_fits(effective_name, parsed.create_group_count) {
+        return Err(Fallback("group_category validation error (name)"));
+    }
     if !cat.non_collaborative && parsed.name.is_some() && parsed.name.as_deref() != cat.name.as_deref() {
         let reserved = match &ctx {
             ContextObj::Course(_) => matches!(effective_name, "Student Groups" | "Imported Groups"),
@@ -751,6 +809,10 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
         if reserved || gdb::category_name_in_use(pool, ctx.kind(), ctx.id(), effective_name, cat.id).await? {
             return Err(Fallback("group_category validation error (reserved/duplicate name)"));
         }
+    }
+
+    if parsed.create_group_count.is_some() && gdb::category_has_active_group_discussions(pool, cat.id).await? {
+        return Err(Fallback("group create refreshes group discussion subtopics"));
     }
 
     let now = call.ctx.clock.now_naive();
@@ -769,6 +831,9 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
     .await?;
     if parsed.group_limit != cat.group_limit {
         gdb::update_category_groups_max_membership(&mut tx, cat.id, parsed.group_limit).await?;
+    }
+    if let Some(count) = parsed.create_group_count {
+        create_groups(&mut tx, &ctx, cat.id, effective_name, parsed.group_limit, count, now).await?;
     }
     tx.commit().await?;
 

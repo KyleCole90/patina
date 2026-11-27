@@ -29,7 +29,7 @@ use crate::routes::courses::{Perm, accept_language, unauthorized, view};
 // Collaborations
 // ---------------------------------------------------------------------------
 
-async fn check_collaborations_configured(
+pub(super) async fn check_collaborations_configured(
     call: &Call,
     context_type: &str,
     context_id: i64,
