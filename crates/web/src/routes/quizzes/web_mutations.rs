@@ -82,7 +82,7 @@ pub async fn backup(
         .map(str::to_string);
     let raw_map = parse_raw_incoming_map(parts.uri.query(), ct.as_deref(), &bytes);
     let req = Request::from_parts(parts, Body::from(bytes));
-    api::serve_json(app, req, move |call| {
+    api::serve_json_no_csrf(app, req, move |call| {
         backup_or_record_action(call, course_id, quiz_id, None, lang, false, raw_map)
     })
     .await
@@ -108,7 +108,7 @@ pub async fn record_answer_post(
         .map(str::to_string);
     let raw_map = parse_raw_incoming_map(parts.uri.query(), ct.as_deref(), &bytes);
     let req = Request::from_parts(parts, Body::from(bytes));
-    api::serve_json(app, req, move |call| {
+    api::serve_json_no_csrf(app, req, move |call| {
         backup_or_record_action(call, course_id, quiz_id, Some(sub_id), lang, true, raw_map)
     })
     .await

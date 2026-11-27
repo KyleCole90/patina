@@ -141,7 +141,7 @@ pub async fn web_create_assignment_group(
 
 pub async fn selection_test(State(app): State<AppState>, req: Request) -> Response {
     let wants_json = wants_json_request(&req);
-    api::serve_json(app, req, move |call| selection_test_action(call, wants_json)).await
+    api::serve_json_no_csrf(app, req, move |call| selection_test_action(call, wants_json)).await
 }
 
 pub async fn external_content_success(

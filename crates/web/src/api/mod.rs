@@ -65,7 +65,7 @@ where
     F: FnOnce(Call) -> Fut,
     Fut: Future<Output = Result<Response, Fallback>>,
 {
-    run(app, req, false, handler).await
+    run(app, req, false, true, handler).await
 }
 
 /// [`serve`] for a handler that also takes an `application/json` body. Rails
@@ -77,10 +77,20 @@ where
     F: FnOnce(Call) -> Fut,
     Fut: Future<Output = Result<Response, Fallback>>,
 {
-    run(app, req, true, handler).await
+    run(app, req, true, true, handler).await
 }
 
-async fn run<F, Fut>(app: AppState, req: Request, json: bool, handler: F) -> Response
+/// [`serve_json`] for controllers whose Rails `protect_from_forgery except:`
+/// skips `verify_authenticity_token` (e.g. `quizzes#backup`, `external_content#selection_test`).
+pub async fn serve_json_no_csrf<F, Fut>(app: AppState, req: Request, handler: F) -> Response
+where
+    F: FnOnce(Call) -> Fut,
+    Fut: Future<Output = Result<Response, Fallback>>,
+{
+    run(app, req, true, false, handler).await
+}
+
+async fn run<F, Fut>(app: AppState, req: Request, json: bool, check_csrf: bool, handler: F) -> Response
 where
     F: FnOnce(Call) -> Fut,
     Fut: Future<Output = Result<Response, Fallback>>,
@@ -144,8 +154,8 @@ where
                                             ctx.clock.now_naive(),
                                         )
                                     });
-                                match call(ctx, &parts, params) {
-                                    Ok(c) => {
+                                match call(ctx, &parts, params, check_csrf) {
+                                    Ok(Ok(c)) => {
                                         let origin = c.origin.clone();
                                         let res = handler(c).await;
                                         if let (
@@ -216,6 +226,7 @@ where
                                         }
                                         res
                                     }
+                                    Ok(Err(resp)) => Ok(resp),
                                     Err(f) => Err(f),
                                 }
                             }
@@ -258,25 +269,35 @@ fn parse_params(parts: &Parts, body: &[u8], json: bool) -> Result<Params, Fallba
     Ok(params)
 }
 
-fn call(ctx: Ctx, parts: &Parts, params: Params) -> Result<Call, Fallback> {
+fn call(ctx: Ctx, parts: &Parts, params: Params, check_csrf: bool) -> Result<Result<Call, Response>, Fallback> {
     // before_actions every API action runs that the port doesn't
     if ctx.session.as_ref().is_some_and(|s| s.pending_otp) {
         return Err(Fallback("check_pending_otp"));
     }
+    let enc = Encoding::from_headers(&parts.headers);
     let h = |name: &str| parts.headers.get(name).and_then(|v| v.to_str().ok());
-    // `verify_authenticity_token`: either token may match; Rails answers a bad one
-    let submitted = [params.get("authenticity_token"), h("x-csrf-token")];
-    if !submitted.iter().any(|t| ctx.csrf.accepts(*t)) {
-        return Err(Fallback("CSRF token"));
+    // `verify_authenticity_token`: either token may match; for `/api/*`, Rails'
+    // `rescue_action_in_api` returns 422 JSON (ErrorReport ignores InvalidAuthenticityToken).
+    if check_csrf {
+        let submitted = [params.get("authenticity_token"), h("x-csrf-token")];
+        if !submitted.iter().any(|t| ctx.csrf.accepts(*t)) {
+            if ctx.api {
+                let body = serde_json::json!({
+                    "errors": [{ "message": "An error occurred.", "error_code": "unprocessable_content" }]
+                });
+                return Ok(Err(enc.render(axum::http::StatusCode::UNPROCESSABLE_ENTITY, body)));
+            }
+            return Err(Fallback("CSRF token"));
+        }
     }
     let scheme = h("x-forwarded-proto").unwrap_or("http");
     let host = h("host").unwrap_or("localhost");
-    Ok(Call {
-        enc: Encoding::from_headers(&parts.headers),
+    Ok(Ok(Call {
+        enc,
         origin: format!("{scheme}://{host}"),
         ctx,
         params,
-    })
+    }))
 }
 
 /// Sets `Link` on a paginated response.
