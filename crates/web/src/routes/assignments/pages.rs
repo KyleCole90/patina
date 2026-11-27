@@ -187,6 +187,21 @@ fn templates() -> &'static Environment<'static> {
             include_str!("../../../templates/assignments/rubric_empty.html"),
         )
         .expect("rubric_empty.html template");
+        e.add_template(
+            "peer_reviews.html",
+            include_str!("../../../templates/assignments/peer_reviews.html"),
+        )
+        .expect("peer_reviews.html template");
+        e.add_template(
+            "peer_review_assignment.html",
+            include_str!("../../../templates/assignments/peer_review_assignment.html"),
+        )
+        .expect("peer_review_assignment.html template");
+        e.add_template(
+            "peer_reviews_sidebar.html",
+            include_str!("../../../templates/assignments/peer_reviews_sidebar.html"),
+        )
+        .expect("peer_reviews_sidebar.html template");
         e
     })
 }
@@ -640,7 +655,284 @@ async fn peer_reviews_inner(
         return Err(Fallback("assignments#peer_reviews pr_alloc unauthorized"));
     }
 
-    Err(Fallback("assignments#peer_reviews classic html"))
+    peer_reviews_classic(&req, &shell, ctx, &fenv, course_id, &asg).await
+}
+
+/// The classic `assignments/peer_reviews.html.erb` page.
+async fn peer_reviews_classic(
+    req: &Req,
+    shell: &Shell,
+    ctx: CourseShell,
+    fenv: &canvas_flags::Env<'_>,
+    course_id: i64,
+    asg: &store::AssignmentPageRow,
+) -> Result<Response, Fallback> {
+    use canvas_db::gradebook_rows as gdb;
+    let pool = req.ctx.app.db.default_pool();
+    let me = shell.user.id;
+    if !assignment_perm(req, shell, course_id, asg.id, "grade").await? {
+        return Err(Fallback("assignments#peer_reviews unauthorized HTML"));
+    }
+    if req.params.get("search_term").is_some_and(|v| !v.is_empty()) {
+        return Err(Fallback("assignments#peer_reviews search_term filter"));
+    }
+    // `will_paginate` keeps every query param in its links
+    if !req.params.to_query(&["page"]).is_empty() {
+        return Err(Fallback("assignments#peer_reviews extra query params"));
+    }
+    let page_no: i64 = match req.params.get("page") {
+        None => 1,
+        Some(v) => match v.parse::<i64>() {
+            Ok(n) if n >= 1 => n,
+            _ => return Err(Fallback("assignments#peer_reviews page param")),
+        },
+    };
+    let meta = store::peer_reviews_page_meta(pool, asg.id)
+        .await?
+        .ok_or(Fallback("peer_reviews meta row"))?;
+    // `students_with_visibility` (differentiated assignments) in the sidebar
+    if meta.only_visible_to_overrides || store::assignment_in_any_context_module(pool, asg.id).await? {
+        return Err(Fallback("assignments#peer_reviews differentiated visibility"));
+    }
+
+    // `students_visible_to(@current_user)`: `apply_enrollment_visibility`
+    let vis_rows = gdb::user_course_visibilities(pool, course_id, me).await?;
+    let has_admin = ["read_as_admin", "view_all_grades", "manage_grades", "manage_students", "allow_course_admin_actions"]
+        .iter()
+        .any(|r| ctx.can(r));
+    let vis = gdb::EnrollmentVisibilityFilter::from_rights(me, &vis_rows, ctx.can("read_roster"), has_admin);
+    let students = if vis.none {
+        vec![]
+    } else {
+        store::peer_review_students(
+            pool,
+            course_id,
+            asg.id,
+            vis.section_ids.as_deref(),
+            vis.restricted_user_ids.as_deref(),
+        )
+        .await?
+    };
+    let subs = store::peer_review_submissions(pool, asg.id).await?;
+    let sub_ids: Vec<i64> = subs.iter().map(|s| s.id).collect();
+    let requests = store::assigned_assessments_for_active_users(pool, course_id, &sub_ids).await?;
+    if students.iter().any(|s| s.pronouns.is_some())
+        || requests.iter().any(|r| r.asset_user_pronouns.is_some())
+    {
+        return Err(Fallback("assignments#peer_reviews pronouns"));
+    }
+
+    let now = req.ctx.clock.now_naive();
+    let total_pages = (students.len() as i64 + 9) / 10;
+    // `WillPaginate::InvalidPage`: Rails renders its 404 page
+    if page_no > total_pages.max(1) {
+        return Err(Fallback("assignments HTML 404 error page"));
+    }
+    let start = ((page_no - 1) * 10) as usize;
+    let mut page_students = Vec::new();
+    for st in students.iter().skip(start).take(10) {
+        let sub = subs.iter().find(|s| s.user_id == st.id);
+        let mut reqs: Vec<&store::AssignedAssessmentRow> = sub
+            .map(|s| requests.iter().filter(|r| r.assessor_asset_id == s.id).collect())
+            .unwrap_or_default();
+        // `Canvas::ICU.collate_by(...) { |r| r.asset.user.sortable_name }`
+        let keys: Vec<String> = reqs
+            .iter()
+            .map(|r| r.asset_user_sortable_name.clone().unwrap_or_default())
+            .collect();
+        let order = canvas_db::courses_rows::icu_sort_order(pool, &keys).await?;
+        reqs = order.into_iter().map(|i| reqs[i]).collect();
+        let req_vals: Vec<Value> = reqs
+            .iter()
+            .filter(|r| r.asset_user_id.is_some())
+            .map(|r| {
+                let user = r.assessor_name.clone().unwrap_or_else(|| "User".to_string());
+                let reminder = if r.workflow_state == "assigned" {
+                    format!(
+                        "Remind {user} about Assessment, last notified {}",
+                        canvas_serializers::locked_for::datetime_string_event(r.updated_at, now)
+                    )
+                } else {
+                    format!("Remind {user} about Assessment")
+                };
+                json!({
+                    "id": r.id,
+                    "workflow_state": r.workflow_state,
+                    "completed": r.workflow_state == "completed",
+                    "asset_user_id": r.asset_user_id,
+                    "asset_user_name": r.asset_user_sortable_name.clone().unwrap_or_default(),
+                    "reminder": reminder,
+                })
+            })
+            .collect();
+        page_students.push(json!({
+            "id": st.id,
+            "name": st.name,
+            "last_name_first": st.sortable_name.clone().unwrap_or_default(),
+            "has_submission": sub.is_some_and(|s| s.submission_type.is_some()),
+            "has_sub": sub.is_some(),
+            "requests": req_vals,
+        }));
+    }
+    let dropdown: Vec<Value> = students
+        .iter()
+        .map(|st| json!({"id": st.id, "last_name_first": st.sortable_name.clone().unwrap_or_default()}))
+        .collect();
+
+    // `current_submissions_and_assessors[:submissions].count`: students of the
+    // course (visible to everyone, checked above) with a submission
+    let current_count = {
+        let student_ids = store::course_student_user_ids_not_fake(pool, course_id).await?;
+        subs.iter()
+            .filter(|s| s.submission_type.is_some())
+            .filter(|s| {
+                !(meta.automatic_peer_reviews && meta.peer_reviews_assign_at.is_none())
+                    || s.cached_due_date.is_some_and(|d| d <= now)
+            })
+            .filter(|s| student_ids.contains(&s.user_id))
+            .count()
+    };
+    let has_rubric = store::assignment_grading_rubric_association_active(pool, asg.id).await?;
+    let title = asg.title.clone().unwrap_or_default();
+    let base = format!(
+        "/courses/{course_id}/assignments/{}/peer_reviews?context_id={course_id}&amp;context_type=Course",
+        asg.id
+    );
+    let tpl = templates();
+    let csrf_input = syllabus_csrf_input(req);
+    let content = tpl
+        .get_template("peer_reviews.html")
+        .map_err(|_| Fallback("peer_reviews template"))?
+        .render(context! {
+            title => &title,
+            course_id => course_id,
+            assignment_id => asg.id,
+            has_rubric => has_rubric,
+            students => page_students,
+            dropdown => dropdown,
+            csrf_input => &csrf_input,
+            pagination => will_paginate(&base, page_no, total_pages),
+        })
+        .map_err(|_| Fallback("peer_reviews template render"))?;
+    let right_side = tpl
+        .get_template("peer_reviews_sidebar.html")
+        .map_err(|_| Fallback("peer_reviews_sidebar template"))?
+        .render(context! {
+            course_id => course_id,
+            assignment_id => asg.id,
+            has_submissions => !subs.is_empty(),
+            has_current_submissions => current_count > 0,
+            has_group_category => meta.group_category_id.is_some(),
+            intra_group_peer_reviews => meta.intra_group_peer_reviews,
+            peer_review_count => meta.peer_review_count.unwrap_or(0),
+            csrf_input => &csrf_input,
+        })
+        .map_err(|_| Fallback("peer_reviews_sidebar template render"))?;
+
+    let course_env = penv::course_env(pool, course_id)
+        .await?
+        .ok_or(Fallback("peer_reviews course row"))?;
+    let root_target = Target::load(fenv, ContextRef::Account(course_env.root_account_id))
+        .await?
+        .ok_or(Fallback("peer_reviews root flag target"))?;
+    let instui_nav = fenv.feature_enabled(&root_target, "instui_nav").await?;
+    let mut crumbs = vec![Crumb::link("Assignments", format!("/courses/{course_id}/assignments"))];
+    if instui_nav {
+        crumbs.push(Crumb::link(title.clone(), format!("{}/courses/{course_id}/assignments/{}", shell.base_url, asg.id)));
+        crumbs.push(Crumb::text("Peer Reviews"));
+    }
+    let mut env = Map::new();
+    env.insert("ASSIGNMENT_ID".into(), json!(asg.id));
+    env.insert("COURSE_ID".into(), json!(course_id));
+    let course_name = course_env.name.clone().unwrap_or_default();
+    let page = ctx.page_k5_mode(
+        shell,
+        Page {
+            title: Some(format!("{course_name}: {title}: Peer Reviews")),
+            js_bundles: vec!["assignments_peer_reviews"],
+            css_bundles: vec!["assignments_peer_review"],
+            env,
+            crumbs,
+            active_tab: Some("assignments"),
+            context_in_env: true,
+            content,
+            right_side: Some(right_side),
+            ..Page::default()
+        },
+    );
+    page::render(req, shell, page).await
+}
+
+/// `will_paginate` with `WillPaginateHelper::AccessibleLinkRenderer`; `base` is the
+/// page URL with its query (route defaults `context_id`/`context_type`) minus `page`.
+fn will_paginate(base: &str, current: i64, total: i64) -> String {
+    if total <= 1 {
+        return String::new();
+    }
+    let (inner, outer) = (4i64, 1i64);
+    let (mut from, mut to) = (current - inner, current + inner);
+    if to > total {
+        from -= to - total;
+        to = total;
+    }
+    if from < 1 {
+        to += 1 - from;
+        from = 1;
+        to = to.min(total);
+    }
+    let mut pages: Vec<Option<i64>> = Vec::new();
+    if outer + 3 < from {
+        pages.extend((1..=outer + 1).map(Some));
+        pages.push(None);
+    } else {
+        pages.extend((1..from).map(Some));
+    }
+    pages.extend((from..=to).map(Some));
+    if total - outer - 2 > to {
+        pages.push(None);
+        pages.extend((total - outer..=total).map(Some));
+    } else {
+        pages.extend((to + 1..=total).map(Some));
+    }
+    let href = |p: i64| format!("{base}&amp;page={p}");
+    // `rel_value`: "prev"/"next", plus "start" for page 1
+    let rel = |p: i64| match (p == current - 1, p == current + 1, p == 1) {
+        (true, _, true) => " rel=\"prev start\"",
+        (true, _, false) => " rel=\"prev\"",
+        (_, true, true) => " rel=\"next start\"",
+        (_, true, false) => " rel=\"next\"",
+        (_, _, true) => " rel=\"start\"",
+        _ => "",
+    };
+    let mut parts = Vec::new();
+    if current > 1 {
+        parts.push(format!(
+            "<a class=\"previous_page\" aria-label=\"Previous Page\"{} href=\"{}\">&#8592; Previous</a>",
+            rel(current - 1),
+            href(current - 1)
+        ));
+    } else {
+        parts.push("<span class=\"previous_page disabled\" aria-label=\"Previous Page\">&#8592; Previous</span>".into());
+    }
+    for p in pages {
+        parts.push(match p {
+            None => "<span class=\"gap\">&hellip;</span>".into(),
+            Some(p) if p == current => format!("<em class=\"current\" aria-label=\"Page {p}\">{p}</em>"),
+            Some(p) => format!("<a{} aria-label=\"Page {p}\" href=\"{}\">{p}</a>", rel(p), href(p)),
+        });
+    }
+    if current < total {
+        parts.push(format!(
+            "<a class=\"next_page\" aria-label=\"Next Page\" rel=\"next\" href=\"{}\">Next &#8594;</a>",
+            href(current + 1)
+        ));
+    } else {
+        parts.push("<span class=\"next_page disabled\" aria-label=\"Next Page\">Next &#8594;</span>".into());
+    }
+    format!(
+        "<div role=\"navigation\" aria-label=\"Pagination\" class=\"pagination\" style=\"margin-bottom: 1em;\">{}</div>",
+        parts.join(" ")
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1097,8 +1389,7 @@ async fn show_assignment_inner(
     }
     if !visible {
         return Err(Fallback("assignments#show not visible flash redirect"));
-    }
-    if req.params.has("submitted") || req.params.has("confetti") {
+    }    if req.params.has("submitted") || req.params.has("confetti") {
         return Err(Fallback("assignments#show flash or confetti param"));
     }
 
@@ -1123,8 +1414,11 @@ async fn show_assignment_inner(
     let is_external_tool = a_row.submission_types.as_deref() == Some("external_tool");
     let is_wiki_page = a_row.submission_types.as_deref() == Some("wiki_page");
     let is_quiz_lti = is_external_tool && rows.external_tool_tags.get(&asg_id).is_some_and(|t| t.url.as_deref().is_some_and(|u| u.contains("quizzes")));
-    if is_external_tool || is_wiki_page {
-        return Err(Fallback("assignments#show external_tool or wiki_page"));
+    if is_external_tool {
+        return Err(Fallback("assignments#show external_tool"));
+    }
+    if is_wiki_page {
+        return Err(Fallback("assignments#show wiki_page"));
     }
 
     let course_env = penv::course_env(pool, course_id)
@@ -1148,11 +1442,6 @@ async fn show_assignment_inner(
     // Narrow fallbacks for unmodeled course/assignment features
     if store::course_has_grading_periods(pool, course_id, index_meta.enrollment_term_id).await? {
         return Err(Fallback("assignments#show grading periods"));
-    }
-    if store::course_is_blueprint_child(pool, course_id).await?
-        || store::course_is_blueprint_master(pool, course_id).await?
-    {
-        return Err(Fallback("assignments#show blueprint course"));
     }
     if fenv.feature_enabled(&course_target, "horizon_course").await? {
         return Err(Fallback("assignments#show horizon course"));
@@ -1920,6 +2209,9 @@ async fn show_assignment_inner(
         "AI_FEEDBACK_LINK".into(),
         json!("https://inst.bid/ai/feedback"),
     );
+    if let Some(mc) = super::blueprint::master_course_data(pool, course_id, asg_id, is_admin).await? {
+        env.insert("MASTER_COURSE_DATA".into(), mc);
+    }
 
     insert_conditional_release_js_env(
         &mut env,
@@ -3566,11 +3858,6 @@ async fn render_classic_edit_or_new(
     {
         return Err(Fallback("assignments#edit custom grading standard"));
     }
-    if store::course_is_blueprint_child(pool, course_id).await?
-        || store::course_is_blueprint_master(pool, course_id).await?
-    {
-        return Err(Fallback("assignments#edit blueprint course"));
-    }
     if root_settings
         .get("default_assignment_tool_url")
         .is_some_and(|v| !v.is_null())
@@ -4292,6 +4579,33 @@ async fn render_classic_edit_or_new(
         },
     )
     .await?;
+    // `ConditionalRelease::Service.assignment_attributes` (the editor can update, so unlocked)
+    if let (Some(aid), Some(Value::Object(cyoe))) = (asg_id, env.get("CONDITIONAL_RELEASE_ENV")) {
+        let a = rows.assignments.get(&aid).ok_or(Fallback("assignments#edit cr assignment row"))?;
+        let mut m = Map::new();
+        m.insert(
+            "assignment".into(),
+            json!({
+                "id": aid,
+                "title": a.title,
+                "description": a.description,
+                "points_possible": a.points_possible,
+                "grading_type": a.grading_type,
+                "submission_types": a.submission_types,
+                "grading_scheme": DEFAULT_GRADING_SCHEME
+                    .iter()
+                    .map(|(label, bound)| ((*label).to_string(), json!(bound)))
+                    .collect::<Map<String, Value>>(),
+            }),
+        );
+        m.extend(cyoe.clone());
+        env.insert("CONDITIONAL_RELEASE_ENV".into(), Value::Object(m));
+    }
+    if let Some(aid) = asg_id {
+        if let Some(mc) = super::blueprint::master_course_data(pool, course_id, aid, ctx.can("read_as_admin")).await? {
+            env.insert("MASTER_COURSE_DATA".into(), mc);
+        }
+    }
     let sections = penv::active_course_sections(pool, course_id).await?;
     env.insert("SECTION_LIST".into(), section_list_json(&sections, true));
     env.insert("assignment_attempts_enabled".into(), json!(true));
