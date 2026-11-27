@@ -17,7 +17,7 @@ use crate::AppState;
 use crate::api::Fallback;
 use crate::page::env_helpers::insert_tutorial_js_env;
 use crate::page::nav::{self, Crumb, esc};
-use crate::page::{self, CourseShell, Owner, Page, Req, Shell};
+use crate::page::{self, CourseShell, GroupShell, Owner, Page, Req, Shell};
 
 const FRAME_ALLOWANCES_JOINED: &str =
     "geolocation; microphone; camera; midi; encrypted-media; autoplay; clipboard-write; display-capture; fullscreen";
@@ -59,6 +59,38 @@ pub async fn course_lti_collaborations_html(
     req: Request,
 ) -> Response {
     page::serve(app, req, move |req| course_lti_collaborations_page(req, course_id)).await
+}
+
+pub async fn group_collaborations_html(
+    State(app): State<AppState>,
+    Path(group_id): Path<String>,
+    req: Request,
+) -> Response {
+    page::serve(app, req, move |req| group_collaborations_page(req, group_id)).await
+}
+
+pub async fn group_lti_collaborations_html(
+    State(app): State<AppState>,
+    Path(group_id): Path<String>,
+    req: Request,
+) -> Response {
+    page::serve(app, req, move |req| group_lti_collaborations_page(req, group_id)).await
+}
+
+pub async fn group_conferences_html(
+    State(app): State<AppState>,
+    Path(group_id): Path<String>,
+    req: Request,
+) -> Response {
+    page::serve(app, req, move |req| group_conferences_page(req, group_id)).await
+}
+
+pub async fn group_conference_show(
+    State(app): State<AppState>,
+    Path((group_id, conf_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    page::serve(app, req, move |req| group_conference_show_inner(req, group_id, conf_id)).await
 }
 
 fn yaml_get_str<'a>(yaml: Option<&'a str>, key: &str) -> Option<String> {
@@ -752,6 +784,171 @@ async fn course_conferences_page(req: Req, raw_course: String) -> Result<Respons
         wrap_page: Box::new(move |p| ctx.page(p)),
     };
     render_conferences_index(&req, &shell, info).await
+}
+
+async fn group_collaborations_page(req: Req, raw_group: String) -> Result<Response, Fallback> {
+    let gid: i64 = raw_group.parse().map_err(|_| Fallback("non-numeric id"))?;
+    let shell = Shell::load(&req).await?;
+    if shell.fake_student() {
+        return Err(Fallback("collaborations student view"));
+    }
+    let extra = &[
+        "read",
+        "create_collaborations",
+        "manage_course_content_add",
+        "manage_course_content_edit",
+        "manage_course_content_delete",
+    ];
+    let ctx = GroupShell::load(&req, &shell, gid, extra).await?;
+    let pool = req.ctx.app.db.default_pool();
+    let chain: Vec<i64> = canvas_db::serializer_rows::accounts_with_chain(pool, &[ctx.account_id])
+        .await?
+        .into_iter()
+        .map(|a| a.id)
+        .collect();
+    let info = CollabContextInfo {
+        context_type: "Group",
+        context_id: gid,
+        root_account_id: ctx.group.root_account_id,
+        name: ctx.group.name.clone().unwrap_or_default(),
+        path_prefix: format!("/groups/{gid}"),
+        can_read: ctx.can("read"),
+        tab_enabled: ctx.tab_enabled(nav::GROUP_TAB_COLLABORATIONS),
+        can_create: ctx.can("create_collaborations"),
+        can_manage_groups: false,
+        can_manage_content_add: ctx.can("manage_course_content_add"),
+        can_manage_content_edit: ctx.can("manage_course_content_edit"),
+        can_manage_content_delete: ctx.can("manage_course_content_delete"),
+        can_manage_content: false,
+        account_chain: chain,
+        wrap_page: Box::new(move |p| ctx.page(p)),
+    };
+    render_collaborations_index(&req, &shell, info).await
+}
+
+async fn group_lti_collaborations_page(req: Req, raw_group: String) -> Result<Response, Fallback> {
+    let gid: i64 = raw_group.parse().map_err(|_| Fallback("non-numeric id"))?;
+    let shell = Shell::load(&req).await?;
+    if shell.fake_student() {
+        return Err(Fallback("collaborations student view"));
+    }
+    let extra = &["read", "create_collaborations"];
+    let ctx = GroupShell::load(&req, &shell, gid, extra).await?;
+    if !ctx.can("read") || !ctx.tab_enabled(nav::GROUP_TAB_COLLABORATIONS_NEW) {
+        return Err(Fallback("lti_collaborations unauthorized or tab disabled"));
+    }
+    let pool = req.ctx.app.db.default_pool();
+    let can_create = ctx.can("create_collaborations");
+    let parent_asset = Some(format!(
+        "{}_{}",
+        ctx.group.context_type.to_ascii_lowercase(),
+        ctx.group.context_id
+    ));
+    let page = render_lti_collaborations_page(
+        &req,
+        &shell,
+        pool,
+        format!("/groups/{gid}/lti_collaborations"),
+        parent_asset,
+        can_create,
+        false,
+        ctx.page(Page::default()),
+    )
+    .await?;
+    page::render(&req, &shell, page).await
+}
+
+async fn group_conferences_page(req: Req, raw_group: String) -> Result<Response, Fallback> {
+    let gid: i64 = raw_group.parse().map_err(|_| Fallback("non-numeric id"))?;
+    let shell = Shell::load(&req).await?;
+    if shell.fake_student() {
+        return Err(Fallback("conferences student view"));
+    }
+    let extra = &[
+        "read",
+        "create_conferences",
+        "manage_calendar",
+        "manage_course_content_add",
+        "manage_course_content_edit",
+        "manage_course_content_delete",
+    ];
+    let ctx = GroupShell::load(&req, &shell, gid, extra).await?;
+    let pool = req.ctx.app.db.default_pool();
+    let show_alt = if let Some(pc) = &ctx.parent_course {
+        let course_row = gdb::find_course(pool, pc.id).await?;
+        course_row
+            .as_ref()
+            .is_some_and(|r| yaml_get_bool(r.settings.as_deref(), "show_conference_alternatives"))
+    } else if let Some(pa) = &ctx.parent_account {
+        let acc = canvas_db::accounts::layout(pool, pa.id).await?;
+        acc.as_ref()
+            .is_some_and(|r| yaml_get_bool(r.settings.as_deref(), "show_conference_alternatives"))
+    } else {
+        false
+    };
+    let info = ConfContextInfo {
+        context_type: "Group",
+        context_id: gid,
+        root_account_id: ctx.group.root_account_id,
+        name: ctx.group.name.clone().unwrap_or_default(),
+        course_code: None,
+        path_prefix: format!("/groups/{gid}"),
+        can_read: ctx.can("read"),
+        tab_enabled: ctx.tab_enabled(nav::GROUP_TAB_CONFERENCES),
+        can_create: ctx.can("create_conferences"),
+        can_manage_calendar: ctx.can("manage_calendar"),
+        can_manage_content_add: ctx.can("manage_course_content_add"),
+        can_manage_content_edit: ctx.can("manage_course_content_edit"),
+        can_manage_content_delete: ctx.can("manage_course_content_delete"),
+        can_manage_content: false,
+        show_conference_alternatives: show_alt,
+        wrap_page: Box::new(move |p| ctx.page(p)),
+    };
+    render_conferences_index(&req, &shell, info).await
+}
+
+async fn group_conference_show_inner(
+    req: Req,
+    raw_group: String,
+    raw_conf: String,
+) -> Result<Response, Fallback> {
+    if req.params.has("external_url") {
+        return Err(Fallback("conference show external_url"));
+    }
+    let gid: i64 = raw_group.parse().map_err(|_| Fallback("non-numeric id"))?;
+    let conf_id: i64 = raw_conf.parse().map_err(|_| Fallback("non-numeric id"))?;
+    let shell = Shell::load(&req).await?;
+    if shell.fake_student() {
+        return Err(Fallback("conferences student view"));
+    }
+    let pool = req.ctx.app.db.default_pool();
+    let plugins = gdb::enabled_conference_plugins(pool).await?;
+    if plugins.is_empty() {
+        return Err(Fallback("conferences require_config redirect"));
+    }
+    let extra = &[
+        "read",
+        "create_conferences",
+        "manage_course_content_add",
+        "manage_course_content_edit",
+        "manage_course_content_delete",
+    ];
+    let ctx = GroupShell::load(&req, &shell, gid, extra).await?;
+    let conf = gdb::find_group_conference_owner(pool, gid, conf_id).await?;
+    let Some((id, _owner)) = conf else {
+        return Err(Fallback("conference not found"));
+    };
+    let is_participant = gdb::is_conference_participant(pool, id, shell.user.id).await?;
+    let can_read = (is_participant && ctx.can("read"))
+        || (ctx.can("create_conferences")
+            && (ctx.can("manage_course_content_add")
+                || ctx.can("manage_course_content_edit")
+                || ctx.can("manage_course_content_delete")));
+    if !can_read {
+        return Err(Fallback("conference show unauthorized"));
+    }
+    let loc = format!("{}/groups/{gid}/conferences#conference_{id}", shell.base_url);
+    Ok(crate::redirect::found(&loc))
 }
 
 fn bbb_needs_external_call(c: &WebConferenceRow, now: NaiveDateTime) -> bool {

@@ -3081,15 +3081,17 @@ pub async fn conference_group_users(
 ) -> Result<Vec<SimpleUserRow>, Error> {
     if let Some(cid) = course_id {
         sqlx::query_as(
-            "SELECT DISTINCT u.id, u.sortable_name FROM public.users u \
-             INNER JOIN public.group_memberships gm ON gm.user_id = u.id \
-             INNER JOIN public.enrollments e ON e.user_id = u.id AND e.course_id = $2 \
-             LEFT JOIN public.enrollment_states es ON es.enrollment_id = e.id \
-             WHERE gm.group_id = $1 AND gm.workflow_state = 'accepted' \
-               AND u.workflow_state <> 'deleted' AND u.id <> $3 \
-               AND e.workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive') \
-               AND COALESCE(es.state, e.workflow_state) IN ('active', 'invited', 'creation_pending') \
-             ORDER BY u.sortable_name COLLATE \"und-x-icu\", u.id",
+            "SELECT id, sortable_name FROM ( \
+                 SELECT DISTINCT u.id, u.sortable_name FROM public.users u \
+                 INNER JOIN public.group_memberships gm ON gm.user_id = u.id \
+                 INNER JOIN public.enrollments e ON e.user_id = u.id AND e.course_id = $2 \
+                 LEFT JOIN public.enrollment_states es ON es.enrollment_id = e.id \
+                 WHERE gm.group_id = $1 AND gm.workflow_state = 'accepted' \
+                   AND u.workflow_state <> 'deleted' AND u.id <> $3 \
+                   AND e.workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive') \
+                   AND COALESCE(es.state, e.workflow_state) IN ('active', 'invited', 'creation_pending') \
+             ) sub \
+             ORDER BY sub.sortable_name COLLATE \"und-x-icu\", sub.id",
         )
         .bind(group_id)
         .bind(cid)
@@ -3098,15 +3100,272 @@ pub async fn conference_group_users(
         .await
     } else {
         sqlx::query_as(
-            "SELECT DISTINCT u.id, u.sortable_name FROM public.users u \
-             INNER JOIN public.group_memberships gm ON gm.user_id = u.id \
-             WHERE gm.group_id = $1 AND gm.workflow_state = 'accepted' \
-               AND u.workflow_state <> 'deleted' AND u.id <> $2 \
-             ORDER BY u.sortable_name COLLATE \"und-x-icu\", u.id",
+            "SELECT id, sortable_name FROM ( \
+                 SELECT DISTINCT u.id, u.sortable_name FROM public.users u \
+                 INNER JOIN public.group_memberships gm ON gm.user_id = u.id \
+                 WHERE gm.group_id = $1 AND gm.workflow_state = 'accepted' \
+                   AND u.workflow_state <> 'deleted' AND u.id <> $2 \
+             ) sub \
+             ORDER BY sub.sortable_name COLLATE \"und-x-icu\", sub.id",
         )
         .bind(group_id)
         .bind(exclude_user_id)
         .fetch_all(pool)
         .await
     }
+}
+
+/// Group row with `migration_id` and category name for `GroupsController#show` `ENV.group`.
+#[derive(Clone, Debug, FromRow)]
+pub struct GroupShowRow {
+    pub id: i64,
+    pub name: Option<String>,
+    pub workflow_state: String,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+    pub context_id: i64,
+    pub context_type: String,
+    pub max_membership: Option<i32>,
+    pub is_public: Option<bool>,
+    pub account_id: i64,
+    pub wiki_id: Option<i64>,
+    pub deleted_at: Option<NaiveDateTime>,
+    pub join_level: Option<String>,
+    pub default_view: Option<String>,
+    pub migration_id: Option<String>,
+    pub storage_quota: Option<i64>,
+    pub uuid: String,
+    pub root_account_id: i64,
+    pub sis_source_id: Option<String>,
+    pub sis_batch_id: Option<i64>,
+    pub stuck_sis_fields: Option<String>,
+    pub group_category_id: Option<i64>,
+    pub description: Option<String>,
+    pub avatar_attachment_id: Option<i64>,
+    pub leader_id: Option<i64>,
+    pub lti_context_id: Option<String>,
+    pub non_collaborative: bool,
+    pub group_category_name: Option<String>,
+}
+
+pub async fn find_group_for_show(pool: &PgPool, id: i64) -> Result<Option<GroupShowRow>, Error> {
+    sqlx::query_as(
+        "SELECT g.id, g.name, g.workflow_state, g.created_at, g.updated_at, g.context_id, \
+                g.context_type, g.max_membership, g.is_public, g.account_id, g.wiki_id, \
+                g.deleted_at, g.join_level, g.default_view, g.migration_id, g.storage_quota, \
+                g.uuid, g.root_account_id, g.sis_source_id, g.sis_batch_id, g.stuck_sis_fields, \
+                g.group_category_id, g.description, g.avatar_attachment_id, g.leader_id, \
+                g.lti_context_id, g.non_collaborative, gc.name AS group_category_name \
+         FROM public.groups g \
+         LEFT JOIN public.group_categories gc ON gc.id = g.group_category_id \
+         WHERE g.id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn group_has_active_or_scheduled_conferences(
+    pool: &PgPool,
+    group_id: i64,
+    user_id: i64,
+) -> Result<bool, Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS ( \
+             SELECT 1 FROM public.web_conferences wc \
+             INNER JOIN public.web_conference_participants wcp ON wcp.web_conference_id = wc.id \
+             WHERE wc.context_type = 'Group' AND wc.context_id = $1 \
+               AND wc.ended_at IS NULL \
+               AND (wc.started_at IS NOT NULL OR wc.start_at IS NOT NULL) \
+               AND wcp.user_id = $2 \
+         )",
+    )
+    .bind(group_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn group_has_stream_items(
+    pool: &PgPool,
+    group_id: i64,
+    user_id: i64,
+) -> Result<bool, Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS ( \
+             SELECT 1 FROM public.stream_item_instances \
+             WHERE user_id = $1 AND context_type = 'Group' AND context_id = $2 AND NOT hidden \
+         )",
+    )
+    .bind(user_id)
+    .bind(group_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn group_has_upcoming_events(
+    pool: &PgPool,
+    group_id: i64,
+    now: NaiveDateTime,
+) -> Result<bool, Error> {
+    let code = format!("group_{group_id}");
+    let week = now + chrono::Duration::days(7);
+    sqlx::query_scalar(
+        "SELECT EXISTS ( \
+             SELECT 1 FROM public.calendar_events \
+             WHERE context_code = $1 AND workflow_state = 'active' \
+               AND (start_at >= $2 OR end_at >= $2) \
+               AND (start_at <= $3 OR end_at <= $3) \
+         )",
+    )
+    .bind(code)
+    .bind(now)
+    .bind(week)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn user_has_active_and_future_enrollments(
+    pool: &PgPool,
+    user_id: i64,
+) -> Result<(bool, bool), Error> {
+    sqlx::query_as(
+        "SELECT \
+           EXISTS ( \
+             SELECT 1 FROM public.enrollments e \
+             INNER JOIN public.courses c ON c.id = e.course_id \
+             LEFT JOIN public.enrollment_states es ON es.enrollment_id = e.id \
+             WHERE e.user_id = $1 AND e.workflow_state = 'active' \
+               AND c.workflow_state = 'available' \
+               AND COALESCE(es.state, 'active') = 'active' \
+           ) AS has_active, \
+           EXISTS ( \
+             SELECT 1 FROM public.enrollments e \
+             INNER JOIN public.courses c ON c.id = e.course_id \
+             WHERE e.user_id = $1 AND e.workflow_state IN ('active', 'invited') \
+               AND c.workflow_state IN ('created', 'claimed', 'available') \
+           ) AS has_future",
+    )
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn find_group_conference_owner(
+    pool: &PgPool,
+    group_id: i64,
+    conf_id: i64,
+) -> Result<Option<(i64, Option<i64>)>, Error> {
+    sqlx::query_as(
+        "SELECT id, user_id FROM public.web_conferences \
+         WHERE id = $1 AND context_type = 'Group' AND context_id = $2",
+    )
+    .bind(conf_id)
+    .bind(group_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// User row for `context/roster.html.erb` (Group roster).
+#[derive(Clone, Debug, FromRow)]
+pub struct GroupRosterUserRow {
+    pub id: i64,
+    pub name: Option<String>,
+    pub short_name: Option<String>,
+    pub sortable_name: Option<String>,
+    pub pronouns: Option<String>,
+    pub email: Option<String>,
+}
+
+pub async fn group_roster_members(
+    pool: &PgPool,
+    group_id: i64,
+    course_id_filter: Option<i64>,
+) -> Result<Vec<GroupRosterUserRow>, Error> {
+    if let Some(cid) = course_id_filter {
+        sqlx::query_as(
+            "SELECT id, name, short_name, sortable_name, pronouns, email FROM ( \
+                 SELECT DISTINCT u.id, u.name, u.short_name, u.sortable_name, u.pronouns, \
+                        (SELECT cc.path FROM public.communication_channels cc \
+                         WHERE cc.user_id = u.id AND cc.path_type = 'email' \
+                           AND cc.workflow_state <> 'deleted' \
+                         ORDER BY cc.position ASC, cc.id ASC LIMIT 1) AS email \
+                 FROM public.users u \
+                 INNER JOIN public.group_memberships gm ON gm.user_id = u.id \
+                 INNER JOIN public.enrollments e ON e.user_id = u.id AND e.course_id = $2 \
+                 LEFT JOIN public.enrollment_states es ON es.enrollment_id = e.id \
+                 WHERE gm.group_id = $1 AND gm.workflow_state = 'accepted' \
+                   AND u.workflow_state <> 'deleted' \
+                   AND e.workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive') \
+                   AND COALESCE(es.state, e.workflow_state) IN ('active', 'invited', 'creation_pending') \
+             ) sub \
+             ORDER BY sub.sortable_name COLLATE \"und-x-icu\", sub.id",
+        )
+        .bind(group_id)
+        .bind(cid)
+        .fetch_all(pool)
+        .await
+    } else {
+        sqlx::query_as(
+            "SELECT id, name, short_name, sortable_name, pronouns, email FROM ( \
+                 SELECT DISTINCT u.id, u.name, u.short_name, u.sortable_name, u.pronouns, \
+                        (SELECT cc.path FROM public.communication_channels cc \
+                         WHERE cc.user_id = u.id AND cc.path_type = 'email' \
+                           AND cc.workflow_state <> 'deleted' \
+                         ORDER BY cc.position ASC, cc.id ASC LIMIT 1) AS email \
+                 FROM public.users u \
+                 INNER JOIN public.group_memberships gm ON gm.user_id = u.id \
+                 WHERE gm.group_id = $1 AND gm.workflow_state = 'accepted' \
+                   AND u.workflow_state <> 'deleted' \
+             ) sub \
+             ORDER BY sub.sortable_name COLLATE \"und-x-icu\", sub.id",
+        )
+        .bind(group_id)
+        .fetch_all(pool)
+        .await
+    }
+}
+
+pub async fn course_participating_instructors(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<Vec<GroupRosterUserRow>, Error> {
+    sqlx::query_as(
+        "SELECT id, name, short_name, sortable_name, pronouns, email FROM ( \
+             SELECT DISTINCT u.id, u.name, u.short_name, u.sortable_name, u.pronouns, \
+                    (SELECT cc.path FROM public.communication_channels cc \
+                     WHERE cc.user_id = u.id AND cc.path_type = 'email' \
+                       AND cc.workflow_state <> 'deleted' \
+                     ORDER BY cc.position ASC, cc.id ASC LIMIT 1) AS email \
+             FROM public.users u \
+             INNER JOIN public.enrollments e ON e.user_id = u.id \
+             WHERE e.course_id = $1 \
+               AND e.type IN ('TeacherEnrollment', 'TaEnrollment') \
+               AND e.workflow_state = 'active' \
+               AND u.workflow_state <> 'deleted' \
+         ) sub \
+         ORDER BY sub.sortable_name COLLATE \"und-x-icu\", sub.id",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn user_has_section_restricted_enrollment(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<bool, Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS ( \
+             SELECT 1 FROM public.enrollments \
+             WHERE course_id = $1 AND user_id = $2 \
+               AND workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive') \
+               AND limit_privileges_to_course_section = true \
+         )",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
 }

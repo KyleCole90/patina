@@ -7,7 +7,7 @@ mod collab_conf;
 mod collab_conf_html;
 mod groups;
 mod memberships;
-mod pages;
+pub(crate) mod pages;
 
 use std::collections::HashMap;
 
@@ -233,7 +233,18 @@ pub fn routes() -> Router<AppState> {
             "/courses/{course_id}/lti_collaborations",
             ported(get(collab_conf_html::course_lti_collaborations_html)),
         )
-        .route("/groups/{group_id}/collaborations", ported(get(pages::collaborations_html)))
+        .route(
+            "/groups/{group_id}/collaborations",
+            ported(get(collab_conf_html::group_collaborations_html)),
+        )
+        .route(
+            "/groups/{group_id}/collaborations/",
+            ported(get(collab_conf_html::group_collaborations_html)),
+        )
+        .route(
+            "/groups/{group_id}/lti_collaborations",
+            ported(get(collab_conf_html::group_lti_collaborations_html)),
+        )
         .route(
             "/courses/{course_id}/conferences",
             ported(get(collab_conf_html::course_conferences_html).post(pages::conferences_write_fallback)),
@@ -244,7 +255,14 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/courses/{course_id}/conferences/{conference_id}/join", ported(get(pages::conferences_html)))
         .route("/courses/{course_id}/conferences/{conference_id}/close", ported(post(pages::conferences_write_fallback)))
-        .route("/groups/{group_id}/conferences", ported(get(pages::conferences_html).post(pages::conferences_write_fallback)))
+        .route(
+            "/groups/{group_id}/conferences",
+            ported(get(collab_conf_html::group_conferences_html).post(pages::conferences_write_fallback)),
+        )
+        .route(
+            "/groups/{group_id}/conferences/{id}",
+            ported(get(collab_conf_html::group_conference_show)),
+        )
 }
 
 pub(crate) const GRANULAR_MANAGE_GROUPS: &[&str] = &[

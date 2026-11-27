@@ -250,6 +250,20 @@ pub fn routes() -> Router<AppState> {
             "/courses/{course_id}/files/search",
             ported(get(course_files_html)),
         )
+        // ---- Group Files HTML (files#index / files#react_files) ----
+        .route("/groups/{group_id}/files", ported(get(group_files_html)))
+        .route(
+            "/groups/{group_id}/files/folder",
+            ported(get(group_files_html)),
+        )
+        .route(
+            "/groups/{group_id}/files/folder/{*full_path}",
+            ported(get(group_files_html_path)),
+        )
+        .route(
+            "/groups/{group_id}/files/search",
+            ported(get(group_files_html)),
+        )
         // ---- Local Upload & Downloads ----
         .route("/files_api", ported(post(files_api_upload)))
         .route("/files/pending", ported(post(files_create_pending)))
@@ -3647,6 +3661,193 @@ async fn course_files_html_inner(
         context_in_env: true,
         content: String::new(),
         student_view_button,
+        ..Page::default()
+    });
+    crate::page::render(&req, &shell, page).await
+}
+
+/// `GET /groups/:group_id/files`, `/groups/:group_id/files/folder(/*full_path)`,
+/// `/groups/:group_id/files/search` (`FilesController#index` / `#react_files`).
+async fn group_files_html(
+    State(app): State<AppState>,
+    Path(raw_gid): Path<String>,
+    req: Request,
+) -> Response {
+    crate::page::serve(app, req, move |req| group_files_html_inner(req, raw_gid)).await
+}
+
+async fn group_files_html_path(
+    State(app): State<AppState>,
+    Path((raw_gid, _full_path)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    crate::page::serve(app, req, move |req| group_files_html_inner(req, raw_gid)).await
+}
+
+async fn group_files_html_inner(
+    req: crate::page::Req,
+    raw_gid: String,
+) -> Result<Response, Fallback> {
+    use crate::page::env_helpers::{
+        account_inherited_bool, course_inherited_bool, insert_tutorial_js_env,
+    };
+    use crate::page::{GroupShell, Owner, Page, Shell};
+
+    let gid = parse_numeric_id(&raw_gid)?;
+    let shell = Shell::load(&req).await?;
+    let pool = req.ctx.app.db.default_pool();
+    let extra = &[
+        "read_files",
+        "manage_files_add",
+        "manage_files_edit",
+        "manage_files_delete",
+        "manage_content",
+    ];
+    let ctx = GroupShell::load(&req, &shell, gid, extra).await?;
+    let authorized = (ctx.can("read_files")
+        || ctx.can("manage_files_add")
+        || ctx.can("manage_files_edit")
+        || ctx.can("manage_files_delete"))
+        && ctx.tab_enabled(crate::page::nav::GROUP_TAB_FILES);
+    if !authorized {
+        return Err(Fallback("files#react_files not authorized or tab disabled"));
+    }
+
+    let files_a11y = shell.flag(Owner::SiteAdmin, "files_a11y_rewrite");
+    let files_toggle = shell.flag(Owner::SiteAdmin, "files_a11y_rewrite_toggle");
+    let files_v2 = if !files_a11y {
+        false
+    } else if !files_toggle {
+        true
+    } else {
+        let pref = shell.prefs.get("files_ui_version").and_then(|v| v.as_str());
+        pref != Some("v1")
+    };
+
+    let now = req.ctx.clock.now_naive();
+    let (root_folder_id, root_folder_right): (Value, Value) = if files_v2 {
+        let folder = fdb::get_or_create_root_folder(
+            pool,
+            "Group",
+            gid,
+            ctx.group.root_account_id,
+            now,
+        )
+        .await?;
+        let rctx = ResolvedContext {
+            context_type: "Group",
+            context_id: gid,
+            root_account_id: ctx.group.root_account_id,
+            usage_rights_required: false,
+        };
+        let mut scope = scope_for_ctx(&rctx);
+        scope.users.push(UserId(shell.user.id));
+        scope.folders.push(folder.id);
+        let facts = load_files(pool, &scope).await?;
+        let fenv = Env {
+            pool,
+            registry: &req.ctx.app.flags,
+            site_admin_id: Some(shell.site_admin),
+            domain_root_account_id: Some(shell.root.id),
+            local: req.ctx.app.test_mode,
+        };
+        let mut pf = PolicyFlags::new(&req.ctx.app.flags);
+        let fid = folder.id;
+        let me = UserId(shell.user.id);
+        let can_read = pf
+            .settle(&fenv, |f| {
+                let p = Policy::new(&facts, f, now);
+                p.grants(&p.facts.files.folders[&fid], Some(me), "read_contents")
+            })
+            .await?;
+        (json!(folder.id), json!(can_read))
+    } else {
+        (Value::Null, Value::Null)
+    };
+
+    let account_chain =
+        canvas_db::page_env_store::account_chain_settings(pool, ctx.account_id).await?;
+    let usage_rights_required = if let Some(pc) = &ctx.parent_course {
+        let course_env = canvas_db::page_env_store::course_env(pool, pc.id)
+            .await?
+            .ok_or(Fallback("course env row"))?;
+        course_inherited_bool(
+            course_env.settings.as_deref(),
+            &account_chain,
+            "usage_rights_required",
+            false,
+        )
+    } else if ctx.parent_account.is_some() {
+        account_inherited_bool(&account_chain, "usage_rights_required", false)
+    } else {
+        false
+    };
+
+    let ctx_obj = json!({
+        "asset_string": format!("group_{gid}"),
+        "name": ctx.group.name,
+        "usage_rights_required": usage_rights_required,
+        "permissions": {
+            "manage_files_add": ctx.can("manage_files_add"),
+            "manage_files_edit": ctx.can("manage_files_edit"),
+            "manage_files_delete": ctx.can("manage_files_delete"),
+        },
+        "file_menu_tools": [],
+        "file_index_menu_tools": [],
+        "root_folder_id": root_folder_id,
+        "root_folder_right": root_folder_right,
+    });
+    let files_contexts = if files_v2 {
+        if root_folder_right == Value::Bool(true) {
+            vec![ctx_obj]
+        } else {
+            vec![]
+        }
+    } else {
+        vec![ctx_obj]
+    };
+
+    let mut js_env = Map::new();
+    js_env.insert("FILES_CONTEXTS".into(), Value::Array(files_contexts));
+    js_env.insert("COURSE_ID".into(), json!(gid.to_string()));
+
+    let fenv = Env {
+        pool,
+        registry: &req.ctx.app.flags,
+        site_admin_id: Some(shell.site_admin),
+        domain_root_account_id: Some(shell.root.id),
+        local: req.ctx.app.test_mode,
+    };
+    insert_tutorial_js_env(&mut js_env, pool, &fenv, &shell, true, ctx.can("manage_content"))
+        .await?;
+
+    let mem_type = ctx.has_membership_row.then_some("GroupMembership");
+    canvas_db::groups_collab_store::log_asset_access(
+        pool,
+        shell.user.id,
+        "Group",
+        gid,
+        ctx.group.root_account_id,
+        &format!("files:group_{gid}"),
+        "files",
+        "other",
+        None,
+        mem_type,
+        now,
+    )
+    .await?;
+
+    let page = ctx.page(Page {
+        title: Some("Files".into()),
+        js_bundles: vec![if files_v2 { "files_v2" } else { "files" }],
+        css_bundles: vec!["react_files"],
+        env: js_env,
+        body_classes: vec!["full-width", "padless-content"],
+        crumbs: vec![],
+        active_tab: Some("files"),
+        context_in_env: true,
+        content: String::new(),
+        student_view_button: None,
         ..Page::default()
     });
     crate::page::render(&req, &shell, page).await

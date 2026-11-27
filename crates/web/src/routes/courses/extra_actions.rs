@@ -1574,18 +1574,7 @@ async fn enrollment_invitation_action(
 // ============================================================================
 
 async fn group_roster_page(req: Req, raw_group: String) -> Result<Response, Fallback> {
-    if raw_group.contains('.') {
-        return Err(Fallback("group roster format suffix"));
-    }
-    let gid: i64 = raw_group
-        .parse()
-        .map_err(|_| Fallback("non-numeric group_id"))?;
-    let _shell = Shell::load(&req).await?;
-    let pool = req.ctx.app.db.default_pool();
-    if cdb::group_by_id(pool, gid).await?.is_none() {
-        return Err(Fallback("group not found"));
-    }
-    Err(Fallback("context#roster group HTML view"))
+    crate::routes::groups_collab::pages::group_roster_page_inner(req, raw_group).await
 }
 
 async fn group_user_services_page(req: Req, raw_group: String) -> Result<Response, Fallback> {
