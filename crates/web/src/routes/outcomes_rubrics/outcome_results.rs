@@ -353,9 +353,31 @@ async fn setup_outcome_results(
         .await?;
 
     let raw_user_ids = call.params.array("user_ids");
-    if raw_user_ids.iter().any(|u| u.starts_with("sis_user_id:")) {
-        return Err(Fallback("sis_user_id in outcome_results user_ids"));
+    let mut sis_lookups: Vec<String> = Vec::new();
+    for u in &raw_user_ids {
+        if let Some(sis) = u.strip_prefix("sis_user_id:") {
+            sis_lookups.push(sis.to_string());
+        }
     }
+    let sis_map: HashMap<String, i64> = if sis_lookups.is_empty() {
+        HashMap::new()
+    } else {
+        canvas_db::outcomes_rubrics_writes::user_ids_by_sis_user_ids(
+            pool,
+            course.root_account_id,
+            &sis_lookups,
+        )
+        .await?
+        .into_iter()
+        .collect()
+    };
+    let resolve_user_id = |s: &str| -> Result<i64, Fallback> {
+        if let Some(sis) = s.strip_prefix("sis_user_id:") {
+            Ok(sis_map.get(sis).copied().unwrap_or(-1))
+        } else {
+            parse_id(s)
+        }
+    };
 
     if !can_view_all {
         if !call.params.has("user_ids") {
@@ -365,9 +387,26 @@ async fn setup_outcome_results(
                 "users not specified and no access to all grades",
             )));
         }
+        // Mirror `Api.map_ids(user_id_params, users_for_outcome_context, ...)`:
+        // numeric IDs pass straight through, while `sis_user_id:` lookups only
+        // match students visible in `users_for_outcome_context`.
+        let visible_ids: Option<HashSet<i64>> = if sis_lookups.is_empty() {
+            None
+        } else {
+            let vis = resolve_course_students(call, &mut perm, &ctx, course.id, me, None).await?;
+            Some(vis.into_iter().map(|u| u.id).collect())
+        };
         let mut uids = Vec::new();
         for s in &raw_user_ids {
-            uids.push(parse_id(s)?);
+            if let Some(sis) = s.strip_prefix("sis_user_id:") {
+                if let Some(&uid) = sis_map.get(sis) {
+                    if visible_ids.as_ref().is_none_or(|v| v.contains(&uid)) {
+                        uids.push(uid);
+                    }
+                }
+            } else {
+                uids.push(parse_id(s)?);
+            }
         }
         uids.sort_unstable();
         uids.dedup();
@@ -570,7 +609,7 @@ async fn setup_outcome_results(
     if call.params.has("user_ids") {
         let mut wanted: Vec<i64> = Vec::new();
         for s in &raw_user_ids {
-            wanted.push(parse_id(s)?);
+            wanted.push(resolve_user_id(s)?);
         }
         wanted.sort_unstable();
         wanted.dedup();

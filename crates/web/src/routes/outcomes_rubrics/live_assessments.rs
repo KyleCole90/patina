@@ -156,11 +156,41 @@ async fn create_assessments(call: Call, raw_course_id: String) -> Outcome {
         if !perm.context_grants(&ctx, me, "manage_outcomes").await? {
             return Ok(unauthorized(&call));
         }
-        // Aligning outcomes calls LearningOutcome#align (content_tags + master course touch)
-        return Err(Fallback("LiveAssessments::Assessment outcome align"));
     }
 
+    let pool = call.ctx.app.db.default_pool();
+    let mut parsed_items: Vec<(String, String, Option<(i64, Option<f64>)>)> =
+        Vec::with_capacity(items.len());
     for item in items {
+        let linked_outcome = if let Some(raw_oid) = item
+            .get("links")
+            .and_then(|l| l.get("outcome"))
+            .and_then(Param::text)
+            .filter(|s| !s.is_empty())
+        {
+            let oid = parse_id(raw_oid)?;
+            let Some(o) = writes::find_course_linked_outcome(pool, course.id, oid).await? else {
+                return Ok(reject(
+                    &call,
+                    StatusCode::BAD_REQUEST,
+                    "outcome must be linked to the context",
+                ));
+            };
+            let mastery_score = o
+                .data
+                .as_deref()
+                .and_then(|d| canvas_core::yaml::decode(d).ok())
+                .and_then(|y| {
+                    let crit = y.get("rubric_criterion")?;
+                    let mp = crit.get("mastery_points")?.as_f64()?;
+                    let pp = crit.get("points_possible")?.as_f64()?;
+                    if pp > 0.0 { Some(mp / pp) } else { None }
+                });
+            Some((o.id, mastery_score))
+        } else {
+            None
+        };
+
         let title = item.get("title").and_then(Param::text).unwrap_or("");
         if title.trim().is_empty() {
             return Ok(reject(&call, StatusCode::BAD_REQUEST, "missing required key :title"));
@@ -169,15 +199,26 @@ async fn create_assessments(call: Call, raw_course_id: String) -> Outcome {
         if key.trim().is_empty() {
             return Ok(reject(&call, StatusCode::BAD_REQUEST, "missing required key :key"));
         }
+        parsed_items.push((key.to_string(), title.to_string(), linked_outcome));
     }
 
-    let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
-    let mut saved = Vec::with_capacity(items.len());
-    for item in items {
-        let title = item.get("title").and_then(Param::text).unwrap();
-        let key = item.get("key").and_then(Param::text).unwrap();
-        let a = writes::upsert_live_assessment(pool, "Course", course.id, key, title, now).await?;
+    let mut saved = Vec::with_capacity(parsed_items.len());
+    for (key, title, linked_outcome) in parsed_items {
+        let a = writes::upsert_live_assessment(pool, "Course", course.id, &key, &title, now).await?;
+        if let Some((oid, mastery_score)) = linked_outcome {
+            writes::align_live_assessment_outcome(
+                pool,
+                course.id,
+                course.root_account_id,
+                a.id,
+                oid,
+                &title,
+                mastery_score,
+                now,
+            )
+            .await?;
+        }
         saved.push(a);
     }
 

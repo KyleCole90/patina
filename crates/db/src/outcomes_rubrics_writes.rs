@@ -1920,3 +1920,89 @@ pub async fn destroy_rubric_for_context(
     tx.commit().await?;
     Ok(updated)
 }
+
+pub async fn user_ids_by_sis_user_ids(
+    pool: &PgPool,
+    root_account_id: i64,
+    sis_ids: &[String],
+) -> Result<Vec<(String, i64)>, Error> {
+    if sis_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT sis_user_id, user_id
+         FROM public.pseudonyms
+         WHERE account_id = $1
+           AND sis_user_id = ANY($2)
+           AND workflow_state <> 'deleted'
+         ORDER BY id ASC",
+    )
+    .bind(root_account_id)
+    .bind(sis_ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn align_live_assessment_outcome(
+    pool: &PgPool,
+    course_id: i64,
+    root_account_id: i64,
+    assessment_id: i64,
+    outcome_id: i64,
+    title: &str,
+    mastery_score: Option<f64>,
+    now: NaiveDateTime,
+) -> Result<i64, Error> {
+    let context_code = format!("course_{course_id}");
+    let existing: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM public.content_tags
+         WHERE content_type = 'LiveAssessments::Assessment'
+           AND content_id = $1
+           AND context_type = 'Course'
+           AND context_id = $2
+           AND learning_outcome_id = $3
+           AND tag_type = 'learning_outcome'
+           AND workflow_state <> 'deleted'
+         ORDER BY id ASC LIMIT 1",
+    )
+    .bind(assessment_id)
+    .bind(course_id)
+    .bind(outcome_id)
+    .fetch_optional(pool)
+    .await?;
+
+    if let Some(tag_id) = existing {
+        sqlx::query(
+            "UPDATE public.content_tags
+             SET tag = 'none', mastery_score = COALESCE($2, mastery_score), updated_at = $3
+             WHERE id = $1",
+        )
+        .bind(tag_id)
+        .bind(mastery_score)
+        .bind(now)
+        .execute(pool)
+        .await?;
+        Ok(tag_id)
+    } else {
+        sqlx::query_scalar(
+            "INSERT INTO public.content_tags
+               (content_id, content_type, context_id, context_type, title, tag,
+                tag_type, learning_outcome_id, context_code, mastery_score,
+                workflow_state, root_account_id, created_at, updated_at)
+             VALUES ($1, 'LiveAssessments::Assessment', $2, 'Course', $3, 'none',
+                     'learning_outcome', $4, $5, $6,
+                     'active', $7, $8, $8)
+             RETURNING id",
+        )
+        .bind(assessment_id)
+        .bind(course_id)
+        .bind(title)
+        .bind(outcome_id)
+        .bind(&context_code)
+        .bind(mastery_score)
+        .bind(root_account_id)
+        .bind(now)
+        .fetch_one(pool)
+        .await
+    }
+}

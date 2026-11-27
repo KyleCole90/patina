@@ -652,10 +652,17 @@ async fn create(
     if title.trim().is_empty() || title.chars().count() > 255 {
         return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!("error"))));
     }
-    let description = call.params.get("description");
-    if description.is_some_and(|d| d.contains('<') || d.contains('&')) {
-        return Err(Fallback("CanvasSanitize outcome group description"));
-    }
+    let description_owned: Option<String> = match call.params.get("description") {
+        Some(d) if d.contains("/files/") || d.contains("instructure_file_link") => {
+            return Err(Fallback("outcome group description attachment associations"));
+        }
+        Some(d) if d.contains('<') || d.contains('&') => Some(
+            canvas_a11y::sanitize::clean_canvas(d)
+                .map_err(|_| Fallback("CanvasSanitize outcome group description"))?,
+        ),
+        other => other.map(str::to_string),
+    };
+    let description = description_owned.as_deref();
     if description.is_some_and(|d| d.chars().count() > 65535) {
         return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!("error"))));
     }
@@ -729,13 +736,23 @@ async fn update(
     if group.learning_outcome_group_id.is_none() {
         return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!("error"))));
     }
-    if call
-        .params
-        .get("description")
-        .is_some_and(|d| d.contains('<') || d.contains('&'))
-    {
-        return Err(Fallback("CanvasSanitize outcome group description"));
-    }
+    let sanitized_desc: Option<String> = match call.params.get("description") {
+        Some(d)
+            if d.contains("/files/")
+                || d.contains("instructure_file_link")
+                || group
+                    .description
+                    .as_deref()
+                    .is_some_and(|old| old.contains("/files/") || old.contains("instructure_file_link")) =>
+        {
+            return Err(Fallback("outcome group description attachment associations"));
+        }
+        Some(d) if d.contains('<') || d.contains('&') => Some(
+            canvas_a11y::sanitize::clean_canvas(d)
+                .map_err(|_| Fallback("CanvasSanitize outcome group description"))?,
+        ),
+        other => other.map(str::to_string),
+    };
 
     let new_title = if call.params.has("title") {
         call.params.get("title").unwrap_or("").to_string()
@@ -743,7 +760,7 @@ async fn update(
         group.title.clone()
     };
     let new_desc = if call.params.has("description") {
-        call.params.get("description").map(str::to_string)
+        sanitized_desc
     } else {
         group.description.clone()
     };
@@ -1027,17 +1044,20 @@ async fn link(
     }
 
     // Create new outcome & link into group
-    if call
-        .params
-        .get("description")
-        .is_some_and(|d| d.contains('<') || d.contains('&'))
-    {
-        return Err(Fallback("CanvasSanitize new outcome description"));
-    }
+    let description_owned: Option<String> = match call.params.get("description") {
+        Some(d) if d.contains("/files/") || d.contains("instructure_file_link") => {
+            return Err(Fallback("new outcome description attachment associations"));
+        }
+        Some(d) if d.contains('<') || d.contains('&') => Some(
+            canvas_a11y::sanitize::clean_canvas(d)
+                .map_err(|_| Fallback("CanvasSanitize new outcome description"))?,
+        ),
+        other => other.map(str::to_string),
+    };
 
     let title = call.params.get("title").unwrap_or("");
     let display_name = call.params.get("display_name");
-    let description = call.params.get("description");
+    let description = description_owned.as_deref();
     let vendor_guid = call.params.get("vendor_guid");
 
     let root_for_ff = ctx.root_account_id(call.ctx.domain_root_account.id);

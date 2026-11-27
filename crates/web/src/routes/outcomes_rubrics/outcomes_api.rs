@@ -268,10 +268,24 @@ async fn update_action(call: Call, raw_id: String) -> Outcome {
         }
     }
 
+    let mut sanitized_desc: Option<String> = None;
     if let Some(desc) = call.params.get("description") {
-        if desc.contains('<') || desc.contains('&') {
-            return Err(Fallback("CanvasSanitize outcome description"));
+        if desc.contains("/files/")
+            || desc.contains("instructure_file_link")
+            || outcome
+                .description
+                .as_deref()
+                .is_some_and(|old| old.contains("/files/") || old.contains("instructure_file_link"))
+        {
+            return Err(Fallback("outcome description attachment associations"));
         }
+        let cleaned = if desc.contains('<') || desc.contains('&') {
+            canvas_a11y::sanitize::clean_canvas(desc)
+                .map_err(|_| Fallback("CanvasSanitize outcome description"))?
+        } else {
+            desc.to_string()
+        };
+        sanitized_desc = Some(cleaned);
     }
 
     // Check side-effect callbacks: propagate_changes_to_rubrics / rollup_calculation
@@ -292,7 +306,7 @@ async fn update_action(call: Call, raw_id: String) -> Outcome {
     }
     let mut new_description = outcome.description.clone();
     if call.params.has("description") {
-        new_description = call.params.get("description").map(str::to_string);
+        new_description = sanitized_desc;
     }
     let mut new_vendor_guid = outcome.vendor_guid.clone();
     if call.params.has("vendor_guid") {
