@@ -19,6 +19,7 @@ mod ops_wave6;
 mod ops_wave7;
 mod ops_wave10;
 mod ops_people;
+mod ops_reads;
 mod ops_dashboard;
 mod ops_discussions;
 mod ops_grading;
