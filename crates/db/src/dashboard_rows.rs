@@ -1974,6 +1974,7 @@ pub async fn missing_submissions_count(
          JOIN public.assignments a ON a.id = s.assignment_id
          WHERE s.user_id = $1
            AND a.context_id = ANY($2)
+           AND a.type = 'Assignment'
            AND s.workflow_state <> 'deleted'
            AND a.workflow_state = 'published'
            AND (s.late_policy_status IS NULL OR s.late_policy_status != 'none')
@@ -2581,6 +2582,7 @@ pub async fn missing_submissions_assignment_ids_with_gp(
          JOIN public.assignments a ON a.id = s.assignment_id
          WHERE s.user_id = $1
            AND a.context_id = ANY($2)
+           AND a.type = 'Assignment'
            AND s.workflow_state <> 'deleted'
            AND a.workflow_state = 'published'
            AND (s.late_policy_status IS NULL OR s.late_policy_status != 'none')
