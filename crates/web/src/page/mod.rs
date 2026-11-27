@@ -144,6 +144,8 @@ pub struct Page {
     /// `@collapse_course_menu`: starts with the course nav collapsed (omits
     /// `course-menu-expanded`, hides `#left-side`, switches toggle label to "Show ...").
     pub collapse_course_menu: bool,
+    /// `flash.now[key] = message`: shown in `ENV.notices` for this response only.
+    pub flash_now: Vec<(&'static str, String)>,
     /// `@headers = false`: omits global nav (`nav_header.html`), `navigation_header`
     /// JS bundle, and `.ic-Layout-watermark`, and adds `no-headers` to `<body>`.
     pub no_headers: bool,
