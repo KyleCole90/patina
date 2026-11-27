@@ -670,6 +670,7 @@ async fn planner_items_action(
         local: call.ctx.app.test_mode,
     };
 
+    let mut pr_rows: Vec<db::PlannerPeerReviewRow> = Vec::new();
     let (
         mut asg_rows,
         quiz_rows,
@@ -726,9 +727,6 @@ async fn planner_items_action(
         )
         .await?;
 
-        if !ungraded_only && presence.has_assessment_requests {
-            return Err(Fallback("planner peer_reviews in range"));
-        }
 
         // Determine courses with discussion_checkpoints and peer_review_allocation_and_grading enabled
         let cinfo_rows = db::course_basic_info(pool, &course_ids).await?;
@@ -769,6 +767,21 @@ async fn planner_items_action(
             Some("complete_items") => Some("complete_items"),
             _ => None,
         };
+
+        // `peer_reviews_collection`: `submissions_needing_peer_review` outside
+        // peer-review-allocation courses
+        if !ungraded_only && presence.has_assessment_requests {
+            pr_rows = db::planner_peer_reviews(
+                pool,
+                target_user,
+                &course_ids,
+                &praa_courses,
+                start_date,
+                end_date,
+                completion_filter,
+            )
+            .await?;
+        }
 
         let asgs = if ungraded_only || !presence.has_assignments {
             vec![]
@@ -971,6 +984,7 @@ async fn planner_items_action(
         Disc(PlannerDiscussionRow),
         Note(PlannerNoteRow),
         SubAsg(PlannerSubAssignmentRow),
+        PeerReview(db::PlannerPeerReviewRow),
     }
 
     let entry_meta = |e: &Entry| -> (&'static str, usize, Option<NaiveDateTime>, i64) {
@@ -1038,6 +1052,12 @@ async fn planner_items_action(
                     c.start_at.or(Some(c.created_at)),
                     c.id,
                 ),
+                Entry::PeerReview(r) => (
+                    "peer_reviews",
+                    6,
+                    r.peer_reviews_due_at.or(r.assessor_cached_due_date).or(Some(r.created_at)),
+                    r.id,
+                ),
                 Entry::SubAsg(sa) if !sa.is_peer_review => (
                     "sub_assignment_viewing",
                     7,
@@ -1092,6 +1112,7 @@ async fn planner_items_action(
     entries.extend(disc_rows.into_iter().map(Entry::Disc));
     entries.extend(note_rows.into_iter().map(Entry::Note));
     entries.extend(sub_asg_rows.into_iter().map(Entry::SubAsg));
+    entries.extend(pr_rows.into_iter().map(Entry::PeerReview));
 
     // Apply current bookmark filter (matches `BookmarkedCollection::MergeProxy#execute_pager`)
     let effective_bm = if let Some(ref bm) = current_bm {
@@ -1348,6 +1369,9 @@ async fn planner_items_action(
             Entry::Quiz(q) => {
                 ref_cids.insert(q.context_id);
             }
+            Entry::PeerReview(r) => {
+                ref_cids.insert(r.course_id);
+            }
             Entry::SubAsg(sa) => {
                 ref_cids.insert(sa.context_id);
             }
@@ -1481,6 +1505,75 @@ async fn planner_items_action(
     let mut out = Vec::with_capacity(entries.len());
     for entry in &entries {
         let obj = match entry {
+            Entry::PeerReview(r) => {
+                // `student_peer_review_url`: the assignment page while the reviewer hasn't
+                // submitted or the course uses the new student view, else
+                // `Submission::ShowPresenter#submission_data_url`
+                let a2 = r.assessor_workflow_state == "unsubmitted"
+                    || match Target::load(&flag_env, canvas_db::feature_flags::ContextRef::Course(r.course_id)).await? {
+                        Some(t) => flag_env.feature_enabled(&t, "assignments_2_student").await?,
+                        None => false,
+                    };
+                let anon = if r.anonymous_peer_reviews == Some(true) {
+                    Some(
+                        r.asset_anonymous_id
+                            .as_deref()
+                            .ok_or(Fallback("anonymous peer review without anonymous_id"))?,
+                    )
+                } else {
+                    None
+                };
+                let html_url = match (a2, anon) {
+                    (true, Some(anon)) => format!(
+                        "/courses/{}/assignments/{}?anonymous_asset_id={anon}",
+                        r.course_id, r.assignment_id
+                    ),
+                    (true, None) => format!(
+                        "/courses/{}/assignments/{}?reviewee_id={}",
+                        r.course_id, r.assignment_id, r.user_id
+                    ),
+                    (false, Some(anon)) => format!(
+                        "/courses/{}/assignments/{}/anonymous_submissions/{anon}",
+                        r.course_id, r.assignment_id
+                    ),
+                    (false, None) => format!(
+                        "/courses/{}/assignments/{}/submissions/{}",
+                        r.course_id, r.assignment_id, r.user_id
+                    ),
+                };
+                let date = r.peer_reviews_due_at.or(r.assessor_cached_due_date);
+                let mut item = Map::new();
+                item.insert("context_type".into(), json!("Course"));
+                item.insert("course_id".into(), json!(r.course_id));
+                item.insert("plannable_id".into(), json!(r.id));
+                let ov_val = all_overrides
+                    .get(&("AssessmentRequest".into(), r.id))
+                    .map(|ov| planner_override_json(ov, Some("AssessmentRequest"), None))
+                    .unwrap_or(Value::Null);
+                item.insert("planner_override".into(), ov_val);
+                item.insert("plannable_type".into(), json!("assessment_request"));
+                item.insert("new_activity".into(), json!(false));
+                item.insert("submissions".into(), json!(false));
+                item.insert("plannable_date".into(), opt_time(date));
+                let mut plannable = Map::new();
+                plannable.insert("id".into(), json!(r.id));
+                plannable.insert("title".into(), json!(r.assignment_title));
+                plannable.insert("todo_date".into(), opt_time(date));
+                plannable.insert("created_at".into(), json!(fmt_time(r.created_at)));
+                plannable.insert("updated_at".into(), json!(fmt_time(r.updated_at)));
+                plannable.insert("workflow_state".into(), json!(r.workflow_state));
+                item.insert("plannable".into(), Value::Object(plannable));
+                item.insert("html_url".into(), json!(html_url));
+                if let Some((cname, _)) = cinfo_map.get(&r.course_id) {
+                    let display_name = nicks.get(&r.course_id).cloned().or_else(|| cname.clone());
+                    item.insert("context_name".into(), json!(display_name));
+                    item.insert(
+                        "context_image".into(),
+                        json!(course_images.get(&r.course_id).cloned().flatten()),
+                    );
+                }
+                Value::Object(item)
+            }
             Entry::Note(n) => {
                 let mut item = Map::new();
                 item.insert("plannable_id".into(), json!(n.id));
