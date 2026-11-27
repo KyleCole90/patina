@@ -38,8 +38,21 @@ pub struct CourseShell {
     k5_homeroom: bool,
     use_classic_font_in_k5: bool,
     k5_display_name: String,
+    /// `course.horizon_course?`, with its `nickname_for(user)` for the header.
+    horizon: Option<String>,
     course_facts: CourseFacts,
     config_opt: Vec<(TabId, Option<bool>)>,
+}
+
+/// Course kinds a [`CourseShell::load_opts`] caller has ported.
+#[derive(Clone, Copy, Default)]
+pub struct LoadOpts {
+    /// A course under another root account (see [`CourseShell::load_any_root`]).
+    pub any_root: bool,
+    /// K-5 subject and homeroom courses (see [`CourseShell::load_k5`]).
+    pub k5: bool,
+    /// Horizon (`horizon_course?`) courses.
+    pub horizon: bool,
 }
 
 /// An account page's `@context`.
@@ -95,6 +108,11 @@ impl CourseShell {
         self.k5_homeroom
     }
 
+    /// `course.horizon_course?` (only true for shells loaded with `horizon: true`).
+    pub fn horizon_course(&self) -> bool {
+        self.horizon.is_some()
+    }
+
     /// `course.nickname_for(user)` for K-5 courses (friendly name -> user nickname -> course name).
     pub fn k5_display_name(&self) -> &str {
         &self.k5_display_name
@@ -125,6 +143,9 @@ impl CourseShell {
 
     /// `page` with the course's tabs, its crumb first, its `INST.editorButtons`, and its `ENV`.
     pub fn page(self, mut page: Page) -> Page {
+        if let Some(nick) = self.horizon {
+            page.horizon_header = Some((self.course.id, nick));
+        }
         page.crumbs.insert(0, self.crumb);
         if !page.crumb_ids.is_empty() {
             page.crumb_ids.insert(0, None);
@@ -184,20 +205,26 @@ impl CourseShell {
     }
 
     pub async fn load(req: &Req, shell: &Shell, id: i64, extra: &[&'static str]) -> Result<CourseShell, Fallback> {
-        Self::load_with(req, shell, id, extra, false, false).await
+        Self::load_with(req, shell, id, extra, LoadOpts::default()).await
+    }
+
+    /// [`CourseShell::load`] with the course kinds a handler has ported opted in.
+    /// A handler that sets `horizon` must apply its own `horizon_course?` branches.
+    pub async fn load_opts(req: &Req, shell: &Shell, id: i64, extra: &[&'static str], opts: LoadOpts) -> Result<CourseShell, Fallback> {
+        Self::load_with(req, shell, id, extra, opts).await
     }
 
     /// Like [`CourseShell::load`], allowing K-5 subject and homeroom courses.
     /// Callers must apply `K5Mode` (via `page_k5_subject_home`, `page_with_k5_mode`, or `page_k5_mode`).
     pub async fn load_k5(req: &Req, shell: &Shell, id: i64, extra: &[&'static str]) -> Result<CourseShell, Fallback> {
-        Self::load_with(req, shell, id, extra, false, true).await
+        Self::load_with(req, shell, id, extra, LoadOpts { k5: true, ..LoadOpts::default() }).await
     }
 
     /// [`CourseShell::load`] for a course under another root account, the way
     /// Rails' `get_context` finds it. Only for handlers that read the course's
     /// own root account (not `shell.root`) wherever Rails reads `@context.root_account`.
     pub async fn load_any_root(req: &Req, shell: &Shell, id: i64, extra: &[&'static str]) -> Result<CourseShell, Fallback> {
-        Self::load_with(req, shell, id, extra, true, false).await
+        Self::load_with(req, shell, id, extra, LoadOpts { any_root: true, ..LoadOpts::default() }).await
     }
 
     async fn load_with(
@@ -205,9 +232,9 @@ impl CourseShell {
         shell: &Shell,
         id: i64,
         extra: &[&'static str],
-        any_root: bool,
-        allow_k5: bool,
+        opts: LoadOpts,
     ) -> Result<CourseShell, Fallback> {
+        let LoadOpts { any_root, k5: allow_k5, horizon: allow_horizon } = opts;
         let pool = req.ctx.app.db.default_pool();
         let me = shell.user.id;
         let course = db::course(pool, id).await?.ok_or(Fallback("course row"))?;
@@ -218,7 +245,7 @@ impl CourseShell {
         if !allow_k5 && canvas_db::unported::k5_course(pool, id).await? {
             return Err(Fallback("k5 course"));
         }
-        if course.horizon_course || (course.homeroom_course && !allow_k5) {
+        if course.homeroom_course && !allow_k5 {
             return Err(Fallback("horizon or homeroom course"));
         }
         if course.time_zone.as_deref().is_some_and(|z| z != "UTC" && z != "Etc/UTC") {
@@ -245,6 +272,11 @@ impl CourseShell {
         let account = ContextRef::Account(course.account_id);
         let ctx = ContextRef::Course(id);
         let root = ContextRef::Account(shell.root.id);
+        // `horizon_course?`: the column and the account's `horizon_course_setting`
+        let horizon = course.horizon_course && flags.get(account, "horizon_course_setting").await?;
+        if horizon && !allow_horizon {
+            return Err(Fallback("horizon or homeroom course"));
+        }
         for (c, f) in [(ctx, "smart_search"), (ctx, "youtube_migration"), (ctx, "new_quizzes_native_experience"), (ctx, "canvas_k6_theme"), (root, "ams_root_account_integration"), (root, "allow_limited_access_for_students")] {
             if flags.get(c, f).await? {
                 return Err(Fallback("course navigation flag"));
@@ -303,6 +335,8 @@ impl CourseShell {
             nav::elementary_homeroom_nav_tabs(&cf, &can)
         } else if k5_subject {
             nav::elementary_course_nav_tabs(&cf, &can)
+        } else if horizon {
+            nav::horizon_course_nav_tabs(&cf, &can)
         } else {
             nav::course_tabs(&cf, &can)
         };
@@ -397,6 +431,7 @@ impl CourseShell {
                 k5_homeroom,
                 k5_subject,
                 use_classic_font_in_k5,
+                horizon,
             }),
             account: None,
             group: None,
@@ -409,6 +444,14 @@ impl CourseShell {
                 Some(f) => Some(f.to_string()),
                 None => canvas_db::courses_rows::course_nickname_for_user(pool, me, id).await?,
             }
+        } else {
+            None
+        };
+        let horizon_nick = if horizon {
+            Some(match canvas_db::courses_rows::course_nickname_for_user(pool, me, id).await? {
+                Some(n) => n,
+                None => course.name.clone().unwrap_or_default(),
+            })
         } else {
             None
         };
@@ -451,6 +494,7 @@ impl CourseShell {
             k5_homeroom,
             use_classic_font_in_k5,
             k5_display_name,
+            horizon: horizon_nick,
             course_facts: cf,
             config_opt,
         })

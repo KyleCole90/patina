@@ -458,10 +458,30 @@ fn course_defaults(id: i64, conference_label: &str) -> Vec<Tab> {
 /// `Course#tabs_available(user, include_external: true,
 /// include_hidden_unused: true)`, then `AvailableSectionTabs`' filter.
 pub fn course_tabs(c: &CourseFacts, can: &dyn Fn(&str) -> bool) -> Vec<Tab> {
+    course_tabs_with(c, can, false)
+}
+
+/// `Course::HORIZON_HIDDEN_TABS`.
+const HORIZON_HIDDEN_TABS: [i64; 6] =
+    [TAB_HOME, TAB_RUBRICS, TAB_OUTCOMES, TAB_COLLABORATIONS, TAB_COLLABORATIONS_NEW, TAB_DISCUSSIONS];
+
+/// [`course_tabs`] for a horizon course: `Course.horizon_course_nav_tabs`
+/// drops `HORIZON_HIDDEN_TABS` and renames Syllabus to Overview.
+pub fn horizon_course_nav_tabs(c: &CourseFacts, can: &dyn Fn(&str) -> bool) -> Vec<Tab> {
+    course_tabs_with(c, can, true)
+}
+
+fn course_tabs_with(c: &CourseFacts, can: &dyn Fn(&str) -> bool, horizon: bool) -> Vec<Tab> {
     use rights::*;
     let any = |rights: &[&[&str]]| rights.iter().flat_map(|r| r.iter()).any(|r| can(r));
     let p = |s: &str| format!("/courses/{}{s}", c.id);
     let mut defaults = course_defaults(c.id, c.content.conference_tab_name());
+    if horizon {
+        defaults.retain(|t| !HORIZON_HIDDEN_TABS.iter().any(|&h| t.is(h)));
+        if let Some(t) = defaults.iter_mut().find(|t| t.is(TAB_SYLLABUS)) {
+            t.label = "Overview".into();
+        }
+    }
     if c.course_paces && any(&[GRANULAR_MANAGE_COURSE_CONTENT]) {
         let at = defaults.iter().position(|t| t.is(TAB_MODULES)).expect("modules tab") + 1;
         defaults.insert(at, Tab::link(TAB_COURSE_PACES, "Course Pacing", "course_paces", p("/course_pacing")));

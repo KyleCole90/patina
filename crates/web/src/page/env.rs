@@ -69,6 +69,8 @@ pub struct CourseEnv {
     pub k5_subject: bool,
     /// `@context.account.use_classic_font_in_k5?`.
     pub use_classic_font_in_k5: bool,
+    /// `@context.horizon_course?`.
+    pub horizon: bool,
 }
 
 /// A blueprint master or child course, for a user who can manage it.
@@ -248,7 +250,7 @@ pub fn base(i: &Inputs) -> Result<Map<String, Value>, &'static str> {
     if s.flag(Owner::Root, "top_navigation_placement") {
         put("top_navigation_tools", json!([]));
     }
-    put("horizon_course", json!(false));
+    put("horizon_course", json!(course.is_some_and(|c| c.horizon)));
     if let Some(a) = cx.and_then(|c| c.account.as_ref()) {
         put("has_courses", json!(a.has_courses));
         put("horizon_account_locked", json!(a.horizon_locked));

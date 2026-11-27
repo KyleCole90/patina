@@ -25,7 +25,7 @@ use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value};
 
-pub use context::{AccountShell, CourseShell, GroupShell};
+pub use context::{AccountShell, CourseShell, GroupShell, LoadOpts};
 pub use env::stringify_ids;
 pub use nav::{Crumb, Tab};
 pub use shell::{Owner, Shell};
@@ -147,6 +147,9 @@ pub struct Page {
     /// K-5 subject course subpage header: replaces `#breadcrumbs` with
     /// `#back_to_subject` and `.k5-heading-course-name`.
     pub k5_subject_header: Option<(i64, String)>,
+    /// Horizon course subpage header (`horizon_back_to_units_enabled?`): replaces
+    /// `#breadcrumbs` with `#back_to_units` and `.horizon-heading-course-name`.
+    pub horizon_header: Option<(i64, String)>,
     /// `layout: "borderless_lti"`: renders `layouts/borderless_lti.html.erb`
     /// (`_head`, `yield`, `_foot` — no `<body>` or `#application` chrome).
     pub borderless_lti: bool,

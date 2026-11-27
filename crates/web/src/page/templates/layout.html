@@ -86,6 +86,10 @@
             <a class="btn k5-back-to-subject" id="back_to_subject" href="/courses/{{ k5_subject_id }}">
               <i class="icon-arrow-open-left"></i> Back to Subject
 </a>
+{%- elif horizon_units_id %}
+            <a class="btn horizon-back-to-units" id="back_to_units" href="/courses/{{ horizon_units_id }}">
+              <i class="icon-arrow-open-left"></i> Back to Units
+</a>
 {%- else %}
               <nav id="breadcrumbs" role="navigation" aria-label="breadcrumbs"><ol><li class="home"><a href="/"><span class="ellipsible"><i class="icon-home" title="My Dashboard"><span class="screenreader-only">My Dashboard</span></i></span></a></li>
               {%- for c in crumbs %}<li{% if c.id %} id="{{ c.id }}"{% endif %}{% if loop.last %} aria-current="page"{% endif %}>{% if c.url %}<a href="{{ c.url }}"><span class="ellipsible">{{ c.name }}</span></a>{% else %}<span class="ellipsible">{{ c.name }}</span>{% endif %}</li>{% endfor %}</ol></nav>
@@ -93,6 +97,8 @@
           </div>
 {%- if k5_subject_name %}
           <span class="k5-heading-course-name">{{ k5_subject_name }}</span>
+{%- elif horizon_units_name %}
+          <span class="horizon-heading-course-name">{{ horizon_units_name }}</span>
 {%- endif %}
 
           <div id="nutrition_facts_container"></div>
@@ -101,8 +107,8 @@
             <div id='observer-picker-mountpoint' style="margin: 3px;"></div>
 {%- endif %}
 {%- if student_view_href %}
-            <a class="btn btn-top-nav" id="easy_student_view" aria-label="View as Student" rel="nofollow" data-method="post" href="{{ student_view_href }}">
-              <i class="icon-student-view"></i> View as Student
+            <a class="btn btn-top-nav" id="easy_student_view" aria-label="{{ student_view_text }}" rel="nofollow" data-method="post" href="{{ student_view_href }}">
+              <i class="icon-student-view"></i> {{ student_view_text }}
 </a>
 {%- endif %}
 {%- if top_nav %}
