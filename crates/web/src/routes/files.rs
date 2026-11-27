@@ -3973,9 +3973,6 @@ async fn files_create_pending(State(app): State<AppState>, req: Request) -> Resp
         };
         let intent = call.params.get("attachment[intent]");
         let asset_string = call.params.get("attachment[asset_string]");
-        if asset_string.is_some() || !matches!(intent, None | Some("upload")) {
-            return Err(Fallback("create_pending non-upload intent"));
-        }
         let Some((prefix, raw_cid)) = ctx_code.split_once('_') else {
             return Err(Fallback("create_pending invalid context_code"));
         };
@@ -3990,15 +3987,6 @@ async fn files_create_pending(State(app): State<AppState>, req: Request) -> Resp
             Ok(c) => c,
             Err(r) => return Ok(r),
         };
-        let viewer = viewer_id(&call);
-        let mut perm = FilePerm::load(&call, scope_for_ctx(&rctx)).await?;
-        if !perm
-            .ask(|p| p.file_context_grants(rctx.file_context(), viewer.map(UserId), "manage_files_add"))
-            .await?
-        {
-            return Ok(unauthorized(&call));
-        }
-
         // Map `attachment[*]` params to preflight's flat params
         let mut pairs = Vec::new();
         for (src, dst) in [
@@ -4017,6 +4005,29 @@ async fn files_create_pending(State(app): State<AppState>, req: Request) -> Resp
             pairs.push(format!("success_include[]={}", form_pct(&inc)));
         }
         let preflight_params = Params::from_query(&pairs.join("&"));
+        let viewer = viewer_id(&call);
+        let pending_ctx = super::submissions::PendingContext {
+            context_type: rctx.context_type,
+            context_id: rctx.context_id,
+            root_account_id: rctx.root_account_id,
+            usage_rights_required: rctx.usage_rights_required,
+        };
+        let me = viewer.ok_or(Fallback("create_pending without a user"))?;
+        let (check_quota, temporary) =
+            match super::submissions::create_pending_intent(&call, &store, &pending_ctx, me, intent, asset_string, &preflight_params)
+                .await?
+            {
+                super::submissions::Pending::Done(r) => return Ok(r),
+                super::submissions::Pending::Upload { check_quota, temporary } => (check_quota, temporary),
+            };
+        let mut perm = FilePerm::load(&call, scope_for_ctx(&rctx)).await?;
+        if !perm
+            .ask(|p| p.file_context_grants(rctx.file_context(), viewer.map(UserId), "manage_files_add"))
+            .await?
+        {
+            return Ok(unauthorized(&call));
+        }
+
         let outcome = file_store::preflight(
             &call,
             &store,
@@ -4026,8 +4037,8 @@ async fn files_create_pending(State(app): State<AppState>, req: Request) -> Resp
                 root_account_id: rctx.root_account_id,
                 user_id: viewer,
                 default_folder_id: None,
-                check_quota: true,
-                temporary: false,
+                check_quota,
+                temporary,
                 file_param: None,
                 usage_rights_required: rctx.usage_rights_required,
             },

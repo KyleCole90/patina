@@ -819,31 +819,36 @@ fn build_submission_attachments(
 ) -> Result<Option<Vec<Value>>, Unported> {
     let mut ids: Vec<i64> = Vec::new();
     if with_versioned {
-        if let Some(raw) = s.attachment_ids.as_deref() {
-            for part in raw.split(',') {
-                if let Ok(id) = part.trim().parse::<i64>() {
-                    if let Some(att) = extras.attachment_rows.attachments.get(&id) {
-                        let ok = match att.context_type.as_deref() {
-                            Some("User") => {
-                                att.context_id == Some(s.user_id) || att.user_id == Some(s.user_id)
-                            }
-                            Some("Group") => {
-                                (s.group_id.is_some() && att.context_id == s.group_id)
-                                    || att
-                                        .context_id
-                                        .is_some_and(|gid| extras.user_groups.contains(&(s.user_id, gid)))
-                            }
-                            Some("Assignment") => {
-                                att.context_id == Some(s.assignment_id)
-                                    && att.file_state.as_deref() == Some("available")
-                            }
-                            _ => false,
-                        };
-                        if ok {
-                            ids.push(id);
-                        }
-                    }
+        // `attachment_ids_for_version`: `attachment_ids` plus `attachment_id`, uniq
+        let mut version_ids: Vec<i64> = s
+            .attachment_ids
+            .as_deref()
+            .unwrap_or("")
+            .split(',')
+            .filter_map(|p| p.trim().parse::<i64>().ok())
+            .collect();
+        version_ids.extend(s.attachment_id);
+        let mut seen = HashSet::new();
+        version_ids.retain(|id| seen.insert(*id));
+        for id in version_ids {
+            let Some(att) = extras.attachment_rows.attachments.get(&id) else {
+                continue;
+            };
+            let ok = match att.context_type.as_deref() {
+                Some("User") => att.context_id == Some(s.user_id) || att.user_id == Some(s.user_id),
+                Some("Group") => {
+                    (s.group_id.is_some() && att.context_id == s.group_id)
+                        || att
+                            .context_id
+                            .is_some_and(|gid| extras.user_groups.contains(&(s.user_id, gid)))
                 }
+                Some("Assignment") => {
+                    att.context_id == Some(s.assignment_id) && att.file_state.as_deref() == Some("available")
+                }
+                _ => false,
+            };
+            if ok {
+                ids.push(id);
             }
         }
     }

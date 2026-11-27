@@ -16,12 +16,14 @@
 mod checkpoints;
 mod files_and_comments;
 mod peer_reviews;
+mod pending;
 mod previews;
 mod read_state;
 mod reads;
 pub(crate) use reads::render_submissions_batch;
 mod updates;
 
+pub(crate) use pending::{Pending, PendingContext, create_pending_intent};
 use std::collections::{BTreeSet, HashSet};
 use std::sync::OnceLock;
 

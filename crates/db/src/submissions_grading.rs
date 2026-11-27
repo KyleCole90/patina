@@ -4449,3 +4449,33 @@ mod tests {
         assert!(validate_and_normalize_url("http://").is_err());
     }
 }
+
+/// An assignment named by `attachment[asset_string]` in `files#create_pending`.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct PendingAssetAssignment {
+    pub id: i64,
+    pub context_id: i64,
+    pub context_type: String,
+    pub submission_types: Option<String>,
+    pub group_category_id: Option<i64>,
+    pub root_account_id: i64,
+    /// `discussion_topic.id` when this is a graded discussion
+    pub topic_id: Option<i64>,
+}
+
+/// `Assignment.find_by(id:)` for `Context.find_asset_by_asset_string` (no state filter, like Rails).
+pub async fn pending_asset_assignment(
+    pool: &PgPool,
+    id: i64,
+) -> Result<Option<PendingAssetAssignment>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT a.id, a.context_id, a.context_type, a.submission_types, a.group_category_id,
+                a.root_account_id,
+                (SELECT t.id FROM public.discussion_topics t
+                  WHERE t.assignment_id = a.id ORDER BY t.id LIMIT 1) AS topic_id
+         FROM public.assignments a WHERE a.id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}

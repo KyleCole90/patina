@@ -456,8 +456,8 @@ impl AssignmentView<'_> {
             hash.insert("preview_url".into(), Value::String(preview_url));
         }
 
-        if s.media_comment_id.as_deref().is_some_and(|m| !m.trim().is_empty()) {
-            return Err(Unported("submission media_comment"));
+        if let Some(media_id) = s.media_comment_id.as_deref().filter(|m| !m.trim().is_empty()) {
+            hash.insert("media_comment".into(), self.media_comment_json(s.id, media_id, s.media_comment_type.as_deref())?);
         }
 
         if self.rows.submissions_with_originality_reports.contains(&s.id) {
@@ -520,6 +520,31 @@ impl AssignmentView<'_> {
         }
 
         Ok(hash)
+    }
+
+    /// `Api#media_comment_json({ media_id:, media_type: }, location: attempt.asset_string)`;
+    /// a hash has no title, so `display_name` is nil.
+    fn media_comment_json(&self, sub_id: i64, media_id: &str, media_type: Option<&str>) -> Result<Value, Unported> {
+        let viewer = self.view.viewer.ok_or(Unported("submission media_comment without a viewer"))?;
+        let kind = crate::attachment::mime_class(media_type);
+        let enc = |v: &str| cgi_escape(v);
+        let location = self
+            .view
+            .p
+            .feature_enabled(AccountId(self.view.domain_root), "file_association_access")
+            .then(|| format!("&location={}", enc(&format!("submission_{sub_id}"))))
+            .unwrap_or_default();
+        Ok(json!({
+            "content-type": format!("{kind}/mp4"),
+            "display_name": null,
+            "media_id": media_id,
+            "media_type": kind,
+            "url": format!(
+                "{}/users/{viewer}/media_download?entryId={}{location}&redirect=1&type=mp4",
+                self.view.origin,
+                enc(media_id)
+            ),
+        }))
     }
 
     fn submission_minimal_group_json(&self, s: &adb::Submission, a: &adb::Assignment) -> Value {
