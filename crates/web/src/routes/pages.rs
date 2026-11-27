@@ -5,6 +5,7 @@
 mod a11y_rules;
 mod api_handlers;
 mod assignment_json;
+mod group_html;
 mod html;
 pub(crate) mod json;
 
@@ -158,11 +159,11 @@ pub fn routes() -> Router<AppState> {
             "/courses/{course_id}/pages/{wiki_page_id}/revisions",
             ported(get(html::course_revisions)),
         )
-        .route("/groups/{group_id}/pages", ported(get(html::group_html_fallback)))
-        .route("/groups/{group_id}/pages/{id}", ported(get(html::group_html_fallback)))
+        .route("/groups/{group_id}/pages", ported(get(group_html::group_index)))
+        .route("/groups/{group_id}/pages/{id}", ported(get(group_html::group_show)))
         .route(
             "/groups/{group_id}/pages/{id}/edit",
-            ported(get(html::group_html_fallback)),
+            ported(get(group_html::group_edit)),
         )
         // --- page_comments ---
         .route(

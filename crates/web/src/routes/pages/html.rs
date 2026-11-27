@@ -1143,18 +1143,11 @@ async fn course_revisions_inner(
     page::render(&req, &shell, page).await
 }
 
-pub(crate) async fn group_html_fallback(State(app): State<AppState>, req: Request) -> Response {
-    page::serve(app, req, move |_req| async {
-        Err(Fallback("group page shell not ported"))
-    })
-    .await
-}
-
 // ============================================================================
 // Shared HTML helpers for WikiPagesController
 // ============================================================================
 
-fn flag_env<'a>(req: &'a Req, shell: &Shell) -> Env<'a> {
+pub(super) fn flag_env<'a>(req: &'a Req, shell: &Shell) -> Env<'a> {
     Env {
         pool: req.ctx.app.db.default_pool(),
         registry: &req.ctx.app.flags,
@@ -1164,7 +1157,7 @@ fn flag_env<'a>(req: &'a Req, shell: &Shell) -> Env<'a> {
     }
 }
 
-async fn flag_on(fenv: &Env<'_>, target: ContextRef, name: &str) -> Result<bool, Fallback> {
+pub(super) async fn flag_on(fenv: &Env<'_>, target: ContextRef, name: &str) -> Result<bool, Fallback> {
     match Target::load(fenv, target).await? {
         Some(t) => Ok(fenv.feature_enabled(&t, name).await?),
         None => Ok(false),
@@ -1192,7 +1185,7 @@ async fn ensure_course_wiki(
     .await?)
 }
 
-async fn resolve_effective_url(
+pub(super) async fn resolve_effective_url(
     pool: &canvas_db::PgPool,
     pg: &WikiPageRow,
     perm_links: bool,
@@ -1707,7 +1700,7 @@ async fn load_course_wiki_facts(
 
 type RightsVec = Vec<(&'static str, bool)>;
 
-async fn eval_wiki_and_page_rights(
+pub(super) async fn eval_wiki_and_page_rights(
     req: &Req,
     fenv: &Env<'_>,
     facts: &canvas_policy::facts::Facts,
@@ -1738,7 +1731,7 @@ async fn eval_wiki_and_page_rights(
     Ok(res)
 }
 
-async fn eval_page_locked_deep(
+pub(super) async fn eval_page_locked_deep(
     req: &Req,
     fenv: &Env<'_>,
     facts: &canvas_policy::facts::Facts,
@@ -1931,7 +1924,7 @@ fn pages_crumb_for(ctx: &CourseShell, course_id: i64) -> Crumb {
     }
 }
 
-fn join_title(a: &str, b: &str) -> String {
+pub(super) fn join_title(a: &str, b: &str) -> String {
     match (a.trim().is_empty(), b.trim().is_empty()) {
         (true, true) => String::new(),
         (true, false) => b.to_string(),
@@ -2076,7 +2069,7 @@ fn page_comment_json(c: &PageCommentRow) -> Value {
 
 /// `Canvas::LockExplanation#lock_explanation` adds `js_bundle :prerequisites_lookup`
 /// whenever a page is locked by a non-unpublished context module.
-fn needs_prerequisites_lookup(page_json: &Value) -> bool {
+pub(super) fn needs_prerequisites_lookup(page_json: &Value) -> bool {
     page_json
         .get("lock_info")
         .and_then(|l| l.get("context_module"))

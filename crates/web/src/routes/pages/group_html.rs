@@ -1,0 +1,466 @@
+//! `WikiPagesController` HTML pages for a group context:
+//! `GET /groups/:group_id/pages` (`#index`).
+
+use axum::extract::{Path, Request, State};
+use axum::response::Response;
+use canvas_db::discussions_store as ddb;
+use canvas_db::page_env_store as pedb;
+use canvas_policy::ids::{AccountId, CourseId, UserId};
+use canvas_policy::wiki_page::{WikiScope, load_wiki};
+use serde_json::{Map, Value, json};
+
+use super::html::{eval_page_locked_deep, eval_wiki_and_page_rights, flag_env, flag_on, join_title, resolve_effective_url};
+use crate::AppState;
+use crate::api::Fallback;
+use crate::page::env_helpers::{
+    account_inherited_bool, insert_conditional_release_service_env, insert_js_rights,
+    insert_tutorial_js_env,
+};
+use crate::page::rce::{RceInputs, insert_rce_js_env};
+use crate::page::{self, Crumb, GroupShell, Owner, Page, Req, Shell};
+
+const RIGHTS: &[&str] = &[
+    "manage",
+    "manage_content",
+    "manage_course_content_edit",
+    "manage_files_add",
+    "manage_files_edit",
+    "manage_tags_add",
+    "manage_tags_edit",
+    "manage_tags_delete",
+];
+
+pub(crate) async fn group_index(
+    State(app): State<AppState>,
+    Path(group): Path<String>,
+    req: Request,
+) -> Response {
+    page::serve(app, req, move |req| group_index_inner(req, group)).await
+}
+
+async fn group_index_inner(req: Req, raw_group: String) -> Result<Response, Fallback> {
+    if raw_group.contains('.') {
+        return Err(Fallback("wiki_pages#index format suffix"));
+    }
+    let gid: i64 = raw_group.parse().map_err(|_| Fallback("non-numeric id"))?;
+    let shell = Shell::load(&req).await?;
+    let ctx = GroupShell::load(&req, &shell, gid, RIGHTS).await?;
+    let course = ctx.parent_course.as_ref().ok_or(Fallback("wiki_pages#index account group"))?;
+    let course_id = course.id;
+    let pool = req.ctx.app.db.default_pool();
+    let now = req.ctx.clock.now_naive();
+    let me = UserId(shell.user.id);
+
+    let gname = ctx.group.name.clone().unwrap_or_default();
+    let wiki = canvas_db::pages_store::ensure_wiki_for_context(
+        pool,
+        "Group",
+        gid,
+        &gname,
+        ctx.group.root_account_id,
+        now,
+    )
+    .await?;
+    let fenv = flag_env(&req, &shell);
+    let facts = load_wiki(
+        pool,
+        &WikiScope {
+            users: vec![me],
+            accounts: vec![
+                AccountId(shell.site_admin),
+                AccountId(shell.root.id),
+                AccountId(ctx.account_id),
+                AccountId(ctx.group.root_account_id),
+            ],
+            courses: vec![CourseId(course_id)],
+            groups: vec![gid],
+            wikis: vec![wiki.id],
+            wiki_pages: vec![],
+        },
+    )
+    .await?;
+    let (wiki_rights, _, can_read_wiki) =
+        eval_wiki_and_page_rights(&req, &fenv, &facts, wiki.id, None, me, now).await?;
+    if !can_read_wiki {
+        return Err(Fallback("wiki_pages#index group unauthorized"));
+    }
+    if !ctx.tab_enabled(page::nav::GROUP_TAB_PAGES) {
+        return Err(Fallback("wiki_pages#index group tab disabled"));
+    }
+    let acct = canvas_flags::Target::load(&fenv, canvas_db::feature_flags::ContextRef::Account(ctx.account_id))
+        .await?
+        .ok_or(Fallback("wiki_pages#index account flag target"))?;
+    if fenv.feature_enabled(&acct, "block_editor").await? {
+        return Err(Fallback("block_editor feature flag"));
+    }
+
+    let course_env = pedb::course_env(pool, course_id).await?.ok_or(Fallback("course env row"))?;
+    let course_chain = pedb::account_chain_settings(pool, course_env.account_id).await?;
+    let account_chain = pedb::account_chain_settings(pool, ctx.account_id).await?;
+
+    ddb::log_asset_access(
+        pool,
+        me.0,
+        "Group",
+        gid,
+        ctx.group.root_account_id,
+        &format!("pages:group_{gid}"),
+        "pages",
+        "other",
+        Some("pages"),
+        ctx.has_membership_row.then_some("GroupMembership"),
+        now,
+    )
+    .await?;
+
+    let mut env = Map::new();
+    insert_js_rights(&mut env, "WIKI_RIGHTS", &wiki_rights);
+    env.insert("WIKI_PAGES_PATH".into(), json!(format!("/groups/{gid}/pages")));
+    insert_rce_js_env(
+        &mut env,
+        &RceInputs {
+            pool,
+            test_mode: req.ctx.app.test_mode,
+            domain: &shell.host,
+            has_user: true,
+            context: ctx.rce_context(),
+            account_chain: Some(&account_chain),
+        },
+    )
+    .await?;
+    insert_conditional_release_service_env(&mut env, &course_env, &course_chain);
+    env.insert("wiki_page_menu_tools".into(), json!([]));
+    env.insert("wiki_index_menu_tools".into(), json!([]));
+    env.insert("DISPLAY_SHOW_ALL_LINK".into(), json!(true));
+    env.insert(
+        "CAN_SET_TODO_DATE".into(),
+        json!(ctx.can("manage_content") || ctx.can("manage_course_content_edit")),
+    );
+    env.insert(
+        "ALLOW_ASSIGN_TO_DIFFERENTIATION_TAGS".into(),
+        json!(account_inherited_bool(&account_chain, "allow_assign_to_differentiation_tags", false)),
+    );
+    env.insert(
+        "CAN_MANAGE_DIFFERENTIATION_TAGS".into(),
+        json!(ctx.can("manage_tags_add") || ctx.can("manage_tags_edit") || ctx.can("manage_tags_delete")),
+    );
+    env.insert("EDITOR_FEATURE".into(), Value::Null);
+    if shell.flag(Owner::SiteAdmin, "permanent_page_links") {
+        env.insert(
+            "TITLE_AVAILABILITY_PATH".into(),
+            json!(format!("/api/v1/groups/{gid}/page_title_availability")),
+        );
+    }
+    env.insert("ai_alt_text_generation_url".into(), Value::Null);
+    insert_tutorial_js_env(&mut env, pool, &fenv, &shell, true, ctx.can("manage")).await?;
+
+    let crumb = if ctx.can("read") {
+        Crumb::link("Pages", format!("/groups/{gid}/pages"))
+    } else {
+        Crumb::text("Pages")
+    };
+    let page = ctx.page(Page {
+        title: Some(join_title(&gname, "Pages")),
+        js_bundles: vec!["wiki_page_index"],
+        css_bundles: vec!["wiki_page", "tinymce"],
+        env,
+        crumbs: vec![crumb],
+        active_tab: Some("pages"),
+        content: String::new(),
+        padless: true,
+        ..Page::default()
+    });
+    page::render(&req, &shell, page).await
+}
+
+pub(crate) async fn group_show(
+    State(app): State<AppState>,
+    Path((group, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    page::serve(app, req, move |req| group_page_inner(req, group, id, false)).await
+}
+
+pub(crate) async fn group_edit(
+    State(app): State<AppState>,
+    Path((group, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    page::serve(app, req, move |req| group_page_inner(req, group, id, true)).await
+}
+
+/// `WikiPagesController#show` and `#edit` for an existing, canonical-URL group page.
+async fn group_page_inner(
+    req: Req,
+    raw_group: String,
+    raw_id: String,
+    edit: bool,
+) -> Result<Response, Fallback> {
+    if raw_group.contains('.') || raw_id == "new" {
+        return Err(Fallback("wiki_pages#show group format or new"));
+    }
+    if req.params.has("titleize") || req.params.has("module_item_id") {
+        return Err(Fallback("wiki_pages#show group params"));
+    }
+    let gid: i64 = raw_group.parse().map_err(|_| Fallback("non-numeric id"))?;
+    let shell = Shell::load(&req).await?;
+    let ctx = GroupShell::load(&req, &shell, gid, RIGHTS).await?;
+    let course_id = ctx
+        .parent_course
+        .as_ref()
+        .map(|c| c.id)
+        .ok_or(Fallback("wiki_pages#show account group"))?;
+    let pool = req.ctx.app.db.default_pool();
+    let now = req.ctx.clock.now_naive();
+    let me = UserId(shell.user.id);
+    let gname = ctx.group.name.clone().unwrap_or_default();
+    let wiki = canvas_db::pages_store::ensure_wiki_for_context(
+        pool,
+        "Group",
+        gid,
+        &gname,
+        ctx.group.root_account_id,
+        now,
+    )
+    .await?;
+    let fenv = flag_env(&req, &shell);
+    let perm_links = shell.flag(Owner::SiteAdmin, "permanent_page_links");
+    let Some(pg) = super::find_wiki_page(pool, wiki.id, &raw_id, perm_links).await? else {
+        return Err(Fallback("wiki_pages#show group missing page"));
+    };
+    let effective_url = resolve_effective_url(pool, &pg, perm_links).await?.unwrap_or_default();
+    if effective_url != raw_id {
+        return Err(Fallback("wiki_pages#show non-canonical fallback"));
+    }
+    if pg.assignment_id.is_some() || pg.only_visible_to_overrides || pg.could_be_locked == Some(true) {
+        return Err(Fallback("wiki_pages#show group page visibility"));
+    }
+
+    let facts = load_wiki(
+        pool,
+        &WikiScope {
+            users: vec![me],
+            accounts: vec![
+                AccountId(shell.site_admin),
+                AccountId(shell.root.id),
+                AccountId(ctx.account_id),
+                AccountId(ctx.group.root_account_id),
+            ],
+            courses: vec![CourseId(course_id)],
+            groups: vec![gid],
+            wikis: vec![wiki.id],
+            wiki_pages: vec![pg.id],
+        },
+    )
+    .await?;
+    let (wiki_rights, page_rights, _) =
+        eval_wiki_and_page_rights(&req, &fenv, &facts, wiki.id, Some(pg.id), me, now).await?;
+    let page_rights = page_rights.expect("page rights");
+    let has = |k: &str| page_rights.iter().any(|&(r, v)| r == k && v);
+    if edit && !(has("update") || has("update_content")) {
+        return Err(Fallback("wiki_pages#edit not authorized"));
+    }
+    if !edit && !has("read") {
+        return Err(Fallback("wiki_pages#show not authorized"));
+    }
+    let acct = canvas_flags::Target::load(&fenv, canvas_db::feature_flags::ContextRef::Account(ctx.account_id))
+        .await?
+        .ok_or(Fallback("wiki_pages#show account flag target"))?;
+    if fenv.feature_enabled(&acct, "block_editor").await? {
+        return Err(Fallback("block_editor feature flag"));
+    }
+    if eval_page_locked_deep(&req, &fenv, &facts, pg.id, me, now).await? {
+        return Err(Fallback("wiki_pages#show group locked page"));
+    }
+
+    // `wiki_page_json(@page, include_body: true, deep_check_if_needed: true)`
+    let group_row = canvas_db::pages_store::find_group(pool, gid).await?.ok_or(Fallback("group row"))?;
+    let lookup_slug = if perm_links {
+        match pg.current_lookup_id {
+            Some(lid) => canvas_db::pages_store::lookup_slugs(pool, &[lid]).await?.pop().map(|(_, s)| s),
+            None => None,
+        }
+    } else {
+        None
+    };
+    let rows = canvas_serializers::Rows::load(
+        pool,
+        &canvas_serializers::Need { users: pg.user_id.into_iter().collect(), ..Default::default() },
+        shell.root.id,
+    )
+    .await?;
+    let has_brand_overrides =
+        canvas_db::pages_store::account_has_brand_config(pool, ctx.group.root_account_id).await?;
+    let root_ref = canvas_db::feature_flags::ContextRef::Account(shell.root.id);
+    let disable_verifiers = flag_on(&fenv, root_ref, "disable_adding_uuid_verifier_in_api").await?;
+    let file_assoc_flag = flag_on(&fenv, root_ref, "file_association_access").await?;
+    let is_file_admin = ["read_as_admin", "manage_files_add", "manage_files_edit", "manage_files_delete"]
+        .iter()
+        .any(|r| ctx.try_can(r).unwrap_or(false));
+    let rewritten_body = super::json::resolve_api_user_content(
+        pool,
+        &shell.base_url,
+        "Group",
+        gid,
+        Some(me.0),
+        is_file_admin,
+        false,
+        disable_verifiers,
+        file_assoc_flag,
+        has_brand_overrides,
+        pg.body.as_deref(),
+    )
+    .await?;
+    let opts = super::json::PageJsonOpts {
+        include_body: true,
+        block_editor_flag: false,
+        block_content_editor_enabled: false,
+        permanent_page_links: perm_links,
+        has_brand_overrides,
+        deep_check_if_needed: true,
+        rewritten_body: Some(rewritten_body),
+        master_course_data: None,
+    };
+    let cdn_origin = req.cdn_host.as_deref().map(|h| format!("{}://{h}", req.scheme));
+    let pctx = super::PageContext::Group(group_row);
+    let page_json = crate::policy_flags::PolicyFlags::new(&req.ctx.app.flags)
+        .settle(&fenv, |fl| {
+            let p = canvas_policy::Policy::new(&facts, fl, now);
+            super::json::build_wiki_page_json_raw(
+                Some(me.0),
+                shell.root.id,
+                &shell.base_url,
+                cdn_origin.as_deref(),
+                &pctx,
+                &wiki,
+                &pg,
+                lookup_slug.as_deref(),
+                None,
+                &p,
+                &rows,
+                opts.clone(),
+            )
+        })
+        .await??;
+    let latest_revision = pedb::wiki_page_max_version(pool, pg.id).await?;
+
+    let course_env = pedb::course_env(pool, course_id).await?.ok_or(Fallback("course env row"))?;
+    let course_chain = pedb::account_chain_settings(pool, course_env.account_id).await?;
+    let account_chain = pedb::account_chain_settings(pool, ctx.account_id).await?;
+
+    if !edit {
+        ddb::log_asset_access(
+            pool,
+            me.0,
+            "Group",
+            gid,
+            ctx.group.root_account_id,
+            &format!("wiki_page_{}", pg.id),
+            "wiki",
+            &format!("wiki_{}", wiki.id),
+            pg.title.as_deref(),
+            ctx.has_membership_row.then_some("GroupMembership"),
+            now,
+        )
+        .await?;
+    }
+
+    let esc = super::json::escape_url_segment(&effective_url);
+    let mut env = Map::new();
+    insert_js_rights(&mut env, "WIKI_RIGHTS", &wiki_rights);
+    insert_js_rights(&mut env, "PAGE_RIGHTS", &page_rights);
+    env.insert("WIKI_PAGES_PATH".into(), json!(format!("/groups/{gid}/pages")));
+    let needs_prereq_js = super::html::needs_prerequisites_lookup(&page_json);
+    env.insert("WIKI_PAGE".into(), page_json);
+    env.insert(
+        "WIKI_PAGE_REVISION".into(),
+        latest_revision.map_or(Value::Null, |n| Value::String(n.to_string())),
+    );
+    env.insert("WIKI_PAGE_SHOW_PATH".into(), json!(format!("/groups/{gid}/pages/{esc}")));
+    env.insert("WIKI_PAGE_EDIT_PATH".into(), json!(format!("/groups/{gid}/pages/{esc}/edit")));
+    env.insert(
+        "WIKI_PAGE_HISTORY_PATH".into(),
+        json!(format!("/groups/{gid}/pages/{esc}/revisions")),
+    );
+    if edit {
+        insert_rce_js_env(
+            &mut env,
+            &RceInputs {
+                pool,
+                test_mode: req.ctx.app.test_mode,
+                domain: &shell.host,
+                has_user: true,
+                context: ctx.rce_context(),
+                account_chain: Some(&account_chain),
+            },
+        )
+        .await?;
+        insert_conditional_release_service_env(&mut env, &course_env, &course_chain);
+    } else {
+        crate::page::env_helpers::insert_conditional_release_js_env(
+            &mut env,
+            pool,
+            &course_env,
+            &course_chain,
+            true,
+            &crate::page::env_helpers::ConditionalReleaseOpts::default(),
+        )
+        .await?;
+    }
+    env.insert("wiki_page_menu_tools".into(), json!([]));
+    env.insert("wiki_index_menu_tools".into(), json!([]));
+    env.insert("DISPLAY_SHOW_ALL_LINK".into(), json!(true));
+    env.insert(
+        "CAN_SET_TODO_DATE".into(),
+        json!(ctx.can("manage_content") || ctx.can("manage_course_content_edit")),
+    );
+    env.insert(
+        "ALLOW_ASSIGN_TO_DIFFERENTIATION_TAGS".into(),
+        json!(account_inherited_bool(&account_chain, "allow_assign_to_differentiation_tags", false)),
+    );
+    env.insert(
+        "CAN_MANAGE_DIFFERENTIATION_TAGS".into(),
+        json!(ctx.can("manage_tags_add") || ctx.can("manage_tags_edit") || ctx.can("manage_tags_delete")),
+    );
+    env.insert("EDITOR_FEATURE".into(), Value::Null);
+    if perm_links {
+        env.insert(
+            "TITLE_AVAILABILITY_PATH".into(),
+            json!(format!("/api/v1/groups/{gid}/page_title_availability")),
+        );
+    }
+    env.insert("ai_alt_text_generation_url".into(), Value::Null);
+
+    let crumb = if ctx.can("read") {
+        Crumb::link("Pages", format!("/groups/{gid}/pages"))
+    } else {
+        Crumb::text("Pages")
+    };
+    let page_title = pg.title.clone().unwrap_or_default();
+    let (js_bundles, css_bundles, content) = if edit {
+        (vec!["wiki_page_edit"], vec!["wiki_page", "tinymce"], String::new())
+    } else {
+        let mut b = Vec::new();
+        if needs_prereq_js {
+            b.push("prerequisites_lookup");
+        }
+        b.push("wiki_page_show");
+        (
+            b,
+            vec!["wiki_page"],
+            "<div id=\"wiki_page_show\"></div>\n<div id=\"module_navigation_target\"></div>".to_string(),
+        )
+    };
+    let page = ctx.page(Page {
+        title: Some(join_title(&page_title, &gname)),
+        js_bundles,
+        css_bundles,
+        env,
+        crumbs: vec![crumb, Crumb::text(page_title)],
+        active_tab: Some("pages"),
+        content,
+        padless: true,
+        ..Page::default()
+    });
+    page::render(&req, &shell, page).await
+}
