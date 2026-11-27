@@ -18,6 +18,7 @@ mod rubrics;
 mod settings_and_filters;
 mod update_submission;
 mod uploads;
+pub(crate) use pages::build_grading_periods_json;
 
 use axum::Router;
 use axum::response::Response;
