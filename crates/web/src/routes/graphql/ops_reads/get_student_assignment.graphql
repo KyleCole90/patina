@@ -1,0 +1,306 @@
+query GetStudentAssignment($assignmentLid: ID!, $submissionID: ID!) {
+  assignment(id: $assignmentLid) {
+    ...StudentAssignment
+    rubric {
+      ...Rubric
+      __typename
+    }
+    rubricAssociation {
+      _id
+      hidePoints
+      __typename
+    }
+    __typename
+  }
+  submission(id: $submissionID) {
+    ...StudentAssignmentSubmission
+    __typename
+  }
+}
+
+fragment StudentAssignment on Assignment {
+  _id
+  allowedAttempts
+  allowedExtensions
+  assignmentGroup {
+    ...StudentAssignmentGroup
+    __typename
+  }
+  description
+  dueAt
+  expectsSubmission
+  gradingType
+  gradeGroupStudentsIndividually
+  groupCategoryId
+  groupSet {
+    ...GroupSet
+    __typename
+  }
+  lockAt
+  lockInfo {
+    ...LockInfo
+    __typename
+  }
+  modules {
+    ...Module
+    __typename
+  }
+  name
+  nonDigitalSubmission
+  originalityReportVisibility
+  pointsPossible
+  submissionTypes
+  unlockAt
+  rubricSelfAssessmentEnabled
+  __typename
+}
+
+fragment StudentAssignmentGroup on AssignmentGroup {
+  name
+  __typename
+}
+
+fragment GroupSet on GroupSet {
+  name
+  id
+  _id
+  currentGroup {
+    ...Group
+    __typename
+  }
+  __typename
+}
+
+fragment Group on Group {
+  name
+  id
+  _id
+  __typename
+}
+
+fragment LockInfo on LockInfo {
+  isLocked
+  __typename
+}
+
+fragment Module on Module {
+  id
+  name
+  __typename
+}
+
+fragment Rubric on Rubric {
+  criteria {
+    ...RubricCriterion
+    __typename
+  }
+  _id
+  free_form_criterion_comments: freeFormCriterionComments
+  hide_score_total: hideScoreTotal
+  points_possible: pointsPossible
+  ratingOrder
+  title
+  button_display: buttonDisplay
+  __typename
+}
+
+fragment RubricCriterion on RubricCriterion {
+  _id
+  criterion_use_range: criterionUseRange
+  description
+  ignore_for_scoring: ignoreForScoring
+  long_description: longDescription
+  mastery_points: masteryPoints
+  outcome {
+    _id
+    __typename
+  }
+  points
+  ratings {
+    ...RubricRating
+    __typename
+  }
+  __typename
+}
+
+fragment RubricRating on RubricRating {
+  _id
+  description
+  long_description: longDescription
+  points
+  rubricId
+  __typename
+}
+
+fragment StudentAssignmentSubmission on Submission {
+  ...SubmissionInterface
+  _id
+  id
+  autoGradeResultPresent
+  __typename
+}
+
+fragment SubmissionInterface on SubmissionInterface {
+  attachment {
+    ...SubmissionFile
+    __typename
+  }
+  attachments {
+    ...SubmissionFile
+    __typename
+  }
+  attempt
+  body
+  deductedPoints
+  enteredGrade
+  gradedAnonymously
+  hideGradeFromStudent
+  extraAttempts
+  grade
+  gradeHidden
+  gradingStatus
+  customGradeStatus
+  latePolicyStatus
+  mediaObject {
+    ...MediaObject
+    __typename
+  }
+  originalityData
+  proxySubmitter
+  resourceLinkLookupUuid
+  score
+  state
+  sticker
+  submissionDraft {
+    ...SubmissionDraft
+    __typename
+  }
+  submissionStatus
+  submissionType
+  submittedAt
+  turnitinData {
+    ...TurnitinData
+    __typename
+  }
+  feedbackForCurrentAttempt
+  unreadCommentCount
+  url
+  assignedAssessments {
+    ...AssessmentRequest
+    __typename
+  }
+  __typename
+}
+
+fragment MediaObject on MediaObject {
+  id
+  _id
+  mediaSources {
+    ...MediaSource
+    __typename
+  }
+  mediaTracks {
+    ...MediaTrack
+    __typename
+  }
+  mediaType
+  title
+  __typename
+}
+
+fragment MediaSource on MediaSource {
+  height
+  src: url
+  type: contentType
+  width
+  __typename
+}
+
+fragment MediaTrack on MediaTrack {
+  _id
+  locale
+  content
+  kind
+  __typename
+}
+
+fragment SubmissionFile on File {
+  _id
+  displayName
+  id
+  mimeClass
+  submissionPreviewUrl(submissionId: $submissionID)
+  size
+  thumbnailUrl
+  url
+  __typename
+}
+
+fragment SubmissionDraft on SubmissionDraft {
+  _id
+  activeSubmissionType
+  attachments {
+    ...SubmissionDraftFile
+    __typename
+  }
+  body(rewriteUrls: false)
+  externalTool {
+    ...ExternalTool
+    __typename
+  }
+  ltiLaunchUrl
+  mediaObject {
+    ...MediaObject
+    __typename
+  }
+  meetsMediaRecordingCriteria
+  meetsAssignmentCriteria
+  meetsBasicLtiLaunchCriteria
+  meetsTextEntryCriteria
+  meetsUploadCriteria
+  meetsUrlCriteria
+  meetsStudentAnnotationCriteria
+  resourceLinkLookupUuid
+  url
+  __typename
+}
+
+fragment ExternalTool on ExternalTool {
+  _id
+  description
+  name
+  settings {
+    iconUrl
+    __typename
+  }
+  __typename
+}
+
+fragment SubmissionDraftFile on File {
+  _id
+  displayName
+  mimeClass
+  thumbnailUrl
+  __typename
+}
+
+fragment AssessmentRequest on AssessmentRequest {
+  anonymizedUser {
+    _id
+    displayName: shortName
+    __typename
+  }
+  anonymousId
+  workflowState
+  assetSubmissionType
+  assetId
+  __typename
+}
+
+fragment TurnitinData on TurnitinData {
+  reportUrl
+  score
+  status
+  state
+  __typename
+}

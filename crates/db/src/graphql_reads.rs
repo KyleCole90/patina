@@ -452,3 +452,171 @@ pub async fn user_name(pool: &PgPool, id: i64) -> Result<Option<String>, sqlx::E
         .await?;
     Ok(row.and_then(|r| r.0))
 }
+
+// ============================================================================
+// GetStudentAssignment
+// ============================================================================
+
+#[derive(Clone, Debug, FromRow)]
+pub struct StudentAsgRow {
+    pub id: i64,
+    pub context_id: i64,
+    pub context_type: String,
+    #[sqlx(rename = "type")]
+    pub kind: Option<String>,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub due_at: Option<NaiveDateTime>,
+    pub lock_at: Option<NaiveDateTime>,
+    pub unlock_at: Option<NaiveDateTime>,
+    pub points_possible: Option<f64>,
+    pub grading_type: Option<String>,
+    pub submission_types: Option<String>,
+    pub allowed_attempts: Option<i32>,
+    pub allowed_extensions: Option<String>,
+    pub grade_group_students_individually: Option<bool>,
+    pub group_category_id: Option<i64>,
+    pub turnitin_settings: Option<String>,
+    pub rubric_self_assessment_enabled: Option<bool>,
+    pub workflow_state: String,
+    pub could_be_locked: Option<bool>,
+    pub moderated_grading: Option<bool>,
+    pub anonymous_grading: Option<bool>,
+    pub peer_reviews: Option<bool>,
+    pub has_sub_assignments: Option<bool>,
+    pub ag_name: Option<String>,
+}
+
+pub async fn student_assignment(pool: &PgPool, id: i64) -> Result<Option<StudentAsgRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT a.id, a.context_id, a.context_type, a.type, a.title, a.description, a.due_at,
+                a.lock_at, a.unlock_at, a.points_possible, a.grading_type, a.submission_types,
+                a.allowed_attempts, a.allowed_extensions, a.grade_group_students_individually,
+                a.group_category_id, a.turnitin_settings, a.rubric_self_assessment_enabled,
+                a.workflow_state, a.could_be_locked, a.moderated_grading, a.anonymous_grading,
+                a.peer_reviews, a.has_sub_assignments, ag.name AS ag_name
+         FROM public.assignments a
+         LEFT JOIN public.assignment_groups ag ON ag.id = a.assignment_group_id
+         WHERE a.id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct StudentSubRow {
+    pub id: i64,
+    pub assignment_id: i64,
+    pub user_id: i64,
+    pub attempt: Option<i32>,
+    pub body: Option<String>,
+    pub grade: Option<String>,
+    pub score: Option<f64>,
+    pub points_deducted: Option<f64>,
+    pub graded_anonymously: Option<bool>,
+    pub extra_attempts: Option<i32>,
+    pub workflow_state: String,
+    pub custom_grade_status_id: Option<i64>,
+    pub custom_status_name: Option<String>,
+    pub late_policy_status: Option<String>,
+    pub media_comment_id: Option<String>,
+    pub attachment_id: Option<i64>,
+    pub attachment_ids: Option<String>,
+    pub proxy_submitter_id: Option<i64>,
+    pub resource_link_lookup_uuid: Option<String>,
+    pub sticker: Option<String>,
+    pub submission_type: Option<String>,
+    pub submitted_at: Option<NaiveDateTime>,
+    pub turnitin_data: Option<String>,
+    pub url: Option<String>,
+    pub posted_at: Option<NaiveDateTime>,
+    pub posted_comments_at: Option<NaiveDateTime>,
+    pub excused: Option<bool>,
+    pub grade_matches_current_submission: Option<bool>,
+    pub cached_due_date: Option<NaiveDateTime>,
+    pub cached_quiz_lti: Option<bool>,
+    pub seconds_late_override: Option<i64>,
+    pub grader_id: Option<i64>,
+    pub auto_grade_result_present: bool,
+    pub has_drafts: bool,
+    pub has_assigned_assessments: bool,
+    pub has_originality_reports: bool,
+}
+
+pub async fn student_submission(pool: &PgPool, id: i64) -> Result<Option<StudentSubRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT s.id, s.assignment_id, s.user_id, s.attempt, s.body, s.grade, s.score,
+                s.points_deducted, s.graded_anonymously, s.extra_attempts, s.workflow_state,
+                s.custom_grade_status_id, cgs.name AS custom_status_name, s.late_policy_status,
+                s.media_comment_id, s.attachment_id, s.attachment_ids, s.proxy_submitter_id,
+                s.resource_link_lookup_uuid, s.sticker, s.submission_type, s.submitted_at,
+                s.turnitin_data, s.url, s.posted_at, s.posted_comments_at, s.excused,
+                s.grade_matches_current_submission, s.cached_due_date, s.cached_quiz_lti,
+                s.seconds_late_override, s.grader_id,
+                EXISTS (SELECT 1 FROM public.auto_grade_results agr WHERE agr.submission_id = s.id
+                          AND agr.attempt = COALESCE(s.attempt, 1)) AS auto_grade_result_present,
+                EXISTS (SELECT 1 FROM public.submission_drafts d WHERE d.submission_id = s.id) AS has_drafts,
+                EXISTS (SELECT 1 FROM public.assessment_requests ar WHERE ar.assessor_asset_id = s.id
+                          AND ar.assessor_asset_type = 'Submission') AS has_assigned_assessments,
+                EXISTS (SELECT 1 FROM public.originality_reports o WHERE o.submission_id = s.id) AS has_originality_reports
+         FROM public.submissions s
+         LEFT JOIN public.custom_grade_statuses cgs ON cgs.id = s.custom_grade_status_id
+         WHERE s.id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Comments not yet viewed by `user_id` (`UnreadCommentCountLoader`), by attempt.
+pub async fn unviewed_comment_attempts(
+    pool: &PgPool,
+    submission_id: i64,
+    user_id: i64,
+) -> Result<Vec<Option<i32>>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT sc.attempt FROM public.submission_comments sc
+         WHERE sc.submission_id = $1 AND sc.provisional_grade_id IS NULL
+           AND NOT EXISTS (SELECT 1 FROM public.viewed_submission_comments v
+                           WHERE v.submission_comment_id = sc.id AND v.user_id = $2)",
+    )
+    .bind(submission_id)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Modules of the assignment's non-deleted module tags: (module id, name, position).
+pub async fn assignment_module_list(
+    pool: &PgPool,
+    assignment_id: i64,
+) -> Result<Vec<(i64, Option<String>, Option<i32>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT cm.id, cm.name, cm.position FROM public.content_tags ct
+         INNER JOIN public.context_modules cm ON cm.id = ct.context_module_id
+         WHERE ct.content_type = 'Assignment' AND ct.content_id = $1
+           AND ct.tag_type = 'context_module' AND ct.workflow_state <> 'deleted'
+         ORDER BY ct.id",
+    )
+    .bind(assignment_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `Account#closest_turnitin_originality` for the course's account chain.
+pub async fn closest_turnitin_originality(pool: &PgPool, account_id: i64) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "WITH RECURSIVE chain(id, parent_account_id, turnitin_originality, depth) AS (
+           SELECT id, parent_account_id, turnitin_originality, 0 FROM public.accounts WHERE id = $1
+           UNION ALL
+           SELECT a.id, a.parent_account_id, a.turnitin_originality, c.depth + 1
+           FROM public.accounts a JOIN chain c ON a.id = c.parent_account_id)
+         SELECT turnitin_originality FROM chain
+         WHERE turnitin_originality IS NOT NULL AND turnitin_originality <> ''
+         ORDER BY depth LIMIT 1",
+    )
+    .bind(account_id)
+    .fetch_optional(pool)
+    .await
+}
