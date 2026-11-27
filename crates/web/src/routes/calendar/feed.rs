@@ -12,6 +12,7 @@ use canvas_db::serializer_assignment_rows as adb;
 use canvas_flags::{Env, Target};
 use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::{AccountId, UserId};
+use canvas_serializers::locked_for::datetime_string_event;
 use chrono::{Datelike, Duration, NaiveDateTime, Timelike};
 
 use super::assignments_cal::{self, FeedAssignment};
@@ -53,9 +54,9 @@ async fn feed_action(
     test_host: Option<String>,
 ) -> Outcome {
     english(&call, lang.as_deref()).await?;
-    let code = match feed_code.split_once('.') {
-        Some((code, "ics")) => code,
-        Some((_, "atom")) => return Err(Fallback("public calendar Atom feed")),
+    let (code, atom) = match feed_code.split_once('.') {
+        Some((code, "ics")) => (code, false),
+        Some((code, "atom")) => (code, true),
         _ => return Err(Fallback("public calendar iCal/Atom feed")),
     };
     let pool = call.ctx.app.db.default_pool();
@@ -105,6 +106,19 @@ async fn feed_action(
     };
 
     let host = test_host.unwrap_or_else(|| "localhost".to_string());
+    if atom {
+        let ctx = match feed {
+            Feed::User(uid) => format!("user_{uid}"),
+            Feed::Course(cid) => format!("course_{cid}"),
+        };
+        let body = atom_xml(&call, &items, &name, &ctx, &host, &tz).await?;
+        let mut res = body.into_response();
+        res.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/atom+xml; charset=utf-8"),
+        );
+        return Ok(res);
+    }
     let lookups = Lookups::load(&call, &items).await?;
     let mut cal = vec![
         "BEGIN:VCALENDAR".to_string(),
@@ -405,7 +419,7 @@ async fn course_feed_items(call: &Call, course_id: i64) -> Result<Vec<Item>, Fal
     for id in subs {
         let row = take(&mut rows, id)?;
         items.push(Item::Assignment {
-            a: FeedAssignment { row, applied_overrides: vec![], include_description: false },
+            a: FeedAssignment { row, applied_overrides: vec![], include_description: false, locked: None },
             is_sub: true,
         });
     }
@@ -428,7 +442,7 @@ async fn course_feed_items(call: &Call, course_id: i64) -> Result<Vec<Item>, Fal
     for id in plain {
         let row = take(&mut rows, id)?;
         items.push(Item::Assignment {
-            a: FeedAssignment { row, applied_overrides: vec![], include_description: false },
+            a: FeedAssignment { row, applied_overrides: vec![], include_description: false, locked: None },
             is_sub: false,
         });
     }
@@ -840,4 +854,141 @@ mod tests {
         assert_eq!(text_value("a, b; c\\d\ne"), "a\\, b\\; c\\\\d\\ne");
         assert_eq!(text_new("x\\ny"), "x\ny");
     }
+}
+
+/// `AtomFeedHelper.render_xml(title:, link: calendar_url_for(@context), entries: @events)`
+/// with `exclude_description: locked_for?(@current_user)`, as Nokogiri reserializes it.
+async fn atom_xml(
+    call: &Call,
+    items: &[Item],
+    name: &str,
+    ctx: &str,
+    host: &str,
+    tz: &CalTz,
+) -> Result<String, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+    let local_now = tz.utc_to_local(now);
+    let link = format!("{}/calendar?include_contexts={ctx}", call.origin);
+    let stamp = |t: NaiveDateTime| t.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let local = |t: NaiveDateTime| tz.utc_to_local(t);
+
+    let mut names: HashMap<ContextRef, String> = HashMap::new();
+    let mut out = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<feed xmlns=\"http://www.w3.org/2005/Atom\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\n  <author>\n    <name>canvas-lms</name>\n  </author>\n",
+    );
+    out.push_str(&format!("  <id>{}</id>\n", xml_text(&link)?));
+    out.push_str(&format!("  <link href=\"{}\" rel=\"self\"/>\n", xml_attr(&link)?));
+    out.push_str(&format!("  <title>{}</title>\n", xml_text(&format!("{name} Calendar Feed"))?));
+    out.push_str(&format!("  <updated>{}</updated>\n", stamp(now)));
+
+    for item in items {
+        let (author, content, id, href, published, title, updated) = match item {
+            Item::Event { row, .. } => {
+                let ctx = event_context(row)?;
+                let (prefix, ctx_name) = match ctx {
+                    ContextRef::Course(id) => (format!("courses/{id}"), fdb::course_names(pool, &[id]).await?.pop().and_then(|c| c.1)),
+                    ContextRef::User(id) => (format!("users/{id}"), cdb::users_by_ids(pool, &[id]).await?.pop().and_then(|u| u.name)),
+                    ContextRef::Group(id) => (format!("groups/{id}"), cdb::groups_by_ids(pool, &[id]).await?.pop().and_then(|g| g.name)),
+                    ContextRef::CourseSection(id) => (format!("coursesections/{id}"), cdb::sections_by_ids(pool, &[id]).await?.pop().map(|s| s.name)),
+                    // `AppointmentGroup#name` doesn't exist: Rails answers 500
+                    _ => return Err(Fallback("calendar Atom feed appointment group event")),
+                };
+                let ctx_name = match names.get(&ctx) {
+                    Some(n) => n.clone(),
+                    None => {
+                        let n = ctx_name.ok_or(Fallback("calendar feed context without a name"))?;
+                        names.insert(ctx, n.clone());
+                        n
+                    }
+                };
+                let start = row.start_at.map(local);
+                let fmt = |t: Option<NaiveDateTime>, f: &str| t.map(|t| t.format(f).to_string());
+                let when = start.map(|s| datetime_string_event(s, local_now)).unwrap_or_default();
+                let content = format!("{when}<br/>{}", row.description.as_deref().unwrap_or(""));
+                let href = format!(
+                    "http://{host}/{prefix}/calendar?month={}&year={}#calendar_event_{}",
+                    fmt(start, "%m").unwrap_or_default(),
+                    fmt(start, "%Y").unwrap_or_default(),
+                    row.id
+                );
+                let id = format!(
+                    "tag:{host},{}:/calendar_events/calendar_event_{}_{}_{}",
+                    local(row.created_at).format("%Y-%m-%d"),
+                    row.id,
+                    fmt(start, "%Y-%m-%d-%H-%M").unwrap_or_else(|| "none".into()),
+                    fmt(row.end_at.map(local), "%Y-%m-%d-%H-%M").unwrap_or_default()
+                );
+                let title = format!("Calendar Event: {}", row.title.as_deref().unwrap_or(""));
+                (ctx_name, content, id, href, row.created_at, title, row.updated_at)
+            }
+            Item::Assignment { is_sub: true, .. } => {
+                return Err(Fallback("calendar Atom feed sub_assignment"));
+            }
+            Item::Assignment { a, .. } => {
+                let r = &a.row;
+                let locked = match a.locked {
+                    Some(l) => l,
+                    None => {
+                        let types = r.submission_types.as_deref().unwrap_or("");
+                        if r.could_be_locked
+                            || r.unlock_at.is_some_and(|t| t > now)
+                            || r.lock_at.is_some_and(|t| t < now)
+                            || ["online_quiz", "discussion_topic", "wiki_page", "external_tool"]
+                                .iter()
+                                .any(|t| types.split(',').any(|x| x == *t))
+                        {
+                            return Err(Fallback("calendar Atom feed lock without a student"));
+                        }
+                        false
+                    }
+                };
+                let course = fdb::course_names(pool, &[r.context_id]).await?.pop().and_then(|c| c.1);
+                let author = course.ok_or(Fallback("calendar feed context without a name"))?;
+                let due = r.due_at.map(local);
+                let mut content = format!(
+                    "Due: {}",
+                    due.map(|d| datetime_string_event(d, local_now).replacen(" at ", " by ", 1)).unwrap_or_default()
+                );
+                if !locked {
+                    let d = r.description.as_deref().unwrap_or("");
+                    content.push_str(&format!("<br/>{d}<br/><br/>\n        <div>\n          {d}\n        </div>\n      "));
+                }
+                let created = r.created_at.ok_or(Fallback("assignment without created_at"))?;
+                let updated = r.updated_at.ok_or(Fallback("assignment without updated_at"))?;
+                let id = format!(
+                    "tag:{host},{}:/assignments/assignment_{}_{}",
+                    local(created).format("%Y-%m-%d"),
+                    r.id,
+                    due.map_or_else(|| "none".into(), |d| d.format("%Y-%m-%d-%H-%M").to_string())
+                );
+                let href = format!("http://{host}/courses/{}/assignments/{}", r.context_id, r.id);
+                let title = format!("Assignment: {}", r.title.as_deref().unwrap_or(""));
+                (author, content, id, href, created, title, updated)
+            }
+        };
+        out.push_str("  <entry>\n    <author>\n");
+        out.push_str(&format!("      <name>{}</name>\n    </author>\n", xml_text(&author)?));
+        out.push_str(&format!("    <content type=\"html\">{}</content>\n", xml_text(&content)?));
+        out.push_str(&format!("    <id>{}</id>\n", xml_text(&id)?));
+        out.push_str(&format!("    <link href=\"{}\"/>\n", xml_attr(&href)?));
+        out.push_str(&format!("    <published>{}</published>\n", stamp(published)));
+        out.push_str(&format!("    <title>{}</title>\n", xml_text(&title)?));
+        out.push_str(&format!("    <updated>{}</updated>\n", stamp(updated)));
+        out.push_str(&format!("    <dc:date>{}</dc:date>\n  </entry>\n", stamp(updated)));
+    }
+    out.push_str(&format!("  <dc:date>{}</dc:date>\n</feed>\n", stamp(now)));
+    Ok(out)
+}
+
+/// libxml's text escaping; control characters it writes as references are refused.
+fn xml_text(s: &str) -> Result<String, Fallback> {
+    if s.chars().any(|c| (c as u32) < 0x20 && c != '\n' && c != '\t') {
+        return Err(Fallback("calendar Atom feed control character"));
+    }
+    Ok(s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;"))
+}
+
+fn xml_attr(s: &str) -> Result<String, Fallback> {
+    Ok(xml_text(s)?.replace('"', "&quot;"))
 }

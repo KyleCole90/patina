@@ -151,7 +151,6 @@ struct ExpandedAssignment {
     effective: adb::Assignment,
     applied_overrides: Vec<adb::AssignmentOverride>,
     /// True when `overridden_for(user)` was applied (student), false for teacher/admin clones.
-    #[allow(dead_code)]
     is_student_override: bool,
 }
 
@@ -1485,6 +1484,9 @@ pub(crate) struct FeedAssignment {
     pub applied_overrides: Vec<adb::AssignmentOverride>,
     /// `include_description?(user)`: the user can see the description.
     pub include_description: bool,
+    /// `locked_for?(user)` without `check_policies`, when it's known: the
+    /// policy-checked lock for a student, who can't `read_as_admin`.
+    pub locked: Option<bool>,
 }
 
 /// `public_feed`'s `assignment_scope(user[, sub_assignment: true])` capped at 1000,
@@ -1629,6 +1631,7 @@ pub(crate) async fn feed_assignments(
             row: item.effective,
             applied_overrides: item.applied_overrides,
             include_description: lock_info.as_ref().is_none_or(|li| li.can_view_description()),
+            locked: item.is_student_override.then_some(lock_info.is_some()),
         });
     }
     Ok(out)

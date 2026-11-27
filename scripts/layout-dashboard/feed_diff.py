@@ -173,11 +173,9 @@ check("outsider user.ics", f"/feeds/calendars/{setup['outsider_code']}.ics", "ic
 check("merged user.ics", f"/feeds/calendars/{setup['merged_code']}.ics", "ics")
 check("course.ics", f"/feeds/calendars/{setup['course_code']}.ics", "ics")
 check("teacher user.atom", f"/feeds/calendars/{setup['teacher_code']}.atom", "atom", expect_rust=False)
-#, f"/feeds/calendars/{setup['teacher_code']}.atom", "atom")
-check("student user.atom", f"/feeds/calendars/{setup['student_code']}.atom", "atom", expect_rust=False)
-#, f"/feeds/calendars/{setup['student_code']}.atom", "atom")
+check("student user.atom", f"/feeds/calendars/{setup['student_code']}.atom", "atom")
 check("course.atom", f"/feeds/calendars/{setup['course_code']}.atom", "atom", expect_rust=False)
-#, f"/feeds/calendars/{setup['course_code']}.atom", "atom")
+check("outsider user.atom", f"/feeds/calendars/{setup['outsider_code']}.atom", "atom")
 check("bad code user_garbage.ics", "/feeds/calendars/user_garbage.ics", "html", expect_rust=False)
 
 print(f"\nSUMMARY: {ok}/{total} same, {fail} differ, {served}/{total} served by Rust")
