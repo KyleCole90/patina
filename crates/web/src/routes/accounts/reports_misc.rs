@@ -179,9 +179,7 @@ async fn available_reports_inner(
     let keys: Vec<String> = meta.reports.keys().cloned().collect();
     let pool = call.ctx.app.db.default_pool();
     let last_rows = edb::last_reports_for_account(pool, account.id, &keys).await?;
-    if last_rows.iter().any(|r| r.attachment_id.is_some()) {
-        return Err(Fallback("account_report with attachment serializer"));
-    }
+    let atts = load_report_attachments(&call, last_rows.iter()).await?;
     let user_ids: Vec<i64> = last_rows.iter().map(|r| r.user_id).collect();
     let user_map = load_user_displays(&call, &user_ids).await?;
     let last_by_type: HashMap<&str, &AccountReportRow> = last_rows
@@ -193,7 +191,7 @@ async fn available_reports_inner(
     let mut results: Vec<(String, Value)> = Vec::with_capacity(meta.reports.len());
     for (key, rmeta) in &meta.reports {
         let last_run = match last_by_type.get(key.as_str()) {
-            Some(row) => Value::Object(account_report_json(row, user_map.get(&row.user_id), now)?),
+            Some(row) => Value::Object(account_report_json(row, user_map.get(&row.user_id), &atts, &call.origin, now)?),
             None => Value::Null,
         };
         let params_val = if rmeta.parameters.is_empty() {
@@ -263,9 +261,7 @@ async fn reports_index_inner(
         offset,
     )
     .await?;
-    if rows.iter().any(|r| r.attachment_id.is_some()) {
-        return Err(Fallback("account_report with attachment serializer"));
-    }
+    let atts = load_report_attachments(&call, rows.iter()).await?;
     let page = Page::from_params(&call.params, total as usize)
         .ok_or(Fallback("invalid pagination params"))?;
     let user_ids: Vec<i64> = rows.iter().map(|r| r.user_id).collect();
@@ -276,6 +272,8 @@ async fn reports_index_inner(
         out.push(Value::Object(account_report_json(
             row,
             user_map.get(&row.user_id),
+            &atts,
+            &call.origin,
             now,
         )?));
     }
@@ -394,14 +392,12 @@ async fn reports_create_inner(
             .is_some_and(|got| yval_to_json(&got) == yval_to_json(wanted)),
     });
     if let Some(dup) = existing {
-        if dup.attachment_id.is_some() {
-            return Err(Fallback("duplicate account_report with attachment"));
-        }
+        let atts = load_report_attachments(&call, std::iter::once(&dup)).await?;
         let user_map = load_user_displays(&call, &[dup.user_id]).await?;
         let mut resp = status_json(
             &call,
             StatusCode::CONFLICT,
-            Value::Object(account_report_json(&dup, user_map.get(&dup.user_id), now)?),
+            Value::Object(account_report_json(&dup, user_map.get(&dup.user_id), &atts, &call.origin, now)?),
         );
         let loc = format!(
             "{}/api/v1/accounts/{}/reports/{report_type}/{}",
@@ -445,6 +441,8 @@ async fn reports_create_inner(
     Ok(call.json(Value::Object(account_report_json(
         &created,
         user_map.get(&created.user_id),
+        &HashMap::new(),
+        &call.origin,
         now,
     )?)))
 }
@@ -484,14 +482,14 @@ async fn reports_show_inner(
     let Some(row) = edb::find_active_report(pool, account.id, &report_type, rid).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
-    if row.attachment_id.is_some() {
-        return Err(Fallback("account_report with attachment serializer"));
-    }
+    let atts = load_report_attachments(&call, std::iter::once(&row)).await?;
     let user_map = load_user_displays(&call, &[row.user_id]).await?;
     let now = call.ctx.clock.now_naive();
     Ok(call.json(Value::Object(account_report_json(
         &row,
         user_map.get(&row.user_id),
+        &atts,
+        &call.origin,
         now,
     )?)))
 }
@@ -538,9 +536,7 @@ async fn reports_transition(
     let Some(row) = found else {
         return Ok(call.error(ApiError::NotFound));
     };
-    if row.attachment_id.is_some() {
-        return Err(Fallback("account_report with attachment serializer"));
-    }
+    let atts = load_report_attachments(&call, std::iter::once(&row)).await?;
 
     let now = call.ctx.clock.now_naive();
     let updated = edb::update_account_report_state(pool, row.id, target_state, now).await?;
@@ -562,6 +558,8 @@ async fn reports_transition(
     Ok(call.json(Value::Object(account_report_json(
         &updated,
         user_map.get(&updated.user_id),
+        &atts,
+        &call.origin,
         now,
     )?)))
 }
@@ -602,8 +600,15 @@ async fn load_user_displays(
 fn account_report_json(
     r: &AccountReportRow,
     user_val: Option<&Value>,
+    atts: &HashMap<i64, Value>,
+    origin: &str,
     now: NaiveDateTime,
 ) -> Result<Map<String, Value>, Fallback> {
+    // `report.attachment`: loaded by `load_report_attachments`
+    let att = match r.attachment_id {
+        Some(aid) => Some((aid, atts.get(&aid).ok_or(Fallback("account_report attachment not loaded"))?)),
+        None => None,
+    };
     let params_val = match r.parameters.as_deref() {
         Some(s) if !s.trim().is_empty() => {
             let rv = yaml::decode(s).map_err(|_| Fallback("unparseable report parameters yaml"))?;
@@ -613,7 +618,8 @@ fn account_report_json(
     };
     let end = r.end_at.unwrap_or(now);
     let start = r.start_at.unwrap_or(r.created_at);
-    let diff = (end - start).num_milliseconds() as f64 / 1000.0;
+    // `Time - Time` keeps the microseconds the columns store
+    let diff = (end - start).num_microseconds().unwrap_or(i64::MAX) as f64 / 1e6;
     let run_time = diff.max(0.0);
 
     let mut obj = Map::new();
@@ -652,13 +658,83 @@ fn account_report_json(
             .unwrap_or(Value::Null),
     );
     obj.insert("run_time".into(), json!(run_time));
-    obj.insert("file_url".into(), Value::Null);
+    obj.insert(
+        "file_url".into(),
+        att.map_or(Value::Null, |(aid, _)| {
+            format!("{origin}/accounts/{}/files/{aid}/download", r.account_id).into()
+        }),
+    );
     obj.insert(
         "message".into(),
         r.message.as_deref().map(Value::from).unwrap_or(Value::Null),
     );
     obj.insert("user".into(), user_val.cloned().unwrap_or(Value::Null));
+    if let Some((_, aj)) = att {
+        obj.insert("attachment".into(), aj.clone());
+    }
     Ok(obj)
+}
+
+/// `attachment_json(report.attachment, user)` for each report's attachment.
+/// A report whose attachment row is gone keeps no entry.
+async fn load_report_attachments<'a>(
+    call: &Call,
+    rows: impl Iterator<Item = &'a AccountReportRow>,
+) -> Result<HashMap<i64, Value>, Fallback> {
+    use canvas_flags::Env as FlagEnv;
+    use canvas_policy::Policy;
+    use canvas_policy::files_facts::load_files;
+    use canvas_serializers::Unported;
+    use canvas_serializers::attachment::{AttachmentNeed, AttachmentOpts, AttachmentRows, AttachmentUrlOpts, attachment_json};
+
+    let ids: Vec<i64> = rows.filter_map(|r| r.attachment_id).collect();
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let pool = call.ctx.app.db.default_pool();
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let domain_root = call.ctx.domain_root_account.id;
+    let arows = AttachmentRows::load(
+        pool,
+        &AttachmentNeed { attachments: ids.clone(), ..AttachmentNeed::default() },
+        domain_root,
+    )
+    .await?;
+    if ids.iter().any(|id| !arows.attachments.contains_key(id)) {
+        return Err(Fallback("account_report attachment row missing"));
+    }
+    let site_admin = canvas_db::accounts::special(pool, "site_admin")
+        .await?
+        .ok_or(Fallback("no site admin"))?
+        .id;
+    let mut fscope = arows.policy_scope(me, domain_root);
+    fscope.accounts.push(AccountId(site_admin));
+    let facts = load_files(pool, &fscope).await?;
+    let mut pflags = crate::policy_flags::PolicyFlags::new(&call.ctx.app.flags);
+    let fenv = FlagEnv {
+        pool,
+        registry: &call.ctx.app.flags,
+        site_admin_id: Some(site_admin),
+        domain_root_account_id: Some(domain_root),
+        local: call.ctx.app.test_mode,
+    };
+    let now = call.ctx.clock.now_naive();
+    let (url_opts, att_opts) = (AttachmentUrlOpts::default(), AttachmentOpts::default());
+    pflags
+        .settle(&fenv, |features| {
+            let p = Policy::new(&facts, features, now);
+            let mut m = HashMap::new();
+            for &aid in &ids {
+                if !facts.files.attachments.contains_key(&aid) {
+                    return Err(Unported("account_report attachment policy facts"));
+                }
+                let obj = attachment_json(&p, &arows, me, domain_root, &call.origin, aid, &url_opts, &att_opts)?;
+                m.insert(aid, Value::Object(obj));
+            }
+            Ok(m)
+        })
+        .await?
+        .map_err(|Unported(why)| Fallback(why))
 }
 
 fn param_map_to_yval(map: &indexmap::IndexMap<String, Param>) -> YVal {
