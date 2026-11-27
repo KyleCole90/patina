@@ -224,6 +224,57 @@ async fn serialize_entries(
     .await?
 }
 
+async fn serialize_single_entry(
+    call: &Call,
+    ctx: &ResolvedContext,
+    entry_id: i64,
+    eargs: EntryArgs,
+    rewritten_message: Option<Option<String>>,
+) -> Result<Value, Fallback> {
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+    let drows = DiscussionRows::load(
+        pool,
+        &DiscussionNeed {
+            course: match ctx.kind() {
+                ContextKind::Course(id) => Some(id),
+                _ => None,
+            },
+            group: match ctx.kind() {
+                ContextKind::Group(id) => Some(id),
+                _ => None,
+            },
+            entries: vec![entry_id],
+            viewer: me,
+            include_subentries: eargs.include_subentries,
+            ..DiscussionNeed::default()
+        },
+        call.ctx.domain_root_account.id,
+        now,
+    )
+    .await?;
+    let (gs, cw, fs) = drows.policy_scopes(me, call.ctx.domain_root_account.id);
+    let mut perm = DiscPerm::load(call, &gs, &cw, &fs).await?;
+    let enc_key = encryption_key(call)?;
+    let jwt_key = jwt_encryption_key()?;
+    perm.ask(|p| -> Result<Value, Fallback> {
+        let v = view(call, p, &drows.base);
+        let dv = DiscussionView {
+            view: &v,
+            rows: &drows,
+            encryption_key: enc_key,
+            jwt_key,
+        };
+        Ok(Value::Object(dv.discussion_entry_api_json_with_message(
+            entry_id,
+            &eargs,
+            rewritten_message.clone(),
+        )?))
+    })
+    .await?
+}
+
 /// `DiscussionTopicsApiController#entries`
 pub(crate) async fn entries(
     call: Call,
@@ -845,24 +896,40 @@ pub(crate) async fn update_entry(
         .params
         .get("discussion_entry[message]")
         .or_else(|| call.params.get("message"));
-    if let Some(m) = new_msg {
-        let req_host = call
-            .origin
-            .split("://")
-            .nth(1)
-            .unwrap_or("")
-            .split(':')
-            .next()
-            .unwrap_or("");
-        // Conservative CanvasSanitize / process_incoming_html_content / mentions check
-        if m.contains('@') || !super::topics::safe_topic_message_html(m, req_host) {
-            return Err(Fallback("discussion_entry#update html sanitize or mentions"));
+    let clean_msg: Option<String> = match new_msg {
+        Some(m) => {
+            let req_host = call
+                .origin
+                .split("://")
+                .nth(1)
+                .unwrap_or("")
+                .split(':')
+                .next()
+                .unwrap_or("");
+            let lower = m.to_ascii_lowercase();
+            // `DiscussionEntry#sanitize_config` strips `id` attributes (except
+            // `instructure_inline_media_comment`), and `parse_and_create_mentions`
+            // scans `[data-mention]`.
+            if m.contains('@') || lower.contains("data-mention") || lower.contains("id=") {
+                return Err(Fallback("discussion_entry#update html sanitize or mentions"));
+            }
+            Some(super::topics::sanitize_topic_message_html(m, req_host)?)
         }
-    }
+        None => None,
+    };
     if topic.root_topic_id.is_some() {
         return Err(Fallback("discussion_entry#update root_topic"));
     }
     let has_mv = ddb::find_materialized_view(pool, topic.id).await?.is_some();
+
+    let rewritten_msg: Option<Option<String>> = if let Some(ref cm) = clean_msg {
+        Some(
+            super::topics::resolve_disc_api_user_content(&call, &ctx, me, Some(cm.as_str()))
+                .await?,
+        )
+    } else {
+        None
+    };
 
     let remove_attachment = call
         .params
@@ -879,7 +946,7 @@ pub(crate) async fn update_entry(
         entry.root_account_id,
         entry.message.as_deref(),
         entry.updated_at,
-        new_msg,
+        clean_msg.as_deref(),
         remove_attachment,
         now,
     )
@@ -897,8 +964,8 @@ pub(crate) async fn update_entry(
         placeholder_host: false,
         no_avatar_fallback: false,
     };
-    let mut out = serialize_entries(&call, &ctx, &[updated.id], eargs).await?;
-    Ok(call.json(out.pop().unwrap_or(Value::Null)))
+    let out = serialize_single_entry(&call, &ctx, updated.id, eargs, rewritten_msg).await?;
+    Ok(call.json(out))
 }
 
 /// `DiscussionEntriesController#destroy` (`DELETE .../entries/:entry_id`)

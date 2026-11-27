@@ -1516,7 +1516,27 @@ impl<'a> DiscussionView<'a> {
         self.serialize_entry_row(e, args)
     }
 
+    /// `Api::V1::DiscussionTopics#serialize_entry` with a pre-resolved `api_user_content` message.
+    pub fn discussion_entry_api_json_with_message(
+        &self,
+        entry_id: i64,
+        args: &EntryArgs,
+        rewritten_message: Option<Option<String>>,
+    ) -> Json {
+        let e = self.entry_row(entry_id);
+        self.serialize_entry_row_inner(e, args, rewritten_message)
+    }
+
     fn serialize_entry_row(&self, e: &EntryRow, args: &EntryArgs) -> Json {
+        self.serialize_entry_row_inner(e, args, None)
+    }
+
+    fn serialize_entry_row_inner(
+        &self,
+        e: &EntryRow,
+        args: &EntryArgs,
+        rewritten_message: Option<Option<String>>,
+    ) -> Json {
         let mut json = Map::new();
         let deleted = e.deleted();
 
@@ -1547,14 +1567,19 @@ impl<'a> DiscussionView<'a> {
         if deleted {
             json.insert("deleted".into(), Value::Bool(true));
         } else {
-            let loc = format!("discussion_entry_{}", e.id);
-            let msg = self.disc_api_user_content(
-                e.message.as_deref(),
-                args.context,
-                &loc,
-                false,
-                args.placeholder_host,
-            )?;
+            let msg = match rewritten_message {
+                Some(m) => m,
+                None => {
+                    let loc = format!("discussion_entry_{}", e.id);
+                    self.disc_api_user_content(
+                        e.message.as_deref(),
+                        args.context,
+                        &loc,
+                        false,
+                        args.placeholder_host,
+                    )?
+                }
+            };
             json.insert("message".into(), opt(msg));
         }
 

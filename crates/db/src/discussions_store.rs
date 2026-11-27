@@ -4387,3 +4387,55 @@ pub async fn duplicate_discussion_topic(
     tx.commit().await?;
     Ok(id)
 }
+
+/// Port of `DiscussionTopic#sync_attachment_with_publish_state`:
+/// if the attachment exists and is not hidden (neither `file_state == 'hidden'` nor in a
+/// hidden folder ancestor), update `locked` (and `updated_at`) when it changed.
+pub async fn sync_attachment_publish_state(
+    pool: &PgPool,
+    attachment_id: i64,
+    locked: bool,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let row: Option<(Option<String>, Option<i64>, Option<bool>)> = sqlx::query_as(
+        "SELECT file_state, folder_id, locked FROM public.attachments WHERE id = $1",
+    )
+    .bind(attachment_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some((file_state, mut folder_id, cur_locked)) = row else {
+        return Ok(());
+    };
+    if file_state.as_deref() == Some("hidden") {
+        return Ok(());
+    }
+    let mut hops = 0u8;
+    while let Some(fid) = folder_id {
+        if hops >= 64 {
+            break;
+        }
+        hops += 1;
+        let frow: Option<(Option<i64>, Option<String>)> = sqlx::query_as(
+            "SELECT parent_folder_id, workflow_state FROM public.folders WHERE id = $1",
+        )
+        .bind(fid)
+        .fetch_optional(pool)
+        .await?;
+        let Some((parent_id, ws)) = frow else {
+            break;
+        };
+        if ws.as_deref() == Some("hidden") {
+            return Ok(());
+        }
+        folder_id = parent_id;
+    }
+    if cur_locked != Some(locked) {
+        sqlx::query("UPDATE public.attachments SET locked = $1, updated_at = $2 WHERE id = $3")
+            .bind(locked)
+            .bind(now)
+            .bind(attachment_id)
+            .execute(pool)
+            .await?;
+    }
+    Ok(())
+}

@@ -708,12 +708,7 @@ pub(crate) async fn create(
     };
 
     let message: Option<String> = match call.params.get("message") {
-        Some(m) => {
-            if !safe_topic_message_html(m, req_host) {
-                return Err(Fallback("discussion_topic#create message sanitize"));
-            }
-            Some(m.to_string())
-        }
+        Some(m) => Some(sanitize_topic_message_html(m, req_host)?),
         None => None,
     };
 
@@ -898,6 +893,11 @@ pub(crate) async fn create(
         return Err(Fallback("discussion_topic#create active broadcasts/streams"));
     }
 
+    // Pre-resolve outgoing `api_user_content` BEFORE writing to DB so a fallback
+    // never double-creates the topic on Rails.
+    let rewritten_message =
+        resolve_disc_api_user_content(&call, &ctx, me, message.as_deref()).await?;
+
     let pinned = call.params.boolean("pinned");
     let position = if pinned {
         Some(ddb::max_pinned_topic_position(pool, ctx.context_type(), ctx.id()).await? + 1)
@@ -952,7 +952,7 @@ pub(crate) async fn create(
         enqueue_delayed_post_job(pool, new_id, run_at, now).await?;
     }
 
-    render_saved_topic(&call, &ctx, new_id, me, now).await
+    render_saved_topic(&call, &ctx, new_id, me, now, Some(rewritten_message)).await
 }
 
 /// `DiscussionTopicsController#update` (`PUT /api/v1/{courses,groups}/:id/discussion_topics/:topic_id`).
@@ -1193,17 +1193,15 @@ pub(crate) async fn update(
 
     // Message
     let (new_message, message_changed) = if let Some(m) = call.params.get("message") {
-        if !safe_topic_message_html(m, req_host) {
-            return Err(Fallback("discussion_topic#update message sanitize"));
-        }
+        let clean_m = sanitize_topic_message_html(m, req_host)?;
         if ddb::topic_has_attachment_associations(pool, topic.id).await? {
             return Err(Fallback("discussion_topic#update attachment associations"));
         }
-        if is_ann && m.trim().is_empty() {
+        if is_ann && (m.trim().is_empty() || clean_m.trim().is_empty()) {
             return Err(Fallback("discussion_topic#update blank announcement message"));
         }
-        let changed = topic.message.as_deref() != Some(m);
-        (Some(m.to_string()), changed)
+        let changed = topic.message.as_deref() != Some(clean_m.as_str());
+        (Some(clean_m), changed)
     } else {
         (topic.message.clone(), false)
     };
@@ -1470,11 +1468,8 @@ pub(crate) async fn update(
             .render(StatusCode::BAD_REQUEST, json!({ "errors": model_errors })));
     }
 
-    // `sync_attachment_with_publish_state` rewrites the attachment's `locked`
-    // when `workflow_state` or `locked` changes.
-    if topic.attachment_id.is_some() && (new_ws != topic.workflow_state || new_locked != topic.locked) {
-        return Err(Fallback("discussion_topic#update attachment publish sync"));
-    }
+    let sync_attachment_locked =
+        topic.attachment_id.is_some() && (new_ws != topic.workflow_state || new_locked != topic.locked);
 
     // Check broadcast & stream triggers before writing!
     let check_state = if is_ann { "post_delayed" } else { "unpublished" };
@@ -1524,6 +1519,12 @@ pub(crate) async fn update(
         topic.edited_at
     };
 
+    let rewritten_message = if new_message.is_some() {
+        Some(resolve_disc_api_user_content(&call, &ctx, me, new_message.as_deref()).await?)
+    } else {
+        None
+    };
+
     let _ = (&mut new_delayed_post_at, &mut new_unlock_at);
     ddb::update_discussion_topic(
         pool,
@@ -1564,6 +1565,15 @@ pub(crate) async fn update(
     )
     .await?;
 
+    if sync_attachment_locked {
+        if let Some(att_id) = topic.attachment_id {
+            let att_locked = new_ws == "unpublished"
+                || new_delayed_post_at.is_some_and(|d| d > now)
+                || new_lock_at.is_some_and(|d| d < now);
+            ddb::sync_attachment_publish_state(pool, att_id, att_locked, now).await?;
+        }
+    }
+
     if can_moderate {
         apply_positioning_params(&call, pool, &ctx, topic.id, now).await?;
     }
@@ -1577,7 +1587,31 @@ pub(crate) async fn update(
         super::entries::enqueue_materialized_view_update(pool, topic.id, now).await?;
     }
 
-    render_saved_topic(&call, &ctx, topic.id, me, now).await
+    render_saved_topic(&call, &ctx, topic.id, me, now, rewritten_message).await
+}
+
+pub(crate) async fn resolve_disc_api_user_content(
+    call: &Call,
+    ctx: &ResolvedContext,
+    me: i64,
+    html: Option<&str>,
+) -> Result<Option<String>, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let has_brand = ddb::has_brand_overrides(pool).await?;
+    crate::routes::pages::json::resolve_api_user_content(
+        pool,
+        &call.origin,
+        ctx.context_type(),
+        ctx.id(),
+        Some(me),
+        false,
+        false,
+        false,
+        false,
+        has_brand,
+        html,
+    )
+    .await
 }
 
 async fn render_saved_topic(
@@ -1586,6 +1620,7 @@ async fn render_saved_topic(
     topic_id: i64,
     me: i64,
     now: chrono::NaiveDateTime,
+    rewritten_message: Option<Option<String>>,
 ) -> Outcome {
     let pool = call.ctx.app.db.default_pool();
     let is_course = matches!(ctx, ResolvedContext::Course(_));
@@ -1596,6 +1631,7 @@ async fn render_saved_topic(
         include_sections: is_course,
         include_sections_user_count: is_course,
         batch_mode: true,
+        plain_messages: rewritten_message.is_some(),
         ..TopicArgs::default()
     };
     let drows = DiscussionRows::load(
@@ -1635,7 +1671,18 @@ async fn render_saved_topic(
                 encryption_key: enc_key,
                 jwt_key,
             };
-            let obj = dv.discussion_topic_api_json(topic_id, &targs)?;
+            let mut obj = dv.discussion_topic_api_json(topic_id, &targs)?;
+            if let Some(ref rw) = rewritten_message {
+                if !obj.contains_key("lock_info") {
+                    obj.insert(
+                        "message".into(),
+                        match rw {
+                            Some(s) => Value::String(s.clone()),
+                            None => Value::Null,
+                        },
+                    );
+                }
+            }
             Ok(Value::Object(obj))
         })
         .await??;
@@ -1689,63 +1736,24 @@ fn is_midnight_utc(dt: chrono::NaiveDateTime) -> bool {
     dt.hour() == 0 && dt.minute() == 0 && dt.second() == 0
 }
 
-pub(crate) fn safe_topic_message_html(s: &str, req_host: &str) -> bool {
-    if s.len() > 65_535 {
-        return false;
+pub(crate) fn sanitize_topic_message_html(s: &str, req_host: &str) -> Result<String, Fallback> {
+    if s.len() > 65_535 || s.contains('\0') {
+        return Err(Fallback("discussion_topic message sanitize"));
     }
     let lower = s.to_ascii_lowercase();
     if lower.contains("verifier=")
         || lower.contains("/files")
+        || lower.contains("media_attachments_iframe")
         || lower.contains("instructure_inline_media_comment")
-        || lower.contains("http://")
-        || lower.contains("https://")
         || (!req_host.is_empty() && s.contains(req_host))
     {
-        return false;
+        return Err(Fallback("discussion_topic message rewrite"));
     }
     if !s.contains(['<', '>', '&']) {
-        return true;
+        return Ok(s.to_string());
     }
-    // Allow simple well-formed inline/block tags with NO attributes or entities (e.g. `test <b>message</b>`)
-    if s.contains('&') || s.contains('\r') {
-        return false;
-    }
-    let mut stack: Vec<&str> = Vec::new();
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'<' {
-            let Some(rel_end) = s[i + 1..].find('>') else {
-                return false;
-            };
-            let tag_str = &s[i + 1..i + 1 + rel_end];
-            if tag_str.is_empty() || tag_str.contains(['<', ' ', '\t', '\n', '/']) && !tag_str.starts_with('/') {
-                return false;
-            }
-            if let Some(close) = tag_str.strip_prefix('/') {
-                if close.contains('/') || stack.pop() != Some(close) {
-                    return false;
-                }
-            } else {
-                if !matches!(
-                    tag_str,
-                    "b" | "i" | "em" | "strong" | "u" | "p" | "div" | "span" | "ul" | "ol" | "li"
-                ) {
-                    return false;
-                }
-                if tag_str == "p" && stack.contains(&"p") {
-                    return false;
-                }
-                stack.push(tag_str);
-            }
-            i += rel_end + 2;
-        } else if bytes[i] == b'>' {
-            return false;
-        } else {
-            i += 1;
-        }
-    }
-    stack.is_empty()
+    canvas_a11y::sanitize::clean_canvas(s)
+        .map_err(|_| Fallback("discussion_topic message sanitize"))
 }
 
 /// `DiscussionTopicsController#destroy` (`DELETE /api/v1/{courses,groups}/:id/discussion_topics/:topic_id`).

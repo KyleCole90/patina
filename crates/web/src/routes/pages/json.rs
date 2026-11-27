@@ -357,8 +357,9 @@ fn valid_attr_entities(val: &str) -> bool {
     true
 }
 
-/// Conservative check for `process_incoming_html_content(body)` + `CanvasSanitize`.
-/// Returns `Ok(body)` only when both are guaranteed to leave `body` byte-for-byte unchanged.
+/// Port of `process_incoming_html_content(body)` + `CanvasSanitize::SANITIZE`.
+/// Falls back only when incoming URL/file/media rewriting is needed or `clean_canvas`
+/// returns `Unsupported`.
 pub(crate) fn safe_incoming_html(
     body: Option<&str>,
     req_host: &str,
@@ -369,9 +370,13 @@ pub(crate) fn safe_incoming_html(
     if s.is_empty() {
         return Ok(Some(String::new()));
     }
+    if s.contains('\0') {
+        return Err(Fallback("process_incoming_html_content null byte"));
+    }
     let lower = s.to_ascii_lowercase();
     if lower.contains("verifier=")
         || lower.contains("/files")
+        || lower.contains("media_attachments_iframe")
         || lower.contains("instructure_inline_media_comment")
         || (!req_host.is_empty() && s.contains(req_host))
     {
@@ -380,12 +385,9 @@ pub(crate) fn safe_incoming_html(
     if !s.contains(['<', '>', '&']) {
         return Ok(Some(s.to_string()));
     }
-    if let Some(inner) = s.strip_prefix("<p>").and_then(|r| r.strip_suffix("</p>")) {
-        if !inner.contains(['<', '>', '&']) {
-            return Ok(Some(s.to_string()));
-        }
-    }
-    Err(Fallback("CanvasSanitize html sanitization"))
+    let cleaned = canvas_a11y::sanitize::clean_canvas(s)
+        .map_err(|_| Fallback("CanvasSanitize html sanitization"))?;
+    Ok(Some(cleaned))
 }
 
 #[derive(Clone, Debug)]

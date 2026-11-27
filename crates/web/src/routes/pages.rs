@@ -6,7 +6,7 @@ mod a11y_rules;
 mod api_handlers;
 mod assignment_json;
 mod html;
-mod json;
+pub(crate) mod json;
 
 use axum::Router;
 use axum::extract::{Path, Request, State};
