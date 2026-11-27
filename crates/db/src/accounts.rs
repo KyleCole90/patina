@@ -1,3 +1,4 @@
+use chrono::NaiveDateTime;
 use sqlx::{FromRow, PgPool};
 
 #[derive(Clone, Debug, FromRow, PartialEq, Eq)]
@@ -24,6 +25,157 @@ pub async fn special(pool: &PgPool, kind: &str) -> Result<Option<Account>, sqlx:
         Ok(id) => find(pool, id).await,
         Err(_) => Ok(None),
     }
+}
+
+/// `Account.get_special_account(kind, name)` with creation when missing:
+/// creates the special root account, its default enrollment term, Canvas auth
+/// provider, default terms of service, 8 built-in roles, and `{kind}_account_id`
+/// setting in a single serialized transaction.
+pub async fn ensure_special(
+    pool: &PgPool,
+    kind: &str,
+    name: &str,
+    uuid: &str,
+    dummy_uuid: &str,
+    now: NaiveDateTime,
+) -> Result<Account, sqlx::Error> {
+    if let Some(acc) = special(pool, kind).await? {
+        return Ok(acc);
+    }
+    let setting_name = format!("{kind}_account_id");
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(73829104)")
+        .execute(&mut *tx)
+        .await?;
+    let existing_id: Option<Option<String>> =
+        sqlx::query_scalar("SELECT value FROM public.settings WHERE name = $1")
+            .bind(&setting_name)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if let Some(id) = existing_id.flatten().and_then(|s| s.trim().parse::<i64>().ok())
+        && let Some(acc) = sqlx::query_as::<_, Account>(
+            "SELECT id, root_account_id, workflow_state FROM public.accounts WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+    {
+        tx.commit().await?;
+        return Ok(acc);
+    }
+    let dummy_lti_guid = format!("{dummy_uuid}:canvas-lms");
+    sqlx::query(
+        "INSERT INTO public.accounts (
+            id, name, created_at, updated_at, workflow_state, root_account_id,
+            external_status, show_section_name_as_course_name, allow_sis_import,
+            uuid, stuck_sis_fields, lti_guid, account_calendar_subscription_type,
+            account_calendar_visible
+         ) VALUES (
+            0, 'Dummy Root Account', $1, $1, 'deleted', 0,
+            'active', false, true,
+            $2, 'name', $3, 'manual', false
+         ) ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(now)
+    .bind(dummy_uuid)
+    .bind(&dummy_lti_guid)
+    .execute(&mut *tx)
+    .await?;
+
+    let lti_guid = format!("{uuid}:canvas-lms");
+    let acc: Account = sqlx::query_as(
+        "INSERT INTO public.accounts (
+            name, created_at, updated_at, workflow_state, root_account_id,
+            external_status, show_section_name_as_course_name, allow_sis_import,
+            uuid, stuck_sis_fields, lti_guid, account_calendar_subscription_type,
+            account_calendar_visible
+         ) VALUES (
+            $1, $2, $2, 'active', 0,
+            'active', false, true,
+            $3, 'name', $4, 'manual', false
+         ) RETURNING id, root_account_id, workflow_state",
+    )
+    .bind(name)
+    .bind(now)
+    .bind(uuid)
+    .bind(&lti_guid)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO public.enrollment_terms (
+            root_account_id, name, created_at, updated_at, workflow_state, stuck_sis_fields
+         ) VALUES ($1, 'Default Term', $2, $2, 'active', 'name')",
+    )
+    .bind(acc.id)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO public.authentication_providers (
+            account_id, auth_type, auth_over_tls, created_at, updated_at,
+            position, parent_registration, workflow_state, jit_provisioning,
+            settings, verify_tls_cert_opt_in
+         ) VALUES (
+            $1, 'canvas', 'start_tls', $2, $2,
+            1, false, 'active', false,
+            '{\"federated_attributes\": {}}'::jsonb, false
+         )",
+    )
+    .bind(acc.id)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO public.terms_of_services (
+            terms_type, passive, account_id, created_at, updated_at, workflow_state
+         ) VALUES ('default', true, $1, $2, $2, 'active')",
+    )
+    .bind(acc.id)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+
+    for base_type in [
+        "AccountAdmin",
+        "AccountMembership",
+        "StudentEnrollment",
+        "TeacherEnrollment",
+        "TaEnrollment",
+        "DesignerEnrollment",
+        "ObserverEnrollment",
+        "NoPermissions",
+    ] {
+        sqlx::query(
+            "INSERT INTO public.roles (
+                name, base_role_type, workflow_state, created_at, updated_at, root_account_id
+             ) VALUES ($1, $1, 'built_in', $2, $2, $3)",
+        )
+        .bind(base_type)
+        .bind(now)
+        .bind(acc.id)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    sqlx::query("DELETE FROM public.settings WHERE name = $1")
+        .bind(&setting_name)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO public.settings (name, value, created_at, updated_at, secret)
+         VALUES ($1, $2, $3, $3, false)",
+    )
+    .bind(&setting_name)
+    .bind(acc.id.to_string())
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(acc)
 }
 
 /// The columns the page layout reads about the domain root account.

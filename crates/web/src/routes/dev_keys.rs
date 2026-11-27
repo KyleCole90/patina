@@ -182,11 +182,21 @@ impl<'a> Env<'a> {
     /// `DeveloperKey.default(create_if_missing: true)`'s id.
     async fn default_key(&self) -> Result<i64, Fallback> {
         let id = canvas_db::settings::get(self.pool, "User-Generated_developer_key_id").await?;
-        let id = id.and_then(|v| v.parse().ok()).ok_or(Fallback("DeveloperKey.default creation"))?;
-        match store::find(self.pool, id).await? {
-            Some(_) => Ok(id),
-            None => Err(Fallback("DeveloperKey.default creation")),
+        if let Some(id) = id.and_then(|v| v.parse().ok())
+            && store::find(self.pool, id).await?.is_some()
+        {
+            return Ok(id);
         }
+        if !self.call.ctx.app.test_mode {
+            return Err(Fallback("DeveloperKey.default creation"));
+        }
+        let now = self.call.ctx.clock.now_naive();
+        let api_key = crate::ctx::random_alnum(64);
+        let site_admin_uuid = crate::ctx::random_alnum(40);
+        let dummy_uuid = crate::ctx::random_alnum(40);
+        canvas_db::developer_keys::ensure_default(self.pool, &api_key, &site_admin_uuid, &dummy_uuid, now)
+            .await
+            .map_err(|_| Fallback("db error"))
     }
 
     async fn opts(&self, context: &AccountRow, inherited: bool, include_tool_config: bool) -> Result<Opts, Fallback> {

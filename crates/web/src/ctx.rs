@@ -193,11 +193,25 @@ impl Ctx {
         let pool = app.db.default_pool();
 
         let domain_root_account = match test.domain_root_account {
-            Some(id) => accounts::find(pool, id).await?,
-            None => accounts::special(pool, "default").await?,
-        }
-        // `Account.default` creates the account when it's missing; Rails does that
-        .ok_or(CtxError::Unsupported("Account.default creation"))?;
+            Some(id) => accounts::find(pool, id)
+                .await?
+                .ok_or(CtxError::Unsupported("Account.default creation"))?,
+            None => match accounts::special(pool, "default").await? {
+                Some(a) => a,
+                None if app.test_mode => {
+                    accounts::ensure_special(
+                        pool,
+                        "default",
+                        "Default Account",
+                        &random_alnum(40),
+                        &random_alnum(40),
+                        clock.now_naive(),
+                    )
+                    .await?
+                }
+                None => return Err(CtxError::Unsupported("Account.default creation")),
+            },
+        };
 
         let raw_session_cookie = cookie(&parts.headers, session::COOKIE);
         let session_expire_after = if raw_session_cookie.is_some() {
@@ -311,4 +325,14 @@ fn random() -> [u8; csrf::TOKEN_LEN] {
     let mut b = [0; csrf::TOKEN_LEN];
     getrandom::fill(&mut b).expect("OS randomness");
     b
+}
+
+pub(crate) fn random_alnum(len: usize) -> String {
+    const CHARS: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let mut bytes = vec![0u8; len];
+    getrandom::fill(&mut bytes).expect("OS randomness");
+    bytes
+        .into_iter()
+        .map(|b| CHARS[(b as usize) % CHARS.len()] as char)
+        .collect()
 }

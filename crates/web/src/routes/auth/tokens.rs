@@ -23,6 +23,30 @@ use crate::routes::auth::{
     parse_ruby_datetime, resolve_user_id, user_check_accounts_right,
 };
 
+async fn ensure_default_developer_key(call: &Call) -> Result<AuthDeveloperKeyRow, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    if let Some(key) = db::default_developer_key(pool)
+        .await
+        .map_err(|_| Fallback("db error"))?
+    {
+        return Ok(key);
+    }
+    if !call.ctx.app.test_mode {
+        return Err(Fallback("DeveloperKey.default creation"));
+    }
+    let now = call.ctx.clock.now_naive();
+    let api_key = crate::ctx::random_alnum(64);
+    let site_admin_uuid = crate::ctx::random_alnum(40);
+    let dummy_uuid = crate::ctx::random_alnum(40);
+    canvas_db::developer_keys::ensure_default(pool, &api_key, &site_admin_uuid, &dummy_uuid, now)
+        .await
+        .map_err(|_| Fallback("db error"))?;
+    db::default_developer_key(pool)
+        .await
+        .map_err(|_| Fallback("db error"))?
+        .ok_or(Fallback("DeveloperKey.default creation"))
+}
+
 const MAX_STUDENT_EXPIRATION_DAYS: i64 = 120;
 
 pub async fn user_generated_tokens(
@@ -125,12 +149,7 @@ async fn user_generated_tokens_action(call: Call, raw_user_id: String) -> Outcom
         return Ok(call.error(ApiError::Unauthorized));
     }
 
-    let Some(default_key) = db::default_developer_key(pool)
-        .await
-        .map_err(|_| Fallback("db error"))?
-    else {
-        return Err(Fallback("DeveloperKey.default creation"));
-    };
+    let default_key = ensure_default_developer_key(&call).await?;
 
     // Bookmark pagination: if a bookmark page param is supplied or count > per_page, fall back
     // to Rails so ShardedBookmarkedCollection bookmarks stay byte-identical.
@@ -221,12 +240,7 @@ async fn create_action(call: Call, raw_user_id: String) -> Outcome {
     };
     let purpose = purpose_param.text().unwrap_or_default().to_string();
 
-    let Some(default_key) = db::default_developer_key(pool)
-        .await
-        .map_err(|_| Fallback("db error"))?
-    else {
-        return Err(Fallback("DeveloperKey.default creation"));
-    };
+    let default_key = ensure_default_developer_key(&call).await?;
 
     if token_param.contains_key("scopes") && default_key.require_scopes {
         return Err(Fallback("scoped token creation"));
@@ -369,12 +383,7 @@ async fn update_action(call: Call, raw_user_id: String, raw_id: String) -> Outco
     let Some(Param::Hash(token_param)) = call.params.value("token") else {
         return Err(Fallback("missing token param (ParameterMissing)"));
     };
-    let Some(default_key) = db::default_developer_key(pool)
-        .await
-        .map_err(|_| Fallback("db error"))?
-    else {
-        return Err(Fallback("DeveloperKey.default creation"));
-    };
+    let default_key = ensure_default_developer_key(&call).await?;
     if token_param.contains_key("scopes") && default_key.require_scopes {
         return Err(Fallback("scoped token update"));
     }

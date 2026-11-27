@@ -1,3 +1,4 @@
+use chrono::NaiveDateTime;
 use sqlx::{FromRow, PgPool};
 
 #[derive(Clone, Debug, FromRow, PartialEq, Eq)]
@@ -50,4 +51,99 @@ pub async fn binding_state(
         return Ok(Some(state));
     }
     explicit(chain_root_first.iter().rev().copied().collect(), false).await
+}
+
+/// `DeveloperKey.default(create_if_missing: true)`: returns the
+/// `User-Generated` developer key's id, creating `Account.site_admin`, the key,
+/// its `on` site-admin binding, and the `User-Generated_developer_key_id`
+/// setting when missing.
+pub async fn ensure_default(
+    pool: &PgPool,
+    api_key: &str,
+    site_admin_uuid: &str,
+    dummy_uuid: &str,
+    now: NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    if let Some(id_str) = crate::settings::get(pool, "User-Generated_developer_key_id").await?
+        && let Ok(id) = id_str.trim().parse::<i64>()
+        && find(pool, id).await?.is_some()
+    {
+        return Ok(id);
+    }
+    let site_admin = crate::accounts::ensure_special(
+        pool,
+        "site_admin",
+        "Site Admin",
+        site_admin_uuid,
+        dummy_uuid,
+        now,
+    )
+    .await?;
+
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(73829105)")
+        .execute(&mut *tx)
+        .await?;
+    let existing_id: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT value FROM public.settings WHERE name = 'User-Generated_developer_key_id'",
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(id) = existing_id.flatten().and_then(|s| s.trim().parse::<i64>().ok())
+        && sqlx::query_scalar::<_, i64>("SELECT id FROM public.developer_keys WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .is_some()
+    {
+        tx.commit().await?;
+        return Ok(id);
+    }
+
+    let key_id: i64 = sqlx::query_scalar(
+        "INSERT INTO public.developer_keys (
+            api_key, created_at, updated_at, name, workflow_state,
+            auto_expire_tokens, redirect_uris, access_token_count, visible,
+            require_scopes, test_cluster_only, internal_service, is_lti_key,
+            allow_includes, root_account_id, client_type, allowed_audiences,
+            authorized_flows
+         ) VALUES (
+            $1, $2, $2, 'User-Generated', 'active',
+            false, '{}'::varchar[], 0, false,
+            false, false, false, false,
+            false, $3, 'confidential', '{}'::varchar[],
+            '{}'::varchar[]
+         ) RETURNING id",
+    )
+    .bind(api_key)
+    .bind(now)
+    .bind(site_admin.id)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO public.developer_key_account_bindings (
+            account_id, developer_key_id, workflow_state, created_at, updated_at, root_account_id
+         ) VALUES ($1, $2, 'on', $3, $3, $1)",
+    )
+    .bind(site_admin.id)
+    .bind(key_id)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query("DELETE FROM public.settings WHERE name = 'User-Generated_developer_key_id'")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO public.settings (name, value, created_at, updated_at, secret)
+         VALUES ('User-Generated_developer_key_id', $1, $2, $2, false)",
+    )
+    .bind(key_id.to_string())
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(key_id)
 }
