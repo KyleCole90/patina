@@ -509,6 +509,13 @@ pub struct QuizMeta {
     pub lock_at: Option<NaiveDateTime>,
     pub only_visible_to_overrides: bool,
     pub could_be_locked: Option<bool>,
+    /// Active overrides on the quiz or its assignment.
+    pub has_active_overrides: bool,
+    /// Any quiz submission with `manually_unlocked` (for any user).
+    pub any_manually_unlocked: bool,
+    pub assignment_could_be_locked: Option<bool>,
+    pub assignment_unlock_at: Option<NaiveDateTime>,
+    pub assignment_lock_at: Option<NaiveDateTime>,
 }
 
 #[derive(Clone, Debug, FromRow)]
@@ -523,6 +530,12 @@ pub struct DiscussionMeta {
     pub lock_at: Option<NaiveDateTime>,
     pub reply_to_entry_required_count: Option<i32>,
     pub could_be_locked: Option<bool>,
+    /// The raw `unlock_at` column (`DiscussionTopic#unlock_at` falls back to `delayed_post_at`).
+    pub unlock_at: Option<NaiveDateTime>,
+    pub locked: Option<bool>,
+    pub root_topic_id: Option<i64>,
+    /// `all_assignment_overrides.active.exists?`
+    pub has_active_overrides: bool,
 }
 
 #[derive(Clone, Debug, FromRow)]
@@ -1759,9 +1772,19 @@ pub async fn quizzes_meta(
         return Ok(HashMap::new());
     }
     let rows: Vec<QuizMeta> = sqlx::query_as(
-        "SELECT id, title, assignment_id, workflow_state, quiz_type, points_possible,
-                due_at, unlock_at, lock_at, only_visible_to_overrides, could_be_locked
-         FROM public.quizzes WHERE id = ANY($1)",
+        "SELECT q.id, q.title, q.assignment_id, q.workflow_state, q.quiz_type, q.points_possible,
+                q.due_at, q.unlock_at, q.lock_at, q.only_visible_to_overrides, q.could_be_locked,
+                EXISTS (SELECT 1 FROM public.assignment_overrides o
+                        WHERE o.workflow_state = 'active'
+                          AND (o.quiz_id = q.id OR (q.assignment_id IS NOT NULL
+                                                    AND o.assignment_id = q.assignment_id)))
+                  AS has_active_overrides,
+                EXISTS (SELECT 1 FROM public.quiz_submissions qs
+                        WHERE qs.quiz_id = q.id AND qs.manually_unlocked) AS any_manually_unlocked,
+                a.could_be_locked AS assignment_could_be_locked,
+                a.unlock_at AS assignment_unlock_at, a.lock_at AS assignment_lock_at
+         FROM public.quizzes q LEFT JOIN public.assignments a ON a.id = q.assignment_id
+         WHERE q.id = ANY($1)",
     )
     .bind(ids)
     .fetch_all(pool)
@@ -1778,7 +1801,11 @@ pub async fn discussions_meta(
     }
     let rows: Vec<DiscussionMeta> = sqlx::query_as(
         "SELECT id, title, assignment_id, workflow_state, group_category_id, todo_date,
-                delayed_post_at, lock_at, reply_to_entry_required_count, could_be_locked
+                delayed_post_at, lock_at, reply_to_entry_required_count, could_be_locked,
+                unlock_at, locked, root_topic_id,
+                EXISTS (SELECT 1 FROM public.assignment_overrides o
+                        WHERE o.discussion_topic_id = discussion_topics.id
+                          AND o.workflow_state = 'active') AS has_active_overrides
          FROM public.discussion_topics WHERE id = ANY($1)",
     )
     .bind(ids)

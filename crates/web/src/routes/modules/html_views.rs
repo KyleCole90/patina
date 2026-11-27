@@ -81,6 +81,8 @@ const ALL_MENU_PLACEMENTS: &[&str] = &[
     "wiki_page_menu",
     "module_index_menu",
     "module_group_menu",
+    "module_index_menu_modal",
+    "module_menu_modal",
 ];
 
 pub(super) async fn index(
@@ -267,14 +269,6 @@ async fn load_menu_tools_for_course(
     account_ids: &[i64],
     can_right: impl Fn(&str) -> Option<bool>,
 ) -> Result<HashMap<String, Vec<Value>>, Fallback> {
-    for modal_placement in ["module_index_menu_modal", "module_menu_modal"] {
-        if !pedb::active_tools_with_placement(pool, "Course", cid, account_ids, modal_placement)
-            .await?
-            .is_empty()
-        {
-            return Err(Fallback("context_modules modal menu_tools"));
-        }
-    }
     let mut map = HashMap::new();
     for &placement in ALL_MENU_PLACEMENTS {
         let hashes = external_tools_display_hashes(
@@ -290,6 +284,42 @@ async fn load_menu_tools_for_course(
         map.insert(placement.to_string(), hashes);
     }
     Ok(map)
+}
+
+/// `Lti::AppLaunchCollator.launch_definitions(@menu_tools[type], [type])` for the modal
+/// placements of `module_tool_definitions`.
+async fn modal_launch_definitions(
+    pool: &canvas_db::PgPool,
+    cid: i64,
+    account_ids: &[i64],
+    placement: &str,
+) -> Result<Vec<Value>, Fallback> {
+    let mut tools =
+        pedb::active_tools_with_placement(pool, "Course", cid, account_ids, placement).await?;
+    // `ContextToolFinder#all_tools_sorted_array` sorts by `sort_key` (name collation, id).
+    tools.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.id.cmp(&b.id)));
+    let ids: Vec<i64> = tools.iter().map(|t| t.id).collect();
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    let rows: HashMap<i64, canvas_db::lti_rows::ExternalToolRow> =
+        canvas_db::lti_rows::find_external_tools_by_ids(pool, &ids)
+            .await?
+            .into_iter()
+            .map(|t| (t.id, t))
+            .collect();
+    let mut placements: HashMap<i64, Vec<String>> = HashMap::new();
+    for (tid, p) in canvas_db::lti_rows::placements_for_tools(pool, &ids).await? {
+        placements.entry(tid).or_default().push(p);
+    }
+    let wanted = [placement.to_string()];
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        let Some(t) = rows.get(&id) else { continue };
+        let tp = placements.get(&id).map(Vec::as_slice).unwrap_or(&[]);
+        out.push(crate::routes::lti::lti1_launch_definition(t, tp, &wanted, &HashMap::new(), false)?);
+    }
+    Ok(out)
 }
 
 // ============================================================================
@@ -894,7 +924,13 @@ async fn index_build(
     let index_menu_tools = menu_tools.get("module_index_menu").cloned().unwrap_or_default();
     let group_menu_tools = menu_tools.get("module_group_menu").cloned().unwrap_or_default();
     let module_menu_tools = menu_tools.get("module_menu").cloned().unwrap_or_default();
-    let allow_menu_tools = ctx.can("manage_course_content_add") && !index_menu_tools.is_empty();
+    let index_modal_tools = menu_tools.get("module_index_menu_modal").cloned().unwrap_or_default();
+    let allow_menu_tools = ctx.can("manage_course_content_add")
+        && (!index_menu_tools.is_empty() || !index_modal_tools.is_empty());
+    let index_modal_defs =
+        modal_launch_definitions(pool, cid, &account_ids, "module_index_menu_modal").await?;
+    let module_modal_defs =
+        modal_launch_definitions(pool, cid, &account_ids, "module_menu_modal").await?;
 
     let rqd = account_inherited_bool(&account_chain, "restrict_quantitative_data", false)
         || course_inherited_bool(
@@ -1102,8 +1138,8 @@ async fn index_build(
             "module_index_menu": index_menu_tools,
             "module_group_menu": group_menu_tools,
             "module_menu": module_menu_tools,
-            "module_index_menu_modal": [],
-            "module_menu_modal": [],
+            "module_index_menu_modal": index_modal_defs,
+            "module_menu_modal": module_modal_defs,
         }),
     );
     env.insert("DEFAULT_POST_TO_SIS".into(), json!(default_post_to_sis));
@@ -1217,11 +1253,13 @@ async fn index_build(
 
     let menu_tools_raw: Vec<Value> = index_menu_tools
         .iter()
-        .map(|t| {
+        .map(|t| (t, "module_index_menu"))
+        .chain(index_modal_tools.iter().map(|t| (t, "module_index_menu_modal")))
+        .map(|(t, launch_type)| {
             json!({
                 "href": t.get("base_url").cloned().unwrap_or(Value::Null),
                 "data-tool-id": t.get("id").cloned().unwrap_or(Value::Null),
-                "data-tool-launch-type": "module_index_menu",
+                "data-tool-launch-type": launch_type,
                 "data-tool-launch-method": t.get("launch_method").cloned().unwrap_or_else(|| json!("")),
                 "class": "menu_tray_tool_link",
                 "title": t.get("title").cloned().unwrap_or(Value::Null),

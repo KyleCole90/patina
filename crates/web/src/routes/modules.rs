@@ -7,6 +7,7 @@
 
 mod add_item;
 mod api_items;
+pub(crate) use api_items::sequence_items_by_asset_id;
 mod api_items_writes;
 mod api_modules;
 mod api_modules_writes;
@@ -521,12 +522,24 @@ pub(crate) struct ModPerm<'a> {
 impl<'a> ModPerm<'a> {
     pub async fn load(
         call: &'a Call,
+        scope: GroupScope,
+        cw: Option<&CourseworkScope>,
+        module_ids: &[i64],
+        tag_ids: &[i64],
+    ) -> Result<ModPerm<'a>, Fallback> {
+        Self::load_ctx(&call.ctx, scope, cw, module_ids, tag_ids).await
+    }
+
+    /// [`ModPerm::load`] for handlers that hold a [`crate::ctx::Ctx`] but no `Call` (pages).
+    pub async fn load_ctx(
+        ctx: &'a crate::ctx::Ctx,
         mut scope: GroupScope,
         cw: Option<&CourseworkScope>,
         module_ids: &[i64],
         tag_ids: &[i64],
     ) -> Result<ModPerm<'a>, Fallback> {
-        let app = &call.ctx.app;
+        let call = ctx;
+        let app = &call.app;
         let pool = app.db.default_pool();
         let site_admin = canvas_db::accounts::special(pool, "site_admin")
             .await?
@@ -534,7 +547,7 @@ impl<'a> ModPerm<'a> {
             .id;
         scope
             .accounts
-            .extend([AccountId(site_admin), AccountId(call.ctx.domain_root_account.id)]);
+            .extend([AccountId(site_admin), AccountId(call.domain_root_account.id)]);
         let mut facts = load_groups(pool, &scope).await?;
         if let Some(cw_scope) = cw {
             coursework_facts::load(pool, &mut facts, cw_scope).await?;
@@ -547,10 +560,10 @@ impl<'a> ModPerm<'a> {
                 pool,
                 registry: &app.flags,
                 site_admin_id: Some(site_admin),
-                domain_root_account_id: Some(call.ctx.domain_root_account.id),
+                domain_root_account_id: Some(call.domain_root_account.id),
                 local: app.test_mode,
             },
-            now: call.ctx.clock.now_naive(),
+            now: call.clock.now_naive(),
         })
     }
 

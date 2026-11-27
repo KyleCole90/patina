@@ -2133,6 +2133,18 @@ pub(super) fn render_classic_content_next(a: &ClassicContentArgs<'_>) -> Result<
                 "module_index_menu",
                 None,
             );
+            let idx_modal = fc
+                .menu_tools
+                .get("module_index_menu_modal")
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            render_external_tools_menu_items(
+                &mut html,
+                idx_modal,
+                "menu_tray_tool_link",
+                "module_index_menu_modal",
+                None,
+            );
             html.push_str("</ul></div>");
         }
         html.push_str("</div>");

@@ -939,6 +939,24 @@ async fn duplicate_action(
         return Ok(call.error(ApiError::NotFound));
     }
 
+    // `can_be_duplicated?`: no live tag whose `content_type_class` is "quiz".
+    let tags = mdb::context_module_tags_for_modules(pool, &[module_id], true).await?;
+    for t in &tags {
+        let quiz = match (t.content_type_str(), t.content_id) {
+            ("Quizzes::Quiz", _) => true,
+            ("Assignment", Some(aid)) => {
+                let a = mdb::add_item_asset(pool, course.id, "assignment", aid)
+                    .await?
+                    .ok_or(Fallback("module duplicate deleted assignment content"))?;
+                a.submission_types.as_deref() == Some("online_quiz")
+            }
+            _ => false,
+        };
+        if quiz {
+            return Ok(super::bad_request_err(&call, "cannot duplicate this module"));
+        }
+    }
+
     Err(Fallback("context_modules_api duplicate deep copy"))
 }
 

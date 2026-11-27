@@ -222,9 +222,33 @@ async fn item_sequence_action(call: Call, raw_course: String, lang: Option<Strin
         return Ok(bad_request_msg(&call, "missing asset_id"));
     };
 
+    let frame_ext = call.params.boolean("frame_external_urls");
+    let v = sequence_items_by_asset_id(&call.ctx, &call.origin, frame_ext, &course, me, read_as_admin, asset_type, raw_asset_id).await?;
+    Ok(call.json(v))
+}
+
+/// `ApplicationHelper#context_module_sequence_items_by_asset_id` (also `item_sequence`'s body).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn sequence_items_by_asset_id(
+    ctx: &crate::ctx::Ctx,
+    origin: &str,
+    frame_ext: bool,
+    course: &mdb::CourseRow,
+    me: Option<i64>,
+    read_as_admin: bool,
+    asset_type: &str,
+    raw_asset_id: &str,
+) -> Result<Value, Fallback> {
+    let pool = ctx.app.db.default_pool();
+    let scope = GroupScope {
+        users: me.into_iter().map(UserId).collect(),
+        courses: vec![CourseId(course.id)],
+        ..Default::default()
+    };
+    let mut perm = ModPerm::load_ctx(ctx, scope, None, &[], &[]).await?;
     // Assemble ordered visible tag_ids
     let seq_ids = mdb::sequential_module_item_ids(pool, course.id).await?;
-    let vis_tags = module_items_visible_to(pool, &mut perm, &course, me).await?;
+    let vis_tags = module_items_visible_to(pool, &mut perm, course, me).await?;
     let vis_by_id: HashMap<i64, &mdb::ContentTagRow> =
         vis_tags.iter().map(|t| (t.id, t)).collect();
     let tag_ids: Vec<i64> = seq_ids
@@ -306,7 +330,7 @@ async fn item_sequence_action(call: Call, raw_course: String, lang: Option<Strin
     }
 
     if tag_indices.is_empty() {
-        return Ok(call.json(json!({ "items": [], "modules": [] })));
+        return Ok(json!({ "items": [], "modules": [] }));
     }
 
     let mut needed_tag_ids = Vec::new();
@@ -326,9 +350,9 @@ async fn item_sequence_action(call: Call, raw_course: String, lang: Option<Strin
             .filter_map(|tid| vis_by_id.get(tid).and_then(|t| t.context_module_id)),
     );
 
-    let now = call.ctx.clock.now_naive();
-    let domain_root = call.ctx.domain_root_account.id;
-    let da_users = da_filter_user_ids(pool, &mut perm, &course, me, false).await?;
+    let now = ctx.clock.now_naive();
+    let domain_root = ctx.domain_root_account.id;
+    let da_users = da_filter_user_ids(pool, &mut perm, course, me, false).await?;
     let need = ModuleNeed {
         course_id: course.id,
         modules: needed_mod_ids.clone(),
@@ -381,9 +405,8 @@ async fn item_sequence_action(call: Call, raw_course: String, lang: Option<Strin
         courses: vec![CourseId(course.id)],
         ..Default::default()
     };
-    let mut ser_perm = ModPerm::load(&call, scope, None, &needed_mod_ids, &uniq_needed_tags).await?;
-    let frame_ext = call.params.boolean("frame_external_urls");
-    let origin = call.origin.clone();
+    let mut ser_perm = ModPerm::load_ctx(ctx, scope, None, &needed_mod_ids, &uniq_needed_tags).await?;
+    let origin = origin.to_string();
 
     let result: Result<Value, Fallback> = ser_perm
         .ask(|p| {
@@ -489,7 +512,7 @@ async fn item_sequence_action(call: Call, raw_course: String, lang: Option<Strin
         })
         .await?;
 
-    Ok(call.json(result?))
+    result
 }
 
 /// `ContextModuleItemsApiController#index` (71 reqs).
@@ -1447,6 +1470,11 @@ async fn duplicate_action(
         .await?;
     if !allowed {
         return Ok(unauthorized(&call));
+    }
+
+    // `duplicate_able?`: only assignments, discussion topics and wiki pages.
+    if !matches!(tag.content_type_str(), "Assignment" | "DiscussionTopic" | "WikiPage") {
+        return Ok(super::bad_request_msg(&call, "Item cannot be duplicated"));
     }
 
     Err(Fallback("context_module_items_api duplicate deep copy"))

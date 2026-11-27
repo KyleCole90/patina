@@ -9,6 +9,7 @@ use canvas_db::modules_rows::{
     IncompleteRequirement, ProgQuizSubmissionRow, ProgSubmissionRow, ProgressionRow,
     RequirementMet, uniq_i64,
 };
+use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::{CourseId, UserId};
 use chrono::NaiveDateTime;
 
@@ -202,14 +203,11 @@ fn evaluate_progression<'a>(
             prog.completed_at = None;
         }
 
-        // Serialize YAML arrays
-        // `serialize type: Array` loads NULL as []; an unchanged [] isn't written.
-        if prog.requirements_met.is_some() || !reqs_met.is_empty() {
-            prog.requirements_met = Some(mdb::dump_requirements_met(&reqs_met));
-        }
-        if unlocked || prog.incomplete_requirements.is_some() {
-            prog.incomplete_requirements = Some(mdb::dump_incomplete_requirements(&inc_reqs));
-        }
+        // Serialize YAML arrays: `serialize type: Array` stores the default `[]` as NULL.
+        prog.requirements_met =
+            (!reqs_met.is_empty()).then(|| mdb::dump_requirements_met(&reqs_met));
+        prog.incomplete_requirements =
+            (!inc_reqs.is_empty()).then(|| mdb::dump_incomplete_requirements(&inc_reqs));
 
         // 5. Save + touch_user
         let saved = mdb::save_evaluated_progression(pool, &prog, now).await?;
@@ -262,12 +260,17 @@ async fn check_prerequisites(
             if active_prereqs.is_empty() {
                 prog.workflow_state = "unlocked".into();
             } else {
+                // `find_or_create_progressions_for_user`: a progression for every active module.
+                let mut related: HashMap<i64, ProgressionRow> = HashMap::new();
+                for m in &active_mods {
+                    if let Some(p) = find_or_create_progression(pool, perm, course, m, uid, now).await? {
+                        related.insert(m.id, p);
+                    }
+                }
                 let mut all_satisfied = true;
                 for pre_id in active_prereqs {
                     let pre_mod = active_by_id[&pre_id];
-                    if let Some(pre_prog) =
-                        find_or_create_progression(pool, perm, course, pre_mod, uid, now).await?
-                    {
+                    if let Some(pre_prog) = related.remove(&pre_id) {
                         let eval_pre = evaluate_progression(
                             pool,
                             perm,
@@ -790,3 +793,213 @@ pub(crate) async fn evaluate_for_modules(
 // `courses#show` renders the classic modules home through these;
 // `progression` is the modules submodule already visible to the crate.
 pub(crate) use super::html_views::{CourseHomeModules, course_home_classic, course_home_classic_k5};
+
+/// One module tag of an item whose lock state a serializer needs.
+pub(crate) struct ItemTag {
+    pub tag_id: i64,
+    pub context_module_id: i64,
+    pub position: Option<i32>,
+}
+
+/// `ContentTag#locked_for?(user, deep_check_if_needed: true)` for each tag whose module
+/// is active, not waiting on `unlock_at`, and gated by prerequisites or sequential
+/// progress (the case `AssignmentView::assignment_lock_info` cannot decide from rows).
+/// Like Rails, this creates and evaluates the user's progression. Returns tag id -> locked.
+pub(crate) async fn gated_tag_locks(
+    ctx: &crate::ctx::Ctx,
+    course_id: i64,
+    user_id: i64,
+    tags: &[ItemTag],
+) -> Result<HashMap<i64, bool>, Fallback> {
+    let pool = ctx.app.db.default_pool();
+    let now = ctx.clock.now_naive();
+    let mut out = HashMap::new();
+    if tags.is_empty() {
+        return Ok(out);
+    }
+    let mod_ids = uniq_i64(tags.iter().map(|t| t.context_module_id).collect::<Vec<i64>>());
+    let modules: HashMap<i64, ContextModuleRow> = mdb::course_modules(pool, course_id, true)
+        .await?
+        .into_iter()
+        .filter(|m| mod_ids.contains(&m.id))
+        .map(|m| (m.id, m))
+        .collect();
+    let open = |p: &Option<ProgressionRow>, t: &ItemTag, cm: &ContextModuleRow| {
+        p.as_ref().is_some_and(|p| {
+            p.workflow_state != "locked"
+                && !(cm.require_sequential_progress == Some(true)
+                    && t.position.is_some_and(|tp| p.current_position.is_some_and(|cp| cp < tp)))
+        })
+    };
+    let mut observer = None;
+    let mut loaded: Option<(CourseRow, ModPerm<'_>)> = None;
+    // Rails' `context_module_tags.all? { locked_for? }` stops at the first open tag.
+    for t in tags {
+        let Some(cm) = modules.get(&t.context_module_id) else { break };
+        if !cm.active() || cm.unlock_at.is_some_and(|u| u > now) {
+            continue;
+        }
+        let prereqs = mdb::parse_prerequisites(cm.prerequisites.as_deref())
+            .map_err(|_| Fallback("prerequisites yaml"))?;
+        let reqs = mdb::parse_completion_requirements(cm.completion_requirements.as_deref())
+            .map_err(|_| Fallback("completion_requirements yaml"))?;
+        if prereqs.is_empty() && (reqs.is_empty() || cm.require_sequential_progress != Some(true)) {
+            out.insert(t.tag_id, false);
+            break;
+        }
+        if observer.is_none() {
+            observer =
+                Some(canvas_db::enrollments_store::user_has_been_observer(pool, course_id, user_id).await?);
+        }
+        if observer == Some(true) {
+            out.insert(t.tag_id, false);
+            break;
+        }
+        if loaded.is_none() {
+            let Some(course) = mdb::find_course(pool, course_id).await? else {
+                return Err(Fallback("gated module lock course missing"));
+            };
+            let scope = GroupScope {
+                users: vec![UserId(user_id)],
+                courses: vec![CourseId(course_id)],
+                ..Default::default()
+            };
+            let all_ids: Vec<i64> = modules.keys().copied().collect();
+            loaded = Some((course, ModPerm::load_ctx(ctx, scope, None, &all_ids, &[]).await?));
+        }
+        let (course, perm) = loaded.as_mut().expect("loaded above");
+        let prog = find_or_create_progression(pool, perm, course, cm, user_id, now).await?;
+        let mut avail = open(&prog, t, cm);
+        if !avail {
+            // `deep_check_if_needed`: evaluate the progression and look again.
+            let prog = evaluate_for(pool, perm, course, cm, user_id, now).await?;
+            avail = open(&prog, t, cm);
+        }
+        out.insert(t.tag_id, !avail);
+        if avail {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// The serializer reason [`assignment_gated_locks`] resolves.
+pub(crate) const GATED_LOCK: &str = canvas_serializers::assignment::GATED_MODULE_LOCK;
+
+/// [`gated_tag_locks`] for the module tags of one loaded assignment.
+pub(crate) async fn assignment_gated_locks(
+    ctx: &crate::ctx::Ctx,
+    course_id: i64,
+    user_id: i64,
+    rows: &canvas_serializers::assignment::AssignmentRows,
+    assignment_id: i64,
+) -> Result<HashMap<i64, bool>, Fallback> {
+    let Some(a) = rows.assignments.get(&assignment_id) else {
+        return Ok(HashMap::new());
+    };
+    let tags: Vec<ItemTag> = rows
+        .modulable_tags(a)
+        .unwrap_or(&[])
+        .iter()
+        .map(|t| ItemTag {
+            tag_id: t.id,
+            context_module_id: t.context_module_id,
+            position: t.position,
+        })
+        .collect();
+    gated_tag_locks(ctx, course_id, user_id, &tags).await
+}
+
+/// `AbstractAssignment#context_module_action(user, :read)` over `all_context_module_tags`:
+/// `ContextModule#update_for` per tag, which evaluates the progression and, when the module
+/// has a `must_view` requirement on the tag, marks it met and re-evaluates.
+pub(crate) async fn read_action(
+    ctx: &crate::ctx::Ctx,
+    course_id: i64,
+    user_id: i64,
+    tags: &[ItemTag],
+) -> Result<(), Fallback> {
+    if tags.is_empty() {
+        return Ok(());
+    }
+    let pool = ctx.app.db.default_pool();
+    let now = ctx.clock.now_naive();
+    let Some(course) = mdb::find_course(pool, course_id).await? else {
+        return Err(Fallback("read_action course missing"));
+    };
+    let modules: HashMap<i64, ContextModuleRow> = mdb::course_modules(pool, course_id, true)
+        .await?
+        .into_iter()
+        .map(|m| (m.id, m))
+        .collect();
+    let scope = GroupScope {
+        users: vec![UserId(user_id)],
+        courses: vec![CourseId(course_id)],
+        ..Default::default()
+    };
+    let all_ids: Vec<i64> = modules.keys().copied().collect();
+    let mut perm = ModPerm::load_ctx(ctx, scope, None, &all_ids, &[]).await?;
+    let cid = CourseId(course_id);
+    let student = perm
+        .ask(|p| p.grants(&p.facts.courses[&cid], Some(UserId(user_id)), "participate_as_student"))
+        .await?;
+    if !student {
+        return Ok(());
+    }
+    for t in tags {
+        let Some(cm) = modules.get(&t.context_module_id) else {
+            return Err(Fallback("read_action deleted module"));
+        };
+        let Some(prog) = evaluate_for(pool, &mut perm, &course, cm, user_id, now).await? else {
+            continue;
+        };
+        if prog.workflow_state == "locked" {
+            continue;
+        }
+        let reqs = mdb::parse_completion_requirements(cm.completion_requirements.as_deref())
+            .map_err(|_| Fallback("completion_requirements yaml"))?;
+        if !reqs.iter().any(|r| r.id == t.tag_id && r.kind == "must_view") {
+            continue;
+        }
+        let mut met = mdb::parse_requirements_met(prog.requirements_met.as_deref())
+            .map_err(|_| Fallback("requirements_met yaml"))?;
+        if met.iter().any(|r| r.id == t.tag_id && r.kind == "must_view") {
+            continue;
+        }
+        met.push(mdb::RequirementMet {
+            id: t.tag_id,
+            kind: "must_view".into(),
+            min_score: None,
+            min_percentage: None,
+        });
+        let inc = mdb::parse_incomplete_requirements(prog.incomplete_requirements.as_deref())
+            .map_err(|_| Fallback("incomplete_requirements yaml"))?;
+        let updated = mdb::update_progression_requirements_outdated(
+            pool,
+            prog.id,
+            &mdb::dump_requirements_met(&met),
+            &mdb::dump_incomplete_requirements(&inc),
+            now,
+        )
+        .await?;
+        evaluate_existing(pool, &mut perm, &course, cm, updated, now).await?;
+    }
+    Ok(())
+}
+
+/// `all_context_module_tags` of a loaded assignment: its own tags, then its quiz's or topic's.
+pub(crate) fn assignment_all_tags(
+    rows: &canvas_serializers::assignment::AssignmentRows,
+    assignment_id: i64,
+) -> Vec<ItemTag> {
+    let Some(a) = rows.assignments.get(&assignment_id) else {
+        return vec![];
+    };
+    let own = rows.module_tags.get(&("Assignment".to_string(), a.id)).map(Vec::as_slice).unwrap_or(&[]);
+    let sub = rows.modulable_tags(a).unwrap_or(&[]);
+    let sub = if std::ptr::eq(own, sub) || sub.first().is_some_and(|t| t.content_type == "Assignment") { &[][..] } else { sub };
+    own.iter()
+        .chain(sub)
+        .map(|t| ItemTag { tag_id: t.id, context_module_id: t.context_module_id, position: t.position })
+        .collect()
+}

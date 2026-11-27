@@ -935,7 +935,18 @@ impl<'a> ModuleView<'a> {
                     .get(&cid)
                     .ok_or(Unported("quiz not loaded"))?;
                 if !self.cm_can(cm.id, "read_as_admin") {
-                    return Err(Unported("content_details for quiz non-admin"));
+                    // Non-admins: overrides, manual unlocks, and assignment or module
+                    // locks change `overridden_for` / `locked_for?`; only the plain case is ported.
+                    let a_locks = q.assignment_unlock_at.is_some_and(|u| u > self.now)
+                        || q.assignment_lock_at.is_some_and(|l| l < self.now);
+                    if q.has_active_overrides
+                        || q.any_manually_unlocked
+                        || q.could_be_locked == Some(true)
+                        || q.assignment_could_be_locked == Some(true)
+                        || (a_locks && !q.unlock_at.is_some_and(|u| u > self.now) && !q.lock_at.is_some_and(|l| l <= self.now))
+                    {
+                        return Err(Unported("content_details for quiz non-admin"));
+                    }
                 }
                 if let Some(d) = q.due_at {
                     details.insert("due_at".into(), time(Some(d)));
@@ -1010,7 +1021,51 @@ impl<'a> ModuleView<'a> {
                 if let Some(aid) = dt.assignment_id {
                     self.assignment_content_details(aid, cm, "topic", for_admin, &mut details)?;
                 } else {
-                    return Err(Unported("content_details for ungraded discussion"));
+                    // Ungraded: `item` is the topic itself.
+                    if dt.has_active_overrides || dt.root_topic_id.is_some() {
+                        return Err(Unported("content_details for ungraded discussion"));
+                    }
+                    let unlock = dt.unlock_at.or(dt.delayed_post_at);
+                    if dt.locked == Some(true) {
+                        details.insert("locked".into(), Value::Bool(true));
+                    }
+                    if let Some(u) = unlock {
+                        details.insert("unlock_at".into(), time(Some(u)));
+                    }
+                    if let Some(l) = dt.lock_at {
+                        details.insert("lock_at".into(), time(Some(l)));
+                    }
+                    if !for_admin {
+                        // `DiscussionTopic#low_level_locked_for?(check_policies: true)`
+                        let lock_info = if self.cm_can(cm.id, "read_as_admin") {
+                            None
+                        } else if unlock.is_some_and(|u| u > self.now)
+                            || dt.lock_at.is_some_and(|l| l < self.now)
+                            || dt.could_be_locked == Some(true)
+                        {
+                            return Err(Unported("content_details for ungraded discussion"));
+                        } else if dt.locked == Some(true) {
+                            Some(LockInfo {
+                                asset_string: format!("discussion_topic_{cid}"),
+                                unlock_at: None,
+                                lock_at: None,
+                                can_view: Some(true),
+                                context_module: None,
+                                manually_locked: None,
+                                missing_permission: None,
+                            })
+                        } else {
+                            None
+                        };
+                        locked_json(
+                            &mut details,
+                            lock_info.as_ref(),
+                            "topic",
+                            Some(cm.context_id),
+                            self.origin,
+                            self.now,
+                        )?;
+                    }
                 }
             }
             _ => {
