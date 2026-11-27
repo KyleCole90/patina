@@ -285,12 +285,20 @@ pub(crate) async fn speed_grader_json_action(call: Call, course_raw: String) -> 
 
     // Check for originality reports / proxy_submitter on submissions
     for s in &submissions {
-        // Rails aliases the legacy turnitin hashes while adding view_report_url
-        if s.turnitin_data
-            .as_deref()
-            .is_some_and(|t| !t.trim().is_empty() && t.trim() != "--- {}\n" && t.trim() != "{}")
-        {
-            return Err(Fallback("speed_grader.json turnitin_data"));
+        // Legacy turnitin hashes are ported (`current_originality_data`); vericite and
+        // tool-lookup assignments keep Rails.
+        if s.turnitin_data.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+            let td = canvas_db::submissions_rows::parse_legacy_turnitin_data(s.turnitin_data.as_deref())
+                .map_err(|_| Fallback("speed_grader.json turnitin_data"))?;
+            if !td.entries.is_empty()
+                && (td.provider_vericite
+                    || assignment.vericite_enabled.unwrap_or(false)
+                    || !canvas_db::submissions_rows::assignment_ids_with_tool_lookups(pool, &[assignment.id])
+                        .await?
+                        .is_empty())
+            {
+                return Err(Fallback("speed_grader.json turnitin_data"));
+            }
         }
         if s.proxy_submitter_id.is_some() {
             return Err(Fallback("speed_grader.json proxy_submitter"));
@@ -654,6 +662,11 @@ pub(crate) async fn speed_grader_json_action(call: Call, course_raw: String) -> 
                         now,
                         use_body_wc,
                     );
+                    // `submission_history` ran `originality_data`, which adds
+                    // `view_report_url` to the legacy hashes in place.
+                    if let Some(Value::Object(td)) = obj.get_mut("turnitin_data") {
+                        td.extend(current_originality_data(sub, &assignment, anon_students_asg));
+                    }
 
                     // `submission_history` & collected versioned attachments for moderator crocodoc_urls
                     let mut sub_history_att_ids: Vec<i64> = Vec::new();
@@ -1406,8 +1419,9 @@ fn build_submission_history(
             user_groups,
             collected_att_ids,
         );
+        // `[self]`: the raw hash `merge!`d with `originality_data`
         if let Some(Value::Object(td)) = inner.get_mut("turnitin_data") {
-            merge_legacy_originality_data(td, sub, a, anon_students_asg);
+            td.extend(current_originality_data(sub, a, anon_students_asg));
         }
         let wc = word_count_with_attachments(wc, &vatts);
         inner.insert("versioned_attachments".into(), Value::Array(vatts));
@@ -1527,9 +1541,12 @@ fn build_submission_history(
                 user_groups,
                 collected_att_ids,
             );
-            if let Some(Value::Object(td)) = inner.get_mut("turnitin_data") {
-                merge_legacy_originality_data(td, &vsub, a, anon_students_asg);
-            }
+            // `submission_history` sets each version model's `turnitin_data` to the
+            // current `originality_data`.
+            inner.insert(
+                "turnitin_data".into(),
+                Value::Object(current_originality_data(sub, a, anon_students_asg)),
+            );
             let wc = word_count_with_attachments(wc, &vatts);
             inner.insert("versioned_attachments".into(), Value::Array(vatts));
             inner.insert("late".into(), json!(late));
@@ -1547,42 +1564,49 @@ fn build_submission_history(
         .collect()
 }
 
-fn merge_legacy_originality_data(
-    td: &mut Map<String, Value>,
+/// `Submission#originality_data` for a submission without originality reports or vericite:
+/// `turnitin_data.except(:webhook_info, :provider, :last_processed_attempt)` with
+/// `view_report_url` added to each hash entry that lacks one.
+fn current_originality_data(
     sub: &db::SgSubmission,
     a: &db::SgAssignment,
     anon_students_asg: bool,
-) {
-    if a.vericite_enabled.unwrap_or(false) {
-        return;
-    }
-    let sub_ident = if anon_students_asg {
-        sub.anonymous_id.clone().unwrap_or_default()
-    } else {
-        sub.user_id.to_string()
-    };
-    let prefix = if anon_students_asg {
-        "anonymous_submissions"
-    } else {
-        "submissions"
-    };
-    let attempt_str = sub.attempt.map(|n| n.to_string()).unwrap_or_default();
-    let keys: Vec<String> = td
-        .keys()
-        .filter(|k| !matches!(k.as_str(), "webhook_info" | "provider" | "last_processed_attempt"))
-        .cloned()
-        .collect();
-    for asset_key in keys {
-        if let Some(Value::Object(entry)) = td.get_mut(&asset_key) {
-            if !entry.contains_key("view_report_url") {
-                let url = format!(
-                    "/courses/{}/assignments/{}/{}/{}/turnitin/{}?attempt={}",
-                    a.context_id, a.id, prefix, sub_ident, asset_key, attempt_str
-                );
-                entry.insert("view_report_url".into(), Value::String(url));
-            }
+) -> Map<String, Value> {
+    use canvas_db::serializer_assignment_rows::SimpleVal;
+    fn to_json(v: SimpleVal) -> Value {
+        match v {
+            SimpleVal::Null => Value::Null,
+            SimpleVal::Bool(b) => Value::Bool(b),
+            SimpleVal::Int(n) => n.into(),
+            SimpleVal::Float(f) => json_f64(f),
+            SimpleVal::Str(s) => Value::String(s),
+            SimpleVal::Array(xs) => Value::Array(xs.into_iter().map(to_json).collect()),
+            SimpleVal::Map(kv) => Value::Object(kv.into_iter().map(|(k, v)| (k, to_json(v))).collect()),
         }
     }
+    let td = canvas_db::submissions_rows::parse_legacy_turnitin_data(sub.turnitin_data.as_deref())
+        .unwrap_or_default();
+    let (prefix, ident) = if anon_students_asg {
+        ("anonymous_submissions", sub.anonymous_id.clone().unwrap_or_default())
+    } else {
+        ("submissions", sub.user_id.to_string())
+    };
+    let attempt = sub.attempt.map(|n| n.to_string()).unwrap_or_default();
+    let mut out = Map::new();
+    for (key, val, needs_url) in td.entries {
+        let mut v = to_json(val);
+        if let (true, Value::Object(m)) = (needs_url, &mut v) {
+            m.insert(
+                "view_report_url".into(),
+                Value::String(format!(
+                    "/courses/{}/assignments/{}/{prefix}/{ident}/turnitin/{key}?attempt={attempt}",
+                    a.context_id, a.id
+                )),
+            );
+        }
+        out.insert(key, v);
+    }
+    out
 }
 
 pub(crate) fn parse_version_time(v: &Value) -> Option<NaiveDateTime> {
