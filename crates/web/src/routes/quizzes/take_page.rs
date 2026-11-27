@@ -14,6 +14,9 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use axum::extract::{Path, Request, State};
+use axum::http::header;
+use crate::routes::auth::session_cookie::SessionHash;
+use super::common::{session_access_code, store_session_access_code};
 use axum::response::{IntoResponse, Response};
 use canvas_core::yaml;
 use canvas_db::feature_flags::ContextRef;
@@ -72,8 +75,9 @@ pub async fn quizzes_take_get(
     Path((course, id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
+    let headers = req.headers().clone();
     page::serve(app, req, move |req| {
-        quizzes_take_get_inner(req, course, id, None)
+        quizzes_take_get_inner(req, headers, course, id, None)
     })
     .await
 }
@@ -83,8 +87,9 @@ pub async fn quizzes_take_question_get(
     Path((course, id, question_id)): Path<(String, String, String)>,
     req: Request,
 ) -> Response {
+    let headers = req.headers().clone();
     page::serve(app, req, move |req| {
-        quizzes_take_get_inner(req, course, id, Some(question_id))
+        quizzes_take_get_inner(req, headers, course, id, Some(question_id))
     })
     .await
 }
@@ -95,8 +100,27 @@ pub async fn quizzes_take_post(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
-    api::serve_json(app, req, move |call| {
-        quizzes_take_post_action(call, course, id, lang)
+    let headers = req.headers().clone();
+    let app2 = app.clone();
+    api::serve_json(app, req, move |call| async move {
+        let given = call.params.get("access_code").map(str::to_string);
+        let key = app2.cookie_key.as_ref();
+        let now = call.ctx.clock.now().timestamp();
+        let mut sess = key.map(|k| SessionHash::from_headers(k, &headers, now));
+        let session_code = sess.as_ref().and_then(|s| {
+            parse_id(&id).ok().flatten().and_then(|qid| session_access_code(s, qid))
+        });
+        let mut resp =
+            quizzes_take_post_action(call, course, id.clone(), lang, given.clone().or(session_code))
+                .await?;
+        // `QuizEligibility#store_session_access_code`
+        if let (Some(code), Some(sess), Some(k), Some(qid)) =
+            (given, sess.as_mut(), key, parse_id(&id).ok().flatten())
+        {
+            store_session_access_code(sess, qid, &code);
+            resp.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(k, now));
+        }
+        Ok(resp)
     })
     .await
 }
@@ -343,6 +367,7 @@ async fn quizzes_take_post_action(
     raw_course_id: String,
     raw_quiz_id: String,
     lang: Option<String>,
+    access_code: Option<String>,
 ) -> Outcome {
     if let Some(resp) = require_user(&call)? {
         return Ok(resp);
@@ -373,10 +398,14 @@ async fn quizzes_take_post_action(
         return Err(Fallback("quizzes#take POST quiz not available"));
     }
     if quiz.require_lockdown_browser
-        || quiz.access_code.as_deref().is_some_and(|s| !s.trim().is_empty())
         || quiz.ip_filter.as_deref().is_some_and(|s| !s.trim().is_empty())
     {
         return Err(Fallback("quizzes#take POST restricted quiz"));
+    }
+    if let Some(code) = quiz.access_code.as_deref().filter(|s| !s.is_empty()) {
+        if access_code.as_deref() != Some(code) {
+            return Err(Fallback("quizzes#take POST access code form"));
+        }
     }
 
     let me = call.ctx.login.as_ref().map(|l| l.user.id).unwrap();
@@ -513,6 +542,7 @@ async fn quizzes_take_post_action(
 
 async fn quizzes_take_get_inner(
     req: Req,
+    headers: axum::http::HeaderMap,
     raw_course: String,
     raw_quiz: String,
     raw_question_id: Option<String>,
@@ -555,10 +585,17 @@ async fn quizzes_take_get_inner(
         return Err(Fallback("quizzes#take quiz not available"));
     }
     if quiz.require_lockdown_browser
-        || quiz.access_code.as_deref().is_some_and(|s| !s.trim().is_empty())
         || quiz.ip_filter.as_deref().is_some_and(|s| !s.trim().is_empty())
     {
         return Err(Fallback("quizzes#take restricted quiz"));
+    }
+    if let Some(code) = quiz.access_code.as_deref().filter(|s| !s.is_empty()) {
+        let sess = req.ctx.app.cookie_key.as_ref().map(|k| {
+            SessionHash::from_headers(k, &headers, req.ctx.clock.now().timestamp())
+        });
+        if sess.as_ref().and_then(|s| session_access_code(s, quiz.id)).as_deref() != Some(code) {
+            return Err(Fallback("quizzes#take access code form"));
+        }
     }
     if qdb::course_has_master_course(pool, course_id).await? {
         return Err(Fallback("quizzes#take master course"));
