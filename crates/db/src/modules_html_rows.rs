@@ -457,8 +457,10 @@ pub async fn assignment_ids_with_external_tool_tag(
 pub struct SubAssignmentRow {
     pub id: i64,
     pub parent_assignment_id: i64,
+    pub kind: Option<String>,
     pub sub_assignment_tag: Option<String>,
     pub due_at: Option<NaiveDateTime>,
+    pub only_visible_to_overrides: bool,
     pub workflow_state: String,
 }
 
@@ -470,7 +472,9 @@ pub async fn sub_assignments_for_parents(
         return Ok(vec![]);
     }
     sqlx::query_as(
-        "SELECT id, parent_assignment_id, sub_assignment_tag, due_at, workflow_state
+        "SELECT id, parent_assignment_id, \"type\" AS kind, sub_assignment_tag, due_at,
+                COALESCE(only_visible_to_overrides, false) AS only_visible_to_overrides,
+                workflow_state
          FROM public.assignments
          WHERE parent_assignment_id = ANY($1)
            AND workflow_state <> 'deleted'

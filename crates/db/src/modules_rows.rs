@@ -3565,6 +3565,41 @@ pub async fn sub_assignments_for_parents(
 }
 
 #[derive(Clone, Debug, FromRow)]
+pub struct PeerReviewSubMeta {
+    pub id: i64,
+    pub parent_assignment_id: i64,
+    pub points_possible: Option<f64>,
+    pub peer_review_count: Option<i32>,
+    pub submission_types: Option<String>,
+    pub due_at: Option<NaiveDateTime>,
+    pub unlock_at: Option<NaiveDateTime>,
+    pub lock_at: Option<NaiveDateTime>,
+    pub only_visible_to_overrides: bool,
+}
+
+pub async fn peer_review_sub_assignments_for_parents(
+    pool: &PgPool,
+    parent_ids: &[i64],
+) -> Result<Vec<PeerReviewSubMeta>, sqlx::Error> {
+    if parent_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, parent_assignment_id, points_possible, peer_review_count, \
+                submission_types, due_at, unlock_at, lock_at, \
+                COALESCE(only_visible_to_overrides, false) AS only_visible_to_overrides \
+         FROM public.assignments \
+         WHERE parent_assignment_id = ANY($1) \
+           AND \"type\" = 'PeerReviewSubAssignment' \
+           AND workflow_state <> 'deleted' \
+         ORDER BY id",
+    )
+    .bind(parent_ids)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
 pub struct OverrideDetailRow {
     pub id: i64,
     pub assignment_id: Option<i64>,
@@ -3576,6 +3611,9 @@ pub struct OverrideDetailRow {
     pub due_at: Option<NaiveDateTime>,
     pub unlock_at: Option<NaiveDateTime>,
     pub lock_at: Option<NaiveDateTime>,
+    pub due_at_overridden: bool,
+    pub unlock_at_overridden: bool,
+    pub lock_at_overridden: bool,
     pub unassign_item: bool,
 }
 
@@ -3590,7 +3628,11 @@ pub async fn active_overrides_for_tag_info(
     }
     sqlx::query_as(
         "SELECT id, assignment_id, quiz_id, context_module_id, set_type, set_id, \
-                title, due_at, unlock_at, lock_at, COALESCE(unassign_item, false) AS unassign_item \
+                title, due_at, unlock_at, lock_at, \
+                COALESCE(due_at_overridden, false) AS due_at_overridden, \
+                COALESCE(unlock_at_overridden, false) AS unlock_at_overridden, \
+                COALESCE(lock_at_overridden, false) AS lock_at_overridden, \
+                COALESCE(unassign_item, false) AS unassign_item \
          FROM public.assignment_overrides \
          WHERE workflow_state = 'active' \
            AND (assignment_id = ANY($1) OR quiz_id = ANY($2) OR context_module_id = ANY($3)) \

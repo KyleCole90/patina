@@ -83,6 +83,7 @@ pub(super) struct FragmentData {
     pub asg_ids_with_ext_tool: HashSet<i64>,
     pub sub_assignments_by_parent: HashMap<i64, Vec<mhdb::SubAssignmentRow>>,
     pub student_sub_states: HashMap<i64, (String, Option<String>)>,
+    pub student_cp_due_ats: HashMap<i64, Option<NaiveDateTime>>,
     pub items_restrictions: HashMap<i64, bool>,
     pub not_deleted_mod_names: HashMap<i64, String>,
     pub active_mod_names: HashMap<i64, String>,
@@ -259,19 +260,13 @@ pub(super) async fn load_fragment_data(
     }
     let parent_asg_ids = uniq_i64(parent_asg_ids);
     let sub_rows = mhdb::sub_assignments_for_parents(pool, &parent_asg_ids).await?;
-    // Teacher peer review info doesn't render like Rails yet. A
-    // PeerReviewSubAssignment is the sub-assignment without a tag.
-    // (context_modules_teacher_spec "peer review info display").
-    if peer_review_alloc_enabled
-        && sub_rows
-            .iter()
-            .any(|s| s.sub_assignment_tag.is_none())
-    {
-        return Err(Fallback("modules peer review sub_assignment info"));
-    }
     let mut sub_asg_ids_with_subs = HashSet::new();
     if can_view && !sub_rows.is_empty() {
-        let sub_ids: Vec<i64> = sub_rows.iter().map(|s| s.id).collect();
+        let sub_ids: Vec<i64> = sub_rows
+            .iter()
+            .filter(|s| s.kind.as_deref() != Some("PeerReviewSubAssignment"))
+            .map(|s| s.id)
+            .collect();
         sub_asg_ids_with_subs = mdb::assignment_ids_with_submissions(pool, &sub_ids).await?;
     }
     let mut asg_ids_with_subs = asg_ids_with_subs;
@@ -281,10 +276,11 @@ pub(super) async fn load_fragment_data(
         }
     }
 
-    // If student + discussion checkpoints enabled, load checkpoint submissions & check overrides
+    // If student + discussion checkpoints enabled, load checkpoint submissions & resolve overrides
     let mut student_sub_states: HashMap<i64, (String, Option<String>)> = HashMap::new();
+    let mut student_cp_due_ats: HashMap<i64, Option<NaiveDateTime>> = HashMap::new();
     if is_student && discussion_checkpoints_enabled && !sub_rows.is_empty() {
-        let cp_ids: Vec<i64> = sub_rows
+        let cp_rows: Vec<&mhdb::SubAssignmentRow> = sub_rows
             .iter()
             .filter(|s| {
                 matches!(
@@ -292,14 +288,29 @@ pub(super) async fn load_fragment_data(
                     Some("reply_to_topic" | "reply_to_entry")
                 )
             })
-            .map(|s| s.id)
             .collect();
+        let cp_ids: Vec<i64> = cp_rows.iter().map(|s| s.id).collect();
         if !cp_ids.is_empty() {
-            let ov_ids = mhdb::assignment_ids_with_active_overrides(pool, &cp_ids).await?;
-            if !ov_ids.is_empty() {
-                return Err(Fallback("module_item student checkpoint due_at override"));
-            }
             if let Some(uid) = me {
+                let ov_ids = mhdb::assignment_ids_with_active_overrides(pool, &cp_ids).await?;
+                if !ov_ids.is_empty() {
+                    let deprioritize_nonactive = perm
+                        .ask(|p| {
+                            p.feature_enabled(
+                                p.site_admin(),
+                                "deprioritize_section_overrides_for_nonactive_enrollments",
+                            )
+                        })
+                        .await?;
+                    student_cp_due_ats = super::assignment_info::overridden_due_ats_for_student(
+                        pool,
+                        course.id,
+                        uid,
+                        deprioritize_nonactive,
+                        &cp_rows,
+                    )
+                    .await?;
+                }
                 for (aid, ws, st) in
                     mhdb::student_submissions_for_assignments(pool, uid, &cp_ids).await?
                 {
@@ -386,6 +397,7 @@ pub(super) async fn load_fragment_data(
         asg_ids_with_ext_tool,
         sub_assignments_by_parent,
         student_sub_states,
+        student_cp_due_ats,
         items_restrictions,
         not_deleted_mod_names,
         active_mod_names,
@@ -1459,7 +1471,7 @@ pub(super) fn render_module_item_next(
         }
         let cid = t.content_id?;
         data.sub_assignments_by_parent.get(&cid)?.iter().find(|s| {
-            s.sub_assignment_tag.as_deref() == Some("peer_review")
+            s.kind.as_deref() == Some("PeerReviewSubAssignment")
         })
     });
     let show_peer_review_info = !fc.is_student
@@ -1692,7 +1704,16 @@ pub(super) fn render_module_item_next(
             let has_cp_str = match item {
                 Some(_) => match asg {
                     Some(a) => {
-                        if a.has_sub_assignments {
+                        let is_cp_parent = a.has_sub_assignments
+                            && data.sub_assignments_by_parent.get(&a.id).is_some_and(|subs| {
+                                subs.iter().any(|s| {
+                                    matches!(
+                                        s.sub_assignment_tag.as_deref(),
+                                        Some("reply_to_topic" | "reply_to_entry")
+                                    )
+                                })
+                            });
+                        if is_cp_parent {
                             "true"
                         } else {
                             "false"
@@ -1839,7 +1860,12 @@ pub(super) fn render_module_item_next(
                      <div class=\"module-item-title\" style=\"display: block; margin-left: 10px;\">\
                      <span class=\"item_name\"><span class=\"ig-title\">{cp_label}</span></span></div>"
                 );
-                if let Some(due_at) = cp.due_at {
+                let eff_due_at = data
+                    .student_cp_due_ats
+                    .get(&cp.id)
+                    .copied()
+                    .unwrap_or(cp.due_at);
+                if let Some(due_at) = eff_due_at {
                     let _ = write!(
                         out,
                         "<div class=\"ig-details\" style=\"display: block; margin-left: 10px;\">\
