@@ -168,20 +168,27 @@ fn is_safe_question_html(s: &str) -> bool {
     if s.is_empty() {
         return true;
     }
-    // Reject anything that `translate_links` or RCE attachment association would touch
-    if s.contains("/courses/")
-        || s.contains("/users/")
-        || s.contains("/media_attachments_iframe/")
-        || s.contains("/files/")
-        || s.contains("$CANVAS_")
-        || s.contains("instructure_file_link")
-        || s.contains('&')
-    {
+    if needs_rails_link_processing(s) || s.contains('&') {
         return false;
     }
     if !s.contains('<') && !s.contains('>') {
         return true;
     }
+    is_plain_paragraphs(s)
+}
+
+/// Text Rails' `process_incoming_html_content` would rewrite (file links,
+/// context paths, `$CANVAS_` tokens). clean_canvas alone can't match it.
+fn needs_rails_link_processing(s: &str) -> bool {
+    s.contains("/courses/")
+        || s.contains("/users/")
+        || s.contains("/media_attachments_iframe/")
+        || s.contains("/files/")
+        || s.contains("$CANVAS_")
+        || s.contains("instructure_file_link")
+}
+
+fn is_plain_paragraphs(s: &str) -> bool {
     // Allow strictly plain text wrapped in bare `<p>...</p>` tags (the common TinyMCE output).
     let mut rest = s;
     let mut in_p = false;
@@ -385,6 +392,9 @@ fn fetch_sanitized_enforced(
     let s = fetch_str_enforced(map, keys, default, max_len)?;
     if is_safe_question_html(&s) {
         return Ok(s);
+    }
+    if needs_rails_link_processing(&s) {
+        return Err(Fallback("quiz_questions html link processing"));
     }
     canvas_a11y::sanitize::clean_canvas(&s)
         .map_err(|_| Fallback("quiz_questions html sanitization"))
@@ -725,6 +735,8 @@ fn build_question_data(
                 if !raw_html.trim().is_empty() {
                     let clean_html = if is_safe_question_html(&raw_html) {
                         raw_html
+                    } else if needs_rails_link_processing(&raw_html) {
+                        return Err(Fallback("quiz_questions html link processing"));
                     } else {
                         canvas_a11y::sanitize::clean_canvas(&raw_html)
                             .map_err(|_| Fallback("quiz_questions multiple_answers html sanitize"))?
