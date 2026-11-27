@@ -1,0 +1,3 @@
+{
+ "ImportOutcomes": "mutation ImportOutcomes($input: ImportOutcomesInput!) {\n  importOutcomes(input: $input) {\n    errors {\n      attribute\n      message\n      __typename\n    }\n    progress {\n      _id\n      state\n      __typename\n    }\n    __typename\n  }\n}"
+}

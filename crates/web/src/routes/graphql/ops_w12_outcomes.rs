@@ -14,6 +14,9 @@ use canvas_db::outcomes_rubrics_rows::{self as ordb, LearningOutcomeGroupRow, Le
 use canvas_db::outcomes_rubrics_writes::{self as writes, NewOutcome, UpdateOutcome};
 use canvas_policy::ids::UserId;
 use canvas_policy::outcomes_rubrics_facts::OutcomesRubricsScope;
+use canvas_jobs::progress as jprogress;
+use canvas_jobs::queue::Strand;
+use canvas_jobs::ruby::{self, RubyValue};
 use chrono::NaiveDateTime;
 use serde_json::{Map, Value, json};
 
@@ -163,6 +166,24 @@ mutation SetOutcomeFriendlyDescription($input: SetFriendlyDescriptionInput!) {
 }
 "#;
 
+const DOC_IMPORT_OUTCOMES: &str = r#"
+mutation ImportOutcomes($input: ImportOutcomesInput!) {
+  importOutcomes(input: $input) {
+    errors {
+      attribute
+      message
+      __typename
+    }
+    progress {
+      _id
+      state
+      __typename
+    }
+    __typename
+  }
+}
+"#;
+
 const CALCULATION_METHODS: &[&str] = &[
     "decaying_average",
     "weighted_average",
@@ -180,6 +201,7 @@ struct Hashes {
     move_links: String,
     delete_links: String,
     friendly: String,
+    import: String,
 }
 
 fn hashes() -> &'static Hashes {
@@ -191,6 +213,7 @@ fn hashes() -> &'static Hashes {
         move_links: doc_hash(DOC_MOVE_LINKS),
         delete_links: doc_hash(DOC_DELETE_LINKS),
         friendly: doc_hash(DOC_SET_FRIENDLY),
+        import: doc_hash(DOC_IMPORT_OUTCOMES),
     })
 }
 
@@ -204,6 +227,7 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
         "MoveOutcomeLinks" if dh == h.move_links => Some(move_links(req).await),
         "DeleteOutcomeLinks" if dh == h.delete_links => Some(delete_links(req).await),
         "SetOutcomeFriendlyDescription" if dh == h.friendly => Some(set_friendly(req).await),
+        "ImportOutcomes" if dh == h.import => Some(import_outcomes(req).await),
         _ => None,
     }
 }
@@ -1019,4 +1043,107 @@ async fn set_friendly(req: &GqlRequest) -> Outcome {
     );
     body.insert("errors".into(), Value::Null);
     payload(req, "setFriendlyDescription", "SetFriendlyDescriptionPayload", body)
+}
+
+// ---- ImportOutcomes ----
+
+fn context_arg(input: &Map<String, Value>, ty: &str, id: &str) -> Result<Option<(String, i64)>, Fallback> {
+    let t = match input.get(ty) {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s.is_empty() => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => return Err(Fallback("graphql: ImportOutcomes context type")),
+    };
+    let i = match input.get(id) {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s.is_empty() => None,
+        Some(Value::String(s)) => Some(s.parse::<i64>().map_err(|_| Fallback("graphql: ImportOutcomes context id"))?),
+        Some(Value::Number(n)) => n.as_i64(),
+        Some(_) => return Err(Fallback("graphql: ImportOutcomes context id")),
+    };
+    match (t, i) {
+        (None, None) => Ok(None),
+        (Some(t), Some(i)) if t == "Account" || t == "Course" => Ok(Some((t, i))),
+        _ => Err(Fallback("graphql: ImportOutcomes context validation")),
+    }
+}
+
+/// `Mutations::ImportOutcomes` for the `outcomeId` + target context path:
+/// a `Progress` and its `Progress::Work` job, which Rails' job worker runs.
+async fn import_outcomes(req: &GqlRequest) -> Outcome {
+    let input = input(req)?;
+    let pool = req.call.ctx.app.db.default_pool();
+    let now = req.call.ctx.clock.now_naive();
+    for k in ["groupId", "targetGroupId"] {
+        if !matches!(input.get(k), None | Some(Value::Null)) {
+            return Err(Fallback("graphql: ImportOutcomes group import"));
+        }
+    }
+    let source = context_arg(input, "sourceContextType", "sourceContextId")?;
+    if let Some((t, i)) = &source {
+        load_ctx(req, Some(t), Some(*i)).await?;
+    }
+    let (tt, ti) = context_arg(input, "targetContextType", "targetContextId")?
+        .ok_or(Fallback("graphql: ImportOutcomes missing target"))?;
+    let ctx = load_ctx(req, Some(&tt), Some(ti)).await?;
+    require_manage(req, &ctx).await?;
+    let outcome_id = match input.get("outcomeId") {
+        Some(Value::String(s)) if !s.is_empty() => parse_relay_or_legacy_id(s, "LearningOutcome")
+            .map_err(|_| Fallback("graphql: ImportOutcomes bad id"))?,
+        _ => return Err(Fallback("graphql: ImportOutcomes missing outcomeId")),
+    };
+    let assoc = match &ctx {
+        ContextObj::Account(a) => ordb::account_chain_ids(pool, a.id).await,
+        ContextObj::Course(c) => ordb::course_associated_account_ids(pool, c.id).await,
+        ContextObj::Global => Ok(vec![]),
+    }
+    .map_err(db_err)?;
+    if ordb::available_outcome_for_context(pool, outcome_id, ctx.context_pair(), &assoc)
+        .await
+        .map_err(db_err)?
+        .is_none()
+    {
+        return Err(Fallback("graphql: ImportOutcomes outcome not available"));
+    }
+    let target_group = ordb::find_root_outcome_group(pool, ctx.context_pair())
+        .await
+        .map_err(db_err)?
+        .ok_or(Fallback("graphql: ImportOutcomes root group creation"))?;
+
+    let shard = canvas_db::default_shard_id(pool).await.map_err(db_err)?;
+    let root_gid = shard * 10_000_000_000_000 + req.call.ctx.domain_root_account.id;
+    let mut conn = pool.acquire().await.map_err(db_err)?;
+    let progress = jprogress::create(&mut conn, "import_outcomes", &tt, ti, Some(req.user_id), now)
+        .await
+        .map_err(db_err)?;
+    let ar = |class: &str, id: i64| RubyValue::ActiveRecord { class: class.into(), id };
+    let args = vec![
+        source.as_ref().map_or(RubyValue::Nil, |(t, i)| ar(t, *i)),
+        RubyValue::Nil,
+        RubyValue::Str(outcome_id.to_string()),
+        ar("LearningOutcomeGroup", target_group.id),
+    ];
+    let mut opts = ruby::progress_job_options(ruby::shard_id_from_default(shard));
+    opts.strand = Strand::One(format!("import_outcomes_{}_{}_{}", tt.to_ascii_lowercase(), ti, root_gid));
+    ruby::progress_process_job(
+        &mut conn,
+        &progress,
+        ruby::Target::Class("Mutations::ImportOutcomes".into()),
+        "execute",
+        args,
+        vec![],
+        opts,
+        false,
+        now,
+    )
+    .await
+    .map_err(|_| Fallback("graphql: ImportOutcomes enqueue"))?;
+
+    let mut body = Map::new();
+    body.insert("errors".into(), Value::Null);
+    body.insert(
+        "progress".into(),
+        json!({"_id": progress.id.to_string(), "state": "queued", "__typename": "Progress"}),
+    );
+    payload(req, "importOutcomes", "ImportOutcomesPayload", body)
 }
