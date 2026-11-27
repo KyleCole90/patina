@@ -190,13 +190,6 @@ pub async fn set_course_timetable_events(
     .await
 }
 
-pub async fn public_feed(State(app): State<AppState>, req: Request) -> Response {
-    api::serve(app, req, |_| async {
-        Err(Fallback("public calendar iCal/Atom feed"))
-    })
-    .await
-}
-
 // ============================================================================
 // Shared event/AG data preloader
 // ============================================================================
@@ -703,6 +696,167 @@ async fn user_index_action(call: Call, raw_user_id: String, lang: Option<String>
         .await
 }
 
+/// `get_all_pertinent_contexts(include_groups:, include_accounts:, only_contexts: codes,
+/// include_contexts: codes)` for `uid`, whose enabled account calendars are `viewer_id`'s.
+/// Returns the contexts in Rails' order and whether a public course was let in.
+pub(crate) async fn user_pertinent_contexts(
+    call: &Call,
+    uid: i64,
+    viewer_id: Option<i64>,
+    codes: &[String],
+    observed_course_ids: Option<&[i64]>,
+) -> Result<(Vec<ContextRef>, bool), Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let mut allowed_contexts: Vec<ContextRef> = Vec::new();
+    let mut public_to_auth = false;
+    allowed_contexts.push(ContextRef::User(uid));
+
+    // Parse requested context codes by type for `only_contexts`
+    let mut only_courses: Vec<i64> = Vec::new();
+    let mut only_groups: Vec<i64> = Vec::new();
+    let mut parsed_req: Vec<ContextRef> = Vec::new();
+    for c in codes {
+        if let Some(cr) = ContextRef::parse(c)? {
+            parsed_req.push(cr);
+            match cr {
+                ContextRef::Course(id) => only_courses.push(id),
+                ContextRef::Group(id) => only_groups.push(id),
+                _ => {}
+            }
+        }
+    }
+
+    // Pertinent courses
+    let courses = if !codes.is_empty() {
+        if only_courses.is_empty() {
+            vec![]
+        } else {
+            cdb::user_pertinent_courses(pool, uid, Some(&only_courses), observed_course_ids)
+                .await?
+        }
+    } else {
+        cdb::user_pertinent_courses(pool, uid, None, observed_course_ids).await?
+    };
+    for c in &courses {
+        allowed_contexts.push(ContextRef::Course(c.id));
+    }
+
+    // Pertinent groups (filtered by visible_groups_for_user)
+    let groups = if !codes.is_empty() {
+        if only_groups.is_empty() {
+            vec![]
+        } else {
+            cdb::user_current_groups(pool, uid, Some(&only_groups), observed_course_ids).await?
+        }
+    } else {
+        cdb::user_current_groups(pool, uid, None, observed_course_ids).await?
+    };
+    if !groups.is_empty() {
+        let currentish = cdb::user_currentish_enrollments(pool, uid).await?;
+        for g in &groups {
+            if g.context_type != "Course"
+                || currentish.iter().any(|e| {
+                    e.course_id == g.context_id
+                        && !matches!(e.workflow_state.as_str(), "inactive" | "completed")
+                        && (e.course_workflow_state == "available"
+                            || matches!(
+                                e.kind.as_str(),
+                                "TeacherEnrollment" | "TaEnrollment" | "DesignerEnrollment"
+                            ))
+                })
+            {
+                allowed_contexts.push(ContextRef::Group(g.id));
+            }
+        }
+    }
+
+    // Enabled account calendars for current_user
+    if let Some(vid) = viewer_id {
+        if let Some(vrow) = cdb::users_by_ids(pool, &[vid]).await?.pop() {
+            let all_ac = cdb::user_all_account_calendars(pool, vid).await?;
+            if !all_ac.is_empty() {
+                let enabled_ids: HashSet<i64> = get_enabled_account_calendar_ids(pool, &vrow)
+                    .await?
+                    .into_iter()
+                    .collect();
+                for a in &all_ac {
+                    if enabled_ids.contains(&a.id)
+                        || a.account_calendar_subscription_type == "auto"
+                    {
+                        allowed_contexts.push(ContextRef::Account(a.id));
+                    }
+                }
+            }
+        }
+    }
+
+    // `include_contexts`: any requested context not yet in allowed_contexts where current_user grants :read
+    let mut missing_check: Vec<ContextRef> = Vec::new();
+    for &cr in &parsed_req {
+        if !allowed_contexts.contains(&cr) && !matches!(cr, ContextRef::AppointmentGroup(_)) {
+            missing_check.push(cr);
+        }
+    }
+    if !missing_check.is_empty() {
+        let mut scope = GroupScope {
+            users: viewer_id.map(UserId).into_iter().collect(),
+            ..GroupScope::default()
+        };
+        let mut check_course_ids = Vec::new();
+        let mut check_account_ids = Vec::new();
+        for &cr in &missing_check {
+            match cr {
+                ContextRef::Course(id) => {
+                    scope.courses.push(CourseId(id));
+                    check_course_ids.push(id);
+                }
+                ContextRef::Account(id) => {
+                    scope.accounts.push(AccountId(id));
+                    check_account_ids.push(id);
+                }
+                ContextRef::User(id) => scope.users.push(UserId(id)),
+                ContextRef::Group(id) => scope.groups.push(id),
+                ContextRef::CourseSection(id) => scope.course_sections.push(id),
+                ContextRef::AppointmentGroup(_) => {}
+            }
+        }
+        let mut perm = CalPerm::load(call, &scope).await?;
+        let read_ok: HashSet<ContextRef> = perm
+            .ask(|p| {
+                missing_check
+                    .iter()
+                    .copied()
+                    .filter(|&cr| context_grants(p, cr, viewer_id.map(UserId), "read", None))
+                    .collect()
+            })
+            .await?;
+        for cr in &missing_check {
+            if read_ok.contains(cr) {
+                allowed_contexts.push(*cr);
+            }
+        }
+        // Also check public courses & visible associated accounts
+        if !check_course_ids.is_empty() {
+            for c in cdb::courses_by_ids(pool, &check_course_ids).await? {
+                let cr = ContextRef::Course(c.id);
+                if !allowed_contexts.contains(&cr) && course_is_public_for_calendar(&c, true) {
+                    public_to_auth = true;
+                    allowed_contexts.push(cr);
+                }
+            }
+        }
+        for aid in check_account_ids {
+            let cr = ContextRef::Account(aid);
+            if !allowed_contexts.contains(&cr)
+                && cdb::user_has_visible_associated_account(pool, uid, aid).await?
+            {
+                allowed_contexts.push(cr);
+            }
+        }
+    }
+    Ok((allowed_contexts, public_to_auth))
+}
+
 async fn render_events_for_user(
     call: &Call,
     target_user_id: Option<i64>,
@@ -816,151 +970,8 @@ async fn render_events_for_user(
     let mut public_to_auth = false;
 
     if let Some(uid) = target_user_id {
-        allowed_contexts.push(ContextRef::User(uid));
-
-        // Parse requested context codes by type for `only_contexts`
-        let mut only_courses: Vec<i64> = Vec::new();
-        let mut only_groups: Vec<i64> = Vec::new();
-        let mut parsed_req: Vec<ContextRef> = Vec::new();
-        for c in &codes {
-            if let Some(cr) = ContextRef::parse(c)? {
-                parsed_req.push(cr);
-                match cr {
-                    ContextRef::Course(id) => only_courses.push(id),
-                    ContextRef::Group(id) => only_groups.push(id),
-                    _ => {}
-                }
-            }
-        }
-
-        // Pertinent courses
-        let courses = if !codes.is_empty() {
-            if only_courses.is_empty() {
-                vec![]
-            } else {
-                cdb::user_pertinent_courses(pool, uid, Some(&only_courses), observed_course_ids)
-                    .await?
-            }
-        } else {
-            cdb::user_pertinent_courses(pool, uid, None, observed_course_ids).await?
-        };
-        for c in &courses {
-            allowed_contexts.push(ContextRef::Course(c.id));
-        }
-
-        // Pertinent groups (filtered by visible_groups_for_user)
-        let groups = if !codes.is_empty() {
-            if only_groups.is_empty() {
-                vec![]
-            } else {
-                cdb::user_current_groups(pool, uid, Some(&only_groups), observed_course_ids).await?
-            }
-        } else {
-            cdb::user_current_groups(pool, uid, None, observed_course_ids).await?
-        };
-        if !groups.is_empty() {
-            let currentish = cdb::user_currentish_enrollments(pool, uid).await?;
-            for g in &groups {
-                if g.context_type != "Course"
-                    || currentish.iter().any(|e| {
-                        e.course_id == g.context_id
-                            && !matches!(e.workflow_state.as_str(), "inactive" | "completed")
-                            && (e.course_workflow_state == "available"
-                                || matches!(
-                                    e.kind.as_str(),
-                                    "TeacherEnrollment" | "TaEnrollment" | "DesignerEnrollment"
-                                ))
-                    })
-                {
-                    allowed_contexts.push(ContextRef::Group(g.id));
-                }
-            }
-        }
-
-        // Enabled account calendars for current_user
-        if let Some(vid) = viewer_id {
-            if let Some(vrow) = cdb::users_by_ids(pool, &[vid]).await?.pop() {
-                let all_ac = cdb::user_all_account_calendars(pool, vid).await?;
-                if !all_ac.is_empty() {
-                    let enabled_ids: HashSet<i64> = get_enabled_account_calendar_ids(pool, &vrow)
-                        .await?
-                        .into_iter()
-                        .collect();
-                    for a in &all_ac {
-                        if enabled_ids.contains(&a.id)
-                            || a.account_calendar_subscription_type == "auto"
-                        {
-                            allowed_contexts.push(ContextRef::Account(a.id));
-                        }
-                    }
-                }
-            }
-        }
-
-        // `include_contexts`: any requested context not yet in allowed_contexts where current_user grants :read
-        let mut missing_check: Vec<ContextRef> = Vec::new();
-        for &cr in &parsed_req {
-            if !allowed_contexts.contains(&cr) && !matches!(cr, ContextRef::AppointmentGroup(_)) {
-                missing_check.push(cr);
-            }
-        }
-        if !missing_check.is_empty() {
-            let mut scope = GroupScope {
-                users: viewer_id.map(UserId).into_iter().collect(),
-                ..GroupScope::default()
-            };
-            let mut check_course_ids = Vec::new();
-            let mut check_account_ids = Vec::new();
-            for &cr in &missing_check {
-                match cr {
-                    ContextRef::Course(id) => {
-                        scope.courses.push(CourseId(id));
-                        check_course_ids.push(id);
-                    }
-                    ContextRef::Account(id) => {
-                        scope.accounts.push(AccountId(id));
-                        check_account_ids.push(id);
-                    }
-                    ContextRef::User(id) => scope.users.push(UserId(id)),
-                    ContextRef::Group(id) => scope.groups.push(id),
-                    ContextRef::CourseSection(id) => scope.course_sections.push(id),
-                    ContextRef::AppointmentGroup(_) => {}
-                }
-            }
-            let mut perm = CalPerm::load(call, &scope).await?;
-            let read_ok: HashSet<ContextRef> = perm
-                .ask(|p| {
-                    missing_check
-                        .iter()
-                        .copied()
-                        .filter(|&cr| context_grants(p, cr, viewer_id.map(UserId), "read", None))
-                        .collect()
-                })
-                .await?;
-            for cr in &missing_check {
-                if read_ok.contains(cr) {
-                    allowed_contexts.push(*cr);
-                }
-            }
-            // Also check public courses & visible associated accounts
-            if !check_course_ids.is_empty() {
-                for c in cdb::courses_by_ids(pool, &check_course_ids).await? {
-                    let cr = ContextRef::Course(c.id);
-                    if !allowed_contexts.contains(&cr) && course_is_public_for_calendar(&c, true) {
-                        public_to_auth = true;
-                        allowed_contexts.push(cr);
-                    }
-                }
-            }
-            for aid in check_account_ids {
-                let cr = ContextRef::Account(aid);
-                if !allowed_contexts.contains(&cr)
-                    && cdb::user_has_visible_associated_account(pool, uid, aid).await?
-                {
-                    allowed_contexts.push(cr);
-                }
-            }
-        }
+        (allowed_contexts, public_to_auth) =
+            user_pertinent_contexts(call, uid, viewer_id, &codes, observed_course_ids).await?;
     } else if !codes.is_empty() {
         // Anonymous request with explicit context_codes: only public courses allowed
         let mut cids = Vec::new();

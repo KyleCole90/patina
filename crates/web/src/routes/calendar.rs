@@ -10,6 +10,7 @@ mod account_calendars;
 mod appointment_groups;
 pub(crate) mod assignments_cal;
 pub(crate) mod events_api;
+mod feed;
 pub(crate) mod json;
 mod pages;
 mod rrule;
@@ -103,7 +104,7 @@ pub fn routes() -> Router<AppState> {
             "/api/v1/courses/{course_id}/calendar_events/timetable_events",
             ported(post(events_api::set_course_timetable_events)),
         )
-        .route("/feeds/calendars/{feed_code}", ported(get(events_api::public_feed)))
+        .route("/feeds/calendars/{feed_code}", ported(get(feed::public_feed)))
         // AppointmentGroupsController
         .route(
             "/api/v1/appointment_groups",
@@ -1404,6 +1405,25 @@ pub(crate) async fn rewrite_api_user_content(
     viewer: Option<i64>,
     is_public: bool,
 ) -> Result<String, Fallback> {
+    let origin = call.origin.clone();
+    rewrite_api_user_content_at(call, &origin, html, ctx_type, ctx_id, media_ctx, location, viewer, is_public)
+        .await
+}
+
+/// [`rewrite_api_user_content`] with absolute URLs on `origin` instead of the
+/// request's, as models do (`HostUrl`) when they render without a request.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn rewrite_api_user_content_at(
+    call: &Call,
+    origin: &str,
+    html: &str,
+    ctx_type: &str,
+    ctx_id: i64,
+    media_ctx: Option<(&str, i64)>,
+    location: Option<&str>,
+    viewer: Option<i64>,
+    is_public: bool,
+) -> Result<String, Fallback> {
     use canvas_a11y::user_content::{
         finish_api_user_content, finish_api_user_content_with_media,
         prepare_api_user_content_with_media,
@@ -1502,7 +1522,7 @@ pub(crate) async fn rewrite_api_user_content(
         let mut att_ids: Vec<i64> = Vec::new();
         for m in &file_matches {
             if let Some(h) = m.host.as_deref() {
-                if h != call.origin {
+                if h != origin {
                     return Err(Fallback("api_user_content external file host"));
                 }
             }
@@ -1665,12 +1685,12 @@ pub(crate) async fn rewrite_api_user_content(
             ctx_id,
             m_table,
             m_id,
-            &call.origin,
+            origin,
             &replacements,
         )
         .map_err(|_| Fallback("api_user_content HTML rewrite"))
     } else {
-        finish_api_user_content(&stage1, ctx_table, ctx_id, &call.origin, &replacements)
+        finish_api_user_content(&stage1, ctx_table, ctx_id, origin, &replacements)
             .map_err(|_| Fallback("api_user_content HTML rewrite"))
     }
 }

@@ -155,43 +155,24 @@ struct ExpandedAssignment {
     is_student_override: bool,
 }
 
-/// `CalendarEventsApiController#render_events_for_user` when `type` is `assignment` or `sub_assignment`.
+/// The stubs `assignment_scope(user)` selects for `selected_contexts`, with the
+/// courses they came from, or `None` when there are none.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn render_assignment_events_for_user(
+async fn visible_assignment_stubs(
     call: &Call,
+    flag_env: &Env<'_>,
     target_user_id: Option<i64>,
     selected_contexts: &[ContextRef],
     public_to_auth: bool,
     date_filter: DateFilter,
-    all_events: bool,
-    undated: bool,
-    start_date: Option<NaiveDateTime>,
-    end_date: Option<NaiveDateTime>,
     important_dates: bool,
     sub_assignment: bool,
-    tz: &CalTz,
-    errors: &Map<String, Value>,
-    base_url: &str,
-) -> Outcome {
+    submission_types: &[String],
+    exclude_submission_types: &[String],
+) -> Result<Option<(Vec<CalendarAssignmentStub>, Vec<CourseCalRow>)>, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let domain_root = call.ctx.domain_root_account.id;
     let now = call.ctx.clock.now_naive();
-
-    // Check `calendar_events_api_pagination_enhancements` feature flag (off by default).
-    let site_admin = canvas_db::accounts::special(pool, "site_admin")
-        .await?
-        .ok_or(Fallback("no site admin"))?
-        .id;
-    let flag_env = Env {
-        pool,
-        registry: &call.ctx.app.flags,
-        site_admin_id: Some(site_admin),
-        domain_root_account_id: Some(domain_root),
-        local: call.ctx.app.test_mode,
-    };
-    let pagination_enhancements =
-        account_flag(&flag_env, domain_root, "calendar_events_api_pagination_enhancements").await?;
-
     let course_ids: Vec<i64> = selected_contexts
         .iter()
         .filter_map(|c| match c {
@@ -201,17 +182,15 @@ pub(crate) async fn render_assignment_events_for_user(
         .collect();
 
     if course_ids.is_empty() {
-        return empty_paginated(call, base_url, errors);
+        return Ok(None);
     }
 
     let courses_vec = cdb::courses_by_ids(pool, &course_ids).await?;
-    let courses_map: HashMap<i64, CourseCalRow> =
-        courses_vec.iter().cloned().map(|c| (c.id, c)).collect();
 
     // Determine which courses have `discussion_checkpoints` enabled (`applies_to: Account`).
     let mut checkpoint_courses: Vec<i64> = Vec::new();
     for c in &courses_vec {
-        if account_flag(&flag_env, c.account_id, "discussion_checkpoints").await? {
+        if account_flag(flag_env, c.account_id, "discussion_checkpoints").await? {
             checkpoint_courses.push(c.id);
         }
     }
@@ -227,7 +206,7 @@ pub(crate) async fn render_assignment_events_for_user(
     };
 
     if active_course_ids.is_empty() {
-        return empty_paginated(call, base_url, errors);
+        return Ok(None);
     }
 
     // Partition courses by `view_unpublished_items` permission for `target_user_id`.
@@ -257,9 +236,6 @@ pub(crate) async fn render_assignment_events_for_user(
         })
         .await?;
 
-    let submission_types = param_strings(&call.params, "submission_types");
-    let exclude_submission_types = param_strings(&call.params, "exclude_submission_types");
-
     let mut stubs = cdb::list_calendar_assignments(
         pool,
         &CalendarAssignmentQuery {
@@ -267,8 +243,8 @@ pub(crate) async fn render_assignment_events_for_user(
             published_only_courses: &published_only,
             checkpoint_courses: &checkpoint_courses,
             sub_assignment,
-            submission_types: &submission_types,
-            exclude_submission_types: &exclude_submission_types,
+            submission_types,
+            exclude_submission_types,
             date_filter,
             important_dates,
         },
@@ -276,7 +252,7 @@ pub(crate) async fn render_assignment_events_for_user(
     .await?;
 
     if stubs.is_empty() {
-        return empty_paginated(call, base_url, errors);
+        return Ok(None);
     }
 
     // Differentiated assignments visibility filter (`assignment_context_scope` lines 1783-1807).
@@ -363,6 +339,68 @@ pub(crate) async fn render_assignment_events_for_user(
             }
         }
     }
+
+    Ok(Some((stubs, courses_vec)))
+}
+
+/// `CalendarEventsApiController#render_events_for_user` when `type` is `assignment` or `sub_assignment`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn render_assignment_events_for_user(
+    call: &Call,
+    target_user_id: Option<i64>,
+    selected_contexts: &[ContextRef],
+    public_to_auth: bool,
+    date_filter: DateFilter,
+    all_events: bool,
+    undated: bool,
+    start_date: Option<NaiveDateTime>,
+    end_date: Option<NaiveDateTime>,
+    important_dates: bool,
+    sub_assignment: bool,
+    tz: &CalTz,
+    errors: &Map<String, Value>,
+    base_url: &str,
+) -> Outcome {
+    let pool = call.ctx.app.db.default_pool();
+    let domain_root = call.ctx.domain_root_account.id;
+    let now = call.ctx.clock.now_naive();
+
+    // Check `calendar_events_api_pagination_enhancements` feature flag (off by default).
+    let site_admin = canvas_db::accounts::special(pool, "site_admin")
+        .await?
+        .ok_or(Fallback("no site admin"))?
+        .id;
+    let flag_env = Env {
+        pool,
+        registry: &call.ctx.app.flags,
+        site_admin_id: Some(site_admin),
+        domain_root_account_id: Some(domain_root),
+        local: call.ctx.app.test_mode,
+    };
+    let pagination_enhancements =
+        account_flag(&flag_env, domain_root, "calendar_events_api_pagination_enhancements").await?;
+
+    let submission_types = param_strings(&call.params, "submission_types");
+    let exclude_submission_types = param_strings(&call.params, "exclude_submission_types");
+
+    let Some((mut stubs, courses_vec)) = visible_assignment_stubs(
+        call,
+        &flag_env,
+        target_user_id,
+        selected_contexts,
+        public_to_auth,
+        date_filter,
+        important_dates,
+        sub_assignment,
+        &submission_types,
+        &exclude_submission_types,
+    )
+    .await?
+    else {
+        return empty_paginated(call, base_url, errors);
+    };
+    let courses_map: HashMap<i64, CourseCalRow> =
+        courses_vec.iter().cloned().map(|c| (c.id, c)).collect();
 
     // Standard mode: `Api.paginate(scope, self, route_url)` before `apply_assignment_overrides`.
     // Enhanced pagination mode: cap at 1000 before overrides, then `Api.jsonapi_paginate` after.
@@ -1438,4 +1476,160 @@ fn empty_paginated(call: &Call, base_url: &str, errors: &Map<String, Value>) -> 
         return Ok(api::with_link(res, &link));
     }
     Ok(api::with_link(call.json(Value::Array(vec![])), &link))
+}
+
+/// One assignment (or sub-assignment) a calendar feed lists, after
+/// `apply_assignment_overrides`.
+pub(crate) struct FeedAssignment {
+    pub row: adb::Assignment,
+    pub applied_overrides: Vec<adb::AssignmentOverride>,
+    /// `include_description?(user)`: the user can see the description.
+    pub include_description: bool,
+}
+
+/// `public_feed`'s `assignment_scope(user[, sub_assignment: true])` capped at 1000,
+/// then `apply_assignment_overrides`, for the feed's user.
+pub(crate) async fn feed_assignments(
+    call: &Call,
+    uid: i64,
+    selected_contexts: &[ContextRef],
+    start: NaiveDateTime,
+    end: NaiveDateTime,
+    sub_assignment: bool,
+    tz: &CalTz,
+) -> Result<Vec<FeedAssignment>, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let domain_root = call.ctx.domain_root_account.id;
+    let now = call.ctx.clock.now_naive();
+    let site_admin = canvas_db::accounts::special(pool, "site_admin")
+        .await?
+        .ok_or(Fallback("no site admin"))?
+        .id;
+    let flag_env = Env {
+        pool,
+        registry: &call.ctx.app.flags,
+        site_admin_id: Some(site_admin),
+        domain_root_account_id: Some(domain_root),
+        local: call.ctx.app.test_mode,
+    };
+    let Some((stubs, _)) = visible_assignment_stubs(
+        call,
+        &flag_env,
+        Some(uid),
+        selected_contexts,
+        false,
+        DateFilter::Between(start, end),
+        false,
+        sub_assignment,
+        &[],
+        &[],
+    )
+    .await?
+    else {
+        return Ok(vec![]);
+    };
+    if stubs.len() > 1000 {
+        return Err(Fallback("calendar feed over 1000 assignments"));
+    }
+
+    let course_ids: Vec<i64> = stubs
+        .iter()
+        .map(|s| s.context_id)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut student_courses: HashSet<i64> = HashSet::new();
+    let mut admin_courses: HashSet<i64> = HashSet::new();
+    let mut observer_courses: HashMap<i64, Vec<Option<i64>>> = HashMap::new();
+    let mut obs_student_ids: Vec<i64> = Vec::new();
+    for (cid, kind, assoc) in cdb::precache_user_course_enrollments(pool, uid, &course_ids).await? {
+        match kind.as_str() {
+            "ObserverEnrollment" => {
+                if let Some(sid) = assoc {
+                    if !obs_student_ids.contains(&sid) {
+                        obs_student_ids.push(sid);
+                    }
+                }
+                observer_courses.entry(cid).or_default().push(assoc);
+            }
+            "StudentEnrollment" | "StudentViewEnrollment" => {
+                student_courses.insert(cid);
+            }
+            _ => {
+                admin_courses.insert(cid);
+            }
+        }
+    }
+
+    let mut ids: BTreeSet<i64> = stubs.iter().map(|s| s.id).collect();
+    ids.extend(stubs.iter().filter_map(|s| s.parent_assignment_id));
+    let need = AssignmentNeed {
+        assignments: ids.into_iter().collect(),
+        users: obs_student_ids.clone(),
+        viewer: Some(uid),
+        ..AssignmentNeed::default()
+    };
+    let mut rows = AssignmentRows::load(pool, &need, domain_root, now).await?;
+    let (mut gscope, cw_scope) = rows.policy_scopes(Some(uid), domain_root);
+    for &sid in &obs_student_ids {
+        if !gscope.users.contains(&UserId(sid)) {
+            gscope.users.push(UserId(sid));
+        }
+    }
+    let mut cw_perm = CwCalPerm::load(call, &gscope, &cw_scope).await?;
+    let enc_key = encryption_key(call)?.to_string();
+    let jwt_key = jwt_encryption_key()?;
+
+    let expanded = cw_perm
+        .ask(|p| {
+            expand_page_assignments(
+                &stubs,
+                &rows,
+                p,
+                Some(uid),
+                &student_courses,
+                &admin_courses,
+                &observer_courses,
+                false,
+                false,
+                false,
+                Some(start),
+                Some(end),
+                tz,
+            )
+        })
+        .await??;
+
+    let mut out = Vec::with_capacity(expanded.len());
+    for item in expanded {
+        let orig = rows.assignments.insert(item.base_id, item.effective.clone());
+        let lock_info = cw_perm
+            .ask(|p| {
+                let v = View {
+                    p,
+                    rows: &rows.base,
+                    viewer: Some(uid),
+                    domain_root,
+                    origin: &call.origin,
+                };
+                let av = AssignmentView {
+                    view: &v,
+                    rows: &rows,
+                    encryption_key: &enc_key,
+                    jwt_key,
+                };
+                av.assignment_lock_info(&item.effective)
+            })
+            .await?
+            .map_err(|Unported(why)| Fallback(why))?;
+        if let Some(orig) = orig {
+            rows.assignments.insert(item.base_id, orig);
+        }
+        out.push(FeedAssignment {
+            row: item.effective,
+            applied_overrides: item.applied_overrides,
+            include_description: lock_info.as_ref().is_none_or(|li| li.can_view_description()),
+        });
+    }
+    Ok(out)
 }
