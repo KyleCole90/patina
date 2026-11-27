@@ -870,7 +870,8 @@ async fn assignment_groups_action(call: Call, raw: String, lang: Option<String>)
         include_peer_review: include_assignments && has_str(&includes, "peer_review"),
         ..AssignmentNeed::default()
     };
-    let rows = AssignmentRows::load(pool, &need, call.ctx.domain_root_account.id, now).await?;
+    let mut rows = AssignmentRows::load(pool, &need, call.ctx.domain_root_account.id, now).await?;
+    crate::user_content::prerender_assignments(&call, &mut rows, me).await;
 
     // `setup_master_course_restrictions` (needs read_as_admin) only when a manager sees assignments.
     let mc_status = if !candidate_asgs.is_empty() && can_manage_asgs && read_as_admin {
@@ -1288,7 +1289,8 @@ async fn assignments_action(
         include_peer_review,
         ..AssignmentNeed::default()
     };
-    let rows = AssignmentRows::load(pool, &need, call.ctx.domain_root_account.id, now).await?;
+    let mut rows = AssignmentRows::load(pool, &need, call.ctx.domain_root_account.id, now).await?;
+    crate::user_content::prerender_assignments(&call, &mut rows, me).await;
 
     let mc_status = if read_as_admin { master_course_status(&rows, course.id) } else { None };
 

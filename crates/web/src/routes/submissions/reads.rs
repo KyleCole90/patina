@@ -984,6 +984,7 @@ async fn show_action(
         AssignmentRows::load(pool, &need2, domain_root, now).await?
     };
     super::checkpoints::finish(&mut rows, cp);
+    crate::user_content::prerender_submissions(&call, &mut rows, Some(viewer)).await;
 
     let (gscope, cw_scope) = rows.policy_scopes(Some(viewer), domain_root);
     let fscope = extras.files_scope(Some(viewer), domain_root);

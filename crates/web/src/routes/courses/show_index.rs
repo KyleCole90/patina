@@ -172,6 +172,9 @@ async fn api_show_action(
     apply_test_mode_default_tz(&call, &mut rows);
     super::load_final_grades_override(&call, &mut rows).await?;
     super::load_course_json_flags(&call, &mut rows, &includes).await?;
+    if includes.iter().any(|i| i == "syllabus_body") {
+        crate::user_content::prerender_syllabi(&call, &mut rows, me).await;
+    }
     let mut perm = Perm::load(
         &call,
         &rows.policy_scope(me, call.ctx.domain_root_account.id),
@@ -583,6 +586,9 @@ async fn courses_for_user_response(call: &Call, subject_user_id: i64, paginate_p
     apply_test_mode_default_tz(&call, &mut rows);
     super::load_final_grades_override(&call, &mut rows).await?;
     super::load_course_json_flags(&call, &mut rows, &includes).await?;
+    if includes.iter().any(|i| i == "syllabus_body") {
+        crate::user_content::prerender_syllabi(&call, &mut rows, me).await;
+    }
     let mut perm = Perm::load(
         &call,
         &rows.policy_scope(me, call.ctx.domain_root_account.id),

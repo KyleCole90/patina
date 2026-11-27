@@ -26,10 +26,15 @@ def get(base, path, pseudonym):
         body = json.loads(raw.removeprefix("while(1);"))
     except ValueError:
         body = raw
-    if isinstance(body, dict):
-        for k in VOLATILE:
-            body.pop(k, None)
-    return status, body
+    return status, strip(body)
+
+
+def strip(v):
+    if isinstance(v, dict):
+        return {k: strip(x) for k, x in v.items() if k not in VOLATILE}
+    if isinstance(v, list):
+        return [strip(x) for x in v]
+    return v
 
 
 def main():
@@ -43,6 +48,27 @@ def main():
     first = next(iter(s["assignments"].values()))
     cases.append(("outsider refused", f"/api/v1/courses/{cid}/assignments/{first}", s["users"]["outsider"]))
     cases.append(("no_verifiers", f"/api/v1/courses/{cid}/assignments/{first}?no_verifiers=1", s["users"]["teacher"]))
+    sa, st = s["sub_asg_id"], s["student_id"]
+    for role in ("teacher", "student"):
+        who = s["users"][role]
+        cases += [
+            (f"assignments index/{role}", f"/api/v1/courses/{cid}/assignments?per_page=50", who),
+            (f"assignment_groups/{role}", f"/api/v1/courses/{cid}/assignment_groups.json?include[]=assignments", who),
+            (f"course syllabus/{role}", f"/api/v1/courses/{cid}.json?include[]=syllabus_body", who),
+            (f"courses syllabus/{role}", "/api/v1/courses.json?include[]=syllabus_body", who),
+            (f"submission body/{role}", f"/api/v1/courses/{cid}/assignments/{sa}/submissions/{st}.json", who),
+        ]
+    tid, eid, gid = s["topic_id"], s["entry_id"], s["group_id"]
+    for role in ("teacher", "student"):
+        who = s["users"][role]
+        cases += [
+            (f"topics index/{role}", f"/api/v1/courses/{cid}/discussion_topics", who),
+            (f"topic show/{role}", f"/api/v1/courses/{cid}/discussion_topics/{tid}", who),
+            (f"replies/{role}", f"/api/v1/courses/{cid}/discussion_topics/{tid}/entries/{eid}/replies", who),
+            (f"entries/{role}", f"/api/v1/courses/{cid}/discussion_topics/{tid}/entries", who),
+            (f"page show/{role}", f"/api/v1/courses/{cid}/pages/{s['page_url']}", who),
+        ]
+    cases.append(("group topic/teacher", f"/api/v1/groups/{gid}/discussion_topics/{s['gtopic_id']}", s["users"]["teacher"]))
     ok = 0
     for label, path, who in cases:
         a = get(rails, path, who)

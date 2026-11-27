@@ -36,6 +36,18 @@ pub mod user;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Unported(pub &'static str);
 
+/// `api_user_content` rendered ahead of serializing, by `location` (an asset
+/// string such as `assignment_12`): the raw HTML it was rendered from, and the
+/// output or the reason Rust can't render it.
+pub type PreRendered = HashMap<String, (String, Result<String, &'static str>)>;
+
+/// The pre-rendered output for `raw` at `location`, if the web layer made one.
+pub(crate) fn pre_rendered(map: &PreRendered, location: &str, raw: Option<&str>) -> Option<Result<Option<String>, Unported>> {
+    let raw = raw?;
+    let (pre_raw, out) = map.get(location)?;
+    (pre_raw == raw).then(|| out.clone().map(Some).map_err(Unported))
+}
+
 pub type Json = Result<Map<String, Value>, Unported>;
 
 pub struct Course {
@@ -121,6 +133,8 @@ pub struct Rows {
     pub final_grades_override: HashMap<i64, bool>,
     /// True when any `brand_configs` row has mobile CSS/JS overrides (for `api_user_content`).
     pub has_brand_overrides: bool,
+    /// `api_user_content` output the web layer rendered before serializing.
+    pub user_content: PreRendered,
     /// Course -> its `accessibility_course_statistics` row.
     pub accessibility_course_statistics: HashMap<i64, cdb::AccessibilityCourseStatistic>,
     /// Course -> total bytes used for `storage_quota_used_mb`.

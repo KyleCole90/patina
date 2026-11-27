@@ -404,6 +404,35 @@ pub(crate) struct PageJsonOpts {
     pub master_course_data: Option<Map<String, Value>>,
 }
 
+/// `api_user_content(wiki_page.body, wiki_page.context, location: wiki_page.asset_string)`.
+pub(crate) async fn resolve_page_body(
+    req: &crate::user_content::Req<'_>,
+    ctx_type: &str,
+    ctx_id: i64,
+    page_id: i64,
+    viewer: Option<i64>,
+    has_brand_overrides: bool,
+    html: Option<&str>,
+) -> Result<Option<String>, Fallback> {
+    if let Ok(res) = safe_api_user_content(html, has_brand_overrides) {
+        return Ok(res);
+    }
+    let Some(s) = html else {
+        return Ok(None);
+    };
+    let location = format!("wiki_page_{page_id}");
+    let table = if ctx_type == "Group" { "groups" } else { "courses" };
+    let c = crate::user_content::Content {
+        ctx_type,
+        ctx_id,
+        media_ctx: Some((table, ctx_id)),
+        location: Some(&location),
+        viewer,
+        is_public: false,
+    };
+    crate::user_content::rewrite_in(req, s, &c).await.map(Some)
+}
+
 /// Async `api_user_content` resolver for wiki page bodies: handles static HTML5 fragments,
 /// plain `/files/:id` URLs, and `<iframe ... src="/media_attachments_iframe/:id?..." loading="lazy">`
 /// embeds with exact `Addressable::URI` sorted query params + `UrlProxy` origin prefixing.

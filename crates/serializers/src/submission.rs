@@ -427,7 +427,14 @@ impl AssignmentView<'_> {
 
         if let Some(Value::String(b)) = hash.get("body").cloned() {
             if !b.trim().is_empty() {
-                let rewritten = api_user_content(Some(&b), self.rows.has_brand_overrides)?;
+                let rewritten = match crate::pre_rendered(
+                    &self.rows.base.user_content,
+                    &format!("submission_{}", s.id),
+                    Some(&b),
+                ) {
+                    Some(r) => r?,
+                    None => api_user_content(Some(&b), self.rows.has_brand_overrides)?,
+                };
                 hash.insert("body".into(), opt(rewritten));
             }
         }

@@ -30,8 +30,33 @@ pub struct Content<'a> {
     pub is_public: bool,
 }
 
-/// `api_user_content(html, ...)` for a request. Blank HTML comes back unchanged.
+/// The request `api_user_content` runs in.
+pub struct Req<'a> {
+    pub ctx: &'a crate::ctx::Ctx,
+    /// `request.protocol + request.host_with_port`.
+    pub origin: &'a str,
+    /// `params[:no_verifiers]` is present.
+    pub no_verifiers: bool,
+}
+
+impl<'a> From<&'a Call> for Req<'a> {
+    fn from(call: &'a Call) -> Self {
+        Req {
+            ctx: &call.ctx,
+            origin: &call.origin,
+            no_verifiers: call.params.get("no_verifiers").is_some(),
+        }
+    }
+}
+
+/// `api_user_content(html, ...)` for an API call. Blank HTML comes back unchanged.
 pub async fn rewrite(call: &Call, html: &str, c: &Content<'_>) -> Result<String, Fallback> {
+    rewrite_in(&Req::from(call), html, c).await
+}
+
+/// `api_user_content(html, ...)` for any request.
+pub async fn rewrite_in(req: &Req<'_>, html: &str, c: &Content<'_>) -> Result<String, Fallback> {
+    let call = req;
     if html.chars().all(char::is_whitespace) {
         return Ok(html.to_string());
     }
@@ -107,7 +132,7 @@ pub async fn rewrite(call: &Call, html: &str, c: &Content<'_>) -> Result<String,
     let mut replacements: HashMap<String, String> = HashMap::new();
     if !file_matches.is_empty() {
         let files = Files {
-            call,
+            call: req,
             c,
             fenv: &fenv,
             site_admin,
@@ -124,7 +149,7 @@ pub async fn rewrite(call: &Call, html: &str, c: &Content<'_>) -> Result<String,
         ctx_table,
         c.ctx_id,
         media_ctx,
-        &call.origin,
+        call.origin,
         &replacements,
         precise,
     )
@@ -132,7 +157,7 @@ pub async fn rewrite(call: &Call, html: &str, c: &Content<'_>) -> Result<String,
 }
 
 struct Files<'a> {
-    call: &'a Call,
+    call: &'a Req<'a>,
     c: &'a Content<'a>,
     fenv: &'a Env<'a>,
     site_admin: i64,
@@ -152,11 +177,16 @@ impl Files<'_> {
             .fenv
             .feature_enabled(root_target, "disable_adding_uuid_verifier_in_api")
             .await?;
-        if c.location.is_some_and(|l| l.contains("course_syllabus_")) {
-            return Err(Fallback("api_user_content course syllabus location"));
-        }
-        let location = if file_assoc { c.location } else { None };
-        let no_verifiers = root_disable || self.call.params.get("no_verifiers").is_some();
+        let syllabus = match c.location {
+            Some(l) if l.contains("course_syllabus_") => {
+                self.fenv
+                    .feature_enabled(root_target, "disable_file_verifiers_in_public_syllabus")
+                    .await?
+            }
+            _ => false,
+        };
+        let location = if syllabus || file_assoc { c.location } else { None };
+        let no_verifiers = root_disable || self.call.no_verifiers;
 
         let mut found: HashMap<String, Option<FileRow>> = HashMap::new();
         for m in matches {
@@ -490,22 +520,38 @@ fn processed_url(
     Ok(url)
 }
 
-/// Renders the loaded assignments' descriptions the way `assignment_json`
-/// calls `api_user_content(..., location: assignment.asset_string)`.
-/// Plain descriptions are left to the serializer.
+/// True when `api_user_content` may change `html`: plain text and blank
+/// HTML come back from it unchanged, and the serializers handle those.
+fn needs_rewrite(html: &str) -> bool {
+    html.contains(['<', '>', '&', '\r', '\0'])
+}
+
+/// Renders `raw` into `map` under `location` for a serializer to pick up.
+pub async fn prerender(
+    call: &Call,
+    map: &mut canvas_serializers::PreRendered,
+    location: &str,
+    raw: &str,
+    c: &Content<'_>,
+) {
+    if !needs_rewrite(raw) {
+        return;
+    }
+    let out = rewrite(call, raw, c).await.map_err(|f| f.0);
+    map.insert(location.to_string(), (raw.to_string(), out));
+}
+
+/// The loaded assignments' descriptions, as `assignment_json` renders them
+/// (`api_user_content(..., location: assignment.asset_string)`).
 pub async fn prerender_assignments(
     call: &Call,
     rows: &mut canvas_serializers::assignment::AssignmentRows,
     viewer: Option<i64>,
-) -> Result<(), Fallback> {
+) {
     let todo: Vec<(i64, i64, String)> = rows
         .assignments
         .values()
-        .filter_map(|a| {
-            let d = a.description.as_deref()?;
-            d.contains(['<', '>', '&', '\r', '\0'])
-                .then(|| (a.id, a.context_id, d.to_string()))
-        })
+        .filter_map(|a| Some((a.id, a.context_id, a.description.clone()?)))
         .collect();
     for (id, course_id, raw) in todo {
         let location = format!("assignment_{id}");
@@ -517,8 +563,93 @@ pub async fn prerender_assignments(
             viewer,
             is_public: false,
         };
-        let out = rewrite(call, &raw, &c).await.map_err(|f| f.0);
-        rows.user_content.insert(id, (raw, out));
+        prerender(call, &mut rows.base.user_content, &location, &raw, &c).await;
     }
-    Ok(())
+}
+
+/// The loaded submissions' bodies, as `submission_json` renders them
+/// (`api_user_content(hash["body"], context, user, location: attempt.asset_string)`).
+pub async fn prerender_submissions(
+    call: &Call,
+    rows: &mut canvas_serializers::assignment::AssignmentRows,
+    viewer: Option<i64>,
+) {
+    let todo: Vec<(i64, i64, String)> = rows
+        .submissions
+        .values()
+        .filter_map(|s| {
+            let course = rows.assignments.get(&s.assignment_id)?.context_id;
+            Some((s.id, course, s.body.clone()?))
+        })
+        .collect();
+    for (id, course_id, raw) in todo {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let location = format!("submission_{id}");
+        let c = Content {
+            ctx_type: "Course",
+            ctx_id: course_id,
+            media_ctx: Some(("courses", course_id)),
+            location: Some(&location),
+            viewer,
+            is_public: false,
+        };
+        prerender(call, &mut rows.base.user_content, &location, &raw, &c).await;
+    }
+}
+
+/// The loaded courses' syllabi, as `course_json` renders them
+/// (`api_user_content(course.syllabus_body, course, location: "course_syllabus_#{id}")`).
+pub async fn prerender_syllabi(call: &Call, rows: &mut canvas_serializers::Rows, viewer: Option<i64>) {
+    let todo: Vec<(i64, String)> = rows
+        .course_details
+        .values()
+        .filter_map(|c| Some((c.id, c.syllabus_body.clone()?)))
+        .collect();
+    for (id, raw) in todo {
+        let location = format!("course_syllabus_{id}");
+        let c = Content {
+            ctx_type: "Course",
+            ctx_id: id,
+            media_ctx: Some(("courses", id)),
+            location: Some(&location),
+            viewer,
+            is_public: false,
+        };
+        prerender(call, &mut rows.user_content, &location, &raw, &c).await;
+    }
+}
+
+/// The loaded topics' and entries' messages, as `discussion_topic_api_json`
+/// and `discussion_entry_api_json` render them (`location: asset_string`).
+pub async fn prerender_discussions(
+    call: &Call,
+    rows: &mut canvas_serializers::discussion::DiscussionRows,
+    viewer: Option<i64>,
+) {
+    let mut todo: Vec<(String, String, i64, String)> = Vec::new();
+    for t in rows.topics.values() {
+        if let Some(m) = &t.message {
+            todo.push((t.asset_string(), t.context_type.clone(), t.context_id, m.clone()));
+        }
+    }
+    for e in rows.entries.values() {
+        let (Some(m), Some(t)) = (&e.message, e.discussion_topic_id.and_then(|id| rows.topics.get(&id))) else {
+            continue;
+        };
+        todo.push((format!("discussion_entry_{}", e.id), t.context_type.clone(), t.context_id, m.clone()));
+    }
+    for (location, ctx_type, ctx_id, raw) in todo {
+        let table = if ctx_type == "Group" { "groups" } else { "courses" };
+        let c = Content {
+            ctx_type: &ctx_type,
+            ctx_id,
+            media_ctx: Some((table, ctx_id)),
+            location: Some(&location),
+            viewer,
+            is_public: false,
+        };
+        prerender(call, &mut rows.base.user_content, &location, &raw, &c).await;
+    }
 }

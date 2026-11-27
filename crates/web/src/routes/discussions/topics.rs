@@ -296,7 +296,7 @@ pub(crate) async fn index(call: Call, ctx_param: ContextParam, lang: Option<Stri
         targs.user_can_moderate = Some(can_moderate);
         targs.include_root_topic_fields = true;
 
-        let drows = DiscussionRows::load(
+        let mut drows = DiscussionRows::load(
             pool,
             &DiscussionNeed {
                 course: match ctx.kind() {
@@ -321,6 +321,7 @@ pub(crate) async fn index(call: Call, ctx_param: ContextParam, lang: Option<Stri
             now,
         )
         .await?;
+        crate::user_content::prerender_discussions(&call, &mut drows, Some(me)).await;
 
         let (gs, cw, fs) = drows.policy_scopes(Some(me), call.ctx.domain_root_account.id);
         let mut dperm = DiscPerm::load(&call, &gs, &cw, &fs).await?;
@@ -504,7 +505,7 @@ pub(crate) async fn show(
     };
 
     let targs = topic_args_from_params(&call, ctx.kind());
-    let drows = DiscussionRows::load(
+    let mut drows = DiscussionRows::load(
         pool,
         &DiscussionNeed {
             course: match ctx.kind() {
@@ -528,6 +529,7 @@ pub(crate) async fn show(
         now,
     )
     .await?;
+    crate::user_content::prerender_discussions(&call, &mut drows, Some(me)).await;
 
     let (gs, cw, fs) = drows.policy_scopes(Some(me), call.ctx.domain_root_account.id);
     let mut perm = DiscPerm::load(&call, &gs, &cw, &fs).await?;
@@ -1634,7 +1636,7 @@ async fn render_saved_topic(
         plain_messages: rewritten_message.is_some(),
         ..TopicArgs::default()
     };
-    let drows = DiscussionRows::load(
+    let mut drows = DiscussionRows::load(
         pool,
         &DiscussionNeed {
             course: match ctx.kind() {
@@ -1658,6 +1660,7 @@ async fn render_saved_topic(
         now,
     )
     .await?;
+    crate::user_content::prerender_discussions(&call, &mut drows, Some(me)).await;
     let (gs, cw, fs) = drows.policy_scopes(Some(me), call.ctx.domain_root_account.id);
     let mut perm = DiscPerm::load(call, &gs, &cw, &fs).await?;
     let enc_key = encryption_key(call)?;
@@ -1985,7 +1988,7 @@ pub(crate) async fn duplicate(
         batch_mode: false,
         ..TopicArgs::default()
     };
-    let drows = DiscussionRows::load(
+    let mut drows = DiscussionRows::load(
         pool,
         &DiscussionNeed {
             course: match ctx.kind() {
@@ -2008,6 +2011,7 @@ pub(crate) async fn duplicate(
         now,
     )
     .await?;
+    crate::user_content::prerender_discussions(&call, &mut drows, Some(me)).await;
     let (gs, cw, fs) = drows.policy_scopes(Some(me), call.ctx.domain_root_account.id);
     let mut rperm = DiscPerm::load(&call, &gs, &cw, &fs).await?;
     let enc_key = encryption_key(&call)?;

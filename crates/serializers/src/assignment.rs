@@ -81,9 +81,6 @@ pub struct AssignmentRows {
     pub active_section_counts: HashMap<i64, i64>,
     pub active_plugins: HashSet<String>,
     pub has_brand_overrides: bool,
-    /// `api_user_content` rendered by the web layer before serializing:
-    /// assignment id -> (raw description, rewritten HTML or a fallback reason).
-    pub user_content: HashMap<i64, (String, Result<String, &'static str>)>,
     pub needs_grading_counts: HashMap<i64, i64>,
     pub needs_grading_by_section: HashMap<i64, Vec<(i64, i64)>>,
     pub course_students: HashMap<i64, Vec<i64>>,
@@ -1155,9 +1152,13 @@ impl AssignmentView<'_> {
 
         // `description = api_user_content(hash["description"], ...)`
         let raw_desc_for_api = hash.get("description").and_then(|v| v.as_str()).map(str::to_string);
-        let description = match (raw_desc_for_api.as_deref(), self.rows.user_content.get(&a.id)) {
-            (Some(raw), Some((pre_raw, pre))) if raw == pre_raw => Some(pre.clone().map_err(Unported)?),
-            _ => api_user_content(raw_desc_for_api.as_deref(), self.rows.has_brand_overrides)?,
+        let description = match crate::pre_rendered(
+            &self.rows.base.user_content,
+            &format!("assignment_{}", a.id),
+            raw_desc_for_api.as_deref(),
+        ) {
+            Some(r) => r?,
+            None => api_user_content(raw_desc_for_api.as_deref(), self.rows.has_brand_overrides)?,
         };
 
         // `secure_params` & `lti_context_id`

@@ -164,7 +164,8 @@ async fn download_show_action(
         viewer: Some(viewer),
         ..AssignmentNeed::default()
     };
-    let rows = AssignmentRows::load(pool, &need, domain_root, now).await?;
+    let mut rows = AssignmentRows::load(pool, &need, domain_root, now).await?;
+    crate::user_content::prerender_submissions(&call, &mut rows, Some(viewer)).await;
     let (mut gscope, cw_scope) = rows.policy_scopes(Some(viewer), domain_root);
     gscope.accounts.extend([AccountId(site_admin), AccountId(domain_root)]);
     let mut facts = load_groups(pool, &gscope).await?;

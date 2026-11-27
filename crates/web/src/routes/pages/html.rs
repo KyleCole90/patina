@@ -1833,16 +1833,12 @@ async fn build_html_wiki_page_json(
         .await?;
     let rewritten_body = if !page_is_locked && !(editor_feature != EditorFeature::None && block_editor.is_some()) {
         Some(
-            super::json::resolve_api_user_content(
-                pool,
-                &shell.base_url,
+            super::json::resolve_page_body(
+                &crate::user_content::Req { ctx: &req.ctx, origin: &shell.base_url, no_verifiers: false },
                 "Course",
                 course.id,
+                pg.id,
                 Some(shell.user.id),
-                is_file_admin,
-                false,
-                disable_verifiers,
-                file_assoc_flag,
                 has_brand_overrides,
                 pg.body.as_deref(),
             )

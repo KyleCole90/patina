@@ -87,7 +87,7 @@ pub(crate) async fn check_initial_post(
     }
     let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
-    let drows = DiscussionRows::load(
+    let mut drows = DiscussionRows::load(
         pool,
         &DiscussionNeed {
             course: match ctx.kind() {
@@ -106,6 +106,7 @@ pub(crate) async fn check_initial_post(
         now,
     )
     .await?;
+    crate::user_content::prerender_discussions(&call, &mut drows, Some(me)).await;
     let (gs, cw, fs) = drows.policy_scopes(Some(me), call.ctx.domain_root_account.id);
     let mut perm = DiscPerm::load(call, &gs, &cw, &fs).await?;
     let enc_key = encryption_key(call)?;
@@ -183,7 +184,7 @@ async fn serialize_entries(
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
     let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
-    let drows = DiscussionRows::load(
+    let mut drows = DiscussionRows::load(
         pool,
         &DiscussionNeed {
             course: match ctx.kind() {
@@ -203,6 +204,7 @@ async fn serialize_entries(
         now,
     )
     .await?;
+    crate::user_content::prerender_discussions(&call, &mut drows, me).await;
     let (gs, cw, fs) = drows.policy_scopes(me, call.ctx.domain_root_account.id);
     let mut perm = DiscPerm::load(call, &gs, &cw, &fs).await?;
     let enc_key = encryption_key(call)?;
@@ -234,7 +236,7 @@ async fn serialize_single_entry(
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
     let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
-    let drows = DiscussionRows::load(
+    let mut drows = DiscussionRows::load(
         pool,
         &DiscussionNeed {
             course: match ctx.kind() {
@@ -254,6 +256,7 @@ async fn serialize_single_entry(
         now,
     )
     .await?;
+    crate::user_content::prerender_discussions(&call, &mut drows, me).await;
     let (gs, cw, fs) = drows.policy_scopes(me, call.ctx.domain_root_account.id);
     let mut perm = DiscPerm::load(call, &gs, &cw, &fs).await?;
     let enc_key = encryption_key(call)?;

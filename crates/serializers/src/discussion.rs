@@ -1715,6 +1715,11 @@ impl<'a> DiscussionView<'a> {
         let Some(s) = html else {
             return Ok(None);
         };
+        if !no_verifiers && !placeholder_host {
+            if let Some(r) = crate::pre_rendered(&self.rows.base.user_content, location, Some(s)) {
+                return r;
+            }
+        }
         if !s.contains("/files/") {
             return api_user_content(Some(s), self.rows.has_brand_overrides);
         }

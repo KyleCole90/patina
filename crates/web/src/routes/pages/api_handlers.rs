@@ -362,16 +362,12 @@ pub(crate) async fn index(
             if locked {
                 continue;
             }
-            let rw = super::json::resolve_api_user_content(
-                pool,
-                &call.origin,
+            let rw = super::json::resolve_page_body(
+                &crate::user_content::Req::from(&call),
                 ctx.context_type(),
                 ctx.id(),
+                pg.id,
                 me.map(|u| u.0),
-                is_file_admin,
-                no_verifiers,
-                disable_verifiers,
-                file_assoc_flag,
                 has_brand,
                 pg.body.as_deref(),
             )
@@ -2228,16 +2224,12 @@ async fn render_single_page(
         .await?;
     let rewritten_body = if !page_is_locked && !(bce_enabled && be.is_some()) && !(be_flag && be.is_some()) {
         Some(
-            super::json::resolve_api_user_content(
-                pool,
-                &call.origin,
+            super::json::resolve_page_body(
+                &crate::user_content::Req::from(call),
                 ctx.context_type(),
                 ctx.id(),
+                page.id,
                 me.map(|u| u.0),
-                is_file_admin,
-                no_verifiers,
-                disable_verifiers,
-                file_assoc_flag,
                 has_brand,
                 page.body.as_deref(),
             )

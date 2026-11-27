@@ -397,10 +397,17 @@ impl View<'_> {
             json!({"ics": format!("{}/feeds/calendars/course_{uuid}.ics", self.origin)}),
         );
         if has_i("syllabus_body") {
-            let body = crate::assignment::api_user_content(
+            let body = match crate::pre_rendered(
+                &self.rows.user_content,
+                &format!("course_syllabus_{}", c.id),
                 c.syllabus_body.as_deref(),
-                self.rows.has_brand_overrides,
-            )?;
+            ) {
+                Some(r) => r?,
+                None => crate::assignment::api_user_content(
+                    c.syllabus_body.as_deref(),
+                    self.rows.has_brand_overrides,
+                )?,
+            };
             json.insert("syllabus_body".into(), opt(body));
         }
         let zone = match &c.time_zone {

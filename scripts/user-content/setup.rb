@@ -70,8 +70,27 @@ ids = descs.to_h do |k, d|
   [k, course.assignments.create!(title: k, description: d, workflow_state: "published", saving_user: teacher).id]
 end
 
+course.saving_user = teacher
+course.update!(syllabus_body: descs["download"] + descs["video_mc"])
+sub_asg = course.assignments.create!(title: "sub", submission_types: "online_text_entry", workflow_state: "published")
+sub = sub_asg.submit_homework(student, submission_type: "online_text_entry", body: descs["download"] + descs["locked"])
+sub_asg.update!(description: descs["download"], saving_user: teacher)
+
+topic = course.discussion_topics.create!(title: "t", message: descs["download"] + descs["locked"], user: teacher, saving_user: teacher, workflow_state: "active")
+entry = topic.discussion_entries.create!(message: descs["wrap"], user: teacher, saving_user: teacher)
+reply = topic.discussion_entries.create!(message: descs["group"] + descs["contextless"], user: student, parent_entry: entry, saving_user: student)
+gtopic = group.discussion_topics.create!(title: "g", message: descs["group"], user: teacher, saving_user: teacher)
+page = course.wiki_pages.create!(title: "UC Page", body: descs["download"] + %(<iframe src="/media_attachments_iframe/#{video.id}?type=video"></iframe>), saving_user: teacher)
+
 puts JSON.generate(
   course_id: course.id,
+  group_id: group.id,
+  topic_id: topic.id,
+  entry_id: entry.id,
+  gtopic_id: gtopic.id,
+  page_url: page.url,
+  sub_asg_id: sub_asg.id,
+  student_id: student.id,
   assignments: ids,
   users: { teacher: teacher_p.id, student: student_p.id, outsider: outsider_p.id }
 )
