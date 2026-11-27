@@ -85,6 +85,8 @@ pub struct Page {
     pub title: Option<String>,
     /// The action's `js_bundle` calls, in order.
     pub js_bundles: Vec<&'static str>,
+    /// The action's `deferred_js_bundle` calls, in order (`window.deferredBundles`).
+    pub deferred_js_bundles: Vec<&'static str>,
     /// The action's `css_bundle` calls, in order.
     pub css_bundles: Vec<&'static str>,
     /// The action's `js_env` keys, after the base keys.
