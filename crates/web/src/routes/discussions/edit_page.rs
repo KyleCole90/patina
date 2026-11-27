@@ -29,7 +29,7 @@ use crate::page::env_helpers::{
     insert_conditional_release_js_env, section_list_json,
 };
 use crate::page::rce::{RceContext, RceInputs, insert_rce_js_env};
-use crate::page::{self, CourseShell, Crumb, Page, Req, Shell};
+use crate::page::{self, CourseShell, Crumb, LoadOpts, Page, Req, Shell};
 use crate::policy_flags::PolicyFlags;
 
 const EDIT_EXTRA_RIGHTS: &[&'static str] = &[
@@ -120,7 +120,8 @@ pub(crate) async fn course_topic_edit_or_new_inner(
     } else {
         Shell::load_k5(&req).await?
     };
-    let ctx = CourseShell::load_k5(&req, &shell, course_id, EDIT_EXTRA_RIGHTS).await?;
+    let opts = LoadOpts { k5: true, horizon: true, ..LoadOpts::default() };
+    let ctx = CourseShell::load_opts(&req, &shell, course_id, EDIT_EXTRA_RIGHTS, opts).await?;
     if !ctx.can("read") {
         return super::pages::render_course_unauthorized(
             &req,
@@ -170,7 +171,7 @@ pub(crate) async fn course_topic_edit_or_new_inner(
     };
 
     // Horizon course redirects non-announcements to modules
-    if course_settings.truthy("horizon_course") && !is_announcement {
+    if ctx.horizon_course() && !is_announcement {
         let loc = format!("{}/courses/{course_id}/modules", shell.base_url);
         return Ok(crate::redirect::found(&loc));
     }

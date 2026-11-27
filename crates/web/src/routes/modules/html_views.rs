@@ -45,7 +45,7 @@ use crate::page::env_helpers::{
 };
 use crate::page::nav::{Crumb, TAB_MODULES};
 use crate::page::rce::{ToolContext, external_tools_display_hashes};
-use crate::page::{self, CourseShell, Owner, Page, Req, Shell};
+use crate::page::{self, CourseShell, LoadOpts, Owner, Page, Req, Shell};
 use crate::policy_flags::PolicyFlags;
 
 const PROGRESSIONS_RIGHTS: &[&str] = &["read", "view_all_grades", "use_student_view"];
@@ -828,8 +828,10 @@ async fn index_build(
     let ctx = if k5_subject_home {
         CourseShell::load_k5(req, shell, cid, INDEX_RIGHTS).await?
     } else {
-        CourseShell::load(req, shell, cid, INDEX_RIGHTS).await?
+        let opts = LoadOpts { horizon: !course_home, ..LoadOpts::default() };
+        CourseShell::load_opts(req, shell, cid, INDEX_RIGHTS, opts).await?
     };
+    let horizon_course = ctx.horizon_course();
     if !ctx.can("read") {
         return Err(Fallback("context_modules#index unauthorized"));
     }
@@ -1452,7 +1454,7 @@ async fn index_build(
             can_delete,
             can_direct_share: ctx.can("direct_share"),
             can_manage_speed_grader,
-            horizon_course: false,
+            horizon_course,
             discussion_checkpoints_enabled: discussion_checkpoints,
             peer_review_alloc_enabled: peer_review_alloc,
             assignments_2_student_enabled,
@@ -1524,7 +1526,8 @@ async fn index_build(
             show_student_only_id,
             new_quizzes_enabled,
             new_quizzes_by_default,
-            newquizzes_engine_selected: None,
+            // `_select_content_dialog`: horizon courses always pick New Quizzes
+            newquizzes_engine_selected: horizon_course.then_some("true"),
             csrf_token: &csrf_masked,
             default_new_tab,
             wiki_pages: &wiki_pages,

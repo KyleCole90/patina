@@ -29,7 +29,7 @@ use crate::page::env_helpers::{
     section_list_json,
 };
 use crate::page::rce::{RceContext, RceInputs, ToolContext, external_tools_display_hashes, insert_rce_js_env};
-use crate::page::{self, CourseShell, Crumb, Owner, Page, Req, Shell};
+use crate::page::{self, CourseShell, Crumb, LoadOpts, Owner, Page, Req, Shell};
 use crate::policy_flags::PolicyFlags;
 
 const EXTRA_RIGHTS: &[&'static str] = &[
@@ -1036,7 +1036,8 @@ async fn course_topic_show_inner(
     } else {
         Shell::load_k5(&req).await?
     };
-    let ctx = CourseShell::load_k5(&req, &shell, course_id, EXTRA_RIGHTS).await?;
+    let opts = LoadOpts { k5: true, horizon: true, ..LoadOpts::default() };
+    let ctx = CourseShell::load_opts(&req, &shell, course_id, EXTRA_RIGHTS, opts).await?;
     if !ctx.can("read") {
         return render_course_unauthorized(
             &req,
@@ -1057,6 +1058,10 @@ async fn course_topic_show_inner(
     let Some(topic) = ddb::find_topic(pool, "Course", course_id, topic_id, false).await? else {
         return Err(Fallback("discussion_topics#show topic not found"));
     };
+    // `show`: a horizon course sends non-announcements to its modules
+    if ctx.horizon_course() && !topic.is_announcement() {
+        return Ok(crate::redirect::found(&format!("{}/courses/{course_id}/modules", shell.base_url)));
+    }
     if topic.workflow_state == "deleted" {
         return Err(Fallback("discussion_topics#show deleted topic redirect"));
     }

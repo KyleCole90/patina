@@ -1,5 +1,5 @@
 <div id="sidebar_content">
-{% if syllabus_course_summary %}<div class="mini_month">
+{% if syllabus_course_summary %}{% if mini_calendar %}<div class="mini_month">
   <div class="mini-cal-header">
     <button class="prev_month_link Button Button--icon-action"><i class="icon-arrow-open-left"></i><span class="screenreader-only">Prev month</span></button>
     <button class="next_month_link Button Button--icon-action"><i class="icon-arrow-open-right"></i><span class="screenreader-only">Next month</span></button>
@@ -39,7 +39,7 @@
         {% endfor %}</tr>
       {% endfor %}</tbody>
   </table>
-</div>
+</div>{% endif %}
 <div aria-label="Assignment Weights">
 {% if weighted %}<h2>Assignments are weighted by group:</h2>
 

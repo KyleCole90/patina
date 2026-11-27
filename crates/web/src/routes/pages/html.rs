@@ -29,7 +29,7 @@ use crate::page::wiki_env::{
     EditorFeature, WikiDataInputs, WikiPageData, WikiPagesEnvInputs, insert_js_wiki_data,
     insert_wiki_pages_js_env,
 };
-use crate::page::{self, CourseShell, Crumb, Owner, Page, Req, Shell};
+use crate::page::{self, CourseShell, Crumb, LoadOpts, Owner, Page, Req, Shell};
 use crate::policy_flags::PolicyFlags;
 
 /// Extra course rights needed across `wiki_pages` HTML actions.
@@ -331,7 +331,8 @@ async fn course_index_inner(
 ) -> Result<Response, Fallback> {
     let cid = parse_id(&raw_course)?;
     let shell = Shell::load(&req).await?;
-    let ctx = CourseShell::load_any_root(&req, &shell, cid, WIKI_HTML_EXTRA_RIGHTS).await?;
+    let opts = LoadOpts { any_root: true, horizon: true, ..LoadOpts::default() };
+    let ctx = CourseShell::load_opts(&req, &shell, cid, WIKI_HTML_EXTRA_RIGHTS, opts).await?;
     let pool = req.ctx.app.db.default_pool();
     let Some(course) = db::find_course(pool, cid).await? else {
         return Err(Fallback("course not found"));

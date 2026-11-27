@@ -2243,6 +2243,41 @@ pub(super) fn render_classic_content_next(a: &ClassicContentArgs<'_>) -> Result<
 }
 
 fn render_select_content_dialog(html: &mut String, a: &ClassicContentArgs<'_>) {
+    let start = html.len();
+    render_select_content_dialog_body(html, a);
+    if a.fc.horizon_course {
+        let dialog = horizon_select_content_dialog(&html[start..]);
+        html.truncate(start);
+        html.push_str(&dialog);
+    }
+}
+
+/// `_select_content_dialog`'s `unless @context.horizon_course?` branches: no
+/// Discussion option, "Load in a new tab" boxes, Folder row or Indentation.
+fn horizon_select_content_dialog(dialog: &str) -> String {
+    let mut out = dialog.replacen(r#"<option value="discussion_topic">Discussion</option>"#, "", 1);
+    for id in ["external_url_create_new_tab", "external_tool_create_new_tab"] {
+        let label = format!(r#"<label for="{id}">Load in a new tab</label></td></tr>"#);
+        let head = format!(r#"<tr><td colspan="2"><input type="checkbox" name="new_tab" id="{id}""#);
+        if let (Some(a), Some(b)) = (out.find(&head), out.find(&label)) {
+            out.replace_range(a..b + label.len(), "");
+        }
+    }
+    if let Some(f) = out.find(r#"/files.text" style="display: none;" class="add_item_url">"#)
+        && let Some(a) = out[..f].rfind(r#"<tr><td><a href=""#)
+        && let Some(b) = out[a..].find("</select></td></tr>")
+    {
+        out.replace_range(a..a + b + "</select></td></tr>".len(), "");
+    }
+    if let Some(a) = out.find(r#"<div class="context_module_content">Indentation:"#) {
+        if let Some(b) = out[a..].find("</select></div>") {
+            out.replace_range(a..a + b + "</select></div>".len(), "");
+        }
+    }
+    out
+}
+
+fn render_select_content_dialog_body(html: &mut String, a: &ClassicContentArgs<'_>) {
     let abs_ctx_url = a.fc.abs_ctx_url;
     let origin = a.origin;
     let checked_nt = if a.default_new_tab { "checked" } else { "" };
@@ -2401,6 +2436,16 @@ fn render_select_content_dialog(html: &mut String, a: &ClassicContentArgs<'_>) {
     );
 }
 
+/// `_content_next`'s `#estimated_duration_edit` row for horizon courses.
+const HORIZON_DURATION_ROW: &str = r##"<tr id="estimated_duration_edit"><td colspan="2"><label for="content_tag_estimated_duration">Time to Complete:</label><span><input min="0" style="width: 40px;" id="estimated_minutes" type="number" name="content_tag[estimated_duration_minutes]" />Minutes<button class="Button Button--icon-action-danger" onClick="resetMinutes(event)" title="Reset duration minutes" aria-label="Reset duration minutes" type="button"><i class="icon-trouble"></i></button></span><script>
+              function resetMinutes(event) {
+                if (event != null) {
+                  event.preventDefault()
+                }
+                document.getElementById('estimated_minutes').value = 0
+              }
+            </script></td></tr>"##;
+
 fn render_edit_item_and_prereq_dialogs(html: &mut String, a: &ClassicContentArgs<'_>) {
     let csrf_input = if a.include_csrf {
         format!(
@@ -2410,8 +2455,13 @@ fn render_edit_item_and_prereq_dialogs(html: &mut String, a: &ClassicContentArgs
     } else {
         String::new()
     };
+    let indent_or_duration = if a.fc.horizon_course {
+        HORIZON_DURATION_ROW
+    } else {
+        r##"<tr><td><label for="content_tag_indent_select">Indent:</label></td><td><select name="content_tag[indent]" id="content_tag_indent_select"><option value="0">Don&#39;t Indent</option><option value="1">Indent 1 Level</option><option value="2">Indent 2 Levels</option><option value="3">Indent 3 Levels</option></select></td></tr>"##
+    };
     let _ = write!(
         html,
-        r##"<div id="edit_item_dialog" style="display: none;"><form id="edit_item_form" style="margin: 20px 10px;" action="" accept-charset="UTF-8" method="post"><input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" /><input type="hidden" name="_method" value="put" autocomplete="off" />{csrf_input}<p tabindex="0"> </p><table class="formtable"><tr><td><label for="content_tag_title">Title:</label></td><td><input style="width: 200px;" type="text" name="content_tag[title]" id="content_tag_title" /></td></tr><tr class="external external_url"><td><label for="content_tag_url">URL:</label></td><td><input style="width: 200px;" type="text" name="content_tag[url]" id="content_tag_url" /></td></tr><tr><td><label for="content_tag_indent_select">Indent:</label></td><td><select name="content_tag[indent]" id="content_tag_indent_select"><option value="0">Don&#39;t Indent</option><option value="1">Indent 1 Level</option><option value="2">Indent 2 Levels</option><option value="3">Indent 3 Levels</option></select></td></tr><tr class="external"><td colspan="2"><input name="content_tag[new_tab]" type="hidden" value="0" autocomplete="off" /><input type="checkbox" value="1" name="content_tag[new_tab]" id="content_tag_new_tab" /><label for="content_tag_new_tab">Load in a new tab</label></td></tr><tr><td colspan="2"><div class="button-container"><button type="button" class="btn cancel_button">Cancel</button><button type="submit" class="btn btn-primary">Update</button></div></td></tr></table></form><form><table></table></form></div><div id="add_prerequisite_dialog" style="display: none;"><h3>Add Prerequisite to <span class="name">&nbsp;</span></h3><p style="display: none;">Select the type of prerequisite. Students cannot see a module until all prerequisites are satisfied.<div><label class="screenreader-only" for="prerequisite_type_select">Select type of prerequisite</label><select id="prerequisite_type_select" class="type" style="display: none;"><option value="module">Another Module</option></select></div></p><p class="module_details">Modules are shown in sequential order, so only modules that are above <span class="name">&nbsp;</span> can be set as prerequisites.<div><label class="screenreader-only" for="prerequisite_module_select">Select prerequite module</label><select id="prerequisite_module_select" class="module_id"></select></div></p></div>"##
+        r##"<div id="edit_item_dialog" style="display: none;"><form id="edit_item_form" style="margin: 20px 10px;" action="" accept-charset="UTF-8" method="post"><input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" /><input type="hidden" name="_method" value="put" autocomplete="off" />{csrf_input}<p tabindex="0"> </p><table class="formtable"><tr><td><label for="content_tag_title">Title:</label></td><td><input style="width: 200px;" type="text" name="content_tag[title]" id="content_tag_title" /></td></tr><tr class="external external_url"><td><label for="content_tag_url">URL:</label></td><td><input style="width: 200px;" type="text" name="content_tag[url]" id="content_tag_url" /></td></tr>{indent_or_duration}<tr class="external"><td colspan="2"><input name="content_tag[new_tab]" type="hidden" value="0" autocomplete="off" /><input type="checkbox" value="1" name="content_tag[new_tab]" id="content_tag_new_tab" /><label for="content_tag_new_tab">Load in a new tab</label></td></tr><tr><td colspan="2"><div class="button-container"><button type="button" class="btn cancel_button">Cancel</button><button type="submit" class="btn btn-primary">Update</button></div></td></tr></table></form><form><table></table></form></div><div id="add_prerequisite_dialog" style="display: none;"><h3>Add Prerequisite to <span class="name">&nbsp;</span></h3><p style="display: none;">Select the type of prerequisite. Students cannot see a module until all prerequisites are satisfied.<div><label class="screenreader-only" for="prerequisite_type_select">Select type of prerequisite</label><select id="prerequisite_type_select" class="type" style="display: none;"><option value="module">Another Module</option></select></div></p><p class="module_details">Modules are shown in sequential order, so only modules that are above <span class="name">&nbsp;</span> can be set as prerequisites.<div><label class="screenreader-only" for="prerequisite_module_select">Select prerequite module</label><select id="prerequisite_module_select" class="module_id"></select></div></p></div>"##
     );
 }

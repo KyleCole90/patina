@@ -35,7 +35,7 @@ use crate::page::nav::{
     Crumb, TAB_ACCESSIBILITY, TAB_COURSE_PACES, TAB_DISCUSSIONS, TAB_GRADES, TAB_GROUPS, TAB_HOME,
     TAB_MODULES, TAB_NOTEBOOK, TAB_SCHEDULE, TAB_SETTINGS, TabId,
 };
-use crate::page::{self, CourseShell, Page, Req, Shell};
+use crate::page::{self, CourseShell, LoadOpts, Page, Req, Shell};
 use crate::policy_flags::PolicyFlags;
 
 const SETTINGS_COURSE_RIGHTS: &[&str] = &[
@@ -589,7 +589,8 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
     }
 
     // Authorize `read_as_admin` BEFORE loading sensitive details or taking fast paths
-    let ctx = CourseShell::load_k5(&req, &shell, cid, SETTINGS_COURSE_RIGHTS).await?;
+    let opts = LoadOpts { k5: true, horizon: true, ..LoadOpts::default() };
+    let ctx = CourseShell::load_opts(&req, &shell, cid, SETTINGS_COURSE_RIGHTS, opts).await?;
     if !ctx.can("read_as_admin") {
         return Err(Fallback("courses#settings not authorized"));
     }
@@ -597,9 +598,6 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
     let Some(course) = cdb::course_by_id(pool, cid).await? else {
         return Err(Fallback("course not found"));
     };
-    if course.horizon_course {
-        return Err(Fallback("courses#settings horizon course"));
-    }
     let elementary_enabled = ctx.elementary_enabled();
     let elementary_subject = ctx.elementary_subject();
     let elementary_homeroom = ctx.elementary_homeroom();
@@ -2565,6 +2563,10 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
     }
     if !elementary_homeroom {
         js_bundles.push("external_apps");
+    }
+    // the settings view's own check; this action already requires `read_as_admin`
+    if flag_on(&req, &shell, ContextRef::Account(course.account_id), "horizon_course_setting").await? {
+        js_bundles.push("horizon_toggle");
     }
 
     let mut remotes = Map::new();
