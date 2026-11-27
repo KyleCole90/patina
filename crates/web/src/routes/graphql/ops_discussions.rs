@@ -493,32 +493,23 @@ async fn compute_attachment_blocked(
     if is_admin {
         return Ok(false);
     }
-    if !known_ctx {
-        if att.locked
-            || att.lock_at.is_some()
-            || att.unlock_at.is_some()
-            || att.could_be_locked
-            || att.folder_id.is_some()
-        {
+    let mut locked = att.locked
+        || att.unlock_at.is_some_and(|u| u > now)
+        || att.lock_at.is_some_and(|l| l < now);
+    if !locked {
+        if let Some(fid) = att.folder_id {
+            if ddb::folder_is_locked(pool, fid, now)
+                .await
+                .map_err(|_| Fallback("graphql: db error"))?
+            {
+                locked = true;
+            }
+        }
+    }
+    if locked {
+        if !known_ctx {
             return Err(Fallback("graphql: discussion locked attachment"));
         }
-        return Ok(false);
-    }
-    if att.locked {
-        return Ok(true);
-    }
-    if let Some(fid) = att.folder_id {
-        if ddb::folder_is_locked(pool, fid, now)
-            .await
-            .map_err(|_| Fallback("graphql: db error"))?
-        {
-            return Ok(true);
-        }
-    }
-    if att.unlock_at.is_some_and(|u| u > now) {
-        return Ok(true);
-    }
-    if att.lock_at.is_some_and(|l| l < now) {
         return Ok(true);
     }
     if att.could_be_locked
@@ -526,6 +517,9 @@ async fn compute_attachment_blocked(
             .await
             .map_err(|_| Fallback("graphql: db error"))?
     {
+        if !known_ctx {
+            return Err(Fallback("graphql: discussion locked attachment"));
+        }
         return Err(Fallback("graphql: discussion module-locked attachment"));
     }
     Ok(false)
@@ -682,13 +676,15 @@ fn module_has_no_prereqs(prereqs: Option<&str>) -> bool {
 }
 
 /// Evaluates `DiscussionTopic#low_level_locked_for?(user, check_policies: true)` for
-/// English / UTC courses. Falls back only when non-admin availability overrides or
-/// module prerequisite/sequential-progression locks apply.
+/// English / UTC courses. Uses `canvas_policy::Policy::topic_overridden_dates`
+/// when provided; falls back only on module prerequisite/sequential-progression locks.
 async fn compute_topic_lock_info(
     pool: &canvas_db::PgPool,
     topic: &ddb::DiscussionTopicFullRow,
     root_topic: Option<&ddb::DiscussionTopicFullRow>,
     assignment: Option<&ddb::DiscussionAssignmentRow>,
+    overridden_dates: Option<(Option<NaiveDateTime>, Option<NaiveDateTime>)>,
+    root_overridden_dates: Option<(Option<NaiveDateTime>, Option<NaiveDateTime>)>,
     course_paces_enabled: bool,
     can_read_as_admin: bool,
     now: NaiveDateTime,
@@ -697,31 +693,11 @@ async fn compute_topic_lock_info(
         return Ok(None);
     }
 
-    let (unlock_at, lock_at) = if let Some(asgn) = assignment {
-        let ovs = ddb::active_overrides_for_assignments(pool, &[asgn.id])
-            .await
-            .map_err(|_| Fallback("graphql: db error"))?;
-        if ovs
-            .iter()
-            .any(|o| o.unlock_at_overridden || o.lock_at_overridden)
-        {
-            return Err(Fallback(
-                "graphql: GetDiscussionQuery student lock override",
-            ));
-        }
+    let (unlock_at, lock_at) = if let Some(dates) = overridden_dates {
+        dates
+    } else if let Some(asgn) = assignment {
         (asgn.unlock_at, asgn.lock_at)
     } else {
-        let ovs = ddb::active_overrides_for_topic(pool, topic.id)
-            .await
-            .map_err(|_| Fallback("graphql: db error"))?;
-        if ovs
-            .iter()
-            .any(|o| o.unlock_at_overridden || o.lock_at_overridden)
-        {
-            return Err(Fallback(
-                "graphql: GetDiscussionQuery student lock override",
-            ));
-        }
         (topic.effective_delayed_post_at(), topic.lock_at)
     };
 
@@ -804,6 +780,8 @@ async fn compute_topic_lock_info(
             pool,
             rt,
             None,
+            None,
+            root_overridden_dates,
             None,
             course_paces_enabled,
             can_read_as_admin,
@@ -2295,20 +2273,37 @@ async fn get_discussion_query(
         .await
         .map_err(|_| Fallback("graphql: coursework policy load error"))?;
 
-    let (can_read, can_read_as_admin, course_paces_enabled) = flags
+    let (can_read, can_read_as_admin, course_paces_enabled, topic_dates, root_dates) = flags
         .settle(&env, |f| {
             let p = Policy::new(&facts, f, now);
             let Some(dt) = facts.coursework.discussion_topics.get(&topic.id) else {
-                return (false, false, false);
+                return (false, false, false, None, None);
             };
-            let r = p.grants(dt, Some(UserId(req.user_id)), "read");
-            let ra = p.grants(dt, Some(UserId(req.user_id)), "read_as_admin");
+            let uid = Some(UserId(req.user_id));
+            let r = p.grants(dt, uid, "read");
+            let ra = p.grants(dt, uid, "read_as_admin");
             let paced = ctx.course.as_ref().is_some_and(|c| {
                 facts.courses[&CourseId(c.id)]
                     .settings
                     .truthy("enable_course_paces")
             });
-            (r, ra, paced)
+            let td = if ra {
+                None
+            } else {
+                Some(p.topic_overridden_dates(dt, uid))
+            };
+            let rd = if ra {
+                None
+            } else {
+                root_topic.as_ref().and_then(|rt| {
+                    facts
+                        .coursework
+                        .discussion_topics
+                        .get(&rt.id)
+                        .map(|rdt| p.topic_overridden_dates(rdt, uid))
+                })
+            };
+            (r, ra, paced, td, rd)
         })
         .await
         .map_err(|_| Fallback("graphql: policy eval error"))?;
@@ -2323,6 +2318,8 @@ async fn get_discussion_query(
         &topic,
         root_topic.as_ref(),
         assignment.as_ref(),
+        topic_dates,
+        root_dates,
         course_paces_enabled,
         can_read_as_admin,
         now,
@@ -3615,6 +3612,8 @@ async fn get_discussion_topic_for_edit(req: &GqlRequest, with_typename: bool) ->
         group_files_admin,
         course_paces_enabled,
         cond_release_enabled,
+        topic_dates,
+        root_dates,
     ) = flags
         .settle(&env, |f| {
             let p = Policy::new(&facts, f, now);
@@ -3634,6 +3633,8 @@ async fn get_discussion_topic_for_edit(req: &GqlRequest, with_typename: bool) ->
                     false,
                     false,
                     Some(false),
+                    None,
+                    None,
                 );
             };
             let r = p.grants(dt, Some(uid), "read");
@@ -3681,6 +3682,22 @@ async fn get_discussion_topic_for_edit(req: &GqlRequest, with_typename: bool) ->
                     .truthy("enable_course_paces")
             });
             let cond_rel = course_conditional_release(&facts, ctx.course.as_ref().map(|c| c.id));
+            let td = if ra {
+                None
+            } else {
+                Some(p.topic_overridden_dates(dt, Some(uid)))
+            };
+            let rd = if ra {
+                None
+            } else {
+                root_topic.as_ref().and_then(|rt| {
+                    facts
+                        .coursework
+                        .discussion_topics
+                        .get(&rt.id)
+                        .map(|rdt| p.topic_overridden_dates(rdt, Some(uid)))
+                })
+            };
             (
                 r,
                 ra,
@@ -3695,6 +3712,8 @@ async fn get_discussion_topic_for_edit(req: &GqlRequest, with_typename: bool) ->
                 g_fadmin,
                 paced,
                 cond_rel,
+                td,
+                rd,
             )
         })
         .await
@@ -3711,6 +3730,8 @@ async fn get_discussion_topic_for_edit(req: &GqlRequest, with_typename: bool) ->
         &topic,
         root_topic.as_ref(),
         assignment.as_ref(),
+        topic_dates,
+        root_dates,
         course_paces_enabled,
         can_read_as_admin,
         now,
@@ -5104,20 +5125,37 @@ async fn get_student_entries_discussion(req: &GqlRequest, with_typename: bool) -
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
 
-    let (can_read, can_read_as_admin, course_paces_enabled) = flags
+    let (can_read, can_read_as_admin, course_paces_enabled, own_unlock, root_unlock) = flags
         .settle(&env, |f| {
             let p = Policy::new(&facts, f, now);
             let Some(dt) = facts.coursework.discussion_topics.get(&topic.id) else {
-                return (false, false, false);
+                return (false, false, false, None, None);
             };
-            let r = p.grants(dt, Some(UserId(req.user_id)), "read");
-            let ra = p.grants(dt, Some(UserId(req.user_id)), "read_as_admin");
+            let uid = Some(UserId(req.user_id));
+            let r = p.grants(dt, uid, "read");
+            let ra = p.grants(dt, uid, "read_as_admin");
             let paced = ctx.course.as_ref().is_some_and(|c| {
                 facts.courses[&CourseId(c.id)]
                     .settings
                     .truthy("enable_course_paces")
             });
-            (r, ra, paced)
+            let ou = if ra {
+                None
+            } else {
+                p.topic_overridden_dates(dt, uid).0
+            };
+            let ru = if ra {
+                None
+            } else {
+                root_topic.as_ref().and_then(|rt| {
+                    facts
+                        .coursework
+                        .discussion_topics
+                        .get(&rt.id)
+                        .and_then(|rdt| p.topic_overridden_dates(rdt, uid).0)
+                })
+            };
+            (r, ra, paced, ou, ru)
         })
         .await
         .map_err(|_| Fallback("graphql: policy eval error"))?;
@@ -5131,45 +5169,8 @@ async fn get_student_entries_discussion(req: &GqlRequest, with_typename: bool) -
     let available_for_user = if can_read_as_admin {
         true
     } else {
-        let check_unlock = |t: &ddb::DiscussionTopicFullRow,
-                            asgn: Option<&ddb::DiscussionAssignmentRow>|
-         -> Option<NaiveDateTime> {
-            if let Some(a) = asgn {
-                a.unlock_at
-            } else {
-                t.effective_delayed_post_at()
-            }
-        };
-        if let Some(a) = &assignment {
-            let ovs = ddb::active_overrides_for_assignments(pool, &[a.id])
-                .await
-                .map_err(|_| Fallback("graphql: db error"))?;
-            if ovs.iter().any(|o| o.unlock_at_overridden) {
-                return Err(Fallback(
-                    "graphql: GetStudentEntriesDiscussionQuery student unlock override",
-                ));
-            }
-        } else {
-            let ovs = ddb::active_overrides_for_topic(pool, topic.id)
-                .await
-                .map_err(|_| Fallback("graphql: db error"))?;
-            if ovs.iter().any(|o| o.unlock_at_overridden) {
-                return Err(Fallback(
-                    "graphql: GetStudentEntriesDiscussionQuery student unlock override",
-                ));
-            }
-        }
-        let own_locked = !course_paces_enabled
-            && check_unlock(&topic, assignment.as_ref()).is_some_and(|u| u > now);
-        let root_locked = if !own_locked {
-            if let Some(rt) = &root_topic {
-                !course_paces_enabled && check_unlock(rt, None).is_some_and(|u| u > now)
-            } else {
-                false
-            }
-        } else {
-            false
-        };
+        let own_locked = !course_paces_enabled && own_unlock.is_some_and(|u| u > now);
+        let root_locked = !own_locked && !course_paces_enabled && root_unlock.is_some_and(|u| u > now);
         !(own_locked || root_locked)
     };
 
