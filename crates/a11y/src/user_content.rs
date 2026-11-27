@@ -405,6 +405,93 @@ pub fn finish_api_user_content_with_media(
     )
 }
 
+/// Stage 2 with every option: `media_ctx` turns media comment anchors into
+/// `<video>`/`<audio>`, and `precise` follows `precise_link_replacements`
+/// (`UserContent::HtmlRewriter#precise_translate_content`), which rewrites URLs
+/// only inside the URL attributes of media and link elements.
+pub fn finish_api_user_content_full(
+    stage1: &str,
+    ctx_table: &str,
+    ctx_id: i64,
+    media_ctx: Option<(&str, i64)>,
+    origin: &str,
+    replacements: &HashMap<String, String>,
+    precise: bool,
+) -> Result<String, Unsupported> {
+    let re = toplevel_regex(ctx_table, ctx_id)?;
+    // `replacement(url)` ends with `converted.gsub("&amp;", "&")` for every match.
+    let replace = |full: &str| -> String {
+        if IGNORE_CLOSING_TAGS.contains(&full) {
+            return full.to_string();
+        }
+        replacements
+            .get(full)
+            .cloned()
+            .unwrap_or_else(|| full.replace("&amp;", "&"))
+    };
+    let substituted = if precise {
+        precise_translate(stage1, &re, &replace)?
+    } else {
+        re.replace_all(stage1, |caps: &regex::Captures<'_>| replace(caps.get(0).unwrap().as_str()))
+            .into_owned()
+    };
+    finish_rewritten(&substituted, media_ctx, origin)
+}
+
+/// `precise_translate_content`: replacement keys are matches in the serialized
+/// stage-1 HTML, where an attribute's `&` reads `&amp;`.
+fn precise_translate(
+    stage1: &str,
+    re: &Regex,
+    replace: &dyn Fn(&str) -> String,
+) -> Result<String, Unsupported> {
+    let mut frag = Frag::parse(stage1)?;
+    let mut anchors_with_text_url = Vec::new();
+    for (idx, node) in frag.nodes.iter_mut().enumerate() {
+        let FKind::Element { name, attrs } = &mut node.kind else {
+            continue;
+        };
+        if !matches!(
+            name.as_str(),
+            "img" | "iframe" | "video" | "audio" | "source" | "param" | "a"
+        ) {
+            continue;
+        }
+        let is_a = name == "a";
+        for attr in ["value", "href", "longdesc", "src", "srcset", "title"] {
+            let Some(val) = get_attr(attrs, attr).map(str::to_string) else {
+                continue;
+            };
+            if !re.is_match(&val) {
+                continue;
+            }
+            if is_a && get_attr(attrs, "href").is_some() {
+                anchors_with_text_url.push(idx);
+            }
+            let out = re
+                .replace_all(&val, |caps: &regex::Captures<'_>| {
+                    let full = caps.get(0).unwrap().as_str();
+                    replace(&full.replace('&', "&amp;"))
+                })
+                .into_owned();
+            set_attr(attrs, attr, out);
+        }
+    }
+    if !anchors_with_text_url.is_empty() {
+        // `e.inner_html = e.inner_html.gsub(...)` when the link text holds the href.
+        for idx in anchors_with_text_url {
+            let mut text = String::new();
+            for &c in &frag.nodes[idx].children {
+                frag.write_node(c, &mut text);
+            }
+            if re.is_match(&text) {
+                return Err(Unsupported("api_user_content precise anchor text"));
+            }
+        }
+    }
+    Ok(frag.to_html())
+}
+
 fn finish_api_user_content_inner(
     stage1: &str,
     ctx_table: &str,
@@ -413,24 +500,15 @@ fn finish_api_user_content_inner(
     origin: &str,
     replacements: &HashMap<String, String>,
 ) -> Result<String, Unsupported> {
-    let re = toplevel_regex(ctx_table, ctx_id)?;
-    let substituted = if replacements.is_empty() {
-        stage1.to_string()
-    } else {
-        re.replace_all(stage1, |caps: &regex::Captures<'_>| {
-            let full = caps.get(0).unwrap().as_str();
-            if IGNORE_CLOSING_TAGS.contains(&full) {
-                return full.to_string();
-            }
-            replacements
-                .get(full)
-                .cloned()
-                .unwrap_or_else(|| full.to_string())
-        })
-        .into_owned()
-    };
+    finish_api_user_content_full(stage1, ctx_table, ctx_id, media_ctx, origin, replacements, false)
+}
 
-    let mut frag = Frag::parse(&substituted)?;
+fn finish_rewritten(
+    substituted: &str,
+    media_ctx: Option<(&str, i64)>,
+    origin: &str,
+) -> Result<String, Unsupported> {
+    let mut frag = Frag::parse(substituted)?;
     if let Some((m_table, m_id)) = media_ctx {
         for node in &mut frag.nodes {
             if let FKind::Element { name, attrs } = &mut node.kind {
