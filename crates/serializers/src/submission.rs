@@ -259,6 +259,63 @@ impl AssignmentView<'_> {
     }
 
     /// `Api::V1::Submission#submission_attempt_json`.
+    /// `hash["turnitin_data"] = attempt.originality_data` when it is present and the viewer
+    /// has `:view_turnitin_report`, for a submission without originality reports.
+    fn legacy_originality_data(&self, s: &adb::Submission, a: &adb::Assignment) -> Result<Option<Value>, Unported> {
+        const WHY: &str = "submission turnitin_data";
+        // `Submission#submission_history` copies the current `originality_data` onto each
+        // version model, so a version renders the current row's data and attempt.
+        let cur = self.rows.submissions.get(&s.id).unwrap_or(s);
+        if !cur.turnitin_data.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+            return Ok(None);
+        }
+        let td = canvas_db::submissions_rows::parse_legacy_turnitin_data(cur.turnitin_data.as_deref())
+            .map_err(|_| Unported(WHY))?;
+        if td.provider_vericite
+            || a.vericite_enabled
+            || self.rows.submissions_with_originality_reports.contains(&s.id)
+            || self.rows.assignments_with_tool_lookups.contains(&a.id)
+        {
+            return Err(Unported(WHY));
+        }
+        if td.entries.is_empty() {
+            return Ok(None);
+        }
+        if !std::ptr::eq(cur, s)
+            && !(self.view.course_can(a.context_id, "manage_grades")
+                || self.view.course_can(a.context_id, "view_all_grades"))
+        {
+            // the grant is evaluated on the version model's own grading state
+            return Err(Unported("submission_history turnitin_data"));
+        }
+        let fact = self.view.p.facts.coursework.submissions.get(&s.id).ok_or(Unported(WHY))?;
+        if !self.view.p.grants(fact, self.view.viewer.map(UserId), "view_turnitin_report") {
+            return Ok(None);
+        }
+        // `view_report_url("turnitin", asset_key)`
+        let (prefix, ident) = if self.assignment_anonymize_students(a) {
+            ("anonymous_submissions", cur.anonymous_id.clone().unwrap_or_default())
+        } else {
+            ("submissions", cur.user_id.to_string())
+        };
+        let attempt = cur.attempt.map_or(String::new(), |n| n.to_string());
+        let mut out = Map::new();
+        for (key, val, needs_url) in td.entries {
+            let mut v = crate::assignment::simple_val_to_json(val);
+            if let (true, Value::Object(m)) = (needs_url, &mut v) {
+                m.insert(
+                    "view_report_url".into(),
+                    Value::String(format!(
+                        "/courses/{}/assignments/{}/{prefix}/{ident}/turnitin/{key}?attempt={attempt}",
+                        a.context_id, a.id
+                    )),
+                );
+            }
+            out.insert(key, v);
+        }
+        Ok(Some(Value::Object(out)))
+    }
+
     pub fn submission_attempt_json(
         &self,
         s: &adb::Submission,
@@ -384,10 +441,14 @@ impl AssignmentView<'_> {
         }
 
         if !has(args.exclude_response_fields, "preview_url") && !self.assignment_anonymize_students(a) {
-            if s.quiz_submission_id.is_some() {
-                return Err(Unported("submission preview_url with quiz_submission_version"));
-            }
-            let version = self.rows.submission_versions.get(&s.id).copied().unwrap_or(0);
+            // `quiz_submission_version || attempt.quiz_submission_version || attempt.version_number`
+            let qs_version = match s.quiz_submission_id.and_then(|q| self.rows.quiz_submission_version.get(&q)) {
+                Some(Err(_)) => return Err(Unported("submission preview_url with quiz_submission_version")),
+                Some(Ok(v)) => *v,
+                None => None,
+            };
+            let version = qs_version
+                .unwrap_or_else(|| self.rows.submission_versions.get(&s.id).copied().unwrap_or(0));
             let preview_url = format!(
                 "{}/courses/{}/assignments/{}/submissions/{}?preview=1&version={version}",
                 self.view.origin, course_id, a.id, s.user_id
@@ -403,11 +464,8 @@ impl AssignmentView<'_> {
             hash.insert("has_originality_report".into(), true.into());
         }
 
-        if s.turnitin_data.as_deref().is_some_and(|t| !t.trim().is_empty()) {
-            let td = adb::parse_yaml_hash(s.turnitin_data.as_deref()).unwrap_or_default();
-            if !td.is_empty() {
-                return Err(Unported("submission turnitin_data"));
-            }
+        if let Some(td) = self.legacy_originality_data(s, a)? {
+            hash.insert("turnitin_data".into(), td);
         }
 
         if other_fields.contains(&"attachments") {

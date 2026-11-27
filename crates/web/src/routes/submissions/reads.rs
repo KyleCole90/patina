@@ -973,7 +973,7 @@ async fn show_action(
         viewer: Some(viewer),
         ..SubmissionExtrasNeed::default()
     };
-    let extras = SubmissionExtrasRows::load(pool, &extras_need, &tmp_rows.submissions, domain_root)
+    let mut extras = SubmissionExtrasRows::load(pool, &extras_need, &tmp_rows.submissions, domain_root)
         .await?;
 
     let mut rows = if extras.extra_user_ids.is_empty() {
@@ -988,6 +988,10 @@ async fn show_action(
     let (gscope, cw_scope) = rows.policy_scopes(Some(viewer), domain_root);
     let fscope = extras.files_scope(Some(viewer), domain_root);
     let mut perm = SubPerm::load(&call, &gscope, &cw_scope, Some(&fscope)).await?;
+    if has_str(&includes, "peer_review_submissions") {
+        let on = perm.course_feature_enabled(ctx.course.id, "peer_review_allocation_and_grading").await?;
+        extras.load_peer_review_submissions(pool, &rows, on).await?;
+    }
 
     let ek = sub_encryption_key(&call)?.to_string();
     let jk = sub_jwt_key()?;
@@ -1800,7 +1804,7 @@ pub(crate) async fn render_submissions_batch(
         viewer,
         ..SubmissionExtrasNeed::default()
     };
-    let extras =
+    let mut extras =
         SubmissionExtrasRows::load(pool, &extras_need, &tmp_rows.submissions, domain_root).await?;
 
     let mut rows = if extras.extra_user_ids.is_empty() {
@@ -1844,6 +1848,10 @@ pub(crate) async fn render_submissions_batch(
     let (gscope, cw_scope) = rows.policy_scopes(viewer, domain_root);
     let fscope = extras.files_scope(viewer, domain_root);
     let mut perm = SubPerm::load(call, &gscope, &cw_scope, Some(&fscope)).await?;
+    if has_str(includes, "peer_review_submissions") {
+        let on = perm.course_feature_enabled(course_id, "peer_review_allocation_and_grading").await?;
+        extras.load_peer_review_submissions(pool, &rows, on).await?;
+    }
 
     let ek = sub_encryption_key(call)?.to_string();
     let jk = sub_jwt_key()?;

@@ -64,8 +64,15 @@ pub struct SubmissionExtrasRows {
     pub rubric_associations_full: HashMap<i64, sdb::RubricAssociationFullRow>,
     /// `submission_id` -> `versions` rows in ascending `created_at, id` order.
     pub versions_by_submission: HashMap<i64, Vec<sdb::SubmissionVersionRow>>,
-    /// `quiz_submission_id` -> max version number.
-    pub quiz_submission_versions: HashMap<i64, i32>,
+    /// `quiz_submission_id` -> `versions` rebuilt as models (newest first), when
+    /// `include_history`; a missing key means the quiz submission row is gone.
+    pub quiz_history: HashMap<i64, Result<Vec<sdb::QuizSubVersionModel>, String>>,
+    pub quiz_history_loaded: bool,
+    /// The course's `peer_review_allocation_and_grading` flag, set by callers that render
+    /// `include[]=peer_review_submissions` (`None`: not loaded, fall back).
+    pub peer_review_allocation_and_grading: Option<bool>,
+    /// Unscoped submissions on peer review sub assignments, for `PeerReviewSubmissionSerializer`.
+    pub peer_review_metas: Vec<sdb::SubAssignmentSubMetaRow>,
     /// `submission_id` -> `content_participations` for `viewer`.
     pub participations_by_submission: HashMap<i64, Vec<sdb::ContentParticipationRow>>,
     /// Preloaded attachments for submission attachments & comment attachments.
@@ -157,13 +164,14 @@ impl SubmissionExtrasRows {
             }
         }
 
-        // 3. Quiz submission versions (for preview_url when quiz_submission_id is present)
+        // 3. Quiz submission ids (for quiz submission_history)
         let qs_ids = uniq(subs.values().filter_map(|s| s.quiz_submission_id));
-        if !qs_ids.is_empty() {
-            out.quiz_submission_versions = sdb::quiz_submission_max_versions(pool, &qs_ids).await?;
-        }
 
         // 4. Versions (for submission_history)
+        if need.include_history {
+            out.quiz_history = sdb::quiz_submission_version_models(pool, &qs_ids).await?;
+            out.quiz_history_loaded = true;
+        }
         if need.include_history && !sub_ids.is_empty() {
             for v in sdb::submission_versions_for_submissions(pool, &sub_ids).await? {
                 out.versions_by_submission
@@ -910,6 +918,22 @@ pub fn full_submission_attempt_json(
     with_versioned_attachments: bool,
     version_override: Option<i32>,
 ) -> Json {
+    submission_attempt_json_with_qs_version(av, extras, s, a, args, with_versioned_attachments, version_override, None)
+}
+
+/// `submission_attempt_json` with its `quiz_submission_version` argument, which wins over the
+/// attempt's own quiz submission and version numbers for `preview_url`.
+#[allow(clippy::too_many_arguments)]
+fn submission_attempt_json_with_qs_version(
+    av: &AssignmentView<'_>,
+    extras: &SubmissionExtrasRows,
+    s: &adb::Submission,
+    a: &adb::Assignment,
+    args: &SubmissionArgs<'_>,
+    with_versioned_attachments: bool,
+    version_override: Option<i32>,
+    quiz_submission_version: Option<i32>,
+) -> Json {
     let want_attachments = args
         .response_fields
         .map_or(true, |rf| has(rf, "attachments"))
@@ -923,7 +947,8 @@ pub fn full_submission_attempt_json(
     let want_preview_url = !has(args.exclude_response_fields, "preview_url")
         && !av.assignment_anonymize_students(a);
     let handle_preview_here =
-        want_preview_url && (s.quiz_submission_id.is_some() || version_override.is_some());
+        want_preview_url
+            && (s.quiz_submission_id.is_some() || version_override.is_some() || quiz_submission_version.is_some());
 
     let mut excludes: Vec<String> = args.exclude_response_fields.to_vec();
     if handle_atts_here {
@@ -959,11 +984,14 @@ pub fn full_submission_attempt_json(
 
     // Re-insert `preview_url` at its exact position (before `has_originality_report`/`attachments`/etc.)
     if handle_preview_here {
-        let qs_ver = s
-            .quiz_submission_id
-            .and_then(|qsid| extras.quiz_submission_versions.get(&qsid).copied())
-            .filter(|&v| v > 0);
-        let version = qs_ver
+        // `attempt.quiz_submission_version`
+        let qs_ver = match s.quiz_submission_id.and_then(|q| av.rows.quiz_submission_version.get(&q)) {
+            Some(Err(_)) => return Err(Unported("submission preview_url with quiz_submission_version")),
+            Some(Ok(v)) => *v,
+            None => None,
+        };
+        let version = quiz_submission_version
+            .or(qs_ver)
             .or(version_override)
             .unwrap_or_else(|| av.rows.submission_versions.get(&s.id).copied().unwrap_or(0));
         let preview_url = format!(
@@ -1038,6 +1066,64 @@ fn insert_before_any(map: &mut Map<String, Value>, key: &str, val: Value, before
 ///
 /// Returns `(json_map, mark_read_needed)` where `mark_read_needed` is true if `read_state`
 /// was included and its value was `"unread"`.
+impl SubmissionExtrasRows {
+    /// Loads what `include[]=peer_review_submissions` reads, given the course flag.
+    pub async fn load_peer_review_submissions(
+        &mut self,
+        pool: &canvas_db::PgPool,
+        rows: &crate::assignment::AssignmentRows,
+        enabled: bool,
+    ) -> Result<(), canvas_db::Error> {
+        self.peer_review_allocation_and_grading = Some(enabled);
+        if !enabled {
+            return Ok(());
+        }
+        let prsa_ids: Vec<i64> = rows.peer_review_subs.values().copied().collect();
+        let user_ids = uniq(rows.submissions.values().map(|s| s.user_id));
+        self.peer_review_metas = sdb::sub_assignment_submission_metas(pool, &prsa_ids, &user_ids).await?;
+        Ok(())
+    }
+}
+
+/// Port of `Api::V1::Submission#quiz_submission_attempt_json` for one quiz submission
+/// version; `null` when the version's `submission` association is empty.
+fn quiz_submission_attempt_json(
+    av: &AssignmentView<'_>,
+    extras: &SubmissionExtrasRows,
+    s: &adb::Submission,
+    a: &adb::Assignment,
+    args: &SubmissionArgs<'_>,
+    ver: &sdb::QuizSubVersionModel,
+) -> Result<Value, Unported> {
+    let Some(sub_id) = ver.submission_id else {
+        return Ok(Value::Null);
+    };
+    if sub_id != s.id {
+        return Err(Unported("submission_json quiz submission_history other submission"));
+    }
+    let mut hash =
+        submission_attempt_json_with_qs_version(av, extras, s, a, args, false, None, Some(ver.number))?;
+    // `hash.each_key { |k| hash[k] = attempt[k] if attempt[k] }`
+    let overrides: [(&str, Option<Value>); 6] = [
+        ("id", ver.id.map(Value::from)),
+        ("user_id", ver.user_id.map(Value::from)),
+        ("score", ver.score.and_then(serde_json::Number::from_f64).map(Value::Number)),
+        ("attempt", ver.attempt.map(Value::from)),
+        ("workflow_state", ver.workflow_state.clone().map(Value::String)),
+        ("extra_attempts", ver.extra_attempts.map(Value::from)),
+    ];
+    for (k, v) in overrides {
+        if let (Some(slot), Some(v)) = (hash.get_mut(k), v) {
+            *slot = v;
+        }
+    }
+    hash.insert("submission_data".into(), simple_val_to_json(ver.submission_data.clone()));
+    hash.insert("submitted_at".into(), time(ver.finished_at));
+    hash.insert("body".into(), Value::Null);
+    hash.insert("graded_at".into(), time(ver.end_at));
+    Ok(Value::Object(hash))
+}
+
 pub fn full_submission_json(
     av: &AssignmentView<'_>,
     extras: &SubmissionExtrasRows,
@@ -1072,16 +1158,61 @@ pub fn full_submission_json(
     }
 
     if has_i("peer_review_submissions") {
-        // `peer_review_allocation_and_grading` is a course-level feature flag that
-        // `Policy` only evaluates per-account; hand to Rails when requested.
-        return Err(Unported("submission_json peer_review_submissions"));
+        const WHY: &str = "submission_json peer_review_submissions";
+        match extras.peer_review_allocation_and_grading {
+            None => return Err(Unported(WHY)),
+            Some(false) => {}
+            Some(true) => {
+                // `assignment.peer_review_sub_assignment` raises NoMethodError on a
+                // PeerReviewSubAssignment; leave that 500 to Rails.
+                if a.peer_reviews && a.kind == "PeerReviewSubAssignment" {
+                    return Err(Unported(WHY));
+                }
+                let prsa = av.rows.peer_review_subs.get(&a.id).filter(|_| {
+                    a.peer_reviews && a.kind != "PeerReviewSubAssignment"
+                });
+                if let Some(&prsa) = prsa {
+                    // `PeerReviewSubmissionSerializer.find_peer_review_submission`
+                    let mine: Vec<_> = extras
+                        .peer_review_metas
+                        .iter()
+                        .filter(|m| m.assignment_id == prsa && m.user_id == s.user_id)
+                        .collect();
+                    // a submitted one renders a nested submission_json; none ever raises
+                    if mine.is_empty()
+                        || mine.iter().any(|m| matches!(m.workflow_state.as_str(), "submitted" | "graded"))
+                    {
+                        return Err(Unported(WHY));
+                    }
+                }
+                hash.insert("has_peer_review_submission".into(), false.into());
+                hash.insert("peer_review_submission".into(), Value::Null);
+            }
+        }
     }
 
     // `submission_history`
     if has_i("submission_history") {
-        if s.quiz_submission_id.is_some() && av.assignment_is_quiz(a) {
+        let anonymous_survey = av.rows.quizzes.get(&a.id).is_some_and(|q| {
+            q.anonymous_submissions
+                && matches!(q.quiz_type.as_deref(), Some("survey" | "graded_survey"))
+        });
+        let quiz_versions = s
+            .quiz_submission_id
+            .and_then(|qsid| extras.quiz_history.get(&qsid));
+        if let (Some(versions), true) = (quiz_versions, av.assignment_is_quiz(a) && !anonymous_survey) {
+            // `submission.quiz_submission.versions.map { quiz_submission_attempt_json }`
+            let versions = versions
+                .as_ref()
+                .map_err(|_| Unported("submission_json quiz submission_history"))?;
+            let history = versions
+                .iter()
+                .map(|ver| quiz_submission_attempt_json(av, extras, s, a, args, ver))
+                .collect::<Result<Vec<_>, _>>()?;
+            hash.insert("submission_history".into(), Value::Array(history));
+        } else if s.quiz_submission_id.is_some() && !extras.quiz_history_loaded {
             return Err(Unported("submission_json quiz submission_history"));
-        }
+        } else {
         let root_id = AccountId(av.course_root_account_id(course_id));
         if av.assignment_is_quiz_lti(a)
             && av.view.p.feature_enabled(root_id, "quizzes_next_submission_history")
@@ -1130,6 +1261,7 @@ pub fn full_submission_json(
             history_json.push(Value::Object(hj));
         }
         hash.insert("submission_history".into(), Value::Array(history_json));
+        }
     }
 
     // `has_postable_comments`
