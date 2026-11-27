@@ -1113,7 +1113,9 @@ async fn calendar_event_form_page(
         None if req.params.has("return_to") => return Err(Fallback("calendar_events form return_to")),
         None => None,
     };
-    let shell = Shell::load_tz(&req).await?;
+    // CalendarEventsController has no K5Mode: a K-5 user gets the classic
+    // page, with only the layout's own `k5_user?` changes.
+    let shell = Shell::load_k5_tz(&req).await?;
     let pool = req.ctx.app.db.default_pool();
     // add_conference_types_to_js_env: no conference plugin or LTI
     // conference tool means an empty conference_types list.
@@ -1273,7 +1275,7 @@ async fn calendar_event_form_page(
         .get("course_id")
         .ok_or(Fallback("calendar_events form non-course context"))?;
     let cid = parse_id(raw_course)?;
-    let ctx = page::CourseShell::load(
+    let ctx = page::CourseShell::load_k5(
         &req,
         &shell,
         cid,
@@ -1350,7 +1352,9 @@ async fn calendar_event_form_page(
             format!("/courses/{cid}/calendar_events/new"),
         ));
     }
-    let page = ctx.page(Page {
+    // the layout's own `elementary_subject_course?` header (no K5Mode here)
+    let k5_subject_header = ctx.elementary_subject().then(|| (cid, ctx.k5_display_name().to_string()));
+    let mut page = ctx.page(Page {
         title: Some(title.unwrap_or_else(|| "New Calendar Event".into())),
         js_bundles: vec!["edit_calendar_event"],
         css_bundles: vec!["tinymce", "edit_calendar_event_full"],
@@ -1358,6 +1362,7 @@ async fn calendar_event_form_page(
         crumbs,
         ..Page::default()
     });
+    page.k5_subject_header = k5_subject_header;
     page::render(&req, &shell, page).await
 }
 
