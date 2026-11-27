@@ -5,6 +5,7 @@ mod css;
 mod dom;
 mod rules;
 pub mod fix;
+pub mod html_text;
 pub mod user_content;
 pub mod sanitize;
 
