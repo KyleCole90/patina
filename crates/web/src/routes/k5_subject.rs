@@ -965,6 +965,366 @@ async fn load_latest_announcement(
     Ok(Value::Object(obj))
 }
 
+const HOMEROOM_SHOW_RIGHTS: &[&str] = &[
+    "read",
+    "read_as_admin",
+    "manage",
+    "manage_courses_publish",
+    "manage_course_content_add",
+    "manage_course_content_edit",
+    "manage_course_content_delete",
+    "read_announcements",
+    "create_announcement",
+    "moderate_forum",
+    "use_student_view",
+    "participate_as_student",
+];
+
+fn html_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn iso8601(dt: NaiveDateTime) -> String {
+    dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()
+}
+
+/// `CoursesController#show` for `@context.elementary_homeroom_course?`.
+pub(crate) async fn course_show_k5_homeroom(
+    req: Req,
+    shell: Shell,
+    cid: i64,
+    course: cdb::CourseFull,
+) -> Result<Response, Fallback> {
+    if shell.fake_student() {
+        return Err(Fallback("student view masquerade bar"));
+    }
+    let pool = req.ctx.app.db.default_pool();
+    if unported::account_notifications(pool).await? {
+        return Err(Fallback("courses#show global announcements"));
+    }
+    if course.workflow_state == "created" {
+        return Err(Fallback("courses#show claim created course"));
+    }
+    if course.horizon_course || !course.homeroom_course {
+        return Err(Fallback("not k5 homeroom course"));
+    }
+    if course.license.as_deref().is_some_and(|l| !l.is_empty() && l != "private") {
+        return Err(Fallback("courses#show public license banner"));
+    }
+    if course.self_enrollment.unwrap_or(false) {
+        return Err(Fallback("courses#show self enrollment option"));
+    }
+    if flag_enabled_on(
+        &req,
+        &shell,
+        ContextRef::Account(course.account_id),
+        "intelligent_insights_modernisation",
+    )
+    .await?
+    {
+        return Err(Fallback("courses#show intelligent_insights_modernisation"));
+    }
+    if cdb::course_has_tag_overrides(pool, cid).await? {
+        return Err(Fallback("courses#show differentiation tag converter"));
+    }
+
+    let ctx = CourseShell::load_k5(&req, &shell, cid, HOMEROOM_SHOW_RIGHTS).await?;
+    if !ctx.elementary_homeroom() {
+        return Err(Fallback("not k5 homeroom course"));
+    }
+    let can_read = ctx.can("read");
+    let can_read_as_admin = ctx.can("read_as_admin");
+    if !can_read && can_read_as_admin {
+        return Ok(crate::redirect::found(&format!("/courses/{cid}/settings")));
+    }
+    if !can_read {
+        return Err(Fallback("courses#show not authorized"));
+    }
+    if !ctx.can("read_announcements") {
+        return Err(Fallback("courses#show homeroom syllabus home"));
+    }
+
+    let me = shell.user.id;
+    let now = req.ctx.clock.now_naive();
+    let facts = cdb::course_home_facts(pool, cid, course.account_id, me, now).await?;
+    if facts.has_pending_enrollment || facts.has_sub_nav_tools || facts.has_todo_items {
+        return Err(Fallback("courses#show homeroom dynamic panels"));
+    }
+
+    let enrollment = cdb::first_course_enrollment_for_user(pool, cid, me).await?;
+    if enrollment
+        .as_ref()
+        .is_some_and(|e| e.r#type == "ObserverEnrollment")
+    {
+        return Err(Fallback("courses#show observer enrollment"));
+    }
+    let is_student = cdb::user_is_student_in_course(pool, cid, me).await?;
+    let is_instructor = cdb::course_user_is_instructor(pool, cid, me).await? || can_read_as_admin;
+    let is_published = course.workflow_state == "available";
+    let enrollment_is_student = enrollment
+        .as_ref()
+        .is_some_and(|e| matches!(e.r#type.as_str(), "StudentEnrollment" | "StudentViewEnrollment"));
+
+    let course_name = course.name.clone().unwrap_or_default();
+    let course_code = course.course_code.clone().unwrap_or_else(|| course_name.clone());
+    let cs = Settings::parse(course.settings.as_deref());
+    let friendly = cs.str("alt_name").filter(|s| !s.is_empty()).map(str::to_string);
+    let nick = match friendly {
+        Some(f) => Some(f),
+        None => cdb::course_nickname_for_user(pool, me, cid).await?,
+    };
+    let display_name = nick.as_deref().unwrap_or(&course_name);
+    let display_short = nick.as_deref().unwrap_or(&course_code);
+
+    let default_view = course
+        .default_view
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("modules");
+    let front_page_title = cdb::course_wiki_front_page_title(pool, cid).await?;
+    let email = cdb::user_primary_email(pool, me).await?;
+    let user_groups = cdb::course_user_groups(pool, cid, me).await?;
+    let notifications_enabled = if enrollment.is_some() {
+        cdb::course_notifications_enabled_for_user(pool, cid, me).await?
+    } else {
+        true
+    };
+
+    let mut env = Map::new();
+    let user_sortable = cdb::user_sortable_name(pool, me)
+        .await?
+        .unwrap_or_else(|| shell.user.name.clone().unwrap_or_default());
+    let observed_list = if enrollment.is_some() {
+        json!([{
+            "id": me.to_string(),
+            "name": shell.user.name.as_deref().unwrap_or(""),
+            "created_at": iso8601(shell.user.created_at),
+            "sortable_name": user_sortable,
+            "short_name": shell.user.short_name(),
+        }])
+    } else {
+        json!([])
+    };
+    let can_add_observee = shell
+        .root_settings
+        .get("self_registration")
+        .is_some_and(|v| matches!(v.as_str(), Some("all" | "observer")));
+    env.insert(
+        "OBSERVER_OPTIONS".into(),
+        json!({
+            "OBSERVED_USERS_LIST": observed_list,
+            "CAN_ADD_OBSERVEE": can_add_observee,
+        }),
+    );
+    env.insert("INCOMPLETE_REGISTRATION".into(), Value::Null);
+    env.insert("USER_EMAIL".into(), json!(email));
+    let fenv = FlagEnv {
+        pool,
+        registry: &req.ctx.app.flags,
+        site_admin_id: Some(shell.site_admin),
+        domain_root_account_id: Some(shell.root.id),
+        local: req.ctx.app.test_mode,
+    };
+    insert_tutorial_js_env(&mut env, pool, &fenv, &shell, true, ctx.can("manage")).await?;
+
+    let base_url = req.base_url();
+    env.insert(
+        "COURSE".into(),
+        json!({
+            "id": cid.to_string(),
+            "long_name": format!("{course_name} - {course_code}"),
+            "pages_url": format!("{base_url}/courses/{cid}/pages"),
+            "is_student": is_student,
+            "is_instructor": is_instructor,
+            "is_published": is_published,
+            "front_page_title": front_page_title,
+            "default_view": default_view,
+        }),
+    );
+
+    if course.show_announcements_on_home_page.unwrap_or(false) {
+        env.insert("SHOW_ANNOUNCEMENTS".into(), json!(true));
+        env.insert(
+            "ANNOUNCEMENT_LIMIT".into(),
+            json!(course.home_page_announcement_limit.unwrap_or(5)),
+        );
+    }
+
+    // `load_announcements`
+    let enr_feed = ddb::user_course_enrollment_feed(pool, cid, me).await?;
+    let course_uuid = ddb::course_feed_uuid(pool, cid).await?;
+    let enr_feed_code = enr_feed
+        .as_ref()
+        .and_then(|(u, _)| u.as_deref())
+        .map(|u| format!("enrollment_{u}"));
+    let course_feed_code = course_uuid.as_deref().map(|u| format!("course_{u}"));
+    let atom_feed_code = enr_feed_code
+        .as_deref()
+        .or(course_feed_code.as_deref())
+        .ok_or(Fallback("courses#show homeroom missing feed_code"))?;
+    let can_create_ann = ctx.can("manage_course_content_add") || ctx.can("create_announcement");
+    env.insert(
+        "permissions".into(),
+        json!({
+            "create": can_create_ann,
+            "moderate": can_create_ann,
+            "manage_course_content_edit": ctx.can("manage_course_content_edit"),
+            "manage_course_content_delete": ctx.can("manage_course_content_delete"),
+        }),
+    );
+    env.insert("is_showing_announcements".into(), json!(true));
+    env.insert(
+        "atom_feed_url".into(),
+        json!(format!("/feeds/announcements/{atom_feed_code}.atom")),
+    );
+    env.insert("ANNOUNCEMENTS_LOCKED".into(), json!(true));
+    env.insert("COURSE_ID".into(), json!(cid.to_string()));
+
+    // Log AssetUserAccess (`home:course_{cid}`)
+    let _ = cdb::log_course_asset_access(
+        pool,
+        me,
+        cid,
+        course.root_account_id,
+        &format!("home:course_{cid}"),
+        "home",
+        "other",
+        enrollment.as_ref().map(|e| e.r#type.as_str()),
+        Some(&course_name),
+        now,
+    )
+    .await;
+
+    let mut content = format!(
+        "<h1 class='screenreader-only'>{}</h1>\n",
+        html_escape(display_name)
+    );
+    if course.show_announcements_on_home_page.unwrap_or(false) {
+        content.push_str("<div id=\"announcements_on_home_page\"></div>\n");
+    }
+    content.push_str("<div id=\"course_home_content\">\n</div>\n<div id=\"wizard_box\"></div>");
+
+    // `#right-side`: `courses/_course_show_secondary` only (homeroom omits Coming Up & Recent Feedback)
+    let can_publish = ctx.can("manage_courses_publish");
+    let can_content_add = ctx.can("manage_course_content_add");
+    let unpublished = matches!(course.workflow_state.as_str(), "created" | "claimed");
+    let unpublishable = !facts.has_unpublish_blocker;
+    let a11y_scan_enabled = ctx.tab_enabled(page::nav::TAB_ACCESSIBILITY);
+
+    let mut right = String::from("<div id=\"course_show_secondary\">\n");
+    if can_publish && (unpublished || unpublishable) {
+        right.push_str(
+            "    <div id=\"course_status\">\n      <h3>\n        Course Status\n      </h3>\n      <div class=\"course_publish_button\" id=\"course_publish_button\"></div>\n    </div>\n",
+        );
+    }
+    if can_content_add {
+        right.push_str(&format!(
+            "  <a id=\"import_existing_content_btn\" class=\"btn button-sidebar-wide\" href=\"/courses/{cid}/content_migrations\">\n    <i class=\"icon-import\"></i>\n    Import Existing Content\n  </a>\n"
+        ));
+    }
+    right.push_str("  <div class=\"course-options\">\n");
+    if a11y_scan_enabled {
+        right.push_str(&format!(
+            "        <a id=\"course_check_accessibility_btn\" href=\"/courses/{cid}/accessibility\" class=\"btn button-sidebar-wide accessibility_link\">\n          <i class=\"icon-a11y\"></i> Check Accessibility\n        </a>\n"
+        ));
+    }
+    right.push_str("    </div>\n");
+    if enrollment_is_student {
+        right.push_str(&format!(
+            "    <a class=\"btn button-sidebar-wide\" href=\"{base_url}/calendar?include_contexts=course_{cid}\">\n      <i class=\"icon-calendar-day\"></i>\n      View Course Calendar\n    </a>\n"
+        ));
+    }
+    if enrollment.is_some() {
+        let icon = if notifications_enabled { "unmuted" } else { "muted" };
+        right.push_str(&format!(
+            "    <a id=\"view_course_notifications_btn\" class=\"btn button-sidebar-wide\" href=\"/courses/{cid}?view=notifications\">\n      <i class=\"icon-{icon}\"></i>\n      View Course Notifications\n    </a>\n"
+        ));
+    }
+    if enrollment_is_student {
+        right.push_str("        <div class=\"todo-list Sidebar__TodoListContainer\"></div>\n");
+    }
+    if !user_groups.is_empty() {
+        right.push_str("  <h2>Course Groups</h2>\n  <ul class=\"unstyled_list group_list\">\n");
+        for (gid, gname) in &user_groups {
+            right.push_str(&format!(
+                "      <li><a href=\"/groups/{gid}\">{}</a></li>\n",
+                html_escape(gname)
+            ));
+        }
+        right.push_str("  </ul>\n");
+    }
+    right.push_str("  </div>\n");
+
+    let feed_code = if let Some(ref e) = enrollment {
+        Some(format!("enrollment_{}", e.uuid))
+    } else if is_published {
+        course_feed_code
+    } else {
+        None
+    };
+    let head_extra = match feed_code {
+        Some(fc) => format!(
+            "<link rel=\"alternate\" type=\"application/atom+xml\" title=\"Course Atom Feed\" href=\"/feeds/courses/{fc}.atom\" />"
+        ),
+        None => String::new(),
+    };
+
+    let roles = shell.roles();
+    let planner_enabled =
+        k5db::user_has_student_enrollment(pool, me).await? || roles.contains(&"observer");
+    let mut css_bundles = vec!["dashboard"];
+    if planner_enabled {
+        css_bundles.push("react_todo_sidebar");
+    }
+    css_bundles.push("announcements_index");
+    css_bundles.push("course_show");
+    css_bundles.push("course_show_secondary");
+
+    let mut js_bundles = vec!["announcements", "course", "course_show", "course_show_secondary"];
+    if course.show_announcements_on_home_page.unwrap_or(false) {
+        js_bundles.push("announcements_on_home_page");
+    }
+
+    let student_view_button = ctx
+        .can("use_student_view")
+        .then(|| format!("/courses/{cid}/student_view/1"));
+
+    let mut page = ctx.page_k5_mode(
+        &shell,
+        Page {
+            title: Some(display_name.to_string()),
+            js_bundles,
+            css_bundles,
+            env,
+            crumbs: vec![page::nav::Crumb::text("Announcements")],
+            active_tab: Some("announcements"),
+            content,
+            right_side: Some(right),
+            head_extra,
+            student_view_button,
+            ..Page::default()
+        },
+    );
+    let crumb_href = format!("{base_url}/courses/{cid}");
+    if let Some(first) = page.crumbs.first_mut() {
+        first.name = display_short.to_string();
+        first.url = Some(crumb_href);
+    }
+    page.crumb_ids = vec![Some(format!("crumb_course_{cid}")), None];
+    page::render(&req, &shell, page).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::{cookie_value, self_enrollment_allowed};

@@ -274,9 +274,15 @@ async fn course_show_page(
         }
         return Err(Fallback("course not found"));
     };
-    if !course.horizon_course && !course.homeroom_course {
+    if !course.horizon_course {
         let acct_chain = pedb::account_chain_settings(pool, course.account_id).await?;
         if account_inherited_bool(&acct_chain, "enable_as_k5_account", false) {
+            if course.homeroom_course {
+                return crate::routes::k5_subject::course_show_k5_homeroom(
+                    req, shell, cid, course,
+                )
+                .await;
+            }
             return crate::routes::k5_subject::course_show_k5_subject(
                 req,
                 shell,
@@ -2077,9 +2083,21 @@ async fn courses_index_page(req: Req) -> Result<Response, Fallback> {
     }
 
     // Check create_courses permissions on root account + MCC account
+    let mcc_from_settings = shell
+        .root_settings
+        .get("manually_created_courses_account_id")
+        .and_then(|v| v.as_i64());
+    let mcc_id = crate::routes::dashboard::page_views::find_or_create_mcc_account(
+        pool,
+        shell.root.id,
+        shell.root.settings.as_deref(),
+        mcc_from_settings,
+        now,
+    )
+    .await?;
     let scope = GroupScope {
         users: vec![UserId(me)],
-        accounts: vec![AccountId(shell.root.id), AccountId(shell.site_admin)],
+        accounts: vec![AccountId(shell.root.id), AccountId(mcc_id), AccountId(shell.site_admin)],
         ..Default::default()
     };
     let facts = load_groups(pool, &scope).await?;
@@ -2091,15 +2109,35 @@ async fn courses_index_page(req: Req) -> Result<Response, Fallback> {
         domain_root_account_id: Some(shell.root.id),
         local: req.ctx.app.test_mode,
     };
-    let (can_create_root, is_acct_user) = pflags
+    let subacct_picker = shell.flag(Owner::Root, "create_course_subaccount_picker");
+    let (can_create_sym, restrict_to_mcc, show_create_btn, is_acct_user) = pflags
         .settle(&fenv, |f| {
             let p = Policy::new(&facts, f, now);
-            let can_c = p.grants(&facts.accounts[&AccountId(shell.root.id)], Some(UserId(me)), "create_courses");
-            let acct_u = facts.account_users.iter().any(|au| au.active && au.user == UserId(me));
-            (can_c, acct_u)
+            let u = UserId(me);
+            let acct_u = facts.account_users.iter().any(|au| au.active && au.user == u);
+            let root_perm = crate::routes::dashboard::page_views::create_courses_right(
+                &p,
+                shell.root.id,
+                mcc_id,
+                u,
+                true,
+                shell.fake_student(),
+            );
+            let mcc_perm = crate::routes::dashboard::page_views::create_courses_right(
+                &p,
+                mcc_id,
+                mcc_id,
+                u,
+                false,
+                shell.fake_student(),
+            );
+            let mcc_only = !(root_perm.is_some() && subacct_picker);
+            let can_create = root_perm.or(mcc_perm);
+            let show_btn = p.grants(p.account(AccountId(mcc_id)), Some(u), "create_courses");
+            (can_create, mcc_only, show_btn, acct_u)
         })
         .await?;
-    if can_create_root || is_acct_user {
+    if is_acct_user || (show_create_btn && !(shell.k5_user || subacct_picker)) {
         return Err(Fallback("courses#index create course button / admin permissions"));
     }
 
@@ -2348,9 +2386,20 @@ async fn courses_index_page(req: Req) -> Result<Response, Fallback> {
         t
     };
 
-    let (all_title, title) = if shell.k5_user { ("All Subjects", "Subjects") } else { ("All Courses", "Courses") };
+    let (all_title, title, add_course_aria_label) = if shell.k5_user {
+        ("All Subjects", "Subjects", "Add a Subject")
+    } else {
+        ("All Courses", "Courses", "Add a Course")
+    };
+    let create_btn_html = if show_create_btn {
+        format!(
+            "    <button type=\"button\" id=\"start_new_course\" class=\"Button element_toggler\" aria-controls=\"new_course_form\" aria-label=\"{add_course_aria_label}\"><i class=\"icon-plus\"></i> {course_label}</button>\n    <div id=\"create_subject_modal_container\"></div>\n"
+        )
+    } else {
+        String::new()
+    };
     let mut content = format!(
-        "<div class=\"header-bar\">\n  <h1>{all_title}</h1>\n</div>\n<div class=\"ic-Action-header content--hasMarginTop\">\n  <div class=\"ic-Action-header__Secondary\">\n  </div>\n</div>\n",
+        "<div class=\"header-bar\">\n  <h1>{all_title}</h1>\n</div>\n<div class=\"ic-Action-header content--hasMarginTop\">\n  <div class=\"ic-Action-header__Secondary\">\n{create_btn_html}  </div>\n</div>\n",
     );
     if current.is_empty() {
         content.push_str("You are not enrolled in any courses.\n");
@@ -2370,8 +2419,8 @@ async fn courses_index_page(req: Req) -> Result<Response, Fallback> {
     env.insert(
         "CREATE_COURSES_PERMISSIONS".into(),
         json!({
-            "PERMISSION": Value::Null,
-            "RESTRICT_TO_MCC_ACCOUNT": true,
+            "PERMISSION": can_create_sym,
+            "RESTRICT_TO_MCC_ACCOUNT": restrict_to_mcc,
             "VIEWABLE_ACCOUNT_IDS": Value::Null,
         }),
     );

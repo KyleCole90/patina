@@ -115,8 +115,12 @@ pub(crate) async fn course_topic_edit_or_new_inner(
         None => None,
     };
 
-    let shell = Shell::load_allow_embed(&req).await?;
-    let ctx = CourseShell::load(&req, &shell, course_id, EDIT_EXTRA_RIGHTS).await?;
+    let shell = if is_mobile_embed {
+        Shell::load_allow_embed(&req).await?
+    } else {
+        Shell::load_k5(&req).await?
+    };
+    let ctx = CourseShell::load_k5(&req, &shell, course_id, EDIT_EXTRA_RIGHTS).await?;
     if !ctx.can("read") {
         return super::pages::render_course_unauthorized(
             &req,
@@ -579,7 +583,7 @@ pub(crate) async fn course_topic_edit_or_new_inner(
         || ctx.can("manage_tags_delete");
     let lock_all_ann = course_settings.truthy("lock_all_announcements")
         || account_inherited_bool(&account_chain, "lock_all_announcements", false);
-    let homeroom = course_settings.truthy("homeroom_course");
+    let homeroom = ctx.elementary_homeroom();
     let is_module_item = match &existing_topic {
         Some(t) => ddb::has_context_module_tag(pool, t.id, t.assignment_id).await?,
         None => false,
@@ -898,23 +902,26 @@ pub(crate) async fn course_topic_edit_or_new_inner(
         (false, false) => "Edit Discussion Topic",
     };
 
-    let page = ctx.page(Page {
-        title: Some(page_title.to_string()),
-        js_bundles: vec!["discussion_topic_edit_v2"],
-        css_bundles: vec![
-            "discussions_index",
-            "learning_outcomes",
-            "conditional_release_editor",
-        ],
-        mobile_embed: is_mobile_embed,
-        env,
-        crumbs,
-        active_tab: Some(active_tab),
-        context_in_env: true,
-        instui_topnav: true,
-        content: String::new(),
-        ..Page::default()
-    });
+    let page = ctx.page_k5_mode(
+        &shell,
+        Page {
+            title: Some(page_title.to_string()),
+            js_bundles: vec!["discussion_topic_edit_v2"],
+            css_bundles: vec![
+                "discussions_index",
+                "learning_outcomes",
+                "conditional_release_editor",
+            ],
+            mobile_embed: is_mobile_embed,
+            env,
+            crumbs,
+            active_tab: Some(active_tab),
+            context_in_env: true,
+            instui_topnav: true,
+            content: String::new(),
+            ..Page::default()
+        },
+    );
     page::render(&req, &shell, page).await
 }
 

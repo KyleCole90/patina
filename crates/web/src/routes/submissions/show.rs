@@ -297,8 +297,8 @@ async fn submission_show_action(
         return Err(Fallback("submissions#show invalid assignment id"));
     };
 
-    let shell = Shell::load(&req).await?;
-    let course_shell = CourseShell::load(
+    let shell = Shell::load_k5(&req).await?;
+    let course_shell = CourseShell::load_k5(
         &req,
         &shell,
         cid,
@@ -1467,25 +1467,28 @@ async fn submission_show_action(
     };
     let page_title = format!("{assignment_title}: {submission_author_name}");
 
-    let page = course_shell.page(Page {
-        title: Some(page_title),
-        js_bundles: vec!["submissions"],
-        css_bundles: vec!["submission"],
-        env: page_env,
-        crumbs: vec![
-            Crumb::link("Assignments", format!("/courses/{cid}/assignments")),
-            Crumb::link(
-                assignment_title.to_string(),
-                format!("/courses/{cid}/assignments/{}", asg.id),
-            ),
-            Crumb::text(user_crumb),
-        ],
-        active_tab: Some("assignments"),
-        context_in_env: true,
-        content,
-        right_side: None,
-        ..Default::default()
-    });
+    let page = course_shell.page_k5_mode(
+        &shell,
+        Page {
+            title: Some(page_title),
+            js_bundles: vec!["submissions"],
+            css_bundles: vec!["submission"],
+            env: page_env,
+            crumbs: vec![
+                Crumb::link("Assignments", format!("/courses/{cid}/assignments")),
+                Crumb::link(
+                    assignment_title.to_string(),
+                    format!("/courses/{cid}/assignments/{}", asg.id),
+                ),
+                Crumb::text(user_crumb),
+            ],
+            active_tab: Some("assignments"),
+            context_in_env: true,
+            content,
+            right_side: None,
+            ..Default::default()
+        },
+    );
 
     page::render(&req, &shell, page).await
 }

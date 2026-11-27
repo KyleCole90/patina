@@ -326,20 +326,24 @@ pub(crate) async fn render_course_unauthorized(
         body_classes.push("embedded");
     }
     body_classes.push("full-width");
-    let mut page = ctx.page(Page {
-        title: Some("  Unauthorized\n".into()),
-        env: opts.env,
-        body_classes,
-        active_tab: opts.active_tab,
-        context_in_env: true,
-        instui_topnav: opts.instui_topnav,
-        content,
-        ..Page::default()
-    });
+    let mut page = ctx.page_k5_mode(
+        shell,
+        Page {
+            title: Some("  Unauthorized\n".into()),
+            env: opts.env,
+            body_classes,
+            active_tab: opts.active_tab,
+            context_in_env: true,
+            instui_topnav: opts.instui_topnav,
+            content,
+            ..Page::default()
+        },
+    );
     page.tabs = None;
     page.crumbs.clear();
     page.crumb_ids.clear();
     page.term_subtitle = None;
+    page.k5_subject_header = None;
 
     let mut res = page::render(req, shell, page).await?;
     *res.status_mut() = StatusCode::UNAUTHORIZED;
@@ -427,8 +431,8 @@ async fn course_announcements_index_inner(
         return Err(Fallback("announcements#index format suffix"));
     }
     let course_id = parse_local_id(&raw_course, "course_id")?;
-    let shell = Shell::load(&req).await?;
-    let ctx = CourseShell::load(&req, &shell, course_id, EXTRA_RIGHTS).await?;
+    let shell = Shell::load_k5(&req).await?;
+    let ctx = CourseShell::load_k5(&req, &shell, course_id, EXTRA_RIGHTS).await?;
     if !ctx.can("read") {
         return render_course_unauthorized(
             &req,
@@ -445,6 +449,12 @@ async fn course_announcements_index_inner(
     if !ctx.tab_enabled(page::nav::TAB_ANNOUNCEMENTS) {
         return redirect_course_tab_disabled(&req, &headers, &shell.base_url, course_id);
     }
+    if ctx.elementary_homeroom() {
+        return Ok(crate::redirect::found(&format!(
+            "{}/courses/{course_id}",
+            shell.base_url
+        )));
+    }
 
     let pool = req.ctx.app.db.default_pool();
     let me = shell.user.id;
@@ -453,7 +463,8 @@ async fn course_announcements_index_inner(
         .await?
         .ok_or(Fallback("announcements#index course row"))?;
     let course_settings = Settings::parse(course_env.settings.as_deref());
-    let announcements_locked = course_settings.truthy("lock_all_announcements");
+    let announcements_locked =
+        course_settings.truthy("lock_all_announcements") || ctx.elementary_homeroom();
 
     let enr_feed = ddb::user_course_enrollment_feed(pool, course_id, me).await?;
     let course_uuid = ddb::course_feed_uuid(pool, course_id).await?;
@@ -534,19 +545,22 @@ async fn course_announcements_index_inner(
     }
 
     let course_name = ctx.course.name.clone().unwrap_or_default();
-    let page = ctx.page(Page {
-        title: Some(format!("Announcements: {course_name}")),
-        js_bundles: vec!["announcements"],
-        css_bundles: vec!["announcements_index"],
-        env,
-        crumbs: vec![Crumb::text("Announcements")],
-        active_tab: Some("announcements"),
-        context_in_env: true,
-        instui_topnav: true,
-        head_extra,
-        content: String::new(),
-        ..Page::default()
-    });
+    let page = ctx.page_k5_mode(
+        &shell,
+        Page {
+            title: Some(format!("Announcements: {course_name}")),
+            js_bundles: vec!["announcements"],
+            css_bundles: vec!["announcements_index"],
+            env,
+            crumbs: vec![Crumb::text("Announcements")],
+            active_tab: Some("announcements"),
+            context_in_env: true,
+            instui_topnav: true,
+            head_extra,
+            content: String::new(),
+            ..Page::default()
+        },
+    );
     page::render(&req, &shell, page).await
 }
 
@@ -597,8 +611,8 @@ async fn course_topics_index_inner(
         return Err(Fallback("discussion_topics#index filtered HTML params"));
     }
     let course_id = parse_local_id(&raw_course, "course_id")?;
-    let shell = Shell::load(&req).await?;
-    let ctx = CourseShell::load(&req, &shell, course_id, EXTRA_RIGHTS).await?;
+    let shell = Shell::load_k5(&req).await?;
+    let ctx = CourseShell::load_k5(&req, &shell, course_id, EXTRA_RIGHTS).await?;
     if !ctx.can("read") {
         return render_course_unauthorized(
             &req,
@@ -918,23 +932,26 @@ async fn course_topics_index_inner(
     );
 
     let course_name = ctx.course.name.clone().unwrap_or_default();
-    let page = ctx.page(Page {
-        title: Some(format!("Discussions: {course_name}")),
-        js_bundles: vec!["discussion_topics_index"],
-        css_bundles: vec!["discussions_index"],
-        env,
-        crumbs: vec![Crumb::link(
-            "Discussions",
-            format!("{}/courses/{course_id}/discussion_topics", shell.base_url),
-        )],
-        active_tab: Some("discussions"),
-        context_in_env: true,
-        instui_topnav: true,
-        head_extra,
-        prefetches,
-        content: String::new(),
-        ..Page::default()
-    });
+    let page = ctx.page_k5_mode(
+        &shell,
+        Page {
+            title: Some(format!("Discussions: {course_name}")),
+            js_bundles: vec!["discussion_topics_index"],
+            css_bundles: vec!["discussions_index"],
+            env,
+            crumbs: vec![Crumb::link(
+                "Discussions",
+                format!("{}/courses/{course_id}/discussion_topics", shell.base_url),
+            )],
+            active_tab: Some("discussions"),
+            context_in_env: true,
+            instui_topnav: true,
+            head_extra,
+            prefetches,
+            content: String::new(),
+            ..Page::default()
+        },
+    );
     page::render(&req, &shell, page).await
 }
 
@@ -1014,8 +1031,12 @@ async fn course_topic_show_inner(
     let is_mobile_embed = req.params.get("embed") == Some("true");
     let course_id = parse_local_id(&raw_course, "course_id")?;
     let topic_id = parse_local_id(&raw_id, "topic_id")?;
-    let shell = Shell::load_allow_embed(&req).await?;
-    let ctx = CourseShell::load(&req, &shell, course_id, EXTRA_RIGHTS).await?;
+    let shell = if is_mobile_embed {
+        Shell::load_allow_embed(&req).await?
+    } else {
+        Shell::load_k5(&req).await?
+    };
+    let ctx = CourseShell::load_k5(&req, &shell, course_id, EXTRA_RIGHTS).await?;
     if !ctx.can("read") {
         return render_course_unauthorized(
             &req,
@@ -1644,25 +1665,28 @@ async fn course_topic_show_inner(
         format!("{}/courses/{course_id}/discussion_topics/{}", shell.base_url, topic.id),
     );
 
-    let page = ctx.page(Page {
-        title: Some(format!("Topic: {topic_title}")),
-        js_bundles: vec!["discussion_topics_post"],
-        css_bundles: vec!["discussions_index", "learning_outcomes", "enhanced_rubrics"],
-        body_classes: if is_mobile_embed {
-            vec!["mobile-embed"]
-        } else {
-            vec![]
+    let page = ctx.page_k5_mode(
+        &shell,
+        Page {
+            title: Some(format!("Topic: {topic_title}")),
+            js_bundles: vec!["discussion_topics_post"],
+            css_bundles: vec!["discussions_index", "learning_outcomes", "enhanced_rubrics"],
+            body_classes: if is_mobile_embed {
+                vec!["mobile-embed"]
+            } else {
+                vec![]
+            },
+            mobile_embed: is_mobile_embed,
+            env,
+            crumbs: vec![section_crumb, topic_crumb],
+            active_tab: Some(active_tab),
+            context_in_env: true,
+            instui_topnav: true,
+            head_extra,
+            content: String::new(),
+            ..Page::default()
         },
-        mobile_embed: is_mobile_embed,
-        env,
-        crumbs: vec![section_crumb, topic_crumb],
-        active_tab: Some(active_tab),
-        context_in_env: true,
-        instui_topnav: true,
-        head_extra,
-        content: String::new(),
-        ..Page::default()
-    });
+    );
     page::render(&req, &shell, page).await
 }
 
@@ -1690,8 +1714,8 @@ async fn course_topic_insights_inner(
 ) -> Result<Response, Fallback> {
     let course_id = parse_local_id(&raw_course, "course_id")?;
     let topic_id = parse_local_id(&raw_id, "topic_id")?;
-    let shell = Shell::load(&req).await?;
-    let ctx = CourseShell::load(&req, &shell, course_id, EXTRA_RIGHTS).await?;
+    let shell = Shell::load_k5(&req).await?;
+    let ctx = CourseShell::load_k5(&req, &shell, course_id, EXTRA_RIGHTS).await?;
     if !ctx.can("read") {
         return render_course_unauthorized(
             &req,
@@ -1796,30 +1820,33 @@ async fn course_topic_insights_inner(
     env.insert("SPEEDGRADER_URL_TEMPLATE".into(), speedgrader_url);
 
     let topic_title = topic.title.clone().unwrap_or_default();
-    let page = ctx.page(Page {
-        title: Some(format!("Discussion Insights: {topic_title}")),
-        js_bundles: vec!["discussion_topic_insights"],
-        css_bundles: vec![],
-        env,
-        crumbs: vec![
-            Crumb::link(
-                "Discussions",
-                format!("{}/courses/{course_id}/discussion_topics", shell.base_url),
-            ),
-            Crumb::link(
-                topic_title,
-                format!(
-                    "{}/courses/{course_id}/discussion_topics/{}",
-                    shell.base_url, topic.id
+    let page = ctx.page_k5_mode(
+        &shell,
+        Page {
+            title: Some(format!("Discussion Insights: {topic_title}")),
+            js_bundles: vec!["discussion_topic_insights"],
+            css_bundles: vec![],
+            env,
+            crumbs: vec![
+                Crumb::link(
+                    "Discussions",
+                    format!("{}/courses/{course_id}/discussion_topics", shell.base_url),
                 ),
-            ),
-            Crumb::text("Discussion Insights"),
-        ],
-        active_tab: Some("discussions"),
-        context_in_env: true,
-        content: "<div id='discussion-insights-container'/>".into(),
-        ..Page::default()
-    });
+                Crumb::link(
+                    topic_title,
+                    format!(
+                        "{}/courses/{course_id}/discussion_topics/{}",
+                        shell.base_url, topic.id
+                    ),
+                ),
+                Crumb::text("Discussion Insights"),
+            ],
+            active_tab: Some("discussions"),
+            context_in_env: true,
+            content: "<div id='discussion-insights-container'/>".into(),
+            ..Page::default()
+        },
+    );
     page::render(&req, &shell, page).await
 }
 
