@@ -3592,6 +3592,18 @@ async fn course_files_html_inner(
         false,
     );
 
+    // `external_tools_display_hashes(:file_menu / :file_index_menu, @context)`
+    let account_ids: Vec<i64> = account_chain.iter().map(|a| a.id).collect();
+    let can_right = |r: &str| ctx.try_can(r);
+    let file_menu_tools = crate::page::rce::external_tools_display_hashes(
+        pool, &shell.base_url, "file_menu", crate::page::rce::ToolContext::Course(cid), &account_ids, &["accept_media_types"], can_right,
+    )
+    .await?;
+    let file_index_menu_tools = crate::page::rce::external_tools_display_hashes(
+        pool, &shell.base_url, "file_index_menu", crate::page::rce::ToolContext::Course(cid), &account_ids, &[], can_right,
+    )
+    .await?;
+
     let ctx_obj = json!({
         "asset_string": format!("course_{cid}"),
         "name": ctx.course.name,
@@ -3601,8 +3613,8 @@ async fn course_files_html_inner(
             "manage_files_edit": ctx.can("manage_files_edit"),
             "manage_files_delete": ctx.can("manage_files_delete"),
         },
-        "file_menu_tools": [],
-        "file_index_menu_tools": [],
+        "file_menu_tools": file_menu_tools,
+        "file_index_menu_tools": file_index_menu_tools,
         "root_folder_id": root_folder_id,
         "root_folder_right": root_folder_right,
     });

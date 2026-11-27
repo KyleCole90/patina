@@ -327,6 +327,9 @@ pub const SUPPORTED_TOOL_PLACEMENTS: &[&str] = &[
     "module_index_menu_modal",
     "submission_type_selection",
     "migration_selection",
+    // read only by the course files page and module items
+    "file_menu",
+    "file_index_menu",
 ];
 
 /// Context descriptor for LTI tool queries (`external_tools_display_hashes`, `editor_buttons`).

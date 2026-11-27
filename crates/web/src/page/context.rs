@@ -1298,6 +1298,6 @@ mod tests {
         assert!(!tools_supported(&[mk(Some("chat"), &[])]));
         assert!(!tools_supported(&[mk(None, &["global_navigation"])]));
         assert!(tools_supported(&[mk(None, &["module_menu", "module_menu_modal", "module_index_menu_modal", "submission_type_selection"])]));
-        assert!(!tools_supported(&[mk(None, &["file_menu"])]));
+        assert!(tools_supported(&[mk(None, &["file_menu", "file_index_menu"])]));
     }
 }

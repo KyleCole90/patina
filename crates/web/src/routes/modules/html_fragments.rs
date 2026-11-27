@@ -720,9 +720,34 @@ fn item_quiz_lti(tag: &ContentTagRow, data: &FragmentData) -> bool {
             .is_some_and(|a| a.quiz_lti)
 }
 
+/// `parsed.query = parse_nested_query(query).merge(key => [val]).to_query`:
+/// keys sorted, values `CGI.escape`d.
 fn append_url_params(base_url: &str, key: &str, val: &str) -> String {
-    let sep = if base_url.contains('?') { "&" } else { "?" };
-    format!("{base_url}{sep}{key}%5B%5D={val}")
+    fn cgi_escape(s: &str) -> String {
+        let mut out = String::new();
+        for b in s.bytes() {
+            match b {
+                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'*' => out.push(b as char),
+                b' ' => out.push('+'),
+                _ => out.push_str(&format!("%{b:02X}")),
+            }
+        }
+        out
+    }
+    let (path, query) = base_url.split_once('?').unwrap_or((base_url, ""));
+    let mut pairs: Vec<(String, String)> = query
+        .split('&')
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            let (k, v) = p.split_once('=').unwrap_or((p, ""));
+            (k.to_string(), v.to_string())
+        })
+        .filter(|(k, _)| k != &format!("{key}%5B%5D"))
+        .collect();
+    pairs.push((format!("{key}%5B%5D"), cgi_escape(val)));
+    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    let q: Vec<String> = pairs.into_iter().map(|(k, v)| format!("{k}={v}")).collect();
+    format!("{path}?{}", q.join("&"))
 }
 
 fn render_external_tools_menu_items(
