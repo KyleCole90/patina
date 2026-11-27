@@ -193,7 +193,8 @@ async fn show_action(
         include_peer_review: has_str(&includes, "peer_review"),
         ..AssignmentNeed::default()
     };
-    let rows = AssignmentRows::load(pool, &need, call.ctx.domain_root_account.id, now).await?;
+    let mut rows = AssignmentRows::load(pool, &need, call.ctx.domain_root_account.id, now).await?;
+    crate::user_content::prerender_assignments(&call, &mut rows, me).await?;
     let (gscope, cw_scope) = rows.policy_scopes(me, call.ctx.domain_root_account.id);
     let mut perm = CwPerm::load(&call, &gscope, &cw_scope).await?;
     let enc_key = encryption_key(&call)?.to_string();
