@@ -378,10 +378,25 @@ pub(super) async fn create_action(
 
         let (url, new_tab) = if kind == "external_url" {
             let u = match item.get("external_url") {
-                None | Some(Param::Null) => {
-                    return Err(Fallback("module_items_api external_url missing"));
+                None | Some(Param::Null) => None,
+                Some(Param::Str(s)) => {
+                    let t = s.trim();
+                    if t.is_empty() {
+                        return Err(Fallback("module_items_api external_url validation"));
+                    }
+                    let normalized = if t.starts_with("http://") || t.starts_with("https://") {
+                        t.to_string()
+                    } else if !t.contains("://") && !t.contains(':') {
+                        format!("http://{t}")
+                    } else {
+                        return Err(Fallback("module_items_api external_url validation"));
+                    };
+                    if plain_http_url(&normalized) {
+                        Some(normalized)
+                    } else {
+                        return Err(Fallback("module_items_api external_url validation"));
+                    }
                 }
-                Some(Param::Str(s)) if plain_http_url(s.as_str()) => Some(s.clone()),
                 Some(_) => return Err(Fallback("module_items_api external_url validation")),
             };
             let nt = match item.get("new_tab") {
@@ -651,13 +666,36 @@ pub(super) async fn update_action(
         match mi.get("external_url") {
             None | Some(Param::Null) | Some(Param::Bool(false)) => tag.url.clone(),
             Some(Param::Str(u)) => {
-                if ct == "ContextExternalTool" {
-                    return Err(Fallback("module_items_api update external_tool url"));
-                }
-                if !plain_http_url(u) {
+                let t = u.trim();
+                let normalized = if t.starts_with("http://") || t.starts_with("https://") {
+                    t.to_string()
+                } else if !t.is_empty() && !t.contains("://") && !t.contains(':') {
+                    format!("http://{t}")
+                } else {
+                    return Err(Fallback("module_items_api update url validation"));
+                };
+                if !plain_http_url(&normalized) {
                     return Err(Fallback("module_items_api update url validation"));
                 }
-                Some(u.clone())
+                if ct == "ContextExternalTool" {
+                    fn host_of(s: &str) -> Option<&str> {
+                        let rest = s
+                            .strip_prefix("http://")
+                            .or_else(|| s.strip_prefix("https://"))?;
+                        let end = rest.find(['/', '?', '#', ':']).unwrap_or(rest.len());
+                        Some(&rest[..end])
+                    }
+                    let old_host = tag.url.as_deref().and_then(host_of);
+                    let new_host = host_of(&normalized);
+                    let same_host = match (old_host, new_host) {
+                        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                        _ => false,
+                    };
+                    if !same_host {
+                        return Err(Fallback("module_items_api update external_tool url"));
+                    }
+                }
+                Some(normalized)
             }
             Some(_) => return Err(Fallback("module_items_api update external_url shape")),
         }

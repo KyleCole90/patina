@@ -612,7 +612,7 @@ pub(super) async fn apply_asset_rename(
     }
 }
 
-fn decode_prefs_hash(raw: Option<&str>) -> Result<Vec<(Yaml, Yaml)>, Fallback> {
+pub(super) fn decode_prefs_hash(raw: Option<&str>) -> Result<Vec<(Yaml, Yaml)>, Fallback> {
     let Some(s) = raw.filter(|t| !t.trim().is_empty()) else {
         return Ok(vec![]);
     };
@@ -644,7 +644,7 @@ fn yaml_truthy(v: &Yaml) -> bool {
     !matches!(v, Yaml::Nil | Yaml::Bool(false))
 }
 
-async fn update_module_link_default_tab(
+pub(super) async fn update_module_link_default_tab(
     pool: &canvas_db::PgPool,
     user_id: i64,
     prefs: &mut Vec<(Yaml, Yaml)>,

@@ -111,7 +111,7 @@ pub(crate) async fn mark_as_done(
 ) -> Response {
     let lang = accept_language(&req);
     api::serve_json(app, req, move |call| {
-        progression_action_guard(call, course, module_id, id, lang, "mark_as_done progression write")
+        progression_item_action(call, course, module_id, id, lang, ProgAction::MarkDone)
     })
     .await
 }
@@ -123,14 +123,7 @@ pub(crate) async fn mark_as_not_done(
 ) -> Response {
     let lang = accept_language(&req);
     api::serve_json(app, req, move |call| {
-        progression_action_guard(
-            call,
-            course,
-            module_id,
-            id,
-            lang,
-            "mark_as_not_done progression write",
-        )
+        progression_item_action(call, course, module_id, id, lang, ProgAction::MarkNotDone)
     })
     .await
 }
@@ -144,26 +137,12 @@ pub(crate) async fn done_method_override(
     api::serve_json(app, req, move |call| async move {
         match call.params.get("_method").map(str::to_ascii_lowercase).as_deref() {
             Some("put") => {
-                progression_action_guard(
-                    call,
-                    course,
-                    module_id,
-                    id,
-                    lang,
-                    "mark_as_done progression write",
-                )
-                .await
+                progression_item_action(call, course, module_id, id, lang, ProgAction::MarkDone)
+                    .await
             }
             Some("delete") => {
-                progression_action_guard(
-                    call,
-                    course,
-                    module_id,
-                    id,
-                    lang,
-                    "mark_as_not_done progression write",
-                )
-                .await
+                progression_item_action(call, course, module_id, id, lang, ProgAction::MarkNotDone)
+                    .await
             }
             _ => Err(Fallback("POST .../done without _method override")),
         }
@@ -178,14 +157,7 @@ pub(crate) async fn mark_item_read(
 ) -> Response {
     let lang = accept_language(&req);
     api::serve_json(app, req, move |call| {
-        progression_action_guard(
-            call,
-            course,
-            module_id,
-            id,
-            lang,
-            "mark_item_read progression write",
-        )
+        progression_item_action(call, course, module_id, id, lang, ProgAction::MarkRead)
     })
     .await
 }
@@ -1107,13 +1079,20 @@ async fn redirect_action(
     redirect_302(url, false)
 }
 
-async fn progression_action_guard(
+#[derive(Clone, Copy)]
+enum ProgAction {
+    MarkDone,
+    MarkNotDone,
+    MarkRead,
+}
+
+async fn progression_item_action(
     call: Call,
     raw_course: String,
     raw_module: String,
     raw_id: String,
     lang: Option<String>,
-    fallback_reason: &'static str,
+    action: ProgAction,
 ) -> Outcome {
     if let Some(res) = require_user(&call)? {
         return Ok(res);
@@ -1127,33 +1106,232 @@ async fn progression_action_guard(
     let tag_id = parse_id(&raw_id, "non-numeric item id")?;
 
     let pool = call.ctx.app.db.default_pool();
-    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let Some(uid) = call.ctx.login.as_ref().map(|l| l.user.id) else {
+        return Ok(unauthorized(&call));
+    };
     let scope = GroupScope {
-        users: me.into_iter().map(UserId).collect(),
+        users: vec![UserId(uid)],
         courses: vec![CourseId(course.id)],
         ..Default::default()
     };
     let mut perm = ModPerm::load(&call, scope, None, &[module_id], &[tag_id]).await?;
-    let can_read = perm
-        .ask(|p| p.grants(&p.facts.courses[&CourseId(course.id)], me.map(UserId), "read"))
+    let (can_read, is_student, can_read_as_admin, can_view_unpub) = perm
+        .ask(|p| {
+            let c = &p.facts.courses[&CourseId(course.id)];
+            (
+                p.grants(c, Some(UserId(uid)), "read"),
+                p.grants(c, Some(UserId(uid)), "participate_as_student"),
+                p.grants(c, Some(UserId(uid)), "read_as_admin"),
+                p.grants(p.context_module(module_id), Some(UserId(uid)), "view_unpublished_items"),
+            )
+        })
         .await?;
     if !can_read {
         return Ok(unauthorized(&call));
     }
 
-    let vis_mods = modules_visible_to(pool, &mut perm, &course, me).await?;
-    if !vis_mods.iter().any(|m| m.id == module_id) {
+    let vis_mods = modules_visible_to(pool, &mut perm, &course, Some(uid)).await?;
+    let Some(cm) = vis_mods.into_iter().find(|m| m.id == module_id) else {
         return Ok(call.error(ApiError::NotFound));
-    }
+    };
     let tags = mdb::content_tags_by_ids(pool, &[tag_id]).await?;
-    if !tags
-        .iter()
-        .any(|t| t.context_module_id == Some(module_id) && !t.deleted())
-    {
+    let Some(tag) = tags
+        .into_iter()
+        .find(|t| t.context_module_id == Some(module_id) && !t.deleted())
+    else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    if (tag.unpublished() || cm.unpublished()) && !can_view_unpub {
         return Ok(call.error(ApiError::NotFound));
     }
 
-    Err(Fallback(fallback_reason))
+    let now = call.ctx.clock.now_naive();
+    let reqs = mdb::parse_completion_requirements(cm.completion_requirements.as_deref())
+        .map_err(|_| Fallback("progression completion_requirements yaml"))?;
+
+    match action {
+        ProgAction::MarkRead => {
+            if !can_read_as_admin {
+                // Only reject if locked; for content shared across multiple modules, fall back
+                // to Rails' `content.locked_for?` when this module is locked.
+                let this_mod_locked = if cm.unpublished() || cm.unlock_at.is_some_and(|u| u > now) {
+                    true
+                } else if let Some(p) =
+                    super::progression::evaluate_for(pool, &mut perm, &course, &cm, uid, now)
+                        .await?
+                {
+                    let seq_locked = cm.require_sequential_progress == Some(true)
+                        && p.current_position
+                            .is_some_and(|cp| tag.position.is_some_and(|tp| cp < tp));
+                    p.workflow_state == "locked" || seq_locked
+                } else {
+                    false
+                };
+                if this_mod_locked {
+                    if let (Some(cid), ct) = (tag.content_id, tag.content_type_str()) {
+                        if matches!(
+                            ct,
+                            "Assignment" | "WikiPage" | "DiscussionTopic" | "Quizzes::Quiz" | "Attachment"
+                        ) {
+                            let all_course_tags =
+                                mdb::course_context_module_tags(pool, course.id, true).await?;
+                            let other_mod = all_course_tags.iter().any(|ot| {
+                                ot.id != tag.id
+                                    && ot.content_id == Some(cid)
+                                    && ot.content_type_str() == ct
+                                    && ot.context_module_id != Some(cm.id)
+                            });
+                            if other_mod {
+                                return Err(Fallback("mark_item_read multi-module locked_for"));
+                            }
+                        }
+                    }
+                    return Ok(super::web_status_json(
+                        &call,
+                        axum::http::StatusCode::FORBIDDEN,
+                        serde_json::json!({ "message": "The module item is locked." }),
+                    ));
+                }
+            }
+            if is_student {
+                if let Some(prog) =
+                    super::progression::evaluate_for(pool, &mut perm, &course, &cm, uid, now)
+                        .await?
+                {
+                    if prog.workflow_state != "locked" {
+                        if reqs.iter().any(|r| r.id == tag.id && r.kind == "must_view") {
+                            let mut met =
+                                mdb::parse_requirements_met(prog.requirements_met.as_deref())
+                                    .unwrap_or_default();
+                            if !met.iter().any(|r| r.id == tag.id && r.kind == "must_view") {
+                                met.push(mdb::RequirementMet {
+                                    id: tag.id,
+                                    kind: "must_view".into(),
+                                    min_score: None,
+                                    min_percentage: None,
+                                });
+                                let met_yaml = mdb::dump_requirements_met(&met);
+                                let inc = mdb::parse_incomplete_requirements(
+                                    prog.incomplete_requirements.as_deref(),
+                                )
+                                .unwrap_or_default();
+                                let inc_yaml = mdb::dump_incomplete_requirements(&inc);
+                                let updated = mdb::update_progression_requirements_outdated(
+                                    pool, prog.id, &met_yaml, &inc_yaml, now,
+                                )
+                                .await?;
+                                super::progression::evaluate_existing(
+                                    pool, &mut perm, &course, &cm, updated, now,
+                                )
+                                .await?;
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(call.json(serde_json::json!({ "message": "OK" })))
+        }
+        ProgAction::MarkDone => {
+            if is_student {
+                if let Some(prog) =
+                    super::progression::evaluate_for(pool, &mut perm, &course, &cm, uid, now)
+                        .await?
+                {
+                    if prog.workflow_state != "locked" {
+                        if reqs
+                            .iter()
+                            .any(|r| r.id == tag.id && r.kind == "must_mark_done")
+                        {
+                            let mut met =
+                                mdb::parse_requirements_met(prog.requirements_met.as_deref())
+                                    .unwrap_or_default();
+                            if !met
+                                .iter()
+                                .any(|r| r.id == tag.id && r.kind == "must_mark_done")
+                            {
+                                met.push(mdb::RequirementMet {
+                                    id: tag.id,
+                                    kind: "must_mark_done".into(),
+                                    min_score: None,
+                                    min_percentage: None,
+                                });
+                                let met_yaml = mdb::dump_requirements_met(&met);
+                                let inc = mdb::parse_incomplete_requirements(
+                                    prog.incomplete_requirements.as_deref(),
+                                )
+                                .unwrap_or_default();
+                                let inc_yaml = mdb::dump_incomplete_requirements(&inc);
+                                let updated = mdb::update_progression_requirements_outdated(
+                                    pool, prog.id, &met_yaml, &inc_yaml, now,
+                                )
+                                .await?;
+                                super::progression::evaluate_existing(
+                                    pool, &mut perm, &course, &cm, updated, now,
+                                )
+                                .await?;
+                            }
+                            sync_planner_override(pool, &mut perm, &course, uid, &tag, true, now)
+                                .await?;
+                        }
+                    }
+                }
+            }
+            Ok(call.json(serde_json::json!({ "message": "OK" })))
+        }
+        ProgAction::MarkNotDone => {
+            if let Some(prog) = mdb::find_progression(pool, cm.id, uid).await? {
+                let mut met = mdb::parse_requirements_met(prog.requirements_met.as_deref())
+                    .unwrap_or_default();
+                let mut inc =
+                    mdb::parse_incomplete_requirements(prog.incomplete_requirements.as_deref())
+                        .unwrap_or_default();
+                met.retain(|r| r.id != tag.id);
+                inc.retain(|r| r.id != tag.id);
+                let met_yaml = mdb::dump_requirements_met(&met);
+                let inc_yaml = mdb::dump_incomplete_requirements(&inc);
+                let updated = mdb::update_progression_requirements_outdated(
+                    pool, prog.id, &met_yaml, &inc_yaml, now,
+                )
+                .await?;
+                super::progression::evaluate_existing(
+                    pool, &mut perm, &course, &cm, updated, now,
+                )
+                .await?;
+                if reqs
+                    .iter()
+                    .any(|r| r.id == tag.id && r.kind == "must_mark_done")
+                {
+                    sync_planner_override(pool, &mut perm, &course, uid, &tag, false, now).await?;
+                }
+            }
+            Ok(call.json(serde_json::json!({ "message": "OK" })))
+        }
+    }
+}
+
+async fn sync_planner_override(
+    pool: &canvas_db::PgPool,
+    perm: &mut ModPerm<'_>,
+    course: &mdb::CourseRow,
+    uid: i64,
+    tag: &mdb::ContentTagRow,
+    complete: bool,
+    now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+    let ct = tag.content_type_str();
+    if !matches!(ct, "Assignment" | "WikiPage" | "DiscussionTopic" | "Quizzes::Quiz") {
+        return Ok(());
+    }
+    let Some(cid) = tag.content_id else {
+        return Ok(());
+    };
+    let planner_on = perm
+        .account_feature_enabled(course.root_account_id, "student_planner")
+        .await?;
+    if planner_on {
+        mdb::upsert_planner_override_completion(pool, uid, cid, ct, complete, now).await?;
+    }
+    Ok(())
 }
 
 async fn select_mastery_path_action(

@@ -18,7 +18,7 @@ use serde_json::{Map, Value, json};
 
 use super::{
     ModPerm, Outcome, accept_header, accept_language, check_english, find_course,
-    modules_visible_to, no_content, parse_id, progression_is_outdated, redirect_302,
+    modules_visible_to, no_content, parse_id, redirect_302,
     require_web_user, wants_json, web_json, web_status_json, web_unauthorized,
 };
 use super::web_writes;
@@ -302,11 +302,13 @@ pub(crate) async fn reorder_items(
 
 pub(crate) async fn reorder_modules(
     State(app): State<AppState>,
-    Path(_course): Path<String>,
+    Path(course): Path<String>,
     req: Request,
 ) -> Response {
-    api::serve_json(app, req, |_call| async {
-        Err(Fallback("context_modules#reorder web write"))
+    let lang = accept_language(&req);
+    let accept = accept_header(&req);
+    api::serve_json(app, req, move |call| {
+        web_writes::reorder_modules_action(call, course, lang, accept)
     })
     .await
 }
@@ -813,15 +815,15 @@ async fn item_redirect_action(
         return web_unauthorized(&call, false);
     }
 
-    // Only serve pure redirect types when progression is already up-to-date and not collapsed
+    // Evaluate progression for logged-in user and uncollapse if collapsed.
     let now = call.ctx.clock.now_naive();
     if let Some(uid) = me {
-        let progs = mdb::progressions_for_user(pool, uid, &[cm.id]).await?;
-        let Some(p) = progs.into_iter().next() else {
-            return Err(Fallback("item_redirect progression evaluation"));
-        };
-        if progression_is_outdated(&p, &cm, now) || p.collapsed == Some(true) || p.workflow_state == "locked" {
-            return Err(Fallback("item_redirect progression update"));
+        if let Some(p) =
+            super::progression::evaluate_for(pool, &mut perm, &course, &cm, uid, now).await?
+        {
+            if p.collapsed == Some(true) {
+                mdb::update_progression_collapsed(pool, p.id, false, now).await?;
+            }
         }
     }
 

@@ -106,7 +106,7 @@ pub(crate) async fn stats_students_per_range(
 ) -> Response {
     let lang = accept_language(&req);
     api::serve(app, req, move |call| {
-        stats_guard(call, course, lang, false, "conditional_release stats_students_per_range")
+        stats_students_per_range_action(call, course, lang)
     })
     .await
 }
@@ -118,7 +118,7 @@ pub(crate) async fn stats_student_details(
 ) -> Response {
     let lang = accept_language(&req);
     api::serve(app, req, move |call| {
-        stats_guard(call, course, lang, true, "conditional_release stats_student_details")
+        stats_student_details_action(call, course, lang)
     })
     .await
 }
@@ -332,11 +332,22 @@ async fn overrides_bulk_update_action(
 
     let (asg_ids, auditable_ids, has_subs) =
         mdb::module_assignment_ids_for_slm(pool, module_id).await?;
-    if call.ctx.app.test_mode && !asg_ids.is_empty() {
-        return Err(Fallback(
-            "module_assignment_overrides bulk_update test_mode sync SLM",
-        ));
-    }
+    let deprioritize_nonactive = if call.ctx.app.test_mode && !asg_ids.is_empty() {
+        if mdb::module_slm_blockers(pool, course.id, &asg_ids).await? {
+            return Err(Fallback(
+                "module_assignment_overrides bulk_update test_mode sync SLM edge case",
+            ));
+        }
+        perm.ask(|p| {
+            p.feature_enabled(
+                p.site_admin(),
+                "deprioritize_section_overrides_for_nonactive_enrollments",
+            )
+        })
+        .await?
+    } else {
+        false
+    };
 
     let now = call.ctx.clock.now_naive();
     let default_shard = canvas_db::default_shard_id(pool).await?;
@@ -513,6 +524,7 @@ async fn overrides_bulk_update_action(
     }
 
     mdb::touch_course_conn(&mut tx, course.id, now).await?;
+    let slm_asg_ids = asg_ids.clone();
     if !asg_ids.is_empty() && !call.ctx.app.test_mode {
         let (slm_job, slm_opts) = canvas_jobs::ruby::submission_lifecycle_manager_recompute_course(
             course.id,
@@ -530,6 +542,17 @@ async fn overrides_bulk_update_action(
             .map_err(|_| Fallback("module_assignment_overrides SLM enqueue"))?;
     }
     tx.commit().await?;
+    if call.ctx.app.test_mode && !slm_asg_ids.is_empty() {
+        mdb::recompute_slm_for_module_assignments(
+            pool,
+            course.id,
+            course.root_account_id,
+            &slm_asg_ids,
+            deprioritize_nonactive,
+            now,
+        )
+        .await?;
+    }
     Ok(no_content())
 }
 
@@ -627,6 +650,295 @@ async fn rules_show_action(
     Ok(call.json(out.pop().unwrap_or(Value::Null)))
 }
 
+struct CrAssocInput {
+    id: Option<i64>,
+    assignment_id: Option<i64>,
+    position: Option<i32>,
+}
+
+struct CrSetInput {
+    id: Option<i64>,
+    position: Option<i32>,
+    associations: Option<Vec<CrAssocInput>>,
+}
+
+struct CrRangeInput {
+    id: Option<i64>,
+    lower_bound: Option<Option<f64>>,
+    upper_bound: Option<Option<f64>>,
+    lower_bad: bool,
+    upper_bad: bool,
+    position: Option<i32>,
+    assignment_sets: Option<Vec<CrSetInput>>,
+}
+
+fn parse_opt_i64_param(v: Option<&Param>) -> Result<Option<i64>, ()> {
+    match v {
+        None | Some(Param::Null) => Ok(None),
+        Some(Param::Str(s) | Param::Num(s)) => {
+            let t = s.trim();
+            if t.is_empty() {
+                Ok(None)
+            } else {
+                t.parse::<i64>().map(Some).map_err(|_| ())
+            }
+        }
+        _ => Err(()),
+    }
+}
+
+fn parse_opt_f64_param(v: Option<&Param>) -> Result<Option<f64>, ()> {
+    match v {
+        None | Some(Param::Null) => Ok(None),
+        Some(Param::Str(s) | Param::Num(s)) => {
+            let t = s.trim();
+            if t.is_empty() {
+                Ok(None)
+            } else {
+                t.parse::<f64>().ok().filter(|f| f.is_finite()).map(Some).ok_or(())
+            }
+        }
+        _ => Err(()),
+    }
+}
+
+fn parse_cr_ranges(
+    raw: Option<&Param>,
+    allow_id: bool,
+    force_order: bool,
+) -> Result<Option<Vec<CrRangeInput>>, Fallback> {
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    let Param::List(list) = val else {
+        return Err(Fallback("conditional_release scoring_ranges non-list"));
+    };
+    let mut out = Vec::with_capacity(list.len());
+    for (r_idx, item) in list.iter().enumerate() {
+        let Param::Hash(map) = item else {
+            return Err(Fallback("conditional_release scoring_range non-hash"));
+        };
+        let id = if allow_id {
+            parse_opt_i64_param(map.get("id")).ok().flatten()
+        } else {
+            None
+        };
+        let (lower_bound, lower_bad) = match map.get("lower_bound") {
+            None => (None, false),
+            Some(v) => match parse_opt_f64_param(Some(v)) {
+                Ok(f) => (Some(f), false),
+                Err(()) => (Some(None), true),
+            },
+        };
+        let (upper_bound, upper_bad) = match map.get("upper_bound") {
+            None => (None, false),
+            Some(v) => match parse_opt_f64_param(Some(v)) {
+                Ok(f) => (Some(f), false),
+                Err(()) => (Some(None), true),
+            },
+        };
+        let position = if force_order {
+            Some((r_idx + 1) as i32)
+        } else {
+            parse_opt_i64_param(map.get("position"))
+                .ok()
+                .flatten()
+                .and_then(|n| i32::try_from(n).ok())
+                .or(Some((r_idx + 1) as i32))
+        };
+        let assignment_sets = match map.get("assignment_sets") {
+            None => None,
+            Some(Param::List(slist)) => {
+                let mut sets = Vec::with_capacity(slist.len());
+                for (s_idx, sitem) in slist.iter().enumerate() {
+                    let Param::Hash(smap) = sitem else {
+                        return Err(Fallback("conditional_release assignment_set non-hash"));
+                    };
+                    let sid = if allow_id {
+                        parse_opt_i64_param(smap.get("id")).ok().flatten()
+                    } else {
+                        None
+                    };
+                    let spos = if force_order {
+                        Some((s_idx + 1) as i32)
+                    } else {
+                        parse_opt_i64_param(smap.get("position"))
+                            .ok()
+                            .flatten()
+                            .and_then(|n| i32::try_from(n).ok())
+                            .or(Some((s_idx + 1) as i32))
+                    };
+                    let associations = match smap.get("assignment_set_associations") {
+                        None => None,
+                        Some(Param::List(alist)) => {
+                            let mut assocs = Vec::with_capacity(alist.len());
+                            for (a_idx, aitem) in alist.iter().enumerate() {
+                                let Param::Hash(amap) = aitem else {
+                                    return Err(Fallback("conditional_release assoc non-hash"));
+                                };
+                                let aid = if allow_id {
+                                    parse_opt_i64_param(amap.get("id")).ok().flatten()
+                                } else {
+                                    None
+                                };
+                                let assignment_id =
+                                    parse_opt_i64_param(amap.get("assignment_id")).ok().flatten();
+                                let apos = if force_order {
+                                    Some((a_idx + 1) as i32)
+                                } else {
+                                    parse_opt_i64_param(amap.get("position"))
+                                        .ok()
+                                        .flatten()
+                                        .and_then(|n| i32::try_from(n).ok())
+                                        .or(Some((a_idx + 1) as i32))
+                                };
+                                assocs.push(CrAssocInput {
+                                    id: aid,
+                                    assignment_id,
+                                    position: apos,
+                                });
+                            }
+                            Some(assocs)
+                        }
+                        Some(_) => return Err(Fallback("conditional_release assocs non-list")),
+                    };
+                    sets.push(CrSetInput {
+                        id: sid,
+                        position: spos,
+                        associations,
+                    });
+                }
+                Some(sets)
+            }
+            Some(_) => return Err(Fallback("conditional_release assignment_sets non-list")),
+        };
+        out.push(CrRangeInput {
+            id,
+            lower_bound,
+            upper_bound,
+            lower_bad,
+            upper_bad,
+            position,
+            assignment_sets,
+        });
+    }
+    Ok(Some(out))
+}
+
+fn cr_validation_err(call: &Call, key: &str, msg: &str) -> Response {
+    let mut inner = Map::new();
+    inner.insert(
+        key.into(),
+        json!([{
+            "attribute": key,
+            "message": msg,
+            "type": msg,
+        }]),
+    );
+    super::web_status_json(
+        call,
+        axum::http::StatusCode::BAD_REQUEST,
+        json!({ "errors": Value::Object(inner) }),
+    )
+}
+
+async fn validate_cr_ranges(
+    call: &Call,
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    trigger_id: i64,
+    ranges: &[CrRangeInput],
+    existing_ranges: Option<&HashMap<i64, mdb::ScoringRangeRow>>,
+) -> Result<Option<Response>, Fallback> {
+    let mut check_asg_ids: Vec<i64> = Vec::new();
+    for r in ranges {
+        if r.lower_bad {
+            return Ok(Some(cr_validation_err(call, "scoring_ranges.lower_bound", "is not a number")));
+        }
+        if r.upper_bad {
+            return Ok(Some(cr_validation_err(call, "scoring_ranges.upper_bound", "is not a number")));
+        }
+        let ex = r.id.and_then(|id| existing_ranges.and_then(|m| m.get(&id)));
+        let lb = r.lower_bound.unwrap_or_else(|| ex.and_then(|e| e.lower_bound));
+        let ub = r.upper_bound.unwrap_or_else(|| ex.and_then(|e| e.upper_bound));
+        if lb.is_some_and(|v| v < 0.0) {
+            return Ok(Some(cr_validation_err(
+                call,
+                "scoring_ranges.lower_bound",
+                "must be greater than or equal to 0",
+            )));
+        }
+        if ub.is_some_and(|v| v < 0.0) {
+            return Ok(Some(cr_validation_err(
+                call,
+                "scoring_ranges.upper_bound",
+                "must be greater than or equal to 0",
+            )));
+        }
+        if lb.is_none() && ub.is_none() {
+            return Ok(Some(cr_validation_err(
+                call,
+                "scoring_ranges.base",
+                "one bound must exist",
+            )));
+        }
+        if let (Some(l), Some(u)) = (lb, ub) {
+            if l > u {
+                return Ok(Some(cr_validation_err(
+                    call,
+                    "scoring_ranges.base",
+                    "lower bound must be less than upper bound",
+                )));
+            }
+        }
+        if let Some(sets) = &r.assignment_sets {
+            for s in sets {
+                if let Some(assocs) = &s.associations {
+                    let mut seen_asgs = HashSet::new();
+                    for a in assocs {
+                        let Some(aid) = a.assignment_id else {
+                            return Ok(Some(cr_validation_err(
+                                call,
+                                "scoring_ranges.assignment_sets.assignment_set_associations.assignment_id",
+                                "can't be blank",
+                            )));
+                        };
+                        if aid == trigger_id {
+                            return Ok(Some(cr_validation_err(
+                                call,
+                                "scoring_ranges.assignment_sets.assignment_set_associations.assignment_id",
+                                "can't match rule trigger_assignment_id",
+                            )));
+                        }
+                        if !seen_asgs.insert(aid) {
+                            return Ok(Some(cr_validation_err(
+                                call,
+                                "scoring_ranges.assignment_sets.assignment_set_associations.assignment_id",
+                                "has already been taken",
+                            )));
+                        }
+                        check_asg_ids.push(aid);
+                    }
+                }
+            }
+        }
+    }
+    let check_asg_ids = uniq_i64(check_asg_ids);
+    if !check_asg_ids.is_empty() {
+        let valid_in_course = mdb::assignment_ids_in_course(pool, course_id, &check_asg_ids).await?;
+        for aid in &check_asg_ids {
+            if !valid_in_course.contains(aid) {
+                return Ok(Some(cr_validation_err(
+                    call,
+                    "scoring_ranges.assignment_sets.assignment_set_associations.assignment_id",
+                    "invalid assignment",
+                )));
+            }
+        }
+    }
+    Ok(None)
+}
+
 async fn rules_create_action(call: Call, raw_course: String, lang: Option<String>) -> Outcome {
     if let Some(res) = require_user(&call)? {
         return Ok(res);
@@ -637,6 +949,7 @@ async fn rules_create_action(call: Call, raw_course: String, lang: Option<String
     };
     check_english(&call, lang.as_deref(), Some(&course)).await?;
 
+    let pool = call.ctx.app.db.default_pool();
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
     let scope = GroupScope {
         users: me.into_iter().map(UserId).collect(),
@@ -656,7 +969,89 @@ async fn rules_create_action(call: Call, raw_course: String, lang: Option<String
         return Ok(unauthorized(&call));
     }
 
-    Err(Fallback("conditional_release rules create nested attributes"))
+    let trigger_id = match parse_opt_i64_param(call.params.value("trigger_assignment_id")) {
+        Ok(Some(id)) if id > 0 => id,
+        _ => return Ok(cr_validation_err(&call, "trigger_assignment_id", "can't be blank")),
+    };
+    let valid_trig = mdb::assignment_ids_in_course(pool, course.id, &[trigger_id]).await?;
+    if !valid_trig.contains(&trigger_id) {
+        return Ok(cr_validation_err(
+            &call,
+            "trigger_assignment_id",
+            "invalid trigger assignment",
+        ));
+    }
+
+    let ranges = parse_cr_ranges(call.params.value("scoring_ranges"), false, false)?;
+    if let Some(ref rs) = ranges {
+        if let Some(err_res) =
+            validate_cr_ranges(&call, pool, course.id, trigger_id, rs, None).await?
+        {
+            return Ok(err_res);
+        }
+    }
+
+    let now = call.ctx.clock.now_naive();
+    let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+    let created = mdb::insert_conditional_release_rule(
+        &mut tx,
+        course.id,
+        trigger_id,
+        course.root_account_id,
+        now,
+    )
+    .await?;
+
+    if let Some(rs) = ranges {
+        for (r_idx, r) in rs.iter().enumerate() {
+            let pos = r.position.unwrap_or((r_idx + 1) as i32);
+            let lb = r.lower_bound.flatten();
+            let ub = r.upper_bound.flatten();
+            let rid = mdb::insert_scoring_range(
+                &mut tx,
+                created.id,
+                lb,
+                ub,
+                pos,
+                course.root_account_id,
+                now,
+            )
+            .await?;
+            if let Some(ref sets) = r.assignment_sets {
+                for (s_idx, s) in sets.iter().enumerate() {
+                    let spos = s.position.unwrap_or((s_idx + 1) as i32);
+                    let sid = mdb::insert_assignment_set(
+                        &mut tx,
+                        rid,
+                        spos,
+                        course.root_account_id,
+                        now,
+                    )
+                    .await?;
+                    if let Some(ref assocs) = s.associations {
+                        for (a_idx, a) in assocs.iter().enumerate() {
+                            if let Some(aid) = a.assignment_id {
+                                let apos = a.position.unwrap_or((a_idx + 1) as i32);
+                                mdb::insert_assignment_set_assoc(
+                                    &mut tx,
+                                    sid,
+                                    aid,
+                                    apos,
+                                    course.root_account_id,
+                                    now,
+                                )
+                                .await?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    tx.commit().await?;
+
+    let mut out = serialize_rules(pool, &[created], true, false).await?;
+    Ok(call.json(out.pop().unwrap_or(Value::Null)))
 }
 
 async fn rules_update_action(
@@ -694,14 +1089,160 @@ async fn rules_update_action(
         return Ok(unauthorized(&call));
     }
 
-    if mdb::conditional_release_rule_by_id(pool, course.id, rule_id)
-        .await?
-        .is_none()
-    {
+    let Some(rule) = mdb::conditional_release_rule_by_id(pool, course.id, rule_id).await? else {
         return Ok(call.error(ApiError::NotFound));
+    };
+
+    let new_trigger_id = if let Some(tv) = call.params.value("trigger_assignment_id") {
+        let tid = match parse_opt_i64_param(Some(tv)) {
+            Ok(Some(id)) if id > 0 => id,
+            _ => {
+                return Ok(cr_validation_err(
+                    &call,
+                    "trigger_assignment_id",
+                    "invalid trigger assignment",
+                ));
+            }
+        };
+        if Some(tid) != rule.trigger_assignment_id {
+            let valid = mdb::assignment_ids_in_course(pool, course.id, &[tid]).await?;
+            if !valid.contains(&tid) {
+                return Ok(cr_validation_err(
+                    &call,
+                    "trigger_assignment_id",
+                    "invalid trigger assignment",
+                ));
+            }
+        }
+        tid
+    } else {
+        rule.trigger_assignment_id.unwrap_or(0)
+    };
+
+    let existing_ranges_vec = mdb::scoring_ranges_for_rules(pool, &[rule.id]).await?;
+    let existing_ranges_map: HashMap<i64, mdb::ScoringRangeRow> =
+        existing_ranges_vec.into_iter().map(|r| (r.id, r)).collect();
+
+    let ranges = parse_cr_ranges(call.params.value("scoring_ranges"), true, true)?;
+    if let Some(ref rs) = ranges {
+        if let Some(err_res) = validate_cr_ranges(
+            &call,
+            pool,
+            course.id,
+            new_trigger_id,
+            rs,
+            Some(&existing_ranges_map),
+        )
+        .await?
+        {
+            return Ok(err_res);
+        }
     }
 
-    Err(Fallback("conditional_release rules update nested attributes"))
+    let now = call.ctx.clock.now_naive();
+    let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+    let updated_rule = if Some(new_trigger_id) != rule.trigger_assignment_id {
+        mdb::update_conditional_release_rule_trigger(&mut tx, rule.id, new_trigger_id, now).await?
+    } else {
+        rule
+    };
+
+    if let Some(rs) = ranges {
+        let existing_rids = mdb::active_scoring_range_ids_for_rule_conn(&mut tx, updated_rule.id).await?;
+        let mut keep_rids: Vec<i64> = Vec::new();
+        for (r_idx, r) in rs.iter().enumerate() {
+            let pos = r.position.unwrap_or((r_idx + 1) as i32);
+            let rid = if let Some(id) = r.id {
+                if !existing_rids.contains(&id) {
+                    return Ok(call.error(ApiError::NotFound));
+                }
+                let ex = existing_ranges_map.get(&id);
+                let lb = r.lower_bound.unwrap_or_else(|| ex.and_then(|e| e.lower_bound));
+                let ub = r.upper_bound.unwrap_or_else(|| ex.and_then(|e| e.upper_bound));
+                mdb::update_scoring_range(&mut tx, id, lb, ub, pos, now).await?;
+                keep_rids.push(id);
+                id
+            } else {
+                let lb = r.lower_bound.flatten();
+                let ub = r.upper_bound.flatten();
+                let nid = mdb::insert_scoring_range(
+                    &mut tx,
+                    updated_rule.id,
+                    lb,
+                    ub,
+                    pos,
+                    course.root_account_id,
+                    now,
+                )
+                .await?;
+                keep_rids.push(nid);
+                nid
+            };
+
+            if let Some(ref sets) = r.assignment_sets {
+                let existing_sids = mdb::active_assignment_set_ids_for_range_conn(&mut tx, rid).await?;
+                let mut keep_sids: Vec<i64> = Vec::new();
+                for (s_idx, s) in sets.iter().enumerate() {
+                    let spos = s.position.unwrap_or((s_idx + 1) as i32);
+                    let sid = if let Some(id) = s.id {
+                        if !existing_sids.contains(&id) {
+                            return Ok(call.error(ApiError::NotFound));
+                        }
+                        mdb::update_assignment_set_position(&mut tx, id, spos, now).await?;
+                        keep_sids.push(id);
+                        id
+                    } else {
+                        let nid = mdb::insert_assignment_set(
+                            &mut tx,
+                            rid,
+                            spos,
+                            course.root_account_id,
+                            now,
+                        )
+                        .await?;
+                        keep_sids.push(nid);
+                        nid
+                    };
+
+                    if let Some(ref assocs) = s.associations {
+                        let existing_aids = mdb::active_assoc_ids_for_set_conn(&mut tx, sid).await?;
+                        let mut keep_aids: Vec<i64> = Vec::new();
+                        for (a_idx, a) in assocs.iter().enumerate() {
+                            let apos = a.position.unwrap_or((a_idx + 1) as i32);
+                            let Some(asg_id) = a.assignment_id else { continue };
+                            if let Some(id) = a.id {
+                                if !existing_aids.contains(&id) {
+                                    return Ok(call.error(ApiError::NotFound));
+                                }
+                                mdb::update_assignment_set_assoc(&mut tx, id, asg_id, apos, now)
+                                    .await?;
+                                keep_aids.push(id);
+                            } else {
+                                let nid = mdb::insert_assignment_set_assoc(
+                                    &mut tx,
+                                    sid,
+                                    asg_id,
+                                    apos,
+                                    course.root_account_id,
+                                    now,
+                                )
+                                .await?;
+                                keep_aids.push(nid);
+                            }
+                        }
+                        mdb::soft_delete_assignment_set_assocs_except(&mut tx, sid, &keep_aids, now)
+                            .await?;
+                    }
+                }
+                mdb::soft_delete_assignment_sets_except(&mut tx, rid, &keep_sids, now).await?;
+            }
+        }
+        mdb::soft_delete_scoring_ranges_except(&mut tx, updated_rule.id, &keep_rids, now).await?;
+    }
+    tx.commit().await?;
+
+    let mut out = serialize_rules(pool, &[updated_rule], true, false).await?;
+    Ok(call.json(out.pop().unwrap_or(Value::Null)))
 }
 
 async fn rules_destroy_action(
@@ -748,12 +1289,95 @@ async fn rules_destroy_action(
     Ok(call.json(json!({ "success": true })))
 }
 
-async fn stats_guard(
+fn cr_percent_from_points(points: Option<f64>, points_possible: Option<f64>) -> Option<f64> {
+    let pts = points?;
+    let pp = points_possible.unwrap_or(0.0);
+    if pp != 0.0 {
+        Some(pts / pp)
+    } else {
+        Some(pts / 100.0)
+    }
+}
+
+fn cr_scoring_range_contains(sr: &mdb::ScoringRangeRow, score: f64) -> bool {
+    if sr.lower_bound.is_some_and(|lb| lb > score) {
+        return false;
+    }
+    let at_100 = (score * 100.0).round() as i64 == 100;
+    if let Some(ub) = sr.upper_bound {
+        if at_100 && (ub * 100.0).round() as i64 == 100 {
+            if ub < score {
+                return false;
+            }
+        } else if ub <= score {
+            return false;
+        }
+    }
+    true
+}
+
+fn cr_matching_range_ids(ranges: &[mdb::ScoringRangeRow], score: f64) -> Vec<i64> {
+    let at_100 = (score * 100.0).round() as i64 == 100;
+    let matching: Vec<&mdb::ScoringRangeRow> = ranges
+        .iter()
+        .filter(|sr| cr_scoring_range_contains(sr, score))
+        .collect();
+    if at_100 {
+        matching
+            .into_iter()
+            .min_by(|a, b| {
+                let a_nil = if a.lower_bound.is_none() { 1 } else { 0 };
+                let b_nil = if b.lower_bound.is_none() { 1 } else { 0 };
+                a_nil
+                    .cmp(&b_nil)
+                    .then_with(|| {
+                        let al = -a.lower_bound.unwrap_or(0.0);
+                        let bl = -b.lower_bound.unwrap_or(0.0);
+                        al.total_cmp(&bl)
+                    })
+                    .then_with(|| a.position.cmp(&b.position))
+            })
+            .map(|sr| vec![sr.id])
+            .unwrap_or_default()
+    } else {
+        matching.into_iter().map(|sr| sr.id).collect()
+    }
+}
+
+fn cr_compute_trend(old_score: Option<f64>, new_scores: &[f64]) -> Option<i64> {
+    let old = old_score?;
+    if new_scores.is_empty() {
+        return None;
+    }
+    let avg = new_scores.iter().sum::<f64>() / (new_scores.len() as f64);
+    let diff = avg - old;
+    if diff >= 0.03 {
+        Some(1)
+    } else if diff <= -0.03 {
+        Some(-1)
+    } else {
+        Some(0)
+    }
+}
+
+fn cr_rule_as_json(rule: &mdb::ConditionalReleaseRuleRow, root_account_id: i64) -> Value {
+    json!({
+        "rule": {
+            "id": rule.id,
+            "course_id": rule.course_id,
+            "trigger_assignment_id": rule.trigger_assignment_id,
+            "deleted_at": Value::Null,
+            "root_account_id": root_account_id,
+            "created_at": time(Some(rule.created_at)),
+            "updated_at": time(Some(rule.updated_at)),
+        }
+    })
+}
+
+async fn stats_students_per_range_action(
     call: Call,
     raw_course: String,
     lang: Option<String>,
-    require_student_id: bool,
-    reason: &'static str,
 ) -> Outcome {
     if let Some(res) = require_user(&call)? {
         return Ok(res);
@@ -764,6 +1388,7 @@ async fn stats_guard(
     };
     check_english(&call, lang.as_deref(), Some(&course)).await?;
 
+    let pool = call.ctx.app.db.default_pool();
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
     let scope = GroupScope {
         users: me.into_iter().map(UserId).collect(),
@@ -783,25 +1408,303 @@ async fn stats_guard(
     if !allowed {
         return Ok(unauthorized(&call));
     }
-    if call
+    let Some(raw_trig) = call
         .params
         .get("trigger_assignment")
         .filter(|s| !s.is_empty())
-        .is_none()
-    {
+    else {
         return Ok(bad_request_msg(&call, "trigger_assignment required"));
+    };
+    let trig_id = parse_id(raw_trig, "non-numeric trigger_assignment")?;
+
+    let rules = mdb::conditional_release_rules_for_course(pool, course.id, Some(trig_id)).await?;
+    let Some(rule) = rules.into_iter().next() else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    let include_trends = ruby_array(&call.params, "include")
+        .iter()
+        .any(|s| s == "trends");
+    let ranges = mdb::scoring_ranges_for_rules(pool, &[rule.id]).await?;
+    let range_ids: Vec<i64> = ranges.iter().map(|r| r.id).collect();
+    let sets = mdb::assignment_sets_for_ranges(pool, &range_ids).await?;
+    let set_ids: Vec<i64> = sets.iter().map(|s| s.id).collect();
+    let assocs = mdb::assignment_set_assocs_for_sets(pool, &set_ids).await?;
+
+    let mut asg_ids = vec![trig_id];
+    if include_trends {
+        for a in &assocs {
+            if let Some(aid) = a.assignment_id {
+                asg_ids.push(aid);
+            }
+        }
     }
-    if require_student_id
-        && call
-            .params
-            .get("student_id")
-            .filter(|s| !s.is_empty())
-            .is_none()
-    {
-        return Ok(bad_request_msg(&call, "student_id required"));
+    let asg_ids = uniq_i64(asg_ids);
+    let all_subs = mdb::cr_stats_submissions(pool, course.id, &asg_ids, None).await?;
+    let asgs_by_id = mdb::cr_stats_assignments(pool, course.id, &asg_ids).await?;
+    let user_ids = uniq_i64(all_subs.iter().map(|s| s.user_id));
+    let users_by_id = mdb::cr_stats_users(pool, &user_ids).await?;
+
+    let trigger_subs: Vec<&mdb::CrStatsSubmissionRow> = all_subs
+        .iter()
+        .filter(|s| s.assignment_id == trig_id)
+        .collect();
+
+    let mut follow_on_by_user: HashMap<i64, Vec<&mdb::CrStatsSubmissionRow>> = HashMap::new();
+    if include_trends && !trigger_subs.is_empty() && !set_ids.is_empty() {
+        let sids = uniq_i64(trigger_subs.iter().map(|s| s.user_id));
+        let cur_sets = mdb::cr_current_assignment_sets_for_students(pool, &sids, &set_ids).await?;
+        let mut assocs_by_set: HashMap<i64, HashSet<i64>> = HashMap::new();
+        for a in &assocs {
+            if let (Some(sid), Some(aid)) = (a.assignment_set_id, a.assignment_id) {
+                assocs_by_set.entry(sid).or_default().insert(aid);
+            }
+        }
+        let mut user_prev_asgs: HashMap<i64, HashSet<i64>> = HashMap::new();
+        for (uid, set_id) in cur_sets {
+            if let Some(set_asgs) = assocs_by_set.get(&set_id) {
+                user_prev_asgs.entry(uid).or_default().extend(set_asgs.iter().copied());
+            }
+        }
+        for sub in &all_subs {
+            if let Some(prev) = user_prev_asgs.get(&sub.user_id) {
+                if prev.contains(&sub.assignment_id) {
+                    follow_on_by_user.entry(sub.user_id).or_default().push(sub);
+                }
+            }
+        }
     }
 
-    Err(Fallback(reason))
+    let mut buckets: Vec<(mdb::ScoringRangeRow, Vec<Value>)> =
+        ranges.iter().cloned().map(|sr| (sr, vec![])).collect();
+
+    let fallback_avatar = if call.ctx.app.test_mode {
+        "http://localhost/images/messages/avatar-50.png".to_string()
+    } else {
+        canvas_serializers::avatar::avatar_fallback_url(None, &call.origin)
+    };
+
+    for sub in &trigger_subs {
+        let Some(asg) = asgs_by_id.get(&sub.assignment_id) else { continue };
+        let Some(score) = cr_percent_from_points(sub.score, asg.points_possible) else { continue };
+        let matching_ids = cr_matching_range_ids(&ranges, score);
+        if matching_ids.is_empty() {
+            continue;
+        }
+        let user_details = if asg.anonymous_grading {
+            json!({ "name": "Anonymous User" })
+        } else if let Some(u) = users_by_id.get(&sub.user_id) {
+            let av = u
+                .avatar_image_url
+                .as_deref()
+                .filter(|s| !s.is_empty() && u.avatar_state.as_deref() != Some("none"))
+                .map(str::to_string)
+                .unwrap_or_else(|| fallback_avatar.clone());
+            json!({
+                "id": u.id,
+                "name": u.short_name.as_deref().or(u.name.as_deref()),
+                "avatar_image_url": av,
+            })
+        } else {
+            continue;
+        };
+        let mut stu_rec = Map::new();
+        stu_rec.insert("score".into(), json!(score));
+        stu_rec.insert("submission_id".into(), json!(sub.id));
+        stu_rec.insert("user".into(), user_details);
+        if include_trends {
+            let new_scores: Vec<f64> = follow_on_by_user
+                .get(&sub.user_id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
+                .iter()
+                .filter_map(|fs| {
+                    let fa = asgs_by_id.get(&fs.assignment_id)?;
+                    cr_percent_from_points(fs.score, fa.points_possible)
+                })
+                .collect();
+            let trend = cr_compute_trend(Some(score), &new_scores);
+            stu_rec.insert("trend".into(), trend.map_or(Value::Null, Into::into));
+        }
+        let rec_val = Value::Object(stu_rec);
+        for (sr, studs) in &mut buckets {
+            if matching_ids.contains(&sr.id) {
+                studs.push(rec_val.clone());
+            }
+        }
+    }
+
+    let ranges_json: Vec<Value> = buckets
+        .into_iter()
+        .map(|(sr, studs)| {
+            let size = studs.len();
+            json!({
+                "scoring_range": {
+                    "id": sr.id,
+                    "rule_id": sr.rule_id,
+                    "lower_bound": opt_bound(sr.lower_bound),
+                    "upper_bound": opt_bound(sr.upper_bound),
+                    "position": sr.position,
+                    "created_at": time(Some(sr.created_at)),
+                    "updated_at": time(Some(sr.updated_at)),
+                },
+                "size": size,
+                "students": studs,
+            })
+        })
+        .collect();
+
+    Ok(call.json(json!({
+        "rule": cr_rule_as_json(&rule, course.root_account_id),
+        "ranges": ranges_json,
+        "enrolled": users_by_id.len(),
+    })))
+}
+
+async fn stats_student_details_action(
+    call: Call,
+    raw_course: String,
+    lang: Option<String>,
+) -> Outcome {
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let course = match find_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    check_english(&call, lang.as_deref(), Some(&course)).await?;
+
+    let pool = call.ctx.app.db.default_pool();
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let scope = GroupScope {
+        users: me.into_iter().map(UserId).collect(),
+        courses: vec![CourseId(course.id)],
+        ..Default::default()
+    };
+    let mut perm = ModPerm::load(&call, scope, None, &[], &[]).await?;
+    let allowed = perm
+        .ask(|p| {
+            p.grants(
+                &p.facts.courses[&CourseId(course.id)],
+                me.map(UserId),
+                "view_all_grades",
+            )
+        })
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+    let Some(raw_trig) = call
+        .params
+        .get("trigger_assignment")
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(bad_request_msg(&call, "trigger_assignment required"));
+    };
+    let trig_id = parse_id(raw_trig, "non-numeric trigger_assignment")?;
+
+    let rules = mdb::conditional_release_rules_for_course(pool, course.id, Some(trig_id)).await?;
+    let Some(rule) = rules.into_iter().next() else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    let Some(raw_stu) = call.params.get("student_id").filter(|s| !s.is_empty()) else {
+        return Ok(bad_request_msg(&call, "student_id required"));
+    };
+    let student_id = parse_id(raw_stu, "non-numeric student_id")?;
+
+    if !mdb::cr_student_assigned_to_assignment(pool, course.id, trig_id, student_id).await? {
+        return Ok(bad_request_msg(&call, "student not assigned to assignment"));
+    }
+
+    let ranges = mdb::scoring_ranges_for_rules(pool, &[rule.id]).await?;
+    let range_ids: Vec<i64> = ranges.iter().map(|r| r.id).collect();
+    let sets = mdb::assignment_sets_for_ranges(pool, &range_ids).await?;
+    let set_ids: Vec<i64> = sets.iter().map(|s| s.id).collect();
+    let cur_sets = mdb::cr_current_assignment_sets_for_students(pool, &[student_id], &set_ids).await?;
+    let follow_on_ids: Vec<i64> = if let Some((_, set_id)) = cur_sets.first() {
+        mdb::assignment_set_assocs_for_sets(pool, &[*set_id])
+            .await?
+            .into_iter()
+            .filter_map(|a| a.assignment_id)
+            .collect()
+    } else {
+        vec![]
+    };
+
+    let mut possible_ids = follow_on_ids.clone();
+    possible_ids.push(trig_id);
+    let possible_ids = uniq_i64(possible_ids);
+
+    let subs = mdb::cr_stats_submissions(pool, course.id, &possible_ids, Some(student_id)).await?;
+    let subs_by_asg: HashMap<i64, mdb::CrStatsSubmissionRow> =
+        subs.into_iter().map(|s| (s.assignment_id, s)).collect();
+    let asgs_by_id = mdb::cr_stats_assignments(pool, course.id, &possible_ids).await?;
+
+    let build_detail = |asg: &mdb::CrStatsAssignmentRow,
+                        sub: Option<&mdb::CrStatsSubmissionRow>,
+                        trend_score: Option<f64>|
+     -> Value {
+        let score = sub.and_then(|s| cr_percent_from_points(s.score, asg.points_possible));
+        let stypes: Vec<String> = asg
+            .submission_types
+            .as_deref()
+            .unwrap_or("")
+            .split(',')
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        let mut detail = Map::new();
+        detail.insert(
+            "assignment".into(),
+            json!({
+                "id": asg.id,
+                "course_id": asg.context_id,
+                "name": asg.title,
+                "submission_types": stypes,
+                "grading_type": asg.grading_type,
+            }),
+        );
+        detail.insert("score".into(), score.map_or(Value::Null, |v| json!(v)));
+        if let Some(s) = sub {
+            detail.insert(
+                "submission".into(),
+                json!({
+                    "id": s.id,
+                    "score": s.score,
+                    "grade": s.grade,
+                    "submitted_at": time(s.submitted_at),
+                }),
+            );
+        }
+        if let Some(ts) = trend_score {
+            let new_arr: Vec<f64> = score.into_iter().collect();
+            let tr = cr_compute_trend(Some(ts), &new_arr);
+            detail.insert("trend".into(), tr.map_or(Value::Null, Into::into));
+        }
+        Value::Object(detail)
+    };
+
+    let Some(trig_asg) = asgs_by_id.get(&trig_id) else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let trig_sub = subs_by_asg.get(&trig_id);
+    let trig_score = trig_sub.and_then(|s| cr_percent_from_points(s.score, trig_asg.points_possible));
+
+    let follow_on_json: Vec<Value> = follow_on_ids
+        .iter()
+        .filter_map(|aid| {
+            let a = asgs_by_id.get(aid)?;
+            Some(build_detail(a, subs_by_asg.get(aid), trig_score))
+        })
+        .collect();
+
+    Ok(call.json(json!({
+        "rule": cr_rule_as_json(&rule, course.root_account_id),
+        "trigger_assignment": build_detail(trig_asg, trig_sub, None),
+        "follow_on_assignments": follow_on_json,
+    })))
 }
 
 async fn serialize_rules(

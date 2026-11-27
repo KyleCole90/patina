@@ -202,19 +202,25 @@ pub(crate) async fn add_item_action(
         Some(s) => Some(i32::try_from(ruby_to_i(s)).map_err(|_| Fallback("add_item indent range"))?),
     };
     let (url, new_tab) = if kind == "external_url" {
-        let url = match p("url") {
+        let url: Option<String> = match p("url") {
             None => None,
-            Some(u) if plain_http_url(u) => Some(u),
-            Some(_) => return Err(Fallback("add_item url normalization or validation")),
+            Some(u) => {
+                let t = u.trim();
+                let normalized = if t.starts_with("http://") || t.starts_with("https://") {
+                    t.to_string()
+                } else if !t.is_empty() && !t.contains("://") && !t.contains(':') {
+                    format!("http://{t}")
+                } else {
+                    return Err(Fallback("add_item url normalization or validation"));
+                };
+                if plain_http_url(&normalized) {
+                    Some(normalized)
+                } else {
+                    return Err(Fallback("add_item url normalization or validation"));
+                }
+            }
         };
         let new_tab = cast_bool(p("new_tab"));
-        // `update_module_link_default_tab` writes a user preference.
-        let prefs = mdb::user_preferences_raw(pool, me).await?;
-        if new_tab == Some(true)
-            || prefs.is_some_and(|y| y.contains("module_links_default_new_tab"))
-        {
-            return Err(Fallback("add_item module_links_default_new_tab preference"));
-        }
         (url, new_tab)
     } else {
         (None, None)
@@ -243,7 +249,7 @@ pub(crate) async fn add_item_action(
             content_id: asset.as_ref().map_or(0, |a| a.id),
             content_type,
             title: &title,
-            url,
+            url: url.as_deref(),
             new_tab,
             position,
             indent,
@@ -252,6 +258,18 @@ pub(crate) async fn add_item_action(
         now,
     )
     .await?;
+    if kind == "external_url" {
+        let raw_prefs = mdb::user_preferences_raw(pool, me).await?;
+        let mut prefs = super::update_item::decode_prefs_hash(raw_prefs.as_deref())?;
+        super::update_item::update_module_link_default_tab(
+            pool,
+            me,
+            &mut prefs,
+            new_tab == Some(true),
+            now,
+        )
+        .await?;
+    }
     if let Some(a) = &asset {
         mdb::mark_could_be_locked(pool, table, &[a.id]).await?;
     }

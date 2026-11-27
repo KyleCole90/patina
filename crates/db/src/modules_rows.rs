@@ -1868,6 +1868,7 @@ pub async fn assignment_ids_with_submissions(
          JOIN public.submissions s ON s.assignment_id = a.id
          WHERE a.parent_assignment_id = ANY($1)
            AND a.workflow_state <> 'deleted'
+           AND COALESCE(a.\"type\", '') <> 'PeerReviewSubAssignment'
            AND s.workflow_state <> 'deleted'
            AND (s.submitted_at IS NOT NULL OR s.grade IS NOT NULL OR s.excused IS TRUE
                 OR s.submission_type IS NOT NULL OR s.workflow_state NOT IN ('unsubmitted', 'deleted'))",
@@ -4739,6 +4740,1081 @@ pub async fn update_context_module_settings_conn(
     .bind(requirement_count)
     .bind(now)
     .execute(conn)
+    .await
+    .map(drop)
+}
+
+// ============================================================================
+// Wave 11: Sync SLM for module_assignment_overrides#bulk_update
+// ============================================================================
+
+/// Returns true if any assignment or course setting requires Rails' full SLM
+/// (anonymous/moderated audit events, checkpoint sub-assignments, or active late policy).
+pub async fn module_slm_blockers(
+    pool: &PgPool,
+    course_id: i64,
+    assignment_ids: &[i64],
+) -> Result<bool, sqlx::Error> {
+    if assignment_ids.is_empty() {
+        return Ok(false);
+    }
+    let asg_blocker: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM public.assignments
+            WHERE id = ANY($1)
+              AND workflow_state <> 'deleted'
+              AND (COALESCE(anonymous_grading, FALSE) = TRUE
+                   OR COALESCE(moderated_grading, FALSE) = TRUE
+                   OR COALESCE(has_sub_assignments, FALSE) = TRUE)
+         )",
+    )
+    .bind(assignment_ids)
+    .fetch_one(pool)
+    .await?;
+    if asg_blocker {
+        return Ok(true);
+    }
+    let lp_blocker: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM public.late_policies
+            WHERE course_id = $1
+              AND (COALESCE(late_submission_deduction_enabled, FALSE) = TRUE
+                   OR COALESCE(missing_submission_deduction_enabled, FALSE) = TRUE)
+         )",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(lp_blocker)
+}
+
+#[derive(FromRow)]
+struct SlmEnrollmentCount {
+    user_id: i64,
+    accepted_count: i64,
+    prior_count: i64,
+}
+
+#[derive(FromRow)]
+struct SlmEffectiveDueDate {
+    assignment_id: i64,
+    student_id: i64,
+    due_at: Option<NaiveDateTime>,
+    grading_period_id: Option<i64>,
+}
+
+fn generate_anonymous_id(existing: &mut HashSet<String>, assignment_id: i64, student_id: i64) -> String {
+    const CHARS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let mut seed = (assignment_id as u64)
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add((student_id as u64).wrapping_mul(1442695040888963407))
+        ^ 0x9e3779b97f4a7c15;
+    loop {
+        let mut s = String::with_capacity(5);
+        let mut x = seed;
+        for _ in 0..5 {
+            s.push(CHARS[(x % (CHARS.len() as u64)) as usize] as char);
+            x /= CHARS.len() as u64;
+        }
+        if existing.insert(s.clone()) {
+            return s;
+        }
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+    }
+}
+
+/// Synchronous port of `SubmissionLifecycleManager#recompute` for module override
+/// updates in test mode (reuses `EffectiveDueDates` SQL + `grade_calculator::recompute_final_score`).
+pub async fn recompute_slm_for_module_assignments(
+    pool: &PgPool,
+    course_id: i64,
+    root_account_id: i64,
+    assignment_ids: &[i64],
+    deprioritize_nonactive: bool,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    if assignment_ids.is_empty() {
+        return Ok(());
+    }
+
+    let enr_counts: Vec<SlmEnrollmentCount> = sqlx::query_as(
+        "SELECT user_id,
+                COUNT(NULLIF(workflow_state NOT IN ('rejected', 'deleted'), FALSE)) AS accepted_count,
+                COUNT(NULLIF(workflow_state IN ('completed'), FALSE)) AS prior_count
+         FROM public.enrollments
+         WHERE course_id = $1
+           AND type IN ('StudentEnrollment', 'StudentViewEnrollment')
+         GROUP BY user_id",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await?;
+
+    let mut accepted_ids: Vec<i64> = Vec::new();
+    let mut prior_ids: HashSet<i64> = HashSet::new();
+    let mut deleted_ids: Vec<i64> = Vec::new();
+    let mut all_non_deleted_ids: Vec<i64> = Vec::new();
+    for r in enr_counts {
+        if r.accepted_count > 0 {
+            all_non_deleted_ids.push(r.user_id);
+            if r.accepted_count == r.prior_count {
+                prior_ids.insert(r.user_id);
+            } else {
+                accepted_ids.push(r.user_id);
+            }
+        } else {
+            deleted_ids.push(r.user_id);
+        }
+    }
+
+    let edd_rows: Vec<SlmEffectiveDueDate> = if all_non_deleted_ids.is_empty() {
+        vec![]
+    } else {
+        let active_in_section_sql = if deprioritize_nonactive {
+            "e.workflow_state = 'active'"
+        } else {
+            "TRUE"
+        };
+        let sql = format!(
+            "WITH models AS (
+                SELECT * FROM public.assignments
+                WHERE id = ANY($1)
+                  AND workflow_state <> 'deleted'
+                  AND context_id = $2 AND context_type = 'Course'
+            ),
+            assignment_overrides AS (
+                SELECT o.id, o.assignment_id, o.set_type, o.set_id, o.due_at_overridden,
+                       CASE WHEN o.due_at_overridden IS TRUE THEN o.due_at ELSE a.due_at END AS due_at,
+                       o.unassign_item
+                FROM models a
+                INNER JOIN public.assignment_overrides o ON o.assignment_id = a.id
+                WHERE o.workflow_state = 'active'
+            ),
+            tags AS (
+                SELECT t.id, t.context_module_id, t.content_id,
+                       qt.context_module_id AS quiz_context_module_id,
+                       q.assignment_id AS quiz_assignment_id,
+                       dt.context_module_id AS discussion_context_module_id,
+                       d.assignment_id AS discussion_assignment_id,
+                       wt.context_module_id AS wiki_context_module_id,
+                       w.assignment_id AS wiki_assignment_id
+                FROM models a
+                LEFT JOIN public.content_tags t ON t.content_id = a.id AND t.content_type = 'Assignment'
+                LEFT JOIN public.quizzes q ON q.assignment_id = a.id
+                LEFT JOIN public.content_tags qt ON qt.content_id = q.id AND qt.content_type = 'Quizzes::Quiz'
+                LEFT JOIN public.discussion_topics d ON d.assignment_id = a.id
+                LEFT JOIN public.content_tags dt ON dt.content_id = d.id AND dt.content_type = 'DiscussionTopic'
+                LEFT JOIN public.wiki_pages w ON w.assignment_id = a.id
+                LEFT JOIN public.content_tags wt ON wt.content_id = w.id AND wt.content_type = 'WikiPage'
+                WHERE COALESCE(t.tag_type, qt.tag_type, dt.tag_type, wt.tag_type) = 'context_module'
+                  AND COALESCE(t.workflow_state, qt.workflow_state, dt.workflow_state, wt.workflow_state) <> 'deleted'
+            ),
+            modules AS (
+                SELECT a.id AS item_assignment_id, m.id
+                FROM models a, tags t
+                INNER JOIN public.context_modules m ON m.id = COALESCE(t.context_module_id, t.quiz_context_module_id, t.discussion_context_module_id, t.wiki_context_module_id)
+                WHERE m.workflow_state <> 'deleted'
+                  AND a.id = COALESCE(t.content_id, t.quiz_assignment_id, t.discussion_assignment_id, t.wiki_assignment_id)
+            ),
+            module_overrides AS (
+                SELECT o.id, a.id AS assignment_id, o.set_type, o.set_id, FALSE AS due_at_overridden,
+                       a.due_at, o.unassign_item
+                FROM models a, tags t, modules m
+                INNER JOIN public.assignment_overrides o ON o.context_module_id = m.id
+                WHERE o.workflow_state = 'active'
+                  AND m.id = COALESCE(t.context_module_id, t.quiz_context_module_id, t.discussion_context_module_id, t.wiki_context_module_id)
+                  AND a.id = COALESCE(t.content_id, t.quiz_assignment_id, t.discussion_assignment_id, t.wiki_assignment_id)
+            ),
+            overrides AS (
+                SELECT * FROM assignment_overrides
+                UNION ALL
+                SELECT * FROM module_overrides
+            ),
+            override_adhoc_students AS (
+                SELECT os.user_id AS student_id, TRUE AS active_in_section, o.assignment_id,
+                       o.id AS override_id, date_trunc('minute', o.due_at) AS trunc_due_at,
+                       o.due_at, o.set_type AS override_type, o.due_at_overridden,
+                       o.unassign_item, 1 AS priority
+                FROM overrides o
+                INNER JOIN public.assignment_override_students os ON os.assignment_override_id = o.id
+                  AND os.workflow_state = 'active'
+                WHERE o.set_type = 'ADHOC' AND os.user_id = ANY($3)
+            ),
+            override_groups_students AS (
+                SELECT gm.user_id AS student_id, TRUE AS active_in_section, o.assignment_id,
+                       o.id AS override_id, date_trunc('minute', o.due_at) AS trunc_due_at,
+                       o.due_at, o.set_type AS override_type, o.due_at_overridden,
+                       o.unassign_item, 2 AS priority
+                FROM overrides o
+                INNER JOIN public.groups g ON g.id = o.set_id
+                INNER JOIN public.group_memberships gm ON gm.group_id = g.id
+                WHERE o.set_type = 'Group' AND g.workflow_state <> 'deleted'
+                  AND gm.workflow_state = 'accepted' AND gm.user_id = ANY($3)
+            ),
+            override_sections_students AS (
+                SELECT e.user_id AS student_id, {active_in_section_sql} AS active_in_section, o.assignment_id,
+                       o.id AS override_id, date_trunc('minute', o.due_at) AS trunc_due_at,
+                       o.due_at, o.set_type AS override_type, o.due_at_overridden,
+                       o.unassign_item, 2 AS priority
+                FROM overrides o
+                INNER JOIN public.course_sections s ON s.id = o.set_id
+                INNER JOIN public.enrollments e ON e.course_section_id = s.id
+                WHERE o.set_type = 'CourseSection' AND s.workflow_state <> 'deleted'
+                  AND e.workflow_state NOT IN ('rejected', 'deleted')
+                  AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
+                  AND e.user_id = ANY($3)
+            ),
+            override_course_students AS (
+                SELECT e.user_id AS student_id, TRUE AS active_in_section, o.assignment_id,
+                       o.id AS override_id, date_trunc('minute', o.due_at) AS trunc_due_at,
+                       o.due_at, o.set_type AS override_type, o.due_at_overridden,
+                       o.unassign_item, 2 AS priority
+                FROM overrides o
+                INNER JOIN public.enrollments e ON e.course_id = o.set_id
+                WHERE o.set_type = 'Course'
+                  AND e.workflow_state NOT IN ('rejected', 'deleted')
+                  AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
+                  AND e.user_id = ANY($3)
+            ),
+            override_everyonelse_students AS (
+                SELECT e.user_id AS student_id, TRUE AS active_in_section, a.id AS assignment_id,
+                       NULL::bigint AS override_id, date_trunc('minute', a.due_at) AS trunc_due_at,
+                       a.due_at, 'Everyone Else'::varchar AS override_type, FALSE AS due_at_overridden,
+                       FALSE AS unassign_item, 3 AS priority
+                FROM models a
+                INNER JOIN public.enrollments e ON e.course_id = a.context_id
+                WHERE e.workflow_state NOT IN ('rejected', 'deleted')
+                  AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
+                  AND e.user_id = ANY($3)
+                  AND a.only_visible_to_overrides IS NOT TRUE
+                  AND (NOT EXISTS (
+                        SELECT 1 FROM modules m WHERE m.item_assignment_id = a.id AND m.id IS NOT NULL
+                      ) OR EXISTS (
+                        SELECT 1 FROM tags t, modules m
+                        LEFT JOIN public.assignment_overrides o ON o.context_module_id = m.id AND o.workflow_state = 'active'
+                        WHERE o.context_module_id IS NULL
+                          AND a.id = COALESCE(t.content_id, t.quiz_assignment_id, t.discussion_assignment_id, t.wiki_assignment_id)
+                          AND m.id = COALESCE(t.context_module_id, t.quiz_context_module_id, t.discussion_context_module_id, t.wiki_context_module_id)
+                      ))
+            ),
+            override_adhoc_everyoneelse_students AS (
+                SELECT * FROM override_everyonelse_students
+                UNION ALL
+                SELECT * FROM override_adhoc_students
+            ),
+            calculated_adhoc_overrides AS (
+                SELECT DISTINCT ON (student_id, assignment_id) *
+                FROM override_adhoc_everyoneelse_students
+                ORDER BY student_id ASC, assignment_id ASC, active_in_section DESC, due_at_overridden DESC, priority ASC, due_at DESC NULLS FIRST
+            ),
+            override_group_section_students AS (
+                SELECT * FROM calculated_adhoc_overrides WHERE unassign_item = FALSE
+                UNION ALL
+                SELECT * FROM override_groups_students
+                UNION ALL
+                SELECT * FROM override_sections_students
+            ),
+            calculated_group_section_overrides AS (
+                SELECT DISTINCT ON (student_id, assignment_id) *
+                FROM override_group_section_students
+                ORDER BY student_id ASC, assignment_id ASC, active_in_section DESC, due_at_overridden DESC, priority ASC, due_at DESC NULLS FIRST
+            ),
+            override_all_students AS (
+                SELECT * FROM calculated_group_section_overrides WHERE unassign_item = FALSE
+                UNION ALL
+                SELECT * FROM override_course_students
+            ),
+            calculated_overrides AS (
+                SELECT DISTINCT ON (student_id, assignment_id) *
+                FROM override_all_students
+                ORDER BY student_id ASC, assignment_id ASC, active_in_section DESC, due_at_overridden DESC, priority ASC, due_at DESC NULLS FIRST
+            ),
+            course_and_account_grading_periods AS (
+                SELECT DISTINCT ON (gp.id)
+                    gp.id,
+                    date_trunc('minute', gp.start_date) AS start_date,
+                    date_trunc('minute', gp.end_date) AS end_date,
+                    gpg.course_id,
+                    gpg.account_id
+                FROM models a
+                INNER JOIN public.courses c ON c.id = a.context_id
+                INNER JOIN public.enrollment_terms term ON c.enrollment_term_id = term.id
+                LEFT OUTER JOIN public.grading_period_groups gpg ON gpg.course_id = c.id OR gpg.id = term.grading_period_group_id
+                LEFT OUTER JOIN public.grading_periods gp ON gp.grading_period_group_id = gpg.id
+                WHERE gpg.workflow_state = 'active' AND gp.workflow_state = 'active'
+            ),
+            applied_grading_periods AS (
+                SELECT * FROM course_and_account_grading_periods
+                WHERE EXISTS (SELECT 1 FROM course_and_account_grading_periods WHERE course_id IS NOT NULL)
+                  AND course_id IS NOT NULL
+                UNION ALL
+                SELECT * FROM course_and_account_grading_periods
+                WHERE NOT EXISTS (SELECT 1 FROM course_and_account_grading_periods WHERE course_id IS NOT NULL)
+                  AND account_id IS NOT NULL
+            ),
+            last_period AS (
+                SELECT id FROM applied_grading_periods ORDER BY end_date DESC LIMIT 1
+            )
+            SELECT overrides.assignment_id, overrides.student_id,
+                   date_trunc('second', overrides.due_at) AS due_at,
+                   CASE
+                     WHEN overrides.due_at IS NULL AND overrides.override_type <> 'Submission'
+                       THEN (SELECT id FROM last_period)
+                     ELSE periods.id
+                   END AS grading_period_id
+            FROM calculated_overrides overrides
+            LEFT OUTER JOIN applied_grading_periods periods
+              ON periods.start_date < overrides.trunc_due_at AND overrides.trunc_due_at <= periods.end_date"
+        );
+        sqlx::query_as(&sql)
+            .bind(assignment_ids)
+            .bind(course_id)
+            .bind(&all_non_deleted_ids)
+            .fetch_all(pool)
+            .await?
+    };
+
+    let mut assigned_by_asg: HashMap<i64, HashSet<i64>> = HashMap::new();
+    for r in &edd_rows {
+        assigned_by_asg.entry(r.assignment_id).or_default().insert(r.student_id);
+    }
+
+    // Soft-delete unassigned active submissions
+    for &aid in assignment_ids {
+        let assigned = assigned_by_asg.get(&aid);
+        if assigned.is_none_or(HashSet::is_empty) && prior_ids.is_empty() {
+            sqlx::query(
+                "UPDATE public.submissions
+                 SET workflow_state = 'deleted', updated_at = $2
+                 WHERE assignment_id = $1 AND workflow_state <> 'deleted'",
+            )
+            .bind(aid)
+            .bind(now)
+            .execute(pool)
+            .await?;
+        } else {
+            let deletable: Vec<i64> = accepted_ids
+                .iter()
+                .copied()
+                .filter(|uid| !assigned.is_some_and(|s| s.contains(uid)))
+                .collect();
+            if !deletable.is_empty() {
+                sqlx::query(
+                    "UPDATE public.submissions
+                     SET workflow_state = 'deleted', updated_at = $3
+                     WHERE assignment_id = $1 AND user_id = ANY($2) AND workflow_state <> 'deleted'",
+                )
+                .bind(aid)
+                .bind(&deletable)
+                .bind(now)
+                .execute(pool)
+                .await?;
+            }
+        }
+    }
+
+    if !deleted_ids.is_empty() {
+        sqlx::query(
+            "UPDATE public.submissions
+             SET workflow_state = 'deleted', updated_at = $3
+             WHERE assignment_id = ANY($1) AND user_id = ANY($2) AND workflow_state <> 'deleted'",
+        )
+        .bind(assignment_ids)
+        .bind(&deleted_ids)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    }
+
+    if !edd_rows.is_empty() {
+        let quiz_lti_ids: HashSet<i64> = sqlx::query_scalar::<_, i64>(
+            "SELECT DISTINCT ct.context_id
+             FROM public.content_tags ct
+             INNER JOIN public.context_external_tools cet
+               ON ct.content_type = 'ContextExternalTool' AND cet.id = ct.content_id
+             WHERE ct.context_type = 'Assignment'
+               AND ct.context_id = ANY($1)
+               AND ct.workflow_state <> 'deleted'
+               AND cet.tool_id = 'Quizzes 2'",
+        )
+        .bind(assignment_ids)
+        .fetch_all(pool)
+        .await?
+        .into_iter()
+        .collect();
+
+        let existing_anon_rows: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT assignment_id, anonymous_id
+             FROM public.submissions
+             WHERE assignment_id = ANY($1) AND anonymous_id IS NOT NULL",
+        )
+        .bind(assignment_ids)
+        .fetch_all(pool)
+        .await?;
+        let mut anon_by_asg: HashMap<i64, HashSet<String>> = HashMap::new();
+        for (aid, anon) in existing_anon_rows {
+            anon_by_asg.entry(aid).or_default().insert(anon);
+        }
+
+        let mut tx = pool.begin().await?;
+        for r in &edd_rows {
+            let anon = generate_anonymous_id(
+                anon_by_asg.entry(r.assignment_id).or_default(),
+                r.assignment_id,
+                r.student_id,
+            );
+            let is_qlti = quiz_lti_ids.contains(&r.assignment_id);
+            sqlx::query(
+                "UPDATE public.submissions
+                 SET cached_due_date = $3,
+                     grading_period_id = $4,
+                     workflow_state = COALESCE(NULLIF(workflow_state, 'deleted'), (
+                       CASE
+                         WHEN submission_type = 'online_quiz' AND quiz_submission_id IS NOT NULL AND EXISTS (
+                           SELECT 1 FROM public.quiz_submissions qs
+                           WHERE quiz_submission_id = qs.id AND qs.workflow_state = 'pending_review'
+                         ) THEN 'pending_review'
+                         WHEN grade IS NOT NULL OR excused IS TRUE THEN 'graded'
+                         WHEN submission_type = 'online_quiz' AND quiz_submission_id IS NOT NULL THEN 'pending_review'
+                         WHEN submission_type IS NOT NULL AND submitted_at IS NOT NULL THEN 'submitted'
+                         ELSE 'unsubmitted'
+                       END
+                     )),
+                     anonymous_id = COALESCE(anonymous_id, $5),
+                     cached_quiz_lti = $6,
+                     updated_at = $7
+                 WHERE assignment_id = $1 AND user_id = $2
+                   AND (
+                     cached_due_date IS DISTINCT FROM $3
+                     OR grading_period_id IS DISTINCT FROM $4
+                     OR workflow_state = 'deleted'
+                     OR anonymous_id IS NULL
+                     OR cached_quiz_lti IS DISTINCT FROM $6
+                   )",
+            )
+            .bind(r.assignment_id)
+            .bind(r.student_id)
+            .bind(r.due_at)
+            .bind(r.grading_period_id)
+            .bind(&anon)
+            .bind(is_qlti)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+
+            sqlx::query(
+                "INSERT INTO public.submissions
+                   (assignment_id, user_id, workflow_state, created_at, updated_at, course_id,
+                    cached_due_date, grading_period_id, anonymous_id, cached_quiz_lti, root_account_id)
+                 SELECT $1, $2, 'unsubmitted', $7, $7, $8, $3, $4, $5, $6, $9
+                 WHERE NOT EXISTS (
+                   SELECT 1 FROM public.submissions WHERE assignment_id = $1 AND user_id = $2
+                 )",
+            )
+            .bind(r.assignment_id)
+            .bind(r.student_id)
+            .bind(r.due_at)
+            .bind(r.grading_period_id)
+            .bind(&anon)
+            .bind(is_qlti)
+            .bind(now)
+            .bind(course_id)
+            .bind(root_account_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+    }
+
+    let visible_students: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT user_id FROM public.enrollments
+         WHERE course_id = $1
+           AND type IN ('StudentEnrollment', 'StudentViewEnrollment')
+           AND workflow_state IN ('active', 'invited', 'creation_pending', 'completed', 'inactive')",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await?;
+
+    if !visible_students.is_empty() {
+        crate::grade_calculator::recompute_final_score(
+            pool,
+            &visible_students,
+            course_id,
+            now,
+            crate::grade_calculator::RecomputeOptions {
+                deprioritize_nonactive_section_overrides: deprioritize_nonactive,
+                ..Default::default()
+            },
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+// ============================================================================
+// Wave 11: Conditional Release writes & stats
+// ============================================================================
+
+pub async fn assignment_ids_in_course(
+    pool: &PgPool,
+    course_id: i64,
+    assignment_ids: &[i64],
+) -> Result<HashSet<i64>, sqlx::Error> {
+    if assignment_ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let rows: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM public.assignments
+         WHERE context_type = 'Course' AND context_id = $1 AND id = ANY($2)",
+    )
+    .bind(course_id)
+    .bind(assignment_ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
+pub async fn insert_conditional_release_rule(
+    conn: &mut PgConnection,
+    course_id: i64,
+    trigger_assignment_id: i64,
+    root_account_id: i64,
+    now: NaiveDateTime,
+) -> Result<ConditionalReleaseRuleRow, sqlx::Error> {
+    sqlx::query_as(
+        "INSERT INTO public.conditional_release_rules
+           (course_id, trigger_assignment_id, root_account_id, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $4)
+         RETURNING id, course_id, trigger_assignment_id, created_at, updated_at",
+    )
+    .bind(course_id)
+    .bind(trigger_assignment_id)
+    .bind(root_account_id)
+    .bind(now)
+    .fetch_one(conn)
+    .await
+}
+
+pub async fn update_conditional_release_rule_trigger(
+    conn: &mut PgConnection,
+    rule_id: i64,
+    trigger_assignment_id: i64,
+    now: NaiveDateTime,
+) -> Result<ConditionalReleaseRuleRow, sqlx::Error> {
+    sqlx::query_as(
+        "UPDATE public.conditional_release_rules
+         SET trigger_assignment_id = $2, updated_at = $3
+         WHERE id = $1
+         RETURNING id, course_id, trigger_assignment_id, created_at, updated_at",
+    )
+    .bind(rule_id)
+    .bind(trigger_assignment_id)
+    .bind(now)
+    .fetch_one(conn)
+    .await
+}
+
+pub async fn insert_scoring_range(
+    conn: &mut PgConnection,
+    rule_id: i64,
+    lower_bound: Option<f64>,
+    upper_bound: Option<f64>,
+    position: i32,
+    root_account_id: i64,
+    now: NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO public.conditional_release_scoring_ranges
+           (rule_id, lower_bound, upper_bound, position, root_account_id, created_at, updated_at)
+         VALUES ($1, $2::float8::numeric, $3::float8::numeric, $4, $5, $6, $6)
+         RETURNING id",
+    )
+    .bind(rule_id)
+    .bind(lower_bound)
+    .bind(upper_bound)
+    .bind(position)
+    .bind(root_account_id)
+    .bind(now)
+    .fetch_one(conn)
+    .await
+}
+
+pub async fn update_scoring_range(
+    conn: &mut PgConnection,
+    range_id: i64,
+    lower_bound: Option<f64>,
+    upper_bound: Option<f64>,
+    position: i32,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.conditional_release_scoring_ranges
+         SET lower_bound = $2::float8::numeric, upper_bound = $3::float8::numeric,
+             position = $4, updated_at = $5
+         WHERE id = $1",
+    )
+    .bind(range_id)
+    .bind(lower_bound)
+    .bind(upper_bound)
+    .bind(position)
+    .bind(now)
+    .execute(conn)
+    .await
+    .map(drop)
+}
+
+pub async fn soft_delete_scoring_ranges_except(
+    conn: &mut PgConnection,
+    rule_id: i64,
+    keep_ids: &[i64],
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let del_ranges: Vec<i64> = sqlx::query_scalar(
+        "UPDATE public.conditional_release_scoring_ranges
+         SET deleted_at = $3, updated_at = $3
+         WHERE rule_id = $1 AND deleted_at IS NULL AND NOT (id = ANY($2))
+         RETURNING id",
+    )
+    .bind(rule_id)
+    .bind(keep_ids)
+    .bind(now)
+    .fetch_all(&mut *conn)
+    .await?;
+    if !del_ranges.is_empty() {
+        let del_sets: Vec<i64> = sqlx::query_scalar(
+            "UPDATE public.conditional_release_assignment_sets
+             SET deleted_at = $2, updated_at = $2
+             WHERE scoring_range_id = ANY($1) AND deleted_at IS NULL
+             RETURNING id",
+        )
+        .bind(&del_ranges)
+        .bind(now)
+        .fetch_all(&mut *conn)
+        .await?;
+        if !del_sets.is_empty() {
+            sqlx::query(
+                "UPDATE public.conditional_release_assignment_set_associations
+                 SET deleted_at = $2, updated_at = $2
+                 WHERE assignment_set_id = ANY($1) AND deleted_at IS NULL",
+            )
+            .bind(&del_sets)
+            .bind(now)
+            .execute(conn)
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+pub async fn insert_assignment_set(
+    conn: &mut PgConnection,
+    scoring_range_id: i64,
+    position: i32,
+    root_account_id: i64,
+    now: NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO public.conditional_release_assignment_sets
+           (scoring_range_id, position, root_account_id, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $4)
+         RETURNING id",
+    )
+    .bind(scoring_range_id)
+    .bind(position)
+    .bind(root_account_id)
+    .bind(now)
+    .fetch_one(conn)
+    .await
+}
+
+pub async fn update_assignment_set_position(
+    conn: &mut PgConnection,
+    set_id: i64,
+    position: i32,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.conditional_release_assignment_sets
+         SET position = $2, updated_at = $3
+         WHERE id = $1",
+    )
+    .bind(set_id)
+    .bind(position)
+    .bind(now)
+    .execute(conn)
+    .await
+    .map(drop)
+}
+
+pub async fn soft_delete_assignment_sets_except(
+    conn: &mut PgConnection,
+    scoring_range_id: i64,
+    keep_ids: &[i64],
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let del_sets: Vec<i64> = sqlx::query_scalar(
+        "UPDATE public.conditional_release_assignment_sets
+         SET deleted_at = $3, updated_at = $3
+         WHERE scoring_range_id = $1 AND deleted_at IS NULL AND NOT (id = ANY($2))
+         RETURNING id",
+    )
+    .bind(scoring_range_id)
+    .bind(keep_ids)
+    .bind(now)
+    .fetch_all(&mut *conn)
+    .await?;
+    if !del_sets.is_empty() {
+        sqlx::query(
+            "UPDATE public.conditional_release_assignment_set_associations
+             SET deleted_at = $2, updated_at = $2
+             WHERE assignment_set_id = ANY($1) AND deleted_at IS NULL",
+        )
+        .bind(&del_sets)
+        .bind(now)
+        .execute(conn)
+        .await?;
+    }
+    Ok(())
+}
+
+pub async fn insert_assignment_set_assoc(
+    conn: &mut PgConnection,
+    assignment_set_id: i64,
+    assignment_id: i64,
+    position: i32,
+    root_account_id: i64,
+    now: NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO public.conditional_release_assignment_set_associations
+           (assignment_set_id, assignment_id, position, root_account_id, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $5)
+         RETURNING id",
+    )
+    .bind(assignment_set_id)
+    .bind(assignment_id)
+    .bind(position)
+    .bind(root_account_id)
+    .bind(now)
+    .fetch_one(conn)
+    .await
+}
+
+pub async fn update_assignment_set_assoc(
+    conn: &mut PgConnection,
+    assoc_id: i64,
+    assignment_id: i64,
+    position: i32,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.conditional_release_assignment_set_associations
+         SET assignment_id = $2, position = $3, updated_at = $4
+         WHERE id = $1",
+    )
+    .bind(assoc_id)
+    .bind(assignment_id)
+    .bind(position)
+    .bind(now)
+    .execute(conn)
+    .await
+    .map(drop)
+}
+
+pub async fn soft_delete_assignment_set_assocs_except(
+    conn: &mut PgConnection,
+    assignment_set_id: i64,
+    keep_ids: &[i64],
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.conditional_release_assignment_set_associations
+         SET deleted_at = $3, updated_at = $3
+         WHERE assignment_set_id = $1 AND deleted_at IS NULL AND NOT (id = ANY($2))",
+    )
+    .bind(assignment_set_id)
+    .bind(keep_ids)
+    .bind(now)
+    .execute(conn)
+    .await
+    .map(drop)
+}
+
+pub async fn active_scoring_range_ids_for_rule_conn(
+    conn: &mut PgConnection,
+    rule_id: i64,
+) -> Result<HashSet<i64>, sqlx::Error> {
+    let rows: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM public.conditional_release_scoring_ranges
+         WHERE rule_id = $1 AND deleted_at IS NULL",
+    )
+    .bind(rule_id)
+    .fetch_all(conn)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
+pub async fn active_assignment_set_ids_for_range_conn(
+    conn: &mut PgConnection,
+    range_id: i64,
+) -> Result<HashSet<i64>, sqlx::Error> {
+    let rows: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM public.conditional_release_assignment_sets
+         WHERE scoring_range_id = $1 AND deleted_at IS NULL",
+    )
+    .bind(range_id)
+    .fetch_all(conn)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
+pub async fn active_assoc_ids_for_set_conn(
+    conn: &mut PgConnection,
+    set_id: i64,
+) -> Result<HashSet<i64>, sqlx::Error> {
+    let rows: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM public.conditional_release_assignment_set_associations
+         WHERE assignment_set_id = $1 AND deleted_at IS NULL",
+    )
+    .bind(set_id)
+    .fetch_all(conn)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct CrStatsSubmissionRow {
+    pub id: i64,
+    pub user_id: i64,
+    pub assignment_id: i64,
+    pub score: Option<f64>,
+    pub grade: Option<String>,
+    pub submitted_at: Option<NaiveDateTime>,
+}
+
+pub async fn cr_stats_submissions(
+    pool: &PgPool,
+    course_id: i64,
+    assignment_ids: &[i64],
+    user_id: Option<i64>,
+) -> Result<Vec<CrStatsSubmissionRow>, sqlx::Error> {
+    if assignment_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    if let Some(uid) = user_id {
+        sqlx::query_as(
+            "SELECT id, user_id, assignment_id, score, grade, submitted_at
+             FROM public.submissions
+             WHERE course_id = $1 AND assignment_id = ANY($2) AND user_id = $3
+               AND workflow_state <> 'deleted'
+             ORDER BY user_id ASC, id ASC",
+        )
+        .bind(course_id)
+        .bind(assignment_ids)
+        .bind(uid)
+        .fetch_all(pool)
+        .await
+    } else {
+        sqlx::query_as(
+            "SELECT id, user_id, assignment_id, score, grade, submitted_at
+             FROM public.submissions
+             WHERE course_id = $1 AND assignment_id = ANY($2)
+               AND workflow_state <> 'deleted'
+             ORDER BY user_id ASC, id ASC",
+        )
+        .bind(course_id)
+        .bind(assignment_ids)
+        .fetch_all(pool)
+        .await
+    }
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct CrStatsAssignmentRow {
+    pub id: i64,
+    pub context_id: i64,
+    pub title: Option<String>,
+    pub points_possible: Option<f64>,
+    pub submission_types: Option<String>,
+    pub grading_type: Option<String>,
+    pub anonymous_grading: bool,
+}
+
+pub async fn cr_stats_assignments(
+    pool: &PgPool,
+    course_id: i64,
+    assignment_ids: &[i64],
+) -> Result<HashMap<i64, CrStatsAssignmentRow>, sqlx::Error> {
+    if assignment_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<CrStatsAssignmentRow> = sqlx::query_as(
+        "SELECT id, context_id, title, points_possible, submission_types, grading_type,
+                COALESCE(anonymous_grading, FALSE) AS anonymous_grading
+         FROM public.assignments
+         WHERE context_type = 'Course' AND context_id = $1 AND id = ANY($2)",
+    )
+    .bind(course_id)
+    .bind(assignment_ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(|r| (r.id, r)).collect())
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct CrStatsUserRow {
+    pub id: i64,
+    pub short_name: Option<String>,
+    pub name: Option<String>,
+    pub avatar_image_url: Option<String>,
+    pub avatar_state: Option<String>,
+}
+
+pub async fn cr_stats_users(
+    pool: &PgPool,
+    user_ids: &[i64],
+) -> Result<HashMap<i64, CrStatsUserRow>, sqlx::Error> {
+    if user_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<CrStatsUserRow> = sqlx::query_as(
+        "SELECT id, short_name, name, avatar_image_url, avatar_state
+         FROM public.users
+         WHERE id = ANY($1)",
+    )
+    .bind(user_ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(|r| (r.id, r)).collect())
+}
+
+pub async fn cr_current_assignment_sets_for_students(
+    pool: &PgPool,
+    student_ids: &[i64],
+    set_ids: &[i64],
+) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+    if student_ids.is_empty() || set_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    let rows: Vec<(i64, i64, String)> = sqlx::query_as(
+        "SELECT DISTINCT ON (assignment_set_id, student_id)
+                student_id, assignment_set_id, action
+         FROM public.conditional_release_assignment_set_actions
+         WHERE deleted_at IS NULL
+           AND student_id = ANY($1)
+           AND assignment_set_id = ANY($2)
+         ORDER BY assignment_set_id, student_id, updated_at DESC",
+    )
+    .bind(student_ids)
+    .bind(set_ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter(|(_, _, a)| a == "assign")
+        .map(|(sid, set_id, _)| (sid, set_id))
+        .collect())
+}
+
+pub async fn cr_student_assigned_to_assignment(
+    pool: &PgPool,
+    course_id: i64,
+    assignment_id: i64,
+    student_id: i64,
+) -> Result<bool, sqlx::Error> {
+    let has_sub: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM public.submissions s
+            INNER JOIN public.enrollments e
+              ON e.course_id = s.course_id AND e.user_id = s.user_id
+            WHERE s.course_id = $1 AND s.assignment_id = $2 AND s.user_id = $3
+              AND s.workflow_state <> 'deleted'
+              AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
+              AND e.workflow_state NOT IN ('rejected', 'deleted')
+         )",
+    )
+    .bind(course_id)
+    .bind(assignment_id)
+    .bind(student_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(has_sub)
+}
+
+// ============================================================================
+// Wave 11: Module reorder, mark_as_done/not_done/mark_item_read & planner sync
+// ============================================================================
+
+pub async fn update_module_position_and_prereqs_conn(
+    conn: &mut PgConnection,
+    module_id: i64,
+    position: i32,
+    prerequisites: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.context_modules
+         SET position = $2, prerequisites = $3, updated_at = $4
+         WHERE id = $1",
+    )
+    .bind(module_id)
+    .bind(position)
+    .bind(prerequisites)
+    .bind(now)
+    .execute(conn)
+    .await
+    .map(drop)
+}
+
+pub async fn update_progression_requirements_outdated(
+    pool: &PgPool,
+    prog_id: i64,
+    requirements_met: &str,
+    incomplete_requirements: &str,
+    now: NaiveDateTime,
+) -> Result<ProgressionRow, sqlx::Error> {
+    sqlx::query_as(
+        "UPDATE public.context_module_progressions
+         SET requirements_met = $2,
+             incomplete_requirements = $3,
+             current = FALSE,
+             updated_at = $4,
+             lock_version = lock_version + 1
+         WHERE id = $1
+         RETURNING id, context_module_id, user_id, requirements_met, workflow_state,
+                   created_at, updated_at, collapsed, current_position, completed_at,
+                   current, lock_version, evaluated_at, incomplete_requirements, root_account_id",
+    )
+    .bind(prog_id)
+    .bind(requirements_met)
+    .bind(incomplete_requirements)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn upsert_planner_override_completion(
+    pool: &PgPool,
+    user_id: i64,
+    plannable_id: i64,
+    plannable_type: &str,
+    complete: bool,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO public.planner_overrides
+           (user_id, plannable_id, plannable_type, workflow_state, marked_complete, dismissed, created_at, updated_at)
+         VALUES ($1, $2, $3, 'active', $4, $4, $5, $5)
+         ON CONFLICT (plannable_type, plannable_id, user_id)
+         DO UPDATE SET marked_complete = $4, dismissed = $4, updated_at = $5",
+    )
+    .bind(user_id)
+    .bind(plannable_id)
+    .bind(plannable_type)
+    .bind(complete)
+    .bind(now)
+    .execute(pool)
     .await
     .map(drop)
 }

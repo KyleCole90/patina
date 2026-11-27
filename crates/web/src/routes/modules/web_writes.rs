@@ -89,18 +89,7 @@ pub(crate) async fn create_module_action(
     if course_has_course_paces_setting(&course) {
         return Err(Fallback("context_modules#create with course_paces"));
     }
-    for key in [
-        "unlock_at",
-        "publish_final_grade",
-        "requirement_count",
-        "completion_requirements",
-        "prerequisites",
-    ] {
-        let value = call.params.value(&format!("context_module[{key}]"));
-        if value.is_some_and(|v| !is_default_module_param(key, v)) {
-            return Err(Fallback("context_modules#create complex params"));
-        }
-    }
+    let p = |k: &str| call.params.value(&format!("context_module[{k}]"));
     // Rails saves a blank name (no presence validation here); not modeled.
     let Some(name) = call
         .params
@@ -109,28 +98,91 @@ pub(crate) async fn create_module_action(
     else {
         return Err(Fallback("context_modules#create blank or missing name"));
     };
+    let unlock_at = match p("unlock_at") {
+        None => None,
+        Some(v) if is_default_module_param("unlock_at", v) => None,
+        Some(Param::Str(t)) => Some(
+            chrono::DateTime::parse_from_rfc3339(t)
+                .map_err(|_| Fallback("context_modules#create unlock_at value"))?
+                .naive_utc(),
+        ),
+        Some(_) => return Err(Fallback("context_modules#create unlock_at value")),
+    };
     let require_seq = call
         .params
         .has("context_module[require_sequential_progress]")
         .then(|| call.params.boolean("context_module[require_sequential_progress]"));
+    let completion_events: Option<String> = match p("publish_final_grade") {
+        None => None,
+        Some(v) => {
+            let on = match v {
+                Param::Bool(b) => *b,
+                Param::Null => false,
+                Param::Str(s) | Param::Num(s) => matches!(
+                    s.to_ascii_lowercase().as_str(),
+                    "yes" | "y" | "true" | "t" | "on" | "1"
+                ),
+                _ => return Err(Fallback("context_modules#create publish_final_grade shape")),
+            };
+            on.then(|| "publish_final_grade".to_string())
+        }
+    };
+    let requirement_count: Option<i32> = match p("requirement_count") {
+        None | Some(Param::Null) => None,
+        Some(Param::Str(s) | Param::Num(s)) if s.is_empty() => None,
+        Some(Param::Str(s) | Param::Num(s)) if s.bytes().all(|b| b.is_ascii_digit()) => {
+            Some(s.parse::<i32>().map_err(|_| Fallback("requirement_count range"))?)
+        }
+        Some(_) => return Err(Fallback("context_modules#create requirement_count value")),
+    };
 
     let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
     let max_pos = mdb::max_module_position(pool, course.id).await?;
-    let empty_prereqs = mdb::dump_prerequisites(&[]);
+    let my_pos = max_pos + 1;
+
+    let new_prereqs: Vec<mdb::Prerequisite> = match p("prerequisites") {
+        None | Some(Param::Null) => vec![],
+        Some(Param::Str(s)) => {
+            let modules = mdb::not_deleted_module_names_positions(pool, course.id).await?;
+            let names: HashMap<i64, Option<String>> =
+                modules.iter().map(|(id, n, _)| (*id, n.clone())).collect();
+            let positions: HashMap<i64, i32> =
+                modules.iter().map(|(id, _, pos)| (*id, pos.unwrap_or(0))).collect();
+            let mut res = vec![];
+            for piece in s.split(',') {
+                let Some(id) = module_ref_id(piece) else { continue };
+                let Some(n) = names.get(&id) else { continue };
+                let Some(n) = n else {
+                    return Err(Fallback("context_modules#create prerequisite without name"));
+                };
+                if positions.get(&id).copied().unwrap_or(0) < my_pos {
+                    res.push(mdb::Prerequisite {
+                        id,
+                        kind: "context_module".into(),
+                        name: Some(n.clone()),
+                    });
+                }
+            }
+            res
+        }
+        Some(_) => return Err(Fallback("context_modules#create prerequisites shape")),
+    };
+    let prereqs_yaml = mdb::dump_prerequisites(&new_prereqs);
+    // A newly created module has no tags yet, so confirm_valid_requirements yields [].
     let empty_reqs = mdb::dump_completion_requirements(&[]);
     let created = mdb::insert_context_module(
         pool,
         course.id,
         course.root_account_id,
         name,
-        max_pos + 1,
-        None,
+        my_pos,
+        unlock_at,
         require_seq,
-        Some(&empty_prereqs),
+        Some(&prereqs_yaml),
         Some(&empty_reqs),
-        None,
-        None,
+        completion_events.as_deref(),
+        requirement_count,
         now,
     )
     .await?;
@@ -142,6 +194,164 @@ pub(crate) async fn create_module_action(
     }
     let body = module_with_tags_and_perms(&call, &course, &created, me).await?;
     Ok(web_json(&call, body))
+}
+
+/// `POST /courses/:course_id/modules/reorder` (`ContextModulesController#reorder`).
+pub(crate) async fn reorder_modules_action(
+    call: Call,
+    raw_course: String,
+    lang: Option<String>,
+    accept: Option<String>,
+) -> Outcome {
+    require_web_user(&call)?;
+    let course = match find_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    check_english(&call, lang.as_deref(), Some(&course)).await?;
+    let is_json = wants_json(accept.as_deref());
+
+    let pool = call.ctx.app.db.default_pool();
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let scope = GroupScope {
+        users: me.into_iter().map(UserId).collect(),
+        courses: vec![CourseId(course.id)],
+        ..Default::default()
+    };
+    let mut perm = ModPerm::load(&call, scope, None, &[], &[]).await?;
+    let can_update = perm
+        .ask(|p| {
+            p.grants(
+                &p.facts.courses[&CourseId(course.id)],
+                me.map(UserId),
+                "manage_course_content_edit",
+            )
+        })
+        .await?;
+    if !can_update {
+        return web_unauthorized(&call, is_json);
+    }
+    if course_has_course_paces_setting(&course) {
+        return Err(Fallback("context_modules#reorder with course_paces"));
+    }
+    let Some(raw_order) = call.params.get("order") else {
+        return Err(Fallback("context_modules#reorder missing order"));
+    };
+    let order_ids: Vec<i64> = raw_order
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ruby_to_i)
+        .collect();
+
+    let now = call.ctx.clock.now_naive();
+    let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+    let existing = mdb::course_modules_not_deleted_conn(&mut tx, course.id).await?;
+    if existing.is_empty() {
+        tx.commit().await?;
+        return Ok(web_json(&call, Value::Array(vec![])));
+    }
+    let existing_by_id: HashMap<i64, &mdb::ContextModuleRow> =
+        existing.iter().map(|m| (m.id, m)).collect();
+
+    // `acts_as_list#update_order`: ordered IDs first, then any remaining non-deleted modules.
+    let mut ordered_ids: Vec<i64> = Vec::with_capacity(existing.len());
+    let mut seen: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    for id in order_ids {
+        if existing_by_id.contains_key(&id) && seen.insert(id) {
+            ordered_ids.push(id);
+        }
+    }
+    for m in &existing {
+        if seen.insert(m.id) {
+            ordered_ids.push(m.id);
+        }
+    }
+    let new_positions: HashMap<i64, i32> = ordered_ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| (*id, (i + 1) as i32))
+        .collect();
+
+    for m in &existing {
+        let pos = new_positions[&m.id];
+        let old_prereqs = mdb::parse_prerequisites(m.prerequisites.as_deref())
+            .map_err(|_| Fallback("context_modules#reorder prerequisites yaml"))?;
+        let filtered: Vec<mdb::Prerequisite> = old_prereqs
+            .into_iter()
+            .filter(|pre| {
+                pre.kind == "context_module"
+                    && new_positions.get(&pre.id).copied().unwrap_or(i32::MAX) < pos
+            })
+            .collect();
+        let prereqs_yaml = mdb::dump_prerequisites(&filtered);
+        mdb::update_module_position_and_prereqs_conn(&mut tx, m.id, pos, &prereqs_yaml, now)
+            .await?;
+    }
+    mdb::touch_course_conn(&mut tx, course.id, now).await?;
+    tx.commit().await?;
+
+    let updated = mdb::course_modules(pool, course.id, true).await?;
+    let mut out = Vec::with_capacity(updated.len());
+    for m in &updated {
+        out.push(module_with_tags_json(&call, &course, m).await?);
+    }
+    Ok(web_json(&call, Value::Array(out)))
+}
+
+async fn module_with_tags_json(
+    call: &Call,
+    _course: &mdb::CourseRow,
+    cm: &mdb::ContextModuleRow,
+) -> Result<Value, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let tags = mdb::module_all_tags_ordered(pool, cm.id).await?;
+    let tags_json: Result<Vec<Value>, Fallback> = tags
+        .iter()
+        .map(|t| {
+            let mut m = serde_json::Map::new();
+            m.insert("id".into(), Value::from(t.id));
+            m.insert("context_id".into(), Value::from(t.context_id));
+            m.insert("context_type".into(), Value::String(t.context_type.clone()));
+            m.insert(
+                "content_id".into(),
+                t.content_id.map_or(Value::Null, Value::from),
+            );
+            m.insert(
+                "content_type".into(),
+                t.content_type
+                    .as_deref()
+                    .map_or(Value::Null, |s| Value::String(s.to_string())),
+            );
+            m.insert(
+                "title".into(),
+                t.title
+                    .as_deref()
+                    .map_or(Value::Null, |s| Value::String(s.to_string())),
+            );
+            m.insert(
+                "position".into(),
+                t.position.map_or(Value::Null, Value::from),
+            );
+            m.insert("indent".into(), t.indent.map_or(Value::Null, Value::from));
+            m.insert("workflow_state".into(), Value::String(t.workflow_state.clone()));
+            m.insert(
+                "context_module_id".into(),
+                t.context_module_id.map_or(Value::Null, Value::from),
+            );
+            m.insert("url".into(), t.url.as_deref().map_or(Value::Null, |s| Value::String(s.to_string())));
+            m.insert("new_tab".into(), t.new_tab.map_or(Value::Null, Value::Bool));
+            Ok(Value::Object(m))
+        })
+        .collect();
+    let mut body = super::web_actions::context_module_as_json(cm)?;
+    if let Some(obj) = body
+        .get_mut("context_module")
+        .and_then(|v| v.as_object_mut())
+    {
+        obj.insert("content_tags".into(), Value::Array(tags_json?));
+    }
+    Ok(body)
 }
 
 /// `POST /courses/:course_id/modules/:module_id/reorder` (`ContextModulesController#reorder_items`).
