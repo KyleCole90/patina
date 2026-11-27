@@ -40,6 +40,9 @@ pub struct AssignmentNeed {
     pub include_avatars_for_users: Vec<i64>,
 }
 
+/// The `Unported` reason `assignment_lock_info` gives until `module_tag_locks` is filled.
+pub const GATED_MODULE_LOCK: &str = "locked_for module prerequisites or sequential progress";
+
 /// Preloaded rows for assignment, submission, assignment_group, locked_for, and avatar serializers.
 #[derive(Default)]
 pub struct AssignmentRows {
@@ -71,6 +74,9 @@ pub struct AssignmentRows {
     /// `(content_type, content_id)` -> module tags in `id` order.
     pub module_tags: HashMap<(String, i64), Vec<adb::ContextModuleTag>>,
     pub context_modules: HashMap<i64, adb::ContextModule>,
+    /// Module tag id -> locked, for tags gated by prerequisites or sequential progress
+    /// (computed by the caller from progressions); `None` keeps that case unported.
+    pub module_tag_locks: Option<HashMap<i64, bool>>,
     pub score_statistics: HashMap<i64, adb::ScoreStatistic>,
     pub post_policies: Vec<adb::PostPolicy>,
     pub groups: HashMap<i64, adb::GroupRow>,
@@ -272,6 +278,22 @@ fn uniq(ids: impl IntoIterator<Item = i64>) -> Vec<i64> {
 }
 
 impl AssignmentRows {
+    /// The module tags `locked_by_module_item?` checks for `a` (its quiz or topic for those types).
+    pub fn modulable_tags(&self, a: &adb::Assignment) -> Option<&[adb::ContextModuleTag]> {
+        let (ct, cid) = match a.submission_types.as_deref() {
+            Some("online_quiz") => ("Quizzes::Quiz", self.quizzes.get(&a.id)?.id),
+            Some("discussion_topic") => ("DiscussionTopic", self.discussion_topics.get(&a.id)?.id),
+            _ => ("Assignment", a.id),
+        };
+        Some(
+            self
+                .module_tags
+                .get(&(ct.to_string(), cid))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+        )
+    }
+
     /// Loads every table needed for the request in fixed batch queries.
     pub async fn load(
         pool: &canvas_db::PgPool,
@@ -1946,18 +1968,7 @@ impl AssignmentView<'_> {
     }
 
     fn modulable_tags(&self, a: &adb::Assignment) -> Option<&[adb::ContextModuleTag]> {
-        let (ct, cid) = match a.submission_types.as_deref() {
-            Some("online_quiz") => ("Quizzes::Quiz", self.rows.quizzes.get(&a.id)?.id),
-            Some("discussion_topic") => ("DiscussionTopic", self.rows.discussion_topics.get(&a.id)?.id),
-            _ => ("Assignment", a.id),
-        };
-        Some(
-            self.rows
-                .module_tags
-                .get(&(ct.to_string(), cid))
-                .map(Vec::as_slice)
-                .unwrap_or(&[]),
-        )
+        self.rows.modulable_tags(a)
     }
 
     fn assignment_module_ids(&self, a: &adb::Assignment) -> Vec<i64> {
@@ -2285,50 +2296,49 @@ impl AssignmentView<'_> {
         }
         if a.could_be_locked {
             if let Some(tags) = self.modulable_tags(a) {
+                // `locked_by_module_item?`: locked only when every tag is locked; the lock
+                // names the first tag's module.
+                let mut all_locked = !tags.is_empty();
                 for tag in tags {
-                    if let Some(cm) = self.rows.context_modules.get(&tag.context_module_id) {
-                        if cm.workflow_state == "unpublished" {
-                            return Ok(Some(LockInfo {
-                                asset_string,
-                                unlock_at: None,
-                                lock_at: None,
-                                can_view: None,
-                                context_module: Some(ContextModuleLock {
-                                    id: cm.id,
-                                    name: cm.name.clone(),
-                                    context_type: cm.context_type.clone(),
-                                    context_id: cm.context_id,
-                                    workflow_state: cm.workflow_state.clone(),
-                                    unlock_at: cm.unlock_at,
-                                }),
-                                manually_locked: None,
-                                missing_permission: None,
-                            }));
+                    let Some(cm) = self.rows.context_modules.get(&tag.context_module_id) else {
+                        all_locked = false;
+                        break;
+                    };
+                    let locked = if cm.workflow_state == "unpublished" || cm.unlock_at.is_some_and(|u| u > now) {
+                        true
+                    } else if cm.prerequisites.as_deref().is_some_and(|p| !p.trim().is_empty() && p.trim() != "--- []")
+                        || cm.require_sequential_progress == Some(true)
+                    {
+                        match self.rows.module_tag_locks.as_ref().and_then(|m| m.get(&tag.id)) {
+                            Some(&l) => l,
+                            None => return Err(Unported(GATED_MODULE_LOCK)),
                         }
-                        if cm.unlock_at.is_some_and(|u| u > now) {
-                            return Ok(Some(LockInfo {
-                                asset_string,
-                                unlock_at: None,
-                                lock_at: None,
-                                can_view: None,
-                                context_module: Some(ContextModuleLock {
-                                    id: cm.id,
-                                    name: cm.name.clone(),
-                                    context_type: cm.context_type.clone(),
-                                    context_id: cm.context_id,
-                                    workflow_state: cm.workflow_state.clone(),
-                                    unlock_at: cm.unlock_at,
-                                }),
-                                manually_locked: None,
-                                missing_permission: None,
-                            }));
-                        }
-                        if cm.prerequisites.as_deref().is_some_and(|p| !p.trim().is_empty() && p.trim() != "--- []")
-                            || cm.require_sequential_progress == Some(true)
-                        {
-                            return Err(Unported("locked_for module prerequisites or sequential progress"));
-                        }
+                    } else {
+                        false
+                    };
+                    if !locked {
+                        all_locked = false;
+                        break;
                     }
+                }
+                if all_locked {
+                    let cm = &self.rows.context_modules[&tags[0].context_module_id];
+                    return Ok(Some(LockInfo {
+                        asset_string,
+                        unlock_at: None,
+                        lock_at: None,
+                        can_view: None,
+                        context_module: Some(ContextModuleLock {
+                            id: cm.id,
+                            name: cm.name.clone(),
+                            context_type: cm.context_type.clone(),
+                            context_id: cm.context_id,
+                            workflow_state: cm.workflow_state.clone(),
+                            unlock_at: cm.unlock_at,
+                        }),
+                        manually_locked: None,
+                        missing_permission: None,
+                    }));
                 }
             }
         }
