@@ -1735,6 +1735,7 @@ fn serialize_discussion_entry(
                 .get(&entry.id)
                 .map(|vs| {
                     vs.iter()
+                        .rev()
                         .map(|v| {
                             let mut vm = Map::new();
                             vm.insert("_id".into(), Value::String(v.id.to_string()));

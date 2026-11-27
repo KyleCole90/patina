@@ -329,3 +329,280 @@ pub async fn insert_gql_discussion_topic(
     tx.commit().await?;
     Ok(id)
 }
+
+// ============================================================================
+// Wave 11: GetEducatorCourses & Update/Delete/RestoreDiscussionEntry helpers
+// ============================================================================
+
+#[derive(Clone, Debug, sqlx::FromRow)]
+pub struct EducatorCourseRow {
+    pub id: i64,
+    pub name: String,
+    pub course_code: Option<String>,
+    pub sis_source_id: Option<String>,
+    pub term_name: Option<String>,
+}
+
+/// Courses matching `User#cached_currentish_enrollments` (`current_and_invited`),
+/// deduplicated by `course_id`.
+pub async fn currentish_courses_for_user(
+    pool: &PgPool,
+    user_id: i64,
+) -> Result<Vec<EducatorCourseRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT DISTINCT ON (c.id)
+                c.id,
+                COALESCE(c.name, '') AS name,
+                c.course_code,
+                c.sis_source_id,
+                et.name AS term_name
+         FROM public.enrollments e
+         INNER JOIN public.courses c ON c.id = e.course_id
+         LEFT JOIN public.enrollment_terms et ON et.id = c.enrollment_term_id
+         WHERE e.user_id = $1
+           AND e.workflow_state IN ('active', 'invited')
+           AND (
+             (e.workflow_state = 'active' AND (
+                 c.workflow_state = 'available'
+                 OR (c.workflow_state IN ('created', 'claimed')
+                     AND e.type IN ('TeacherEnrollment', 'TaEnrollment', 'DesignerEnrollment', 'StudentViewEnrollment'))
+             ))
+             OR
+             (e.workflow_state = 'invited' AND (
+                 c.workflow_state = 'available'
+                 OR (c.workflow_state <> 'deleted'
+                     AND e.type IN ('TeacherEnrollment', 'TaEnrollment', 'DesignerEnrollment', 'StudentViewEnrollment'))
+             ))
+           )
+         ORDER BY c.id ASC",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn count_pinned_entries_in_topic(
+    pool: &PgPool,
+    topic_id: i64,
+) -> Result<i64, sqlx::Error> {
+    let n: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM public.discussion_entries \
+         WHERE discussion_topic_id = $1 AND pin_type IS NOT NULL",
+    )
+    .bind(topic_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(n)
+}
+
+pub struct UpdateEntryInput<'a> {
+    pub entry_id: i64,
+    pub topic_id: i64,
+    pub root_topic_id: Option<i64>,
+    pub root_account_id: i64,
+    pub editor_id: i64,
+    pub old_message: Option<&'a str>,
+    pub old_updated_at: NaiveDateTime,
+    pub new_message: Option<&'a str>,
+    pub message_changed: bool,
+    pub new_attachment_id: Option<i64>,
+    pub new_quoted_entry_id: Option<i64>,
+    pub new_pin_type: Option<&'a str>,
+    pub new_pinned_by_id: Option<i64>,
+    pub touch_topic: bool,
+    pub now: NaiveDateTime,
+}
+
+pub async fn update_discussion_entry(
+    pool: &PgPool,
+    inp: &UpdateEntryInput<'_>,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "UPDATE public.discussion_entries
+         SET message = $2,
+             edited_at = CASE WHEN $3 THEN $9 ELSE edited_at END,
+             attachment_id = $4,
+             quoted_entry_id = $5,
+             pin_type = $6,
+             pinned_by_id = $7,
+             editor_id = $8,
+             updated_at = $9
+         WHERE id = $1",
+    )
+    .bind(inp.entry_id)
+    .bind(inp.new_message)
+    .bind(inp.message_changed)
+    .bind(inp.new_attachment_id)
+    .bind(inp.new_quoted_entry_id)
+    .bind(inp.new_pin_type)
+    .bind(inp.new_pinned_by_id)
+    .bind(inp.editor_id)
+    .bind(inp.now)
+    .execute(&mut *tx)
+    .await?;
+
+    if inp.message_changed {
+        let max_ver: Option<i64> = sqlx::query_scalar(
+            "SELECT MAX(version) FROM public.discussion_entry_versions WHERE discussion_entry_id = $1",
+        )
+        .bind(inp.entry_id)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        let mut next_ver: i64 = max_ver.unwrap_or(0);
+        if max_ver.is_none() {
+            if let Some(old_m) = inp.old_message {
+                next_ver = 1;
+                sqlx::query(
+                    "INSERT INTO public.discussion_entry_versions
+                        (discussion_entry_id, user_id, root_account_id, version, message, created_at, updated_at)
+                     VALUES ($1, $2, $3, 1, $4, $5, $5)",
+                )
+                .bind(inp.entry_id)
+                .bind(inp.editor_id)
+                .bind(inp.root_account_id)
+                .bind(old_m)
+                .bind(inp.old_updated_at)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+        next_ver += 1;
+        sqlx::query(
+            "INSERT INTO public.discussion_entry_versions
+                (discussion_entry_id, user_id, root_account_id, version, message, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $6)",
+        )
+        .bind(inp.entry_id)
+        .bind(inp.editor_id)
+        .bind(inp.root_account_id)
+        .bind(next_ver)
+        .bind(inp.new_message)
+        .bind(inp.now)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    if inp.touch_topic {
+        sqlx::query("UPDATE public.discussion_topics SET updated_at = $2 WHERE id = $1")
+            .bind(inp.topic_id)
+            .bind(inp.now)
+            .execute(&mut *tx)
+            .await?;
+        if let Some(rtid) = inp.root_topic_id {
+            sqlx::query("UPDATE public.discussion_topics SET updated_at = $2 WHERE id = $1")
+                .bind(rtid)
+                .bind(inp.now)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+
+    tx.commit().await?;
+    Ok(())
+}
+
+pub async fn soft_delete_discussion_entry(
+    pool: &PgPool,
+    entry_id: i64,
+    topic_id: i64,
+    root_topic_id: Option<i64>,
+    editor_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "UPDATE public.discussion_entries
+         SET workflow_state = 'deleted', deleted_at = $2, editor_id = $3, updated_at = $2
+         WHERE id = $1",
+    )
+    .bind(entry_id)
+    .bind(now)
+    .bind(editor_id)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        "UPDATE public.discussion_topic_participants dtp
+         SET unread_entry_count = unread_entry_count - 1
+         WHERE dtp.discussion_topic_id = $1
+           AND NOT EXISTS (
+               SELECT 1 FROM public.discussion_entry_participants dep
+               WHERE dep.discussion_entry_id = $2
+                 AND dep.user_id = dtp.user_id
+                 AND dep.workflow_state = 'read'
+           )",
+    )
+    .bind(topic_id)
+    .bind(entry_id)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query("UPDATE public.discussion_topics SET updated_at = $2 WHERE id = $1")
+        .bind(topic_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    if let Some(rtid) = root_topic_id {
+        sqlx::query("UPDATE public.discussion_topics SET updated_at = $2 WHERE id = $1")
+            .bind(rtid)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+    }
+
+    tx.commit().await?;
+    Ok(())
+}
+
+pub async fn restore_deleted_discussion_entry(
+    pool: &PgPool,
+    entry_id: i64,
+    topic_id: i64,
+    root_topic_id: Option<i64>,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "UPDATE public.discussion_entries
+         SET workflow_state = 'active', deleted_at = NULL, updated_at = $2
+         WHERE id = $1",
+    )
+    .bind(entry_id)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        "UPDATE public.discussion_topic_participants dtp
+         SET unread_entry_count = unread_entry_count + 1
+         WHERE dtp.discussion_topic_id = $1
+           AND NOT EXISTS (
+               SELECT 1 FROM public.discussion_entry_participants dep
+               WHERE dep.discussion_entry_id = $2
+                 AND dep.user_id = dtp.user_id
+                 AND dep.workflow_state = 'read'
+           )",
+    )
+    .bind(topic_id)
+    .bind(entry_id)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query("UPDATE public.discussion_topics SET updated_at = $2 WHERE id = $1")
+        .bind(topic_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    if let Some(rtid) = root_topic_id {
+        sqlx::query("UPDATE public.discussion_topics SET updated_at = $2 WHERE id = $1")
+            .bind(rtid)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+    }
+
+    tx.commit().await?;
+    Ok(())
+}

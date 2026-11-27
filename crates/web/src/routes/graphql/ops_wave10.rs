@@ -6,13 +6,15 @@ use std::sync::OnceLock;
 
 use canvas_core::yaml::{self, Value as YVal};
 use canvas_db::dashboard_rows as ddb;
+use canvas_db::discussions_store as dstore;
 use canvas_db::graphql_discussions as gdisc;
 use canvas_db::graphql_wave7 as gw7;
 use canvas_db::graphql_wave10 as gw10;
 use canvas_flags::Target;
 use canvas_policy::Policy;
 use canvas_policy::coursework_facts::{
-    self, CourseworkScope, DiscussionTopic as PolicyTopic, TopicContext,
+    self, CourseworkScope, DiscussionEntry as PolicyEntry, DiscussionTopic as PolicyTopic,
+    TopicContext,
 };
 use canvas_policy::enrollment_facts::{GroupScope, load_groups};
 use canvas_policy::ids::{AccountId, CourseId, UserId};
@@ -24,6 +26,7 @@ use crate::policy_flags::PolicyFlags;
 
 use super::doc::doc_hash;
 use super::helpers::{data_response, encode_relay_id, opt_iso8601_utc};
+use super::ops_discussions::{resolve_topic_context, view_entries};
 use super::ops_wave7::{build_topic_stream_item_yaml, parse_id_var, safe_entry_html};
 use super::{GqlRequest, Outcome, flag_env};
 
@@ -270,20 +273,303 @@ mutation CreateDiscussionTopic($input: CreateDiscussionTopicInput!) {
 }
 "#;
 
+const DOC_GET_EDUCATOR_COURSES_PLAIN: &str = r#"
+  query GetEducatorCourses {
+    allCourses {
+      _id
+      name
+      courseCode
+      sisId
+      term {
+        name
+      }
+    }
+  }
+"#;
+
+const DOC_GET_EDUCATOR_COURSES_APOLLO: &str = r#"
+  query GetEducatorCourses {
+    allCourses {
+      _id
+      name
+      courseCode
+      sisId
+      term {
+        name
+        __typename
+      }
+      __typename
+    }
+  }
+"#;
+
+const ENTRY_FRAGMENTS_PLAIN: &str = r#"
+fragment DiscussionEntry on DiscussionEntry {
+  id
+  _id
+  createdAt
+  updatedAt
+  editedAt
+  deleted
+  message
+  ratingCount
+  ratingSum
+  subentriesCount
+  pinType
+  pinnedBy { shortName }
+  editor { ...DiscussionPostUser }
+  author { ...DiscussionPostUser }
+  attachment { ...DiscussionPostAttachment }
+  entryParticipant { rating read forcedReadState reportType }
+  rootEntryParticipantCounts { unreadCount repliesCount }
+  lastReply { createdAt }
+  permissions { ...DiscussionEntryPermissions }
+  rootEntryId
+  parentId
+  quotedEntry {
+    _id createdAt message
+    author { shortName id }
+    anonymousAuthor { shortName id }
+    editor { shortName id }
+    deleted
+  }
+  discussionEntryVersions { ...DiscussionEntryVersion }
+  reportTypeCounts { inappropriateCount offensiveCount otherCount total }
+  depth
+}
+fragment DiscussionPostUser on User { id _id avatarUrl displayName: shortName htmlUrl courseRoles pronouns }
+fragment DiscussionPostAttachment on File { id _id displayName url }
+fragment DiscussionEntryPermissions on DiscussionEntryPermissions { attach create delete rate read reply update viewRating }
+fragment DiscussionEntryVersion on DiscussionEntryVersion { _id id version message updatedAt createdAt }
+fragment Error on ValidationError { attribute message }
+fragment AnonymousUser on AnonymousUser { id avatarUrl shortName }
+"#;
+
+const ENTRY_FRAGMENTS_APOLLO: &str = r#"
+fragment DiscussionEntry on DiscussionEntry {
+  id
+  _id
+  createdAt
+  updatedAt
+  editedAt
+  deleted
+  message
+  ratingCount
+  ratingSum
+  subentriesCount
+  pinType
+  pinnedBy { shortName __typename }
+  editor { ...DiscussionPostUser __typename }
+  author { ...DiscussionPostUser __typename }
+  attachment { ...DiscussionPostAttachment __typename }
+  entryParticipant { rating read forcedReadState reportType __typename }
+  rootEntryParticipantCounts { unreadCount repliesCount __typename }
+  lastReply { createdAt __typename }
+  permissions { ...DiscussionEntryPermissions __typename }
+  rootEntryId
+  parentId
+  quotedEntry {
+    _id createdAt message
+    author { shortName id __typename }
+    anonymousAuthor { shortName id __typename }
+    editor { shortName id __typename }
+    deleted
+    __typename
+  }
+  discussionEntryVersions { ...DiscussionEntryVersion __typename }
+  reportTypeCounts { inappropriateCount offensiveCount otherCount total __typename }
+  depth
+  __typename
+}
+fragment DiscussionPostUser on User { id _id avatarUrl displayName: shortName htmlUrl courseRoles pronouns __typename }
+fragment DiscussionPostAttachment on File { id _id displayName url __typename }
+fragment DiscussionEntryPermissions on DiscussionEntryPermissions { attach create delete rate read reply update viewRating __typename }
+fragment DiscussionEntryVersion on DiscussionEntryVersion { _id id version message updatedAt createdAt __typename }
+fragment Error on ValidationError { attribute message __typename }
+fragment AnonymousUser on AnonymousUser { id avatarUrl shortName __typename }
+"#;
+
+const DOC_UPDATE_ENTRY_HEAD_PLAIN: &str = r#"
+mutation UpdateDiscussionEntry($discussionEntryId: ID!, $message: String, $fileId: ID, $removeAttachment: Boolean, $quotedEntryId: ID, $pinType: DiscussionEntryPinningType) {
+  updateDiscussionEntry(input: {discussionEntryId: $discussionEntryId, message: $message, fileId: $fileId, removeAttachment: $removeAttachment, quotedEntryId: $quotedEntryId, pinType: $pinType}) {
+    discussionEntry { ...DiscussionEntry anonymousAuthor { ...AnonymousUser } }
+    errors { ...Error }
+  }
+}
+"#;
+
+const DOC_UPDATE_ENTRY_HEAD_APOLLO: &str = r#"
+mutation UpdateDiscussionEntry($discussionEntryId: ID!, $message: String, $fileId: ID, $removeAttachment: Boolean, $quotedEntryId: ID, $pinType: DiscussionEntryPinningType) {
+  updateDiscussionEntry(input: {discussionEntryId: $discussionEntryId, message: $message, fileId: $fileId, removeAttachment: $removeAttachment, quotedEntryId: $quotedEntryId, pinType: $pinType}) {
+    discussionEntry { ...DiscussionEntry anonymousAuthor { ...AnonymousUser __typename } __typename }
+    errors { ...Error __typename }
+    __typename
+  }
+}
+"#;
+
+const DOC_DELETE_ENTRY_HEAD_PLAIN: &str = r#"
+mutation DeleteDiscussionEntry($id: ID!) {
+  deleteDiscussionEntry(input: {id: $id}) {
+    discussionEntry { ...DiscussionEntry anonymousAuthor { ...AnonymousUser } }
+    errors { ...Error }
+  }
+}
+"#;
+
+const DOC_DELETE_ENTRY_HEAD_APOLLO: &str = r#"
+mutation DeleteDiscussionEntry($id: ID!) {
+  deleteDiscussionEntry(input: {id: $id}) {
+    discussionEntry { ...DiscussionEntry anonymousAuthor { ...AnonymousUser __typename } __typename }
+    errors { ...Error __typename }
+    __typename
+  }
+}
+"#;
+
+const RESTORE_ENTRY_FRAGMENTS_PLAIN: &str = r#"
+fragment DiscussionEntry on DiscussionEntry {
+  id
+  _id
+  createdAt
+  updatedAt
+  editedAt
+  deleted
+  message
+  ratingCount
+  ratingSum
+  subentriesCount
+  pinType
+  pinnedBy { shortName }
+  editor { ...DiscussionPostUser }
+  author { ...DiscussionPostUser }
+  attachment { ...DiscussionPostAttachment }
+  entryParticipant { rating read forcedReadState reportType }
+  rootEntryParticipantCounts { unreadCount repliesCount }
+  lastReply { createdAt }
+  permissions { ...DiscussionEntryPermissions }
+  rootEntryId
+  parentId
+  quotedEntry {
+    _id createdAt message
+    author { shortName id }
+    anonymousAuthor { shortName id }
+    editor { shortName id }
+    deleted
+  }
+  discussionEntryVersions { ...DiscussionEntryVersion }
+  reportTypeCounts { inappropriateCount offensiveCount otherCount total }
+  depth
+}
+fragment DiscussionPostUser on User { id _id avatarUrl displayName: shortName htmlUrl courseRoles pronouns }
+fragment DiscussionPostAttachment on File { id _id displayName url }
+fragment DiscussionEntryPermissions on DiscussionEntryPermissions { attach create delete rate read reply update viewRating }
+fragment DiscussionEntryVersion on DiscussionEntryVersion { _id id version message updatedAt createdAt }
+fragment AnonymousUser on AnonymousUser { id avatarUrl shortName }
+fragment Error on ValidationError { attribute message }
+"#;
+
+const RESTORE_ENTRY_FRAGMENTS_APOLLO: &str = r#"
+fragment DiscussionEntry on DiscussionEntry {
+  id
+  _id
+  createdAt
+  updatedAt
+  editedAt
+  deleted
+  message
+  ratingCount
+  ratingSum
+  subentriesCount
+  pinType
+  pinnedBy { shortName __typename }
+  editor { ...DiscussionPostUser __typename }
+  author { ...DiscussionPostUser __typename }
+  attachment { ...DiscussionPostAttachment __typename }
+  entryParticipant { rating read forcedReadState reportType __typename }
+  rootEntryParticipantCounts { unreadCount repliesCount __typename }
+  lastReply { createdAt __typename }
+  permissions { ...DiscussionEntryPermissions __typename }
+  rootEntryId
+  parentId
+  quotedEntry {
+    _id createdAt message
+    author { shortName id __typename }
+    anonymousAuthor { shortName id __typename }
+    editor { shortName id __typename }
+    deleted
+    __typename
+  }
+  discussionEntryVersions { ...DiscussionEntryVersion __typename }
+  reportTypeCounts { inappropriateCount offensiveCount otherCount total __typename }
+  depth
+  __typename
+}
+fragment DiscussionPostUser on User { id _id avatarUrl displayName: shortName htmlUrl courseRoles pronouns __typename }
+fragment DiscussionPostAttachment on File { id _id displayName url __typename }
+fragment DiscussionEntryPermissions on DiscussionEntryPermissions { attach create delete rate read reply update viewRating __typename }
+fragment DiscussionEntryVersion on DiscussionEntryVersion { _id id version message updatedAt createdAt __typename }
+fragment AnonymousUser on AnonymousUser { id avatarUrl shortName __typename }
+fragment Error on ValidationError { attribute message __typename }
+"#;
+
+const DOC_RESTORE_ENTRY_HEAD_PLAIN: &str = r#"
+mutation RestoreDeletedDiscussionEntry($discussionEntryId: ID!) {
+  restoreDeletedDiscussionEntry(input: {discussionEntryId: $discussionEntryId}) {
+    discussionEntry { ...DiscussionEntry anonymousAuthor { ...AnonymousUser } }
+    errors { ...Error }
+  }
+}
+"#;
+
+const DOC_RESTORE_ENTRY_HEAD_APOLLO: &str = r#"
+mutation RestoreDeletedDiscussionEntry($discussionEntryId: ID!) {
+  restoreDeletedDiscussionEntry(input: {discussionEntryId: $discussionEntryId}) {
+    discussionEntry { ...DiscussionEntry anonymousAuthor { ...AnonymousUser __typename } __typename }
+    errors { ...Error __typename }
+    __typename
+  }
+}
+"#;
+
 struct Hashes {
     create_topic_plain: String,
     create_topic_apollo: String,
     create_topic_widget_plain: String,
     create_topic_widget_apollo: String,
+    educator_courses_plain: String,
+    educator_courses_apollo: String,
+    update_entry_plain: String,
+    update_entry_apollo: String,
+    delete_entry_plain: String,
+    delete_entry_apollo: String,
+    restore_entry_plain: String,
+    restore_entry_apollo: String,
 }
 
 fn hashes() -> &'static Hashes {
     static H: OnceLock<Hashes> = OnceLock::new();
-    H.get_or_init(|| Hashes {
-        create_topic_plain: doc_hash(DOC_CREATE_TOPIC_PLAIN),
-        create_topic_apollo: doc_hash(DOC_CREATE_TOPIC_APOLLO),
-        create_topic_widget_plain: doc_hash(DOC_CREATE_TOPIC_WIDGET_PLAIN),
-        create_topic_widget_apollo: doc_hash(DOC_CREATE_TOPIC_WIDGET_APOLLO),
+    H.get_or_init(|| {
+        let ep = ENTRY_FRAGMENTS_PLAIN;
+        let ea = ENTRY_FRAGMENTS_APOLLO;
+        Hashes {
+            create_topic_plain: doc_hash(DOC_CREATE_TOPIC_PLAIN),
+            create_topic_apollo: doc_hash(DOC_CREATE_TOPIC_APOLLO),
+            create_topic_widget_plain: doc_hash(DOC_CREATE_TOPIC_WIDGET_PLAIN),
+            create_topic_widget_apollo: doc_hash(DOC_CREATE_TOPIC_WIDGET_APOLLO),
+            educator_courses_plain: doc_hash(DOC_GET_EDUCATOR_COURSES_PLAIN),
+            educator_courses_apollo: doc_hash(DOC_GET_EDUCATOR_COURSES_APOLLO),
+            update_entry_plain: doc_hash(&format!("{DOC_UPDATE_ENTRY_HEAD_PLAIN}\n{ep}")),
+            update_entry_apollo: doc_hash(&format!("{DOC_UPDATE_ENTRY_HEAD_APOLLO}\n{ea}")),
+            delete_entry_plain: doc_hash(&format!("{DOC_DELETE_ENTRY_HEAD_PLAIN}\n{ep}")),
+            delete_entry_apollo: doc_hash(&format!("{DOC_DELETE_ENTRY_HEAD_APOLLO}\n{ea}")),
+            restore_entry_plain: doc_hash(&format!(
+                "{DOC_RESTORE_ENTRY_HEAD_PLAIN}\n{RESTORE_ENTRY_FRAGMENTS_PLAIN}"
+            )),
+            restore_entry_apollo: doc_hash(&format!(
+                "{DOC_RESTORE_ENTRY_HEAD_APOLLO}\n{RESTORE_ENTRY_FRAGMENTS_APOLLO}"
+            )),
+        }
     })
 }
 
@@ -300,6 +586,42 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
                 Some(create_discussion_topic(req, false, true).await)
             } else if dh == h.create_topic_widget_apollo {
                 Some(create_discussion_topic(req, true, true).await)
+            } else {
+                None
+            }
+        }
+        "GetEducatorCourses" => {
+            if dh == h.educator_courses_plain {
+                Some(get_educator_courses(req, false).await)
+            } else if dh == h.educator_courses_apollo {
+                Some(get_educator_courses(req, true).await)
+            } else {
+                None
+            }
+        }
+        "UpdateDiscussionEntry" => {
+            if dh == h.update_entry_plain {
+                Some(update_discussion_entry_op(req, false).await)
+            } else if dh == h.update_entry_apollo {
+                Some(update_discussion_entry_op(req, true).await)
+            } else {
+                None
+            }
+        }
+        "DeleteDiscussionEntry" => {
+            if dh == h.delete_entry_plain {
+                Some(delete_discussion_entry_op(req, false).await)
+            } else if dh == h.delete_entry_apollo {
+                Some(delete_discussion_entry_op(req, true).await)
+            } else {
+                None
+            }
+        }
+        "RestoreDeletedDiscussionEntry" => {
+            if dh == h.restore_entry_plain {
+                Some(restore_deleted_discussion_entry_op(req, false).await)
+            } else if dh == h.restore_entry_apollo {
+                Some(restore_deleted_discussion_entry_op(req, true).await)
             } else {
                 None
             }
@@ -1252,5 +1574,763 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
     typename(&mut payload, apollo, "CreateDiscussionTopicPayload");
     let mut data = Map::new();
     data.insert("createDiscussionTopic".into(), Value::Object(payload));
+    Ok(req.call.json(data_response(data)))
+}
+
+// ============================================================================
+// Wave 11: GetEducatorCourses
+// ============================================================================
+
+async fn get_educator_courses(req: &GqlRequest, apollo: bool) -> Outcome {
+    let pool = req.call.ctx.app.db.default_pool();
+    let mut courses = gw10::currentish_courses_for_user(pool, req.user_id)
+        .await
+        .map_err(db_err)?;
+
+    // Check course_nicknames preference for sorting parity with `course.nickname_for(current_user)`.
+    let mut nicknames: std::collections::HashMap<i64, String> = std::collections::HashMap::new();
+    if let Some(pref_row) = ddb::get_pref_value(pool, req.user_id, "course_nicknames", None)
+        .await
+        .map_err(db_err)?
+    {
+        if let Some(raw) = pref_row.value.as_deref().filter(|s| !s.trim().is_empty()) {
+            if let Ok(YVal::Hash(pairs)) = yaml::decode(raw) {
+                for (k, v) in pairs {
+                    let cid = match k {
+                        YVal::Int(i) => Some(i),
+                        YVal::Str(s) | YVal::Symbol(s) => s.parse::<i64>().ok(),
+                        _ => None,
+                    };
+                    if let (Some(id), YVal::Str(nick)) = (cid, v) {
+                        if !nick.is_empty() {
+                            nicknames.insert(id, nick);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if courses.len() > 1 {
+        let any_non_ascii = courses.iter().any(|c| {
+            let label = nicknames.get(&c.id).map(String::as_str).unwrap_or(&c.name);
+            !label.is_ascii()
+        });
+        if any_non_ascii {
+            return Err(Fallback("graphql: GetEducatorCourses non-ascii collation"));
+        }
+        courses.sort_by(|a, b| {
+            let la = nicknames.get(&a.id).map(String::as_str).unwrap_or(&a.name);
+            let lb = nicknames.get(&b.id).map(String::as_str).unwrap_or(&b.name);
+            la.to_ascii_lowercase()
+                .cmp(&lb.to_ascii_lowercase())
+                .then_with(|| la.cmp(lb))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+    }
+
+    let cids_with_sis: Vec<CourseId> = courses
+        .iter()
+        .filter(|c| c.sis_source_id.is_some())
+        .map(|c| CourseId(c.id))
+        .collect();
+    let mut sis_allowed = std::collections::HashSet::new();
+    if !cids_with_sis.is_empty() {
+        let scope = GroupScope {
+            users: vec![UserId(req.user_id)],
+            courses: cids_with_sis.clone(),
+            ..Default::default()
+        };
+        let facts = load_groups(pool, &scope)
+            .await
+            .map_err(|_| Fallback("graphql: policy load error"))?;
+        let env = flag_env(&req.call).await?;
+        let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
+        let now = req.call.ctx.clock.now_naive();
+        let allowed: Vec<i64> = flags
+            .settle(&env, |f| {
+                let p = Policy::new(&facts, f, now);
+                let u = Some(UserId(req.user_id));
+                cids_with_sis
+                    .iter()
+                    .filter(|cid| {
+                        facts.courses.get(cid).is_some_and(|c| {
+                            p.grants(c, u, "read_sis") || p.grants(c, u, "manage_sis")
+                        })
+                    })
+                    .map(|cid| cid.0)
+                    .collect()
+            })
+            .await
+            .map_err(|_| Fallback("graphql: policy eval error"))?;
+        sis_allowed.extend(allowed);
+    }
+
+    let mut nodes = Vec::with_capacity(courses.len());
+    for c in courses {
+        let term_val = match c.term_name {
+            Some(tn) => {
+                let mut tm = Map::new();
+                tm.insert("name".into(), Value::String(tn));
+                typename(&mut tm, apollo, "Term");
+                Value::Object(tm)
+            }
+            None => Value::Null,
+        };
+        let sis_val = match c.sis_source_id {
+            Some(s) if sis_allowed.contains(&c.id) => Value::String(s),
+            _ => Value::Null,
+        };
+        let mut cm = Map::new();
+        cm.insert("_id".into(), Value::String(c.id.to_string()));
+        cm.insert("name".into(), Value::String(c.name));
+        cm.insert(
+            "courseCode".into(),
+            c.course_code.map_or(Value::Null, Value::String),
+        );
+        cm.insert("sisId".into(), sis_val);
+        cm.insert("term".into(), term_val);
+        typename(&mut cm, apollo, "Course");
+        nodes.push(Value::Object(cm));
+    }
+
+    let mut data = Map::new();
+    data.insert("allCourses".into(), Value::Array(nodes));
+    Ok(req.call.json(data_response(data)))
+}
+
+// ============================================================================
+// Wave 11: UpdateDiscussionEntry, DeleteDiscussionEntry, RestoreDeletedDiscussionEntry
+// ============================================================================
+
+fn entry_mut_validation_error(
+    req: &GqlRequest,
+    apollo: bool,
+    field: &str,
+    payload_ty: &str,
+    attr: &str,
+    msg: &str,
+) -> Outcome {
+    let mut err = Map::new();
+    err.insert("attribute".into(), Value::String(attr.into()));
+    err.insert("message".into(), Value::String(msg.into()));
+    typename(&mut err, apollo, "ValidationError");
+    let mut payload = Map::new();
+    payload.insert("discussionEntry".into(), Value::Null);
+    payload.insert("errors".into(), Value::Array(vec![Value::Object(err)]));
+    typename(&mut payload, apollo, payload_ty);
+    let mut data = Map::new();
+    data.insert(field.into(), Value::Object(payload));
+    Ok(req.call.json(data_response(data)))
+}
+
+async fn enqueue_mv_update(
+    pool: &canvas_db::PgPool,
+    topic_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    let default_shard_id = canvas_db::default_shard_id(pool).await.map_err(db_err)?;
+    let job = canvas_jobs::ruby::RubyJob::PerformableMethod(
+        canvas_jobs::ruby::PerformableMethod::on_record(
+            "DiscussionTopic::MaterializedView",
+            topic_id,
+            "update_materialized_view",
+        )
+        .kwargs(vec![(
+            "xlog_location".into(),
+            canvas_jobs::ruby::RubyValue::Nil,
+        )]),
+    );
+    let opts = canvas_jobs::ruby::RubyOptions {
+        singleton: Some(format!("materialized_discussion:{topic_id}")),
+        shard_id: canvas_jobs::ruby::shard_id_from_default(default_shard_id),
+        ..canvas_jobs::ruby::RubyOptions::default()
+    };
+    let mut conn = pool.acquire().await.map_err(db_err)?;
+    canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
+        .await
+        .map(|_| ())
+        .map_err(|_| Fallback("graphql: discussion mv job enqueue"))
+}
+
+fn clean_entry_message_for_update(raw: &str) -> Result<String, Fallback> {
+    if raw.contains("data-mention")
+        || raw.contains("/files/")
+        || raw.contains("data-api-endpoint")
+        || raw.contains("instructure_file_link")
+        || raw.contains("media_comment")
+        || raw.contains(" id=")
+        || raw.contains("\tid=")
+    {
+        return Err(Fallback("graphql: UpdateDiscussionEntry complex html"));
+    }
+    canvas_a11y::sanitize::clean_canvas(raw)
+        .map_err(|_| Fallback("graphql: UpdateDiscussionEntry sanitize"))
+}
+
+async fn update_discussion_entry_op(req: &GqlRequest, apollo: bool) -> Outcome {
+    let Some(entry_id) = parse_id_var(
+        req.variables.get("discussionEntryId"),
+        "DiscussionEntry",
+        "graphql: UpdateDiscussionEntry invalid id",
+    )?
+    else {
+        return Err(Fallback("graphql: UpdateDiscussionEntry missing id"));
+    };
+    let pool = req.call.ctx.app.db.default_pool();
+    let Some(entry) = gdisc::find_entry(pool, entry_id).await.map_err(db_err)? else {
+        return Err(Fallback("graphql: UpdateDiscussionEntry not found"));
+    };
+    let Some(topic_id) = entry.discussion_topic_id else {
+        return Err(Fallback("graphql: UpdateDiscussionEntry topic not found"));
+    };
+    let Some(topic) = gdisc::find_topic(pool, topic_id).await.map_err(db_err)? else {
+        return Err(Fallback("graphql: UpdateDiscussionEntry topic not found"));
+    };
+    let ctx = resolve_topic_context(pool, &topic).await?;
+
+    let mut scope = GroupScope {
+        users: vec![UserId(req.user_id)],
+        ..Default::default()
+    };
+    if let Some(c) = &ctx.course {
+        scope.courses.push(CourseId(c.id));
+    }
+    if let Some(g) = &ctx.group {
+        scope.groups.push(g.id);
+    }
+    scope.accounts.push(AccountId(ctx.root_account_id));
+    let mut facts = load_groups(pool, &scope)
+        .await
+        .map_err(|_| Fallback("graphql: policy load error"))?;
+    let mut cw_topic_ids = vec![topic.id];
+    cw_topic_ids.extend(topic.root_topic_id);
+    let cw_scope = CourseworkScope {
+        discussion_topics: cw_topic_ids,
+        assignments: topic.assignment_id.into_iter().collect(),
+        ..Default::default()
+    };
+    coursework_facts::load(pool, &mut facts, &cw_scope)
+        .await
+        .map_err(|_| Fallback("graphql: coursework policy load error"))?;
+    let env = flag_env(&req.call).await?;
+    let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
+    let now = req.call.ctx.clock.now_naive();
+
+    let (can_read, can_update, can_pin, can_attach) = flags
+        .settle(&env, |f| {
+            let p = Policy::new(&facts, f, now);
+            let uid = UserId(req.user_id);
+            let pe = PolicyEntry {
+                id: entry.id,
+                discussion_topic_id: topic.id,
+                user_id: entry.user_id.map(UserId),
+                workflow_state: entry
+                    .workflow_state
+                    .clone()
+                    .unwrap_or_else(|| "active".to_string()),
+            };
+            (
+                p.grants(&pe, Some(uid), "read"),
+                p.grants(&pe, Some(uid), "update"),
+                p.grants(&pe, Some(uid), "pin"),
+                p.grants(&pe, Some(uid), "attach"),
+            )
+        })
+        .await
+        .map_err(|_| Fallback("graphql: policy eval error"))?;
+
+    if !can_read {
+        return Err(Fallback("graphql: UpdateDiscussionEntry not found"));
+    }
+    if !can_update {
+        return entry_mut_validation_error(
+            req,
+            apollo,
+            "updateDiscussionEntry",
+            "UpdateDiscussionEntryPayload",
+            "message",
+            "Insufficient Permissions",
+        );
+    }
+
+    let mut new_pin_type = entry.pin_type.clone();
+    let mut new_pinned_by_id = entry.pinned_by_id;
+    if req.variables.contains_key("pinType") {
+        if !can_pin {
+            return entry_mut_validation_error(
+                req,
+                apollo,
+                "updateDiscussionEntry",
+                "UpdateDiscussionEntryPayload",
+                "message",
+                "Insufficient pin permissions",
+            );
+        }
+        match req.variables.get("pinType") {
+            Some(Value::Null) | None => {
+                new_pin_type = None;
+                new_pinned_by_id = None;
+            }
+            Some(Value::String(pt)) if pt == "thread" || pt == "reply" => {
+                if pt == "thread" && entry.parent_id.is_some() {
+                    return entry_mut_validation_error(
+                        req,
+                        apollo,
+                        "updateDiscussionEntry",
+                        "UpdateDiscussionEntryPayload",
+                        "pinType",
+                        "Pin type 'thread' can only be used for top-level entries",
+                    );
+                }
+                let pinned_count = gw10::count_pinned_entries_in_topic(pool, topic.id)
+                    .await
+                    .map_err(db_err)?;
+                if pinned_count >= 10 {
+                    return entry_mut_validation_error(
+                        req,
+                        apollo,
+                        "updateDiscussionEntry",
+                        "UpdateDiscussionEntryPayload",
+                        "message",
+                        "Discussion topic has too many pinned entries",
+                    );
+                }
+                new_pin_type = Some(pt.clone());
+                new_pinned_by_id = Some(req.user_id);
+            }
+            _ => return Err(Fallback("graphql: UpdateDiscussionEntry invalid pinType")),
+        }
+    }
+
+    let file_id = parse_id_var(
+        req.variables.get("fileId"),
+        "Attachment",
+        "graphql: UpdateDiscussionEntry invalid fileId",
+    )?;
+    if file_id.is_some() && !can_attach {
+        return entry_mut_validation_error(
+            req,
+            apollo,
+            "updateDiscussionEntry",
+            "UpdateDiscussionEntryPayload",
+            "message",
+            "Insufficient attach permissions",
+        );
+    }
+
+    let (new_message, message_changed) = match req.variables.get("message") {
+        Some(Value::String(raw)) => {
+            let cleaned = clean_entry_message_for_update(raw)?;
+            let changed = entry.message.as_deref() != Some(cleaned.as_str());
+            (Some(cleaned), changed)
+        }
+        None | Some(Value::Null) => (entry.message.clone(), false),
+        Some(_) => return Err(Fallback("graphql: UpdateDiscussionEntry non-string message")),
+    };
+
+    let remove_attachment = opt_bool_map(&req.variables, "removeAttachment")?.unwrap_or(false);
+    let mut new_attachment_id = if remove_attachment {
+        None
+    } else {
+        entry.attachment_id
+    };
+    if let Some(fid) = file_id {
+        if new_attachment_id != Some(fid) {
+            let Some(owner_id) = gw7::find_attachment_owner(pool, fid).await.map_err(db_err)?
+            else {
+                return Err(Fallback("graphql: UpdateDiscussionEntry attachment not found"));
+            };
+            if owner_id != Some(req.user_id) {
+                return Err(Fallback("graphql: UpdateDiscussionEntry attachment wrong owner"));
+            }
+            new_attachment_id = Some(fid);
+        }
+    }
+
+    let new_quoted_entry_id = if entry.parent_id.is_some() {
+        parse_id_var(
+            req.variables.get("quotedEntryId"),
+            "DiscussionEntry",
+            "graphql: UpdateDiscussionEntry invalid quotedEntryId",
+        )?
+    } else {
+        entry.quoted_entry_id
+    };
+
+    let att_changed = new_attachment_id != entry.attachment_id;
+    let editor_changed = entry.editor_id != Some(req.user_id);
+    if let Some(aid) = topic.assignment_id {
+        if att_changed || gdisc::assignment_has_lti_asset_processors(pool, aid).await.map_err(db_err)? {
+            return Err(Fallback("graphql: UpdateDiscussionEntry graded topic side effect"));
+        }
+    }
+    if message_changed
+        && entry.message.as_deref().is_some_and(|m| m.contains("data-mention"))
+    {
+        return Err(Fallback("graphql: UpdateDiscussionEntry existing mentions"));
+    }
+
+    // Precheck timezone / view_entries BEFORE writing.
+    if view_entries(req, &topic, &[&entry], "read", false, true, apollo)
+        .await?
+        .is_none()
+    {
+        return Err(Fallback("graphql: UpdateDiscussionEntry precheck"));
+    }
+    let touch_topic = message_changed || att_changed || editor_changed;
+    if touch_topic
+        && dstore::find_materialized_view(pool, topic.id)
+            .await
+            .map_err(db_err)?
+            .is_none()
+    {
+        return Err(Fallback("graphql: UpdateDiscussionEntry missing mv"));
+    }
+
+    gw10::update_discussion_entry(
+        pool,
+        &gw10::UpdateEntryInput {
+            entry_id: entry.id,
+            topic_id: topic.id,
+            root_topic_id: topic.root_topic_id,
+            root_account_id: topic.root_account_id,
+            editor_id: req.user_id,
+            old_message: entry.message.as_deref(),
+            old_updated_at: entry.updated_at,
+            new_message: new_message.as_deref(),
+            message_changed,
+            new_attachment_id,
+            new_quoted_entry_id,
+            new_pin_type: new_pin_type.as_deref(),
+            new_pinned_by_id,
+            touch_topic,
+            now,
+        },
+    )
+    .await
+    .map_err(db_err)?;
+
+    if touch_topic {
+        enqueue_mv_update(pool, topic.id, now).await?;
+    }
+
+    let Some(fresh) = gdisc::find_entry(pool, entry.id).await.map_err(db_err)? else {
+        return Err(Fallback("graphql: UpdateDiscussionEntry vanished"));
+    };
+    let Some(mut nodes) = view_entries(req, &topic, &[&fresh], "read", true, true, apollo).await?
+    else {
+        return Err(Fallback("graphql: UpdateDiscussionEntry lost read"));
+    };
+    let mut payload = Map::new();
+    payload.insert("discussionEntry".into(), nodes.remove(0));
+    payload.insert("errors".into(), Value::Null);
+    typename(&mut payload, apollo, "UpdateDiscussionEntryPayload");
+    let mut data = Map::new();
+    data.insert("updateDiscussionEntry".into(), Value::Object(payload));
+    Ok(req.call.json(data_response(data)))
+}
+
+async fn delete_discussion_entry_op(req: &GqlRequest, apollo: bool) -> Outcome {
+    let Some(entry_id) = parse_id_var(
+        req.variables.get("id"),
+        "DiscussionEntry",
+        "graphql: DeleteDiscussionEntry invalid id",
+    )?
+    else {
+        return Err(Fallback("graphql: DeleteDiscussionEntry missing id"));
+    };
+    let pool = req.call.ctx.app.db.default_pool();
+    let Some(entry) = gdisc::find_entry(pool, entry_id).await.map_err(db_err)? else {
+        return Err(Fallback("graphql: DeleteDiscussionEntry not found"));
+    };
+    let Some(topic_id) = entry.discussion_topic_id else {
+        return Err(Fallback("graphql: DeleteDiscussionEntry topic not found"));
+    };
+    let Some(topic) = gdisc::find_topic(pool, topic_id).await.map_err(db_err)? else {
+        return Err(Fallback("graphql: DeleteDiscussionEntry topic not found"));
+    };
+    let ctx = resolve_topic_context(pool, &topic).await?;
+
+    let mut scope = GroupScope {
+        users: vec![UserId(req.user_id)],
+        ..Default::default()
+    };
+    if let Some(c) = &ctx.course {
+        scope.courses.push(CourseId(c.id));
+    }
+    if let Some(g) = &ctx.group {
+        scope.groups.push(g.id);
+    }
+    scope.accounts.push(AccountId(ctx.root_account_id));
+    let mut facts = load_groups(pool, &scope)
+        .await
+        .map_err(|_| Fallback("graphql: policy load error"))?;
+    let mut cw_topic_ids = vec![topic.id];
+    cw_topic_ids.extend(topic.root_topic_id);
+    let cw_scope = CourseworkScope {
+        discussion_topics: cw_topic_ids,
+        assignments: topic.assignment_id.into_iter().collect(),
+        ..Default::default()
+    };
+    coursework_facts::load(pool, &mut facts, &cw_scope)
+        .await
+        .map_err(|_| Fallback("graphql: coursework policy load error"))?;
+    let env = flag_env(&req.call).await?;
+    let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
+    let now = req.call.ctx.clock.now_naive();
+
+    let (can_read, can_delete) = flags
+        .settle(&env, |f| {
+            let p = Policy::new(&facts, f, now);
+            let uid = UserId(req.user_id);
+            let pe = PolicyEntry {
+                id: entry.id,
+                discussion_topic_id: topic.id,
+                user_id: entry.user_id.map(UserId),
+                workflow_state: entry
+                    .workflow_state
+                    .clone()
+                    .unwrap_or_else(|| "active".to_string()),
+            };
+            (
+                p.grants(&pe, Some(uid), "read"),
+                p.grants(&pe, Some(uid), "delete"),
+            )
+        })
+        .await
+        .map_err(|_| Fallback("graphql: policy eval error"))?;
+
+    if !can_read {
+        return Err(Fallback("graphql: DeleteDiscussionEntry not found"));
+    }
+    if !can_delete {
+        return entry_mut_validation_error(
+            req,
+            apollo,
+            "deleteDiscussionEntry",
+            "DeleteDiscussionEntryPayload",
+            "base",
+            "Insufficient permissions",
+        );
+    }
+
+    if topic.assignment_id.is_some()
+        || topic.require_initial_post
+        || gw7::has_context_module_tags_for_topics(pool, &[topic.id])
+            .await
+            .map_err(db_err)?
+    {
+        return Err(Fallback("graphql: DeleteDiscussionEntry complex side effect"));
+    }
+    if dstore::find_materialized_view(pool, topic.id)
+        .await
+        .map_err(db_err)?
+        .is_none()
+    {
+        return Err(Fallback("graphql: DeleteDiscussionEntry missing mv"));
+    }
+    if view_entries(req, &topic, &[&entry], "read", false, true, apollo)
+        .await?
+        .is_none()
+    {
+        return Err(Fallback("graphql: DeleteDiscussionEntry precheck"));
+    }
+
+    gw10::soft_delete_discussion_entry(
+        pool,
+        entry.id,
+        topic.id,
+        topic.root_topic_id,
+        req.user_id,
+        now,
+    )
+    .await
+    .map_err(db_err)?;
+    enqueue_mv_update(pool, topic.id, now).await?;
+
+    let Some(fresh) = gdisc::find_entry(pool, entry.id).await.map_err(db_err)? else {
+        return Err(Fallback("graphql: DeleteDiscussionEntry vanished"));
+    };
+    let Some(mut nodes) = view_entries(req, &topic, &[&fresh], "read", true, true, apollo).await?
+    else {
+        return Err(Fallback("graphql: DeleteDiscussionEntry lost read"));
+    };
+    let mut payload = Map::new();
+    payload.insert("discussionEntry".into(), nodes.remove(0));
+    payload.insert("errors".into(), Value::Null);
+    typename(&mut payload, apollo, "DeleteDiscussionEntryPayload");
+    let mut data = Map::new();
+    data.insert("deleteDiscussionEntry".into(), Value::Object(payload));
+    Ok(req.call.json(data_response(data)))
+}
+
+async fn restore_deleted_discussion_entry_op(req: &GqlRequest, apollo: bool) -> Outcome {
+    let Some(entry_id) = parse_id_var(
+        req.variables.get("discussionEntryId"),
+        "DiscussionEntry",
+        "graphql: RestoreDeletedDiscussionEntry invalid id",
+    )?
+    else {
+        return Err(Fallback("graphql: RestoreDeletedDiscussionEntry missing id"));
+    };
+    let pool = req.call.ctx.app.db.default_pool();
+    let Some(entry) = gdisc::find_entry(pool, entry_id).await.map_err(db_err)? else {
+        return Err(Fallback("graphql: RestoreDeletedDiscussionEntry not found"));
+    };
+    let Some(topic_id) = entry.discussion_topic_id else {
+        return Err(Fallback("graphql: RestoreDeletedDiscussionEntry topic not found"));
+    };
+    let Some(topic) = gdisc::find_topic(pool, topic_id).await.map_err(db_err)? else {
+        return Err(Fallback("graphql: RestoreDeletedDiscussionEntry topic not found"));
+    };
+    let ctx = resolve_topic_context(pool, &topic).await?;
+
+    let env = flag_env(&req.call).await?;
+    let target = match topic.context_type.as_str() {
+        "Course" => Target::load(&env, canvas_db::feature_flags::ContextRef::Course(topic.context_id))
+            .await
+            .map_err(|_| Fallback("graphql: flag eval error"))?
+            .ok_or(Fallback("graphql: RestoreDeletedDiscussionEntry missing target"))?,
+        "Group" => {
+            if let Some(c) = &ctx.course {
+                Target::load(&env, canvas_db::feature_flags::ContextRef::Course(c.id))
+                    .await
+                    .map_err(|_| Fallback("graphql: flag eval error"))?
+                    .ok_or(Fallback("graphql: RestoreDeletedDiscussionEntry missing target"))?
+            } else {
+                Target::account(&env, ctx.root_account_id)
+                    .await
+                    .map_err(|_| Fallback("graphql: flag eval error"))?
+            }
+        }
+        _ => return Err(Fallback("graphql: RestoreDeletedDiscussionEntry unsupported context")),
+    };
+    if !env
+        .feature_enabled(&target, "restore_discussion_entry")
+        .await
+        .unwrap_or(false)
+    {
+        return entry_mut_validation_error(
+            req,
+            apollo,
+            "restoreDeletedDiscussionEntry",
+            "RestoreDeletedDiscussionEntryPayload",
+            "message",
+            "Insufficient Permissions",
+        );
+    }
+
+    let mut scope = GroupScope {
+        users: vec![UserId(req.user_id)],
+        ..Default::default()
+    };
+    if let Some(c) = &ctx.course {
+        scope.courses.push(CourseId(c.id));
+    }
+    if let Some(g) = &ctx.group {
+        scope.groups.push(g.id);
+    }
+    scope.accounts.push(AccountId(ctx.root_account_id));
+    let mut facts = load_groups(pool, &scope)
+        .await
+        .map_err(|_| Fallback("graphql: policy load error"))?;
+    let mut cw_topic_ids = vec![topic.id];
+    cw_topic_ids.extend(topic.root_topic_id);
+    let cw_scope = CourseworkScope {
+        discussion_topics: cw_topic_ids,
+        assignments: topic.assignment_id.into_iter().collect(),
+        ..Default::default()
+    };
+    coursework_facts::load(pool, &mut facts, &cw_scope)
+        .await
+        .map_err(|_| Fallback("graphql: coursework policy load error"))?;
+    let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
+    let now = req.call.ctx.clock.now_naive();
+
+    let (can_read, can_update) = flags
+        .settle(&env, |f| {
+            let p = Policy::new(&facts, f, now);
+            let uid = UserId(req.user_id);
+            let pe = PolicyEntry {
+                id: entry.id,
+                discussion_topic_id: topic.id,
+                user_id: entry.user_id.map(UserId),
+                workflow_state: entry
+                    .workflow_state
+                    .clone()
+                    .unwrap_or_else(|| "active".to_string()),
+            };
+            (
+                p.grants(&pe, Some(uid), "read"),
+                p.grants(&pe, Some(uid), "update"),
+            )
+        })
+        .await
+        .map_err(|_| Fallback("graphql: policy eval error"))?;
+
+    if !can_read {
+        return Err(Fallback("graphql: RestoreDeletedDiscussionEntry not found"));
+    }
+    if !can_update {
+        return entry_mut_validation_error(
+            req,
+            apollo,
+            "restoreDeletedDiscussionEntry",
+            "RestoreDeletedDiscussionEntryPayload",
+            "message",
+            "Insufficient Permissions",
+        );
+    }
+    if !entry.deleted() {
+        return entry_mut_validation_error(
+            req,
+            apollo,
+            "restoreDeletedDiscussionEntry",
+            "RestoreDeletedDiscussionEntryPayload",
+            "message",
+            "Discussion entry is not deleted",
+        );
+    }
+    if let Some(aid) = topic.assignment_id {
+        if gdisc::assignment_has_lti_asset_processors(pool, aid)
+            .await
+            .map_err(db_err)?
+        {
+            return Err(Fallback("graphql: RestoreDeletedDiscussionEntry lti asset processor"));
+        }
+    }
+    if dstore::find_materialized_view(pool, topic.id)
+        .await
+        .map_err(db_err)?
+        .is_none()
+    {
+        return Err(Fallback("graphql: RestoreDeletedDiscussionEntry missing mv"));
+    }
+    if view_entries(req, &topic, &[&entry], "read", false, true, apollo)
+        .await?
+        .is_none()
+    {
+        return Err(Fallback("graphql: RestoreDeletedDiscussionEntry precheck"));
+    }
+
+    gw10::restore_deleted_discussion_entry(pool, entry.id, topic.id, topic.root_topic_id, now)
+        .await
+        .map_err(db_err)?;
+    enqueue_mv_update(pool, topic.id, now).await?;
+
+    let Some(fresh) = gdisc::find_entry(pool, entry.id).await.map_err(db_err)? else {
+        return Err(Fallback("graphql: RestoreDeletedDiscussionEntry vanished"));
+    };
+    let Some(mut nodes) = view_entries(req, &topic, &[&fresh], "read", true, true, apollo).await?
+    else {
+        return Err(Fallback("graphql: RestoreDeletedDiscussionEntry lost read"));
+    };
+    let mut payload = Map::new();
+    payload.insert("discussionEntry".into(), nodes.remove(0));
+    payload.insert("errors".into(), Value::Null);
+    typename(&mut payload, apollo, "RestoreDeletedDiscussionEntryPayload");
+    let mut data = Map::new();
+    data.insert("restoreDeletedDiscussionEntry".into(), Value::Object(payload));
     Ok(req.call.json(data_response(data)))
 }
