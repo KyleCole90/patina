@@ -97,8 +97,9 @@ pub(crate) async fn speed_grader_json_action(call: Call, course_raw: String) -> 
         return Err(Fallback("speed_grader.json external_tool_tag"));
     }
     let quiz = db::quiz_for_assignment(pool, assignment.id).await?;
-    let overrides = db::active_overrides_for_assignment(pool, assignment.id).await?;
-    if assignment.only_visible_to_overrides.unwrap_or(false) || !overrides.is_empty() {
+    // Overrides only change speed_grader.json through differentiated visibility
+    // (`sections_with_visibility`); due dates come from `cached_due_date`.
+    if assignment.only_visible_to_overrides.unwrap_or(false) {
         return Err(Fallback("speed_grader.json assignment overrides"));
     }
     let filter_sg_flag = perm
@@ -1465,7 +1466,14 @@ fn build_submission_history(
             .and_then(Value::as_str)
             .map(str::to_string);
         vsub.score = parsed.get("score").and_then(Value::as_f64);
-        vsub.points_deducted = parsed.get("points_deducted").and_then(Value::as_f64);
+        // a decimal column: YAML holds a BigDecimal dump such as `9:0.0`
+        vsub.points_deducted = parsed.get("points_deducted").and_then(|v| {
+            v.as_f64().or_else(|| {
+                v.as_str()
+                    .map(|s| s.split_once(':').map_or(s, |(_, n)| n))
+                    .and_then(|n| n.parse::<f64>().ok())
+            })
+        });
         vsub.excused = parsed.get("excused").and_then(Value::as_bool);
         if let Some(t) = parsed.get("updated_at").and_then(parse_version_time) {
             vsub.updated_at = Some(t);
@@ -1486,9 +1494,7 @@ fn build_submission_history(
             .get("late_policy_status")
             .and_then(Value::as_str)
             .map(str::to_string);
-        if let Some(t) = parsed.get("cached_due_date").and_then(parse_version_time) {
-            vsub.cached_due_date = Some(t);
-        }
+        // Submission's `on_load` gives every version the current `cached_due_date`.
         if let Some(v) = parsed.get("anonymous_id").and_then(Value::as_str) {
             vsub.anonymous_id = Some(v.to_string());
         }
@@ -1630,36 +1636,46 @@ fn submission_tardiness(
     a: &db::SgAssignment,
     now: NaiveDateTime,
 ) -> (bool, i64, bool, Option<String>) {
-    let lp = sub.late_policy_status.as_deref();
-    if lp == Some("none") || lp == Some("extended") || sub.excused.unwrap_or(false) {
-        return (false, 0, false, sub.late_policy_status.clone());
-    }
+    // `Submission::Tardiness`
+    let lp = sub.late_policy_status.as_deref().filter(|s| !s.is_empty());
+    // `Submission#submitted_at` falls back to `updated_at` when there is a submission_type
     let effective_submitted_at = if sub.submission_type.is_some() {
         sub.submitted_at.or(sub.updated_at)
     } else {
         None
     };
-    let due = sub.cached_due_date.or(a.due_at);
-    let seconds_late = if let Some(ov) = sub.seconds_late_override {
-        ov.max(0)
-    } else if let (Some(sub_at), Some(due_at)) = (effective_submitted_at, due) {
-        (sub_at - due_at).num_seconds().max(0)
+    let seconds_late = if lp == Some("late") {
+        sub.seconds_late_override.unwrap_or(0)
+    } else if let Some(due) = sub.cached_due_date {
+        let mut t = effective_submitted_at.unwrap_or(now);
+        if sub.submission_type.as_deref() == Some("online_quiz") || sub.cached_quiz_lti.unwrap_or(false) {
+            t -= chrono::TimeDelta::seconds(60);
+        }
+        if t <= due { 0 } else { (t - due).num_seconds() }
     } else {
         0
     };
-    let late = lp == Some("late") || seconds_late > 0;
-    let missing = if lp == Some("missing") {
-        true
-    } else if lp.is_some() {
+    let excused = sub.excused.unwrap_or(false);
+    let custom = sub.custom_grade_status_id.is_some();
+    let late = if excused || custom {
         false
+    } else if let Some(lp) = lp {
+        lp == "late"
+    } else {
+        effective_submitted_at.is_some() && seconds_late > 0
+    };
+    let missing = if excused || custom || (sub.grader_id.is_some() && lp.is_none()) {
+        false
+    } else if let Some(lp) = lp {
+        lp == "missing"
     } else {
         effective_submitted_at.is_none()
-            && sub.grader_id.is_none()
-            && !sub.excused.unwrap_or(false)
-            && due.is_some_and(|d| d < now)
-            && a.submission_types
-                .as_deref()
-                .is_some_and(|st| st != "none" && st != "not_graded" && st != "on_paper")
+            && seconds_late > 0
+            && (sub.cached_quiz_lti.unwrap_or(false)
+                || a.submission_types.as_deref().is_some_and(|st| {
+                    // `expects_submission?`
+                    !st.is_empty() && !matches!(st, "none" | "not_graded" | "on_paper" | "wiki_page" | "external_tool")
+                }))
     };
     let status = sub.late_policy_status.clone();
     (late, seconds_late, missing, status)

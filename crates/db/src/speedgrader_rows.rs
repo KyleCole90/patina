@@ -3057,3 +3057,45 @@ pub async fn submission_comment_by_id_for_submission(
     .fetch_optional(pool)
     .await
 }
+
+/// Active overrides of an assignment as `DatesOverridable#all_due_dates` reads them.
+#[derive(Clone, Debug, sqlx::FromRow)]
+pub struct SgOverrideDueRow {
+    pub set_type: String,
+    pub due_at: Option<NaiveDateTime>,
+    pub module_override: bool,
+    pub unassign_item: bool,
+}
+
+pub async fn override_due_dates_for_assignment(
+    pool: &PgPool,
+    assignment_id: i64,
+) -> Result<Vec<SgOverrideDueRow>, sqlx::Error> {
+    sqlx::query_as::<_, SgOverrideDueRow>(
+        "SELECT set_type, due_at, context_module_id IS NOT NULL AS module_override,
+                COALESCE(unassign_item, false) AS unassign_item
+         FROM public.assignment_overrides
+         WHERE assignment_id = $1 AND workflow_state = 'active'
+         ORDER BY id ASC",
+    )
+    .bind(assignment_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// The viewer's non-deleted enrollments in a course: `(type, limit_privileges_to_course_section)`.
+pub async fn viewer_enrollment_types(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<Vec<(String, bool)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT type, COALESCE(limit_privileges_to_course_section, false)
+         FROM public.enrollments
+         WHERE course_id = $1 AND user_id = $2 AND workflow_state <> 'deleted'",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}

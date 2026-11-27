@@ -883,6 +883,77 @@ async fn index_action(
 // 3. `submissions_api#show` and `#show_anonymous`
 // ---------------------------------------------------------------------------
 
+/// `submissions_api#show` for a student with no submission row: Rails renders the unsaved
+/// `Submission.new(assignment:, user:)`, whose attributes are all defaults. Ported for graders
+/// and the includes that render empty; everything else stays with Rails.
+async fn unsaved_submission_show(
+    call: &Call,
+    course_id: i64,
+    asg: &sdb::AssignmentLookup,
+    target_uid: i64,
+    viewer: i64,
+) -> Outcome {
+    const WHY: Fallback = Fallback("submissions#show missing submission row");
+    let includes = includes_param(&call.params);
+    let known = ["submission_html_comments", "submission_comments", "submission_history"];
+    if includes.iter().any(|i| !known.contains(&i.as_str()))
+        || ["response_fields", "exclude_response_fields"].iter().any(|k| call.params.get(k).is_some())
+        || ruby_array(&call.params, "response_fields").is_some()
+        || ruby_array(&call.params, "exclude_response_fields").is_some()
+        || asg.anonymous_grading.unwrap_or(false)
+        || asg.has_sub_assignments
+        || asg.kind != "Assignment"
+        || asg.submission_types.as_deref().is_some_and(|t| t.contains("discussion_topic"))
+    {
+        return Err(WHY);
+    }
+    let gscope = GroupScope {
+        users: vec![UserId(viewer)],
+        courses: vec![CourseId(course_id)],
+        ..GroupScope::default()
+    };
+    let mut perm = SubPerm::load(call, &gscope, &CourseworkScope::default(), None).await?;
+    let (manage, view_all, read_as_admin) = perm
+        .ask(|p| {
+            let c = &p.facts.courses[&CourseId(course_id)];
+            let me = Some(UserId(viewer));
+            (p.grants(c, me, "manage_grades"), p.grants(c, me, "view_all_grades"), p.grants(c, me, "read_as_admin"))
+        })
+        .await?;
+    // `authorized_action(@submission, :read)` then `grants_any_right?(:read_as_admin, :manage_grades)`;
+    // the student's own and observer reads go through visibility checks Rust leaves to Rails.
+    if !((manage || view_all) && (manage || read_as_admin)) {
+        return Err(WHY);
+    }
+    let attempt = json!({
+        "id": null, "user_id": target_uid, "url": null, "score": null, "grade": null,
+        "excused": null, "attempt": null, "submission_type": null, "submitted_at": null,
+        "body": null, "assignment_id": asg.id, "graded_at": null,
+        "grade_matches_current_submission": true, "grader_id": null, "workflow_state": null,
+        "late_policy_status": null, "points_deducted": null, "grading_period_id": null,
+        "cached_due_date": null, "extra_attempts": null, "posted_at": null,
+        "redo_request": false, "sticker": null, "custom_grade_status_id": null,
+        "late": false, "missing": false, "seconds_late": 0, "entered_grade": null,
+        "entered_score": null,
+        "preview_url": format!(
+            "{}/courses/{}/assignments/{}/submissions/{target_uid}?preview=1&version=0",
+            call.origin, course_id, asg.id
+        ),
+    });
+    let mut hash = attempt.as_object().cloned().unwrap_or_default();
+    if has_str(&includes, "submission_history") {
+        // `submission_history` of a record with no versions is `[self]`
+        hash.insert("submission_history".into(), Value::Array(vec![attempt.clone()]));
+    }
+    if has_str(&includes, "submission_comments") {
+        hash.insert("submission_comments".into(), json!([]));
+    }
+    if has_str(&includes, "submission_html_comments") {
+        hash.insert("submission_html_comments".into(), json!([]));
+    }
+    Ok(call.json(Value::Object(hash)))
+}
+
 async fn show_action(
     call: Call,
     raw_course: Option<String>,
@@ -935,9 +1006,8 @@ async fn show_action(
             Err(r) => return Ok(r),
         };
         let Some(sid) = sdb::submission_id_for_assignment_and_user(pool, asg.id, uid).await? else {
-            // `submission_for_student` can create a placeholder submission in memory (`Submission.new`)
-            // when no row exists yet. Hand that edge case to Rails cleanly.
-            return Err(Fallback("submissions#show missing submission row"));
+            // `submission_for_student` is `first_or_initialize`: an unsaved `Submission.new`
+            return unsaved_submission_show(&call, ctx.course.id, &asg, uid, viewer).await;
         };
         (sid, uid)
     };

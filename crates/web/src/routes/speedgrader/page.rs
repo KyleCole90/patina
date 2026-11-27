@@ -213,10 +213,39 @@ async fn speed_grader_page_action(
     if filter_speed_grader_by_student_group(&course, filter_sg_flag) {
         return Err(Fallback("speed_grader student_group_filter"));
     }
-    let overrides = db::active_overrides_for_assignment(pool, assignment.id).await?;
-    if assignment.only_visible_to_overrides.unwrap_or(false) || !overrides.is_empty() {
+    if assignment.only_visible_to_overrides.unwrap_or(false) {
         return Err(Fallback("speed_grader assignment overrides"));
     }
+    // `translated_due_date_for_speedgrader`: `multiple_due_dates_apply_to?(@current_user)`
+    let overrides = db::override_due_dates_for_assignment(pool, assignment.id).await?;
+    let multiple_due_dates = if overrides.is_empty() {
+        false
+    } else {
+        if overrides
+            .iter()
+            .any(|o| o.module_override || o.unassign_item || matches!(o.set_type.as_str(), "ADHOC" | "Noop"))
+        {
+            return Err(Fallback("speed_grader assignment overrides"));
+        }
+        let enrollments = db::viewer_enrollment_types(pool, course.id, me).await?;
+        let is = |types: &[&str]| enrollments.iter().any(|(t, _)| types.contains(&t.as_str()));
+        if is(&["StudentEnrollment", "StudentViewEnrollment", "ObserverEnrollment"])
+            || enrollments.iter().any(|(_, limited)| *limited)
+            || !(enrollments.is_empty() || is(&["TeacherEnrollment", "TaEnrollment", "DesignerEnrollment"]))
+        {
+            return Err(Fallback("speed_grader assignment overrides"));
+        }
+        if enrollments.is_empty() {
+            // `all_due_dates.length > 1`: the base date plus at least one override
+            true
+        } else {
+            // admin: `all_dates_visible_to(user).map { due_at.to_i / 60 }.uniq.size > 1`
+            let minute = |d: Option<NaiveDateTime>| d.map(|d| d.and_utc().timestamp().div_euclid(60));
+            let mut seen: HashSet<Option<i64>> = overrides.iter().map(|o| minute(o.due_at)).collect();
+            seen.insert(minute(assignment.due_at));
+            seen.len() > 1
+        }
+    };
     if perm.account_flag(shell.root.id, "kaltura").await? {
         return Err(Fallback("speed_grader kaltura feature"));
     }
@@ -720,7 +749,11 @@ async fn speed_grader_page_action(
         )
     };
 
-    let due_date_text = format_speedgrader_due_date(assignment.due_at, now);
+    let due_date_text = if multiple_due_dates {
+        "Due: Multiple Due Dates".to_string()
+    } else {
+        format_speedgrader_due_date(assignment.due_at, now)
+    };
     let course_short_name = course
         .course_code
         .as_deref()
@@ -733,7 +766,8 @@ async fn speed_grader_page_action(
     let show_grade_container = manage_grades || (course_completed && read_as_admin);
     let show_grading_section =
         has_active_rubric || can_view_audit_trail || show_grade_container;
-    let points_possible_rounded = format_round_if_whole(assignment.points_possible.unwrap_or(0.0));
+    // `I18n.n(round_if_whole(nil))` renders nothing
+    let points_possible_rounded = assignment.points_possible.map_or(String::new(), format_round_if_whole);
     let supports_gbq = quiz.is_some() || is_quiz_lti(&assignment);
 
     let content = templates()

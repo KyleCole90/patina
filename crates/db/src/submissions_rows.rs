@@ -1831,7 +1831,7 @@ pub fn parse_submission_version_yaml(
     s.late_policy_status = None;
     s.points_deducted = None;
     s.grading_period_id = None;
-    s.cached_due_date = None;
+    // `cached_due_date` stays the current row's: Submission's `on_load` copies it.
     s.extra_attempts = None;
     s.posted_at = None;
     s.redo_request = false;
@@ -1870,7 +1870,7 @@ pub fn parse_submission_version_yaml(
             "late_policy_status" => s.late_policy_status = yaml_opt_str(v),
             "points_deducted" => s.points_deducted = yaml_opt_f64(v),
             "grading_period_id" => s.grading_period_id = yaml_opt_i64(v),
-            "cached_due_date" => s.cached_due_date = yaml_opt_datetime(v),
+            "cached_due_date" => {}
             "extra_attempts" => s.extra_attempts = yaml_opt_i32(v),
             "posted_at" => s.posted_at = yaml_opt_datetime(v),
             "redo_request" => s.redo_request = yaml_opt_bool(v).unwrap_or(false),
