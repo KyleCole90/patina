@@ -432,6 +432,50 @@ async fn read_grades_permissions(
     .map_err(|_| Fallback("gradebooks#grade_summary policy eval"))
 }
 
+/// Checks `course.grants_right?(author, :view_all_grades)` via `canvas_policy`
+/// for comment authors on potentially anonymous comments (`SubmissionComment#can_read_author?`).
+async fn authors_with_view_all_grades(
+    pool: &canvas_db::PgPool,
+    fenv: &FlagEnv<'_>,
+    shell: &Shell,
+    course: &CourseRow,
+    author_ids: &[i64],
+    now: NaiveDateTime,
+) -> Result<HashSet<i64>, Fallback> {
+    if author_ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let mut users: Vec<UserId> = author_ids.iter().copied().map(UserId).collect();
+    users.sort_unstable_by_key(|u| u.0);
+    users.dedup();
+    let scope = GroupScope {
+        users: users.clone(),
+        accounts: vec![
+            AccountId(course.account_id),
+            AccountId(course.root_account_id),
+            AccountId(shell.site_admin),
+        ],
+        courses: vec![CourseId(course.id)],
+        ..GroupScope::default()
+    };
+    let facts = load_groups(pool, &scope).await?;
+    let mut pf = crate::policy_flags::PolicyFlags::new(fenv.registry);
+    pf.settle(fenv, |f| {
+        let pol = Policy::new(&facts, f, now);
+        let mut allowed = HashSet::new();
+        if let Some(c) = facts.courses.get(&CourseId(course.id)) {
+            for uid in &users {
+                if pol.grants(c, Some(*uid), "view_all_grades") {
+                    allowed.insert(uid.0);
+                }
+            }
+        }
+        allowed
+    })
+    .await
+    .map_err(|_| Fallback("gradebooks#grade_summary comment author policy eval"))
+}
+
 /// Checks `student_enrollment.grants_right?(me, :read_grades)` via `canvas_policy`.
 async fn can_read_enrollment_grades(
     pool: &canvas_db::PgPool,
@@ -817,6 +861,11 @@ async fn handle_grade_summary(
         }
     }
     let comments = db::grade_summary_comments(pool, &sub_ids, me).await?;
+    let raw_asg_by_id: HashMap<i64, &GradeSummaryAssignmentRow> =
+        raw_assignments.iter().map(|a| (a.id, a)).collect();
+    let sub_by_id: HashMap<i64, &GradeSummarySubmissionRow> =
+        submissions.iter().map(|s| (s.id, s)).collect();
+    let mut maybe_anon_author_ids: Vec<i64> = Vec::new();
     for c in &comments {
         if c.attachment_ids.as_deref().is_some_and(|a| !a.trim().is_empty())
             || c.media_comment_id.as_deref().is_some_and(|m| !m.is_empty())
@@ -824,8 +873,55 @@ async fn handle_grade_summary(
             return Err(Fallback("gradebooks#grade_summary comment attachments or media"));
         }
         if c.author_maybe_anonymous && c.author_id != Some(me) {
-            return Err(Fallback("gradebooks#grade_summary anonymous comment author"));
+            if let Some(aid) = c.author_id {
+                maybe_anon_author_ids.push(aid);
+            }
         }
+    }
+    let author_view_all_grades = authors_with_view_all_grades(
+        pool,
+        &fenv,
+        &shell,
+        &course,
+        &maybe_anon_author_ids,
+        now,
+    )
+    .await?;
+    let viewer_view_all_grades = ctx.can("view_all_grades");
+    let mut comment_author_display: HashMap<i64, String> = HashMap::with_capacity(comments.len());
+    for c in &comments {
+        let can_read = if !c.author_maybe_anonymous || c.author_id == Some(me) {
+            true
+        } else {
+            let sub = sub_by_id.get(&c.submission_id).copied();
+            let asg = sub.and_then(|s| raw_asg_by_id.get(&s.assignment_id).copied());
+            let anon_grading = asg.and_then(|a| a.anonymous_grading).unwrap_or(false);
+            let anon_pr = asg.and_then(|a| a.anonymous_peer_reviews).unwrap_or(false);
+            // `return false if author_id != user.id && author_id == submission.user.id && assignment.anonymize_students?`
+            if anon_grading && c.author_id == Some(student.user_id) {
+                if sub.is_some_and(|s| s.posted_at.is_none()) {
+                    false
+                } else {
+                    return Err(Fallback("gradebooks#grade_summary anonymous comment author"));
+                }
+            } else if viewer_view_all_grades
+                || c.author_id.is_some_and(|aid| author_view_all_grades.contains(&aid))
+            {
+                true
+            } else if anon_pr || !anon_grading {
+                // If `anon_pr`, `(!anonymous && !anonymous_peer_reviews)` is always false.
+                // If `!anon_grading` and `!anon_pr`, `author_maybe_anonymous` implies `sc.anonymous == true`.
+                false
+            } else {
+                return Err(Fallback("gradebooks#grade_summary anonymous comment author"));
+            }
+        };
+        let label = if can_read {
+            comment_author_name(c)
+        } else {
+            "Anonymous User".to_string()
+        };
+        comment_author_display.insert(c.id, label);
     }
     let mut comments_by_sub: HashMap<i64, Vec<&GradeSummaryCommentRow>> = HashMap::new();
     for c in &comments {
@@ -1040,13 +1136,16 @@ async fn handle_grade_summary(
                 list.iter()
                     .map(|c| {
                         let is_read = c.viewed_by_me
-                            || c.author_id == Some(me)
                             || (!student_is_user && !user_is_observer);
+                        let author_name = comment_author_display
+                            .get(&c.id)
+                            .cloned()
+                            .unwrap_or_else(|| comment_author_name(c));
                         json!({
                             "id": c.id,
                             "attachments": [],
                             "attempt": c.attempt,
-                            "author_name": comment_author_name(c),
+                            "author_name": author_name,
                             "created_at": t(c.created_at),
                             "edited_at": c.edited_at.map(t),
                             "updated_at": t(c.updated_at),
@@ -1439,6 +1538,7 @@ async fn handle_grade_summary(
         &effective_asgs,
         &sub_by_asg,
         &comments_by_sub,
+        &comment_author_display,
         &stats_map,
         &unread_by_sub,
         &visible_rubrics_by_asg,
@@ -1736,6 +1836,7 @@ fn render_grade_summary_body(
     effective_asgs: &[EffectiveAssignment<'_>],
     sub_by_asg: &HashMap<i64, &GradeSummarySubmissionRow>,
     comments_by_sub: &HashMap<i64, Vec<&GradeSummaryCommentRow>>,
+    comment_author_display: &HashMap<i64, String>,
     stats_map: &HashMap<i64, &GradeSummaryStatRow>,
     unread_by_sub: &HashMap<i64, HashSet<String>>,
     visible_rubrics_by_asg: &HashMap<i64, Vec<VisibleRubricAssessment>>,
@@ -2187,7 +2288,11 @@ fn render_grade_summary_body(
                 ));
                 for c in sub_comments {
                     let body = html_escape(c.comment.as_deref().unwrap_or(""));
-                    let author = html_escape(&comment_author_name(c));
+                    let author_label = comment_author_display
+                        .get(&c.id)
+                        .map(String::as_str)
+                        .unwrap_or("Unknown User");
+                    let author = html_escape(author_label);
                     let created = format_datetime_string(c.created_at, now, false);
                     out.push_str(&format!(
                         "<tr><td><span style=\"white-space: pre-wrap;\">{body}</span></td><td>{author}, {created}</td></tr>"
