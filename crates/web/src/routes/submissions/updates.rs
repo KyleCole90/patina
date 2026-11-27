@@ -695,6 +695,7 @@ async fn api_update_action(
     };
 
     // Step 3: Optional `comment` (`submissions_api_controller.rb:1018-1043`)
+    let mut comment_caused_post = false;
     if let Some(cp) = comment_param {
         let text_comment = cp
             .get("text_comment")
@@ -748,6 +749,7 @@ async fn api_update_action(
                 sub.posted_at.is_none() && !post_manually && is_instructor;
             if causes_post {
                 hidden = false;
+                comment_caused_post = true;
                 if let Err(e) =
                     sg::post_submission_for_comment(pool, asg.id, ctx.course.id, sub.id, now).await
                 {
@@ -809,6 +811,15 @@ async fn api_update_action(
         }
     }
 
+    if graded_just_now
+        || submission_status_changed
+        || has_sticker
+        || existing_active_id.is_none()
+        || comment_caused_post
+    {
+        enqueue_submission_save_jobs(pool, ctx.course.id, &all_sub_ids, now).await?;
+    }
+
     render_updated_submission_json(
         &call,
         &ctx,
@@ -819,6 +830,72 @@ async fn api_update_action(
         is_anon,
     )
     .await
+}
+
+/// Mirror `Submission` `after_save` delayed jobs (`app/models/submission.rb`):
+/// - `touch_graders` -> `Course#clear_todo_list_cache_later(:admins)` (15s future singleton)
+/// - `update_assignment` -> `Submission#context_module_action` (immediate singleton)
+async fn enqueue_submission_save_jobs(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    sub_ids: &[i64],
+    now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+    use canvas_jobs::queue::OnConflict;
+    use canvas_jobs::ruby::{
+        PerformableMethod, RubyJob, RubyOptions, RubyValue, Sender, enqueue, shard_id_from_default,
+    };
+
+    if sub_ids.is_empty() {
+        return Ok(());
+    }
+    let default_shard = canvas_db::default_shard_id(pool).await?;
+    let shard_id = shard_id_from_default(default_shard);
+    let to_gid = |id: i64| {
+        if default_shard == 0 {
+            id
+        } else {
+            default_shard * 10_000_000_000_000 + id
+        }
+    };
+    let mut conn = pool.acquire().await?;
+
+    let clear_job = RubyJob::PerformableMethod(
+        PerformableMethod::on_record("Course", course_id, "clear_todo_list_cache")
+            .arg(RubyValue::Symbol("admins".into()))
+            .sender(Sender::SelfObject),
+    );
+    let clear_opts = RubyOptions {
+        run_at: Some(now + chrono::TimeDelta::seconds(15)),
+        singleton: Some(format!("course_clear_cache_{}_admins", to_gid(course_id))),
+        on_conflict: Some(OnConflict::Patient),
+        shard_id,
+        ..RubyOptions::default()
+    };
+    enqueue(&mut conn, &clear_job, &clear_opts, now)
+        .await
+        .map_err(|_| Fallback("submissions_api#update enqueue clear_todo_list_cache"))?;
+
+    let mut seen = std::collections::HashSet::with_capacity(sub_ids.len());
+    for &sub_id in sub_ids {
+        if !seen.insert(sub_id) {
+            continue;
+        }
+        let mod_job = RubyJob::PerformableMethod(
+            PerformableMethod::on_record("Submission", sub_id, "context_module_action")
+                .sender(Sender::SelfObject),
+        );
+        let mod_opts = RubyOptions {
+            singleton: Some(format!("submission_context_module_action_{}", to_gid(sub_id))),
+            on_conflict: Some(OnConflict::Patient),
+            shard_id,
+            ..RubyOptions::default()
+        };
+        enqueue(&mut conn, &mod_job, &mod_opts, now)
+            .await
+            .map_err(|_| Fallback("submissions_api#update enqueue context_module_action"))?;
+    }
+    Ok(())
 }
 
 async fn render_updated_submission_json(
