@@ -6461,18 +6461,21 @@ async fn student_submission_comments(req: &GqlRequest, with_typename: bool) -> O
     }
 
     let page = paginate_connection(&visible, None, None, Some(20), cursor, DEFAULT_MAX_PAGE_SIZE);
+    let mut all_att_ids: Vec<i64> = Vec::new();
+    let mut all_media_ids: Vec<String> = Vec::new();
     for (_, c) in &page.edges {
-        if c.media_comment_id
-            .as_deref()
-            .is_some_and(|s| !s.is_empty())
-            || c.attachment_ids.as_deref().is_some_and(|s| !s.is_empty())
-        {
-            return Err(Fallback("graphql: student comment with media or attachments"));
-        }
-        if let Some(body) = c.comment.as_deref() {
-            if body.contains('<') || body.contains('&') {
-                return Err(Fallback("graphql: student comment needs html sanitization"));
+        if let Some(raw_ids) = c.attachment_ids.as_deref() {
+            for part in raw_ids.split(',') {
+                let s = part.trim();
+                if let Ok(id) = s.parse::<i64>() {
+                    if id > 0 {
+                        all_att_ids.push(id);
+                    }
+                }
             }
+        }
+        if let Some(mid) = c.media_comment_id.as_deref().filter(|s| !s.is_empty()) {
+            all_media_ids.push(mid.to_string());
         }
         if c.author_avatar_image_url
             .as_deref()
@@ -6482,6 +6485,66 @@ async fn student_submission_comments(req: &GqlRequest, with_typename: bool) -> O
             return Err(Fallback("graphql: student comment author custom avatar"));
         }
     }
+    all_att_ids.sort_unstable();
+    all_att_ids.dedup();
+    all_media_ids.sort();
+    all_media_ids.dedup();
+
+    let att_map: HashMap<i64, ggdb::CommentAttachmentRow> = if !all_att_ids.is_empty() {
+        let rows = ggdb::comment_attachments_for_assignment(pool, sub.assignment_id, &all_att_ids)
+            .await
+            .map_err(|_| Fallback("graphql: db error"))?;
+        for att in &rows {
+            if att.locked == Some(true)
+                || att.file_state.as_deref() == Some("hidden")
+                || att.unlock_at.is_some_and(|u| u > now)
+                || att.lock_at.is_some_and(|l| l < now)
+            {
+                return Err(Fallback("graphql: student comment locked attachment"));
+            }
+        }
+        rows.into_iter().map(|a| (a.id, a)).collect()
+    } else {
+        HashMap::new()
+    };
+
+    let disable_verifier = if !att_map.is_empty() {
+        let acct_target = Target::account(&env, sub.root_account_id)
+            .await
+            .map_err(|_| Fallback("graphql: flag eval error"))?;
+        env.feature_enabled(&acct_target, "disable_adding_uuid_verifier_in_api")
+            .await
+            .unwrap_or(false)
+    } else {
+        false
+    };
+
+    let (media_map, tracks_by_mo): (
+        HashMap<String, ggdb::CommentMediaObjectRow>,
+        HashMap<i64, Vec<ggdb::CommentMediaTrackRow>>,
+    ) = if !all_media_ids.is_empty() {
+        if ggdb::kaltura_plugin_enabled(pool)
+            .await
+            .map_err(|_| Fallback("graphql: db error"))?
+        {
+            return Err(Fallback("graphql: student comment kaltura media"));
+        }
+        let mos = ggdb::media_objects_by_media_ids(pool, &all_media_ids)
+            .await
+            .map_err(|_| Fallback("graphql: db error"))?;
+        let mo_ids: Vec<i64> = mos.iter().map(|m| m.id).collect();
+        let tracks = ggdb::media_tracks_for_objects(pool, &mo_ids)
+            .await
+            .map_err(|_| Fallback("graphql: db error"))?;
+        let mut tmap: HashMap<i64, Vec<ggdb::CommentMediaTrackRow>> = HashMap::new();
+        for t in tracks {
+            tmap.entry(t.media_object_id).or_default().push(t);
+        }
+        let mmap = mos.into_iter().map(|m| (m.media_id.clone(), m)).collect();
+        (mmap, tmap)
+    } else {
+        (HashMap::new(), HashMap::new())
+    };
 
     // `Submission#read?(current_user)`
     let part_state = ggdb::submission_participation_state(pool, sub.submission_id, req.user_id)
@@ -6552,15 +6615,122 @@ async fn student_submission_comments(req: &GqlRequest, with_typename: bool) -> O
             Value::Null
         };
 
+        let mut att_vals = Vec::new();
+        if let Some(raw_ids) = c.attachment_ids.as_deref() {
+            for part in raw_ids.split(',') {
+                if let Ok(aid) = part.trim().parse::<i64>() {
+                    if let Some(att) = att_map.get(&aid) {
+                        let mut url = format!(
+                            "{}/files/{}/download?download_frd=1",
+                            req.call.origin, att.id
+                        );
+                        if !disable_verifier {
+                            if let Some(uuid) = att.uuid.as_deref().filter(|s| !s.is_empty()) {
+                                url.push_str("&verifier=");
+                                url.push_str(uuid);
+                            }
+                        }
+                        let mut fm = Map::new();
+                        fm.insert("_id".into(), Value::String(att.id.to_string()));
+                        fm.insert(
+                            "displayName".into(),
+                            att.display_name
+                                .clone()
+                                .or_else(|| att.filename.clone())
+                                .map(Value::String)
+                                .unwrap_or(Value::Null),
+                        );
+                        fm.insert("id".into(), Value::String(encode_relay_id("File", att.id)));
+                        fm.insert(
+                            "mimeClass".into(),
+                            Value::String(
+                                canvas_serializers::attachment::mime_class(
+                                    att.content_type.as_deref(),
+                                )
+                                .to_string(),
+                            ),
+                        );
+                        fm.insert("url".into(), Value::String(url));
+                        if with_typename {
+                            fm.insert("__typename".into(), Value::String("File".into()));
+                        }
+                        att_vals.push(Value::Object(fm));
+                    }
+                }
+            }
+        }
+
+        let media_val = c
+            .media_comment_id
+            .as_deref()
+            .and_then(|mid| media_map.get(mid))
+            .map(|mo| {
+                let tracks_vals: Vec<Value> = tracks_by_mo
+                    .get(&mo.id)
+                    .map(|ts| {
+                        ts.iter()
+                            .filter(|t| t.attachment_id.is_none() || t.attachment_id == mo.attachment_id)
+                            .map(|t| {
+                                let mut tm = Map::new();
+                                tm.insert("_id".into(), Value::String(t.id.to_string()));
+                                tm.insert(
+                                    "locale".into(),
+                                    t.locale.clone().map_or(Value::Null, Value::String),
+                                );
+                                tm.insert(
+                                    "content".into(),
+                                    t.content.clone().map_or(Value::Null, Value::String),
+                                );
+                                tm.insert(
+                                    "kind".into(),
+                                    t.kind.clone().map_or(Value::Null, Value::String),
+                                );
+                                if with_typename {
+                                    tm.insert("__typename".into(), Value::String("MediaTrack".into()));
+                                }
+                                Value::Object(tm)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mt = mo
+                    .media_type
+                    .as_deref()
+                    .filter(|t| matches!(*t, "audio" | "video"))
+                    .map(|t| Value::String(t.to_string()))
+                    .unwrap_or(Value::Null);
+                let mut mm = Map::new();
+                mm.insert("id".into(), Value::String(encode_relay_id("MediaObject", mo.id)));
+                mm.insert("_id".into(), Value::String(mo.media_id.clone()));
+                mm.insert("mediaSources".into(), Value::Array(Vec::new()));
+                mm.insert("mediaTracks".into(), Value::Array(tracks_vals));
+                mm.insert("mediaType".into(), mt);
+                mm.insert(
+                    "title".into(),
+                    mo.title.clone().map_or(Value::Null, Value::String),
+                );
+                if with_typename {
+                    mm.insert("__typename".into(), Value::String("MediaObject".into()));
+                }
+                Value::Object(mm)
+            })
+            .unwrap_or(Value::Null);
+
+        let html_comment = match c.comment.as_deref() {
+            Some(raw) if raw.contains('<') || raw.contains('&') => {
+                canvas_a11y::sanitize::clean_canvas(raw)
+                    .map_err(|_| Fallback("graphql: student comment needs html sanitization"))?
+            }
+            Some(raw) => raw.to_string(),
+            None => String::new(),
+        };
+
         let mut cm = Map::new();
         cm.insert("_id".into(), Value::String(c.id.to_string()));
-        cm.insert("attachments".into(), Value::Array(vec![]));
+        cm.insert("attachments".into(), Value::Array(att_vals));
         cm.insert("author".into(), author_val);
-        cm.insert(
-            "htmlComment".into(),
-            Value::String(c.comment.clone().unwrap_or_default()),
-        );
-        cm.insert("mediaObject".into(), Value::Null);
+        cm.insert("htmlComment".into(), Value::String(html_comment));
+        cm.insert("mediaObject".into(), media_val);
         cm.insert(
             "read".into(),
             Value::Bool(sub_is_read || viewed_ids.contains(&c.id)),
@@ -6582,7 +6752,10 @@ async fn student_submission_comments(req: &GqlRequest, with_typename: bool) -> O
     );
     pi.insert("hasPreviousPage".into(), Value::Bool(page.has_previous_page));
     if with_typename {
-        pi.insert("__typename".into(), Value::String("PageInfo".into()));
+        pi.insert(
+            "__typename".into(),
+            Value::String("TotalCountPageInfo".into()),
+        );
     }
 
     let mut conn = Map::new();

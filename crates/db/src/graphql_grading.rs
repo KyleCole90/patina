@@ -2130,3 +2130,108 @@ pub async fn sub_assignment_submissions_for_parents(
     .fetch_all(pool)
     .await
 }
+
+// ============================================================================
+// Wave 11: GetStudentSubmissionComments attachments & media objects
+// ============================================================================
+
+#[derive(Clone, Debug, FromRow)]
+pub struct CommentAttachmentRow {
+    pub id: i64,
+    pub display_name: Option<String>,
+    pub filename: Option<String>,
+    pub content_type: Option<String>,
+    pub uuid: Option<String>,
+    pub file_state: Option<String>,
+    pub locked: Option<bool>,
+    pub lock_at: Option<NaiveDateTime>,
+    pub unlock_at: Option<NaiveDateTime>,
+}
+
+pub async fn comment_attachments_for_assignment(
+    pool: &PgPool,
+    assignment_id: i64,
+    ids: &[i64],
+) -> Result<Vec<CommentAttachmentRow>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as(
+        "SELECT id, display_name, filename, content_type, uuid, file_state, locked, lock_at, unlock_at
+         FROM public.attachments
+         WHERE id = ANY($1)
+           AND context_type = 'Assignment'
+           AND context_id = $2
+           AND COALESCE(file_state, 'available') NOT IN ('deleted', 'broken')
+         ORDER BY id ASC",
+    )
+    .bind(ids)
+    .bind(assignment_id)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct CommentMediaObjectRow {
+    pub id: i64,
+    pub media_id: String,
+    pub title: Option<String>,
+    pub media_type: Option<String>,
+    pub attachment_id: Option<i64>,
+}
+
+pub async fn media_objects_by_media_ids(
+    pool: &PgPool,
+    media_ids: &[String],
+) -> Result<Vec<CommentMediaObjectRow>, sqlx::Error> {
+    if media_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as(
+        "SELECT id, media_id, title, media_type, attachment_id
+         FROM public.media_objects
+         WHERE media_id = ANY($1)
+         ORDER BY id ASC",
+    )
+    .bind(media_ids)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct CommentMediaTrackRow {
+    pub id: i64,
+    pub media_object_id: i64,
+    pub attachment_id: Option<i64>,
+    pub locale: Option<String>,
+    pub content: Option<String>,
+    pub kind: Option<String>,
+}
+
+pub async fn media_tracks_for_objects(
+    pool: &PgPool,
+    media_object_ids: &[i64],
+) -> Result<Vec<CommentMediaTrackRow>, sqlx::Error> {
+    if media_object_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as(
+        "SELECT id, media_object_id, attachment_id, locale, content, kind
+         FROM public.media_tracks
+         WHERE media_object_id = ANY($1)
+           AND COALESCE(workflow_state, 'active') <> 'deleted'
+         ORDER BY locale ASC NULLS LAST, id ASC",
+    )
+    .bind(media_object_ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn kaltura_plugin_enabled(pool: &PgPool) -> Result<bool, sqlx::Error> {
+    let found: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 FROM public.plugin_settings WHERE name = 'kaltura' AND disabled = FALSE LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await?;
+    Ok(found.is_some())
+}
