@@ -646,14 +646,21 @@ pub async fn update(
     let dates_changed = new_start != section.start_at
         || new_end != section.end_at
         || new_restrict != section.restrict_enrollments_to_section_dates;
-    if dates_changed && store::section_has_enrollments(pool, section.id).await? {
-        return Err(Fallback("section date change with enrollments (invalidate_states)"));
-    }
     if dates_changed && store::course_has_course_paces(pool, course.id).await? {
         return Err(Fallback("section date change with course paces"));
     }
 
     let now = call.ctx.clock.now_naive();
+    let term = if dates_changed {
+        store::term_by_id(pool, course.root_account_id, course.enrollment_term_id).await?
+    } else {
+        None
+    };
+    let overrides = if dates_changed {
+        store::term_overrides(pool, &[course.enrollment_term_id]).await?
+    } else {
+        vec![]
+    };
     let mut tx = pool.begin().await?;
     let updated = store::update_section(
         &mut *tx,
@@ -670,6 +677,17 @@ pub async fn update(
     )
     .await?;
     if dates_changed {
+        let enrollments = store::section_enrollments_for_recalc(&mut *tx, section.id).await?;
+        recalculate_section_enrollment_states(
+            &mut *tx,
+            &course,
+            &updated,
+            term.as_ref(),
+            &overrides,
+            &enrollments,
+            now,
+        )
+        .await?;
         store::touch_section_enrollments_and_users(&mut *tx, section.id, now).await?;
     }
     store::touch_course(&mut *tx, course.id, now).await?;
@@ -1018,23 +1036,20 @@ pub async fn crosslist(
     if section.course_id == new_course.id {
         return render_written_section(&call, &course, &section, is_api).await;
     }
-    if store::crosslist_has_side_effects(pool, section.id, course.id, new_course.id).await? {
-        return Err(Fallback("crosslist with enrollments/assignments/associations"));
-    }
 
     let nonxlist = section.nonxlist_course_id.or(Some(section.course_id));
-    let now = call.ctx.clock.now_naive();
-    let mut tx = pool.begin().await?;
-    let updated = store::move_section_to_course(
-        &mut *tx,
-        section.id,
-        new_course.id,
-        new_course.root_account_id,
+    let updated = move_section_full(
+        &call,
+        pool,
+        &course,
+        &section,
+        &new_course,
         nonxlist,
-        now,
+        false,
+        me,
+        is_api,
     )
     .await?;
-    tx.commit().await?;
 
     render_written_section(&call, &new_course, &updated, is_api).await
 }
@@ -1100,27 +1115,244 @@ pub async fn uncrosslist(
         return render_written_section(&call, &course, &section, is_api).await;
     }
 
-    if orig_course.workflow_state == "deleted" {
-        return Err(Fallback("uncrosslist restoring deleted course (Auditors::Course)"));
+    let restore_deleted = orig_course.workflow_state == "deleted";
+    let updated = move_section_full(
+        &call,
+        pool,
+        &course,
+        &section,
+        &orig_course,
+        None,
+        restore_deleted,
+        me,
+        is_api,
+    )
+    .await?;
+
+    render_written_section(&call, &orig_course, &updated, is_api).await
+}
+
+fn course_setting_bool(course: &CourseRow, key: &str) -> bool {
+    let Some(raw) = course.settings.as_deref() else {
+        return false;
+    };
+    let Ok(y) = canvas_core::yaml::decode(raw) else {
+        return false;
+    };
+    let sym = format!(":{key}");
+    y.get(key)
+        .or_else(|| y.get(&sym))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+async fn recalculate_section_enrollment_states(
+    conn: &mut canvas_db::PgConnection,
+    course: &CourseRow,
+    section: &SectionRow,
+    term: Option<&store::TermRow>,
+    overrides: &[store::TermOverrideRow],
+    enrollments: &[store::SectionEnrollmentForRecalc],
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    let restrict_future = course_setting_bool(course, "restrict_student_future_view");
+    let restrict_past = course_setting_bool(course, "restrict_student_past_view");
+    for e in enrollments {
+        let invalidateable = e.current_state.as_deref().is_none_or(|s| {
+            matches!(
+                s,
+                "pending_invited" | "pending_active" | "invited" | "active" | "completed" | "inactive"
+            )
+        });
+        if !invalidateable {
+            continue;
+        }
+        let (es_state, es_start, es_until) = super::api::compute_enrollment_state(
+            &e.workflow_state,
+            &e.kind,
+            e.start_at,
+            e.end_at,
+            course,
+            section,
+            term,
+            overrides,
+            now,
+        );
+        if e.temporary_enrollment_pairing_id.is_some() && es_state == "completed" {
+            return Err(Fallback("section date change temporary enrollment expiry"));
+        }
+        let view_restrictable = matches!(e.kind.as_str(), "StudentEnrollment" | "ObserverEnrollment");
+        let restricted_access = if view_restrictable {
+            if matches!(es_state.as_str(), "pending_invited" | "pending_active") {
+                restrict_future
+            } else if es_state == "completed" {
+                restrict_past
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        store::upsert_enrollment_state(
+            &mut *conn,
+            e.id,
+            course.root_account_id,
+            &es_state,
+            es_start,
+            es_until,
+            restricted_access,
+            now,
+        )
+        .await?;
     }
-    if store::crosslist_has_side_effects(pool, section.id, course.id, orig_course.id).await? {
-        return Err(Fallback("uncrosslist with enrollments/assignments/associations"));
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn move_section_full(
+    call: &Call,
+    pool: &canvas_db::PgPool,
+    old_course: &CourseRow,
+    section: &SectionRow,
+    target_course: &CourseRow,
+    new_nonxlist: Option<i64>,
+    restore_deleted: bool,
+    me: Option<i64>,
+    is_api: bool,
+) -> Result<SectionRow, Fallback> {
+    let has_enrollments = store::section_has_enrollments(pool, section.id).await?;
+    if has_enrollments && store::course_has_active_assignments(pool, target_course.id).await? {
+        return Err(Fallback("crosslist with enrollments and target assignments"));
     }
 
     let now = call.ctx.clock.now_naive();
+    let term = store::term_by_id(pool, target_course.root_account_id, target_course.enrollment_term_id).await?;
+    let overrides = store::term_overrides(pool, &[target_course.enrollment_term_id]).await?;
+    let target_chain_full = store::account_chain_ids(pool, target_course.account_id).await?;
+    let mut assoc_depths: std::collections::BTreeMap<i64, i32> = std::collections::BTreeMap::new();
+    for (idx, &aid) in target_chain_full.iter().enumerate() {
+        assoc_depths.insert(aid, idx as i32);
+    }
+    if let Some(nx_cid) = new_nonxlist {
+        let nx_acct_id = if nx_cid == old_course.id {
+            Some(old_course.account_id)
+        } else {
+            store::course_by_id(pool, nx_cid).await?.map(|c| c.account_id)
+        };
+        if let Some(nx_aid) = nx_acct_id {
+            for (idx, &aid) in store::account_chain_ids(pool, nx_aid).await?.iter().enumerate() {
+                let d = idx as i32;
+                assoc_depths
+                    .entry(aid)
+                    .and_modify(|cur| *cur = (*cur).min(d))
+                    .or_insert(d);
+            }
+        }
+    }
+    let account_depths: Vec<(i64, i32)> = assoc_depths.into_iter().collect();
+    let target_chain = if old_course.account_id != target_course.account_id {
+        target_chain_full
+    } else {
+        vec![]
+    };
+
+    let mut effective_target = target_course.clone();
     let mut tx = pool.begin().await?;
+    if restore_deleted {
+        store::restore_deleted_course_claimed(&mut *tx, target_course.id, now).await?;
+        effective_target.workflow_state = "claimed".to_string();
+        if let Some(uid) = me {
+            let mut rnd = [0u8; 16];
+            getrandom::fill(&mut rnd).map_err(|_| Fallback("audit uuid rng"))?;
+            let uuid = format!(
+                "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+                u32::from_be_bytes([rnd[0], rnd[1], rnd[2], rnd[3]]),
+                u16::from_be_bytes([rnd[4], rnd[5]]),
+                (u16::from_be_bytes([rnd[6], rnd[7]]) & 0x0fff) | 0x4000,
+                (u16::from_be_bytes([rnd[8], rnd[9]]) & 0x3fff) | 0x8000,
+                u64::from_be_bytes([0, 0, rnd[10], rnd[11], rnd[12], rnd[13], rnd[14], rnd[15]]),
+            );
+            let rec = canvas_db::courses_rows::CourseAuditRecord {
+                uuid: &uuid,
+                account_id: target_course.account_id,
+                course_id: target_course.id,
+                data_json: "{}",
+                event_source: if is_api { "api" } else { "manual" },
+                event_type: "claimed",
+                request_id: "",
+                user_id: Some(uid),
+                created_at: now,
+            };
+            if !canvas_db::courses_rows::insert_course_audit_record(&mut *tx, &rec).await? {
+                return Err(Fallback("uncrosslist restoring deleted course (missing audit partition)"));
+            }
+        }
+    }
+
     let updated = store::move_section_to_course(
         &mut *tx,
         section.id,
-        orig_course.id,
-        orig_course.root_account_id,
-        None,
+        target_course.id,
+        target_course.root_account_id,
+        new_nonxlist,
         now,
     )
     .await?;
-    tx.commit().await?;
+    store::sync_section_account_associations(
+        &mut *tx,
+        section.id,
+        target_course.id,
+        target_course.root_account_id,
+        &account_depths,
+        now,
+    )
+    .await?;
+    store::delete_section_overrides_and_visibilities(&mut *tx, section.id, now).await?;
 
-    render_written_section(&call, &orig_course, &updated, is_api).await
+    let enrollments = store::section_enrollments_for_recalc(&mut *tx, section.id).await?;
+    if !enrollments.is_empty() {
+        store::move_section_enrollments(&mut *tx, section.id, target_course.id, target_course.root_account_id).await?;
+        let mut user_ids: Vec<i64> = enrollments.iter().map(|e| e.user_id).collect();
+        user_ids.sort_unstable();
+        user_ids.dedup();
+        store::carry_over_and_auto_add_favorites(
+            &mut *tx,
+            &user_ids,
+            old_course.id,
+            target_course.id,
+            target_course.root_account_id,
+            now,
+        )
+        .await?;
+        recalculate_section_enrollment_states(
+            &mut *tx,
+            &effective_target,
+            &updated,
+            term.as_ref(),
+            &overrides,
+            &enrollments,
+            now,
+        )
+        .await?;
+        if !target_chain.is_empty() {
+            for &uid in &user_ids {
+                store::ensure_user_account_associations(
+                    &mut *tx,
+                    uid,
+                    &target_chain,
+                    target_course.root_account_id,
+                    now,
+                )
+                .await?;
+            }
+        }
+        for &uid in &user_ids {
+            store::touch_user(&mut *tx, uid, now).await?;
+        }
+    }
+    store::touch_course_assignments(&mut *tx, old_course.id, target_course.id, now).await?;
+    tx.commit().await?;
+    Ok(updated)
 }
 
 async fn render_written_section(

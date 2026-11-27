@@ -666,11 +666,25 @@ fn check_state_param_shape(call: &Call) -> Result<Option<Vec<String>>, Fallback>
 }
 
 async fn check_index_common_guards(call: &Call) -> Result<(), Fallback> {
-    // Check `pagination_override_key_list` setting when token auth is used
+    // Check `pagination_override_key_list` setting only when token auth matches a listed key
+    let Some(dev_key_id) = call.ctx.login.as_ref().and_then(|l| match &l.source {
+        crate::auth::Source::Token(t) => Some(t.developer_key_id),
+        _ => None,
+    }) else {
+        return Ok(());
+    };
     let pool = call.ctx.app.db.default_pool();
     if let Some(v) = canvas_db::settings::get(pool, "pagination_override_key_list").await? {
         if !v.trim().is_empty() {
-            return Err(Fallback("pagination_override_key_list"));
+            let shard = canvas_db::default_shard_id(pool).await?;
+            let global_dk = shard * canvas_core::id::IDS_PER_SHARD + dev_key_id;
+            let matches = v.split(',').any(|s| {
+                let n = api::paginate::ruby_to_i(s.trim());
+                n == global_dk || n == dev_key_id
+            });
+            if matches {
+                return Err(Fallback("pagination_override_key_list"));
+            }
         }
     }
     Ok(())
@@ -2209,7 +2223,7 @@ fn is_course_concluded(c: &CourseRow, now: NaiveDateTime) -> bool {
 }
 
 /// Computes `EnrollmentState#recalculate_state` for an enrollment.
-fn compute_enrollment_state(
+pub(super) fn compute_enrollment_state(
     wf_state: &str,
     kind: &str,
     e_start: Option<NaiveDateTime>,

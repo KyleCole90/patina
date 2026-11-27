@@ -2603,3 +2603,190 @@ pub async fn observed_student_enrollment_ids(
     .await
 }
 
+#[derive(Clone, Debug, FromRow)]
+pub struct SectionEnrollmentForRecalc {
+    pub id: i64,
+    pub user_id: i64,
+    pub root_account_id: i64,
+    pub workflow_state: String,
+    #[sqlx(rename = "type")]
+    pub kind: String,
+    pub start_at: Option<NaiveDateTime>,
+    pub end_at: Option<NaiveDateTime>,
+    pub temporary_enrollment_pairing_id: Option<i64>,
+    pub current_state: Option<String>,
+}
+
+pub async fn section_enrollments_for_recalc(
+    conn: &mut PgConnection,
+    section_id: i64,
+) -> Result<Vec<SectionEnrollmentForRecalc>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT e.id, e.user_id, e.root_account_id, e.workflow_state, e.type,
+                e.start_at, e.end_at, e.temporary_enrollment_pairing_id,
+                es.state AS current_state
+         FROM public.enrollments e
+         LEFT JOIN public.enrollment_states es ON es.enrollment_id = e.id
+         WHERE e.course_section_id = $1
+         ORDER BY e.id ASC",
+    )
+    .bind(section_id)
+    .fetch_all(conn)
+    .await
+}
+
+pub async fn delete_section_overrides_and_visibilities(
+    conn: &mut PgConnection,
+    section_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.assignment_overrides
+         SET workflow_state = 'deleted', updated_at = $2
+         WHERE set_type = 'CourseSection' AND set_id = $1 AND workflow_state <> 'deleted'",
+    )
+    .bind(section_id)
+    .bind(now)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "UPDATE public.discussion_topic_section_visibilities
+         SET workflow_state = 'deleted', updated_at = $2
+         WHERE course_section_id = $1 AND workflow_state <> 'deleted'",
+    )
+    .bind(section_id)
+    .bind(now)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+pub async fn move_section_enrollments(
+    conn: &mut PgConnection,
+    section_id: i64,
+    new_course_id: i64,
+    new_root_account_id: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.enrollments
+         SET course_id = $2, root_account_id = $3
+         WHERE course_section_id = $1",
+    )
+    .bind(section_id)
+    .bind(new_course_id)
+    .bind(new_root_account_id)
+    .execute(conn)
+    .await
+    .map(drop)
+}
+
+pub async fn carry_over_and_auto_add_favorites(
+    conn: &mut PgConnection,
+    user_ids: &[i64],
+    old_course_id: i64,
+    new_course_id: i64,
+    root_account_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    if user_ids.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO public.favorites (user_id, context_id, context_type, root_account_id, created_at, updated_at)
+         SELECT DISTINCT f.user_id, $3, 'Course', $4, $5, $5
+         FROM public.favorites f
+         WHERE f.user_id = ANY($1)
+           AND f.context_type = 'Course'
+           AND (
+             f.context_id = $2
+             OR EXISTS (
+               SELECT 1 FROM public.enrollments e
+               JOIN public.enrollment_states es ON es.enrollment_id = e.id
+               WHERE e.user_id = f.user_id
+                 AND e.course_id = f.context_id
+                 AND e.workflow_state IN ('active', 'invited')
+                 AND es.state IN ('active', 'invited', 'pending_active', 'pending_invited')
+             )
+           )
+         ON CONFLICT (user_id, context_id, context_type) DO NOTHING",
+    )
+    .bind(user_ids)
+    .bind(old_course_id)
+    .bind(new_course_id)
+    .bind(root_account_id)
+    .bind(now)
+    .execute(conn)
+    .await
+    .map(drop)
+}
+
+pub async fn touch_course_assignments(
+    conn: &mut PgConnection,
+    old_course_id: i64,
+    new_course_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.assignments
+         SET updated_at = $3
+         WHERE context_type = 'Course' AND context_id IN ($1, $2)",
+    )
+    .bind(old_course_id)
+    .bind(new_course_id)
+    .bind(now)
+    .execute(conn)
+    .await
+    .map(drop)
+}
+
+pub async fn course_has_active_assignments(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+           SELECT 1 FROM public.assignments
+           WHERE context_type = 'Course' AND context_id = $1
+             AND workflow_state <> 'deleted'
+         )",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn sync_section_account_associations(
+    conn: &mut PgConnection,
+    section_id: i64,
+    target_course_id: i64,
+    target_root_account_id: i64,
+    account_depths: &[(i64, i32)],
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "DELETE FROM public.course_account_associations
+         WHERE course_section_id = $1",
+    )
+    .bind(section_id)
+    .execute(&mut *conn)
+    .await?;
+    for &(account_id, depth) in account_depths {
+        sqlx::query(
+            "INSERT INTO public.course_account_associations
+               (course_id, account_id, depth, course_section_id, root_account_id, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $6)
+             ON CONFLICT (course_id, course_section_id, account_id) DO UPDATE
+               SET depth = EXCLUDED.depth, updated_at = EXCLUDED.updated_at",
+        )
+        .bind(target_course_id)
+        .bind(account_id)
+        .bind(depth)
+        .bind(section_id)
+        .bind(target_root_account_id)
+        .bind(now)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
