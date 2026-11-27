@@ -1061,6 +1061,11 @@ pub(super) fn tools_supported(tools: &[NavTool]) -> bool {
         if t.placements.is_empty() && t.tool_id.as_deref() == Some("Quizzes 2") {
             return true;
         }
+        // only LTI 1.1 tools get default placements, so a 1.3 tool with none
+        // appears in no placement list
+        if t.placements.is_empty() && t.lti_version == "1.3" {
+            return true;
+        }
         t.lti_version == "1.1"
             && t.developer_key_id.is_none()
             && (t.tool_id.is_none() || t.tool_id.as_deref() == Some("Quizzes 2"))
@@ -1293,6 +1298,9 @@ mod tests {
             placements: placements.iter().map(|s| s.to_string()).collect(),
         };
         assert!(tools_supported(&[mk(Some("Quizzes 2"), &[])]));
+        let lti13 = |placements: &[&str]| NavTool { lti_version: "1.3".into(), developer_key_id: Some(1), ..mk(Some("LTI Test Tool"), placements) };
+        assert!(tools_supported(&[lti13(&[])]));
+        assert!(!tools_supported(&[lti13(&["course_navigation"])]));
         assert!(tools_supported(&[mk(None, &["post_grades"])]));
         assert!(tools_supported(&[mk(None, &["quiz_index_menu", "discussion_topic_index_menu"])]));
         assert!(!tools_supported(&[mk(Some("chat"), &[])]));
