@@ -244,10 +244,10 @@ async fn course_show_page(
         return Err(Fallback("courses#show format suffix"));
     }
     let cid = parse_course_id(&raw_id)?;
+    let has_reg_success = req.params.get("registration_success").is_some();
     if req.params.get("invitation").is_some()
         || req.params.get("verification").is_some()
         || req.params.get("for_reload").is_some()
-        || req.params.get("registration_success").is_some()
         || req.params.get("embed").is_some()
     {
         return Err(Fallback("courses#show special query param"));
@@ -391,17 +391,6 @@ async fn course_show_page(
         return Err(Fallback("courses#show differentiation tag converter"));
     }
 
-    let facts = cdb::course_home_facts(pool, cid, course.account_id, me, now).await?;
-    if facts.has_pending_enrollment
-        || (!is_non_feed && facts.has_stream_items)
-        || facts.has_sub_nav_tools
-        || facts.has_recent_feedback
-        || facts.has_upcoming_events
-        || facts.has_todo_items
-    {
-        return Err(Fallback("courses#show dynamic stream/events/todos/tools"));
-    }
-
     let enrollment = cdb::first_course_enrollment_for_user(pool, cid, me).await?;
     let is_observer_enrolled = enrollment
         .as_ref()
@@ -415,6 +404,17 @@ async fn course_show_page(
     let enrollment_is_student = enrollment
         .as_ref()
         .is_some_and(|e| matches!(e.r#type.as_str(), "StudentEnrollment" | "StudentViewEnrollment"));
+
+    let facts = cdb::course_home_facts(pool, cid, course.account_id, me, now).await?;
+    if facts.has_pending_enrollment
+        || (!is_non_feed && facts.has_stream_items)
+        || facts.has_sub_nav_tools
+        || (is_student && facts.has_recent_feedback)
+        || (!enrollment_is_student && !matches!(home_view, "syllabus" | "assignments") && facts.has_upcoming_events)
+        || (!enrollment_is_student && facts.has_todo_items)
+    {
+        return Err(Fallback("courses#show dynamic stream/events/todos/tools"));
+    }
 
     let course_name = course.name.clone().unwrap_or_default();
     let course_code = course.course_code.clone().unwrap_or_else(|| course_name.clone());
@@ -457,7 +457,17 @@ async fn course_show_page(
             "CAN_ADD_OBSERVEE": can_add_observee,
         }),
     );
-    env.insert("INCOMPLETE_REGISTRATION".into(), Value::Null);
+    let incomplete_reg = if has_reg_success {
+        let pre = req
+            .ctx
+            .login
+            .as_ref()
+            .is_some_and(|l| l.user.workflow_state == "pre_registered");
+        json!(pre)
+    } else {
+        Value::Null
+    };
+    env.insert("INCOMPLETE_REGISTRATION".into(), incomplete_reg);
     env.insert("USER_EMAIL".into(), json!(email));
     let fenv = FlagEnv {
         pool,
@@ -771,9 +781,10 @@ async fn course_show_page(
         )
         .await?;
         let quizzes_next = flag_enabled_on(&req, &shell, ContextRef::Course(cid), "quizzes_next").await?;
-        if quizzes_next {
-            return Err(Fallback("courses#show modules quizzes_next"));
-        }
+        let new_quizzes_enabled = quizzes_next
+            && cdb::course_has_quiz_lti_tool(pool, cid, &account_ids).await?;
+        let new_quizzes_by_default = new_quizzes_enabled
+            && flag_enabled_on(&req, &shell, ContextRef::Course(cid), "new_quizzes_by_default").await?;
         let new_sis_integrations = flag_enabled_on(
             &req,
             &shell,
@@ -895,8 +906,8 @@ async fn course_show_page(
         env.insert("DEFAULT_POST_TO_SIS".into(), json!(default_post_to_sis));
         env.insert("PUBLISH_FINAL_GRADE".into(), json!(publish_final_grade));
         env.insert("restrict_quantitative_data".into(), json!(false));
-        env.insert("NEW_QUIZZES_ENABLED".into(), json!(false));
-        env.insert("NEW_QUIZZES_BY_DEFAULT".into(), json!(false));
+        env.insert("NEW_QUIZZES_ENABLED".into(), json!(new_quizzes_enabled));
+        env.insert("NEW_QUIZZES_BY_DEFAULT".into(), json!(new_quizzes_by_default));
         if is_master_course || is_child_course {
             env.insert(
                 "MASTER_COURSE_SETTINGS".into(),
