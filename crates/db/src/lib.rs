@@ -84,3 +84,4 @@ pub async fn ping(pool: &PgPool) -> Result<(), sqlx::Error> {
     sqlx::query("SELECT 1").execute(pool).await.map(drop)
 }
 pub mod blueprint_ui;
+pub mod graphql_w12_outcomes;
