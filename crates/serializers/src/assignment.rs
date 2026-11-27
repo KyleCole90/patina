@@ -322,7 +322,14 @@ impl AssignmentRows {
 
         // 4. Quizzes, discussion topics, wiki pages, external tool tags, resource links.
         let quizzes = adb::quizzes_for_assignments(pool, &asg_ids).await?;
-        let topics = adb::discussion_topics_for_assignments(pool, &asg_ids).await?;
+        let topic_asg_ids = uniq(
+            asg_ids.iter().copied().chain(
+                asgs.iter()
+                    .filter(|a| a.submission_types.as_deref() == Some("discussion_topic"))
+                    .filter_map(|a| a.parent_assignment_id),
+            ),
+        );
+        let topics = adb::discussion_topics_for_assignments(pool, &topic_asg_ids).await?;
         let wiki_pages = adb::wiki_pages_for_assignments(pool, &asg_ids).await?;
 
         let quiz_ids: Vec<i64> = quizzes.iter().map(|q| q.id).collect();
@@ -334,10 +341,25 @@ impl AssignmentRows {
                 r.quizzes.entry(aid).or_insert(q);
             }
         }
+        let mut topics_by_asg: HashMap<i64, adb::DiscussionTopic> = HashMap::new();
         for t in topics {
             if let Some(aid) = t.assignment_id {
-                r.discussion_topics.entry(aid).or_insert(t);
+                topics_by_asg.entry(aid).or_insert(t);
             }
+        }
+        for a in &asgs {
+            if a.submission_types.as_deref() == Some("discussion_topic") {
+                if let Some(pid) = a.parent_assignment_id {
+                    if !topics_by_asg.contains_key(&a.id) {
+                        if let Some(pt) = topics_by_asg.get(&pid).cloned() {
+                            r.discussion_topics.entry(a.id).or_insert(pt);
+                        }
+                    }
+                }
+            }
+        }
+        for (aid, t) in topics_by_asg {
+            r.discussion_topics.entry(aid).or_insert(t);
         }
         for (aid, wp_id) in wiki_pages {
             r.wiki_pages.entry(aid).or_insert(wp_id);
@@ -1488,14 +1510,6 @@ impl AssignmentView<'_> {
             }
         }
 
-        if args.include_discussion_topic
-            && a.parent_assignment_id.is_some()
-            && a.submission_types.as_deref() == Some("discussion_topic")
-        {
-            // calendar sub_assignment events still build titles without
-            // `title_with_required_replies`; keep them on Rails.
-            return Err(Unported("assignment_json discussion_topic sub_assignment"));
-        }
         if args.include_discussion_topic && self.assignment_is_discussion_topic(a) {
             let dt = &self.rows.discussion_topics[&a.id];
             let drows = self
