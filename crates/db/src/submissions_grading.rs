@@ -2398,6 +2398,20 @@ pub async fn grade_student(
     opts: &GradeStudentOpts<'_>,
     now: NaiveDateTime,
 ) -> Result<Vec<i64>, GradeError> {
+    grade_student_as(pool, assignment_id, original_student_id, opts, Some(opts.grader_id), now).await
+}
+
+/// `grade_student` with `grader` stored as the submissions' `grader_id`:
+/// `None` is `skip_grader_check` with no `:grader` (a default grade for a
+/// missing submission).
+pub async fn grade_student_as(
+    pool: &PgPool,
+    assignment_id: i64,
+    original_student_id: i64,
+    opts: &GradeStudentOpts<'_>,
+    grader: Option<i64>,
+    now: NaiveDateTime,
+) -> Result<Vec<i64>, GradeError> {
     let asg = load_grading_assignment(pool, assignment_id)
         .await?
         .ok_or(GradeError::NotFound)?;
@@ -2555,7 +2569,7 @@ pub async fn grade_student(
             sub.body = Some(b.to_string());
         }
 
-        sub.grader_id = Some(opts.grader_id);
+        sub.grader_id = grader;
         sub.excused = Some(excused_flag && computed_score.is_none());
         sub.grade = computed_grade.clone();
         sub.score = computed_score;
