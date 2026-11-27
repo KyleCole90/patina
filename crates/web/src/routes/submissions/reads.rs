@@ -1810,12 +1810,18 @@ pub(crate) async fn render_submissions_batch(
         need2.users.extend(extras.extra_user_ids.iter().copied());
         AssignmentRows::load(pool, &need2, domain_root, now).await?
     };
-    // Discussion checkpoint parents: preload like `show`, then reload with the
+    // Discussion checkpoint parents and graded discussions: preload like `show`
+    // (sub-assignments, `discussion_entries`), then reload with the
     // sub-assignments and their submissions.
     let parents: Vec<(i64, i64, i64)> = sub_ids
         .iter()
         .filter_map(|sid| rows.submissions.get(sid))
-        .filter(|s| rows.assignments.get(&s.assignment_id).is_some_and(|a| a.has_sub_assignments))
+        .filter(|s| {
+            rows.assignments.get(&s.assignment_id).is_some_and(|a| {
+                a.has_sub_assignments
+                    || a.submission_types.as_deref().is_some_and(|t| t.contains("discussion_topic"))
+            })
+        })
         .map(|s| (s.assignment_id, s.id, s.user_id))
         .collect();
     if !parents.is_empty() {

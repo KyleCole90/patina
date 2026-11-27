@@ -29,7 +29,7 @@ pub(crate) async fn preload(
         let topic = cdb::assignment_root_topic(pool, asg_id).await?;
         let subs = cdb::active_sub_assignments(pool, asg_id).await?;
         let mut has_active = false;
-        let mut list = vec![];
+        let mut list: Vec<SubSubmission> = vec![];
         for (sa_id, tag) in subs {
             let (active, any) = cdb::sub_submission_for_user(pool, sa_id, user_id).await?;
             let Some(row) = active else {
@@ -59,14 +59,18 @@ pub(crate) async fn preload(
                 published_score: row.published_score,
             });
         }
-        cp.sub_submissions.insert(sub_id, (has_active, list));
 
         // Group topics search child topics; leave those unported.
         if let Some((tid, None, _)) = topic {
             let eids = cdb::active_entry_ids_for_user(pool, tid, user_id).await?;
             let json = serialize_entries(call, course_id, &eids).await?;
+            // Sub-assignments reach the same topic through `parent_assignment`.
+            for sub in &list {
+                cp.entries.insert(sub.submission_id, json.clone());
+            }
             cp.entries.insert(sub_id, json);
         }
+        cp.sub_submissions.insert(sub_id, (has_active, list));
     }
     Ok((cp, extra_asgs, extra_subs))
 }
