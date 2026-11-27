@@ -1409,6 +1409,24 @@ async fn insert_submission_version_and_index(
     Ok(ver_num)
 }
 
+/// `versions.current.yaml = ...; save` (no `on_update` callback, so no index row).
+async fn update_current_submission_version(
+    pool: &PgPool,
+    sub: &SubmissionFullRow,
+    number: i32,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.versions SET yaml = $3
+         WHERE versionable_type = 'Submission' AND versionable_id = $1 AND number = $2",
+    )
+    .bind(sub.id)
+    .bind(number)
+    .bind(sub.to_version_yaml())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 async fn max_submission_version_number(pool: &PgPool, sub_id: i64) -> Result<i32, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT COALESCE(MAX(number), 0)::int FROM public.versions
@@ -1853,11 +1871,24 @@ async fn aggregate_checkpoint_submissions(
 // Core Submission save pipeline (mirrors Submission callbacks)
 // ---------------------------------------------------------------------------
 
+/// How `simply_versioned` treats this save (`explicit: true` on `Submission`).
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Versioning {
+    /// plain `save!`: if `new_version_needed?`, update the current version,
+    /// or create the first one
+    #[default]
+    Save,
+    /// `with_versioning(explicit: false)`: always version; update the current one if any
+    Forced,
+    /// `with_versioning(explicit: true)`: always create a new version
+    Explicit,
+}
+
 #[derive(Default)]
 struct SaveOpts<'a> {
     regraded: bool,
     audit_grade_changes: bool,
-    explicit_versioning: bool,
+    versioning: Versioning,
     graded_anonymously_set: bool,
     post_manually: bool,
     discussion_checkpoints_enabled: bool,
@@ -2216,10 +2247,15 @@ async fn save_submission_with_callbacks(
     }
 
     // 7. simply_versioned
-    let version_number = if opts.explicit_versioning && versionable_changed {
-        insert_submission_version_and_index(pool, sub, now).await?
-    } else {
-        max_submission_version_number(pool, sub.id).await?
+    let current = max_submission_version_number(pool, sub.id).await?;
+    let version_number = match opts.versioning {
+        Versioning::Explicit => insert_submission_version_and_index(pool, sub, now).await?,
+        Versioning::Save if !versionable_changed => current,
+        _ if current == 0 => insert_submission_version_and_index(pool, sub, now).await?,
+        _ => {
+            update_current_submission_version(pool, sub, current).await?;
+            current
+        }
     };
 
     // 8. after_save :aggregate_checkpoint_submissions
@@ -2606,7 +2642,7 @@ pub async fn grade_student_as(
             &SaveOpts {
                 regraded: did_grade,
                 audit_grade_changes,
-                explicit_versioning: previously_graded,
+                versioning: if previously_graded { Versioning::Explicit } else { Versioning::Save },
                 graded_anonymously_set: false,
                 post_manually: opts.post_manually,
                 discussion_checkpoints_enabled: opts.discussion_checkpoints_enabled,
@@ -2761,7 +2797,7 @@ pub async fn apply_status_and_sticker(
             &SaveOpts {
                 regraded: false,
                 audit_grade_changes: false,
-                explicit_versioning: !previously_graded,
+                versioning: if previously_graded { Versioning::Save } else { Versioning::Explicit },
                 graded_anonymously_set: false,
                 post_manually: opts.post_manually,
                 discussion_checkpoints_enabled: opts.discussion_checkpoints_enabled,
@@ -3797,7 +3833,11 @@ pub async fn submit_homework(
         let save_opts = SaveOpts {
             regraded: false,
             audit_grade_changes: false,
-            explicit_versioning: opts.submission_type != Some("discussion_topic"),
+            versioning: if opts.submission_type == Some("discussion_topic") {
+                Versioning::Forced
+            } else {
+                Versioning::Explicit
+            },
             graded_anonymously_set: false,
             post_manually: opts.post_manually,
             discussion_checkpoints_enabled: opts.discussion_checkpoints_enabled,
