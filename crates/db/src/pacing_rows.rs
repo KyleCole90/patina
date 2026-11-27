@@ -323,7 +323,8 @@ pub async fn find_sections(pool: &PgPool, ids: &[i64]) -> Result<Vec<SectionRow>
 
 pub async fn active_course_sections(pool: &PgPool, course_id: i64) -> Result<Vec<SectionRow>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, course_id, name, workflow_state, start_at, end_at, created_at
+        "SELECT id, course_id, name, workflow_state, start_at, end_at,
+                restrict_enrollments_to_section_dates, created_at
          FROM public.course_sections
          WHERE course_id = $1 AND workflow_state = 'active'",
     )
@@ -342,7 +343,8 @@ pub async fn pace_context_sections(
     desc: bool,
 ) -> Result<Vec<SectionRow>, sqlx::Error> {
     let mut q = QueryBuilder::<Postgres>::new(
-        "SELECT id, course_id, name, workflow_state, start_at, end_at, created_at
+        "SELECT id, course_id, name, workflow_state, start_at, end_at,
+                restrict_enrollments_to_section_dates, created_at
          FROM public.course_sections
          WHERE course_id = ",
     );
