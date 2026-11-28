@@ -56,7 +56,56 @@ async fn execute(State(app): State<AppState>, req: Request) -> Response {
         .get(header::ACCEPT)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.contains("application/json"));
-    api::serve_json(app, req, move |call| execute_action(call, accept_json)).await
+    let raw = {
+        let hdr = |n: header::HeaderName| req.headers().get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
+        LoginRedirectHeaders { cookie: hdr(header::COOKIE), referer: hdr(header::REFERER) }
+    };
+    api::serve_json(app, req, move |call| execute_action(call, accept_json, raw)).await
+}
+
+/// Request headers `redirect_to_login` reads (the session cookie and, for a
+/// POST, `store_location`'s referer).
+struct LoginRedirectHeaders {
+    cookie: Option<String>,
+    referer: Option<String>,
+}
+
+/// `require_user` -> `redirect_to_login` for a non-JSON POST: `store_location`
+/// (the referer), the warning flash, then a 302 to the absolute login URL.
+fn login_redirect(call: &Call, raw: &LoginRedirectHeaders) -> Outcome {
+    use super::auth::session_cookie::{SessionHash, clean_return_to, fresh_csrf_cookie};
+    if !call.ctx.app.test_mode {
+        return Err(Fallback("graphql: login redirect outside test mode"));
+    }
+    let key = call.ctx.app.cookie_key.as_ref().ok_or(Fallback("graphql: login redirect without cookie key"))?;
+    if call.ctx.session.as_ref().is_some_and(|s| s.page_state_besides_flash || s.require_terms) {
+        return Err(Fallback("graphql: login redirect with session state"));
+    }
+    let return_to = raw
+        .referer
+        .as_deref()
+        .and_then(|r| clean_return_to(r, &call.origin))
+        .ok_or(Fallback("graphql: login redirect without a referer"))?;
+    let now = call.ctx.clock.now().timestamp();
+    let mut sess = match (call.ctx.session.as_ref(), raw.cookie.as_deref()) {
+        (Some(_), Some(c)) => {
+            let mut h = axum::http::HeaderMap::new();
+            h.insert(header::COOKIE, axum::http::HeaderValue::from_str(c).map_err(|_| Fallback("graphql: cookie header"))?);
+            SessionHash::from_headers_with_expiry(key, &h, now, call.ctx.session_expire_after)
+        }
+        _ => SessionHash::default(),
+    };
+    sess.set_str("return_to", &return_to);
+    if !sess.flash_keep_set("warning", "You must be logged in to access this page") {
+        return Err(Fallback("graphql: login redirect flash shape"));
+    }
+    let mut res = crate::redirect::found(&format!("{}/login", call.origin));
+    let (_, csrf_cookie) = fresh_csrf_cookie();
+    let h = res.headers_mut();
+    h.insert(header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-cache"));
+    h.append(header::SET_COOKIE, csrf_cookie);
+    h.append(header::SET_COOKIE, sess.to_set_cookie(key, now));
+    Ok(res)
 }
 
 /// Parsed GraphQL execution request passed to per-operation resolvers.
@@ -84,7 +133,7 @@ pub(crate) async fn flag_env(call: &Call) -> Result<Env<'_>, Fallback> {
     })
 }
 
-async fn execute_action(call: Call, accept_json: bool) -> Outcome {
+async fn execute_action(call: Call, accept_json: bool, raw: LoginRedirectHeaders) -> Outcome {
     // 1. Auth gate matching `GraphQLController#require_auth?` + `require_user`.
     if call.ctx.login.is_none() {
         // When `graphql_persisted_queries` is enabled on the domain root account,
@@ -103,7 +152,7 @@ async fn execute_action(call: Call, accept_json: bool) -> Outcome {
         // Without `Accept: application/json`, Rails redirects 302 to `/login`
         // and sets session cookies; let Rails handle browser-navigation redirects.
         if !accept_json {
-            return Err(Fallback("graphql: unauthenticated non-json accept"));
+            return login_redirect(&call, &raw);
         }
         return Ok(call.error(ApiError::Unauthenticated));
     }
