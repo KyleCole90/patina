@@ -72,6 +72,14 @@ pub async fn statistics(
     page::serve(app, req, move |req| statistics_page(req, account_id)).await
 }
 
+pub async fn theme_editor(
+    State(app): State<AppState>,
+    Path(account_id): Path<String>,
+    req: Request,
+) -> Response {
+    page::serve(app, req, move |req| theme_editor_page(req, account_id)).await
+}
+
 pub async fn admin_tools(
     State(app): State<AppState>,
     Path(account_id): Path<String>,
@@ -1114,4 +1122,93 @@ pub(crate) async fn course_roles_json(
         }
     }
     Ok(course_roles)
+}
+
+/// `brand_configs#new` (`GET /accounts/:id/theme_editor`), on the bare layout.
+/// `Shell::load` keeps any stored brand config (and so any parent's or a
+/// session's) on Rails, so the schema is the stock one.
+async fn theme_editor_page(req: Req, account_raw: String) -> Result<Response, Fallback> {
+    let shell = Shell::load(&req).await?;
+    let account_id = parse_account_id(&account_raw, &shell)?;
+    if account_id == shell.site_admin {
+        return Err(Fallback("theme_editor on site_admin"));
+    }
+    let ctx = AccountShell::load(&req, &shell, account_id, &["manage_account_settings"]).await?;
+    if !ctx.can("manage_account_settings") {
+        return Err(Fallback("theme_editor unauthorized"));
+    }
+    let pool = req.ctx.app.db.default_pool();
+    let account = canvas_db::accounts_rows::find_account(pool, account_id)
+        .await?
+        .ok_or(Fallback("theme_editor missing account"))?;
+    let root_id = account.resolved_root_account_id();
+    let root_settings = if root_id == account_id {
+        canvas_policy::facts::Settings::parse(account.settings.as_deref())
+    } else {
+        let root = canvas_db::accounts_rows::find_account(pool, root_id)
+            .await?
+            .ok_or(Fallback("theme_editor missing root account"))?;
+        canvas_policy::facts::Settings::parse(root.settings.as_deref())
+    };
+    // `require_account_branding`; consortium parents stay in Rails
+    if root_id != account_id && !root_settings.truthy("sub_account_includes") {
+        return Err(Fallback("theme_editor branding not allowed"));
+    }
+    if account.brand_config_md5.is_some() {
+        return Err(Fallback("theme_editor active brand config"));
+    }
+    let fenv = Env {
+        pool,
+        registry: &req.ctx.app.flags,
+        site_admin_id: Some(shell.site_admin),
+        domain_root_account_id: Some(shell.root.id),
+        local: req.ctx.app.test_mode,
+    };
+    let root_target = Target::account(&fenv, shell.root.id).await.map_err(|_| Fallback("flag target"))?;
+    // `Login::LoginBrandConfigFilter` with the new login UI keeps other groups
+    if fenv
+        .feature_enabled(&root_target, "login_registration_ui_identity")
+        .await
+        .map_err(|e| match e {
+            EvalError::Unported(w) => Fallback(w),
+            EvalError::Db(_) => Fallback("database error"),
+        })?
+    {
+        return Err(Fallback("theme_editor new login UI schema"));
+    }
+    // `Account#allow_global_includes?`
+    let global_includes = root_settings.truthy("global_includes")
+        && (root_id == account_id || root_settings.truthy("sub_account_includes"));
+    let mut env = Map::new();
+    env.insert(
+        "brandConfig".into(),
+        json!({
+            "md5": null, "variables": {}, "share": false, "name": null, "created_at": null,
+            "js_overrides": null, "css_overrides": null, "mobile_js_overrides": null,
+            "mobile_css_overrides": null, "parent_md5": null,
+        }),
+    );
+    env.insert("isDefaultConfig".into(), json!(false));
+    env.insert("hasUnsavedChanges".into(), json!(false));
+    env.insert("variableSchema".into(), theme_editor_schema().clone());
+    env.insert("allowGlobalIncludes".into(), json!(global_includes));
+    env.insert("account_id".into(), json!(account_id.to_string()));
+    let page = Page {
+        title: Some(format!("Theme Editor: {}", account.name.as_deref().unwrap_or(""))),
+        css_bundles: vec!["common", "theme_editor"],
+        js_bundles: vec!["theme_editor"],
+        active_tab: Some("brand_configs"),
+        env,
+        bare: true,
+        ..Page::default()
+    };
+    page::render(&req, &shell, ctx.page(page)).await
+}
+
+/// `default_schema` for an account with no parent brand config, filtered by
+/// `Login::LoginBrandConfigFilter` without the new login UI (en), dumped
+/// from Rails' `ENV.variableSchema`.
+fn theme_editor_schema() -> &'static Value {
+    static SCHEMA: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    SCHEMA.get_or_init(|| serde_json::from_str(include_str!("theme_editor_schema.json")).expect("theme_editor_schema.json"))
 }
