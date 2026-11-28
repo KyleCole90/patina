@@ -440,9 +440,7 @@ async fn handle_gradebook_show(req: Req, raw_course_id: String) -> Result<Respon
 
     // Check fallbacks for rare features on default gradebook
     let last_csv = db::last_gradebook_csv(pool, course.id, me).await?;
-    if last_csv.as_ref().is_some_and(|(c, _)| c.attachment_id.is_some()) {
-        return Err(Fallback("gradebooks#show with exported CSV attachment"));
-    }
+    let (csv_attachment, csv_attachment_url) = csv_attachment_env(pool, &shell, &last_csv, now).await?;
     let account_chain = db::account_chain_settings(pool, course.account_id).await?;
     let account_chain_ids: Vec<i64> = account_chain.iter().map(|(id, _)| *id).collect();
     let post_grades_ltis = load_post_grades_ltis(
@@ -624,7 +622,7 @@ async fn handle_gradebook_show(req: Req, raw_course_id: String) -> Result<Respon
         None
     };
     let gb_csv_progress = match &last_csv {
-        Some((_, p)) => Some(progress_json(p, &shell.base_url)?),
+        Some((_, p)) => Some(progress_ar_json(pool, p).await?),
         None => None,
     };
 
@@ -713,8 +711,8 @@ async fn handle_gradebook_show(req: Req, raw_course_id: String) -> Result<Respon
     gb_options.insert("allow_view_ungraded_as_zero".into(), json!(allow_view_ungraded));
     gb_options.insert("allow_apply_score_to_ungraded".into(), json!(allow_apply_score));
     gb_options.insert("assignment_enhancements_enabled".into(), json!(assign_enhancements));
-    gb_options.insert("attachment".into(), Value::Null);
-    gb_options.insert("attachment_url".into(), Value::Null);
+    gb_options.insert("attachment".into(), csv_attachment);
+    gb_options.insert("attachment_url".into(), csv_attachment_url);
     gb_options.insert(
         "change_gradebook_version_url".into(),
         json!(format!("/courses/{cid}/gradebook/change_gradebook_version?version=2")),
@@ -898,6 +896,7 @@ async fn handle_gradebook_show(req: Req, raw_course_id: String) -> Result<Respon
         content,
         prefetches,
         collapse_course_menu: true,
+        raw_env_keys: vec!["GRADEBOOK_OPTIONS.attachment", "GRADEBOOK_OPTIONS.gradebook_csv_progress"],
         ..Default::default()
     };
     page = ctx.page(page);
@@ -994,6 +993,60 @@ pub(crate) async fn resolve_course_grading_standard_row(
         }
     };
     Ok((enabled, effective))
+}
+
+/// `Progress#as_json`, as `gradebook_csv_progress` renders it.
+async fn progress_ar_json(pool: &canvas_db::PgPool, p: &db::ProgressRow) -> Result<Value, Fallback> {
+    if p.results.is_some() {
+        return Err(Fallback("gradebooks#show CSV progress with results"));
+    }
+    let (job, cache_key) = db::progress_job_and_cache_key(pool, p.id).await?;
+    let t = |d: chrono::NaiveDateTime| crate::api::json::time(d.and_utc());
+    Ok(json!({ "progress": {
+        "id": p.id,
+        "context_id": p.context_id,
+        "context_type": p.context_type,
+        "user_id": p.user_id,
+        "tag": p.tag,
+        "completion": p.completion,
+        "delayed_job_id": job,
+        "workflow_state": p.workflow_state,
+        "created_at": t(p.created_at),
+        "updated_at": t(p.updated_at),
+        "message": p.message,
+        "cache_key_context": cache_key,
+        "results": Value::Null,
+    }}))
+}
+
+/// `attachment` and `attachment_url` for the last exported CSV
+/// (`GradebookCSV.last_successful_export`).
+async fn csv_attachment_env(
+    pool: &canvas_db::PgPool,
+    shell: &Shell,
+    last_csv: &Option<(db::GradebookCsvRow, db::ProgressRow)>,
+    now: chrono::NaiveDateTime,
+) -> Result<(Value, Value), Fallback> {
+    let Some(id) = last_csv.as_ref().and_then(|(c, _)| c.attachment_id) else {
+        return Ok((Value::Null, Value::Null));
+    };
+    let Some(att) = db::gradebook_csv_attachment(pool, id).await? else {
+        return Ok((Value::Null, Value::Null));
+    };
+    let mut json = crate::routes::submissions::zip_attachment_json(&att, now);
+    // `Attachment#currently_locked` also counts a hidden file
+    if att.file_state.as_deref() == Some("hidden") {
+        json["attachment"]["currently_locked"] = json!(true);
+    }
+    let url = format!(
+        "http://{}/{}s/{}/files/{}/download?verifier={}",
+        shell.default_host,
+        att.context_type.as_deref().unwrap_or("").to_ascii_lowercase(),
+        att.context_id.unwrap_or_default(),
+        att.id,
+        att.uuid.as_deref().unwrap_or(""),
+    );
+    Ok((json, json!(url)))
 }
 
 async fn resolve_course_grading_standard(
@@ -1257,9 +1310,7 @@ async fn render_enhanced_individual_gradebook(
     let sa_ref = ContextRef::Account(shell.site_admin);
 
     let last_csv = db::last_gradebook_csv(pool, cid, me).await?;
-    if last_csv.as_ref().is_some_and(|(c, _)| c.attachment_id.is_some()) {
-        return Err(Fallback("gradebooks#show with exported CSV attachment"));
-    }
+    let (_, csv_attachment_url) = csv_attachment_env(pool, shell, &last_csv, now).await?;
     let allows_grade_publishing = course_allows_grade_publishing(pool).await?;
 
     let (gp_group, gp_rows) =
@@ -1288,7 +1339,7 @@ async fn render_enhanced_individual_gradebook(
         .map(|c| custom_column_json(&c));
     let conv_folder_id = db::find_or_create_conversation_attachments_folder(pool, me, now).await?;
     let gb_csv_progress = match &last_csv {
-        Some((_, p)) => Some(progress_json(p, base)?),
+        Some((_, p)) => Some(progress_ar_json(pool, p).await?),
         None => None,
     };
     let course_settings_pref =
@@ -1320,7 +1371,7 @@ async fn render_enhanced_individual_gradebook(
     let mut gb_options = Map::new();
     gb_options.insert("active_grading_periods".into(), json!(active_gps_json));
     gb_options.insert("assignment_enhancements_enabled".into(), json!(assign_enhancements));
-    gb_options.insert("attachment_url".into(), Value::Null);
+    gb_options.insert("attachment_url".into(), csv_attachment_url);
     gb_options.insert(
         "change_grade_url".into(),
         json!(format!(
@@ -1440,6 +1491,7 @@ async fn render_enhanced_individual_gradebook(
         context_in_env: true,
         content: String::new(),
         prefetches,
+        raw_env_keys: vec!["GRADEBOOK_OPTIONS.gradebook_csv_progress"],
         ..Default::default()
     });
     page::render(req, shell, page).await

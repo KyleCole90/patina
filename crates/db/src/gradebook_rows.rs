@@ -3284,3 +3284,126 @@ pub async fn set_provisional_grade_graded_anonymously(
         .await
         .map(drop)
 }
+
+/// The user's and root account's `time_zone`s (`Time.zone` for the request).
+pub async fn user_and_root_time_zones(
+    pool: &sqlx::PgPool,
+    user_id: i64,
+    root_account_id: i64,
+) -> Result<(Option<String>, Option<String>), sqlx::Error> {
+    sqlx::query_as(
+        "SELECT (SELECT time_zone FROM public.users WHERE id = $1),
+                (SELECT default_time_zone FROM public.accounts WHERE id = $2)",
+    )
+    .bind(user_id)
+    .bind(root_account_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// `course.gradebook_csvs.where(user_id:).first_or_initialize` saved with
+/// the new attachment and progress.
+pub async fn upsert_gradebook_csv(
+    conn: &mut sqlx::PgConnection,
+    course_id: i64,
+    user_id: i64,
+    attachment_id: i64,
+    progress_id: i64,
+) -> Result<(), sqlx::Error> {
+    let existing: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM public.gradebook_csvs WHERE course_id = $1 AND user_id = $2 ORDER BY id LIMIT 1",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    match existing {
+        Some(id) => {
+            sqlx::query("UPDATE public.gradebook_csvs SET attachment_id = $2, progress_id = $3 WHERE id = $1")
+                .bind(id)
+                .bind(attachment_id)
+                .bind(progress_id)
+                .execute(&mut *conn)
+                .await?;
+        }
+        None => {
+            sqlx::query(
+                "INSERT INTO public.gradebook_csvs (user_id, attachment_id, progress_id, course_id) VALUES ($1, $2, $3, $4)",
+            )
+            .bind(user_id)
+            .bind(attachment_id)
+            .bind(progress_id)
+            .bind(course_id)
+            .execute(&mut *conn)
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+/// The exported CSV attachment shown by `gradebooks#show`.
+pub async fn gradebook_csv_attachment(
+    pool: &PgPool,
+    id: i64,
+) -> Result<Option<crate::submissions_rows::SubmissionZipAttachmentRow>, sqlx::Error> {
+    let sql = format!(
+        "SELECT {} FROM public.attachments WHERE id = $1",
+        crate::submissions_rows::ZIP_ATT_COLS
+    );
+    sqlx::query_as(&sql).bind(id).fetch_optional(pool).await
+}
+
+/// `delayed_job_id` and `cache_key_context`, for a progress's AR JSON.
+pub async fn progress_job_and_cache_key(
+    pool: &PgPool,
+    id: i64,
+) -> Result<(Option<String>, Option<String>), sqlx::Error> {
+    let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT delayed_job_id::text, cache_key_context FROM public.progresses WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.unwrap_or((None, None)))
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct GradeSummarySubAssignmentRow {
+    pub parent_assignment_id: i64,
+    pub sub_assignment_tag: Option<String>,
+    pub reply_to_entry_required_count: i32,
+    #[sqlx(flatten)]
+    pub row: GradeSummaryAssignmentRow,
+}
+
+/// `assignment.sub_assignments` (active) for checkpointed parents.
+pub async fn grade_summary_sub_assignments(
+    pool: &PgPool,
+    parent_ids: &[i64],
+) -> Result<Vec<GradeSummarySubAssignmentRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT a.parent_assignment_id, a.sub_assignment_tag,
+                COALESCE((SELECT dt.reply_to_entry_required_count FROM public.discussion_topics dt
+                          WHERE dt.assignment_id = a.parent_assignment_id ORDER BY dt.id LIMIT 1), 0)
+                  AS reply_to_entry_required_count,
+                a.id, a.title, a.assignment_group_id, a.position, a.due_at,
+                a.points_possible::float8 AS points_possible,
+                a.grading_type, a.grading_standard_id, a.submission_types,
+                a.omit_from_final_grade, a.muted,
+                COALESCE(a.only_visible_to_overrides, FALSE) AS only_visible_to_overrides,
+                COALESCE(a.has_sub_assignments, FALSE) AS has_sub_assignments,
+                a.peer_reviews, a.anonymous_peer_reviews, a.anonymous_grading,
+                a.moderated_grading, a.grades_published_at,
+                COALESCE(a.grader_names_visible_to_final_grader, TRUE) AS grader_names_visible_to_final_grader,
+                a.turnitin_enabled, a.vericite_enabled, a.suppress_assignment,
+                pp.post_manually
+         FROM public.assignments a
+         LEFT JOIN public.post_policies pp ON pp.assignment_id = a.id
+         WHERE a.type = 'SubAssignment' AND a.parent_assignment_id = ANY($1)
+           AND a.workflow_state <> 'deleted'
+         ORDER BY a.id ASC",
+    )
+    .bind(parent_ids)
+    .fetch_all(pool)
+    .await
+}

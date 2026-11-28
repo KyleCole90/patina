@@ -419,7 +419,130 @@ async fn handle_gradebook_csv_create(call: Call, raw_course_id: String) -> Outco
     {
         return Ok(unauthorized(&call));
     }
-    // `Course#gradebook_to_csv_in_background` creates a GradebookCSV + Attachment + Progress +
-    // runs `GradebookExporter` inline in test mode; hand off to Rails after auth.
-    Err(Fallback("gradebook_csvs#create runs GradebookExporter"))
+    gradebook_csv_enqueue(&call, &course, login.user.id, &mut perms).await
+}
+
+/// `Course#gradebook_to_csv_in_background`: the Progress, a hidden Attachment
+/// and the GradebookCSV row, then `progress.process_job(course, :generate_csv)`.
+/// `GradebookExporter` itself runs in that job (Ruby).
+async fn gradebook_csv_enqueue(
+    call: &Call,
+    course: &db::CourseRow,
+    me: i64,
+    perms: &mut Perms<'_>,
+) -> Outcome {
+    use canvas_core::yaml::RubyValue;
+    use canvas_jobs::ruby;
+    let pool = call.ctx.app.db.default_pool();
+
+    let (user_tz, root_tz) = db::user_and_root_time_zones(pool, me, course.root_account_id).await?;
+    let utc = |z: &Option<String>| z.as_deref().is_none_or(|z| z.is_empty() || z == "UTC" || z == "Etc/UTC");
+    if !utc(&user_tz) || !utc(&root_tz) {
+        return Err(Fallback("gradebook_csvs#create non-UTC Time.zone"));
+    }
+    let text = |k: &str| -> Result<RubyValue, Fallback> {
+        match call.params.value(k) {
+            None | Some(api::Param::Null) => Ok(RubyValue::Nil),
+            Some(api::Param::Str(t)) => Ok(RubyValue::Str(t.clone())),
+            Some(_) => Err(Fallback("gradebook_csvs#create non-string param")),
+        }
+    };
+    let include_sis_id = perms.grants_course_any(course.id, Some(me), &["read_sis", "manage_sis"]).await?;
+    let sym = |s: &str| RubyValue::Symbol(s.into());
+    let mut options = vec![
+        (sym("include_sis_id"), RubyValue::Bool(include_sis_id)),
+        (sym("grading_period_id"), text("grading_period_id")?),
+        (sym("student_order"), text("student_order")?),
+        (sym("current_view"), text("current_view")?),
+    ];
+    if let Some(order) = call.params.value("assignment_order") {
+        let api::Param::List(items) = order else {
+            return Err(Fallback("gradebook_csvs#create assignment_order shape"));
+        };
+        let ids = items
+            .iter()
+            .map(|p| match p {
+                api::Param::Str(t) => Some(RubyValue::Int(api::paginate::ruby_to_i(t))),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or(Fallback("gradebook_csvs#create assignment_order entry"))?;
+        options.push((sym("assignment_order"), RubyValue::Array(ids)));
+    }
+    // `allow_gradebook_show_first_last_names? && gradebook_show_first_last_names && params[...]`
+    match call.params.value("show_student_first_last_name") {
+        None | Some(api::Param::Null) => {}
+        Some(p) => {
+            let chain = canvas_db::page_env_store::account_chain_settings(pool, course.account_id).await?;
+            let allowed = crate::page::env_helpers::account_inherited_bool(&chain, "allow_gradebook_show_first_last_names", false)
+                && perms.site_admin_flag("gradebook_show_first_last_names").await?;
+            if allowed {
+                let v = match p {
+                    api::Param::Bool(b) => *b,
+                    api::Param::Str(t) => matches!(t.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"),
+                    _ => return Err(Fallback("gradebook_csvs#create show_student_first_last_name shape")),
+                };
+                options.push((sym("show_student_first_last_name"), RubyValue::Bool(v)));
+            }
+        }
+    }
+
+    let now = call.ctx.clock.now_naive();
+    let short_name = course.course_code.clone().unwrap_or_default();
+    let filename = format!("{}_Grades-{short_name}.csv", now.format("%FT%H%M")).replace(['/', ' '], "_");
+    let root = call.ctx.domain_root_account.id;
+    let shard = canvas_db::default_shard_id(pool).await?;
+
+    let mut tx = pool.begin().await?;
+    let progress = canvas_jobs::progress::create(&mut tx, "gradebook_to_csv", "Course", course.id, Some(me), now).await?;
+    tx.commit().await?;
+    let folder = canvas_db::files_store::get_or_create_unfiled_folder(pool, "User", me, root, now).await?;
+    let uuid = crate::file_store::generate_uuid();
+    let ns = format!("account_{root}");
+    let att = canvas_db::files_store::insert_attachment(
+        pool,
+        &canvas_db::files_store::NewAttachment {
+            context_type: "User",
+            context_id: me,
+            root_account_id: root,
+            folder_id: Some(folder.id),
+            user_id: None,
+            filename: &filename,
+            display_name: &filename,
+            content_type: "text/csv",
+            uuid: &uuid,
+            locked: false,
+            file_state: "hidden",
+            workflow_state: "pending_upload",
+            category: "uncategorized",
+            namespace: Some(&ns),
+            size: None,
+            md5: None,
+            now,
+        },
+    )
+    .await?;
+    let mut tx = pool.begin().await?;
+    db::upsert_gradebook_csv(&mut tx, course.id, me, att.id, progress.id).await?;
+    let mut opts = ruby::progress_job_options(ruby::shard_id_from_default(shard));
+    opts.priority = canvas_jobs::queue::priority::HIGH;
+    ruby::progress_process_job(
+        &mut tx,
+        &progress,
+        ruby::Target::ActiveRecord { class: "Course".into(), id: course.id },
+        "generate_csv",
+        vec![
+            RubyValue::ActiveRecord { class: "User".into(), id: me },
+            RubyValue::Hash(options),
+            RubyValue::ActiveRecord { class: "Attachment".into(), id: att.id },
+        ],
+        vec![],
+        opts,
+        false,
+        now,
+    )
+    .await
+    .map_err(|_| Fallback("gradebook_csvs#create enqueue"))?;
+    tx.commit().await?;
+    Ok(call.json(json!({ "attachment_id": att.id, "progress_id": progress.id, "filename": filename })))
 }

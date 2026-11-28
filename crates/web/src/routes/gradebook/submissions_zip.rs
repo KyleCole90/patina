@@ -1,0 +1,162 @@
+//! `POST /courses/{course_id}/gradebook/submissions_upload/{assignment_id}`
+//! (`GradebooksController#submissions_zip_upload`).
+
+use axum::body::{Body, to_bytes};
+use axum::extract::{Path, Request, State};
+use axum::response::{IntoResponse, Response};
+use canvas_core::yaml::RubyValue;
+use canvas_db::files_store::{self as fdb, NewAttachment};
+use canvas_db::gradebook_rows as db;
+use canvas_jobs::ruby;
+use canvas_policy::facts::Settings;
+
+use super::{Perms, parse_id};
+use crate::api::{Call, Encoding, Fallback, Params};
+use crate::ctx::{Ctx, CtxError};
+use crate::file_store::{self, LocalStore};
+use crate::{AppState, proxy};
+
+const MAX_BODY: usize = 512 * 1024 * 1024;
+
+pub async fn submissions_zip_upload(
+    State(app): State<AppState>,
+    Path((course_id, assignment_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let (parts, body) = req.into_parts();
+    let Ok(bytes) = to_bytes(body, MAX_BODY).await else {
+        return proxy::forward_parts(&app, parts, Body::empty(), "submissions_zip_upload body too large").await;
+    };
+    let ctx = match Ctx::build(&app, &parts).await {
+        Ok(c) => c,
+        Err(CtxError::Unsupported(why)) => return proxy::forward_parts(&app, parts, Body::from(bytes), why).await,
+        Err(e) => return e.into_response(),
+    };
+    let h = |name: &str| parts.headers.get(name).and_then(|v| v.to_str().ok());
+    let ct = h("content-type").unwrap_or("").to_string();
+    let Some(form) = file_store::parse_multipart(&ct, &bytes) else {
+        return proxy::forward_parts(&app, parts, Body::from(bytes), "submissions_zip_upload not multipart").await;
+    };
+    let submitted = [form.field("authenticity_token"), h("x-csrf-token")];
+    if ctx.login.is_none() || !submitted.iter().any(|t| ctx.csrf.accepts(*t)) {
+        return proxy::forward_parts(&app, parts, Body::from(bytes), "submissions_zip_upload auth or CSRF").await;
+    }
+    let scheme = h("x-forwarded-proto").unwrap_or("http");
+    let host = h("host").unwrap_or("localhost");
+    let call = Call {
+        ctx,
+        params: Params::from_query(parts.uri.query().unwrap_or("")),
+        enc: Encoding::from_headers(&parts.headers),
+        origin: format!("{scheme}://{host}"),
+    };
+    match upload(&call, &form, &course_id, &assignment_id).await {
+        Ok(res) => res,
+        Err(Fallback(why)) => proxy::forward_parts(&app, parts, Body::from(bytes), why).await,
+    }
+}
+
+async fn upload(call: &Call, form: &file_store::MultipartForm, raw_course: &str, raw_asg: &str) -> Result<Response, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let course_id = parse_id(raw_course).ok_or(Fallback("submissions_zip_upload course id"))?;
+    let asg_id = parse_id(raw_asg).ok_or(Fallback("submissions_zip_upload assignment id"))?;
+    let Some(course) = db::find_course_by_id(pool, course_id).await? else {
+        return Err(Fallback("submissions_zip_upload course not found"));
+    };
+    if course.workflow_state == "deleted" {
+        return Err(Fallback("submissions_zip_upload course not found"));
+    }
+    let me = call.ctx.login.as_ref().expect("checked").user.id;
+    let mut perms = Perms::load(call, &course).await?;
+    if !perms.grants_course(course.id, Some(me), "manage_grades").await? {
+        return Err(Fallback("submissions_zip_upload unauthorized"));
+    }
+    let Some(asg) = canvas_db::speedgrader_rows::assignment_by_id(pool, asg_id).await? else {
+        return Err(Fallback("submissions_zip_upload assignment not found"));
+    };
+    if asg.context_type != "Course" || asg.context_id != course.id || asg.workflow_state == "deleted" {
+        return Err(Fallback("submissions_zip_upload assignment not found"));
+    }
+    let (course_raw, root_raw) = db::course_and_root_settings(pool, course.id)
+        .await?
+        .ok_or(Fallback("submissions_zip_upload course settings"))?;
+    let cs = Settings::parse(course_raw.as_deref());
+    let large = match cs.get("large_roster") {
+        Some(_) => cs.truthy("large_roster"),
+        None => Settings::parse(root_raw.as_deref()).truthy("large_course_rosters"),
+    };
+    if large || form.field("attachment_id").is_some_and(|s| !s.is_empty()) {
+        return Err(Fallback("submissions_zip_upload large roster or attachment_id"));
+    }
+    let Some(file) = form.file.as_ref().filter(|f| f.field_name == "submissions_zip") else {
+        return Err(Fallback("submissions_zip_upload no file"));
+    };
+
+    // `generate_comments_from_files_later`: Progress, `user.attachments.create!(uploaded_data:)`
+    let now = call.ctx.clock.now_naive();
+    let root = call.ctx.domain_root_account.id;
+    let shard = canvas_db::default_shard_id(pool).await?;
+    let raw_name = file.filename.clone().filter(|s| !s.is_empty()).ok_or(Fallback("submissions_zip_upload unnamed file"))?;
+    let content_type = file
+        .content_type
+        .clone()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| file_store::mimetype(&raw_name).to_string());
+    let store = LocalStore::from_env(call.ctx.app.test_mode)?;
+    let mut tx = pool.begin().await?;
+    let progress = canvas_jobs::progress::create(&mut tx, "submissions_reupload", "Assignment", asg.id, Some(me), now).await?;
+    tx.commit().await?;
+    let folder = fdb::get_or_create_unfiled_folder(pool, "User", me, root, now).await?;
+    let sanitized = file_store::sanitize_filename(&raw_name);
+    let uuid = file_store::generate_uuid();
+    let md5 = file_store::md5_hex(&file.bytes);
+    let ns = format!("account_{root}");
+    let att = fdb::insert_attachment(
+        pool,
+        &NewAttachment {
+            context_type: "User",
+            context_id: me,
+            root_account_id: root,
+            folder_id: Some(folder.id),
+            user_id: None,
+            filename: &sanitized,
+            display_name: &raw_name,
+            content_type: &content_type,
+            uuid: &uuid,
+            locked: false,
+            file_state: "available",
+            workflow_state: "processed",
+            category: "uncategorized",
+            namespace: Some(&ns),
+            size: Some(file.bytes.len() as i64),
+            md5: Some(&md5),
+            now,
+        },
+    )
+    .await?;
+    store
+        .write(att.id, &sanitized, &file.bytes)
+        .map_err(|_| Fallback("submissions_zip_upload local store write"))?;
+    let opts = ruby::progress_job_options(ruby::shard_id_from_default(shard));
+    let mut conn = pool.acquire().await?;
+    ruby::progress_process_job(
+        &mut conn,
+        &progress,
+        ruby::Target::ActiveRecord { class: "Assignment".into(), id: asg.id },
+        "generate_comments_from_files",
+        vec![
+            RubyValue::ActiveRecord { class: "Attachment".into(), id: att.id },
+            RubyValue::ActiveRecord { class: "User".into(), id: me },
+            RubyValue::ActiveRecord { class: "Progress".into(), id: progress.id },
+        ],
+        vec![],
+        opts,
+        false,
+        now,
+    )
+    .await
+    .map_err(|_| Fallback("submissions_zip_upload enqueue"))?;
+    Ok(crate::redirect::found(&format!(
+        "{}/courses/{}/gradebook/submissions_upload/{}",
+        call.origin, course.id, asg.id
+    )))
+}

@@ -14,6 +14,7 @@ mod data_endpoints;
 mod grade_summary;
 mod history_api;
 mod pages;
+mod submissions_zip;
 mod rubrics;
 mod settings_and_filters;
 mod update_submission;
@@ -208,7 +209,7 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/courses/{course_id}/gradebook/submissions_upload/{assignment_id}",
-            ported(get(pages::show_submissions_upload)),
+            ported(get(pages::show_submissions_upload).post(submissions_zip::submissions_zip_upload)),
         )
         .route(
             "/courses/{course_id}/grades",
