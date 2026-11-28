@@ -721,12 +721,76 @@ pub(crate) async fn messageable_users(
         return Ok(res);
     }
     let me = call.ctx.login.as_ref().unwrap().user.id;
-    let (_ctx, _topic) = match load_readable_topic(&call, &ctx_param, &topic_raw, me).await? {
+    let (ctx, topic) = match load_readable_topic(&call, &ctx_param, &topic_raw, me).await? {
         Ok(pair) => pair,
         Err(res) => return Ok(res),
     };
-    // MessageableUser::Calculator (4 requests total)
-    Err(Fallback("MessageableUser::Calculator"))
+    let pool = call.ctx.app.db.default_pool();
+    // `messageable_users_in_discussion_scope`: the course's messageable users that the
+    // topic is `visible_for?`. Served when that is everyone: a published, ungraded,
+    // unsectioned course topic, default `read_forum`, and only active enrollments.
+    let super::ResolvedContext::Course(course) = &ctx else {
+        return Err(Fallback("MessageableUser::Calculator group topic"));
+    };
+    if topic.workflow_state != "active"
+        || topic.is_announcement()
+        || topic.is_section_specific
+        || topic.only_visible_to_overrides
+        || topic.assignment_id.is_some()
+        || ddb::read_forum_overridden(pool).await?
+        || ddb::course_has_partial_enrollments(pool, course.id).await?
+    {
+        return Err(Fallback("MessageableUser::Calculator"));
+    }
+    if call.params.get("page").is_some_and(|p| p != "first") {
+        return Err(Fallback("MessageableUser::Calculator page"));
+    }
+    let mut ab = crate::routes::inbox::address_book::AddressBook::load(&call, me, &[course.id], &[]).await?;
+    let search = call.params.get("search");
+    let users: Vec<_> = ab
+        .users_in_context(pool, &format!("course_{}", course.id), false, true, true, false)
+        .await?
+        .into_iter()
+        .filter(|e| crate::routes::inbox::address_book::user_matches_search(&e.user, search))
+        .collect();
+    // `MessageableUser.where(id: visible_user_ids)` has no ORDER BY: Postgres returns
+    // fresh rows in id order, so that is the deterministic order used here
+    let mut users = users;
+    users.sort_by_key(|e| e.user.id);
+
+    // `Api.paginate` over `BookmarkedCollection.wrap(MessageableUser::Bookmarker, scope)`
+    let per_page: usize = match call.params.get("per_page") {
+        None => crate::api::paginate::PER_PAGE as usize,
+        Some(raw) => match crate::api::paginate::ruby_to_i(raw) {
+            n if n <= 0 => crate::api::paginate::PER_PAGE as usize,
+            n => n.clamp(1, crate::api::paginate::MAX_PER_PAGE) as usize,
+        },
+    };
+    let page = &users[..users.len().min(per_page)];
+    let next = (users.len() > per_page).then(|| {
+        let last = &page[page.len() - 1].user;
+        crate::routes::inbox::address_book::encode_bookmark(&json!([last.sortable_name.clone().unwrap_or_default(), last.id]))
+    });
+    let root = canvas_db::inbox_store::find_account(pool, call.ctx.domain_root_account.id)
+        .await?
+        .ok_or(Fallback("root account row"))?;
+    let can_add_pronouns = canvas_policy::facts::Settings::parse(root.settings.as_deref()).truthy("can_add_pronouns");
+    // `conversation_user_json` with no contexts or avatars
+    let out: Vec<Value> = page
+        .iter()
+        .map(|e| {
+            json!({
+                "id": e.user.id,
+                "name": crate::routes::inbox::serialize::user_short_name(&e.user),
+                "full_name": e.user.name,
+                "pronouns": crate::routes::inbox::format_pronouns(e.user.pronouns.as_deref(), can_add_pronouns),
+            })
+        })
+        .collect();
+    // `messageable_user_pagination_url` is the context's topics URL
+    let base_url = format!("{}/api/v1/courses/{}/discussion_topics", call.origin, course.id);
+    let link = crate::routes::inbox::address_book::build_bookmarked_link_header(&base_url, &call.params, per_page, "first", next.as_deref());
+    Ok(crate::api::with_link(call.json(Value::Array(out)), &link))
 }
 
 const SUMMARY_REFINED_CONFIG_VERSION: &str = "refined-V2_A";

@@ -1426,7 +1426,7 @@ enum RecipientItem<'a> {
     User(&'a MessageableUserEntry),
 }
 
-fn encode_bookmark(val: &Value) -> String {
+pub(crate) fn encode_bookmark(val: &Value) -> String {
     format!("bookmark:{}", URL_SAFE_NO_PAD.encode(val.to_string().as_bytes()))
 }
 
@@ -1542,7 +1542,7 @@ fn paginate_recipients<'a>(
     Ok((page, cur_page_str, next_page_str))
 }
 
-fn build_bookmarked_link_header(
+pub(crate) fn build_bookmarked_link_header(
     base_url: &str,
     params: &Params,
     per_page: usize,
@@ -2451,7 +2451,7 @@ pub fn enrollment_matches_query_builder(
     is_active || is_invited || is_completed
 }
 
-fn user_matches_search(u: &UserBrief, search: Option<&str>) -> bool {
+pub(crate) fn user_matches_search(u: &UserBrief, search: Option<&str>) -> bool {
     let Some(q) = search.filter(|s| !s.trim().is_empty()) else {
         return true;
     };

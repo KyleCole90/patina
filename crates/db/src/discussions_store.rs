@@ -778,6 +778,25 @@ pub async fn has_brand_overrides(pool: &PgPool) -> Result<bool, sqlx::Error> {
     .await
 }
 
+/// Whether any role override touches `read_forum` (it decides `visible_for?`).
+pub async fn read_forum_overridden(pool: &PgPool) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM public.role_overrides WHERE permission = 'read_forum')")
+        .fetch_one(pool)
+        .await
+}
+
+/// Whether a course has an enrollment that is neither active nor gone (invited,
+/// completed, pending): its user's `read_forum` would need the full policy.
+pub async fn course_has_partial_enrollments(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.enrollments WHERE course_id = $1 \
+         AND workflow_state NOT IN ('active', 'deleted', 'rejected'))",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await
+}
+
 /// `account.effective_brand_config&.css_and_js_overrides` for mobile: `None` without a
 /// brand config, else its chain's `(mobile_css_overrides, mobile_js_overrides)`, ancestors
 /// first. `Err` names a case not ported (a branded sub-account, or a federated root).
