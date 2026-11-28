@@ -163,7 +163,13 @@ pub async fn todo_items(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
-    api::serve(app, req, move |call| todo_items_action(call, course_id, lang)).await
+    // `accepts_jsonapi?`, which `quiz_json` reads
+    let jsonapi = req
+        .headers()
+        .get(axum::http::header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.contains("application/vnd.api+json"));
+    api::serve(app, req, move |call| todo_items_action(call, course_id, lang, jsonapi)).await
 }
 
 pub async fn effective_due_dates(
@@ -986,7 +992,7 @@ async fn activity_stream_action(call: Call, raw_course: String, lang: Option<Str
     .await
 }
 
-async fn todo_items_action(call: Call, raw_course: String, lang: Option<String>) -> Outcome {
+async fn todo_items_action(call: Call, raw_course: String, lang: Option<String>, jsonapi: bool) -> Outcome {
     english(&call, lang.as_deref()).await?;
     if let Some(res) = require_user(&call)? {
         return Ok(res);
@@ -1013,14 +1019,8 @@ async fn todo_items_action(call: Call, raw_course: String, lang: Option<String>)
     }
 
     let base = format!("{}/api/v1/courses/{}/todo", call.origin, course.id);
-    crate::routes::dashboard::activity::render_todo_items(
-        &call,
-        me,
-        Some(course.id),
-        &base,
-        false,
-    )
-    .await
+    crate::routes::dashboard::activity::render_todo_items_jsonapi(&call, me, Some(course.id), &base, false, jsonapi)
+        .await
 }
 
 async fn effective_due_dates_action(

@@ -1123,17 +1123,7 @@ async fn todo_items_action(call: Call, jsonapi: bool) -> Outcome {
     render_todo_items_with(&call, me, None, &base_url, true, Some(jsonapi)).await
 }
 
-pub(crate) async fn render_todo_items(
-    call: &Call,
-    me: i64,
-    fixed_course_id: Option<i64>,
-    base_url: &str,
-    include_checkpoints: bool,
-) -> Outcome {
-    render_todo_items_with(call, me, fixed_course_id, base_url, include_checkpoints, None).await
-}
-
-/// [`render_todo_items`] for a caller that knows whether the request `accepts_jsonapi?`.
+/// `todo_items` for a fixed course, knowing whether the request `accepts_jsonapi?`.
 pub(crate) async fn render_todo_items_jsonapi(
     call: &Call,
     me: i64,
@@ -1145,7 +1135,7 @@ pub(crate) async fn render_todo_items_jsonapi(
     render_todo_items_with(call, me, fixed_course_id, base_url, include_checkpoints, Some(jsonapi)).await
 }
 
-/// [`render_todo_items`] knowing whether the request `accepts_jsonapi?`
+/// `todo_items` knowing whether the request `accepts_jsonapi?`
 /// (`None`: unknown, so ungraded quizzes stay with Rails).
 async fn render_todo_items_with(
     call: &Call,

@@ -138,6 +138,6 @@ def pages(label, path, who):
         urls = [m.group(1) for m in nxt]
 
 pages("student todo paged", "/api/v1/users/self/todo?include[]=ungraded_quizzes&per_page=2", "student")
-check("course todo + quizzes", f"/api/v1/courses/{setup['course']}/todo?include[]=ungraded_quizzes", "student", expect_rust=False)
+check("course todo + quizzes", f"/api/v1/courses/{setup['course']}/todo?include[]=ungraded_quizzes", "student")
 print(f"\nSUMMARY: {ok}/{total} same, {fail} differ, {served}/{total} served by Rust")
 sys.exit(1 if fail else 0)
