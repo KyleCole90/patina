@@ -17,6 +17,7 @@
 # never read, so a commit can't revert another worker's work.
 set -u
 msg=$1; shift
+[[ -f $msg ]] || { echo "commit-paths: message file $msg not found" >&2; exit 1; }
 for p in "$@"; do
   [[ $p == rust/* ]] || { echo "commit-paths: $p is outside rust/; use git commit" >&2; exit 1; }
 done
@@ -37,7 +38,7 @@ req=$(mktemp -d "$queue/req.$(date +%s%N).XXXX")
 GIT_INDEX_FILE=$idx git read-tree "$tgt" || exit 1
 GIT_INDEX_FILE=$idx git add -A -- "$@" || exit 1
 GIT_INDEX_FILE=$idx git diff --cached --raw --no-abbrev --no-renames "$tgt" >"$req/changes" || exit 1
-cp "$msg" "$req/msg"
+cp "$msg" "$req/msg" || { rm -rf "$req"; exit 1; }
 echo "$base" >"$req/base"
 touch "$req/ready"
 
