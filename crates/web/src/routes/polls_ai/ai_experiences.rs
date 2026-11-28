@@ -3,7 +3,7 @@
 
 use axum::Router;
 use axum::extract::{Path, Request, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::routing::get;
 use canvas_db::feature_flags::ContextRef;
@@ -18,6 +18,7 @@ use super::{
 use crate::AppState;
 use crate::api::{self, ApiError, Fallback, Param};
 use crate::page::{self, CourseShell, Crumb, Page, Req, Shell};
+use crate::routes::discussions::pages::{CourseUnauthOpts, render_course_unauthorized};
 use crate::routes::ported;
 
 const MANAGE_RIGHTS: &[&str] = &[
@@ -91,7 +92,8 @@ async fn web_index(
         })
         .await
     } else {
-        page::serve(app, req, move |req| handle_html_index(req, course_id)).await
+        let headers = req.headers().clone();
+        page::serve(app, req, move |req| handle_html_index(req, course_id, headers)).await
     }
 }
 
@@ -112,7 +114,8 @@ async fn web_show(
         })
         .await
     } else {
-        page::serve(app, req, move |req| handle_html_show(req, course_id, id)).await
+        let headers = req.headers().clone();
+        page::serve(app, req, move |req| handle_html_show(req, course_id, id, headers)).await
     }
 }
 
@@ -121,7 +124,8 @@ async fn html_new(
     Path(course_id): Path<String>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| handle_html_new(req, course_id)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| handle_html_new(req, course_id, headers)).await
 }
 
 async fn html_edit(
@@ -129,7 +133,8 @@ async fn html_edit(
     Path((course_id, id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| handle_html_edit(req, course_id, id)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| handle_html_edit(req, course_id, id, headers)).await
 }
 
 async fn web_create(
@@ -882,7 +887,7 @@ async fn page_course_flag(
 async fn load_html_course(
     req: &Req,
     course_id_raw: &str,
-) -> Result<(Shell, CourseShell, bool, bool), Fallback> {
+) -> Result<Html, Fallback> {
     let course_id = parse_id(course_id_raw)?;
     let shell = Shell::load(req).await?;
     let extra = [
@@ -892,19 +897,61 @@ async fn load_html_course(
         "read_as_member",
     ];
     let ctx = CourseShell::load(req, &shell, course_id, &extra).await?;
-    if !page_course_flag(req, &shell, course_id, "ai_experiences").await? {
-        return Err(Fallback("ai_experiences feature disabled html 404"));
-    }
+    let enabled = page_course_flag(req, &shell, course_id, "ai_experiences").await?;
     let can_manage = MANAGE_RIGHTS.iter().any(|r| ctx.can(r));
     let read_as_member = ctx.can("read_as_member");
-    Ok((shell, ctx, can_manage, read_as_member))
+    Ok(Html { shell, ctx, enabled, can_manage, read_as_member })
 }
 
-async fn handle_html_index(req: Req, course_id_raw: String) -> Outcome {
-    let (shell, ctx, can_manage, read_as_member) = load_html_course(&req, &course_id_raw).await?;
-    if !(can_manage || read_as_member) {
-        return Err(Fallback("ai_experiences unauthorized html"));
+struct Html {
+    shell: Shell,
+    ctx: CourseShell,
+    enabled: bool,
+    can_manage: bool,
+    read_as_member: bool,
+}
+
+/// The before_actions in order: `check_ai_experiences_feature_flag` renders the
+/// 404, then `require_access_right` or `require_manage_rights` the 401.
+async fn html_gate(req: &Req, raw: &str, headers: &HeaderMap, manage_only: bool) -> Result<Result<Html, Response>, Fallback> {
+    let h = load_html_course(req, raw).await?;
+    if !h.enabled {
+        return Ok(Err(render_404_page(req, &h.shell, h.ctx, headers).await?));
     }
+    if !(h.can_manage || (!manage_only && h.read_as_member)) {
+        let opts = CourseUnauthOpts { halted_before_action: true, ..CourseUnauthOpts::default() };
+        return Ok(Err(render_course_unauthorized(req, &h.shell, h.ctx, headers, opts).await?));
+    }
+    Ok(Ok(h))
+}
+
+/// `AiExperiencesController#render_404`: `shared/errors/404_message` in the course layout.
+async fn render_404_page(req: &Req, shell: &Shell, ctx: CourseShell, headers: &HeaderMap) -> Outcome {
+    // `send_broken_content!` reads the referer
+    if headers.contains_key(axum::http::header::REFERER) {
+        return Err(Fallback("ai_experiences 404 referer send_broken_content"));
+    }
+    let page = ctx.page(Page {
+        title: Some("Page Not Found".into()),
+        js_bundles: vec!["not_found_index"],
+        css_bundles: vec!["not_found_index"],
+        content: "<div>\n  <div id=\"not_found_root\"></div>\n\n<div class=\"ic-Error-page\">\n  <h1>Page Not Found</h1>\n</div>\n</div>".into(),
+        ..Page::default()
+    });
+    let mut res = page::render(req, shell, page).await?;
+    *res.status_mut() = axum::http::StatusCode::NOT_FOUND;
+    // a before_action halted the request
+    let h = res.headers_mut();
+    h.insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-cache"));
+    h.remove(axum::http::header::PRAGMA);
+    Ok(res)
+}
+
+async fn handle_html_index(req: Req, course_id_raw: String, headers: HeaderMap) -> Outcome {
+    let Html { shell, ctx, can_manage, read_as_member, .. } = match html_gate(&req, &course_id_raw, &headers, false).await? {
+        Ok(h) => h,
+        Err(res) => return Ok(res),
+    };
     let course_id = ctx.course.id;
     let context_file_upload =
         page_course_flag(&req, &shell, course_id, "ai_experiences_context_file_upload").await?;
@@ -933,11 +980,11 @@ async fn handle_html_index(req: Req, course_id_raw: String) -> Outcome {
     page::render(&req, &shell, page).await
 }
 
-async fn handle_html_show(req: Req, course_id_raw: String, id_raw: String) -> Outcome {
-    let (shell, ctx, can_manage, read_as_member) = load_html_course(&req, &course_id_raw).await?;
-    if !(can_manage || read_as_member) {
-        return Err(Fallback("ai_experiences unauthorized html"));
-    }
+async fn handle_html_show(req: Req, course_id_raw: String, id_raw: String, headers: HeaderMap) -> Outcome {
+    let Html { shell, ctx, can_manage, read_as_member, .. } = match html_gate(&req, &course_id_raw, &headers, false).await? {
+        Ok(h) => h,
+        Err(res) => return Ok(res),
+    };
     let course_id = ctx.course.id;
     let exp_id = id_raw
         .parse::<i64>()
@@ -976,11 +1023,11 @@ async fn handle_html_show(req: Req, course_id_raw: String, id_raw: String) -> Ou
     page::render(&req, &shell, page).await
 }
 
-async fn handle_html_new(req: Req, course_id_raw: String) -> Outcome {
-    let (shell, ctx, can_manage, _) = load_html_course(&req, &course_id_raw).await?;
-    if !can_manage {
-        return Err(Fallback("ai_experiences unauthorized html"));
-    }
+async fn handle_html_new(req: Req, course_id_raw: String, headers: HeaderMap) -> Outcome {
+    let Html { shell, ctx, .. } = match html_gate(&req, &course_id_raw, &headers, true).await? {
+        Ok(h) => h,
+        Err(res) => return Ok(res),
+    };
     let course_id = ctx.course.id;
     let context_file_upload =
         page_course_flag(&req, &shell, course_id, "ai_experiences_context_file_upload").await?;
@@ -1008,11 +1055,11 @@ async fn handle_html_new(req: Req, course_id_raw: String) -> Outcome {
     page::render(&req, &shell, page).await
 }
 
-async fn handle_html_edit(req: Req, course_id_raw: String, id_raw: String) -> Outcome {
-    let (shell, ctx, can_manage, _) = load_html_course(&req, &course_id_raw).await?;
-    if !can_manage {
-        return Err(Fallback("ai_experiences unauthorized html"));
-    }
+async fn handle_html_edit(req: Req, course_id_raw: String, id_raw: String, headers: HeaderMap) -> Outcome {
+    let Html { shell, ctx, .. } = match html_gate(&req, &course_id_raw, &headers, true).await? {
+        Ok(h) => h,
+        Err(res) => return Ok(res),
+    };
     let course_id = ctx.course.id;
     let exp_id = id_raw
         .parse::<i64>()

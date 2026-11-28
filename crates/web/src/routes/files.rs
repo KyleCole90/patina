@@ -3839,7 +3839,8 @@ async fn group_files_html(
     Path(raw_gid): Path<String>,
     req: Request,
 ) -> Response {
-    crate::page::serve(app, req, move |req| group_files_html_inner(req, raw_gid)).await
+    let headers = req.headers().clone();
+    crate::page::serve(app, req, move |req| group_files_html_inner(req, raw_gid, headers)).await
 }
 
 async fn group_files_html_path(
@@ -3847,12 +3848,14 @@ async fn group_files_html_path(
     Path((raw_gid, _full_path)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    crate::page::serve(app, req, move |req| group_files_html_inner(req, raw_gid)).await
+    let headers = req.headers().clone();
+    crate::page::serve(app, req, move |req| group_files_html_inner(req, raw_gid, headers)).await
 }
 
 async fn group_files_html_inner(
     req: crate::page::Req,
     raw_gid: String,
+    headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
     use crate::page::env_helpers::{
         account_inherited_bool, course_inherited_bool, insert_tutorial_js_env,
@@ -3870,12 +3873,18 @@ async fn group_files_html_inner(
         "manage_content",
     ];
     let ctx = GroupShell::load(&req, &shell, gid, extra).await?;
-    let authorized = (ctx.can("read_files")
+    let can_read = ctx.can("read_files")
         || ctx.can("manage_files_add")
         || ctx.can("manage_files_edit")
-        || ctx.can("manage_files_delete"))
-        && ctx.tab_enabled(crate::page::nav::GROUP_TAB_FILES);
-    if !authorized {
+        || ctx.can("manage_files_delete");
+    if !can_read {
+        // `authorized_action` -> `render_unauthorized_action`
+        return crate::routes::discussions::pages::render_group_unauthorized(
+            &req, &shell, ctx, &headers, serde_json::Map::new(), Some("files"), false, false,
+        )
+        .await;
+    }
+    if !can_read || !ctx.tab_enabled(crate::page::nav::GROUP_TAB_FILES) {
         return Err(Fallback("files#react_files not authorized or tab disabled"));
     }
 

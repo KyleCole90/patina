@@ -139,7 +139,7 @@ def check_page(label, path, who, expect_status):
         probs.append(f"status rails={a[0]} rust={b[0]}")
     if b[0] != expect_status:
         probs.append(f"expected status {expect_status}, got {b[0]}")
-    if a[0] == 200 and b[0] == 200:
+    if a[0] == b[0] and a[0] in (200, 401, 404):
         for h in HTML_HEADERS:
             if a[1].get(h) != b[1].get(h):
                 probs.append(f"header {h}: rails={a[1].get(h)!r} rust={b[1].get(h)!r}")
