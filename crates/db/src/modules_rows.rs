@@ -4939,11 +4939,225 @@ struct SlmEnrollmentCount {
 }
 
 #[derive(FromRow)]
-struct SlmEffectiveDueDate {
-    assignment_id: i64,
-    student_id: i64,
-    due_at: Option<NaiveDateTime>,
-    grading_period_id: Option<i64>,
+pub struct SlmEffectiveDueDate {
+    pub assignment_id: i64,
+    pub student_id: i64,
+    pub due_at: Option<NaiveDateTime>,
+    pub grading_period_id: Option<i64>,
+}
+
+/// `EffectiveDueDates` (`lib/effective_due_dates.rb`) for the given students:
+/// one row per (assignment, student) the assignment is visible to, with the
+/// due date that applies and its grading period.
+pub async fn effective_due_date_rows(
+    pool: &PgPool,
+    course_id: i64,
+    assignment_ids: &[i64],
+    student_ids: &[i64],
+    deprioritize_nonactive: bool,
+) -> Result<Vec<SlmEffectiveDueDate>, sqlx::Error> {
+    let active_in_section_sql = if deprioritize_nonactive {
+        "e.workflow_state = 'active'"
+    } else {
+        "TRUE"
+    };
+    let sql = format!(
+        "WITH models AS (
+            SELECT * FROM public.assignments
+            WHERE id = ANY($1)
+              AND workflow_state <> 'deleted'
+              AND context_id = $2 AND context_type = 'Course'
+        ),
+        assignment_overrides AS (
+            SELECT o.id, o.assignment_id, o.set_type, o.set_id, o.due_at_overridden,
+                   CASE WHEN o.due_at_overridden IS TRUE THEN o.due_at ELSE a.due_at END AS due_at,
+                   o.unassign_item
+            FROM models a
+            INNER JOIN public.assignment_overrides o ON o.assignment_id = a.id
+            WHERE o.workflow_state = 'active'
+        ),
+        tags AS (
+            SELECT t.id, t.context_module_id, t.content_id,
+                   qt.context_module_id AS quiz_context_module_id,
+                   q.assignment_id AS quiz_assignment_id,
+                   dt.context_module_id AS discussion_context_module_id,
+                   d.assignment_id AS discussion_assignment_id,
+                   wt.context_module_id AS wiki_context_module_id,
+                   w.assignment_id AS wiki_assignment_id
+            FROM models a
+            LEFT JOIN public.content_tags t ON t.content_id = a.id AND t.content_type = 'Assignment'
+            LEFT JOIN public.quizzes q ON q.assignment_id = a.id
+            LEFT JOIN public.content_tags qt ON qt.content_id = q.id AND qt.content_type = 'Quizzes::Quiz'
+            LEFT JOIN public.discussion_topics d ON d.assignment_id = a.id
+            LEFT JOIN public.content_tags dt ON dt.content_id = d.id AND dt.content_type = 'DiscussionTopic'
+            LEFT JOIN public.wiki_pages w ON w.assignment_id = a.id
+            LEFT JOIN public.content_tags wt ON wt.content_id = w.id AND wt.content_type = 'WikiPage'
+            WHERE COALESCE(t.tag_type, qt.tag_type, dt.tag_type, wt.tag_type) = 'context_module'
+              AND COALESCE(t.workflow_state, qt.workflow_state, dt.workflow_state, wt.workflow_state) <> 'deleted'
+        ),
+        modules AS (
+            SELECT a.id AS item_assignment_id, m.id
+            FROM models a, tags t
+            INNER JOIN public.context_modules m ON m.id = COALESCE(t.context_module_id, t.quiz_context_module_id, t.discussion_context_module_id, t.wiki_context_module_id)
+            WHERE m.workflow_state <> 'deleted'
+              AND a.id = COALESCE(t.content_id, t.quiz_assignment_id, t.discussion_assignment_id, t.wiki_assignment_id)
+        ),
+        module_overrides AS (
+            SELECT o.id, a.id AS assignment_id, o.set_type, o.set_id, FALSE AS due_at_overridden,
+                   a.due_at, o.unassign_item
+            FROM models a, tags t, modules m
+            INNER JOIN public.assignment_overrides o ON o.context_module_id = m.id
+            WHERE o.workflow_state = 'active'
+              AND m.id = COALESCE(t.context_module_id, t.quiz_context_module_id, t.discussion_context_module_id, t.wiki_context_module_id)
+              AND a.id = COALESCE(t.content_id, t.quiz_assignment_id, t.discussion_assignment_id, t.wiki_assignment_id)
+        ),
+        overrides AS (
+            SELECT * FROM assignment_overrides
+            UNION ALL
+            SELECT * FROM module_overrides
+        ),
+        override_adhoc_students AS (
+            SELECT os.user_id AS student_id, TRUE AS active_in_section, o.assignment_id,
+                   o.id AS override_id, date_trunc('minute', o.due_at) AS trunc_due_at,
+                   o.due_at, o.set_type AS override_type, o.due_at_overridden,
+                   o.unassign_item, 1 AS priority
+            FROM overrides o
+            INNER JOIN public.assignment_override_students os ON os.assignment_override_id = o.id
+              AND os.workflow_state = 'active'
+            WHERE o.set_type = 'ADHOC' AND os.user_id = ANY($3)
+        ),
+        override_groups_students AS (
+            SELECT gm.user_id AS student_id, TRUE AS active_in_section, o.assignment_id,
+                   o.id AS override_id, date_trunc('minute', o.due_at) AS trunc_due_at,
+                   o.due_at, o.set_type AS override_type, o.due_at_overridden,
+                   o.unassign_item, 2 AS priority
+            FROM overrides o
+            INNER JOIN public.groups g ON g.id = o.set_id
+            INNER JOIN public.group_memberships gm ON gm.group_id = g.id
+            WHERE o.set_type = 'Group' AND g.workflow_state <> 'deleted'
+              AND gm.workflow_state = 'accepted' AND gm.user_id = ANY($3)
+        ),
+        override_sections_students AS (
+            SELECT e.user_id AS student_id, {active_in_section_sql} AS active_in_section, o.assignment_id,
+                   o.id AS override_id, date_trunc('minute', o.due_at) AS trunc_due_at,
+                   o.due_at, o.set_type AS override_type, o.due_at_overridden,
+                   o.unassign_item, 2 AS priority
+            FROM overrides o
+            INNER JOIN public.course_sections s ON s.id = o.set_id
+            INNER JOIN public.enrollments e ON e.course_section_id = s.id
+            WHERE o.set_type = 'CourseSection' AND s.workflow_state <> 'deleted'
+              AND e.workflow_state NOT IN ('rejected', 'deleted')
+              AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
+              AND e.user_id = ANY($3)
+        ),
+        override_course_students AS (
+            SELECT e.user_id AS student_id, TRUE AS active_in_section, o.assignment_id,
+                   o.id AS override_id, date_trunc('minute', o.due_at) AS trunc_due_at,
+                   o.due_at, o.set_type AS override_type, o.due_at_overridden,
+                   o.unassign_item, 2 AS priority
+            FROM overrides o
+            INNER JOIN public.enrollments e ON e.course_id = o.set_id
+            WHERE o.set_type = 'Course'
+              AND e.workflow_state NOT IN ('rejected', 'deleted')
+              AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
+              AND e.user_id = ANY($3)
+        ),
+        override_everyonelse_students AS (
+            SELECT e.user_id AS student_id, TRUE AS active_in_section, a.id AS assignment_id,
+                   NULL::bigint AS override_id, date_trunc('minute', a.due_at) AS trunc_due_at,
+                   a.due_at, 'Everyone Else'::varchar AS override_type, FALSE AS due_at_overridden,
+                   FALSE AS unassign_item, 3 AS priority
+            FROM models a
+            INNER JOIN public.enrollments e ON e.course_id = a.context_id
+            WHERE e.workflow_state NOT IN ('rejected', 'deleted')
+              AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
+              AND e.user_id = ANY($3)
+              AND a.only_visible_to_overrides IS NOT TRUE
+              AND (NOT EXISTS (
+                    SELECT 1 FROM modules m WHERE m.item_assignment_id = a.id AND m.id IS NOT NULL
+                  ) OR EXISTS (
+                    SELECT 1 FROM tags t, modules m
+                    LEFT JOIN public.assignment_overrides o ON o.context_module_id = m.id AND o.workflow_state = 'active'
+                    WHERE o.context_module_id IS NULL
+                      AND a.id = COALESCE(t.content_id, t.quiz_assignment_id, t.discussion_assignment_id, t.wiki_assignment_id)
+                      AND m.id = COALESCE(t.context_module_id, t.quiz_context_module_id, t.discussion_context_module_id, t.wiki_context_module_id)
+                  ))
+        ),
+        override_adhoc_everyoneelse_students AS (
+            SELECT * FROM override_everyonelse_students
+            UNION ALL
+            SELECT * FROM override_adhoc_students
+        ),
+        calculated_adhoc_overrides AS (
+            SELECT DISTINCT ON (student_id, assignment_id) *
+            FROM override_adhoc_everyoneelse_students
+            ORDER BY student_id ASC, assignment_id ASC, active_in_section DESC, due_at_overridden DESC, priority ASC, due_at DESC NULLS FIRST
+        ),
+        override_group_section_students AS (
+            SELECT * FROM calculated_adhoc_overrides WHERE unassign_item = FALSE
+            UNION ALL
+            SELECT * FROM override_groups_students
+            UNION ALL
+            SELECT * FROM override_sections_students
+        ),
+        calculated_group_section_overrides AS (
+            SELECT DISTINCT ON (student_id, assignment_id) *
+            FROM override_group_section_students
+            ORDER BY student_id ASC, assignment_id ASC, active_in_section DESC, due_at_overridden DESC, priority ASC, due_at DESC NULLS FIRST
+        ),
+        override_all_students AS (
+            SELECT * FROM calculated_group_section_overrides WHERE unassign_item = FALSE
+            UNION ALL
+            SELECT * FROM override_course_students
+        ),
+        calculated_overrides AS (
+            SELECT DISTINCT ON (student_id, assignment_id) *
+            FROM override_all_students
+            ORDER BY student_id ASC, assignment_id ASC, active_in_section DESC, due_at_overridden DESC, priority ASC, due_at DESC NULLS FIRST
+        ),
+        course_and_account_grading_periods AS (
+            SELECT DISTINCT ON (gp.id)
+                gp.id,
+                date_trunc('minute', gp.start_date) AS start_date,
+                date_trunc('minute', gp.end_date) AS end_date,
+                gpg.course_id,
+                gpg.account_id
+            FROM models a
+            INNER JOIN public.courses c ON c.id = a.context_id
+            INNER JOIN public.enrollment_terms term ON c.enrollment_term_id = term.id
+            LEFT OUTER JOIN public.grading_period_groups gpg ON gpg.course_id = c.id OR gpg.id = term.grading_period_group_id
+            LEFT OUTER JOIN public.grading_periods gp ON gp.grading_period_group_id = gpg.id
+            WHERE gpg.workflow_state = 'active' AND gp.workflow_state = 'active'
+        ),
+        applied_grading_periods AS (
+            SELECT * FROM course_and_account_grading_periods
+            WHERE EXISTS (SELECT 1 FROM course_and_account_grading_periods WHERE course_id IS NOT NULL)
+              AND course_id IS NOT NULL
+            UNION ALL
+            SELECT * FROM course_and_account_grading_periods
+            WHERE NOT EXISTS (SELECT 1 FROM course_and_account_grading_periods WHERE course_id IS NOT NULL)
+              AND account_id IS NOT NULL
+        ),
+        last_period AS (
+            SELECT id FROM applied_grading_periods ORDER BY end_date DESC LIMIT 1
+        )
+        SELECT overrides.assignment_id, overrides.student_id,
+               date_trunc('second', overrides.due_at) AS due_at,
+               CASE
+                 WHEN overrides.due_at IS NULL AND overrides.override_type <> 'Submission'
+                   THEN (SELECT id FROM last_period)
+                 ELSE periods.id
+               END AS grading_period_id
+        FROM calculated_overrides overrides
+        LEFT OUTER JOIN applied_grading_periods periods
+          ON periods.start_date < overrides.trunc_due_at AND overrides.trunc_due_at <= periods.end_date"
+    );
+    sqlx::query_as(&sql)
+        .bind(assignment_ids)
+        .bind(course_id)
+        .bind(student_ids)
+        .fetch_all(pool)
+        .await
 }
 
 fn generate_anonymous_id(existing: &mut HashSet<String>, assignment_id: i64, student_id: i64) -> String {
@@ -4989,6 +5203,19 @@ pub async fn recompute_slm_for_users(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     recompute_slm(pool, course_id, root_account_id, assignment_ids, Some(user_ids), false, false, now).await
+}
+
+/// `SubmissionLifecycleManager.recompute_users_for_course(user_ids, course,
+/// assignments, update_grades: true)`
+pub async fn recompute_slm_for_users_with_grades(
+    pool: &PgPool,
+    course_id: i64,
+    root_account_id: i64,
+    assignment_ids: &[i64],
+    user_ids: &[i64],
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    recompute_slm(pool, course_id, root_account_id, assignment_ids, Some(user_ids), true, false, now).await
 }
 
 async fn recompute_slm(
@@ -5040,208 +5267,7 @@ async fn recompute_slm(
     let edd_rows: Vec<SlmEffectiveDueDate> = if all_non_deleted_ids.is_empty() {
         vec![]
     } else {
-        let active_in_section_sql = if deprioritize_nonactive {
-            "e.workflow_state = 'active'"
-        } else {
-            "TRUE"
-        };
-        let sql = format!(
-            "WITH models AS (
-                SELECT * FROM public.assignments
-                WHERE id = ANY($1)
-                  AND workflow_state <> 'deleted'
-                  AND context_id = $2 AND context_type = 'Course'
-            ),
-            assignment_overrides AS (
-                SELECT o.id, o.assignment_id, o.set_type, o.set_id, o.due_at_overridden,
-                       CASE WHEN o.due_at_overridden IS TRUE THEN o.due_at ELSE a.due_at END AS due_at,
-                       o.unassign_item
-                FROM models a
-                INNER JOIN public.assignment_overrides o ON o.assignment_id = a.id
-                WHERE o.workflow_state = 'active'
-            ),
-            tags AS (
-                SELECT t.id, t.context_module_id, t.content_id,
-                       qt.context_module_id AS quiz_context_module_id,
-                       q.assignment_id AS quiz_assignment_id,
-                       dt.context_module_id AS discussion_context_module_id,
-                       d.assignment_id AS discussion_assignment_id,
-                       wt.context_module_id AS wiki_context_module_id,
-                       w.assignment_id AS wiki_assignment_id
-                FROM models a
-                LEFT JOIN public.content_tags t ON t.content_id = a.id AND t.content_type = 'Assignment'
-                LEFT JOIN public.quizzes q ON q.assignment_id = a.id
-                LEFT JOIN public.content_tags qt ON qt.content_id = q.id AND qt.content_type = 'Quizzes::Quiz'
-                LEFT JOIN public.discussion_topics d ON d.assignment_id = a.id
-                LEFT JOIN public.content_tags dt ON dt.content_id = d.id AND dt.content_type = 'DiscussionTopic'
-                LEFT JOIN public.wiki_pages w ON w.assignment_id = a.id
-                LEFT JOIN public.content_tags wt ON wt.content_id = w.id AND wt.content_type = 'WikiPage'
-                WHERE COALESCE(t.tag_type, qt.tag_type, dt.tag_type, wt.tag_type) = 'context_module'
-                  AND COALESCE(t.workflow_state, qt.workflow_state, dt.workflow_state, wt.workflow_state) <> 'deleted'
-            ),
-            modules AS (
-                SELECT a.id AS item_assignment_id, m.id
-                FROM models a, tags t
-                INNER JOIN public.context_modules m ON m.id = COALESCE(t.context_module_id, t.quiz_context_module_id, t.discussion_context_module_id, t.wiki_context_module_id)
-                WHERE m.workflow_state <> 'deleted'
-                  AND a.id = COALESCE(t.content_id, t.quiz_assignment_id, t.discussion_assignment_id, t.wiki_assignment_id)
-            ),
-            module_overrides AS (
-                SELECT o.id, a.id AS assignment_id, o.set_type, o.set_id, FALSE AS due_at_overridden,
-                       a.due_at, o.unassign_item
-                FROM models a, tags t, modules m
-                INNER JOIN public.assignment_overrides o ON o.context_module_id = m.id
-                WHERE o.workflow_state = 'active'
-                  AND m.id = COALESCE(t.context_module_id, t.quiz_context_module_id, t.discussion_context_module_id, t.wiki_context_module_id)
-                  AND a.id = COALESCE(t.content_id, t.quiz_assignment_id, t.discussion_assignment_id, t.wiki_assignment_id)
-            ),
-            overrides AS (
-                SELECT * FROM assignment_overrides
-                UNION ALL
-                SELECT * FROM module_overrides
-            ),
-            override_adhoc_students AS (
-                SELECT os.user_id AS student_id, TRUE AS active_in_section, o.assignment_id,
-                       o.id AS override_id, date_trunc('minute', o.due_at) AS trunc_due_at,
-                       o.due_at, o.set_type AS override_type, o.due_at_overridden,
-                       o.unassign_item, 1 AS priority
-                FROM overrides o
-                INNER JOIN public.assignment_override_students os ON os.assignment_override_id = o.id
-                  AND os.workflow_state = 'active'
-                WHERE o.set_type = 'ADHOC' AND os.user_id = ANY($3)
-            ),
-            override_groups_students AS (
-                SELECT gm.user_id AS student_id, TRUE AS active_in_section, o.assignment_id,
-                       o.id AS override_id, date_trunc('minute', o.due_at) AS trunc_due_at,
-                       o.due_at, o.set_type AS override_type, o.due_at_overridden,
-                       o.unassign_item, 2 AS priority
-                FROM overrides o
-                INNER JOIN public.groups g ON g.id = o.set_id
-                INNER JOIN public.group_memberships gm ON gm.group_id = g.id
-                WHERE o.set_type = 'Group' AND g.workflow_state <> 'deleted'
-                  AND gm.workflow_state = 'accepted' AND gm.user_id = ANY($3)
-            ),
-            override_sections_students AS (
-                SELECT e.user_id AS student_id, {active_in_section_sql} AS active_in_section, o.assignment_id,
-                       o.id AS override_id, date_trunc('minute', o.due_at) AS trunc_due_at,
-                       o.due_at, o.set_type AS override_type, o.due_at_overridden,
-                       o.unassign_item, 2 AS priority
-                FROM overrides o
-                INNER JOIN public.course_sections s ON s.id = o.set_id
-                INNER JOIN public.enrollments e ON e.course_section_id = s.id
-                WHERE o.set_type = 'CourseSection' AND s.workflow_state <> 'deleted'
-                  AND e.workflow_state NOT IN ('rejected', 'deleted')
-                  AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
-                  AND e.user_id = ANY($3)
-            ),
-            override_course_students AS (
-                SELECT e.user_id AS student_id, TRUE AS active_in_section, o.assignment_id,
-                       o.id AS override_id, date_trunc('minute', o.due_at) AS trunc_due_at,
-                       o.due_at, o.set_type AS override_type, o.due_at_overridden,
-                       o.unassign_item, 2 AS priority
-                FROM overrides o
-                INNER JOIN public.enrollments e ON e.course_id = o.set_id
-                WHERE o.set_type = 'Course'
-                  AND e.workflow_state NOT IN ('rejected', 'deleted')
-                  AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
-                  AND e.user_id = ANY($3)
-            ),
-            override_everyonelse_students AS (
-                SELECT e.user_id AS student_id, TRUE AS active_in_section, a.id AS assignment_id,
-                       NULL::bigint AS override_id, date_trunc('minute', a.due_at) AS trunc_due_at,
-                       a.due_at, 'Everyone Else'::varchar AS override_type, FALSE AS due_at_overridden,
-                       FALSE AS unassign_item, 3 AS priority
-                FROM models a
-                INNER JOIN public.enrollments e ON e.course_id = a.context_id
-                WHERE e.workflow_state NOT IN ('rejected', 'deleted')
-                  AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
-                  AND e.user_id = ANY($3)
-                  AND a.only_visible_to_overrides IS NOT TRUE
-                  AND (NOT EXISTS (
-                        SELECT 1 FROM modules m WHERE m.item_assignment_id = a.id AND m.id IS NOT NULL
-                      ) OR EXISTS (
-                        SELECT 1 FROM tags t, modules m
-                        LEFT JOIN public.assignment_overrides o ON o.context_module_id = m.id AND o.workflow_state = 'active'
-                        WHERE o.context_module_id IS NULL
-                          AND a.id = COALESCE(t.content_id, t.quiz_assignment_id, t.discussion_assignment_id, t.wiki_assignment_id)
-                          AND m.id = COALESCE(t.context_module_id, t.quiz_context_module_id, t.discussion_context_module_id, t.wiki_context_module_id)
-                      ))
-            ),
-            override_adhoc_everyoneelse_students AS (
-                SELECT * FROM override_everyonelse_students
-                UNION ALL
-                SELECT * FROM override_adhoc_students
-            ),
-            calculated_adhoc_overrides AS (
-                SELECT DISTINCT ON (student_id, assignment_id) *
-                FROM override_adhoc_everyoneelse_students
-                ORDER BY student_id ASC, assignment_id ASC, active_in_section DESC, due_at_overridden DESC, priority ASC, due_at DESC NULLS FIRST
-            ),
-            override_group_section_students AS (
-                SELECT * FROM calculated_adhoc_overrides WHERE unassign_item = FALSE
-                UNION ALL
-                SELECT * FROM override_groups_students
-                UNION ALL
-                SELECT * FROM override_sections_students
-            ),
-            calculated_group_section_overrides AS (
-                SELECT DISTINCT ON (student_id, assignment_id) *
-                FROM override_group_section_students
-                ORDER BY student_id ASC, assignment_id ASC, active_in_section DESC, due_at_overridden DESC, priority ASC, due_at DESC NULLS FIRST
-            ),
-            override_all_students AS (
-                SELECT * FROM calculated_group_section_overrides WHERE unassign_item = FALSE
-                UNION ALL
-                SELECT * FROM override_course_students
-            ),
-            calculated_overrides AS (
-                SELECT DISTINCT ON (student_id, assignment_id) *
-                FROM override_all_students
-                ORDER BY student_id ASC, assignment_id ASC, active_in_section DESC, due_at_overridden DESC, priority ASC, due_at DESC NULLS FIRST
-            ),
-            course_and_account_grading_periods AS (
-                SELECT DISTINCT ON (gp.id)
-                    gp.id,
-                    date_trunc('minute', gp.start_date) AS start_date,
-                    date_trunc('minute', gp.end_date) AS end_date,
-                    gpg.course_id,
-                    gpg.account_id
-                FROM models a
-                INNER JOIN public.courses c ON c.id = a.context_id
-                INNER JOIN public.enrollment_terms term ON c.enrollment_term_id = term.id
-                LEFT OUTER JOIN public.grading_period_groups gpg ON gpg.course_id = c.id OR gpg.id = term.grading_period_group_id
-                LEFT OUTER JOIN public.grading_periods gp ON gp.grading_period_group_id = gpg.id
-                WHERE gpg.workflow_state = 'active' AND gp.workflow_state = 'active'
-            ),
-            applied_grading_periods AS (
-                SELECT * FROM course_and_account_grading_periods
-                WHERE EXISTS (SELECT 1 FROM course_and_account_grading_periods WHERE course_id IS NOT NULL)
-                  AND course_id IS NOT NULL
-                UNION ALL
-                SELECT * FROM course_and_account_grading_periods
-                WHERE NOT EXISTS (SELECT 1 FROM course_and_account_grading_periods WHERE course_id IS NOT NULL)
-                  AND account_id IS NOT NULL
-            ),
-            last_period AS (
-                SELECT id FROM applied_grading_periods ORDER BY end_date DESC LIMIT 1
-            )
-            SELECT overrides.assignment_id, overrides.student_id,
-                   date_trunc('second', overrides.due_at) AS due_at,
-                   CASE
-                     WHEN overrides.due_at IS NULL AND overrides.override_type <> 'Submission'
-                       THEN (SELECT id FROM last_period)
-                     ELSE periods.id
-                   END AS grading_period_id
-            FROM calculated_overrides overrides
-            LEFT OUTER JOIN applied_grading_periods periods
-              ON periods.start_date < overrides.trunc_due_at AND overrides.trunc_due_at <= periods.end_date"
-        );
-        sqlx::query_as(&sql)
-            .bind(assignment_ids)
-            .bind(course_id)
-            .bind(&all_non_deleted_ids)
-            .fetch_all(pool)
-            .await?
+        effective_due_date_rows(pool, course_id, assignment_ids, &all_non_deleted_ids, deprioritize_nonactive).await?
     };
 
     let mut assigned_by_asg: HashMap<i64, HashSet<i64>> = HashMap::new();
