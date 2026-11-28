@@ -5586,6 +5586,87 @@ pub async fn set_override_assignment_version(pool: &PgPool, override_id: i64, ve
 
 /// `AbstractAssignment#create_default_post_policy`: the course default's
 /// `post_manually`, else false.
+/// Why `AbstractAssignment#duplicate` can't be served here: it also copies a rubric
+/// association, plagiarism tool lookups, asset processors, an external tool tag,
+/// peer review or checkpoint sub-assignments, a topic, or an estimated duration.
+pub async fn duplicate_unsupported(pool: &PgPool, assignment_id: i64) -> Result<Option<&'static str>, sqlx::Error> {
+    let row: (bool, bool, bool, bool, bool, bool, bool, bool) = sqlx::query_as(
+        "SELECT \
+           EXISTS(SELECT 1 FROM rubric_associations WHERE association_type = 'Assignment' AND association_id = $1 AND workflow_state = 'active'), \
+           EXISTS(SELECT 1 FROM assignment_configuration_tool_lookups WHERE assignment_id = $1), \
+           EXISTS(SELECT 1 FROM lti_asset_processors WHERE assignment_id = $1), \
+           EXISTS(SELECT 1 FROM content_tags WHERE context_type = 'Assignment' AND context_id = $1 AND workflow_state <> 'deleted'), \
+           EXISTS(SELECT 1 FROM assignments WHERE parent_assignment_id = $1 AND workflow_state <> 'deleted'), \
+           COALESCE((SELECT has_sub_assignments FROM assignments WHERE id = $1), false), \
+           EXISTS(SELECT 1 FROM discussion_topics WHERE assignment_id = $1 AND workflow_state <> 'deleted'), \
+           EXISTS(SELECT 1 FROM estimated_durations WHERE assignment_id = $1)",
+    )
+    .bind(assignment_id)
+    .fetch_one(pool)
+    .await?;
+    let reasons = [
+        (row.0, "assignment duplicate rubric"),
+        (row.1, "assignment duplicate plagiarism tool"),
+        (row.2, "assignment duplicate asset processors"),
+        (row.3, "assignment duplicate external tool tag"),
+        (row.4, "assignment duplicate sub-assignments"),
+        (row.5, "assignment duplicate checkpoints"),
+        (row.6, "assignment duplicate discussion topic"),
+        (row.7, "assignment duplicate estimated duration"),
+    ];
+    Ok(reasons.iter().find(|(hit, _)| *hit).map(|(_, why)| *why))
+}
+
+/// `AbstractAssignment#duplicate`'s clone: every column copied but the ones it
+/// resets (title, unpublished, ids for other systems, peer review state, position
+/// at the group's end, `duplicate_of`, a fresh `lti_context_id`), saved at `now`.
+pub async fn insert_duplicate_assignment(pool: &PgPool, src_id: i64, title: &str, now: NaiveDateTime) -> Result<i64, sqlx::Error> {
+    let cols: Vec<String> = sqlx::query_scalar(
+        "SELECT column_name::text FROM information_schema.columns \
+         WHERE table_schema = 'public' AND table_name = 'assignments' ORDER BY ordinal_position",
+    )
+    .fetch_all(pool)
+    .await?;
+    let reset = |c: &str| -> Option<&'static str> {
+        Some(match c {
+            "id" => return None,
+            "title" => "$2",
+            "workflow_state" => "'unpublished'",
+            "created_at" | "updated_at" => "$3",
+            "lti_context_id" => "gen_random_uuid()::text",
+            "duplicate_of_id" => "a.id",
+            "integration_data" | "integration_id" | "migration_id" | "sis_source_id" | "turnitin_id" | "grades_published_at" => "NULL",
+            "peer_review_count" => "0",
+            "peer_reviews_assigned" => "false",
+            "post_to_sis" => "false",
+            "position" => "CASE WHEN a.assignment_group_id IS NULL THEN a.position ELSE \
+                (SELECT max(o.position) FROM assignments o WHERE o.assignment_group_id = a.assignment_group_id AND o.workflow_state <> 'deleted') + 1 END",
+            _ => "",
+        })
+    };
+    let mut names = Vec::new();
+    let mut exprs = Vec::new();
+    for c in &cols {
+        match reset(c) {
+            None => continue,
+            Some("") => {
+                names.push(format!("\"{c}\""));
+                exprs.push(format!("a.\"{c}\""));
+            }
+            Some(e) => {
+                names.push(format!("\"{c}\""));
+                exprs.push(e.to_string());
+            }
+        }
+    }
+    let sql = format!(
+        "INSERT INTO public.assignments ({}) SELECT {} FROM public.assignments a WHERE a.id = $1 RETURNING id",
+        names.join(", "),
+        exprs.join(", ")
+    );
+    sqlx::query_scalar(&sql).bind(src_id).bind(title).bind(now).fetch_one(pool).await
+}
+
 pub async fn create_default_post_policy(
     pool: &PgPool,
     course_id: i64,
