@@ -1580,13 +1580,20 @@ pub(crate) async fn ensure_provisional_grade(
             ));
         }
         if !is_final {
-            let non_final_count = pgs.iter().filter(|p| !p.r#final).count() as i32;
-            if sga.grader_count > 0 && non_final_count >= sga.grader_count {
-                return Err(GradeError::BadRequest(
-                    "Student already has the maximum number of provisional grades".into(),
-                ));
-            }
             let graders = sgdb::moderation_graders_for_assignment(pool, sga.id).await?;
+            // `ensure_grader_can_adjudicate`: taking a slot raises
+            // `MaxGradersReachedError` once `provisional_moderation_graders`
+            // (slot holders but the final grader) reach `grader_count`; the final
+            // grader is exempt. After that the per-submission check passes.
+            let is_final_grader = sga.final_grader_id == Some(scorer_id);
+            let holds_slot = graders.iter().any(|g| g.user_id == scorer_id && g.slot_taken);
+            let provisional = graders
+                .iter()
+                .filter(|g| g.slot_taken && Some(g.user_id) != sga.final_grader_id)
+                .count() as i32;
+            if !is_final_grader && !holds_slot && provisional >= sga.grader_count {
+                return Err(GradeError::Fallback("provisional grade MaxGradersReachedError"));
+            }
             if let Some(g) = graders.iter().find(|g| g.user_id == scorer_id) {
                 if !g.slot_taken {
                     sgdb::update_moderation_grader_slot(pool, g.id, true, now).await?;
