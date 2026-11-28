@@ -198,13 +198,13 @@ pub async fn user_items_index(
 }
 
 #[derive(Clone, Debug)]
-struct PlannerBookmark {
-    label: String,
-    dt: Option<String>,
-    id: i64,
+pub(super) struct PlannerBookmark {
+    pub(super) label: String,
+    pub(super) dt: Option<String>,
+    pub(super) id: i64,
 }
 
-fn fmt_bookmark_dt(dt: NaiveDateTime) -> String {
+pub(super) fn fmt_bookmark_dt(dt: NaiveDateTime) -> String {
     format!(
         "{}.{:06}",
         dt.format("%Y-%m-%d %H:%M:%S"),
@@ -212,7 +212,7 @@ fn fmt_bookmark_dt(dt: NaiveDateTime) -> String {
     )
 }
 
-fn encode_planner_bookmark(label: &str, dt: Option<NaiveDateTime>, id: i64) -> String {
+pub(super) fn encode_planner_bookmark(label: &str, dt: Option<NaiveDateTime>, id: i64) -> String {
     let dt_val = match dt {
         Some(d) => Value::String(fmt_bookmark_dt(d)),
         None => Value::Null,
@@ -221,7 +221,7 @@ fn encode_planner_bookmark(label: &str, dt: Option<NaiveDateTime>, id: i64) -> S
     format!("bookmark:{}", URL_SAFE_NO_PAD.encode(json_str.as_bytes()))
 }
 
-fn decode_planner_bookmark(page_param: &str) -> Result<Option<PlannerBookmark>, Fallback> {
+pub(super) fn decode_planner_bookmark(page_param: &str) -> Result<Option<PlannerBookmark>, Fallback> {
     if page_param == "first" || page_param == "1" {
         return Ok(None);
     }
@@ -257,7 +257,7 @@ fn decode_planner_bookmark(page_param: &str) -> Result<Option<PlannerBookmark>, 
     Err(Fallback("planner bookmark pagination page"))
 }
 
-fn build_planner_link(
+pub(super) fn build_planner_link(
     base_url: &str,
     params: &crate::api::Params,
     current_page: &str,
@@ -290,7 +290,7 @@ fn build_planner_link(
     parts.join(",")
 }
 
-fn cmp_leaf(
+pub(super) fn cmp_leaf(
     a_dt: Option<&str>,
     a_id: i64,
     b_dt: Option<&str>,
@@ -488,14 +488,15 @@ async fn planner_items_action(
     let me = me_opt.unwrap();
     let target_user = target_user_opt.unwrap();
 
-    // Account calendars check: when explicit context_codes are provided without
-    // `include[]=account_calendars` (and no `account_` code, guarded below),
-    // Rails sets `@account_ids = []` so visible account calendars have no effect.
-    if (!has_context_codes || include_account_calendars)
+    // `set_params`: with no context codes (or with `include[]=account_calendars` and no
+    // `account_` code) the user's enabled account calendars join the contexts
+    let enabled_accounts = if (!has_context_codes || include_account_calendars)
         && db::any_visible_account_calendars(pool).await?
     {
-        return Err(Fallback("visible account calendars"));
-    }
+        enabled_account_calendar_ids(pool, target_user).await?
+    } else {
+        vec![]
+    };
 
     // Resolve valid course_ids, group_ids, user_ids, account_ids
     let student_courses: Vec<i64> = if include_concluded {
@@ -558,6 +559,9 @@ async fn planner_items_action(
             .copied()
             .filter(|a| allowed_acct_set.contains(a))
             .collect();
+        if include_account_calendars && req_accounts.is_empty() {
+            valid_accounts = enabled_accounts.clone();
+        }
         let missing_accounts: Vec<i64> = req_accounts
             .iter()
             .copied()
@@ -644,9 +648,13 @@ async fn planner_items_action(
             .into_iter()
             .filter(|c| obs_cids.contains(c))
             .collect();
-        (cids, user_groups, vec![target_user], vec![])
+        let accts = if include_account_calendars { enabled_accounts.clone() } else { vec![] };
+        (cids, user_groups, vec![target_user], accts)
+    } else if include_all_courses {
+        let accts = if include_account_calendars { enabled_accounts.clone() } else { vec![] };
+        (student_courses, user_groups, vec![target_user], accts)
     } else {
-        (student_courses, user_groups, vec![target_user], vec![])
+        (student_courses, user_groups, vec![target_user], enabled_accounts.clone())
     };
 
     let mut context_codes: Vec<String> = course_ids.iter().map(|c| format!("course_{c}")).collect();
@@ -2118,15 +2126,28 @@ async fn planner_all_ungraded_action(
 
     let mut req_courses = Vec::new();
     let mut req_groups = Vec::new();
+    let mut req_accounts = Vec::new();
     for code in raw_context_codes {
         if let Some(rest) = code.strip_prefix("course_") {
             req_courses.push(parse_local_id(rest)?);
         } else if let Some(rest) = code.strip_prefix("group_") {
             req_groups.push(parse_local_id(rest)?);
-        } else if code.starts_with("account_") {
-            return Err(Fallback("account context_code in planner"));
+        } else if let Some(rest) = code.strip_prefix("account_") {
+            req_accounts.push(parse_local_id(rest)?);
         }
     }
+    // Accounts hold no ungraded items; one outside the user's account calendars must
+    // still grant `read` or `read_syllabus` (`contexts_to_check_permissions`).
+    let allowed_accounts: HashSet<i64> = match target_user_opt {
+        Some(uid) if !req_accounts.is_empty() => {
+            db::user_allowed_account_calendar_ids(pool, uid).await?.into_iter().collect()
+        }
+        _ => HashSet::new(),
+    };
+    let missing_accounts: Vec<i64> =
+        req_accounts.iter().copied().filter(|a| !allowed_accounts.contains(a)).collect();
+    let (_, _, _, check_accounts) =
+        db::existing_context_ids_for_planner(pool, &[], &[], &[], &missing_accounts).await?;
 
     let cinfo_vec = db::course_basic_info(pool, &req_courses).await?;
     let existing_courses: Vec<i64> = cinfo_vec
@@ -2138,6 +2159,7 @@ async fn planner_all_ungraded_action(
         users: target_user_opt.map(UserId).into_iter().collect(),
         courses: existing_courses.iter().copied().map(CourseId).collect(),
         groups: req_groups.clone(),
+        accounts: check_accounts.iter().copied().map(AccountId).collect(),
         ..GroupScope::default()
     };
     let mut perm = Perm::load(call, &scope).await?;
@@ -2157,6 +2179,14 @@ async fn planner_all_ungraded_action(
                     return (false, vec![], vec![]);
                 };
                 if !p.grants(g, u, "read") {
+                    return (false, vec![], vec![]);
+                }
+            }
+            for &aid in &check_accounts {
+                let Some(a) = p.facts.accounts.get(&AccountId(aid)) else {
+                    return (false, vec![], vec![]);
+                };
+                if !p.grants(a, u, "read") && !p.grants(a, u, "read_syllabus") {
                     return (false, vec![], vec![]);
                 }
             }
@@ -3177,4 +3207,25 @@ fn has_param(call: &Call, key: &str) -> bool {
 
 fn param_opt_str(call: &Call, key: &str) -> Option<String> {
     call.params.get(key).map(str::to_string)
+}
+
+/// `@user.enabled_account_calendars & @user.all_account_calendars` ids.
+async fn enabled_account_calendar_ids(pool: &canvas_db::PgPool, user_id: i64) -> Result<Vec<i64>, Fallback> {
+    let all = canvas_db::calendar_rows::user_all_account_calendars(pool, user_id).await?;
+    if all.is_empty() {
+        return Ok(vec![]);
+    }
+    let user = canvas_db::calendar_rows::users_by_ids(pool, &[user_id])
+        .await?
+        .pop()
+        .ok_or(Fallback("user row"))?;
+    let pref: HashSet<i64> = crate::routes::calendar::get_enabled_account_calendar_ids(pool, &user)
+        .await?
+        .into_iter()
+        .collect();
+    Ok(all
+        .iter()
+        .filter(|a| pref.contains(&a.id) || a.account_calendar_subscription_type == "auto")
+        .map(|a| a.id)
+        .collect())
 }

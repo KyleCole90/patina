@@ -114,6 +114,30 @@ def check(label, path, who, expect_rust=True):
 check("student todo + quizzes", "/api/v1/users/self/todo?include[]=ungraded_quizzes", "student")
 check("student todo", "/api/v1/users/self/todo", "student")
 check("teacher todo + quizzes", "/api/v1/users/self/todo?include[]=ungraded_quizzes", "teacher")
+import re as _re
+def pages(label, path, who):
+    # follow each server's own rel="next" and compare page by page
+    global ok, fail, served, total
+    urls = [path, path]
+    for n in range(6):
+        total += 1
+        res = []
+        for base, u in zip((RAILS, RUST), urls):
+            req = urllib.request.Request(base + u, headers={"Host": "127.0.0.1:3000", "X-Canvas-Test-Reset": "1", "Authorization": "Bearer " + setup[who]})
+            r = OPENER.open(req)
+            res.append((r.status, r.headers.get("Link") or "", json.loads(r.read().decode()), "x-request-context-id" not in {k.lower() for k in r.headers.keys()}))
+        (sa, la, ja, _), (sb, lb, jb, rust) = res
+        served += int(rust)
+        same = sa == sb and la == lb and ja == jb and rust
+        ok += same
+        fail += not same
+        print(f"{'same' if same else 'DIFF'} {label} page {n + 1} ({'rust' if rust else 'fallback'}, {len(jb)} items)" + ("" if same else f"\n  rails link={la}\n  rust  link={lb}"))
+        nxt = [_re.search(r'<http://[^/]+([^>]*)>; rel="next"', l) for l in (la, lb)]
+        if not nxt[0] or not nxt[1]:
+            break
+        urls = [m.group(1) for m in nxt]
+
+pages("student todo paged", "/api/v1/users/self/todo?include[]=ungraded_quizzes&per_page=2", "student")
 check("course todo + quizzes", f"/api/v1/courses/{setup['course']}/todo?include[]=ungraded_quizzes", "student", expect_rust=False)
 print(f"\nSUMMARY: {ok}/{total} same, {fail} differ, {served}/{total} served by Rust")
 sys.exit(1 if fail else 0)

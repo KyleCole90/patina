@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use axum::extract::{Path, Request, State};
+use base64::Engine as _;
 use axum::http::StatusCode;
 use axum::response::Response;
 use canvas_db::calendar_rows::{self as cdb, CalendarEventQuery, DateFilter};
@@ -1094,9 +1095,11 @@ async fn render_todo_items_with(
     let domain_root = call.ctx.domain_root_account.id;
     let now = call.ctx.clock.now_naive();
 
-    if call.params.get("page").is_some_and(|p| p != "first" && p != "1") {
-        return Err(Fallback("todo_items bookmark pagination page"));
-    }
+    // `BookmarkedCollection.merge` pages by a `bookmark:` naming a collection and its leaf
+    let current_bm = match call.params.get("page") {
+        None => None,
+        Some(p) => super::planner::decode_planner_bookmark(p)?,
+    };
 
     let includes = ruby_array(&call.params, "include");
     let include_grading_counts = fixed_course_id.is_none() && includes.iter().any(|s| s == "grading_counts");
@@ -1252,7 +1255,7 @@ async fn render_todo_items_with(
         )
     };
 
-    if merged.is_empty() && quizzes.is_empty() {
+    if merged.is_empty() && quizzes.is_empty() && current_bm.is_none() {
         return Ok(api::with_link(call.json(json!([])), &build_single_page_link()));
     }
 
@@ -1300,9 +1303,6 @@ async fn render_todo_items_with(
 
     merged.sort_by_key(|(_, r)| (r.due_at.or(r.created_at), r.id));
 
-    if merged.len() + quizzes.len() > per_page {
-        return Err(Fallback("todo_items multi-page bookmark"));
-    }
 
     let rendered: Vec<Value> = perm
         .ask(|p| {
@@ -1378,24 +1378,58 @@ async fn render_todo_items_with(
         })
         .await??;
 
-    // `BookmarkedCollection.merge` of the assignment collections and the quizzes one,
-    // all on `Plannable::Bookmarker` `[due_at || created_at, id]`.
-    let mut keyed: Vec<((Option<NaiveDateTime>, i64), Value)> = merged
-        .iter()
-        .map(|(_, r)| (r.due_at.or(r.created_at), r.id))
-        .zip(rendered)
-        .collect();
-    for q in &quizzes {
-        let key = (q.due_at.or(Some(q.created_at)), q.id);
-        if keyed.iter().any(|(k, _)| *k == key) {
-            return Err(Fallback("todo_items quiz and assignment with one bookmark"));
-        }
-        keyed.push((key, ungraded_quiz_todo_json(call, me, q).await?));
+    // `BookmarkedCollection.merge` of the collections, in the controller's order, each
+    // on `Plannable::Bookmarker` `[due_at || created_at, id]`
+    const LABELS: [&str; 5] = ["grading", "submitting", "checkpoint_grading", "checkpoint_submitting", "quizzes"];
+    let mut keyed: Vec<(usize, Option<String>, i64, Value)> = Vec::with_capacity(merged.len() + quizzes.len());
+    for ((todo_type, r), v) in merged.iter().zip(rendered) {
+        let idx = match (*todo_type, r.kind == "SubAssignment") {
+            ("grading", false) => 0,
+            ("submitting", false) => 1,
+            ("grading", true) => 2,
+            _ => 3,
+        };
+        keyed.push((idx, r.due_at.or(r.created_at).map(super::planner::fmt_bookmark_dt), r.id, v));
     }
-    keyed.sort_by(|a, b| a.0.cmp(&b.0));
-    let rendered: Vec<Value> = keyed.into_iter().map(|(_, v)| v).collect();
-
-    Ok(api::with_link(call.json(Value::Array(rendered)), &build_single_page_link()))
+    for q in &quizzes {
+        let dt = Some(super::planner::fmt_bookmark_dt(q.due_at.unwrap_or(q.created_at)));
+        keyed.push((4, dt, q.id, ungraded_quiz_todo_json(call, me, q).await?));
+    }
+    // `MergeProxy#execute_pager`: collections up to the bookmark's resume after its
+    // leaf, later ones at it
+    let effective_bm = current_bm.as_ref().filter(|bm| LABELS.contains(&bm.label.as_str()));
+    if let Some(bm) = effective_bm {
+        let bm_idx = LABELS.iter().position(|&l| l == bm.label).expect("label");
+        keyed.retain(|(idx, dt, id, _)| {
+            let ord = super::planner::cmp_leaf(dt.as_deref(), *id, bm.dt.as_deref(), bm.id, false);
+            if *idx <= bm_idx { ord == std::cmp::Ordering::Greater } else { ord != std::cmp::Ordering::Less }
+        });
+    }
+    keyed.sort_by(|a, b| {
+        super::planner::cmp_leaf(a.1.as_deref(), a.2, b.1.as_deref(), b.2, false).then_with(|| a.0.cmp(&b.0))
+    });
+    let has_more = keyed.len() > per_page;
+    keyed.truncate(per_page);
+    let current_page = match effective_bm {
+        None => "first".to_string(),
+        Some(bm) => {
+            let dt_val = bm.dt.clone().map_or(Value::Null, Value::String);
+            let json_str = serde_json::to_string(&json!([bm.label, [dt_val, bm.id]])).expect("json");
+            format!("bookmark:{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json_str.as_bytes()))
+        }
+    };
+    let next_page = if has_more {
+        keyed.last().map(|(idx, dt, id, _)| {
+            let dt_val = dt.clone().map_or(Value::Null, Value::String);
+            let json_str = serde_json::to_string(&json!([LABELS[*idx], [dt_val, id]])).expect("json");
+            format!("bookmark:{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json_str.as_bytes()))
+        })
+    } else {
+        None
+    };
+    let link = super::planner::build_planner_link(base_url, &call.params, &current_page, next_page.as_deref(), per_page);
+    let rendered: Vec<Value> = keyed.into_iter().map(|(_, _, _, v)| v).collect();
+    Ok(api::with_link(call.json(Value::Array(rendered)), &link))
 }
 
 /// `todo_item_json(quiz, user, session, "submitting")` for an ungraded quiz.
