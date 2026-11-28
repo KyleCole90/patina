@@ -351,6 +351,7 @@ async fn submission_show_action(
             || env.feature_enabled(&course_target, "discussion_checkpoints").await?);
 
     // Resolve target user & submission matching `SubmissionForShow` / `AnonymousSubmissionForShow`
+    let mut unsaved = false;
     let (target_user, sub) = if let Some(ref anon_raw) = raw_anon {
         let clean = strip_json_suffix(anon_raw);
         let Some(sub) = sgdb::find_submission_by_anonymous_id(pool, asg.id, clean).await? else {
@@ -368,8 +369,13 @@ async fn submission_show_action(
         let Some(u) = sdb::find_course_student_user(pool, cid, uid).await? else {
             return Err(Fallback("submissions#show user not student"));
         };
-        let Some(sub) = sgdb::find_submission_by_user(pool, asg.id, uid).await? else {
-            return Err(Fallback("submissions#show unpersisted submission"));
+        // `assignment.submissions.where(user_id:).first_or_initialize`
+        let sub = match sgdb::find_submission_by_user(pool, asg.id, uid).await? {
+            Some(sub) => sub,
+            None => {
+                unsaved = true;
+                unsaved_submission(asg.id, uid, cid)
+            }
         };
         (u, sub)
     } else {
@@ -726,7 +732,8 @@ async fn submission_show_action(
     let kaltura_enabled = sdb::plugin_setting_enabled(pool, "kaltura").await?;
 
     // Check `mark_read` side effect when student views their own submission
-    if sub.user_id == viewer {
+    // (an unsaved submission reads as "read": nothing to write)
+    if sub.user_id == viewer && !unsaved {
         let extras_need = SubmissionExtrasNeed {
             submissions: vec![sub.id],
             assignments: vec![asg.id],
@@ -1369,11 +1376,15 @@ async fn submission_show_action(
     if user_can_read_grade {
         sub_env.insert(
             "submission".into(),
-            Value::Object(submission_attributes_json(
-                &sub,
-                entered_grade.as_deref(),
-                entered_score,
-            )),
+            Value::Object({
+                let mut m = submission_attributes_json(&sub, entered_grade.as_deref(), entered_score);
+                if unsaved {
+                    // `Submission.new`: no id, and no default workflow_state
+                    m.insert("id".into(), Value::Null);
+                    m.insert("workflow_state".into(), Value::Null);
+                }
+                m
+            }),
         );
     } else {
         sub_env.insert("submission".into(), Value::Object(Map::new()));
@@ -1964,6 +1975,66 @@ async fn assignment_attributes_json(pool: &canvas_db::PgPool, id: i64) -> Result
         out.insert(virt.into(), Value::Null);
     }
     Ok(out)
+}
+
+/// `Submission.new(assignment:, user:)` with the column defaults Rails gives it.
+fn unsaved_submission(assignment_id: i64, user_id: i64, course_id: i64) -> sgdb::SgSubmission {
+    sgdb::SgSubmission {
+        id: 0,
+        assignment_id,
+        user_id,
+        course_id: Some(course_id),
+        body: None,
+        url: None,
+        attachment_id: None,
+        attachment_ids: None,
+        grade: None,
+        score: None,
+        submitted_at: None,
+        submission_type: None,
+        workflow_state: String::new(),
+        created_at: None,
+        updated_at: None,
+        group_id: None,
+        processed: None,
+        grade_matches_current_submission: None,
+        published_score: None,
+        published_grade: None,
+        graded_at: None,
+        student_entered_score: None,
+        grader_id: None,
+        media_comment_id: None,
+        media_comment_type: None,
+        quiz_submission_id: None,
+        submission_comments_count: None,
+        attempt: None,
+        media_object_id: None,
+        turnitin_data: None,
+        cached_due_date: None,
+        excused: None,
+        graded_anonymously: None,
+        late_policy_status: None,
+        points_deducted: None,
+        grading_period_id: None,
+        seconds_late_override: None,
+        anonymous_id: None,
+        posted_at: None,
+        posted_comments_at: None,
+        cached_quiz_lti: Some(false),
+        cached_tardiness: None,
+        redo_request: Some(false),
+        resource_link_lookup_uuid: None,
+        proxy_submitter_id: None,
+        custom_grade_status_id: None,
+        sticker: None,
+        body_word_count: None,
+        extra_attempts: None,
+        lti_user_id: None,
+        last_comment_at: None,
+        root_account_id: None,
+        lti_id: None,
+        real_submitter_id: None,
+    }
 }
 
 fn submission_attributes_json(
