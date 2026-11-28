@@ -124,9 +124,7 @@ async fn quizzes_index_inner(req: Req, raw_course: String) -> Result<Response, F
     }
 
     // Master courses / grading periods / outstanding overdue quiz submissions -> fallback
-    if qdb::course_has_master_course(pool, course_id).await? {
-        return Err(Fallback("quizzes#index master course"));
-    }
+    let blueprint_course = qdb::course_has_master_course(pool, course_id).await?;
     let has_gp = qdb::course_has_grading_periods(pool, course_id).await?;
     let now = req.ctx.clock.now_naive();
     if qdb::course_has_outstanding_quiz_submissions(pool, course_id, now).await? {
@@ -294,7 +292,31 @@ async fn quizzes_index_inner(req: Req, raw_course: String) -> Result<Response, F
         )
         .await?;
 
-        match q.quiz_type.as_deref().unwrap_or("assignment") {
+        // `quizzes_json`: `master_course_api_restriction_data` for managers
+        // (surveys go through `quizzes_next_json`, which only does it with new quizzes)
+        let qtype = q.quiz_type.as_deref().unwrap_or("assignment");
+        let mut obj = obj;
+        if ctx.can("manage_assignments_edit") && qtype != "survey" && qtype != "graded_survey" {
+            if newquizzes_on_quiz_page && qtype == "assignment" {
+                if blueprint_course {
+                    return Err(Fallback("quizzes#index master course"));
+                }
+            } else if blueprint_course {
+                if let (Some(Value::Object(mc)), Some(o)) = (
+                    super::common::quiz_master_course_data(pool, course_id, q, ctx.can("read_as_admin"))
+                        .await?,
+                    obj.as_object_mut(),
+                ) {
+                    for (k, v) in mc {
+                        if k != "default_restrictions" {
+                            o.insert(k, v);
+                        }
+                    }
+                }
+            }
+        }
+
+        match qtype {
             "assignment" => assignment_quizzes.push(obj),
             "practice_quiz" => open_quizzes.push(obj),
             "survey" | "graded_survey" => survey_quizzes.push(obj),

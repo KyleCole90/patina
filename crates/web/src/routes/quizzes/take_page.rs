@@ -111,8 +111,15 @@ pub async fn quizzes_take_post(
             parse_id(&id).ok().flatten().and_then(|qid| session_access_code(s, qid))
         });
         let mut resp =
-            quizzes_take_post_action(call, course, id.clone(), lang, given.clone().or(session_code))
-                .await?;
+            quizzes_take_post_action(
+                call,
+                headers.clone(),
+                course,
+                id.clone(),
+                lang,
+                given.clone().or(session_code),
+            )
+            .await?;
         // `QuizEligibility#store_session_access_code`
         if let (Some(code), Some(sess), Some(k), Some(qid)) =
             (given, sess.as_mut(), key, parse_id(&id).ok().flatten())
@@ -321,17 +328,133 @@ fn decorate_submission_question(
             shuffle_slice(arr);
         }
     }
-    if qtype == "text_only_question" {
-        obj.insert("question_name".into(), Value::String("Spacer".into()));
+    // `q[:name] = q[:question_name] = question_name`
+    let name = if qtype == "text_only_question" {
+        "Spacer".to_string()
     } else {
         *pos += 1;
         obj.insert("position".into(), Value::Number((*pos).into()));
-        obj.insert(
-            "question_name".into(),
-            Value::String(format!("Question {}", *pos)),
-        );
-    }
+        format!("Question {}", *pos)
+    };
+    obj.insert("name".into(), Value::String(name.clone()));
+    obj.insert("question_name".into(), Value::String(name));
     Ok(())
+}
+
+/// The submission's `quiz_data` YAML. A JSON round trip turns each entry's
+/// `published_at` (a `TimeWithZone`) into a plain hash, so put back the
+/// quiz's own value, or `now` for a preview's freshly generated data.
+fn submission_quiz_data_yaml(
+    questions: &[Value],
+    quiz_data: Option<&str>,
+    now: Option<NaiveDateTime>,
+) -> String {
+    use canvas_core::yaml::Value as Y;
+    let originals: Vec<(i64, Y)> = match quiz_data.and_then(|raw| yaml::decode(raw).ok()) {
+        Some(Y::Array(entries)) => entries
+            .into_iter()
+            .filter_map(|e| match e {
+                Y::Hash(kv) | Y::HashWithIndifferentAccess(kv) => {
+                    let get = |key: &str| {
+                        kv.iter()
+                            .find(|(k, _)| matches!(k, Y::Str(x) | Y::Symbol(x) if x == key))
+                            .map(|(_, v)| v.clone())
+                    };
+                    match (get("id"), get("published_at")) {
+                        (Some(Y::Int(id)), Some(p)) => Some((id, p)),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    let mut out = json_to_yaml(&Value::Array(questions.to_vec()));
+    if let Y::Array(entries) = &mut out {
+        for e in entries {
+            let (Y::Hash(kv) | Y::HashWithIndifferentAccess(kv)) = e else { continue };
+            let id = kv.iter().find_map(|(k, v)| match (k, v) {
+                (Y::Str(x), Y::Int(i)) if x == "id" => Some(*i),
+                _ => None,
+            });
+            for (k, v) in kv.iter_mut() {
+                if matches!(k, Y::Str(x) if x == "published_at") {
+                    if let Some(orig) = id.and_then(|id| originals.iter().find(|o| o.0 == id)) {
+                        *v = orig.1.clone();
+                    } else if let Some(t) = now {
+                        *v = take_yaml_time(t);
+                    }
+                }
+            }
+        }
+    }
+    yaml::encode(&out)
+}
+
+/// `quiz_data` as the `submission_created` event's JSON stores it: each
+/// `published_at` is `TimeWithZone#as_json` (milliseconds).
+fn event_quiz_data(mut questions: Vec<Value>, quiz_data: Option<&str>) -> Vec<Value> {
+    use canvas_core::yaml::Value as Y;
+    fn time_of(v: &Y) -> Option<String> {
+        match v {
+            Y::Time(t) | Y::DateTime(t) => Some(format!(
+                "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+                t.year, t.month, t.day, t.hour, t.min, t.sec, t.nsec / 1_000_000
+            )),
+            Y::Object { ivars, .. } => ivars.iter().find_map(|(k, v)| match k {
+                Y::Str(s) | Y::Symbol(s) if s == "time" => time_of(v),
+                _ => None,
+            }),
+            _ => None,
+        }
+    }
+    let originals: Vec<(i64, String)> = match quiz_data.and_then(|raw| yaml::decode(raw).ok()) {
+        Some(Y::Array(entries)) => entries
+            .into_iter()
+            .filter_map(|e| match e {
+                Y::Hash(kv) | Y::HashWithIndifferentAccess(kv) => {
+                    let id = kv.iter().find_map(|(k, v)| match (k, v) {
+                        (Y::Str(x), Y::Int(i)) if x == "id" => Some(*i),
+                        _ => None,
+                    })?;
+                    let t = kv.iter().find_map(|(k, v)| match k {
+                        Y::Str(x) if x == "published_at" => time_of(v),
+                        _ => None,
+                    })?;
+                    Some((id, t))
+                }
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    for q in &mut questions {
+        let id = q.get("id").and_then(Value::as_i64);
+        if let Some(obj) = q.as_object_mut() {
+            if obj.contains_key("published_at") {
+                if let Some(t) = id.and_then(|id| originals.iter().find(|o| o.0 == id)) {
+                    obj.insert("published_at".into(), Value::String(t.1.clone()));
+                }
+            }
+        }
+    }
+    questions
+}
+
+fn take_yaml_time(dt: NaiveDateTime) -> canvas_core::yaml::Value {
+    use chrono::{Datelike, Timelike};
+    canvas_core::yaml::Value::Time(canvas_core::yaml::Time {
+        year: dt.year(),
+        month: dt.month() as u8,
+        day: dt.day() as u8,
+        hour: dt.hour() as u8,
+        min: dt.minute() as u8,
+        sec: dt.second() as u8,
+        nsec: dt.nanosecond(),
+        utc: true,
+        utc_offset: 0,
+    })
 }
 
 /// Compute `submission.end_at` matching `Quiz#build_submission_end_at`.
@@ -364,6 +487,7 @@ pub fn compute_submission_end_at(
 
 async fn quizzes_take_post_action(
     call: Call,
+    headers: axum::http::HeaderMap,
     raw_course_id: String,
     raw_quiz_id: String,
     lang: Option<String>,
@@ -374,12 +498,10 @@ async fn quizzes_take_post_action(
     }
     english(&call, lang.as_deref()).await?;
 
-    if call.params.get("preview").is_some()
-        || call.params.get("force_user").is_some()
-        || call.params.get("refresh_ldb").is_some()
-    {
+    if call.params.get("force_user").is_some() || call.params.get("refresh_ldb").is_some() {
         return Err(Fallback("quizzes#take POST preview or special param"));
     }
+    let preview_param = call.params.get("preview").map(str::to_string);
 
     let course = match find_course(&call, &raw_course_id).await? {
         Ok(c) => c,
@@ -403,7 +525,7 @@ async fn quizzes_take_post_action(
         return Err(Fallback("quizzes#take POST restricted quiz"));
     }
     if let Some(code) = quiz.access_code.as_deref().filter(|s| !s.is_empty()) {
-        if access_code.as_deref() != Some(code) {
+        if preview_param.is_none() && access_code.as_deref() != Some(code) {
             return Err(Fallback("quizzes#take POST access code form"));
         }
     }
@@ -429,13 +551,23 @@ async fn quizzes_take_post_action(
         return Err(Fallback("quizzes#take POST unauthorized"));
     }
 
-    // If quiz is in a module, let Rails handle module progression (`context_module_action`) and locks.
-    let mod_ids = qdb::quiz_ids_in_modules(pool, course.id, &[quiz.id]).await?;
-    if mod_ids.contains(&quiz.id) {
-        return Err(Fallback("quizzes#take POST module item"));
+    // `quiz.context_module_action(@current_user, :read)` (modules that can't lock it only)
+    let now = call.ctx.clock.now_naive();
+    let module_tags =
+        super::module_action::load_unlockable(pool, quiz.id, quiz.assignment_id, now).await?;
+
+    if let Some(preview) = preview_param {
+        if !rights.preview {
+            return Err(Fallback("quizzes#take POST preview or special param"));
+        }
+        super::module_action::run(
+            &call.ctx, &module_tags, course.id, quiz.assignment_id, me,
+            super::module_action::Action::Read, None, now,
+        )
+        .await?;
+        return start_preview(&call, &headers, &course, &quiz, &preview, me).await;
     }
 
-    let now = call.ctx.clock.now_naive();
     let existing = qdb::find_quiz_submission_for_user(pool, quiz.id, me, false).await?;
     let in_paced = qdb::course_enable_paces(pool, course.id).await?;
     let (_, eff_unlock_at, eff_lock_at) =
@@ -452,24 +584,37 @@ async fn quizzes_take_post_action(
 
     // Check existing submission state
     if let Some(ref sub) = existing {
+        if sub.is_untaken() && sub.end_at.is_some_and(|e| e <= now) {
+            return Err(Fallback("quizzes#take POST overdue untaken submission"));
+        }
+        // `can_take_quiz?` / `start_quiz!`: a completed submission retakes while attempts remain
+        let allowed = quiz.allowed_attempts.unwrap_or(1);
+        let attempts_left = if allowed < 0 {
+            -1
+        } else {
+            (allowed - sub.attempt.unwrap_or(0) + sub.extra_attempts.unwrap_or(0)).max(0)
+        };
+        if !sub.is_untaken() && !sub.is_settings_only() && !(sub.is_completed() && attempts_left != 0) {
+            return Err(Fallback("quizzes#take POST retake submission"));
+        }
+    }
+    let needs_new = existing.as_ref().is_none_or(|s| !s.is_untaken());
+    let sub_questions = if needs_new { build_submission_questions_json(&quiz)? } else { Vec::new() };
+    super::module_action::run(
+        &call.ctx, &module_tags, course.id, quiz.assignment_id, me,
+        super::module_action::Action::Read, None, now,
+    )
+    .await?;
+    if let Some(ref sub) = existing {
         if sub.is_untaken() {
-            let overdue = sub.end_at.is_some_and(|e| e <= now);
-            if overdue {
-                return Err(Fallback("quizzes#take POST overdue untaken submission"));
-            }
             // Already active untaken submission -> redirect directly to GET /take!
             let take_url = format!("{}/courses/{}/quizzes/{}/take", call.origin, course.id, quiz.id);
             return Ok(redirect::found(&take_url).into_response());
         }
-        if !sub.is_settings_only() {
-            // Retake of a completed submission needs simply_versioned snapshot -> fallback to Rails
-            return Err(Fallback("quizzes#take POST retake submission"));
-        }
     }
 
     // Generate first attempt submission!
-    let sub_questions = build_submission_questions_json(&quiz)?;
-    let quiz_data_yaml = yaml::encode(&json_to_yaml(&Value::Array(sub_questions.clone())));
+    let quiz_data_yaml = submission_quiz_data_yaml(&sub_questions, quiz.quiz_data.as_deref(), None);
     let ver = qdb::version_number(pool, "Quizzes::Quiz", quiz.id).await?;
     let extra_time = existing.as_ref().and_then(|s| s.extra_time).unwrap_or(0);
     let manually_unlocked = existing
@@ -503,13 +648,17 @@ async fn quizzes_take_post_action(
     // Record `submission_created` event (`QuizSubmission#record_creation_event`)
     let ev_data = json!({
         "quiz_version": ver,
-        "quiz_data": sub_questions,
+        "quiz_data": event_quiz_data(sub_questions, quiz.quiz_data.as_deref()),
     });
     let ev_data_str = serde_json::to_string(&ev_data).unwrap_or_default();
+    let new_attempt = existing
+        .as_ref()
+        .map(|s| s.attempt.unwrap_or(0) + 1)
+        .unwrap_or(1);
     let _ = qdb::insert_quiz_submission_event(
         pool,
         qs_id,
-        1,
+        new_attempt,
         "submission_created",
         Some(&ev_data_str),
         None,
@@ -550,8 +699,8 @@ async fn quizzes_take_get_inner(
     if raw_course.contains('.') || raw_quiz.contains('.') {
         return Err(Fallback("quizzes#take format suffix"));
     }
-    if req.params.get("preview").is_some()
-        || req.params.get("force_user").is_some()
+    let preview_param = req.params.get("preview").is_some();
+    if req.params.get("force_user").is_some()
         || req.params.get("refresh_ldb").is_some()
         || req.params.get("persist_headless").is_some()
         || req.params.get("fixup_quiz_math_questions") == Some("1")
@@ -589,11 +738,13 @@ async fn quizzes_take_get_inner(
     {
         return Err(Fallback("quizzes#take restricted quiz"));
     }
+    let sess = req.ctx.app.cookie_key.as_ref().map(|k| {
+        SessionHash::from_headers(k, &headers, req.ctx.clock.now().timestamp())
+    });
     if let Some(code) = quiz.access_code.as_deref().filter(|s| !s.is_empty()) {
-        let sess = req.ctx.app.cookie_key.as_ref().map(|k| {
-            SessionHash::from_headers(k, &headers, req.ctx.clock.now().timestamp())
-        });
-        if sess.as_ref().and_then(|s| session_access_code(s, quiz.id)).as_deref() != Some(code) {
+        if !preview_param
+            && sess.as_ref().and_then(|s| session_access_code(s, quiz.id)).as_deref() != Some(code)
+        {
             return Err(Fallback("quizzes#take access code form"));
         }
     }
@@ -630,15 +781,35 @@ async fn quizzes_take_get_inner(
         return Err(Fallback("quizzes#take unauthorized HTML"));
     }
 
-    let mod_ids = qdb::quiz_ids_in_modules(pool, course_id, &[quiz.id]).await?;
-    if mod_ids.contains(&quiz.id) {
-        return Err(Fallback("quizzes#take module item"));
-    }
+    let module_tags = super::module_action::load_unlockable(
+        pool,
+        quiz.id,
+        quiz.assignment_id,
+        req.ctx.clock.now_naive(),
+    )
+    .await?;
 
-    let sub = match qdb::find_quiz_submission_for_user(pool, quiz.id, me, false).await? {
-        Some(s) if s.is_untaken() => s,
+    let previewing = preview_param && rights.preview;
+    if preview_param && !previewing {
+        return Err(Fallback("quizzes#take special query param"));
+    }
+    let found = if previewing {
+        match sess.as_ref().and_then(super::common::temporary_user_code) {
+            Some(code) => qdb::find_preview_quiz_submission(pool, quiz.id, &code)
+                .await?
+                .filter(QuizSubmissionRow::is_preview),
+            None => None,
+        }
+    } else {
+        qdb::find_quiz_submission_for_user(pool, quiz.id, me, false).await?
+    };
+    if previewing && found.is_none() {
+        return Err(Fallback("quizzes#take preview without a preview submission"));
+    }
+    let sub = match found {
+        Some(s) if s.is_untaken() || s.is_preview() => s,
         _ if req_question_id.is_none() => {
-            return super::show_page::quizzes_show_inner(req, raw_course, raw_quiz).await;
+            return super::show_page::quizzes_show_inner(req, headers, raw_course, raw_quiz).await;
         }
         None => return Err(Fallback("quizzes#take no submission")),
         Some(_) => return Err(Fallback("quizzes#take submission not untaken")),
@@ -648,7 +819,7 @@ async fn quizzes_take_get_inner(
     let in_paced = qdb::course_enable_paces(pool, course_id).await?;
     let (eff_due_at, eff_unlock_at, eff_lock_at) =
         effective_dates_for_user(&quiz, &q_ovs, &ov_students, &student_secs, me);
-    if quiz_is_date_locked(eff_unlock_at, eff_lock_at, Some(&sub), in_paced, now) {
+    if !previewing && quiz_is_date_locked(eff_unlock_at, eff_lock_at, Some(&sub), in_paced, now) {
         return Err(Fallback("quizzes#take date locked"));
     }
 
@@ -671,14 +842,11 @@ async fn quizzes_take_get_inner(
         return Err(Fallback("quizzes#take overdue submission needs grading"));
     }
 
-    // Check `less_than_allotted_time?` (flash.now[:notice]) -> fallback so layout flash renders.
-    if let (Some(tl), Some(started), Some(end)) = (quiz.time_limit, sub.started_at, sub.end_at) {
-        let extra = sub.extra_time.unwrap_or(0);
-        let full_end = started + TimeDelta::minutes(i64::from(tl) + i64::from(extra));
-        if end < full_end - TimeDelta::seconds(5) {
-            return Err(Fallback("quizzes#take less_than_allotted_time flash"));
-        }
-    }
+    // `flash.now[:notice]` when `less_than_allotted_time?`
+    let short_time_notice = matches!(
+        (quiz.time_limit, sub.started_at, sub.end_at),
+        (Some(tl), Some(started), Some(end)) if end - started < TimeDelta::minutes(i64::from(tl))
+    );
 
     // Non-UTC timezone formatting fallback if we have dates to display
     let course_tz = qdb::course_time_zone(pool, course_id).await?;
@@ -847,13 +1015,15 @@ async fn quizzes_take_get_inner(
             "/api/v1/courses/{course_id}/quizzes/{quiz_id}/submissions/self/files"
         )),
     );
-    env.insert(
-        "QUIZ_SUBMISSION_EVENTS_URL".into(),
-        json!(format!(
-            "{}/api/v1/courses/{course_id}/quizzes/{quiz_id}/submissions/{}/events",
-            shell.base_url, sub.id
-        )),
-    );
+    if !sub.is_preview() {
+        env.insert(
+            "QUIZ_SUBMISSION_EVENTS_URL".into(),
+            json!(format!(
+                "{}/api/v1/courses/{course_id}/quizzes/{quiz_id}/submissions/{}/events",
+                shell.base_url, sub.id
+            )),
+        );
+    }
     env.insert("ATTACHMENTS".into(), json!({}));
     env.insert("CONTEXT_ACTION_SOURCE".into(), json!("quizzes"));
     env.insert("COURSE_ID".into(), json!(course_id));
@@ -885,8 +1055,14 @@ async fn quizzes_take_get_inner(
         "DUE_DATE_REQUIRED_FOR_ACCOUNT".into(),
         json!(due_date_required),
     );
-    env.insert("PERMISSIONS".into(), json!({ "manage_rubrics": false }));
+    env.insert(
+        "PERMISSIONS".into(),
+        json!({ "manage_rubrics": quiz.assignment_id.is_some() && rights.update }),
+    );
     env.insert("SECTION_LIST".into(), section_list_json(&sections, true));
+    if sub.is_preview() {
+        env.insert("IS_PREVIEW".into(), json!(true));
+    }
 
     let answered_qids = resolve_answered_question_ids(&stored_params);
     let csrf = masked_csrf_token(&req);
@@ -903,9 +1079,10 @@ async fn quizzes_take_get_inner(
         None
     };
 
+    let preview_q = if preview_param { "?preview=true" } else { "" };
     let submit_action = format!("/courses/{course_id}/quizzes/{quiz_id}/submissions?user_id={me}");
     let next_action = next_q.and_then(|q| q.get("id").and_then(Value::as_i64)).map(|nqid| {
-        let next_path = format!("/courses/{course_id}/quizzes/{quiz_id}/take/questions/{nqid}");
+        let next_path = format!("/courses/{course_id}/quizzes/{quiz_id}/take/questions/{nqid}{preview_q}");
         format!(
             "/courses/{course_id}/quizzes/{quiz_id}/submissions/{}/record_answer?next_question_path={}&user_id={me}",
             sub.id,
@@ -913,7 +1090,7 @@ async fn quizzes_take_get_inner(
         )
     });
     let prev_action = prev_q.and_then(|q| q.get("id").and_then(Value::as_i64)).map(|pqid| {
-        let prev_path = format!("/courses/{course_id}/quizzes/{quiz_id}/take/questions/{pqid}");
+        let prev_path = format!("/courses/{course_id}/quizzes/{quiz_id}/take/questions/{pqid}{preview_q}");
         format!(
             "/courses/{course_id}/quizzes/{quiz_id}/submissions/{}/record_answer?next_question_path={}&user_id={me}",
             sub.id,
@@ -966,6 +1143,7 @@ async fn quizzes_take_get_inner(
     });
 
     let right_side = render_take_right_side(
+        preview_param,
         course_id,
         &quiz,
         &all_questions,
@@ -976,10 +1154,26 @@ async fn quizzes_take_get_inner(
         now,
     );
 
+    // `quiz.context_module_action(@current_user, :read)` from `show`
+    super::module_action::run(
+        &req.ctx, &module_tags, course_id, quiz.assignment_id, me,
+        super::module_action::Action::Read, None, now,
+    )
+    .await?;
+
     let readable = quiz_readable_type(&quiz);
     let page_title = format!("{readable}: {display_title}");
 
     let page = ctx.page(Page {
+        flash_now: if short_time_notice {
+            vec![(
+                "notice",
+                "You started this quiz near when it was due, so you won't have the full amount of time to take the quiz."
+                    .to_string(),
+            )]
+        } else {
+            Vec::new()
+        },
         title: Some(page_title),
         js_bundles: vec!["take_quiz"],
         css_bundles: vec!["quizzes", "tinymce"],
@@ -1084,6 +1278,22 @@ struct TakeContentArgs<'a> {
     current_qid: Option<i64>,
 }
 
+fn preview_banner(published: bool) -> String {
+    format!(
+        "    <p>\n\
+               <div class=\"alert\">\n\
+                 <i class=\"icon-warning\" aria-hidden=\"true\"></i>\n\
+                   {}\n\
+               </div>\n\
+             </p>\n",
+        if published {
+            "This is a preview of the published version of the quiz"
+        } else {
+            "This is a preview of the draft version of the quiz"
+        }
+    )
+}
+
 fn fmt_iso8601_opt(dt: Option<NaiveDateTime>) -> String {
     dt.map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string())
         .unwrap_or_default()
@@ -1118,10 +1328,15 @@ fn render_take_content(a: TakeContentArgs<'_>) -> String {
          <div class=\"loaded\" style=\"display:none\">\n\
            <header class=\"quiz-header\">\n\
              <h1>{}</h1>\n\
-             Started: {started_display}\n\
+             {banner}Started: {started_display}\n\
              <h2>Quiz Instructions</h2>\n\
              <div id=\"quiz-instructions\" class=\"user_content\">{desc}</div>\n",
-        html_escape(a.display_title)
+        html_escape(a.display_title),
+        banner = if a.sub.is_preview() {
+            preview_banner(a.quiz.workflow_state == "available")
+        } else {
+            String::new()
+        },
     );
     if a.quiz.time_limit.is_some() {
         out.push_str(
@@ -1151,10 +1366,13 @@ fn render_take_content(a: TakeContentArgs<'_>) -> String {
             html_escape(tok)
         );
     }
+    if a.sub.is_preview() {
+        out.push_str("    <input type=\"hidden\" name=\"preview\" value=\"1\"/>\n");
+    }
     let _ = write!(
         out,
         "    <div style=\"display: none;\" id=\"quiz_urls\">\n\
-               <a href=\"/courses/{cid}/quizzes/{qid}/submissions/backup?user_id={}\" class=\"backup_quiz_submission_url\">&nbsp;</a>\n\
+               <a href=\"/courses/{cid}/quizzes/{qid}/submissions/backup?user_id={}{}\" class=\"backup_quiz_submission_url\">&nbsp;</a>\n\
                <span class=\"started_at\">{}</span>\n\
                <span class=\"now\">{}</span>\n\
                <span class=\"end_at\">{}</span>\n\
@@ -1165,6 +1383,7 @@ fn render_take_content(a: TakeContentArgs<'_>) -> String {
                <span class=\"time_left\">{time_left}</span>\n\
              </div>\n",
         a.me,
+        if a.sub.is_preview() { "&amp;preview=1" } else { "" },
         fmt_iso8601_opt(a.sub.started_at),
         fmt_iso8601_opt(Some(a.now)),
         fmt_iso8601_opt(a.sub.end_at),
@@ -1499,7 +1718,9 @@ fn render_assessing_question(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn render_take_right_side(
+    keep_editing: bool,
     course_id: i64,
     quiz: &QuizRow,
     all_questions: &[Value],
@@ -1513,9 +1734,18 @@ fn render_take_right_side(
     let ro_cls = if quiz.cant_go_back { "read_only" } else { "" };
     let _ = write!(
         out,
-        "<div>\n\
+        "<div>\n{}\
          <h3 style=\"margin: 0px;\">Questions</h3>\n\
-         <ul id=\"question_list\" style=\"max-height: 200px; overflow: auto;\" class=\"{ro_cls}\">\n"
+         <ul id=\"question_list\" style=\"max-height: 200px; overflow: auto;\" class=\"{ro_cls}\">\n",
+        if keep_editing {
+            let t = if quiz.is_survey() { "Keep Editing This Survey" } else { "Keep Editing This Quiz" };
+            format!(
+                "    <a id=\"preview_mode_link\" href=\"/courses/{course_id}/quizzes/{}/edit\" class=\"btn button-sidebar-wide\"><i class=\"icon-edit\"><span class=\"screenreader-only\">{t}</span></i> {t}</a><br/>\n",
+                quiz.id
+            )
+        } else {
+            String::new()
+        }
     );
 
     for (idx, q) in all_questions.iter().enumerate() {
@@ -1569,8 +1799,9 @@ fn render_take_right_side(
             } else {
                 let _ = write!(
                     out,
-                    "    <a class=\"no-warning\" href=\"/courses/{course_id}/quizzes/{}/take/questions/{qid}\"><i class=\"placeholder {icon}\"><span class=\"screenreader-only icon-text\">{ans_txt}</span></i>{}<span class=\"screenreader-only marked-status\">{marked_txt}</span></a>\n",
+                    "    <a class=\"no-warning\" href=\"/courses/{course_id}/quizzes/{}/take/questions/{qid}{}\"><i class=\"placeholder {icon}\"><span class=\"screenreader-only icon-text\">{ans_txt}</span></i>{}<span class=\"screenreader-only marked-status\">{marked_txt}</span></a>\n",
                     quiz.id,
+                    if keep_editing { "?preview=true" } else { "" },
                     html_escape(qname)
                 );
             }
@@ -1609,4 +1840,80 @@ fn render_take_right_side(
     }
     out.push_str("  <div class=\"clear\"></div>\n  <div class=\"time_running\"></div>\n</div>\n</div>\n");
     out
+}
+
+/// `start_quiz!` with `params[:preview]` and `can_preview?`: regenerate the
+/// session's preview submission from the live questions and redirect to it.
+async fn start_preview(
+    call: &Call,
+    headers: &axum::http::HeaderMap,
+    course: &canvas_db::serializer_rows::Course,
+    quiz: &QuizRow,
+    preview: &str,
+    me: i64,
+) -> Outcome {
+    let pool = call.ctx.app.db.default_pool();
+    let Some(key) = call.ctx.app.cookie_key.as_ref() else {
+        return Err(Fallback("quizzes#take POST preview or special param"));
+    };
+    let now = call.ctx.clock.now_naive();
+    let ts = call.ctx.clock.now().timestamp();
+    let mut sess = SessionHash::from_headers(key, headers, ts);
+    let (code, generated) = super::common::ensure_temporary_user_code(&mut sess);
+
+    let (quiz_data, _, _) = super::classic_writes::build_quiz_data_for_publish(pool, quiz, now).await?;
+    let mut live = quiz.clone();
+    live.quiz_data = Some(quiz_data);
+    let sub_questions = build_submission_questions_json(&live)?;
+    let quiz_data_yaml = submission_quiz_data_yaml(&sub_questions, None, Some(now));
+    let ver = qdb::version_number(pool, "Quizzes::Quiz", quiz.id).await?;
+    let in_paced = qdb::course_enable_paces(pool, course.id).await?;
+    let aids: Vec<i64> = quiz.assignment_id.into_iter().collect();
+    let all_ovs = qdb::active_overrides_for_quizzes(pool, &[quiz.id], &aids).await?;
+    let ov_ids: Vec<i64> = all_ovs.iter().map(|o| o.id).collect();
+    let ov_students = qdb::override_student_ids(pool, &ov_ids).await?;
+    let q_ovs: Vec<&QuizOverrideRow> = all_ovs.iter().collect();
+    let student_secs = qdb::user_student_section_ids(pool, course.id, me).await?;
+    let (_, _, eff_lock_at) = effective_dates_for_user(quiz, &q_ovs, &ov_students, &student_secs, me);
+    let existing = qdb::find_preview_quiz_submission(pool, quiz.id, &code).await?;
+    let end_at = compute_submission_end_at(quiz, 0, false, eff_lock_at, in_paced, now);
+    qdb::start_preview_quiz_submission(
+        pool,
+        existing.as_ref(),
+        quiz.id,
+        &code,
+        quiz.points_possible,
+        quiz.root_account_id.or(Some(course.root_account_id)),
+        ver as i32,
+        &quiz_data_yaml,
+        &random_hex_token(),
+        end_at,
+        now,
+    )
+    .await?;
+    let _ = qdb::log_asset_user_access(
+        pool,
+        me,
+        "Course",
+        course.id,
+        course.root_account_id,
+        &format!("quizzes:quiz_{}", quiz.id),
+        "quizzes",
+        "quizzes",
+        quiz.title.as_deref(),
+        now,
+    )
+    .await;
+    let take_url = format!(
+        "{}/courses/{}/quizzes/{}/take?preview={}",
+        call.origin,
+        course.id,
+        quiz.id,
+        url_encode_path(preview)
+    );
+    let mut resp = redirect::found(&take_url).into_response();
+    if generated {
+        resp.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, ts));
+    }
+    Ok(resp)
 }

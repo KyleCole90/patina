@@ -432,7 +432,7 @@ pub async fn submissions_create(
     .await
 }
 
-async fn render_quiz_submissions_payload(
+pub(super) async fn render_quiz_submissions_payload(
     call: &Call,
     pool: &canvas_db::PgPool,
     course: &canvas_db::serializer_rows::Course,
@@ -1908,11 +1908,10 @@ async fn submissions_create_action(
     let has_gp = qdb::course_has_grading_periods(pool, course.id).await?;
     let rights = eval_quiz_rights(pool, &course, &quiz, &cp, Some(me), visible, has_gp, call.ctx.clock.now_naive()).await?;
 
-    // Check module prerequisite locks via Rails when quiz belongs to a module.
-    let mod_ids = qdb::quiz_ids_in_modules(pool, course.id, &[quiz.id]).await?;
-    if mod_ids.contains(&quiz.id) {
-        return Err(Fallback("quiz_submissions create module lock check"));
-    }
+    // Module items that could be locked by their module (prerequisites,
+    // `unlock_at`, sequential progress) go to Rails' `locked_for?`.
+    super::module_action::load_unlockable(pool, quiz.id, quiz.assignment_id, call.ctx.clock.now_naive())
+        .await?;
 
     // Security check: `module_locked?` (`locked_for?`) runs before `@service.create`,
     // returning 400 when missing `participate_as_student` on a non-public course,

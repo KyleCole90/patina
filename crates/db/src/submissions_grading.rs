@@ -2056,6 +2056,14 @@ async fn save_submission_with_callbacks(
         {
             sub.workflow_state = "graded".to_string();
         }
+        // `infer_review_needed?`: the quiz's latest submitted attempt awaits review
+        if sub.submission_type.as_deref() == Some("online_quiz") {
+            if let Some(qs_id) = sub.quiz_submission_id {
+                if quiz_latest_attempt_pending_review(pool, qs_id).await? {
+                    sub.workflow_state = "pending_review".to_string();
+                }
+            }
+        }
     }
     if (sub.workflow_state != before.workflow_state && sub.workflow_state == "graded")
         || sub.late_policy_status != before.late_policy_status
@@ -2726,6 +2734,12 @@ pub struct QuizGradeFields<'a> {
     pub attempt: i32,
     pub post_manually: bool,
     pub request_id: &'a str,
+    /// `QuizSubmission#grader_id` (a teacher's score update); `None` is the
+    /// autograder, `-quiz_id`.
+    pub grader_id: Option<i64>,
+    /// `just_completed?`: the quiz submission's `workflow_state` changed, so
+    /// `grade_submission!` sets the assignment submission to `graded`.
+    pub just_completed: bool,
 }
 
 /// The fallbacks `save_quiz_submission_grade` can raise, checked before the
@@ -2780,7 +2794,7 @@ pub async fn save_quiz_submission_grade(
     let regraded = f.pending_review && f.attempt != 1;
     sub.quiz_submission_id = Some(f.quiz_submission_id);
     sub.graded_at = Some(now);
-    sub.grader_id = Some(-f.quiz_id);
+    sub.grader_id = Some(f.grader_id.unwrap_or(-f.quiz_id));
     let score_str = f.qs_score.map(ruby_float_to_s).unwrap_or_default();
     sub.body = Some(format!(
         "user: {user_id}, quiz: {}, score: {score_str}, time: {} UTC",
@@ -2792,12 +2806,14 @@ pub async fn save_quiz_submission_grade(
     if before.posted_at.is_none() && !f.post_manually {
         sub.posted_at = sub.graded_at;
     }
-    // `grade_submission!` then `update_if_pending`
-    sub.workflow_state = if sub.score == f.qs_score && f.pending_review {
-        "pending_review".to_string()
-    } else {
-        "graded".to_string()
-    };
+    // `grade_submission!` (when just completed), then `update_if_pending`
+    if f.just_completed {
+        sub.workflow_state = "graded".to_string();
+    }
+    if sub.score == f.qs_score {
+        sub.workflow_state =
+            if f.pending_review { "pending_review" } else { "graded" }.to_string();
+    }
 
     save_submission_with_callbacks(
         pool,
@@ -2821,6 +2837,73 @@ pub async fn save_quiz_submission_grade(
     )
     .await?;
     Ok(sub)
+}
+
+/// `submission.with_versioning(explicit: true, &:save)` on an unchanged
+/// assignment submission: a new version of its current state.
+pub async fn save_quiz_submission_explicit_version(
+    pool: &PgPool,
+    assignment_id: i64,
+    user_id: i64,
+    request_id: &str,
+    now: NaiveDateTime,
+) -> Result<(), GradeError> {
+    let asg = load_grading_assignment(pool, assignment_id)
+        .await?
+        .ok_or(GradeError::NotFound)?;
+    let course = load_grading_course(pool, asg.context_id)
+        .await?
+        .ok_or(GradeError::NotFound)?;
+    let Some(before) = load_submission_any_state(pool, asg.id, user_id).await? else {
+        return Ok(());
+    };
+    let gs = resolve_grading_standard_or_default(pool, &asg, &course, now).await?;
+    let late_policy = load_late_policy(pool, course.id).await?;
+    let mut sub = before.clone();
+    save_submission_with_callbacks(
+        pool,
+        &course,
+        &asg,
+        &gs,
+        late_policy.as_ref(),
+        &before,
+        &mut sub,
+        &SaveOpts {
+            versioning: Versioning::Explicit,
+            request_id,
+            ..SaveOpts::default()
+        },
+        now,
+    )
+    .await
+}
+
+/// `quiz_submission.latest_submitted_attempt.pending_review?`: the submission
+/// itself when completed, otherwise its newest version.
+async fn quiz_latest_attempt_pending_review(pool: &PgPool, qs_id: i64) -> Result<bool, sqlx::Error> {
+    let state: Option<String> =
+        sqlx::query_scalar("SELECT workflow_state FROM public.quiz_submissions WHERE id = $1")
+            .bind(qs_id)
+            .fetch_optional(pool)
+            .await?;
+    match state.as_deref() {
+        None => Ok(false),
+        Some("complete") => Ok(false),
+        Some("pending_review") => Ok(true),
+        Some(_) => {
+            let yaml: Option<String> = sqlx::query_scalar(
+                "SELECT yaml FROM public.versions \
+                 WHERE versionable_type = 'Quizzes::QuizSubmission' AND versionable_id = $1 \
+                 ORDER BY number DESC LIMIT 1",
+            )
+            .bind(qs_id)
+            .fetch_optional(pool)
+            .await?;
+            Ok(yaml.is_some_and(|y| {
+                y.lines().any(|l| l.trim_end() == "workflow_state: pending_review")
+            }))
+        }
+    }
 }
 
 /// Ruby `Float#to_s` for the scores a quiz produces (`6.5`, `2.0`, `1.0e-05`).

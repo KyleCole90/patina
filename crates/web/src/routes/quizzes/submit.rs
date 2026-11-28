@@ -173,7 +173,7 @@ async fn create_action(
     if quiz.ip_filter.as_deref().is_some_and(|s| !s.is_empty()) {
         return Err(Fallback("quiz submit ip_filter"));
     }
-    let quiz_url = format!("{}/courses/{}/quizzes/{}", call.origin, course.id, quiz.id);
+    let mut quiz_url = format!("{}/courses/{}/quizzes/{}", call.origin, course.id, quiz.id);
 
     let Some(me) = call.ctx.login.as_ref().map(|l| l.user.id) else {
         return Err(Fallback("quiz submit anonymous"));
@@ -195,8 +195,9 @@ async fn create_action(
     if !rights.submit {
         return redirect_with_flash(&call, sess, &quiz_url, &[("notice", SUBMITTED)]);
     }
-    if call.params.get("preview").is_some() {
-        return Err(Fallback("quiz submit preview"));
+    let previewing = call.params.get("preview").is_some() && rights.preview;
+    if previewing {
+        quiz_url.push_str("?preview=1");
     }
 
     let Some(mut body) = body_map else {
@@ -206,16 +207,25 @@ async fn create_action(
         return Err(Fallback("quiz submit nested params"));
     };
 
-    let Some(qs) = qdb::find_quiz_submission_for_user(pool, quiz.id, me, false).await? else {
+    let found = if previewing {
+        match super::common::temporary_user_code(&sess) {
+            Some(code) => qdb::find_preview_quiz_submission(pool, quiz.id, &code).await?,
+            None => None,
+        }
+    } else {
+        qdb::find_quiz_submission_for_user(pool, quiz.id, me, false).await?
+    };
+    let Some(qs) = found else {
         return Err(Fallback("quiz submit generate_submission"));
     };
-    if qs.is_preview() || qs.is_settings_only() {
+    if qs.is_settings_only() || (qs.is_preview() && !previewing) {
         return Err(Fallback("quiz submit preview or settings_only submission"));
     }
-    let token_ok = match qs.validation_token.as_deref() {
-        None | Some("") => true,
-        Some(t) => call.params.get("validation_token") == Some(t),
-    };
+    let token_ok = previewing
+        || match qs.validation_token.as_deref() {
+            None | Some("") => true,
+            Some(t) => call.params.get("validation_token") == Some(t),
+        };
     if !token_ok {
         return redirect_with_flash(
             &call,
@@ -269,13 +279,15 @@ async fn create_action(
 
     let attempt = qs.attempt.unwrap_or(0);
     let req_attempt = sanitized.get("attempt").and_then(Value::as_str).map(ruby_to_i).unwrap_or(0);
-    let completes = qs.is_untaken() && i64::from(attempt) == req_attempt;
-    if completes {
-        guard_completion(pool, &quiz, &qs).await?;
-    }
+    let completes = qs.is_preview() || (qs.is_untaken() && i64::from(attempt) == req_attempt);
+    let module_tags = if completes {
+        Some(guard_completion(pool, &quiz, &qs, now).await?)
+    } else {
+        None
+    };
 
-    if completes {
-        complete(&call, &course, &quiz, qs, stored_map, sanitized, now).await?;
+    if let Some(tags) = module_tags {
+        complete(&call, &course, &quiz, qs, stored_map, sanitized, &tags, now).await?;
     } else {
         let snap = yaml::encode(&params_yaml(&sanitized));
         qdb::insert_quiz_submission_snapshot(pool, qs.id, attempt, &snap, now).await?;
@@ -289,10 +301,9 @@ async fn guard_completion(
     pool: &canvas_db::PgPool,
     quiz: &QuizRow,
     qs: &QuizSubmissionRow,
-) -> Result<(), Fallback> {
-    if qdb::quiz_in_any_module(pool, quiz.id, quiz.assignment_id).await? {
-        return Err(Fallback("quiz submit module item"));
-    }
+    now: NaiveDateTime,
+) -> Result<super::module_action::QuizModuleTags, Fallback> {
+    let tags = super::module_action::load_unlockable(pool, quiz.id, quiz.assignment_id, now).await?;
     if qdb::quiz_has_regrades(pool, quiz.id).await? {
         return Err(Fallback("quiz submit regrade"));
     }
@@ -304,7 +315,7 @@ async fn guard_completion(
     if qs.end_at.is_some() {
         return Err(Fallback("quiz submit timed submission"));
     }
-    Ok(())
+    Ok(tags)
 }
 
 fn deep_merge(dst: &mut Map<String, Value>, src: Map<String, Value>) {
@@ -325,6 +336,7 @@ async fn complete(
     qs: QuizSubmissionRow,
     stored: Map<String, Value>,
     sanitized: Map<String, Value>,
+    module_tags: &super::module_action::QuizModuleTags,
     now: NaiveDateTime,
 ) -> Result<(), Fallback> {
     let pool = call.ctx.app.db.default_pool();
@@ -358,7 +370,8 @@ async fn complete(
 
     let for_assignment = quiz.assignment_id.is_some()
         && qdb::assignment_is_online_quiz(pool, quiz.assignment_id.unwrap_or(0)).await?;
-    let user_id = qs.user_id.ok_or(Fallback("quiz submit without user"))?;
+    let user_id = qs.user_id.unwrap_or(0);
+    let for_assignment = for_assignment && qs.user_id.is_some();
     let kept = kept_score(pool, quiz, &qs, grade.score).await?;
     let pending = grade.workflow_state == "pending_review";
     let finished_at = qs.finished_at.unwrap_or(now);
@@ -373,26 +386,25 @@ async fn complete(
     qdb::insert_quiz_submission_snapshot(pool, qs.id, attempt, &snap, now).await?;
     qdb::mark_quiz_submission_completed(pool, qs.id).await?;
     if let Some(answers) = event {
-        let started = qs.started_at.unwrap_or(qs.created_at);
-        let prior = qdb::question_answered_events(pool, qs.id, attempt, started, now).await?;
-        let answers = optimize_answers(answers, &prior);
-        if !answers.is_empty() {
-            let data = serde_json::to_string(&Value::Array(answers)).unwrap_or_default();
-            qdb::insert_quiz_submission_event(
-                pool,
-                qs.id,
-                attempt,
-                "question_answered",
-                Some(&data),
-                None,
-                qs.root_account_id,
-                now,
-            )
-            .await?;
-        }
+        insert_answered_event(pool, &qs, attempt, answers, now).await?;
     }
 
     let sub_yaml = Yaml::Array(grade.answers.iter().map(grader::GradedAnswer::to_yaml).collect());
+    // The quiz submission's UPDATE lands before the assignment submission's
+    // save (`grade_submission!` is an `after_update`), which reads its state.
+    let mut row = qdb::complete_quiz_submission_row(
+        pool,
+        qs.id,
+        qs.submission_id,
+        grade.score,
+        kept,
+        &yaml::encode(&sub_yaml),
+        grade.workflow_state,
+        finished_at,
+        quiz.points_possible,
+        now,
+    )
+    .await?;
     let mut submission_id = qs.submission_id;
     if for_assignment {
         let aid = quiz.assignment_id.unwrap_or(0);
@@ -408,12 +420,17 @@ async fn complete(
             attempt,
             post_manually,
             request_id: "MISSING",
+            grader_id: None,
+            just_completed: true,
         };
         let before_state = qdb::submission_workflow_state(pool, aid, user_id).await?;
         let sub = sg::save_quiz_submission_grade(pool, aid, user_id, &fields, now)
             .await
             .map_err(grade_fallback)?;
         submission_id = Some(sub.id);
+        if row.submission_id != submission_id {
+            row = qdb::set_quiz_submission_submission_id(pool, qs.id, sub.id).await?;
+        }
         enqueue_submission_save_jobs(pool, course.id, sub.id, now).await?;
         // `Submission#update_planner_override`
         if sub.workflow_state == "graded" && before_state.as_deref() == Some("unsubmitted") {
@@ -421,31 +438,30 @@ async fn complete(
         }
     }
 
-    let row = qdb::complete_quiz_submission_row(
-        pool,
-        qs.id,
-        submission_id,
-        grade.score,
-        kept,
-        &yaml::encode(&sub_yaml),
-        grade.workflow_state,
-        finished_at,
-        quiz.points_possible,
-        now,
-    )
-    .await?;
     // `QuizSubmission#update_planner_override`
-    if row.workflow_state == "complete" && submission_id.is_none() {
-        qdb::complete_quiz_planner_override(pool, quiz.id, user_id, now).await?;
+    if qs.user_id.is_some() {
+        if row.workflow_state == "complete" && submission_id.is_none() {
+            qdb::complete_quiz_planner_override(pool, quiz.id, user_id, now).await?;
+        }
+        qdb::delete_quiz_submitting_ignores(pool, quiz.id, user_id).await?;
     }
-    qdb::delete_quiz_submitting_ignores(pool, quiz.id, user_id).await?;
     let version = version_yaml(&qs, &row, sub_yaml, quiz_data_yaml, now);
     qdb::insert_quiz_submission_version(pool, qs.id, &yaml::encode(&version), now).await?;
+    // `QuizSubmission#context_module_action` (after save, then again from
+    // `SubmissionGrader#grade_submission`)
+    if let Some(uid) = qs.user_id {
+        use super::module_action::{Action, run};
+        for _ in 0..2 {
+            run(&call.ctx, module_tags, course.id, quiz.assignment_id, uid, Action::Scored, Some(kept), now).await?;
+            run(&call.ctx, module_tags, course.id, quiz.assignment_id, uid, Action::Submitted, Some(kept), now)
+                .await?;
+        }
+    }
     Ok(())
 }
 
 /// `score_to_keep` for the attempt being graded (no version written yet).
-async fn kept_score(
+pub(super) async fn kept_score(
     pool: &canvas_db::PgPool,
     quiz: &QuizRow,
     qs: &QuizSubmissionRow,
@@ -480,7 +496,7 @@ async fn kept_score(
 /// `QuestionAnsweredEventExtractor#extract_answers`. Answer records inside
 /// `quiz_data` are plain string-keyed hashes, so the serializers that look
 /// answers up by `answer[:id]` see `nil` ids; mirror that.
-fn question_answered_event(
+pub(super) fn question_answered_event(
     quiz_data: &Yaml,
     params: &Map<String, Value>,
 ) -> Result<Option<Vec<Value>>, Fallback> {
@@ -605,7 +621,7 @@ fn version_yaml(
 
 /// `Submission` `after_save` jobs: `touch_graders` (`Course#clear_todo_list_cache_later(:admins)`)
 /// and `update_assignment` (`Submission#context_module_action`).
-async fn enqueue_submission_save_jobs(
+pub(super) async fn enqueue_submission_save_jobs(
     pool: &canvas_db::PgPool,
     course_id: i64,
     sub_id: i64,
@@ -656,4 +672,33 @@ fn grade_fallback(e: GradeError) -> Fallback {
         GradeError::Db(e) => Fallback::from(e),
         _ => Fallback("quiz submit assignment submission"),
     }
+}
+
+/// `QuestionAnsweredEventExtractor#create_event!` after `extract_answers`:
+/// drop answers that repeat the latest earlier event, then save if any remain.
+pub(super) async fn insert_answered_event(
+    pool: &canvas_db::PgPool,
+    qs: &QuizSubmissionRow,
+    attempt: i32,
+    answers: Vec<Value>,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    let started = qs.started_at.unwrap_or(qs.created_at);
+    let prior = qdb::question_answered_events(pool, qs.id, attempt, started, now).await?;
+    let answers = optimize_answers(answers, &prior);
+    if !answers.is_empty() {
+        let data = serde_json::to_string(&Value::Array(answers)).unwrap_or_default();
+        qdb::insert_quiz_submission_event(
+            pool,
+            qs.id,
+            attempt,
+            "question_answered",
+            Some(&data),
+            None,
+            qs.root_account_id,
+            now,
+        )
+        .await?;
+    }
+    Ok(())
 }

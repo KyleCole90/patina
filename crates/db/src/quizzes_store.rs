@@ -2280,10 +2280,13 @@ pub async fn create_or_start_first_quiz_submission(
 ) -> Result<i64, sqlx::Error> {
     let empty_sub_data = "--- !ruby/hash:ActiveSupport::HashWithIndifferentAccess {}\n";
     if let Some(id) = existing_settings_only_id {
+        // `generate_submission` on a settings-only or completed submission
+        // (`retake`): the next attempt; the token stays (`before_create` only).
         sqlx::query(
             "UPDATE public.quiz_submissions \
-             SET workflow_state = 'untaken', attempt = 1, quiz_version = $2, \
-                 quiz_data = $3, quiz_points_possible = $4, validation_token = $5, \
+             SET workflow_state = 'untaken', attempt = COALESCE(attempt, 0) + 1, quiz_version = $2, \
+                 quiz_data = $3, quiz_points_possible = $4, \
+                 validation_token = COALESCE(validation_token, $5), \
                  started_at = $6, end_at = $7, finished_at = NULL, \
                  score = NULL, fudge_points = NULL, score_before_regrade = NULL, \
                  submission_data = $8, was_preview = false, \
@@ -4372,4 +4375,229 @@ pub async fn request_time_zone_is_utc(
     .fetch_one(pool)
     .await?;
     Ok(matches!(tz.as_deref(), None | Some("UTC" | "Etc/UTC")))
+}
+
+/// The preview submission keyed by the session's `temporary_user_code`.
+pub async fn find_preview_quiz_submission(
+    pool: &PgPool,
+    quiz_id: i64,
+    code: &str,
+) -> Result<Option<QuizSubmissionRow>, sqlx::Error> {
+    let sql = format!(
+        "SELECT {QS_COLS} FROM public.quiz_submissions \
+         WHERE quiz_id = $1 AND temporary_user_code = $2 AND user_id IS NULL ORDER BY id LIMIT 1"
+    );
+    sqlx::query_as(&sql).bind(quiz_id).bind(code).fetch_optional(pool).await
+}
+
+/// `Quiz#generate_submission(temporary_user_code, preview: true)`: find the
+/// session's preview submission or build one, then restart it as a preview.
+#[allow(clippy::too_many_arguments)]
+pub async fn start_preview_quiz_submission(
+    pool: &PgPool,
+    existing: Option<&QuizSubmissionRow>,
+    quiz_id: i64,
+    code: &str,
+    quiz_points_possible: Option<f64>,
+    root_account_id: Option<i64>,
+    quiz_version: i32,
+    quiz_data_yaml: &str,
+    validation_token: &str,
+    end_at: Option<NaiveDateTime>,
+    now: NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    let empty = "--- !ruby/hash:ActiveSupport::HashWithIndifferentAccess {}\n";
+    if let Some(s) = existing {
+        sqlx::query(
+            "UPDATE public.quiz_submissions \
+             SET workflow_state = 'preview', attempt = COALESCE(attempt, 0) + 1, quiz_version = $2, \
+                 quiz_data = $3, quiz_points_possible = $4, started_at = $5, end_at = $6, \
+                 finished_at = NULL, score = NULL, fudge_points = NULL, score_before_regrade = NULL, \
+                 submission_data = $7, was_preview = true, question_references_fixed = true, \
+                 updated_at = $5 \
+             WHERE id = $1",
+        )
+        .bind(s.id)
+        .bind(quiz_version)
+        .bind(quiz_data_yaml)
+        .bind(quiz_points_possible)
+        .bind(now)
+        .bind(end_at)
+        .bind(empty)
+        .execute(pool)
+        .await?;
+        return Ok(s.id);
+    }
+    sqlx::query_scalar(
+        "INSERT INTO public.quiz_submissions ( \
+           quiz_id, temporary_user_code, workflow_state, attempt, quiz_version, \
+           quiz_data, submission_data, quiz_points_possible, validation_token, \
+           started_at, end_at, was_preview, question_references_fixed, root_account_id, \
+           created_at, updated_at \
+         ) VALUES ($1, $2, 'preview', 1, $3, $4, $5, $6, $7, $8, $9, true, true, $10, $8, $8) \
+         RETURNING id",
+    )
+    .bind(quiz_id)
+    .bind(code)
+    .bind(quiz_version)
+    .bind(quiz_data_yaml)
+    .bind(empty)
+    .bind(quiz_points_possible)
+    .bind(validation_token)
+    .bind(now)
+    .bind(end_at)
+    .bind(root_account_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// `quiz.context_module_tags + assignment.context_module_tags`: (tag id, module id).
+pub async fn quiz_module_tags(
+    pool: &PgPool,
+    quiz_id: i64,
+    assignment_id: Option<i64>,
+) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT ct.id, ct.context_module_id FROM public.content_tags ct \
+         WHERE ct.tag_type = 'context_module' AND ct.workflow_state <> 'deleted' \
+           AND ct.context_module_id IS NOT NULL \
+           AND ((ct.content_type IN ('Quizzes::Quiz', 'Quiz') AND ct.content_id = $1) \
+             OR (ct.content_type = 'Assignment' AND ct.content_id = $2)) \
+         ORDER BY (ct.content_type = 'Assignment'), ct.id",
+    )
+    .bind(quiz_id)
+    .bind(assignment_id.unwrap_or(0))
+    .fetch_all(pool)
+    .await
+}
+
+/// Whether any of these modules could lock their items for a student:
+/// unpublished or deleted, a future `unlock_at`, prerequisites, or sequential progress.
+pub async fn modules_can_lock(
+    pool: &PgPool,
+    module_ids: &[i64],
+    now: NaiveDateTime,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.context_modules cm WHERE cm.id = ANY($1) AND ( \
+           cm.workflow_state <> 'active' \
+           OR (cm.unlock_at IS NOT NULL AND cm.unlock_at > $2) \
+           OR (cm.prerequisites IS NOT NULL AND cm.prerequisites <> '' AND cm.prerequisites <> E'--- []\\n') \
+           OR cm.require_sequential_progress = true))",
+    )
+    .bind(module_ids)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn assignment_muted_points(
+    pool: &PgPool,
+    assignment_id: i64,
+) -> Result<(bool, Option<f64>), sqlx::Error> {
+    let row: Option<(Option<bool>, Option<f64>)> = sqlx::query_as(
+        "SELECT muted, points_possible::float8 FROM public.assignments WHERE id = $1",
+    )
+    .bind(assignment_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|(m, p)| (m.unwrap_or(false), p)).unwrap_or((false, None)))
+}
+
+/// `ContextModuleProgression#update_requirement_met!`'s `save!`: new
+/// requirements, `mark_as_outdated`.
+pub async fn save_progression_requirements_met(
+    pool: &PgPool,
+    progression_id: i64,
+    requirements_met: &str,
+    now: NaiveDateTime,
+) -> Result<crate::modules_rows::ProgressionRow, sqlx::Error> {
+    sqlx::query_as(
+        "UPDATE public.context_module_progressions \
+         SET requirements_met = $2, current = false, lock_version = lock_version + 1, updated_at = $3 \
+         WHERE id = $1 \
+         RETURNING id, context_module_id, user_id, requirements_met, workflow_state, \
+                   created_at, updated_at, collapsed, current_position, completed_at, \
+                   current, lock_version, evaluated_at, incomplete_requirements, root_account_id",
+    )
+    .bind(progression_id)
+    .bind(requirements_met)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
+
+/// `QuizSubmission#update_submission_version`: rewrite one version in place.
+pub async fn update_quiz_submission_version_yaml(
+    pool: &PgPool,
+    qs_id: i64,
+    number: i64,
+    yaml: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.versions SET yaml = $3 \
+         WHERE versionable_type = 'Quizzes::QuizSubmission' AND versionable_id = $1 AND number = $2",
+    )
+    .bind(qs_id)
+    .bind(number as i32)
+    .bind(yaml)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// The `without_versioning(&:save)` of `update_scores`.
+#[allow(clippy::too_many_arguments)]
+pub async fn save_quiz_submission_scores(
+    pool: &PgPool,
+    qs_id: i64,
+    submission_data: &str,
+    score: f64,
+    fudge_points: Option<f64>,
+    workflow_state: &str,
+    kept_score: f64,
+    quiz_points_possible: Option<f64>,
+    now: NaiveDateTime,
+) -> Result<QuizSubmissionRow, sqlx::Error> {
+    let sql = format!(
+        "UPDATE public.quiz_submissions \
+         SET submission_data = $2, score = $3, fudge_points = $4, workflow_state = $5, \
+             kept_score = $6, quiz_points_possible = $7, manually_scored = false, updated_at = $8 \
+         WHERE id = $1 RETURNING {QS_COLS}"
+    );
+    sqlx::query_as(&sql)
+        .bind(qs_id)
+        .bind(submission_data)
+        .bind(score)
+        .bind(fudge_points)
+        .bind(workflow_state)
+        .bind(kept_score)
+        .bind(quiz_points_possible)
+        .bind(now)
+        .fetch_one(pool)
+        .await
+}
+
+pub async fn submission_posted_and_root(
+    pool: &PgPool,
+    submission_id: i64,
+) -> Result<(bool, i64), sqlx::Error> {
+    let row: (Option<NaiveDateTime>, Option<i64>) = sqlx::query_as(
+        "SELECT posted_at, root_account_id FROM public.submissions WHERE id = $1",
+    )
+    .bind(submission_id)
+    .fetch_one(pool)
+    .await?;
+    Ok((row.0.is_some(), row.1.unwrap_or(0)))
+}
+
+pub async fn set_quiz_submission_submission_id(
+    pool: &PgPool,
+    qs_id: i64,
+    submission_id: i64,
+) -> Result<QuizSubmissionRow, sqlx::Error> {
+    let sql = format!(
+        "UPDATE public.quiz_submissions SET submission_id = $2 WHERE id = $1 RETURNING {QS_COLS}"
+    );
+    sqlx::query_as(&sql).bind(qs_id).bind(submission_id).fetch_one(pool).await
 }

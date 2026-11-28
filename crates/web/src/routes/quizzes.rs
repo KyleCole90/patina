@@ -11,9 +11,11 @@ pub mod grader;
 mod groups_questions_api;
 mod history_page;
 mod index_page;
+mod module_action;
 mod overrides_api;
 mod question_banks;
 mod questions_crud;
+mod score_updates;
 pub mod quizzes_api;
 mod show_page;
 mod stats_reports_api;
@@ -211,7 +213,7 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/api/v1/courses/{course_id}/quizzes/{quiz_id}/submissions/{id}",
-            ported(get(submissions_api::submissions_show)),
+            ported(get(submissions_api::submissions_show).put(score_updates::update_api)),
         )
         .route(
             "/api/v1/courses/{course_id}/quizzes/{quiz_id}/submissions/{id}/time",
@@ -395,7 +397,11 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/courses/{course_id}/quizzes/{quiz_id}/submissions/{id}",
-            ported(get(submissions_api::web_submission_show)),
+            ported(
+                get(submissions_api::web_submission_show)
+                    .put(score_updates::update_web)
+                    .post(score_updates::update_web),
+            ),
         )
         .route(
             "/courses/{course_id}/quizzes/{quiz_id}/submissions/{id}/log",

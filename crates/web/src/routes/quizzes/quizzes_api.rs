@@ -270,9 +270,6 @@ async fn index_action(
         return Ok(call.error(ApiError::NotFound));
     }
 
-    if jsonapi {
-        return Err(Fallback("quizzes_api index jsonapi"));
-    }
     if let Some(uid) = me {
         let _ = qdb::log_asset_user_access(
             pool,
@@ -288,9 +285,7 @@ async fn index_action(
         )
         .await;
     }
-    if qdb::course_has_master_course(pool, course.id).await? {
-        return Err(Fallback("quizzes_api index master course"));
-    }
+    let blueprint_course = qdb::course_has_master_course(pool, course.id).await?;
 
     let search = call.params.get("search_term").filter(|s| !s.is_empty());
     let quizzes =
@@ -331,7 +326,10 @@ async fn index_action(
     let has_gp = qdb::course_has_grading_periods(pool, course.id).await?;
     let in_paced = qdb::course_enable_paces(pool, course.id).await?;
 
-    let opts = QuizJsonOpts::default();
+    let opts = QuizJsonOpts {
+        jsonapi,
+        ..QuizJsonOpts::default()
+    };
     let mut out = Vec::new();
     for (q, q_ovs) in page.slice(&visible) {
         let am = q.assignment_id.and_then(|aid| asg_meta_map.get(&aid));
@@ -358,11 +356,58 @@ async fn index_action(
             &opts,
         )
         .await?;
+        // `quizzes_json`: `master_course_api_restriction_data` for managers
+        let mut v = v;
+        if blueprint_course && cp.manage_assignments_edit {
+            if let (Some(Value::Object(mc)), Some(o)) = (
+                super::common::quiz_master_course_data(pool, course.id, q, cp.read_as_admin).await?,
+                v.as_object_mut(),
+            ) {
+                for (k, val) in mc {
+                    if k != "default_restrictions" {
+                        o.insert(k, val);
+                    }
+                }
+            }
+        }
         out.push(v);
     }
 
     let base_url = format!("{}/api/v1/courses/{}/quizzes", call.origin, course.id);
     let link = page.link_header(&base_url, &call.params);
+    if jsonapi {
+        // `jsonapi_quizzes_json`: `Api.jsonapi_meta` + `primaryCollection` + permissions
+        let mut pag = serde_json::Map::new();
+        pag.insert("per_page".into(), json!(page.per_page));
+        let mut current_url = String::new();
+        for (rel, url) in page.links(&base_url, &call.params) {
+            if rel == "current" {
+                current_url = url.clone();
+            }
+            pag.insert(rel.into(), json!(url));
+        }
+        pag.insert("page".into(), json!(page.current));
+        let template = match current_url.find("page=") {
+            Some(pos) => {
+                let rest = &current_url[pos + 5..];
+                let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+                format!("{}page={{page}}{}", &current_url[..pos], &rest[end..])
+            }
+            None => current_url,
+        };
+        pag.insert("template".into(), json!(template));
+        pag.insert("count".into(), json!(page.total));
+        pag.insert("page_count".into(), json!(page.last()));
+        let body = json!({
+            "quizzes": out,
+            "meta": {
+                "pagination": pag,
+                "primaryCollection": "quizzes",
+                "permissions": { "quizzes": { "create": cp.manage_assignments_add } },
+            },
+        });
+        return Ok(api::with_link(call.json(body), &link));
+    }
     Ok(api::with_link(call.json(Value::Array(out)), &link))
 }
 
@@ -394,9 +439,6 @@ async fn create_action(
         return Ok(unauthorized(&call));
     }
 
-    if jsonapi {
-        return Err(Fallback("quizzes_api create jsonapi"));
-    }
     if qdb::course_has_master_course(pool, course.id).await?
         || qdb::course_is_horizon(pool, course.id).await?
     {
@@ -407,7 +449,16 @@ async fn create_action(
     let has_gp = qdb::course_has_grading_periods(pool, course.id).await?;
 
     let empty_obj = indexmap::IndexMap::new();
-    let obj = match call.params.value("quiz") {
+    // `accepts_jsonapi? ? Array(params[:quizzes]).first : params[:quiz] || {}`
+    let qparam = if jsonapi {
+        match call.params.value("quizzes") {
+            Some(Param::List(arr)) => arr.first(),
+            other => other,
+        }
+    } else {
+        call.params.value("quiz")
+    };
+    let obj = match qparam {
         Some(Param::Hash(h)) => h,
         None | Some(Param::Null) => &empty_obj,
         _ => return Err(Fallback("quizzes_api create non-hash quiz param")),
@@ -889,7 +940,7 @@ async fn create_action(
     let ver = qdb::version_number(pool, "Quizzes::Quiz", quiz.id).await?;
     let opts = QuizJsonOpts {
         include_question_types: true,
-        jsonapi: false,
+        jsonapi,
         ..QuizJsonOpts::default()
     };
     let serialized = serialize_quiz_json(
@@ -911,6 +962,9 @@ async fn create_action(
         &opts,
     )
     .await?;
+    if jsonapi {
+        return Ok(call.json(json!({ "quizzes": [serialized] })));
+    }
     Ok(call.json(serialized))
 }
 
@@ -982,9 +1036,6 @@ async fn show_action(
             call.ctx.clock.now_naive(),
         )
         .await;
-    }
-    if qdb::course_has_master_course(pool, course.id).await? {
-        return Err(Fallback("quizzes_api show master course"));
     }
 
     let active_sections_count = qdb::course_active_section_count(pool, course.id).await?;

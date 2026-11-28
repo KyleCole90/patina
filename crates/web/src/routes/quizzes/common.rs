@@ -2199,3 +2199,92 @@ pub fn delete_session_access_code(
         sess.set("quiz_access_code", SessionVal::Hash(e, d));
     }
 }
+
+/// `temporary_user_code(generate: false)`: `session[:temporary_user_code]`.
+pub fn temporary_user_code(sess: &crate::routes::auth::session_cookie::SessionHash) -> Option<String> {
+    sess.get_str("temporary_user_code").filter(|s| !s.is_empty())
+}
+
+/// `temporary_user_code`: `session[:temporary_user_code] ||= "tmp_#{sha256}"`.
+pub fn ensure_temporary_user_code(
+    sess: &mut crate::routes::auth::session_cookie::SessionHash,
+) -> (String, bool) {
+    if let Some(c) = temporary_user_code(sess) {
+        return (c, false);
+    }
+    let mut buf = [0u8; 32];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        use std::io::Read as _;
+        let _ = f.read_exact(&mut buf);
+    }
+    let hex: String = buf.iter().map(|b| format!("{b:02x}")).collect();
+    let code = format!("tmp_{hex}");
+    sess.set_str("temporary_user_code", &code);
+    (code, true)
+}
+
+/// `set_master_course_js_env_data(@quiz, @context)`: `ENV.MASTER_COURSE_DATA`,
+/// or `None` when Rails sets nothing (not a blueprint course, or no `read_as_admin`).
+pub async fn quiz_master_course_data(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    quiz: &QuizRow,
+    can_read_as_admin: bool,
+) -> Result<Option<Value>, Fallback> {
+    use canvas_db::page_env_store::{self as pedb, BlueprintStatus};
+    use crate::routes::discussions::edit_page::{default_restrictions_for_type, parse_mc_restrictions};
+    if !can_read_as_admin {
+        return Ok(None);
+    }
+    let status = pedb::course_blueprint_status(pool, course_id).await?;
+    let mut m = Map::new();
+    match status {
+        BlueprintStatus::None => return Ok(None),
+        BlueprintStatus::Master => {
+            let Some(tpl) = canvas_db::discussions_store::find_full_master_template(pool, course_id).await?
+            else {
+                return Ok(None);
+            };
+            let raw = canvas_db::discussions_store::master_content_tag_restrictions_by_content(
+                pool,
+                tpl.id,
+                "Quizzes::Quiz",
+                &[quiz.id],
+            )
+            .await?
+            .into_iter()
+            .next()
+            .and_then(|(_, r)| r);
+            let restrictions = parse_mc_restrictions(raw.as_deref());
+            let is_restricted = restrictions.values().any(|v| v.as_bool() == Some(true));
+            m.insert("is_master_course_master_content".into(), json!(true));
+            m.insert("restricted_by_master_course".into(), json!(is_restricted));
+            if is_restricted {
+                m.insert("master_course_restrictions".into(), Value::Object(restrictions));
+            }
+            m.insert(
+                "default_restrictions".into(),
+                Value::Object(default_restrictions_for_type(&tpl, "Quizzes::Quiz")),
+            );
+        }
+        BlueprintStatus::Child => {
+            if let Some(mid) = quiz.migration_id.as_deref().filter(|m| m.starts_with("mastercourse_")) {
+                let raw = canvas_db::assignments_store::master_course_restrictions_by_migration_id(pool, mid)
+                    .await?;
+                let restrictions = parse_mc_restrictions(raw.as_deref());
+                let on = |k: &str| restrictions.get(k).and_then(Value::as_bool) == Some(true);
+                let is_restricted = !restrictions.is_empty()
+                    && (on("all")
+                        || ["content", "settings", "due_dates", "availability_dates", "points", "state"]
+                            .iter()
+                            .any(|k| on(k)));
+                m.insert("is_master_course_child_content".into(), json!(true));
+                m.insert("restricted_by_master_course".into(), json!(is_restricted));
+                if is_restricted {
+                    m.insert("master_course_restrictions".into(), Value::Object(restrictions));
+                }
+            }
+        }
+    }
+    Ok(Some(Value::Object(m)))
+}

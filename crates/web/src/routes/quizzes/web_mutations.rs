@@ -81,9 +81,10 @@ pub async fn backup(
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
     let raw_map = parse_raw_incoming_map(parts.uri.query(), ct.as_deref(), &bytes);
+    let headers = parts.headers.clone();
     let req = Request::from_parts(parts, Body::from(bytes));
     api::serve_json_no_csrf(app, req, move |call| {
-        backup_or_record_action(call, course_id, quiz_id, None, lang, false, raw_map)
+        backup_or_record_action(call, headers, course_id, quiz_id, None, lang, false, raw_map)
     })
     .await
 }
@@ -107,9 +108,10 @@ pub async fn record_answer_post(
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
     let raw_map = parse_raw_incoming_map(parts.uri.query(), ct.as_deref(), &bytes);
+    let headers = parts.headers.clone();
     let req = Request::from_parts(parts, Body::from(bytes));
     api::serve_json_no_csrf(app, req, move |call| {
-        backup_or_record_action(call, course_id, quiz_id, Some(sub_id), lang, true, raw_map)
+        backup_or_record_action(call, headers, course_id, quiz_id, Some(sub_id), lang, true, raw_map)
     })
     .await
 }
@@ -245,8 +247,10 @@ fn backup_json_response(
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn backup_or_record_action(
     call: Call,
+    headers: axum::http::HeaderMap,
     raw_course_id: String,
     raw_quiz_id: String,
     _raw_sub_id: Option<String>,
@@ -256,12 +260,11 @@ async fn backup_or_record_action(
 ) -> Outcome {
     english(&call, lang.as_deref()).await?;
 
-    // Preview, leaving (clears session access code), or anonymous submissions -> fallback to Rails
-    if call.params.get("preview").is_some()
-        || call
-            .params
-            .get("leaving")
-            .is_some_and(|s| matches!(s, "1" | "true" | "t"))
+    // Leaving (clears the session access code) or anonymous submissions -> fallback to Rails
+    if call
+        .params
+        .get("leaving")
+        .is_some_and(|s| matches!(s, "1" | "true" | "t"))
     {
         return Err(Fallback("quiz_submissions backup preview or leaving"));
     }
@@ -286,10 +289,6 @@ async fn backup_or_record_action(
         return Err(Fallback("quiz_submissions backup ip_filter"));
     }
 
-    // If quiz_log_auditing is enabled on the course, let Rails extract `question_answered` events.
-    if feature_enabled(&call, ContextRef::Course(course.id), "quiz_log_auditing").await? {
-        return Err(Fallback("quiz_submissions backup quiz_log_auditing"));
-    }
 
     let mut perm = load_course_perm(&call, course.id, &[]).await?;
     let cp = eval_course_perms(&mut perm, &course, Some(me)).await?;
@@ -299,8 +298,24 @@ async fn backup_or_record_action(
         return Ok(unauthorized(&call));
     }
 
-    let sub = qdb::find_quiz_submission_for_user(pool, quiz.id, me, false).await?;
-    if let Some(ref s) = sub {
+    let previewing = call.params.get("preview").is_some() && rights.preview;
+    let temp_code = call.ctx.app.cookie_key.as_ref().and_then(|k| {
+        let sess = crate::routes::auth::session_cookie::SessionHash::from_headers(
+            k,
+            &headers,
+            call.ctx.clock.now().timestamp(),
+        );
+        super::common::temporary_user_code(&sess)
+    });
+    let sub = if previewing {
+        match temp_code.as_deref() {
+            Some(code) => qdb::find_preview_quiz_submission(pool, quiz.id, code).await?,
+            None => None,
+        }
+    } else {
+        qdb::find_quiz_submission_for_user(pool, quiz.id, me, false).await?
+    };
+    if let Some(ref s) = sub.as_ref().filter(|_| !previewing) {
         let provided_tok = call.params.get("validation_token");
         if s.validation_token.as_deref() != provided_tok || provided_tok.is_none() {
             if is_record_answer {
@@ -346,8 +361,11 @@ async fn backup_or_record_action(
     let overdue = qs
         .end_at
         .is_some_and(|e| e < now - chrono::TimeDelta::minutes(5));
+    let allowed = previewing
+        || (qs.temporary_user_code.is_some() && qs.temporary_user_code == temp_code)
+        || can_update;
 
-    if !can_update || qs.is_completed() || overdue {
+    if !allowed || qs.is_completed() || (overdue && !previewing) {
         return Ok(backup_json_response(
             &call,
             false,
@@ -367,15 +385,26 @@ async fn backup_or_record_action(
     let Some(raw_incoming) = raw_map else {
         return Err(Fallback("quiz backup nested params"));
     };
-    let mut incoming = Map::new();
-    for (k, v) in raw_incoming {
-        if matches!(
-            k.as_str(),
-            "authenticity_token" | "_method" | "utf8" | "controller" | "action" | "course_id" | "quiz_id" | "id"
-        ) {
-            continue;
+    // `params.to_unsafe_h`: body, then query, then path parameters.
+    let mut all = raw_incoming;
+    let action = if is_record_answer { "record_answer" } else { "backup" };
+    all.insert("controller".into(), Value::String("quizzes/quiz_submissions".into()));
+    all.insert("action".into(), Value::String(action.into()));
+    all.insert("course_id".into(), Value::String(raw_course_id.clone()));
+    all.insert("quiz_id".into(), Value::String(raw_quiz_id.clone()));
+    if let Some(id) = &_raw_sub_id {
+        all.insert("id".into(), Value::String(id.clone()));
+    }
+    all.insert("context_id".into(), Value::String(course.id.to_string()));
+    all.insert("context_type".into(), Value::String("Course".into()));
+    if is_record_answer {
+        if let Some(last_qid) = call.params.get("last_question_id").filter(|s| !s.is_empty()) {
+            all.insert(format!("_question_{last_qid}_read"), Value::Bool(true));
         }
-        // `cant_go_back` protection: ignore answers for questions already marked `_question_{id}_read`
+    }
+    // `sanitize_params`: `cant_go_back` drops answers to questions already read
+    let mut incoming = Map::new();
+    for (k, v) in all {
         if quiz.cant_go_back {
             if let Some(qid) = extract_question_id_prefix(&k) {
                 if value_truthy(existing_map.get(&format!("_question_{qid}_read"))) {
@@ -385,17 +414,10 @@ async fn backup_or_record_action(
         }
         incoming.insert(k, v);
     }
-    if is_record_answer {
-        if let Some(last_qid) = call.params.get("last_question_id").filter(|s| !s.is_empty()) {
-            incoming.insert(format!("_question_{last_qid}_read"), Value::Bool(true));
-        }
-    }
 
     let attempt = qs.attempt.unwrap_or(1);
-    let same_attempt = existing_map
-        .get("attempt")
-        .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
-        == Some(i64::from(attempt));
+    let same_attempt =
+        existing_map.get("attempt").and_then(Value::as_i64) == Some(i64::from(attempt));
     let mut new_params = if same_attempt {
         deep_merge_map(&mut existing_map, incoming.clone());
         existing_map
@@ -409,7 +431,17 @@ async fn backup_or_record_action(
         .unwrap_or(0);
     let next_cnt = (prev_cnt + 1) % 5;
     new_params.insert("cnt".into(), Value::Number(next_cnt.into()));
+    // Without a merge `new_params` is the same Hash as `params`, so the
+    // snapshot sees the `attempt` and `cnt` written into it.
+    if !same_attempt {
+        incoming = new_params.clone();
+    }
 
+    let quiz_data = match qs.quiz_data.as_deref().filter(|s| !s.trim().is_empty()) {
+        Some(s) => yaml::decode(s).map_err(|_| Fallback("quiz YAML decode"))?,
+        None => yaml::Value::Array(Vec::new()),
+    };
+    let event = super::submit::question_answered_event(&quiz_data, &new_params)?;
     if next_cnt == 1 {
         let snap_yaml = yaml::encode(&json_to_yaml(&Value::Object(incoming)));
         let _ = qdb::insert_quiz_submission_snapshot(pool, qs.id, attempt, &snap_yaml, now).await;
@@ -417,6 +449,9 @@ async fn backup_or_record_action(
 
     let encoded_yaml = yaml::encode(&json_to_yaml(&Value::Object(new_params)));
     qdb::update_quiz_submission_data(pool, qs.id, qs.user_id, &encoded_yaml).await?;
+    if let Some(answers) = event {
+        super::submit::insert_answered_event(pool, &qs, attempt, answers, now).await?;
+    }
 
     if is_record_answer {
         let next_path = call

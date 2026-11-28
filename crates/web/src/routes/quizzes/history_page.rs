@@ -1101,9 +1101,8 @@ async fn quizzes_history_page_inner(
     let q_ovs: Vec<&QuizOverrideRow> = all_ovs.iter().collect();
     let student_secs = qdb::user_student_section_ids(pool, course_id, me).await?;
     let visible = quiz_visible_to_user(&quiz, &cp, Some(me), &q_ovs, &ov_students, &student_secs)?;
-    if !visible {
-        return Err(Fallback("quizzes#history not visible notice"));
-    }
+    // `flash.now[:notice]` when the quiz no longer applies to the user
+    let not_visible_notice = !visible;
     let has_gp = qdb::course_has_grading_periods(pool, course_id).await?;
     let rights =
         eval_quiz_rights(pool, &course_row, &quiz, &cp, Some(me), visible, has_gp, now).await?;
@@ -1531,6 +1530,11 @@ async fn quizzes_history_page_inner(
 
     let quiz_crumb_name = quiz.title.as_deref().unwrap_or(&display_title).to_string();
     let page = ctx.page(Page {
+        flash_now: if not_visible_notice {
+            vec![("notice", "This quiz will no longer count towards your grade.".to_string())]
+        } else {
+            Vec::new()
+        },
         title: Some(page_title),
         js_bundles,
         css_bundles,

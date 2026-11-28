@@ -452,11 +452,12 @@ pub async fn quizzes_show(
     req: Request,
 ) -> Response {
     let cookie = req.headers().get(axum::http::header::COOKIE).and_then(|v| v.to_str().ok()).map(str::to_string);
+    let headers = req.headers().clone();
     page::serve(app, req, move |req| async move {
         if req.ctx.login.is_none() {
             return anon_quizzes_show(&req, cookie.as_deref(), &course, &id).await;
         }
-        quizzes_show_inner(req, course, id).await
+        quizzes_show_inner(req, headers, course, id).await
     })
     .await
 }
@@ -508,6 +509,7 @@ async fn anon_quizzes_show(req: &Req, cookie: Option<&str>, raw_course: &str, ra
 
 pub(super) async fn quizzes_show_inner(
     req: Req,
+    headers: axum::http::HeaderMap,
     raw_course: String,
     raw_quiz: String,
 ) -> Result<Response, Fallback> {
@@ -526,7 +528,6 @@ pub(super) async fn quizzes_show_inner(
         || req.params.get("preview").is_some()
         || req.params.get("viewing").is_some()
         || req.params.get("refresh_ldb").is_some()
-        || req.params.get("module_item_id").is_some()
     {
         return Err(Fallback("quizzes#show special query param"));
     }
@@ -595,12 +596,27 @@ pub(super) async fn quizzes_show_inner(
     if !rights.read {
         return Err(Fallback("quizzes#show unauthorized HTML"));
     }
-    if !visible {
+    if !visible && qdb::find_quiz_submission_for_user(pool, quiz.id, me, false).await?.is_some() {
+        // `flash[:notice]` (kept for the next request too)
         return Err(Fallback("quizzes#show not visible to user"));
+    } else if !visible {
+        // `flash[:error]` and redirect to the course's quizzes
+        return redirect_with_flash_error(
+            &req,
+            &headers,
+            &format!("{}/courses/{course_id}/quizzes", shell.base_url),
+            "You do not have access to the requested quiz.",
+        );
     }
 
     // Master courses, enhanced rubrics, lockdown browser, horizon courses -> fallback
-    if qdb::course_has_master_course(pool, course_id).await? {
+    let master_course_data =
+        super::common::quiz_master_course_data(pool, course_id, &quiz, ctx.can("read_as_admin")).await?;
+    // Restricted child content hides the edit and delete links (`is_locked`, `editing_restricted?`).
+    if master_course_data.as_ref().is_some_and(|m| {
+        m.get("is_master_course_child_content") == Some(&json!(true))
+            && m.get("restricted_by_master_course") == Some(&json!(true))
+    }) {
         return Err(Fallback("quizzes#show master course"));
     }
     if fenv
@@ -617,10 +633,13 @@ pub(super) async fn quizzes_show_inner(
     let in_module_set = qdb::quiz_ids_in_modules(pool, course_id, &[quiz.id]).await?;
     let in_module = in_module_set.contains(&quiz.id);
 
-    // Students viewing a quiz in a module trigger `context_module_action(:read)` and module prerequisite lock checks.
-    if in_module && !rights.update {
-        return Err(Fallback("quizzes#show student module item"));
-    }
+    // Students viewing a quiz in a module run `context_module_action(:read)`;
+    // modules that could lock the quiz go to Rails.
+    let module_tags = if in_module && !rights.update {
+        Some(super::module_action::load_unlockable(pool, quiz.id, quiz.assignment_id, now).await?)
+    } else {
+        None
+    };
     // Quizzes inside a module with module-level assignment overrides inherit dates via Rails'
     // `AssignmentOverride` module-override resolution; fall back so the Assign To table matches.
     if in_module && qdb::quiz_has_module_overrides(pool, course_id, quiz.id).await? {
@@ -1050,6 +1069,9 @@ pub(super) async fn quizzes_show_inner(
         "context_rubric_associations_url".into(),
         json!(format!("/courses/{course_id}/rubric_associations")),
     );
+    if let Some(mc) = master_course_data {
+        env.insert("MASTER_COURSE_DATA".into(), mc);
+    }
 
     // Log asset access (`log_asset_access(@quiz, "quizzes", "quizzes")`).
     let _ = qdb::log_asset_user_access(
@@ -1214,6 +1236,16 @@ pub(super) async fn quizzes_show_inner(
 
     let student_view_button =
         (headers && ctx.can("use_student_view")).then(|| format!("/courses/{course_id}/student_view/1"));
+
+    if let Some(tags) = &module_tags {
+        if !(locked && lock_info.as_ref().is_some_and(|l| l.can_view != Some(true))) {
+            super::module_action::run(
+                &req.ctx, tags, course_id, quiz.assignment_id, me,
+                super::module_action::Action::Read, None, now,
+            )
+            .await?;
+        }
+    }
 
     let page = ctx.page(Page {
         title: Some(title),
@@ -2520,4 +2552,29 @@ async fn submission_events_log_inner(
         ..Page::default()
     });
     page::render(&req, &shell, page).await
+}
+
+fn redirect_with_flash_error(
+    req: &Req,
+    headers: &axum::http::HeaderMap,
+    loc: &str,
+    msg: &str,
+) -> Result<Response, Fallback> {
+    use crate::routes::auth::session_cookie::{SessionHash, SessionVal, marshal_hash};
+    let Some(key) = req.ctx.app.cookie_key.as_ref() else {
+        return Err(Fallback("quizzes#show not visible to user"));
+    };
+    let now = req.ctx.clock.now().timestamp();
+    let mut sess = SessionHash::from_headers(key, headers, now);
+    let val = SessionVal::Str(msg.as_bytes().to_vec(), canvas_core::marshal::Encoding::Utf8);
+    sess.set(
+        "flash",
+        marshal_hash(vec![
+            ("discard", SessionVal::Array(Vec::new())),
+            ("flashes", marshal_hash(vec![("error", val)])),
+        ]),
+    );
+    let mut res = crate::redirect::found(loc);
+    res.headers_mut().append(axum::http::header::SET_COOKIE, sess.to_set_cookie(key, now));
+    Ok(res)
 }

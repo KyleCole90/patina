@@ -190,15 +190,23 @@ async fn quizzes_edit_inner(
         return Err(Fallback("quizzes#edit unauthorized HTML"));
     }
 
-    if qdb::course_has_master_course(pool, course_id).await? {
+    let master_course_data =
+        super::common::quiz_master_course_data(pool, course_id, &quiz, ctx.can("read_as_admin")).await?;
+    // Restricted child content renders locked fields in the edit form.
+    if master_course_data.as_ref().is_some_and(|m| {
+        m.get("is_master_course_child_content") == Some(&json!(true))
+            && m.get("restricted_by_master_course") == Some(&json!(true))
+    }) {
         return Err(Fallback("quizzes#edit master course"));
     }
     if has_gp {
         return Err(Fallback("quizzes#edit grading periods"));
     }
-    if qdb::quiz_has_student_submissions(pool, quiz.id).await? {
+    let has_student_submissions = qdb::quiz_has_student_submissions(pool, quiz.id).await?;
+    // `current_quiz_question_regrades` feed `ENV.REGRADE_OPTIONS`
+    if has_student_submissions && qdb::quiz_has_regrades(pool, quiz.id).await? {
         return Err(Fallback("quizzes#edit has student submissions"));
-    }
+}
     if text_needs_user_content_rewrite(quiz.description.as_deref()) {
         return Err(Fallback("quizzes#edit description user_content"));
     }
@@ -569,6 +577,9 @@ async fn quizzes_edit_inner(
         json!(format!("/courses/{course_id}/rubric_associations")),
     );
     env.insert("SECTION_LIST".into(), section_list_json(&sections, true));
+    if let Some(mc) = master_course_data {
+        env.insert("MASTER_COURSE_DATA".into(), mc);
+    }
     if ctx.can("read") {
         env.insert("COURSE_ID".into(), json!(course_id.to_string()));
     }
@@ -644,6 +655,7 @@ async fn quizzes_edit_inner(
         is_horizon,
         csrf: &csrf,
         cancel_url: &cancel_url,
+        has_student_submissions,
     });
 
     let page_title = if !display_title.is_empty() {
@@ -653,6 +665,14 @@ async fn quizzes_edit_inner(
     };
 
     let page = ctx.page(Page {
+        flash_now: if has_student_submissions {
+            vec![(
+                "notice",
+                "Keep in mind, some students have already taken or started taking this quiz".to_string(),
+            )]
+        } else {
+            Vec::new()
+        },
         title: Some(page_title),
         js_bundles: vec!["quizzes"],
         css_bundles: vec![
@@ -700,6 +720,7 @@ struct EditContentArgs<'a> {
     is_horizon: bool,
     csrf: &'a str,
     cancel_url: &'a str,
+    has_student_submissions: bool,
 }
 
 fn render_edit_content(a: EditContentArgs<'_>) -> String {
@@ -711,14 +732,22 @@ fn render_edit_content(a: EditContentArgs<'_>) -> String {
         out,
         "<h1 class=\"screenreader-only\">{}</h1>\n\
          <div id=\"quiz_edit_wrapper\" class=\"mathjax_ignore\">\n\
-         <div class=\"form\">\n\
+         <div class=\"form\">\n{}\
          <div style=\"display: none;\" id=\"quiz_urls\">\n\
            <a href=\"/courses/{cid}/quizzes/{qid}\" class=\"update_quiz_url\">&nbsp;</a>\n\
            <a href=\"/courses/{cid}/quizzes/{qid}/questions\" class=\"add_question_url\">&nbsp;</a>\n\
            <a href=\"/api/v1/courses/{cid}/quizzes/{qid}/reorder\" class=\"reorder_questions_url\">&nbsp;</a>\n\
            <a href=\"/courses/{cid}/quizzes/{qid}/groups\" class=\"add_group_url\">&nbsp;</a>\n\
          </div>\n",
-        html_escape(a.display_title)
+        html_escape(a.display_title),
+        if a.has_student_submissions {
+            let t = "Students have either already taken or started taking this quiz, so be careful\nabout editing it.  If you change any quiz questions in a significant way, you\nmay want to consider regrading students who took the old version of the quiz.\n";
+            format!(
+                "    <div class=\"alert alert-info\" id=\"student_submissions_warning\">\n      <i class=\"icon-warning\"></i><span class=\"screenreader-only\">{t}</span> {t}\n    </div>\n"
+            )
+        } else {
+            String::new()
+        }
     );
 
     // Header bar (`_quiz_edit_header.erb`)
