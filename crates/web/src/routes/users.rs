@@ -12,6 +12,7 @@
 mod create;
 mod custom_data;
 mod extra_actions;
+mod merge;
 mod model_json;
 mod notifications;
 mod observers;

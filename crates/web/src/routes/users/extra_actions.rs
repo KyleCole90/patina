@@ -766,8 +766,11 @@ async fn merge_into_action(
         Ok(u) => u,
         Err(res) => return Ok(res),
     };
-    let src_id = parse_user_param(&raw_id, me)?;
     let pool = call.ctx.app.db.default_pool();
+    let domain_root = call.ctx.domain_root_account.id;
+    let Some(src_id) = merge_user_param(pool, &raw_id, me, domain_root).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
     if db::find_user(pool, src_id).await?.is_none() {
         return Ok(call.error(ApiError::NotFound));
     }
@@ -782,10 +785,24 @@ async fn merge_into_action(
     if !can_merge_src {
         return Ok(unauthorized(&call));
     }
-    if dest_account_raw.is_some() {
-        return Err(Fallback("users#merge_into destination_account lookup"));
-    }
-    let dst_id = parse_user_param(&dest_user_raw, me)?;
+    // `Account.find_by_domain(id) || Account.find(id)`, numeric ids only
+    let dest_account = match dest_account_raw.as_deref() {
+        None => domain_root,
+        Some(raw) => {
+            let id = parse_local_id(raw).map_err(|_| Fallback("users#merge_into destination_account by domain"))?;
+            match canvas_db::accounts_rows::find_account(pool, id).await? {
+                Some(a) => a.id,
+                None => return Ok(call.error(ApiError::NotFound)),
+            }
+        }
+    };
+    let dest_root = canvas_db::accounts_rows::find_account(pool, dest_account)
+        .await?
+        .map(|a| a.resolved_root_account_id())
+        .ok_or(Fallback("users#merge_into destination account"))?;
+    let Some(dst_id) = merge_user_param(pool, &dest_user_raw, me, dest_root).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
     if db::find_user(pool, dst_id).await?.is_none() {
         return Ok(call.error(ApiError::NotFound));
     }
@@ -800,7 +817,19 @@ async fn merge_into_action(
     if !can_merge_dst {
         return Ok(unauthorized(&call));
     }
-    Err(Fallback("users#merge_into UserMerge"))
+    Ok(call.json(super::merge::merge(&call, me, src_id, dst_id, dest_account).await?))
+}
+
+/// `api_find(User, id, account:)` for an id, `self`, or `sis_user_id:<value>`.
+async fn merge_user_param(pool: &canvas_db::PgPool, raw: &str, me: i64, root_id: i64) -> Result<Option<i64>, Fallback> {
+    match raw.strip_prefix("sis_user_id:") {
+        None => parse_user_param(raw, me).map(Some),
+        Some(sis) => match db::users_by_sis_id(pool, root_id, sis).await?.as_slice() {
+            [] => Ok(None),
+            [one] => Ok(Some(*one)),
+            _ => Err(Fallback("users#merge_into ambiguous sis_user_id")),
+        },
+    }
 }
 
 // ============================================================================
@@ -835,7 +864,7 @@ async fn split_user_action(call: Call, raw_id: String) -> Outcome {
     if !can_merge {
         return Ok(unauthorized(&call));
     }
-    Err(Fallback("users#split SplitUsers"))
+    Ok(call.json(super::merge::split(&call, uid).await?))
 }
 
 // ============================================================================

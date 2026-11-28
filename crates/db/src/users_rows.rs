@@ -4051,3 +4051,444 @@ pub async fn deleted_sis_login_exists(pool: &PgPool, account_id: i64, sis: &str)
     .fetch_one(pool)
     .await
 }
+
+// ============================================================================
+// UserMerge / SplitUsers for users with only logins and channels
+// ============================================================================
+
+/// The first table holding rows `UserMerge#into` (and the source user's
+/// `destroy`) would move or delete for `from`, if any.
+pub async fn merge_blocker(pool: &PgPool, from: i64) -> Result<Option<String>, sqlx::Error> {
+    const CHECKS: &[(&str, &str)] = &[
+        ("enrollments", "user_id = $1 OR associated_user_id = $1"),
+        ("submissions", "user_id = $1"),
+        ("quiz_submissions", "user_id = $1"),
+        ("account_users", "user_id = $1"),
+        ("group_memberships", "user_id = $1"),
+        ("user_observers", "user_id = $1 OR observer_id = $1"),
+        ("conversation_participants", "user_id = $1"),
+        ("conversation_messages", "author_id = $1"),
+        ("access_tokens", "user_id = $1"),
+        ("ignores", "user_id = $1"),
+        ("user_past_lti_ids", "user_id = $1"),
+        ("polling_polls", "user_id = $1"),
+        ("favorites", "user_id = $1"),
+        ("user_preference_values", "user_id = $1"),
+        ("attachments", "user_id = $1 OR (context_type = 'User' AND context_id = $1)"),
+        ("discussion_entries", "user_id = $1"),
+        ("discussion_topics", "user_id = $1"),
+        ("calendar_events", "user_id = $1 OR (context_type = 'User' AND context_id = $1)"),
+        ("collaborations", "user_id = $1"),
+        ("context_module_progressions", "user_id = $1"),
+        ("page_comments", "user_id = $1"),
+        ("rubric_assessments", "user_id = $1"),
+        ("user_services", "user_id = $1"),
+        ("web_conference_participants", "user_id = $1"),
+        ("web_conferences", "user_id = $1"),
+        ("wiki_pages", "user_id = $1"),
+        ("submission_comments", "author_id = $1"),
+        ("asset_user_accesses", "user_id = $1"),
+        ("institutional_tag_associations", "user_id = $1"),
+        ("eportfolios", "user_id = $1"),
+        ("gradebook_filters", "user_id = $1"),
+        ("assignment_override_students", "user_id = $1"),
+        ("observer_pairing_codes", "user_id = $1"),
+        ("user_merge_data", "user_id = $1 OR from_user_id = $1"),
+    ];
+    for (table, cond) in CHECKS {
+        let exists: bool = match sqlx::query_scalar(&format!("SELECT EXISTS (SELECT 1 FROM public.{table} WHERE {cond})"))
+            .bind(from)
+            .fetch_one(pool)
+            .await
+        {
+            Ok(b) => b,
+            // a table this schema doesn't have holds nothing to move
+            Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("42P01") => false,
+            Err(e) => return Err(e),
+        };
+        if exists {
+            return Ok(Some((*table).to_string()));
+        }
+    }
+    Ok(None)
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct MergeUserRow {
+    pub id: i64,
+    pub name: Option<String>,
+    pub workflow_state: String,
+    pub preferences: Option<String>,
+    pub avatar_state: Option<String>,
+    pub uuid: Option<String>,
+    pub lti_id: Option<String>,
+    pub lti_context_id: Option<String>,
+    pub root_account_ids: Option<Vec<i64>>,
+    pub has_enrollment: bool,
+    pub has_account_user: bool,
+}
+
+pub async fn merge_user(pool: &PgPool, id: i64) -> Result<Option<MergeUserRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT u.id, u.name, u.workflow_state, u.preferences, u.avatar_state, u.uuid, u.lti_id, u.lti_context_id,
+                u.root_account_ids,
+                EXISTS (SELECT 1 FROM public.enrollments e WHERE e.user_id = u.id) AS has_enrollment,
+                EXISTS (SELECT 1 FROM public.account_users a WHERE a.user_id = u.id AND a.workflow_state <> 'deleted') AS has_account_user
+         FROM public.users u WHERE u.id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `(path_type, LOWER(path))` pairs both users' channels share.
+pub async fn merge_channel_conflict(pool: &PgPool, from: i64, target: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.communication_channels a JOIN public.communication_channels b
+                          ON a.path_type = b.path_type AND LOWER(a.path) = LOWER(b.path)
+                        WHERE a.user_id = $1 AND b.user_id = $2)",
+    )
+    .bind(from)
+    .bind(target)
+    .fetch_one(pool)
+    .await
+}
+
+/// `sis_user_id:<value>` in a root account: the users of its non-deleted logins.
+pub async fn users_by_sis_id(pool: &PgPool, root_id: i64, sis: &str) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT user_id FROM public.pseudonyms
+         WHERE account_id = $1 AND sis_user_id = $2 AND workflow_state <> 'deleted' ORDER BY user_id",
+    )
+    .bind(root_id)
+    .bind(sis)
+    .fetch_all(pool)
+    .await
+}
+
+pub struct MergeWrite<'a> {
+    pub from: &'a MergeUserRow,
+    pub target: &'a MergeUserRow,
+    /// YAML items in `UserMerge#into` order: `(user_id, item_type, item)`.
+    pub items: Vec<(i64, &'a str, String)>,
+    /// The target's merged preferences, when they changed.
+    pub target_preferences: Option<String>,
+    /// `Some((from's new uuid, from's new lti_id))` when the LTI ids move.
+    pub move_lti: Option<(String, String)>,
+    pub now: NaiveDateTime,
+}
+
+async fn root_associations(conn: &mut sqlx::PgConnection, user_id: i64, now: NaiveDateTime) -> Result<i64, sqlx::Error> {
+    // `User.update_account_associations` for a user whose only associations
+    // come from its active logins in root accounts
+    sqlx::query(
+        "DELETE FROM public.user_account_associations x
+         WHERE x.user_id = $1 AND NOT EXISTS (SELECT 1 FROM public.pseudonyms p
+                                             WHERE p.user_id = $1 AND p.workflow_state = 'active' AND p.account_id = x.account_id)",
+    )
+    .bind(user_id)
+    .execute(&mut *conn)
+    .await?;
+    let inserted = sqlx::query(
+        "INSERT INTO public.user_account_associations (user_id, account_id, root_account_id, depth, created_at, updated_at)
+         SELECT DISTINCT $1, p.account_id, p.account_id, 0, $2::timestamp, $2::timestamp FROM public.pseudonyms p
+         WHERE p.user_id = $1 AND p.workflow_state = 'active'
+           AND NOT EXISTS (SELECT 1 FROM public.user_account_associations x WHERE x.user_id = $1 AND x.account_id = p.account_id)",
+    )
+    .bind(user_id)
+    .bind(now)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    Ok(inserted as i64)
+}
+
+async fn add_records(
+    conn: &mut sqlx::PgConnection,
+    merge_data_id: i64,
+    context_type: &str,
+    table: &str,
+    user_id: i64,
+    extra: &str,
+) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(&format!(
+        "WITH moved AS (SELECT id, workflow_state FROM public.{table} WHERE user_id = $2 {extra} ORDER BY id)
+         INSERT INTO public.user_merge_data_records (user_merge_data_id, context_id, previous_user_id, context_type, previous_workflow_state)
+         SELECT $1, id, $2, $3, workflow_state FROM moved ORDER BY id RETURNING context_id"
+    ))
+    .bind(merge_data_id)
+    .bind(user_id)
+    .bind(context_type)
+    .fetch_all(&mut *conn)
+    .await
+}
+
+/// The rows of `UserMerge#into` for two users the caller has checked.
+/// Returns how many root account associations the target gained.
+pub async fn perform_merge(pool: &PgPool, w: &MergeWrite<'_>) -> Result<i64, sqlx::Error> {
+    let (from, target, now) = (w.from.id, w.target.id, w.now);
+    let mut tx = pool.begin().await?;
+    let md: i64 = sqlx::query_scalar(
+        "INSERT INTO public.user_merge_data (user_id, from_user_id, workflow_state, created_at, updated_at)
+         VALUES ($1, $2, 'merging', $3, $3) RETURNING id",
+    )
+    .bind(target)
+    .bind(from)
+    .bind(now)
+    .fetch_one(&mut *tx)
+    .await?;
+    for (uid, ty, item) in &w.items {
+        sqlx::query("INSERT INTO public.user_merge_data_items (user_merge_data_id, user_id, item_type, item) VALUES ($1, $2, $3, $4)")
+            .bind(md)
+            .bind(uid)
+            .bind(ty)
+            .bind(item)
+            .execute(&mut *tx)
+            .await?;
+    }
+    if let Some(p) = &w.target_preferences {
+        sqlx::query("UPDATE public.users SET preferences = $2, updated_at = $3 WHERE id = $1")
+            .bind(target)
+            .bind(p)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+    }
+    if let Some((new_uuid, new_lti)) = &w.move_lti {
+        sqlx::query("UPDATE public.users SET lti_context_id = NULL, lti_id = $2, uuid = $3, updated_at = $4 WHERE id = $1")
+            .bind(from)
+            .bind(new_lti)
+            .bind(new_uuid)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE public.users SET lti_context_id = $2, lti_id = $3, uuid = $4, updated_at = $5 WHERE id = $1")
+            .bind(target)
+            .bind(&w.from.lti_context_id)
+            .bind(&w.from.lti_id)
+            .bind(&w.from.uuid)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+    }
+    // channels: after the target's last position, with its root account ids
+    let cc_max: i64 = sqlx::query_scalar(
+        "SELECT COALESCE((SELECT position FROM public.communication_channels WHERE user_id = $1 ORDER BY position DESC NULLS LAST, id DESC LIMIT 1) + 1, 0)::bigint",
+    )
+    .bind(target)
+    .fetch_one(&mut *tx)
+    .await?;
+    let ccs = add_records(&mut tx, md, "CommunicationChannel", "communication_channels", from, "AND workflow_state <> 'retired'").await?;
+    sqlx::query(
+        // `root_account_ids='{?}'` sanitizes an empty list to `'{NULL}'`
+        "UPDATE public.communication_channels SET user_id = $2, position = position + $3,
+                root_account_ids = CASE WHEN cardinality($4::bigint[]) = 0 THEN ARRAY[NULL]::bigint[] ELSE $4 END, updated_at = $5
+         WHERE id = ANY($1)",
+    )
+    .bind(&ccs)
+    .bind(target)
+    .bind(cc_max as i32)
+    .bind(w.target.root_account_ids.clone().unwrap_or_default())
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+    // logins: after the target's last position
+    let ps_max: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(position), 0)::bigint FROM public.pseudonyms WHERE user_id = $1")
+        .bind(target)
+        .fetch_one(&mut *tx)
+        .await?;
+    let ps = add_records(&mut tx, md, "Pseudonym", "pseudonyms", from, "").await?;
+    sqlx::query("UPDATE public.pseudonyms SET user_id = $2, position = position + $3, updated_at = $4 WHERE id = ANY($1)")
+        .bind(&ps)
+        .bind(target)
+        .bind(ps_max as i32)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    let gained = root_associations(&mut tx, target, now).await?;
+    sqlx::query("UPDATE public.users SET updated_at = $2 WHERE id = $1").bind(target).bind(now).execute(&mut *tx).await?;
+    // `from_user.update!(merged_into_user:)` and `from_user.destroy`
+    sqlx::query(
+        "UPDATE public.users SET merged_into_user_id = $2, workflow_state = 'deleted', deleted_at = $3, updated_at = $3 WHERE id = $1",
+    )
+    .bind(from)
+    .bind(target)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("UPDATE public.communication_channels SET workflow_state = 'retired', updated_at = $2 WHERE user_id = $1 AND workflow_state <> 'retired'")
+        .bind(from)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    root_associations(&mut tx, from, now).await?;
+    sqlx::query("UPDATE public.user_merge_data SET workflow_state = 'active', updated_at = $2 WHERE id = $1")
+        .bind(md)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(gained)
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct MergeDataRow {
+    pub id: i64,
+    pub from_user_id: i64,
+}
+
+/// `UserMergeData.active.splitable.where(user_id:)`, newest first.
+pub async fn splitable_merge_data(pool: &PgPool, user_id: i64, cutoff: NaiveDateTime) -> Result<Vec<MergeDataRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, from_user_id FROM public.user_merge_data
+         WHERE user_id = $1 AND workflow_state NOT IN ('deleted', 'failed') AND created_at > $2
+         ORDER BY created_at DESC, id DESC",
+    )
+    .bind(user_id)
+    .bind(cutoff)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn merge_items(pool: &PgPool, md: i64) -> Result<Vec<(i64, String, Option<String>)>, sqlx::Error> {
+    sqlx::query_as("SELECT user_id, item_type, item FROM public.user_merge_data_items WHERE user_merge_data_id = $1 ORDER BY id")
+        .bind(md)
+        .fetch_all(pool)
+        .await
+}
+
+pub async fn merge_records(pool: &PgPool, md: i64) -> Result<Vec<(String, i64, i64, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT context_type, context_id, previous_user_id, previous_workflow_state FROM public.user_merge_data_records
+         WHERE user_merge_data_id = $1 ORDER BY id",
+    )
+    .bind(md)
+    .fetch_all(pool)
+    .await
+}
+
+pub struct SplitWrite<'a> {
+    pub md: i64,
+    pub source: i64,
+    pub restored: i64,
+    pub source_name: Option<&'a str>,
+    pub source_preferences: Option<Option<String>>,
+    pub restored_name: &'a str,
+    pub restored_preferences: Option<&'a str>,
+    /// `(source lti_id, source uuid, restored lti_id, restored uuid, restored lti_context_id)`.
+    pub lti: Option<(String, String, Option<String>, Option<String>, Option<String>)>,
+    pub now: NaiveDateTime,
+}
+
+/// The rows of `SplitUsers#split_users` for a merge of logins and channels.
+/// Returns how many root account associations the restored user gained.
+pub async fn perform_split(pool: &PgPool, w: &SplitWrite<'_>) -> Result<i64, sqlx::Error> {
+    let (source, restored, now) = (w.source, w.restored, w.now);
+    let mut tx = pool.begin().await?;
+    if w.source_name.is_some() || w.source_preferences.is_some() {
+        sqlx::query(
+            "UPDATE public.users SET name = COALESCE($2, name), preferences = CASE WHEN $3 THEN $4 ELSE preferences END, updated_at = $5
+             WHERE id = $1",
+        )
+        .bind(source)
+        .bind(w.source_name)
+        .bind(w.source_preferences.is_some())
+        .bind(w.source_preferences.clone().flatten())
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    }
+    sqlx::query(
+        "UPDATE public.users SET name = $2, preferences = COALESCE($3, preferences), workflow_state = 'registered', updated_at = $4
+         WHERE id = $1",
+    )
+    .bind(restored)
+    .bind(w.restored_name)
+    .bind(w.restored_preferences)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+    let ps: Vec<i64> = sqlx::query_scalar(
+        "SELECT context_id FROM public.user_merge_data_records WHERE user_merge_data_id = $1 AND context_type = 'Pseudonym' ORDER BY id",
+    )
+    .bind(w.md)
+    .fetch_all(&mut *tx)
+    .await?;
+    sqlx::query("UPDATE public.pseudonyms SET user_id = $2, updated_at = $3 WHERE id = ANY($1)")
+        .bind(&ps)
+        .bind(restored)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    if let Some((s_lti, s_uuid, r_lti, r_uuid, r_ctx)) = &w.lti {
+        // `move_lti_ids_to(restored)`, then the source's own ids back
+        sqlx::query("UPDATE public.users SET lti_context_id = NULL, lti_id = NULL, uuid = $2 WHERE id = $1")
+            .bind(source)
+            .bind(format!("split-{source}"))
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE public.users SET lti_context_id = $2, lti_id = $3, uuid = $4, updated_at = $5 WHERE id = $1")
+            .bind(restored)
+            .bind(r_ctx)
+            .bind(r_lti)
+            .bind(r_uuid)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE public.users SET lti_id = $2, uuid = $3, updated_at = $4 WHERE id = $1")
+            .bind(source)
+            .bind(s_lti)
+            .bind(s_uuid)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+    }
+    // `fix_communication_channels`
+    let cc_max: i64 = sqlx::query_scalar(
+        "SELECT COALESCE((SELECT position FROM public.communication_channels WHERE user_id = $1 ORDER BY position DESC NULLS LAST, id DESC LIMIT 1) + 1, 0)::bigint",
+    )
+    .bind(restored)
+    .fetch_one(&mut *tx)
+    .await?;
+    let restored_roots: Vec<i64> = sqlx::query_scalar("SELECT COALESCE(root_account_ids, '{}') FROM public.users WHERE id = $1")
+        .bind(restored)
+        .fetch_one(&mut *tx)
+        .await?;
+    sqlx::query(
+        "UPDATE public.communication_channels SET user_id = $3, position = position + $4,
+                root_account_ids = CASE WHEN cardinality($5::bigint[]) = 0 THEN ARRAY[NULL]::bigint[] ELSE $5 END
+         WHERE user_id = $2 AND id IN (SELECT context_id FROM public.user_merge_data_records
+                                       WHERE user_merge_data_id = $1 AND context_type = 'CommunicationChannel' AND previous_user_id = $3)",
+    )
+    .bind(w.md)
+    .bind(source)
+    .bind(restored)
+    .bind(cc_max as i32)
+    .bind(&restored_roots)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE public.communication_channels c SET workflow_state = r.previous_workflow_state
+         FROM public.user_merge_data_records r
+         WHERE r.user_merge_data_id = $1 AND r.context_type = 'CommunicationChannel' AND r.context_id = c.id
+           AND r.previous_workflow_state IS NOT NULL AND r.previous_workflow_state <> 'non existent'",
+    )
+    .bind(w.md)
+    .execute(&mut *tx)
+    .await?;
+    let gained = root_associations(&mut tx, restored, now).await?;
+    root_associations(&mut tx, source, now).await?;
+    sqlx::query("UPDATE public.user_merge_data SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1")
+        .bind(w.md)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE public.users SET updated_at = $2 WHERE id IN ($1, $3)")
+        .bind(restored)
+        .bind(now)
+        .bind(source)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(gained)
+}
