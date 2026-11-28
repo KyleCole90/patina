@@ -48,4 +48,10 @@ pairs = {}
     t.id
   end
 end
-puts({ now: now.iso8601, course_id: course.id, teacher: t_tok, student: s_tok, pairs: pairs }.to_json)
+# ungraded topics that gain an assignment
+%w[add add_form].each do |k|
+  pairs[k] = %w[a b].map do
+    course.discussion_topics.create!(title: "G #{k}", message: "<p>m</p>", user: teacher, workflow_state: "active").id
+  end
+end
+puts({ now: now.iso8601, group_id: group.id, course_id: course.id, teacher: t_tok, student: s_tok, pairs: pairs }.to_json)

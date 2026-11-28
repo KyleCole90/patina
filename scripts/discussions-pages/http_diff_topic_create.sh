@@ -32,6 +32,10 @@ side() {
   echo "-- stream item title"; q "SELECT replace(substring(data from 'title: [^[:cntrl:]]*'), chr(34), '') FROM stream_items WHERE asset_type = 'DiscussionTopic' AND asset_id = $1"
   echo "-- topic participants"; q "SELECT user_id, workflow_state, unread_entry_count, subscribed FROM discussion_topic_participants WHERE discussion_topic_id = $1 ORDER BY user_id"
   echo "-- topic"; q "SELECT workflow_state, type, posted_at IS NOT NULL, locked, discussion_type, require_initial_post, pinned, position IS NULL FROM discussion_topics WHERE id = $1"
+  echo "-- assignment"; q "SELECT a.title, a.description, a.points_possible, a.workflow_state, a.submission_types, t.old_assignment_id = a.id FROM assignments a JOIN discussion_topics t ON t.assignment_id = a.id WHERE t.id = $1"
+  echo "-- assignment versions"; q "SELECT v.number, v.yaml FROM versions v JOIN discussion_topics t ON t.assignment_id = v.versionable_id WHERE v.versionable_type = 'Assignment' AND t.id = $1 ORDER BY v.number" \
+    | sed -E -e 's/id: [0-9]+/id: N/g' -e '/lti_context_id:/d' -e '/^position:/d' -e 's/(assignment_group_id|group_category_id): [0-9]+/\1: N/'
+  echo "-- graded submissions and post policy"; q "SELECT (SELECT count(*) FROM submissions s WHERE s.assignment_id = t.assignment_id), (SELECT count(*) FROM post_policies p WHERE p.assignment_id = t.assignment_id) FROM discussion_topics t WHERE t.id = $1"
 }
 for pair in $(echo "$out" | grep '^IDS' | cut -d' ' -f2-); do
   a=${pair%%:*} b=${pair##*:}

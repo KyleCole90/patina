@@ -778,6 +778,59 @@ pub async fn has_brand_overrides(pool: &PgPool) -> Result<bool, sqlx::Error> {
     .await
 }
 
+/// Points a topic at its new assignment (`submittable.assignment = @assignment`).
+pub async fn link_topic_assignment(pool: &PgPool, topic_id: i64, assignment_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    // `old_assignment_id` follows `assignment_id` on save
+    sqlx::query("UPDATE public.discussion_topics SET assignment_id = $2, old_assignment_id = $2, updated_at = $3 WHERE id = $1")
+        .bind(topic_id)
+        .bind(assignment_id)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// `publish!` after a REST create with `assignment` params (`publish_later`):
+/// the saved-unpublished topic is published, which stamps `last_reply_at`.
+pub async fn stamp_topic_publish_later(pool: &PgPool, topic_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.discussion_topics SET last_reply_at = $2 WHERE id = $1")
+        .bind(topic_id)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Removes an assignment a topic's bare create just wrote, and unlinks the topic,
+/// when the follow-up `update_api_assignment` can't be served: Rails then redoes
+/// the whole request without a half-built assignment in its way.
+pub async fn undo_topic_assignment_create(pool: &PgPool, topic_id: i64, assignment_id: i64) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("UPDATE public.discussion_topics SET assignment_id = NULL, old_assignment_id = NULL WHERE id = $1 AND assignment_id = $2")
+        .bind(topic_id)
+        .bind(assignment_id)
+        .execute(&mut *tx)
+        .await?;
+    for q in [
+        "DELETE FROM public.versions WHERE versionable_type = 'Assignment' AND versionable_id = $1",
+        "DELETE FROM public.post_policies WHERE assignment_id = $1",
+        "DELETE FROM public.submissions WHERE assignment_id = $1",
+        "DELETE FROM public.assignments WHERE id = $1",
+    ] {
+        sqlx::query(q).bind(assignment_id).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Whether a topic has a removed assignment that `restore_old_assignment` would revive.
+pub async fn topic_has_old_assignment(pool: &PgPool, topic_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT old_assignment_id IS NOT NULL FROM public.discussion_topics WHERE id = $1")
+        .bind(topic_id)
+        .fetch_one(pool)
+        .await
+}
+
 /// `Assignment#has_submitted_submissions?`
 pub async fn assignment_has_submitted_submissions(pool: &PgPool, assignment_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(

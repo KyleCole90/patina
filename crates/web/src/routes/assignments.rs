@@ -18,7 +18,7 @@ mod peer_review_crud;
 mod rubric_views;
 mod web_actions;
 
-pub(crate) use api_crud::{create_for_topic, destroy_assignment_saves, update_for_rest_topic, update_for_topic};
+pub(crate) use api_crud::{create_bare_for_rest_topic, create_for_topic, destroy_assignment_saves, publish_for_rest_topic, update_for_rest_topic, update_for_topic};
 pub(crate) use date_details::{check_new_topic_overrides, update_discussion_overrides};
 
 use std::collections::HashMap;

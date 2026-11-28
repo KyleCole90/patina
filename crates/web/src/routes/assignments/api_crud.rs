@@ -685,13 +685,24 @@ pub(crate) enum CreateCaller<'a> {
     Rest,
     /// `Mutations::CreateAssignment` from `CreateDiscussionTopic`: the caller
     /// creates the topic; its save syncs the message in and versions the result.
-    Topic { description: Option<&'a str>, for_checkpoints: bool },
+    ///
+    /// `bare`: `DiscussionTopicsController`'s `@context.assignments.build` saved by
+    /// the topic's sync save (no `points_possible` default, no submission recompute);
+    /// the caller then runs `update_api_assignment`.
+    Topic { description: Option<&'a str>, for_checkpoints: bool, bare: bool },
 }
 
 /// `create_api_assignment` for a new graded topic, with API-shaped params
 /// (`assignment[submission_types]` is `["discussion_topic"]`).
 pub(crate) async fn create_for_topic(call: Call, course_id: i64, description: Option<String>, for_checkpoints: bool) -> Outcome {
-    let caller = CreateCaller::Topic { description: description.as_deref(), for_checkpoints };
+    let caller = CreateCaller::Topic { description: description.as_deref(), for_checkpoints, bare: false };
+    create_action_as(call, course_id.to_string(), None, caller).await
+}
+
+/// The bare assignment a REST topic save creates before `update_api_assignment`
+/// (`apply_assignment_parameters`), with only the synced attributes in the params.
+pub(crate) async fn create_bare_for_rest_topic(call: Call, course_id: i64, description: Option<String>) -> Outcome {
+    let caller = CreateCaller::Topic { description: description.as_deref(), for_checkpoints: false, bare: true };
     create_action_as(call, course_id.to_string(), None, caller).await
 }
 
@@ -904,8 +915,11 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
         }
     }
 
-    // Points possible: defaults to 0 on create when blank.
+    // Points possible: defaults to 0 on create when blank (a bare topic sync save
+    // leaves it unset)
+    let bare = matches!(caller, CreateCaller::Topic { bare: true, .. });
     let points_possible: Option<f64> = match ap.get("points_possible") {
+        None | Some(Param::Null) if bare => None,
         None | Some(Param::Null) => Some(0.0),
         Some(p) => {
             if p.text().is_none_or(|s| s.trim().is_empty()) {
@@ -1320,7 +1334,9 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
     };
     super::refresh_participation_counts(pool, course.id, refreshes, now).await?;
 
-    if has_students && call.ctx.app.test_mode {
+    if bare {
+        // the topic's sync save doesn't recompute submissions
+    } else if has_students && call.ctx.app.test_mode {
         // `delay_if_production` runs inline in test mode
         canvas_db::modules_rows::recompute_slm_for_module_assignments(
             pool,
@@ -1358,7 +1374,10 @@ pub(crate) enum UpdateCaller<'a> {
     /// early save syncs its title and message into the assignment first.
     /// `checkpointed`: the parent of discussion checkpoints, which the
     /// caller updates itself (`DiscussionCheckpointUpdaterService`).
-    Topic { topic_id: i64, description: Option<&'a str>, rest: bool, checkpointed: bool },
+    ///
+    /// `publish`: the `publish!` save after a REST create (`publish_later`), whose
+    /// sync is versioned like any save (`only_visible_to_overrides`, `due_at` first).
+    Topic { topic_id: i64, description: Option<&'a str>, rest: bool, checkpointed: bool, publish: bool },
 }
 
 /// `update_api_assignment` for a graded topic's assignment, with the params
@@ -1371,7 +1390,7 @@ pub(crate) async fn update_for_topic(
     description: Option<String>,
     checkpointed: bool,
 ) -> Outcome {
-    let caller = UpdateCaller::Topic { topic_id, description: description.as_deref(), rest: false, checkpointed };
+    let caller = UpdateCaller::Topic { topic_id, description: description.as_deref(), rest: false, checkpointed, publish: false };
     update_action_as(call, course_id.to_string(), asg_id.to_string(), None, caller).await
 }
 
@@ -1385,7 +1404,20 @@ pub(crate) async fn update_for_rest_topic(
     topic_id: i64,
     description: Option<String>,
 ) -> Outcome {
-    let caller = UpdateCaller::Topic { topic_id, description: description.as_deref(), rest: true, checkpointed: false };
+    let caller = UpdateCaller::Topic { topic_id, description: description.as_deref(), rest: true, checkpointed: false, publish: false };
+    update_action_as(call, course_id.to_string(), asg_id.to_string(), None, caller).await
+}
+
+/// The `publish!` that follows a REST create's `apply_assignment_parameters`
+/// (`publish_later`): its sync publishes the assignment in one plain save.
+pub(crate) async fn publish_for_rest_topic(
+    call: Call,
+    course_id: i64,
+    asg_id: i64,
+    topic_id: i64,
+    description: Option<String>,
+) -> Outcome {
+    let caller = UpdateCaller::Topic { topic_id, description: description.as_deref(), rest: true, checkpointed: false, publish: true };
     update_action_as(call, course_id.to_string(), asg_id.to_string(), None, caller).await
 }
 
@@ -1794,7 +1826,13 @@ async fn update_action_as(
         || overrides_affected > 0
         || ap.contains_key("omit_from_final_grade")
         || ap.contains_key("hide_in_gradebook");
-    let needs_slm = lifecycle_changed && (has_students || has_subs);
+    // From a REST topic save, `update_cached_due_dates?` is what reaches
+    // `SubmissionLifecycleManager`: a points or grading change alone doesn't
+    let rest_topic_slm = !matches!(caller, UpdateCaller::Topic { rest: true, .. })
+        || new_due != existing.due_at
+        || new_workflow_state != existing.workflow_state
+        || new_only_visible != existing.only_visible_to_overrides;
+    let needs_slm = lifecycle_changed && (has_students || has_subs) && rest_topic_slm;
     if needs_slm && store::course_has_graded_submissions(pool, course.id).await? {
         return Err(Fallback("assignment update graded submissions score recomputation"));
     }
@@ -2317,6 +2355,11 @@ async fn write_update_versions(
         .map_err(|_| Fallback("assignment update version yaml"))?;
     let mut tx = pool.begin().await?;
     match caller {
+        UpdateCaller::Topic { publish: true, .. } => {
+            if !post.same_except_updated_at(pre) {
+                av::insert_version(&mut tx, asg_id, &post.version_yaml(&["only_visible_to_overrides", "due_at"]), now).await?;
+            }
+        }
         UpdateCaller::Topic { rest, .. } => {
             let mut synced = pre.clone();
             let mut changed = false;

@@ -615,9 +615,35 @@ pub(crate) async fn create(
     }
 
     // Complex features stay on Rails
-    if call.params.has("assignment") || call.params.has("attachment") {
+    if call.params.has("attachment") {
         return Err(Fallback("discussion_topic#create complex params"));
     }
+    // `authorized_action(@context.assignments.temp_record, :create)` for any `assignment` param
+    if call.params.has("assignment")
+        && !perm.ask(|p| context_can(p, &ctx, Some(UserId(me)), "manage_assignments_add")).await?
+    {
+        return Ok(unauthorized(&call));
+    }
+    // `apply_assignment_parameters` after the save; `set_assignment: false` is a no-op
+    let create_assignment = match call.params.value("assignment") {
+        None => None,
+        Some(crate::api::Param::Hash(ap)) => {
+            let setting = ap.get("set_assignment").and_then(|v| v.text()).is_none_or(|t| matches!(t.to_ascii_lowercase().as_str(), "yes" | "y" | "true" | "t" | "on" | "1"));
+            if !setting {
+                None
+            } else {
+                if !matches!(ctx, ResolvedContext::Course(_))
+                    || ["delayed_post_at", "lock_at", "unlock_at", "specific_sections", "group_category_id"]
+                        .iter()
+                        .any(|k| call.params.has(k))
+                {
+                    return Err(Fallback("discussion_topic#create complex params"));
+                }
+                Some(ap.clone())
+            }
+        }
+        Some(_) => return Err(Fallback("discussion_topic#create complex params")),
+    };
     // `process_group_parameters`: a blank id means no group set
     let group_category_raw = call.params.get("group_category_id").filter(|s| !s.is_empty() && *s != "null");
 
@@ -998,6 +1024,28 @@ pub(crate) async fn create(
         // `truncate_text` would cut
         return Err(Fallback("discussion_topic#create complex params"));
     }
+    // `is_new && @topic.published? && params[:assignment]`: the topic is saved
+    // unpublished, then `publish!`ed after `apply_assignment_parameters`
+    let publish_later = call.params.has("assignment") && workflow_state == "active";
+    if is_announcement && call.params.has("assignment") {
+        return Err(Fallback("discussion_topic#create complex params"));
+    }
+    let can_build_assignment = create_assignment.is_some();
+    // the assignment is built and updated before the topic is written, so a fallback
+    // there leaves nothing behind; the new topic then points at it
+    let new_assignment = match &create_assignment {
+        Some(ap) if can_build_assignment => {
+            let asg_id = run_graded_topic_create(&call, ctx.id(), None, ap, title, !publish_later && workflow_state == "active", message.as_deref(), now).await?;
+            if publish_later {
+                if let Err(why) = run_graded_topic_publish(&call, ctx.id(), asg_id, title, message.as_deref()).await {
+                    ddb::undo_topic_assignment_create(pool, 0, asg_id).await?;
+                    return Err(why);
+                }
+            }
+            Some(asg_id)
+        }
+        _ => None,
+    };
     let new_id = ddb::insert_discussion_topic(
         pool,
         &ddb::CreateTopicInput {
@@ -1039,6 +1087,12 @@ pub(crate) async fn create(
         },
     )
     .await?;
+    if let Some(asg_id) = new_assignment {
+        ddb::link_topic_assignment(pool, new_id, asg_id, now).await?;
+    }
+    if publish_later {
+        ddb::stamp_topic_publish_later(pool, new_id, now).await?;
+    }
     // `after_save :update_subtopics`
     if group_category_id.is_some() {
         let plan = ddb::plan_subtopics(pool, new_id, None).await?;
@@ -1113,6 +1167,14 @@ pub(crate) async fn update(
     if !can_update && topic.root_topic_id.is_none() && !call.params.has("assignment") {
         return Ok(unauthorized(&call));
     }
+    // `authorized_action` on the assignment for any `assignment` param: `:create` on a
+    // new one, `:update` on the topic's own
+    if call.params.has("assignment") {
+        let right = if topic.assignment_id.is_some() { "manage_assignments_edit" } else { "manage_assignments_add" };
+        if !perm.ask(|p| context_can(p, &ctx, Some(UserId(me)), right)).await? {
+            return Ok(unauthorized(&call));
+        }
+    }
 
     // `apply_assignment_parameters` on a graded course topic: `update_api_assignment`
     // through the assignments core's topic mode, before the topic's own writes so a
@@ -1125,6 +1187,7 @@ pub(crate) async fn update(
         (Some(_), None) => Some(crate::api::Param::Hash(empty)),
         (_, p) => p.cloned(),
     };
+    let mut adding: Option<indexmap::IndexMap<String, crate::api::Param>> = None;
     let graded = match (topic.assignment_id, assignment_param.as_ref()) {
         (Some(asg_id), Some(crate::api::Param::Hash(ap))) => {
             let removing = ap.get("set_assignment").is_some_and(|v| v.text().is_some_and(|t| !matches!(t.to_ascii_lowercase().as_str(), "yes" | "y" | "true" | "t" | "on" | "1")));
@@ -1146,6 +1209,27 @@ pub(crate) async fn update(
             Some((asg_id, ap.clone()))
         }
         (None, None) => None,
+        (None, Some(crate::api::Param::Hash(ap))) => {
+            let setting = ap.get("set_assignment").and_then(|v| v.text()).is_none_or(|t| matches!(t.to_ascii_lowercase().as_str(), "yes" | "y" | "true" | "t" | "on" | "1"));
+            if !setting {
+                None
+            } else {
+                if !can_update
+                    || !matches!(ctx, ResolvedContext::Course(_))
+                    || topic.is_section_specific
+                    || topic.group_category_id.is_some()
+                    || topic.root_topic_id.is_some()
+                    || ddb::topic_has_old_assignment(pool, topic.id).await?
+                    || ["delayed_post_at", "lock_at", "unlock_at", "specific_sections", "group_category_id"]
+                        .iter()
+                        .any(|k| call.params.has(k))
+                {
+                    return Err(Fallback("discussion_topic#update add assignment"));
+                }
+                adding = Some(ap.clone());
+                None
+            }
+        }
         (None, Some(_)) => return Err(Fallback("discussion_topic#update add assignment")),
         (Some(_), Some(_) | None) => return Err(Fallback("discussion_topic#update assignment params")),
     };
@@ -1723,6 +1807,9 @@ pub(crate) async fn update(
     } else {
         None
     };
+    if let Some(ap) = &adding {
+        run_graded_topic_create(&call, ctx.id(), Some(topic.id), ap, &new_title, new_ws == "active", new_message.as_deref(), now).await?;
+    }
     if let Some((asg_id, ap)) = &graded {
         run_graded_topic_update(&call, ctx.id(), *asg_id, topic.id, ap, &new_title, new_ws == "active", new_message.as_deref()).await?;
     }
@@ -2696,6 +2783,77 @@ async fn run_graded_topic_update(
     let res = crate::routes::assignments::update_for_rest_topic(inner, course_id, asg_id, topic_id, message.map(str::to_string)).await?;
     if res.status() != StatusCode::OK {
         return Err(Fallback("discussion_topic#update assignment validation"));
+    }
+    Ok(())
+}
+
+/// `apply_assignment_parameters` building a topic's first assignment, as Rails does:
+/// `@context.assignments.build` saved by the topic's sync save (title, `discussion_topic`,
+/// published state, the message as description), which is the core's topic-mode
+/// create with only those attributes; then the topic points at it; then
+/// `update_api_assignment` with the request's params. If that last step can't be
+/// served, the bare assignment is removed before falling back.
+#[allow(clippy::too_many_arguments)]
+async fn run_graded_topic_create(
+    call: &Call,
+    course_id: i64,
+    topic_id: Option<i64>,
+    ap: &indexmap::IndexMap<String, crate::api::Param>,
+    title: &str,
+    published: bool,
+    message: Option<&str>,
+    now: chrono::NaiveDateTime,
+) -> Result<i64, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let bare = json!({
+        "name": title,
+        "published": published,
+        "submission_types": ["discussion_topic"],
+    });
+    let mut body = Map::new();
+    body.insert("assignment".into(), bare);
+    let inner = Call {
+        ctx: call.ctx.clone(),
+        params: crate::api::params::Params::from_query("").with_json(body),
+        enc: crate::api::json::Encoding::default(),
+        origin: call.origin.clone(),
+    };
+    let res = crate::routes::assignments::create_bare_for_rest_topic(inner, course_id, message.map(str::to_string)).await?;
+    if !matches!(res.status(), StatusCode::OK | StatusCode::CREATED) {
+        return Err(Fallback("discussion_topic#update add assignment validation"));
+    }
+    let bytes = axum::body::to_bytes(res.into_body(), 16 * 1024 * 1024)
+        .await
+        .map_err(|_| Fallback("discussion_topic#update add assignment body"))?;
+    let asg: Value = serde_json::from_slice(&bytes).map_err(|_| Fallback("discussion_topic#update add assignment body"))?;
+    let asg_id = asg.get("id").and_then(Value::as_i64).ok_or(Fallback("discussion_topic#update add assignment id"))?;
+    // a new topic is inserted (and linked) by the caller once this succeeds
+    if let Some(tid) = topic_id {
+        ddb::link_topic_assignment(pool, tid, asg_id, now).await?;
+    }
+    let mut rest = ap.clone();
+    rest.shift_remove("set_assignment");
+    if let Err(why) = run_graded_topic_update(call, course_id, asg_id, topic_id.unwrap_or(0), &rest, title, published, message).await {
+        ddb::undo_topic_assignment_create(pool, topic_id.unwrap_or(0), asg_id).await?;
+        return Err(why);
+    }
+    Ok(asg_id)
+}
+
+/// `publish!` after a REST create's `apply_assignment_parameters`: the topic's sync
+/// publishes the new assignment in one plain save.
+async fn run_graded_topic_publish(call: &Call, course_id: i64, asg_id: i64, title: &str, message: Option<&str>) -> Result<(), Fallback> {
+    let mut body = Map::new();
+    body.insert("assignment".into(), json!({ "name": title, "published": true }));
+    let inner = Call {
+        ctx: call.ctx.clone(),
+        params: crate::api::params::Params::from_query("").with_json(body),
+        enc: crate::api::json::Encoding::default(),
+        origin: call.origin.clone(),
+    };
+    let res = crate::routes::assignments::publish_for_rest_topic(inner, course_id, asg_id, 0, message.map(str::to_string)).await?;
+    if res.status() != StatusCode::OK {
+        return Err(Fallback("discussion_topic#create publish assignment"));
     }
     Ok(())
 }

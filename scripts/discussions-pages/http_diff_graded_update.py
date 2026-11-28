@@ -27,7 +27,7 @@ def norm(v, ids):
     for i in ids:
         t = re.sub(rf"\b{i}\b", "0", t)
     t = re.sub(r'"(id|assignment_id|discussion_topic_id|assignment_group_id)": \d+', r'"\1": 0', t)
-    t = re.sub(r'G (points|title|publish|due|plain_title|plain_message)( X)? ?[AB]?', 'G', t)
+    t = re.sub(r'G (points|title|publish|due|plain_title|plain_message|add_form|add)( X)? ?[AB]?', 'G', t)
     return strip(json.loads(t))
 
 
@@ -49,6 +49,9 @@ cases = [
     # no `assignment` params: the topic save only syncs into its assignment
     ("plain_title", {"title": "G plain_title X"}),
     ("plain_message", {"message": "<p>only the message</p>"}),
+    # ungraded topics gaining an assignment: bare create, then update_api_assignment
+    ("add", {"assignment": {"set_assignment": True, "points_possible": 10}}),
+    ("add_form", {"assignment": {"set_assignment": "1", "points_possible": "8", "assignment_group_id": str(s["group_id"]), "grading_type": "points"}}),
 ]
 ok, ids = 0, []
 for k, payload in cases:

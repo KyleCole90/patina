@@ -53,6 +53,13 @@ def norm(d, tid):
     d = json.loads(t)
     if isinstance(d, dict):
         d["id"] = "<id>"
+        # each side's assignment is its own row: its ids, list position, random
+        # secure_params JWT and lti_context_id are setup noise
+        if isinstance(d.get("assignment"), dict):
+            d["assignment"] = {k: v for k, v in d["assignment"].items()
+                               if k not in ("id", "position", "secure_params", "lti_context_id", "discussion_topic", "html_url", "submissions_download_url", "speed_grader_url")}
+        if d.get("assignment_id"):
+            d["assignment_id"] = "<aid>"
     return d
 
 
@@ -70,7 +77,13 @@ ANN = [
     ("announcement_blank_message_400", "teacher", {"title": "Ann B", "is_announcement": True}),
     ("announcement_by_student_is_topic", "student", {"title": "Ann S", "message": "<p>s</p>", "is_announcement": True}),
 ]
-CASES = CASES[:2] + ANN + CASES[2:]
+# graded: `apply_assignment_parameters` after the save (bare create, then update)
+GRADED = [
+    ("create_graded", "teacher", {"title": "Gr", "message": "<p>g</p>", "published": True, "assignment": {"points_possible": 5}}),
+    ("create_graded_draft", "teacher", {"title": "Gr D", "message": "<p>d</p>", "assignment": {"set_assignment": "1", "points_possible": "3"}}),
+    ("create_graded_off", "teacher", {"title": "Gr O", "message": "<p>o</p>", "published": True, "assignment": {"set_assignment": "0"}}),
+]
+CASES = CASES[:2] + ANN + GRADED + CASES[2:]
 ok = 0
 ids = []
 for name, who, payload in CASES:
@@ -85,7 +98,12 @@ for name, who, payload in CASES:
         print("    rails:", json.dumps(ba)[:400], "\n    rust:", json.dumps(bb)[:400])
     elif not same and isinstance(ba, dict) and isinstance(bb, dict):
         na, nb = norm(ba, ta), norm(bb, tb)
-        print("   ", [(k, na.get(k), nb.get(k)) for k in sorted(set(na) | set(nb)) if na.get(k) != nb.get(k)][:8])
+        for k in sorted(set(na) | set(nb)):
+            va, vb = na.get(k), nb.get(k)
+            if va != vb and isinstance(va, dict) and isinstance(vb, dict):
+                print("   ", k, [(x, va.get(x), vb.get(x)) for x in sorted(set(va) | set(vb)) if va.get(x) != vb.get(x)][:8])
+            elif va != vb:
+                print("   ", k, str(va)[:150], "|", str(vb)[:150])
     if ta and tb:
         ids.append(f"{ta}:{tb}")
 # unpublishing the first pair clears its stream items (`clear_non_applicable_stream_items`)

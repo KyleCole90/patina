@@ -26,12 +26,13 @@ echo "$out" | grep -v '^IDS'
 status=0; echo "$out" | grep -q '^DIFF' && status=1
 q() { docker exec canvas-lms-postgres-1 psql -U postgres -d canvas_test_$SLOT -At -c "$1"; }
 side() {
-  echo "-- topic"; q "SELECT t.title, t.message, t.workflow_state, t.lock_at, t.unlock_at FROM discussion_topics t WHERE t.id = $1"
+  echo "-- topic"; q "SELECT t.title, t.message, t.workflow_state, t.lock_at, t.unlock_at, t.assignment_id IS NOT NULL, t.old_assignment_id = t.assignment_id FROM discussion_topics t WHERE t.id = $1"
+  echo "-- post policy"; q "SELECT p.post_manually FROM post_policies p JOIN discussion_topics t ON t.assignment_id = p.assignment_id WHERE t.id = $1"
   echo "-- assignment"; q "SELECT a.title, a.description, a.points_possible, a.grading_type, a.workflow_state, a.due_at, a.lock_at, a.unlock_at, a.submission_types, a.group_category_id, a.updated_at FROM assignments a JOIN discussion_topics t ON t.assignment_id = a.id WHERE t.id = $1"
   echo "-- submissions"; q "SELECT count(*), max(s.workflow_state) FROM submissions s JOIN discussion_topics t ON t.assignment_id = s.assignment_id WHERE t.id = $1"
   echo "-- assignment versions (setup noise dropped: ids, lti_context_id, setup stamps, position)"
   q "SELECT v.number, v.yaml FROM versions v JOIN discussion_topics t ON t.assignment_id = v.versionable_id WHERE v.versionable_type = 'Assignment' AND t.id = $1 ORDER BY v.number" \
-    | sed -E -e 's/id: [0-9]+/id: N/g' -e 's/title: G [a-z_]+( X)?/title: G/' -e '/lti_context_id:/d' -e '/^position:/d' -e '/(utc|time): (&1 )?2026-11-28 /d'
+    | sed -E -e 's/id: [0-9]+/id: N/g' -e 's/title: G [a-z_]+( X)?/title: G/' -e 's/(assignment_group_id|group_category_id): [0-9]+/\1: N/' -e '/lti_context_id:/d' -e '/^position:/d' -e '/(utc|time): (&1 )?2026-11-28 /d'
 }
 for pair in $(echo "$out" | grep '^IDS' | cut -d' ' -f2-); do
   a=${pair%%:*} b=${pair##*:}
