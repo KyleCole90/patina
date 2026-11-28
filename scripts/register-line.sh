@@ -11,6 +11,12 @@ cd "$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
 exec 9>/tmp/rust-port-register.lock
 flock 9
 grep -qxF -- "$line" "$file" && { echo "already present: $line"; exit 0; }
+# Only a module line or a workspace member: this commit skips the compile
+# guard, and a `use` re-export of a fn whose pub change hadn't landed broke
+# HEAD in wave 12. Commit any other line with commit-paths.sh, which merges.
+if ! [[ $line =~ ^[[:space:]]*(pub(\([a-z]+\))?[[:space:]]+)?mod[[:space:]]+[a-z0-9_]+\;$ || ( $(basename "$file") == Cargo.toml && $line =~ \"crates/ ) ]]; then
+  echo "refusing: only mod lines and workspace members; commit '$line' with commit-paths.sh"; exit 1
+fi
 # A module line must point at a committed file, or the shared build breaks
 # for every other worker until it lands.
 if [[ $line =~ ^[[:space:]]*(pub(\([a-z]+\))?[[:space:]]+)?mod[[:space:]]+([a-z0-9_]+)\; ]]; then

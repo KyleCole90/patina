@@ -12,7 +12,7 @@ Every action in your group that the check suite hits (`route-actions.tsv`). Beha
 ## Files you own
 - `crates/web/src/routes/<group>.rs` (already wired into the route table; add your routes in its `routes()`), and any `crates/web/src/routes/<group>/` submodules.
 - New db files `crates/db/src/<group>_*.rs` or new table files no one else has. New policy model files `crates/policy/src/<model>.rs` per `policy.md`. New templates under `crates/web/templates/<group>/`.
-- Anything listed in a shared file (a `lib.rs` or `mod.rs` module list): add the line ONLY with `rust/scripts/register-line.sh <file> '<line>' [--after '<anchor>']`. It commits that one line under a lock. Never edit a shared file by hand.
+- A `mod` line in a shared module list (`lib.rs`, `mod.rs`): add it ONLY with `rust/scripts/register-line.sh <file> '<line>' [--after '<anchor>']`. It commits that one line under a lock, without the compile guard, so it refuses anything but `mod` lines and workspace members. Commit any other shared-file line (a `use` re-export, a dispatch call) with `commit-paths.sh`, in the same request as the code it needs; the 3-way merge keeps other workers' lines.
 - If you must change an existing shared function (in `api/`, `ctx.rs`, `page/`, a db file another group added), keep it backwards-compatible, make it a separate small commit containing only that change, and say so in your report.
 - Never commit `Cargo.lock`; the parent does. Don't add crate dependencies unless you can't avoid it, and report any you add.
 - Never use `--no-verify` (except inside `register-line.sh`).
