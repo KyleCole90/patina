@@ -27,7 +27,7 @@ def norm(v, ids):
     for i in ids:
         t = re.sub(rf"\b{i}\b", "0", t)
     t = re.sub(r'"(id|assignment_id|discussion_topic_id|assignment_group_id)": \d+', r'"\1": 0', t)
-    t = re.sub(r'G (points|title|publish|due) [AB]?', 'G', t)
+    t = re.sub(r'G (points|title|publish|due|plain_title|plain_message)( X)? ?[AB]?', 'G', t)
     return strip(json.loads(t))
 
 
@@ -46,6 +46,9 @@ cases = [
     ("title", {"title": "G title X", "message": "<p>new</p>", "assignment": {"points_possible": 5}}),
     ("publish", {"assignment": {"points_possible": 7, "grading_type": "pass_fail"}}),
     ("due", {"assignment": {"due_at": "2026-12-01T18:00:00Z"}}),
+    # no `assignment` params: the topic save only syncs into its assignment
+    ("plain_title", {"title": "G plain_title X"}),
+    ("plain_message", {"message": "<p>only the message</p>"}),
 ]
 ok, ids = 0, []
 for k, payload in cases:

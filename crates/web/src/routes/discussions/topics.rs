@@ -1116,7 +1116,14 @@ pub(crate) async fn update(
     // through the assignments core's topic mode, before the topic's own writes so a
     // fallback never follows a write. A graded save without `assignment` params syncs
     // the assignment differently and stays on Rails, as do removal and creation.
-    let graded = match (topic.assignment_id, call.params.value("assignment")) {
+    // A graded save without `assignment` params only syncs the topic into its assignment
+    // (`update_assignment`); the REST topic mode with no extra params writes the same.
+    let empty = indexmap::IndexMap::new();
+    let assignment_param = match (topic.assignment_id, call.params.value("assignment")) {
+        (Some(_), None) => Some(crate::api::Param::Hash(empty)),
+        (_, p) => p.cloned(),
+    };
+    let graded = match (topic.assignment_id, assignment_param.as_ref()) {
         (Some(asg_id), Some(crate::api::Param::Hash(ap))) => {
             let removing = ap.get("set_assignment").is_some_and(|v| v.text().is_some_and(|t| !matches!(t.to_ascii_lowercase().as_str(), "yes" | "y" | "true" | "t" | "on" | "1")));
             if removing {
@@ -1137,9 +1144,8 @@ pub(crate) async fn update(
             Some((asg_id, ap.clone()))
         }
         (None, None) => None,
-        (Some(_), None) => return Err(Fallback("discussion_topic#update graded without assignment params")),
         (None, Some(_)) => return Err(Fallback("discussion_topic#update add assignment")),
-        (Some(_), Some(_)) => return Err(Fallback("discussion_topic#update assignment params")),
+        (Some(_), Some(_) | None) => return Err(Fallback("discussion_topic#update assignment params")),
     };
     // `apply_attachment_parameters` only acts on these params; an existing
     // attachment is otherwise left alone (see the publish sync check below).

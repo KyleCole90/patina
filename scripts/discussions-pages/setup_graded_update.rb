@@ -39,7 +39,7 @@ course.enroll_teacher(teacher, enrollment_state: "active")
 course.enroll_student(student, enrollment_state: "active")
 group = course.assignment_groups.create!(name: "AG")
 pairs = {}
-%w[points title publish due].each do |k|
+%w[points title publish due plain_title plain_message].each do |k|
   pairs[k] = %w[a b].map do |side|
     a = course.assignments.create!(title: "G #{k}", points_possible: 5, submission_types: "discussion_topic", assignment_group: group, workflow_state: "published")
     # the discussion_topic submission type creates the topic
