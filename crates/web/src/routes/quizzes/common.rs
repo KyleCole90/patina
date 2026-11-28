@@ -1680,6 +1680,45 @@ const QUESTION_HTML_FIELDS: &[&str] = &[
     "text_after_answers",
 ];
 
+/// `handle_question_html_content(hash, @context, user, location)`: each present
+/// question and answer HTML field through `api_user_content`.
+pub async fn rewrite_question_html(
+    call: &crate::api::Call,
+    v: &mut Value,
+    course_id: i64,
+    location: &str,
+) -> Result<(), Fallback> {
+    let c = crate::user_content::Content {
+        ctx_type: "Course",
+        ctx_id: course_id,
+        media_ctx: Some(("courses", course_id)),
+        location: Some(location),
+        viewer: call.ctx.login.as_ref().map(|l| l.user.id),
+        is_public: false,
+    };
+    let present = |x: &Value| x.as_str().is_some_and(|s| !s.trim().is_empty());
+    let Some(obj) = v.as_object_mut() else {
+        return Ok(());
+    };
+    for &field in QUESTION_HTML_FIELDS {
+        if let Some(f) = obj.get_mut(field).filter(|f| present(f)) {
+            let out = crate::user_content::rewrite(call, f.as_str().unwrap_or_default(), &c).await?;
+            *f = Value::String(out);
+        }
+    }
+    if let Some(Value::Array(answers)) = obj.get_mut("answers") {
+        for a in answers {
+            for af in ["html", "comments_html"] {
+                if let Some(f) = a.get_mut(af).filter(|f| present(f)) {
+                    let out = crate::user_content::rewrite(call, f.as_str().unwrap_or_default(), &c).await?;
+                    *f = Value::String(out);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Port of `Api::V1::QuizQuestion#question_json` including strict student censoring.
 pub fn serialize_question_json(
     q: &QuizQuestionRow,

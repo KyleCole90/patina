@@ -12,8 +12,9 @@ rows = lambda do |rec|
 end
 bad = []
 checked = 0
-[course.discussion_topics, course.wiki_pages, course.calendar_events].each do |scope|
-  scope.group_by { |r| r.title.sub(/ page\z/, "") }.each do |title, recs|
+notes = AccountNotification.where(account: course.root_account).where("created_at > ?", 1.hour.ago)
+[course.discussion_topics, course.wiki_pages, course.calendar_events, course.assignments, notes].each do |scope|
+  scope.group_by { |r| (r.try(:title) || r.subject).sub(/ page\z/, "") }.each do |title, recs|
     next unless recs.size == 2
 
     checked += 1

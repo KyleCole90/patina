@@ -1555,7 +1555,8 @@ async fn preview_html_action(call: Call, raw_course: String, lang: Option<String
     if html.is_empty() {
         return Ok(call.json(json!({ "html": "" })));
     }
-    Err(Fallback("CanvasSanitize + api_user_content in preview_html"))
+    let out = crate::user_content::preview_html(&call, "Course", course.id, html).await?;
+    Ok(call.json(json!({ "html": out })))
 }
 
 async fn restore_version_action(

@@ -875,3 +875,22 @@ async fn attachments_granting(req: &Req<'_>, ids: &[i64], user: i64, right: &str
         .map_err(|_| Fallback("policy flags"))?;
     Ok(allowed.into_iter().collect())
 }
+
+/// `Api::V1::PreviewHtml#render_preview_html`: `process_incoming_html_content`,
+/// `Sanitize.clean(html, CanvasSanitize::SANITIZE)`, then `api_user_content`
+/// in the request's context.
+pub async fn preview_html(call: &Call, ctx_type: &str, ctx_id: i64, html: &str) -> Result<String, Fallback> {
+    let req = Req::from(call);
+    let html = process_incoming(&req, html).await?;
+    let html = canvas_a11y::sanitize::clean_canvas(&html).map_err(|_| Fallback("CanvasSanitize HTML sanitization"))?;
+    let table = if ctx_type == "Group" { "groups" } else { "courses" };
+    let c = Content {
+        ctx_type,
+        ctx_id,
+        media_ctx: Some((table, ctx_id)),
+        location: None,
+        viewer: call.ctx.login.as_ref().map(|l| l.user.id),
+        is_public: false,
+    };
+    rewrite_in(&req, &html, &c).await
+}

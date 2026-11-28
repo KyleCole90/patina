@@ -1715,6 +1715,7 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
     if !associations.is_empty() && child_specs.is_some() {
         return Err(Fallback("calendar_event attachment associations"));
     }
+    super::check_description_renders(&call, description.as_deref(), ctx.context_type(), ctx.id()).await?;
 
     // Duplicate options
     let dup_count = call
@@ -2273,6 +2274,9 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
         && (event.series_uuid.is_some() || param_rrule_nonempty || child_specs.is_some())
     {
         return Err(Fallback("calendar_event series attachment associations"));
+    }
+    if let Some(Some(d)) = &sanitized_desc {
+        super::check_description_renders(&call, Some(d), &event.context_type, event.context_id).await?;
     }
 
     if event.series_uuid.is_some() || param_rrule_nonempty {

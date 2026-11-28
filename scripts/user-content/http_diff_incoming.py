@@ -15,7 +15,7 @@ def req(base, method, path, who, form):
     h = {"Host": "www.example.com", "Accept": "application/json", "X-Canvas-Test-Reset": "1",
          "X-Canvas-Test-Forgery": "0", "X-Canvas-Test-Pseudonym": str(who),
          "Content-Type": "application/x-www-form-urlencoded"}
-    data = urllib.parse.urlencode(form).encode()
+    data = urllib.parse.urlencode(form).encode() if method != "GET" else None
     r = urllib.request.Request(base + path, data=data, headers=h, method=method)
     try:
         with urllib.request.urlopen(r, timeout=60) as resp:
@@ -54,10 +54,26 @@ def main():
                       {"calendar_event[context_code]": f"course_{cid}", "calendar_event[title]": name,
                        "calendar_event[description]": html,
                        "calendar_event[start_at]": "2026-12-01T10:00:00Z"}, "description"))
+    admin = s["users"]["admin"]
+    gid_ = s["group_id"]
+    for name, html in bodies.items():
+        cases.append((f"preview course {name}", "POST", f"/api/v1/courses/{cid}/preview_html", {"html": html}, "html"))
+        cases.append((f"preview group {name}", "POST", f"/api/v1/groups/{gid_}/preview_html", {"html": html}, "html"))
+        cases.append((f"assignment {name}", "POST", f"/api/v1/courses/{cid}/assignments",
+                      {"assignment[name]": name, "assignment[description]": html}, "description"))
+        cases.append((f"notification {name}", "POST", f"/api/v1/accounts/{s['root_id']}/account_notifications",
+                      {"account_notification[subject]": name, "account_notification[message]": html,
+                       "account_notification[start_at]": "2026-11-01T00:00:00Z",
+                       "account_notification[end_at]": "2027-01-01T00:00:00Z"}, "message", admin))
+    cases.append(("quiz question show", "GET", f"/api/v1/courses/{cid}/quizzes/{s['quiz_id']}/questions/{s['qq_id']}", {}, "question_text"))
+    cases.append(("quiz question answers", "GET", f"/api/v1/courses/{cid}/quizzes/{s['quiz_id']}/questions/{s['qq_id']}", {}, "answers"))
+    cases.append(("preview refused", "POST", f"/api/v1/courses/{cid}/preview_html", {"html": "<b>x</b>"}, "html", s["users"]["outsider"]))
     ok = 0
-    for label, method, path, form, field in cases:
-        sa, ba = req(rails, method, path, teacher, form)
-        sb, bb = req(rust, method, path, teacher, form)
+    for case in cases:
+        label, method, path, form, field = case[:5]
+        who = case[5] if len(case) > 5 else teacher
+        sa, ba = req(rails, method, path, who, form)
+        sb, bb = req(rust, method, path, who, form)
         fa = ba.get(field) if isinstance(ba, dict) else ba
         fb = bb.get(field) if isinstance(bb, dict) else bb
         ka = sorted(ba) if isinstance(ba, dict) else None

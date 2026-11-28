@@ -1506,7 +1506,6 @@ async fn entry_destroy_action(e: &Env<'_>, params: Vec<(String, String)>) -> Out
 }
 
 /// `EportfolioEntry#parse_content(params)`: builds Psych YAML for `content`.
-/// Falls back to Rails for `html`/`rich_text` sections so `CanvasSanitize::SANITIZE` runs.
 async fn parse_content(e: &Env<'_>, ep: &EportfolioRow) -> Result<String, Fallback> {
     let cnt: usize = e
         .top_param("section_count")
@@ -1519,7 +1518,21 @@ async fn parse_content(e: &Env<'_>, ep: &EportfolioRow) -> Result<String, Fallba
         let stype = e.nested_param(&prefix, "section_type").unwrap_or_default();
         match stype.as_str() {
             "rich_text" | "html" => {
-                return Err(Fallback("CanvasSanitize HTML sanitization"));
+                // `Sanitize.clean(obj[:content] || "", CanvasSanitize::SANITIZE).strip`
+                let raw = e.nested_param(&prefix, "content").unwrap_or_default();
+                let clean = canvas_a11y::sanitize::clean_canvas(&raw)
+                    .map_err(|_| Fallback("CanvasSanitize HTML sanitization"))?;
+                let content = clean.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\0' || c == '\u{b}');
+                if !content.is_empty() {
+                    use canvas_core::yaml::{RubyValue as R, encode_ruby};
+                    let item = R::Array(vec![R::Hash(vec![
+                        (R::Symbol("section_type".into()), R::Str(stype.clone())),
+                        (R::Symbol("content".into()), R::Str(content.to_string())),
+                    ])]);
+                    let doc = encode_ruby(&item);
+                    let body = doc.strip_prefix("---\n").ok_or(Fallback("eportfolio content yaml"))?;
+                    items.push(body.to_string());
+                }
             }
             "submission" => {
                 if let Some(raw_sid) = e.nested_param(&prefix, "submission_id").filter(|s| !s.is_empty()) {

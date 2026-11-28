@@ -994,6 +994,17 @@ async fn perform_save(
     let now = call.ctx.clock.now_naive();
     let me_id = call.ctx.login.as_ref().map(|l| l.user.id);
     let ucreq = crate::user_content::Req::from(call);
+    // The response renders `api_user_content(body)`; check it before the write.
+    super::json::resolve_page_body(
+        &ucreq,
+        ctx.context_type(),
+        ctx.id(),
+        existing.map_or(0, |pg| pg.id),
+        me_id,
+        false,
+        new_body.as_deref(),
+    )
+    .await?;
     let body_changed = existing.is_none_or(|pg| pg.body.as_deref() != new_body.as_deref());
     let associations = if body_changed {
         Some(

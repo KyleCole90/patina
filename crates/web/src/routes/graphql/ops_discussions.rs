@@ -331,6 +331,34 @@ fn base36(mut n: u64) -> String {
     buf.into_iter().rev().collect()
 }
 
+/// `DiscussionType#message`: `GraphQLHelpers::UserContent.process(object.message,
+/// context: object.context, user: current_user, location: object.asset_string)`.
+async fn topic_message(
+    req: &GqlRequest,
+    id: i64,
+    message: Option<&str>,
+    ctx_type: &str,
+    ctx_id: i64,
+) -> Result<Value, Fallback> {
+    if let Ok(v) = safe_topic_message(message) {
+        return Ok(v);
+    }
+    let Some(msg) = message else {
+        return Ok(Value::Null);
+    };
+    let location = format!("discussion_topic_{id}");
+    let table = if ctx_type == "Group" { "groups" } else { "courses" };
+    let c = crate::user_content::Content {
+        ctx_type,
+        ctx_id,
+        media_ctx: Some((table, ctx_id)),
+        location: Some(&location),
+        viewer: Some(req.user_id),
+        is_public: false,
+    };
+    crate::user_content::rewrite(&req.call, msg, &c).await.map(Value::String)
+}
+
 /// Safe subset of `GraphQLHelpers::UserContent.process` / `api_user_content`:
 /// returns `None`/empty/plain text or simple `<p>plain text</p>` unchanged.
 fn safe_topic_message(msg: Option<&str>) -> Result<Value, Fallback> {
@@ -2457,7 +2485,7 @@ async fn get_discussion_query(
     {
         lock_information_val.clone()
     } else {
-        safe_topic_message(topic.message.as_deref())?
+        topic_message(req, topic.id, topic.message.as_deref(), &topic.context_type, topic.context_id).await?
     };
 
     // Compute `initialPostRequiredForCurrentUser` & `subscriptionHold`
@@ -3862,7 +3890,7 @@ async fn get_discussion_topic_for_edit(req: &GqlRequest, with_typename: bool) ->
                 now,
             ))
         } else {
-            safe_topic_message(topic.message.as_deref())?
+            topic_message(req, topic.id, topic.message.as_deref(), &topic.context_type, topic.context_id).await?
         };
 
     let att_rights = AttachmentAdminRights {

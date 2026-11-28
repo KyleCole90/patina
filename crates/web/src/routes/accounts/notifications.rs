@@ -332,7 +332,8 @@ async fn create_inner(
 
     let subject = an_map.get("subject").and_then(Param::text).unwrap_or("").to_string();
     let raw_message = an_map.get("message").and_then(Param::text).unwrap_or("");
-    let message = sanitize_notification_message(raw_message)?;
+    let message = sanitize_notification_message(&call, raw_message).await?;
+    let associations = plan_notification_associations(&call, &message, None, account_root_id(&account)).await?;
     let icon = an_map
         .get("icon")
         .and_then(Param::text)
@@ -409,6 +410,7 @@ async fn create_inner(
         now,
     )
     .await?;
+    associations.apply(&crate::user_content::Req::from(&call), created.id).await?;
 
     enqueue_notification_jobs(pool, created.id, start_at, send_message, None, now).await?;
 
@@ -500,7 +502,7 @@ async fn update_inner(
         None => existing.subject.clone().unwrap_or_default(),
     };
     let message = match an_map.get("message") {
-        Some(p) => sanitize_notification_message(p.text().unwrap_or(""))?,
+        Some(p) => sanitize_notification_message(&call, p.text().unwrap_or("")).await?,
         None => existing.message.clone().unwrap_or_default(),
     };
     let icon = match an_map.get("icon") {
@@ -589,6 +591,11 @@ async fn update_inner(
         .filter(|r| !requested_rids.contains(r))
         .collect();
 
+    let associations = if existing.message.as_deref() != Some(message.as_str()) {
+        Some(plan_notification_associations(&call, &message, Some(existing.id), account_root_id(&account)).await?)
+    } else {
+        None
+    };
     let updated = edb::update_notification(
         pool,
         &edb::UpdateNotificationArgs {
@@ -610,6 +617,9 @@ async fn update_inner(
         now,
     )
     .await?;
+    if let Some(a) = &associations {
+        a.apply(&crate::user_content::Req::from(&call), existing.id).await?;
+    }
 
     enqueue_notification_jobs(pool, updated.id, start_at, send_message, messages_sent_at, now).await?;
 
@@ -838,29 +848,32 @@ fn redirect_with_flash(
     res
 }
 
-fn sanitize_notification_message(msg: &str) -> Result<String, Fallback> {
+/// `process_incoming_html_content(message)`, then `sanitize_field :message`.
+async fn sanitize_notification_message(call: &Call, msg: &str) -> Result<String, Fallback> {
     if !msg.contains('<') && !msg.contains('&') {
         return Ok(msg.to_string());
     }
-    let lower = msg.to_ascii_lowercase();
-    if lower.contains("/files")
-        || lower.contains("/courses/")
-        || lower.contains("/users/")
-        || lower.contains("/accounts/")
-        || lower.contains("media_attachments_iframe")
-        || lower.contains("instructure_inline_media")
-        || lower.contains("equation_image")
-        || lower.contains("$canvas")
-        || lower.contains("data-api-endpoint")
-        || lower.contains("href=")
-        || lower.contains("src=")
-        || lower.contains("youtube")
-        || lower.contains("youtu.be")
-    {
-        return Err(Fallback("account_notification html link rewrite"));
-    }
-    canvas_a11y::sanitize::clean_canvas(msg)
+    let html = crate::user_content::process_incoming(&crate::user_content::Req::from(call), msg).await?;
+    canvas_a11y::sanitize::clean_canvas(&html)
         .map_err(|_| Fallback("account_notification html sanitization unsupported"))
+}
+
+/// `LinkedAttachmentHandler` for the notification's `message`.
+async fn plan_notification_associations(
+    call: &Call,
+    message: &str,
+    id: Option<i64>,
+    root_account_id: i64,
+) -> Result<crate::user_content::Associations, Fallback> {
+    let owner = crate::user_content::Owner {
+        class: "AccountNotification",
+        id,
+        context: None,
+        root_account_id: Some(root_account_id),
+        concern: None,
+    };
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    crate::user_content::plan_associations(&crate::user_content::Req::from(call), Some(message), &owner, me).await
 }
 
 async fn enqueue_notification_jobs(
@@ -1558,4 +1571,9 @@ fn notification_json(
 
 fn format_iso8601(dt: NaiveDateTime) -> String {
     dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()
+}
+
+/// `AccountNotification#root_account_id` (delegated to the account's column).
+fn account_root_id(account: &AccountRow) -> i64 {
+    account.root_account_id
 }

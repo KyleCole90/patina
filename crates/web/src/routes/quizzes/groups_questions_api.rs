@@ -19,7 +19,7 @@ use super::super::courses::{
     Outcome, accept_language, english, english_context, find_course, require_user, ruby_array,
     unauthorized,
 };
-use super::common::{
+use super::common::{rewrite_question_html, 
     decode_yaml_json, eval_course_perms, eval_quiz_rights, load_course_perm,
     load_observer_context, load_quiz_submission_for_attempt, parse_id,
     quiz_submission_grants_right, quiz_visible_to_user, serialize_question_json,
@@ -972,7 +972,12 @@ async fn questions_show_action(
         None
     };
 
-    let v = serialize_question_json(&question, None, false, include_bank_id, bank_id, plain_html)?;
+    // `plain_html` only skips the file-link check; the HTML is rewritten here instead.
+    let mut v = serialize_question_json(&question, None, false, include_bank_id, bank_id, true)?;
+    if !plain_html {
+        let location = format!("quiz_question_{}", question.id);
+        rewrite_question_html(&call, &mut v, course.id, &location).await?;
+    }
     Ok(call.json(v))
 }
 

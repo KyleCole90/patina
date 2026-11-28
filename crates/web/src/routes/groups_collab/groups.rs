@@ -1385,8 +1385,50 @@ async fn permissions_action(call: Call, raw_id: String, lang: Option<String>) ->
     Ok(call.json(Value::Object(map)))
 }
 
-pub async fn preview_html(State(app): State<AppState>, req: Request) -> Response {
-    proxy_with_reason(app, req, "CanvasSanitize HTML sanitization").await
+pub async fn preview_html(
+    State(app): State<AppState>,
+    Path(group_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| preview_html_action(call, group_id, lang)).await
+}
+
+/// `GroupsController#preview_html`: `authorized_action(@context, @current_user, :read)`.
+async fn preview_html_action(call: Call, raw_id: String, lang: Option<String>) -> Outcome {
+    super::check_not_masquerading(&call)?;
+    crate::routes::courses::english(&call, lang.as_deref()).await?;
+    let Some(me) = viewer_id(&call) else {
+        return Err(Fallback("group preview_html without a user"));
+    };
+    let group = match find_group(&call, &raw_id).await? {
+        Ok(g) => g,
+        Err(res) => return Ok(res),
+    };
+    let scope = GroupScope {
+        users: vec![UserId(me)],
+        groups: vec![group.id],
+        ..Default::default()
+    };
+    let mut perm = Perm::load(&call, &scope).await?;
+    let can_read = perm
+        .ask(|p| {
+            p.facts
+                .group_facts
+                .groups
+                .get(&group.id)
+                .is_some_and(|g| p.grants(g, Some(UserId(me)), "read"))
+        })
+        .await?;
+    if !can_read {
+        return Ok(unauthorized(&call));
+    }
+    let html = call.params.get("html").unwrap_or("");
+    if html.is_empty() {
+        return Ok(call.json(json!({ "html": "" })));
+    }
+    let out = crate::user_content::preview_html(&call, "Group", group.id, html).await?;
+    Ok(call.json(json!({ "html": out })))
 }
 
 pub async fn invite(State(app): State<AppState>, req: Request) -> Response {

@@ -1373,6 +1373,29 @@ pub(crate) async fn sanitize_incoming_html(call: &Call, raw: &str) -> Result<Str
     canvas_a11y::sanitize::clean_canvas(&html).map_err(|_| Fallback("CanvasSanitize HTML sanitization"))
 }
 
+/// The response's `api_user_content(description)`, run before an event write
+/// so a fallback can't follow it.
+pub(crate) async fn check_description_renders(
+    call: &Call,
+    description: Option<&str>,
+    ctx_type: &str,
+    ctx_id: i64,
+) -> Result<(), Fallback> {
+    let Some(d) = description.filter(|d| !d.trim().is_empty()) else {
+        return Ok(());
+    };
+    let media_ctx = match ctx_type {
+        "Course" => Some(("courses", ctx_id)),
+        "User" => Some(("users", ctx_id)),
+        "Account" => Some(("accounts", ctx_id)),
+        _ => None,
+    };
+    let viewer = call.ctx.login.as_ref().map(|l| l.user.id);
+    rewrite_api_user_content(call, d, ctx_type, ctx_id, media_ctx, Some("calendar_event_0"), viewer, false)
+        .await
+        .map(|_| ())
+}
+
 /// `LinkedAttachmentHandler` for a calendar event's `description`.
 pub(crate) async fn plan_event_associations(
     call: &Call,
