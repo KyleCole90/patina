@@ -32,6 +32,7 @@ use canvas_db::graphql_grading as ggdb;
 use canvas_db::graphql_inbox_outcomes as gio;
 use canvas_db::graphql_rows as gdb;
 use canvas_db::graphql_wave6 as gw6;
+use canvas_db::graphql_w12_writes as gw12;
 use canvas_db::inbox_store::{self, ConversationRow, ConversationScope, FilterMode, UserBrief};
 use canvas_flags::Target;
 use canvas_policy::Policy;
@@ -3835,7 +3836,7 @@ async fn handle_create_student_submission_comment(
         return Err(Fallback("graphql: CreateStudentSubmissionComment needs html/validation"));
     }
 
-    // Narrower fallbacks for attachments, media, and peer-review assessment requests
+    // Narrower fallbacks for attachments and media
     if let Some(Value::Array(arr)) = req.variables.get("fileIds") {
         if !arr.is_empty() {
             return Err(Fallback("graphql: CreateStudentSubmissionComment with attachments"));
@@ -3844,9 +3845,13 @@ async fn handle_create_student_submission_comment(
     if var_id(&req.variables, "mediaObjectId").is_some_and(|s| !s.is_empty()) {
         return Err(Fallback("graphql: CreateStudentSubmissionComment with media"));
     }
-    if var_id(&req.variables, "reviewerSubmissionId").is_some_and(|s| !s.is_empty()) {
-        return Err(Fallback("graphql: CreateStudentSubmissionComment peer review"));
-    }
+    let reviewer_sub_id = match var_id(&req.variables, "reviewerSubmissionId").filter(|s| !s.is_empty()) {
+        Some(raw_rev) => Some(
+            parse_relay_or_legacy_id(&raw_rev, "Submission")
+                .map_err(|_| Fallback("graphql: CreateStudentSubmissionComment invalid reviewerSubmissionId"))?,
+        ),
+        None => None,
+    };
 
     let attempt = var_i64(&req.variables, "submissionAttempt").map(|a| a as i32);
 
@@ -3885,7 +3890,7 @@ async fn handle_create_student_submission_comment(
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
 
-    let (can_comment, can_manage_grades) = flags
+    let (can_comment, can_manage_grades, can_read_as_admin) = flags
         .settle(&env, |f| {
             let p = Policy::new(&facts, f, now);
             let u = Some(UserId(req.user_id));
@@ -3898,7 +3903,11 @@ async fn handle_create_student_submission_comment(
                 .courses
                 .get(&CourseId(sub.course_id))
                 .is_some_and(|c| p.grants(c, u, "manage_grades"));
-            (cc, mg)
+            let ra = facts
+                .courses
+                .get(&CourseId(sub.course_id))
+                .is_some_and(|c| p.grants(c, u, "read_as_admin"));
+            (cc, mg, ra)
         })
         .await
         .map_err(|_| Fallback("graphql: policy eval error"))?;
@@ -3907,12 +3916,63 @@ async fn handle_create_student_submission_comment(
         return graphql_exec_error(req, "createSubmissionComment", "Insufficient permissions");
     }
 
+    let mut pr_submission: Option<(i64, gw12::PeerReviewServiceFacts)> = None;
+    let peer_ar = if let Some(rev_id) = reviewer_sub_id {
+        if !gw6::submission_exists(pool, rev_id)
+            .await
+            .map_err(|_| Fallback("graphql: db error"))?
+        {
+            return graphql_exec_error(req, "createSubmissionComment", "not found");
+        }
+        let Some(ar) = gw6::find_peer_review_assessment_request(pool, rev_id, sub.submission_id)
+            .await
+            .map_err(|_| Fallback("graphql: db error"))?
+        else {
+            return graphql_exec_error(req, "createSubmissionComment", "not found");
+        };
+        if ar.workflow_state == "assigned" && !ar.has_active_rubric_association {
+            if let Some(pr_sub_id) = ar.peer_review_sub_assignment_id {
+                let pr_subs = ggdb::assignment_user_submissions_brief(pool, pr_sub_id, req.user_id)
+                    .await
+                    .map_err(|_| Fallback("graphql: db error"))?;
+                let already_submitted = pr_subs.iter().any(|s| s.submitted_at.is_some());
+                if !already_submitted {
+                    // `PeerReview::SubmissionCreatorService` runs after the comment.
+                    let facts = gw12::peer_review_service_facts(
+                        pool,
+                        sub.assignment_id,
+                        pr_sub_id,
+                        ar.assessor_id.unwrap_or(req.user_id),
+                    )
+                    .await
+                    .map_err(|_| Fallback("graphql: db error"))?
+                    .ok_or(Fallback("graphql: CreateStudentSubmissionComment peer review sub assignment"))?;
+                    if facts.parent_has_rubric {
+                        return Err(Fallback("graphql: CreateStudentSubmissionComment peer review rubric"));
+                    }
+                    let meta = canvas_db::submissions_grading::load_assignment_submit_meta(pool, pr_sub_id)
+                        .await
+                        .map_err(|_| Fallback("graphql: db error"))?
+                        .ok_or(Fallback("graphql: CreateStudentSubmissionComment peer review sub assignment"))?;
+                    if meta.turnitin_enabled || meta.has_tool_lookup || meta.has_asset_processors {
+                        return Err(Fallback("graphql: CreateStudentSubmissionComment peer review plagiarism"));
+                    }
+                    pr_submission = Some((pr_sub_id, facts));
+                }
+            }
+        }
+        Some(ar)
+    } else {
+        None
+    };
+
     if attempt.is_some_and(|a| a > sub.attempt.unwrap_or(0).max(1)) {
         return Err(Fallback("graphql: CreateStudentSubmissionComment attempt validation"));
     }
 
-    // Teacher/grader commenting on an unposted submission can trigger auto-posting or hidden comments
-    if (can_manage_grades || req.user_id != sub.user_id) && sub.posted_at.is_none() {
+    // Teacher/grader/admin commenting on an unposted submission can trigger auto-posting or hidden comments.
+    // Peer reviewers (`!can_manage_grades && !can_read_as_admin`) neither hide comments nor auto-post.
+    if (can_manage_grades || can_read_as_admin) && sub.posted_at.is_none() {
         return Err(Fallback("graphql: CreateStudentSubmissionComment grader unposted"));
     }
 
@@ -3938,6 +3998,14 @@ async fn handle_create_student_submission_comment(
         None
     };
 
+    if let Some(ref ar) = peer_ar {
+        if ar.workflow_state == "assigned" && !ar.has_active_rubric_association {
+            gw6::complete_assessment_request(pool, ar.id, ar.assessor_id, now)
+                .await
+                .map_err(|_| Fallback("graphql: db error"))?;
+        }
+    }
+
     let (cid, updated_at) = gw6::insert_student_submission_comment(
         pool,
         sub.submission_id,
@@ -3949,10 +4017,16 @@ async fn handle_create_student_submission_comment(
         attempt,
         false,
         sub.anonymous_peer_reviews,
+        peer_ar.as_ref().map(|ar| ar.id),
         now,
     )
     .await
     .map_err(|_| Fallback("graphql: db error"))?;
+
+    if let (Some((pr_sub_id, facts)), Some(ar)) = (&pr_submission, &peer_ar) {
+        submit_peer_review(req, sub.assignment_id, sub.course_id, *pr_sub_id, facts, ar.assessor_id.unwrap_or(req.user_id), now)
+            .await?;
+    }
 
     // `SubmissionComment#update_participation`: mark unread for submission owner when someone else comments.
     if req.user_id != sub.user_id {
@@ -4314,4 +4388,59 @@ fn json_to_yaml(v: &Value) -> Result<YVal, Fallback> {
             Ok(YVal::Hash(pairs))
         }
     }
+}
+
+/// `PeerReview::SubmissionCreatorService#call`: once the assessor has
+/// completed the required reviews, submit the peer review sub assignment at
+/// the latest of the first comment times of those reviews.
+async fn submit_peer_review(
+    req: &GqlRequest,
+    parent_id: i64,
+    course_id: i64,
+    pr_sub_id: i64,
+    facts: &gw12::PeerReviewServiceFacts,
+    assessor_id: i64,
+    now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+    use canvas_db::submissions_grading as sg;
+    if !(facts.parent_active && facts.parent_peer_reviews && facts.pr_active && facts.assessor_active && facts.pr_unsubmitted) {
+        return Ok(());
+    }
+    let pool = req.call.ctx.app.db.default_pool();
+    let (count, times) = gw12::completed_review_comment_times(pool, parent_id, assessor_id)
+        .await
+        .map_err(|_| Fallback("graphql: db error"))?;
+    let required = i64::from(facts.peer_review_count);
+    if count < required {
+        return Ok(());
+    }
+    let submitted_at = times.iter().take(required.max(0) as usize).max().copied();
+    let (_, post_manually) = gw12::assignment_due_and_post_manually(pool, pr_sub_id)
+        .await
+        .map_err(|_| Fallback("graphql: db error"))?
+        .ok_or(Fallback("graphql: CreateStudentSubmissionComment peer review sub assignment"))?;
+    let ek = crate::routes::submissions::sub_encryption_key(&req.call)?.to_string();
+    let opts = sg::SubmitHomeworkOpts {
+        submission_type: Some("peer_review"),
+        body: None,
+        url: None,
+        attachment_ids: vec![],
+        media_comment_id: None,
+        media_comment_type: None,
+        submitted_at,
+        comment: None,
+        group_comment: false,
+        eula_agreement_timestamp: None,
+        resource_link_lookup_uuid: None,
+        annotatable_attachment_id: None,
+        effective_due_date: facts.pr_due_at,
+        post_manually,
+        discussion_checkpoints_enabled: false,
+        encryption_key: &ek,
+        request_id: "MISSING",
+    };
+    let res = sg::submit_homework(pool, pr_sub_id, assessor_id, &opts, now)
+        .await
+        .map_err(|_| Fallback("graphql: CreateStudentSubmissionComment peer review submit_homework"))?;
+    crate::routes::submissions::enqueue_submission_save_jobs(pool, course_id, &res.all_sub_ids, now).await
 }

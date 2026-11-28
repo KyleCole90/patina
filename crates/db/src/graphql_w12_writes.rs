@@ -426,3 +426,70 @@ pub async fn user_entry_stats(pool: &PgPool, topic_id: i64, user_id: i64) -> Res
     .fetch_one(pool)
     .await
 }
+
+// ---- CreateStudentSubmissionComment peer review submission ----
+
+#[derive(Clone, Debug, FromRow)]
+pub struct PeerReviewServiceFacts {
+    pub parent_active: bool,
+    pub parent_peer_reviews: bool,
+    pub parent_has_rubric: bool,
+    pub pr_active: bool,
+    pub peer_review_count: i32,
+    pub pr_due_at: Option<NaiveDateTime>,
+    pub assessor_active: bool,
+    pub pr_unsubmitted: bool,
+}
+
+/// The facts `PeerReview::SubmissionCreatorService#call` reads.
+pub async fn peer_review_service_facts(
+    pool: &PgPool,
+    parent_id: i64,
+    pr_sub_id: i64,
+    assessor_id: i64,
+) -> Result<Option<PeerReviewServiceFacts>, Error> {
+    sqlx::query_as(
+        "SELECT p.workflow_state <> 'deleted' AS parent_active, p.peer_reviews AS parent_peer_reviews, \
+           EXISTS(SELECT 1 FROM rubric_associations ra WHERE ra.association_type = 'Assignment' \
+             AND ra.association_id = p.id AND ra.purpose = 'grading' AND ra.workflow_state = 'active') AS parent_has_rubric, \
+           pr.workflow_state <> 'deleted' AS pr_active, COALESCE(pr.peer_review_count, 0) AS peer_review_count, \
+           pr.due_at AS pr_due_at, \
+           (SELECT u.workflow_state <> 'deleted' FROM users u WHERE u.id = $3) AS assessor_active, \
+           NOT EXISTS(SELECT 1 FROM submissions s WHERE s.assignment_id = pr.id AND s.user_id = $3 \
+             AND s.workflow_state <> 'deleted' AND s.workflow_state <> 'unsubmitted') AS pr_unsubmitted \
+         FROM assignments p JOIN assignments pr ON pr.id = $2 WHERE p.id = $1",
+    )
+    .bind(parent_id)
+    .bind(pr_sub_id)
+    .bind(assessor_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Per completed assessment request of the assessor on the parent assignment,
+/// its earliest published comment time, ascending (`peer_reviews_submitted_at`).
+pub async fn completed_review_comment_times(
+    pool: &PgPool,
+    parent_id: i64,
+    assessor_id: i64,
+) -> Result<(i64, Vec<NaiveDateTime>), Error> {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM assessment_requests ar JOIN submissions s ON s.id = ar.asset_id \
+         WHERE ar.workflow_state = 'completed' AND ar.assessor_id = $1 AND s.assignment_id = $2",
+    )
+    .bind(assessor_id)
+    .bind(parent_id)
+    .fetch_one(pool)
+    .await?;
+    let times: Vec<NaiveDateTime> = sqlx::query_scalar(
+        "SELECT MIN(sc.created_at) FROM assessment_requests ar JOIN submissions s ON s.id = ar.asset_id \
+         JOIN submission_comments sc ON sc.assessment_request_id = ar.id AND NOT COALESCE(sc.draft, FALSE) \
+         WHERE ar.workflow_state = 'completed' AND ar.assessor_id = $1 AND s.assignment_id = $2 \
+         GROUP BY ar.id ORDER BY MIN(sc.created_at) ASC",
+    )
+    .bind(assessor_id)
+    .bind(parent_id)
+    .fetch_all(pool)
+    .await?;
+    Ok((count, times))
+}

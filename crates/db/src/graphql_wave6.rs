@@ -1127,6 +1127,101 @@ pub async fn find_comment_author_brief(
     .await
 }
 
+#[derive(Clone, Debug, FromRow)]
+pub struct PeerReviewAssessmentRequestRow {
+    pub id: i64,
+    pub assessor_id: Option<i64>,
+    pub workflow_state: String,
+    pub peer_review_sub_assignment_id: Option<i64>,
+    pub has_active_rubric_association: bool,
+}
+
+pub async fn submission_exists(pool: &PgPool, submission_id: i64) -> Result<bool, sqlx::Error> {
+    let found: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 FROM public.submissions WHERE id = $1 LIMIT 1",
+    )
+    .bind(submission_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(found.is_some())
+}
+
+pub async fn find_peer_review_assessment_request(
+    pool: &PgPool,
+    reviewer_submission_id: i64,
+    submission_id: i64,
+) -> Result<Option<PeerReviewAssessmentRequestRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT ar.id,
+                ar.assessor_id,
+                ar.workflow_state,
+                ar.peer_review_sub_assignment_id,
+                COALESCE(ra.workflow_state = 'active', FALSE) AS has_active_rubric_association
+         FROM public.assessment_requests ar
+         LEFT JOIN public.rubric_associations ra ON ra.id = ar.rubric_association_id
+         WHERE ar.assessor_asset_type = 'Submission'
+           AND ar.assessor_asset_id = $1
+           AND ar.asset_type = 'Submission'
+           AND ar.asset_id = $2
+         ORDER BY ar.id ASC
+         LIMIT 1",
+    )
+    .bind(reviewer_submission_id)
+    .bind(submission_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn complete_assessment_request(
+    pool: &PgPool,
+    ar_id: i64,
+    assessor_id: Option<i64>,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let updated = sqlx::query(
+        "UPDATE public.assessment_requests
+         SET workflow_state = 'completed', updated_at = $2
+         WHERE id = $1 AND workflow_state = 'assigned'",
+    )
+    .bind(ar_id)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+
+    if updated > 0 {
+        if let Some(uid) = assessor_id {
+            sqlx::query(
+                "DELETE FROM public.ignores
+                 WHERE asset_type = 'AssessmentRequest'
+                   AND asset_id = $1
+                   AND user_id = $2",
+            )
+            .bind(ar_id)
+            .bind(uid)
+            .execute(&mut *tx)
+            .await?;
+
+            sqlx::query(
+                "UPDATE public.planner_overrides
+                 SET marked_complete = TRUE, updated_at = $3
+                 WHERE plannable_type = 'AssessmentRequest'
+                   AND plannable_id = $1
+                   AND user_id = $2",
+            )
+            .bind(ar_id)
+            .bind(uid)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+
+    tx.commit().await?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn insert_student_submission_comment(
     pool: &PgPool,
@@ -1139,6 +1234,7 @@ pub async fn insert_student_submission_comment(
     attempt: Option<i32>,
     hidden: bool,
     anonymous: bool,
+    assessment_request_id: Option<i64>,
     now: NaiveDateTime,
 ) -> Result<(i64, NaiveDateTime), sqlx::Error> {
     let mut tx = pool.begin().await?;
@@ -1146,10 +1242,10 @@ pub async fn insert_student_submission_comment(
         "INSERT INTO public.submission_comments
             (submission_id, context_id, context_type, root_account_id,
              author_id, author_name, comment, attempt, hidden, draft,
-             anonymous, attachment_ids, cached_attachments, workflow_state,
+             anonymous, assessment_request_id, attachment_ids, cached_attachments, workflow_state,
              created_at, updated_at)
          VALUES ($1, $2, 'Course', $3, $4, $5, $6, $7, $8, FALSE,
-                 $9, '', E'--- []\n', 'active', $10, $10)
+                 $9, $10, '', E'--- []\n', 'active', $11, $11)
          RETURNING id, updated_at",
     )
     .bind(submission_id)
@@ -1161,6 +1257,7 @@ pub async fn insert_student_submission_comment(
     .bind(attempt)
     .bind(hidden)
     .bind(anonymous)
+    .bind(assessment_request_id)
     .bind(now)
     .fetch_one(&mut *tx)
     .await?;
