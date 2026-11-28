@@ -1009,3 +1009,47 @@ fn bookmarked_link(base: &str, params: &api::Params, current: &str, next: Option
     }
     parts.join(",")
 }
+
+/// `Api::V1::Conferences#api_conference_json` for conferences that calendar
+/// events point at (`has_calendar_event` is 1), keyed by id. A conference
+/// whose plugin is disabled is left out; one whose JSON would ask its plugin's
+/// service (BigBlueButton recordings) or LTI placement settings goes to Rails.
+pub(crate) async fn calendar_event_conferences_json(
+    call: &Call,
+    ids: &[i64],
+) -> Result<HashMap<i64, Value>, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let rows = canvas_db::calendar_rows::web_conferences_by_ids(pool, ids).await?;
+    if rows.iter().any(|c| {
+        c.conference_type.as_deref() == Some("BigBlueButton")
+            && c.conference_key.is_some()
+            && super::collab_conf_html::yaml_get_bool_pub(c.settings.as_deref(), "record")
+    }) {
+        return Err(Fallback("BigBlueButton preload_recordings"));
+    }
+    let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.ok_or(Fallback("no site admin"))?.id;
+    if feature_enabled(call, ContextRef::Account(site_admin), "conference_selection_lti_placement").await? {
+        return Err(Fallback("conference_selection_lti_placement enabled"));
+    }
+    let mut enabled = Vec::new();
+    for c in rows {
+        // web_conference_plugin_enabled?: `PluginSetting.find_by_name(type.underscore)&.disabled` is falsy
+        let plugin = match c.conference_type.as_deref() {
+            Some("BigBlueButton") => "big_blue_button",
+            Some("Wimba") => "wimba",
+            _ => return Err(Fallback("calendar event conference type")),
+        };
+        if canvas_db::calendar_rows::plugin_setting_disabled(pool, plugin).await? != Some(true) {
+            enabled.push(c);
+        }
+    }
+    let rendered = render_conferences_json(call, &enabled, false).await?;
+    Ok(enabled
+        .iter()
+        .zip(rendered)
+        .map(|(c, mut v)| {
+            v["has_calendar_event"] = json!(1);
+            (c.id, v)
+        })
+        .collect())
+}

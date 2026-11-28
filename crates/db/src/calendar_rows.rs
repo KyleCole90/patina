@@ -2255,3 +2255,28 @@ pub async fn timetable_sections(
     .fetch_all(pool)
     .await
 }
+
+/// The web conferences calendar events point at.
+pub async fn web_conferences_by_ids(
+    pool: &PgPool,
+    ids: &[i64],
+) -> Result<Vec<crate::groups_collab_store::WebConferenceRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT wc.id, wc.title, wc.conference_type, wc.conference_key, wc.context_id, wc.context_type,
+                wc.user_id, wc.started_at, wc.description, wc.duration, wc.created_at, wc.updated_at,
+                wc.ended_at, wc.start_at, wc.end_at, wc.type AS kind, wc.settings, wc.root_account_id
+         FROM public.web_conferences wc WHERE wc.id = ANY($1) ORDER BY wc.id",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// `PluginSetting.find_by_name(name)&.disabled`.
+pub async fn plugin_setting_disabled(pool: &PgPool, name: &str) -> Result<Option<bool>, sqlx::Error> {
+    sqlx::query_scalar("SELECT disabled FROM public.plugin_settings WHERE name = $1 ORDER BY id LIMIT 1")
+        .bind(name)
+        .fetch_optional(pool)
+        .await
+        .map(Option::flatten)
+}

@@ -1062,6 +1062,30 @@ pub(crate) async fn render_unauthorized_page(
     active_tab: Option<&'static str>,
     instui_topnav: bool,
 ) -> Result<Response, Fallback> {
+    unauthorized_page_inner(req, shell, headers, wrap, public_name, active_tab, instui_topnav, true).await
+}
+
+/// [`render_unauthorized_page`] with no `@context` (the dashboard): no
+/// message paragraph, and nothing set `@js_env`.
+pub(crate) async fn render_unauthorized_no_context(
+    req: &Req,
+    shell: &Shell,
+    headers: &axum::http::HeaderMap,
+) -> Result<Response, Fallback> {
+    unauthorized_page_inner(req, shell, headers, Box::new(|p| p), None, None, false, false).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn unauthorized_page_inner(
+    req: &Req,
+    shell: &Shell,
+    headers: &axum::http::HeaderMap,
+    wrap: Box<dyn FnOnce(Page) -> Page + Send + '_>,
+    public_name: Option<&str>,
+    active_tab: Option<&'static str>,
+    instui_topnav: bool,
+    with_context: bool,
+) -> Result<Response, Fallback> {
     use crate::routes::auth::session_cookie::SessionHash;
     use axum::http::{StatusCode, header};
     // `fix_ms_office_redirects` and `send_broken_content!` aren't modeled
@@ -1086,8 +1110,13 @@ pub(crate) async fn render_unauthorized_page(
     let pub_line = public_name.map_or(String::new(), |n| {
         format!("          This page is part of the content for the course, <strong>{}</strong>.\n", esc(n))
     });
+    let message = if with_context {
+        format!("\n      <p>\n{pub_line}        You don&#39;t have access to view this resource.\n      </p>")
+    } else {
+        String::new()
+    };
     let content = format!(
-        "<div id=\"unauthorized_message\" class=\"ic-Error-page\">\n      <img class=\"ic-Error-img\" role=\"presentation\" alt=\"\" aria-hidden=\"true\" src=\"/images/401_permissions.svg\">\n{heading}\n      <p>\n{pub_line}        You don&#39;t have access to view this resource.\n      </p>\n</div>"
+        "<div id=\"unauthorized_message\" class=\"ic-Error-page\">\n      <img class=\"ic-Error-img\" role=\"presentation\" alt=\"\" aria-hidden=\"true\" src=\"/images/401_permissions.svg\">\n{heading}{message}\n</div>"
     );
 
     // `store_location`; rendering sweeps the incoming flash
@@ -1109,6 +1138,7 @@ pub(crate) async fn render_unauthorized_page(
         context_in_env: true,
         instui_topnav,
         content,
+        js_env_from_view: !with_context,
         ..Page::default()
     });
     page.tabs = None;
