@@ -8,6 +8,7 @@ mod extra_actions;
 mod home_html;
 mod html;
 mod misc;
+mod roster_user;
 mod settings;
 mod settings_html;
 pub(crate) use settings::new_quizzes_selection_update;

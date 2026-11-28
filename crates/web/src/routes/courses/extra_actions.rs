@@ -44,7 +44,6 @@ use crate::routes::courses::{
 
 const STATS_RIGHTS: &[&str] = &["read_reports"];
 const COPY_RIGHTS: &[&str] = &["read", "read_as_admin"];
-const ROSTER_USER_RIGHTS: &[&str] = &["read_roster", "read_as_admin"];
 
 // ============================================================================
 // Route handlers
@@ -90,7 +89,8 @@ pub async fn roster_user(
     Path((course_id, id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |r| roster_user_page(r, course_id, id)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |r| roster_user_page(r, course_id, id, headers)).await
 }
 
 pub async fn unenroll_user(
@@ -1126,22 +1126,35 @@ async fn course_copy_post_action(
 // GET /courses/:course_id/users/:id (`context#roster_user`)
 // ============================================================================
 
-async fn roster_user_page(req: Req, raw_course: String, raw_id: String) -> Result<Response, Fallback> {
+async fn roster_user_page(
+    req: Req,
+    raw_course: String,
+    raw_id: String,
+    headers: HeaderMap,
+) -> Result<Response, Fallback> {
     if raw_course.contains('.') || raw_id.contains('.') {
         return Err(Fallback("roster_user format suffix"));
     }
     let cid: i64 = raw_course
         .parse()
         .map_err(|_| Fallback("non-numeric course_id"))?;
-    let _uid: i64 = raw_id
+    let uid: i64 = raw_id
         .parse()
         .map_err(|_| Fallback("non-numeric user_id"))?;
     let shell = Shell::load(&req).await?;
-    let ctx = CourseShell::load(&req, &shell, cid, ROSTER_USER_RIGHTS).await?;
+    let ctx = CourseShell::load(&req, &shell, cid, super::roster_user::RIGHTS).await?;
     if !ctx.can("read_roster") {
-        return Err(Fallback("roster_user not authorized"));
+        // `authorized_action(@context, @current_user, :read_roster)`
+        return crate::routes::discussions::pages::render_course_unauthorized(
+            &req,
+            &shell,
+            ctx,
+            &headers,
+            crate::routes::discussions::pages::CourseUnauthOpts::default(),
+        )
+        .await;
     }
-    Err(Fallback("context#roster_user HTML view"))
+    super::roster_user::page(req, shell, ctx, uid, &headers).await
 }
 
 // ============================================================================

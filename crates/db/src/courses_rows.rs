@@ -4523,3 +4523,233 @@ pub async fn touch_course_enrollments_and_users(pool: &PgPool, course_id: i64, n
     .await
     .map(drop)
 }
+
+// ---------------------------------------------------------------------------
+// `context#roster_user`
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, FromRow)]
+pub struct RosterUserEnrollment {
+    pub id: i64,
+    #[sqlx(rename = "type")]
+    pub kind: String,
+    pub workflow_state: String,
+    pub course_section_id: i64,
+    pub section_name: Option<String>,
+    pub role_name: String,
+    pub role_workflow_state: String,
+    pub role_base_type: String,
+    pub created_at: NaiveDateTime,
+    pub completed_at: Option<NaiveDateTime>,
+    pub associated_user_id: Option<i64>,
+    pub limit_privileges_to_course_section: bool,
+    pub last_attended_at: Option<NaiveDateTime>,
+    pub sis_batch_id: Option<i64>,
+    pub temporary_enrollment_source_user_id: Option<i64>,
+    pub associated_short_name: Option<String>,
+    pub associated_pronouns: Option<String>,
+}
+
+/// `course.enrollments_visible_to(viewer, include_concluded:)` for one user
+/// at `:full` (or `:limited`) visibility; `active_or_pending` narrows to
+/// `active_or_pending` like the non-admin branch.
+pub async fn roster_user_enrollments(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+    include_concluded: bool,
+    active_or_pending: bool,
+    limited: bool,
+) -> Result<Vec<RosterUserEnrollment>, sqlx::Error> {
+    let mut states = vec!["deleted"];
+    if !include_concluded || active_or_pending {
+        states.extend(["rejected", "completed", "inactive"]);
+    }
+    sqlx::query_as(
+        "SELECT e.id, e.type, e.workflow_state, e.course_section_id, cs.name AS section_name,
+                r.name AS role_name, r.workflow_state AS role_workflow_state, r.base_role_type AS role_base_type,
+                e.created_at, e.completed_at, e.associated_user_id,
+                COALESCE(e.limit_privileges_to_course_section, FALSE) AS limit_privileges_to_course_section,
+                e.last_attended_at, e.sis_batch_id, e.temporary_enrollment_source_user_id,
+                COALESCE(au.short_name, au.name) AS associated_short_name, au.pronouns AS associated_pronouns
+         FROM public.enrollments e
+         JOIN public.roles r ON r.id = e.role_id
+         LEFT JOIN public.course_sections cs ON cs.id = e.course_section_id
+         LEFT JOIN public.users au ON au.id = e.associated_user_id
+         WHERE e.course_id = $1 AND e.user_id = $2 AND e.workflow_state <> ALL($3)
+           AND (NOT $4 OR e.type IN ('StudentEnrollment', 'TeacherEnrollment', 'TaEnrollment', 'StudentViewEnrollment'))
+         ORDER BY e.id",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .bind(&states)
+    .bind(limited)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct RosterUserRow {
+    pub id: i64,
+    pub name: Option<String>,
+    pub short_name: Option<String>,
+    pub sortable_name: Option<String>,
+    pub pronouns: Option<String>,
+    pub time_zone: Option<String>,
+    pub avatar_image_url: Option<String>,
+    pub avatar_state: Option<String>,
+    pub preferences: Option<String>,
+}
+
+pub async fn roster_user_row(pool: &PgPool, user_id: i64) -> Result<Option<RosterUserRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, name, short_name, sortable_name, pronouns, time_zone, avatar_image_url, avatar_state, preferences
+         FROM public.users WHERE id = $1",
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Facts the roster_user page reads about the viewer and target, one query.
+#[derive(Clone, Debug, FromRow)]
+pub struct RosterUserFacts {
+    /// viewer has an AccountUser anywhere (admin pages stay in Rails)
+    pub viewer_is_account_user: bool,
+    /// viewer enrollments in the course that `section_visibilities_for` keeps
+    pub viewer_enrollment_count: i64,
+    pub viewer_section_limited_count: i64,
+    pub viewer_temporary: bool,
+    pub viewer_observes_target: bool,
+    pub viewer_is_instructor: bool,
+    pub target_is_instructor: bool,
+    pub target_has_been_student: bool,
+    pub target_has_student_enrollment: bool,
+    pub target_has_entries: bool,
+    pub any_user_services: bool,
+    pub course_has_outcomes: bool,
+    pub active_section_count: i64,
+    pub viewer_active_enrollment_count: i64,
+    pub viewer_active_student_count: i64,
+    pub course_settings: Option<String>,
+    /// `@domain_root_account.self_registration?`
+    pub root_self_registration: bool,
+}
+
+pub async fn roster_user_facts(
+    pool: &PgPool,
+    course_id: i64,
+    viewer: i64,
+    target: i64,
+    root_account_id: i64,
+) -> Result<RosterUserFacts, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT
+           EXISTS (SELECT 1 FROM public.account_users WHERE user_id = $2 AND workflow_state <> 'deleted') AS viewer_is_account_user,
+           (SELECT COUNT(*) FROM public.enrollments WHERE course_id = $1 AND user_id = $2
+              AND workflow_state NOT IN ('deleted', 'rejected', 'inactive')) AS viewer_enrollment_count,
+           (SELECT COUNT(*) FROM public.enrollments WHERE course_id = $1 AND user_id = $2
+              AND workflow_state NOT IN ('deleted', 'rejected', 'inactive')
+              AND limit_privileges_to_course_section) AS viewer_section_limited_count,
+           EXISTS (SELECT 1 FROM public.enrollments WHERE course_id = $1 AND user_id = $2
+              AND temporary_enrollment_source_user_id IS NOT NULL) AS viewer_temporary,
+           EXISTS (SELECT 1 FROM public.enrollments WHERE course_id = $1 AND user_id = $2 AND type = 'ObserverEnrollment'
+              AND associated_user_id = $3 AND workflow_state <> 'deleted') AS viewer_observes_target,
+           EXISTS (SELECT 1 FROM public.enrollments e JOIN public.enrollment_states es ON es.enrollment_id = e.id
+              WHERE e.course_id = $1 AND e.user_id = $2 AND e.workflow_state <> 'deleted'
+                AND es.state = 'active' AND e.type IN ('TeacherEnrollment', 'TaEnrollment')) AS viewer_is_instructor,
+           EXISTS (SELECT 1 FROM public.enrollments e JOIN public.enrollment_states es ON es.enrollment_id = e.id
+              WHERE e.course_id = $1 AND e.user_id = $3 AND e.workflow_state <> 'deleted'
+                AND es.state = 'active' AND e.type IN ('TeacherEnrollment', 'TaEnrollment')) AS target_is_instructor,
+           EXISTS (SELECT 1 FROM public.enrollments WHERE course_id = $1 AND user_id = $3 AND workflow_state <> 'deleted'
+              AND type IN ('StudentEnrollment', 'StudentViewEnrollment')) AS target_has_been_student,
+           EXISTS (SELECT 1 FROM public.enrollments WHERE user_id = $3 AND workflow_state <> 'deleted'
+              AND type IN ('StudentEnrollment', 'StudentViewEnrollment')) AS target_has_student_enrollment,
+           EXISTS (SELECT 1 FROM public.discussion_entries de JOIN public.discussion_topics dt ON dt.id = de.discussion_topic_id
+              WHERE dt.context_type = 'Course' AND dt.context_id = $1 AND de.user_id = $3) AS target_has_entries,
+           EXISTS (SELECT 1 FROM public.user_services WHERE user_id IN ($2, $3)) AS any_user_services,
+           EXISTS (SELECT 1 FROM public.content_tags WHERE context_type = 'Course' AND context_id = $1
+              AND tag_type = 'learning_outcome_association' AND workflow_state <> 'deleted') AS course_has_outcomes,
+           (SELECT COUNT(*) FROM public.course_sections WHERE course_id = $1 AND workflow_state <> 'deleted') AS active_section_count,
+           (SELECT COUNT(*) FROM public.enrollments
+              WHERE course_id = $1 AND user_id = $2 AND workflow_state = 'active') AS viewer_active_enrollment_count,
+           (SELECT COUNT(*) FROM public.enrollments
+              WHERE course_id = $1 AND user_id = $2 AND workflow_state = 'active'
+                AND type IN ('StudentEnrollment', 'StudentViewEnrollment')) AS viewer_active_student_count,
+           (SELECT settings FROM public.courses WHERE id = $1) AS course_settings,
+           COALESCE((SELECT jit_provisioning FROM public.authentication_providers
+              WHERE account_id = $4 AND auth_type = 'canvas' AND workflow_state = 'active'
+              ORDER BY id LIMIT 1), FALSE) AS root_self_registration",
+    )
+    .bind(course_id)
+    .bind(viewer)
+    .bind(target)
+    .bind(root_account_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn enrollment_user_id(pool: &PgPool, enrollment_id: i64) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar("SELECT user_id FROM public.enrollments WHERE id = $1")
+        .bind(enrollment_id)
+        .fetch_optional(pool)
+        .await
+}
+
+/// A user's active pseudonyms with the columns `Pseudonym#to_json` keeps
+/// for `users/_logins` (`except:` the secret columns; `sis_ssha` is ignored).
+#[derive(Clone, Debug, FromRow)]
+pub struct LoginPseudonymRow {
+    pub id: i64,
+    pub user_id: i64,
+    pub account_id: i64,
+    pub workflow_state: String,
+    pub unique_id: String,
+    pub login_count: Option<i32>,
+    pub failed_login_count: Option<i32>,
+    pub last_request_at: Option<NaiveDateTime>,
+    pub last_login_at: Option<NaiveDateTime>,
+    pub current_login_at: Option<NaiveDateTime>,
+    pub last_login_ip: Option<String>,
+    pub current_login_ip: Option<String>,
+    pub position: Option<i32>,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+    pub password_auto_generated: Option<bool>,
+    pub deleted_at: Option<NaiveDateTime>,
+    pub sis_batch_id: Option<i64>,
+    pub sis_user_id: Option<String>,
+    pub communication_channel_id: Option<i64>,
+    pub sis_communication_channel_id: Option<i64>,
+    pub stuck_sis_fields: Option<String>,
+    pub integration_id: Option<String>,
+    pub authentication_provider_id: Option<i64>,
+    pub declared_user_type: Option<String>,
+    pub unique_ids: Option<String>,
+    pub unique_id_normalized: Option<String>,
+    pub account_name: Option<String>,
+}
+
+pub async fn login_pseudonyms(pool: &PgPool, user_id: i64) -> Result<Vec<LoginPseudonymRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT p.id, p.user_id, p.account_id, p.workflow_state, p.unique_id, p.login_count, p.failed_login_count,
+                p.last_request_at, p.last_login_at, p.current_login_at, p.last_login_ip, p.current_login_ip,
+                p.position, p.created_at, p.updated_at, p.password_auto_generated, p.deleted_at, p.sis_batch_id,
+                p.sis_user_id, p.communication_channel_id, p.sis_communication_channel_id, p.stuck_sis_fields,
+                p.integration_id, p.authentication_provider_id, p.declared_user_type, p.unique_ids::text AS unique_ids,
+                p.unique_id_normalized, a.name AS account_name
+         FROM public.pseudonyms p JOIN public.accounts a ON a.id = p.account_id
+         WHERE p.user_id = $1 AND p.workflow_state = 'active'
+         ORDER BY p.position, p.id",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn user_has_otp_secret(pool: &PgPool, user_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT otp_secret_key_enc IS NOT NULL FROM public.users WHERE id = $1")
+        .bind(user_id)
+        .fetch_one(pool)
+        .await
+}
