@@ -2427,6 +2427,57 @@ pub struct GradeStudentOpts<'a> {
     pub request_id: &'a str,
 }
 
+/// `save_grade_to_submission` with `opts[:provisional]` by a grader who
+/// doesn't `permits_moderation?`: nothing is assigned to the submission, but
+/// `submission.save!` still runs its save callbacks (`set_lti_id`, ...).
+pub async fn save_provisional_grade_submission(
+    pool: &PgPool,
+    course_id: i64,
+    assignment_id: i64,
+    user_id: i64,
+    post_manually: bool,
+    request_id: &str,
+    now: NaiveDateTime,
+) -> Result<(), GradeError> {
+    let course = load_grading_course(pool, course_id).await?.ok_or(GradeError::NotFound)?;
+    let asg = load_grading_assignment(pool, assignment_id).await?.ok_or(GradeError::NotFound)?;
+    let before = load_submission_any_state(pool, assignment_id, user_id)
+        .await?
+        .ok_or(GradeError::NotFound)?;
+    let gs = resolve_grading_standard_or_default(pool, &asg, &course, now).await?;
+    let late_policy = load_late_policy(pool, course.id).await?;
+    let previously_graded = before.grade.is_some()
+        || before.excused_bool()
+        || has_previous_graded_version(pool, before.id).await?;
+    let mut sub = before.clone();
+    if sub.grade_matches_current_submission == Some(true)
+        && ((sub.score.is_some() && sub.grade.is_some()) || sub.excused_bool())
+    {
+        sub.workflow_state = "graded".to_string();
+    }
+    save_submission_with_callbacks(
+        pool,
+        &course,
+        &asg,
+        &gs,
+        late_policy.as_ref(),
+        &before,
+        &mut sub,
+        &SaveOpts {
+            regraded: false,
+            audit_grade_changes: false,
+            versioning: if previously_graded { Versioning::Explicit } else { Versioning::Save },
+            graded_anonymously_set: false,
+            post_manually,
+            discussion_checkpoints_enabled: false,
+            suspend_delete_submission_drafts: false,
+            request_id,
+        },
+        now,
+    )
+    .await
+}
+
 /// Port of `AbstractAssignment#grade_student(original_student, opts)`.
 /// Returns the graded `submission_id`s (or parent submission IDs for checkpoints).
 pub async fn grade_student(
