@@ -2385,6 +2385,104 @@ pub async fn user_channel_count(pool: &PgPool, user_id: i64) -> Result<i64, sqlx
         .await
 }
 
+/// A student enrollment row for `users#teacher_activity`.
+#[derive(Debug, Clone, FromRow)]
+pub struct TeacherActivityStudent {
+    pub enrollment_id: i64,
+    pub user_id: i64,
+    pub name: Option<String>,
+    pub sortable_name: Option<String>,
+    pub current_score: Option<f64>,
+    pub final_score: Option<f64>,
+}
+
+/// `course.all_student_enrollments` with each enrollment's course score.
+pub async fn teacher_activity_students(pool: &PgPool, course_id: i64) -> Result<Vec<TeacherActivityStudent>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT e.id AS enrollment_id, e.user_id, u.name, u.sortable_name,
+                sc.current_score::float8 AS current_score, sc.final_score::float8 AS final_score
+         FROM public.enrollments e
+         JOIN public.users u ON u.id = e.user_id
+         LEFT JOIN public.scores sc ON sc.enrollment_id = e.id AND sc.course_score AND sc.workflow_state <> 'deleted'
+         WHERE e.course_id = $1 AND e.workflow_state <> 'deleted'
+           AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
+         ORDER BY e.id",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `(type, workflow_state, limit_privileges_to_course_section)` of a user's enrollments.
+pub async fn user_course_enrollment_kinds(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<Vec<(String, String, bool)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT type, workflow_state, COALESCE(limit_privileges_to_course_section, false)
+         FROM public.enrollments WHERE course_id = $1 AND user_id = $2 AND workflow_state <> 'deleted'",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Latest teacher comment and teacher message per student
+/// (`SubmissionCommentInteraction.in_course_between` and the conversation
+/// message maximum).
+pub async fn teacher_last_interactions(
+    pool: &PgPool,
+    course_id: i64,
+    teacher_id: i64,
+    student_ids: &[i64],
+) -> Result<Vec<(i64, NaiveDateTime)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT user_id, MAX(at) FROM (
+           SELECT s.user_id, sc.created_at AS at
+           FROM public.submission_comments sc JOIN public.submissions s ON s.id = sc.submission_id
+           WHERE sc.context_type = 'Course' AND sc.context_id = $1 AND sc.author_id = $2
+             AND sc.draft IS NOT TRUE AND s.user_id = ANY($3)
+           UNION ALL
+           SELECT cmp.user_id, cm.created_at
+           FROM public.conversation_messages cm
+           JOIN public.conversation_message_participants cmp ON cmp.conversation_message_id = cm.id
+           WHERE cm.author_id = $2 AND cmp.user_id = ANY($3) AND NOT cm.generated
+         ) t GROUP BY user_id",
+    )
+    .bind(course_id)
+    .bind(teacher_id)
+    .bind(student_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// `course.submissions` that need grading, by `submitted_at`:
+/// `(user_id, assignment_id, title, submitted_at)`.
+pub async fn ungraded_course_submissions(
+    pool: &PgPool,
+    course_id: i64,
+    student_ids: &[i64],
+) -> Result<Vec<(i64, i64, Option<String>, Option<NaiveDateTime>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT s.user_id, s.assignment_id, a.title, s.submitted_at
+         FROM public.submissions s JOIN public.assignments a ON a.id = s.assignment_id
+         WHERE a.context_type = 'Course' AND a.context_id = $1 AND a.workflow_state <> 'deleted'
+           AND s.user_id = ANY($2)
+           AND s.submission_type IS NOT NULL
+           AND (s.excused = false OR s.excused IS NULL)
+           AND (s.workflow_state = 'pending_review'
+                OR (s.workflow_state IN ('submitted', 'graded')
+                    AND (s.score IS NULL OR s.grade_matches_current_submission = 'f')))
+         ORDER BY s.submitted_at NULLS LAST, s.id",
+    )
+    .bind(course_id)
+    .bind(student_ids)
+    .fetch_all(pool)
+    .await
+}
+
 // ============================================================================
 // Account Users Search (`UserSearch.for_user_in_context` on Account)
 // ============================================================================

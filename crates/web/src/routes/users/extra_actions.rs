@@ -197,17 +197,6 @@ pub async fn split_user(
     api::serve_json(app, req, move |call| split_user_action(call, id)).await
 }
 
-pub async fn teacher_activity_course(
-    State(app): State<AppState>,
-    Path((user_id, course_id)): Path<(String, String)>,
-    req: Request,
-) -> Response {
-    api::serve(app, req, move |call| {
-        teacher_activity_action(call, user_id, course_id)
-    })
-    .await
-}
-
 pub async fn invite_users(
     State(app): State<AppState>,
     Path(course_id): Path<String>,
@@ -847,34 +836,6 @@ async fn split_user_action(call: Call, raw_id: String) -> Outcome {
 // GET /users/:user_id/teacher_activity/course/:course_id (`users#teacher_activity`)
 // ============================================================================
 
-async fn teacher_activity_action(
-    call: Call,
-    raw_user: String,
-    raw_course: String,
-) -> Outcome {
-    let me = super::require_session_user(&call).await?;
-    let teacher_id = parse_local_id(&raw_user)?;
-    let course_id = parse_local_id(&raw_course)?;
-    let pool = call.ctx.app.db.default_pool();
-    if db::find_user(pool, teacher_id).await?.is_none() {
-        return Ok(call.error(ApiError::NotFound));
-    }
-    if teacher_id != me {
-        let scope = GroupScope {
-            users: vec![UserId(me), UserId(teacher_id)],
-            ..GroupScope::default()
-        };
-        let mut perm = Perm::load(&call, &scope).await?;
-        let allowed = perm
-            .ask(|p| p.grants(&p.facts.users[&UserId(teacher_id)], Some(UserId(me)), "read_reports"))
-            .await?;
-        if !allowed {
-            return Ok(unauthorized(&call));
-        }
-    }
-    let _ = course_id;
-    Err(Fallback("users#teacher_activity HTML report"))
-}
 
 // ============================================================================
 // POST /courses/:course_id/invite_users (`users#invite_users`)

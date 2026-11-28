@@ -793,3 +793,161 @@ fn message_partial(req: &Req, m: &db::UserMessageRow) -> Result<String, Fallback
         body = e(&m.body),
     ))
 }
+
+pub async fn teacher_activity_course(
+    State(app): State<AppState>,
+    Path((user_id, course_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    page::serve(app, req, move |req| teacher_activity_page(req, user_id, course_id)).await
+}
+
+/// `users#teacher_activity` for `course_id` (`users/teacher_activity.html.erb`).
+async fn teacher_activity_page(req: Req, raw_user: String, raw_course: String) -> Result<Response, Fallback> {
+    let shell = Shell::load(&req).await?;
+    let teacher_id = parse_local_id(&raw_user)?;
+    let course_id = parse_local_id(&raw_course)?;
+    let pool = req.ctx.app.db.default_pool();
+    let me = shell.user.id;
+    let now = req.ctx.clock.now_naive();
+    let Some(teacher) = db::find_user(pool, teacher_id).await? else {
+        return Err(Fallback("teacher_activity missing teacher"));
+    };
+    let Some(course_name) = db::active_course_name(pool, course_id).await? else {
+        return Err(Fallback("teacher_activity missing course"));
+    };
+    let scope = GroupScope {
+        users: vec![UserId(me), UserId(teacher_id)],
+        courses: vec![CourseId(course_id)],
+        ..GroupScope::default()
+    };
+    let facts = load_groups(pool, &scope).await?;
+    let fenv = canvas_flags::Env {
+        pool,
+        registry: &req.ctx.app.flags,
+        site_admin_id: Some(shell.site_admin),
+        domain_root_account_id: Some(shell.root.id),
+        local: req.ctx.app.test_mode,
+    };
+    let mut flags = PolicyFlags::new(&req.ctx.app.flags);
+    let (teacher_ok, course_ok) = flags
+        .settle(&fenv, |f| {
+            let p = Policy::new(&facts, f, now);
+            let c = &p.facts.courses[&CourseId(course_id)];
+            (
+                teacher_id == me || p.grants(&p.facts.users[&UserId(teacher_id)], Some(UserId(me)), "read_reports"),
+                p.grants(c, Some(UserId(me)), "read_reports") && p.grants(c, Some(UserId(me)), "view_all_grades"),
+            )
+        })
+        .await?;
+    if !teacher_ok {
+        return Err(Fallback("teacher_activity unauthorized"));
+    }
+    // `user_has_been_instructor?` (not deleted Teacher/TA), else a flash redirect
+    let kinds = db::user_course_enrollment_kinds(pool, course_id, teacher_id).await?;
+    let instructor = |k: &&(String, String, bool)| matches!(k.0.as_str(), "TeacherEnrollment" | "TaEnrollment");
+    if !kinds.iter().any(|k| instructor(&k)) {
+        return Err(Fallback("teacher_activity not an instructor"));
+    }
+    if !course_ok {
+        return Err(Fallback("teacher_activity course unauthorized"));
+    }
+    // `apply_enrollment_visibility(.., teacher)` leaves the scope alone at
+    // `:full`: every enrollment unrestricted and an instructor type
+    if !kinds.iter().all(|k| matches!(k.0.as_str(), "TeacherEnrollment" | "TaEnrollment" | "DesignerEnrollment") && !k.2) {
+        return Err(Fallback("teacher_activity section-limited visibility"));
+    }
+    let me_instructor = me == teacher_id
+        || db::user_course_enrollment_kinds(pool, course_id, me).await?.iter().any(|k| instructor(&k));
+
+    let mut students = db::teacher_activity_students(pool, course_id).await?;
+    let ids: Vec<i64> = students.iter().map(|s| s.user_id).collect();
+    if ids.len() != ids.iter().collect::<std::collections::HashSet<_>>().len() {
+        return Err(Fallback("teacher_activity several enrollments per student"));
+    }
+    if students.iter().any(|s| !s.sortable_name.as_deref().unwrap_or("").is_ascii()) {
+        return Err(Fallback("teacher_activity non-ASCII ICU collation"));
+    }
+    students.sort_by_key(|s| s.sortable_name.as_deref().unwrap_or("").to_ascii_lowercase());
+    if students.windows(2).any(|w| w[0].sortable_name.as_deref().map(str::to_ascii_lowercase) == w[1].sortable_name.as_deref().map(str::to_ascii_lowercase)) {
+        return Err(Fallback("teacher_activity sortable_name ties"));
+    }
+    let last: HashMap<i64, NaiveDateTime> = db::teacher_last_interactions(pool, course_id, teacher_id, &ids).await?.into_iter().collect();
+    let mut ungraded: HashMap<i64, Vec<(i64, Option<String>, Option<NaiveDateTime>)>> = HashMap::new();
+    for (uid, aid, title, at) in db::ungraded_course_submissions(pool, course_id, &ids).await? {
+        let list = ungraded.entry(uid).or_default();
+        if list.last().is_some_and(|l| l.2 == at) {
+            return Err(Fallback("teacher_activity submitted_at ties"));
+        }
+        list.push((aid, title, at));
+    }
+
+    let days = |t: NaiveDateTime| ((now - t).num_seconds() as f64 / 60.0 / 1440.0).abs() as i64;
+    let ago = |n: i64, what: &str| match n {
+        0 => format!("{what}less than 1 day ago"),
+        1 => format!("{what}1 day ago"),
+        n => format!("{what}{n} days ago"),
+    };
+    let pct = |v: Option<f64>| v.map(|v| format!("{:.1}%", (v * 10.0).round() / 10.0)).unwrap_or_default();
+    let base = req.base_url();
+    let mut o = String::from("\n<style type=\"text/css\" media=\"screen\">\n  a.view_full_link {\n    font-size: 85%;\n  }\n  table.report td {\n    vertical-align: top;\n  }\n</style>\n\n");
+    let _ = write!(o, "<h1>Teacher Activity Report for {}</h1>\n\n", html_escape(teacher.name.as_deref().unwrap_or("")));
+    let _ = write!(o, "  <h2>{}</h2>\n", html_escape(&course_name));
+    if students.is_empty() {
+        o.push_str("    There are no students to report on.\n");
+    } else {
+        o.push_str("  <table class='report sortable'>\n    <thead>\n      <tr>\n        <th>Student</th>\n        <th>Last Student Interaction</th>\n        <th>Current Score</th>\n        <th>Final Score</th>\n        <th>Ungraded Assignments</th>\n");
+        if me_instructor {
+            o.push_str("          <th>&nbsp;</th>\n");
+        }
+        o.push_str("      </tr>\n    </thead>\n    <tbody>\n");
+        for (idx, st) in students.iter().enumerate() {
+            let name = st.name.clone().unwrap_or_default();
+            let last_s = last.get(&st.user_id).map_or_else(|| "never".to_string(), |t| ago(days(*t), ""));
+            let subs = ungraded.get(&st.user_id).map(Vec::as_slice).unwrap_or(&[]);
+            let min_at = subs.iter().filter_map(|s| s.2).min().unwrap_or(now + chrono::Duration::days(1));
+            let _ = write!(
+                o,
+                "        <tr>\n          <td data-number=\"{idx}\">\n            <a href=\"{base}/courses/{course_id}/users/{}\">{}</a>\n          </td>\n          <td>\n              {last_s}\n          </td>\n          <td>{}</td>\n          <td>{}</td>\n          <td data-number=\"{}\">\n",
+                st.user_id,
+                html_escape(&name),
+                pct(st.current_score),
+                pct(st.final_score),
+                min_at.and_utc().timestamp() / 3600
+            );
+            for (aid, title, at) in subs {
+                let _ = write!(
+                    o,
+                    "              <a href=\"/courses/{course_id}/gradebook/speed_grader?assignment_id={aid}&amp;student_id={}\">{}</a><br/>\n              <div style=\"padding-bottom: 5px; margin-top: -2px; padding-left: 20px; font-size: 0.8em; color: #888;\">\n{}              </div>\n",
+                    st.user_id,
+                    html_escape(title.as_deref().unwrap_or("")),
+                    at.map(|t| format!("                  {}\n", ago(days(t), "submitted "))).unwrap_or_default()
+                );
+            }
+            o.push_str("          </td>\n");
+            if me_instructor {
+                // `message_user_path(user, course)` left letters, digits and spaces as-is
+                if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == ' ') {
+                    return Err(Fallback("teacher_activity message link escaping"));
+                }
+                let _ = write!(
+                    o,
+                    "          <td>\n            <a href=\"{}\" class=\"message_student_link\" title=\"Message this student\"><i class=\"icon-email\"></i></a>\n          </td>\n",
+                    html_escape(&format!("/conversations?context_id=course_{course_id}&user_id={}&user_name={name}", st.user_id))
+                );
+            }
+            o.push_str("        </tr>\n");
+        }
+        o.push_str("    </tbody>\n  </table>\n");
+    }
+    o.push_str("  <br/>\n");
+    let page = Page {
+        title: Some("Teacher Activity Report".into()),
+        js_bundles: vec!["teacher_activity_report"],
+        css_bundles: vec!["reports"],
+        crumbs: vec![Crumb::text("Student Interactions Report")],
+        content: o,
+        ..Page::default()
+    };
+    page::render(&req, &shell, page).await
+}
