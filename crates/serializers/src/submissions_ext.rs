@@ -1171,6 +1171,7 @@ pub fn full_submission_json(
                 let prsa = av.rows.peer_review_subs.get(&a.id).filter(|_| {
                     a.peer_reviews && a.kind != "PeerReviewSubAssignment"
                 });
+                let mut nested_json: Option<Value> = None;
                 if let Some(&prsa) = prsa {
                     // `PeerReviewSubmissionSerializer.find_peer_review_submission`
                     let mine: Vec<_> = extras
@@ -1178,15 +1179,40 @@ pub fn full_submission_json(
                         .iter()
                         .filter(|m| m.assignment_id == prsa && m.user_id == s.user_id)
                         .collect();
-                    // a submitted one renders a nested submission_json; none ever raises
-                    if mine.is_empty()
-                        || mine.iter().any(|m| matches!(m.workflow_state.as_str(), "submitted" | "graded"))
-                    {
+                    // none ever raises in Rails
+                    if mine.is_empty() {
                         return Err(Unported(WHY));
                     }
+                    // `where(workflow_state: %w[submitted graded]).first` renders a nested
+                    // `submission_json` with the other includes (only none are ported here)
+                    if let Some(nested_id) = mine
+                        .iter()
+                        .filter(|m| matches!(m.workflow_state.as_str(), "submitted" | "graded"))
+                        .map(|m| m.id)
+                        .min()
+                    {
+                        let others: Vec<String> =
+                            args.includes.iter().filter(|i| *i != "peer_review_submissions").cloned().collect();
+                        if !others.is_empty() || !av.rows.submissions.contains_key(&nested_id) {
+                            return Err(Unported(WHY));
+                        }
+                        let (nested, _) = full_submission_json(
+                            av,
+                            extras,
+                            &SubmissionArgs {
+                                submission: nested_id,
+                                assignment: prsa,
+                                includes: &others,
+                                response_fields: args.response_fields,
+                                exclude_response_fields: args.exclude_response_fields,
+                                anonymize_user_id: args.anonymize_user_id,
+                            },
+                        )?;
+                        nested_json = Some(Value::Object(nested));
+                    }
                 }
-                hash.insert("has_peer_review_submission".into(), false.into());
-                hash.insert("peer_review_submission".into(), Value::Null);
+                hash.insert("has_peer_review_submission".into(), nested_json.is_some().into());
+                hash.insert("peer_review_submission".into(), nested_json.unwrap_or(Value::Null));
             }
         }
     }

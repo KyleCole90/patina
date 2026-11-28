@@ -5,7 +5,7 @@
 //! - `gradeable_students` & `multiple_gradeable_students`
 //! - `submission_summary`
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
@@ -1077,6 +1077,29 @@ async fn provisional_grades_for(
         .await
 }
 
+/// For `include[]=peer_review_submissions`: the peer review sub assignment submissions
+/// `PeerReviewSubmissionSerializer` would nest (`where(workflow_state: %w[submitted graded]).first`)
+/// that `rows` doesn't have yet.
+async fn nested_peer_review_submission_ids(
+    pool: &canvas_db::PgPool,
+    rows: &AssignmentRows,
+    includes: &[String],
+) -> Result<Vec<i64>, Fallback> {
+    if !has_str(includes, "peer_review_submissions") || rows.peer_review_subs.is_empty() {
+        return Ok(vec![]);
+    }
+    let prsa_ids: Vec<i64> = rows.peer_review_subs.values().copied().collect();
+    let user_ids: Vec<i64> = rows.submissions.values().map(|s| s.user_id).collect::<BTreeSet<_>>().into_iter().collect();
+    let mut first: BTreeMap<(i64, i64), i64> = BTreeMap::new();
+    for m in sdb::sub_assignment_submission_metas(pool, &prsa_ids, &user_ids).await? {
+        if matches!(m.workflow_state.as_str(), "submitted" | "graded") {
+            let e = first.entry((m.assignment_id, m.user_id)).or_insert(m.id);
+            *e = (*e).min(m.id);
+        }
+    }
+    Ok(first.into_values().filter(|id| !rows.submissions.contains_key(id)).collect())
+}
+
 async fn show_action(
     call: Call,
     raw_course: Option<String>,
@@ -1169,11 +1192,13 @@ async fn show_action(
     let mut extras = SubmissionExtrasRows::load(pool, &extras_need, &tmp_rows.submissions, domain_root)
         .await?;
 
-    let mut rows = if extras.extra_user_ids.is_empty() {
+    let nested = nested_peer_review_submission_ids(pool, &tmp_rows, &includes).await?;
+    let mut rows = if extras.extra_user_ids.is_empty() && nested.is_empty() {
         tmp_rows
     } else {
         let mut need2 = need;
         need2.users.extend(extras.extra_user_ids.iter().copied());
+        need2.submissions.extend(nested);
         AssignmentRows::load(pool, &need2, domain_root, now).await?
     };
     super::checkpoints::finish(&mut rows, cp);
@@ -2021,11 +2046,13 @@ pub(crate) async fn render_submissions_batch(
     let mut extras =
         SubmissionExtrasRows::load(pool, &extras_need, &tmp_rows.submissions, domain_root).await?;
 
-    let mut rows = if extras.extra_user_ids.is_empty() {
+    let nested = nested_peer_review_submission_ids(pool, &tmp_rows, includes).await?;
+    let mut rows = if extras.extra_user_ids.is_empty() && nested.is_empty() {
         tmp_rows
     } else {
         let mut need2 = need;
         need2.users.extend(extras.extra_user_ids.iter().copied());
+        need2.submissions.extend(nested);
         AssignmentRows::load(pool, &need2, domain_root, now).await?
     };
     // Discussion checkpoint parents and graded discussions: preload like `show`
