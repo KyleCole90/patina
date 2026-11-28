@@ -691,9 +691,6 @@ pub(super) async fn quizzes_show_inner(
         if submission_needs_grading(sub, &quiz, now, timer_autosubmit_disabled, false) {
             return Err(Fallback("quizzes#show submission needs grading"));
         }
-        if sub.is_completed() && sub.score_before_regrade.is_some() {
-            return Err(Fallback("quizzes#show regraded submission"));
-        }
         if sub.is_preview() {
             return Err(Fallback("quizzes#show preview submission"));
         }
@@ -1267,6 +1264,34 @@ pub(super) async fn quizzes_show_inner(
         .collect();
     let adhoc_counts = qdb::override_current_student_counts(pool, course_id, &adhoc_ids).await?;
 
+    // `submission_has_regrade?`: the header warning, counting the questions
+    // regraded since the last attempt began when the kept score changed
+    let regrade_warning = match submission.as_ref() {
+        Some(sub) if sub.score_before_regrade.is_some() => Some(if sub.score_before_regrade != sub.kept_score {
+            let versions = qdb::quiz_submission_versions_with_times(pool, sub.id).await?;
+            let mut first_of_last: Option<(i64, NaiveDateTime)> = None;
+            for (_, created, yaml) in &versions {
+                let attempt = match super::common::decode_yaml_json(yaml.as_deref())? {
+                    Some(Value::Object(o)) => o.get("attempt").and_then(Value::as_i64),
+                    _ => None,
+                };
+                let Some(att) = attempt else { continue };
+                if first_of_last.is_none_or(|(a, _)| att > a) {
+                    first_of_last = Some((att, *created));
+                }
+            }
+            let Some((_, since)) = first_of_last else {
+                return Err(Fallback("quizzes#show regraded submission without attempt versions"));
+            };
+            match qdb::questions_regraded_since(pool, quiz.id, since).await? {
+                1 => "This quiz has been regraded; your score was affected.".to_string(),
+                n => format!("This quiz has been regraded; your new score reflects {n} questions that were affected."),
+            }
+        } else {
+            "This quiz has been regraded; your score was not affected.".to_string()
+        }),
+        _ => None,
+    };
     let access_code_page = (mode == ShowMode::AccessCode).then(|| {
         let preview = (req.params.get("preview").is_some() && rights.update)
             .then_some("<input type=\"hidden\" name=\"preview\" value=\"1\"/>\n")
@@ -1301,6 +1326,7 @@ pub(super) async fn quizzes_show_inner(
     } else {
         render_show_content(ShowContentArgs {
         preview,
+        regrade_warning: regrade_warning.as_deref(),
         csrf_protect: req.ctx.csrf.protect,
         base_url: &shell.base_url,
         course_id,
@@ -1484,6 +1510,7 @@ fn render_show_right_side(
 struct ShowContentArgs<'a> {
     /// `params[:preview]` (with the preview submission loaded)
     preview: bool,
+    regrade_warning: Option<&'a str>,
     csrf_protect: bool,
     base_url: &'a str,
     course_id: i64,
@@ -1808,6 +1835,13 @@ fn render_show_content(a: ShowContentArgs<'_>) -> String {
     }
 
     out.push_str("<header class=\"quiz-header\">\n");
+    if let Some(msg) = a.regrade_warning {
+        let _ = write!(
+            out,
+            "<div class=\"ui-state-warning ui-corner-all pad-box-micro text-center regraded-warning\">\n\
+             <i class=\"icon-warning\" aria-label=\"Warning\"></i>\n<strong>\n{msg}\n</strong>\n</div>\n"
+        );
+    }
 
     if needs_unpub_warning {
         out.push_str("<div class=\"alert\">\n<div class=\"row-fluid\">\n<div class=\"span8 unpublished_warning\">\n");

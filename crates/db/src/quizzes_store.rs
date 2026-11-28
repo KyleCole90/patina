@@ -4768,3 +4768,31 @@ pub async fn assignment_has_any_overrides(pool: &PgPool, assignment_id: i64) -> 
         .fetch_one(pool)
         .await
 }
+
+/// `quiz.questions_regraded_since(created_at)`: distinct regraded questions
+/// (not `disabled`) in the quiz's regrades made after `created_at`.
+pub async fn questions_regraded_since(pool: &PgPool, quiz_id: i64, created_at: NaiveDateTime) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT COUNT(DISTINCT qqr.quiz_question_id)::bigint FROM public.quiz_regrades qr \
+         JOIN public.quiz_question_regrades qqr ON qqr.quiz_regrade_id = qr.id \
+         WHERE qr.quiz_id = $1 AND qr.created_at > $2 AND qqr.regrade_option <> 'disabled'",
+    )
+    .bind(quiz_id)
+    .bind(created_at)
+    .fetch_one(pool)
+    .await
+}
+
+/// `(number, created_at, yaml)` of every version of a quiz submission, oldest first.
+pub async fn quiz_submission_versions_with_times(
+    pool: &PgPool,
+    quiz_submission_id: i64,
+) -> Result<Vec<(i32, NaiveDateTime, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT number, created_at, yaml FROM public.versions \
+         WHERE versionable_type = 'Quizzes::QuizSubmission' AND versionable_id = $1 ORDER BY number ASC",
+    )
+    .bind(quiz_submission_id)
+    .fetch_all(pool)
+    .await
+}

@@ -488,12 +488,6 @@ pub(super) fn render_quiz_submission_results_html(
     for item in sdata_arr {
         if let Some(m) = item.as_object() {
             if let Some(qid) = val_i64(m.get("question_id")) {
-                if m.get("regrade_option")
-                    .is_some_and(|v| !v.is_null() && *v != Value::Bool(false))
-                    || m.get("score_before_regrade").is_some_and(|v| !v.is_null())
-                {
-                    return Err(Fallback("quiz results regraded question"));
-                }
                 if m.get("more_comments_html")
                     .and_then(Value::as_str)
                     .is_some_and(|s| !s.is_empty())
@@ -644,6 +638,8 @@ pub(super) fn render_quiz_submission_results_html(
             .unwrap_or("");
         let ua_aid = ua.and_then(|u| val_i64(u.get("answer_id")));
         let ua_pts = ua.and_then(|u| val_f64(u.get("points")));
+        // `hash_get(user_answer, :score_before_regrade)` (truthy: not nil or false)
+        let score_before_regrade = ua.and_then(|u| val_f64(u.get("score_before_regrade")));
 
         let unanswered = match qtype {
             "multiple_choice_question"
@@ -710,14 +706,21 @@ pub(super) fn render_quiz_submission_results_html(
                 );
             } else if is_undefined {
                 out.push_str("Not yet graded");
+            } else if let Some(before) = score_before_regrade {
+                let _ = write!(out, "Original Score: {}", render_score(Some(before)));
             } else {
                 out.push_str(&render_score(ua_pts));
             }
-            let _ = write!(
-                out,
-                r#" <span class="points question_points"> / {}</span> pts</div>"#,
-                render_score(Some(if is_text_only { 0.0 } else { pts_poss }))
-            );
+            let shown_pp = render_score(Some(if is_text_only { 0.0 } else { pts_poss }));
+            let _ = write!(out, r#" <span class="points question_points"> / {shown_pp}</span> pts"#);
+            if score_before_regrade.is_some() {
+                let _ = write!(
+                    out,
+                    r#" <span class=user-regrade-points>Regraded Score: {} <span class="points question_points"> / {shown_pp}</span> pts</span>"#,
+                    render_score(ua_pts)
+                );
+            }
+            out.push_str("</div>");
         } else {
             let _ = write!(
                 out,
@@ -730,8 +733,13 @@ pub(super) fn render_quiz_submission_results_html(
             out,
             r#"</span></div>
     <div class="text">
-      <div id="question_{qid}_question_text" class="question_text user_content">{}</div>
+      <div id="question_{qid}_question_text" class="question_text user_content">{}{}</div>
       <div class="answers">"#,
+            if ua.and_then(|u| u.get("regrade_option")).is_some_and(|v| !matches!(v, Value::Null | Value::Bool(false))) {
+                "<p class=\"ui-widget\">\n<div class=\"ui-state-warning ui-corner-all pad-box-micro text-center\">\n<i class=\"icon-warning\" aria-label=\"Warning\"></i>\n<strong>\nThis question has been regraded.\n</strong>\n</div>\n</p>\n"
+            } else {
+                ""
+            },
             if qtype == "fill_in_multiple_blanks_question" {
                 fill_in_blanks_text(qtext, q, ua)?
             } else {
