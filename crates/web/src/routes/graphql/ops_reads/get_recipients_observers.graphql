@@ -1,0 +1,33 @@
+query GetRecipientsObservers($userID: ID!, $contextCode: String!, $recipientIds: [String!]!, $after: String) {
+  legacyNode(_id: $userID, type: User) {
+    ... on User {
+      id
+      recipientsObservers(
+        contextCode: $contextCode
+        recipientIds: $recipientIds
+        first: 20
+        after: $after
+      ) {
+        nodes {
+          id
+          name
+          _id
+          __typename
+        }
+        pageInfo {
+          ...InboxPageInfo
+          __typename
+        }
+        __typename
+      }
+      __typename
+    }
+    __typename
+  }
+}
+
+fragment InboxPageInfo on PageInfo {
+  endCursor
+  hasNextPage
+  __typename
+}

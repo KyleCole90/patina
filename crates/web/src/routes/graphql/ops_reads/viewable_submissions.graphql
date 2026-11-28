@@ -1,0 +1,90 @@
+query ViewableSubmissionsQuery($userID: ID!, $sort: SubmissionCommentsSortOrderType, $allComments: Boolean = true, $afterSubmission: String, $filter: [String!]) {
+  legacyNode(_id: $userID, type: User) {
+    ... on User {
+      _id
+      id
+      viewableSubmissionsConnection(
+        first: 20
+        after: $afterSubmission
+        filter: $filter
+      ) {
+        nodes {
+          _id
+          readState
+          commentsConnection(sortOrder: $sort, filter: {allComments: $allComments}) {
+            nodes {
+              ...InboxSubmissionComment
+              __typename
+            }
+            __typename
+          }
+          __typename
+        }
+        pageInfo {
+          ...InboxTotalCountPageInfo
+          __typename
+        }
+        __typename
+      }
+      __typename
+    }
+    __typename
+  }
+}
+
+fragment InboxSubmissionComment on SubmissionComment {
+  _id
+  id
+  submissionId
+  createdAt
+  attempt
+  canReply
+  author {
+    ...InboxUser
+    __typename
+  }
+  assignment {
+    ...InboxAssignment
+    __typename
+  }
+  comment
+  htmlComment
+  course {
+    ...InboxCourse
+    __typename
+  }
+  read
+  __typename
+}
+
+fragment InboxUser on User {
+  _id
+  id
+  avatarUrl
+  pronouns
+  name
+  shortName
+  __typename
+}
+
+fragment InboxAssignment on Assignment {
+  id
+  _id
+  name
+  __typename
+}
+
+fragment InboxCourse on Course {
+  _id
+  courseNickname
+  contextName: name
+  assetString
+  __typename
+}
+
+fragment InboxTotalCountPageInfo on TotalCountPageInfo {
+  endCursor
+  hasNextPage
+  totalCount
+  __typename
+}

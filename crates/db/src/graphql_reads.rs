@@ -759,3 +759,19 @@ pub async fn course_aligned_outcome_ids(pool: &PgPool, course_id: i64) -> Result
     .fetch_all(pool)
     .await
 }
+
+/// `course.enrollments.not_fake.active_by_date.of_observer_type
+///   .where(associated_user_id: ids).distinct.pluck(:user_id)`
+pub async fn active_observer_ids_of(pool: &PgPool, course_id: i64, student_ids: &[i64]) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT e.user_id FROM public.enrollments e
+         JOIN public.enrollment_states es ON es.enrollment_id = e.id
+         WHERE e.course_id = $1 AND e.workflow_state <> 'deleted' AND e.type = 'ObserverEnrollment'
+           AND es.state = 'active' AND e.associated_user_id = ANY($2)
+         ORDER BY e.user_id",
+    )
+    .bind(course_id)
+    .bind(student_ids)
+    .fetch_all(pool)
+    .await
+}

@@ -36,6 +36,7 @@ const DOC_GET_PROGRESS_OVERVIEW: &str = include_str!("ops_reads/get_progress_ove
 const DOC_GET_EDUCATOR_CONTENT_QUALITY: &str = include_str!("ops_reads/get_educator_content_quality.graphql");
 const DOC_STUDENT_CONTEXT_CARD: &str = include_str!("ops_reads/student_context_card.graphql");
 const DOC_GET_STUDENT_ASSIGNMENT: &str = include_str!("ops_reads/get_student_assignment.graphql");
+const DOC_GET_RECIPIENTS_OBSERVERS: &str = include_str!("ops_reads/get_recipients_observers.graphql");
 const DOC_SEARCH_OUTCOME_ALIGNMENTS: &str = include_str!("ops_reads/search_outcome_alignments.graphql");
 const DOC_GET_COURSE_ALIGNMENT_STATS: &str = include_str!("ops_reads/get_course_alignment_stats.graphql");
 const DOC_GET_STUDENT_ASSIGNMENT_REVIEWER: &str =
@@ -50,6 +51,7 @@ struct Hashes {
     get_student_assignment_reviewer: String,
     get_course_alignment_stats: String,
     search_outcome_alignments: String,
+    get_recipients_observers: String,
 }
 
 fn hashes() -> &'static Hashes {
@@ -63,6 +65,7 @@ fn hashes() -> &'static Hashes {
         get_student_assignment_reviewer: doc_hash(DOC_GET_STUDENT_ASSIGNMENT_REVIEWER),
         get_course_alignment_stats: doc_hash(DOC_GET_COURSE_ALIGNMENT_STATS),
         search_outcome_alignments: doc_hash(DOC_SEARCH_OUTCOME_ALIGNMENTS),
+        get_recipients_observers: doc_hash(DOC_GET_RECIPIENTS_OBSERVERS),
     })
 }
 
@@ -94,6 +97,9 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
     }
     if req.doc_hash == h.search_outcome_alignments && (op.is_empty() || op == "SearchOutcomeAlignmentsQuery") {
         return Some(search_outcome_alignments(req).await);
+    }
+    if req.doc_hash == h.get_recipients_observers && (op.is_empty() || op == "GetRecipientsObservers") {
+        return Some(get_recipients_observers(req).await);
     }
     None
 }
@@ -2272,4 +2278,101 @@ async fn outcomes_service_provisioned(req: &GqlRequest, root_account_id: i64) ->
     Ok(acct
         .and_then(|a| a.settings)
         .is_some_and(|s| s.contains("provision")))
+}
+
+/// `GetRecipientsObservers` (inbox compose "include observers"):
+/// `User#recipients_observers(context_code:, recipient_ids:)`.
+async fn get_recipients_observers(req: &GqlRequest) -> Outcome {
+    use crate::routes::inbox::address_book::AddressBook;
+    use crate::routes::inbox::conversations::normalize_recipients;
+    let pool = req.call.ctx.app.db.default_pool();
+    let me = req.user_id;
+    let raw_uid = var_id_str(req, "userID")?.ok_or(Fallback("graphql: GetRecipientsObservers missing userID"))?;
+    if legacy_id(&raw_uid) != Some(me) {
+        return Err(Fallback("graphql: GetRecipientsObservers other user"));
+    }
+    let context_code = var_str(&req.variables, "contextCode").ok_or(Fallback("graphql: GetRecipientsObservers missing contextCode"))?;
+    let recipients: Vec<String> = match req.variables.get("recipientIds") {
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|v| v.as_str().map(str::to_string).ok_or(Fallback("graphql: GetRecipientsObservers recipient id")))
+            .collect::<Result<_, _>>()?,
+        _ => return Err(Fallback("graphql: GetRecipientsObservers recipientIds")),
+    };
+    let after = var_str(&req.variables, "after");
+    let site_admin = canvas_db::accounts::special(pool, "site_admin")
+        .await
+        .map_err(db_err)?
+        .ok_or(Fallback("graphql: site_admin lookup"))?
+        .id;
+
+    let course_id = context_code.strip_prefix("course_").and_then(legacy_id);
+    let observers_val = match course_id {
+        None => {
+            if context_code.starts_with("course_") {
+                return Err(Fallback("graphql: GetRecipientsObservers context code"));
+            }
+            Value::Null
+        }
+        Some(cid) => {
+            if gdb::find_course(pool, cid).await.map_err(db_err)?.is_none() {
+                Value::Null
+            } else {
+                let mut ab = AddressBook::load(&req.call, me, &[], &[]).await?;
+                let first = match normalize_recipients(&req.call, pool, &mut ab, me, &recipients, Some(context_code), None, false, false, site_admin).await? {
+                    Ok(u) => u,
+                    Err(_) => return Err(Fallback("graphql: GetRecipientsObservers normalize error")),
+                };
+                let ids: Vec<i64> = first.iter().map(|u| u.id).collect();
+                let obs: Vec<String> = rdb::active_observer_ids_of(pool, cid, &ids)
+                    .await
+                    .map_err(db_err)?
+                    .into_iter()
+                    .map(|i| i.to_string())
+                    .collect();
+                let users = if obs.is_empty() {
+                    vec![]
+                } else {
+                    match normalize_recipients(&req.call, pool, &mut ab, me, &obs, Some(context_code), None, false, false, site_admin).await? {
+                        Ok(u) => u,
+                        Err(_) => return Err(Fallback("graphql: GetRecipientsObservers normalize error")),
+                    }
+                };
+                let mut names = HashSet::new();
+                if users.iter().any(|u| !names.insert(u.sortable_name.clone())) {
+                    return Err(Fallback("graphql: GetRecipientsObservers name tie"));
+                }
+                let page = paginate_connection(&users, Some(20), after, None, None, DEFAULT_MAX_PAGE_SIZE);
+                let nodes: Vec<Value> = page
+                    .edges
+                    .iter()
+                    .map(|(_, u)| {
+                        obj(
+                            vec![
+                                ("id", Value::String(encode_relay_id("MessageableUser", u.id))),
+                                ("name", str_val(u.name.as_deref())),
+                                ("_id", Value::String(u.id.to_string())),
+                            ],
+                            "MessageableUser",
+                        )
+                    })
+                    .collect();
+                let pi = obj(
+                    vec![
+                        ("endCursor", str_val(page.end_cursor.as_deref())),
+                        ("hasNextPage", Value::Bool(page.has_next_page)),
+                    ],
+                    "PageInfo",
+                );
+                obj(vec![("nodes", Value::Array(nodes)), ("pageInfo", pi)], "MessageableUserConnection")
+            }
+        }
+    };
+    let user = obj(
+        vec![("id", Value::String(encode_relay_id("User", me))), ("recipientsObservers", observers_val)],
+        "User",
+    );
+    let mut data = Map::new();
+    data.insert("legacyNode".into(), user);
+    Ok(req.call.json(data_response(data)))
 }
