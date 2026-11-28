@@ -3697,3 +3697,357 @@ pub async fn root_login_sis_ids(
 pub async fn collation_order(pool: &PgPool, values: &[String]) -> Result<Vec<String>, sqlx::Error> {
     sqlx::query_scalar("SELECT v FROM unnest($1::text[]) AS v ORDER BY v").bind(values).fetch_all(pool).await
 }
+
+// ============================================================================
+// users#create (`UsersController#create_user`)
+// ============================================================================
+
+/// An active login with this unique_id in the account whose user hasn't
+/// finished registering (`creation_pending` / `pending_approval`).
+pub async fn incomplete_registration_exists(pool: &PgPool, account_id: i64, unique_id: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.pseudonyms p JOIN public.users u ON u.id = p.user_id
+                        WHERE p.account_id = $1 AND p.workflow_state = 'active' AND LOWER(p.unique_id) = LOWER($2)
+                          AND u.workflow_state IN ('creation_pending', 'pending_approval'))",
+    )
+    .bind(account_id)
+    .bind(unique_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// `Pseudonym#validate_unique_id`'s uniqueness check for a login with no
+/// authentication provider.
+pub async fn unique_id_taken(pool: &PgPool, account_id: i64, unique_id: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.pseudonyms p
+                        LEFT JOIN public.authentication_providers ap ON ap.id = p.authentication_provider_id
+                        WHERE p.account_id = $1 AND p.workflow_state <> 'deleted' AND LOWER(p.unique_id) = LOWER($2)
+                          AND (ap.auth_type IS NULL OR ap.auth_type IN ('canvas', 'cas', 'ldap', 'saml')))",
+    )
+    .bind(account_id)
+    .bind(unique_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn sis_user_id_taken(pool: &PgPool, account_id: i64, sis: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM public.pseudonyms WHERE account_id = $1 AND sis_user_id = $2)")
+        .bind(account_id)
+        .bind(sis)
+        .fetch_one(pool)
+        .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct SelfEnrollmentCourse {
+    pub id: i64,
+    pub self_enrollment: Option<bool>,
+    pub sis_source_id: Option<String>,
+    pub self_enrollment_limit: Option<i32>,
+    pub maybe_concluded: bool,
+    /// `self_enrollment` settings from the course's account up to the root.
+    pub account_settings: Vec<Option<String>>,
+}
+
+pub async fn self_enrollment_course(pool: &PgPool, root_id: i64, code: &str) -> Result<Option<SelfEnrollmentCourse>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT c.id, c.self_enrollment, c.sis_source_id, c.self_enrollment_limit,
+                (c.workflow_state = 'completed' OR c.conclude_at IS NOT NULL OR t.end_at IS NOT NULL
+                 OR EXISTS (SELECT 1 FROM public.enrollment_dates_overrides o WHERE o.enrollment_term_id = t.id)) AS maybe_concluded,
+                ARRAY(WITH RECURSIVE chain(id, settings, parent, depth) AS (
+                        SELECT a.id, a.settings, a.parent_account_id, 0 FROM public.accounts a WHERE a.id = c.account_id
+                        UNION ALL
+                        SELECT a.id, a.settings, a.parent_account_id, chain.depth + 1 FROM public.accounts a JOIN chain ON a.id = chain.parent)
+                      SELECT settings FROM chain ORDER BY depth) AS account_settings
+         FROM public.courses c LEFT JOIN public.enrollment_terms t ON t.id = c.enrollment_term_id
+         WHERE c.root_account_id = $1 AND c.self_enrollment_code = $2 AND c.workflow_state <> 'deleted'
+         ORDER BY c.id LIMIT 1",
+    )
+    .bind(root_id)
+    .bind(code)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `ObserverPairingCode.active.where(code:).first`: (student, code id).
+pub async fn active_pairing_code(pool: &PgPool, code: &str, now: NaiveDateTime) -> Result<Option<(i64, i64)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT user_id, id FROM public.observer_pairing_codes
+         WHERE code = $1 AND workflow_state <> 'deleted' AND expires_at > $2 ORDER BY id LIMIT 1",
+    )
+    .bind(code)
+    .bind(now)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn notifications_exist(pool: &PgPool, names: &[&str]) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM public.notifications WHERE name = ANY($1))")
+        .bind(names)
+        .fetch_one(pool)
+        .await
+}
+
+pub async fn course_has_enrollment_side_effects(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
+    crate::enrollments_store::has_enrollment_write_side_effects(pool, course_id, 0).await
+}
+
+pub async fn student_has_enrollments(pool: &PgPool, user_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM public.enrollments WHERE user_id = $1 AND workflow_state <> 'deleted')")
+        .bind(user_id)
+        .fetch_one(pool)
+        .await
+}
+
+pub struct NewUser<'a> {
+    pub root_id: i64,
+    pub name: &'a str,
+    pub short_name: Option<&'a str>,
+    pub sortable_name: &'a str,
+    pub workflow_state: &'a str,
+    pub initial_enrollment_type: Option<&'a str>,
+    pub preferences: Option<&'a str>,
+    pub stuck_sis_fields: &'a str,
+    pub uuid: &'a str,
+    pub lti_id: &'a str,
+    pub unique_id: &'a str,
+    pub unique_id_normalized: &'a str,
+    pub sis_user_id: Option<&'a str>,
+    pub crypted_password: &'a str,
+    pub password_salt: &'a str,
+    pub password_auto_generated: bool,
+    pub persistence_token: &'a str,
+    pub single_access_token: &'a str,
+    pub perishable_token: &'a str,
+    /// `Some(remote_ip)` when the save logs the new login in.
+    pub login: Option<Option<&'a str>>,
+    pub cc_path: Option<&'a str>,
+    pub cc_type: &'a str,
+    pub cc_active: bool,
+    pub confirmation_code: &'a str,
+    pub self_enrollment_code: Option<&'a str>,
+    pub now: NaiveDateTime,
+}
+
+pub struct CreatedUser {
+    pub user_id: i64,
+    pub pseudonym_id: i64,
+    pub cc_id: Option<i64>,
+}
+
+/// `@user.save!` with its new login and email channel, and the login's
+/// root account association.
+pub async fn create_registered_user(pool: &PgPool, u: &NewUser<'_>) -> Result<CreatedUser, sqlx::Error> {
+    let _ = u.self_enrollment_code;
+    let mut tx = pool.begin().await?;
+    let user_id: i64 = sqlx::query_scalar(
+        "INSERT INTO public.users (name, short_name, sortable_name, workflow_state, initial_enrollment_type, preferences,
+                                   stuck_sis_fields, uuid, lti_id, root_account_ids, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, ARRAY[$10::bigint], $11, $11) RETURNING id",
+    )
+    .bind(u.name)
+    .bind(u.short_name)
+    .bind(u.sortable_name)
+    .bind(u.workflow_state)
+    .bind(u.initial_enrollment_type)
+    .bind(u.preferences)
+    .bind(u.stuck_sis_fields)
+    .bind(u.uuid)
+    .bind(u.lti_id)
+    .bind(u.root_id)
+    .bind(u.now)
+    .fetch_one(&mut *tx)
+    .await?;
+    let (login_count, login_at, ip) = match u.login {
+        Some(ip) => (1, Some(u.now), ip),
+        None => (0, None, None),
+    };
+    let pseudonym_id: i64 = sqlx::query_scalar(
+        "INSERT INTO public.pseudonyms (user_id, account_id, workflow_state, unique_id, unique_id_normalized, sis_user_id,
+                                        crypted_password, password_salt, password_auto_generated, persistence_token,
+                                        single_access_token, perishable_token, position, stuck_sis_fields, unique_ids,
+                                        login_count, failed_login_count, last_request_at, current_login_at, current_login_ip,
+                                        created_at, updated_at)
+         VALUES ($1, $2, 'active', $3, $4, $5, $6, $7, $8, $9, $10, $11, 1, 'unique_id,workflow_state', '{}',
+                 $12, 0, $13, $13, $14, $15, $15) RETURNING id",
+    )
+    .bind(user_id)
+    .bind(u.root_id)
+    .bind(u.unique_id)
+    .bind(u.unique_id_normalized)
+    .bind(u.sis_user_id)
+    .bind(u.crypted_password)
+    .bind(u.password_salt)
+    .bind(u.password_auto_generated)
+    .bind(u.persistence_token)
+    .bind(u.single_access_token)
+    .bind(u.perishable_token)
+    .bind(login_count)
+    .bind(login_at)
+    .bind(ip)
+    .bind(u.now)
+    .fetch_one(&mut *tx)
+    .await?;
+    let cc_id = match u.cc_path {
+        Some(path) => Some(
+            sqlx::query_scalar::<_, i64>(
+                "INSERT INTO public.communication_channels (path, path_type, position, user_id, workflow_state,
+                                                            confirmation_code, bounce_count, confirmation_sent_count,
+                                                            root_account_ids, created_at, updated_at)
+                 VALUES ($1, $2, 1, $3, $4, $5, 0, 0, ARRAY[$6::bigint], $7, $7) RETURNING id",
+            )
+            .bind(path)
+            .bind(u.cc_type)
+            .bind(user_id)
+            .bind(if u.cc_active { "active" } else { "unconfirmed" })
+            .bind(u.confirmation_code)
+            .bind(u.root_id)
+            .bind(u.now)
+            .fetch_one(&mut *tx)
+            .await?,
+        ),
+        None => None,
+    };
+    sqlx::query(
+        "INSERT INTO public.user_account_associations (user_id, account_id, root_account_id, depth, created_at, updated_at)
+         VALUES ($1, $2, $2, 0, $3, $3) ON CONFLICT DO NOTHING",
+    )
+    .bind(user_id)
+    .bind(u.root_id)
+    .bind(u.now)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(CreatedUser { user_id, pseudonym_id, cc_id })
+}
+
+/// `UserObservationLink.create_or_restore` for a student without
+/// enrollments, then `@pairing_code.destroy` and `student.touch`.
+pub async fn link_observer(
+    pool: &PgPool,
+    student: i64,
+    observer: i64,
+    root_id: i64,
+    code_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "INSERT INTO public.user_observers (user_id, observer_id, root_account_id, workflow_state, created_at, updated_at)
+         VALUES ($1, $2, $3, 'active', $4, $4)",
+    )
+    .bind(student)
+    .bind(observer)
+    .bind(root_id)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("UPDATE public.observer_pairing_codes SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1")
+        .bind(code_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE public.users SET updated_at = $2 WHERE id = $1").bind(student).bind(now).execute(&mut *tx).await?;
+    tx.commit().await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct UserBasics {
+    pub name: Option<String>,
+    pub short_name: Option<String>,
+    pub sortable_name: Option<String>,
+    pub created_at: NaiveDateTime,
+    pub uuid: Option<String>,
+}
+
+pub async fn user_basics(pool: &PgPool, id: i64) -> Result<Option<UserBasics>, sqlx::Error> {
+    sqlx::query_as("SELECT name, short_name, sortable_name, created_at, uuid FROM public.users WHERE id = $1")
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+}
+
+/// `row_to_json` of one row, columns in table order.
+pub async fn row_json(pool: &PgPool, table: &str, id: i64) -> Result<Option<String>, sqlx::Error> {
+    let allowed = ["users", "pseudonyms", "communication_channels", "courses"];
+    assert!(allowed.contains(&table));
+    sqlx::query_scalar(&format!("SELECT row_to_json(t)::text FROM public.{table} t WHERE id = $1"))
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+}
+
+/// `CommunicationChannel#has_merge_candidates?` for a new user's channel:
+/// another user with an active channel of this type and path and an active login.
+pub async fn channel_has_merge_candidates(pool: &PgPool, path: &str, path_type: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.communication_channels cc
+                        WHERE cc.workflow_state = 'active' AND cc.path_type = $2 AND LOWER(cc.path) = LOWER($1)
+                          AND EXISTS (SELECT 1 FROM public.pseudonyms p WHERE p.user_id = cc.user_id AND p.workflow_state = 'active'))",
+    )
+    .bind(path)
+    .bind(path_type)
+    .fetch_one(pool)
+    .await
+}
+
+/// `@context.authentication_providers.active.find(id_or_auth_type)`: every
+/// match (callers refuse an ambiguous auth type).
+pub async fn active_auth_providers(pool: &PgPool, account_id: i64, key: &str) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM public.authentication_providers
+         WHERE account_id = $1 AND workflow_state = 'active' AND (auth_type = $2 OR id::text = $2) ORDER BY id",
+    )
+    .bind(account_id)
+    .bind(key)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn unique_id_taken_for_provider(pool: &PgPool, account_id: i64, unique_id: &str, provider_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.pseudonyms
+                        WHERE account_id = $1 AND workflow_state <> 'deleted' AND LOWER(unique_id) = LOWER($2)
+                          AND authentication_provider_id = $3)",
+    )
+    .bind(account_id)
+    .bind(unique_id)
+    .bind(provider_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn set_user_time_zone_locale(
+    pool: &PgPool,
+    user_id: i64,
+    time_zone: Option<&str>,
+    locale: Option<&str>,
+    provider_id: Option<i64>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.users SET time_zone = COALESCE($2, time_zone), locale = COALESCE($3, locale) WHERE id = $1")
+        .bind(user_id)
+        .bind(time_zone)
+        .bind(locale)
+        .execute(pool)
+        .await?;
+    if let Some(p) = provider_id {
+        sqlx::query("UPDATE public.pseudonyms SET authentication_provider_id = $2 WHERE user_id = $1")
+            .bind(user_id)
+            .bind(p)
+            .execute(pool)
+            .await?;
+    }
+    Ok(())
+}
+
+/// `perform_sis_reactivation`'s `@context.pseudonyms.where(sis_user_id:, workflow_state: "deleted")`.
+pub async fn deleted_sis_login_exists(pool: &PgPool, account_id: i64, sis: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.pseudonyms WHERE account_id = $1 AND sis_user_id = $2 AND workflow_state = 'deleted')",
+    )
+    .bind(account_id)
+    .bind(sis)
+    .fetch_one(pool)
+    .await
+}

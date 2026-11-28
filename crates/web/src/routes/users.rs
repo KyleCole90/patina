@@ -9,8 +9,10 @@
 //! `missing_submissions`, `todo`, `history`, `files`'s `/api/v1/users/{user_id}/files`,
 //! `profile.rs`'s `/profile/communication`) are intentionally not re-registered here.
 
+mod create;
 mod custom_data;
 mod extra_actions;
+mod model_json;
 mod notifications;
 mod observers;
 mod pages;

@@ -492,7 +492,7 @@ fn resolve_avatar_url(
     }
 }
 
-fn tz_to_iana(tz: &str) -> Result<&str, Fallback> {
+pub(super) fn tz_to_iana(tz: &str) -> Result<&str, Fallback> {
     match tz {
         "UTC" | "Etc/UTC" => Ok("Etc/UTC"),
         "Mountain Time (US & Canada)" | "America/Denver" => Ok("America/Denver"),
@@ -567,18 +567,14 @@ async fn load_extra_user_data(
     };
 
     let confirmation_url = if has(includes, "confirmation_url") {
-        if let Some((cc_id, ws, code)) = db::user_first_email_channel(pool, uid).await? {
-            if ws == "unconfirmed" {
-                if let Some(c) = code {
-                    Some(format!("{}/register/{cc_id}/{c}", call.origin))
-                } else {
-                    None
-                }
-            } else {
-                None
+        // `CommunicationChannelPresenter#confirmation_url`: the first email
+        // channel's code on `HostUrl.context_host` (`.present?` drops "")
+        match db::user_first_email_channel(pool, uid).await? {
+            Some((_, _, Some(c))) => {
+                let host = crate::routes::modules::default_host(&call.ctx).unwrap_or_default();
+                Some(format!("http://{host}/register/{c}"))
             }
-        } else {
-            None
+            _ => None,
         }
     } else {
         None
@@ -721,9 +717,23 @@ pub(super) async fn render_user_json_by_id(
     context_account_id: i64,
     includes: &[String],
 ) -> Outcome {
+    match user_json_value_by_id(call, me, uid, context_account_id, includes).await? {
+        Some(v) => Ok(call.json(v)),
+        None => Ok(call.error(ApiError::NotFound)),
+    }
+}
+
+/// [`render_user_json_by_id`]'s body; `None` for a missing user.
+pub(super) async fn user_json_value_by_id(
+    call: &Call,
+    me: i64,
+    uid: i64,
+    context_account_id: i64,
+    includes: &[String],
+) -> Result<Option<Value>, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let Some(user) = db::find_user(pool, uid).await? else {
-        return Ok(call.error(ApiError::NotFound));
+        return Ok(None);
     };
     let root_id = call.ctx.domain_root_account.id;
     let need = Need {
@@ -749,7 +759,7 @@ pub(super) async fn render_user_json_by_id(
         })
         .await?
         .map_err(|u| Fallback(u.0))?;
-    Ok(call.json(Value::Object(json)))
+    Ok(Some(Value::Object(json)))
 }
 
 // ============================================================================
@@ -3273,7 +3283,7 @@ fn id_bookmark_link_header(call: &Call, base_url: &str, per_page: i64, current: 
 }
 
 /// `User.last_name_first(name)` without a prior surname.
-fn sortable_name_of(name: Option<&str>) -> String {
+pub(super) fn sortable_name_of(name: Option<&str>) -> String {
     let (given, surname, suffix) = name_parts(name, false);
     let given = [given, suffix].into_iter().flatten().collect::<Vec<_>>().join(" ");
     match surname {

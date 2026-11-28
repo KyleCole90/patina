@@ -37,8 +37,9 @@ pub async fn api_account_users_create(
     Path(account_id): Path<String>,
     req: Request,
 ) -> Response {
+    let headers = req.headers().clone();
     api::serve_json(app, req, move |call| {
-        users_create_action(call, Some(account_id), true, false)
+        super::create::create(call, headers, super::create::Target { account_raw: Some(account_id), is_api: true })
     })
     .await
 }
@@ -55,7 +56,11 @@ pub async fn api_self_registration_create(
 }
 
 pub async fn web_users_create(State(app): State<AppState>, req: Request) -> Response {
-    api::serve_json(app, req, move |call| users_create_action(call, None, false, false)).await
+    let headers = req.headers().clone();
+    api::serve_json(app, req, move |call| {
+        super::create::create(call, headers, super::create::Target { account_raw: None, is_api: false })
+    })
+    .await
 }
 
 pub async fn web_account_users_create(
@@ -63,8 +68,9 @@ pub async fn web_account_users_create(
     Path(account_id): Path<String>,
     req: Request,
 ) -> Response {
+    let headers = req.headers().clone();
     api::serve_json(app, req, move |call| {
-        users_create_action(call, Some(account_id), false, false)
+        super::create::create(call, headers, super::create::Target { account_raw: Some(account_id), is_api: false })
     })
     .await
 }
