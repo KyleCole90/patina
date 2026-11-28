@@ -27,6 +27,8 @@ use serde_json::{Map, Value, json};
 use super::ported;
 
 mod rce_linked;
+mod show_html;
+mod user_files_html;
 use crate::api::{self, ApiError, Call, Fallback, Page, Param, Params};
 use crate::file_store::{self, LocalStore, PreflightOpts};
 use crate::policy_flags::PolicyFlags;
@@ -269,6 +271,11 @@ pub fn routes() -> Router<AppState> {
         // ---- Local Upload & Downloads ----
         .route("/files_api", ported(post(files_api_upload)))
         .route("/files/pending", ported(post(files_create_pending)))
+        .route("/files", ported(get(user_files_html::user_files_html)))
+        .route(
+            "/courses/{course_id}/files/{file_id}",
+            ported(get(show_html::course_file_show_html)),
+        )
         .route(
             "/api/v1/rce_linked_file_instfs_ids",
             ported(post(rce_linked::rce_linked_file_instfs_ids)),
@@ -691,6 +698,7 @@ async fn render_attachment_list(
     Ok(Value::Array(out))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn render_single_attachment(
     call: &Call,
     att_id: i64,
@@ -701,6 +709,32 @@ async fn render_single_attachment(
     with_doc_preview: bool,
     blueprint_course_id: Option<i64>,
 ) -> Outcome {
+    let obj = single_attachment_obj(
+        call,
+        att_id,
+        verifier,
+        location,
+        includes,
+        omit_verifier_in_app,
+        with_doc_preview,
+        blueprint_course_id,
+    )
+    .await?;
+    Ok(call.json(Value::Object(obj)))
+}
+
+/// [`render_single_attachment`]'s JSON object.
+#[allow(clippy::too_many_arguments)]
+async fn single_attachment_obj(
+    call: &Call,
+    att_id: i64,
+    verifier: Option<&str>,
+    location: Option<&str>,
+    includes: &[String],
+    omit_verifier_in_app: bool,
+    with_doc_preview: bool,
+    blueprint_course_id: Option<i64>,
+) -> Result<Map<String, Value>, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let domain_root = call.ctx.domain_root_account.id;
     let viewer = viewer_id(call);
@@ -739,7 +773,7 @@ async fn render_single_attachment(
     if with_doc_preview && obj.get("locked_for_user") != Some(&Value::Bool(true)) {
         obj.insert("canvadoc_session_url".into(), Value::Null);
     }
-    Ok(call.json(Value::Object(obj)))
+    Ok(obj)
 }
 
 fn parse_optional_datetime(raw: Option<&str>) -> Result<Option<NaiveDateTime>, Fallback> {
@@ -2798,7 +2832,8 @@ async fn files_api_show(
     Path(raw_id): Path<String>,
     req: Request,
 ) -> Response {
-    api::serve(app, req, |call| file_show_action(call, None, raw_id)).await
+    let referer = req.headers().contains_key(header::REFERER);
+    api::serve(app, req, move |call| file_show_action(call, None, raw_id, referer)).await
 }
 
 async fn course_file_show(
@@ -2806,7 +2841,8 @@ async fn course_file_show(
     Path((cid, id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    api::serve(app, req, |call| file_show_action(call, Some(("Course", cid)), id)).await
+    let referer = req.headers().contains_key(header::REFERER);
+    api::serve(app, req, move |call| file_show_action(call, Some(("Course", cid)), id, referer)).await
 }
 
 async fn user_file_show(
@@ -2814,19 +2850,33 @@ async fn user_file_show(
     Path((uid, id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    api::serve(app, req, |call| file_show_action(call, Some(("User", uid)), id)).await
+    let referer = req.headers().contains_key(header::REFERER);
+    api::serve(app, req, move |call| file_show_action(call, Some(("User", uid)), id, referer)).await
 }
 
 async fn file_show_action(
     call: Call,
     ctx_spec: Option<(&'static str, String)>,
     raw_id: String,
+    has_referer: bool,
 ) -> Outcome {
     let id = match verify_api_id(&raw_id)? {
         Ok(id) => id,
         Err(r) => return Ok(r),
     };
     let pool = call.ctx.app.db.default_pool();
+    // `forbid_api_calls_for_limited_access_students`
+    if let Some(me) = viewer_id(&call) {
+        let domain_root = AccountId(call.ctx.domain_root_account.id);
+        let mut perm = FilePerm::load(&call, FilesScope::default()).await?;
+        if perm.ask(|p| p.feature_enabled(domain_root, "allow_limited_access_for_students")).await? {
+            match fdb::user_in_limited_access_account(pool, me).await? {
+                Some(true) if !has_referer => return Ok(unauthorized(&call)),
+                Some(_) => {}
+                None => return Err(Fallback("limited access for students")),
+            }
+        }
+    }
     let rctx = match ctx_spec {
         Some((kind, cid)) => match resolve_context(&call, kind, &cid).await? {
             Ok(c) => Some(c),
@@ -2871,10 +2921,31 @@ async fn file_show_action(
         return Ok(call.error(ApiError::NotFound));
     };
 
-    if call.params.boolean("view") {
+    // `params[:view] && @context.horizon_course?`: `context_module_action` and `"view": true`
+    let mut horizon_view = false;
+    if call.params.has("view") && call.params.get("view").is_some_and(|v| !v.is_empty()) {
         if let Some(ref c) = rctx {
             if c.context_type == "Course" && fdb::course_is_horizon(pool, c.context_id).await? {
-                return Err(Fallback("files api_show view=true"));
+                let course = fdb::find_course(pool, c.context_id).await?.ok_or(Fallback("files api_show view=true"))?;
+                let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
+                let env = Env {
+                    pool,
+                    registry: &call.ctx.app.flags,
+                    site_admin_id: site_admin,
+                    domain_root_account_id: Some(call.ctx.domain_root_account.id),
+                    local: call.ctx.app.test_mode,
+                };
+                let target = canvas_flags::Target::load(&env, canvas_db::feature_flags::ContextRef::Account(course.account_id))
+                    .await
+                    .map_err(|_| Fallback("files api_show view=true"))?
+                    .ok_or(Fallback("files api_show view=true"))?;
+                horizon_view = env
+                    .feature_enabled(&target, "horizon_course_setting")
+                    .await
+                    .map_err(|_| Fallback("files api_show view=true"))?;
+                if horizon_view && call.ctx.login.is_some() && fdb::attachment_has_module_tags(pool, att.id).await? {
+                    return Err(Fallback("files api_show view=true module progression"));
+                }
             }
         }
     }
@@ -2890,24 +2961,24 @@ async fn file_show_action(
     let verifier = call.params.get("verifier");
     let location = call.params.get("location");
     let domain_root = AccountId(call.ctx.domain_root_account.id);
+    // an assessment question's file is read through its bank's course
+    let aq_course = match (att.context_type.as_deref(), att.context_id) {
+        (Some("AssessmentQuestion"), Some(qid)) => match fdb::assessment_question_context(pool, qid).await? {
+            Some((Some(t), Some(cid), _)) if t == "Course" => Some(CourseId(cid)),
+            _ => None,
+        },
+        _ => None,
+    };
     let mut perm = FilePerm::load(
         &call,
         FilesScope {
             attachments: vec![att.id],
+            courses: aq_course.into_iter().collect(),
             ..FilesScope::default()
         },
     )
     .await?;
     let att_root = AccountId(att.root_account_id.unwrap_or(call.ctx.domain_root_account.id));
-    if perm
-        .ask(|p| p.feature_enabled(att_root, "allow_limited_access_for_students"))
-        .await?
-    {
-        let acct_yaml = fdb::account_settings_yaml(pool, att_root.0).await?;
-        if Settings::parse(acct_yaml.as_deref()).truthy("enable_limited_access_for_students") {
-            return Err(Fallback("limited access for students"));
-        }
-    }
     let now = call.ctx.clock.now_naive();
     let allowed = check_attachment_access(
         pool,
@@ -2937,17 +3008,17 @@ async fn file_show_action(
         None
     };
 
-    render_single_attachment(
-        &call,
-        att.id,
-        verifier,
-        location,
-        &includes,
-        omit_verifier,
-        true,
-        bp_course,
-    )
-    .await
+    // `url_options[:location] = nil unless root_account.feature_enabled?(:file_association_access)`
+    let location = match location {
+        Some(l) if perm.ask(|p| p.feature_enabled(att_root, "file_association_access")).await? => Some(l),
+        _ => None,
+    };
+    let mut obj =
+        single_attachment_obj(&call, att.id, verifier, location, &includes, omit_verifier, true, bp_course).await?;
+    if horizon_view {
+        obj.insert("view".into(), Value::Bool(true));
+    }
+    Ok(call.json(Value::Object(obj)))
 }
 
 async fn files_api_method_override(
@@ -3197,20 +3268,64 @@ async fn files_destroy_inner(call: Call, raw_id: String) -> Outcome {
             return Ok(call.error(ApiError::NotFound));
         };
         let viewer = viewer_id(&call);
+        let owner = match FileContext::parse(att.context_type.as_deref(), att.context_id) {
+            FileContext::User(u) if call.params.boolean("replace") => Some(u),
+            _ => None,
+        };
+        // `@context.context` for contexts that aren't a course, account, group or user
+        let via_course = match (call.params.boolean("replace"), att.context_type.as_deref(), att.context_id) {
+            (true, Some(t @ ("Assignment" | "Submission" | "Quizzes::QuizSubmission")), Some(id)) => {
+                Some(fdb::context_course_id(pool, t, id).await?.ok_or(Fallback("file destroy with replace=true"))?)
+            }
+            _ => None,
+        };
         let mut perm = FilePerm::load(
             &call,
             FilesScope {
                 attachments: vec![att.id],
+                users: owner.into_iter().collect(),
+                courses: via_course.map(CourseId).into_iter().collect(),
                 ..FilesScope::default()
             },
         )
         .await?;
         if call.params.boolean("replace") {
             let domain_root = AccountId(call.ctx.domain_root_account.id);
-            let ctx = FileContext::parse(att.context_type.as_deref(), att.context_id);
+            let ctx = match via_course {
+                Some(cid) => FileContext::Course(CourseId(cid)),
+                None => FileContext::parse(att.context_type.as_deref(), att.context_id),
+            };
             let can_replace = match ctx {
-                FileContext::User(_) => {
-                    return Err(Fallback("file destroy with replace=true (user context)"));
+                // `User#can_masquerade?(@current_user, @domain_root_account)`
+                FileContext::User(uid) if viewer.map(UserId) == Some(uid) => true,
+                FileContext::User(uid) => {
+                    if fdb::user_has_account_users(pool, uid.0).await? {
+                        return Err(Fallback("file replace masquerade admin target"));
+                    }
+                    let has_pseudonym = fdb::user_has_active_pseudonym_on(pool, uid.0, domain_root.0).await?;
+                    let (fake, can_become, flag) = perm
+                        .ask(|p| {
+                            (
+                                p.fake_student(uid),
+                                p.facts
+                                    .accounts
+                                    .get(&domain_root)
+                                    .is_some_and(|a| p.grants(a, viewer.map(UserId), "become_user")),
+                                p.feature_enabled(domain_root, "course_admin_role_masquerade_permission_check"),
+                            )
+                        })
+                        .await?;
+                    if fake {
+                        true
+                    } else if !can_become {
+                        false
+                    } else if !has_pseudonym {
+                        return Err(Fallback("file replace masquerade sis pseudonym"));
+                    } else if flag {
+                        return Err(Fallback("file replace course admin masquerade check"));
+                    } else {
+                        true
+                    }
                 }
                 FileContext::Course(_) | FileContext::Group(_) | FileContext::Account(_) => {
                     perm.ask(|p| {
@@ -3428,8 +3543,30 @@ async fn user_create_file(
             Ok(c) => c,
             Err(r) => return Ok(r),
         };
-        if Some(rctx.context_id) != viewer_id(&call) {
-            return Err(Fallback("users#create_file other user"));
+        // `before_action :check_limited_access_for_students`: `@context` is the path's user
+        let domain_root = AccountId(call.ctx.domain_root_account.id);
+        let mut perm = FilePerm::load(&call, scope_for_ctx(&rctx)).await?;
+        if perm.ask(|p| p.feature_enabled(domain_root, "allow_limited_access_for_students")).await? {
+            let pool = call.ctx.app.db.default_pool();
+            match fdb::user_in_limited_access_account(pool, rctx.context_id).await? {
+                Some(true) => return Ok(unauthorized(&call)),
+                Some(false) => {}
+                None => return Err(Fallback("create_file limited access for students")),
+            }
+        }
+        // `authorized_action(@user.attachments.build, :create)`, then the
+        // preflight goes to `@current_user`'s own files
+        let me = viewer_id(&call).ok_or(Fallback("users#create_file other user"))?;
+        if rctx.context_id != me {
+            let target = rctx.file_context();
+            if !perm.ask(|p| p.file_context_grants(target, Some(UserId(me)), "manage_files_add")).await? {
+                return Ok(unauthorized(&call));
+            }
+            let mine = match resolve_context(&call, "User", "self").await? {
+                Ok(c) => c,
+                Err(r) => return Ok(r),
+            };
+            return context_preflight(&call, mine).await;
         }
         context_preflight(&call, rctx).await
     })
@@ -3445,16 +3582,23 @@ async fn context_preflight(call: &Call, rctx: ResolvedContext) -> Result<Respons
     {
         return Err(Fallback("create_file without a file name"));
     }
-    // `before_action :check_limited_access_for_students` (courses): let Rails decide.
     let mut perm = FilePerm::load(call, scope_for_ctx(&rctx)).await?;
     let domain_root = AccountId(call.ctx.domain_root_account.id);
-    if perm
-        .ask(|p| p.feature_enabled(domain_root, "allow_limited_access_for_students"))
-        .await?
-    {
-        return Err(Fallback("create_file limited access for students"));
-    }
     let viewer = viewer_id(call);
+    // `before_action :check_limited_access_for_students` (courses only;
+    // `users#create_file` has no such filter)
+    if rctx.context_type == "Course"
+        && perm
+            .ask(|p| p.feature_enabled(domain_root, "allow_limited_access_for_students"))
+            .await?
+    {
+        let me = viewer.ok_or(Fallback("create_file limited access for students"))?;
+        match fdb::course_account_limits_user(call.ctx.app.db.default_pool(), rctx.context_id, me).await? {
+            Some(true) => return Ok(unauthorized(call)),
+            Some(false) => {}
+            None => return Err(Fallback("create_file limited access for students")),
+        }
+    }
     if !perm
         .ask(|p| {
             p.file_context_grants(rctx.file_context(), viewer.map(UserId), "manage_files_add")
@@ -4625,7 +4769,7 @@ async fn file_preview_action(
             att.uuid.as_deref().unwrap_or("")
         );
         format!("//docs.google.com/viewer?embedded=true&url={}", form_pct(&url))
-    } else if ct == "text/html" {
+    } else if ct == "text/html" || ct.starts_with("image/") {
         let prefix = match kind {
             "Course" => "courses",
             _ => "users",
@@ -4634,6 +4778,14 @@ async fn file_preview_action(
     } else {
         return Err(Fallback("file_preview rendered template"));
     };
+    // `file_previews/img_preview` (`layout: false`); `instfs_hosted?` is false here
+    let img_html = ct.starts_with("image/").then(|| {
+        format!(
+            "\n<body style=\"height: 100vh; margin:0; padding: 0;\">\n  <img src=\"{}?instfs=false\" alt=\"{}\" style=\"margin: 0; padding:0; max-width: 100%; max-height: 100%; position: absolute; top: 50%; left: 50%; -webkit-transform: translate(-50%, -50%); transform: translate(-50%, -50%);\">\n</body>\n",
+            location.strip_prefix(call.origin.as_str()).unwrap_or(&location),
+            crate::redirect::html_escape(att.display_name.as_deref().unwrap_or("")),
+        )
+    });
 
     // `log_asset_access(@file, "files", "files")`, logged by `log_participation`.
     let membership = match (kind, &call.ctx.context_enrollment) {
@@ -4660,7 +4812,15 @@ async fn file_preview_action(
     )
     .await?;
     let global_user = canvas_db::default_shard_id(pool).await? * 10_000_000_000_000 + user_id;
-    let mut res = crate::redirect::found(&location);
+    let mut res = match img_html {
+        Some(body) => {
+            let mut r = Response::new(Body::from(body));
+            r.headers_mut()
+                .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
+            r
+        }
+        None => crate::redirect::found(&location),
+    };
     let h = res.headers_mut();
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     h.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
@@ -4988,6 +5148,46 @@ async fn apply_usage_rights(
 // Small utilities
 // ===========================================================================
 
+/// `Attachment` read for an `AssessmentQuestion` context: its bank's course
+/// grants `manage_assignments_edit`, `_add` or `_delete` (`AssessmentQuestion`'s
+/// `:read`). The quiz-question path, other bank contexts, downloads of locked
+/// files and a course missing from `perm` go to Rails.
+async fn assessment_question_access(
+    pool: &canvas_db::PgPool,
+    perm: &mut FilePerm<'_>,
+    att: &AttachmentRow,
+    viewer: Option<i64>,
+    access_type: &str,
+) -> Result<bool, Fallback> {
+    let qid = att.context_id.ok_or(Fallback("unported attachment context_type"))?;
+    let Some((Some(ctype), Some(cid), in_quiz)) = fdb::assessment_question_context(pool, qid).await? else {
+        return Err(Fallback("unported attachment context_type"));
+    };
+    if ctype != "Course" {
+        return Err(Fallback("unported attachment context_type"));
+    }
+    let course = CourseId(cid);
+    if !perm.facts.courses.contains_key(&course) {
+        return Err(Fallback("unported attachment context_type"));
+    }
+    let can = perm
+        .ask(|p| {
+            let c = &p.facts.courses[&course];
+            ["manage_assignments_edit", "manage_assignments_add", "manage_assignments_delete"]
+                .iter()
+                .any(|r| p.grants(c, viewer.map(UserId), r))
+        })
+        .await?;
+    if !can {
+        // `user_can_see_through_quiz_question?`
+        return if in_quiz { Err(Fallback("attachment via quiz question")) } else { Ok(false) };
+    }
+    if access_type == "download" && (att.locked == Some(true) || att.unlock_at.is_some() || att.lock_at.is_some()) {
+        return Err(Fallback("assessment question attachment lock"));
+    }
+    Ok(matches!(access_type, "read" | "download"))
+}
+
 async fn check_attachment_access(
     pool: &canvas_db::PgPool,
     perm: &mut FilePerm<'_>,
@@ -4999,10 +5199,36 @@ async fn check_attachment_access(
     domain_root: AccountId,
     now: NaiveDateTime,
 ) -> Result<bool, Fallback> {
-    if location.is_some_and(|s| !s.is_empty()) {
-        return Err(Fallback("attachment access via location"));
+    // `access_via_location?`: `AttachmentAssociation.verify_access(location, ...)`
+    let location = location.filter(|s| !s.is_empty());
+    if let Some(loc) = location {
+        if matches!(access_type, "read" | "download") {
+            if loc.starts_with("avatar_") {
+                return Err(Fallback("attachment access via location"));
+            }
+            let (kind, id) = loc.rsplit_once('_').unwrap_or(("", loc));
+            let camel: String = kind
+                .split('_')
+                .map(|w| {
+                    let mut c = w.chars();
+                    c.next().map_or(String::new(), |f| f.to_uppercase().collect::<String>() + c.as_str())
+                })
+                .collect();
+            if matches!(camel.as_str(), "CourseSyllabus" | "Quiz" | "QuizQuestion" | "QuizSubmission" | "AssessmentQuestion")
+                || camel.contains('/')
+            {
+                return Err(Fallback("attachment access via location"));
+            }
+            // a context id that isn't an integer finds no association
+            if let Ok(cid) = id.parse::<i64>() {
+                if fdb::attachment_association_exists(pool, att.id, &camel, cid).await? {
+                    return Err(Fallback("attachment access via location"));
+                }
+            }
+        }
     }
-    if let Some(v) = verifier.filter(|s| !s.is_empty()) {
+    // `params[:verifier] && !params[:location]`
+    if let Some(v) = verifier.filter(|s| !s.is_empty() && location.is_none()) {
         let disable_uuid = perm
             .ask(|p| p.feature_enabled(domain_root, "disable_file_verifier_access"))
             .await?;
@@ -5024,6 +5250,9 @@ async fn check_attachment_access(
     let sub_ids = fdb::submission_ids_for_attachment(pool, att.id).await?;
     if !sub_ids.is_empty() {
         return Err(Fallback("submission-associated attachment access"));
+    }
+    if att.context_type.as_deref() == Some("AssessmentQuestion") {
+        return assessment_question_access(pool, perm, att, viewer, access_type).await;
     }
     if !matches!(
         att.context_type.as_deref(),

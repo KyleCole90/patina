@@ -271,12 +271,40 @@ pub async fn preflight_with_url_opts(
 ) -> Result<PreflightOutcome, Fallback> {
     let params = override_params.unwrap_or(&call.params);
 
-    if params.has("estimated_duration_attributes") {
-        return Err(Fallback("estimated_duration_attributes"));
-    }
-
     let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
+    // `context.try(:horizon_course?) && params[:estimated_duration_attributes].present?`
+    let est_minutes = match params.value("estimated_duration_attributes") {
+        None | Some(crate::api::Param::Null) => None,
+        Some(v) if opts.context_type == "Course" => {
+            let course = fdb::find_course(pool, opts.context_id).await?.ok_or(Fallback("estimated_duration_attributes"))?;
+            let horizon = fdb::course_is_horizon(pool, course.id).await? && {
+                let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
+                let env = Env {
+                    pool,
+                    registry: &call.ctx.app.flags,
+                    site_admin_id: site_admin,
+                    domain_root_account_id: Some(call.ctx.domain_root_account.id),
+                    local: call.ctx.app.test_mode,
+                };
+                let target = canvas_flags::Target::load(&env, canvas_db::feature_flags::ContextRef::Account(course.account_id))
+                    .await
+                    .map_err(|_| Fallback("estimated_duration_attributes"))?
+                    .ok_or(Fallback("estimated_duration_attributes"))?;
+                env.feature_enabled(&target, "horizon_course_setting").await.map_err(|_| Fallback("estimated_duration_attributes"))?
+            };
+            if horizon {
+                let m = v.get("minutes").and_then(crate::api::Param::text).map(str::trim).unwrap_or("");
+                if m.is_empty() || !m.bytes().all(|b| b.is_ascii_digit()) || m.len() > 6 {
+                    return Err(Fallback("estimated_duration_attributes"));
+                }
+                Some(m.parse::<i64>().map_err(|_| Fallback("estimated_duration_attributes"))?)
+            } else {
+                None
+            }
+        }
+        Some(_) => None,
+    };
 
     // Handle deprecated `folder` alias for `parent_folder_path`.
     let parent_folder_path = params
@@ -477,6 +505,9 @@ pub async fn preflight_with_url_opts(
         },
     )
     .await?;
+    if let Some(m) = est_minutes {
+        fdb::insert_attachment_estimated_duration(pool, att.id, m, att.root_account_id.unwrap_or(0), now).await?;
+    }
 
     // URL upload path (`params[:url]`): create `Progress` + enqueue `SubmitHomeworkService` job.
     if let Some(url_str) = params.get("url").filter(|s| !s.is_empty()) {
@@ -1012,7 +1043,9 @@ pub async fn complete_upload_begin(
 
     // Bail before mutating DB on unported serializer includes or unknown context callbacks.
     let req_includes = call.params.array("include");
-    if req_includes.iter().any(|s| s == "preview_url") {
+    // `include[]=preview_url` is `canvadoc_url`: nil unless Canvadocs is on
+    let preview_url_null = req_includes.iter().any(|s| s == "preview_url");
+    if preview_url_null && canvas_db::gradebook_rows::plugin_setting_enabled(call.ctx.app.db.default_pool(), "canvadocs").await? {
         return Err(Fallback("create_success preview_url (canvadoc)"));
     }
     if req_includes.iter().any(|s| s == "avatar") {
@@ -1090,7 +1123,9 @@ pub async fn complete_upload_finish(
     let pool = call.ctx.app.db.default_pool();
 
     let mut includes = Vec::new();
-    if matches!(
+    // an explicit `include[]=preview_url` replaces the implicit `enhanced_preview_url`
+    let preview_url = call.params.array("include").iter().any(|s| s == "preview_url");
+    if !preview_url && matches!(
         att.context_type.as_deref(),
         Some("User" | "Course" | "Group")
     ) {
@@ -1160,6 +1195,10 @@ pub async fn complete_upload_finish(
         .map_err(|_| Fallback("policy flags"))?
         .map_err(|u| Fallback(u.0))?;
 
+    if preview_url {
+        // `canvadoc_url` is nil while Canvadocs is off (checked before the upload completed)
+        map.insert("preview_url".into(), Value::Null);
+    }
     // `doc_preview_json(@attachment)` adds `canvadoc_session_url: null` when unlocked (no canvadocs).
     if map.get("locked_for_user") != Some(&Value::Bool(true)) {
         map.insert("canvadoc_session_url".into(), Value::Null);

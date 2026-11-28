@@ -1,0 +1,203 @@
+//! `GET /files` (`files#index` -> `react_files` with `@context = @current_user`):
+//! the user's own files plus every pertinent course.
+//!
+//! `get_all_pertinent_contexts` joins courses through enrollments with no
+//! `ORDER BY`, so Rust serves users with at most one enrollment row and no
+//! groups; the rest go to Rails.
+
+use axum::extract::{Request, State};
+use axum::response::Response;
+use canvas_db::files_store as fdb;
+use canvas_flags::Env;
+use canvas_policy::Policy;
+use canvas_policy::files_facts::{FilesScope, load_files};
+use canvas_policy::ids::UserId;
+use serde_json::{Map, Value, json};
+
+use crate::AppState;
+use crate::api::Fallback;
+use crate::page::{self, CourseShell, Owner, Page, Req, Shell};
+use crate::policy_flags::PolicyFlags;
+
+pub(super) async fn user_files_html(State(app): State<AppState>, req: Request) -> Response {
+    page::serve(app, req, user_files_page).await
+}
+
+/// `Folder.root_folders(context)` and its `read_contents` right.
+async fn root_folder(req: &Req, shell: &Shell, kind: &str, id: i64, root_account_id: i64) -> Result<(i64, bool), Fallback> {
+    let pool = req.ctx.app.db.default_pool();
+    let now = req.ctx.clock.now_naive();
+    let folder = fdb::get_or_create_root_folder(pool, kind, id, root_account_id, now).await?;
+    let mut scope = FilesScope::default();
+    scope.users.push(UserId(shell.user.id));
+    scope.folders.push(folder.id);
+    match kind {
+        "Course" => scope.courses.push(canvas_policy::ids::CourseId(id)),
+        _ => scope.users.push(UserId(id)),
+    }
+    let facts = load_files(pool, &scope).await?;
+    let fenv = Env {
+        pool,
+        registry: &req.ctx.app.flags,
+        site_admin_id: Some(shell.site_admin),
+        domain_root_account_id: Some(shell.root.id),
+        local: req.ctx.app.test_mode,
+    };
+    let me = UserId(shell.user.id);
+    let fid = folder.id;
+    let can = PolicyFlags::new(&req.ctx.app.flags)
+        .settle(&fenv, |f| {
+            let p = Policy::new(&facts, f, now);
+            p.grants(&p.facts.files.folders[&fid], Some(me), "read_contents")
+        })
+        .await?;
+    Ok((folder.id, can))
+}
+
+async fn user_files_page(req: Req) -> Result<Response, Fallback> {
+    use crate::page::env_helpers::{course_inherited_bool, insert_tutorial_js_env};
+    if req.params.has("only_contexts") {
+        return Err(Fallback("files#index only_contexts"));
+    }
+    let shell = Shell::load(&req).await?;
+    let pool = req.ctx.app.db.default_pool();
+    let me = shell.user.id;
+    if fdb::user_has_group_memberships(pool, me).await? {
+        return Err(Fallback("files#index user groups order"));
+    }
+    let shapes = fdb::user_enrollment_shapes(pool, me).await?;
+    let course_id = match shapes.as_slice() {
+        [] => None,
+        [(cid, ews, cws, es)] if ews == "active" && cws == "available" && es.as_deref() == Some("active") => Some(*cid),
+        _ => return Err(Fallback("files#index user enrollments order")),
+    };
+    let files_v2 = shell.flag(Owner::SiteAdmin, "files_a11y_rewrite")
+        && (!shell.flag(Owner::SiteAdmin, "files_a11y_rewrite_toggle")
+            || shell.prefs.get("files_ui_version").and_then(|v| v.as_str()) != Some("v1"));
+    let root_id = shell.root.id;
+    let chain = canvas_db::page_env_store::account_chain_settings(pool, root_id).await?;
+    let root_chain: Vec<i64> = chain.iter().map(|a| a.id).collect();
+
+    // the user: tools come from `@domain_root_account`
+    let user_tools = |placement: &'static str, custom: &'static [&'static str]| {
+        crate::page::rce::external_tools_display_hashes(
+            pool,
+            &shell.base_url,
+            placement,
+            crate::page::rce::ToolContext::Account(root_id),
+            &root_chain,
+            custom,
+            |_| None,
+        )
+    };
+    // `@domain_root_account.usage_rights_required?`
+    let user_urr = crate::page::env_helpers::account_inherited_bool(&chain, "usage_rights_required", false);
+    let mut contexts = Vec::new();
+    let (ufolder, uright) = if files_v2 {
+        let (f, r) = root_folder(&req, &shell, "User", me, 0).await?;
+        (json!(f.to_string()), json!(r))
+    } else {
+        (Value::Null, Value::Null)
+    };
+    contexts.push(json!({
+        "asset_string": format!("user_{me}"),
+        "name": "My Files",
+        "usage_rights_required": user_urr,
+        "permissions": {"manage_files_add": true, "manage_files_edit": true, "manage_files_delete": true},
+        "file_menu_tools": user_tools("file_menu", &["accept_media_types"]).await?,
+        "file_index_menu_tools": user_tools("file_index_menu", &[]).await?,
+        "root_folder_id": ufolder,
+        "root_folder_right": uright,
+    }));
+    if let Some(cid) = course_id {
+        let extra = &["manage_files_add", "manage_files_edit", "manage_files_delete"];
+        let ctx = CourseShell::load(&req, &shell, cid, extra).await?;
+        let course_env = canvas_db::page_env_store::course_env(pool, cid).await?.ok_or(Fallback("course env row"))?;
+        let account_chain = canvas_db::page_env_store::account_chain_settings(pool, ctx.course.account_id).await?;
+        let urr = course_inherited_bool(course_env.settings.as_deref(), &account_chain, "usage_rights_required", false);
+        let account_ids: Vec<i64> = account_chain.iter().map(|a| a.id).collect();
+        let can_right = |r: &str| ctx.try_can(r);
+        let tc = crate::page::rce::ToolContext::Course(cid);
+        let fm = crate::page::rce::external_tools_display_hashes(pool, &shell.base_url, "file_menu", tc, &account_ids, &["accept_media_types"], can_right).await?;
+        let fim = crate::page::rce::external_tools_display_hashes(pool, &shell.base_url, "file_index_menu", tc, &account_ids, &[], can_right).await?;
+        let (cf, cr) = if files_v2 {
+            let (f, r) = root_folder(&req, &shell, "Course", cid, ctx.course.root_account_id).await?;
+            (json!(f.to_string()), json!(r))
+        } else {
+            (Value::Null, Value::Null)
+        };
+        contexts.push(json!({
+            "asset_string": format!("course_{cid}"),
+            "name": ctx.course.name,
+            "usage_rights_required": urr,
+            "permissions": {
+                "manage_files_add": ctx.can("manage_files_add"),
+                "manage_files_edit": ctx.can("manage_files_edit"),
+                "manage_files_delete": ctx.can("manage_files_delete"),
+            },
+            "file_menu_tools": fm,
+            "file_index_menu_tools": fim,
+            "root_folder_id": cf,
+            "root_folder_right": cr,
+        }));
+    }
+    if files_v2 {
+        contexts.retain(|c| c["root_folder_right"] == Value::Bool(true));
+    }
+    let mut env = Map::new();
+    // `get_context` makes the current user the context
+    env.insert(
+        "current_context".into(),
+        json!({
+            "id": me.to_string(),
+            "name": shell.user.name.clone(),
+            "type": "User",
+            "url": format!("{}/about/{me}", shell.base_url),
+        }),
+    );
+    env.insert("FILES_CONTEXTS".into(), Value::Array(contexts));
+    env.insert("COURSE_ID".into(), json!(me.to_string()));
+    let fenv = Env {
+        pool,
+        registry: &req.ctx.app.flags,
+        site_admin_id: Some(shell.site_admin),
+        domain_root_account_id: Some(shell.root.id),
+        local: req.ctx.app.test_mode,
+    };
+    insert_tutorial_js_env(&mut env, pool, &fenv, &shell, false, false).await?;
+    // `log_asset_access(["files", @context], "files", "other")` for the user context
+    let now = req.ctx.clock.now_naive();
+    canvas_db::groups_collab_store::log_asset_access(
+        pool,
+        me,
+        "User",
+        me,
+        root_id,
+        &format!("files:user_{me}"),
+        "files",
+        "other",
+        None,
+        Some("User"),
+        now,
+    )
+    .await?;
+    let page = Page {
+        title: Some("Files".into()),
+        js_bundles: vec![if files_v2 { "files_v2" } else { "files" }],
+        css_bundles: vec!["react_files"],
+        env,
+        body_classes: vec!["full-width", "padless-content"],
+        active_tab: Some("files"),
+        // the user context's crumb (`add_crumb(@context.short_name, user_url)` -> `/about/:id`)
+        crumbs: vec![crate::page::Crumb::link(
+            shell.user.short_name().to_string(),
+            format!("{}/about/{me}", shell.base_url),
+        )],
+        context_asset: Some(format!("user_{me}")),
+        context_in_env: true,
+        // course flags a User context never enables
+        extra_features: vec![("canvas_k6_theme", json!(false)), ("lti_asset_processor_course", json!(false))],
+        ..Page::default()
+    };
+    page::render(&req, &shell, page).await
+}

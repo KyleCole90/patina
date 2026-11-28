@@ -2550,3 +2550,178 @@ pub async fn active_user_id_by_uuid(pool: &PgPool, uuid: &str) -> Result<Option<
     .fetch_optional(pool)
     .await
 }
+
+/// Whether the user has any `account_users` row (an admin anywhere).
+pub async fn user_has_account_users(pool: &PgPool, user_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM public.account_users WHERE user_id = $1)")
+        .bind(user_id)
+        .fetch_one(pool)
+        .await
+}
+
+/// Whether the user has an active pseudonym on the account (`SisPseudonym.for(..., require_sis: false)`).
+pub async fn user_has_active_pseudonym_on(pool: &PgPool, user_id: i64, account_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.pseudonyms WHERE user_id = $1 AND account_id = $2 AND workflow_state <> 'deleted')",
+    )
+    .bind(user_id)
+    .bind(account_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// The course behind an attachment context that `can_replace_file?` reads
+/// through `@context.context`: an assignment's or a quiz submission's quiz's.
+pub async fn context_course_id(pool: &PgPool, context_type: &str, context_id: i64) -> Result<Option<i64>, sqlx::Error> {
+    let sql = match context_type {
+        "Assignment" => "SELECT context_id FROM public.assignments WHERE id = $1 AND context_type = 'Course'",
+        "Submission" => {
+            "SELECT a.context_id FROM public.submissions s JOIN public.assignments a ON a.id = s.assignment_id \
+             WHERE s.id = $1 AND a.context_type = 'Course'"
+        }
+        "Quizzes::QuizSubmission" => {
+            "SELECT q.context_id FROM public.quiz_submissions qs JOIN public.quizzes q ON q.id = qs.quiz_id \
+             WHERE qs.id = $1 AND q.context_type = 'Course'"
+        }
+        _ => return Ok(None),
+    };
+    sqlx::query_scalar(sql).bind(context_id).fetch_optional(pool).await
+}
+
+/// `Account#limited_access_for_user?(user)` once the root feature is on: the
+/// course's account has `enable_limited_access_for_students` and the user has
+/// a not-deleted (`Enrollment.active`) student enrollment in one of that account's courses. `None` when
+/// the account's settings can't be read as a plain flag.
+pub async fn course_account_limits_user(pool: &PgPool, course_id: i64, user_id: i64) -> Result<Option<bool>, sqlx::Error> {
+    let row: Option<(i64, Option<String>, String)> = sqlx::query_as(
+        "SELECT a.id, a.settings, a.workflow_state FROM public.courses c JOIN public.accounts a ON a.id = c.account_id WHERE c.id = $1",
+    )
+    .bind(course_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some((account_id, settings, state)) = row else { return Ok(None) };
+    let settings = settings.unwrap_or_default();
+    let on = if settings.contains(":enable_limited_access_for_students: true") {
+        true
+    } else if settings.contains("enable_limited_access_for_students") {
+        return Ok(None);
+    } else {
+        false
+    };
+    if !on || state == "deleted" {
+        return Ok(Some(false));
+    }
+    let enrolled: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.enrollments e JOIN public.courses c ON c.id = e.course_id \
+         WHERE e.user_id = $1 AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment') AND e.workflow_state <> 'deleted' AND c.account_id = $2)",
+    )
+    .bind(user_id)
+    .bind(account_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(Some(enrolled))
+}
+
+/// `User#student_in_limited_access_account?` once the root feature is on: an
+/// account of one of the user's active student enrollments has
+/// `enable_limited_access_for_students`. `None` when a setting isn't a plain flag.
+pub async fn user_in_limited_access_account(pool: &PgPool, user_id: i64) -> Result<Option<bool>, sqlx::Error> {
+    let settings: Vec<Option<String>> = sqlx::query_scalar(
+        "SELECT DISTINCT a.settings FROM public.enrollments e JOIN public.courses c ON c.id = e.course_id \
+         JOIN public.accounts a ON a.id = c.account_id \
+         WHERE e.user_id = $1 AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment') AND e.workflow_state <> 'deleted'",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?;
+    let mut any = false;
+    for s in settings.into_iter().flatten() {
+        if s.contains(":enable_limited_access_for_students: true") {
+            any = true;
+        } else if s.contains("enable_limited_access_for_students") {
+            return Ok(None);
+        }
+    }
+    Ok(Some(any))
+}
+
+/// The user's enrollments as `get_all_pertinent_contexts` sees them: `(course_id,
+/// enrollment workflow_state, course workflow_state, enrollment_states.state)`.
+pub async fn user_enrollment_shapes(
+    pool: &PgPool,
+    user_id: i64,
+) -> Result<Vec<(i64, String, String, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT e.course_id, e.workflow_state, c.workflow_state, es.state FROM public.enrollments e \
+         JOIN public.courses c ON c.id = e.course_id \
+         LEFT JOIN public.enrollment_states es ON es.enrollment_id = e.id WHERE e.user_id = $1",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Whether the user has any group membership row (`current_groups` candidates).
+pub async fn user_has_group_memberships(pool: &PgPool, user_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM public.group_memberships WHERE user_id = $1)")
+        .bind(user_id)
+        .fetch_one(pool)
+        .await
+}
+
+/// `attachment.estimated_duration_attributes = { minutes: }` on create:
+/// one `estimated_durations` row of `PT<minutes>M`.
+pub async fn insert_attachment_estimated_duration(
+    pool: &PgPool,
+    attachment_id: i64,
+    minutes: i64,
+    root_account_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO public.estimated_durations (duration, attachment_id, root_account_id, created_at, updated_at) \
+         VALUES (make_interval(mins => $2::int), $1, $3, $4, $4)",
+    )
+    .bind(attachment_id)
+    .bind(minutes)
+    .bind(root_account_id)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// `AttachmentAssociation.find_by(attachment:, context_id:, context_type:, context_concern: nil)` exists.
+pub async fn attachment_association_exists(
+    pool: &PgPool,
+    attachment_id: i64,
+    context_type: &str,
+    context_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.attachment_associations WHERE attachment_id = $1 \
+         AND context_type = $2 AND context_id = $3 AND context_concern IS NULL)",
+    )
+    .bind(attachment_id)
+    .bind(context_type)
+    .bind(context_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// An assessment question's bank context (`AssessmentQuestion#context`), and
+/// whether the question is used by any quiz question.
+pub async fn assessment_question_context(
+    pool: &PgPool,
+    question_id: i64,
+) -> Result<Option<(Option<String>, Option<i64>, bool)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT b.context_type, b.context_id, \
+                EXISTS(SELECT 1 FROM public.quiz_questions qq WHERE qq.assessment_question_id = q.id) \
+         FROM public.assessment_questions q JOIN public.assessment_question_banks b ON b.id = q.assessment_question_bank_id \
+         WHERE q.id = $1",
+    )
+    .bind(question_id)
+    .fetch_optional(pool)
+    .await
+}

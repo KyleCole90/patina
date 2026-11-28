@@ -773,6 +773,7 @@ fn build_enhanced_preview_url(
         (Some("Group"), Some(gid)) => format!("/groups/{gid}"),
         (Some("User"), Some(uid)) => format!("/users/{uid}"),
         (Some("Account"), Some(aid)) => format!("/accounts/{aid}"),
+        (Some("AssessmentQuestion"), Some(qid)) => format!("/assessment_questions/{qid}"),
         _ => return Err(Unported("enhanced_preview_url context")),
     };
     let mut q: BTreeMap<&str, String> = BTreeMap::new();
