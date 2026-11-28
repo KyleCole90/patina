@@ -44,6 +44,8 @@ CASES = [
      f"/api/v1/courses/{c}/discussion_topics/{s['t_b']}/entries", "teacher", {"message": "<p>Hello <b>world</b></p>"}),
     ("add_entry_student", f"/api/v1/courses/{c}/discussion_topics/{s['t_a']}/entries",
      f"/api/v1/courses/{c}/discussion_topics/{s['t_b']}/entries", "student", {"message": "Student entry <script>bad()</script>"}),
+    ("add_entry_graded_student_first", f"/api/v1/courses/{c}/discussion_topics/{s['g_a']}/entries",
+     f"/api/v1/courses/{c}/discussion_topics/{s['g_b']}/entries", "student", {"message": "<p>graded</p>"}),
     ("add_entry_outsider_403", f"/api/v1/courses/{c}/discussion_topics/{s['t_a']}/entries",
      f"/api/v1/courses/{c}/discussion_topics/{s['t_b']}/entries", "outsider", {"message": "nope"}),
     ("add_reply_student", f"/api/v1/courses/{c}/discussion_topics/{s['t_a']}/entries/{s['e_a']}/replies",

@@ -55,5 +55,6 @@ out = { now: now.iso8601, teacher: t_ps, student: s_ps }
   out["group_#{k}"] = g1.id
   out["root_#{k}"] = root_topic.id
   out["gtopic_#{k}"] = gtopic.id
+  out["cat_#{k}"] = cat.id
 end
 puts JSON.generate(out)

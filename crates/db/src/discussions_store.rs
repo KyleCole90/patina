@@ -3540,6 +3540,8 @@ pub struct CreateTopicInput<'a> {
     pub anonymous_state: Option<&'a str>,
     pub is_section_specific: bool,
     pub section_ids: &'a [i64],
+    /// A group-set topic; `subtopics_refreshed_at` starts at 2000-01-01 (`default_values`).
+    pub group_category_id: Option<i64>,
     pub now: NaiveDateTime,
 }
 
@@ -3565,7 +3567,7 @@ pub async fn insert_discussion_topic(
            require_initial_post, pinned, position, locked, allow_rating, \
            only_graders_can_rate, sort_by_rating, sort_order, sort_order_locked, \
            expanded, expanded_locked, anonymous_state, is_section_specific, \
-           root_account_id, created_at, updated_at \
+           root_account_id, created_at, updated_at, group_category_id, subtopics_refreshed_at \
          ) VALUES ( \
            $1, $2, $3, $4, $5, $6, \
            $7, $8, $9, $9, $10, \
@@ -3573,7 +3575,8 @@ pub async fn insert_discussion_topic(
            $15, $16, $17, $18, $19, \
            $20, $21, $22, $23, \
            $24, $25, $26, $27, \
-           $28, $12, $12 \
+           $28, $12, $12, $29::bigint, \
+           CASE WHEN $29::bigint IS NULL THEN NULL ELSE TIMESTAMP '2000-01-01 00:00:00' END \
          ) RETURNING id",
     )
     .bind(inp.title)
@@ -3604,6 +3607,7 @@ pub async fn insert_discussion_topic(
     .bind(inp.anonymous_state)
     .bind(inp.is_section_specific)
     .bind(inp.root_account_id)
+    .bind(inp.group_category_id)
     .fetch_one(&mut *tx)
     .await?;
 
@@ -4911,4 +4915,47 @@ pub async fn course_code(pool: &PgPool, course_id: i64) -> Result<Option<String>
         .fetch_optional(pool)
         .await
         .map(|o: Option<Option<String>>| o.flatten())
+}
+
+/// `@context.group_categories.find(id)` for a course (`None`: RecordNotFound).
+pub async fn course_group_category(pool: &PgPool, course_id: i64, id: i64) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM public.group_categories \
+         WHERE id = $1 AND context_type = 'Course' AND context_id = $2 AND deleted_at IS NULL \
+           AND NOT COALESCE(non_collaborative, FALSE)",
+    )
+    .bind(id)
+    .bind(course_id)
+    .fetch_optional(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct CrAssignmentRow {
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub points_possible: Option<f64>,
+    pub grading_type: Option<String>,
+    pub submission_types: Option<String>,
+    pub grading_standard_id: Option<i64>,
+}
+
+/// `ConditionalRelease::Service.assignment_attributes` columns.
+pub async fn cr_assignment_attributes_row(pool: &PgPool, assignment_id: i64) -> Result<Option<CrAssignmentRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT title, description, points_possible, grading_type, submission_types, grading_standard_id \
+         FROM public.assignments WHERE id = $1",
+    )
+    .bind(assignment_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `courses.grading_standard_id`.
+pub async fn course_grading_standard_id(pool: &PgPool, course_id: i64) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar("SELECT grading_standard_id FROM public.courses WHERE id = $1")
+        .bind(course_id)
+        .fetch_optional(pool)
+        .await
+        .map(|o: Option<Option<i64>>| o.flatten())
 }

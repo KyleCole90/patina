@@ -908,9 +908,40 @@ pub(crate) async fn course_topic_edit_or_new_inner(
         },
     )
     .await?;
-    // Rails passes @topic.assignment, adding that assignment's rule to the env
-    if asg_id.is_some() && env.contains_key("CONDITIONAL_RELEASE_SERVICE_ENABLED") {
-        return Err(Fallback("discussion_topics#edit conditional release assignment"));
+    // `ConditionalRelease::Service.env_for(context, user, assignment: @topic.assignment)`:
+    // the assignment's attributes lead the env when it isn't locked for the editor
+    if let (Some(aid), Some(Value::Object(cyoe))) = (asg_id, env.get("CONDITIONAL_RELEASE_ENV").cloned()) {
+        if !ctx.can("read_as_admin") {
+            return Err(Fallback("discussion_topics#edit conditional release assignment"));
+        }
+        let a = ddb::cr_assignment_attributes_row(pool, aid)
+            .await?
+            .ok_or(Fallback("discussion_topics#edit conditional release assignment"))?;
+        // `grading_scheme` of a custom grading standard isn't ported
+        if a.grading_standard_id.is_some()
+            || ddb::course_grading_standard_id(pool, course_id).await?.is_some()
+            || canvas_db::assignments_store::account_chain_has_default_grading_standard(pool, &account_ids).await?
+        {
+            return Err(Fallback("discussion_topics#edit conditional release assignment"));
+        }
+        let mut m = Map::new();
+        m.insert(
+            "assignment".into(),
+            json!({
+                "id": aid,
+                "title": a.title,
+                "description": a.description,
+                "points_possible": a.points_possible,
+                "grading_type": a.grading_type,
+                "submission_types": a.submission_types,
+                "grading_scheme": DEFAULT_GRADING_SCHEME
+                    .iter()
+                    .map(|(label, bound)| ((*label).to_string(), json!(bound)))
+                    .collect::<Map<String, Value>>(),
+            }),
+        );
+        m.extend(cyoe);
+        env.insert("CONDITIONAL_RELEASE_ENV".into(), Value::Object(m));
     }
 
     let (active_tab, crumbs) = if let Some(ref topic) = existing_topic {
@@ -973,6 +1004,22 @@ pub(crate) async fn course_topic_edit_or_new_inner(
     );
     page::render(&req, &shell, page).await
 }
+
+/// `GradingStandard.default_grading_standard` (`Canvas::Plugin` default scheme).
+const DEFAULT_GRADING_SCHEME: &[(&str, f64)] = &[
+    ("A", 0.94),
+    ("A-", 0.9),
+    ("B+", 0.87),
+    ("B", 0.84),
+    ("B-", 0.8),
+    ("C+", 0.77),
+    ("C", 0.74),
+    ("C-", 0.7),
+    ("D+", 0.67),
+    ("D", 0.64),
+    ("D-", 0.61),
+    ("F", 0.0),
+];
 
 pub(crate) fn parse_mc_restrictions(raw: Option<&str>) -> Map<String, Value> {
     let mut out = Map::new();

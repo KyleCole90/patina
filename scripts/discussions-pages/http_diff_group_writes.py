@@ -34,14 +34,18 @@ def norm(body):
 CASES = [
     ("update_root_title", "PUT", "/api/v1/courses/{course}/discussion_topics/{root}", "teacher", {"title": "Root Renamed"}),
     ("duplicate_root", "POST", "/api/v1/courses/{course}/discussion_topics/{root}/duplicate", "teacher", None),
+    ("create_group_topic_teacher", "POST", "/api/v1/courses/{course}/discussion_topics", "teacher", {"title": "New Set", "message": "<p>n</p>", "group_category_id": "{cat}", "published": True}),
+    ("create_group_topic_student_400", "POST", "/api/v1/courses/{course}/discussion_topics", "student", {"title": "Stu Set", "message": "<p>s</p>", "group_category_id": "{cat}"}),
     ("student_duplicate_group_topic", "POST", "/api/v1/groups/{group}/discussion_topics/{gtopic}/duplicate", "student", None),
 ]
 ok = 0
 for name, method, path, who, payload in CASES:
-    fa = {k: s[f"{k}_a"] for k in ("course", "root", "group", "gtopic")}
-    fb = {k: s[f"{k}_b"] for k in ("course", "root", "group", "gtopic")}
-    sa, ba = call(rails, method, path.format(**fa), who, payload)
-    sb, bb = call(rust, method, path.format(**fb), who, payload)
+    fa = {k: s[f"{k}_a"] for k in ("course", "root", "group", "gtopic", "cat")}
+    fb = {k: s[f"{k}_b"] for k in ("course", "root", "group", "gtopic", "cat")}
+    pa = json.loads(json.dumps(payload).replace("{cat}", str(fa["cat"]))) if payload else payload
+    pb = json.loads(json.dumps(payload).replace("{cat}", str(fb["cat"]))) if payload else payload
+    sa, ba = call(rails, method, path.format(**fa), who, pa)
+    sb, bb = call(rust, method, path.format(**fb), who, pb)
     same = sa == sb and norm(ba) == norm(bb)
     ok += same
     print("SAME" if same else "DIFF", name, sa, sb)

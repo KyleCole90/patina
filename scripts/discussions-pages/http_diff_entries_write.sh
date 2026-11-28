@@ -38,8 +38,13 @@ side() {
   echo "-- asset accesses"; q "SELECT user_id, view_score, participate_score, action_level, asset_category, asset_group_code, membership_type FROM asset_user_accesses WHERE asset_code = 'discussion_topic_' || $t ORDER BY user_id"
   echo "-- topic"; q "SELECT last_reply_at IS NOT NULL FROM discussion_topics WHERE id = $t"
 }
-for pair in "t_a t_b" "rip_a rip_b"; do
+sub() { q "SELECT workflow_state, submission_type, submitted_at IS NOT NULL, attempt, body, grade, score, posted_at IS NULL FROM submissions WHERE assignment_id = $1 AND user_id = (SELECT user_id FROM pseudonyms WHERE id = $(j student)) ORDER BY id"; }
+if diff <(sub "$(j ga_asg)") <(sub "$(j gb_asg)"); then echo "DB graded submission identical ($(sub "$(j ga_asg)"))"; else echo "DB graded submission DIFF"; status=1; fi
+for pair in "t_a t_b" "rip_a rip_b" "g_a g_b"; do
   set -- $pair
-  if diff <(side "$(j $1)") <(side "$(j $2)"); then echo "DB side effects identical ($1 vs $2)"; else echo "DB side effects DIFF ($1 vs $2)"; status=1; fi
+  # stream data: Psych writes TimeWithZone objects and quotes some scalars; the Rust
+# YAML writes plain UTC times. Compare values, not that syntax.
+yaml_norm() { sed -E "s/[\"']//g; s/ +$//; /^ *(utc|zone|time|name): /d; s/ \!ruby\/object:ActiveSupport::TimeWithZone//"; }
+if diff <(side "$(j $1)" | yaml_norm) <(side "$(j $2)" | yaml_norm); then echo "DB side effects identical ($1 vs $2)"; else echo "DB side effects DIFF ($1 vs $2)"; status=1; fi
 done
 exit $status

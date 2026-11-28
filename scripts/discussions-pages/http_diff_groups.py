@@ -107,6 +107,7 @@ CASES = [
     ("course_index_student", f"/courses/{s['course_id']}/discussion_topics", "other"),
     ("course_ann_teacher", f"/courses/{s['course_id']}/announcements", "teacher"),
     ("course_topic_edit_teacher", f"/courses/{s['course_id']}/discussion_topics/{s['sec_topic_id']}/edit", "teacher"),
+    ("cr_graded_edit_teacher", f"/courses/{s['cr_course_id']}/discussion_topics/{s['cr_topic_id']}/edit", "teacher"),
     ("course_sec_topic_teacher", f"/courses/{s['course_id']}/discussion_topics/{s['sec_topic_id']}", "teacher"),
     ("course_sec_topic_visible", f"/courses/{s['course_id']}/discussion_topics/{s['sec_topic_id']}", "other"),
     ("course_sec_topic_hidden", f"/courses/{s['course_id']}/discussion_topics/{s['sec_topic_id']}", "student"),

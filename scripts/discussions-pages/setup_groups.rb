@@ -64,7 +64,19 @@ Timecop.freeze(now) do
   child = root_topic.child_topics.find_by(context: group) || root_topic.refresh_subtopics && root_topic.child_topics.find_by(context: group)
 end
 
+cr_course = Course.create!(name: "CRCourse", account: root, workflow_state: "available")
+cr_course.update!(conditional_release: true)
+cr_course.enroll_teacher(teacher, enrollment_state: "active")
+cr_topic = nil
+Timecop.freeze(now) do
+  cr_topic = cr_course.discussion_topics.build(title: "CR Graded", message: "<p>cr</p>", user: teacher)
+  cr_topic.assignment = cr_course.assignments.build(title: "CR Graded", points_possible: 10, submission_types: "discussion_topic")
+  cr_topic.save!
+end
+
 puts JSON.generate(
+  cr_course_id: cr_course.id,
+  cr_topic_id: cr_topic.id,
   now: now.iso8601,
   course_id: course.id,
   group_id: group.id,

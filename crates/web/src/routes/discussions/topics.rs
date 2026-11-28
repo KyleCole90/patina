@@ -615,12 +615,11 @@ pub(crate) async fn create(
     }
 
     // Complex features stay on Rails
-    if call.params.has("assignment")
-        || call.params.has("attachment")
-        || call.params.has("group_category_id")
-    {
+    if call.params.has("assignment") || call.params.has("attachment") {
         return Err(Fallback("discussion_topic#create complex params"));
     }
+    // `process_group_parameters`: a blank id means no group set
+    let group_category_raw = call.params.get("group_category_id").filter(|s| !s.is_empty() && *s != "null");
 
     let is_announcement = call.params.boolean("is_announcement") && can_create_ann;
     if is_announcement {
@@ -729,7 +728,7 @@ pub(crate) async fn create(
                 .map(str::to_string)
         };
         if raw.is_some() {
-            if is_group {
+            if is_group || group_category_raw.is_some() {
                 errors.insert(
                     "anonymous_state".into(),
                     json!("Group discussions cannot be anonymous."),
@@ -752,6 +751,31 @@ pub(crate) async fn create(
 
     let (is_section_specific, section_ids) =
         parse_and_validate_specific_sections(&call, pool, &ctx, me, &mut errors).await?;
+
+    let group_category_id = match (group_category_raw, &ctx) {
+        (None, _) => None,
+        (Some(_), ResolvedContext::Group(_)) => return Err(Fallback("discussion_topic#create complex params")),
+        (Some(raw), ResolvedContext::Course(c)) => {
+            let can_set = perm
+                .ask(|p| context_can(p, &ctx, Some(UserId(me)), "manage_groups_add"))
+                .await?;
+            if !can_set {
+                errors.insert("group".into(), json!("You cannot set a grouped discussion as a student."));
+                None
+            } else {
+                let id: i64 = raw.parse().map_err(|_| Fallback("discussion_topic#create complex params"))?;
+                match ddb::course_group_category(pool, c.id, id).await? {
+                    Some(id) => Some(id),
+                    None => return Ok(call.error(ApiError::NotFound)),
+                }
+            }
+        }
+    };
+    if group_category_id.is_some()
+        && (is_section_specific || super::topic_stream::topic_notifications_exist(pool).await?)
+    {
+        return Err(Fallback("discussion_topic#create complex params"));
+    }
 
     let sort_order = match call.params.get("sort_order") {
         None => "desc",
@@ -922,6 +946,14 @@ pub(crate) async fn create(
         Some(me),
     )
     .await?;
+    if group_category_id.is_some()
+        && (!associations.is_empty()
+            || ddb::group_category_child_title_too_long(pool, group_category_id, title).await?)
+    {
+        // `AttachmentAssociation.copy_associations` to the children, or a child title
+        // `truncate_text` would cut
+        return Err(Fallback("discussion_topic#create complex params"));
+    }
     let new_id = ddb::insert_discussion_topic(
         pool,
         &ddb::CreateTopicInput {
@@ -952,10 +984,18 @@ pub(crate) async fn create(
             anonymous_state: anonymous_state.as_deref(),
             is_section_specific,
             section_ids: &section_ids,
+            group_category_id,
             now,
         },
     )
     .await?;
+    // `after_save :update_subtopics`
+    if group_category_id.is_some() {
+        let plan = ddb::plan_subtopics(pool, new_id, None).await?;
+        ddb::refresh_subtopics(pool, new_id, &plan, now).await?;
+        // `create_participant` held the author's subscription (`:not_in_group_set`)
+        ddb::set_author_participant_subscribed(pool, new_id, me, false).await?;
+    }
 
     if can_moderate {
         apply_positioning_params(&call, pool, &ctx, new_id, now).await?;
@@ -1808,9 +1848,20 @@ fn parse_optional_dt(raw: Option<&str>) -> Result<Option<chrono::NaiveDateTime>,
     if s.is_empty() || s == "null" {
         return Ok(None);
     }
-    chrono::DateTime::parse_from_rfc3339(s)
-        .map(|dt| Some(dt.naive_utc()))
-        .map_err(|_| Fallback("discussion_topic non-rfc3339 date"))
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+        return Ok(Some(dt.naive_utc()));
+    }
+    // `Time#to_s` (`2026-11-28 12:00:00 UTC` / `+0000`), which `Time.zone.parse` reads;
+    // callers have already required a UTC user and root account
+    if let Some(base) = s.strip_suffix(" UTC") {
+        if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(base, "%Y-%m-%d %H:%M:%S") {
+            return Ok(Some(dt));
+        }
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S %z") {
+        return Ok(Some(dt.naive_utc()));
+    }
+    Err(Fallback("discussion_topic non-rfc3339 date"))
 }
 
 fn is_midnight_utc(dt: chrono::NaiveDateTime) -> bool {

@@ -48,9 +48,20 @@ Timecop.freeze(now) do
   rip_b = course.discussion_topics.create!(title: "RipB", message: "<p>R</p>", user: teacher, discussion_type: "threaded", require_initial_post: true)
   rip_ea = rip_a.reply_from(user: teacher, text: "teacher seed")
   rip_eb = rip_b.reply_from(user: teacher, text: "teacher seed")
+  ga = course.discussion_topics.build(title: "GradedA", message: "<p>g</p>", user: teacher, discussion_type: "threaded")
+  ga.assignment = course.assignments.build(title: "GradedA", points_possible: 10, submission_types: "discussion_topic")
+  ga.save!
+  gb = course.discussion_topics.build(title: "GradedB", message: "<p>g</p>", user: teacher, discussion_type: "threaded")
+  gb.assignment = course.assignments.build(title: "GradedB", points_possible: 10, submission_types: "discussion_topic")
+  gb.save!
+  @graded = [ga, gb]
 end
 
 puts JSON.generate(
+  g_a: @graded[0].id,
+  g_b: @graded[1].id,
+  ga_asg: @graded[0].assignment_id,
+  gb_asg: @graded[1].assignment_id,
   now: now.iso8601,
   course_id: course.id,
   t_a: t_a.id,

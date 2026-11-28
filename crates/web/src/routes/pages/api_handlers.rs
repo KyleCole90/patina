@@ -734,7 +734,11 @@ async fn perform_save(
 ) -> Outcome {
     let params = &call.params;
     // Broadcast notifications on notify_of_update
-    if params.has("wiki_page[notify_of_update]") && params.boolean("wiki_page[notify_of_update]") {
+    // only `:updated_wiki_page`'s broadcast reads it, which needs the notification row
+    if params.has("wiki_page[notify_of_update]")
+        && params.boolean("wiki_page[notify_of_update]")
+        && canvas_db::graphql_wave7::has_any_notification(call.ctx.app.db.default_pool(), &["Updated Wiki Page"]).await?
+    {
         return Err(Fallback("notify_of_update broadcast"));
     }
 
