@@ -2447,6 +2447,24 @@ pub async fn save_provisional_grade_submission(
     request_id: &str,
     now: NaiveDateTime,
 ) -> Result<(), GradeError> {
+    save_provisional_grade_submission_as(pool, course_id, assignment_id, user_id, None, post_manually, request_id, now)
+        .await
+}
+
+/// [`save_provisional_grade_submission`]; a `moderator` (`permits_moderation?`)
+/// is also assigned as `grader`, with `excused = opts[:excused] && score.blank?`
+/// (no excuse param: false).
+#[allow(clippy::too_many_arguments)]
+pub async fn save_provisional_grade_submission_as(
+    pool: &PgPool,
+    course_id: i64,
+    assignment_id: i64,
+    user_id: i64,
+    moderator: Option<i64>,
+    post_manually: bool,
+    request_id: &str,
+    now: NaiveDateTime,
+) -> Result<(), GradeError> {
     let course = load_grading_course(pool, course_id).await?.ok_or(GradeError::NotFound)?;
     let asg = load_grading_assignment(pool, assignment_id).await?.ok_or(GradeError::NotFound)?;
     let before = load_submission_any_state(pool, assignment_id, user_id)
@@ -2458,6 +2476,12 @@ pub async fn save_provisional_grade_submission(
         || before.excused_bool()
         || has_previous_graded_version(pool, before.id).await?;
     let mut sub = before.clone();
+    if let Some(g) = moderator {
+        sub.grader_id = Some(g);
+        // `Submission#excused=` stores `false` for any falsy value
+        sub.excused = Some(false);
+    }
+    let excused_changed = sub.excused != before.excused;
     if sub.grade_matches_current_submission == Some(true)
         && ((sub.score.is_some() && sub.grade.is_some()) || sub.excused_bool())
     {
@@ -2473,7 +2497,8 @@ pub async fn save_provisional_grade_submission(
         &mut sub,
         &SaveOpts {
             regraded: false,
-            audit_grade_changes: false,
+            // `audit_grade_changes = did_grade || submission.excused_changed?`
+            audit_grade_changes: excused_changed,
             versioning: if previously_graded { Versioning::Explicit } else { Versioning::Save },
             graded_anonymously_set: false,
             post_manually,
