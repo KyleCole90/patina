@@ -342,6 +342,48 @@ pub async fn load(pool: &PgPool, scope: &Scope) -> Result<Facts, sqlx::Error> {
     Ok(f)
 }
 
+/// Adds `role_ids` that `load` didn't reach (no scoped user holds them), with
+/// their overrides on the loaded accounts, e.g. the role an admin is granted.
+pub async fn load_roles(pool: &PgPool, f: &mut Facts, role_ids: &[RoleId]) -> Result<(), sqlx::Error> {
+    let missing = ids(role_ids.iter().copied().filter(|r| !f.roles.contains_key(r)), |r| r.0);
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let roles: Vec<(i64, String, String, Option<i64>, String)> = sqlx::query_as(
+        "SELECT id, name, base_role_type, account_id, workflow_state FROM public.roles WHERE id = ANY($1)",
+    )
+    .bind(&missing)
+    .fetch_all(pool)
+    .await?;
+    for (id, name, base, account, state) in roles {
+        let state = match state.as_str() {
+            "built_in" => RoleState::BuiltIn,
+            "active" => RoleState::Active,
+            "inactive" => RoleState::Inactive,
+            _ => RoleState::Deleted,
+        };
+        let base = BaseRole::parse(&base).unwrap_or(BaseRole::NoPermissions);
+        f.roles.insert(RoleId(id), Role { id: RoleId(id), name, base, account: account.map(AccountId), state });
+    }
+    let account_ids = ids(f.accounts.keys().copied(), |a| a.0);
+    let overrides: Vec<(i64, i64, String, bool, bool, bool, bool)> = sqlx::query_as(
+        "SELECT context_id, role_id, permission, enabled, locked, applies_to_self, applies_to_descendants
+         FROM public.role_overrides
+         WHERE context_type = 'Account' AND context_id = ANY($1) AND role_id = ANY($2) AND enabled IS NOT NULL",
+    )
+    .bind(&account_ids)
+    .bind(&missing)
+    .fetch_all(pool)
+    .await?;
+    for (a, r, perm, enabled, locked, applies_to_self, applies_to_descendants) in overrides {
+        f.overrides.insert(
+            (AccountId(a), RoleId(r), perm),
+            RoleOverride { enabled, locked, applies_to_self, applies_to_descendants },
+        );
+    }
+    Ok(())
+}
+
 /// Loads `wanted` and their parent chains, skipping accounts already loaded.
 async fn load_accounts(
     pool: &PgPool,
