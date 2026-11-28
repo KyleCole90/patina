@@ -2248,9 +2248,12 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
         _ => None,
     };
     if associations.as_ref().is_some_and(|a| !a.is_empty())
-        && (event.series_uuid.is_some() || param_rrule_nonempty || child_specs.is_some())
+        && child_specs.is_some()
     {
-        return Err(Fallback("calendar_event series attachment associations"));
+        return Err(Fallback("calendar_event child events attachment associations"));
+    }
+    if let Some(Some(d)) = &sanitized_desc {
+        super::check_description_renders(&call, Some(d), &event.context_type, event.context_id).await?;
     }
     if let Some(Some(d)) = &sanitized_desc {
         super::check_description_renders(&call, Some(d), &event.context_type, event.context_id).await?;
@@ -2651,6 +2654,7 @@ async fn update_series_event(
                 json!({ "message": "You may not update a locked event" }),
             )));
         }
+        let old_desc_target_event = target_event.description.clone();
         apply_mutable_non_date_fields(call, &mut target_event, sanitized_desc);
         let dates_changed = Some(eff_start) != target_event.start_at || Some(eff_end) != target_event.end_at;
         let all_day_changed = explicit_all_day.is_some_and(|b| Some(b) != target_event.all_day);
@@ -2675,6 +2679,7 @@ async fn update_series_event(
             target_event.user_id = Some(viewer_id);
         }
         let updated = cdb::update_calendar_event_row(pool, &target_event, now).await?;
+        sync_event_associations(call, updated.id, old_desc_target_event.as_deref(), &updated, false).await?;
         cdb::touch_context(pool, &updated.context_type, updated.context_id, now).await?;
         let (data, mut perm) =
             load_render_data(call, &[updated.clone()], &[], Some(viewer_id), &includes).await?;
@@ -2830,6 +2835,7 @@ async fn update_series_event(
     let mut updated_events: Vec<CalendarEventRow> = Vec::with_capacity(dtstart_list.len().max(1));
     if change_to_single_event {
         let mut single = target_event.clone();
+        let old_desc_single = single.description.clone();
         apply_mutable_non_date_fields(call, &mut single, sanitized_desc);
         let dates_changed = Some(eff_start) != single.start_at || Some(eff_end) != single.end_at;
         let all_day_changed = explicit_all_day.is_some_and(|b| Some(b) != single.all_day);
@@ -2854,6 +2860,7 @@ async fn update_series_event(
             }
         }
         let saved = cdb::update_calendar_event_row(pool, &single, now).await?;
+        sync_event_associations(call, saved.id, old_desc_single.as_deref(), &saved, false).await?;
         for other in &events {
             if other.id != saved.id {
                 cdb::soft_delete_calendar_event(pool, other.id, now).await?;
@@ -2865,6 +2872,7 @@ async fn update_series_event(
             let s0 = Some(dts);
             let e0 = Some(dts + duration);
             if let Some(mut ev) = events.get(i).cloned() {
+                let old_desc_ev = ev.description.clone();
                 apply_mutable_non_date_fields(call, &mut ev, sanitized_desc);
                 if let Some((new_ctx, _)) = moved_ctx {
                     ev.context_type = new_ctx.context_type().into();
@@ -2896,6 +2904,7 @@ async fn update_series_event(
                     ev.user_id = Some(viewer_id);
                 }
                 let saved = cdb::update_calendar_event_row(pool, &ev, now).await?;
+                sync_event_associations(call, saved.id, old_desc_ev.as_deref(), &saved, false).await?;
                 updated_events.push(saved);
             } else {
                 // Create additional event in series
@@ -2948,6 +2957,7 @@ async fn update_series_event(
                     },
                 )
                 .await?;
+                sync_event_associations(call, inserted.id, None, &inserted, true).await?;
                 updated_events.push(inserted);
             }
         }
@@ -4180,4 +4190,27 @@ async fn set_course_timetable_events_action(
         .await
         .map_err(|_| Fallback("enqueue timetable_events job"))?;
     Ok(call.json(json!({ "status": "ok" })))
+}
+
+/// `LinkedAttachmentHandler` after one event of a series is saved: only when
+/// its description changed (or it's new).
+async fn sync_event_associations(
+    call: &Call,
+    id: i64,
+    old_description: Option<&str>,
+    row: &CalendarEventRow,
+    inserted: bool,
+) -> Result<(), Fallback> {
+    if !inserted && old_description == row.description.as_deref() {
+        return Ok(());
+    }
+    let a = super::plan_event_associations(
+        call,
+        row.description.as_deref(),
+        (!inserted).then_some(id),
+        (row.context_type.as_str(), row.context_id),
+        row.root_account_id,
+    )
+    .await?;
+    a.apply(&crate::user_content::Req::from(call), id).await
 }
