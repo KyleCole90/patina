@@ -5034,3 +5034,144 @@ pub async fn ungraded_quizzes_needing_submitting(
     .fetch_all(pool)
     .await
 }
+
+/// `(assignment_id, grade, workflow_state)` of `user`'s submissions to `assignment_ids`,
+/// for `courses/_recent_event`'s `readable_grade(submission)`. One row per assignment.
+pub async fn user_submission_grades(
+    pool: &PgPool,
+    user_id: i64,
+    assignment_ids: &[i64],
+) -> Result<Vec<(i64, Option<String>, String)>, sqlx::Error> {
+    if assignment_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT DISTINCT ON (assignment_id) assignment_id, grade, workflow_state
+         FROM public.submissions
+         WHERE user_id = $1 AND assignment_id = ANY($2)
+         ORDER BY assignment_id, id",
+    )
+    .bind(user_id)
+    .bind(assignment_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// Whether any published peer review sub-assignment in `course_ids` has a
+/// submission that could need grading (a superset of `needs_grading_conditions`).
+pub async fn peer_review_sub_assignments_may_need_grading(
+    pool: &PgPool,
+    course_ids: &[i64],
+) -> Result<bool, sqlx::Error> {
+    if course_ids.is_empty() {
+        return Ok(false);
+    }
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT 1 FROM public.assignments a JOIN public.submissions s ON s.assignment_id = a.id
+            WHERE a.context_type = 'Course' AND a.context_id = ANY($1)
+              AND a.type = 'PeerReviewSubAssignment' AND a.workflow_state <> 'deleted'
+              AND s.submission_type IS NOT NULL
+              AND (s.workflow_state IN ('submitted', 'pending_review')
+                   OR (s.workflow_state = 'graded' AND s.grade_matches_current_submission = FALSE))
+        )",
+    )
+    .bind(course_ids)
+    .fetch_one(pool)
+    .await
+}
+
+/// `UserLearningObjectScopes#assignments_needing_moderation`: unpublished moderated
+/// assignments `user` is the final grader of, with a provisional grade on a
+/// submission that needs grading. Rails doesn't order these.
+pub async fn todo_assignments_needing_moderation(
+    pool: &PgPool,
+    user_id: i64,
+    course_ids: &[i64],
+    checkpoint_enabled_courses: &[i64],
+) -> Result<Vec<TodoAssignmentRow>, sqlx::Error> {
+    if course_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT a.id, a.context_id, c.name AS course_name, c.course_code AS course_short_name,
+                a.due_at, NULL::timestamp AS cached_due_date, a.created_at,
+                COALESCE(a.type, 'Assignment') AS type, a.sub_assignment_tag, a.parent_assignment_id
+         FROM public.assignments a
+         JOIN public.courses c ON c.id = a.context_id
+         WHERE a.context_type = 'Course'
+           AND a.context_id = ANY($2)
+           AND a.workflow_state <> 'deleted'
+           AND (a.type IS NULL OR a.type = 'Assignment')
+           AND a.submission_types IS NOT NULL
+           AND a.submission_types NOT IN ('', 'none', 'not_graded', 'on_paper', 'wiki_page')
+           AND NOT (a.context_id = ANY($3) AND a.has_sub_assignments = TRUE)
+           AND NOT EXISTS (
+             SELECT 1 FROM public.ignores ig
+             WHERE ig.asset_type = 'Assignment' AND ig.asset_id = a.id
+               AND ig.user_id = $1 AND ig.purpose = 'moderation')
+           AND a.final_grader_id = $1
+           AND a.moderated_grading = TRUE
+           AND a.grades_published_at IS NULL
+           AND a.id IN (
+             SELECT s.assignment_id
+             FROM public.moderated_grading_provisional_grades pg
+             JOIN public.submissions s ON s.id = pg.submission_id
+             WHERE s.assignment_id = a.id
+               AND s.submission_type IS NOT NULL
+               AND (s.excused = false OR s.excused IS NULL)
+               AND (s.workflow_state = 'pending_review'
+                    OR (s.workflow_state IN ('submitted', 'graded')
+                        AND (s.score IS NULL OR s.grade_matches_current_submission = false))))
+         ORDER BY a.id",
+    )
+    .bind(user_id)
+    .bind(course_ids)
+    .bind(checkpoint_enabled_courses)
+    .fetch_all(pool)
+    .await
+}
+
+/// `User#peer_review_sub_assignments_needing_submitting` (`ORDER BY due_at`, limit 15).
+pub async fn todo_peer_review_sub_assignments_needing_submitting(
+    pool: &PgPool,
+    user_id: i64,
+    course_ids: &[i64],
+    due_after: NaiveDateTime,
+    due_before: NaiveDateTime,
+) -> Result<Vec<TodoAssignmentRow>, sqlx::Error> {
+    if course_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT a.id, a.context_id, c.name AS course_name, c.course_code AS course_short_name,
+                a.due_at, NULL::timestamp AS cached_due_date, a.created_at,
+                a.type, a.sub_assignment_tag, a.parent_assignment_id
+         FROM public.assignments a
+         JOIN public.courses c ON c.id = a.context_id
+         WHERE a.context_type = 'Course'
+           AND a.context_id = ANY($2)
+           AND a.type = 'PeerReviewSubAssignment'
+           AND a.workflow_state = 'published'
+           AND a.submission_types IS NOT NULL
+           AND a.submission_types NOT IN ('', 'none', 'not_graded', 'on_paper', 'wiki_page')
+           AND NOT EXISTS (
+             SELECT 1 FROM public.ignores ig
+             WHERE ig.asset_type = 'Assignment' AND ig.asset_id = a.id
+               AND ig.user_id = $1 AND ig.purpose = 'submitting')
+           AND NOT EXISTS (
+             SELECT 1 FROM public.submissions s
+             WHERE s.assignment_id = a.id AND s.workflow_state <> 'deleted'
+               AND (s.submission_type IS NOT NULL OR s.excused = TRUE) AND s.user_id = $1)
+           AND (a.due_at IS NULL OR a.due_at > $3)
+           AND (a.due_at IS NULL OR a.due_at <= $4)
+         ORDER BY a.due_at
+         LIMIT 15",
+    )
+    .bind(user_id)
+    .bind(course_ids)
+    .bind(due_after)
+    .bind(due_before)
+    .fetch_all(pool)
+    .await
+}
