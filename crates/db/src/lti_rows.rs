@@ -2140,3 +2140,31 @@ pub async fn lti_registrations_visible(pool: &PgPool, account_id: i64, site_admi
     .fetch_one(pool)
     .await
 }
+
+/// `users.lti_id` and `users.lti_context_id`.
+pub async fn user_lti_ids(pool: &PgPool, user_id: i64) -> Result<(Option<String>, Option<String>), sqlx::Error> {
+    let row: Option<(Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT lti_id, lti_context_id FROM public.users WHERE id = $1")
+            .bind(user_id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(row.unwrap_or((None, None)))
+}
+
+/// `user.past_lti_ids.find_by(context:)&.user_lti_id` (`User#lookup_lti_id`).
+pub async fn find_past_lti_user_id(
+    pool: &PgPool,
+    user_id: i64,
+    context_type: &str,
+    context_id: i64,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT user_lti_id FROM public.user_past_lti_ids
+         WHERE user_id = $1 AND context_type = $2 AND context_id = $3 LIMIT 1",
+    )
+    .bind(user_id)
+    .bind(context_type)
+    .bind(context_id)
+    .fetch_optional(pool)
+    .await
+}

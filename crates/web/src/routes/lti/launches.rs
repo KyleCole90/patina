@@ -23,6 +23,9 @@ use super::settings::{
     tool_matches_host, tool_matches_url, valid_placements,
 };
 use super::{ContextKind, Env, Outcome, path_id, require_user};
+
+mod eula;
+pub(crate) use eula::{account_eula_launch, course_eula_launch};
 use crate::AppState;
 use crate::api::{self, ApiError, Fallback};
 use crate::auth::Source;
@@ -1738,9 +1741,9 @@ async fn page_flag_enabled(
 
 /// Renders `app/views/lti/_lti_message.html.erb` + `app/views/lti/_launch_iframe.html.erb`.
 #[allow(clippy::too_many_arguments)]
-fn render_lti_message_html(
+fn render_lti_message_html<K: AsRef<str>, V: AsRef<str>>(
     resource_url: &str,
-    params: &BTreeMap<String, String>,
+    params: impl IntoIterator<Item = (K, V)>,
     tool_form_id: Option<&str>,
     post_message_token: &str,
     launch_type_attr: &str,
@@ -1788,6 +1791,7 @@ fn render_lti_message_html(
         mtype = esc(message_type),
     ));
     for (k, v) in params {
+        let (k, v) = (k.as_ref(), v.as_ref());
         html.push_str(&format!(
             "      <input type=\"hidden\" name=\"{}\" id=\"{}\" value=\"{}\" autocomplete=\"off\" />\n",
             esc(k),

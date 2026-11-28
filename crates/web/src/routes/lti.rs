@@ -122,6 +122,14 @@ pub fn routes() -> Router<AppState> {
             "/courses/{course_id}/external_tools/{id}/resource_selection",
             ported(get(launches::course_resource_selection_html)),
         )
+        .route(
+            "/courses/{course_id}/external_tools/{id}/eula_launch",
+            ported(get(launches::course_eula_launch)),
+        )
+        .route(
+            "/accounts/{account_id}/external_tools/{id}/eula_launch",
+            ported(get(launches::account_eula_launch)),
+        )
         .route("/test/mock_lti/login", ported(post(launches::mock_lti_login)))
         .route(
             "/api/v1/accounts/{account_id}/lti_registrations",
