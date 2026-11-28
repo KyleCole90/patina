@@ -44,7 +44,7 @@ Second pass moved 31 more cp11 requests (102 total). Reviewer fallbacks left: se
 | `c86d3b6b432` | shared policy: `assignment_overrides_for_user`, `assignment_in_closed_grading_period`, `permits_moderation` pub | - | - | - |
 | `17ceffcf5e6` | shared inbox: `GetTotalRecipients` on differentiation tags the sender can manage | 1/2 (other: Rails 500, proxied) | 30/30 | 9/9 |
 | `dcb01b3236c` | shared `graphql.rs`: logged-out non-JSON POST -> 302 /login with return_to=referer and warning flash | 3/3 status, Location, body; `log_session_id` not emitted (as in every Rust login redirect) | 4/4 comment library | 2/2 |
-| `a853ddf3331` | `GetDiscussionQuery` student overrides + checkpoints; gradebook grading periods, moderated comments (moderator, provisional grader); section-limited `GetCourseQuery` / `Selective_Release_GetStudentsQuery`; `GetInboxSubmissionComments`; LTI processors | 6/6, 6/6, 7/7, 2/2, 1/1 | 345/345 over 12 files (7 grade_detail + 1 comment_library flakes passed on rerun) | all served except blockers below |
+| `a853ddf3331` | `GetDiscussionQuery` student overrides + checkpoints; gradebook grading periods, moderated comments (moderator, provisional grader); section-limited `GetCourseQuery` / `Selective_Release_GetStudentsQuery`; `GetInboxSubmissionComments`; LTI processors | 6/6, 6/6, 7/7, 2/2, 1/1 | 338/338 over 12 files (7 grade_detail + 1 comment_library flakes passed on rerun) | all served except blockers below |
 | `2af5f5d5b8c` | `SpeedGrader_LtiAssetReportsQuery` with reports | 2/2 | asset_processor 2/3 both modes (same failure) | 2/2 |
 
 ## Blockers (no ORDER BY in Rails)
