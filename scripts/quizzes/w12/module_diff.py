@@ -69,6 +69,23 @@ def api_create(base, path, ps):
     return r.status, r.read().decode(errors="replace")[:200]
 
 
+def api_lock(base, path, ps):
+    h = {"Host": "www.example.com", "Accept": "application/json", "X-Canvas-Test-Reset": "1",
+         "X-Canvas-Test-Now": NOW, "X-Canvas-Test-Time-Frozen": "1", "X-Canvas-Test-Pseudonym": str(ps)}
+    try:
+        r = urllib.request.urlopen(urllib.request.Request(base + path, headers=h))
+    except urllib.error.HTTPError as e:
+        r = e
+    try:
+        j = json.loads(r.read().decode(errors="replace"))
+    except ValueError:
+        return r.status, None
+    rows = j if isinstance(j, list) else [j]
+    keep = ("locked_for_user", "lock_info", "lock_explanation")
+    out = json.dumps([{k: x.get(k) for k in keep} for x in rows], sort_keys=True)
+    return r.status, re.sub(r"(ModN) [RS]\b", r"\1 T", re.sub(r"\d+", "N", out))
+
+
 def state2(s):
     return psql(f"select workflow_state, current from context_module_progressions where context_module_id={s['module2']} and user_id={s['user']}")
 
@@ -78,6 +95,7 @@ def flow(base, side):
     c, ps, u = s["course"], s["student"], s["user"]
     res = []
     res.append(("show gated quiz locked", page_lock(base, f"/courses/{c}/quizzes/{s['gated']}", ps), state2(s)))
+    res.append(("api show gated quiz", api_lock(base, f"/api/v1/courses/{c}/quizzes/{s['gated']}", ps), state2(s)))
     res.append(("api create gated quiz", api_create(base, f"/api/v1/courses/{c}/quizzes/{s['gated']}/submissions", ps), state2(s)))
     res.append(("show view quiz", send(base, "GET", f"/courses/{c}/quizzes/{s['view']}", ps), state(s)))
     res.append(("show score quiz module_item_id", send(base, "GET", f"/courses/{c}/quizzes/{s['score']}?module_item_id=1", ps), state(s)))

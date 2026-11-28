@@ -1040,6 +1040,7 @@ pub fn resolve_dates_visible_to(
 // ============================================================================
 
 /// Options for `serialize_quiz_json`.
+#[derive(Clone)]
 pub struct QuizJsonOpts {
     pub include_question_types: bool,
     pub jsonapi: bool,
@@ -1098,7 +1099,18 @@ pub async fn serialize_quiz_json(
     } else {
         false
     };
-    serialize_quiz_json_parts(
+    // `locked_for?`'s module lock, when the caller didn't evaluate it
+    let with_lock;
+    let opts = match me {
+        Some(uid) if opts.module_lock.is_none() && in_module && !cp.read_as_admin => {
+            let (_, lock) =
+                super::module_action::load_with_lock(&call.ctx, course.id, quiz.id, quiz.assignment_id, uid, now).await?;
+            with_lock = QuizJsonOpts { module_lock: Some(lock), ..opts.clone() };
+            &with_lock
+        }
+        _ => opts,
+    };
+    let mut v = serialize_quiz_json_parts(
         origin,
         me,
         now,
@@ -1119,7 +1131,21 @@ pub async fn serialize_quiz_json(
         in_paced_course,
         opts,
     )
-    .await
+    .await?;
+    // `description_formatter`: `api_user_content(description, context, user)`
+    if let Some(Value::String(desc)) = v.get_mut("description").filter(|d| d.as_str().is_some_and(|s| s.contains('<'))) {
+        let c = crate::user_content::Content {
+            ctx_type: "Course",
+            ctx_id: course.id,
+            media_ctx: None,
+            location: None,
+            viewer: me,
+            is_public: cp.course_is_public,
+        };
+        let rendered = crate::user_content::rewrite(call, desc.as_str(), &c).await?;
+        *desc = rendered;
+    }
+    Ok(v)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1355,6 +1381,13 @@ pub async fn serialize_quiz_json_parts(
     if !opts.skip_lock_tests {
         locked_json(&mut m, lock_info.as_ref(), "quiz", Some(course.id), origin, now)
             .map_err(|e| Fallback(e.0))?;
+        // `LockedSerializer#lock_explanation` passes `include_js: false`
+        if let Some(Value::String(e)) = m.get_mut("lock_explanation") {
+            *e = e.replace(
+                "<a style='display: none;' class='module_prerequisites_fallback'",
+                "<a  class='module_prerequisites_fallback'",
+            );
+        }
     }
     m.insert("hide_results".into(), fmt_opt_str(quiz.hide_results.as_deref()));
     m.insert(

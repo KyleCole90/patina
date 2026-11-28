@@ -464,13 +464,10 @@ async fn create_action(
         _ => return Err(Fallback("quizzes_api create non-hash quiz param")),
     };
 
-    if let Some(desc_p) = obj.get("description") {
-        if let Some(s) = desc_p.text() {
-            if s.contains('<') || s.contains("/files/") || s.contains("$CANVAS_") {
-                return Err(Fallback("quizzes_api create html description"));
-            }
-        }
-    }
+    let processed_description = match obj.get("description").and_then(Param::text) {
+        Some(s) => Some(incoming_description(&call, course.id, s, "quizzes_api create html description").await?),
+        None => None,
+    };
 
     // Parse due_at/lock_at/unlock_at/show_correct_answers_at/hide_correct_answers_at early
     // so SubmittablesGradingPeriodProtection runs BEFORE save (exact Rails order!).
@@ -558,7 +555,7 @@ async fn create_action(
 
     let description = obj.get("description").and_then(|p| match p {
         Param::Null => None,
-        _ => p.text().map(str::to_string),
+        _ => processed_description.clone(),
     });
 
     // Verify assignment_group_id belongs to course
@@ -1221,14 +1218,10 @@ async fn update_action(
     {
         return Err(Fallback("quizzes_api update notify_of_update"));
     }
-    // If description contains anything needing HTML sanitization / user_content processing, fallback.
-    if let Some(desc_p) = obj.get("description") {
-        if let Some(s) = desc_p.text() {
-            if s.contains('<') || s.contains("/files/") || s.contains("$CANVAS_") {
-                return Err(Fallback("quizzes_api update html description"));
-            }
-        }
-    }
+    let processed_description = match obj.get("description").and_then(Param::text) {
+        Some(s) => Some(incoming_description(&call, course.id, s, "quizzes_api update html description").await?),
+        None => None,
+    };
     // If time_limit increases while students are taking the quiz, Rails updates open submissions' end_at.
     if obj.contains_key("time_limit") && qdb::quiz_has_student_submissions(pool, quiz.id).await? {
         return Err(Fallback("quizzes_api update time_limit with submissions"));
@@ -1277,7 +1270,7 @@ async fn update_action(
     if let Some(p) = obj.get("description") {
         quiz.description = match p {
             Param::Null => None,
-            _ => p.text().map(str::to_string),
+            _ => processed_description.clone(),
         };
     }
     if obj.contains_key("due_at") {
@@ -1989,4 +1982,30 @@ async fn ip_filters_action(
         call.json(json!({ "quiz_ip_filters": slice })),
         &link,
     ))
+}
+
+/// `update_api_quiz`'s `process_incoming_html_content(description)`, then the
+/// model's `sanitize_field :description`. File and `$CANVAS_` links (which
+/// also need attachment associations on the versioned quiz) go to Rails.
+async fn incoming_description(call: &Call, course_id: i64, raw: &str, reason: &'static str) -> Result<String, Fallback> {
+    if !raw.contains('<') {
+        return Ok(raw.to_string());
+    }
+    if raw.contains("/files/") || raw.contains("$CANVAS_") || raw.contains("/media_attachments") {
+        return Err(Fallback(reason));
+    }
+    let processed = crate::user_content::process_incoming(&crate::user_content::Req::from(call), raw).await?;
+    let clean = canvas_a11y::sanitize::clean_canvas(&processed).map_err(|_| Fallback(reason))?;
+    // the response renders it with `api_user_content`; a case that can't be
+    // rendered must go to Rails before anything is written
+    let c = crate::user_content::Content {
+        ctx_type: "Course",
+        ctx_id: course_id,
+        media_ctx: None,
+        location: None,
+        viewer: call.ctx.login.as_ref().map(|l| l.user.id),
+        is_public: false,
+    };
+    crate::user_content::rewrite(call, &clean, &c).await?;
+    Ok(clean)
 }
