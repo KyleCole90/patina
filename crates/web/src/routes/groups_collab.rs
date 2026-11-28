@@ -909,6 +909,14 @@ pub(crate) async fn proxy_with_reason(app: AppState, req: Request, reason: &'sta
     proxy::forward_parts(&app, parts, body, reason).await
 }
 
+/// `render json: @record.errors, status: :bad_request` for one attribute's one error.
+pub(crate) fn validation_error(call: &Call, attr: &str, message: &str, kind: &str) -> Response {
+    call.error(ApiError::Json(
+        StatusCode::BAD_REQUEST,
+        json!({ "errors": { attr: [{ "attribute": attr, "message": message, "type": kind }] } }),
+    ))
+}
+
 pub(crate) fn params_array(call: &Call, name: &str) -> Vec<String> {
     ruby_array(&call.params, name).unwrap_or_default()
 }

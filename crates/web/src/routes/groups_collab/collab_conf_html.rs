@@ -58,7 +58,8 @@ pub async fn course_lti_collaborations_html(
     Path(course_id): Path<String>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| course_lti_collaborations_page(req, course_id)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| course_lti_collaborations_page(req, course_id, headers)).await
 }
 
 pub async fn group_collaborations_html(
@@ -66,7 +67,8 @@ pub async fn group_collaborations_html(
     Path(group_id): Path<String>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| group_collaborations_page(req, group_id)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| group_collaborations_page(req, group_id, headers)).await
 }
 
 pub async fn group_lti_collaborations_html(
@@ -82,7 +84,8 @@ pub async fn group_conferences_html(
     Path(group_id): Path<String>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| group_conferences_page(req, group_id)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| group_conferences_page(req, group_id, headers)).await
 }
 
 pub async fn group_conference_show(
@@ -164,6 +167,8 @@ pub(crate) struct CollabContextInfo<'a> {
     pub can_manage_content_delete: bool,
     pub can_manage_content: bool,
     pub account_chain: Vec<i64>,
+    /// Request headers for the 401 page (`None`: fall back to Rails), and `@context.is_public`'s name.
+    pub unauthorized: Option<(axum::http::HeaderMap, Option<String>)>,
     pub wrap_page: Box<dyn FnOnce(Page) -> Page + Send + 'a>,
 }
 
@@ -208,12 +213,17 @@ async fn course_collaborations_page(req: Req, raw_course: String) -> Result<Resp
         can_manage_content_delete: ctx.can("manage_course_content_delete"),
         can_manage_content: ctx.can("manage_content"),
         account_chain: chain,
+        unauthorized: None,
         wrap_page: Box::new(move |p| ctx.page(p)),
     };
     render_collaborations_index(&req, &shell, info).await
 }
 
-async fn course_lti_collaborations_page(req: Req, raw_course: String) -> Result<Response, Fallback> {
+async fn course_lti_collaborations_page(
+    req: Req,
+    raw_course: String,
+    headers: axum::http::HeaderMap,
+) -> Result<Response, Fallback> {
     let cid: i64 = raw_course.parse().map_err(|_| Fallback("non-numeric id"))?;
     let shell = Shell::load(&req).await?;
     if shell.fake_student() {
@@ -221,7 +231,21 @@ async fn course_lti_collaborations_page(req: Req, raw_course: String) -> Result<
     }
     let extra = &["read", "create_collaborations", "manage_content"];
     let ctx = CourseShell::load(&req, &shell, cid, extra).await?;
-    if !ctx.can("read") || !ctx.tab_enabled(nav::TAB_COLLABORATIONS_NEW) {
+    if !ctx.can("read") {
+        return crate::routes::discussions::pages::render_course_unauthorized(
+            &req,
+            &shell,
+            ctx,
+            &headers,
+            crate::routes::discussions::pages::CourseUnauthOpts {
+                active_tab: Some("collaborations"),
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+    // The nav's tab list hides this tab in cases Rails' `tabs_available` keeps it
+    if !ctx.tab_enabled(nav::TAB_COLLABORATIONS_NEW) {
         return Err(Fallback("lti_collaborations unauthorized or tab disabled"));
     }
     let pool = req.ctx.app.db.default_pool();
@@ -314,6 +338,20 @@ pub(crate) async fn render_collaborations_index(
         return Err(Fallback("collaborations not configured redirect"));
     }
 
+    if !info.can_read {
+        if let Some((headers, public)) = &info.unauthorized {
+            return super::pages::render_unauthorized_page(
+                req,
+                shell,
+                headers,
+                info.wrap_page,
+                public.as_deref(),
+                Some("collaborations"),
+                false,
+            )
+            .await;
+        }
+    }
     if !info.can_read || !info.tab_enabled {
         return Err(Fallback("collaborations HTML unauthorized or tab disabled"));
     }
@@ -741,6 +779,8 @@ pub(crate) struct ConfContextInfo<'a> {
     pub can_manage_content_delete: bool,
     pub can_manage_content: bool,
     pub show_conference_alternatives: bool,
+    /// Request headers for the 401 page (`None`: fall back to Rails), and `@context.is_public`'s name.
+    pub unauthorized: Option<(axum::http::HeaderMap, Option<String>)>,
     pub wrap_page: Box<dyn FnOnce(Page) -> Page + Send + 'a>,
 }
 
@@ -781,12 +821,13 @@ async fn course_conferences_page(req: Req, raw_course: String) -> Result<Respons
         can_manage_content_delete: ctx.can("manage_course_content_delete"),
         can_manage_content: ctx.can("manage_content"),
         show_conference_alternatives: show_alt,
+        unauthorized: None,
         wrap_page: Box::new(move |p| ctx.page(p)),
     };
     render_conferences_index(&req, &shell, info).await
 }
 
-async fn group_collaborations_page(req: Req, raw_group: String) -> Result<Response, Fallback> {
+async fn group_collaborations_page(req: Req, raw_group: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     let gid: i64 = raw_group.parse().map_err(|_| Fallback("non-numeric id"))?;
     let shell = Shell::load(&req).await?;
     if shell.fake_student() {
@@ -821,6 +862,7 @@ async fn group_collaborations_page(req: Req, raw_group: String) -> Result<Respon
         can_manage_content_delete: ctx.can("manage_course_content_delete"),
         can_manage_content: false,
         account_chain: chain,
+        unauthorized: Some((headers, ctx.group.is_public.unwrap_or(false).then(|| ctx.group.name.clone().unwrap_or_default()))),
         wrap_page: Box::new(move |p| ctx.page(p)),
     };
     render_collaborations_index(&req, &shell, info).await
@@ -858,7 +900,7 @@ async fn group_lti_collaborations_page(req: Req, raw_group: String) -> Result<Re
     page::render(&req, &shell, page).await
 }
 
-async fn group_conferences_page(req: Req, raw_group: String) -> Result<Response, Fallback> {
+async fn group_conferences_page(req: Req, raw_group: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     let gid: i64 = raw_group.parse().map_err(|_| Fallback("non-numeric id"))?;
     let shell = Shell::load(&req).await?;
     if shell.fake_student() {
@@ -902,6 +944,7 @@ async fn group_conferences_page(req: Req, raw_group: String) -> Result<Response,
         can_manage_content_delete: ctx.can("manage_course_content_delete"),
         can_manage_content: false,
         show_conference_alternatives: show_alt,
+        unauthorized: Some((headers, ctx.group.is_public.unwrap_or(false).then(|| ctx.group.name.clone().unwrap_or_default()))),
         wrap_page: Box::new(move |p| ctx.page(p)),
     };
     render_conferences_index(&req, &shell, info).await
@@ -1049,6 +1092,20 @@ pub(crate) async fn render_conferences_index(
         return Err(Fallback("conferences require_config redirect"));
     }
 
+    if !info.can_read {
+        if let Some((headers, public)) = &info.unauthorized {
+            return super::pages::render_unauthorized_page(
+                req,
+                shell,
+                headers,
+                info.wrap_page,
+                public.as_deref(),
+                Some("conferences"),
+                false,
+            )
+            .await;
+        }
+    }
     if !info.can_read || !info.tab_enabled {
         return Err(Fallback("conferences HTML unauthorized or tab disabled"));
     }

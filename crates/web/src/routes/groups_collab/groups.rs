@@ -423,7 +423,13 @@ async fn users_action(call: Call, raw_id: String, lang: Option<String>) -> Outco
         })
         .await?;
     let exclude_pseudonym = excludes.iter().any(|e| e == "pseudonym");
-    if !exclude_pseudonym && (group_admin_check.0 != group_admin_check.1 || course_id.is_none()) {
+    // `user_json_is_admin?(@group)` must agree with the course the serializer checks;
+    // without a course (an account group) the serializer treats the viewer as not an admin
+    let admin_differs = match course_id {
+        Some(_) => group_admin_check.0 != group_admin_check.1,
+        None => group_admin_check.0,
+    };
+    if !exclude_pseudonym && admin_differs {
         return Err(Fallback("groups#users admin/pseudonym context differs from course"));
     }
 
@@ -806,11 +812,10 @@ async fn create_action(call: Call, src: CreateSource, lang: Option<String>) -> O
             add_err("max_membership", "Must be greater than 1");
         }
     }
-    if let Some(sis) = sis_group_id {
-        if gdb::group_sis_id_exists(pool, ctx.root_account_id(), sis, None).await? {
-            return Err(Fallback("group sis_source_id uniqueness error format"));
-        }
-    }
+    let sis_taken = match sis_group_id {
+        Some(sis) => gdb::group_sis_id_exists(pool, ctx.root_account_id(), sis, None).await?,
+        None => false,
+    };
     if non_collaborative {
         if ctx.kind() != "Course" {
             add_err("base", "Non-collaborative groups must belong to a course");
@@ -829,6 +834,9 @@ async fn create_action(call: Call, src: CreateSource, lang: Option<String>) -> O
     }
     if !errors.is_empty() {
         return Err(Fallback("group create validation errors"));
+    }
+    if sis_taken {
+        return Ok(super::validation_error(&call, "sis_source_id", "has already been taken", "taken"));
     }
 
     // `update_max_membership_from_group_category`
@@ -967,9 +975,6 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
     if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
         return Ok(res);
     }
-    if call.params.has("members") || call.params.has("override_sis_stickiness") {
-        return Err(Fallback("group update with members or sis stickiness"));
-    }
     let group = match find_group(&call, &raw_id).await? {
         Ok(g) => g,
         Err(res) => return Ok(res),
@@ -1071,7 +1076,13 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
     let is_public_update = if call.params.has("is_public") {
         let want = call.params.boolean("is_public");
         if group.is_public == Some(true) && !want {
-            return Err(Fallback("group update cannot change public to private"));
+            // `validates_allowed_transitions :is_public, false => true`
+            return Ok(super::validation_error(
+                &call,
+                "is_public",
+                "cannot be changed to that value",
+                "cannot be changed to that value",
+            ));
         }
         if group.non_collaborative && want {
             return Err(Fallback("non-collaborative group cannot be public"));
@@ -1114,6 +1125,18 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
         return Err(Fallback("group update sticky sis field"));
     }
 
+    // `override_sis_stickiness=false` drops stuck fields from the update
+    if call.params.has("override_sis_stickiness")
+        && !crate::routes::submissions::value_to_boolean(call.params.get("override_sis_stickiness"))
+        && group.stuck_sis_fields.as_deref().is_some_and(|f| !f.trim().is_empty())
+    {
+        return Err(Fallback("group update with members or sis stickiness"));
+    }
+    let members = match call.params.value("members") {
+        None => None,
+        Some(p) => Some(plan_members(&call, &group, p).await?),
+    };
+
     let mut tx = pool.begin().await?;
     let updated = gdb::update_group(
         &mut tx,
@@ -1134,8 +1157,12 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
         },
     )
     .await?;
+    if let Some(plan) = &members {
+        apply_members(&mut tx, &group, plan, now).await?;
+    }
     gdb::touch_group_users(&mut tx, group.id, now).await?;
     tx.commit().await?;
+    let updated = if members.is_some() { gdb::find_group(pool, group.id).await?.unwrap_or(updated) } else { updated };
 
     let includes = vec![
         "users".to_string(),
@@ -1541,4 +1568,114 @@ async fn activity_stream_summary_action(
     items.sort_by(|a, b| a.0.cmp(&b.0));
     let summary: Vec<Value> = items.into_iter().map(|(_, v)| v).collect();
     Ok(call.json(Value::Array(summary)))
+}
+
+/// `Group#set_users(@group.context.users.where(id: Api.value_to_array(members)))`, decided
+/// before any write: who loses a membership and who gains or rejoins one.
+struct MembersPlan {
+    /// `(membership id, moderator)`
+    remove: Vec<(i64, Option<bool>)>,
+    /// `(user_id, existing membership and its moderator flag)`
+    add: Vec<(i64, Option<(i64, Option<bool>)>)>,
+    allows_multiple: bool,
+}
+
+async fn plan_members(call: &Call, group: &gdb::GroupRow, raw: &Param) -> Result<MembersPlan, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    // `Api.value_to_array`: a list, or a comma-separated string; then `map(&:to_i).uniq`
+    let texts: Vec<String> = match raw {
+        Param::List(items) => items
+            .iter()
+            .map(|p| match p {
+                Param::Str(t) | Param::Num(t) => Ok(t.clone()),
+                _ => Err(Fallback("group update with members or sis stickiness")),
+            })
+            .collect::<Result<_, _>>()?,
+        Param::Str(t) => t.split(',').map(str::to_string).collect(),
+        Param::Num(t) => vec![t.clone()],
+        _ => return Err(Fallback("group update with members or sis stickiness")),
+    };
+    let mut ids: Vec<i64> = Vec::new();
+    for t in &texts {
+        let id = api::paginate::ruby_to_i(t);
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    if group.context_type != "Course" || group.non_collaborative {
+        return Err(Fallback("group update with members or sis stickiness"));
+    }
+    let cat = match group.group_category_id {
+        Some(cid) => gdb::find_active_group_category(pool, cid).await?,
+        None => None,
+    };
+    // Membership callbacks the port doesn't model: due-date recompute, section homogeneity,
+    // the group-full validation, auto leader order, the join notification
+    if let Some(c) = &cat {
+        if gdb::category_has_course_assignments(pool, "Course", group.context_id, c.id).await?
+            || c.self_signup.as_deref() == Some("restricted")
+            || c.auto_leader.is_some()
+            || c.group_limit.is_some()
+        {
+            return Err(Fallback("group update with members or sis stickiness"));
+        }
+    }
+    if group.max_membership.is_some() {
+        return Err(Fallback("group update with members or sis stickiness"));
+    }
+    let current = gdb::list_group_memberships(pool, group.id, &["accepted", "invited", "requested", "rejected"]).await?;
+    let users = gdb::course_users_in_order(pool, group.context_id, &ids).await?;
+    let remove: Vec<(i64, Option<bool>)> =
+        current.iter().filter(|m| !users.contains(&m.user_id)).map(|m| (m.id, m.moderator)).collect();
+    let mut add = Vec::new();
+    for uid in &users {
+        match current.iter().find(|m| m.user_id == *uid) {
+            Some(m) if m.workflow_state == "accepted" => {}
+            Some(m) => add.push((*uid, Some((m.id, m.moderator)))),
+            None => add.push((*uid, None)),
+        }
+    }
+    if !add.is_empty() && gdb::notification_exists(pool, "New Context Group Membership").await? {
+        return Err(Fallback("group update with members or sis stickiness"));
+    }
+    let role = cat.as_ref().and_then(|c| c.role.as_deref());
+    Ok(MembersPlan { remove, add, allows_multiple: matches!(role, Some("communities" | "student_organized")) })
+}
+
+async fn apply_members(
+    tx: &mut canvas_db::PgConnection,
+    group: &gdb::GroupRow,
+    plan: &MembersPlan,
+    now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+    for (mid, moderator) in &plan.remove {
+        gdb::update_group_membership(tx, *mid, "deleted", *moderator, now).await?;
+        gdb::touch_groups(tx, &[group.id], now).await?;
+        gdb::sync_group_leadership(tx, group.id, None, super::random_u64(), now).await?;
+    }
+    for (uid, existing) in &plan.add {
+        // `invite_user` -> `add_user(user, "invited")` -> `auto_join` accepts it
+        match existing {
+            Some((mid, moderator)) => {
+                gdb::update_group_membership(tx, *mid, "accepted", *moderator, now).await?;
+            }
+            None => {
+                let uuid = generate_uuid();
+                gdb::insert_group_membership(tx, group.id, *uid, "accepted", false, group.root_account_id, &uuid, now)
+                    .await?;
+            }
+        }
+        let mut touched = vec![group.id];
+        if !plan.allows_multiple {
+            if let Some(cat_id) = group.group_category_id {
+                for pid in gdb::delete_peer_group_memberships(tx, group.id, cat_id, *uid, now).await? {
+                    gdb::sync_group_leadership(tx, pid, None, super::random_u64(), now).await?;
+                    touched.push(pid);
+                }
+            }
+        }
+        gdb::touch_groups(tx, &touched, now).await?;
+        gdb::sync_group_leadership(tx, group.id, None, super::random_u64(), now).await?;
+    }
+    Ok(())
 }

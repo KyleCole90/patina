@@ -2,6 +2,9 @@
 
 use std::collections::HashMap;
 
+use base64::Engine as _;
+use chrono::NaiveDateTime;
+
 use axum::extract::{Path, Request, State};
 use axum::response::Response;
 use canvas_db::feature_flags::ContextRef;
@@ -816,9 +819,16 @@ async fn conferences_for_user_action(call: Call, lang: Option<String>) -> Outcom
     if gdb::count_shards(pool).await? > 1 {
         return Err(Fallback("multi-shard conferences#for_user"));
     }
-    if call.params.get("page").is_some_and(|p| p.starts_with("bookmark:")) {
-        return Err(Fallback("bookmarked pagination on conferences#for_user"));
-    }
+    // `BookmarkedCollection.merge(["courses", ...], ["groups", ...])` with
+    // `Plannable::Bookmarker.new(WebConference, true, :created_at, :id)`
+    let after: Option<(NaiveDateTime, i64)> = match call.params.value("page") {
+        None => None,
+        Some(p) => match p.text() {
+            Some("first") => None,
+            Some(t) if t.starts_with("bookmark:") => Some(decode_conference_bookmark(t)?),
+            _ => return Err(Fallback("conferences#for_user bookmarked page param")),
+        },
+    };
 
     let plugins = gdb::enabled_conference_plugins(pool).await?;
     let enabled_types: Vec<String> = plugins
@@ -856,27 +866,32 @@ async fn conferences_for_user_action(call: Call, lang: Option<String>) -> Outcom
     ];
     let list = gdb::list_user_conferences(pool, me, &all_active_types, live_only, now).await?;
 
-    // Check if per_page triggers a next page (Rails uses BookmarkedCollection which emits `page=bookmark:...` in Link header!)
     let per_page = call
         .params
         .get("per_page")
         .map_or(api::paginate::PER_PAGE, api::paginate::ruby_to_i)
         .clamp(1, api::paginate::MAX_PER_PAGE) as usize;
-    if list.len() > per_page {
-        return Err(Fallback("conferences#for_user bookmarked Link header"));
-    }
-
-    if let Some(p) = call.params.get("page") {
-        if p != "first" {
-            return Err(Fallback("conferences#for_user bookmarked page param"));
-        }
-    }
-    let rendered = render_conferences_json(&call, &list, lti_placement).await?;
+    // descending (created_at, id): keep what sorts strictly after the bookmark
+    let rest: Vec<_> = list
+        .into_iter()
+        .filter(|c| after.is_none_or(|(t, id)| (c.created_at, c.id) < (t, id)))
+        .collect();
+    let page_list = &rest[..rest.len().min(per_page)];
+    let next = (rest.len() > per_page).then(|| {
+        let last = &page_list[page_list.len() - 1];
+        let label = if last.context_type == "Group" { "groups" } else { "courses" };
+        let dt = format!(
+            "{}.{:06}",
+            last.created_at.format("%Y-%m-%d %H:%M:%S"),
+            last.created_at.and_utc().timestamp_subsec_micros()
+        );
+        let raw = serde_json::to_string(&json!([label, [dt, last.id]])).expect("json");
+        format!("bookmark:{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw))
+    });
+    let rendered = render_conferences_json(&call, page_list, lti_placement).await?;
     let base = format!("{}/api/v1/conferences", call.origin);
-    let page = api::Page::from_params(&call.params, list.len()).ok_or(Fallback("invalid page"))?;
-    let link = page
-        .link_header(&base, &call.params)
-        .replace("page=1&", "page=first&");
+    let current = call.params.get("page").unwrap_or("first").to_string();
+    let link = bookmarked_link(&base, &call.params, &current, next.as_deref(), per_page);
     Ok(api::with_link(
         call.json(json!({ "conferences": rendered })),
         &link,
@@ -956,4 +971,41 @@ async fn render_conferences_json(
 
 pub async fn recording_ready(State(app): State<AppState>, req: Request) -> Response {
     proxy_with_reason(app, req, "conference recording_ready plugin JWT").await
+}
+
+/// Decodes a merged `Plannable::Bookmarker` page token: `["courses"|"groups", [created_at, id]]`.
+fn decode_conference_bookmark(page: &str) -> Result<(NaiveDateTime, i64), Fallback> {
+    let tok = page.trim_start_matches("bookmark:").trim_end_matches('=');
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(tok)
+        .map_err(|_| Fallback("conferences#for_user bookmarked page param"))?;
+    let v: Value = serde_json::from_slice(&bytes).map_err(|_| Fallback("conferences#for_user bookmarked page param"))?;
+    let leaf = v
+        .as_array()
+        .filter(|a| a.len() == 2 && matches!(a[0].as_str(), Some("courses" | "groups")))
+        .and_then(|a| a[1].as_array())
+        .filter(|l| l.len() == 2)
+        .ok_or(Fallback("conferences#for_user bookmarked page param"))?;
+    let t = leaf[0]
+        .as_str()
+        .and_then(|s| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f").ok())
+        .ok_or(Fallback("conferences#for_user bookmarked page param"))?;
+    let id = leaf[1].as_i64().ok_or(Fallback("conferences#for_user bookmarked page param"))?;
+    Ok((t, id))
+}
+
+/// `Api.paginate` `Link` for a bookmarked collection: current, next, first, and last
+/// (the current page) when there is no next.
+fn bookmarked_link(base: &str, params: &api::Params, current: &str, next: Option<&str>, per_page: usize) -> String {
+    let query = params.to_query(&["page", "per_page", "access_token", "api_key"]);
+    let prefix = if query.is_empty() { format!("{base}?") } else { format!("{base}?{query}&") };
+    let mut parts = vec![format!("<{prefix}page={current}&per_page={per_page}>; rel=\"current\"")];
+    if let Some(n) = next {
+        parts.push(format!("<{prefix}page={n}&per_page={per_page}>; rel=\"next\""));
+    }
+    parts.push(format!("<{prefix}page=first&per_page={per_page}>; rel=\"first\""));
+    if next.is_none() {
+        parts.push(format!("<{prefix}page={current}&per_page={per_page}>; rel=\"last\""));
+    }
+    parts.join(",")
 }

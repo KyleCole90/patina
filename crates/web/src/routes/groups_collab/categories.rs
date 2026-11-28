@@ -677,7 +677,7 @@ async fn create_action(call: Call, input: ContextInput, lang: Option<String>) ->
         return Err(Fallback("group_category validation error (group_limit)"));
     }
     if parsed.self_signup.is_some() && ctx.as_course().is_none() {
-        return Err(Fallback("group_category validation error (account self_signup)"));
+        return Ok(super::validation_error(&call, "enable_self_signup", "Self-signup may only be enabled for course groups or communities", "Self-signup may only be enabled for course groups or communities"));
     }
 
     let sis_id = call.params.get("sis_group_category_id").filter(|s| !s.is_empty());
@@ -739,9 +739,14 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
     if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
         return Ok(res);
     }
-    if call.params.has("sis_group_category_id") {
-        return Err(Fallback("group_category update with sis_group_category_id"));
-    }
+    // `params[:sis_group_category_id]` is saved after the response renders
+    let sis_update = match call.params.value("sis_group_category_id") {
+        None => None,
+        Some(p) => match p.text() {
+            Some(t) if !t.is_empty() => Some(t.to_string()),
+            _ => return Err(Fallback("group_category update with sis_group_category_id")),
+        },
+    };
     let cat = match find_group_category(&call, &raw_id).await? {
         Ok(c) => c,
         Err(res) => return Ok(res),
@@ -757,11 +762,22 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
     let me = viewer_id(&call).expect("require_user");
 
     let mut perm = Perm::load(&call, &ctx.scope(Some(me))).await?;
-    let allowed = perm
-        .ask(|p| ctx.grants_any(p, Some(UserId(me)), ActionCat::Manage.rights(cat.non_collaborative)))
+    let (allowed, can_manage_sis) = perm
+        .ask(|p| {
+            (
+                ctx.grants_any(p, Some(UserId(me)), ActionCat::Manage.rights(cat.non_collaborative)),
+                p.grants(p.account(AccountId(ctx.root_account_id())), Some(UserId(me)), "manage_sis"),
+            )
+        })
         .await?;
     if !allowed {
         return Ok(unauthorized(&call));
+    }
+    if let Some(sis) = &sis_update {
+        // without manage_sis Rails renders twice (a 500); a taken id makes `save!` raise
+        if !can_manage_sis || gdb::category_sis_id_exists(pool, ctx.root_account_id(), sis, Some(cat.id)).await? {
+            return Err(Fallback("group_category update with sis_group_category_id"));
+        }
     }
 
     let deadline_enabled = match &ctx {
@@ -777,13 +793,22 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
     if parsed.self_signup.as_deref() == Some("restricted")
         && cat.self_signup.as_deref() != Some("restricted")
     {
-        return Err(Fallback("group_category update restricted self_signup heterogeneity check"));
+        if let ContextObj::Course(course) = &ctx {
+            if gdb::category_has_heterogenous_group(pool, cat.id, course.id).await? {
+                return Ok(super::validation_error(
+                    &call,
+                    "restrict_self_signup",
+                    "Can't restrict self-signup while a mixed-section group exists in the category",
+                    "Can't restrict self-signup while a mixed-section group exists in the category",
+                ));
+            }
+        }
     }
     if parsed.self_signup.is_some()
         && ctx.as_course().is_none()
         && cat.role.as_deref() != Some("communities")
     {
-        return Err(Fallback("group_category validation error (account self_signup)"));
+        return Ok(super::validation_error(&call, "enable_self_signup", "Self-signup may only be enabled for course groups or communities", "Self-signup may only be enabled for course groups or communities"));
     }
     if parsed.group_limit.is_some_and(|l| l <= 1) {
         return Err(Fallback("group_category validation error (group_limit)"));
@@ -840,7 +865,11 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
     let mut includes = vec!["progress_url".to_string()];
     includes.extend(params_array(&call, "includes"));
     let mut rendered = render_categories_json(&call, &[updated], &includes).await?;
-    Ok(call.json(Value::Object(rendered.pop().unwrap())))
+    let res = call.json(Value::Object(rendered.pop().unwrap()));
+    if let Some(sis) = sis_update {
+        gdb::set_group_category_sis_id(pool, cat.id, &sis, call.ctx.clock.now_naive()).await?;
+    }
+    Ok(res)
 }
 
 pub async fn destroy(
@@ -1010,11 +1039,26 @@ async fn bulk_manage_action(call: Call, raw_course: String, lang: Option<String>
         Some(c) => gdb::count_active_non_collab_in_category(pool, c.id).await?,
         None => 0,
     };
-    let projected_cat_tags = current_cat_tags - delete_ops.len() as i64 + create_ops.len() as i64;
-    let projected_total = current_total_tags - delete_ops.len() as i64 + create_ops.len() as i64;
-    if projected_cat_tags > 10 || projected_total > 40 {
-        return Err(Fallback("bulk_manage tag limit validation error"));
-    }
+    // The first `create!` that fails its tag-limit validations (after the deletes, and after
+    // a new category's own `create!`) raises `RecordInvalid`; the transaction rolls back.
+    let limit_error: Option<String> = {
+        let cat_after = current_cat_tags - delete_ops.len() as i64;
+        let total_after = current_total_tags - delete_ops.len() as i64;
+        if existing_cat.is_none() && current_total_tags >= 40 {
+            Some("You have reached the tag limit for this course".to_string())
+        } else {
+            (0..create_ops.len() as i64).find_map(|k| {
+                let mut msgs = Vec::new();
+                if cat_after + k >= 10 {
+                    msgs.push("Variant limit reached for tag");
+                }
+                if total_after + k >= 40 {
+                    msgs.push("You have reached the tag limit for this course");
+                }
+                (!msgs.is_empty()).then(|| msgs.join(", "))
+            })
+        }
+    };
 
     // Check if any group to delete has active assignment overrides
     let mut delete_ids = Vec::with_capacity(delete_ops.len());
@@ -1073,6 +1117,12 @@ async fn bulk_manage_action(call: Call, raw_course: String, lang: Option<String>
         }
     } else if !delete_ids.is_empty() || !update_pairs.is_empty() {
         return Err(Fallback("bulk_manage delete/update on new category"));
+    }
+    if let Some(msg) = limit_error {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({ "errors": format!("Validation failed: {msg}") }),
+        )));
     }
 
     let now = call.ctx.clock.now_naive();

@@ -3842,3 +3842,121 @@ pub async fn course_code(pool: &PgPool, course_id: i64) -> Result<Option<String>
         .await
         .map(Option::flatten)
 }
+
+/// `GroupCategory#has_heterogenous_group?` for a course category: some group (any state)
+/// with no active section that every member has a live `StudentEnrollment` in.
+pub async fn category_has_heterogenous_group(pool: &PgPool, category_id: i64, course_id: i64) -> Result<bool, Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.groups g \
+           WHERE g.group_category_id = $1 AND g.context_type = 'Course' AND NOT EXISTS ( \
+             SELECT 1 FROM public.course_sections cs \
+             WHERE cs.course_id = $2 AND cs.workflow_state <> 'deleted' AND NOT EXISTS ( \
+               SELECT 1 FROM public.group_memberships gm JOIN public.users u ON u.id = gm.user_id \
+               WHERE gm.group_id = g.id AND gm.workflow_state <> 'deleted' AND u.workflow_state <> 'deleted' \
+                 AND NOT EXISTS ( \
+                   SELECT 1 FROM public.enrollments e \
+                   WHERE e.course_section_id = cs.id AND e.user_id = u.id AND e.type = 'StudentEnrollment' \
+                     AND e.workflow_state NOT IN ('deleted', 'completed', 'rejected', 'inactive')))))",
+    )
+    .bind(category_id)
+    .bind(course_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// `@group_category.sis_source_id = sis_id; save!` after the update renders.
+pub async fn set_group_category_sis_id(pool: &PgPool, category_id: i64, sis: &str, now: NaiveDateTime) -> Result<(), Error> {
+    sqlx::query("UPDATE public.group_categories SET sis_source_id = $2, updated_at = $3 WHERE id = $1")
+        .bind(category_id)
+        .bind(sis)
+        .bind(now)
+        .execute(pool)
+        .await
+        .map(drop)
+}
+
+/// `course.users.where(id: user_ids)` (users with a non-deleted enrollment), ids only.
+pub async fn course_users_in_order(pool: &PgPool, course_id: i64, user_ids: &[i64]) -> Result<Vec<i64>, Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT users.id FROM public.users \
+         INNER JOIN public.enrollments ON enrollments.user_id = users.id \
+         WHERE enrollments.course_id = $1 AND enrollments.workflow_state <> 'deleted' AND users.id = ANY($2)",
+    )
+    .bind(course_id)
+    .bind(user_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// `user.upcoming_events(contexts: group)` calendar events: active `group_N` events with no
+/// effective context, overlapping `[now, now + 1 week]`, `ORDER BY start_at LIMIT 20`, minus
+/// `hidden?` ones (with active child events). `(id, title, start_at)`.
+pub async fn group_upcoming_calendar_events(
+    pool: &PgPool,
+    group_id: i64,
+    now: NaiveDateTime,
+) -> Result<Vec<(i64, Option<String>, Option<NaiveDateTime>)>, Error> {
+    let rows: Vec<(i64, Option<String>, Option<NaiveDateTime>, bool)> = sqlx::query_as(
+        "SELECT ce.id, ce.title, ce.start_at, EXISTS (SELECT 1 FROM public.calendar_events c \
+                 WHERE c.parent_calendar_event_id = ce.id AND c.workflow_state <> 'deleted') AS hidden \
+         FROM public.calendar_events ce \
+         WHERE ce.context_code = $1 AND ce.effective_context_code IS NULL AND ce.workflow_state <> 'deleted' \
+           AND ce.start_at <= $3 AND ce.end_at >= $2 \
+         ORDER BY ce.start_at LIMIT 20",
+    )
+    .bind(format!("group_{group_id}"))
+    .bind(now)
+    .bind(now + chrono::Duration::days(7))
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().filter(|r| !r.3).map(|r| (r.0, r.1, r.2)).collect())
+}
+
+/// User-context events (appointment reservations) whose effective context includes the group.
+pub async fn group_effective_user_events_exist(pool: &PgPool, group_id: i64, user_id: i64) -> Result<bool, Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.calendar_events \
+         WHERE context_code = $2 AND workflow_state <> 'deleted' \
+           AND (',' || effective_context_code || ',') LIKE ('%,group_' || $1 || ',%'))",
+    )
+    .bind(group_id)
+    .bind(format!("user_{user_id}"))
+    .fetch_one(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct CurrentGroupRow {
+    pub id: i64,
+    pub name: Option<String>,
+    pub context_type: String,
+    pub context_id: i64,
+    pub context_name: Option<String>,
+    pub course_state: Option<String>,
+    pub conclude_at: Option<NaiveDateTime>,
+    pub restrict_to_dates: Option<bool>,
+    pub term_name: Option<String>,
+    pub term_end_at: Option<NaiveDateTime>,
+    pub term_has_overrides: bool,
+}
+
+/// `@current_user.current_groups` (accepted memberships in collaborative, undeleted groups)
+/// with what `groups/index` shows about each context.
+pub async fn user_current_groups(pool: &PgPool, user_id: i64) -> Result<Vec<CurrentGroupRow>, Error> {
+    sqlx::query_as(
+        "SELECT DISTINCT g.id, g.name, g.context_type, g.context_id, \
+                COALESCE(c.name, a.name) AS context_name, c.workflow_state AS course_state, c.conclude_at, \
+                c.restrict_enrollments_to_course_dates AS restrict_to_dates, t.name AS term_name, t.end_at AS term_end_at, \
+                EXISTS (SELECT 1 FROM public.enrollment_dates_overrides o WHERE o.enrollment_term_id = t.id) AS term_has_overrides \
+         FROM public.group_memberships gm \
+         JOIN public.groups g ON g.id = gm.group_id \
+         LEFT JOIN public.courses c ON g.context_type = 'Course' AND c.id = g.context_id \
+         LEFT JOIN public.accounts a ON g.context_type = 'Account' AND a.id = g.context_id \
+         LEFT JOIN public.enrollment_terms t ON t.id = c.enrollment_term_id \
+         WHERE gm.user_id = $1 AND gm.workflow_state = 'accepted' AND g.workflow_state <> 'deleted' \
+           AND g.non_collaborative = false",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}

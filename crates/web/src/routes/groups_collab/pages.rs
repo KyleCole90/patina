@@ -5,6 +5,8 @@
 //! `groups/context_groups`). Other HTML views and web-form actions fall back to
 //! Rails with named reasons.
 
+use std::collections::HashMap;
+
 use axum::extract::{Path, Request, State};
 use axum::response::{IntoResponse, Response};
 use canvas_db::feature_flags::ContextRef;
@@ -31,10 +33,11 @@ pub async fn course_groups_html(
     Path(course_id): Path<String>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| course_groups_page(req, course_id)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| course_groups_page(req, course_id, headers)).await
 }
 
-async fn course_groups_page(req: Req, raw_course: String) -> Result<Response, Fallback> {
+async fn course_groups_page(req: Req, raw_course: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     let course_id: i64 = raw_course.parse().map_err(|_| Fallback("non-numeric id"))?;
     if req.params.has("collaboration_state")
         || req.params.has("filter")
@@ -56,7 +59,14 @@ async fn course_groups_page(req: Req, raw_course: String) -> Result<Response, Fa
     ];
     let ctx = CourseShell::load_k5(&req, &shell, course_id, extra).await?;
     if !ctx.can("read_roster") {
-        return Err(Fallback("groups HTML unauthorized"));
+        return crate::routes::discussions::pages::render_course_unauthorized(
+            &req,
+            &shell,
+            ctx,
+            &headers,
+            crate::routes::discussions::pages::CourseUnauthOpts::default(),
+        )
+        .await;
     }
     let people_enabled = ctx
         .tabs()
@@ -406,7 +416,160 @@ async fn flag_enabled(
 }
 
 pub async fn groups_index_html(State(app): State<AppState>, req: Request) -> Response {
-    proxy_with_reason(app, req, "groups/index HTML view").await
+    page::serve(app, req, groups_index_page).await
+}
+
+/// `GroupsController#index` without a context (`groups/index.html.erb`).
+async fn groups_index_page(req: Req) -> Result<Response, Fallback> {
+    use canvas_policy::ids::{CourseId, UserId};
+    if req.params.has("context_type") || req.path != "/groups" {
+        return Err(Fallback("groups/index HTML view"));
+    }
+    let shell = Shell::load(&req).await?;
+    let pool = req.ctx.app.db.default_pool();
+    let me = shell.user.id;
+    let now = req.ctx.clock.now_naive();
+    let rows = gdb::user_current_groups(pool, me).await?;
+
+    // `group.context.grants_right?(user, :read)` and `:read_roster`, per course
+    let course_ids: Vec<CourseId> = {
+        let mut v: Vec<CourseId> =
+            rows.iter().filter(|r| r.context_type == "Course").map(|r| CourseId(r.context_id)).collect();
+        v.sort_by_key(|c| c.0);
+        v.dedup();
+        v
+    };
+    let scope = canvas_policy::enrollment_facts::GroupScope {
+        users: vec![UserId(me)],
+        courses: course_ids.clone(),
+        accounts: vec![AccountId(shell.site_admin), AccountId(shell.root.id)],
+        ..Default::default()
+    };
+    let facts = load_groups(pool, &scope).await?;
+    let flag_env = FlagEnv {
+        pool,
+        registry: &req.ctx.app.flags,
+        site_admin_id: Some(shell.site_admin),
+        domain_root_account_id: Some(shell.root.id),
+        local: req.ctx.app.test_mode,
+    };
+    let mut pflags = PolicyFlags::new(&req.ctx.app.flags);
+    let rights: HashMap<i64, (bool, bool)> = pflags
+        .settle(&flag_env, |features| {
+            let p = Policy::new(&facts, features, now);
+            course_ids
+                .iter()
+                .filter_map(|c| {
+                    let row = p.facts.courses.get(c)?;
+                    Some((
+                        c.0,
+                        (p.grants(row, Some(UserId(me)), "read"), p.grants(row, Some(UserId(me)), "read_roster")),
+                    ))
+                })
+                .collect()
+        })
+        .await
+        .map_err(|_| Fallback("feature flag query error"))?;
+
+    let mut current = Vec::new();
+    let mut previous = Vec::new();
+    for r in &rows {
+        let course = r.context_type == "Course";
+        if course {
+            let Some((read, _)) = rights.get(&r.context_id) else {
+                return Err(Fallback("groups/index HTML view"));
+            };
+            if !*read {
+                continue;
+            }
+        } else if r.context_type != "Account" {
+            return Err(Fallback("groups/index HTML view"));
+        }
+        // `course.concluded?("StudentEnrollment")`, decided only without end dates to weigh
+        let concluded = if !course {
+            false
+        } else if r.course_state.as_deref() == Some("completed") {
+            true
+        } else if r.conclude_at.is_some() || r.term_end_at.is_some() || r.term_has_overrides {
+            return Err(Fallback("groups/index HTML view"));
+        } else {
+            false
+        };
+        if concluded { previous.push(r) } else { current.push(r) }
+    }
+    if rows.iter().any(|r| !r.name.as_deref().unwrap_or("").is_ascii()) {
+        return Err(Fallback("groups/index HTML view"));
+    }
+    let key = |r: &&gdb::CurrentGroupRow| r.name.as_deref().unwrap_or("").to_lowercase();
+    current.sort_by_key(key);
+    previous.sort_by_key(key);
+    let term = |r: &gdb::CurrentGroupRow| {
+        r.term_name.as_deref().filter(|n| r.context_type == "Course" && *n != "Default Term").unwrap_or("").to_string()
+    };
+
+    let instui_nav = shell.flag(Owner::Root, "instui_nav");
+    let mut html = String::from("<span class=\"screenreader-only\">\n  <h1>Groups</h1>\n</span>\n");
+    if instui_nav {
+        html.push_str("    <div id=\"react-instui-topnav\"></div>\n    <div class=\"page_header_container\">\n      <h1 class=\"page_header\">Current Groups</h1>\n    </div>\n");
+    } else {
+        html.push_str("    <h2>Current Groups</h2>\n");
+    }
+    let head = "      <thead>\n        <tr>\n          <th scope=\"col\" class=\"course-list-group-column\">Group</th>\n          <th scope=\"col\" class=\"course-list-course-title-column course-list-no-left-border\">Course</th>\n          <th scope=\"col\" class=\"course-list-term-column course-list-no-left-border\">Term</th>\n        </tr>\n      </thead>\n";
+    if current.is_empty() {
+        html.push_str("    No Groups\n");
+    } else {
+        html.push_str("    <table id=\"current_groups_table\" class=\"ic-Table ic-Table--bordered\">\n");
+        html.push_str(head);
+        html.push_str("      <tbody>\n");
+        for r in &current {
+            let t = term(r);
+            let term_cell = if t.is_empty() { String::new() } else { format!("\n               {}\n", esc(&t)) };
+            html.push_str(&format!(
+                "          <tr>\n            <td>\n              <a href=\"/groups/{}\">{}</a>\n            </td>\n            <td class=\"course-list-no-left-border\">\n              <span class=\"group-course-name\">{}</span>\n            </td>\n            <td class=\"course-list-no-left-border\">{}            </td>\n          </tr>\n",
+                r.id,
+                esc(r.name.as_deref().unwrap_or("")),
+                esc(r.context_name.as_deref().unwrap_or("")),
+                if term_cell.is_empty() { "\n".to_string() } else { term_cell },
+            ));
+        }
+        html.push_str("      </tbody>\n    </table>\n");
+    }
+    html.push_str("\n  <h2>Previous Groups</h2>\n");
+    if previous.is_empty() {
+        html.push_str("    No Groups\n");
+    } else {
+        html.push_str("    <table id=\"previous_groups_table\" class=\"ic-Table ic-Table--bordered\">\n");
+        html.push_str(head);
+        for r in &previous {
+            let name = esc(r.name.as_deref().unwrap_or(""));
+            let link = if rights.get(&r.context_id).is_some_and(|(_, roster)| *roster) {
+                format!("<a href=\"/groups/{}\">{name}</a>", r.id)
+            } else {
+                name
+            };
+            let t = r.term_name.as_deref().unwrap_or("");
+            let term_cell = if t != "Default Term" {
+                format!("<span class=\"screenreader-only\">{}</span>", esc(t))
+            } else {
+                esc(t)
+            };
+            html.push_str(&format!(
+                "        <tr>\n          <td>\n              {link}\n          </td>\n          <td>\n            {}\n          </td>\n          <td>\n              {term_cell}\n          </td>\n        </tr>\n",
+                esc(r.context_name.as_deref().unwrap_or("")),
+            ));
+        }
+        html.push_str("    </table>\n");
+    }
+    let page = Page {
+        title: Some("Groups".into()),
+        crumbs: vec![Crumb::text("Groups")],
+        js_bundles: vec!["current_groups"],
+        css_bundles: vec!["course_list"],
+        instui_topnav: true,
+        content: html,
+        ..Page::default()
+    };
+    page::render(&req, &shell, page).await
 }
 
 pub async fn group_show_html(
@@ -414,10 +577,11 @@ pub async fn group_show_html(
     Path(id): Path<String>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| group_show_page(req, id)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| group_show_page(req, id, headers)).await
 }
 
-async fn group_show_page(req: Req, raw_id: String) -> Result<Response, Fallback> {
+async fn group_show_page(req: Req, raw_id: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     if raw_id.contains('.') {
         return Err(Fallback("groups#show format suffix"));
     }
@@ -447,13 +611,36 @@ async fn group_show_page(req: Req, raw_id: String) -> Result<Response, Fallback>
                 }
                 .is_some_and(|end| end < now);
             if concluded {
-                return Err(Fallback("groups#show concluded course"));
+                // `@group.context.concluded? && !@group.context.grants_right?(user, :read_roster)`
+                let pool = req.ctx.app.db.default_pool();
+                let flag_env = FlagEnv {
+                    pool,
+                    registry: &req.ctx.app.flags,
+                    site_admin_id: Some(shell.site_admin),
+                    domain_root_account_id: Some(shell.root.id),
+                    local: req.ctx.app.test_mode,
+                };
+                let me = shell.user.id;
+                let course = canvas_policy::ids::CourseId(pc.id);
+                let mut pflags = PolicyFlags::new(&req.ctx.app.flags);
+                let read_roster = pflags
+                    .settle(&flag_env, |features| {
+                        let p = Policy::new(&ctx.facts, features, now);
+                        p.grants(&p.facts.courses[&course], Some(canvas_policy::ids::UserId(me)), "read_roster")
+                    })
+                    .await
+                    .map_err(|_| Fallback("feature flag query error"))?;
+                if !read_roster {
+                    return redirect_with_flash(&req, &headers, &format!("{}/", shell.base_url), "error", "Cannot access group in concluded course");
+                }
             }
         }
     }
 
     if !ctx.can("read") {
-        return Err(Fallback("groups#show unauthorized"));
+        let public = ctx.group.is_public.unwrap_or(false).then(|| ctx.group.name.clone().unwrap_or_default());
+        return render_unauthorized_page(&req, &shell, &headers, Box::new(move |p| ctx.page(p)), public.as_deref(), None, true)
+            .await;
     }
 
     let pool = req.ctx.app.db.default_pool();
@@ -465,8 +652,15 @@ async fn group_show_page(req: Req, raw_id: String) -> Result<Response, Fallback>
     if gdb::group_has_stream_items(pool, gid, me).await? {
         return Err(Fallback("groups#show stream items"));
     }
-    if gdb::group_has_upcoming_events(pool, gid, now).await? {
-        return Err(Fallback("groups#show upcoming events"));
+    // `@current_user.upcoming_events(contexts: @context)`: a group has no assignments
+    let upcoming = gdb::group_upcoming_calendar_events(pool, gid, now).await?;
+    if !upcoming.is_empty() {
+        if !matches!(shell.time_zone.as_str(), "Etc/UTC" | "UTC") {
+            return Err(Fallback("groups#show upcoming events"));
+        }
+        if gdb::group_effective_user_events_exist(pool, gid, me).await? {
+            return Err(Fallback("groups#show upcoming events"));
+        }
     }
 
     // Side effect matching `@home_page = @group.wiki.front_page`
@@ -578,9 +772,11 @@ async fn group_show_page(req: Req, raw_id: String) -> Result<Response, Fallback>
         }
     }
     right_side.push_str(&format!(
-        "<div class=\"events_list\n  coming_up\"\n>\n  <div class=\"h2 shared-space\">\n    <h2>Coming Up</h2>\n      <a\n        class='event-list-view-calendar icon-calendar-day standalone-icon element_toggler_inst_focus_ring'\n        href='{}/calendar?include_contexts=group_{gid}'\n      >\n        View Calendar\n      </a>\n  </div>\n  <ul class=\"right-side-list events\">\n    <li>\n      <small>\n          Nothing for the next week\n      </small>\n    </li>\n  </ul>\n</div>\n",
+        "<div class=\"events_list\n  coming_up\"\n>\n  <div class=\"h2 shared-space\">\n    <h2>Coming Up</h2>\n      <a\n        class='event-list-view-calendar icon-calendar-day standalone-icon element_toggler_inst_focus_ring'\n        href='{}/calendar?include_contexts=group_{gid}'\n      >\n        View Calendar\n      </a>\n  </div>\n  <ul class=\"right-side-list events\">\n",
         shell.base_url
     ));
+    right_side.push_str(&upcoming_events_html(&upcoming, &shell.base_url, now));
+    right_side.push_str("  </ul>\n</div>\n");
 
     let full_name = if let Some(pc) = &ctx.parent_course {
         let suffix = pc
@@ -672,9 +868,15 @@ fn group_as_json_for_show(g: &gdb::GroupShowRow) -> Value {
 }
 
 /// `GET /groups/:group_id/users` (`ContextController#roster` for `Group`).
-pub(crate) async fn group_roster_page_inner(
+pub(crate) async fn group_roster_page_inner(req: Req, raw_group: String) -> Result<Response, Fallback> {
+    group_roster_page_with_headers(req, raw_group, None).await
+}
+
+/// With the request headers, a refused viewer gets the 401 page.
+pub(crate) async fn group_roster_page_with_headers(
     req: Req,
     raw_group: String,
+    headers: Option<axum::http::HeaderMap>,
 ) -> Result<Response, Fallback> {
     if raw_group.contains('.') {
         return Err(Fallback("group roster format suffix"));
@@ -689,7 +891,12 @@ pub(crate) async fn group_roster_page_inner(
     let extra = &["read_roster", "manage_students"];
     let ctx = GroupShell::load(&req, &shell, gid, extra).await?;
     if !ctx.can("read_roster") {
-        return Err(Fallback("context#roster group unauthorized"));
+        let Some(headers) = headers else {
+            return Err(Fallback("context#roster group unauthorized"));
+        };
+        let public = ctx.group.is_public.unwrap_or(false).then(|| ctx.group.name.clone().unwrap_or_default());
+        return render_unauthorized_page(&req, &shell, &headers, Box::new(move |p| ctx.page(p)), public.as_deref(), None, false)
+            .await;
     }
 
     let pool = req.ctx.app.db.default_pool();
@@ -844,4 +1051,140 @@ pub async fn collaborations_html(State(app): State<AppState>, req: Request) -> R
 
 pub async fn conferences_html(State(app): State<AppState>, req: Request) -> Response {
     proxy_with_reason(app, req, "conferences HTML page / BBB plugin").await
+}
+
+/// `ApplicationController#render_unauthorized_action` (`shared/unauthorized.html.erb`) for a
+/// logged-in HTML request on a group: the context page with no left side and no crumbs.
+/// `wrap` is the shell's `page` (e.g. `GroupShell::page`); `public_name` is set when
+/// `@context.is_public`.
+pub(crate) async fn render_unauthorized_page(
+    req: &Req,
+    shell: &Shell,
+    headers: &axum::http::HeaderMap,
+    wrap: Box<dyn FnOnce(Page) -> Page + Send + '_>,
+    public_name: Option<&str>,
+    active_tab: Option<&'static str>,
+    instui_topnav: bool,
+) -> Result<Response, Fallback> {
+    use crate::routes::auth::session_cookie::SessionHash;
+    use axum::http::{StatusCode, header};
+    // `fix_ms_office_redirects` and `send_broken_content!` aren't modeled
+    if req.user_agent.as_deref().is_some_and(|ua| ua.contains("ms-office") || ua.contains("Word/")) {
+        return Err(Fallback("ms_office unauthorized"));
+    }
+    if headers.contains_key(header::REFERER) {
+        return Err(Fallback("unauthorized referer send_broken_content"));
+    }
+    if !req.ctx.app.test_mode {
+        return Err(Fallback("unauthorized outside test mode"));
+    }
+    let key = req.ctx.app.cookie_key.as_ref().ok_or(Fallback("unauthorized without cookie key"))?;
+    if !req.path.starts_with('/') || req.fullpath.contains(['\r', '\n']) {
+        return Err(Fallback("unauthorized return_to"));
+    }
+    let heading = if req.params.has("embedded") {
+        "        <h3>Access Denied</h3>"
+    } else {
+        "        <h1>Access Denied</h1>"
+    };
+    let pub_line = public_name.map_or(String::new(), |n| {
+        format!("          This page is part of the content for the course, <strong>{}</strong>.\n", esc(n))
+    });
+    let content = format!(
+        "<div id=\"unauthorized_message\" class=\"ic-Error-page\">\n      <img class=\"ic-Error-img\" role=\"presentation\" alt=\"\" aria-hidden=\"true\" src=\"/images/401_permissions.svg\">\n{heading}\n      <p>\n{pub_line}        You don&#39;t have access to view this resource.\n      </p>\n</div>"
+    );
+
+    // `store_location`; rendering sweeps the incoming flash
+    let now = req.ctx.clock.now().timestamp();
+    let mut sess = SessionHash::from_headers(key, headers, now);
+    sess.set_str("return_to", &format!("{}://{}{}", req.scheme, req.host, req.fullpath));
+    sess.delete("flash");
+    let set_cookie = sess.to_set_cookie(key, now);
+
+    let mut body_classes = Vec::with_capacity(2);
+    if req.params.has("embedded") {
+        body_classes.push("embedded");
+    }
+    body_classes.push("full-width");
+    let mut page = wrap(Page {
+        title: Some("  Unauthorized\n".into()),
+        body_classes,
+        active_tab,
+        context_in_env: true,
+        instui_topnav,
+        content,
+        ..Page::default()
+    });
+    page.tabs = None;
+    page.crumbs.clear();
+    page.crumb_ids.clear();
+    let mut res = page::render(req, shell, page).await?;
+    *res.status_mut() = StatusCode::UNAUTHORIZED;
+    res.headers_mut().append(header::SET_COOKIE, set_cookie);
+    res.extensions_mut().insert(page::FlashSwept);
+    Ok(res)
+}
+
+/// `flash[kind] = message; redirect_to location` in test mode.
+fn redirect_with_flash(
+    req: &Req,
+    headers: &axum::http::HeaderMap,
+    location: &str,
+    kind: &str,
+    message: &str,
+) -> Result<Response, Fallback> {
+    use crate::routes::auth::session_cookie::{SessionHash, SessionVal, marshal_hash};
+    if !req.ctx.app.test_mode {
+        return Err(Fallback("flash redirect outside test mode"));
+    }
+    let key = req.ctx.app.cookie_key.as_ref().ok_or(Fallback("flash redirect without cookie key"))?;
+    let now = req.ctx.clock.now().timestamp();
+    let mut sess = SessionHash::from_headers(key, headers, now);
+    let msg = SessionVal::Str(message.as_bytes().to_vec(), canvas_core::marshal::Encoding::Utf8);
+    sess.set(
+        "flash",
+        marshal_hash(vec![
+            ("discard", SessionVal::Array(Vec::new())),
+            ("flashes", marshal_hash(vec![(kind, msg)])),
+        ]),
+    );
+    let cookie = sess.to_set_cookie(key, now);
+    let mut res = crate::routes::modules::redirect_302(location, true)?;
+    res.headers_mut().append(axum::http::header::SET_COOKIE, cookie);
+    Ok(res)
+}
+
+/// `shared/_event_list` (`upcoming: true`, `period: :one_week`) items: the first three shown
+/// (four when there are exactly four), the rest hidden behind "N more in the next week".
+fn upcoming_events_html(
+    events: &[(i64, Option<String>, Option<chrono::NaiveDateTime>)],
+    base_url: &str,
+    now: chrono::NaiveDateTime,
+) -> String {
+    use chrono::Datelike;
+    if events.is_empty() {
+        return "    <li>\n      <small>\n          Nothing for the next week\n      </small>\n    </li>\n".to_string();
+    }
+    let mut sorted: Vec<_> = events.iter().collect();
+    sorted.sort_by_key(|(_, title, start)| (start.is_none(), *start, title.as_deref().unwrap_or("").to_lowercase()));
+    let shown = if sorted.len() == 4 { 4 } else { 3 };
+    let mut out = String::new();
+    for (i, (_, title, start)) in sorted.iter().enumerate() {
+        let style = if i >= shown { "display: none;" } else { "" };
+        let (month, year, when) = match start {
+            Some(t) => (t.month(), t.year(), canvas_serializers::locked_for::datetime_string_event(*t, now)),
+            None => (now.month(), now.year(), String::new()),
+        };
+        out.push_str(&format!(
+            "      \n<li style=\"{style}\" class=\"event\">\n\n\n  <a\n    data-track-category=\"dashboard\"\n    data-track-label=\"recent event\"\n    href=\"{base_url}/calendar?month={month}&amp;year={year}\"\n  >\n    <i class=\"icon-calendar-day\" aria-label=\"Event\"></i>\n    <div class=\"event-details\">\n      <b class=\"event-details__title\">{}</b>\n      <p>\n          {when}\n      </p>\n    </div>\n  </a>\n\n\n</li>\n\n",
+            esc(title.as_deref().unwrap_or(""))
+        ));
+    }
+    if sorted.len() > shown {
+        out.push_str(&format!(
+            "    <li>\n      <a href=\"#\" class=\"more_link\">\n            {} more in the next week\n        &hellip;</a>\n    </li>\n",
+            sorted.len() - shown
+        ));
+    }
+    out
 }
