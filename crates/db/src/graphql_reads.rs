@@ -775,3 +775,114 @@ pub async fn active_observer_ids_of(pool: &PgPool, course_id: i64, student_ids: 
     .fetch_all(pool)
     .await
 }
+
+// ============================================================================
+// ViewableSubmissionsQuery
+// ============================================================================
+
+#[derive(Clone, Debug, FromRow)]
+pub struct ViewableSubRow {
+    pub id: i64,
+    pub user_id: i64,
+    pub assignment_id: i64,
+    pub course_id: i64,
+    pub workflow_state: String,
+    pub posted_at: Option<NaiveDateTime>,
+    pub posted_comments_at: Option<NaiveDateTime>,
+    pub submitted_at: Option<NaiveDateTime>,
+    pub grade: Option<String>,
+    pub score: Option<f64>,
+    pub last_comment_created_at: Option<NaiveDateTime>,
+    pub last_comment_at: Option<NaiveDateTime>,
+    pub assignment_title: Option<String>,
+    pub assignment_published: bool,
+    pub moderated_grading: Option<bool>,
+    pub anonymous_grading: Option<bool>,
+    pub anonymous_peer_reviews: Option<bool>,
+}
+
+/// `current_user.visible_stream_item_instances(only_active_courses:)` joined to
+/// submissions with comments (`User#viewable_submissions_connection`).
+pub async fn viewable_submissions(
+    pool: &PgPool,
+    user_id: i64,
+    course_filter: Option<i64>,
+    submission_user: Option<i64>,
+) -> Result<Vec<ViewableSubRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT DISTINCT s.id, s.user_id, s.assignment_id, a.context_id AS course_id, s.workflow_state,
+                s.posted_at, s.posted_comments_at, s.submitted_at, s.grade, s.score,
+                (SELECT sc.created_at FROM public.submission_comments sc
+                 WHERE sc.submission_id = s.id AND sc.provisional_grade_id IS NULL
+                 ORDER BY sc.created_at DESC LIMIT 1) AS last_comment_created_at,
+                s.last_comment_at, a.title AS assignment_title,
+                a.workflow_state = 'published' AS assignment_published,
+                a.moderated_grading, a.anonymous_grading, a.anonymous_peer_reviews
+         FROM public.stream_item_instances sii
+         JOIN public.stream_items si ON si.id = sii.stream_item_id
+         JOIN public.submissions s ON s.id = si.asset_id
+         JOIN public.assignments a ON a.id = s.assignment_id
+         WHERE sii.user_id = $1 AND sii.hidden = FALSE AND si.asset_type = 'Submission'
+           AND s.workflow_state <> 'deleted' AND s.submission_comments_count > 0
+           AND sii.context_type = 'Course'
+           AND (($2::bigint IS NOT NULL AND sii.context_id = $2)
+             OR ($2::bigint IS NULL AND sii.context_id IN (
+                 SELECT e.course_id FROM public.enrollments e
+                 JOIN public.courses c ON c.id = e.course_id
+                 JOIN public.enrollment_states es ON es.enrollment_id = e.id
+                 WHERE e.user_id = $1 AND e.workflow_state = 'active'
+                   AND c.workflow_state = 'available' AND es.state = 'active')))
+           AND ($3::bigint IS NULL OR s.user_id = $3)",
+    )
+    .bind(user_id)
+    .bind(course_filter)
+    .bind(submission_user)
+    .fetch_all(pool)
+    .await
+}
+
+/// Comment ids `user_id` has viewed (`viewed_submission_comments`).
+pub async fn viewed_comment_ids(pool: &PgPool, user_id: i64, comment_ids: &[i64]) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT submission_comment_id FROM public.viewed_submission_comments
+         WHERE user_id = $1 AND submission_comment_id = ANY($2)",
+    )
+    .bind(user_id)
+    .bind(comment_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// (name, workflow_state, conclude_at set, term end_at set) of a course.
+pub async fn course_conclusion(
+    pool: &PgPool,
+    id: i64,
+) -> Result<Option<(Option<String>, String, bool, bool)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT c.name, c.workflow_state, c.conclude_at IS NOT NULL,
+                COALESCE(t.end_at IS NOT NULL, FALSE)
+         FROM public.courses c LEFT JOIN public.enrollment_terms t ON t.id = c.enrollment_term_id
+         WHERE c.id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// The user has `course_nicknames` preferences.
+pub async fn user_has_course_nicknames(pool: &PgPool, user_id: i64) -> Result<bool, sqlx::Error> {
+    let found: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 FROM public.user_preference_values WHERE user_id = $1 AND key = 'course_nicknames' LIMIT 1",
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?;
+    if found.is_some() {
+        return Ok(true);
+    }
+    let prefs: Option<Option<String>> = sqlx::query_scalar("SELECT preferences FROM public.users WHERE id = $1")
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await?;
+    Ok(prefs.flatten().is_some_and(|p| p.contains("course_nicknames")))
+}

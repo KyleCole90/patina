@@ -36,6 +36,7 @@ const DOC_GET_PROGRESS_OVERVIEW: &str = include_str!("ops_reads/get_progress_ove
 const DOC_GET_EDUCATOR_CONTENT_QUALITY: &str = include_str!("ops_reads/get_educator_content_quality.graphql");
 const DOC_STUDENT_CONTEXT_CARD: &str = include_str!("ops_reads/student_context_card.graphql");
 const DOC_GET_STUDENT_ASSIGNMENT: &str = include_str!("ops_reads/get_student_assignment.graphql");
+const DOC_VIEWABLE_SUBMISSIONS: &str = include_str!("ops_reads/viewable_submissions.graphql");
 const DOC_GET_RECIPIENTS_OBSERVERS: &str = include_str!("ops_reads/get_recipients_observers.graphql");
 const DOC_SEARCH_OUTCOME_ALIGNMENTS: &str = include_str!("ops_reads/search_outcome_alignments.graphql");
 const DOC_GET_COURSE_ALIGNMENT_STATS: &str = include_str!("ops_reads/get_course_alignment_stats.graphql");
@@ -52,6 +53,7 @@ struct Hashes {
     get_course_alignment_stats: String,
     search_outcome_alignments: String,
     get_recipients_observers: String,
+    viewable_submissions: String,
 }
 
 fn hashes() -> &'static Hashes {
@@ -66,6 +68,7 @@ fn hashes() -> &'static Hashes {
         get_course_alignment_stats: doc_hash(DOC_GET_COURSE_ALIGNMENT_STATS),
         search_outcome_alignments: doc_hash(DOC_SEARCH_OUTCOME_ALIGNMENTS),
         get_recipients_observers: doc_hash(DOC_GET_RECIPIENTS_OBSERVERS),
+        viewable_submissions: doc_hash(DOC_VIEWABLE_SUBMISSIONS),
     })
 }
 
@@ -100,6 +103,9 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
     }
     if req.doc_hash == h.get_recipients_observers && (op.is_empty() || op == "GetRecipientsObservers") {
         return Some(get_recipients_observers(req).await);
+    }
+    if req.doc_hash == h.viewable_submissions && (op.is_empty() || op == "ViewableSubmissionsQuery") {
+        return Some(viewable_submissions(req).await);
     }
     None
 }
@@ -2370,6 +2376,259 @@ async fn get_recipients_observers(req: &GqlRequest) -> Outcome {
     };
     let user = obj(
         vec![("id", Value::String(encode_relay_id("User", me))), ("recipientsObservers", observers_val)],
+        "User",
+    );
+    let mut data = Map::new();
+    data.insert("legacyNode".into(), user);
+    Ok(req.call.json(data_response(data)))
+}
+
+/// `ViewableSubmissionsQuery` (inbox "Submission Comments"):
+/// `User#viewable_submissions_connection(filter:)` for a teacher or the student.
+async fn viewable_submissions(req: &GqlRequest) -> Outcome {
+    use canvas_db::inbox_store;
+    let pool = req.call.ctx.app.db.default_pool();
+    let me = req.user_id;
+    let raw_uid = var_id_str(req, "userID")?.ok_or(Fallback("graphql: ViewableSubmissions missing userID"))?;
+    if legacy_id(&raw_uid) != Some(me) {
+        return Err(Fallback("graphql: ViewableSubmissions other user"));
+    }
+    if req.variables.get("allComments").is_some_and(|v| v != &Value::Bool(true)) {
+        return Err(Fallback("graphql: ViewableSubmissions allComments"));
+    }
+    let desc = match var_str(&req.variables, "sort") {
+        Some("desc") => true,
+        Some("asc") => false,
+        _ => return Err(Fallback("graphql: ViewableSubmissions sort order")),
+    };
+    let after = var_str(&req.variables, "afterSubmission");
+    if after.is_some() {
+        // Cursors come from `PatchedArrayConnection` and can repeat.
+        return Err(Fallback("graphql: ViewableSubmissions after cursor"));
+    }
+    let (mut course_filter, mut user_filter) = (None, None);
+    if let Some(Value::Array(fs)) = req.variables.get("filter") {
+        for f in fs {
+            let f = f.as_str().ok_or(Fallback("graphql: ViewableSubmissions filter"))?;
+            // `f.match(/.*(course|user)_(\d+)/)`: the last `course_N` / `user_N`.
+            let (kind, id) = match (f.rfind("course_"), f.rfind("user_")) {
+                (Some(c), Some(u)) if c > u => ("course", &f[c + 7..]),
+                (_, Some(u)) => ("user", &f[u + 5..]),
+                (Some(c), None) => ("course", &f[c + 7..]),
+                (None, None) => continue,
+            };
+            let digits: String = id.chars().take_while(char::is_ascii_digit).collect();
+            if digits.is_empty() || f.contains("group_") || f.contains("section_") {
+                return Err(Fallback("graphql: ViewableSubmissions filter shape"));
+            }
+            let n: i64 = digits.parse().map_err(|_| Fallback("graphql: ViewableSubmissions filter"))?;
+            if kind == "course" {
+                course_filter = Some(n);
+            } else {
+                user_filter = Some(n);
+            }
+        }
+    } else if req.variables.get("filter").is_some_and(|v| !v.is_null()) {
+        return Err(Fallback("graphql: ViewableSubmissions filter"));
+    }
+    require_utc(req, "graphql: ViewableSubmissions non-UTC time zone").await?;
+    if rdb::user_has_course_nicknames(pool, me).await.map_err(db_err)? {
+        return Err(Fallback("graphql: ViewableSubmissions course nicknames"));
+    }
+
+    let mut subs = rdb::viewable_submissions(pool, me, course_filter, user_filter).await.map_err(db_err)?;
+    // `sort_by { submission_comments.last.created_at || last_comment_at }.reverse`
+    let key = |s: &rdb::ViewableSubRow| s.last_comment_created_at.or(s.last_comment_at);
+    if subs.iter().any(|s| key(s).is_none()) {
+        return Err(Fallback("graphql: ViewableSubmissions undated submission"));
+    }
+    let mut seen = HashSet::new();
+    if subs.iter().any(|s| !seen.insert(key(s))) {
+        return Err(Fallback("graphql: ViewableSubmissions sort tie"));
+    }
+    subs.sort_by(|a, b| key(b).cmp(&key(a)));
+    let total = subs.len();
+    let page = paginate_connection(&subs, Some(20), after, None, None, DEFAULT_MAX_PAGE_SIZE);
+
+    let root = inbox_store::find_account(pool, req.call.ctx.domain_root_account.id)
+        .await
+        .map_err(db_err)?
+        .ok_or(Fallback("graphql: ViewableSubmissions root account"))?;
+    let can_add_pronouns = Settings::parse(root.settings.as_deref()).truthy("can_add_pronouns");
+    let origin = req.call.origin.as_str();
+
+    let mut course_cache: HashMap<i64, (Option<String>, bool, bool)> = HashMap::new();
+    let mut nodes = Vec::with_capacity(page.edges.len());
+    for (_, s) in &page.edges {
+        if s.moderated_grading == Some(true) || s.anonymous_grading == Some(true) || s.anonymous_peer_reviews == Some(true) {
+            return Err(Fallback("graphql: ViewableSubmissions moderated or anonymous"));
+        }
+        let is_owner = s.user_id == me;
+        if !course_cache.contains_key(&s.course_id) {
+            let (name, ws, conclude, term_end) = rdb::course_conclusion(pool, s.course_id)
+                .await
+                .map_err(db_err)?
+                .ok_or(Fallback("graphql: ViewableSubmissions missing course"))?;
+            if ws == "completed" || conclude || term_end {
+                return Err(Fallback("graphql: ViewableSubmissions course conclusion dates"));
+            }
+            let (grades, edit) = course_rights_pair(req, s.course_id, "manage_grades", "manage_assignments_edit").await?;
+            let teacher = grades && edit;
+            if teacher && gdb::user_has_section_limit_in_course(pool, s.course_id, me).await.map_err(db_err)? {
+                return Err(Fallback("graphql: ViewableSubmissions section-limited teacher"));
+            }
+            course_cache.insert(s.course_id, (name, teacher, false));
+        }
+        let (course_name, teacher, _) = course_cache[&s.course_id].clone();
+        if !is_owner && !teacher {
+            return Err(Fallback("graphql: ViewableSubmissions viewer role"));
+        }
+        if is_owner && teacher {
+            return Err(Fallback("graphql: ViewableSubmissions teacher's own submission"));
+        }
+        let can_reply = s.assignment_published
+            && if is_owner {
+                let enrs = rdb::user_enrollments(pool, s.course_id, me).await.map_err(db_err)?;
+                if enrs.is_empty() || enrs.iter().any(|(t, ws, _)| t != "StudentEnrollment" || ws != "active") {
+                    return Err(Fallback("graphql: ViewableSubmissions student enrollment state"));
+                }
+                if Settings::parse(root.settings.as_deref()).truthy("enable_limited_access_for_students") {
+                    return Err(Fallback("graphql: ViewableSubmissions limited access"));
+                }
+                true
+            } else {
+                true
+            };
+
+        let comments = rdb::submission_comments(pool, &[s.id]).await.map_err(db_err)?;
+        let posted = s.posted_at.is_some();
+        let mut visible: Vec<&rdb::SubCommentRow> = comments
+            .iter()
+            .filter(|c| c.draft != Some(true))
+            .filter(|c| {
+                if !is_owner {
+                    return true;
+                }
+                c.hidden != Some(true)
+                    && (c.author_id == Some(me) || s.posted_comments_at.is_some() || posted)
+            })
+            .collect();
+        if visible.iter().any(|c| c.assessment_request_id.is_some() || c.anonymous == Some(true)) {
+            return Err(Fallback("graphql: ViewableSubmissions peer review comment"));
+        }
+        visible.sort_by_key(|c| (c.created_at.and_utc().timestamp(), c.id));
+        if desc {
+            visible.reverse();
+        }
+        let ids: Vec<i64> = visible.iter().map(|c| c.id).collect();
+        let viewed: HashSet<i64> = rdb::viewed_comment_ids(pool, me, &ids).await.map_err(db_err)?.into_iter().collect();
+        let author_ids: Vec<i64> = visible.iter().filter_map(|c| c.author_id).collect();
+        let authors: HashMap<i64, canvas_db::inbox_store::UserBrief> = inbox_store::users_by_ids(pool, &author_ids)
+            .await
+            .map_err(db_err)?
+            .into_iter()
+            .map(|u| (u.id, u))
+            .collect();
+
+        // `Submission#read_state(current_user)` / `read?`
+        let parts: Vec<String> = rdb::submission_participations(pool, &[s.id], me)
+            .await
+            .map_err(db_err)?
+            .into_iter()
+            .map(|(_, _, ws)| ws)
+            .collect();
+        let read_state = if !parts.is_empty() {
+            if parts.iter().any(|w| w == "unread") { "unread" } else { "read" }
+        } else if !posted {
+            "read"
+        } else if s.grade.is_some() || s.score.is_some() {
+            "unread"
+        } else if comments
+            .iter()
+            .any(|c| c.draft != Some(true) && c.hidden != Some(true) && c.author_id != Some(s.user_id))
+        {
+            "unread"
+        } else {
+            "read"
+        };
+
+        let mut cnodes = Vec::with_capacity(visible.len());
+        for c in &visible {
+            let author = match c.author_id.and_then(|a| authors.get(&a)) {
+                Some(u) => super::ops_inbox_outcomes::inbox_user_json(u, origin, &root, can_add_pronouns, true)?,
+                None => Value::Null,
+            };
+            let text = plain_comment(c.comment.as_deref())?;
+            cnodes.push(obj(
+                vec![
+                    ("_id", Value::String(c.id.to_string())),
+                    ("id", Value::String(encode_relay_id("SubmissionComment", c.id))),
+                    ("submissionId", Value::String(s.id.to_string())),
+                    ("createdAt", Value::String(iso8601_utc(c.created_at))),
+                    ("attempt", json!(c.attempt.unwrap_or(0))),
+                    ("canReply", Value::Bool(can_reply)),
+                    ("author", author),
+                    (
+                        "assignment",
+                        obj(
+                            vec![
+                                ("id", Value::String(encode_relay_id("Assignment", s.assignment_id))),
+                                ("_id", Value::String(s.assignment_id.to_string())),
+                                ("name", str_val(s.assignment_title.as_deref())),
+                            ],
+                            "Assignment",
+                        ),
+                    ),
+                    ("comment", text.clone()),
+                    ("htmlComment", text),
+                    (
+                        "course",
+                        obj(
+                            vec![
+                                ("_id", Value::String(s.course_id.to_string())),
+                                ("courseNickname", Value::Null),
+                                ("contextName", str_val(course_name.as_deref())),
+                                ("assetString", Value::String(format!("course_{}", s.course_id))),
+                            ],
+                            "Course",
+                        ),
+                    ),
+                    ("read", Value::Bool(read_state == "read" || viewed.contains(&c.id))),
+                ],
+                "SubmissionComment",
+            ));
+        }
+        nodes.push(obj(
+            vec![
+                ("_id", Value::String(s.id.to_string())),
+                ("readState", Value::String(read_state.into())),
+                ("commentsConnection", obj(vec![("nodes", Value::Array(cnodes))], "SubmissionCommentConnection")),
+            ],
+            "Submission",
+        ));
+    }
+    // `PatchedArrayConnection#cursor_for_submission_node`: the index of the first
+    // item with the same `submitted_at.to_i`.
+    let end_cursor = page.edges.last().map(|(_, last)| {
+        let secs = |s: &rdb::ViewableSubRow| s.submitted_at.map_or(0, |t| t.and_utc().timestamp());
+        let idx = subs.iter().position(|x| secs(x) == secs(last)).unwrap_or(0);
+        super::helpers::encode_cursor(idx + 1)
+    });
+    let pi = obj(
+        vec![
+            ("endCursor", str_val(end_cursor.as_deref())),
+            ("hasNextPage", Value::Bool(page.has_next_page)),
+            ("totalCount", json!(total)),
+        ],
+        "TotalCountPageInfo",
+    );
+    let conn = obj(vec![("nodes", Value::Array(nodes)), ("pageInfo", pi)], "SubmissionConnection");
+    let user = obj(
+        vec![
+            ("_id", Value::String(me.to_string())),
+            ("id", Value::String(encode_relay_id("User", me))),
+            ("viewableSubmissionsConnection", conn),
+        ],
         "User",
     );
     let mut data = Map::new();
