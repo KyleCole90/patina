@@ -80,6 +80,14 @@ pub async fn theme_editor(
     page::serve(app, req, move |req| theme_editor_page(req, account_id)).await
 }
 
+pub async fn reports_tab(
+    State(app): State<AppState>,
+    Path(account_id): Path<String>,
+    req: Request,
+) -> Response {
+    page::serve(app, req, move |req| reports_tab_page(req, account_id)).await
+}
+
 pub async fn admin_tools(
     State(app): State<AppState>,
     Path(account_id): Path<String>,
@@ -1211,4 +1219,66 @@ async fn theme_editor_page(req: Req, account_raw: String) -> Result<Response, Fa
 fn theme_editor_schema() -> &'static Value {
     static SCHEMA: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
     SCHEMA.get_or_init(|| serde_json::from_str(include_str!("theme_editor_schema.json")).expect("theme_editor_schema.json"))
+}
+
+/// `accounts#reports_tab` (`render layout: false`): the account_reports
+/// plugin's reports with their description and parameter partials, dumped
+/// from Rails for an account whose root has only its default term. Report
+/// history, plugin report settings and institutional tags stay in Rails.
+async fn reports_tab_page(req: Req, account_raw: String) -> Result<Response, Fallback> {
+    let shell = Shell::load(&req).await?;
+    let account_id = parse_account_id(&account_raw, &shell)?;
+    if account_id == shell.site_admin {
+        return Err(Fallback("reports_tab on site_admin"));
+    }
+    let ctx = AccountShell::load(&req, &shell, account_id, &["read_reports"]).await?;
+    if !ctx.can("read_reports") {
+        return Err(Fallback("reports_tab unauthorized"));
+    }
+    let pool = req.ctx.app.db.default_pool();
+    let account = canvas_db::accounts_rows::find_account(pool, account_id)
+        .await?
+        .ok_or(Fallback("reports_tab missing account"))?;
+    let root_id = account.resolved_root_account_id();
+    if canvas_db::outcomes_rubrics_rows::plugin_settings_by_name(pool, "account_reports").await?.is_some() {
+        return Err(Fallback("reports_tab plugin report settings"));
+    }
+    let Some(term_id) = canvas_db::accounts_ext_rows::only_default_term(pool, root_id).await? else {
+        return Err(Fallback("reports_tab enrollment terms"));
+    };
+    if canvas_db::accounts_ext_rows::has_account_reports(pool, account_id).await? {
+        return Err(Fallback("reports_tab report history"));
+    }
+    let fenv = Env {
+        pool,
+        registry: &req.ctx.app.flags,
+        site_admin_id: Some(shell.site_admin),
+        domain_root_account_id: Some(shell.root.id),
+        local: req.ctx.app.test_mode,
+    };
+    let flag = |id: i64, name: &'static str| {
+        let fenv = &fenv;
+        async move {
+            let t = Target::account(fenv, id).await.map_err(|_| Fallback("flag target"))?;
+            fenv.feature_enabled(&t, name).await.map_err(|e| match e {
+                EvalError::Unported(w) => Fallback(w),
+                EvalError::Db(_) => Fallback("database error"),
+            })
+        }
+    };
+    if flag(root_id, "institutional_tags").await? {
+        return Err(Fallback("reports_tab institutional tags"));
+    }
+    let alert = if flag(account_id, "new_account_reports_ui").await? {
+        format!(
+            "  <div class=\"alert alert-info\" style=\"margin-bottom: 1em;\">\n    <i class=\"icon-info\"></i>\n    Our new Reports page adds dynamic report progress and history.\n    <a href=\"/accounts/{account_id}/reports\">Go to the new Reports page</a>\n  </div>\n"
+        )
+    } else {
+        String::new()
+    };
+    let html = include_str!("reports_tab.html")
+        .replace("%%ALERT%%", &alert)
+        .replace("%%ACCOUNT%%", &account_id.to_string())
+        .replace("%%TERM%%", &term_id.to_string());
+    Ok(axum::response::IntoResponse::into_response(axum::response::Html(html)))
 }

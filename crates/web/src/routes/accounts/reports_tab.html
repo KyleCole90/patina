@@ -1,0 +1,2332 @@
+<h2 class="screenreader-only">Reports</h2>
+
+%%ALERT%%
+<table class="reports">
+  <tr class="reports">
+    <th class="reports">Name</th>
+    <th class="reports">Last Run</th>
+    <th class="reports">Run Report</th>
+  </tr>
+    <tr id="course_storage_csv" class="reports">
+      <th class="title reports">
+        <span class="title">Course Storage</span>
+          <button style="border: none; background: none;" class="open_report_description_link"aria-haspopup="true" aria-owns="course_storage_csv_report_description">
+            <i class="icon-question standalone-icon"></i>
+            <span class="screenreader-only">Open Report Description</span>
+          </button>
+          <div id="course_storage_csv_report_description" style="display: none" class="report_description">
+            <p>This report shows all the courses for a given term. The resulting csv
+  file will have one row per course and will show the course id, course sis id,
+  course short name, course name, account id, account sis id, account name,
+  storage used in MB, and sum of all files in MB. The storage used reflects all
+  files that go against the courses quota. The sum of all files in the course is
+  the sum of all files that are in the course regardless of impact to the
+  courses quota.</p>
+
+<h3>Example</h3>
+
+<table class="report_example">
+  <thead>
+  <tr>
+    <th>id</th>
+    <th>sis id</th>
+    <th>short name</th>
+    <th>name</th>
+    <th>account id</th>
+    <th>account sis id</th>
+    <th>account name</th>
+    <th>storage used in MB</th>
+    <th>sum of all files in MB</th>
+  </tr>
+  </thead>
+  <tbody>
+  <tr>
+    <td>345</td>
+    <td>c342</td>
+    <td>MATH101</td>
+    <td>Mathematics 101</td>
+    <td>14</td>
+    <td>MATH</td>
+    <td>Math Department</td>
+    <td>18.82</td>
+    <td>53.15</td>
+  </tr>
+  </tbody>
+</table>
+
+          </div>
+      </th>
+      <td class="last-run reports">
+          Never
+      </td>
+      <td class="action reports">
+          <div style="display: none">
+            <div class="report_dialog">
+              <form id="course_storage_csv_form" class="run_report_form" action="/api/v1/accounts/%%ACCOUNT%%/reports/course_storage_csv">
+                <div class="report_parameters">
+                  <table>
+  <tr>
+  <!--Select the term to run the report on-->
+  <td>
+    <label>
+      Term:&nbsp;
+      
+<select id="enrollment_term_id" name="parameters[enrollment_term_id]">
+    <option value="" selected>All Terms</option>
+    <option value="%%TERM%%" >Default Term</option>
+</select>
+
+
+    </label>
+  </td>
+</tr>
+
+</table>
+                </div>
+              </form>
+            </div>
+          </div>
+          <span class="running_report_message" style="display: none;">
+                  The report is running.<div>You&#39;ll receive an email when it is done.</div>
+                </span>
+          <button id="configure_course_storage_csv" style="" class="Button Button--small configure_report_link">Configure...</button>
+      </td>
+    </tr>
+    <tr id="developer_key_report_csv" class="reports">
+      <th class="title reports">
+        <span class="title">Developer Keys Report</span>
+          <button style="border: none; background: none;" class="open_report_description_link"aria-haspopup="true" aria-owns="developer_key_report_csv_report_description">
+            <i class="icon-question standalone-icon"></i>
+            <span class="screenreader-only">Open Report Description</span>
+          </button>
+          <div id="developer_key_report_csv_report_description" style="display: none" class="report_description">
+            <p>This report provides a list of all Developer Keys available to the institution.
+These keys can either be installed directly in the root account the report is run from
+or can be inherited from parent root accounts. Developer Keys can either be API or LTI
+keys.
+For more information, see the <a href="https://canvas.instructure.com/doc/api/file.developer_keys.html" target="_blank" class="external">Canvas API documentation</a>.
+</p>
+
+<h3>Example</h3>
+
+<table class="report_example">
+  <thead>
+  <tr>
+    <th>Global ID</th>
+    <th>Key Name</th>
+    <th>Inherited from Parent Account</th>
+    <th>Contact Info</th>
+    <th>Key Type</th>
+    <th>Permitted API Endpoints</th>
+  </tr>
+  </thead>
+  <tbody>
+  <tr>
+    <td>10000000000004</td>
+    <td>A Sample API Key</td>
+    <td>false</td>
+    <td>test_key@example.com</td>
+    <td>API Key</td>
+    <td>"[""url:POST|/api/v1/courses/:course_id/quizzes/:quiz_id/reports"", ""url:DELETE|/api/v1/courses/:course_id/quizzes/:quiz_id/reports/:id"", ""url:GET|/api/v1/courses/:course_id/quizzes/:quiz_id/reports"", ""url:GET|/api/v1/courses/:course_id/quizzes/:quiz_id/reports/:id"", ""url:GET|/api/v1/courses/:course_id/quizzes/:quiz_id/statistics"", ""url:POST|/api/v1/accounts/:account_id/admins"", ""url:DELETE|/api/v1/accounts/:account_id/admins/:user_id"", ""url:GET|/api/v1/accounts/:account_id/admins""]"</td>
+  </tr>
+  <tr>
+    <td>10000000000014</td>
+    <td>A Sample LTI Key</td>
+    <td>true</td>
+    <td>lti_key@example.com</td>
+    <td>LTI Key</td>
+    <td>"[""https://purl.imsglobal.org/spec/lti-ags/scope/lineitem"", ""https://purl.imsglobal.org/spec/lti-ags/scope/result.readonly"", ""https://purl.imsglobal.org/spec/lti-ags/scope/score"", ""https://canvas.instructure.com/lti/feature_flags/scope/show"", ""https://canvas.instructure.com/lti-ags/progress/scope/show"", ""https://purl.imsglobal.org/spec/lti-nrps/scope/contextmembership.readonly"", ""https://canvas.instructure.com/lti/public_jwk/scope/update"", ""https://canvas.instructure.com/lti/data_services/scope/create"", ""https://canvas.instructure.com/lti/data_services/scope/update"", ""https://canvas.instructure.com/lti/data_services/scope/list"", ""https://canvas.instructure.com/lti/data_services/scope/destroy"", ""https://canvas.instructure.com/lti/data_services/scope/show"", ""https://canvas.instructure.com/lti/data_services/scope/list_event_types""]"</td>
+  </tr>
+  </tbody>
+</table>
+
+          </div>
+      </th>
+      <td class="last-run reports">
+          Never
+      </td>
+      <td class="action reports">
+          <form id="developer_key_report_csv_form" class="run_report_form" action="/api/v1/accounts/%%ACCOUNT%%/reports/developer_key_report_csv">
+                  <span class="running_report_message" style="display: none;">
+                    The report is running.<div>You&#39;ll receive an email when it is done.</div>
+                  </span>
+            <button id="run_developer_key_report_csv" style="" class="Button Button--small Button--primary run_report_link">Run Report</button>
+          </form>
+      </td>
+    </tr>
+    <tr id="eportfolio_report_csv" class="reports">
+      <th class="title reports">
+        <span class="title">Eportfolio Report</span>
+          <button style="border: none; background: none;" class="open_report_description_link"aria-haspopup="true" aria-owns="eportfolio_report_csv_report_description">
+            <i class="icon-question standalone-icon"></i>
+            <span class="screenreader-only">Open Report Description</span>
+          </button>
+          <div id="eportfolio_report_csv_report_description" style="display: none" class="report_description">
+            <p>This report provides all active ePortfolios for the current institution.
+Optionally select &#39;Only include ePortfolios from users with no enrollments&#39; to
+reduce the scope of the ePortfolio results to just those users with no enrollments.
+You can also run the report with &#39;Include Deleted Objects&#39; to only include those
+ePortfolios that have been removed.</p>
+
+<h3>Example</h3>
+
+<table class="report_example">
+  <thead>
+  <tr>
+    <th>eportfolio_name</th>
+    <th>eportfolio_id</th>
+    <th>author_name</th>
+    <th>author_id</th>
+    <th>author_sis_id</th>
+    <th>author_login_id</th>
+    <th>created_at</th>
+    <th>updated_at</th>
+    <th>is_public</th>
+    <th>workflow_state</th>
+  </tr>
+  </thead>
+  <tbody>
+  <tr>
+    <td>My Public Portfolio</td>
+    <td>3</td>
+    <td>Student</td>
+    <td>1</td>
+    <td>sis1</td>
+    <td>login1@example.com</td>
+    <td>2021-02-23 15:35:00 UTC</td>
+    <td>2021-02-23 15:33:56 UTC</td>
+    <td>true</td>
+    <td>active</td>
+  </tr>
+  <tr>
+    <td>My Private Portfolio</td>
+    <td>4</td>
+    <td>Student</td>
+    <td>2</td>
+    <td>sis2</td>
+    <td>login2@example.com</td>
+    <td>2021-02-23 15:35:13 UTC</td>
+    <td>2021-02-23 15:35:13 UTC</td>
+    <td>false</td>
+    <td>deleted</td>
+  </tr>
+  </tbody>
+</table>
+
+          </div>
+      </th>
+      <td class="last-run reports">
+          Never
+      </td>
+      <td class="action reports">
+          <div style="display: none">
+            <div class="report_dialog">
+              <form id="eportfolio_report_csv_form" class="run_report_form" action="/api/v1/accounts/%%ACCOUNT%%/reports/eportfolio_report_csv">
+                <div class="report_parameters">
+                  <table>
+  <!--Select to run with ePortfolios from users with no enrollments-->
+  <tr>
+    <td>
+      <label class="checkbox">
+        <input type="checkbox" name="parameters[no_enrollments]" id="parameters_no_enrollments" value="1" />
+        Only include ePortfolios from users with no enrollments
+      </label>
+    </td>
+  </tr>
+  <!--Select to run with deleted users, courses, enrollments-->
+  <tr>
+    <td>
+      <label class="checkbox">
+        <input type="checkbox" name="parameters[include_deleted]" id="parameters_include_deleted" value="1" />
+        Only include ePortfolios that have been removed
+      </label>
+    </td>
+  </tr>
+</table>
+
+                </div>
+              </form>
+            </div>
+          </div>
+          <span class="running_report_message" style="display: none;">
+                  The report is running.<div>You&#39;ll receive an email when it is done.</div>
+                </span>
+          <button id="configure_eportfolio_report_csv" style="" class="Button Button--small configure_report_link">Configure...</button>
+      </td>
+    </tr>
+    <tr id="grade_export_csv" class="reports">
+      <th class="title reports">
+        <span class="title">Grade Export</span>
+          <button style="border: none; background: none;" class="open_report_description_link"aria-haspopup="true" aria-owns="grade_export_csv_report_description">
+            <i class="icon-question standalone-icon"></i>
+            <span class="screenreader-only">Open Report Description</span>
+          </button>
+          <div id="grade_export_csv_report_description" style="display: none" class="report_description">
+            <p>This report shows the
+  student final grade results for all students in a given term. The resulting
+  csv file will have one row per enrollment, and will show the current and final
+  grade that is displayed in the course gradebook.</p>
+
+<h3>Example</h3>
+
+<table class="report_example">
+  <thead>
+  <tr>
+    <th>student name</th>
+    <th>student id</th>
+    <th>student sis</th>
+    <th>course</th>
+    <th>course id</th>
+    <th>course sis</th>
+    <th>section</th>
+    <th>section id</th>
+    <th>section sis</th>
+    <th>term</th>
+    <th>term id</th>
+    <th>term sis</th>
+    <th>current score</th>
+    <th>final score</th>
+    <th>enrollment state</th>
+  </tr>
+  </thead>
+  <tbody>
+  <tr>
+    <td>smith, heather</td>
+    <td>423945</td>
+    <td>u96872</td>
+    <td>Programming 330</td>
+    <td>3217</td>
+    <td>c5976</td>
+    <td>Section A</td>
+    <td>4985</td>
+    <td>s7854</td>
+    <td>Fall 2012</td>
+    <td>4561</td>
+    <td>t1649</td>
+    <td>96.3</td>
+    <td>79.8</td>
+    <td>active</td>
+  </tr>
+  <tr>
+    <td>smith, kacie</td>
+    <td>104837</td>
+    <td>u48956</td>
+    <td>English 101</td>
+    <td>4564</td>
+    <td>c7681</td>
+    <td>Section A</td>
+    <td>4563</td>
+    <td>s9456</td>
+    <td>Fall 2012</td>
+    <td>4561</td>
+    <td>t1649</td>
+    <td>91.1</td>
+    <td>70.9</td>
+    <td>concluded</td>
+  </tr>
+  </tbody>
+</table>
+
+          </div>
+      </th>
+      <td class="last-run reports">
+          Never
+      </td>
+      <td class="action reports">
+          <div style="display: none">
+            <div class="report_dialog">
+              <form id="grade_export_csv_form" class="run_report_form" action="/api/v1/accounts/%%ACCOUNT%%/reports/grade_export_csv">
+                <div class="report_parameters">
+                  <table>
+  <tr>
+  <!--Select the term to run the report on-->
+  <td>
+    <label>
+      Term:&nbsp;
+      
+<select id="enrollment_term_id" name="parameters[enrollment_term_id]">
+    <option value="" selected>All Terms</option>
+    <option value="%%TERM%%" >Default Term</option>
+</select>
+
+
+    </label>
+  </td>
+</tr>
+
+  <!--Select to run with deleted users, courses, enrollments-->
+<tr>
+  <td>
+    <label class="checkbox">
+      <input type="checkbox" name="parameters[include_deleted]" id="parameters_include_deleted" value="1" />
+      Include Deleted/Concluded Objects
+    </label>
+  </td>
+</tr>
+
+</table>
+
+                </div>
+              </form>
+            </div>
+          </div>
+          <span class="running_report_message" style="display: none;">
+                  The report is running.<div>You&#39;ll receive an email when it is done.</div>
+                </span>
+          <button id="configure_grade_export_csv" style="" class="Button Button--small configure_report_link">Configure...</button>
+      </td>
+    </tr>
+    <tr id="lti_report_csv" class="reports">
+      <th class="title reports">
+        <span class="title">LTI Report</span>
+          <button style="border: none; background: none;" class="open_report_description_link"aria-haspopup="true" aria-owns="lti_report_csv_report_description">
+            <i class="icon-question standalone-icon"></i>
+            <span class="screenreader-only">Open Report Description</span>
+          </button>
+          <div id="lti_report_csv_report_description" style="display: none" class="report_description">
+            <p>This report provides an export of data that shows LTI (Learning Tool Interoperability) usage information.</p>
+
+<h3>Example</h3>
+
+<table class="report_example">
+  <thead>
+  <tr>
+    <th>Configuration Location</th>
+    <th>Associated Account/Course ID</th>
+    <th>Associated Account Name</th>
+    <th>Associated Course Name</th>
+    <th>Tool ID</th>
+    <th>Tool Name</th>
+    <th>Tool Type (tool-configured &quot;tool_id&quot;)</th>
+    <th>Tool Created At</th>
+    <th>Tool Privacy Level</th>
+    <th>Launch URL</th>
+    <th>Custom Fields</th>
+  </tr>
+  </thead>
+  <tbody>
+  <tr>
+    <td>Account</td>
+    <td>1</td>
+    <td>Test Account</td>
+    <td></td>
+    <td>4</td>
+    <td>Example Tool Name</td>
+    <td>Example Tool</td>
+    <td>2014-10-24 20:34:53 UTC</td>
+    <td>anonymous</td>
+    <td>https://www.edu-apps.org/lti_public_resources/?tool_id=vimeo</td>
+    <td>{"canvas_account_id"=>"$Canvas.account.id"}</td>
+  </tr>
+  <tr>
+    <td>Course</td>
+    <td>2</td>
+    <td></td>
+    <td>Test Course</td>
+    <td>5</td>
+    <td>Example Tool Name</td>
+    <td>Example Tool</td>
+    <td>2015-12-29 20:53:00 UTC</td>
+    <td>public</td>
+    <td>https://www.edu-apps.org/lti_public_resources/?tool_id=youtube</td>
+    <td>{"canvas_course_id"=>"$Canvas.course.id"}</td>
+  </tr>
+  </tbody>
+</table>
+
+          </div>
+      </th>
+      <td class="last-run reports">
+          Never
+      </td>
+      <td class="action reports">
+          <div style="display: none">
+            <div class="report_dialog">
+              <form id="lti_report_csv_form" class="run_report_form" action="/api/v1/accounts/%%ACCOUNT%%/reports/lti_report_csv">
+                <div class="report_parameters">
+                  <table>
+  <!--Select to run with deleted users, courses, enrollments-->
+<tr>
+  <td>
+    <label class="checkbox">
+      <input type="checkbox" name="parameters[include_deleted]" id="parameters_include_deleted" value="1" />
+      Include Deleted/Concluded Objects
+    </label>
+  </td>
+</tr>
+
+</table>
+
+                </div>
+              </form>
+            </div>
+          </div>
+          <span class="running_report_message" style="display: none;">
+                  The report is running.<div>You&#39;ll receive an email when it is done.</div>
+                </span>
+          <button id="configure_lti_report_csv" style="" class="Button Button--small configure_report_link">Configure...</button>
+      </td>
+    </tr>
+    <tr id="last_enrollment_activity_csv" class="reports">
+      <th class="title reports">
+        <span class="title">Last Enrollment Activity</span>
+          <button style="border: none; background: none;" class="open_report_description_link"aria-haspopup="true" aria-owns="last_enrollment_activity_csv_report_description">
+            <i class="icon-question standalone-icon"></i>
+            <span class="screenreader-only">Open Report Description</span>
+          </button>
+          <div id="last_enrollment_activity_csv_report_description" style="display: none" class="report_description">
+            <p>This report shows the last activity on a user&#39;s enrollments.</p>
+
+<h3>Example</h3>
+
+<table class="report_example">
+  <thead>
+  <tr>
+    <th>user id</th>
+    <th>user name</th>
+    <th>last activity at</th>
+  </tr>
+  </thead>
+  <tbody>
+  <tr>
+    <td>Danton, Georges</td>
+    <td>423945</td>
+    <td>2014-12-21T11:54:34-07:00</td>
+  </tr>
+  <tr>
+    <td>Sieyes, Emmanuel</td>
+    <td>104837</td>
+    <td>2015-12-21T11:54:34-03:00</td>
+    <td></td>
+    <td></td>
+  </tr>
+  </tbody>
+</table>
+
+          </div>
+      </th>
+      <td class="last-run reports">
+          Never
+      </td>
+      <td class="action reports">
+          <div style="display: none">
+            <div class="report_dialog">
+              <form id="last_enrollment_activity_csv_form" class="run_report_form" action="/api/v1/accounts/%%ACCOUNT%%/reports/last_enrollment_activity_csv">
+                <div class="report_parameters">
+                  <table>
+  <tr>
+  <!--Select the term to run the report on-->
+  <td>
+    <label>
+      Term:&nbsp;
+      
+<select id="enrollment_term_id" name="parameters[enrollment_term_id]">
+    <option value="" selected>All Terms</option>
+    <option value="%%TERM%%" >Default Term</option>
+</select>
+
+
+    </label>
+  </td>
+</tr>
+
+</table>
+                </div>
+              </form>
+            </div>
+          </div>
+          <span class="running_report_message" style="display: none;">
+                  The report is running.<div>You&#39;ll receive an email when it is done.</div>
+                </span>
+          <button id="configure_last_enrollment_activity_csv" style="" class="Button Button--small configure_report_link">Configure...</button>
+      </td>
+    </tr>
+    <tr id="last_user_access_csv" class="reports">
+      <th class="title reports">
+        <span class="title">Last User Access</span>
+          <button style="border: none; background: none;" class="open_report_description_link"aria-haspopup="true" aria-owns="last_user_access_csv_report_description">
+            <i class="icon-question standalone-icon"></i>
+            <span class="screenreader-only">Open Report Description</span>
+          </button>
+          <div id="last_user_access_csv_report_description" style="display: none" class="report_description">
+            <p>This report shows
+  the last login for active users. Please note, Last Access At is updated
+  once every 10 minutes. That is our current threshold to determine
+  activity for any given user session.</p>
+
+<h3>Example</h3>
+
+<table class="report_example">
+  <thead>
+  <tr>
+    <th>user id</th>
+    <th>user sis id</th>
+    <th>user name</th>
+    <th>last access at</th>
+    <th>last ip</th>
+  </tr>
+  </thead>
+  <tbody>
+  <tr>
+    <td>smith, heather</td>
+    <td>423945</td>
+    <td>u96872</td>
+    <td>2012-12-21T11:54:34-07:00</td>
+    <td>10.10.0.55</td>
+  </tr>
+  <tr>
+    <td>smith, kacie</td>
+    <td>104837</td>
+    <td>u48956</td>
+    <td></td>
+    <td></td>
+  </tr>
+  </tbody>
+</table>
+
+          </div>
+      </th>
+      <td class="last-run reports">
+          Never
+      </td>
+      <td class="action reports">
+          <div style="display: none">
+            <div class="report_dialog">
+              <form id="last_user_access_csv_form" class="run_report_form" action="/api/v1/accounts/%%ACCOUNT%%/reports/last_user_access_csv">
+                <div class="report_parameters">
+                  <table>
+  <tr>
+  <!--Select the term to run the report on-->
+  <td>
+    <label>
+      Term:&nbsp;
+      
+<select id="enrollment_term_id" name="parameters[enrollment_term_id]">
+    <option value="" selected>All Terms</option>
+    <option value="%%TERM%%" >Default Term</option>
+</select>
+
+
+    </label>
+  </td>
+</tr>
+
+  <!--Select to run with deleted users, courses, enrollments-->
+<tr>
+  <td>
+    <label class="checkbox">
+      <input type="checkbox" name="parameters[include_deleted]" id="parameters_include_deleted" value="1" />
+      Include Deleted/Concluded Objects
+    </label>
+  </td>
+</tr>
+
+</table>
+
+                </div>
+              </form>
+            </div>
+          </div>
+          <span class="running_report_message" style="display: none;">
+                  The report is running.<div>You&#39;ll receive an email when it is done.</div>
+                </span>
+          <button id="configure_last_user_access_csv" style="" class="Button Button--small configure_report_link">Configure...</button>
+      </td>
+    </tr>
+    <tr id="mgp_grade_export_csv" class="reports">
+      <th class="title reports">
+        <span class="title">Multiple Grading Periods Grade Export</span>
+          <button style="border: none; background: none;" class="open_report_description_link"aria-haspopup="true" aria-owns="mgp_grade_export_csv_report_description">
+            <i class="icon-question standalone-icon"></i>
+            <span class="screenreader-only">Open Report Description</span>
+          </button>
+          <div id="mgp_grade_export_csv_report_description" style="display: none" class="report_description">
+            <p>This report shows grading period grades (and overall course grades)
+for each student enrolled in a given term. The resulting csv file will have one
+row per enrollment.</p>
+
+<h3>Example</h3>
+
+<table class="report_example">
+  <thead>
+  <tr>
+    <th>student name</th>
+    <th>student id</th>
+    <th>student sis</th>
+    <th>course</th>
+    <th>course id</th>
+    <th>course sis</th>
+    <th>section</th>
+    <th>section id</th>
+    <th>section sis</th>
+    <th>term</th>
+    <th>term id</th>
+    <th>term sis</th>
+    <th>grading period set
+    <th>grading period set id
+    <th>Spring grading period id
+    <th>Spring grading period current score
+    <th>Spring grading period final score
+    <th>Fall grading period id
+    <th>Fall grading period current score
+    <th>Fall grading period final score
+    <th>current score</th>
+    <th>final score</th>
+    <th>enrollment state</th>
+  </tr>
+  </thead>
+  <tbody>
+  <tr>
+    <td>smith, heather</td>
+    <td>423945</td>
+    <td>u96872</td>
+    <td>Programming 330</td>
+    <td>3217</td>
+    <td>c5976</td>
+    <td>Section A</td>
+    <td>4985</td>
+    <td>s7854</td>
+    <td>Fall 2012</td>
+    <td>4561</td>
+    <td>t1649</td>
+    <td>1</td>
+    <td>70.5</td>
+    <td>68.5</td>
+    <td>2</td>
+    <td></td>
+    <td>0</td>
+    <td>96.3</td>
+    <td>79.8</td>
+    <td>active</td>
+  </tr>
+  <tr>
+    <td>smith, kacie</td>
+    <td>104837</td>
+    <td>u48956</td>
+    <td>English 101</td>
+    <td>4564</td>
+    <td>c7681</td>
+    <td>Section A</td>
+    <td>4563</td>
+    <td>s9456</td>
+    <td>Fall 2012</td>
+    <td>4561</td>
+    <td>t1649</td>
+    <td>1</td>
+    <td>75.0</td>
+    <td>73.2</td>
+    <td>2</td>
+    <td></td>
+    <td>0</td>
+    <td>91.1</td>
+    <td>70.9</td>
+    <td>concluded</td>
+  </tr>
+  </tbody>
+</table>
+
+          </div>
+      </th>
+      <td class="last-run reports">
+          Never
+      </td>
+      <td class="action reports">
+          <div style="display: none">
+            <div class="report_dialog">
+              <form id="mgp_grade_export_csv_form" class="run_report_form" action="/api/v1/accounts/%%ACCOUNT%%/reports/mgp_grade_export_csv">
+                <div class="report_parameters">
+                  <table>
+  <tr>
+  <!--Select the term to run the report on-->
+  <td>
+    <label>
+      Term:&nbsp;
+      
+<select id="enrollment_term_id" name="parameters[enrollment_term_id]">
+    <option value="" selected>All Terms</option>
+    <option value="%%TERM%%" >Default Term</option>
+</select>
+
+
+    </label>
+  </td>
+</tr>
+
+</table>
+
+                </div>
+              </form>
+            </div>
+          </div>
+          <span class="running_report_message" style="display: none;">
+                  The report is running.<div>You&#39;ll receive an email when it is done.</div>
+                </span>
+          <button id="configure_mgp_grade_export_csv" style="" class="Button Button--small configure_report_link">Configure...</button>
+      </td>
+    </tr>
+    <tr id="outcome_export_csv" class="reports">
+      <th class="title reports">
+        <span class="title">Outcome Export</span>
+          <button style="border: none; background: none;" class="open_report_description_link"aria-haspopup="true" aria-owns="outcome_export_csv_report_description">
+            <i class="icon-question standalone-icon"></i>
+            <span class="screenreader-only">Open Report Description</span>
+          </button>
+          <div id="outcome_export_csv_report_description" style="display: none" class="report_description">
+            <p>This report shows all learning outcomes that exist within this account.
+The resulting csv file will have one row per outcome, and will show the details of
+all associated attributes with each outcome.</p>
+
+<h3>Example</h3>
+
+<table class="report_example">
+  <thead>
+  <tr>
+    <th>vendor_guid</th>
+    <th>object_type</th>
+    <th>title</th>
+    <th>description</th>
+    <th>friendly_description</th>
+    <th>display_name</th>
+    <th>calculation_method</th>
+    <th>calculation_int</th>
+    <th>parent_guids</th>
+    <th>workflow_state</th>
+    <th>mastery_points</th>
+    <th>ratings</th>
+    <th></th>
+    <th></th>
+    <th></th>
+    <th></th>
+    <th></th>
+  </tr>
+  </thead>
+  <tbody>
+  <tr>
+    <td>a00201</td>
+    <td>outcome_group</td>
+    <td>Mathematics</td>
+    <td>Standards related to mathematics</td>
+    <td></td>
+    <td>MATH</td>
+    <td></td>
+    <td></td>
+    <td></td>
+    <td>active</td>
+    <td></td>
+    <td></td>
+    <td></td>
+    <td></td>
+    <td></td>
+    <td></td>
+    <td></td>
+  </tr>
+  <tr>
+    <td>a00202</td>
+    <td>outcome_group</td>
+    <td>Mathematics Grade 2</td>
+    <td>Standards related to mathematics, grade 2</td>
+    <td></td>
+    <td>MATH-2</td>
+    <td></td>
+    <td></td>
+    <td>a00201</td>
+    <td>active</td>
+    <td></td>
+    <td></td>
+    <td></td>
+    <td></td>
+    <td></td>
+    <td></td>
+    <td></td>
+  </tr>
+  <tr>
+    <td>canvas_outcome:81</td>
+    <td>outcome</td>
+    <td>Order of Operations, +/-</td>
+    <td>Students will be able add and subtract using parentheses to define order of operations</td>
+    <td>I can add and subtract using parentheses to define order of operations</td>
+    <td>MATH-2-OO</td>
+    <td>decaying_average</td>
+    <td>40</td>
+    <td>a00201 a00202</td>
+    <td>deleted</td>
+    <td>3.0</td>
+    <td>0.80</td>
+    <td>Excellent</td>
+    <td>0.40</td>
+    <td>Fair</td>
+    <td>0.0</td>
+    <td>Needs Improvement</td>
+  </tr>
+  <tr>
+    <td>g0335</td>
+    <td>outcome</td>
+    <td>Order of Operations, ×/÷</td>
+    <td>Students will be able multiply and divide using parentheses to define order of operations</td>
+    <td>I can multiply and divide using parentheses to define order of operations</td>
+    <td>MATH-2-O1</td>
+    <td>n_mastery</td>
+    <td>4</td>
+    <td>a00201</td>
+    <td>active</td>
+    <td>5.0</td>
+    <td>0.60</td>
+    <td>Pass</td>
+    <td>0.0</td>
+    <td>Fail</td>
+    <td></td>
+    <td></td>
+  </tr>
+  </tbody>
+</table>
+
+<p>If mastery scales are enabled, the report will be truncated to not include calculation method,
+calculation int, mastery points, or ratings </p>
+
+<h3>Example</h3>
+
+<table class="report_example">
+  <thead>
+  <tr>
+    <th>vendor_guid</th>
+    <th>object_type</th>
+    <th>title</th>
+    <th>description</th>
+    <th>friendly_description</th>
+    <th>display_name</th>
+    <th>parent_guids</th>
+    <th>workflow_state</th>
+  </tr>
+  </thead>
+  <tbody>
+  <tr>
+    <td>a00201</td>
+    <td>outcome_group</td>
+    <td>Mathematics</td>
+    <td>Standards related to mathematics</td>
+    <td></td>
+    <td>MATH</td>
+    <td></td>
+    <td>active</td>
+  </tr>
+  <tr>
+    <td>a00202</td>
+    <td>outcome_group</td>
+    <td>Mathematics Grade 2</td>
+    <td>Standards related to mathematics, grade 2</td>
+    <td></td>
+    <td>MATH-2</td>
+    <td>a00201</td>
+    <td>active</td>
+  </tr>
+  <tr>
+    <td>canvas_outcome:81</td>
+    <td>outcome</td>
+    <td>Order of Operations, +/-</td>
+    <td>Students will be able add and subtract using parentheses to define order of operations</td>
+    <td>I can add and subtract using parentheses to define order of operations</td>
+    <td>MATH-2-OO</td>
+    <td>a00201 a00202</td>
+    <td>deleted</td>
+  </tr>
+  <tr>
+    <td>g0335</td>
+    <td>outcome</td>
+    <td>Order of Operations, ×/÷</td>
+    <td>Students will be able multiply and divide using parentheses to define order of operations</td>
+    <td>I can multiply and divide using parentheses to define order of operations</td>
+    <td>MATH-2-O1</td>
+    <td>a00201</td>
+    <td>active</td>
+  </tr>
+  </tbody>
+</table>
+
+          </div>
+      </th>
+      <td class="last-run reports">
+          Never
+      </td>
+      <td class="action reports">
+          <form id="outcome_export_csv_form" class="run_report_form" action="/api/v1/accounts/%%ACCOUNT%%/reports/outcome_export_csv">
+                  <span class="running_report_message" style="display: none;">
+                    The report is running.<div>You&#39;ll receive an email when it is done.</div>
+                  </span>
+            <button id="run_outcome_export_csv" style="" class="Button Button--small Button--primary run_report_link">Run Report</button>
+          </form>
+      </td>
+    </tr>
+    <tr id="outcome_results_csv" class="reports">
+      <th class="title reports">
+        <span class="title">Outcome Results</span>
+          <button style="border: none; background: none;" class="open_report_description_link"aria-haspopup="true" aria-owns="outcome_results_csv_report_description">
+            <i class="icon-question standalone-icon"></i>
+            <span class="screenreader-only">Open Report Description</span>
+          </button>
+          <div id="outcome_results_csv_report_description" style="display: none" class="report_description">
+            <p>This report shows the
+ learning outcome results for all students. The resulting csv file will have
+ one row per user-outcome-result pair, and will show the details of the result
+ including the associated assignment.</p>
+
+<h3>Example</h3>
+
+<table class="report_example">
+  <thead>
+  <tr>
+    <th>student name</th>
+    <th>student id</th>
+    <th>student sis id</th>
+    <th>assessment title</th>
+    <th>assessment id</th>
+    <th>assessment type</th>
+    <th>submission date</th>
+    <th>submission score</th>
+    <th>learning outcome name</th>
+    <th>learning outcome id</th>
+    <th>attempt</th>
+    <th>outcome score</th>
+    <th>assessment question</th>
+    <th>assessment question id</th>
+    <th>course name</th>
+    <th>course id</th>
+    <th>course sis id</th>
+    <th>section name</th>
+    <th>section id</th>
+    <th>section sis id</th>
+    <th>assignment url</th>
+    <th>learning outcome friendly name</th>
+    <th>learning outcome points possible</th>
+    <th>learning outcome mastery score</th>
+    <th>learning outcome mastered</th>
+    <th>learning outcome rating</th>
+    <th>learning outcome rating points</th>
+    <th>account id</th>
+    <th>account name</th>
+    <th>enrollment state</th>
+  </tr>
+  </thead>
+  <tbody>
+  <tr>
+    <td>smith, heather</td>
+    <td>423945</td>
+    <td>u16450</td>
+    <td>Assignment 1</td>
+    <td>3217</td>
+    <td>assignment</td>
+    <td>01 Apr 2011 18:16:12 UTC</td>
+    <td>85</td>
+    <td>Can write basic Ruby</td>
+    <td>1</td>
+    <td>1</td>
+    <td>4</td>
+    <td></td>
+    <td></td>
+    <td>computer science 101</td>
+    <td>46489</td>
+    <td>c500190</td>
+    <td>Section 1</td>
+    <td>332992</td>
+    <td>sec001</td>
+    <td>https://example.com/courses/46489/assignments/3217</td>
+    <td>Ruby 1A</td>
+    <td>5</td>
+    <td>3</td>
+    <td>1</td>
+    <td>Needs Improvement</td>
+    <td>1.0</td>
+    <td>992</td>
+    <td>Example Account</td>
+    <td>active</td>
+  </tr>
+  <tr>
+    <td>smith, kacie</td>
+    <td>104837</td>
+    <td>u50214</td>
+    <td>Quiz 1</td>
+    <td>4565</td>
+    <td>quiz</td>
+    <td>02 Apr 2011 17:24:30 UTC</td>
+    <td>93</td>
+    <td>Can understand basic Ruby</td>
+    <td>1</td>
+    <td>1</td>
+    <td>4</td>
+    <td>Question 1</td>
+    <td>4558</td>
+    <td>computer science 101</td>
+    <td>46489</td>
+    <td>c500190</td>
+    <td>Section 2</td>
+    <td>332994</td>
+    <td>sec003</td>
+    <td>https://example.com/courses/46489/assignments/3217</td>
+    <td>Ruby 1B</td>
+    <td>5</td>
+    <td>3</td>
+    <td>0</td>
+    <td>Progressing</td>
+    <td>2.0</td>
+    <td>994</td>
+    <td>Example Subaccount</td>
+    <td>active</td>
+  </tr>
+  </tbody>
+</table>
+
+          </div>
+      </th>
+      <td class="last-run reports">
+          Never
+      </td>
+      <td class="action reports">
+          <div style="display: none">
+            <div class="report_dialog">
+              <form id="outcome_results_csv_form" class="run_report_form" action="/api/v1/accounts/%%ACCOUNT%%/reports/outcome_results_csv">
+                <div class="report_parameters">
+                  <table>
+  <tr>
+  <!--Select the term to run the report on-->
+  <td>
+    <label>
+      Term:&nbsp;
+      
+<select id="enrollment_term_id" name="parameters[enrollment_term_id]">
+    <option value="%%TERM%%" >Default Term</option>
+</select>
+
+
+    </label>
+  </td>
+</tr>
+
+  <!--Select to run with deleted users, courses, enrollments-->
+<tr>
+  <td>
+    <label class="checkbox">
+      <input type="checkbox" name="parameters[include_deleted]" id="parameters_include_deleted" value="1" />
+      Include Deleted/Concluded Objects
+    </label>
+  </td>
+</tr>
+
+  <tr><td><h4>Order</h4></td></tr>
+  <tr>
+    <td>
+      <label class="radio">
+        <input type="radio" name="parameters[order]" id="parameters_order_Users" value="Users" checked="checked" />
+        Users
+      </label>
+    </td>
+  </tr>
+  <tr>
+    <td>
+      <label class="radio">
+        <input type="radio" name="parameters[order]" id="parameters_order_Courses" value="Courses" />
+        Courses
+      </label>
+    </td>
+    </td>
+  </tr>
+  <tr>
+    <td>
+      <label class="radio">
+        <input type="radio" name="parameters[order]" id="parameters_order_Outcomes" value="Outcomes" />
+        Outcomes
+      </label>
+    </td>
+    </td>
+  </tr>
+</table>
+
+                </div>
+              </form>
+            </div>
+          </div>
+          <span class="running_report_message" style="display: none;">
+                  The report is running.<div>You&#39;ll receive an email when it is done.</div>
+                </span>
+          <button id="configure_outcome_results_csv" style="" class="Button Button--small configure_report_link">Configure...</button>
+      </td>
+    </tr>
+    <tr id="provisioning_csv" class="reports">
+      <th class="title reports">
+        <span class="title">Provisioning</span>
+          <button style="border: none; background: none;" class="open_report_description_link"aria-haspopup="true" aria-owns="provisioning_csv_report_description">
+            <i class="icon-question standalone-icon"></i>
+            <span class="screenreader-only">Open Report Description</span>
+          </button>
+          <div id="provisioning_csv_report_description" style="display: none" class="report_description">
+            <p>This report will export all the needed information that
+relates to provisioning Canvas in its respective categories.</p>
+          </div>
+      </th>
+      <td class="last-run reports">
+          Never
+      </td>
+      <td class="action reports">
+          <div style="display: none">
+            <div class="report_dialog">
+              <form id="provisioning_csv_form" class="run_report_form" action="/api/v1/accounts/%%ACCOUNT%%/reports/provisioning_csv">
+                <div class="report_parameters">
+                  <table>
+    <tr>
+  <!--Select the term to run the report on-->
+  <td>
+    <label>
+      Term:&nbsp;
+      
+<select id="enrollment_term_id" name="parameters[enrollment_term_id]">
+    <option value="" selected>All Terms</option>
+    <option value="%%TERM%%" >Default Term</option>
+</select>
+
+
+    </label>
+  </td>
+</tr>
+
+    <tr>
+        <td>
+            <label class="checkbox">
+                <input type="checkbox" name="parameters[users]" id="parameters_users" value="1" />
+                Users CSV
+            </label>
+        </td>
+    </tr>
+    <tr>
+        <td>
+            <label class="checkbox">
+                <input type="checkbox" name="parameters[accounts]" id="parameters_accounts" value="1" />
+                Accounts CSV
+            </label>
+        </td>
+    </tr>
+    <tr>
+        <td>
+            <label class="checkbox">
+                <input type="checkbox" name="parameters[terms]" id="parameters_terms" value="1" />
+                Terms CSV
+            </label>
+        </td>
+    </tr>
+    <tr>
+        <td>
+            <label class="checkbox">
+                <input type="checkbox" name="parameters[courses]" id="parameters_courses" value="1" />
+                Courses CSV
+            </label>
+        </td>
+    </tr>
+    <tr>
+        <td>
+            <label class="checkbox">
+                <input type="checkbox" name="parameters[sections]" id="parameters_sections" value="1" />
+                Sections CSV
+            </label>
+        </td>
+    </tr>
+    <tr>
+        <td>
+            <label class="checkbox">
+                <input type="checkbox" name="parameters[enrollments]" id="parameters_enrollments" value="1" />
+                Enrollments CSV
+            </label>
+        </td>
+    </tr>
+    <tr>
+        <td>
+            <label class="checkbox">
+                <input type="checkbox" name="parameters[groups]" id="parameters_groups" value="1" />
+                Groups CSV
+            </label>
+        </td>
+    </tr>
+    <tr>
+        <td>
+            <label class="checkbox">
+                <input type="checkbox" name="parameters[group_membership]" id="parameters_group_membership" value="1" />
+                Group Membership CSV
+            </label>
+        </td>
+    </tr>
+    <tr>
+        <td>
+            <label class="checkbox">
+                <input type="checkbox" name="parameters[group_categories]" id="parameters_group_categories" value="1" />
+                Group Categories CSV
+            </label>
+        </td>
+    </tr>
+    <tr>
+        <td>
+            <label class="checkbox">
+                <input type="checkbox" name="parameters[xlist]" id="parameters_xlist" value="1" />
+                X list CSV
+            </label>
+        </td>
+    </tr>
+  <tr>
+    <td>
+      <label class="checkbox">
+        <input type="checkbox" name="parameters[user_observers]" id="parameters_user_observers" value="1" />
+        User Observer CSV
+      </label>
+    </td>
+  </tr>
+  <tr>
+    <td>
+      <label class="checkbox">
+        <input type="checkbox" name="parameters[admins]" id="parameters_admins" value="1" />
+        Admin CSV
+      </label>
+    </td>
+  </tr>
+  <tr>
+    <tr>
+        <td>
+            <label class="checkbox">
+                <input type="checkbox" name="parameters[created_by_sis]" id="parameters_created_by_sis" value="1" disabled="disabled" />
+                Created by SIS
+            </label>
+        </td>
+    </tr>
+    <tr>
+        <td>
+            <label>
+                *Term settings only impact Courses, Sections, Enrollments, and X list CSV files.
+            </label>
+        </td>
+    </tr>
+    <tr>
+      <td>
+        <label class="checkbox">
+          <input type="checkbox" name="parameters[include_deleted]" id="parameters_include_deleted" value="1" disabled="disabled" />
+          Include Deleted/Concluded Objects
+        </label>
+      </td>
+    </tr>
+</table>
+<script>
+  (() => {
+    const modalBody = document.getElementById('configure_modal_body')
+    container = modalBody?.querySelector('form#provisioning_csv_form')
+    if (container) {
+      const checkboxes = container.querySelectorAll(
+        'input[type="checkbox"]:not(#parameters_created_by_sis):not(#parameters_include_deleted)',
+      )
+      container.onclick = () => {
+        const reportIsChecked = checkboxes.values().some(cb => cb.checked)
+        const createdBySis = container.querySelector('#parameters_created_by_sis')
+        const includeDeleted = container.querySelector('#parameters_include_deleted')
+
+        createdBySis.disabled = !reportIsChecked
+        includeDeleted.disabled = !reportIsChecked
+
+        if (!reportIsChecked) {
+          createdBySis.checked = false
+          includeDeleted.checked = false
+        }
+      }
+    }
+  })()
+</script>
+
+                </div>
+              </form>
+            </div>
+          </div>
+          <span class="running_report_message" style="display: none;">
+                  The report is running.<div>You&#39;ll receive an email when it is done.</div>
+                </span>
+          <button id="configure_provisioning_csv" style="" class="Button Button--small configure_report_link">Configure...</button>
+      </td>
+    </tr>
+    <tr id="public_courses_csv" class="reports">
+      <th class="title reports">
+        <span class="title">Public Courses</span>
+          <button style="border: none; background: none;" class="open_report_description_link"aria-haspopup="true" aria-owns="public_courses_csv_report_description">
+            <i class="icon-question standalone-icon"></i>
+            <span class="screenreader-only">Open Report Description</span>
+          </button>
+          <div id="public_courses_csv_report_description" style="display: none" class="report_description">
+            <p>This report shows all the courses that are not deleted for a given
+          term that are public. The resulting csv file will have one row per
+          course and will show the course id, course sis id, course short name,
+          course name, course start and end dates.</p>
+
+<h3>Example</h3>
+
+<table class="report_example">
+  <thead>
+  <tr>
+    <th>id</th>
+    <th>sis id</th>
+    <th>short name</th>
+    <th>name</th>
+    <th>start date</th>
+    <th>end date</th>
+  </tr>
+  </thead>
+  <tbody>
+  <tr>
+    <td>345</td>
+    <td>c342</td>
+    <td>MATH101</td>
+    <td>Mathematics 101</td>
+    <td>2012-09-26T00:00:00-05:00</td>
+    <td>2012-12-21T11:00:00-05:00</td>
+  </tr>
+  </tbody>
+</table>
+
+
+          </div>
+      </th>
+      <td class="last-run reports">
+          Never
+      </td>
+      <td class="action reports">
+          <div style="display: none">
+            <div class="report_dialog">
+              <form id="public_courses_csv_form" class="run_report_form" action="/api/v1/accounts/%%ACCOUNT%%/reports/public_courses_csv">
+                <div class="report_parameters">
+                  <table>
+  <tr>
+  <!--Select the term to run the report on-->
+  <td>
+    <label>
+      Term:&nbsp;
+      
+<select id="enrollment_term_id" name="parameters[enrollment_term_id]">
+    <option value="" selected>All Terms</option>
+    <option value="%%TERM%%" >Default Term</option>
+</select>
+
+
+    </label>
+  </td>
+</tr>
+
+</table>
+                </div>
+              </form>
+            </div>
+          </div>
+          <span class="running_report_message" style="display: none;">
+                  The report is running.<div>You&#39;ll receive an email when it is done.</div>
+                </span>
+          <button id="configure_public_courses_csv" style="" class="Button Button--small configure_report_link">Configure...</button>
+      </td>
+    </tr>
+    <tr id="recently_deleted_courses_csv" class="reports">
+      <th class="title reports">
+        <span class="title">Recently Deleted Courses</span>
+          <button style="border: none; background: none;" class="open_report_description_link"aria-haspopup="true" aria-owns="recently_deleted_courses_csv_report_description">
+            <i class="icon-question standalone-icon"></i>
+            <span class="screenreader-only">Open Report Description</span>
+          </button>
+          <div id="recently_deleted_courses_csv_report_description" style="display: none" class="report_description">
+            <p>This report shows all the courses for a given term that have been
+  deleted in the last 30 days. The resulting csv file will have one row per
+  course and will show the course id, course sis id, course short name, course
+  name, course start and end dates.</p>
+
+<h3>Example</h3>
+
+<table class="report_example">
+  <thead>
+  <tr><th>id</th><th>sis id</th><th>short name</th><th>name</th>
+    <th>start date</th><th>end date</th></tr>
+  </thead>
+  <tbody>
+  <tr><td>345</td><td>c342</td><td>MATH101</td><td>Mathematics 101</td>
+    <td>2012-09-26T00:00:00-05:00</td><td>2012-12-21T11:00:00-05:00</td>
+  </tr>
+  </tbody>
+</table>
+
+
+          </div>
+      </th>
+      <td class="last-run reports">
+          Never
+      </td>
+      <td class="action reports">
+          <div style="display: none">
+            <div class="report_dialog">
+              <form id="recently_deleted_courses_csv_form" class="run_report_form" action="/api/v1/accounts/%%ACCOUNT%%/reports/recently_deleted_courses_csv">
+                <div class="report_parameters">
+                  <table>
+  <tr>
+  <!--Select the term to run the report on-->
+  <td>
+    <label>
+      Term:&nbsp;
+      
+<select id="enrollment_term_id" name="parameters[enrollment_term_id]">
+    <option value="" selected>All Terms</option>
+    <option value="%%TERM%%" >Default Term</option>
+</select>
+
+
+    </label>
+  </td>
+</tr>
+
+</table>
+                </div>
+              </form>
+            </div>
+          </div>
+          <span class="running_report_message" style="display: none;">
+                  The report is running.<div>You&#39;ll receive an email when it is done.</div>
+                </span>
+          <button id="configure_recently_deleted_courses_csv" style="" class="Button Button--small configure_report_link">Configure...</button>
+      </td>
+    </tr>
+    <tr id="sis_export_csv" class="reports">
+      <th class="title reports">
+        <span class="title">SIS Export</span>
+          <button style="border: none; background: none;" class="open_report_description_link"aria-haspopup="true" aria-owns="sis_export_csv_report_description">
+            <i class="icon-question standalone-icon"></i>
+            <span class="screenreader-only">Open Report Description</span>
+          </button>
+          <div id="sis_export_csv_report_description" style="display: none" class="report_description">
+            <p>SIS Export report: This report will export all the needed
+files for Users, Accounts, Terms, Courses, Sections, Enrollments, Groups, Group Memberships, and Cross Listings for an
+SIS import in their respective categories. This will only return items created or modified through SIS. </p>
+          </div>
+      </th>
+      <td class="last-run reports">
+          Never
+      </td>
+      <td class="action reports">
+          <div style="display: none">
+            <div class="report_dialog">
+              <form id="sis_export_csv_form" class="run_report_form" action="/api/v1/accounts/%%ACCOUNT%%/reports/sis_export_csv">
+                <div class="report_parameters">
+                  <table>
+  <tr>
+  <!--Select the term to run the report on-->
+  <td>
+    <label>
+      Term:&nbsp;
+      
+<select id="enrollment_term_id" name="parameters[enrollment_term_id]">
+    <option value="" selected>All Terms</option>
+    <option value="%%TERM%%" >Default Term</option>
+</select>
+
+
+    </label>
+  </td>
+</tr>
+
+  <tr>
+    <td>
+      <label class="checkbox">
+        <input type="checkbox" name="parameters[users]" id="parameters_users" value="1" />
+        Users CSV
+      </label>
+    </td>
+  </tr>
+  <tr>
+    <td>
+      <label class="checkbox">
+        <input type="checkbox" name="parameters[accounts]" id="parameters_accounts" value="1" />
+        Accounts CSV
+      </label>
+    </td>
+  </tr>
+  <tr>
+    <td>
+      <label class="checkbox">
+        <input type="checkbox" name="parameters[terms]" id="parameters_terms" value="1" />
+        Terms CSV
+      </label>
+    </td>
+  </tr>
+  <tr>
+    <td>
+      <label class="checkbox">
+        <input type="checkbox" name="parameters[courses]" id="parameters_courses" value="1" />
+        Courses CSV
+      </label>
+    </td>
+  </tr>
+  <tr>
+    <td>
+      <label class="checkbox">
+        <input type="checkbox" name="parameters[sections]" id="parameters_sections" value="1" />
+        Sections CSV
+      </label>
+    </td>
+  </tr>
+  <tr>
+    <td>
+      <label class="checkbox">
+        <input type="checkbox" name="parameters[enrollments]" id="parameters_enrollments" value="1" />
+        Enrollments CSV
+      </label>
+    </td>
+  </tr>
+  <tr>
+    <td>
+      <label class="checkbox">
+        <input type="checkbox" name="parameters[group_categories]" id="parameters_group_categories" value="1" />
+        Group Categories CSV
+      </label>
+    </td>
+  </tr>
+  <tr>
+  <tr>
+    <td>
+      <label class="checkbox">
+        <input type="checkbox" name="parameters[groups]" id="parameters_groups" value="1" />
+        Groups CSV
+      </label>
+    </td>
+  </tr>
+  <tr>
+    <td>
+      <label class="checkbox">
+        <input type="checkbox" name="parameters[group_membership]" id="parameters_group_membership" value="1" />
+        Group Membership CSV
+      </label>
+    </td>
+  </tr>
+  <tr>
+    <td>
+      <label class="checkbox">
+        <input type="checkbox" name="parameters[xlist]" id="parameters_xlist" value="1" />
+        X list CSV
+      </label>
+    </td>
+  </tr>
+  <tr>
+    <td>
+      <label class="checkbox">
+        <input type="checkbox" name="parameters[user_observers]" id="parameters_user_observers" value="1" />
+        User Observer CSV
+      </label>
+    </td>
+  </tr>
+  <tr>
+    <td>
+      <label class="checkbox">
+        <input type="checkbox" name="parameters[admins]" id="parameters_admins" value="1" />
+        Admin CSV
+      </label>
+    </td>
+  </tr>
+  <tr>
+    <td>
+      <label class="checkbox">
+        <input type="checkbox" name="parameters[created_by_sis]" id="parameters_created_by_sis" value="1" disabled="disabled" />
+        Created by SIS
+      </label>
+    </td>
+  </tr>
+  <tr>
+    <td>
+      <label>
+        *Term settings only impact Courses, Sections, Enrollments, and X list CSV files.
+      </label>
+    </td>
+  </tr>
+    <tr>
+      <td>
+        <label class="checkbox">
+          <input type="checkbox" name="parameters[include_deleted]" id="parameters_include_deleted" value="1" disabled="disabled" />
+          Include Deleted/Concluded Objects
+        </label>
+      </td>
+    </tr>
+</table>
+<script>
+  (() => {
+    const modalBody = document.getElementById('configure_modal_body')
+    container = modalBody?.querySelector('form#sis_export_csv_form')
+    if (container) {
+      const checkboxes = container.querySelectorAll(
+        'input[type="checkbox"]:not(#parameters_created_by_sis):not(#parameters_include_deleted)',
+      )
+      container.onclick = () => {
+        const reportIsChecked = checkboxes.values().some(cb => cb.checked)
+        const createdBySis = container.querySelector('#parameters_created_by_sis')
+        const includeDeleted = container.querySelector('#parameters_include_deleted')
+
+        createdBySis.disabled = !reportIsChecked
+        includeDeleted.disabled = !reportIsChecked
+
+        if (!reportIsChecked) {
+          createdBySis.checked = false
+          includeDeleted.checked = false
+        }
+      }
+    }
+  })()
+</script>
+
+                </div>
+              </form>
+            </div>
+          </div>
+          <span class="running_report_message" style="display: none;">
+                  The report is running.<div>You&#39;ll receive an email when it is done.</div>
+                </span>
+          <button id="configure_sis_export_csv" style="" class="Button Button--small configure_report_link">Configure...</button>
+      </td>
+    </tr>
+    <tr id="student_assignment_outcome_map_csv" class="reports">
+      <th class="title reports">
+        <span class="title">Student Competency</span>
+          <button style="border: none; background: none;" class="open_report_description_link"aria-haspopup="true" aria-owns="student_assignment_outcome_map_csv_report_description">
+            <i class="icon-question standalone-icon"></i>
+            <span class="screenreader-only">Open Report Description</span>
+          </button>
+          <div id="student_assignment_outcome_map_csv_report_description" style="display: none" class="report_description">
+            <p>This
+report shows the learning outcome results for all students. The
+resulting csv file will have one row per user-outcome-result pair, and will
+show the details of the result including the associated assignment.
+This report only shows outcome results for assignments and does not include
+outcomes tied to question banks.</p>
+
+<h3>Example</h3>
+
+
+<table class="report_example">
+  <thead>
+  <tr>
+    <th>student name</th>
+    <th>student id</th>
+    <th>student sis id</th>
+    <th>assignment title</th>
+    <th>assignment id</th>
+    <th>submission date</th>
+    <th>submission score</th>
+    <th>learning outcome name</th>
+    <th>learning outcome id</th>
+    <th>attempt</th>
+    <th>outcome score</th>
+    <th>course name</th>
+    <th>course id</th>
+    <th>course sis id</th>
+    <th>section name</th>
+    <th>section id</th>
+    <th>section sis id</th>
+    <th>assignment url</th>
+    <th>learning outcome friendly name</th>
+    <th>learning outcome points possible</th>
+    <th>learning outcome mastery score</th>
+    <th>learning outcome mastered</th>
+    <th>learning outcome rating</th>
+    <th>learning outcome rating points</th>
+    <th>account id</th>
+    <th>account name</th>
+    <th>enrollment state</th>
+  </tr>
+  </thead>
+  <tbody>
+  <tr>
+    <td>smith, heather</td>
+    <td>423945</td>
+    <td>u16450</td>
+    <td>Assignment 1</td>
+    <td>3217</td>
+    <td>01 Apr 2011 18:16:12 UTC</td>
+    <td>85</td>
+    <td>Can write basic Ruby</td>
+    <td>1</td>
+    <td>1</td>
+    <td>4</td>
+    <td>computer science 101</td>
+    <td>46489</td>
+    <td>c500190</td>
+    <td>Section1</td>
+    <td>678435</td>
+    <td>s5001901</td>
+    <td>https://example.com/courses/46489/assignments/3217</td>
+    <td>Ruby A1</td>
+    <td>5</td>
+    <td>3</td>
+    <td>1</td>
+    <td>Needs Improvement</td>
+    <td>1.0</td>
+    <td>399</td>
+    <td>Example Account</td>
+    <td>active</td>
+  </tr>
+  <tr>
+    <td>smith, kacie</td>
+    <td>104837</td>
+    <td>u50214</td>
+    <td>Assignment 1</td>
+    <td>3217</td>
+    <td>02 Apr 2011 17:24:30 UTC</td>
+    <td>93</td>
+    <td>Can write basic Ruby</td>
+    <td>1</td>
+    <td>1</td>
+    <td>4</td>
+    <td>computer science 101</td>
+    <td>46489</td>
+    <td>c500190</td>
+    <td>Section1</td>
+    <td>678435</td>
+    <td>s5001901</td>
+    <td>https://example.com/courses/46489/assignments/3217</td>
+    <td>Ruby A1</td>
+    <td>5</td>
+    <td>3</td>
+    <td>1</td>
+    <td>Progressing</td>
+    <td>2.0</td>
+    <td>403</td>
+    <td>Example Subaccount</td>
+    <td>active</td>
+  </tr>
+  </tbody>
+</table>
+
+          </div>
+      </th>
+      <td class="last-run reports">
+          Never
+      </td>
+      <td class="action reports">
+          <div style="display: none">
+            <div class="report_dialog">
+              <form id="student_assignment_outcome_map_csv_form" class="run_report_form" action="/api/v1/accounts/%%ACCOUNT%%/reports/student_assignment_outcome_map_csv">
+                <div class="report_parameters">
+                  <table>
+  <tr>
+  <!--Select the term to run the report on-->
+  <td>
+    <label>
+      Term:&nbsp;
+      
+<select id="enrollment_term_id" name="parameters[enrollment_term_id]">
+    <option value="" selected>All Terms</option>
+    <option value="%%TERM%%" >Default Term</option>
+</select>
+
+
+    </label>
+  </td>
+</tr>
+
+  <!--Select to run with deleted users, courses, enrollments-->
+<tr>
+  <td>
+    <label class="checkbox">
+      <input type="checkbox" name="parameters[include_deleted]" id="parameters_include_deleted" value="1" />
+      Include Deleted/Concluded Objects
+    </label>
+  </td>
+</tr>
+
+</table>
+
+                </div>
+              </form>
+            </div>
+          </div>
+          <span class="running_report_message" style="display: none;">
+                  The report is running.<div>You&#39;ll receive an email when it is done.</div>
+                </span>
+          <button id="configure_student_assignment_outcome_map_csv" style="" class="Button Button--small configure_report_link">Configure...</button>
+      </td>
+    </tr>
+    <tr id="students_with_no_submissions_csv" class="reports">
+      <th class="title reports">
+        <span class="title">Students with no submissions</span>
+          <button style="border: none; background: none;" class="open_report_description_link"aria-haspopup="true" aria-owns="students_with_no_submissions_csv_report_description">
+            <i class="icon-question standalone-icon"></i>
+            <span class="screenreader-only">Open Report Description</span>
+          </button>
+          <div id="students_with_no_submissions_csv_report_description" style="display: none" class="report_description">
+            <p>This is a report of all students enrolled in a course in a given term
+           that have not submitted an assignment between the given date range in
+           a course. This report contains one row per student
+           enrollment that meet the criteria. The date range can be no longer
+           than two weeks.</p>
+
+<h3>Example</h3>
+
+<table class="report_example">
+  <thead>
+  <tr>
+    <th>user id</th>
+    <th>user sis id</th>
+    <th>user name</th>
+    <th>section id</th>
+    <th>section sis id</th>
+    <th>section name</th>
+    <th>course id</th>
+    <th>course sis id</th>
+    <th>course name</th>
+  </tr>
+  </thead>
+  <tbody>
+  <tr>
+    <td>423945</td>
+    <td>u96872</td>
+    <td>smith, heather</td>
+    <td>53245</td>
+    <td>s19931a</td>
+    <td>History01</td>
+    <td>44559</td>
+    <td>c19931</td>
+    <td>History</td>
+  </tr>
+  <tr>
+    <td>423945</td>
+    <td>u96872</td>
+    <td>smith, heather</td>
+    <td>53980</td>
+    <td>c20389</td>
+    <td>Math</td>
+    <td>76797</td>
+    <td>s20389a</td>
+    <td>Math01</td>
+  </tr>
+  </tbody>
+</table>
+
+          </div>
+      </th>
+      <td class="last-run reports">
+          Never
+      </td>
+      <td class="action reports">
+          <div style="display: none">
+            <div class="report_dialog">
+              <form id="students_with_no_submissions_csv_form" class="run_report_form" action="/api/v1/accounts/%%ACCOUNT%%/reports/students_with_no_submissions_csv">
+                <div class="report_parameters">
+                  <table>
+  <tr>
+  <!--Select the term to run the report on-->
+  <td>
+    <label>
+      Term:&nbsp;
+      
+<select id="enrollment_term_id" name="parameters[enrollment_term_id]">
+    <option value="" selected>All Terms</option>
+    <option value="%%TERM%%" >Default Term</option>
+</select>
+
+
+    </label>
+  </td>
+</tr>
+
+    <tr>
+    <td>Start at:
+      <input type="text" name="parameters[start_at]" class="datetime_field" value="" />
+    </td>
+  </tr>
+  <tr>
+    <td>
+      End at:
+      <input type="text" name="parameters[end_at]" class="datetime_field" value="" />
+    </td>
+  </tr>
+
+  <tr>
+    <td>
+      <label class="checkbox">
+        <input type="checkbox" name="parameters[include_enrollment_state]" id="parameters_include_enrollment_state" value="1" />
+        Include Enrollment State
+      </label>
+    </td>
+  </tr>
+  <tr>
+    <td>Enrollment State
+      <select name="parameters[enrollment_state][]">
+        <option value="all" selected>All Enrollments</option>
+        <option value="active">Active Enrollments</option>
+      </select>
+    </td>
+  </tr>
+
+</table>
+
+                </div>
+              </form>
+            </div>
+          </div>
+          <span class="running_report_message" style="display: none;">
+                  The report is running.<div>You&#39;ll receive an email when it is done.</div>
+                </span>
+          <button id="configure_students_with_no_submissions_csv" style="" class="Button Button--small configure_report_link">Configure...</button>
+      </td>
+    </tr>
+    <tr id="unpublished_courses_csv" class="reports">
+      <th class="title reports">
+        <span class="title">Unpublished Courses</span>
+          <button style="border: none; background: none;" class="open_report_description_link"aria-haspopup="true" aria-owns="unpublished_courses_csv_report_description">
+            <i class="icon-question standalone-icon"></i>
+            <span class="screenreader-only">Open Report Description</span>
+          </button>
+          <div id="unpublished_courses_csv_report_description" style="display: none" class="report_description">
+            <p>This report shows all the courses for a given term that are not
+  published. The resulting csv file will have one row per course and will
+  show the course id, course sis id, course short name, course name, course
+  start and end dates.</p>
+
+<h3>Example</h3>
+
+<table class="report_example">
+  <thead>
+  <tr>
+    <th>id</th>
+    <th>sis id</th>
+    <th>short name</th>
+    <th>name</th>
+    <th>start date</th>
+    <th>end date</th>
+  </tr>
+  </thead>
+  <tbody>
+  <tr>
+    <td>345</td>
+    <td>c342</td>
+    <td>MATH101</td>
+    <td>Mathematics 101</td>
+    <td>2012-09-26T00:00:00-05:00</td>
+    <td>2012-12-21T11:00:00-05:00</td>
+  </tr>
+  </tbody>
+</table>
+
+
+          </div>
+      </th>
+      <td class="last-run reports">
+          Never
+      </td>
+      <td class="action reports">
+          <div style="display: none">
+            <div class="report_dialog">
+              <form id="unpublished_courses_csv_form" class="run_report_form" action="/api/v1/accounts/%%ACCOUNT%%/reports/unpublished_courses_csv">
+                <div class="report_parameters">
+                  <table>
+  <tr>
+  <!--Select the term to run the report on-->
+  <td>
+    <label>
+      Term:&nbsp;
+      
+<select id="enrollment_term_id" name="parameters[enrollment_term_id]">
+    <option value="" selected>All Terms</option>
+    <option value="%%TERM%%" >Default Term</option>
+</select>
+
+
+    </label>
+  </td>
+</tr>
+
+</table>
+                </div>
+              </form>
+            </div>
+          </div>
+          <span class="running_report_message" style="display: none;">
+                  The report is running.<div>You&#39;ll receive an email when it is done.</div>
+                </span>
+          <button id="configure_unpublished_courses_csv" style="" class="Button Button--small configure_report_link">Configure...</button>
+      </td>
+    </tr>
+    <tr id="unused_courses_csv" class="reports">
+      <th class="title reports">
+        <span class="title">Unused Courses</span>
+          <button style="border: none; background: none;" class="open_report_description_link"aria-haspopup="true" aria-owns="unused_courses_csv_report_description">
+            <i class="icon-question standalone-icon"></i>
+            <span class="screenreader-only">Open Report Description</span>
+          </button>
+          <div id="unused_courses_csv_report_description" style="display: none" class="report_description">
+            <p>This is a report of all courses that have none of the following
+          items: assignments, announcements, discussions, files, modules,
+          pages, or quizzes.</p>
+
+<h3>Example</h3>
+
+<table class="report_example">
+  <thead>
+  <tr>
+    <th>course id</th>
+    <th>course sis id</th>
+    <th>short name</th>
+    <th>long name</th>
+    <th>status</th>
+    <th>created at</th>
+  </tr>
+  </thead>
+  <tbody>
+  <tr>
+    <td>423945</td>
+    <td>c96872</td>
+    <td>MAT101</td>
+    <td>Math 101</td>
+    <td>unpublished</td>
+    <td>2013-02-26T11:50:36-07:00</td>
+  </tr>
+  <tr>
+    <td>423948</td>
+    <td>c94378</td>
+    <td>SCI101</td>
+    <td>Science 101</td>
+    <td>unpublished</td>
+    <td>2013-02-24T08:43:38-07:00</td>
+  </tr>
+  </tbody>
+</table>
+
+          </div>
+      </th>
+      <td class="last-run reports">
+          Never
+      </td>
+      <td class="action reports">
+          <div style="display: none">
+            <div class="report_dialog">
+              <form id="unused_courses_csv_form" class="run_report_form" action="/api/v1/accounts/%%ACCOUNT%%/reports/unused_courses_csv">
+                <div class="report_parameters">
+                  <table>
+  <tr>
+  <!--Select the term to run the report on-->
+  <td>
+    <label>
+      Term:&nbsp;
+      
+<select id="enrollment_term_id" name="parameters[enrollment_term_id]">
+    <option value="" selected>All Terms</option>
+    <option value="%%TERM%%" >Default Term</option>
+</select>
+
+
+    </label>
+  </td>
+</tr>
+
+</table>
+                </div>
+              </form>
+            </div>
+          </div>
+          <span class="running_report_message" style="display: none;">
+                  The report is running.<div>You&#39;ll receive an email when it is done.</div>
+                </span>
+          <button id="configure_unused_courses_csv" style="" class="Button Button--small configure_report_link">Configure...</button>
+      </td>
+    </tr>
+    <tr id="user_access_tokens_csv" class="reports">
+      <th class="title reports">
+        <span class="title">User Access Tokens</span>
+          <button style="border: none; background: none;" class="open_report_description_link"aria-haspopup="true" aria-owns="user_access_tokens_csv_report_description">
+            <i class="icon-question standalone-icon"></i>
+            <span class="screenreader-only">Open Report Description</span>
+          </button>
+          <div id="user_access_tokens_csv_report_description" style="display: none" class="report_description">
+            <p>This report shows users with access tokens.</p>
+
+<h3>Example</h3>
+
+<table class="report_example">
+  <thead>
+  <tr>
+    <th>user id</th>
+    <th>user name</th>
+    <th>id</th>
+    <th>purpose</th>
+    <th>token hint</th>
+    <th>visible token</th>
+    <th>creation</th>
+    <th>expiration</th>
+    <th>last used</th>
+    <th>status</th>
+    <th>dev key id</th>
+    <th>dev key name</th>
+  </tr>
+  </thead>
+  <tbody>
+  <tr>
+    <td>u96872</td>
+    <td>smith, heather</td>
+    <td>112</td>
+    <td>testing</td>
+    <td>yXj1V</td>
+    <td>496~yXj1V...</td>
+    <td>2024-07-16T14:24:02-06:00</td>
+    <td>2026-02-18T11:20:43-07:00</td>
+    <td>2024-07-17T16:08:40-06:00</td>
+    <td>active</td>
+    <td>10000000000002</td>
+    <td>User Generated</td>
+  </tr>
+  <tr>
+    <td>u48956</td>
+    <td>Montgomery, Montgomery</td>
+    <td>455</td>
+    <td>August's Tool of Unfortunate Events</td>
+    <td>FeFQi</td>
+    <td>496~FeFQi...</td>
+    <td>2024-08-16T15:23:52-06:00</td>
+    <td>2025-10-08T00:00:00-06:00</td>
+    <td>never</td>
+    <td>deleted</td>
+    <td>123</td>
+    <td>August's Tool of Unfortunate Events</td>
+  </tr>
+  </tbody>
+</table>
+
+          </div>
+      </th>
+      <td class="last-run reports">
+          Never
+      </td>
+      <td class="action reports">
+          <div style="display: none">
+            <div class="report_dialog">
+              <form id="user_access_tokens_csv_form" class="run_report_form" action="/api/v1/accounts/%%ACCOUNT%%/reports/user_access_tokens_csv">
+                <div class="report_parameters">
+                  <table>
+  <!--Select to exclude deleted and expired access tokens-->
+  <tr>
+    <td>
+      <label class="checkbox">
+        <input type="checkbox" name="parameters[exclude_deleted_and_expired]" id="parameters_exclude_deleted_and_expired" value="1" />
+        Exclude deleted and expired access tokens
+      </label>
+    </td>
+  </tr>
+  <!--Select to run with deleted users i.e. users with no active pseudonyms-->
+  <tr>
+    <td>
+      <label class="checkbox">
+        <input type="checkbox" name="parameters[include_deleted]" id="parameters_include_deleted" value="1" />
+        Include access tokens from deleted users
+      </label>
+    </td>
+  </tr>
+</table>
+
+                </div>
+              </form>
+            </div>
+          </div>
+          <span class="running_report_message" style="display: none;">
+                  The report is running.<div>You&#39;ll receive an email when it is done.</div>
+                </span>
+          <button id="configure_user_access_tokens_csv" style="" class="Button Button--small configure_report_link">Configure...</button>
+      </td>
+    </tr>
+    <tr id="zero_activity_csv" class="reports">
+      <th class="title reports">
+        <span class="title">Zero Activity</span>
+          <button style="border: none; background: none;" class="open_report_description_link"aria-haspopup="true" aria-owns="zero_activity_csv_report_description">
+            <i class="icon-question standalone-icon"></i>
+            <span class="screenreader-only">Open Report Description</span>
+          </button>
+          <div id="zero_activity_csv_report_description" style="display: none" class="report_description">
+            <p>This report shows all the students enrolled in any
+           courses in a given term. Resulting csv file will have
+           one row per user enrollment that have not visited the course
+           since the date.</p>
+
+<h3>Example</h3>
+
+<table class="report_example">
+  <thead>
+  <tr>
+    <th>user id</th>
+    <th>user sis id</th>
+    <th>name</th>
+    <th>section id</th>
+    <th>section sis id</th>
+    <th>section name</th>
+    <th>course id</th>
+    <th>course sis id</th>
+    <th>course name</th>
+  </tr>
+  </thead>
+  <tbody>
+  <tr>
+    <td>234523</td>
+    <td>u8989</td>
+    <td>Rolls, Jeff</td>
+    <td>23458</td>
+    <td>s54672</td>
+    <td>math01</td>
+    <td>57833</td>
+    <td>c4567</td>
+    <td>Math 101</td>
+  </tr>
+  <tr>
+    <td>324522</td>
+    <td>u4563</td>
+    <td>Thomas, Bob</td>
+    <td>23458</td>
+    <td>s54672</td>
+    <td>math01</td>
+    <td>57833</td>
+    <td>c4567</td>
+    <td>Math 101</td>
+  </tr>
+  </tbody>
+</table>
+
+          </div>
+      </th>
+      <td class="last-run reports">
+          Never
+      </td>
+      <td class="action reports">
+          <div style="display: none">
+            <div class="report_dialog">
+              <form id="zero_activity_csv_form" class="run_report_form" action="/api/v1/accounts/%%ACCOUNT%%/reports/zero_activity_csv">
+                <div class="report_parameters">
+                  <table>
+  <tr>
+  <!--Select the term to run the report on-->
+  <td>
+    <label>
+      Term:&nbsp;
+      
+<select id="enrollment_term_id" name="parameters[enrollment_term_id]">
+    <option value="" selected>All Terms</option>
+    <option value="%%TERM%%" >Default Term</option>
+</select>
+
+
+    </label>
+  </td>
+</tr>
+
+    <tr>
+    <td>Start at:
+      <input type="text" name="parameters[start_at]" class="datetime_field" value="" />
+    </td>
+  </tr>
+
+</table>
+                </div>
+              </form>
+            </div>
+          </div>
+          <span class="running_report_message" style="display: none;">
+                  The report is running.<div>You&#39;ll receive an email when it is done.</div>
+                </span>
+          <button id="configure_zero_activity_csv" style="" class="Button Button--small configure_report_link">Configure...</button>
+      </td>
+    </tr>
+</table>
+<div id="report_desc_mount"></div>
+<div id="run_report_mount"></div>
+
+

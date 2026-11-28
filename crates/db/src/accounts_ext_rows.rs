@@ -1639,3 +1639,27 @@ pub async fn account_user_record(pool: &PgPool, id: i64) -> Result<Option<Accoun
     .fetch_optional(pool)
     .await?)
 }
+
+/// The root's one active enrollment term when it is the default term
+/// (`EnrollmentTerm::DEFAULT_TERM_NAME`), else `None`.
+pub async fn only_default_term(pool: &PgPool, root_id: i64) -> Result<Option<i64>, sqlx::Error> {
+    let rows: Vec<(i64, Option<String>)> = sqlx::query_as(
+        "SELECT id, name FROM public.enrollment_terms
+         WHERE root_account_id = $1 AND workflow_state = 'active' ORDER BY id LIMIT 2",
+    )
+    .bind(root_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(match rows.as_slice() {
+        [(id, Some(name))] if name == "Default Term" => Some(*id),
+        _ => None,
+    })
+}
+
+/// Whether the account has any non-deleted `account_reports` row.
+pub async fn has_account_reports(pool: &PgPool, account_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM public.account_reports WHERE account_id = $1 AND workflow_state <> 'deleted')")
+        .bind(account_id)
+        .fetch_one(pool)
+        .await
+}
