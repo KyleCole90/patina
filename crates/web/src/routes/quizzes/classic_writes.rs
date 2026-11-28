@@ -383,6 +383,26 @@ async fn serialize_quiz_ar_json(
     pool: &canvas_db::PgPool,
     quiz: &QuizRow,
 ) -> Result<Value, Fallback> {
+    let mut m = quiz_ar_attributes(quiz)?;
+    if let Some(aid) = quiz.assignment_id {
+        if let Some(asg) = qdb::find_assignment_ar(pool, aid).await? {
+            let ag = match asg.assignment_group_id {
+                Some(gid) => qdb::find_assignment_group_ar(pool, gid).await?,
+                None => None,
+            };
+            m.insert("assignment".into(), serialize_assignment_ar(&asg, ag.as_ref())?);
+        } else {
+            m.insert("assignment".into(), Value::Null);
+        }
+    } else {
+        m.insert("assignment".into(), Value::Null);
+    }
+
+    Ok(json!({ "quiz": Value::Object(m) }))
+}
+
+/// `Quizzes::Quiz#as_json` attributes in column order, `access_code` left out.
+pub(super) fn quiz_ar_attributes(quiz: &QuizRow) -> Result<Map<String, Value>, Fallback> {
     let quiz_data = match quiz.quiz_data.as_deref() {
         Some(s) if !s.is_empty() => decode_yaml_json(Some(s))?.unwrap_or(Value::Null),
         _ => Value::Null,
@@ -474,22 +494,7 @@ async fn serialize_quiz_ar_json(
         "disable_timer_autosubmission".into(),
         json!(quiz.disable_timer_autosubmission),
     );
-
-    if let Some(aid) = quiz.assignment_id {
-        if let Some(asg) = qdb::find_assignment_ar(pool, aid).await? {
-            let ag = match asg.assignment_group_id {
-                Some(gid) => qdb::find_assignment_group_ar(pool, gid).await?,
-                None => None,
-            };
-            m.insert("assignment".into(), serialize_assignment_ar(&asg, ag.as_ref())?);
-        } else {
-            m.insert("assignment".into(), Value::Null);
-        }
-    } else {
-        m.insert("assignment".into(), Value::Null);
-    }
-
-    Ok(json!({ "quiz": Value::Object(m) }))
+    Ok(m)
 }
 
 fn finished_in_words(

@@ -222,6 +222,11 @@ pub fn yaml_to_json(v: &YamlValue) -> Value {
             }
             Value::Object(m)
         }
+        // `TimeWithZone#as_json`: its UTC time (the zones these quizzes store are UTC)
+        YamlValue::Object { class, ivars } if class == "ActiveSupport::TimeWithZone" => ivars
+            .iter()
+            .find(|(k, _)| matches!(k, YamlValue::Str(s) if s == "utc"))
+            .map_or(Value::Null, |(_, t)| yaml_to_json(t)),
         YamlValue::Object { ivars, .. } => {
             let mut m = Map::new();
             for (k, val) in ivars {

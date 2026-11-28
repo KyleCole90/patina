@@ -653,6 +653,29 @@ pub async fn assignment_has_submittables_or_tags(
     Ok(exists)
 }
 
+/// `assignment_has_submittables_or_tags` with its own quiz left out: what a
+/// quiz's `assignment.destroy` would also have to cascade through.
+pub async fn assignment_has_links_besides_quiz(
+    pool: &PgPool,
+    assignment_id: i64,
+    quiz_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT ( \
+           EXISTS(SELECT 1 FROM quizzes WHERE assignment_id = $1 AND id <> $2 AND workflow_state <> 'deleted') \
+           OR EXISTS(SELECT 1 FROM discussion_topics WHERE assignment_id = $1 AND workflow_state <> 'deleted') \
+           OR EXISTS(SELECT 1 FROM wiki_pages WHERE assignment_id = $1 AND workflow_state <> 'deleted') \
+           OR EXISTS(SELECT 1 FROM content_tags WHERE content_type = 'Assignment' AND content_id = $1 AND workflow_state <> 'deleted') \
+           OR EXISTS(SELECT 1 FROM content_tags WHERE context_type = 'Assignment' AND context_id = $1 AND workflow_state <> 'deleted') \
+           OR EXISTS(SELECT 1 FROM assignments WHERE parent_assignment_id = $1 AND workflow_state <> 'deleted') \
+         )",
+    )
+    .bind(assignment_id)
+    .bind(quiz_id)
+    .fetch_one(pool)
+    .await
+}
+
 /// Whether `notifications` table has any broadcast notifications enabled that might fire.
 pub async fn any_notifications_exist(pool: &PgPool) -> Result<bool, sqlx::Error> {
     let (exists,): (bool,) = sqlx::query_as("SELECT EXISTS(SELECT 1 FROM notifications)")

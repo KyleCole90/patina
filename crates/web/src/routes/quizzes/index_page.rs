@@ -3,12 +3,12 @@
 //! - `GET/POST /courses/{course_id}/quizzes/new` (`quizzes#new`)
 //! - `DELETE /courses/{course_id}/quizzes/{id}` (`quizzes#destroy`)
 
-use std::collections::HashMap;
 
 use axum::extract::{Path, Request, State};
 use axum::response::{IntoResponse, Response};
 use canvas_db::feature_flags::ContextRef;
 use canvas_db::page_env_store as penv;
+use canvas_db::assignments_store as adb;
 use canvas_db::quizzes_store::{self as qdb, QuizOverrideRow, QuizRow};
 use canvas_flags::{Env as FlagEnv, Target};
 use canvas_policy::facts::Settings;
@@ -20,7 +20,7 @@ use super::super::courses::{
 };
 use super::common::{
     CoursePerms, QuizJsonOpts, eval_course_perms, eval_quiz_rights, group_overrides_by_quiz,
-    load_course_perm, parse_id, quiz_visible_to_user, serialize_quiz_json,
+    load_course_perm, parse_id, quiz_visible_to_user,
     serialize_quiz_json_parts,
 };
 use crate::AppState;
@@ -652,6 +652,15 @@ pub async fn quizzes_web_destroy(
     .await
 }
 
+const QUIZ_ASSIGNMENT_VERSION_LEAD: &[&str] = &[
+    "points_possible", "description", "title", "due_at", "lock_at", "unlock_at",
+    "only_visible_to_overrides", "submission_types", "assignment_group_id", "workflow_state",
+    "final_grader_id", "grader_count", "grader_names_visible_to_final_grader",
+    "grader_comments_visible_to_graders", "graders_anonymous_to_graders", "group_category_id",
+    "turnitin_enabled", "vericite_enabled", "anonymous_grading", "moderated_grading",
+    "lti_context_id", "peer_review_count", "peer_reviews", "context_type", "id",
+];
+
 pub(super) async fn quizzes_web_destroy_action(
     call: Call,
     raw_course_id: String,
@@ -683,37 +692,58 @@ pub(super) async fn quizzes_web_destroy_action(
     if !rights.delete {
         return Ok(unauthorized(&call));
     }
-    if qdb::course_has_master_course(pool, course.id).await? || quiz.assignment_id.is_some() {
-        return Err(Fallback("quizzes#destroy master course or linked assignment"));
+    if qdb::course_has_master_course(pool, course.id).await? {
+        return Err(Fallback("quizzes#destroy master course"));
+    }
+    // `for_assignment? && !assignment.deleted?`: (id, assignment group)
+    let mut live_asg = None;
+    if let Some(aid) = quiz.assignment_id {
+        live_asg = adb::find_active_assignment_meta(pool, course.id, aid)
+            .await?
+            .map(|a| (a.id, a.assignment_group_id));
+    }
+    if let Some((aid, _)) = live_asg {
+        // `assignment.destroy` cascades only through what `destroy_assignment_saves` covers
+        if !qdb::quiz_ids_in_modules(pool, course.id, &[quiz.id]).await?.is_empty()
+            || adb::assignment_has_links_besides_quiz(pool, aid, quiz.id).await?
+            || adb::assignment_grading_rubric_association_active(pool, aid).await?
+            || adb::assignment_has_conditional_release_rows(pool, aid).await?
+        {
+            return Err(Fallback("quizzes#destroy linked assignment cascade"));
+        }
     }
 
     let now = call.ctx.clock.now_naive();
     qdb::soft_delete_quiz(pool, quiz.id, now).await?;
+    if let Some((aid, group_id)) = live_asg {
+        // `Quizzes::Quiz#destroy` -> `assignment.destroy`; the version's
+        // leading keys are the quiz sync's attribute writes
+        crate::routes::assignments::api_crud::destroy_assignment_saves(
+            &call,
+            course.id,
+            course.root_account_id,
+            aid,
+            group_id,
+            QUIZ_ASSIGNMENT_VERSION_LEAD,
+            now,
+        )
+        .await?;
+    }
     if wants_json {
+        // `render json: @quiz`: the destroy's writes lead, then the columns
         let mut quiz_deleted = quiz;
         quiz_deleted.workflow_state = "deleted".to_string();
         quiz_deleted.deleted_at = Some(now);
         quiz_deleted.updated_at = now;
-        let v = serialize_quiz_json(
-            &call,
-            pool,
-            &course,
-            &quiz_deleted,
-            None,
-            &cp,
-            &rights,
-            &[],
-            &HashMap::new(),
-            &[],
-            0,
-            0,
-            true,
-            false,
-            false,
-            &QuizJsonOpts::default(),
-        )
-        .await?;
-        Ok(call.json(v))
+        let mut attrs = super::classic_writes::quiz_ar_attributes(&quiz_deleted)?;
+        let mut m = Map::new();
+        for k in ["context_id", "id", "workflow_state", "deleted_at"] {
+            if let Some(v) = attrs.shift_remove(k) {
+                m.insert(k.into(), v);
+            }
+        }
+        m.extend(attrs);
+        Ok(call.json(json!({ "quiz": m })))
     } else {
         let list_url = format!("{}/courses/{}/quizzes", call.origin, course.id);
         Ok(redirect::found(&list_url).into_response())
