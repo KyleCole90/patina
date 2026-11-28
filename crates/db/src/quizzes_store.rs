@@ -1651,34 +1651,43 @@ pub async fn has_post_grades_lti_tool(
     .await
 }
 
+/// `quizzes#new`: `@context.quizzes.build` with the params, then `save!` (a
+/// `created` quiz with its first version; a draft builds no assignment).
 pub async fn insert_draft_quiz(
     pool: &PgPool,
     course_id: i64,
     root_account_id: i64,
     title: &str,
+    due_at: Option<NaiveDateTime>,
+    assignment_group_id: Option<i64>,
     now: NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar(
+    let quiz_id: i64 = sqlx::query_scalar(
         "INSERT INTO public.quizzes \
            (title, context_id, context_type, root_account_id, quiz_type, \
             workflow_state, scoring_policy, allowed_attempts, show_correct_answers, \
             shuffle_answers, one_question_at_a_time, cant_go_back, anonymous_submissions, \
             require_lockdown_browser, require_lockdown_browser_for_results, \
             require_lockdown_browser_monitor, one_time_results, only_visible_to_overrides, \
-            created_at, updated_at) \
+            due_at, assignment_group_id, created_at, updated_at) \
          VALUES ($1, $2, 'Course', $3, 'assignment', \
-                 'unpublished', 'keep_highest', 1, true, \
+                 'created', 'keep_highest', 1, true, \
                  false, false, false, false, \
                  false, false, false, false, false, \
-                 $4, $4) \
+                 $5, $6, $4, $4) \
          RETURNING id",
     )
     .bind(title)
     .bind(course_id)
     .bind(root_account_id)
     .bind(now)
+    .bind(due_at)
+    .bind(assignment_group_id)
     .fetch_one(pool)
-    .await
+    .await?;
+    let yaml = format!("---\nid: {quiz_id}\n");
+    insert_quiz_version(pool, quiz_id, &yaml, now).await?;
+    Ok(quiz_id)
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -587,15 +587,28 @@ async fn quizzes_new_action(
         return Ok(unauthorized(&call));
     }
 
-    // If due_at or assignment_group_id are provided, fall back to Rails so Assignment sync runs.
-    if call.params.get("due_at").is_some_and(|s| !s.is_empty())
-        || call
-            .params
-            .get("assignment_group_id")
-            .is_some_and(|s| !s.is_empty())
-    {
-        return Err(Fallback("quizzes#new with due_at or assignment_group_id"));
-    }
+    // `quiz.due_at = params[:due_at]`: `Time.zone.parse`, and a date alone
+    // becomes the end of that day (`infer_times`)
+    let pool0 = call.ctx.app.db.default_pool();
+    let due_at = match call.params.get("due_at").map(str::trim).filter(|s| !s.is_empty()) {
+        None => None,
+        Some(raw) => {
+            if !qdb::request_time_zone_is_utc(pool0, me, call.ctx.domain_root_account.id).await? {
+                return Err(Fallback("quizzes#new due_at in a non-UTC zone"));
+            }
+            if raw.contains(':') {
+                super::quizzes_api::parse_quiz_datetime(&crate::api::Param::Str(raw.to_string()), "quizzes#new unparseable due_at")?
+            } else {
+                let d = chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+                    .map_err(|_| Fallback("quizzes#new unparseable due_at"))?;
+                d.and_hms_micro_opt(23, 59, 59, 999_999)
+            }
+        }
+    };
+    let assignment_group_id = match call.params.get("assignment_group_id").map(str::trim).filter(|s| !s.is_empty()) {
+        None => None,
+        Some(raw) => Some(raw.parse::<i64>().map_err(|_| Fallback("quizzes#new non-numeric assignment_group_id"))?),
+    };
 
     let title = call
         .params
@@ -605,18 +618,16 @@ async fn quizzes_new_action(
         .unwrap_or("Unnamed Quiz");
 
     let pool = call.ctx.app.db.default_pool();
-    let chain = penv::account_chain_settings(pool, course.account_id).await?;
-    if account_inherited_bool(&chain, "sis_default_grade_export", false) {
-        return Err(Fallback("quizzes#new sis_default_grade_export"));
-    }
     let now = call.ctx.clock.now_naive();
-    let quiz_id = qdb::insert_draft_quiz(pool, course.id, course.root_account_id, title, now).await?;
+    let quiz_id =
+        qdb::insert_draft_quiz(pool, course.id, course.root_account_id, title, due_at, assignment_group_id, now).await?;
 
-    let edit_url = format!("{}/courses/{}/quizzes/{}/edit", call.origin, course.id, quiz_id);
+    // `named_context_url` is `only_path`; `redirect_to` makes it absolute
+    let edit_path = format!("/courses/{}/quizzes/{}/edit", course.id, quiz_id);
     if is_xhr {
-        Ok(call.json(json!({ "url": edit_url })))
+        Ok(call.json(json!({ "url": edit_path })))
     } else {
-        Ok(redirect::found(&edit_url).into_response())
+        Ok(redirect::found(&format!("{}{edit_path}", call.origin)).into_response())
     }
 }
 
