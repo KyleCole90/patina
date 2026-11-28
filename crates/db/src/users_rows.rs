@@ -2273,6 +2273,25 @@ pub async fn user_associated_root_account_ids(pool: &PgPool, user_id: i64) -> Re
     .await
 }
 
+/// `Course.active.where(id:)` name for profile common contexts.
+pub async fn active_course_name(pool: &PgPool, id: i64) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT name FROM public.courses WHERE id = $1 AND workflow_state <> 'deleted'")
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+}
+
+/// `Group.active.collaborative.where(id:)` name.
+pub async fn active_collaborative_group_name(pool: &PgPool, id: i64) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT name FROM public.groups
+         WHERE id = $1 AND workflow_state <> 'deleted' AND non_collaborative IS NOT TRUE",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
 // ============================================================================
 // Account Users Search (`UserSearch.for_user_in_context` on Account)
 // ============================================================================
@@ -3071,7 +3090,7 @@ pub async fn get_or_create_profile_pics_folder(
         }
     };
 
-    sqlx::query_scalar(
+    let id: i64 = sqlx::query_scalar(
         "INSERT INTO public.folders (
             name, full_name, context_id, context_type, parent_folder_id,
             workflow_state, root_account_id, created_at, updated_at
@@ -3086,7 +3105,14 @@ pub async fn get_or_create_profile_pics_folder(
     .bind(root_account_id)
     .bind(now)
     .fetch_one(pool)
-    .await
+    .await?;
+    // `Folder#touch_context`
+    sqlx::query("UPDATE public.users SET updated_at = $1 WHERE id = $2")
+        .bind(now)
+        .bind(user_id)
+        .execute(pool)
+        .await?;
+    Ok(id)
 }
 
 pub async fn user_has_only_student_enrollments(

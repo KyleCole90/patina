@@ -245,7 +245,7 @@ pub fn routes() -> Router<AppState> {
             ported(get(profile_settings::profile_show_self).put(profile_api::profile_update)),
         )
         .route("/profile/settings", ported(get(profile_settings::settings)))
-        .route("/about/{id}", ported(get(extra_actions::profile_show_about)))
+        .route("/about/{id}", ported(get(profile_settings::profile_show_about)))
         .route("/users", ported(post(extra_actions::web_users_create)))
         .route(
             "/accounts/{account_id}/users",

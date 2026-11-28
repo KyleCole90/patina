@@ -37,9 +37,562 @@ pub async fn profile_show_self(State(app): State<AppState>, req: Request) -> Res
 async fn profile_show_self_page(req: Req) -> Result<Response, Fallback> {
     let shell = Shell::load(&req).await?;
     if shell.root_settings.truthy("enable_profiles") {
-        return Err(Fallback("profile#show HTML page"));
+        return profile_show_own(req, shell).await;
     }
     settings_page_with_shell(req, shell).await
+}
+
+pub async fn profile_show_about(
+    State(app): State<AppState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    req: Request,
+) -> Response {
+    page::serve(app, req, move |req| about_page(req, id)).await
+}
+
+/// `GET /about/:id` (`ProfileController#show` with `params[:id]`).
+async fn about_page(req: Req, raw_id: String) -> Result<Response, Fallback> {
+    let id = canvas_core::id::GlobalId::parse(&raw_id)
+        .filter(|g| g.shard() == 0)
+        .ok_or(Fallback("profile#show non-numeric id"))?
+        .0;
+    let shell = Shell::load(&req).await?;
+    let pool = req.ctx.app.db.default_pool();
+    // `require_user_for_private_profile`: `api_find(User, id)`
+    let Some(target) = db::find_user_for_profile_settings(pool, id).await? else {
+        return Err(Fallback("profile#show missing user"));
+    };
+    if !shell.root_settings.truthy("enable_profiles") {
+        return settings_page_with_shell(req, shell).await;
+    }
+    if id == shell.user.id {
+        return profile_show_own(req, shell).await;
+    }
+    profile_show_other(req, shell, target).await
+}
+
+/// `ProfileController#show` for another user: `profile_data` without the
+/// owner's edit permissions, so no `ENV.PROFILE` and a read-only form.
+async fn profile_show_other(req: Req, shell: Shell, target: db::ProfileSettingsUserRow) -> Result<Response, Fallback> {
+    use crate::routes::inbox::address_book::AddressBook;
+    if shell.fake_student() {
+        return Err(Fallback("student view user"));
+    }
+    if shell.user.locale.is_some() || shell.root.default_locale.is_some() {
+        return Err(Fallback("profile#show non-default locale"));
+    }
+    if shell.flag(page::Owner::Root, "instui_nav") {
+        return Err(Fallback("profile#show instui_nav"));
+    }
+    if service_enabled(shell.root.allowed_services.as_deref(), "avatars") {
+        return Err(Fallback("profile#show avatar block"));
+    }
+    let root_settings = &shell.root_settings;
+    if root_settings.truthy("enable_name_pronunciation") {
+        return Err(Fallback("profile#show name pronunciation"));
+    }
+    if target.pronouns.is_some() || root_settings.truthy("can_add_pronouns") {
+        return Err(Fallback("profile#show pronouns select"));
+    }
+    let pool = req.ctx.app.db.default_pool();
+    let me = shell.user.id;
+    let tid = target.id;
+    let now = req.ctx.clock.now_naive();
+    // `user.user_services.visible`, filtered by feature/service
+    if db::list_user_services(pool, tid, None, true).await?.iter().any(|_| true) {
+        return Err(Fallback("profile#show visible user_services"));
+    }
+
+    // `viewer.address_book.known_user(profile_owner)` and its commonality
+    let call = crate::api::Call {
+        ctx: req.ctx.clone(),
+        params: req.params.clone(),
+        enc: crate::api::Encoding::default(),
+        origin: req.base_url(),
+    };
+    let mut ab = AddressBook::load(&call, me, &[], &[]).await?;
+    let known = ab.load_messageable_users(pool, &[tid], None, None, true).await?;
+    let Some(entry) = known.into_iter().find(|e| e.user.id == tid) else {
+        return Err(Fallback("profile#show unknown user"));
+    };
+    let course_ids: Vec<i64> = entry.common.courses.keys().copied().filter(|&c| c != 0).collect();
+    let group_ids: Vec<i64> = entry.common.groups.keys().copied().collect();
+    // `Course.active.where(id:)` / `Group.active.collaborative` have no ORDER BY
+    if course_ids.len() > 1 || group_ids.len() > 1 {
+        return Err(Fallback("profile#show several common contexts"));
+    }
+    // `course_json`/`group_json` `html_url` use `HostUrl.context_host`
+    let context_origin = format!("http://{}", req.test_host.as_deref().unwrap_or("localhost:3000"));
+    let mut contexts: Vec<(String, String, String)> = Vec::new();
+    for cid in &course_ids {
+        if let Some(name) = db::active_course_name(pool, *cid).await? {
+            let roles: Vec<&str> = entry.common.courses[cid].iter().map(|t| readable_enrollment_type(t)).collect();
+            contexts.push((roles.join(", "), format!("{context_origin}/courses/{cid}"), name));
+        }
+    }
+    for gid in &group_ids {
+        if let Some(name) = db::active_collaborative_group_name(pool, *gid).await? {
+            let roles = entry.common.groups[gid].join(", ");
+            contexts.push((roles, format!("{context_origin}/groups/{gid}"), name));
+        }
+    }
+
+    // viewer rights: `:remove_avatar` on the owner, `current_user_is_account_admin`
+    let scope = canvas_policy::enrollment_facts::GroupScope {
+        users: vec![UserId(me), UserId(tid)],
+        accounts: vec![AccountId(shell.root.id), AccountId(shell.site_admin)],
+        ..Default::default()
+    };
+    let facts = load_groups(pool, &scope).await?;
+    let fenv = FlagEnv {
+        pool,
+        registry: &req.ctx.app.flags,
+        site_admin_id: Some(shell.site_admin),
+        domain_root_account_id: Some(shell.root.id),
+        local: req.ctx.app.test_mode,
+    };
+    let mut pflags = PolicyFlags::new(&req.ctx.app.flags);
+    let can_remove_avatar = pflags
+        .settle(&fenv, |flags| {
+            let p = Policy::new(&facts, flags, now);
+            p.grants(&p.facts.users[&UserId(tid)], Some(UserId(me)), "remove_avatar")
+        })
+        .await
+        .map_err(|e| match e {
+            EvalError::Unported(w) => Fallback(w),
+            EvalError::Db(_) => Fallback("database error"),
+        })?;
+    if !can_remove_avatar {
+        // `session["reported_<id>"]` isn't readable here
+        return Err(Fallback("profile#show report avatar session key"));
+    }
+    let is_account_admin = facts.account_users.iter().any(|au| {
+        au.user == UserId(me) && au.active && (au.account == AccountId(shell.root.id) || au.account == AccountId(shell.site_admin))
+    });
+
+    let profile_row = db::find_user_profile(pool, tid).await?;
+    let links = match &profile_row {
+        Some(pr) => db::user_profile_links(pool, pr.id).await?,
+        None => Vec::new(),
+    };
+    let short_name = target.short_name.clone().or_else(|| target.name.clone()).unwrap_or_default();
+    let name = html_esc(&short_name);
+    let title = html_esc(profile_row.as_ref().and_then(|p| p.title.as_deref()).unwrap_or(""));
+    let bio = profile_row.as_ref().and_then(|p| p.bio.clone());
+
+    let mut o = String::with_capacity(4096);
+    o.push_str("<div class=\"ic-Profile-layout\">\n  <h1>User Profile</h1>\n\n  <div class=\"ic-Profile-layout__Primary\">\n    \n");
+    o.push_str("  <div class=\"header-block legacy\">\n    <div  class=\"account-info-block\">\n");
+    o.push_str("<form id=\"edit_profile_form\" class=\"ic-Form-control\" novalidate=\"novalidate\" action=\"/profile/update_profile\" accept-charset=\"UTF-8\" method=\"post\"><input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" /><input type=\"hidden\" name=\"_method\" value=\"put\" autocomplete=\"off\" />\n");
+    o.push_str("  <div class=\"content-block\">\n    <div class=\"profileContent__Block\">\n");
+    let _ = write!(o, "      <h2 class=\"hide-if-editing\">{name} </h2>\n        <h2 class=\"show-if-editing\">{name} </h2>\n");
+    let _ = write!(
+        o,
+        "      <div class=\"profileDetails\">\n        <span class=\"hide-if-editing\">{title}</span>\n          <span class=\"show-if-editing\">{title}</span>\n      </div>\n"
+    );
+    let _ = write!(
+        o,
+        "          <a id=\"remove_avatar_link\" href=\"{}/images/users/{tid}\">Remove avatar picture</a>\n",
+        req.base_url()
+    );
+    o.push_str("      <div class=\"show-if-editing edit-contact-methods\">\n        <h3 class=\"profileHeader\">Contact</h3>\n          <p>No registered services, you can add some on the <a href=\"/profile/settings\">settings</a> page.</p>\n      </div>\n");
+    o.push_str("      <div class=\"hide-if-editing\">\n        <h3 class=\"profileHeader\">Contact</h3>\n          <ul class=\"social-links\">\n");
+    if is_account_admin {
+        let full_name = target.name.clone().unwrap_or_default();
+        // `conversations_path(user_name:)` left letters, digits and spaces as-is
+        if !full_name.chars().all(|c| c.is_ascii_alphanumeric() || c == ' ') {
+            return Err(Fallback("profile#show message link escaping"));
+        }
+        let _ = write!(
+            o,
+            "              <li><a href=\"{}\" class=\"social hide-text message\" title=\"Message\" data-tooltip>Message {name} in Canvas</a></li>\n",
+            // `message_user_path(user)` without a context
+            html_esc(&format!("/conversations?context_id=&user_id={tid}&user_name={full_name}"))
+        );
+    }
+    o.push_str("          </ul>\n      </div>\n");
+    o.push_str("      <div>\n        <div class=\"hide-if-editing\">\n          <h3 id=\"profile_bio_label\" class=\"profileHeader\">Biography</h3>\n");
+    match bio.as_deref().filter(|b| !b.is_empty()) {
+        Some(b) => {
+            let formatted = format_message_plain(b).ok_or(Fallback("profile#show bio with links"))?;
+            let _ = write!(o, "            <div id=\"biography\">{formatted}</div>\n");
+        }
+        None => o.push_str("            <p id=\"biography_empty_message\">No biography has been added</p>\n"),
+    }
+    o.push_str("        </div>\n      </div>\n");
+    o.push_str("      <div>\n          <div class=\"hide-if-editing\">\n            <h3 class=\"profileHeader\">Enrollments</h3>\n              <ul>\n");
+    for (roles, url, cname) in &contexts {
+        let _ = write!(
+            o,
+            "                  <li class=\"profileEnrollment__Items\">{} in <a href=\"{}\">{}</a></li>\n",
+            html_esc(roles),
+            html_esc(url),
+            html_esc(cname)
+        );
+    }
+    o.push_str("              </ul>\n          </div>\n      </div>\n");
+    let mut link_list = String::new();
+    if links.is_empty() {
+        link_list.push_str("            <p id=\"links_empty_message\">No links have been added</p>\n");
+    } else {
+        link_list.push_str("            <ul class=\"profileLink\">\n");
+        for l in &links {
+            let _ = write!(
+                link_list,
+                "                <li class=\"profileLink__Item\">\n                  <i class=\"icon-link\" role=\"presentation\"></i>\n                  <a href=\"{}\">{}</a>\n                </li>\n",
+                html_esc(&add_uri_scheme_name(l.url.as_deref().unwrap_or(""))),
+                html_esc(l.title.as_deref().unwrap_or(""))
+            );
+        }
+        link_list.push_str("            </ul>\n");
+    }
+    let _ = write!(
+        o,
+        "      <div class=\"profile_links\">\n        <h3 class=\"profileHeader\">Links</h3>\n        <div class=\"hide-if-editing\">\n{link_list}        </div>\n          <div class=\"show-if-editing\">\n{link_list}          </div>\n      </div>\n"
+    );
+    o.push_str("    </div>\n  </div>\n</form>\n    </div>\n    <div  class=\"button-area-block\">\n    </div>\n  </div>\n  </div>\n</div>\n");
+
+    let mut env = Map::new();
+    env.insert("enable_gravatar".into(), Value::Bool(shell.root_settings.not_false("enable_gravatar")));
+    let page = Page {
+        title: Some("User Profile".into()),
+        js_bundles: vec!["profile_show"],
+        css_bundles: vec!["profile_show", "tinymce"],
+        body_classes: vec!["not-editing"],
+        env,
+        crumbs: vec![Crumb::link(format!("{short_name}'s Profile"), format!("/about/{tid}"))],
+        // no `@context` for another user's profile, so no section tabs
+        active_tab: Some("profile"),
+        instui_topnav: true,
+        content: o,
+        ..Page::default()
+    };
+    page::render(&req, &shell, page).await
+}
+
+/// `Enrollment.readable_type`.
+fn readable_enrollment_type(t: &str) -> &'static str {
+    match t {
+        "TeacherEnrollment" => "Teacher",
+        "TaEnrollment" => "TA",
+        "DesignerEnrollment" => "Designer",
+        "ObserverEnrollment" => "Observer",
+        _ => "Student",
+    }
+}
+
+/// `ProfileController#show` for the current user (`profile/show.html.erb`
+/// with `shared/_profile_main` and `shared/_profile_form`).
+async fn profile_show_own(req: Req, shell: Shell) -> Result<Response, Fallback> {
+    if shell.fake_student() {
+        return Err(Fallback("student view user"));
+    }
+    if shell.user.locale.is_some() || shell.root.default_locale.is_some() {
+        return Err(Fallback("profile#show non-default locale"));
+    }
+    if shell.flag(page::Owner::Root, "instui_nav") {
+        return Err(Fallback("profile#show instui_nav"));
+    }
+    let pool = req.ctx.app.db.default_pool();
+    let me = shell.user.id;
+    let root_id = shell.root.id;
+    let now = req.ctx.clock.now_naive();
+    let Some(user) = db::find_user_for_profile_settings(pool, me).await? else {
+        return Err(Fallback("profile#show user missing"));
+    };
+    let pseudonyms = db::list_active_pseudonyms_for_settings(pool, me).await?;
+    // `user.user_services` (all of them, for the owner)
+    if !db::list_user_services(pool, me, None, false).await?.is_empty() {
+        return Err(Fallback("profile#show user_services"));
+    }
+    if service_enabled(shell.root.allowed_services.as_deref(), "avatars") {
+        return Err(Fallback("profile#show avatar block"));
+    }
+
+    let need = Need { users: vec![me], viewer: Some(me), ..Need::default() };
+    let rows = Rows::load(pool, &need, root_id).await?;
+    let mut pscope = rows.policy_scope(Some(me), root_id);
+    for a in std::iter::once(shell.site_admin).chain(pseudonyms.iter().map(|p| p.account_id)) {
+        if !pscope.accounts.contains(&AccountId(a)) {
+            pscope.accounts.push(AccountId(a));
+        }
+    }
+    let facts = load_groups(pool, &pscope).await?;
+    let fenv = FlagEnv {
+        pool,
+        registry: &req.ctx.app.flags,
+        site_admin_id: Some(shell.site_admin),
+        domain_root_account_id: Some(root_id),
+        local: req.ctx.app.test_mode,
+    };
+    let mut pflags = PolicyFlags::new(&req.ctx.app.flags);
+    let (can_read_sis, can_read_email, can_manage_root) = pflags
+        .settle(&fenv, |flags| {
+            let p = Policy::new(&facts, flags, now);
+            let u = &p.facts.users[&UserId(me)];
+            let r = p.account(AccountId(root_id));
+            (
+                p.grants(u, Some(UserId(me)), "read_sis") || p.grants(r, Some(UserId(me)), "read_sis"),
+                p.grants(u, Some(UserId(me)), "read_email_addresses"),
+                p.grants(r, Some(UserId(me)), "manage"),
+            )
+        })
+        .await
+        .map_err(|e| match e {
+            EvalError::Unported(w) => Fallback(w),
+            EvalError::Db(_) => Fallback("database error"),
+        })?;
+    let ed = details_editable(&pseudonyms, user.avatar_state.as_deref());
+    let mut profile = profile_core_json(ProfileCore {
+        req: &req,
+        pflags: &mut pflags,
+        fenv: &fenv,
+        facts: &facts,
+        rows: &rows,
+        me,
+        root_id,
+        now,
+        can_read_sis,
+        can_read_email,
+        time_zone: user.time_zone.as_deref(),
+        uuid: user.uuid.as_deref(),
+        lti_context_id: user.lti_context_id.as_deref(),
+    })
+    .await?;
+    let profile_row = db::find_user_profile(pool, me).await?;
+    let links = match &profile_row {
+        Some(pr) => db::user_profile_links(pool, pr.id).await?,
+        None => Vec::new(),
+    };
+    profile.insert("user_services".into(), json!([]));
+    profile.insert(
+        "links".into(),
+        Value::Array(links.iter().map(|l| json!({ "url": l.url, "title": l.title })).collect()),
+    );
+    for (k, v) in [
+        ("can_edit_name", ed.name),
+        ("can_edit_bio", ed.bio),
+        ("can_edit_title", ed.title),
+        ("can_edit_profile_links", ed.links),
+        ("can_edit", ed.profile),
+        ("can_edit_channels", ed.channels),
+        ("can_edit_avatar", ed.avatar),
+    ] {
+        profile.insert(k.into(), Value::Bool(v));
+    }
+    profile.insert("known_user".into(), known_user_json(pool, me).await?);
+    profile.insert("common_contexts".into(), json!([]));
+
+    let short_name = profile.get("short_name").and_then(Value::as_str).unwrap_or("").to_string();
+    let pronouns = profile.get("pronouns").and_then(Value::as_str).map(str::to_string);
+    let title = profile_row.as_ref().and_then(|p| p.title.clone());
+    let bio = profile_row.as_ref().and_then(|p| p.bio.clone());
+    let pronunciation = profile_row.as_ref().and_then(|p| p.pronunciation.clone());
+
+    let mut env = Map::new();
+    env.insert("enable_gravatar".into(), Value::Bool(shell.root_settings.not_false("enable_gravatar")));
+    if ed.profile {
+        env.insert("PROFILE".into(), Value::Object(profile));
+    }
+    let folder_id = db::get_or_create_profile_pics_folder(pool, me, root_id, now).await?;
+    env.insert("folder_id".into(), json!(folder_id));
+
+    let content = profile_page_html(&ProfileHtml {
+        shell: &shell,
+        user: &user,
+        short_name: &short_name,
+        pronouns: pronouns.as_deref(),
+        title: title.as_deref(),
+        bio: bio.as_deref(),
+        pronunciation: pronunciation.as_deref(),
+        links: &links,
+        ed: &ed,
+        can_manage_root,
+    })?;
+    let page = Page {
+        title: Some("User Profile".into()),
+        js_bundles: vec!["profile_show"],
+        css_bundles: vec!["profile_show", "tinymce"],
+        body_classes: vec!["not-editing"],
+        env,
+        crumbs: vec![Crumb::link(format!("{short_name}'s Profile"), format!("/about/{me}"))],
+        tabs: Some(nav::profile_tabs(&shell)),
+        active_tab: Some("profile"),
+        context_asset: Some(format!("user_{me}")),
+        context_in_env: true,
+        instui_topnav: true,
+        content,
+        ..Page::default()
+    };
+    page::render(&req, &shell, page).await
+}
+
+struct ProfileHtml<'a> {
+    shell: &'a Shell,
+    user: &'a db::ProfileSettingsUserRow,
+    short_name: &'a str,
+    pronouns: Option<&'a str>,
+    title: Option<&'a str>,
+    bio: Option<&'a str>,
+    pronunciation: Option<&'a str>,
+    links: &'a [db::UserProfileLinkRow],
+    ed: &'a DetailsEditable,
+    can_manage_root: bool,
+}
+
+/// `profile/show.html.erb` for the owner, legacy (non-`instui_nav`) layout,
+/// avatars off.
+fn profile_page_html(h: &ProfileHtml<'_>) -> Result<String, Fallback> {
+    let root_settings = &h.shell.root_settings;
+    let name = html_esc(h.short_name);
+    let pron = h.pronouns.map(|p| format!("<i>({})</i>", html_esc(p))).unwrap_or_default();
+    let mut o = String::with_capacity(4096);
+    o.push_str("<div class=\"ic-Profile-layout\">\n  <h1>User Profile</h1>\n\n  <div class=\"ic-Profile-layout__Primary\">\n    \n");
+    o.push_str("  <div class=\"header-block legacy\">\n    <div  class=\"account-info-block\">\n");
+    o.push_str("<form id=\"edit_profile_form\" class=\"ic-Form-control\" novalidate=\"novalidate\" action=\"/profile/update_profile\" accept-charset=\"UTF-8\" method=\"post\"><input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" /><input type=\"hidden\" name=\"_method\" value=\"put\" autocomplete=\"off\" />\n");
+    o.push_str("  <div class=\"content-block\">\n    <div class=\"profileContent__Block\">\n");
+    let _ = write!(o, "      <h2 class=\"hide-if-editing\">{name} {pron}</h2>\n");
+    if h.ed.name {
+        let _ = write!(
+            o,
+            "        <label class=\"show-if-editing ic-Label\">Name\n          <span aria-hidden=\"true\" title=\"This field is required\" class=\"required_symbol\"> *</span>\n          <input id=\"name_input\" class=\"ic-Input labeled-error\" type=\"text\" name=\"user[short_name]\" value=\"{name}\" required aria-required=\"true\">\n        </label>\n"
+        );
+    } else {
+        let _ = write!(o, "        <h2 class=\"show-if-editing\">{name} {pron}</h2>\n");
+    }
+    if root_settings.truthy("enable_name_pronunciation") {
+        return Err(Fallback("profile#show name pronunciation"));
+    }
+    if h.user.pronouns.is_some() || root_settings.truthy("can_add_pronouns") {
+        return Err(Fallback("profile#show pronouns select"));
+    }
+    let title = html_esc(h.title.unwrap_or(""));
+    o.push_str("      <div class=\"profileDetails\">\n");
+    let _ = write!(o, "        <span class=\"hide-if-editing\">{title}</span>\n");
+    if h.ed.title {
+        let _ = write!(
+            o,
+            "          <label class=\"show-if-editing ic-Label\">Title\n            <input class=\"ic-Input labeled-error\" type=\"text\" name=\"user_profile[title]\" value=\"{title}\">\n          </label>\n"
+        );
+    } else {
+        let _ = write!(o, "          <span class=\"show-if-editing\">{title}</span>\n");
+    }
+    o.push_str("      </div>\n");
+    let no_services = "<p>No registered services, you can add some on the <a href=\"/profile/settings\">settings</a> page.</p>";
+    let _ = write!(
+        o,
+        "      <div class=\"show-if-editing edit-contact-methods\">\n        <h3 class=\"profileHeader\">Contact</h3>\n          {no_services}\n      </div>\n      <div class=\"hide-if-editing\">\n        <h3 class=\"profileHeader\">Contact</h3>\n          {no_services}\n      </div>\n"
+    );
+    o.push_str("      <div>\n        <div class=\"hide-if-editing\">\n          <h3 id=\"profile_bio_label\" class=\"profileHeader\">Biography</h3>\n");
+    match h.bio.filter(|b| !b.is_empty()) {
+        Some(b) => {
+            let formatted = format_message_plain(b).ok_or(Fallback("profile#show bio with links"))?;
+            let _ = write!(o, "            <div id=\"biography\">{formatted}</div>\n");
+        }
+        None => o.push_str("            <p id=\"biography_empty_message\">No biography has been added</p>\n"),
+    }
+    o.push_str("        </div>\n");
+    if h.ed.bio {
+        let _ = write!(
+            o,
+            "          <div class=\"show-if-editing\">\n            <label class=\"ic-Label\">Biography\n              <textarea class=\"ic-Input labeled-error\" id=\"profile_bio\" name=\"user_profile[bio]\" aria-labelledby=\"profile_bio_label\">{}</textarea>\n            </label>\n          </div>\n",
+            html_esc(h.bio.unwrap_or(""))
+        );
+    }
+    o.push_str("      </div>\n      <div>\n      </div>\n");
+    let mut link_list = String::new();
+    if h.links.is_empty() {
+        link_list.push_str("            <p id=\"links_empty_message\">No links have been added</p>\n");
+    } else {
+        link_list.push_str("            <ul class=\"profileLink\">\n");
+        for l in h.links {
+            let _ = write!(
+                link_list,
+                "                <li class=\"profileLink__Item\">\n                  <i class=\"icon-link\" role=\"presentation\"></i>\n                  <a href=\"{}\">{}</a>\n                </li>\n",
+                html_esc(&add_uri_scheme_name(l.url.as_deref().unwrap_or(""))),
+                html_esc(l.title.as_deref().unwrap_or(""))
+            );
+        }
+        link_list.push_str("            </ul>\n");
+    }
+    let _ = write!(o, "      <div class=\"profile_links\">\n        <h3 class=\"profileHeader\">Links</h3>\n        <div class=\"hide-if-editing\">\n{link_list}        </div>\n");
+    if h.ed.links {
+        o.push_str("          <input type=\"hidden\" name=\"delete_links\" value=\"1\">\n          <div class=\"show-if-editing\">\n            <table id=\"edit_links_table\">\n              <thead>\n              <th scope=\"col\">Title</th>\n              <th></th>\n              <th scope=\"col\">URL</th>\n              </thead>\n              <tbody id=\"profile_link_fields\"></tbody>\n            </table>\n            <button data-event=\"addLinkField\" class=\"btn btn-small\">Add another link</button>\n          </div>\n");
+    } else {
+        let _ = write!(o, "          <div class=\"show-if-editing\">\n{link_list}          </div>\n");
+    }
+    o.push_str("      </div>\n");
+    if h.ed.profile {
+        o.push_str("        <div class=\"form-actions no-margin-bottom show-if-editing\">\n          <button data-event=\"cancelEditProfile\" class=\"btn\">Cancel</button>\n          <button class=\"btn btn-primary\">Save Profile</button>\n        </div>\n");
+    }
+    o.push_str("    </div>\n  </div>\n</form>\n    </div>\n    <div  class=\"button-area-block\">\n");
+    if h.ed.profile && !h.can_manage_root {
+        o.push_str("        <button data-event=\"editProfile\" class=\"hide-if-editing Button \"><i class=\"icon-edit\"></i> Edit Profile</button>\n        <button data-event=\"cancelEditProfile\" class=\"show-if-editing Button\">\n            <i class=\"icon-edit\"></i>\n          Cancel Editing</button>\n");
+    } else if h.ed.profile {
+        // the owner's own profile: no "Act as User" item
+        let _ = write!(
+            o,
+            "          <div class=\"al-dropdown__container\">\n            <a class=\"al-trigger btn\" role=\"button\" href=\"#\" id=\"profileDropdown\">\n              <i class=\"icon-more\" role=\"presentation\"></i>\n              <span class=\"screenreader-only\">More</span>\n            </a>\n            <ul aria-labeledby=\"profileDropdown\" class=\"al-options\" role=\"menu\" tabindex=\"0\" aria-hidden=\"true\" aria-expanded=\"false\" >\n              <li class=\"hide-if-editing\"><a data-event=\"editProfile\" role=\"menuitem\">Edit Profile</a></li>\n              <li class=\"show-if-editing\"><a data-event=\"cancelEditProfile\" role=\"menuitem\">Cancel Editing</a></li>\n              <li><a href=\"/users/{}\"role=\"menuitem\">Account Details</a></li>\n            </ul>\n          </div>\n",
+            h.user.id
+        );
+    }
+    o.push_str("    </div>\n  </div>\n  </div>\n</div>\n");
+    Ok(o)
+}
+
+/// `add_uri_scheme_name`: prefix `http://` unless the link has a scheme.
+fn add_uri_scheme_name(url: &str) -> String {
+    let has_scheme = url.split_once(':').is_some_and(|(scheme, _)| {
+        !scheme.is_empty() && scheme.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+            && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    });
+    if has_scheme { url.to_string() } else { format!("http://{url}") }
+}
+
+/// Text twitter-text might linkify (`format_message` would add `<a>` tags).
+fn may_contain_url(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    if lower.contains("://") || lower.contains("www.") || !s.is_ascii() {
+        return true;
+    }
+    let b = lower.as_bytes();
+    (1..b.len().saturating_sub(1))
+        .any(|i| b[i] == b'.' && b[i - 1].is_ascii_alphanumeric() && b[i + 1].is_ascii_alphanumeric())
+}
+
+/// `HtmlTextHelper#format_message(text).first` for text with no links.
+fn format_message_plain(s: &str) -> Option<String> {
+    if may_contain_url(s) {
+        return None;
+    }
+    let msg = html_esc(s).replace("\r\n", "\n").replace('\n', "<br/>\r\n");
+    let mut lines: Vec<&str> = msg.split('\n').collect();
+    while lines.last() == Some(&"") {
+        lines.pop();
+    }
+    let clump = |q: &[&str]| {
+        format!(
+            "<div class='quoted_text_holder'><a href='#' class='show_quoted_text_link'>show quoted text</a><div class='quoted_text' style='display: none;'>{}</div></div>",
+            q.join("\n")
+        )
+    };
+    let mut out: Vec<String> = Vec::new();
+    let mut quote: Vec<&str> = Vec::new();
+    for line in lines {
+        if line.starts_with("&gt;") || line.starts_with('>') {
+            quote.push(line);
+        } else {
+            if !quote.is_empty() {
+                out.push(clump(&quote));
+                quote.clear();
+            }
+            out.push(line.to_string());
+        }
+    }
+    if !quote.is_empty() {
+        out.push(clump(&quote));
+    }
+    Some(out.join("\n"))
 }
 
 fn html_esc(s: &str) -> String {
@@ -496,191 +1049,33 @@ async fn settings_page_with_shell(req: Req, shell: Shell) -> Result<Response, Fa
     };
     let can_update_tokens = allow_token_creation;
 
-    // `User#details_editable_by_user`
-    let acct_settings_list: Vec<Settings> = pseudonyms
-        .iter()
-        .map(|p| Settings::parse(p.account_settings.as_deref()))
-        .collect();
-    let check_perm = |f: &dyn Fn(&Settings) -> bool| -> bool {
-        if acct_settings_list.is_empty() {
-            true
-        } else {
-            acct_settings_list.iter().any(f)
-        }
-    };
-    let can_edit_name = check_perm(&|s| s.not_false("users_can_edit_name"));
-    let can_edit_profile = check_perm(&|s| s.not_false("users_can_edit_profile"));
-    let can_edit_bio = check_perm(&|s| s.not_false("users_can_edit_bio") && s.not_false("users_can_edit_profile"));
-    let can_edit_title = check_perm(&|s| s.not_false("users_can_edit_title") && s.not_false("users_can_edit_profile"));
-    let can_edit_profile_links =
-        check_perm(&|s| s.not_false("users_can_edit_profile_links") && s.not_false("users_can_edit_profile"));
-    let can_edit_channels = check_perm(&|s| s.not_false("users_can_edit_comm_channels"));
-    let can_edit_avatar = can_edit_profile && user.avatar_state.as_deref() != Some("locked");
+    let DetailsEditable {
+        name: can_edit_name,
+        profile: can_edit_profile,
+        bio: can_edit_bio,
+        title: can_edit_title,
+        links: can_edit_profile_links,
+        channels: can_edit_channels,
+        avatar: can_edit_avatar,
+    } = details_editable(&pseudonyms, user.avatar_state.as_deref());
 
-    // Build `ENV.PROFILE` (`profile_data(@user.profile, @current_user, session, [])`)
     let origin = req.base_url();
-    let (mut profile_json, pseudo_unique_id, pseudo_sis_id, pseudo_integration_id) = pflags
-        .settle(&fenv, |flags| {
-            let p = Policy::new(&facts, flags, now);
-            let view = View {
-                p: &p,
-                rows: &rows,
-                viewer: Some(me),
-                domain_root: root_id,
-                origin: &origin,
-            };
-            let mut full = view.user_json_in_account(me, root_id, &[], &[])?;
-            let u = view.user(me);
-            let user_account = view
-                .rows
-                .pseudonyms
-                .get(&u.id)
-                .and_then(|l| l.iter().find(|ps| ps.workflow_state != "deleted"))
-                .map_or(view.p.facts.default_account.0, |ps| ps.account_id);
-            let user_avatars_on = service_enabled(
-                view.rows
-                    .accounts
-                    .get(&user_account)
-                    .and_then(|a| a.row.allowed_services.as_deref()),
-                "avatars",
-            );
-            if user_avatars_on {
-                if u.avatar_image_url.is_some()
-                    && matches!(
-                        u.avatar_image_source.as_deref(),
-                        Some("attachment" | "external" | "gravatar")
-                    )
-                {
-                    return Err(Unported("profile#settings custom avatar url"));
-                }
-                let fallback_av = format!("{}/images/messages/avatar-50.png", view.origin);
-                let av = u
-                    .avatar_image_url
-                    .clone()
-                    .filter(|s| !s.is_empty())
-                    .map(|url| {
-                        if url.starts_with("http://") || url.starts_with("https://") {
-                            url
-                        } else {
-                            format!("{}{url}", view.origin)
-                        }
-                    })
-                    .unwrap_or(fallback_av);
-                full.insert("avatar_url".into(), Value::String(av));
-            }
-            let mut sliced = Map::new();
-            for k in [
-                "id",
-                "name",
-                "short_name",
-                "sortable_name",
-                "sis_user_id",
-                "sis_login_id",
-                "login_id",
-                "avatar_url",
-                "integration_id",
-                "pronouns",
-            ] {
-                if let Some(v) = full.get(k) {
-                    // Defense-in-depth: never emit sis_user_id without read_sis
-                    if k == "sis_user_id" && !can_read_sis {
-                        continue;
-                    }
-                    sliced.insert(k.to_string(), v.clone());
-                }
-            }
-            let active_ps = rows
-                .pseudonyms
-                .get(&me)
-                .and_then(|list| list.iter().find(|ps| ps.workflow_state != "deleted"));
-            Ok::<_, Unported>((
-                sliced,
-                active_ps.map(|ps| ps.unique_id.clone()),
-                active_ps.and_then(|ps| ps.sis_user_id.clone()),
-                active_ps.and_then(|ps| ps.integration_id.clone()),
-            ))
-        })
-        .await
-        .map_err(|e| match e {
-            EvalError::Unported(w) => Fallback(w),
-            EvalError::Db(_) => Fallback("database error"),
-        })?
-        .map_err(|u| Fallback(u.0))?;
-
-    let profile_row = db::find_user_profile(pool, me).await?;
-    profile_json.insert(
-        "title".into(),
-        profile_row
-            .as_ref()
-            .and_then(|p| p.title.clone())
-            .map_or(Value::Null, Value::String),
-    );
-    profile_json.insert(
-        "bio".into(),
-        profile_row
-            .as_ref()
-            .and_then(|p| p.bio.clone())
-            .map_or(Value::Null, Value::String),
-    );
-    profile_json.insert(
-        "pronunciation".into(),
-        profile_row
-            .as_ref()
-            .and_then(|p| p.pronunciation.clone())
-            .map_or(Value::Null, Value::String),
-    );
-    if can_read_email {
-        profile_json.insert(
-            "primary_email".into(),
-            rows.emails
-                .get(&me)
-                .cloned()
-                .map_or(Value::Null, Value::String),
-        );
-    }
-    if !profile_json.contains_key("login_id") || profile_json["login_id"].is_null() {
-        profile_json.insert(
-            "login_id".into(),
-            pseudo_unique_id.map_or(Value::Null, Value::String),
-        );
-    }
-    if can_read_sis && (!profile_json.contains_key("sis_user_id") || profile_json["sis_user_id"].is_null()) {
-        profile_json.insert(
-            "sis_user_id".into(),
-            pseudo_sis_id.map_or(Value::Null, Value::String),
-        );
-    }
-    if !profile_json.contains_key("integration_id") || profile_json["integration_id"].is_null() {
-        profile_json.insert(
-            "integration_id".into(),
-            pseudo_integration_id.map_or(Value::Null, Value::String),
-        );
-    }
-    let root_tz = db::account_tz_and_settings(pool, root_id)
-        .await?
-        .and_then(|(tz, _)| tz);
-    let raw_tz = user
-        .time_zone
-        .as_deref()
-        .or(root_tz.as_deref())
-        .unwrap_or("UTC");
-    profile_json.insert("time_zone".into(), Value::String(tz_to_iana(raw_tz)?.to_string()));
-    profile_json.insert("locale".into(), Value::Null);
-    profile_json.insert("effective_locale".into(), Value::String("en".into()));
-    let feed_code = user
-        .uuid
-        .as_deref()
-        .map(|u| format!("user_{u}"))
-        .ok_or(Fallback("profile#settings user without uuid"))?;
-    profile_json.insert(
-        "calendar".into(),
-        json!({ "ics": format!("{origin}/feeds/calendars/{feed_code}.ics") }),
-    );
-    if let Some(lti) = user.lti_context_id.as_deref().filter(|s| !s.is_empty()) {
-        profile_json.insert("lti_user_id".into(), Value::String(lti.to_string()));
-    }
-    profile_json.insert("k5_user".into(), Value::Bool(false));
-    profile_json.insert("use_classic_font_in_k5".into(), Value::Bool(false));
+    let mut profile_json = profile_core_json(ProfileCore {
+        req: &req,
+        pflags: &mut pflags,
+        fenv: &fenv,
+        facts: &facts,
+        rows: &rows,
+        me,
+        root_id,
+        now,
+        can_read_sis,
+        can_read_email,
+        time_zone: user.time_zone.as_deref(),
+        uuid: user.uuid.as_deref(),
+        lti_context_id: user.lti_context_id.as_deref(),
+    })
+    .await?;
     // `profile_data` additions
     profile_json.insert("can_edit_name".into(), Value::Bool(can_edit_name));
     profile_json.insert("can_edit_bio".into(), Value::Bool(can_edit_bio));
@@ -1422,6 +1817,9 @@ async fn settings_page_with_shell(req: Req, shell: Shell) -> Result<Response, Fa
     );
 
     // Time Zone row
+    let root_tz = db::account_tz_and_settings(pool, root_id)
+        .await?
+        .and_then(|(tz, _)| tz);
     let tz_display = user.time_zone.as_deref().unwrap_or("None");
     let tz_selected = user
         .time_zone
@@ -1897,7 +2295,15 @@ pub(crate) async fn known_user_json(pool: &canvas_db::PgPool, user_id: i64) -> R
         "user": {
             "id": row.id,
             "name": row.name,
-            "sortable_name": row.sortable_name,
+            // `User#sortable_name` / `#short_name` fall back on the name
+            "sortable_name": row.sortable_name.clone().or_else(|| {
+                let (given, surname, suffix) = canvas_serializers::user::name_parts(row.name.as_deref(), false);
+                let given = [given, suffix].into_iter().flatten().collect::<Vec<_>>().join(" ");
+                Some(match surname {
+                    Some(s) => format!("{s}, {given}").trim().to_string(),
+                    None => given,
+                })
+            }),
             "workflow_state": row.workflow_state,
             "time_zone": row.time_zone,
             "created_at": fmt_dt(Some(row.created_at)),
@@ -1907,7 +2313,7 @@ pub(crate) async fn known_user_json(pool: &canvas_db::PgPool, user_id: i64) -> R
             "avatar_image_updated_at": fmt_dt(row.avatar_image_updated_at),
             "school_name": row.school_name,
             "school_position": row.school_position,
-            "short_name": row.short_name,
+            "short_name": row.short_name.clone().or_else(|| row.name.clone()),
             "deleted_at": fmt_dt(row.deleted_at),
             "show_user_services": row.show_user_services,
             "reminder_time_for_due_dates": row.reminder_time_for_due_dates,
@@ -1934,4 +2340,231 @@ pub(crate) async fn known_user_json(pool: &canvas_db::PgPool, user_id: i64) -> R
             "instructure_identity_id": row.instructure_identity_id,
         }
     }))
+}
+
+/// `User#details_editable_by_user` plus `can_edit_avatar`.
+pub(crate) struct DetailsEditable {
+    pub(crate) name: bool,
+    pub(crate) profile: bool,
+    pub(crate) bio: bool,
+    pub(crate) title: bool,
+    pub(crate) links: bool,
+    pub(crate) channels: bool,
+    pub(crate) avatar: bool,
+}
+
+pub(crate) fn details_editable(pseudonyms: &[db::ProfilePseudonymRow], avatar_state: Option<&str>) -> DetailsEditable {
+    let acct_settings_list: Vec<Settings> = pseudonyms
+        .iter()
+        .map(|p| Settings::parse(p.account_settings.as_deref()))
+        .collect();
+    let check_perm = |f: &dyn Fn(&Settings) -> bool| -> bool {
+        if acct_settings_list.is_empty() {
+            true
+        } else {
+            acct_settings_list.iter().any(f)
+        }
+    };
+    let can_edit_name = check_perm(&|s| s.not_false("users_can_edit_name"));
+    let can_edit_profile = check_perm(&|s| s.not_false("users_can_edit_profile"));
+    let can_edit_bio = check_perm(&|s| s.not_false("users_can_edit_bio") && s.not_false("users_can_edit_profile"));
+    let can_edit_title = check_perm(&|s| s.not_false("users_can_edit_title") && s.not_false("users_can_edit_profile"));
+    let can_edit_profile_links =
+        check_perm(&|s| s.not_false("users_can_edit_profile_links") && s.not_false("users_can_edit_profile"));
+    let can_edit_channels = check_perm(&|s| s.not_false("users_can_edit_comm_channels"));
+    let can_edit_avatar = can_edit_profile && avatar_state != Some("locked");
+
+    DetailsEditable {
+        name: can_edit_name,
+        profile: can_edit_profile,
+        bio: can_edit_bio,
+        title: can_edit_title,
+        links: can_edit_profile_links,
+        channels: can_edit_channels,
+        avatar: can_edit_avatar,
+    }
+}
+
+/// Inputs `profile_core_json` reads (the settings and show pages load them).
+pub(crate) struct ProfileCore<'a> {
+    pub(crate) req: &'a Req,
+    pub(crate) pflags: &'a mut PolicyFlags<'a>,
+    pub(crate) fenv: &'a FlagEnv<'a>,
+    pub(crate) facts: &'a canvas_policy::facts::Facts,
+    pub(crate) rows: &'a Rows,
+    pub(crate) me: i64,
+    pub(crate) root_id: i64,
+    pub(crate) now: chrono::NaiveDateTime,
+    pub(crate) can_read_sis: bool,
+    pub(crate) can_read_email: bool,
+    pub(crate) time_zone: Option<&'a str>,
+    pub(crate) uuid: Option<&'a str>,
+    pub(crate) lti_context_id: Option<&'a str>,
+}
+
+/// `user_profile_json(profile, viewer, session, [])` for the viewer's own
+/// profile, through `use_classic_font_in_k5`.
+pub(crate) async fn profile_core_json(c: ProfileCore<'_>) -> Result<Map<String, Value>, Fallback> {
+    let ProfileCore { req, pflags, fenv, facts, rows, me, root_id, now, can_read_sis, can_read_email, time_zone, uuid, lti_context_id } = c;
+    let pool = req.ctx.app.db.default_pool();
+    let origin = req.base_url();
+    let (mut profile_json, pseudo_unique_id, pseudo_sis_id, pseudo_integration_id) = pflags
+        .settle(fenv, |flags| {
+            let p = Policy::new(facts, flags, now);
+            let view = View {
+                p: &p,
+                rows,
+                viewer: Some(me),
+                domain_root: root_id,
+                origin: &origin,
+            };
+            let mut full = view.user_json_in_account(me, root_id, &[], &[])?;
+            let u = view.user(me);
+            let user_account = view
+                .rows
+                .pseudonyms
+                .get(&u.id)
+                .and_then(|l| l.iter().find(|ps| ps.workflow_state != "deleted"))
+                .map_or(view.p.facts.default_account.0, |ps| ps.account_id);
+            let user_avatars_on = service_enabled(
+                view.rows
+                    .accounts
+                    .get(&user_account)
+                    .and_then(|a| a.row.allowed_services.as_deref()),
+                "avatars",
+            );
+            if user_avatars_on {
+                if u.avatar_image_url.is_some()
+                    && matches!(
+                        u.avatar_image_source.as_deref(),
+                        Some("attachment" | "external" | "gravatar")
+                    )
+                {
+                    return Err(Unported("profile#settings custom avatar url"));
+                }
+                let fallback_av = format!("{}/images/messages/avatar-50.png", view.origin);
+                let av = u
+                    .avatar_image_url
+                    .clone()
+                    .filter(|s| !s.is_empty())
+                    .map(|url| {
+                        if url.starts_with("http://") || url.starts_with("https://") {
+                            url
+                        } else {
+                            format!("{}{url}", view.origin)
+                        }
+                    })
+                    .unwrap_or(fallback_av);
+                full.insert("avatar_url".into(), Value::String(av));
+            }
+            let mut sliced = Map::new();
+            for k in [
+                "id",
+                "name",
+                "short_name",
+                "sortable_name",
+                "sis_user_id",
+                "sis_login_id",
+                "login_id",
+                "avatar_url",
+                "integration_id",
+                "pronouns",
+            ] {
+                if let Some(v) = full.get(k) {
+                    // Defense-in-depth: never emit sis_user_id without read_sis
+                    if k == "sis_user_id" && !can_read_sis {
+                        continue;
+                    }
+                    sliced.insert(k.to_string(), v.clone());
+                }
+            }
+            let active_ps = rows
+                .pseudonyms
+                .get(&me)
+                .and_then(|list| list.iter().find(|ps| ps.workflow_state != "deleted"));
+            Ok::<_, Unported>((
+                sliced,
+                active_ps.map(|ps| ps.unique_id.clone()),
+                active_ps.and_then(|ps| ps.sis_user_id.clone()),
+                active_ps.and_then(|ps| ps.integration_id.clone()),
+            ))
+        })
+        .await
+        .map_err(|e| match e {
+            EvalError::Unported(w) => Fallback(w),
+            EvalError::Db(_) => Fallback("database error"),
+        })?
+        .map_err(|u| Fallback(u.0))?;
+
+    let profile_row = db::find_user_profile(pool, me).await?;
+    profile_json.insert(
+        "title".into(),
+        profile_row
+            .as_ref()
+            .and_then(|p| p.title.clone())
+            .map_or(Value::Null, Value::String),
+    );
+    profile_json.insert(
+        "bio".into(),
+        profile_row
+            .as_ref()
+            .and_then(|p| p.bio.clone())
+            .map_or(Value::Null, Value::String),
+    );
+    profile_json.insert(
+        "pronunciation".into(),
+        profile_row
+            .as_ref()
+            .and_then(|p| p.pronunciation.clone())
+            .map_or(Value::Null, Value::String),
+    );
+    if can_read_email {
+        profile_json.insert(
+            "primary_email".into(),
+            rows.emails
+                .get(&me)
+                .cloned()
+                .map_or(Value::Null, Value::String),
+        );
+    }
+    if !profile_json.contains_key("login_id") || profile_json["login_id"].is_null() {
+        profile_json.insert(
+            "login_id".into(),
+            pseudo_unique_id.map_or(Value::Null, Value::String),
+        );
+    }
+    if can_read_sis && (!profile_json.contains_key("sis_user_id") || profile_json["sis_user_id"].is_null()) {
+        profile_json.insert(
+            "sis_user_id".into(),
+            pseudo_sis_id.map_or(Value::Null, Value::String),
+        );
+    }
+    if !profile_json.contains_key("integration_id") || profile_json["integration_id"].is_null() {
+        profile_json.insert(
+            "integration_id".into(),
+            pseudo_integration_id.map_or(Value::Null, Value::String),
+        );
+    }
+    let root_tz = db::account_tz_and_settings(pool, root_id)
+        .await?
+        .and_then(|(tz, _)| tz);
+    let raw_tz = time_zone
+        .or(root_tz.as_deref())
+        .unwrap_or("UTC");
+    profile_json.insert("time_zone".into(), Value::String(tz_to_iana(raw_tz)?.to_string()));
+    profile_json.insert("locale".into(), Value::Null);
+    profile_json.insert("effective_locale".into(), Value::String("en".into()));
+    let feed_code = uuid
+        .map(|u| format!("user_{u}"))
+        .ok_or(Fallback("profile#settings user without uuid"))?;
+    profile_json.insert(
+        "calendar".into(),
+        json!({ "ics": format!("{origin}/feeds/calendars/{feed_code}.ics") }),
+    );
+    if let Some(lti) = lti_context_id.filter(|s| !s.is_empty()) {
+        profile_json.insert("lti_user_id".into(), Value::String(lti.to_string()));
+    }
+    profile_json.insert("k5_user".into(), Value::Bool(false));
+    profile_json.insert("use_classic_font_in_k5".into(), Value::Bool(false));
+    Ok(profile_json)
 }
