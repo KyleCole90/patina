@@ -345,9 +345,10 @@ async fn submission_show_action(
         return Err(Fallback("submissions#show missing assignment"));
     };
 
-    if asg.has_sub_assignments.unwrap_or(false) {
-        return Err(Fallback("submissions#show checkpoints_parent"));
-    }
+    // `Assignment#checkpoints_parent?`
+    let checkpoints_parent = asg.has_sub_assignments.unwrap_or(false)
+        && (shell.flag(Owner::SiteAdmin, "discussion_checkpoints")
+            || env.feature_enabled(&course_target, "discussion_checkpoints").await?);
 
     // Resolve target user & submission matching `SubmissionForShow` / `AnonymousSubmissionForShow`
     let (target_user, sub) = if let Some(ref anon_raw) = raw_anon {
@@ -377,6 +378,22 @@ async fn submission_show_action(
 
     let target_uid = target_user.id;
 
+    // `find_checkpoint(REPLY_TO_TOPIC / REPLY_TO_ENTRY)` and each one's submission for the owner
+    let mut checkpoints: Vec<(&'static str, sgdb::SgAssignment, sgdb::SgSubmission)> = Vec::new();
+    if checkpoints_parent {
+        const WHY: Fallback = Fallback("submissions#show checkpoints_parent");
+        let tags = sdb::checkpoint_tags_for_parent(pool, asg.id).await?;
+        for tag in ["reply_to_topic", "reply_to_entry"] {
+            let ids: Vec<i64> =
+                tags.iter().filter(|(_, t)| t.as_deref() == Some(tag)).map(|(id, _)| *id).collect();
+            // `find_by` with no order: only one checkpoint per tag is deterministic
+            let [cp_id] = ids[..] else { return Err(WHY) };
+            let cp_asg = sgdb::assignment_in_course(pool, cid, cp_id, false).await?.ok_or(WHY)?;
+            let cp_sub = sgdb::find_submission_by_user(pool, cp_id, target_uid).await?.ok_or(WHY)?;
+            checkpoints.push((tag, cp_asg, cp_sub));
+        }
+    }
+
     // Load assessment requests for this submission
     let sub_ars = sgdb::assessment_requests_for_submission(pool, sub.id).await?;
     let assessment_req = sub_ars.iter().find(|ar| ar.assessor_id == viewer);
@@ -405,8 +422,8 @@ async fn submission_show_action(
     }
     let need = AssignmentNeed {
         course: Some(cid),
-        assignments: vec![asg.id],
-        submissions: vec![sub.id],
+        assignments: std::iter::once(asg.id).chain(checkpoints.iter().map(|c| c.1.id)).collect(),
+        submissions: std::iter::once(sub.id).chain(checkpoints.iter().map(|c| c.2.id)).collect(),
         users: users_needed,
         viewer: Some(viewer),
         ..AssignmentNeed::default()
@@ -512,6 +529,8 @@ async fn submission_show_action(
         can_read_rubric: bool,
         author_can_view_all_grades: HashMap<i64, bool>,
         assessor_can_manage_rubrics: HashMap<i64, bool>,
+        /// per checkpoint: `(post_manually, can_grade_asg, read_grade)`, `None` without facts
+        checkpoint_perms: Vec<Option<(bool, bool, bool)>>,
     }
 
     let perms = flags
@@ -585,7 +604,22 @@ async fn submission_show_action(
                     .or_insert_with(|| course_grants(&p, cid, ra.assessor_id, "manage_rubrics"));
             }
 
+            let checkpoint_perms = checkpoints
+                .iter()
+                .map(|(_, cp_asg, cp_sub)| {
+                    let row = rows.assignments.get(&cp_asg.id)?;
+                    let sf = p.facts.coursework.submissions.get(&cp_sub.id)?;
+                    let af = p.facts.coursework.assignments.get(&cp_asg.id)?;
+                    Some((
+                        assignment_post_manually(&av, row),
+                        p.grants(af, Some(UserId(viewer)), "grade"),
+                        p.grants(sf, Some(UserId(viewer)), "read_grade"),
+                    ))
+                })
+                .collect();
+
             PermsOut {
+                checkpoint_perms,
                 asg_anonymize,
                 can_read_sub,
                 is_site_admin_update,
@@ -724,6 +758,43 @@ async fn submission_show_action(
             )
             .await?;
         }
+        // `sub_assignment_submissions.where(user: @current_user).find_each(&:mark_read)`
+        for ((_, cp_asg, cp_sub), cp_perm) in checkpoints.iter().zip(&perms.checkpoint_perms) {
+            let Some((cp_post_manually, _, _)) = *cp_perm else {
+                return Err(Fallback("submissions#show checkpoints_parent"));
+            };
+            let (Some(cp_row), Some(cp_sub_row)) =
+                (rows.assignments.get(&cp_asg.id), rows.submissions.get(&cp_sub.id))
+            else {
+                return Err(Fallback("submissions#show checkpoints_parent"));
+            };
+            let cp_need = SubmissionExtrasNeed {
+                submissions: vec![cp_sub.id],
+                assignments: vec![cp_asg.id],
+                include_comments: true,
+                include_read_state: true,
+                viewer: Some(viewer),
+                ..SubmissionExtrasNeed::default()
+            };
+            let cp_extras =
+                SubmissionExtrasRows::load(pool, &cp_need, &rows.submissions, domain_root).await?;
+            if compute_read_state(&cp_extras, cp_sub_row, cp_row, Some(viewer)) != "read" {
+                let content_posted = !cp_post_manually || cp_sub.posted_at.is_some();
+                sdb::update_stream_item_instances_read_state(pool, cp_sub.id, viewer, "read").await?;
+                sdb::participate_submission(
+                    pool,
+                    cp_sub.id,
+                    cid,
+                    viewer,
+                    cp_asg.root_account_id.unwrap_or(course.root_account_id),
+                    "grade",
+                    "read",
+                    content_posted,
+                    now,
+                )
+                .await?;
+            }
+        }
     }
 
     // Feature flags for ENV / view
@@ -769,33 +840,13 @@ async fn submission_show_action(
     let grading_type = asg.grading_type.as_deref().unwrap_or("points");
     let points_deducted = sub.points_deducted.unwrap_or(0.0);
     let entered_score = sub.score.map(|sc| sc + points_deducted);
-    let entered_grade: Option<String> = match sub.score {
-        None => Some("-".to_string()),
-        Some(sc) => {
-            if points_deducted.abs() < 1e-9 {
-                let g = sub.grade.clone();
-                if grading_type == "letter_grade" {
-                    g.map(|s| replace_dash_with_minus(&s))
-                } else {
-                    g
-                }
-            } else {
-                // Non-zero late penalty: compute `entered_grade` for points/percent, fallback otherwise
-                let es = sc + points_deducted;
-                match grading_type {
-                    "points" => Some(format_round_if_whole(es)),
-                    "percent" => {
-                        if let Some(pp) = asg.points_possible.filter(|&p| p > 0.0) {
-                            Some(format!("{}%", format_round_if_whole((es / pp) * 100.0)))
-                        } else {
-                            return Err(Fallback("submissions#show entered_grade percent no pp"));
-                        }
-                    }
-                    _ => return Err(Fallback("submissions#show entered_grade with penalty")),
-                }
-            }
-        }
-    };
+    let entered_grade = presenter_entered_grade(
+        sub.score,
+        sub.points_deducted,
+        sub.grade.as_deref(),
+        grading_type,
+        asg.points_possible,
+    )?;
 
     // Presenter helpers
     let anonymize_owner = assessment_req.is_some() && asg_anon_peer_reviews;
@@ -1188,7 +1239,14 @@ async fn submission_show_action(
         .unwrap_or_default();
 
     // Asset report status container
-    let sub_type_for_asset_reports = sub.submission_type.as_deref().unwrap_or("");
+    // `Submission#submission_type_for_asset_reports`
+    let sub_type_for_asset_reports = sub.submission_type.as_deref().unwrap_or(
+        if asg.submission_types.as_deref() == Some("discussion_topic") && asg.has_sub_assignments.unwrap_or(false) {
+            "discussion_topic"
+        } else {
+            ""
+        },
+    );
     let show_asset_report_status =
         matches!(sub_type_for_asset_reports, "online_text_entry" | "discussion_topic");
 
@@ -1352,6 +1410,54 @@ async fn submission_show_action(
         "CUSTOM_GRADE_STATUSES".into(),
         Value::Array(custom_grade_statuses),
     );
+    if checkpoints_parent {
+        // `CHECKPOINT_SUBMISSIONS`: each checkpoint's `attributes` plus its submission's grade,
+        // when `user_can_read_grade?`
+        let mut cps = Map::new();
+        for ((tag, cp_asg, cp_sub), cp_perm) in checkpoints.iter().zip(&perms.checkpoint_perms) {
+            let Some((cp_post_manually, cp_can_grade, cp_read_grade)) = *cp_perm else {
+                return Err(Fallback("submissions#show checkpoints_parent"));
+            };
+            let cp_graded = cp_sub.excused.unwrap_or(false)
+                || (cp_sub.score.is_some() && cp_sub.workflow_state == "graded");
+            let cp_resubmitted = cp_sub.score.is_some()
+                && cp_sub.workflow_state == "submitted"
+                && cp_sub.grade_matches_current_submission == Some(false);
+            let cp_hidden = if cp_post_manually {
+                cp_sub.posted_at.is_none()
+            } else {
+                (cp_graded || cp_resubmitted) && cp_sub.posted_at.is_none()
+            };
+            let can_read = if cp_can_grade || perms.can_view_all_grades || perms.can_manage_grades {
+                true
+            } else if cp_hidden {
+                false
+            } else if viewer == target_uid {
+                true
+            } else {
+                cp_read_grade
+            };
+            let mut entry = Map::new();
+            if can_read {
+                entry = assignment_attributes_json(pool, cp_asg.id).await?;
+                let cp_grading_type = cp_asg.grading_type.as_deref().unwrap_or("points");
+                let eg = presenter_entered_grade(
+                    cp_sub.score,
+                    cp_sub.points_deducted,
+                    cp_sub.grade.as_deref(),
+                    cp_grading_type,
+                    cp_asg.points_possible,
+                )?;
+                let es = cp_sub.score.map(|sc| sc + cp_sub.points_deducted.unwrap_or(0.0));
+                entry.insert("entered_grade".into(), json!(eg));
+                entry.insert("entered_score".into(), es.map_or(Value::Null, json_f64));
+                entry.insert("points_possible".into(), cp_asg.points_possible.map_or(Value::Null, json_f64));
+                entry.insert("submission_id".into(), json!(cp_sub.id));
+            }
+            cps.insert((*tag).into(), Value::Object(entry));
+        }
+        page_env.insert("CHECKPOINT_SUBMISSIONS".into(), Value::Object(cps));
+    }
     if show_rubric_button && unread_rubric_comments {
         page_env.insert(
             "mark_rubric_comments_read_url".into(),
@@ -1391,7 +1497,7 @@ async fn submission_show_action(
                 user_can_read_grade,
                 can_grade_assignment => perms.can_grade_asg,
                 can_grade_submission => perms.can_grade_sub,
-                checkpoints_parent => false,
+                checkpoints_parent => checkpoints_parent,
                 grading_type,
                 grading_box_value,
                 pass_fail_complete,
@@ -1775,6 +1881,89 @@ fn can_read_comment_author(
     }
     aid.and_then(|id| author_can_view_all_grades.get(&id).copied())
         .unwrap_or(false)
+}
+
+/// `Submission::ShowPresenter#entered_grade`
+fn presenter_entered_grade(
+    score: Option<f64>,
+    points_deducted: Option<f64>,
+    grade: Option<&str>,
+    grading_type: &str,
+    points_possible: Option<f64>,
+) -> Result<Option<String>, Fallback> {
+    let points_deducted = points_deducted.unwrap_or(0.0);
+    Ok(match score {
+        None => Some("-".to_string()),
+        Some(sc) => {
+            if points_deducted.abs() < 1e-9 {
+                let g = grade.map(str::to_string);
+                if grading_type == "letter_grade" {
+                    g.map(|s| replace_dash_with_minus(&s))
+                } else {
+                    g
+                }
+            } else {
+                // Non-zero late penalty: compute `entered_grade` for points/percent, fallback otherwise
+                let es = sc + points_deducted;
+                match grading_type {
+                    "points" => Some(format_round_if_whole(es)),
+                    "percent" => {
+                        if let Some(pp) = points_possible.filter(|&p| p > 0.0) {
+                            Some(format!("{}%", format_round_if_whole((es / pp) * 100.0)))
+                        } else {
+                            return Err(Fallback("submissions#show entered_grade percent no pp"));
+                        }
+                    }
+                    _ => return Err(Fallback("submissions#show entered_grade with penalty")),
+                }
+            }
+        }
+    })
+}
+
+/// `Assignment#attributes` as `to_json` writes it: table columns in order, times at second
+/// precision in UTC, the YAML-serialized columns decoded, then the model's virtual attributes.
+async fn assignment_attributes_json(pool: &canvas_db::PgPool, id: i64) -> Result<Map<String, Value>, Fallback> {
+    const WHY: Fallback = Fallback("submissions#show checkpoint attributes");
+    let (row, types) = sdb::assignment_row_json(pool, id).await?.ok_or(WHY)?;
+    let Value::Object(row) = serde_json::from_str::<Value>(&row).map_err(|_| WHY)? else {
+        return Err(WHY);
+    };
+    let mut out = Map::new();
+    for (col, ty) in types {
+        let v = row.get(&col).cloned().unwrap_or(Value::Null);
+        let v = match (col.as_str(), ty.as_str(), v) {
+            (_, "timestamp without time zone", Value::String(t)) => {
+                Value::String(format!("{}Z", t.get(..19).ok_or(WHY)?))
+            }
+            (_, "double precision", Value::Number(n)) => n.as_f64().map_or(Value::Null, json_f64),
+            ("allowed_extensions", _, v) | ("turnitin_settings", _, v) | ("integration_data", _, v) => {
+                let empty = if col == "allowed_extensions" { json!([]) } else { json!({}) };
+                match v {
+                    Value::Null => empty,
+                    Value::String(raw) if raw.trim().is_empty() => empty,
+                    Value::String(raw) => yaml_to_json(&yaml::decode(&raw).map_err(|_| WHY)?),
+                    _ => return Err(WHY),
+                }
+            }
+            ("lti_resource_link_custom_params", _, _) => return Err(WHY),
+            (_, "numeric", _) => return Err(WHY),
+            (_, _, v) => v,
+        };
+        out.insert(col, v);
+    }
+    // `attribute :lti_resource_link_custom_params` and the other virtual attributes
+    for virt in [
+        "lti_resource_link_custom_params",
+        "lti_resource_link_lookup_uuid",
+        "lti_resource_link_url",
+        "lti_resource_link_title",
+        "line_item_resource_id",
+        "line_item_tag",
+    ] {
+        out.insert(virt.into(), Value::Null);
+    }
+    Ok(out)
 }
 
 fn submission_attributes_json(

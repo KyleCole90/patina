@@ -3670,3 +3670,39 @@ pub async fn quiz_submission_finished_versions(
         })
         .collect())
 }
+
+/// Active discussion checkpoints of a parent: `(id, sub_assignment_tag)` by id.
+pub async fn checkpoint_tags_for_parent(
+    pool: &PgPool,
+    parent_id: i64,
+) -> Result<Vec<(i64, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, sub_assignment_tag FROM public.assignments
+         WHERE parent_assignment_id = $1 AND type = 'SubAssignment' AND workflow_state <> 'deleted'
+         ORDER BY id",
+    )
+    .bind(parent_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// One `assignments` row as `row_to_json` text (columns in table order), with the table's
+/// `(column, data_type)` list, for rendering `Assignment#attributes`.
+pub async fn assignment_row_json(
+    pool: &PgPool,
+    id: i64,
+) -> Result<Option<(String, Vec<(String, String)>)>, sqlx::Error> {
+    let row: Option<String> =
+        sqlx::query_scalar("SELECT row_to_json(a)::text FROM public.assignments a WHERE a.id = $1")
+            .bind(id)
+            .fetch_optional(pool)
+            .await?;
+    let Some(row) = row else { return Ok(None) };
+    let types: Vec<(String, String)> = sqlx::query_as(
+        "SELECT column_name::text, data_type::text FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name = 'assignments' ORDER BY ordinal_position",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(Some((row, types)))
+}
