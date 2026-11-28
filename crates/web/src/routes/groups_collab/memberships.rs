@@ -264,14 +264,22 @@ async fn create_action(call: Call, raw_group: String, lang: Option<String>) -> O
         if group.non_collaborative && gdb::active_group_overrides_exist(pool, group.id).await? {
             return Err(Fallback("membership create triggers diff tag override recompute"));
         }
-        if let Some(cat_id) = group.group_category_id {
-            if !group.non_collaborative
-                && gdb::category_has_course_assignments(pool, "Course", group.context_id, cat_id).await?
-            {
-                return Err(Fallback("membership create triggers SubmissionLifecycleManager"));
-            }
-        }
     }
+    // `update_cached_due_dates` (after commit) for a collaborative group
+    let due_date_assignments = match group.group_category_id {
+        Some(cat_id) if group.context_type == "Course" && !group.non_collaborative => {
+            let aids = canvas_db::gradebook_rows::group_category_due_date_assignments(pool, group.context_id, cat_id).await?;
+            // `LatePolicyApplicator.for_assignment` runs for a single assignment
+            if aids.len() == 1 && canvas_db::speedgrader_rows::has_late_policy_for_course(pool, group.context_id).await? {
+                return Err(Fallback("membership create triggers LatePolicyApplicator"));
+            }
+            if canvas_db::gradebook_rows::any_auditable_assignment(pool, &aids).await? {
+                return Err(Fallback("membership create audits due dates"));
+            }
+            aids
+        }
+        _ => Vec::new(),
+    };
 
     let cat = match group.group_category_id {
         Some(cid) => gdb::find_active_group_category(pool, cid).await?,
@@ -298,6 +306,9 @@ async fn create_action(call: Call, raw_group: String, lang: Option<String>) -> O
 
     let now = call.ctx.clock.now_naive();
     let existing = gdb::find_group_membership_by_user(pool, group.id, target_uid).await?;
+    let state_changes = existing
+        .as_ref()
+        .is_none_or(|m| m.workflow_state != "accepted" && effective_state != m.workflow_state);
     let (membership, just_created) = if let Some(m) = existing {
         if m.workflow_state != "accepted" && effective_state != m.workflow_state {
             let mut tx = pool.begin().await?;
@@ -392,6 +403,13 @@ async fn create_action(call: Call, raw_group: String, lang: Option<String>) -> O
         tx.commit().await?;
         (created, true)
     };
+
+    if state_changes {
+        canvas_db::gradebook_rows::membership_recompute_due_dates(
+            pool, group.context_id, group.root_account_id, &due_date_assignments, target_uid, now,
+        )
+        .await?;
+    }
 
     let includes = vec!["just_created".to_string()];
     let mut rendered =
