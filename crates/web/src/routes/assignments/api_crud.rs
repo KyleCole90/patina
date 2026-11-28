@@ -1086,6 +1086,7 @@ async fn create_action(call: Call, raw_course: String, lang: Option<String>) -> 
                 anonymous_grading: false,
                 grader_count: Some(0),
                 final_grader_id: None,
+                grader_section_id: None,
                 grader_comments_visible_to_graders: true,
                 graders_anonymous_to_graders: false,
                 grader_names_visible_to_final_grader: true,
@@ -1370,7 +1371,15 @@ async fn update_action(
         .is_some_and(|a| a.ab_guid.as_ref().is_some_and(|v| !v.is_empty()));
     let has_active_aps = store::assignment_has_active_asset_processors(pool, asg_id).await?;
     check_complex_assignment_params(ap, Some(&existing), existing_has_ab_guid, eff_has_ext, has_active_aps, false)?;
-    if existing.moderated_grading
+    // publishing a moderated assignment saves nothing moderation-specific: only the
+    // `grader_count > 0` and `grader_section_ok?` validations run, and those hold here
+    let moderated_publish_only = existing.moderated_grading
+        // the publish button also sends `id`, `publishable`, `unpublishable` and `hidden`,
+        // which strong params drop
+        && ap.keys().all(|k| matches!(k.as_str(), "published" | "id" | "publishable" | "unpublishable" | "hidden"))
+        && existing.grader_count.is_some_and(|c| c > 0)
+        && existing.grader_section_id.is_none();
+    if (existing.moderated_grading && !moderated_publish_only)
         || existing.anonymous_grading
         || existing.has_sub_assignments
         || existing.annotatable_attachment_id.is_some()
@@ -1432,7 +1441,7 @@ async fn update_action(
 
     let new_grading_type: String = if let Some(p) = ap.get("grading_type") {
         let gt = p.text().unwrap_or("points");
-        if !ALLOWED_GRADING_TYPES.contains(&gt) || matches!(gt, "letter_grade" | "gpa_scale") {
+        if !ALLOWED_GRADING_TYPES.contains(&gt) {
             return Err(Fallback("assignment update grading_type"));
         }
         gt.to_string()
@@ -1468,6 +1477,14 @@ async fn update_action(
         return Err(Fallback("assignment update grading_standard graded submissions"));
     }
 
+    // `update_api_assignment` skips the key when `group_category_deleted_with_submissions?`
+    let existing_gc_deleted = match existing.group_category_id {
+        Some(gc) => store::group_category_name_deleted(pool, gc).await?.is_some_and(|(_, deleted)| deleted),
+        None => false,
+    };
+    if ap.contains_key("group_category_id") && existing_gc_deleted {
+        return Err(Fallback("assignment update deleted group category"));
+    }
     let new_group_category_id: Option<i64> = if ap.contains_key("group_category_id") {
         let parsed_gc = match ap.get("group_category_id") {
             None | Some(Param::Null) => None,
@@ -1485,8 +1502,18 @@ async fn update_action(
                 },
             },
         };
-        if parsed_gc != existing.group_category_id && has_subs {
-            return Err(Fallback("assignment update grading_standard or group_category"));
+        // `group_category_changes_ok?`: not once students have submitted
+        if parsed_gc != existing.group_category_id && store::assignment_has_submitted_submissions(pool, asg_id).await? {
+            // `save!` raises RecordInvalid: the API adds `invalid_record` to the model errors
+            let msg = "The group category can't be changed because students have already submitted on this assignment";
+            let invalid = format!("Validation failed: Group category {msg}");
+            return Ok(call.enc.render(
+                StatusCode::BAD_REQUEST,
+                json!({ "errors": {
+                    "group_category_id": [{ "attribute": "group_category_id", "message": msg, "type": msg }],
+                    "invalid_record": [{ "attribute": "invalid_record", "message": invalid, "type": invalid }],
+                } }),
+            ));
         }
         parsed_gc
     } else {

@@ -4209,7 +4209,14 @@ async fn new_assignment_inner(req: Req, raw_course: String, headers: axum::http:
     }
     let course_id = parse_id(&raw_course, "course_id")?;
     let shell = Shell::load_k5(&req).await?;
-    let ctx = CourseShell::load_k5(&req, &shell, course_id, SHOW_RIGHTS).await?;
+    let ctx = CourseShell::load_opts(
+        &req,
+        &shell,
+        course_id,
+        SHOW_RIGHTS,
+        // a course under another root account: #new and #edit read `@context.root_account`
+        crate::page::LoadOpts { any_root: true, k5: true, ..Default::default() },
+    ).await?;
 
     if req.params.get("submission_types") == Some("discussion_topic") {
         let loc = append_index_edit_query(
@@ -4281,7 +4288,14 @@ async fn edit_assignment_inner(
     let course_id = parse_id(&raw_course, "course_id")?;
     let asg_id = parse_id(&raw_asg, "assignment_id")?;
     let shell = Shell::load_k5(&req).await?;
-    let ctx = CourseShell::load_k5(&req, &shell, course_id, SHOW_RIGHTS).await?;
+    let ctx = CourseShell::load_opts(
+        &req,
+        &shell,
+        course_id,
+        SHOW_RIGHTS,
+        // a course under another root account: #new and #edit read `@context.root_account`
+        crate::page::LoadOpts { any_root: true, k5: true, ..Default::default() },
+    ).await?;
 
     let pool = req.ctx.app.db.default_pool();
     let Some(asg) = store::find_assignment_for_page(pool, course_id, asg_id).await? else {

@@ -59,6 +59,8 @@ cases = [
      {"assignment[grading_standard_id]": "999999999"}),
     ("update clear standard", "PUT", "/api/v1/courses/{course}/assignments/{asg}", None,
      {"assignment[grading_standard_id]": ""}),
+    ("update to gpa_scale", "PUT", "/api/v1/courses/{course}/assignments/{letter}", None,
+     {"assignment[grading_type]": "gpa_scale"}),
 ]
 ok = n = 0
 for name, method, path, save_as, body in cases:

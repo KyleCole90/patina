@@ -531,6 +531,7 @@ pub struct AssignmentWriteMeta {
     pub anonymous_grading: bool,
     pub grader_count: Option<i32>,
     pub final_grader_id: Option<i64>,
+    pub grader_section_id: Option<i64>,
     pub grader_comments_visible_to_graders: bool,
     pub graders_anonymous_to_graders: bool,
     pub grader_names_visible_to_final_grader: bool,
@@ -562,7 +563,7 @@ pub async fn find_active_assignment_meta(
            peer_reviews_assigned, intra_group_peer_reviews, anonymous_peer_reviews, \
            peer_review_submission_required, peer_review_across_sections, group_category_id, \
            grade_group_students_individually, moderated_grading, anonymous_grading, \
-           grader_count, final_grader_id, grader_comments_visible_to_graders, \
+           grader_count, final_grader_id, grader_section_id, grader_comments_visible_to_graders, \
            graders_anonymous_to_graders, grader_names_visible_to_final_grader, \
            allowed_attempts, allowed_extensions, important_dates, sis_source_id, \
            integration_id, integration_data, annotatable_attachment_id, has_sub_assignments, \
