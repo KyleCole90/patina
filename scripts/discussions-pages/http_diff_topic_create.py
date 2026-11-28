@@ -106,5 +106,19 @@ if len(ids) > 1:
     ok += same
     total += 1
     print("SAME" if same else "DIFF", "edit_published_regenerates_stream", sa, sb)
+# delaying a published topic keeps its stream items; delaying an announcement clears them
+import datetime
+later = (datetime.datetime.fromisoformat(s["now"].replace("Z", "+00:00")) + datetime.timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
+for label, idx in (("delay_topic_keeps_stream", -1), ("delay_announcement_clears_stream", 2)):
+    if len(ids) > max(idx, 2):
+        ta, tb = ids[idx].split(":")
+        sa, ba = put(rails, f"/api/v1/courses/{c}/discussion_topics/{ta}", "teacher", {"delayed_post_at": later})
+        sb, bb = put(rust, f"/api/v1/courses/{c}/discussion_topics/{tb}", "teacher", {"delayed_post_at": later})
+        same = sa == sb and norm(ba, int(ta)) == norm(bb, int(tb))
+        ok += same
+        total += 1
+        print("SAME" if same else "DIFF", label, sa, sb)
+        if sa != sb:
+            print("    rails:", json.dumps(ba)[:300], "\n    rust:", json.dumps(bb)[:300])
 print(f"{ok} of {total} identical")
 print("IDS " + " ".join(ids))

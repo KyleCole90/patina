@@ -1393,7 +1393,6 @@ pub(crate) async fn update(
     let sort_by_rating_changed = new_sort_by_rating != topic.sort_by_rating;
 
     // Dates: `process_future_date_parameters`
-    let old_effective_delayed = topic.unlock_at.or(topic.delayed_post_at);
     let (mut new_delayed_post_at, mut new_unlock_at, delayed_changed) =
         if !is_group && call.params.has("delayed_post_at") {
             let parsed = parse_optional_dt(call.params.get("delayed_post_at"))?;
@@ -1605,16 +1604,27 @@ pub(crate) async fn update(
     } else {
         None
     };
-    let left_active_or_delayed = (topic.workflow_state == "active" && new_ws != "active")
-        || (old_effective_delayed.is_none_or(|d| d <= now) && should_not_post_yet);
     // `clear_non_applicable_stream_items`: everything goes when the topic is unpublished,
-    // or an announcement is pushed back; a partial clear (sections, module locks) isn't ported.
+    // or an announcement is pushed back. Otherwise only a section change or a module lock
+    // clears some instances (`partially_clear_stream_items`, not ported); else nothing.
     let clear_all_streams = (new_ws == "unpublished" && topic.workflow_state != "unpublished")
         || (is_ann && should_not_post_yet && delayed_changed);
-    let has_stream_items = left_active_or_delayed && ddb::topic_has_stream_items(pool, topic.id).await?;
+    let has_stream_items = ddb::topic_has_stream_items(pool, topic.id).await?;
     if has_stream_items && !clear_all_streams {
-        return Err(Fallback("discussion_topic#update clear stream items"));
+        let sections_changed = if new_is_section_specific {
+            let mut old = ddb::topic_section_visibility_ids(pool, topic.id).await?;
+            let mut new = new_section_ids.clone();
+            old.sort_unstable();
+            new.sort_unstable();
+            replace_sections && old != new
+        } else {
+            topic.is_section_specific
+        };
+        if sections_changed || ddb::has_context_module_tag(pool, topic.id, topic.assignment_id).await? {
+            return Err(Fallback("discussion_topic#update partial clear stream items"));
+        }
     }
+    let clear_streams = has_stream_items && clear_all_streams;
     if is_ann && (new_ws == "active" && topic.workflow_state != "active") {
         return Err(Fallback("discussion_topic#update announcement activation"));
     }
@@ -1734,7 +1744,7 @@ pub(crate) async fn update(
     if can_moderate {
         apply_positioning_params(&call, pool, &ctx, topic.id, now).await?;
     }
-    if has_stream_items {
+    if clear_streams {
         clear_topic_stream_items(&call, pool, topic.id, now).await?;
     }
     if let Some(recips) = &stream_recips {
