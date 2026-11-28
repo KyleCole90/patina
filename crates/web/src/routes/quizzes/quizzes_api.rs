@@ -1499,6 +1499,7 @@ async fn update_action(
 
     // Handle `published` transitions
     let mut new_quiz_data: Option<String> = None;
+    let mut published_question_count: Option<i32> = None;
     if let Some(p) = obj.get("published") {
         let non_blank = match p {
             Param::Null => false,
@@ -1508,15 +1509,29 @@ async fn update_action(
         if non_blank {
             if let Some(want_pub) = param_bool_opt(p) {
                 if want_pub && !quiz.is_published() {
-                    if qdb::count_active_quiz_questions(pool, quiz.id).await? > 0
-                        || !qdb::list_quiz_groups(pool, quiz.id).await?.is_empty()
-                    {
-                        // Publishing a quiz with questions generates quiz_data & runs regrade hooks.
+                    let has_entries = qdb::count_active_quiz_questions(pool, quiz.id).await? > 0
+                        || !qdb::list_quiz_groups(pool, quiz.id).await?.is_empty();
+                    if has_entries && qdb::quiz_has_student_submissions(pool, quiz.id).await? {
+                        // `generate_quiz_data` then runs `check_if_submissions_need_review`
                         return Err(Fallback("quizzes_api update publish with questions"));
                     }
                     quiz.workflow_state = "available".to_string();
                     quiz.published_at = Some(now);
-                    new_quiz_data = Some("--- []\n".to_string());
+                    if has_entries && !qdb::request_time_zone_is_utc(pool, me, call.ctx.domain_root_account.id).await? {
+                        return Err(Fallback("quizzes_api update publish with questions in a non-UTC zone"));
+                    }
+                    if has_entries {
+                        // `generate_quiz_data_on_publish`
+                        let (qdata, pts, qcount) =
+                            super::classic_writes::build_quiz_data_for_publish(pool, &quiz, now).await?;
+                        if !quiz.is_survey() {
+                            quiz.points_possible = pts;
+                        }
+                        new_quiz_data = Some(qdata);
+                        published_question_count = Some(qcount);
+                    } else {
+                        new_quiz_data = Some("--- []\n".to_string());
+                    }
                     quiz.quiz_data = new_quiz_data.clone();
                 } else if !want_pub && quiz.is_published() {
                     let aids_chk: Vec<i64> = quiz.assignment_id.into_iter().collect();
@@ -1582,6 +1597,11 @@ async fn update_action(
         )
         .await?;
         quiz.updated_at = now;
+        if let Some(qcount) = published_question_count {
+            qdb::update_quiz_counts_and_last_edited(pool, quiz.id, qcount, qcount, None, None).await?;
+            quiz.question_count = Some(qcount);
+            quiz.unpublished_question_count = Some(qcount);
+        }
 
         if let Some(aid) = quiz.assignment_id {
             let asg_ws = if quiz.is_published() {

@@ -391,7 +391,7 @@ pub(super) fn submission_quiz_data_yaml(
             }
         }
     }
-    yaml::encode(&out)
+    super::common::psych_anchor_published_at(&yaml::encode(&out))
 }
 
 /// `quiz_data` as the `submission_created` event's JSON stores it: each
@@ -444,7 +444,7 @@ pub(super) fn event_quiz_data(mut questions: Vec<Value>, quiz_data: Option<&str>
     questions
 }
 
-fn take_yaml_time(dt: NaiveDateTime) -> canvas_core::yaml::Value {
+pub(super) fn take_yaml_time(dt: NaiveDateTime) -> canvas_core::yaml::Value {
     use chrono::{Datelike, Timelike};
     canvas_core::yaml::Value::Time(canvas_core::yaml::Time {
         year: dt.year(),

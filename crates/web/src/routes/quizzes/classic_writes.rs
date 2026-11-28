@@ -711,7 +711,20 @@ pub(super) async fn build_quiz_data_for_publish(
     } else {
         Some(points_sum.max(0.0))
     };
-    let yaml_str = yaml::encode(&json_to_yaml(&Value::Array(entries)));
+    // `generate_quiz_data`: one `Time.zone.now` shared by every root entry
+    let mut y = json_to_yaml(&Value::Array(entries));
+    if let yaml::Value::Array(items) = &mut y {
+        for e in items {
+            if let yaml::Value::Hash(kv) | yaml::Value::HashWithIndifferentAccess(kv) = e {
+                for (k, v) in kv.iter_mut() {
+                    if matches!(k, yaml::Value::Str(x) if x == "published_at") {
+                        *v = super::common::time_with_zone_utc(now);
+                    }
+                }
+            }
+        }
+    }
+    let yaml_str = super::common::psych_anchor_published_at(&yaml::encode(&y));
     Ok((yaml_str, pts, q_count))
 }
 

@@ -2327,3 +2327,73 @@ pub async fn quiz_master_course_data(
     }
     Ok(Some(Value::Object(m)))
 }
+
+/// Psych's object identity for `generate_quiz_data`'s one `published_at`
+/// time shared by every root entry: the first repeated
+/// `published_at: !ruby/object:ActiveSupport::TimeWithZone` block becomes
+/// `&1` and the identical ones after it `*1`. A time used once stays plain.
+pub fn psych_anchor_published_at(yaml: &str) -> String {
+    const HEAD: &str = "published_at: !ruby/object:ActiveSupport::TimeWithZone";
+    let lines: Vec<&str> = yaml.split('\n').collect();
+    // (line index, block line count, block text)
+    let mut blocks: Vec<(usize, usize, String)> = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let l = lines[i];
+        if l.trim_start() == HEAD {
+            let indent = l.len() - l.trim_start().len();
+            let mut j = i + 1;
+            while j < lines.len() && !lines[j].is_empty() && lines[j].len() - lines[j].trim_start().len() > indent {
+                j += 1;
+            }
+            blocks.push((i, j - i, lines[i..j].join("\n")));
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    let Some(first) = blocks.first() else { return yaml.to_string() };
+    if blocks.len() < 2 || blocks.iter().any(|b| b.2 != first.2) {
+        return yaml.to_string();
+    }
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut i = 0;
+    let mut seen = false;
+    while i < lines.len() {
+        if let Some(b) = blocks.iter().find(|b| b.0 == i) {
+            let l = lines[i];
+            let prefix = &l[..l.len() - l.trim_start().len()];
+            if seen {
+                out.push(format!("{prefix}published_at: *1"));
+                i += b.1;
+                continue;
+            }
+            seen = true;
+            out.push(format!("{prefix}published_at: &1 !ruby/object:ActiveSupport::TimeWithZone"));
+            i += 1;
+            continue;
+        }
+        out.push(lines[i].to_string());
+        i += 1;
+    }
+    out.join("\n")
+}
+
+/// `Time.zone.now` (a UTC zone) as Psych dumps an `ActiveSupport::TimeWithZone`.
+pub fn time_with_zone_utc(dt: NaiveDateTime) -> YamlValue {
+    let t = super::take_page::take_yaml_time(dt);
+    YamlValue::Object {
+        class: "ActiveSupport::TimeWithZone".into(),
+        ivars: vec![
+            (YamlValue::Str("utc".into()), t.clone()),
+            (
+                YamlValue::Str("zone".into()),
+                YamlValue::Object {
+                    class: "ActiveSupport::TimeZone".into(),
+                    ivars: vec![(YamlValue::Str("name".into()), YamlValue::Str("Etc/UTC".into()))],
+                },
+            ),
+            (YamlValue::Str("time".into()), t),
+        ],
+    }
+}
