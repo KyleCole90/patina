@@ -184,9 +184,6 @@ async fn update_web_action(
     raw_sub_id: String,
     lang: Option<String>,
 ) -> Outcome {
-    if call.params.get("headless").is_some() {
-        return Err(Fallback("quiz_submissions update headless"));
-    }
     let l = match load(&call, &raw_course_id, &raw_quiz_id, &raw_sub_id, lang.as_deref()).await? {
         Ok(l) => l,
         Err(resp) => return Ok(resp),
@@ -230,8 +227,21 @@ async fn update_web_action(
         return Err(Fallback("quiz_submissions update incomplete submission"));
     }
     let version = apply(&call, &l, &p).await?;
+    // `params[:headless]` keeps SpeedGrader's frame headless; `url_for` sorts
+    // the query keys and drops nil ones
+    let headless = match call.params.get("headless") {
+        Some(_) => {
+            let hide = call
+                .params
+                .get("hide_student_name")
+                .map(|h| format!("hide_student_name={}&", crate::api::params::cgi_escape(h)))
+                .unwrap_or_default();
+            format!("headless=1&{hide}score_updated=1&")
+        }
+        None => String::new(),
+    };
     let url = format!(
-        "{}/courses/{}/quizzes/{}/history?user_id={student}&version={version}",
+        "{}/courses/{}/quizzes/{}/history?{headless}user_id={student}&version={version}",
         call.origin, l.course.id, l.quiz.id
     );
     Ok(crate::redirect::found(&url).into_response())

@@ -287,7 +287,7 @@ async fn create_action(
     };
 
     if let Some(tags) = module_tags {
-        complete(&call, &course, &quiz, qs, stored_map, sanitized, &tags, false, now).await?;
+        complete(&call, &course, &quiz, qs, stored_map, sanitized, &tags, Completion::Web, now).await?;
     } else {
         let snap = yaml::encode(&params_yaml(&sanitized));
         qdb::insert_quiz_submission_snapshot(pool, qs.id, attempt, &snap, now).await?;
@@ -347,7 +347,43 @@ pub(super) async fn complete_api(
         Some(Value::Array(_)) => return Err(Fallback("quiz complete already graded")),
         _ => Map::new(),
     };
-    complete(call, course, quiz, qs, stored, params, &tags, true, now).await
+    complete(call, course, quiz, qs, stored, params, &tags, Completion::Api, now).await
+}
+
+/// `Quizzes::SubmissionGrader.new(qs).grade_submission(finished_at: qs.finished_at_fallback)`
+/// for an outstanding (overdue, unsubmitted) quiz submission.
+pub(super) async fn grade_outstanding(
+    call: &Call,
+    course: &canvas_db::serializer_rows::Course,
+    quiz: &QuizRow,
+    qs: QuizSubmissionRow,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let tags = super::module_action::load_unlockable(pool, quiz.id, quiz.assignment_id, now).await?;
+    if qdb::quiz_has_regrades(pool, quiz.id).await? {
+        return Err(Fallback("outstanding grade regrade"));
+    }
+    if quiz.quiz_type.as_deref() == Some("assignment") && qdb::quiz_submission_questions_aligned(pool, qs.id).await? {
+        return Err(Fallback("outstanding grade outcome alignments"));
+    }
+    let stored = match decode_yaml_json(qs.submission_data.as_deref())? {
+        Some(Value::Object(m)) => m,
+        Some(Value::Array(_)) => return Err(Fallback("outstanding grade already graded")),
+        _ => Map::new(),
+    };
+    complete(call, course, quiz, qs, stored, Map::new(), &tags, Completion::Outstanding, now).await
+}
+
+/// Which `SubmissionGrader#grade_submission` caller runs: the web form's
+/// `complete!(params)`, the API's `complete!`, or
+/// `OutstandingQuizSubmissionManager#grade_by_ids` (grading the backed-up
+/// answers with no snapshot, `mark_completed` or `question_answered` event).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Completion {
+    Web,
+    Api,
+    Outstanding,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -359,7 +395,7 @@ async fn complete(
     stored: Map<String, Value>,
     sanitized: Map<String, Value>,
     module_tags: &super::module_action::QuizModuleTags,
-    api: bool,
+    mode: Completion,
     now: NaiveDateTime,
 ) -> Result<(), Fallback> {
     let pool = call.ctx.app.db.default_pool();
@@ -375,16 +411,20 @@ async fn complete(
 
     // `submission_data[:attempt] == attempt` (backups store it as an Integer)
     let same_attempt = stored.get("attempt").and_then(Value::as_i64) == Some(i64::from(attempt));
-    let (snap, params_hash, event) = if api {
-        // `complete!` with no data: `snapshot!({}, full_snapshot: true)` is the answers
-        let _ = sanitized;
-        (yaml::encode(&params_yaml(&stored)), stored, None)
-    } else {
-        let snap = yaml::encode(&params_yaml(&sanitized));
-        let mut params_hash = if same_attempt { stored } else { Map::new() };
-        deep_merge(&mut params_hash, sanitized);
-        let event = question_answered_event(&quiz_data_yaml, &params_hash)?;
-        (snap, params_hash, event)
+    let (snap, params_hash, event) = match mode {
+        Completion::Outstanding => (None, stored, None),
+        Completion::Api => {
+            // `complete!` with no data: `snapshot!({}, full_snapshot: true)` is the answers
+            let _ = sanitized;
+            (Some(yaml::encode(&params_yaml(&stored))), stored, None)
+        }
+        Completion::Web => {
+            let snap = yaml::encode(&params_yaml(&sanitized));
+            let mut params_hash = if same_attempt { stored } else { Map::new() };
+            deep_merge(&mut params_hash, sanitized);
+            let event = question_answered_event(&quiz_data_yaml, &params_hash)?;
+            (Some(snap), params_hash, event)
+        }
     };
     let survey = matches!(quiz.quiz_type.as_deref(), Some("survey" | "graded_survey"));
     let graded_survey = quiz.quiz_type.as_deref() == Some("graded_survey");
@@ -403,7 +443,12 @@ async fn complete(
     let for_assignment = for_assignment && qs.user_id.is_some();
     let kept = kept_score(pool, quiz, &qs, grade.score).await?;
     let pending = grade.workflow_state == "pending_review";
-    let finished_at = qs.finished_at.unwrap_or(now);
+    // `finished_at ||= opts[:finished_at] || Time.zone.now` (grade_by_ids passes
+    // `finished_at_fallback`: `[end_at, now].min`)
+    let finished_at = match mode {
+        Completion::Outstanding => qs.finished_at.unwrap_or_else(|| qs.end_at.map_or(now, |e| e.min(now))),
+        _ => qs.finished_at.unwrap_or(now),
+    };
 
     if for_assignment {
         sg::quiz_grade_guards(pool, quiz.assignment_id.unwrap_or(0), user_id, now)
@@ -412,8 +457,10 @@ async fn complete(
     }
 
     // Writes start here.
-    qdb::insert_quiz_submission_snapshot(pool, qs.id, attempt, &snap, now).await?;
-    qdb::mark_quiz_submission_completed(pool, qs.id).await?;
+    if let Some(snap) = &snap {
+        qdb::insert_quiz_submission_snapshot(pool, qs.id, attempt, snap, now).await?;
+        qdb::mark_quiz_submission_completed(pool, qs.id).await?;
+    }
     if let Some(answers) = event {
         insert_answered_event(pool, &qs, attempt, answers, now).await?;
     }

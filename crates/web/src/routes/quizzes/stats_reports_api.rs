@@ -899,7 +899,7 @@ async fn outstanding_grade_action(
     }
 
     let raw_ids = call.params.list("quiz_submission_ids");
-    let mut ids = Vec::new();
+    let mut ids: Vec<i64> = Vec::new();
     for s in raw_ids {
         if let Ok(id) = s.parse::<i64>() {
             ids.push(id);
@@ -909,13 +909,32 @@ async fn outstanding_grade_action(
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
     let now = call.ctx.clock.now_naive();
-    let outstanding = qdb::list_outstanding_quiz_submissions(pool, quiz.id, now).await?;
-    let any_matching = outstanding.iter().any(|qs| ids.contains(&qs.id));
-    if !any_matching {
-        return Ok(StatusCode::NO_CONTENT.into_response());
+    // `grade_by_ids`: `quiz.quiz_submissions.where(id:).select(&:needs_grading?)`
+    if quiz.disable_timer_autosubmission {
+        return Err(Fallback("outstanding_quiz_submissions grade_by_ids timer autosubmission"));
     }
-    // Grading writes version snapshots + linked Assignment Submission grades -> fallback to Rails.
-    Err(Fallback("outstanding_quiz_submissions grade_by_ids write"))
+    ids.sort_unstable();
+    ids.dedup();
+    let mut pending = Vec::new();
+    for id in ids {
+        let Some(qs) = qdb::find_quiz_submission(pool, Some(quiz.id), id, false).await? else {
+            continue;
+        };
+        if !super::show_page::submission_needs_grading(&qs, &quiz, now, false, false) {
+            continue;
+        }
+        if qs.is_completed() {
+            return Err(Fallback("outstanding_quiz_submissions grade_by_ids completed ungraded"));
+        }
+        pending.push(qs);
+    }
+    if pending.len() > 1 {
+        return Err(Fallback("outstanding_quiz_submissions grade_by_ids several"));
+    }
+    for qs in pending {
+        super::submit::grade_outstanding(&call, &course, &quiz, qs, now).await?;
+    }
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 // ============================================================================

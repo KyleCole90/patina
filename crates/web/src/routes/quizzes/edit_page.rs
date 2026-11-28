@@ -139,9 +139,10 @@ async fn quizzes_edit_inner(
     if raw_course.contains('.') || raw_quiz.contains('.') {
         return Err(Fallback("quizzes#edit format suffix"));
     }
+    // `@quiz.title = params[:title]` and `@quiz.due_at = params[:due_at]` render
+    // unsaved; a real due date or group id still goes to Rails
     if req.params.get("fixup_quiz_math_questions") == Some("1")
-        || req.params.get("title").is_some()
-        || req.params.get("due_at").is_some()
+        || req.params.get("due_at").is_some_and(|d| !d.is_empty())
         || req.params.get("assignment_group_id").is_some()
     {
         return Err(Fallback("quizzes#edit query override params"));
@@ -157,9 +158,15 @@ async fn quizzes_edit_inner(
     let ctx = CourseShell::load_any_root(&req, &shell, course_id, EDIT_RIGHTS).await?;
     let pool = req.ctx.app.db.default_pool();
 
-    let Some(quiz) = qdb::find_course_quiz(pool, course_id, quiz_id).await? else {
+    let Some(mut quiz) = qdb::find_course_quiz(pool, course_id, quiz_id).await? else {
         return Err(Fallback("quizzes#edit quiz not found"));
     };
+    if let Some(t) = req.params.get("title") {
+        quiz.title = Some(t.to_string());
+    }
+    if req.params.get("due_at").is_some() {
+        quiz.due_at = None;
+    }
     if quiz.workflow_state == "deleted" {
         return Err(Fallback("quizzes#edit deleted quiz"));
     }
