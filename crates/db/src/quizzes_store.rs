@@ -2090,6 +2090,60 @@ pub async fn quiz_conditional_release_triggers_mastery(
     .await
 }
 
+/// `context_module_overrides`: the active overrides of the modules the quiz
+/// sits in (`assignment_context_modules` reads the quiz's tags).
+pub async fn quiz_module_overrides(
+    pool: &PgPool,
+    course_id: i64,
+    quiz_id: i64,
+) -> Result<Vec<QuizOverrideRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT ao.id, ao.assignment_id, ao.quiz_id, ao.set_type, ao.set_id, ao.title, \
+                ao.due_at, ao.due_at_overridden, ao.unlock_at, ao.unlock_at_overridden, \
+                ao.lock_at, ao.lock_at_overridden, ao.workflow_state, ao.unassign_item, ao.context_module_id \
+         FROM public.assignment_overrides ao \
+         WHERE ao.workflow_state = 'active' AND ao.context_module_id IN ( \
+           SELECT ct.context_module_id FROM public.content_tags ct \
+           JOIN public.context_modules cm ON cm.id = ct.context_module_id AND cm.workflow_state <> 'deleted' \
+           WHERE ct.context_id = $1 AND ct.context_type = 'Course' AND ct.tag_type = 'context_module' \
+             AND ct.content_type = 'Quizzes::Quiz' AND ct.content_id = $2 AND ct.workflow_state <> 'deleted') \
+         ORDER BY ao.id",
+    )
+    .bind(course_id)
+    .bind(quiz_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `get_student_ids(override, visible_users_ids)` for a teacher who sees the
+/// whole course: each override's students with a current enrollment.
+pub async fn override_current_student_ids(
+    pool: &PgPool,
+    course_id: i64,
+    override_ids: &[i64],
+) -> Result<HashMap<i64, Vec<i64>>, sqlx::Error> {
+    if override_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT aos.assignment_override_id, aos.user_id \
+         FROM public.assignment_override_students aos \
+         WHERE aos.assignment_override_id = ANY($2) AND aos.workflow_state = 'active' \
+           AND EXISTS (SELECT 1 FROM public.enrollments e WHERE e.user_id = aos.user_id AND e.course_id = $1 \
+             AND e.workflow_state IN ('active', 'invited', 'creation_pending')) \
+         ORDER BY aos.id",
+    )
+    .bind(course_id)
+    .bind(override_ids)
+    .fetch_all(pool)
+    .await?;
+    let mut out: HashMap<i64, Vec<i64>> = HashMap::new();
+    for (oid, uid) in rows {
+        out.entry(oid).or_default().push(uid);
+    }
+    Ok(out)
+}
+
 pub async fn quiz_has_module_overrides(
     pool: &PgPool,
     course_id: i64,

@@ -872,14 +872,16 @@ pub fn resolve_dates_visible_to(
     active_sections_count: i64,
     include_all_dates: bool,
 ) -> Result<Vec<ResolvedDate>, Fallback> {
-    if all_ovs.iter().any(|o| o.context_module_id.is_some()) {
-        return Err(Fallback("dates_hash_visible_to with module overrides"));
-    }
-
     let is_admin = include_all_dates
         || me.is_none()
         || cp.user_has_been_admin
         || (!cp.user_has_been_student && !cp.user_is_observer);
+    // module overrides only on the every-override path, whose ADHOC student
+    // lists the caller limited to the viewer's visible enrollments
+    let module_ovs = all_ovs.iter().any(|o| o.context_module_id.is_some());
+    if module_ovs && (!is_admin || cp.user_is_observer || cp.has_limited_section_visibility) {
+        return Err(Fallback("dates_hash_visible_to with module overrides"));
+    }
 
     if !is_admin
         && all_ovs
@@ -965,6 +967,32 @@ pub fn resolve_dates_visible_to(
 
     let include_base = !base.only_visible_to_overrides && (selected_ovs.is_empty() || is_admin);
 
+    // `get_overridden_assignees`: sets more than one override targets, whose
+    // module overrides give way
+    let (dup_sections, dup_groups, dup_students) = if module_ovs {
+        let mut secs: HashMap<i64, usize> = HashMap::new();
+        let mut groups: HashMap<i64, usize> = HashMap::new();
+        let mut studs: HashMap<i64, usize> = HashMap::new();
+        for o in &selected_ovs {
+            match (o.set_type.as_str(), o.set_id) {
+                ("CourseSection", Some(id)) => *secs.entry(id).or_default() += 1,
+                ("Group", Some(id)) => *groups.entry(id).or_default() += 1,
+                ("ADHOC", _) => {
+                    for &u in override_students.get(&o.id).map(Vec::as_slice).unwrap_or(&[]) {
+                        *studs.entry(u).or_default() += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let dups = |m: HashMap<i64, usize>| -> HashSet<i64> {
+            m.into_iter().filter(|(_, n)| *n > 1).map(|(k, _)| k).collect()
+        };
+        (dups(secs), dups(groups), dups(studs))
+    } else {
+        Default::default()
+    };
+
     let mut result: Vec<ResolvedDate> = Vec::new();
     let mut section_override_ids: Vec<i64> = Vec::new();
     let mut everyone_overrides: Vec<ResolvedDate> = Vec::new();
@@ -986,12 +1014,32 @@ pub fn resolve_dates_visible_to(
         if o.unassign_item {
             continue;
         }
+        let mut title = o.title.clone().unwrap_or_default();
+        if o.context_module_id.is_some() {
+            match (o.set_type.as_str(), o.set_id) {
+                ("CourseSection", Some(id)) if dup_sections.contains(&id) => continue,
+                ("Group", Some(id)) if dup_groups.contains(&id) => continue,
+                ("ADHOC", _) => {
+                    let mut ids = override_students.get(&o.id).cloned().unwrap_or_default();
+                    if !dup_students.is_empty() {
+                        ids.retain(|u| !dup_students.contains(u));
+                        if ids.is_empty() {
+                            continue;
+                        }
+                    }
+                    if !ids.is_empty() {
+                        title = format!("{} students", ids.len());
+                    }
+                }
+                _ => {}
+            }
+        }
         let rd = ResolvedDate {
             id: Some(o.id),
             due_at: o.due_at,
             unlock_at: o.unlock_at,
             lock_at: o.lock_at,
-            title: o.title.clone().unwrap_or_default(),
+            title,
             base: false,
             set_type: Some(o.set_type.clone()),
             set_id: o.set_id,
@@ -1044,6 +1092,17 @@ pub fn resolve_dates_visible_to(
 // Serializers
 // ============================================================================
 
+/// A quiz's dates once `context_module_overrides` join its own overrides.
+pub struct ModuleDates {
+    /// `overrides_for(user)` (`dates_hash_visible_to`)
+    pub visible: Vec<QuizOverrideRow>,
+    /// `all_due_dates`: every active override, by id
+    pub all: Vec<QuizOverrideRow>,
+    /// ADHOC students among the viewer's visible enrollments
+    pub students: HashMap<i64, Vec<i64>>,
+    pub visible_to_everyone: bool,
+}
+
 /// Options for `serialize_quiz_json`.
 #[derive(Clone)]
 pub struct QuizJsonOpts {
@@ -1055,6 +1114,8 @@ pub struct QuizJsonOpts {
     pub skip_permissions: bool,
     /// The module lock the caller already evaluated (`Some(None)`: none).
     pub module_lock: Option<Option<LockInfo>>,
+    /// Module overrides reach the quiz: the date lists the caller built.
+    pub module_dates: Option<std::sync::Arc<ModuleDates>>,
 }
 
 impl Default for QuizJsonOpts {
@@ -1066,6 +1127,7 @@ impl Default for QuizJsonOpts {
             skip_lock_tests: false,
             skip_description: false,
             module_lock: None,
+            module_dates: None,
             skip_permissions: false,
         }
     }
@@ -1186,19 +1248,24 @@ pub async fn serialize_quiz_json_parts(
         }
     }
 
+    let md = opts.module_dates.as_deref();
+    let visible_to_everyone = md.map_or(!quiz.only_visible_to_overrides, |m| m.visible_to_everyone);
     let base_dates = BaseDates {
         due_at: quiz.due_at,
         unlock_at: quiz.unlock_at,
         lock_at: quiz.lock_at,
-        only_visible_to_overrides: quiz.only_visible_to_overrides,
+        only_visible_to_overrides: !visible_to_everyone,
     };
+    let md_visible: Option<Vec<&QuizOverrideRow>> = md.map(|m| m.visible.iter().collect());
+    let md_all: Option<Vec<&QuizOverrideRow>> = md.map(|m| m.all.iter().collect());
+    let date_students = md.map_or(override_students, |m| &m.students);
     let due_dates = if opts.skip_date_overrides {
         Vec::new()
     } else {
         resolve_dates_visible_to(
             &base_dates,
-            overrides,
-            override_students,
+            md_visible.as_deref().unwrap_or(overrides),
+            date_students,
             cp,
             me,
             student_section_ids,
@@ -1211,8 +1278,8 @@ pub async fn serialize_quiz_json_parts(
     } else {
         resolve_dates_visible_to(
             &base_dates,
-            overrides,
-            override_students,
+            md_all.as_deref().unwrap_or(overrides),
+            date_students,
             cp,
             me,
             student_section_ids,
@@ -1562,7 +1629,7 @@ pub async fn serialize_quiz_json_parts(
     }
     m.insert(
         "visible_to_everyone".into(),
-        Value::Bool(!quiz.only_visible_to_overrides),
+        Value::Bool(visible_to_everyone),
     );
     m.insert(
         "assignment_group_id".into(),

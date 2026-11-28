@@ -111,7 +111,14 @@ fn admin_overridden_dates(
     fn chosen(o: Option<&QuizOverrideRow>) -> Option<&QuizOverrideRow> {
         o.filter(|o| !o.unassign_item)
     }
-    let due = chosen(pick(ovs.iter().copied().filter(|o| o.due_at_overridden).collect(), |o| o.due_at, true, true))
+    // `override_for_due_at`: module overrides alone all count
+    let only_module = ovs.iter().all(|o| o.context_module_id.is_some());
+    let due = chosen(pick(
+        ovs.iter().copied().filter(|o| only_module || o.due_at_overridden).collect(),
+        |o| o.due_at,
+        true,
+        true,
+    ))
         .map_or(quiz.due_at, |o| o.due_at);
     let unlock = chosen(pick(
         ovs.iter()
@@ -654,9 +661,17 @@ pub(super) async fn quizzes_show_inner(
     } else {
         (None, None)
     };
-    // Quizzes inside a module with module-level assignment overrides inherit dates via Rails'
-    // `AssignmentOverride` module-override resolution; fall back so the Assign To table matches.
-    if in_module && qdb::quiz_has_module_overrides(pool, course_id, quiz.id).await? {
+    // `context_module_overrides` join the dates table (`dates_hash_visible_to`);
+    // a viewer who sees every override is the only one ported
+    let module_ovs = if in_module {
+        qdb::quiz_module_overrides(pool, course_id, quiz.id).await?
+    } else {
+        Vec::new()
+    };
+    if !module_ovs.is_empty()
+        && (!(cp.user_has_been_admin || (!cp.user_has_been_student && !cp.user_is_observer))
+            || cp.has_limited_section_visibility)
+    {
         return Err(Fallback("quizzes#show module overrides"));
     }
 
@@ -718,16 +733,55 @@ pub(super) async fn quizzes_show_inner(
 
     // Resolve overridden dates for student & override list table for teacher.
     let active_sections_count = qdb::course_active_section_count(pool, course_id).await?;
+    // `differentiated_assignments_applies?` is `!visible_to_everyone`, which a
+    // module whose overrides cover the quiz turns off
+    let visible_to_everyone = if module_ovs.is_empty() {
+        !quiz.only_visible_to_overrides
+    } else {
+        let mids =
+            canvas_db::assignments_store::context_module_ids_for_content(pool, "Quizzes::Quiz", quiz.id).await?;
+        let without_ovs = mids.iter().any(|m| !module_ovs.iter().any(|o| o.context_module_id == Some(*m)));
+        q_ovs.iter().any(|o| o.set_type == "Course")
+            || (!quiz.only_visible_to_overrides && (mids.is_empty() || without_ovs))
+    };
     let base_dates = BaseDates {
         due_at: quiz.due_at,
         unlock_at: quiz.unlock_at,
         lock_at: quiz.lock_at,
-        only_visible_to_overrides: quiz.only_visible_to_overrides,
+        only_visible_to_overrides: !visible_to_everyone,
     };
+    // with module overrides, ADHOC sets count the enrollments the viewer sees
+    // (`overrides_for_assignment_and_user` for an admin: `all_assignment_overrides`,
+    // the sets first and then the ADHOC ones with a visible student)
+    let (date_ovs, date_students) = if module_ovs.is_empty() {
+        (q_ovs.clone(), ov_students.clone())
+    } else {
+        let mut all: Vec<&QuizOverrideRow> = q_ovs.iter().copied().chain(module_ovs.iter()).collect();
+        all.sort_by_key(|o| o.id);
+        let ids: Vec<i64> = all.iter().filter(|o| o.set_type == "ADHOC").map(|o| o.id).collect();
+        let studs = qdb::override_current_student_ids(pool, course_id, &ids).await?;
+        let (mut sets, adhoc): (Vec<&QuizOverrideRow>, Vec<&QuizOverrideRow>) =
+            all.into_iter().partition(|o| o.set_type != "ADHOC");
+        if sets.iter().any(|o| o.set_type == "Noop") {
+            return Err(Fallback("quizzes#show module overrides with Noop overrides"));
+        }
+        sets.extend(adhoc.into_iter().filter(|o| studs.contains_key(&o.id)));
+        (sets, studs)
+    };
+    let module_dates = (!module_ovs.is_empty()).then(|| {
+        let mut all: Vec<QuizOverrideRow> = all_ovs.iter().chain(module_ovs.iter()).cloned().collect();
+        all.sort_by_key(|o| o.id);
+        std::sync::Arc::new(super::common::ModuleDates {
+            visible: date_ovs.iter().map(|o| (*o).clone()).collect(),
+            all,
+            students: date_students.clone(),
+            visible_to_everyone,
+        })
+    });
     let visible_dates = resolve_dates_visible_to(
         &base_dates,
-        &q_ovs,
-        &ov_students,
+        &date_ovs,
+        &date_students,
         &cp,
         Some(me),
         &student_secs,
@@ -995,7 +1049,11 @@ pub(super) async fn quizzes_show_inner(
         can_unpublish,
         in_module,
         in_paced,
-        &QuizJsonOpts { module_lock: Some(module_lock.clone()), ..QuizJsonOpts::default() },
+        &QuizJsonOpts {
+            module_lock: Some(module_lock.clone()),
+            module_dates: module_dates.clone(),
+            ..QuizJsonOpts::default()
+        },
     )
     .await?;
 
@@ -1021,17 +1079,17 @@ pub(super) async fn quizzes_show_inner(
     // override they can see, not the quiz's own dates.
     if (cp.user_has_been_admin || (!cp.user_has_been_student && !cp.user_is_observer))
         && cp.read_as_admin
-        && !q_ovs.is_empty()
+        && !date_ovs.is_empty()
     {
-        if cp.has_limited_section_visibility && q_ovs.iter().any(|o| o.set_type == "ADHOC") {
+        if cp.has_limited_section_visibility && date_ovs.iter().any(|o| o.set_type == "ADHOC") {
             return Err(Fallback("quizzes#show admin adhoc overrides, limited visibility"));
         }
-        if q_ovs.iter().any(|o| o.set_type == "Noop" || o.context_module_id.is_some()) {
+        if date_ovs.iter().any(|o| o.set_type == "Noop") {
             return Err(Fallback("quizzes#show admin noop/module override dates"));
         }
-        let adhoc_ids: Vec<i64> = q_ovs.iter().filter(|o| o.set_type == "ADHOC").map(|o| o.id).collect();
+        let adhoc_ids: Vec<i64> = date_ovs.iter().filter(|o| o.set_type == "ADHOC").map(|o| o.id).collect();
         let counts = qdb::override_current_student_counts(pool, course_id, &adhoc_ids).await?;
-        let ovs: Vec<&QuizOverrideRow> = q_ovs
+        let ovs: Vec<&QuizOverrideRow> = date_ovs
             .iter()
             .copied()
             .filter(|o| o.set_type != "ADHOC" || counts.get(&o.id).is_some_and(|n| *n > 0))
@@ -1717,14 +1775,14 @@ fn render_show_content(a: ShowContentArgs<'_>) -> String {
                          <input type=\"hidden\" name=\"quiz[locked]\" id=\"quiz_locked\" value=\"false\" autocomplete=\"off\" />\
                          <div id=\"unlock_for_how_long_dialog\" title=\"How long would you like to unlock the quiz for?\" style=\"display:none;\">\
                          <label class=\"pull-left\" for=\"no_time_limit\">\
-                         <input checked=\"checked\" type=\"radio\" value=\"false\" name=\"quiz[do_lock_at]\" id=\"quiz_do_lock_at_false\" />\
+                         <input type=\"radio\" value=\"false\" checked=\"checked\" name=\"quiz[do_lock_at]\" id=\"quiz_do_lock_at_false\" />\
                          <label for=\"quiz_do_lock_at_false\">No time limit</label>\
                          </label>\
                          <label id=\"how_long_to_unlock_wrapper\" style=\"float: left; margin-left: 30px;\" for=\"until\">\
                          <input type=\"radio\" value=\"true\" name=\"quiz[do_lock_at]\" id=\"quiz_do_lock_at_true\" />\
                          <label for=\"quiz_do_lock_at_true\">Until</label>\
-                         <label class=\"screenreader-only\" id=\"quiz_lock_at_label\">Available Until Date Format Like: Sep 26, 2014 10:30am</label>\
-                         <input class=\"datetime_field\" style=\"width: 150px;\" value=\"{}\" aria-labelledby=\"quiz_lock_at_label\" data-tooltip=\"\" title=\"Sep 26, 2014 10:30am\" type=\"text\" name=\"quiz[lock_at]\" id=\"quiz_lock_at\" />\
+                         <label class=\"screenreader-only\" id=\"quiz_lock_at_label\">Available Until Date Format Like YYYY-MM-DD hh:mm</label>\
+                         <input class=\"datetime_field\" style=\"width: 150px;\" value=\"{}\" aria-labelledby=\"quiz_lock_at_label\" data-tooltip=\"\" title=\"YYYY-MM-DD hh:mm\" type=\"text\" name=\"quiz[lock_at]\" id=\"quiz_lock_at\" />\
                          </label></div></form>\n\
                          <li role=\"presentation\">\n\
                          <a href=\"#\" id=\"let_students_take_this_quiz_button\" tabindex=\"-1\" role=\"menuitem\">\n\
