@@ -2240,3 +2240,18 @@ pub async fn any_media_tracks_for_media_ids(
     .await?;
     Ok(row.is_some())
 }
+
+/// `course.active_course_sections` as `set_course_timetable` reads them:
+/// `(id, sis_source_id, start_at, end_at)`.
+pub async fn timetable_sections(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<Vec<(i64, Option<String>, Option<NaiveDateTime>, Option<NaiveDateTime>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, sis_source_id, start_at, end_at FROM public.course_sections
+         WHERE course_id = $1 AND workflow_state <> 'deleted' ORDER BY id",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}

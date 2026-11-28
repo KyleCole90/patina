@@ -16,7 +16,7 @@ use canvas_policy::facts::Settings;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
 use canvas_serializers::group::{GroupNeed, GroupRows};
 use canvas_serializers::{Need, Rows, Unported, View};
-use chrono::{Duration, NaiveDate, NaiveDateTime, Timelike};
+use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, Timelike};
 use serde_json::{Map, Value, json};
 
 use super::assignments_cal;
@@ -171,11 +171,13 @@ pub async fn get_course_timetable(
     .await
 }
 
-pub async fn set_course_timetable(State(app): State<AppState>, req: Request) -> Response {
-    api::serve_json(app, req, |_| async {
-        Err(Fallback("TimetableEventBuilder delayed job"))
-    })
-    .await
+pub async fn set_course_timetable(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| set_course_timetable_action(call, course_id, lang)).await
 }
 
 pub async fn set_course_timetable_events(
@@ -1870,7 +1872,7 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
                     important_dates,
                     rrule: Some(rr_str.as_str()),
                     series_uuid: Some(&series_uuid),
-                    series_head: Some(i == 0),
+                    series_head: (i == 0).then_some(true),
                     blackout_date,
                     now,
                 },
@@ -2130,7 +2132,6 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
         return Ok(unauthorized(&call));
     }
 
-
     let orig_ctx = ContextRef::from_type_id(&event.context_type, event.context_id);
     let mut moved_ctx: Option<(ContextRef, Option<i64>)> = None;
 
@@ -2166,6 +2167,13 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
                     };
                     Some(a.root_account_id)
                 }
+                // the event's own section, resent unchanged: no move
+                ContextRef::CourseSection(sid) if orig_ctx == Some(new_ctx) => {
+                    let Some(sec) = cdb::sections_by_ids(pool, &[sid]).await?.pop() else {
+                        return Ok(call.error(ApiError::NotFound));
+                    };
+                    Some(sec.root_account_id)
+                }
                 _ => return Err(Fallback("move event to section/AG")),
             };
             let moving = orig_ctx != Some(new_ctx);
@@ -2196,7 +2204,8 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
                 ContextRef::Account(id) => move_scope.accounts.push(AccountId(id)),
                 ContextRef::User(id) => move_scope.users.push(UserId(id)),
                 ContextRef::Group(id) => move_scope.groups.push(id),
-                _ => {}
+                ContextRef::CourseSection(id) => move_scope.course_sections.push(id),
+                ContextRef::AppointmentGroup(_) => {}
             }
             let mut mperm = CalPerm::load(&call, &move_scope).await?;
             let can_create_dest = mperm
@@ -2222,7 +2231,49 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
     }
 
     if event.context_type == "AppointmentGroup" {
-        return Err(Fallback("appointment_group event update"));
+        // EditApptCalendarEventDialog sends only a description and a limit;
+        // other changes run the group's validations and resets
+        const UNPORTED: &[&str] = &[
+            "title", "location_name", "location_address", "comments", "important_dates", "blackout_date",
+            "all_day", "rrule", "child_event_data", "remove_child_events", "web_conference", "start_at", "end_at",
+        ];
+        if UNPORTED.iter().any(|k| call.params.has(&format!("calendar_event[{k}]"))) {
+            return Err(Fallback("appointment_group event update"));
+        }
+        let ag = data.ags.get(&event.context_id).ok_or(Fallback("missing appointment group"))?;
+        if let Some(v) = call.params.value("calendar_event[participants_per_appointment]") {
+            let limit = match v {
+                Param::Null => None,
+                _ => match v.text().map(str::trim) {
+                    None | Some("") => None,
+                    Some(t) => Some(t.parse::<i32>().map_err(|_| Fallback("participants_per_appointment value"))?),
+                },
+            };
+            // participants_per_appointment=: the group's own limit clears an
+            // override, compared before casting, so a form string never matches
+            let raw_matches = match v {
+                Param::Null => ag.participants_per_appointment.is_none(),
+                Param::Num(_) => limit == ag.participants_per_appointment,
+                _ => false,
+            };
+            if raw_matches && event.override_participants_per_appointment == Some(true) {
+                event.override_participants_per_appointment = Some(false);
+                event.participants_per_appointment = None;
+            } else {
+                event.participants_per_appointment = limit;
+                event.override_participants_per_appointment = Some(true);
+            }
+        }
+        // populate_appointment_group_defaults
+        let codes: Vec<&str> = data
+            .ag_contexts
+            .get(&ag.id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(|c| c.context_code.as_deref())
+            .collect();
+        event.effective_context_code = Some(codes.join(","));
     }
 
     let remove_child_events = call.params.boolean("calendar_event[remove_child_events]");
@@ -3016,6 +3067,10 @@ async fn destroy_action(call: Call, raw_id: String, lang: Option<String>) -> Out
     ensure_single_shard(&call).await?;
     let pool = call.ctx.app.db.default_pool();
 
+    // `get_event` without `search_assignments`: an `assignment_` id isn't found
+    if raw_id.starts_with("assignment_") {
+        return Ok(call.error(ApiError::NotFound));
+    }
     let id = parse_id(&raw_id)?;
     let Some(event) = cdb::calendar_event_by_id(pool, id).await? else {
         return Ok(call.error(ApiError::NotFound));
@@ -3410,9 +3465,12 @@ async fn reserve_action(
         )));
     }
 
-    if ag_participant_type(ag_subs) != "User" {
-        return Err(Fallback("group appointment reservation"));
-    }
+    let group_type = ag_participant_type(ag_subs) == "Group";
+    let category_ids: Vec<i64> = ag_subs
+        .iter()
+        .filter(|s| s.sub_context_type.as_deref() == Some("GroupCategory"))
+        .filter_map(|s| s.sub_context_id)
+        .collect();
 
     let param_pid = match raw_participant_id
         .as_deref()
@@ -3422,34 +3480,51 @@ async fn reserve_action(
         None => None,
     };
 
-    let target_uid: Option<i64> = if let (Some(pid), true) = (param_pid, ag_r.is_some_and(|r| r.manage)) {
-        // Admin reserving on behalf of a student
-        let course_ids: Vec<i64> = ag_ctxs
-            .iter()
-            .filter(|c| c.context_type.as_deref() == Some("Course"))
-            .filter_map(|c| c.context_id)
+    let manages = ag_r.is_some_and(|r| r.manage);
+    let target: Option<ContextRef> = if let (Some(pid), true) = (param_pid, manages) {
+        // Admin reserving on behalf of a possible participant
+        if group_type {
+            let groups = cdb::groups_in_categories(pool, &category_ids).await?;
+            groups.iter().any(|g| g.id == pid).then_some(ContextRef::Group(pid))
+        } else {
+            let course_ids: Vec<i64> = ag_ctxs
+                .iter()
+                .filter(|c| c.context_type.as_deref() == Some("Course"))
+                .filter_map(|c| c.context_id)
+                .collect();
+            let sec_ids: Vec<i64> = ag_subs
+                .iter()
+                .filter(|s| s.sub_context_type.as_deref() == Some("CourseSection"))
+                .filter_map(|s| s.sub_context_id)
+                .collect();
+            let students = cdb::participating_student_ids(
+                pool,
+                &course_ids,
+                (!sec_ids.is_empty()).then_some(sec_ids.as_slice()),
+            )
+            .await?;
+            students.contains(&pid).then_some(ContextRef::User(pid))
+        }
+    } else if group_type {
+        // `participant_for`: the user's current group in the category
+        let [cat] = category_ids[..] else {
+            return Err(Fallback("appointment group category count"));
+        };
+        let mine: Vec<i64> = cdb::user_current_groups(pool, viewer_id, None, None)
+            .await?
+            .into_iter()
+            .filter(|g| g.group_category_id == Some(cat))
+            .map(|g| g.id)
             .collect();
-        let sec_ids: Vec<i64> = ag_subs
-            .iter()
-            .filter(|s| s.sub_context_type.as_deref() == Some("CourseSection"))
-            .filter_map(|s| s.sub_context_id)
-            .collect();
-        let students = cdb::participating_student_ids(
-            pool,
-            &course_ids,
-            (!sec_ids.is_empty()).then_some(sec_ids.as_slice()),
-        )
-        .await?;
-        students.contains(&pid).then_some(pid)
+        if mine.len() > 1 {
+            return Err(Fallback("user in several groups of the category"));
+        }
+        mine.first()
+            .filter(|gid| param_pid.is_none_or(|pid| pid == **gid))
+            .map(|gid| ContextRef::Group(*gid))
     } else {
         match data.ag_participant.get(&ag.id) {
-            Some(ContextRef::User(uid)) => {
-                if param_pid.is_some_and(|pid| pid != *uid) {
-                    None
-                } else {
-                    Some(*uid)
-                }
-            }
+            Some(ContextRef::User(uid)) if param_pid.is_none_or(|pid| pid == *uid) => Some(ContextRef::User(*uid)),
             _ => None,
         }
     };
@@ -3484,13 +3559,15 @@ async fn reserve_action(
         )))
     };
 
-    let Some(participant_uid) = target_uid else {
+    let Some(participant) = target else {
         let res = perm.ask(|p| render_res_err("invalid participant", &[], &data, p)).await??;
         return Ok(res);
     };
-
-    let p_codes = user_appointment_context_codes(pool, participant_uid, ag.allow_observer_signup).await?;
-    let p_code_str = format!("user_{participant_uid}");
+    let (p_type, participant_id, p_code_str) = match participant {
+        ContextRef::Group(gid) => ("Group", gid, format!("group_{gid}")),
+        ContextRef::User(uid) => ("User", uid, format!("user_{uid}")),
+        _ => return Err(Fallback("appointment participant type")),
+    };
     let existing_res: Vec<CalendarEventRow> = data
         .ag_all_reservations
         .get(&ag.id)
@@ -3501,7 +3578,14 @@ async fn reserve_action(
         .cloned()
         .collect();
 
-    if !ag_eligible_user(ag, ag_ctxs, ag_subs, &p_codes) {
+    let eligible = if p_type == "Group" {
+        let group = cdb::groups_by_ids(pool, &[participant_id]).await?.pop();
+        group.is_some_and(|g| ag_eligible_group(ag_ctxs, ag_subs, &g))
+    } else {
+        let p_codes = user_appointment_context_codes(pool, participant_id, ag.allow_observer_signup).await?;
+        ag_eligible_user(ag, ag_ctxs, ag_subs, &p_codes)
+    };
+    if !eligible {
         let res = perm
             .ask(|p| render_res_err("ineligible participant", &existing_res, &data, p))
             .await??;
@@ -3565,7 +3649,7 @@ async fn reserve_action(
     }
     if slot_children
         .iter()
-        .any(|c| c.context_type == "User" && c.context_id == participant_uid)
+        .any(|c| c.context_type == p_type && c.context_id == participant_id)
     {
         let res = perm
             .ask(|p| render_res_err("participant has already reserved this appointment", &active_res, &data, p))
@@ -3588,8 +3672,8 @@ async fn reserve_action(
             location_address: event.location_address.as_deref(),
             start_at: event.start_at,
             end_at: event.end_at,
-            context_id: participant_uid,
-            context_type: "User",
+            context_id: participant_id,
+            context_type: p_type,
             workflow_state: "locked",
             user_id: Some(viewer_id),
             all_day: event.all_day,
@@ -3597,7 +3681,8 @@ async fn reserve_action(
             context_code: &p_code_str,
             time_zone_edited: event.time_zone_edited.as_deref(),
             parent_calendar_event_id: Some(event.id),
-            effective_context_code: (!ecc.is_empty()).then_some(ecc.as_str()),
+            // populate_with_parent_event: only user appointments get the group's contexts
+            effective_context_code: (p_type == "User" && !ecc.is_empty()).then_some(ecc.as_str()),
             participants_per_appointment: None,
             override_participants_per_appointment: None,
             comments,
@@ -3999,6 +4084,24 @@ fn yaml_to_json(v: &YVal) -> Result<Value, Fallback> {
             "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
             t.year, t.month, t.day, t.hour, t.min, t.sec
         )),
+        // `TimeWithZone#as_json` in UTC: the `utc` time with a `Z`
+        YVal::Object { class, ivars } if class == "ActiveSupport::TimeWithZone" => {
+            let get = |k: &str| ivars.iter().find(|(n, _)| matches!(n, YVal::Str(s) if s == k)).map(|(_, v)| v);
+            let zone = match get("zone") {
+                Some(YVal::Object { ivars: z, .. }) => z
+                    .iter()
+                    .find(|(n, _)| matches!(n, YVal::Str(s) if s == "name"))
+                    .and_then(|(_, v)| match v {
+                        YVal::Str(s) => Some(s.clone()),
+                        _ => None,
+                    }),
+                _ => None,
+            };
+            match (get("utc"), zone.as_deref()) {
+                (Some(utc @ YVal::Time(_)), Some("Etc/UTC" | "UTC")) => yaml_to_json(utc)?,
+                _ => return Err(Fallback("unsupported yaml value in timetable_data")),
+            }
+        }
         _ => return Err(Fallback("unsupported yaml value in timetable_data")),
     })
 }
@@ -4213,4 +4316,352 @@ async fn sync_event_associations(
     )
     .await?;
     a.apply(&crate::user_content::Req::from(call), id).await
+}
+
+/// `Time.zone.parse(time)` for the times a timetable takes ("2:00 pm", "14:30"):
+/// `Some(Some((h, m)))` parsed, `Some(None)` what Ruby can't parse either,
+/// `None` an input this port can't judge.
+fn parse_timetable_time(raw: &str) -> Option<Option<(u32, u32)>> {
+    let t = raw.trim().to_ascii_lowercase();
+    let (body, pm) = if let Some(b) = t.strip_suffix("pm").or_else(|| t.strip_suffix("p.m.")) {
+        (b.trim_end(), Some(true))
+    } else if let Some(b) = t.strip_suffix("am").or_else(|| t.strip_suffix("a.m.")) {
+        (b.trim_end(), Some(false))
+    } else {
+        (t.as_str(), None)
+    };
+    let mut parts = body.split(':');
+    let h = parts.next().and_then(|p| (!p.is_empty() && p.len() <= 2 && p.bytes().all(|b| b.is_ascii_digit())).then(|| p.parse::<u32>().ok()).flatten());
+    let m = match parts.next() {
+        None => Some(0),
+        Some(p) if p.len() == 2 && p.bytes().all(|b| b.is_ascii_digit()) => p.parse::<u32>().ok(),
+        Some(_) => None,
+    };
+    if let (Some(h), Some(m), None) = (h, m, parts.next()) {
+        if m < 60 {
+            match pm {
+                Some(is_pm) if (1..=12).contains(&h) => return Some(Some(((h % 12) + if is_pm { 12 } else { 0 }, m))),
+                None if h < 24 && body.contains(':') => return Some(Some((h, m))),
+                _ => {}
+            }
+        }
+    }
+    // `Date._parse` finds nothing in text with no digits and no month or day names
+    const WORDS: [&str; 19] = [
+        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+        "sun", "mon", "tue", "wed", "thu", "fri", "sat",
+    ];
+    if !t.bytes().any(|b| b.is_ascii_digit()) && !WORDS.iter().any(|w| t.contains(w)) {
+        return Some(None);
+    }
+    None
+}
+
+/// `CalendarEventsApiController#set_course_timetable` with `Courses::TimetableEventBuilder`.
+async fn set_course_timetable_action(call: Call, raw_course_id: String, lang: Option<String>) -> Outcome {
+    use canvas_jobs::ruby::{
+        PerformableMethod, RubyJob, RubyOptions, RubyValue, enqueue as enqueue_ruby, naive_utc_to_yaml_time,
+        shard_id_from_default,
+    };
+
+    english(&call, lang.as_deref()).await?;
+    let user_id = match require_user(&call)? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
+    ensure_single_shard(&call).await?;
+    let course_id = parse_id(&raw_course_id)?;
+    let pool = call.ctx.app.db.default_pool();
+    let Some(course) = cdb::courses_by_ids(pool, &[course_id]).await?.pop() else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    if course.workflow_state == "deleted" {
+        return Ok(call.error(ApiError::NotFound));
+    }
+    let scope = GroupScope {
+        users: vec![UserId(user_id)],
+        courses: vec![CourseId(course_id)],
+        ..GroupScope::default()
+    };
+    let mut perm = CalPerm::load(&call, &scope).await?;
+    let allowed = perm
+        .ask(|p| p.grants(&p.facts.courses[&CourseId(course_id)], Some(UserId(user_id)), "manage_calendar"))
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+
+    // `Time.zone` (the request's) holds the stored defaults; the course's zone builds events
+    let viewer = cdb::users_by_ids(pool, &[user_id]).await?.pop();
+    let root_layout = canvas_db::accounts::layout(pool, call.ctx.domain_root_account.id).await?;
+    let root_tz = root_layout.as_ref().and_then(|r| r.default_time_zone.as_deref());
+    let req_tz = CalTz::for_request(viewer.as_ref().and_then(|u| u.time_zone.as_deref()), root_tz)?;
+    if !req_tz.is_utc() {
+        return Err(Fallback("set_course_timetable non-UTC request time zone"));
+    }
+    let course_tz = CalTz::resolve(course.time_zone.as_deref().or(root_tz))?;
+
+    let Some(crate::api::Param::Hash(timetables)) = call.params.value("timetables") else {
+        return Err(Fallback("set_course_timetable timetables param"));
+    };
+    let sections = cdb::timetable_sections(pool, course_id).await?;
+    let term = cdb::terms_by_ids(pool, &[course.enrollment_term_id]).await?.pop();
+
+    const WEEKDAYS: [(&str, &str); 14] = [
+        ("sunday", "Sun"), ("monday", "Mon"), ("tuesday", "Tue"), ("wednesday", "Wed"), ("thursday", "Thu"),
+        ("friday", "Fri"), ("saturday", "Sat"), ("su", "Sun"), ("m", "Mon"), ("t", "Tue"), ("w", "Wed"),
+        ("th", "Thu"), ("f", "Fri"), ("s", "Sat"),
+    ];
+    const WDAY: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const ALLOWED: [&str; 6] = ["weekdays", "course_start_at", "course_end_at", "start_time", "end_time", "location_name"];
+
+    struct Timetable {
+        fields: Vec<(String, String)>,
+        weekdays: Vec<usize>,
+        start: (u32, u32),
+        end: (u32, u32),
+        location: Option<String>,
+        course_start_at: NaiveDateTime,
+        course_end_at: NaiveDateTime,
+    }
+    struct Builder {
+        key: String,
+        section: Option<i64>,
+        timetables: Vec<Timetable>,
+    }
+
+    // `process_and_validate_timetables` per section, answering 400 on the first errors
+    let mut builders: Vec<Builder> = Vec::new();
+    for (key, val) in timetables {
+        let crate::api::Param::List(items) = val else {
+            return Err(Fallback("set_course_timetable non-array timetables"));
+        };
+        let section = if key == "all" {
+            None
+        } else {
+            let found = if let Some(sis) = key.strip_prefix("sis_section_id:") {
+                sections.iter().find(|s| s.1.as_deref() == Some(sis))
+            } else {
+                let id = parse_id(key)?;
+                sections.iter().find(|s| s.0 == id)
+            };
+            match found {
+                Some(s) => Some(s.clone()),
+                None => return Ok(call.error(ApiError::NotFound)),
+            }
+        };
+        let mut errors: Vec<&'static str> = Vec::new();
+        let mut parsed: Vec<(Vec<(String, String)>, Option<(u32, u32)>, Option<(u32, u32)>, Option<String>)> = Vec::new();
+        for item in items {
+            let crate::api::Param::Hash(h) = item else {
+                return Err(Fallback("set_course_timetable non-hash timetable"));
+            };
+            let mut fields = Vec::new();
+            for (k, v) in h {
+                if !ALLOWED.contains(&k.as_str()) {
+                    continue;
+                }
+                if k == "course_start_at" || k == "course_end_at" {
+                    return Err(Fallback("set_course_timetable explicit course dates"));
+                }
+                let text = v.text().ok_or(Fallback("set_course_timetable non-string value"))?;
+                fields.push((k.clone(), text.to_string()));
+            }
+            let get = |k: &str| fields.iter().find(|(f, _)| f == k).map(|(_, v)| v.clone());
+            let st = match get("start_time") {
+                None => None,
+                Some(s) => parse_timetable_time(&s).ok_or(Fallback("set_course_timetable time parse"))?,
+            };
+            let et = match get("end_time") {
+                None => None,
+                Some(s) => parse_timetable_time(&s).ok_or(Fallback("set_course_timetable time parse"))?,
+            };
+            let loc = get("location_name");
+            parsed.push((fields, st, et, loc));
+        }
+        if !parsed.iter().all(|p| p.1.is_some()) {
+            errors.push("invalid start time(s)");
+        }
+        if !parsed.iter().all(|p| p.2.is_some()) {
+            errors.push("invalid end time(s)");
+        }
+        let default_start = section.as_ref().and_then(|s| s.2).or(course.start_at).or(term.as_ref().and_then(|t| t.start_at));
+        let default_end = section.as_ref().and_then(|s| s.3).or(course.conclude_at).or(term.as_ref().and_then(|t| t.end_at));
+        let mut out = Vec::new();
+        for (mut fields, st, et, loc) in parsed {
+            let raw_wd = fields
+                .iter()
+                .find(|(f, _)| f == "weekdays")
+                .map(|(_, v)| v.clone())
+                .ok_or(Fallback("set_course_timetable missing weekdays"))?;
+            let names: Vec<String> = raw_wd
+                .split(',')
+                .map(|w| {
+                    let w = w.trim().to_lowercase();
+                    WEEKDAYS.iter().find(|(k, _)| *k == w).map(|(_, v)| v.to_string()).unwrap_or_else(|| {
+                        let mut c = w.chars();
+                        c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+                    })
+                })
+                .collect();
+            let idxs: Option<Vec<usize>> = names.iter().map(|n| WDAY.iter().position(|d| d == n)).collect();
+            let wd_value = match &idxs {
+                Some(_) => names.join(","),
+                None => {
+                    errors.push("weekdays are not valid");
+                    String::new()
+                }
+            };
+            if let Some(slot) = fields.iter_mut().find(|(f, _)| f == "weekdays") {
+                slot.1 = wd_value;
+            }
+            // anything missing here has already added an error, so the request answers 400
+            if let (Some(s), Some(e), Some(w), Some(cs), Some(ce)) = (st, et, idxs, default_start, default_end) {
+                out.push(Timetable { fields, weekdays: w, start: s, end: e, location: loc, course_start_at: cs, course_end_at: ce });
+            }
+        }
+        if default_start.is_none() {
+            errors.push("no start date found");
+        }
+        if default_end.is_none() {
+            errors.push("no end date found");
+        }
+        if !errors.is_empty() {
+            return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!({ "errors": errors }))));
+        }
+        builders.push(Builder { key: key.clone(), section: section.map(|s| s.0), timetables: out });
+    }
+
+    // `@context.timetable_data = timetable_data; @context.save!`
+    let twz = |t: NaiveDateTime| {
+        let yt = naive_utc_to_yaml_time(t);
+        YVal::Object {
+            class: "ActiveSupport::TimeWithZone".into(),
+            ivars: vec![
+                (YVal::Str("utc".into()), YVal::Time(yt.clone())),
+                (
+                    YVal::Str("zone".into()),
+                    YVal::Object {
+                        class: "ActiveSupport::TimeZone".into(),
+                        ivars: vec![(YVal::Str("name".into()), YVal::Str("Etc/UTC".into()))],
+                    },
+                ),
+                (YVal::Str("time".into()), YVal::Time(yt)),
+            ],
+        }
+    };
+    let data: Vec<(YVal, YVal)> = builders
+        .iter()
+        .map(|b| {
+            let list = b
+                .timetables
+                .iter()
+                .map(|t| {
+                    let mut h: Vec<(YVal, YVal)> =
+                        t.fields.iter().map(|(k, v)| (YVal::Str(k.clone()), YVal::Str(v.clone()))).collect();
+                    h.push((YVal::Str("course_start_at".into()), twz(t.course_start_at)));
+                    h.push((YVal::Str("course_end_at".into()), twz(t.course_end_at)));
+                    YVal::HashWithIndifferentAccess(h)
+                })
+                .collect();
+            (YVal::Str(b.key.clone()), YVal::Array(list))
+        })
+        .collect();
+    let mut settings = match course.settings.as_deref().filter(|s| !s.trim().is_empty()) {
+        Some(raw) => match ryaml::decode(raw).map_err(|_| Fallback("course settings yaml"))? {
+            YVal::Hash(h) => h,
+            _ => return Err(Fallback("course settings yaml")),
+        },
+        None => vec![],
+    };
+    let key = YVal::Symbol("timetable_data".into());
+    let value = YVal::HashWithIndifferentAccess(data);
+    match settings.iter_mut().find(|(k, _)| *k == key) {
+        Some(slot) => slot.1 = value,
+        None => settings.push((key, value)),
+    }
+    let now = call.ctx.clock.now_naive();
+
+    // `generate_event_hashes` + `process_and_validate_event_hashes`, before any write
+    let mut jobs: Vec<(Option<i64>, Vec<RubyValue>)> = Vec::new();
+    for b in &builders {
+        let ctx_asset = match b.section {
+            Some(sid) => format!("course_section_{sid}"),
+            None => format!("course_{course_id}"),
+        };
+        let mut events: Vec<RubyValue> = Vec::new();
+        let mut codes: HashSet<String> = HashSet::new();
+        for t in &b.timetables {
+            for &wday in &t.weekdays {
+                // `course_start_at.to_date` in `Time.zone` (UTC here)
+                let mut date = t.course_start_at.date();
+                let cur = date.weekday().num_days_from_sunday() as i64;
+                let mut offset = wday as i64 - cur;
+                if offset < 0 {
+                    offset += 7;
+                }
+                date += Duration::days(offset);
+                while date.and_hms_opt(0, 0, 0).expect("midnight") < t.course_end_at {
+                    let start = course_tz.local_to_utc(date.and_hms_opt(t.start.0, t.start.1, 0).expect("time"));
+                    let end = course_tz.local_to_utc(date.and_hms_opt(t.end.0, t.end.1, 0).expect("time"));
+                    if start > t.course_start_at && end < t.course_end_at {
+                        let code = format!("{ctx_asset}_{}-{}", start.and_utc().timestamp(), end.and_utc().timestamp());
+                        if !codes.insert(code.clone()) {
+                            return Err(Fallback("set_course_timetable duplicate event codes"));
+                        }
+                        let mut h = vec![
+                            (RubyValue::Symbol("start_at".into()), RubyValue::Time(naive_utc_to_yaml_time(start))),
+                            (RubyValue::Symbol("end_at".into()), RubyValue::Time(naive_utc_to_yaml_time(end))),
+                        ];
+                        if let Some(loc) = &t.location {
+                            h.push((RubyValue::Symbol("location_name".into()), RubyValue::Str(loc.clone())));
+                        }
+                        h.push((RubyValue::Symbol("code".into()), RubyValue::Str(code)));
+                        events.push(RubyValue::Hash(h));
+                    }
+                    date += Duration::days(7);
+                }
+            }
+        }
+        jobs.push((b.section, events));
+    }
+
+    cdb::update_course_settings(pool, course_id, &ryaml::encode(&YVal::Hash(settings)), now).await?;
+    let default_shard = canvas_db::default_shard_id(pool).await?;
+    let opts = RubyOptions {
+        shard_id: shard_id_from_default(default_shard),
+        ..RubyOptions::default()
+    };
+    let mut conn = pool.acquire().await.map_err(|_| Fallback("db connection"))?;
+    for (section_id, events) in jobs {
+        let course_ref = RubyValue::ActiveRecord { class: "Course".into(), id: course_id };
+        let section_ref = match section_id {
+            Some(sid) => RubyValue::ActiveRecord { class: "CourseSection".into(), id: sid },
+            None => RubyValue::Nil,
+        };
+        let event_ctx_ref = match section_id {
+            Some(sid) => RubyValue::ActiveRecord { class: "CourseSection".into(), id: sid },
+            None => course_ref.clone(),
+        };
+        let job = RubyJob::PerformableMethod(
+            PerformableMethod::on_object(
+                "Courses::TimetableEventBuilder",
+                vec![
+                    (RubyValue::Str("course".into()), course_ref),
+                    (RubyValue::Str("course_section".into()), section_ref),
+                    (RubyValue::Str("event_context".into()), event_ctx_ref),
+                ],
+                "create_or_update_events",
+            )
+            .arg(RubyValue::Array(events)),
+        );
+        enqueue_ruby(&mut conn, &job, &opts, now).await.map_err(|_| Fallback("enqueue timetable_events job"))?;
+    }
+    drop(conn);
+
+    // delete timetable events for sections missing here
+    let updated: HashSet<i64> = builders.iter().filter_map(|b| b.section).collect();
+    let ignored: Vec<i64> = sections.iter().map(|s| s.0).filter(|id| !updated.contains(id)).collect();
+    cdb::soft_delete_section_timetable_events(pool, &ignored, now).await?;
+    Ok(call.json(json!({ "status": "ok" })))
 }

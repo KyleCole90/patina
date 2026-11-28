@@ -262,7 +262,7 @@ pub(crate) fn validate_and_expand_rrule(
     for k in opts.keys() {
         if !matches!(
             k.as_str(),
-            "FREQ" | "INTERVAL" | "COUNT" | "UNTIL" | "BYDAY" | "BYMONTHDAY" | "BYMONTH" | "WKST"
+            "FREQ" | "INTERVAL" | "COUNT" | "UNTIL" | "BYDAY" | "BYMONTHDAY" | "BYMONTH" | "WKST" | "BYSETPOS"
         ) {
             return Err(RruleError::Unported("complex rrule parameter"));
         }
@@ -349,6 +349,35 @@ pub(crate) fn validate_and_expand_rrule(
         None => None,
     };
 
+    // BYSETPOS picks from each month's (MONTHLY) or year's (YEARLY) candidates
+    let bysetpos: Option<Vec<i32>> = match opts.get("BYSETPOS") {
+        None => None,
+        Some(_) if !matches!(freq, Freq::Monthly | Freq::Yearly) => {
+            return Err(RruleError::Unported("complex rrule parameter"));
+        }
+        Some(raw) => {
+            let v: Option<Vec<i32>> = raw
+                .split(',')
+                .map(|t| t.trim().parse::<i32>().ok().filter(|n| *n != 0 && (-366..=366).contains(n)))
+                .collect();
+            Some(v.ok_or(RruleError::Unported("complex rrule parameter"))?)
+        }
+    };
+    let set_pos = |dates: Vec<NaiveDate>| -> Vec<NaiveDate> {
+        let Some(ps) = &bysetpos else { return dates };
+        let n = dates.len() as i32;
+        let mut picked: Vec<NaiveDate> = ps
+            .iter()
+            .filter_map(|&p| {
+                let i = if p > 0 { p - 1 } else { n + p };
+                (0..n).contains(&i).then(|| dates[i as usize])
+            })
+            .collect();
+        picked.sort_unstable();
+        picked.dedup();
+        picked
+    };
+
     let local_start = tz.utc_to_local(dtstart_utc);
     let start_date = local_start.date();
     let wall_time: NaiveTime = local_start.time();
@@ -432,7 +461,7 @@ pub(crate) fn validate_and_expand_rrule(
             let mut month = start_date.month();
             'outer_m: for _ in 0..10_000 {
                 if bymonth.as_ref().is_none_or(|ms| ms.contains(&month)) {
-                    let dates = matching_dates_in_month(year, month, start_date.day(), &byday, &bymonthday);
+                    let dates = set_pos(matching_dates_in_month(year, month, start_date.day(), &byday, &bymonthday));
                     for d in dates {
                         if !push_date(d, &mut out) {
                             break 'outer_m;
@@ -455,12 +484,13 @@ pub(crate) fn validate_and_expand_rrule(
             let mut year = start_date.year();
             let months: Vec<u32> = bymonth.unwrap_or_else(|| vec![start_date.month()]);
             'outer_y: for _ in 0..2_000 {
+                let mut dates = Vec::new();
                 for &month in &months {
-                    let dates = matching_dates_in_month(year, month, start_date.day(), &byday, &bymonthday);
-                    for d in dates {
-                        if !push_date(d, &mut out) {
-                            break 'outer_y;
-                        }
+                    dates.extend(matching_dates_in_month(year, month, start_date.day(), &byday, &bymonthday));
+                }
+                for d in set_pos(dates) {
+                    if !push_date(d, &mut out) {
+                        break 'outer_y;
                     }
                 }
                 year += interval;
