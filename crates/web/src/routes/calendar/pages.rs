@@ -127,11 +127,24 @@ async fn calendars_show_page(req: Req) -> Result<Response, Fallback> {
         keyed_courses.push((fav, k, c));
     }
     keyed_courses.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    let courses: Vec<CourseCalRow> = keyed_courses.into_iter().map(|(_, _, c)| c).collect();
+    let mut courses: Vec<CourseCalRow> = keyed_courses.into_iter().map(|(_, _, c)| c).collect();
 
-    // Pertinent groups (Shell::load already guards group_memberships, so empty here)
-    let groups = cdb::user_current_groups(pool, me, None, None).await?;
+    // Pertinent groups: `current_groups` through `filter_visible_groups_for_user`
+    let mut groups = cdb::user_current_groups(pool, me, None, None).await?;
     if !groups.is_empty() {
+        let currentish = cdb::user_currentish_enrollments(pool, me).await?;
+        groups.retain(|g| {
+            g.context_type != "Course"
+                || currentish.iter().any(|e| {
+                    e.course_id == g.context_id
+                        && !matches!(e.workflow_state.as_str(), "inactive" | "completed")
+                        && (e.course_workflow_state == "available"
+                            || matches!(e.kind.as_str(), "TeacherEnrollment" | "TaEnrollment" | "DesignerEnrollment"))
+                })
+        });
+    }
+    if groups.len() > 1 {
+        // `current_groups` has no ORDER BY, so the contexts' order isn't fixed
         return Err(Fallback("calendars#show groups"));
     }
 
@@ -158,12 +171,29 @@ async fn calendars_show_page(req: Req) -> Result<Response, Fallback> {
     for c in &courses {
         loaded_assets.insert(format!("course_{}", c.id));
     }
+    for g in &groups {
+        loaded_assets.insert(format!("group_{}", g.id));
+    }
     for a in &enabled_accts {
         loaded_assets.insert(format!("account_{}", a.id));
     }
+    // `get_all_pertinent_contexts(include_contexts:)`: other contexts the user can read
+    // come last; only courses are ported
+    let pertinent_courses = courses.len();
     if let Some(ref inc) = include_contexts_list {
-        if inc.iter().any(|code| !loaded_assets.contains(code)) {
-            return Err(Fallback("calendars#show extra include_contexts"));
+        let mut extra_ids: Vec<i64> = Vec::new();
+        for code in inc.iter().filter(|code| !loaded_assets.contains(*code)) {
+            match code.strip_prefix("course_").map(str::parse::<i64>) {
+                Some(Ok(id)) if !extra_ids.contains(&id) => extra_ids.push(id),
+                Some(Ok(_)) => {}
+                _ => return Err(Fallback("calendars#show extra include_contexts")),
+            }
+        }
+        let rows = cdb::courses_by_ids(pool, &extra_ids).await?;
+        for id in extra_ids {
+            if let Some(row) = rows.iter().find(|r| r.id == id) {
+                courses.push(row.clone());
+            }
         }
     }
 
@@ -294,6 +324,7 @@ async fn calendars_show_page(req: Req) -> Result<Response, Fallback> {
         accounts: acct_ids,
         courses: course_ids.iter().copied().map(CourseId).collect(),
         course_sections: all_sec_ids,
+        groups: groups.iter().map(|g| g.id).collect(),
         ..GroupScope::default()
     };
     let facts = canvas_policy::enrollment_facts::load_groups(pool, &scope).await?;
@@ -392,8 +423,26 @@ async fn calendars_show_page(req: Req) -> Result<Response, Fallback> {
             });
             ctxs_out.push(u_info);
 
-            // 2. Courses
-            for c in &courses {
+            // 2. Courses, groups, account calendars, then `include_contexts` extras
+            enum Entry<'e> {
+                Course(&'e CourseCalRow),
+                Group(&'e cdb::GroupCalRow),
+                Account(&'e cdb::AccountCalRow),
+            }
+            let entries = courses[..pertinent_courses]
+                .iter()
+                .map(Entry::Course)
+                .chain(groups.iter().map(Entry::Group))
+                .chain(enabled_accts.iter().map(Entry::Account))
+                .chain(
+                    courses[pertinent_courses..]
+                        .iter()
+                        .filter(|c| p.facts.courses.get(&CourseId(c.id)).is_some_and(|pc| p.grants(pc, u, "read")))
+                        .map(Entry::Course),
+                );
+            for entry in entries {
+              match entry {
+              Entry::Course(c) => {
                 let pc = &p.facts.courses[&CourseId(c.id)];
                 let c_asset = format!("course_{}", c.id);
                 let can_manage_cal = p.grants(pc, u, "manage_calendar");
@@ -681,10 +730,54 @@ async fn calendars_show_page(req: Req) -> Result<Response, Fallback> {
                 sis_hash = Some(sh);
 
                 ctxs_out.push(Value::Object(info));
-            }
+              }
 
-            // 3. Enabled Account calendars
-            for a in &enabled_accts {
+              // `Group` has calendar events but no assignments or appointment groups
+              Entry::Group(g) => {
+                let Some(pg) = p.facts.group_facts.groups.get(&g.id) else {
+                    continue;
+                };
+                let g_asset = format!("group_{}", g.id);
+                let can_manage_cal = p.grants(pg, u, "manage_calendar");
+                if can_manage_cal {
+                    manage_out.push(g_asset.clone());
+                }
+                ctxs_out.push(json!({
+                    "name": g.name,
+                    "asset_string": g_asset,
+                    "id": g.id,
+                    "type": "group",
+                    "url": format!("/groups/{}", g.id),
+                    "create_calendar_event_url": format!("/groups/{}/calendar_events", g.id),
+                    "create_assignment_url": "",
+                    "create_appointment_group_url": "",
+                    "new_calendar_event_url": format!("/groups/{}/calendar_events/new", g.id),
+                    "new_assignment_url": "",
+                    "calendar_event_url": format!("/groups/{}/calendar_events/%7B%7B%20id%20%7D%7D", g.id),
+                    "assignment_url": "",
+                    "assignment_override_url": "",
+                    "appointment_group_url": "",
+                    "can_create_calendar_events": can_manage_cal,
+                    "can_create_assignments": false,
+                    "assignment_groups": [],
+                    "can_create_appointment_groups": false,
+                    "user_is_student": p.grants(pg, u, "participate_as_student"),
+                    "can_update_todo_date": p.grants(pg, u, "manage_course_content_edit"),
+                    "can_update_discussion_topic": p.grants(pg, u, "moderate_forum"),
+                    "can_update_wiki_page": p.grants(pg, u, "update"),
+                    "concluded": false,
+                    "k5_course": false,
+                    "k5_account": false,
+                    "course_pacing_enabled": false,
+                    "user_is_observer": false,
+                    "default_due_time": false,
+                    "can_view_context": p.grants(pg, u, "read"),
+                    "allow_observers_in_appointment_groups": false,
+                    "default_allow_observer_signup": false,
+                }));
+              }
+
+              Entry::Account(a) => {
                 let pa = &p.facts.accounts[&AccountId(a.id)];
                 let a_asset = format!("account_{}", a.id);
                 let can_manage_cal = p.grants(pa, u, "manage_calendar");
@@ -731,6 +824,8 @@ async fn calendars_show_page(req: Req) -> Result<Response, Fallback> {
                     "viewed_auto_subscribed_account_calendars": viewed_auto_set.contains(&gid) || viewed_auto_set.contains(&a.id),
                 });
                 ctxs_out.push(info);
+              }
+              }
             }
 
             (ctxs_out, manage_out, sis_hash)

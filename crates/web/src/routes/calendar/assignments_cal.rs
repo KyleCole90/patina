@@ -934,7 +934,61 @@ fn expand_page_assignments(
                 continue;
             }
             if !active_ovs.is_empty() && !admin_courses.contains(&base.context_id) {
-                return Err(Fallback("observer assignment overrides in calendar"));
+                // An observer following no one: `overrides_for(observer)` (adhoc, section
+                // and course overrides that reach the observer's own enrollments); with
+                // none, the base dates
+                let Some(uid) = target_user_id else {
+                    return Err(Fallback("observer assignment overrides in calendar"));
+                };
+                let my_sections: HashSet<i64> = p
+                    .facts
+                    .coursework
+                    .cw_enrollments
+                    .iter()
+                    .filter(|e| {
+                        e.course_id == CourseId(base.context_id)
+                            && e.user_id == UserId(uid)
+                            && e.workflow_state != "deleted"
+                            && matches!(
+                                e.kind,
+                                canvas_policy::facts::EnrollmentType::Student
+                                    | canvas_policy::facts::EnrollmentType::StudentView
+                                    | canvas_policy::facts::EnrollmentType::Observer
+                            )
+                    })
+                    .map(|e| e.course_section_id)
+                    .collect();
+                let mut applied: Vec<&adb::AssignmentOverride> = Vec::new();
+                for o in &active_ovs {
+                    let hit = match o.set_type.as_deref() {
+                        Some("ADHOC") => rows.override_students.get(&o.id).is_some_and(|sids| sids.contains(&uid)),
+                        Some("CourseSection") => o.set_id.is_some_and(|sid| my_sections.contains(&sid)),
+                        Some("Course") => true,
+                        Some("Noop") => false,
+                        // `group_overrides` takes an unordered `.first` group; tags depend on the account
+                        _ => return Err(Fallback("observer assignment overrides in calendar")),
+                    };
+                    if hit {
+                        applied.push(o);
+                    }
+                }
+                if applied.is_empty() {
+                    out.push(ExpandedAssignment {
+                        base_id: base.id,
+                        effective: base.clone(),
+                        applied_overrides: vec![],
+                        is_student_override: false,
+                    });
+                }
+                for ov in applied {
+                    out.push(ExpandedAssignment {
+                        base_id: base.id,
+                        effective: apply_overrides_to_assignment(base, &[ov]),
+                        applied_overrides: vec![ov.clone()],
+                        is_student_override: false,
+                    });
+                }
+                continue;
             }
         }
 

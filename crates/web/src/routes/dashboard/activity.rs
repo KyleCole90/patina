@@ -1109,19 +1109,31 @@ async fn render_todo_items_with(
         .await?
         .ok_or(Fallback("no site admin"))?
         .id;
-    if include_grading_counts
-        && account_flag_enabled(call, site_admin, domain_root, "educator_dashboard").await?
-    {
-        return Err(Fallback("todo_items educator_dashboard grading_counts"));
-    }
+    let grading_metrics = include_grading_counts
+        && account_flag_enabled(call, site_admin, domain_root, "educator_dashboard").await?;
 
     let course_ids_filter: Option<Vec<i64>> = if let Some(cid) = fixed_course_id {
         Some(vec![cid])
     } else if call.params.has("course_ids") {
         let raw = ruby_array(&call.params, "course_ids");
         let mut parsed = Vec::with_capacity(raw.len());
+        // `api_find_all(Course, course_ids)`: ids, `sis_course_id:` references, and
+        // anything else unparseable dropped
         for r in &raw {
-            parsed.push(parse_local_id(r)?);
+            let r = r.trim();
+            if r.contains('~') {
+                return Err(Fallback("non-numeric id"));
+            }
+            if r.bytes().all(|b| b.is_ascii_digit()) && !r.is_empty() {
+                parsed.push(parse_local_id(r)?);
+            } else if let Some(sis) = r.strip_prefix("sis_course_id:") {
+                if sis.is_empty() || sis.contains(['%', ':']) {
+                    return Err(Fallback("non-numeric id"));
+                }
+                parsed.extend(db::course_ids_by_sis_source_id(pool, domain_root, sis).await?);
+            } else if r.contains(':') {
+                return Err(Fallback("non-numeric id"));
+            }
         }
         let existing: HashSet<i64> = db::course_basic_info(pool, &parsed)
             .await?
@@ -1304,6 +1316,30 @@ async fn render_todo_items_with(
     merged.sort_by_key(|(_, r)| (r.due_at.or(r.created_at), r.id));
 
 
+    // `Assignments::TeacherTodoMetricsQuery#metrics` per grading item
+    let mut metrics: HashMap<i64, db::TeacherTodoMetricsRow> = HashMap::new();
+    if grading_metrics {
+        for (todo_type, item) in &merged {
+            if *todo_type != "grading" {
+                continue;
+            }
+            let a = rows.assignments.get(&item.id).ok_or(Fallback("todo grading assignment row"))?;
+            if a.moderated_grading && a.grades_published_at.is_none() {
+                return Err(Fallback("todo_items grading_counts moderated assignment"));
+            }
+            let vis = db::user_course_section_visibilities(pool, me, item.context_id).await?;
+            if vis.iter().any(|v| v.2) {
+                return Err(Fallback("todo_items grading_counts temporary enrollment"));
+            }
+            // `visibility_limited_to_course_sections?`: every visibility is limited
+            let sections: Option<Vec<i64>> = (!vis.is_empty() && vis.iter().all(|v| v.1))
+                .then(|| vis.iter().map(|v| v.0).collect());
+            let m = db::teacher_todo_metrics(pool, item.id, item.context_id, sections.as_deref(), a.has_sub_assignments)
+                .await?;
+            metrics.insert(item.id, m);
+        }
+    }
+
     let rendered: Vec<Value> = perm
         .ask(|p| {
             let v = View {
@@ -1371,6 +1407,13 @@ async fn render_todo_items_with(
                 if *todo_type == "grading" {
                     let count = rows.needs_grading_counts.get(&item.id).copied().unwrap_or(0);
                     m.insert("needs_grading_count".into(), json!(count));
+                    if let Some(mt) = metrics.get(&item.id) {
+                        m.insert("on_time_needs_grading_count".into(), json!(mt.on_time_needs_grading_count));
+                        m.insert("late_needs_grading_count".into(), json!(mt.late_needs_grading_count));
+                        m.insert("resubmitted_needs_grading_count".into(), json!(mt.resubmitted_needs_grading_count));
+                        m.insert("submitted_submissions_count".into(), json!(mt.submitted_submissions_count));
+                        m.insert("total_submissions_count".into(), json!(mt.total_submissions_count));
+                    }
                 }
                 out.push(Value::Object(m));
             }

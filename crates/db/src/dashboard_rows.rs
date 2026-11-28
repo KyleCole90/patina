@@ -5175,3 +5175,62 @@ pub async fn todo_peer_review_sub_assignments_needing_submitting(
     .fetch_all(pool)
     .await
 }
+
+/// `Course#section_visibilities_for(user)`: `(course_section_id,
+/// limit_privileges_to_course_section, temporary)` of the user's enrollments
+/// that aren't deleted, rejected or inactive.
+pub async fn user_course_section_visibilities(
+    pool: &PgPool,
+    user_id: i64,
+    course_id: i64,
+) -> Result<Vec<(i64, bool, bool)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT course_section_id, COALESCE(limit_privileges_to_course_section, FALSE),
+                temporary_enrollment_source_user_id IS NOT NULL
+         FROM public.enrollments
+         WHERE user_id = $1 AND course_id = $2
+           AND workflow_state NOT IN ('deleted', 'rejected', 'inactive')
+         ORDER BY id",
+    )
+    .bind(user_id)
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `api_find_all(Course, ["sis_course_id:..."])` within the domain root account.
+pub async fn course_ids_by_sis_source_id(
+    pool: &PgPool,
+    root_account_id: i64,
+    sis_source_id: &str,
+) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM public.courses WHERE root_account_id = $1 AND sis_source_id = $2 ORDER BY id",
+    )
+    .bind(root_account_id)
+    .bind(sis_source_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `Canvas::ICU.collation_key` (numeric collation) ranks for `keys`: equal keys
+/// share a rank, via the `und-u-kn-true` collation Canvas indexes with.
+pub async fn icu_numeric_ranks(pool: &PgPool, keys: &[String]) -> Result<Vec<i64>, sqlx::Error> {
+    if keys.is_empty() {
+        return Ok(vec![]);
+    }
+    let idxs: Vec<i32> = (0..keys.len() as i32).collect();
+    let rows: Vec<(i32, i64)> = sqlx::query_as(
+        r#"SELECT i, dense_rank() OVER (ORDER BY k COLLATE "public"."und-u-kn-true")
+           FROM unnest($1::int4[], $2::text[]) AS t(i, k)"#,
+    )
+    .bind(&idxs)
+    .bind(keys)
+    .fetch_all(pool)
+    .await?;
+    let mut ranks = vec![0i64; keys.len()];
+    for (i, r) in rows {
+        ranks[i as usize] = r;
+    }
+    Ok(ranks)
+}
