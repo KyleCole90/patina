@@ -256,9 +256,6 @@ async fn run_course_update(
         ("image_url", "course update complex field image"),
         ("banner_image_id", "course update complex field banner image"),
         ("banner_image_url", "course update complex field banner image"),
-        ("blueprint_restrictions", "course update complex field blueprint restrictions"),
-        ("use_blueprint_restrictions_by_object_type", "course update complex field blueprint restrictions"),
-        ("blueprint_restrictions_by_object_type", "course update complex field blueprint restrictions"),
         ("homeroom_course_id", "course update complex field homeroom"),
         ("sync_enrollments_from_homeroom", "course update complex field homeroom"),
     ] {
@@ -275,10 +272,32 @@ async fn run_course_update(
     if cm.contains_key("disable_csp") && param_to_bool(cm.get("disable_csp"))? {
         return Err(Fallback("course update complex field disable_csp"));
     }
+    // `process_incoming_html_content` + `sanitize_field :syllabus_body`, before any write
+    let mut new_syllabus: Option<String> = None;
+    let mut syllabus_audit_value: Option<String> = None;
+    let mut syllabus_versioning = false;
     if cm.contains_key("syllabus_body") {
         let sb = get_str("syllabus_body").unwrap_or_default();
         if !sb.is_empty() && course.syllabus_body.as_deref() != Some(sb.as_str()) {
-            return Err(Fallback("course update complex field syllabus_body"));
+            if sb.contains('\0') || sb.to_ascii_lowercase().contains("media_attachments_iframe") {
+                return Err(Fallback("course update syllabus_body rewrite"));
+            }
+            let pool = call.ctx.app.db.default_pool();
+            let bp = cdb::blueprint_facts(pool, course.id).await?;
+            if bp.is_child_course {
+                return Err(Fallback("course update syllabus_body blueprint child restrictions"));
+            }
+
+            let ucreq = crate::user_content::Req::from(&call);
+            let processed = crate::user_content::process_incoming(&ucreq, &sb).await?;
+            let html = if processed.contains(['<', '>', '&']) {
+                canvas_a11y::sanitize::clean_canvas(&processed).map_err(|_| Fallback("CanvasSanitize html sanitization"))?
+            } else {
+                processed.clone()
+            };
+            // `changes` is read before `sanitize_field` runs in before_save
+            syllabus_audit_value = Some(processed);
+            new_syllabus = Some(html);
         }
     }
     if let Some(aid_s) = get_str("account_id").filter(|s| !s.is_empty()) {
@@ -296,13 +315,7 @@ async fn run_course_update(
     }
 
     let pool = call.ctx.app.db.default_pool();
-    if cm.contains_key("blueprint") {
-        let want_bp = param_to_bool(cm.get("blueprint"))?;
-        let is_bp = !cdb::master_course_ids(pool, &[course.id]).await?.is_empty();
-        if want_bp != is_bp {
-            return Err(Fallback("course update complex field blueprint"));
-        }
-    }
+    let blueprint = plan_blueprint(pool, &mut perm, &course, me, cm).await?;
     let chain = cdb::account_chain(pool, course.account_id).await?;
     let root_settings = Settings::parse(chain.last().and_then(|a| a.settings.as_deref()));
 
@@ -401,14 +414,38 @@ async fn run_course_update(
             fields.locale = next;
         }
     }
-    if cm.contains_key("syllabus_body") && get_str("syllabus_body").is_some_and(|s| s.is_empty()) {
-        let next = match cm.get("syllabus_body") {
-            Some(Param::Null) => None,
+    let mut syllabus_changed = false;
+    if cm.contains_key("syllabus_body") && (new_syllabus.is_some() || get_str("syllabus_body").is_some_and(|s| s.is_empty())) {
+        let next = match (cm.get("syllabus_body"), &new_syllabus) {
+            (_, Some(html)) => Some(html.clone()),
+            (Some(Param::Null), _) => None,
             _ => Some(String::new()),
         };
         if fields.syllabus_body != next {
-            audit_changes.insert("syllabus_body".into(), json!([fields.syllabus_body, next]));
+            let audited = syllabus_audit_value.clone().or(next.clone());
+            audit_changes.insert("syllabus_body".into(), json!([fields.syllabus_body, audited]));
             fields.syllabus_body = next;
+            syllabus_changed = true;
+            // `update_syllabus_timestamp` (before_save, so not audited): `Time#to_s`
+            let stamp = call.ctx.clock.now_naive().format("%Y-%m-%d %H:%M:%S UTC").to_string();
+            set_yaml("syllabus_updated_at", Some(YamlVal::Str(stamp)));
+        }
+    }
+    if syllabus_changed {
+        syllabus_versioning = crate::routes::courses::settings::flag_enabled(
+            &call,
+            ContextRef::Account(course.account_id),
+            "syllabus_versioning",
+        )
+        .await?;
+        // the version's attribute order is only known for a syllabus-only update
+        let summary_unchanged = |k: &str| {
+            k == "syllabus_course_summary"
+                && param_to_bool(cm.get(k)).ok()
+                    == Some(Settings::parse(course.settings.as_deref()).not_false("syllabus_course_summary"))
+        };
+        if syllabus_versioning && cm.keys().any(|k| k != "syllabus_body" && !summary_unchanged(k)) {
+            return Err(Fallback("course update syllabus version with other fields"));
         }
     }
     if cm.contains_key("friendly_name") {
@@ -1217,6 +1254,38 @@ async fn run_course_update(
     fields.updated_at = now;
     let event_source = if api_req { "api" } else { "manual" };
 
+    if syllabus_changed && syllabus_versioning {
+        let mut conn = pool.acquire().await.map_err(|_| Fallback("db acquire"))?;
+        let row = cdb::course_version_row(&mut conn, course.id).await?;
+        if row.has_attachment_associations
+            || row.tab_configuration.is_some()
+            || fields.start_at.is_some()
+            || fields.conclude_at.is_some()
+        {
+            return Err(Fallback("course update syllabus version yaml"));
+        }
+    }
+    // `LinkedAttachmentHandler` on `syllabus_body`, planned before any write
+    let syllabus_associations = if syllabus_changed {
+        let owner = crate::user_content::Owner {
+            class: "Course",
+            id: Some(course.id),
+            context: Some(("Course", course.id)),
+            root_account_id: Some(course.root_account_id),
+            concern: Some("syllabus_body"),
+        };
+        Some(
+            crate::user_content::plan_associations(
+                &crate::user_content::Req::from(&call),
+                fields.syllabus_body.as_deref(),
+                &owner,
+                Some(me),
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
     let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
     if lock_announcements_now {
         cdb::lock_course_announcements(&mut tx, course.id, now)
@@ -1252,9 +1321,16 @@ async fn run_course_update(
             .await
             .map_err(|_| Fallback("upsert_course_post_policy"))?;
     }
+    if let Some(bp) = &blueprint {
+        apply_blueprint(&mut tx, &course, bp, now).await?;
+    }
+
     cdb::update_course_full(&mut tx, course.id, &fields)
         .await
         .map_err(|_| Fallback("update_course_full"))?;
+    if syllabus_changed && syllabus_versioning {
+        save_syllabus_versions(&mut tx, course.id, course.syllabus_body.as_deref(), me, now).await?;
+    }
     if public_visibility_changed {
         cdb::touch_course_public_content(&mut tx, course.id, course.wiki_id, now)
             .await
@@ -1262,7 +1338,12 @@ async fn run_course_update(
     }
 
     if !audit_changes.is_empty() {
-        let audit_data = Value::Object(audit_changes).to_string();
+        // ActiveSupport JSON escapes HTML entities
+        let audit_data = Value::Object(audit_changes)
+            .to_string()
+            .replace('<', "\\u003c")
+            .replace('>', "\\u003e")
+            .replace('&', "\\u0026");
         let audit_uuid = random_uuid();
         let req_id = random_uuid();
         let inserted = cdb::insert_course_audit_record(
@@ -1297,6 +1378,9 @@ async fn run_course_update(
         || fields.enrollment_term_id != course.enrollment_term_id
         || fields.workflow_state != course.workflow_state;
     tx.commit().await.map_err(|_| Fallback("db commit"))?;
+    if let Some(a) = &syllabus_associations {
+        a.apply(&crate::user_content::Req::from(&call), course.id).await?;
+    }
     if touch_enrolled {
         cdb::touch_course_enrollments_and_users(pool, course.id, now).await?;
     }
@@ -1305,6 +1389,288 @@ async fn run_course_update(
     }
 
     render_course_update_success(&call, course.id, me, api_req, headers_opt.as_ref(), accept_json).await
+}
+
+/// simply_versioned on a syllabus change: the original (old body) version
+/// when the course has none yet, then the new one; `keep: 5`.
+async fn save_syllabus_versions(
+    conn: &mut canvas_db::PgConnection,
+    course_id: i64,
+    old_body: Option<&str>,
+    user_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    let row = cdb::course_version_row(conn, course_id).await?;
+    if row.has_attachment_associations || row.start_at.is_some() || row.conclude_at.is_some() || row.tab_configuration.is_some() {
+        return Err(Fallback("course update syllabus version yaml"));
+    }
+    if !row.has_versions && old_body.is_some_and(|b| !b.is_empty()) {
+        // `versions.create` directly: no `on_create` user_id, no versioned associations
+        let original = course_version_yaml(&row, old_body, None)?;
+        cdb::insert_course_version(conn, course_id, &original, 5, now).await?;
+    }
+    let current = course_version_yaml(&row, row.syllabus_body.as_deref(), Some(user_id))?;
+    cdb::insert_course_version(conn, course_id, &current, 5, now).await?;
+    Ok(())
+}
+
+/// `attributes.except(...)` after courses#update assigned its fields (those
+/// lead, in assignment order), plus `user_id` from the `on_create` hook.
+fn course_version_yaml(r: &cdb::CourseVersionRow, body: Option<&str>, user_id: Option<i64>) -> Result<String, Fallback> {
+    let s = |v: &Option<String>| v.clone().map_or(YamlVal::Nil, YamlVal::Str);
+    let b = |v: Option<bool>| v.map_or(YamlVal::Nil, YamlVal::Bool);
+    let i = |v: Option<i32>| v.map_or(YamlVal::Nil, |n| YamlVal::Int(n as i64));
+    let settings = match r.settings.as_deref().filter(|x| !x.trim().is_empty()) {
+        None => YamlVal::Nil,
+        Some(raw) => yaml::decode(raw).map_err(|_| Fallback("course version settings yaml"))?,
+    };
+    let mut pairs: Vec<(&str, YamlVal)> = vec![
+        ("group_weighting_scheme", s(&r.group_weighting_scheme)),
+        ("syllabus_body", body.map_or(YamlVal::Nil, |x| YamlVal::Str(x.to_string()))),
+        ("conclude_at", YamlVal::Nil),
+        ("name", s(&r.name)),
+        ("start_at", YamlVal::Nil),
+        ("is_public", b(r.is_public)),
+        ("allow_student_wiki_edits", b(r.allow_student_wiki_edits)),
+        ("show_public_context_messages", b(r.show_public_context_messages)),
+        ("allow_student_forum_attachments", b(r.allow_student_forum_attachments)),
+        ("default_wiki_editing_roles", s(&r.default_wiki_editing_roles)),
+        ("allow_student_organized_groups", b(r.allow_student_organized_groups)),
+        ("course_code", s(&r.course_code)),
+        ("default_view", s(&r.default_view)),
+        ("open_enrollment", b(r.open_enrollment)),
+        ("tab_configuration", YamlVal::Nil),
+        ("allow_wiki_comments", b(r.allow_wiki_comments)),
+        ("turnitin_comments", s(&r.turnitin_comments)),
+        ("self_enrollment", b(r.self_enrollment)),
+        ("license", s(&r.license)),
+        ("restrict_enrollments_to_course_dates", b(r.restrict_enrollments_to_course_dates)),
+        ("locale", s(&r.locale)),
+        ("settings", settings),
+        ("public_description", s(&r.public_description)),
+        ("self_enrollment_code", s(&r.self_enrollment_code)),
+        ("self_enrollment_limit", i(r.self_enrollment_limit)),
+        ("time_zone", s(&r.time_zone)),
+        ("show_announcements_on_home_page", b(r.show_announcements_on_home_page)),
+        ("home_page_announcement_limit", i(r.home_page_announcement_limit)),
+        ("grade_passback_setting", s(&r.grade_passback_setting)),
+        ("template", b(r.template)),
+        ("homeroom_course", b(r.homeroom_course)),
+        ("sync_enrollments_from_homeroom", b(r.sync_enrollments_from_homeroom)),
+        ("horizon_course", b(r.horizon_course)),
+        ("content_library", b(r.content_library)),
+    ];
+    if let Some(u) = user_id {
+        pairs.push(("attachment_associations", YamlVal::Array(vec![])));
+        pairs.push(("user_id", YamlVal::Int(u)));
+    }
+    Ok(yaml::encode(&YamlVal::Hash(pairs.into_iter().map(|(k, v)| (YamlVal::Str(k.into()), v)).collect())))
+}
+
+/// `MasterCourses::LOCK_TYPES`
+const BLUEPRINT_LOCK_TYPES: &[&str] = &["content", "settings", "points", "due_dates", "availability_dates", "state"];
+/// `MasterCourses::RESTRICTED_OBJECT_TYPES`
+const BLUEPRINT_OBJECT_TYPES: &[&str] =
+    &["Assignment", "Attachment", "DiscussionTopic", "Quizzes::Quiz", "WikiPage", "CoursePace"];
+
+type Restrictions = Vec<(String, bool)>;
+
+/// The full-course template write courses#update makes for `blueprint` and
+/// `blueprint_restrictions*` (the controller's pre-save block).
+struct BlueprintPlan {
+    existing: Option<cdb::BlueprintTemplateRow>,
+    active: bool,
+    restrictions: Restrictions,
+    use_by_type: bool,
+    by_type: Option<Vec<(String, Restrictions)>>,
+    /// false: a state change only, which leaves the stored columns alone
+    restrictions_changed: bool,
+}
+
+fn restrictions_param(p: &Param) -> Result<Restrictions, Fallback> {
+    let Param::Hash(h) = p else {
+        return Err(Fallback("course update blueprint restrictions shape"));
+    };
+    let mut out = Vec::new();
+    for (k, v) in h {
+        if !BLUEPRINT_LOCK_TYPES.contains(&k.as_str()) {
+            return Err(Fallback("course update blueprint invalid restriction"));
+        }
+        out.push((k.clone(), param_to_bool(Some(v))?));
+    }
+    Ok(out)
+}
+
+/// `serialize :default_restrictions, type: Hash`, as a Ruby Hash with symbol keys.
+fn restrictions_yaml(r: &Restrictions) -> YamlVal {
+    YamlVal::Hash(r.iter().map(|(k, v)| (YamlVal::Symbol(k.clone()), YamlVal::Bool(*v))).collect())
+}
+
+fn parse_restrictions(raw: Option<&str>) -> Result<Restrictions, Fallback> {
+    let Some(raw) = raw.filter(|r| !r.trim().is_empty()) else {
+        return Ok(vec![]);
+    };
+    match yaml::decode(raw) {
+        Ok(YamlVal::Hash(entries)) => entries
+            .into_iter()
+            .map(|(k, v)| match (k, v) {
+                (YamlVal::Symbol(k) | YamlVal::Str(k), YamlVal::Bool(b)) => Ok((k, b)),
+                _ => Err(Fallback("course update blueprint stored restrictions")),
+            })
+            .collect(),
+        Ok(YamlVal::Nil) => Ok(vec![]),
+        _ => Err(Fallback("course update blueprint stored restrictions")),
+    }
+}
+
+fn same_restrictions(a: &Restrictions, b: &Restrictions) -> bool {
+    a.len() == b.len() && a.iter().all(|x| b.contains(x))
+}
+
+async fn plan_blueprint(
+    pool: &canvas_db::PgPool,
+    perm: &mut Perm<'_>,
+    course: &cdb::CourseFull,
+    me: i64,
+    cm: &indexmap::IndexMap<String, Param>,
+) -> Result<Option<BlueprintPlan>, Fallback> {
+    let keys = ["blueprint_restrictions", "use_blueprint_restrictions_by_object_type", "blueprint_restrictions_by_object_type"];
+    if !cm.contains_key("blueprint") && !keys.iter().any(|k| cm.contains_key(*k)) {
+        return Ok(None);
+    }
+    let existing = cdb::full_blueprint_template(pool, course.id).await?;
+    let is_master = existing.as_ref().is_some_and(|t| t.workflow_state != "deleted");
+    let mut active = is_master;
+    let mut state_changed = false;
+    let account = course.account_id;
+    let mut can_master: Option<bool> = None;
+    if cm.contains_key("blueprint") {
+        let want = param_to_bool(cm.get("blueprint"))?;
+        if want != is_master {
+            let ok = can_manage_master_courses(perm, account, me).await?;
+            can_master = Some(ok);
+            if !ok {
+                return Err(Fallback("course update blueprint unauthorized"));
+            }
+            let facts = cdb::blueprint_facts(pool, course.id).await?;
+            if want && (facts.is_child_course || facts.has_real_students || facts.has_observers) {
+                return Err(Fallback("course update blueprint why_cant_i_enable_master_course"));
+            }
+            if !want && facts.has_active_child_subscriptions {
+                return Err(Fallback("course update blueprint destroy subscriptions"));
+            }
+            active = want;
+            state_changed = true;
+        }
+    }
+    let stored = existing.as_ref().map(|t| parse_restrictions(t.default_restrictions.as_deref())).transpose()?;
+    // `set_defaults`: a new template restricts content
+    let mut restrictions = stored.clone().filter(|r| !r.is_empty()).unwrap_or_else(|| vec![("content".into(), true)]);
+    let mut use_by_type = existing.as_ref().is_some_and(|t| t.use_default_restrictions_by_type);
+    let mut by_type: Option<Vec<(String, Restrictions)>> = None;
+    let mut restrictions_changed = false;
+    if active && keys.iter().any(|k| cm.contains_key(*k)) {
+        if cm.contains_key("use_blueprint_restrictions_by_object_type") {
+            let v = param_to_bool(cm.get("use_blueprint_restrictions_by_object_type"))?;
+            restrictions_changed |= v != use_by_type;
+            use_by_type = v;
+        }
+        if let Some(p) = cm.get("blueprint_restrictions") {
+            let r = restrictions_param(p)?;
+            restrictions_changed |= !same_restrictions(&r, stored.as_ref().unwrap_or(&vec![]));
+            restrictions = r;
+        }
+        if let Some(p) = cm.get("blueprint_restrictions_by_object_type") {
+            let Param::Hash(h) = p else {
+                return Err(Fallback("course update blueprint restrictions shape"));
+            };
+            let mut parsed = Vec::new();
+            for (t, r) in h {
+                let class_name = match t.as_str() {
+                    "quiz" => "Quizzes::Quiz".to_string(),
+                    "assignment" => "Assignment".to_string(),
+                    "attachment" => "Attachment".to_string(),
+                    "discussion_topic" => "DiscussionTopic".to_string(),
+                    "wiki_page" => "WikiPage".to_string(),
+                    "course_pace" => "CoursePace".to_string(),
+                    _ => return Err(Fallback("course update blueprint invalid content type")),
+                };
+                debug_assert!(BLUEPRINT_OBJECT_TYPES.contains(&class_name.as_str()));
+                parsed.push((class_name, restrictions_param(r)?));
+            }
+            if existing.as_ref().is_some_and(|t| t.default_restrictions_by_type.as_deref().is_some_and(|y| !y.trim().is_empty())) {
+                return Err(Fallback("course update blueprint stored restrictions by type"));
+            }
+            restrictions_changed |= !parsed.is_empty();
+            by_type = Some(parsed);
+        }
+        if restrictions_changed {
+            let ok = match can_master {
+                Some(v) => v,
+                None => can_manage_master_courses(perm, account, me).await?,
+            };
+            if !ok {
+                return Err(Fallback("course update blueprint restrictions unauthorized"));
+            }
+            if existing.is_some() && cdb::blueprint_facts(pool, course.id).await?.has_default_restriction_tags {
+                return Err(Fallback("course update blueprint sync_default_restrictions"));
+            }
+        }
+    }
+    if !state_changed && !restrictions_changed {
+        return Ok(None);
+    }
+    Ok(Some(BlueprintPlan { existing, active, restrictions, use_by_type, by_type, restrictions_changed }))
+}
+
+async fn can_manage_master_courses(perm: &mut Perm<'_>, account: i64, me: i64) -> Result<bool, Fallback> {
+    perm.ask(|p| p.grants(&p.facts.accounts[&AccountId(account)], Some(UserId(me)), "manage_master_courses"))
+        .await
+}
+
+async fn apply_blueprint(
+    conn: &mut canvas_db::PgConnection,
+    course: &cdb::CourseFull,
+    bp: &BlueprintPlan,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    let mut restrictions = yaml::encode(&restrictions_yaml(&bp.restrictions));
+    if let (Some(t), false) = (&bp.existing, bp.restrictions_changed) {
+        restrictions = t.default_restrictions.clone().unwrap_or_default();
+    }
+    let by_type = match &bp.by_type {
+        Some(t) => Some(yaml::encode(&YamlVal::Hash(
+            t.iter().map(|(k, r)| (YamlVal::Str(k.clone()), restrictions_yaml(r))).collect(),
+        ))),
+        None => bp.existing.as_ref().and_then(|t| t.default_restrictions_by_type.clone()),
+    };
+    match &bp.existing {
+        None => {
+            cdb::insert_blueprint_template(
+                conn,
+                course.id,
+                course.root_account_id,
+                &restrictions,
+                bp.use_by_type,
+                by_type.as_deref(),
+                now,
+            )
+            .await?
+        }
+        Some(t) => {
+            cdb::update_blueprint_template(
+                conn,
+                t.id,
+                if bp.active { "active" } else { "deleted" },
+                (!restrictions.is_empty() || bp.restrictions_changed).then_some(restrictions.as_str()),
+                bp.use_by_type,
+                by_type.as_deref(),
+                now,
+            )
+            .await?
+        }
+    }
+    Ok(())
 }
 
 /// `Course#update_enrollment_states_if_necessary` (inline in tests):
@@ -1856,7 +2222,12 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
                 .map_err(|_| Fallback("upsert_course_post_policy"))?;
         }
         if !audit_changes.is_empty() {
-            let audit_data = Value::Object(audit_changes).to_string();
+            // ActiveSupport JSON escapes HTML entities
+        let audit_data = Value::Object(audit_changes)
+            .to_string()
+            .replace('<', "\\u003c")
+            .replace('>', "\\u003e")
+            .replace('&', "\\u0026");
             let audit_uuid = random_uuid();
             let req_id = random_uuid();
             let inserted = cdb::insert_course_audit_record(
@@ -2385,7 +2756,12 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
             .await
             .map_err(|_| Fallback("insert default assignment_group"))?;
 
-        let audit_data = Value::Object(audit_changes).to_string();
+        // ActiveSupport JSON escapes HTML entities
+        let audit_data = Value::Object(audit_changes)
+            .to_string()
+            .replace('<', "\\u003c")
+            .replace('>', "\\u003e")
+            .replace('&', "\\u0026");
         let audit_uuid = random_uuid();
         let req_id = random_uuid();
         let inserted = cdb::insert_course_audit_record(

@@ -4755,3 +4755,204 @@ pub async fn user_has_otp_secret(pool: &PgPool, user_id: i64) -> Result<bool, sq
         .fetch_one(pool)
         .await
 }
+
+// ---------------------------------------------------------------------------
+// courses#update `blueprint` / `blueprint_restrictions*`
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, FromRow)]
+pub struct BlueprintTemplateRow {
+    pub id: i64,
+    pub workflow_state: String,
+    pub default_restrictions: Option<String>,
+    pub use_default_restrictions_by_type: bool,
+    pub default_restrictions_by_type: Option<String>,
+}
+
+/// `course.master_course_templates.for_full_course.first` (any state).
+pub async fn full_blueprint_template(pool: &PgPool, course_id: i64) -> Result<Option<BlueprintTemplateRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, workflow_state, default_restrictions,
+                COALESCE(use_default_restrictions_by_type, FALSE) AS use_default_restrictions_by_type,
+                default_restrictions_by_type
+         FROM public.master_courses_master_templates
+         WHERE course_id = $1 AND full_course
+         ORDER BY id LIMIT 1",
+    )
+    .bind(course_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Facts `why_cant_i_enable_master_course` and the template callbacks read.
+#[derive(Clone, Debug, FromRow)]
+pub struct BlueprintFacts {
+    pub is_child_course: bool,
+    pub has_real_students: bool,
+    pub has_observers: bool,
+    pub has_active_child_subscriptions: bool,
+    pub has_default_restriction_tags: bool,
+}
+
+pub async fn blueprint_facts(pool: &PgPool, course_id: i64) -> Result<BlueprintFacts, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT
+           EXISTS (SELECT 1 FROM public.master_courses_child_subscriptions
+              WHERE child_course_id = $1 AND workflow_state <> 'deleted') AS is_child_course,
+           EXISTS (SELECT 1 FROM public.enrollments WHERE course_id = $1 AND type = 'StudentEnrollment'
+              AND workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive')) AS has_real_students,
+           EXISTS (SELECT 1 FROM public.enrollments WHERE course_id = $1 AND type = 'ObserverEnrollment'
+              AND workflow_state NOT IN ('rejected', 'deleted')) AS has_observers,
+           EXISTS (SELECT 1 FROM public.master_courses_child_subscriptions cs
+              JOIN public.master_courses_master_templates mt ON mt.id = cs.master_template_id
+              WHERE mt.course_id = $1 AND cs.workflow_state <> 'deleted') AS has_active_child_subscriptions,
+           EXISTS (SELECT 1 FROM public.master_courses_master_content_tags ct
+              JOIN public.master_courses_master_templates mt ON mt.id = ct.master_template_id
+              WHERE mt.course_id = $1 AND ct.use_default_restrictions) AS has_default_restriction_tags",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// `set_as_master_course` (create) with the template's final restrictions.
+pub async fn insert_blueprint_template(
+    conn: &mut PgConnection,
+    course_id: i64,
+    root_account_id: i64,
+    default_restrictions: &str,
+    use_by_type: bool,
+    by_type: Option<&str>,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO public.master_courses_master_templates
+           (course_id, full_course, workflow_state, created_at, updated_at, default_restrictions,
+            use_default_restrictions_by_type, default_restrictions_by_type, root_account_id)
+         VALUES ($1, TRUE, 'active', $6, $6, $2, $3, $4, $5)",
+    )
+    .bind(course_id)
+    .bind(default_restrictions)
+    .bind(use_by_type)
+    .bind(by_type)
+    .bind(root_account_id)
+    .bind(now)
+    .execute(conn)
+    .await
+    .map(drop)
+}
+
+/// Save an existing template: state (`undestroy` / `destroy`) and restrictions.
+pub async fn update_blueprint_template(
+    conn: &mut PgConnection,
+    id: i64,
+    workflow_state: &str,
+    default_restrictions: Option<&str>,
+    use_by_type: bool,
+    by_type: Option<&str>,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.master_courses_master_templates
+         SET workflow_state = $2, default_restrictions = $3, use_default_restrictions_by_type = $4,
+             default_restrictions_by_type = $5, updated_at = $6
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(workflow_state)
+    .bind(default_restrictions)
+    .bind(use_by_type)
+    .bind(by_type)
+    .bind(now)
+    .execute(conn)
+    .await
+    .map(drop)
+}
+
+/// The `Course` attributes simply_versioned keeps (`attributes.except(
+/// *SIMPLY_VERSIONED_EXCLUDE_FIELDS)`), in column order.
+#[derive(Clone, Debug, FromRow)]
+pub struct CourseVersionRow {
+    pub name: Option<String>,
+    pub group_weighting_scheme: Option<String>,
+    pub start_at: Option<NaiveDateTime>,
+    pub conclude_at: Option<NaiveDateTime>,
+    pub is_public: Option<bool>,
+    pub allow_student_wiki_edits: Option<bool>,
+    pub show_public_context_messages: Option<bool>,
+    pub syllabus_body: Option<String>,
+    pub allow_student_forum_attachments: Option<bool>,
+    pub default_wiki_editing_roles: Option<String>,
+    pub allow_student_organized_groups: Option<bool>,
+    pub course_code: Option<String>,
+    pub default_view: Option<String>,
+    pub open_enrollment: Option<bool>,
+    pub tab_configuration: Option<String>,
+    pub allow_wiki_comments: Option<bool>,
+    pub turnitin_comments: Option<String>,
+    pub self_enrollment: Option<bool>,
+    pub license: Option<String>,
+    pub restrict_enrollments_to_course_dates: Option<bool>,
+    pub locale: Option<String>,
+    pub settings: Option<String>,
+    pub public_description: Option<String>,
+    pub self_enrollment_code: Option<String>,
+    pub self_enrollment_limit: Option<i32>,
+    pub time_zone: Option<String>,
+    pub show_announcements_on_home_page: Option<bool>,
+    pub home_page_announcement_limit: Option<i32>,
+    pub grade_passback_setting: Option<String>,
+    pub template: Option<bool>,
+    pub homeroom_course: Option<bool>,
+    pub sync_enrollments_from_homeroom: Option<bool>,
+    pub horizon_course: Option<bool>,
+    pub content_library: Option<bool>,
+    pub has_versions: bool,
+    pub has_attachment_associations: bool,
+}
+
+pub async fn course_version_row(conn: &mut PgConnection, course_id: i64) -> Result<CourseVersionRow, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT name, group_weighting_scheme, start_at, conclude_at, is_public, allow_student_wiki_edits,
+                show_public_context_messages, syllabus_body, allow_student_forum_attachments,
+                default_wiki_editing_roles, allow_student_organized_groups, course_code, default_view,
+                open_enrollment, tab_configuration, allow_wiki_comments, turnitin_comments, self_enrollment,
+                license, restrict_enrollments_to_course_dates, locale, settings, public_description,
+                self_enrollment_code, self_enrollment_limit, time_zone, show_announcements_on_home_page,
+                home_page_announcement_limit, grade_passback_setting, template, homeroom_course,
+                sync_enrollments_from_homeroom, horizon_course, content_library,
+                EXISTS (SELECT 1 FROM public.versions WHERE versionable_type = 'Course' AND versionable_id = c.id) AS has_versions,
+                EXISTS (SELECT 1 FROM public.attachment_associations WHERE context_type = 'Course' AND context_id = c.id) AS has_attachment_associations
+         FROM public.courses c WHERE id = $1",
+    )
+    .bind(course_id)
+    .fetch_one(conn)
+    .await
+}
+
+/// `versions.create(yaml:)` for a course, then `clean_old_versions(keep)`.
+pub async fn insert_course_version(conn: &mut PgConnection, course_id: i64, yaml: &str, keep: i32, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    let max: Option<i32> = sqlx::query_scalar(
+        "SELECT MAX(number) FROM public.versions WHERE versionable_type = 'Course' AND versionable_id = $1",
+    )
+    .bind(course_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    let next = max.unwrap_or(0) + 1;
+    sqlx::query(
+        "INSERT INTO public.versions (versionable_id, versionable_type, number, yaml, created_at)
+         VALUES ($1, 'Course', $2, $3, $4)",
+    )
+    .bind(course_id)
+    .bind(next)
+    .bind(yaml)
+    .bind(now)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query("DELETE FROM public.versions WHERE versionable_type = 'Course' AND versionable_id = $1 AND number <= $2")
+        .bind(course_id)
+        .bind(next - keep)
+        .execute(conn)
+        .await
+        .map(drop)
+}
