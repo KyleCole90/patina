@@ -25,6 +25,7 @@ use yaml_rust2::{Yaml, YamlLoader};
 use super::ported;
 
 mod show_html;
+mod user_index_html;
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Page};
 use crate::policy_flags::PolicyFlags;
@@ -139,7 +140,7 @@ async fn fallback_req(app: AppState, req: Request, why: &'static str) -> Respons
 }
 
 async fn html_user_index(State(app): State<AppState>, req: Request) -> Response {
-    fallback_req(app, req, "eportfolio HTML page (user_index + rce_js_env)").await
+    user_index_html::html_user_index(State(app), req).await
 }
 
 async fn web_export(State(app): State<AppState>, req: Request) -> Response {

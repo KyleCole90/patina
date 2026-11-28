@@ -401,8 +401,26 @@ async fn show_action(call: Call, kind: &str, ctx_raw: String, id_raw: String) ->
 }
 
 async fn create_action(call: Call, kind: &str, ctx_raw: String) -> Outcome {
-    let Some(ctx) = load_context(&call, kind, &ctx_raw).await? else {
-        return Ok(not_found(&call));
+    let export = match create_export(&call, kind, &ctx_raw).await? {
+        Ok(e) => e,
+        Err(res) => return Ok(res),
+    };
+    let includes = call.params.array("include");
+    let inc_refs: Vec<&str> = includes.iter().map(String::as_str).collect();
+    let mut list = serialize_content_exports(&call, &[export], &inc_refs).await?;
+    Ok(call.json(list.pop().unwrap()))
+}
+
+/// `create_content_export_from_api(params, context, current_user)`: the export
+/// row, or the response Rails renders instead (404, 400, 401).
+pub(super) async fn create_export(
+    call: &Call,
+    kind: &str,
+    ctx_raw: &str,
+) -> Result<Result<ContentExportRow, Response>, Fallback> {
+    let call = call;
+    let Some(ctx) = load_context(call, kind, ctx_raw).await? else {
+        return Ok(Err(not_found(call)));
     };
     let me_id = call.ctx.login.as_ref().map(|l| l.user.id);
     let me = me_id.map(UserId);
@@ -416,7 +434,7 @@ async fn create_action(call: Call, kind: &str, ctx_raw: String) -> Outcome {
         .ask(|p| (ctx.grants(p, me, "read"), ctx.grants(p, me, "read_as_admin")))
         .await?;
     if !can_read {
-        return Ok(unauthorized(&call));
+        return Ok(Err(unauthorized(call)));
     }
 
     let export_type = call.params.get("export_type").unwrap_or("");
@@ -425,23 +443,23 @@ async fn create_action(call: Call, kind: &str, ctx_raw: String) -> Outcome {
         _ => export_type == "zip",
     };
     if !valid_type {
-        return Ok(bad_request_msg(&call, "invalid export_type"));
+        return Ok(Err(bad_request_msg(call, "invalid export_type")));
     }
 
     // Check `quizzes2` params & newquizzes_on_quiz_page
     if export_type == "quizzes2" {
         let Some(qid_raw) = call.params.get("quiz_id") else {
-            return Ok(bad_request_msg(&call, "quiz_id required and must be a valid ID"));
+            return Ok(Err(bad_request_msg(call, "quiz_id required and must be a valid ID")));
         };
         if qid_raw.is_empty() || !qid_raw.bytes().all(|b| b.is_ascii_digit()) {
-            return Ok(bad_request_msg(&call, "quiz_id required and must be a valid ID"));
+            return Ok(Err(bad_request_msg(call, "quiz_id required and must be a valid ID")));
         }
         let qid: i64 = qid_raw
             .parse()
             .map_err(|_| Fallback("invalid quiz_id"))?;
         let pool = call.ctx.app.db.default_pool();
         if !db::course_has_quiz(pool, ctx.id(), qid).await? {
-            return Ok(bad_request_msg(&call, "Quiz could not be found"));
+            return Ok(Err(bad_request_msg(call, "Quiz could not be found")));
         }
         if let MigContext::Course(ref c) = ctx {
             let qn = perm.feature_enabled(ContextRef::Course(c.id), "quizzes_next").await?;
@@ -459,7 +477,7 @@ async fn create_action(call: Call, kind: &str, ctx_raw: String) -> Outcome {
     // admins (`read_as_admin`) can create any type; non-admins can create `zip` / `user_data` if `read`.
     let can_create = is_admin || (matches!(export_type, "zip" | "user_data") && can_read);
     if !can_create {
-        return Ok(unauthorized(&call));
+        return Ok(Err(unauthorized(call)));
     }
 
     let pool = call.ctx.app.db.default_pool();
@@ -609,10 +627,7 @@ async fn create_action(call: Call, kind: &str, ctx_raw: String) -> Outcome {
         enqueue_content_export_job(pool, export.id, Some(opts_entries), now).await?;
     }
 
-    let includes = call.params.array("include");
-    let inc_refs: Vec<&str> = includes.iter().map(String::as_str).collect();
-    let mut list = serialize_content_exports(&call, &[export], &inc_refs).await?;
-    Ok(call.json(list.pop().unwrap()))
+    Ok(Ok(export))
 }
 
 async fn collect_selected_assignments(

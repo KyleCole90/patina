@@ -4736,3 +4736,82 @@ pub async fn delete_content_share(pool: &PgPool, id: i64) -> Result<(), sqlx::Er
     sqlx::query("DELETE FROM content_shares WHERE id = $1").bind(id).execute(pool).await?;
     Ok(())
 }
+
+/// The not-deleted content a share points at (`ContentShare::TYPE_TO_CLASS`):
+/// `(context_type, context_id, Context.asset_name)`. Module items must be
+/// `context_module` tags.
+pub async fn share_content(
+    pool: &PgPool,
+    content_type: &str,
+    id: i64,
+) -> Result<Option<(Option<String>, Option<i64>, String)>, sqlx::Error> {
+    let sql = match content_type {
+        "assignment" => "SELECT context_type, context_id, COALESCE(NULLIF(title, ''), '') FROM assignments WHERE id = $1 AND workflow_state <> 'deleted'",
+        "attachment" => "SELECT context_type, context_id, COALESCE(NULLIF(display_name, ''), '') FROM attachments WHERE id = $1 AND file_state <> 'deleted'",
+        "discussion_topic" => "SELECT context_type, context_id, COALESCE(NULLIF(title, ''), '') FROM discussion_topics WHERE id = $1 AND workflow_state <> 'deleted'",
+        "page" => "SELECT context_type, context_id, COALESCE(NULLIF(title, ''), '') FROM wiki_pages WHERE id = $1 AND workflow_state <> 'deleted'",
+        "quiz" => "SELECT context_type, context_id, COALESCE(NULLIF(title, ''), '') FROM quizzes WHERE id = $1 AND workflow_state <> 'deleted'",
+        "module" => "SELECT context_type, context_id, COALESCE(name, '') FROM context_modules WHERE id = $1 AND workflow_state <> 'deleted'",
+        "module_item" => "SELECT context_type, context_id, COALESCE(NULLIF(title, ''), '') FROM content_tags WHERE id = $1 AND workflow_state <> 'deleted' AND tag_type = 'context_module'",
+        _ => return Ok(None),
+    };
+    sqlx::query_as(sql).bind(id).fetch_optional(pool).await
+}
+
+/// `user.sent_content_shares.create(...)`, then `clone_for(receiver)` for each receiver.
+pub async fn create_content_shares(
+    pool: &PgPool,
+    sender_id: i64,
+    content_export_id: i64,
+    name: &str,
+    root_account_id: Option<i64>,
+    receiver_ids: &[i64],
+    now: NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    let sent: i64 = sqlx::query_scalar(
+        "INSERT INTO content_shares (name, created_at, updated_at, user_id, content_export_id, sender_id, read_state, type, root_account_id) \
+         VALUES ($1, $2, $2, $3, $4, NULL, 'read', 'SentContentShare', $5) RETURNING id",
+    )
+    .bind(name)
+    .bind(now)
+    .bind(sender_id)
+    .bind(content_export_id)
+    .bind(root_account_id)
+    .fetch_one(pool)
+    .await?;
+    for r in receiver_ids {
+        sqlx::query(
+            "INSERT INTO content_shares (name, created_at, updated_at, user_id, content_export_id, sender_id, read_state, type, root_account_id) \
+             VALUES ($1, $2, $2, $3, $4, $5, 'unread', 'ReceivedContentShare', $6)",
+        )
+        .bind(name)
+        .bind(now)
+        .bind(r)
+        .bind(content_export_id)
+        .bind(sender_id)
+        .bind(root_account_id)
+        .execute(pool)
+        .await?;
+    }
+    Ok(sent)
+}
+
+/// `context.root_account_id` for a course, group or account context.
+pub async fn context_root_account_id(pool: &PgPool, context_type: &str, id: i64) -> Result<Option<i64>, sqlx::Error> {
+    let sql = match context_type {
+        "Course" => "SELECT root_account_id FROM courses WHERE id = $1",
+        "Group" => "SELECT root_account_id FROM groups WHERE id = $1",
+        "Account" => "SELECT COALESCE(root_account_id, id) FROM accounts WHERE id = $1",
+        _ => return Ok(None),
+    };
+    let v: Option<Option<i64>> = sqlx::query_scalar(sql).bind(id).fetch_optional(pool).await?;
+    Ok(v.flatten())
+}
+
+/// Users `api_find_all(User, ids)` finds among plain numeric ids.
+pub async fn existing_user_ids(pool: &PgPool, ids: &[i64]) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar("SELECT id FROM users WHERE id = ANY($1) ORDER BY id")
+        .bind(ids)
+        .fetch_all(pool)
+        .await
+}

@@ -588,7 +588,13 @@ pub(crate) fn process_copy_params(
                     };
                     sub_entries.push((RubyValue::Str(new_sk), param_to_ruby_value(sv)));
                 }
-                RubyValue::Hash(sub_entries)
+                // `export.selected_content =` stores it in the HWIA `settings`,
+                // which converts nested hashes
+                if for_content_export {
+                    RubyValue::HashWithIndifferentAccess(sub_entries)
+                } else {
+                    RubyValue::Hash(sub_entries)
+                }
             }
             Param::List(items) => {
                 let mut sub_entries = Vec::new();
@@ -612,7 +618,11 @@ pub(crate) fn process_copy_params(
                         }
                     }
                 }
-                RubyValue::Hash(sub_entries)
+                if for_content_export {
+                    RubyValue::HashWithIndifferentAccess(sub_entries)
+                } else {
+                    RubyValue::Hash(sub_entries)
+                }
             }
             other => param_to_ruby_value(other),
         };
