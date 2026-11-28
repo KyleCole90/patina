@@ -6,7 +6,7 @@
 //! - `assignment_overrides#{index,show,group_alias,section_alias,create,update,destroy,batch_retrieve,batch_create,batch_update}`
 //! - `learning_object_dates#{show,update}` across assignments, pages, discussion_topics, quizzes
 
-mod api_crud;
+pub(crate) mod api_crud;
 mod blueprint;
 mod date_details;
 mod groups_api;

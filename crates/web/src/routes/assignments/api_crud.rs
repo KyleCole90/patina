@@ -1367,6 +1367,12 @@ pub(crate) async fn update_for_topic(
     update_action_as(call, course_id.to_string(), asg_id.to_string(), None, caller).await
 }
 
+/// `@event.update(due_at:)` from `PUT /api/v1/calendar_events/assignment_:id`:
+/// the API update path with `call.params` holding `assignment[due_at]`.
+pub(crate) async fn update_for_calendar(call: Call, course_id: i64, asg_id: i64) -> Outcome {
+    update_action_as(call, course_id.to_string(), asg_id.to_string(), None, UpdateCaller::Rest).await
+}
+
 async fn update_action(
     call: Call,
     raw_course: String,
