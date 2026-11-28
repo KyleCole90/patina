@@ -3229,3 +3229,58 @@ pub async fn plugin_setting_with_yaml(
     .await
 }
 
+
+/// `assignment.sub_assignments` (active), by id: Rails reads them with no ORDER BY.
+pub async fn active_sub_assignment_ids(pool: &sqlx::PgPool, parent_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM public.assignments
+         WHERE parent_assignment_id = $1 AND type = 'SubAssignment' AND workflow_state <> 'deleted'
+         ORDER BY id",
+    )
+    .bind(parent_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `assignment.submission_reupload_progress`: `(workflow_state, results YAML)`.
+pub async fn latest_submission_reupload_progress(
+    pool: &sqlx::PgPool,
+    assignment_id: i64,
+) -> Result<Option<(String, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT workflow_state, results FROM public.progresses
+         WHERE context_type = 'Assignment' AND context_id = $1 AND tag = 'submissions_reupload'
+         ORDER BY id DESC LIMIT 1",
+    )
+    .bind(assignment_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// The course's settings YAML and its root account's, for `Course#large_roster?`.
+pub async fn course_and_root_settings(
+    pool: &sqlx::PgPool,
+    course_id: i64,
+) -> Result<Option<(Option<String>, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT c.settings, a.settings FROM public.courses c
+         JOIN public.accounts a ON a.id = c.root_account_id WHERE c.id = $1",
+    )
+    .bind(course_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `update_provisional_grade`: `pg.graded_anonymously = attrs[:graded_anonymously]`.
+pub async fn set_provisional_grade_graded_anonymously(
+    pool: &sqlx::PgPool,
+    id: i64,
+    value: bool,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.moderated_grading_provisional_grades SET graded_anonymously = $2 WHERE id = $1")
+        .bind(id)
+        .bind(value)
+        .execute(pool)
+        .await
+        .map(drop)
+}

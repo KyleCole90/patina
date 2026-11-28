@@ -571,12 +571,16 @@ async fn handle_data_bulk_update(call: Call, raw_course_id: String) -> Outcome {
         return Ok(unauthorized(&call));
     };
 
-    let entries = match call.params.value("column_data") {
-        Some(Param::List(arr)) if !arr.is_empty() => arr,
-        _ => {
-            return Ok(call.error(crate::api::error::ApiError::Status(StatusCode::BAD_REQUEST)));
-        }
+    // `params.permit(column_data: %i[...])` drops non-hash entries
+    let entries: Vec<&Param> = match call.params.value("column_data") {
+        Some(Param::List(arr)) => arr.iter().filter(|p| matches!(p, Param::Hash(_))).collect(),
+        _ => vec![],
     };
+    if entries.is_empty() {
+        // `raise ActionController::BadRequest`: Rails writes an ErrorReport
+        // (with a Ruby backtrace) and renders its `error_report_id`
+        return Err(Fallback("custom column data BadRequest error report"));
+    }
 
     struct BulkEntry {
         column_id_raw: String,
@@ -590,7 +594,7 @@ async fn handle_data_bulk_update(call: Call, raw_course_id: String) -> Outcome {
 
     for item in entries {
         let Param::Hash(map) = item else {
-            return Err(Fallback("non-hash entry in column_data"));
+            unreachable!("filtered to hashes above");
         };
         let col_raw = match map.get("column_id") {
             Some(Param::Str(s) | Param::Num(s)) => s.clone(),

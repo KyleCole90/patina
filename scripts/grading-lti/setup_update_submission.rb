@@ -61,6 +61,17 @@ asg_past = course.assignments.create!(
   workflow_state: "published"
 )
 
+Account.site_admin.enable_feature! :discussion_checkpoints
+cp_topic = DiscussionTopic.create_graded_topic!(course:, title: "Checkpointed")
+Checkpoints::DiscussionCheckpointCreatorService.call(
+  discussion_topic: cp_topic, checkpoint_label: CheckpointLabels::REPLY_TO_TOPIC,
+  dates: [{ type: "everyone", due_at: 2.days.from_now }], points_possible: 6
+)
+Checkpoints::DiscussionCheckpointCreatorService.call(
+  discussion_topic: cp_topic, checkpoint_label: CheckpointLabels::REPLY_TO_ENTRY,
+  dates: [{ type: "everyone", due_at: 2.days.from_now }], points_possible: 7, replies_required: 2
+)
+
 t0 = 1.hour.ago
 sub_r = asg_pts.submission_for_student(s1_rails)
 sub_r.update!(submission_type: "online_text_entry", body: "hello world submission", submitted_at: t0, workflow_state: "submitted")
@@ -82,6 +93,7 @@ puts JSON.generate(
   asg_pct_id: asg_pct.id,
   asg_pf_id: asg_pf.id,
   asg_past_id: asg_past.id,
+  asg_cp_id: cp_topic.assignment.id,
   s1_rails_anon: sub_r.anonymous_id,
   s1_rust_anon: sub_u.anonymous_id
 )

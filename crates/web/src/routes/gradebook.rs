@@ -207,6 +207,10 @@ pub fn routes() -> Router<AppState> {
             ported(get(pages::gradebook_history_page)),
         )
         .route(
+            "/courses/{course_id}/gradebook/submissions_upload/{assignment_id}",
+            ported(get(pages::show_submissions_upload)),
+        )
+        .route(
             "/courses/{course_id}/grades",
             ported(get(grade_summary::grade_summary_index)),
         )

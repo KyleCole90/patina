@@ -332,13 +332,41 @@ async fn handle_update_submission(
             return Err(Fallback("gradebooks#update_submission comment"));
         }
         if param_bool(e.raw.get("provisional")) && asg.moderated_grading {
-            return Err(Fallback("gradebooks#update_submission provisional grading"));
+            // ported: a provisional grade from `grade` alone, by a non-final grader
+            // a `score` alone round-trips through its grade string only for
+            // points and percent grading
+            let score_only = e.raw.contains_key("score")
+                && !e.raw.contains_key("grade")
+                && matches!(asg.grading_type_str(), "points" | "percent");
+            let unported = ["excuse", "excused", "late_policy_status"]
+                .iter()
+                .any(|k| e.raw.contains_key(*k))
+                || (e.raw.contains_key("score") && !score_only)
+                || !(e.raw.contains_key("grade") || score_only)
+                || param_bool(e.raw.get("final"))
+                || (asg.group_category_id.is_some() && !asg.grade_group_students_individually)
+                || dont_overwrite_grade
+                || sub_assignment_tag.is_some();
+            if unported {
+                return Err(Fallback("gradebooks#update_submission provisional grading"));
+            }
+            // `permits_moderation?(grader)` also assigns `grader`/`excused`
+            let sga = &sga_map[&e.assignment_id];
+            if sga.final_grader_id == Some(viewer) || is_account_admin {
+                return Err(Fallback("gradebooks#update_submission provisional moderator"));
+            }
+            // `ensure_grader_can_adjudicate`: a new grader needs a free slot
+            let graders = sgdb::moderation_graders_for_assignment(pool, sga.id).await?;
+            if !graders.iter().any(|g| g.user_id == viewer)
+                && graders.iter().filter(|g| g.slot_taken).count() as i32 >= sga.grader_count
+            {
+                return Err(Fallback("gradebooks#update_submission provisional grader limit"));
+            }
         }
-        if param_bool(e.raw.get("graded_anonymously")) {
+        if param_bool(e.raw.get("graded_anonymously"))
+            && !(param_bool(e.raw.get("provisional")) && asg.moderated_grading)
+        {
             return Err(Fallback("gradebooks#update_submission graded_anonymously"));
-        }
-        if asg.has_sub_assignments && discussion_checkpoints_enabled {
-            return Err(Fallback("gradebooks#update_submission discussion checkpoints"));
         }
         if async_grade_group
             && asg.group_category_id.is_some()
@@ -408,8 +436,39 @@ async fn handle_update_submission(
         })
         .await?;
 
+    // `save_grade_to_submission` reads `submission.versions` (via
+    // `are_previous_versions_graded`) before saving when the submission has no
+    // grade and isn't excused; the save then updates the latest version row in
+    // place, so Rails renders `submission_history` from those pre-save versions.
+    let mut stale_ids: Vec<i64> = Vec::new();
+    for e in &entries {
+        let asg = &asg_map[&e.assignment_id];
+        let has_grade_key = ["grade", "score", "excuse", "excused"].iter().any(|k| e.raw.contains_key(*k));
+        if !has_grade_key || (asg.has_sub_assignments && discussion_checkpoints_enabled) {
+            continue;
+        }
+        let excusing = param_bool(e.raw.get("excuse")) || param_bool(e.raw.get("excused"));
+        let users = if asg.group_category_id.is_some() && !asg.grade_group_students_individually && !excusing {
+            sg::group_students(pool, course.id, asg.group_category_id, e.user_id).await?.1
+        } else {
+            vec![e.user_id]
+        };
+        for uid in users {
+            if let Some(cur) = sg::load_submission_any_state(pool, e.assignment_id, uid).await? {
+                if cur.grade.as_deref().is_none_or(str::is_empty) && !cur.excused_bool() {
+                    stale_ids.push(cur.id);
+                }
+            }
+        }
+    }
+    let mut pre_save_versions: HashMap<i64, Vec<sgdb::SgVersionRow>> = HashMap::new();
+    for v in sgdb::versions_for_submissions(pool, &stale_ids).await? {
+        pre_save_versions.entry(v.versionable_id).or_default().push(v);
+    }
+
     // Execute updates per entry
     let mut result_sub_ids: Vec<i64> = Vec::new();
+    let mut provisional_by_sub: HashMap<i64, canvas_db::speedgrader_rows::ProvisionalGradeRow> = HashMap::new();
     let mut grade_err: Option<(StatusCode, String)> = None;
 
     for e in &entries {
@@ -427,6 +486,21 @@ async fn handle_update_submission(
         if has_grade_key {
             let mut skip_due_to_overwrite = false;
             if dont_overwrite_grade {
+                // Checkpointed grading checks the checkpoint's own submission
+                // (`checkpoint_assignment.grade_student`), not the parent's.
+                let checkpoint_sub = match sub_assignment_tag {
+                    Some(tag) if asg.has_sub_assignments => {
+                        match sg::find_checkpoint_assignment(pool, asg.id, tag).await? {
+                            Some(cid) => Some(sg::load_submission_any_state(pool, cid, e.user_id).await?),
+                            None => None,
+                        }
+                    }
+                    _ => None,
+                };
+                let existing = match &checkpoint_sub {
+                    Some(cs) => cs.as_ref(),
+                    None => existing,
+                };
                 if let Some(ex) = existing {
                     let prev_graded = ex.grade.as_deref().is_some_and(|g| !g.is_empty())
                         || ex.excused.unwrap_or(false)
@@ -458,6 +532,100 @@ async fn handle_update_submission(
                 } else {
                     false
                 };
+
+                if param_bool(e.raw.get("provisional")) && asg.moderated_grading {
+                    // `save_grade_to_submission` with `provisional`: the submission
+                    // itself is unchanged; `find_or_create_provisional_grade!`
+                    let gc = sg::load_grading_course(pool, course.id)
+                        .await?
+                        .ok_or(Fallback("gradebooks#update_submission course missing"))?;
+                    let gs = sg::resolve_grading_standard_or_default(pool, asg, &gc, now).await?;
+                    // `compute_grade_and_score(nil, score)` for a score alone
+                    let from_score: Option<String> = if percent_grade.is_none() {
+                        let (g, _) = sg::compute_grade_and_score(
+                            None,
+                            score_opt,
+                            asg.points_possible,
+                            asg.grading_type_str(),
+                            &gs,
+                            false,
+                        );
+                        Some(g.ok_or(Fallback("gradebooks#update_submission provisional score grade"))?)
+                    } else {
+                        None
+                    };
+                    let grade_str = from_score.as_deref().or(percent_grade.as_deref()).unwrap_or("");
+                    let (_, score) = sg::compute_grade_and_score(
+                        Some(grade_str),
+                        None,
+                        asg.points_possible,
+                        asg.grading_type_str(),
+                        &gs,
+                        false,
+                    );
+                    if score.is_none() && !grade_str.is_empty() {
+                        return Err(Fallback("gradebooks#update_submission provisional invalid score"));
+                    }
+                    let sub = sg::find_or_create_submission_full(
+                        pool,
+                        course.id,
+                        e.assignment_id,
+                        e.user_id,
+                        asg.root_account_id,
+                        now,
+                    )
+                    .await?;
+                    if let Err(err) = sg::save_provisional_grade_submission(
+                        pool,
+                        course.id,
+                        e.assignment_id,
+                        e.user_id,
+                        post_manually_map[&e.assignment_id],
+                        "MISSING",
+                        now,
+                    )
+                    .await
+                    {
+                        return match err {
+                            GradeError::NotFound => Ok(not_found(&call)),
+                            GradeError::Fallback(r) => Err(Fallback(r)),
+                            GradeError::Db(err) => Err(Fallback::from(err)),
+                            GradeError::BadRequest(_) | GradeError::Forbidden(_) => {
+                                Err(Fallback("gradebooks#update_submission provisional save"))
+                            }
+                        };
+                    }
+                    let sga = &sga_map[&e.assignment_id];
+                    match crate::routes::submissions::ensure_provisional_grade(
+                        pool,
+                        sga,
+                        course.id,
+                        sub.id,
+                        viewer,
+                        false,
+                        Some((grade_str, false)),
+                        now,
+                    )
+                    .await
+                    {
+                        Ok(mut pg) => {
+                            // `pg.graded_anonymously = attrs[:graded_anonymously] unless nil?`
+                            if let Some(ga) = e.raw.get("graded_anonymously").filter(|p| !matches!(p, Param::Null)) {
+                                let v = param_bool(Some(ga));
+                                canvas_db::gradebook_rows::set_provisional_grade_graded_anonymously(pool, pg.id, v).await?;
+                                pg.graded_anonymously = Some(v);
+                            }
+                            provisional_by_sub.insert(sub.id, pg);
+                            result_sub_ids.push(sub.id);
+                        }
+                        Err(GradeError::BadRequest(msg)) => grade_err = Some((StatusCode::BAD_REQUEST, msg)),
+                        Err(GradeError::Forbidden(msg)) => grade_err = Some((StatusCode::FORBIDDEN, msg)),
+                        Err(GradeError::NotFound) => return Ok(not_found(&call)),
+                        Err(GradeError::Fallback(r)) => return Err(Fallback(r)),
+                        Err(GradeError::Db(err)) => return Err(Fallback::from(err)),
+                    }
+                    continue;
+                }
 
                 // `is_default_grade_for_missing`: grade with no grader
                 let no_grader = param_bool(e.raw.get("set_by_default_grade"))
@@ -588,6 +756,9 @@ async fn handle_update_submission(
     for v in all_versions {
         versions_by_sub.entry(v.versionable_id).or_default().push(v);
     }
+    for id in &stale_ids {
+        versions_by_sub.insert(*id, pre_save_versions.remove(id).unwrap_or_default());
+    }
     let mut comments_by_sub: HashMap<i64, Vec<sgdb::SgCommentRow>> = HashMap::new();
     let mut comment_user_ids: Vec<i64> = vec![viewer];
     for s in &subs {
@@ -685,7 +856,25 @@ async fn handle_update_submission(
         let anonymize = anon_map[&sub.assignment_id];
         let omitted = if anonymize { "user_id" } else { "anonymous_id" };
 
-        let mut obj = submission_attrs_map(sub);
+        // `apply_provisional_grade_filter!`: render the grader's provisional grade
+        let provisional = provisional_by_sub.get(&sub.id);
+        let filtered;
+        let shown = match provisional {
+            Some(pg) => {
+                let mut f = sub.clone();
+                f.grade = pg.grade.clone();
+                f.score = pg.score;
+                f.graded_at = pg.graded_at;
+                f.grade_matches_current_submission = Some(match (sub.submitted_at, pg.graded_at) {
+                    (Some(s), Some(g)) => s <= g,
+                    _ => true,
+                });
+                filtered = f;
+                &filtered
+            }
+            None => sub,
+        };
+        let mut obj = submission_attrs_map(shown);
         obj.shift_remove(omitted);
 
         let versions = versions_by_sub
@@ -693,7 +882,7 @@ async fn handle_update_submission(
             .map(Vec::as_slice)
             .unwrap_or(&[]);
         let history = build_update_submission_history(
-            sub,
+            shown,
             versions,
             sga,
             omitted,
@@ -703,11 +892,11 @@ async fn handle_update_submission(
         obj.insert("submission_history".into(), Value::Array(history));
         obj.insert("attachments".into(), Value::Array(vec![]));
 
-        let entered_score = match (sub.score, sub.points_deducted) {
+        let entered_score = match (shown.score, shown.points_deducted) {
             (Some(s), Some(d)) => Some(s + d),
             (s, _) => s,
         };
-        let entered_grade = if sub.points_deducted.is_some_and(|d| d > 0.0) {
+        let entered_grade = if shown.points_deducted.is_some_and(|d| d > 0.0) {
             entered_score.map(|sc| {
                 sg::score_to_grade(
                     sc,
@@ -717,10 +906,10 @@ async fn handle_update_submission(
                     &gs_map[&sub.assignment_id],
                 )
             })
-        } else if sub.points_deducted.is_some_and(|d| d == 0.0) {
-            sub.grade.clone().or_else(|| entered_score.map(format_points_grade))
+        } else if shown.points_deducted.is_some_and(|d| d == 0.0) {
+            shown.grade.clone().or_else(|| entered_score.map(format_points_grade))
         } else {
-            sub.grade.clone()
+            shown.grade.clone()
         };
         obj.insert(
             "entered_score".into(),
@@ -765,10 +954,18 @@ async fn handle_update_submission(
         obj.insert("missing".into(), json!(missing));
         obj.insert("grading_status".into(), json!(status));
         obj.insert("assignment_visible".into(), json!(asg_visible_map[&sub.id]));
+        if let Some(pg) = provisional {
+            obj.insert("provisional_grade_id".into(), json!(pg.id));
+        }
 
         if discussion_checkpoints_enabled {
-            obj.insert("has_sub_assignment_submissions".into(), json!(false));
-            obj.insert("sub_assignment_submissions".into(), Value::Array(vec![]));
+            let (has_active, list) = if asg.has_sub_assignments {
+                sub_assignment_submissions_json(pool, asg.id, sub.user_id, now).await?
+            } else {
+                (false, vec![])
+            };
+            obj.insert("has_sub_assignment_submissions".into(), json!(has_active));
+            obj.insert("sub_assignment_submissions".into(), Value::Array(list));
         }
 
         out.push(json!({ "submission": Value::Object(obj) }));
@@ -782,6 +979,68 @@ async fn handle_update_submission(
             .map_err(|_| Fallback("gradebooks#update_submission location header"))?,
     );
     Ok(res)
+}
+
+/// `Checkpoints::SubAssignmentSubmissionSerializer.serialize` mapped through
+/// `sub_assignment_submission_json`, for a grader who can read every field.
+async fn sub_assignment_submissions_json(
+    pool: &canvas_db::PgPool,
+    parent_id: i64,
+    user_id: i64,
+    now: NaiveDateTime,
+) -> Result<(bool, Vec<Value>), Fallback> {
+    let mut out = Vec::new();
+    for sid in canvas_db::gradebook_rows::active_sub_assignment_ids(pool, parent_id).await? {
+        let Some(sa) = sg::load_grading_assignment(pool, sid).await? else {
+            return Err(Fallback("sub assignment row"));
+        };
+        let Some(ss) = sg::load_submission_any_state(pool, sid, user_id).await? else {
+            // `MissingSubAssignmentSubmissionError`
+            return Err(Fallback("missing sub assignment submission"));
+        };
+        if ss.workflow_state == "deleted" {
+            continue;
+        }
+        if ss.submission_type.as_deref() == Some("discussion_topic")
+            && sa.sub_assignment_tag.as_deref() == Some("reply_to_entry")
+        {
+            return Err(Fallback("sub assignment checkpoint completion time"));
+        }
+        let f = |v: Option<f64>| v.map_or(Value::Null, sgc::json_f64);
+        let mut m = serde_json::Map::new();
+        m.insert("seconds_late".into(), json!(ss.seconds_late(now, None)));
+        m.insert("custom_grade_status_id".into(), json!(ss.custom_grade_status_id));
+        m.insert("late_policy_status".into(), json!(ss.late_policy_status));
+        m.insert("late".into(), json!(ss.late(now, None)));
+        m.insert("missing".into(), json!(ss.missing(&sa, now, None)));
+        m.insert("excused".into(), json!(ss.excused));
+        let entered_score = ss.entered_score();
+        let entered_grade = if ss.points_deducted.is_some_and(|d| d > 0.0) {
+            return Err(Fallback("sub assignment entered_grade with deductions"));
+        } else {
+            ss.grade.clone()
+        };
+        m.insert("entered_grade".into(), json!(entered_grade));
+        m.insert("entered_score".into(), f(entered_score));
+        m.insert("grade".into(), json!(ss.grade));
+        m.insert("score".into(), f(ss.score));
+        m.insert("user_id".into(), json!(ss.user_id));
+        // `submission_json`: `hash["grade_matches_current_submission"] != false`
+        m.insert(
+            "grade_matches_current_submission".into(),
+            json!(ss.grade_matches_current_submission != Some(false)),
+        );
+        m.insert(
+            "submitted_at".into(),
+            json!(ss.submitted_at.map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string())),
+        );
+        m.insert("points_deducted".into(), f(ss.points_deducted));
+        m.insert("sub_assignment_tag".into(), json!(sa.sub_assignment_tag));
+        m.insert("published_grade".into(), json!(ss.published_grade));
+        m.insert("published_score".into(), f(ss.published_score));
+        out.push(Value::Object(m));
+    }
+    Ok((!out.is_empty(), out))
 }
 
 async fn has_previous_graded_version(
@@ -995,7 +1254,8 @@ fn build_update_submission_history(
         }
     }
     if selected.is_empty() {
-        selected.push(parse_ver(&versions[0]));
+        // `versions.to_a[0, 1]`: the association is ordered `number DESC`
+        selected.push(parse_ver(versions.last().expect("non-empty versions")));
     }
     selected.sort_by_key(|v| v.submitted_at);
     selected.into_iter().map(|vsub| build_one(&vsub)).collect()

@@ -38,6 +38,9 @@ def norm_val(v):
         for k, val in v.items():
             if k in VOLATILE_KEYS and val is not None:
                 out[k] = "VOLATILE"
+            elif k == "sub_assignment_submissions" and isinstance(val, list):
+                # Rails reads `assignment.sub_assignments` with no ORDER BY
+                out[k] = sorted(norm_val(val), key=lambda x: str(x.get("sub_assignment_tag")))
             else:
                 out[k] = norm_val(val)
         return out
@@ -60,6 +63,34 @@ path = f"/courses/{cid}/gradebook/update_submission"
 # Each case supplies (name, who, path, rails_data, rust_data) using twin students
 # so both servers mutate identical starting DB state.
 cases = [
+    (
+        "checkpoint_reply_to_topic",
+        "teacher",
+        path,
+        [("submission[assignment_id]", s["asg_cp_id"]), ("submission[user_id]", s["s1_rails_id"]), ("submission[grade]", "4"), ("sub_assignment_tag", "reply_to_topic")],
+        [("submission[assignment_id]", s["asg_cp_id"]), ("submission[user_id]", s["s1_rust_id"]), ("submission[grade]", "4"), ("sub_assignment_tag", "reply_to_topic")],
+    ),
+    (
+        "checkpoint_reply_to_entry_default",
+        "teacher",
+        path,
+        [("submission[assignment_id]", s["asg_cp_id"]), ("submission[user_id]", s["s1_rails_id"]), ("submission[grade]", "3"), ("submission[set_by_default_grade]", "true"), ("sub_assignment_tag", "reply_to_entry"), ("dont_overwrite_grades", "true")],
+        [("submission[assignment_id]", s["asg_cp_id"]), ("submission[user_id]", s["s1_rust_id"]), ("submission[grade]", "3"), ("submission[set_by_default_grade]", "true"), ("sub_assignment_tag", "reply_to_entry"), ("dont_overwrite_grades", "true")],
+    ),
+    (
+        "checkpoint_no_tag",
+        "teacher",
+        path,
+        [("submission[assignment_id]", s["asg_cp_id"]), ("submission[user_id]", s["s2_rails_id"]), ("submission[grade]", "2")],
+        [("submission[assignment_id]", s["asg_cp_id"]), ("submission[user_id]", s["s2_rust_id"]), ("submission[grade]", "2")],
+    ),
+    (
+        "checkpoint_student_refused",
+        "s1",
+        path,
+        [("submission[assignment_id]", s["asg_cp_id"]), ("submission[user_id]", s["s2_rails_id"]), ("submission[grade]", "2"), ("sub_assignment_tag", "reply_to_topic")],
+        [("submission[assignment_id]", s["asg_cp_id"]), ("submission[user_id]", s["s2_rust_id"]), ("submission[grade]", "2"), ("sub_assignment_tag", "reply_to_topic")],
+    ),
     (
         "default_grade_missing",
         "teacher",

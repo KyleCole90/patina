@@ -1894,3 +1894,203 @@ async fn course_allows_grade_publishing(pool: &canvas_db::PgPool) -> Result<bool
         .unwrap_or_else(|| "instructure_csv".to_string());
     Ok(format_type == "instructure_csv")
 }
+
+// ---------------------------------------------------------------------------
+// GET /courses/{course_id}/gradebook/submissions_upload/{assignment_id}
+// ---------------------------------------------------------------------------
+
+pub async fn show_submissions_upload(
+    State(app): State<AppState>,
+    Path((course_id, assignment_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    page::serve(app, req, move |req| handle_show_submissions_upload(req, course_id, assignment_id)).await
+}
+
+fn yaml_get<'a>(entries: &'a [(Yaml, Yaml)], key: &str) -> Option<&'a Yaml> {
+    entries.iter().find_map(|(k, v)| match k {
+        Yaml::Str(s) | Yaml::Symbol(s) if s == key => Some(v),
+        _ => None,
+    })
+}
+
+fn yaml_entries(v: &Yaml) -> Option<&[(Yaml, Yaml)]> {
+    match v {
+        Yaml::Hash(e) | Yaml::HashWithIndifferentAccess(e) => Some(e),
+        _ => None,
+    }
+}
+
+fn yaml_text(v: Option<&Yaml>) -> Result<String, Fallback> {
+    match v {
+        Some(Yaml::Str(s)) => Ok(s.clone()),
+        Some(Yaml::Int(n)) => Ok(n.to_string()),
+        Some(Yaml::Nil) | None => Ok(String::new()),
+        _ => Err(Fallback("submissions upload results value")),
+    }
+}
+
+/// `GradebooksController#show_submissions_upload` with the
+/// `show_submissions_upload.html.erb` view and `Submission::UploadPresenter`.
+async fn handle_show_submissions_upload(
+    req: Req,
+    raw_course_id: String,
+    raw_assignment_id: String,
+) -> Result<Response, Fallback> {
+    use std::fmt::Write as _;
+    let course_id = parse_id(&raw_course_id).ok_or(Fallback("invalid course_id"))?;
+    let assignment_id = parse_id(&raw_assignment_id).ok_or(Fallback("invalid assignment_id"))?;
+    let shell = Shell::load(&req).await?;
+    let ctx = CourseShell::load(&req, &shell, course_id, &["manage_grades"]).await?;
+    if !ctx.can("manage_grades") {
+        return Err(Fallback("show_submissions_upload unauthorized HTML"));
+    }
+    let pool = req.ctx.app.db.default_pool();
+    let Some(asg) = canvas_db::speedgrader_rows::assignment_by_id(pool, assignment_id).await? else {
+        return Err(Fallback("show_submissions_upload assignment not found"));
+    };
+    if asg.context_type != "Course" || asg.context_id != course_id || asg.workflow_state == "deleted" {
+        return Err(Fallback("show_submissions_upload assignment not found"));
+    }
+    // `allows_gradebook_uploads?`: `!large_roster?`, a course setting that
+    // defaults to the root account's `large_course_rosters?`
+    let (course_raw, root_raw) = db::course_and_root_settings(pool, course_id)
+        .await?
+        .ok_or(Fallback("show_submissions_upload course settings"))?;
+    let course_settings = Settings::parse(course_raw.as_deref());
+    let large_roster = match course_settings.get("large_roster") {
+        Some(_) => course_settings.truthy("large_roster"),
+        None => Settings::parse(root_raw.as_deref()).truthy("large_course_rosters"),
+    };
+    if large_roster {
+        return Err(Fallback("show_submissions_upload large roster redirect"));
+    }
+    if crate::routes::speedgrader::common::anonymize_students(pool, &asg).await? {
+        return Err(Fallback("show_submissions_upload anonymous presenter"));
+    }
+
+    let title = format!("{}: Submissions Uploaded", asg.title.as_deref().unwrap_or(""));
+    let title_esc = html_escape(&title);
+    let progress = db::latest_submission_reupload_progress(pool, assignment_id).await?;
+    let state = progress.as_ref().map(|p| p.0.as_str());
+    let finished = state == Some("completed");
+    let failed = state == Some("failed");
+    let pending = matches!(state, Some("queued" | "running"));
+
+    let mut comments: Vec<(String, String, Vec<(String, String, String)>, String)> = Vec::new();
+    let mut ignored: Vec<String> = Vec::new();
+    if finished {
+        let raw = progress.as_ref().and_then(|p| p.1.as_deref()).unwrap_or("");
+        let doc = yaml::decode(raw).map_err(|_| Fallback("submissions upload results YAML"))?;
+        let top = yaml_entries(&doc).ok_or(Fallback("submissions upload results shape"))?;
+        if let Some(Yaml::Array(cs)) = yaml_get(top, "comments") {
+            for c in cs {
+                let ce = yaml_entries(c).ok_or(Fallback("submissions upload comment shape"))?;
+                let sub = yaml_get(ce, "submission").and_then(yaml_entries).ok_or(Fallback("comment submission"))?;
+                let uid = yaml_text(yaml_get(sub, "user_id"))?;
+                let name = yaml_text(yaml_get(sub, "user_name"))?;
+                let cid = yaml_text(yaml_get(ce, "id"))?;
+                let mut files = Vec::new();
+                if let Some(Yaml::Array(atts)) = yaml_get(ce, "attachments") {
+                    for a in atts {
+                        let ae = yaml_entries(a).ok_or(Fallback("comment attachment shape"))?;
+                        files.push((
+                            yaml_text(yaml_get(ae, "id"))?,
+                            yaml_text(yaml_get(ae, "display_name"))?,
+                            yaml_text(yaml_get(ae, "filename"))?,
+                        ));
+                    }
+                }
+                comments.push((uid, name, files, cid));
+            }
+        }
+        if let Some(Yaml::Array(fs)) = yaml_get(top, "ignored_files") {
+            for f in fs {
+                ignored.push(yaml_text(Some(f))?);
+            }
+        }
+    }
+
+    let mut html = String::new();
+    let _ = write!(
+        html,
+        "\n<div class=\"TopLinks\">\n  <a href=\"/courses/{course_id}/assignments/{assignment_id}\" class=\"btn\">\n    <i class=\"icon-arrow-left\"></i>\n    Back to Assignment\n  </a>\n\n  <a href=\"/courses/{course_id}/gradebook\" class=\"btn\">\n    Gradebook\n  </a>\n</div>\n\n"
+    );
+    if progress.is_none() {
+        html.push_str("  <div class=\"NoUploads\">\n    <div class=\"NoUploads__svg\"></div>\n\n    <h2 class=\"Heading\">No Submissions Have Been Uploaded</h2>\n\n    <p>To upload some submissions for this assignment, click on the &quot;Back to Assignment&quot; button above.</p>\n  </div>\n");
+    } else {
+        let _ = write!(html, "  <h2 class=\"Heading\">{title_esc}</h2>\n");
+    }
+    if pending {
+        html.push_str("  <div class=\"Alert ic-flash-info\">\n    <div class=\"ic-flash__icon\" aria-hidden=\"true\">\n      <i class=\"icon-info\"></i>\n    </div>\n\n    <p>We are currently processing your files. This may take a while depending on the file size of the submissions.\nYou may navigate away from this screen and check back later by clicking on the &quot;View Upload Status&quot; link on\nthe assignment page, or refresh this page to see the status.</p>\n  </div>\n");
+    } else if failed {
+        html.push_str("  <div class=\"Alert ic-flash-error\">\n    <div class=\"ic-flash__icon\" aria-hidden=\"true\">\n      <i class=\"icon-no\"></i>\n    </div>\n\n    <p>Oops, there was a problem re-uploading submissions. Check the zip file for issues and try again.</p>\n  </div>\n");
+    } else if finished {
+        html.push_str("  <div class=\"Alert ic-flash-success\">\n    <div class=\"ic-flash__icon\" aria-hidden=\"true\">\n      <i class=\"icon-check\"></i>\n    </div>\n\n    <p>Done! We took the files you uploaded and attached them with a short comment\nto each user&#39;s submission page for this assignment. The students will get a\nnotification that a new comment was added.</p>\n  </div>\n");
+        if !comments.is_empty() {
+            let heading = if comments.len() == 1 {
+                "(1) file was attached to the following user submission".to_string()
+            } else {
+                format!("({}) files were attached to the following user submissions", comments.len())
+            };
+            let _ = write!(
+                html,
+                "\n    <h3 class=\"Heading\">{heading}</h3>\n\n    <table class=\"ic-Table\" id=\"student-files\">\n      <thead>\n        <tr>\n          <th scope=\"col\">Student</th>\n          <th scope=\"col\">File</th>\n        </tr>\n      </thead>\n\n      <tbody>\n"
+            );
+            for (uid, name, files, cid) in &comments {
+                let sub_href = format!("/courses/{course_id}/assignments/{assignment_id}/submissions/{uid}");
+                let _ = write!(
+                    html,
+                    "          <tr>\n            <th scope=\"row\">\n              <a href=\"{sub_href}\">\n                {}\n              </a>\n            </th>\n\n            <td>\n",
+                    html_escape(name)
+                );
+                let last = files.len().saturating_sub(1);
+                for (i, (fid, display, filename)) in files.iter().enumerate() {
+                    let renamed = filename != display;
+                    let comma = if renamed || i == last { "" } else { "," };
+                    let _ = write!(
+                        html,
+                        "\n                <a href=\"{sub_href}?comment_id={cid}&amp;download={fid}\">{}</a>{comma}\n",
+                        html_escape(display)
+                    );
+                    if renamed {
+                        let comma2 = if i == last { "" } else { "," };
+                        let _ = write!(html, "                  <small>(renamed from {})</small>{comma2}\n", html_escape(filename));
+                    }
+                }
+                html.push_str("            </td>\n          </tr>\n");
+            }
+            html.push_str("      </tbody>\n    </table>\n");
+        }
+        if !ignored.is_empty() {
+            let heading = if ignored.len() == 1 {
+                "(1) file was ignored".to_string()
+            } else {
+                format!("({}) files were ignored", ignored.len())
+            };
+            let _ = write!(
+                html,
+                "\n    <h3 class=\"Heading\">{heading}</h3>\n\n    <p>There were some files we didn&#39;t know what to do with. They have not been\nadded to anyone&#39;s submission page.</p>\n\n    <ul id=\"ignored-files\">\n"
+            );
+            for f in &ignored {
+                // `ignored_file.match(/\/([^\/]*)\z/)[1]`
+                let Some(pos) = f.rfind('/') else {
+                    return Err(Fallback("ignored file without a slash"));
+                };
+                let _ = write!(html, "      <li>{}</li>\n", html_escape(&f[pos + 1..]));
+            }
+            html.push_str("    </ul>\n");
+        }
+    }
+
+    let page = ctx.page(Page {
+        title: Some(title),
+        css_bundles: vec!["show_submissions_upload"],
+        crumbs: vec![Crumb::link("Grades", format!("/courses/{course_id}/grades"))],
+        active_tab: Some("grades"),
+        context_in_env: true,
+        content: html,
+        ..Default::default()
+    });
+    page::render(&req, &shell, page).await
+}
