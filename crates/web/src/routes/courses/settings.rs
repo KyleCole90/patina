@@ -142,8 +142,6 @@ async fn update_settings_action(call: Call, raw: String, lang: Option<String>) -
         "homeroom_course",
         "sync_enrollments_from_homeroom",
         "homeroom_course_id",
-        "course_color",
-        "friendly_name",
         "enable_course_paces",
         "horizon_course",
         "default_discussion_settings",
@@ -229,6 +227,15 @@ async fn update_settings_action(call: Call, raw: String, lang: Option<String>) -
         }
     }
 
+    // `course_color=` and `friendly_name=` (`alt_name`): plain settings here,
+    // stored as `val.to_s.presence`
+    for (param_name, yaml_key) in [("course_color", "course_color"), ("friendly_name", "alt_name")] {
+        if params.has(param_name) {
+            let v = params.get(param_name).unwrap_or("").to_string();
+            set_yaml(yaml_key, (!v.is_empty()).then_some(YamlVal::Str(v)));
+        }
+    }
+
     // 4. Boolean YAML settings
     let bool_yaml_settings: &[(&str, &str)] = &[
         ("allow_student_discussion_topics", "allow_student_discussion_topics"),
@@ -303,25 +310,13 @@ async fn update_settings_action(call: Call, raw: String, lang: Option<String>) -
         }
     }
 
-    // Diff settings keys for Auditors::Course
-    for &(_, yaml_key) in bool_yaml_settings {
-        let old_v = yaml_to_json(get_yaml_val(&old_entries, yaml_key));
-        let new_v = yaml_to_json(get_yaml_val(&yaml_entries, yaml_key));
+    // Diff settings keys for Auditors::Course: `changed_settings` walks
+    // `Course.settings_options` in definition order
+    for key in COURSE_SETTINGS_ORDER {
+        let old_v = yaml_to_json(get_yaml_val(&old_entries, key));
+        let new_v = yaml_to_json(get_yaml_val(&yaml_entries, key));
         if old_v != new_v {
-            audit_changes.insert(yaml_key.into(), json!([old_v, new_v]));
-        }
-    }
-    for extra_key in [
-        "allow_final_grade_override",
-        "show_student_only_module_id",
-        "show_teacher_only_module_id",
-        "default_due_time",
-        "conditional_release",
-    ] {
-        let old_v = yaml_to_json(get_yaml_val(&old_entries, extra_key));
-        let new_v = yaml_to_json(get_yaml_val(&yaml_entries, extra_key));
-        if old_v != new_v {
-            audit_changes.insert(extra_key.into(), json!([old_v, new_v]));
+            audit_changes.insert((*key).into(), json!([old_v, new_v]));
         }
     }
 
@@ -939,3 +934,19 @@ pub(crate) fn random_uuid() -> String {
 pub(crate) fn bad_request_msg(call: &Call, msg: &str) -> Response {
     call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!({ "message": msg })))
 }
+
+/// `Course.settings_options.keys`, in definition order.
+const COURSE_SETTINGS_ORDER: &[&str] = &[
+    "csp_disabled", "hide_final_grade", "hide_sections_on_course_users_page", "hide_distribution_graphs",
+    "allow_final_grade_override", "allow_student_discussion_topics", "allow_student_discussion_editing",
+    "allow_student_forum_attachments", "allow_student_discussion_reporting", "allow_student_anonymous_discussion_topics",
+    "use_default_discussion_settings", "default_discussion_settings", "show_total_grade_as_points",
+    "filter_speed_grader_by_student_group", "default_student_gradebook_view", "lock_all_announcements", "large_roster",
+    "course_format", "newquizzes_engine_selected", "image_id", "image_url", "banner_image_id", "banner_image_url",
+    "organize_epub_by_content_type", "enable_offline_web_export", "is_public_to_auth_users",
+    "overridden_course_visibility", "restrict_quantitative_data", "restrict_student_future_view",
+    "restrict_student_past_view", "timetable_data", "syllabus_master_template_id", "syllabus_course_summary",
+    "syllabus_updated_at", "enable_course_paces", "usage_rights_required", "course_color", "alt_name",
+    "default_due_time", "conditional_release", "search_embedding_version", "show_student_only_module_id",
+    "show_teacher_only_module_id", "public_syllabus", "public_syllabus_to_auth", "files_visibility",
+];

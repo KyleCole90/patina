@@ -39,8 +39,13 @@ pub(super) async fn pending(
     let pool = ctx.app.db.default_pool();
     let rows = cdb::course_user_invitation_enrollments(pool, course.id, login.user.id).await?;
     let pending = rows.iter().any(|r| matches!(r.workflow_state.as_str(), "invited" | "creation_pending"));
-    if !pending && invitation.is_none_or(str::is_empty) {
-        return Ok(None);
+    if !pending {
+        // `?invitation=` looks up an invited or rejected enrollment of anyone's
+        let Some(uuid) = invitation.filter(|u| !u.is_empty()) else { return Ok(None) };
+        return match cdb::course_enrollment_state_by_uuid(pool, course.id, uuid).await?.as_deref() {
+            Some("invited" | "rejected") => Err(Fallback("invitation link to another enrollment")),
+            _ => Ok(None),
+        };
     }
     const UNPORTED: &str = "pending enrollment invitation";
     let [inv] = <[InvitationEnrollmentRow; 1]>::try_from(rows).map_err(|_| Fallback(UNPORTED))?;

@@ -5165,28 +5165,74 @@ pub async fn enroll_users_users(pool: &PgPool, ids: &[i64]) -> Result<Vec<Enroll
     .await
 }
 
-/// Whether `user_id` has any enrollment `Course#enroll_user` could reuse:
-/// same type and role in the course, or in the section through another
-/// course (cross-listing).
-pub async fn enroll_user_reusable_exists(
+/// The enrollment `Course#enroll_user` reuses with
+/// `allow_multiple_enrollments`: same type and role (no associated user) in
+/// the section, in this course or through another course (cross-listing).
+#[derive(Debug, FromRow)]
+pub struct ReusableEnrollmentRow {
+    pub id: i64,
+    pub course_id: i64,
+    pub workflow_state: String,
+    pub limit_privileges_to_course_section: bool,
+    /// any of the columns `enroll_user` resets to nil is set
+    pub has_reset_fields: bool,
+}
+
+pub async fn enroll_user_reusable(
     pool: &PgPool,
     course_id: i64,
     section_id: i64,
     user_id: i64,
     kind: &str,
     role_id: i64,
-) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.enrollments
-           WHERE user_id = $3 AND type = $4 AND role_id = $5 AND associated_user_id IS NULL
-             AND (course_id = $1 OR course_section_id = $2))",
+) -> Result<Option<ReusableEnrollmentRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, course_id, workflow_state, limit_privileges_to_course_section,
+                (self_enrolled IS NOT NULL OR start_at IS NOT NULL OR end_at IS NOT NULL
+                 OR sis_pseudonym_id IS NOT NULL OR temporary_enrollment_source_user_id IS NOT NULL
+                 OR temporary_enrollment_pairing_id IS NOT NULL) AS has_reset_fields
+         FROM public.enrollments
+         WHERE user_id = $3 AND type = $4 AND role_id = $5 AND associated_user_id IS NULL
+           AND course_section_id = $2
+         ORDER BY (course_id = $1) DESC, id LIMIT 1",
     )
     .bind(course_id)
     .bind(section_id)
     .bind(user_id)
     .bind(kind)
     .bind(role_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `has_enrollment_write_side_effects` without the assignments clause, for
+/// callers that run the SubmissionLifecycleManager recompute themselves.
+pub async fn enrollment_side_effects_besides_assignments(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT
+           EXISTS (SELECT 1 FROM public.user_observers WHERE user_id = $2 AND workflow_state <> 'deleted')
+           OR EXISTS (SELECT 1 FROM public.web_conferences WHERE context_id = $1 AND context_type = 'Course')
+           OR EXISTS (SELECT 1 FROM public.favorites WHERE user_id = $2 AND context_type = 'Course')
+           OR EXISTS (SELECT 1 FROM public.appointment_group_contexts WHERE context_id = $1 AND context_type = 'Course')
+           OR EXISTS (SELECT 1 FROM public.scores s JOIN public.enrollments e ON e.id = s.enrollment_id WHERE e.course_id = $1 AND e.user_id = $2)",
+    )
+    .bind(course_id)
+    .bind(user_id)
     .fetch_one(pool)
+    .await
+}
+
+/// `AbstractAssignment.active.where(context: course).pluck(:id)`
+pub async fn course_active_assignment_ids(pool: &PgPool, course_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM public.assignments WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted' ORDER BY id",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
     .await
 }
 
@@ -5326,4 +5372,99 @@ pub async fn delete_course_enrollments(conn: &mut PgConnection, course_id: i64) 
         .execute(&mut *conn)
         .await?;
     Ok(user_ids)
+}
+
+/// `observed_users`' `has_own_enrollments`: an `active_or_pending_by_date`
+/// enrollment in the course that isn't an observer's with an associated user.
+pub async fn course_user_has_own_current_enrollment(pool: &PgPool, course_id: i64, user_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.enrollments e
+           JOIN public.enrollment_states es ON es.enrollment_id = e.id
+          WHERE e.course_id = $1 AND e.user_id = $2 AND es.restricted_access = FALSE
+            AND es.state IN ('active', 'invited', 'pending_invited', 'pending_active')
+            AND (e.type <> 'ObserverEnrollment' OR e.associated_user_id IS NULL))",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// Whether any of the user's enrollments in the course is limited to its section.
+pub async fn course_user_section_limited(pool: &PgPool, course_id: i64, user_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.enrollments WHERE course_id = $1 AND user_id = $2
+          AND workflow_state NOT IN ('deleted', 'rejected', 'inactive') AND limit_privileges_to_course_section)",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// `Api.sis_relation` for `sis_user_id:`: the users of the root account's
+/// active pseudonyms with that SIS id.
+pub async fn user_ids_by_sis_user_id(pool: &PgPool, root_account_id: i64, sis_user_id: &str) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT user_id FROM public.pseudonyms
+          WHERE account_id = $1 AND sis_user_id = $2 AND workflow_state <> 'deleted' ORDER BY user_id",
+    )
+    .bind(root_account_id)
+    .bind(sis_user_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `Course#user_is_student?(user)`: an `active_by_date` StudentEnrollment
+/// (the caller checks `available?`).
+pub async fn course_user_is_active_student(pool: &PgPool, course_id: i64, user_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.enrollments e JOIN public.enrollment_states es ON es.enrollment_id = e.id
+          WHERE e.course_id = $1 AND e.user_id = $2 AND e.type = 'StudentEnrollment' AND es.state = 'active')",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// The course's student enrollments' users in any state (EffectiveDueDates
+/// applies its own enrollment filters).
+pub async fn course_any_student_ids(pool: &PgPool, course_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT user_id FROM public.enrollments
+          WHERE course_id = $1 AND type IN ('StudentEnrollment', 'StudentViewEnrollment') ORDER BY user_id",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `User#visible_groups`: `current_groups` (accepted memberships in
+/// collaborative, not-deleted groups; no ORDER BY in Rails, membership order
+/// here) kept by `filter_visible_groups_for_user`. Each row: group id, name,
+/// context name, and the course's non-default term name.
+pub async fn user_visible_groups(pool: &PgPool, user_id: i64) -> Result<Vec<(i64, Option<String>, Option<String>, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT g.id, g.name,
+                CASE WHEN g.context_type = 'Course' THEN c.name ELSE a.name END,
+                CASE WHEN g.context_type = 'Course' AND t.id IS NOT NULL
+                          AND t.name IS DISTINCT FROM 'Default Term' THEN t.name END
+           FROM public.group_memberships gm
+           JOIN public.groups g ON g.id = gm.group_id
+           LEFT JOIN public.courses c ON g.context_type = 'Course' AND c.id = g.context_id
+           LEFT JOIN public.accounts a ON g.context_type = 'Account' AND a.id = g.context_id
+           LEFT JOIN public.enrollment_terms t ON t.id = c.enrollment_term_id
+          WHERE gm.user_id = $1 AND gm.workflow_state = 'accepted'
+            AND g.workflow_state <> 'deleted' AND COALESCE(g.non_collaborative, false) = false
+            AND (g.context_type <> 'Course' OR EXISTS(
+                  SELECT 1 FROM public.enrollments e JOIN public.courses ec ON ec.id = e.course_id
+                   WHERE e.user_id = $1 AND e.course_id = g.context_id
+                     AND e.workflow_state IN ('active', 'invited') AND ec.workflow_state <> 'deleted'
+                     AND (e.type IN ('TeacherEnrollment', 'TaEnrollment', 'DesignerEnrollment') OR ec.workflow_state = 'available')))
+          ORDER BY gm.id",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
 }

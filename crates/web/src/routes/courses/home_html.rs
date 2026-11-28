@@ -143,7 +143,8 @@ pub async fn course_show(
         .get(axum::http::header::COOKIE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    page::serve(app, req, move |r| course_show_page(r, id, cookie_header)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |r| course_show_page(r, id, cookie_header, headers)).await
 }
 
 pub async fn courses_index(State(app): State<AppState>, req: Request) -> Response {
@@ -155,7 +156,8 @@ pub async fn confirm_action(
     Path(course_id): Path<String>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |r| confirm_action_page(r, course_id)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |r| confirm_action_page(r, course_id, headers)).await
 }
 
 pub async fn prior_users(
@@ -163,7 +165,8 @@ pub async fn prior_users(
     Path(course_id): Path<String>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |r| prior_users_page(r, course_id)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |r| prior_users_page(r, course_id, headers)).await
 }
 
 pub async fn course_user_services(
@@ -314,24 +317,21 @@ async fn course_show_page(
     req: Req,
     raw_id: String,
     cookie_header: Option<String>,
+    headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
     if raw_id.contains('.') {
         return Err(Fallback("courses#show format suffix"));
     }
     let cid = parse_course_id(&raw_id)?;
     let has_reg_success = req.params.get("registration_success").is_some();
-    if req.params.get("invitation").is_some()
-        || req.params.get("verification").is_some()
-        || req.params.get("embed").is_some()
-    {
-        return Err(Fallback("courses#show special query param"));
-    }
+    // `embed` only changes the K-5 dashboard (`in_mobile_webview?` has no
+    // callers); `invitation` and `verification` are read in `check_invitation`
     if req.params.get("view").is_some_and(|v| v != "feed") {
         return Err(Fallback("courses#show non-feed view param"));
     }
 
     let for_reload = req.params.get("for_reload").is_some();
-    let shell = Shell::load_k5_observed_nicknames(&req, Some(cid), cookie_header.as_deref()).await?;
+    let shell = Shell::load_k5_observed_nicknames_embed(&req, Some(cid), cookie_header.as_deref()).await?;
     let pool = req.ctx.app.db.default_pool();
     let Some(course) = cdb::course_by_id(pool, cid).await? else {
         if shell.k5_user {
@@ -342,6 +342,10 @@ async fn course_show_page(
     if !course.horizon_course {
         let acct_chain = pedb::account_chain_settings(pool, course.account_id).await?;
         if account_inherited_bool(&acct_chain, "enable_as_k5_account", false) {
+            // the K-5 dashboard hides its headers under `embed`
+            if req.params.get("embed").is_some() {
+                return Err(Fallback("courses#show k5 embed"));
+            }
             if for_reload {
                 return Err(Fallback("courses#show k5 for_reload notice"));
             }
@@ -408,7 +412,29 @@ async fn course_show_page(
         return Ok(crate::redirect::found(&format!("/courses/{cid}/settings")));
     }
     if !can_read {
-        return Err(Fallback("courses#show not authorized"));
+        // `render :description` for an indexed course; `?invitation=` sets
+        // `@unauthorized_message`
+        if (course.indexed.unwrap_or(false) && course.workflow_state == "available") || req.params.get("invitation").is_some() {
+            return Err(Fallback("courses#show not authorized"));
+        }
+        if invite.is_some() {
+            return Err(Fallback("courses#show not authorized after an invitation"));
+        }
+        // `flash[:notice] = nil`, then `authorized_action(@context, @current_user, :read)`
+        let public = course.is_public.unwrap_or(false).then(|| course.name.clone().unwrap_or_default());
+        return crate::routes::groups_collab::pages::render_unauthorized_page(
+            &req,
+            &shell,
+            &headers,
+            Box::new(move |mut p| {
+                p.flash_cleared.push("notice");
+                ctx.page(p)
+            }),
+            public.as_deref(),
+            None,
+            false,
+        )
+        .await;
     }
 
     let me = shell.user.id;
@@ -502,6 +528,10 @@ async fn course_show_page(
         .as_ref()
         .is_some_and(|e| e.r#type == "ObserverEnrollment");
     let is_student = cdb::user_is_student_in_course(pool, cid, me).await?;
+    // `@context.user_is_student?(@current_user)` (course ENV, Recent Feedback,
+    // web export) and `participate_as_student` (`@is_student` on the modules
+    // home, `IS_STUDENT`); both are false for an invited or concluded student
+    let user_is_student = course.workflow_state == "available" && cdb::course_user_is_active_student(pool, cid, me).await?;
     let is_instructor = cdb::course_user_is_instructor(pool, cid, me).await? || can_read_as_admin;
     let observed_rows = if is_observer_enrolled {
         let has_obs_cookie = cookie_header
@@ -524,7 +554,7 @@ async fn course_show_page(
         .is_some_and(|e| matches!(e.r#type.as_str(), "StudentEnrollment" | "StudentViewEnrollment"));
 
     let facts = cdb::course_home_facts(pool, cid, course.account_id, me, now).await?;
-    if facts.has_pending_enrollment {
+    if facts.has_pending_enrollment && !invite.as_ref().is_some_and(|i| i.banner.is_some()) {
         return Err(Fallback("courses#show pending enrollment invitation"));
     }
     // the feed's stream items render below (`shared/_recent_activity`)
@@ -536,12 +566,46 @@ async fn course_show_page(
     if facts.has_sub_nav_tools {
         return Err(Fallback("courses#show course_home_sub_navigation tools"));
     }
-    if !enrollment_is_student && !is_syllabus_home && !(is_assignments_home && ctx.can("participate_as_student")) && facts.has_upcoming_events {
-        return Err(Fallback("courses#show coming up events"));
-    }
-    if !enrollment_is_student && facts.has_todo_items {
-        return Err(Fallback("courses#show teacher to do items"));
-    }
+    // `courses/_to_do_list` (`show_legacy_todo_list`) and Coming Up for a
+    // non-student, through the dashboard's renderer with `contexts: [@context]`
+    let shows_coming_up = !enrollment_is_student && !is_syllabus_home && !is_assignments_home;
+    let todo_coming_up = if !enrollment_is_student
+        && (facts.has_todo_items || (facts.has_upcoming_events && !is_syllabus_home && !is_assignments_home))
+    {
+        if is_assignments_home && !ctx.can("participate_as_student") && facts.has_upcoming_events {
+            return Err(Fallback("courses#show upcoming assignments list"));
+        }
+        // the shared needs-grading count limits a section-limited grader to its
+        // sections; Rails' to-do list counts every section
+        if facts.has_todo_items && cdb::course_user_section_limited(pool, cid, me).await? {
+            return Err(Fallback("courses#show section-limited grader to do"));
+        }
+        let call = crate::api::Call {
+            ctx: req.ctx.clone(),
+            params: crate::api::Params::from_query(""),
+            enc: crate::api::Encoding::default(),
+            origin: req.base_url(),
+        };
+        let cids: Vec<i64> = canvas_db::dashboard_rows::participating_course_ids(pool, me)
+            .await?
+            .into_iter()
+            .filter(|&c| c == cid)
+            .collect();
+        Some(
+            crate::routes::dashboard::page_views::teacher_todo_and_coming_up(
+                &call,
+                me,
+                shell.root.id,
+                &cids,
+                now,
+                now + chrono::Duration::days(7),
+                crate::routes::dashboard::page_views::TodoScope::Course(cid),
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
 
     let course_name = course.name.clone().unwrap_or_default();
     let course_code = course.course_code.clone().unwrap_or_else(|| course_name.clone());
@@ -599,7 +663,7 @@ async fn course_show_page(
             })
             .collect();
         Value::Array(list)
-    } else if enrollment.is_some() {
+    } else if cdb::course_user_has_own_current_enrollment(pool, cid, me).await? {
         json!([{
             "id": me.to_string(),
             "name": shell.user.name.as_deref().unwrap_or(""),
@@ -648,7 +712,7 @@ async fn course_show_page(
             "id": cid.to_string(),
             "long_name": format!("{course_name} - {course_code}"),
             "pages_url": format!("{base_url}/courses/{cid}/pages"),
-            "is_student": is_student,
+            "is_student": user_is_student,
             "is_instructor": is_instructor,
             "is_published": is_published,
             "front_page_title": front_page_title,
@@ -879,7 +943,7 @@ async fn course_show_page(
                 "enable_offline_web_export",
                 false,
             )
-            && (is_student || can_read_as_admin);
+            && (user_is_student || can_read_as_admin);
         if allow_web_export {
             return Err(Fallback("courses#show modules web_zip_export"));
         }
@@ -990,7 +1054,7 @@ async fn course_show_page(
         let bp = pedb::course_blueprint_status(pool, cid).await?;
         let is_master_course = matches!(bp, pedb::BlueprintStatus::Master);
         let is_child_course = matches!(bp, pedb::BlueprintStatus::Child);
-        let hide_blueprint_lock_for_children = !is_student
+        let hide_blueprint_lock_for_children = !ctx.can("participate_as_student")
             && is_child_course
             && flag_enabled_on(
                 &req,
@@ -1275,7 +1339,7 @@ async fn course_show_page(
                 json!(format!("/courses/{cid}/modules/items/estimated_duration_info")),
             );
             env.insert("COLLAPSED_MODULES".into(), json!([]));
-            env.insert("IS_STUDENT".into(), json!(is_student));
+            env.insert("IS_STUDENT".into(), json!(ctx.can("participate_as_student")));
             env.insert("COURSE_ID".into(), json!(cid));
             env.insert("PUBLISH_MENU_PROGRESS_ID".into(), Value::Null);
             env.insert("NO_MODULE_PROGRESSIONS".into(), json!(large_roster));
@@ -1340,7 +1404,7 @@ async fn course_show_page(
                 abs_ctx_url: &abs_ctx_url,
                 base_url: &base_url,
                 me,
-                is_student,
+                is_student: ctx.can("participate_as_student"),
                 can_add,
                 can_edit,
                 can_delete,
@@ -1733,6 +1797,9 @@ async fn course_show_page(
             html_escape(display_name)
         )
     };
+    if let Some(banner) = invite.as_ref().and_then(|i| i.banner.as_deref()) {
+        content.push_str(banner);
+    }
     if course.show_announcements_on_home_page.unwrap_or(false) {
         content.push_str("<div id=\"announcements_on_home_page\"></div>\n");
     }
@@ -1889,6 +1956,8 @@ async fn course_show_page(
     }
     if enrollment_is_student {
         right.push_str("        <div class=\"todo-list Sidebar__TodoListContainer\"></div>\n");
+    } else if let Some(t) = &todo_coming_up {
+        right.push_str(&t.todo);
     }
     if !user_groups.is_empty() {
         right.push_str("  <h2>Course Groups</h2>\n  <ul class=\"unstyled_list group_list\">\n");
@@ -1910,12 +1979,14 @@ async fn course_show_page(
         }
     } else if let Some(sr) = syllabus_right_html {
         right.push_str(&sr);
+    } else if let Some(t) = todo_coming_up.as_ref().filter(|_| shows_coming_up) {
+        right.push_str(&t.coming_up);
     } else if !enrollment_is_student {
         right.push_str(&format!(
             "<div class=\"events_list\n  coming_up\"\n>\n  <div class=\"h2 shared-space\">\n    <h2>Coming Up</h2>\n      <a\n        class='event-list-view-calendar icon-calendar-day standalone-icon element_toggler_inst_focus_ring'\n        href='{base_url}/calendar?include_contexts=course_{cid}'\n      >\n        View Calendar\n      </a>\n  </div>\n  <ul class=\"right-side-list events\">\n    <li>\n      <small>\n          Nothing for the next week\n      </small>\n    </li>\n  </ul>\n</div>\n"
         ));
     }
-    if is_student {
+    if user_is_student {
         right.push_str(&recent_feedback_html(&req, &shell, cid, me, now).await?);
     }
 
@@ -2037,7 +2108,7 @@ async fn course_show_page(
         flash_now: if for_reload {
             vec![("notice", "Course was successfully updated.".to_string())]
         } else if let Some(notice) = invite.as_ref().and_then(|i| i.notice.clone()) {
-            vec![("notice", notice)]
+            vec![notice]
         } else {
             vec![]
         },
@@ -2197,9 +2268,7 @@ async fn courses_index_page(req: Req) -> Result<Response, Fallback> {
     if shell.root_settings.truthy("enable_course_catalog") {
         return Err(Fallback("courses#index course catalog link"));
     }
-    if cdb::user_has_visible_groups(pool, me).await? {
-        return Err(Fallback("courses#index visible groups table"));
-    }
+    let visible_groups = cdb::user_visible_groups(pool, me).await?;
 
     // Check create_courses permissions on root account + MCC account
     let mcc_from_settings = shell
@@ -2533,6 +2602,18 @@ async fn courses_index_page(req: Req) -> Result<Response, Fallback> {
         content.push_str("<div class=\"content--hasMarginTop\">\n  <h2>Future Enrollments</h2>\n</div>\n");
         content.push_str(&render_table("future_enrollments_table", "fc", &future, false, false));
     }
+    if !visible_groups.is_empty() {
+        content.push_str("  <div class=\"content--hasMarginTop\">\n    <h2>My Groups</h2>\n  </div>\n  <table\n    id=\"my_groups_table\"\n    class=\"ic-Table ic-Table--bordered course-list-table\"\n  >\n    <thead>\n      <tr>\n        <th scope=\"col\" class=\"course-list-group-column\">Group</th>\n        <th\n          scope=\"col\"\n          class=\"course-list-course-title-column course-list-no-left-border\"\n        >Course</th>\n        <th scope=\"col\" class=\"course-list-term-column course-list-no-left-border\">Term</th>\n      </tr>\n    </thead>\n    <tbody>\n");
+        for (gid, name, ctx_name, term) in &visible_groups {
+            let name = html_escape(name.as_deref().unwrap_or_default());
+            content.push_str(&format!(
+                "        <tr>\n          <td>\n            <a href=/groups/{gid}>\n              <span class=\"name\" title=\"{name}\">\n                {name}\n              </span>\n            </a>\n          </td>\n          <td class=\"course-list-no-left-border\">\n            <span class=\"name\">{}</span>\n          </td>\n          <td class=\"course-list-no-left-border\">\n{}          </td>\n        </tr>\n",
+                html_escape(ctx_name.as_deref().unwrap_or_default()),
+                term.as_deref().map(|t| format!("              {}\n", html_escape(t))).unwrap_or_default(),
+            ));
+        }
+        content.push_str("    </tbody>\n  </table>\n");
+    }
 
     let mut env = Map::new();
     env.insert(
@@ -2576,7 +2657,7 @@ async fn courses_index_page(req: Req) -> Result<Response, Fallback> {
 // GET /courses/:course_id/confirm_action (`courses#confirm_action`, 1 req)
 // ============================================================================
 
-async fn confirm_action_page(req: Req, raw_course: String) -> Result<Response, Fallback> {
+async fn confirm_action_page(req: Req, raw_course: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     let cid = parse_course_id(&raw_course)?;
     let shell = Shell::load(&req).await?;
     if shell.fake_student() {
@@ -2600,7 +2681,12 @@ async fn confirm_action_page(req: Req, raw_course: String) -> Result<Response, F
         _ => return Err(Fallback("confirm_action unknown event")),
     };
     if !ctx.can(perm_name) {
-        return Err(Fallback("confirm_action not authorized"));
+        // `render_unauthorized_action`
+        let public = course.is_public.unwrap_or(false).then(|| course.name.clone().unwrap_or_default());
+        return crate::routes::groups_collab::pages::render_unauthorized_page(
+            &req, &shell, &headers, Box::new(move |p| ctx.page(p)), public.as_deref(), None, false,
+        )
+        .await;
     }
 
     let base_url = req.base_url();
@@ -2626,18 +2712,23 @@ async fn confirm_action_page(req: Req, raw_course: String) -> Result<Response, F
 // GET /courses/:course_id/users/prior (`context#prior_users`, 1 req)
 // ============================================================================
 
-async fn prior_users_page(req: Req, raw_course: String) -> Result<Response, Fallback> {
+async fn prior_users_page(req: Req, raw_course: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     let cid = parse_course_id(&raw_course)?;
     let shell = Shell::load(&req).await?;
     if shell.fake_student() {
         return Err(Fallback("student view user"));
     }
     let ctx = CourseShell::load(&req, &shell, cid, PRIOR_USERS_RIGHTS).await?;
-    if !ctx.can("manage_students")
-        || !ctx.can("allow_course_admin_actions")
-        || !ctx.can("read_prior_roster")
-    {
-        return Err(Fallback("prior_users not authorized"));
+    // `authorized_action` with a list grants on any of them
+    if !(ctx.can("manage_students") || ctx.can("allow_course_admin_actions") || ctx.can("read_prior_roster")) {
+        let pool = req.ctx.app.db.default_pool();
+        let course = cdb::course_by_id(pool, cid).await?.ok_or(Fallback("course not found"))?;
+        let public = course.is_public.unwrap_or(false).then(|| course.name.clone().unwrap_or_default());
+        // `page_has_instui_topnav`
+        return crate::routes::groups_collab::pages::render_unauthorized_page(
+            &req, &shell, &headers, Box::new(move |p| ctx.page(p)), public.as_deref(), None, true,
+        )
+        .await;
     }
     let pool = req.ctx.app.db.default_pool();
     if cdb::course_prior_users_count(pool, cid).await? > 0 {
@@ -3288,17 +3379,23 @@ fn avatars_service_enabled(allowed_services: Option<&str>) -> bool {
 /// What `check_enrollment` leaves for show: the flash notice it rendered
 /// and the session it wrote.
 struct Invite {
-    notice: Option<String>,
+    notice: Option<(&'static str, String)>,
     cookie: axum::http::HeaderValue,
+    /// `shared/_dashboard_invitation` under previews
+    banner: Option<String>,
 }
 
 /// `check_enrollment` on show with the user's own pending invitation:
 /// without previews, `enrollment_invitation` with `accept=1` accepts it and
-/// show renders on as a member. A preview renders the page for an invited
-/// user (`check_for_readonly_enrollment_state`'s notice), which goes to Rails.
+/// show renders on as a member. A preview renders the page for the invited
+/// user with the invitation banner and `check_for_readonly_enrollment_state`'s
+/// `html_notice`.
 async fn check_invitation(req: &Req, course: &cdb::CourseFull, cookie_header: Option<&str>) -> Result<Option<Invite>, Fallback> {
     use super::invitation;
     if req.ctx.login.is_none() {
+        if req.params.get("verification").is_some() {
+            return Err(Fallback("courses#show verification logged out"));
+        }
         return Ok(None);
     }
     let key = req.ctx.app.cookie_key.as_ref().ok_or(Fallback("invitation without a cookie key"))?;
@@ -3308,12 +3405,23 @@ async fn check_invitation(req: &Req, course: &cdb::CourseFull, cookie_header: Op
         hdrs.insert(axum::http::header::COOKIE, c);
     }
     let mut sess = crate::routes::auth::session_cookie::SessionHash::from_headers_with_expiry(key, &hdrs, now_ts, req.ctx.session_expire_after);
+    // `claim_course`: a matching `verification` stores the course uuid; the
+    // claim itself needs a `created` course, which goes to Rails
+    let claim = req.params.get("verification").is_some_and(|v| course.uuid.as_deref() == Some(v));
+    if claim {
+        sess.set_str("claim_course_uuid", course.uuid.as_deref().unwrap_or_default());
+    }
+    // a cookie written only for the claim: the stored flash renders on this page
+    let claim_only = |mut sess: crate::routes::auth::session_cookie::SessionHash| {
+        sess.delete("flash");
+        Invite { notice: None, cookie: sess.to_set_cookie(key, now_ts), banner: None }
+    };
     if let Some(accepted) = sess.get_str("accepted_enrollment_uuid") {
         // the show after an accept: `check_enrollment` clears the invitation
         // keys when the enrollment is in this course
         let pool = req.ctx.app.db.default_pool();
         let Some(state) = cdb::course_enrollment_state_by_uuid(pool, course.id, &accepted).await? else {
-            return Ok(None);
+            return Ok(claim.then(|| claim_only(sess)));
         };
         if state == "invited" {
             return Err(Fallback("courses#show accepted invitation still invited"));
@@ -3326,19 +3434,49 @@ async fn check_invitation(req: &Req, course: &cdb::CourseFull, cookie_header: Op
         sess.delete("enrollment_uuid_course_id");
         // the stored flash renders on this page and is discarded
         sess.delete("flash");
-        return Ok(Some(Invite { notice: None, cookie: sess.to_set_cookie(key, now_ts) }));
+        return Ok(Some(Invite { notice: None, cookie: sess.to_set_cookie(key, now_ts), banner: None }));
     }
-    let Some(p) = invitation::pending(&req.ctx, course, None, &sess).await? else {
-        return Ok(None);
+    let Some(p) = invitation::pending(&req.ctx, course, req.params.get("invitation"), &sess).await? else {
+        return Ok(claim.then(|| claim_only(sess)));
     };
-    if p.previews {
-        return Err(Fallback("courses#show invitation preview"));
-    }
     if sess.get("flash").is_some() {
         return Err(Fallback("courses#show invitation with a stored flash"));
     }
     invitation::store_in_session(&mut sess, course.id, &p.enrollment);
+    if p.previews {
+        // `flash[:notice]` is set, but `check_for_readonly_enrollment_state`'s
+        // `html_notice` is the one `flash_notices` renders (and deletes), so the
+        // notice stays in the session for the next page
+        if !sess.flash_keep_set("notice", invitation::PREVIEW_NOTICE) {
+            return Err(Fallback("courses#show invitation preview flash"));
+        }
+        let pool = req.ctx.app.db.default_pool();
+        let row = canvas_db::dashboard_rows::dashboard_invitations(pool, req.ctx.login.as_ref().map(|l| l.user.id).unwrap_or_default())
+            .await?
+            .into_iter()
+            .find(|r| r.uuid.as_deref() == Some(p.enrollment.uuid.as_str()))
+            .ok_or(Fallback("invitation banner row"))?;
+        let mut banner = crate::routes::dashboard::page_views::render_dashboard_invitation(&row)?;
+        // `form_tag` adds the token while forgery protection is on
+        if req.ctx.csrf.protect {
+            let mut pad = [0u8; canvas_core::csrf::TOKEN_LEN];
+            getrandom::fill(&mut pad).map_err(|_| Fallback("csrf pad"))?;
+            let token = canvas_core::csrf::mask(&req.ctx.csrf.token, pad);
+            let utf8 = r#"<input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" />"#;
+            banner = banner.replacen(
+                utf8,
+                &format!(r#"{utf8}<input type="hidden" name="authenticity_token" value="{}" autocomplete="off" />"#, html_escape(&token)),
+                1,
+            );
+        }
+        let accept_url = format!("{}/courses/{}/enrollment_invitation?accept=true", req.base_url(), course.id);
+        let html = format!(
+            "You&#39;ll need to <a data-method=\"POST\" data-url=\"{}\" href=\"#\">accept the enrollment invitation</a> before you can fully participate in this course.",
+            html_escape(&accept_url)
+        );
+        return Ok(Some(Invite { notice: Some(("html_notice", html)), cookie: sess.to_set_cookie(key, now_ts), banner: Some(banner) }));
+    }
     invitation::transition(&req.ctx, course, p.enrollment.id, "active").await?;
     sess.set_str("accepted_enrollment_uuid", &p.enrollment.uuid);
-    Ok(Some(Invite { notice: Some(invitation::accepted_notice(course)), cookie: sess.to_set_cookie(key, now_ts) }))
+    Ok(Some(Invite { notice: Some(("notice", invitation::accepted_notice(course))), cookie: sess.to_set_cookie(key, now_ts), banner: None }))
 }

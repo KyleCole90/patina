@@ -284,7 +284,6 @@ async fn courses_for_user_response(call: &Call, subject_user_id: i64, paginate_p
     includes.retain(|i| i != "permissions");
     let include_observed = includes.iter().any(|i| i == "observed_users");
     for unported_inc in [
-        "course_progress",
         "passback_status",
         "favorites",
         "tabs",
@@ -452,10 +451,16 @@ async fn courses_for_user_response(call: &Call, subject_user_id: i64, paginate_p
     if param_to_bool(params.value("current_domain_only"))? {
         filtered.retain(|e| e.root_account_id == call.ctx.domain_root_account.id);
     } else if let Some(raw_ra) = params.get("root_account_id") {
-        let Some(gid) = GlobalId::parse(raw_ra) else {
-            return Err(Fallback("courses_for_user non-numeric root_account_id"));
+        // `api_find_all(Account, [id])`: `self` is the domain root account
+        let ra = if raw_ra == "self" {
+            call.ctx.domain_root_account.id
+        } else {
+            let Some(gid) = GlobalId::parse(raw_ra) else {
+                return Err(Fallback("courses_for_user non-numeric root_account_id"));
+            };
+            gid.0
         };
-        filtered.retain(|e| e.root_account_id == gid.0);
+        filtered.retain(|e| e.root_account_id == ra);
     }
 
     // Honor `restrict_future_listing?` when `params[:state]` is set and `enrollment_state` is not active/completed
@@ -589,6 +594,14 @@ async fn courses_for_user_response(call: &Call, subject_user_id: i64, paginate_p
     if includes.iter().any(|i| i == "syllabus_body") {
         crate::user_content::prerender_syllabi(&call, &mut rows, me).await;
     }
+    // `course_progress` is computed (and evaluated) for each course up front
+    let json_includes: Vec<String> = includes.iter().filter(|i| *i != "course_progress").cloned().collect();
+    let mut progress: HashMap<i64, Value> = HashMap::new();
+    if includes.iter().any(|i| i == "course_progress") {
+        for &cid in &page_course_ids {
+            progress.insert(cid, super::misc::course_progress_evaluated(call, cid, subject_user_id).await?);
+        }
+    }
     let mut perm = Perm::load(
         &call,
         &rows.policy_scope(me, call.ctx.domain_root_account.id),
@@ -620,11 +633,23 @@ async fn courses_for_user_response(call: &Call, subject_user_id: i64, paginate_p
                     let eids: Vec<i64> = list.iter().map(|e| e.id).collect();
                     let obj = v.course_json(&CourseArgs {
                         course: *cid,
-                        includes: &includes,
+                        includes: &json_includes,
                         enrollments: Some(&eids),
                         prefer_friendly_name: true,
                     })?;
-                    Ok(Value::Object(obj))
+                    let Some(prog) = progress.get(cid) else { return Ok(Value::Object(obj)) };
+                    // `hash["course_progress"]` lands just before `apply_assignment_group_weights`
+                    let mut out = serde_json::Map::new();
+                    for (k, val) in obj {
+                        if k == "apply_assignment_group_weights" {
+                            out.insert("course_progress".into(), prog.clone());
+                        }
+                        out.insert(k, val);
+                    }
+                    if !out.contains_key("course_progress") {
+                        out.insert("course_progress".into(), prog.clone());
+                    }
+                    Ok(Value::Object(out))
                 })
                 .collect::<Result<Vec<Value>, Unported>>()
         })

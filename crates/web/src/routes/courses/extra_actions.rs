@@ -1500,15 +1500,26 @@ async fn enroll_users_create(call: &Call, course_id: i64, role: &estore::RoleRow
     if !users.is_empty() && estore::enrollment_notifications_exist(pool).await? {
         return Err(Fallback("enroll_users invitation notifications"));
     }
+    // per user: an unchanged active enrollment in the section is returned
+    // as is (`e.changed?` is false, so nothing saves); others get a new one
+    let mut reused: std::collections::HashMap<i64, cdb::ReusableEnrollmentRow> = std::collections::HashMap::new();
     for u in &users {
         if canvas_policy::facts::Settings::parse(u.preferences.as_deref()).truthy("fake_student") {
             return Err(Fallback("enroll_users student view user"));
         }
-        if estore::has_enrollment_write_side_effects(pool, course.id, u.id).await? {
-            return Err(Fallback("enroll_users with assignments/observers/conferences/favorites/scores"));
+        if let Some(e) = cdb::enroll_user_reusable(pool, course.id, sec.id, u.id, kind, role.id).await? {
+            if e.course_id != course.id
+                || e.workflow_state != "active"
+                || e.limit_privileges_to_course_section != limit_priv
+                || e.has_reset_fields
+            {
+                return Err(Fallback("enroll_users existing enrollment changes"));
+            }
+            reused.insert(u.id, e);
+            continue;
         }
-        if cdb::enroll_user_reusable_exists(pool, course.id, sec.id, u.id, kind, role.id).await? {
-            return Err(Fallback("enroll_users existing enrollment"));
+        if cdb::enrollment_side_effects_besides_assignments(pool, course.id, u.id).await? {
+            return Err(Fallback("enroll_users with observers/conferences/favorites/scores"));
         }
     }
 
@@ -1517,9 +1528,13 @@ async fn enroll_users_create(call: &Call, course_id: i64, role: &estore::RoleRow
     let is_admin = matches!(kind, "TeacherEnrollment" | "TaEnrollment" | "DesignerEnrollment");
     let overrides = estore::term_overrides(pool, &[course.enrollment_term_id]).await?;
     let chain = estore::account_chain_ids(pool, course.account_id).await?;
-    let mut created = Vec::new();
+    let mut created: Vec<(i64, String, &cdb::EnrollUsersUserRow)> = Vec::new();
     let mut tx = pool.begin().await?;
     for u in &users {
+        if let Some(e) = reused.get(&u.id) {
+            created.push((e.id, e.workflow_state.clone(), u));
+            continue;
+        }
         let state = if kind == "ObserverEnrollment" && u.workflow_state == "registered" {
             "active"
         } else if available || is_admin {
@@ -1558,13 +1573,23 @@ async fn enroll_users_create(call: &Call, course_id: i64, role: &estore::RoleRow
             estore::claim_course(&mut *tx, course.id, now).await?;
         }
         estore::ensure_user_account_associations(&mut *tx, u.id, &chain, course.root_account_id, now).await?;
-        created.push((id, state, u));
-    }
-    // `need_touch_user`: the users are touched after the batch
-    for u in &users {
-        estore::touch_user(&mut *tx, u.id, now).await?;
+        created.push((id, state.to_string(), u));
     }
     tx.commit().await?;
+    // `SubmissionLifecycleManager.recompute_users_for_course(update_grades: true)`
+    // for every returned enrollment's user; a course without assignments returns early
+    if !created.is_empty() {
+        let aids = cdb::course_active_assignment_ids(pool, course.id).await?;
+        let uids: Vec<i64> = created.iter().map(|(_, _, u)| u.id).collect();
+        canvas_db::modules_rows::recompute_slm_for_users_with_grades(pool, course.id, course.root_account_id, &aids, &uids, now)
+            .await?;
+    }
+    // `need_touch_user`: the users with a new enrollment are touched last
+    let mut conn = pool.acquire().await?;
+    for u in users.iter().filter(|u| !reused.contains_key(&u.id)) {
+        estore::touch_user(&mut conn, u.id, now).await?;
+    }
+    drop(conn);
 
     let list: Vec<Value> = created
         .into_iter()

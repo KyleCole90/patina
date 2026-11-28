@@ -691,14 +691,8 @@ async fn compute_course_tabs(
     let acct_tools = load_tool_tabs(pool, "course_navigation", "Account", &chain_ids).await?;
     tools.extend(acct_tools);
 
-    // For `api: true`, `Course#tabs_available` does NOT strip hidden external tools for admins
-    // Wait: `nav::course_tabs` strips `t.external && t.hidden`! In `tabs#index` / `tabs#update`,
-    // Rails keeps hidden external tools visible to admins (with `hidden: true`)!
-    // So if there are ANY hidden external tools or tools in tab_configuration, handle them explicitly
-    // or fallback if any external tool is present and hidden.
-    if tools.iter().any(|t| t.hidden) {
-        return Err(Fallback("course tabs with hidden external tool"));
-    }
+    // `tabs_available(api: true)` keeps hidden external tools for admins
+    let hidden_tools = tools.iter().any(|t| t.hidden);
 
     let config = parse_tab_config_pairs(course.tab_configuration.as_deref())?;
     let s = Settings::parse(course.settings.as_deref());
@@ -718,9 +712,12 @@ async fn compute_course_tabs(
     };
     let can = |r: &str| rights.get(r).copied().unwrap_or(false);
     let tabs = if k5_subject {
+        if hidden_tools {
+            return Err(Fallback("k5 course tabs with hidden external tool"));
+        }
         nav::elementary_course_nav_tabs(&cf, &can)
     } else {
-        nav::course_tabs(&cf, &can)
+        nav::course_tabs_api(&cf, &can)
     };
     Ok(Some((true, tabs)))
 }

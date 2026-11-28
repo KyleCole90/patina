@@ -27,8 +27,16 @@ c.enroll_teacher(t, enrollment_state: "active")
 sec = c.course_sections.create!(name: "Section B")
 role = root.roles.where(name: "Custom Learner").first || root.roles.create!(name: "Custom Learner", base_role_type: "StudentEnrollment")
 ta_role = Role.get_built_in_role("TaEnrollment", root_account_id: root.id)
-c.assignments.create!(title: "hw") if kind == "assignment"
-c.enroll_student(n, enrollment_state: "active") if kind == "existing"
+if %w[assignment da].include?(kind)
+  c.assignments.create!(title: "hw", points_possible: 10, due_at: 2.days.from_now, workflow_state: "published")
+  c.assignments.create!(title: "unpublished hw", points_possible: 5, workflow_state: "unpublished")
+  if kind == "da"
+    a = c.assignments.create!(title: "only B", points_possible: 3, due_at: 3.days.from_now, only_visible_to_overrides: true, workflow_state: "published")
+    a.assignment_overrides.create!(set: sec, due_at: 4.days.from_now, due_at_overridden: true)
+  end
+end
+c.enroll_student(n, enrollment_state: "active") if %w[existing existing_asg].include?(kind)
+c.assignments.create!(title: "hw", points_possible: 10, workflow_state: "published") if kind == "existing_asg"
 [n, n2].each {{ |u| u.update_column(:updated_at, 1.hour.ago) }}
 puts JSON.generate(course: c.id, teacher_p: t.pseudonyms.first.id, user: n.id, user2: n2.id, token: n.token, token2: n2.token,
   role: role.id, ta_role: ta_role.id, section: sec.id, cc: n.communication_channel.id, pseud: n.pseudonyms.first.id)
@@ -39,7 +47,11 @@ def rows(ids):
 es = Enrollment.where(course_id: {ids["course"]}, user_id: [{ids["user"]}, {ids["user2"]}]).order(:id)
 puts JSON.generate(es.map {{ |e| [e.type, e.role.name, e.workflow_state, e.course_section.name, e.limit_privileges_to_course_section, e.enrollment_state.state, e.uuid.length] }} +
   [User.where(id: [{ids["user"]}, {ids["user2"]}]).order(:id).map {{ |u| u.updated_at > 10.minutes.ago }},
-   UserAccountAssociation.where(user_id: {ids["user"]}).count])
+   UserAccountAssociation.where(user_id: {ids["user"]}).count,
+   Submission.where(user_id: [{ids["user"]}, {ids["user2"]}], assignment: Assignment.where(context_id: {ids["course"]})).order(:user_id).joins(:assignment).order("assignments.title")
+     .map {{ |x| [x.user_id == {ids["user"]} ? 1 : 2, x.assignment.title, x.workflow_state, x.cached_due_date && ((x.cached_due_date - x.assignment.due_at) / 86400.0).round] }},
+   Score.joins(:enrollment).where(enrollments: {{course_id: {ids["course"]}, user_id: [{ids["user"]}, {ids["user2"]}]}}).order("enrollments.user_id", :assignment_group_id)
+     .map {{ |x| [x.enrollment.user_id == {ids["user"]} ? 1 : 2, x.course_score, x.assignment_group_id.nil?, x.current_score, x.final_score, x.workflow_state] }}])
 ''')
 
 def post(base, ids, form, as_json):
@@ -79,8 +91,13 @@ CASES = [
     ("bad token", "plain", [("user_tokens[]", "999999_abc"), ("role_id", "<role>")], True),
     ("two users", "plain", [("user_tokens[]", "<token2>"), ("user_tokens[]", "<token>"), ("role_id", "<role>")], True),
     ("existing other role", "existing", [("user_tokens[]", "<token>"), ("role_id", "<role>")], True),
-    ("existing same role", "existing", [("user_tokens[]", "<token>")], False),
-    ("assignment", "assignment", [("user_tokens[]", "<token>"), ("role_id", "<role>")], False),
+    ("existing same role", "existing", [("user_tokens[]", "<token>")], True),
+    ("existing limit change", "existing", [("user_tokens[]", "<token>"), ("limit_privileges_to_course_section", "true")], False),
+    ("assignment", "assignment", [("user_tokens[]", "<token>"), ("role_id", "<role>")], True),
+    ("assignment two", "assignment", [("user_tokens[]", "<token2>"), ("user_tokens[]", "<token>")], True),
+    ("da section B", "da", [("user_tokens[]", "<token>"), ("course_section_id", "<section>")], True),
+    ("da default section", "da", [("user_tokens[]", "<token>")], True),
+    ("existing with assignment", "existing_asg", [("user_tokens[]", "<token>")], True),
 ]
 ok = total = 0
 for (name, kind, form, expect_rust), as_json in [(c, j) for c in CASES for j in (True, False)]:
@@ -88,7 +105,13 @@ for (name, kind, form, expect_rust), as_json in [(c, j) for c in CASES for j in 
     a, b = setup(kind), setup(kind)
     (sa, ta, ba, _), (sb, tb, bb, rust) = post(RAILS, a, form, as_json), post(RUST, b, form, as_json)
     ra, rb = rows(a), rows(b)
-    checks = [("status", sa == sb), ("type", ta == tb), ("body", ba == bb), ("rows", ra == rb), ("served", rust == expect_rust)]
+    # `User.from_tokens` is `User.where(id:)` with no ORDER BY, so the list is compared as a set
+    def as_set(body):
+        try:
+            return sorted(json.dumps(x, sort_keys=False) for x in json.loads(body))
+        except ValueError:
+            return body
+    checks = [("status", sa == sb), ("type", ta == tb), ("body", as_set(ba) == as_set(bb)), ("rows", ra == rb), ("served", rust == expect_rust)]
     for _, g in checks:
         total += 1; ok += g
     bad = [n for n, g in checks if not g]

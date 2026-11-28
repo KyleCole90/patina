@@ -711,10 +711,12 @@ async fn run_course_update(
 
     // `time_zone`
     if cm.contains_key("time_zone") {
-        let next = get_str("time_zone").filter(|s| !s.is_empty());
+        let mut next = get_str("time_zone").filter(|s| !s.is_empty());
         if let Some(ref z) = next {
-            if z != "UTC" && !z.contains('/') {
-                return Err(Fallback("course update Rails short time_zone name"));
+            // `time_zone=`: `ActiveSupport::TimeZone[value].name` keeps a Rails
+            // name as given; one Rails doesn't know saves nil
+            if z != "UTC" && !z.contains('/') && canvas_serializers::course::rails_zone_iana(z).is_none() {
+                next = None;
             }
         }
         if fields.time_zone != next {
@@ -2112,9 +2114,10 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
         })
     };
 
-    // Incoming HTML in syllabus_body requires CanvasSanitize / Html::Content.
-    if get_str("syllabus_body").is_some_and(|s| !s.is_empty()) {
-        return Err(Fallback("courses#create syllabus_body HTML processing"));
+    // `process_incoming_html_content` in the controller; `sanitize_field` in before_save
+    let raw_syllabus = get_str("syllabus_body").filter(|s| !s.is_empty());
+    if raw_syllabus.as_deref().is_some_and(|sb| sb.contains('\0') || sb.to_ascii_lowercase().contains("media_attachments_iframe")) {
+        return Err(Fallback("courses#create syllabus_body rewrite"));
     }
     // Non-empty locale needs Rails locale list validation.
     if get_str("locale").is_some_and(|s| !s.is_empty()) {
@@ -2155,6 +2158,23 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
     let target_acct = target_chain.first().unwrap();
     let target_root = target_chain.last().unwrap();
     let target_account_id = target_acct.id;
+    // simply_versioned saves a first version (schema order: a new record
+    // touched nothing first)
+    let create_version = raw_syllabus.is_some()
+        && crate::routes::courses::settings::flag_enabled(&call, ContextRef::Account(target_account_id), "syllabus_versioning").await?;
+    // (processed for the audit, sanitized for the row)
+    let new_syllabus: Option<(String, String)> = match &raw_syllabus {
+        Some(sb) => {
+            let processed = crate::user_content::process_incoming(&crate::user_content::Req::from(&call), sb).await?;
+            let html = if processed.contains(['<', '>', '&']) {
+                canvas_a11y::sanitize::clean_canvas(&processed).map_err(|_| Fallback("CanvasSanitize html sanitization"))?
+            } else {
+                processed.clone()
+            };
+            Some((processed, html))
+        }
+        None => None,
+    };
     let target_root_id = target_root.id;
     let chain_ids: Vec<i64> = target_chain.iter().map(|a| a.id).collect();
 
@@ -2828,6 +2848,11 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
             )));
         }
 
+        if new_syllabus.is_some() {
+            // `update_syllabus_timestamp` (before_save, so not audited): `Time#to_s`
+            let stamp = now.format("%Y-%m-%d %H:%M:%S UTC").to_string();
+            yaml_entries.push((YamlVal::Symbol("syllabus_updated_at".into()), YamlVal::Str(stamp)));
+        }
         let settings_yaml = if yaml_entries.is_empty() {
             None
         } else {
@@ -2836,9 +2861,26 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
         let course_uuid = random_uuid();
 
         audit_changes.insert("name".into(), json!([Value::Null, name]));
+        if let Some((processed, _)) = &new_syllabus {
+            audit_changes.insert("syllabus_body".into(), json!([Value::Null, processed]));
+        }
         audit_changes.insert("account_id".into(), json!([Value::Null, target_account_id]));
         audit_changes.insert("workflow_state".into(), json!([Value::Null, "created"]));
 
+        // `LinkedAttachmentHandler` on `syllabus_body`, planned before any write
+        let syllabus_associations = match &new_syllabus {
+            Some((_, html)) => {
+                let owner = crate::user_content::Owner {
+                    class: "Course",
+                    id: None,
+                    context: None,
+                    root_account_id: Some(target_root_id),
+                    concern: Some("syllabus_body"),
+                };
+                Some(crate::user_content::plan_associations(&crate::user_content::Req::from(&call), Some(html), &owner, Some(me)).await?)
+            }
+            None => None,
+        };
         let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
         let term_id = match explicit_term_id {
             Some(id) => id,
@@ -2878,7 +2920,7 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
                 start_at,
                 conclude_at,
                 default_view,
-                syllabus_body: None,
+                syllabus_body: new_syllabus.as_ref().map(|(_, html)| html.clone()),
                 public_description,
                 license,
                 locale: None,
@@ -2897,6 +2939,9 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
         .await
         .map_err(|_| Fallback("insert_course"))?;
 
+        if create_version {
+            save_syllabus_versions(&mut tx, new_id, None, me, &[], now).await?;
+        }
         cdb::insert_course_account_associations(
             &mut tx,
             new_id,
@@ -2951,6 +2996,9 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
             return Err(Fallback("auditor_course_records partition missing"));
         }
         tx.commit().await.map_err(|_| Fallback("db commit"))?;
+        if let Some(a) = &syllabus_associations {
+            a.apply(&crate::user_content::Req::from(&call), new_id).await?;
+        }
 
         course_id = new_id;
         course_name_for_section = name;
