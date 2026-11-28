@@ -892,9 +892,6 @@ async fn update_api_action(call: Call, raw_id: String, lang: Option<String>) -> 
         if m.contains_key("services") {
             return Err(Fallback("update_api account[services]"));
         }
-        if m.contains_key("parent_account_id") {
-            return Err(Fallback("update_api parent_account_id reparenting"));
-        }
         if let Some(Param::Hash(sm)) = m.get("settings") {
             if sm.contains_key("horizon_account") {
                 return Err(Fallback("update_api horizon_account delayed jobs"));
@@ -991,6 +988,61 @@ async fn update_api_action(call: Call, raw_id: String, lang: Option<String>) -> 
                 }
                 unauthorized_flag = true;
             }
+        }
+
+        // 1b. `parent_account_id`: only the refusals; the move itself runs
+        // `update_account_associations`, which stays with Rails
+        if let Some(pp) = m.get("parent_account_id") {
+            let parent_ok = match account.parent_account_id {
+                Some(pid) if !account.is_root() => {
+                    let sc = GroupScope {
+                        users: vec![UserId(me)],
+                        accounts: vec![AccountId(pid), AccountId(root_id)],
+                        ..GroupScope::default()
+                    };
+                    let mut pperm = Perm::load(&call, &sc).await?;
+                    pperm
+                        .ask(|p| p.grants(p.account(AccountId(pid)), Some(UserId(me)), "manage_account_settings"))
+                        .await?
+                }
+                _ => false,
+            };
+            if parent_ok {
+                // `api_find(@account.root_account.all_accounts.active, ...)`
+                let acct_root = account.root_account_id;
+                let raw = param_to_opt_str(pp).unwrap_or_default();
+                let dest = if let Some(sis) = raw.strip_prefix("sis_account_id:") {
+                    adb::find_active_account_by_sis(pool, acct_root, sis).await?
+                } else {
+                    let Some(gid) = GlobalId::parse(&raw).filter(|g| g.shard() == 0) else {
+                        return Err(Fallback("update_api parent_account_id lookup"));
+                    };
+                    adb::find_account(pool, gid.0)
+                        .await?
+                        .filter(|a| a.root_account_id == acct_root && a.workflow_state != "deleted")
+                };
+                let Some(dest) = dest else {
+                    return Ok(call.error(ApiError::NotFound));
+                };
+                let sc = GroupScope {
+                    users: vec![UserId(me)],
+                    accounts: vec![AccountId(dest.id), AccountId(root_id)],
+                    ..GroupScope::default()
+                };
+                let mut dperm = Perm::load(&call, &sc).await?;
+                if dperm
+                    .ask(|p| p.grants(p.account(AccountId(dest.id)), Some(UserId(me)), "manage_account_settings"))
+                    .await?
+                {
+                    return Err(Fallback("update_api parent_account_id reparenting"));
+                }
+                add_err("unauthorized", "You are not authorized to manage the destination parent account.");
+            } else if account.is_root() {
+                add_err("unauthorized", "You cannot move a root account.");
+            } else {
+                add_err("unauthorized", "You are not authorized to manage the source parent account.");
+            }
+            unauthorized_flag = true;
         }
 
         // 2. `course_template_id`

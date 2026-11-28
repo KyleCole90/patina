@@ -2182,6 +2182,97 @@ pub async fn user_messages_page(pool: &PgPool, user_id: i64, limit: i64) -> Resu
     .await
 }
 
+/// `UserSearch`'s temporary enrollment filter: of `user_ids`, the recipients
+/// of temporary enrollments they provide and/or the providers of ones they
+/// received, over `Enrollment.active_or_pending_by_date.active` in live courses.
+pub async fn temporary_enrollment_filter(
+    pool: &PgPool,
+    user_ids: &[i64],
+    recipients: bool,
+    providers: bool,
+) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "WITH e AS (
+            SELECT e.user_id, e.temporary_enrollment_source_user_id AS source_id
+            FROM public.enrollments e
+            JOIN public.enrollment_states es ON es.enrollment_id = e.id
+            JOIN public.courses c ON c.id = e.course_id
+            WHERE es.restricted_access = false
+              AND es.state IN ('active', 'invited', 'pending_invited', 'pending_active')
+              AND e.workflow_state <> 'deleted'
+              AND c.workflow_state IN ('available', 'claimed', 'created'))
+         SELECT user_id FROM e WHERE $2 AND source_id = ANY($1)
+         UNION
+         SELECT source_id FROM e WHERE $3 AND user_id = ANY($1) AND source_id IS NOT NULL",
+    )
+    .bind(user_ids)
+    .bind(recipients)
+    .bind(providers)
+    .fetch_all(pool)
+    .await
+}
+
+/// `user.pseudonyms.active` (not deleted): `(id, account_id, sis_user_id, workflow_state)`.
+pub async fn user_live_pseudonyms(
+    pool: &PgPool,
+    user_id: i64,
+) -> Result<Vec<(i64, i64, Option<String>, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, account_id, sis_user_id, workflow_state FROM public.pseudonyms
+         WHERE user_id = $1 AND workflow_state <> 'deleted' ORDER BY position, id",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `pseudo.suspend!` / `unsuspend!`.
+pub async fn set_pseudonym_state(pool: &PgPool, id: i64, state: &str, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.pseudonyms SET workflow_state = $1, updated_at = $2 WHERE id = $3")
+        .bind(state)
+        .bind(now)
+        .bind(id)
+        .execute(pool)
+        .await
+        .map(drop)
+}
+
+/// The avatar columns `User#avatar_image=` / `avatar_state=` assign.
+pub async fn set_user_avatar(
+    pool: &PgPool,
+    user_id: i64,
+    state: Option<&str>,
+    url: Option<&str>,
+    source: Option<&str>,
+    updated_at: Option<NaiveDateTime>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.users SET avatar_state = $1, avatar_image_url = $2, avatar_image_source = $3,
+                avatar_image_updated_at = $4 WHERE id = $5",
+    )
+    .bind(state)
+    .bind(url)
+    .bind(source)
+    .bind(updated_at)
+    .bind(user_id)
+    .execute(pool)
+    .await
+    .map(drop)
+}
+
+/// `User#associated_root_accounts` ids.
+pub async fn user_associated_root_account_ids(pool: &PgPool, user_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT a.id FROM public.user_account_associations uaa
+         JOIN public.accounts a ON a.id = uaa.account_id
+         WHERE uaa.user_id = $1 AND (a.root_account_id IS NULL OR a.root_account_id = 0)
+         ORDER BY a.id",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
 // ============================================================================
 // Account Users Search (`UserSearch.for_user_in_context` on Account)
 // ============================================================================

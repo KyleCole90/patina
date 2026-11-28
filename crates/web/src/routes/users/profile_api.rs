@@ -203,13 +203,53 @@ async fn update_avatar_image_action(call: Call, user_id: String) -> Outcome {
 
 pub async fn report_avatar_image(
     State(app): State<AppState>,
-    Path(_user_id): Path<String>,
+    Path(user_id): Path<String>,
     req: Request,
 ) -> Response {
-    api::serve_json(app, req, |_call| async {
-        Err(Fallback("report_avatar_image session mutation"))
-    })
-    .await
+    let headers = req.headers().clone();
+    api::serve_json(app, req, move |call| report_avatar_image_action(call, user_id, headers)).await
+}
+
+/// `users#report_avatar_image` (no `require_user`): once per session
+/// (`session["reported_<id>"]`), `User#report_avatar_image!`.
+async fn report_avatar_image_action(call: Call, user_id: String, headers: axum::http::HeaderMap) -> Outcome {
+    use crate::routes::auth::session_cookie::{SessionHash, SessionVal};
+    let target_id = parse_local_id(&user_id)?;
+    let pool = call.ctx.app.db.default_pool();
+    let Some(user) = db::find_user(pool, target_id).await? else {
+        return Err(Fallback("report_avatar_image missing user"));
+    };
+    let Some(cookie_key) = call.ctx.app.cookie_key.as_ref() else {
+        return Err(Fallback("report_avatar_image without a cookie key"));
+    };
+    let now_ts = call.ctx.clock.now().timestamp();
+    let mut sess = SessionHash::from_headers(cookie_key, &headers, now_ts);
+    let key = format!("reported_{target_id}");
+    let mut res = call.json(json!({ "ok": true }));
+    if matches!(sess.get(&key), None | Some(SessionVal::Nil | SessionVal::Bool(false))) {
+        let name = db::user_name(pool, target_id).await?;
+        let Some(name) = name.filter(|n| n != "User") else {
+            return Err(Fallback("report_avatar_image save infers name"));
+        };
+        let state = match user.avatar_state.as_deref() {
+            Some("approved" | "locked") => "re_reported",
+            _ => "reported",
+        };
+        let now = chrono::Utc::now().naive_utc();
+        db::save_user_avatar_state(pool, target_id, state, now).await?;
+        let (given, surname, suffix) = name_parts(Some(&name), false);
+        let given = [given, suffix].into_iter().flatten().collect::<Vec<_>>().join(" ");
+        let sortable = match surname {
+            Some(s) => format!("{s}, {given}").trim().to_string(),
+            None => given,
+        };
+        db::apply_user_save_defaults(pool, target_id, &sortable, &random_uuid_v4(), &securish_uuid(), now)
+            .await?;
+        sess.set(&key, SessionVal::Bool(true));
+        let cookie = sess.to_set_cookie(cookie_key, now_ts);
+        res.headers_mut().append(header::SET_COOKIE, cookie);
+    }
+    Ok(res)
 }
 
 pub async fn services(State(app): State<AppState>, req: Request) -> Response {
@@ -252,6 +292,9 @@ struct ExtraUserData {
     avatar_state: Option<String>,
     can_manage_user_details: bool,
     can_read_email_in_context: bool,
+    /// `avatar_location` returns attachment/external URLs unchanged: no
+    /// associated root account has `file_association_access`.
+    avatar_location_plain: bool,
 }
 
 fn has(list: &[String], name: &str) -> bool {
@@ -316,7 +359,7 @@ fn build_user_json_full(
 
     if user_avatars_on {
         if has(includes, "avatar_url") {
-            let av = resolve_avatar_url(view, u)?;
+            let av = resolve_avatar_url(view, u, extra.avatar_location_plain)?;
             json.insert("avatar_url".into(), av.map_or(Value::Null, Value::String));
         }
         if has(includes, "avatar_state") && extra.can_manage_user_details {
@@ -410,7 +453,11 @@ fn build_user_json_full(
     Ok(json)
 }
 
-fn resolve_avatar_url(view: &View<'_>, u: &canvas_db::serializer_rows::User) -> Result<Option<String>, Unported> {
+fn resolve_avatar_url(
+    view: &View<'_>,
+    u: &canvas_db::serializer_rows::User,
+    location_plain: bool,
+) -> Result<Option<String>, Unported> {
     let fallback = format!("{}/images/messages/avatar-50.png", view.origin);
     let root = &view.rows.accounts[&view.domain_root];
     if !service_enabled(root.row.allowed_services.as_deref(), "avatars") {
@@ -425,7 +472,7 @@ fn resolve_avatar_url(view: &View<'_>, u: &canvas_db::serializer_rows::User) -> 
     let mut url = None;
     if setting == "enabled" || (setting == "enabled_pending" && approved) || setting == "sis_only" {
         if let Some(image) = &u.avatar_image_url {
-            if matches!(source, Some("attachment" | "external")) {
+            if matches!(source, Some("attachment" | "external")) && !location_plain {
                 return Err(Unported("avatar_url attachment/external check"));
             }
             url = Some(image.clone());
@@ -569,6 +616,7 @@ async fn load_extra_user_data(
         avatar_state: user.avatar_state.clone(),
         can_manage_user_details,
         can_read_email_in_context: can_read_email,
+        avatar_location_plain: false,
     })
 }
 
@@ -586,8 +634,10 @@ async fn api_show_action(call: Call, id_raw: String) -> Outcome {
     let Some(user) = db::find_user(pool, target_id).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
-    if user.workflow_state == "deleted" {
-        return Err(Fallback("deleted user api_show"));
+    // a deleted user renders with status 404; one merged away also shows
+    // `merged_into_user_id`, which this `user_json` doesn't
+    if user.workflow_state == "deleted" && user.merged_into_user_id.is_some() {
+        return Err(Fallback("deleted merged user api_show"));
     }
     let root_id = call.ctx.domain_root_account.id;
     let need = Need {
@@ -753,11 +803,9 @@ async fn api_update_action(call: Call, id_raw: String) -> Outcome {
         Some(_) => return Err(Fallback("non-hash user param")),
     };
 
-    // Hand off complex side-effect fields to Rails
-    for complex in ["email", "event", "avatar", "avatar_image"] {
-        if user_hash.contains_key(complex) {
-            return Err(Fallback("users#update complex field"));
-        }
+    // `User#email=` (communication channel create/reorder) stays with Rails
+    if user_hash.contains_key("email") {
+        return Err(Fallback("users#update complex field"));
     }
 
     let root_settings = &rows.accounts[&root_id].settings;
@@ -825,8 +873,9 @@ async fn api_update_action(call: Call, id_raw: String) -> Outcome {
     if can_update_profile {
         managed.extend(["time_zone", "locale"]);
     }
+    // with update_avatar Rails drops `avatar_image` and reads `avatar`
     if can_update_avatar {
-        managed.insert("avatar_image");
+        managed.extend(["avatar_image", "avatar"]);
     }
 
     if managed.is_empty()
@@ -936,12 +985,41 @@ async fn api_update_action(call: Call, id_raw: String) -> Outcome {
     }
 
     // If name changed and sortable_name wasn't explicitly set, Rails recalculates sortable_name if needed
+    // `User#infer_defaults`: a renamed user's sortable_name is recalculated
+    // when it was derived from the old name (or is blank)
     if user_hash.contains_key("name")
         && !user_hash.contains_key("sortable_name")
         && (new_sortable_name.is_none() || new_name != user.name)
     {
-        return Err(Fallback("users#update name without sortable_name"));
+        let derived = |sn: &str| {
+            let (g, s, x) = name_parts(Some(sn), true);
+            [g, s, x].into_iter().flatten().collect::<Vec<_>>().join(" ") == user.name.as_deref().unwrap_or("")
+        };
+        let recompute = match user.sortable_name.as_deref() {
+            None | Some("") => true,
+            Some(sn) => new_name != user.name && derived(sn),
+        };
+        if recompute {
+            // `last_name_first(name, sortable_name_was)`: a multi-word prior
+            // surname steers `name_parts`, which this port doesn't model
+            let prior = user.sortable_name.as_deref().and_then(|sn| name_parts(Some(sn), true).1);
+            if prior.is_some_and(|p| p.split_whitespace().count() > 1) {
+                return Err(Fallback("users#update name with multi-word prior surname"));
+            }
+            new_sortable_name = Some(sortable_name_of(new_name.as_deref()));
+        }
     }
+
+    let avatar_param = if can_update_avatar {
+        avatar_image_param(&call, pool, target_id, user_hash.get("avatar")).await?
+    } else {
+        None
+    };
+    let admin_avatar_update = avatar_param.is_some() && can_manage_details;
+    let event = match user_hash.get("event") {
+        None => None,
+        Some(p) => Some(p.text().ok_or(Fallback("non-text user[event]"))?.to_string()),
+    };
 
     let mut includes: Vec<String> = ["locale", "avatar_url", "email", "time_zone"]
         .into_iter()
@@ -992,6 +1070,43 @@ async fn api_update_action(call: Call, id_raw: String) -> Outcome {
         includes.push("terms_of_use".into());
     }
     let now = call.ctx.clock.now_naive();
+    // settle what `avatar_url` will need before writing, so a fallback can't
+    // make Rails repeat these writes
+    let mut avatar_cols = None;
+    if let Some(av) = &avatar_param {
+        let mut a = AvatarCols::of(&user);
+        let old_state = a.state().to_string();
+        if admin_avatar_update {
+            a.set_state("submitted", now);
+        }
+        a.assign_image(av, pool, now).await?;
+        if admin_avatar_update {
+            let fallback = if old_state == "locked" { "locked" } else { "approved" };
+            a.set_state(av.state.as_deref().unwrap_or(fallback), now);
+        }
+        avatar_cols = Some(a);
+    }
+    let (final_source, final_url) = match &avatar_cols {
+        Some(a) => (a.source.clone(), a.url.clone()),
+        None => (user.avatar_image_source.clone(), user.avatar_image_url.clone()),
+    };
+    let location_plain = if final_url.is_some() && matches!(final_source.as_deref(), Some("attachment" | "external")) {
+        if file_association_access_any(&call, target_id).await? {
+            return Err(Fallback("users#update avatar_location file_association_access"));
+        }
+        true
+    } else {
+        false
+    };
+    if let Some(ev) = event.as_deref().filter(|e| matches!(*e, "suspend" | "unsuspend")) {
+        if target_id != me {
+            suspend_pseudonyms(&call, me, target_id, ev, now).await?;
+        }
+    }
+    if let Some(a) = &avatar_cols {
+        db::set_user_avatar(pool, target_id, a.state.as_deref(), a.url.as_deref(), a.source.as_deref(), a.updated_at)
+            .await?;
+    }
     db::update_user_basic_fields(
         pool,
         target_id,
@@ -1024,7 +1139,8 @@ async fn api_update_action(call: Call, id_raw: String) -> Outcome {
         .await?
         .ok_or(Fallback("updated user vanished"))?;
     let rows2 = Rows::load(pool, &need, root_id).await?;
-    let extra = load_extra_user_data(&call, &mut perm, &rows2, me, &updated_user, root_id, &includes).await?;
+    let mut extra = load_extra_user_data(&call, &mut perm, &rows2, me, &updated_user, root_id, &includes).await?;
+    extra.avatar_location_plain = location_plain;
     let origin = call.origin.as_str();
     let json = perm
         .ask(|p| {
@@ -1094,13 +1210,18 @@ async fn account_users_index_action(call: Call, account_id_raw: String) -> Outco
         return Ok(unauthorized(&call));
     }
 
-    let search_term = call
-        .params
-        .get("search_term")
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    // `UserSearch.for_user_in_context` skips a blank term but searches the raw one
+    let search_term = call.params.get("search_term").filter(|s| !s.trim().is_empty());
     if let Some(st) = search_term {
-        if st.len() < 2 || st.len() > 255 {
+        // `SearchTermHelper.validate_search_term` counts the untrimmed term
+        let raw_len = call.params.get("search_term").map_or(0, |r| r.chars().count());
+        if raw_len < 2 {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({ "errors": [{ "field": "search_term", "code": "invalid", "message": "2 or more characters is required" }] }),
+            )));
+        }
+        if st.len() > 255 {
             return Err(Fallback("account users search_term length validation"));
         }
     }
@@ -1108,15 +1229,15 @@ async fn account_users_index_action(call: Call, account_id_raw: String) -> Outco
         None => None,
         Some(raw) => Some(parse_local_id(raw)?),
     };
-    if call.params.boolean("temporary_enrollment_recipients")
-        || call.params.boolean("temporary_enrollment_providers")
-    {
-        return Err(Fallback("account users temporary_enrollment filters"));
-    }
-    let sort = call.params.get("sort").unwrap_or("");
-    if !matches!(sort, "" | "username" | "name" | "email" | "last_login" | "id") {
-        return Err(Fallback("account users unsupported sort"));
-    }
+    let temp_recipients = call.params.boolean("temporary_enrollment_recipients");
+    let temp_providers = call.params.boolean("temporary_enrollment_providers");
+    // `UserSearch.order_scope`: a sort it doesn't name is the default order
+    let sort = match call.params.get("sort").unwrap_or("") {
+        s @ ("" | "username" | "name" | "email" | "last_login" | "id") => s,
+        "sis_id" | "integration_id" | "login_id" | "total_activity_time" | "last_activity_at"
+        | "section_name" | "role" => return Err(Fallback("account users unsupported sort")),
+        _ => "",
+    };
     let in_app = call
         .ctx
         .login
@@ -1124,9 +1245,8 @@ async fn account_users_index_action(call: Call, account_id_raw: String) -> Outco
         .is_some_and(|l| matches!(l.source, Source::Session));
     let raw_includes = ruby_array(&call.params, "include");
     let ui_invoked = raw_includes.iter().any(|s| s == "ui_invoked");
-    if sort == "id" && !in_app && !ui_invoked {
-        return Err(Fallback("account users bookmarked id sort"));
-    }
+    // `BookmarkedCollection.wrap(Plannable::Bookmarker.new(User, desc, :id))`
+    let bookmarked = sort == "id" && !in_app && !ui_invoked;
     let include_deleted = call.params.boolean("include_deleted_users");
     if include_deleted {
         return Err(Fallback("account users include_deleted_users"));
@@ -1205,6 +1325,29 @@ async fn account_users_index_action(call: Call, account_id_raw: String) -> Outco
         .await?
     };
 
+    // `UserSearch.scope_for`: only on an Account without `enrollment_type`,
+    // and only when the root account has `temporary_enrollments`
+    if (temp_recipients || temp_providers) && enrollment_types.is_none() {
+        let acct_root = acc.root_account_id.filter(|&r| r > 0).unwrap_or(acc.id);
+        let site_admin_id = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
+        let env = canvas_flags::Env {
+            pool,
+            registry: &call.ctx.app.flags,
+            site_admin_id,
+            domain_root_account_id: Some(root_id),
+            local: call.ctx.app.test_mode,
+        };
+        let target = canvas_flags::Target::account(&env, acct_root).await?;
+        if env.feature_enabled(&target, "temporary_enrollments").await? {
+            let ids: Vec<i64> = list.iter().map(|u| u.id).collect();
+            let keep: HashSet<i64> = db::temporary_enrollment_filter(pool, &ids, temp_recipients, temp_providers)
+                .await?
+                .into_iter()
+                .collect();
+            list.retain(|u| keep.contains(&u.id));
+        }
+    }
+
     let desc = call.params.get("order") == Some("desc");
     match sort {
         "" | "username" => {
@@ -1263,10 +1406,39 @@ async fn account_users_index_action(call: Call, account_id_raw: String) -> Outco
     }
 
     let with_total = in_app || ui_invoked;
-    let Some(page) = Page::from_params(&call.params, list.len()) else {
-        return Ok(call.error(ApiError::Status(StatusCode::NOT_FOUND)));
+    let mut bookmark_links: Option<(String, Option<String>, i64)> = None;
+    if bookmarked {
+        let per_page = call.params.get("per_page").map_or(10, ruby_to_i).clamp(1, 100);
+        let after = match call.params.get("page") {
+            Some(raw) if raw.starts_with("bookmark:") => decode_id_bookmark(&raw["bookmark:".len()..]),
+            Some(raw) if raw.bytes().all(|b| b.is_ascii_digit()) && ruby_to_i(raw) > 1 => {
+                return Ok(call.error(ApiError::Json(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "status": "bad_request", "errors": [{ "page": "Invalid page; please restart iteration and follow `next` links" }] }),
+                )));
+            }
+            _ => None,
+        };
+        let desc = call.params.get("order") == Some("desc");
+        if let Some(b) = after {
+            list.retain(|u| if desc { u.id < b } else { u.id > b });
+        }
+        // a full page links `next`; the walk ends on an empty page
+        let has_more = list.len() as i64 >= per_page;
+        list.truncate(per_page as usize);
+        let current = after.map_or_else(|| "first".to_string(), encode_id_bookmark);
+        let next = has_more.then(|| list.last().map(|u| encode_id_bookmark(u.id))).flatten();
+        bookmark_links = Some((current, next, per_page));
+    }
+    let page = if bookmarked {
+        Page { current: 1, per_page: 100, total: list.len() as i64 }
+    } else {
+        let Some(page) = Page::from_params(&call.params, list.len()) else {
+            return Ok(call.error(ApiError::Status(StatusCode::NOT_FOUND)));
+        };
+        page
     };
-    let slice = page.slice(&list);
+    let slice = if bookmarked { &list[..] } else { page.slice(&list) };
     let page_user_ids: Vec<i64> = slice.iter().map(|u| u.id).collect();
 
     let need = Need {
@@ -1333,6 +1505,7 @@ async fn account_users_index_action(call: Call, account_id_raw: String) -> Outco
             avatar_state: None,
             can_manage_user_details: false,
             can_read_email_in_context: can_read_email,
+            avatar_location_plain: false,
         };
         let obj = perm2
             .ask(|p| {
@@ -1351,7 +1524,9 @@ async fn account_users_index_action(call: Call, account_id_raw: String) -> Outco
     }
 
     let base = format!("{}/api/v1/accounts/{account_id_raw}/users", call.origin);
-    let link = if with_total {
+    let link = if let Some((current, next, per_page)) = &bookmark_links {
+        id_bookmark_link_header(&call, &base, *per_page, current, next.as_deref())
+    } else if with_total {
         page.link_header(&base, &call.params)
     } else {
         let has_next = slice.len() == page.per_page as usize;
@@ -1527,7 +1702,7 @@ async fn user_profile_action(call: Call, user_id_raw: String) -> Outcome {
                 "avatars",
             );
             if user_avatars_on {
-                let av = resolve_avatar_url(&view, u)?;
+                let av = resolve_avatar_url(&view, u, false)?;
                 full.insert("avatar_url".into(), av.map_or(Value::Null, Value::String));
             }
             // Slice to exact keys in order
@@ -1663,8 +1838,15 @@ async fn profile_pics_action(call: Call, user_id_raw: String) -> Outcome {
         Ok(u) => u,
         Err(res) => return Ok(res),
     };
-    let target_id = parse_user_param(&user_id_raw, me)?;
     let pool = call.ctx.app.db.default_pool();
+    // ProfileController's `require_registered_user`
+    if db::find_user(pool, me).await?.is_none_or(|u| u.workflow_state != "registered") {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::UNAUTHORIZED,
+            json!({ "status": "unauthorized", "message": "You need to confirm your email address before you can view this page" }),
+        )));
+    }
+    let target_id = parse_user_param(&user_id_raw, me)?;
     if db::find_user(pool, target_id).await?.is_none() {
         return Ok(call.error(ApiError::NotFound));
     }
@@ -2973,4 +3155,259 @@ fn verbose_datetime(local: NaiveDateTime) -> String {
     use chrono::Timelike;
     let time = if local.minute() == 0 { local.format("%-l%P") } else { local.format("%-l:%M%P") };
     format!("{} at {time}", local.format("%b %-d, %Y"))
+}
+
+/// `JSONToken.encode([id])`, the Plannable bookmark for an `:id` column.
+fn encode_id_bookmark(id: i64) -> String {
+    use base64::Engine as _;
+    format!("bookmark:{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(format!("[{id}]")))
+}
+
+/// A bookmark that doesn't decode to `[Integer]` restarts at the first page.
+fn decode_id_bookmark(tok: &str) -> Option<i64> {
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(tok.trim_end_matches('=')).ok()?;
+    match serde_json::from_slice::<Value>(&bytes).ok()? {
+        Value::Array(a) if a.len() == 1 => a[0].as_i64(),
+        _ => None,
+    }
+}
+
+/// `Api.build_links` for a `BookmarkedCollection`: Folio sets `last` to the
+/// current page when there is no `next`.
+fn id_bookmark_link_header(call: &Call, base_url: &str, per_page: i64, current: &str, next: Option<&str>) -> String {
+    let mut base = format!("{base_url}?");
+    let query = call.params.to_query(&["page", "per_page", "access_token", "api_key"]);
+    if !query.is_empty() {
+        base.push_str(&query);
+        base.push('&');
+    }
+    let mut rels = vec![("current", current)];
+    if let Some(n) = next {
+        rels.push(("next", n));
+    }
+    rels.push(("first", "first"));
+    if next.is_none() {
+        rels.push(("last", current));
+    }
+    rels.iter()
+        .map(|(r, t)| format!("<{base}page={t}&per_page={per_page}>; rel=\"{r}\""))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// `User.last_name_first(name)` without a prior surname.
+fn sortable_name_of(name: Option<&str>) -> String {
+    let (given, surname, suffix) = name_parts(name, false);
+    let given = [given, suffix].into_iter().flatten().collect::<Vec<_>>().join(" ");
+    match surname {
+        Some(s) => format!("{s}, {given}").trim().to_string(),
+        None => given,
+    }
+}
+
+/// `user_params[:avatar_image]` as users#update builds it from `avatar`:
+/// a verified `token`, else `url`; a `state` replaces either.
+struct AvatarParam {
+    kind: Option<String>,
+    url: Option<String>,
+    state: Option<String>,
+}
+
+async fn avatar_image_param(
+    call: &Call,
+    pool: &canvas_db::PgPool,
+    target_id: i64,
+    avatar: Option<&Param>,
+) -> Result<Option<AvatarParam>, Fallback> {
+    let Some(avatar) = avatar else { return Ok(None) };
+    let Param::Hash(h) = avatar else {
+        return Err(Fallback("users#update non-hash avatar"));
+    };
+    let text = |k: &str| -> Result<Option<String>, Fallback> {
+        match h.get(k) {
+            None => Ok(None),
+            Some(p) => Ok(Some(p.text().ok_or(Fallback("users#update non-text avatar field"))?.to_string())),
+        }
+    };
+    let mut out = None;
+    if let Some(token) = text("token")? {
+        // `avatar_for_token`: the `avatars_json_for_user` entry whose HMAC matches
+        if db::user_has_profile_pic_attachments(pool, target_id).await? {
+            return Err(Fallback("users#update avatar token with attachments"));
+        }
+        let key = call.ctx.app.encryption_keys.first().ok_or(Fallback("no encryption key"))?;
+        let email = canvas_db::users::email(pool, target_id).await?;
+        let grav = gravatar_url(email.as_deref(), 50, Some("/images/dotted_pic.png"), &call.origin);
+        let no_pic = avatar_fallback_url(Some("/images/dotted_pic.png"), &call.origin);
+        for (kind, url) in [("gravatar", grav), ("no_pic", no_pic)] {
+            let expected = canvas_core::token::hashed(&format!("{target_id}::{kind}::{url}"), key);
+            if crate::routes::auth::crypto::secure_compare(expected.as_bytes(), token.as_bytes()) {
+                out = Some(AvatarParam { kind: Some(kind.into()), url: Some(url), state: None });
+            }
+        }
+    } else if let Some(url) = text("url")? {
+        out = Some(AvatarParam { kind: None, url: Some(url), state: None });
+    }
+    if let Some(state) = text("state")? {
+        out = Some(AvatarParam { kind: None, url: None, state: Some(state) });
+    }
+    Ok(out)
+}
+
+/// The avatar columns while `User#avatar_image=` / `avatar_state=` run.
+struct AvatarCols {
+    state: Option<String>,
+    url: Option<String>,
+    source: Option<String>,
+    updated_at: Option<NaiveDateTime>,
+}
+
+impl AvatarCols {
+    fn of(u: &db::UserRow) -> Self {
+        AvatarCols {
+            state: u.avatar_state.clone(),
+            url: u.avatar_image_url.clone(),
+            source: u.avatar_image_source.clone(),
+            updated_at: u.avatar_image_updated_at,
+        }
+    }
+
+    /// `User#avatar_state`: unknown values read as `none`.
+    fn state(&self) -> &str {
+        match self.state.as_deref() {
+            Some(s @ ("none" | "submitted" | "approved" | "locked" | "reported" | "re_reported")) => s,
+            _ => "none",
+        }
+    }
+
+    /// `User#avatar_state=`.
+    fn set_state(&mut self, val: &str, now: NaiveDateTime) {
+        if !["none", "submitted", "approved", "locked", "reported", "re_reported"].contains(&val) {
+            return;
+        }
+        if val == "none" {
+            self.url = None;
+            self.source = Some("no_pic".into());
+            self.updated_at = Some(now);
+        }
+        self.state = Some(val.into());
+    }
+
+    /// `User#avatar_image=` for a hash value.
+    async fn assign_image(&mut self, v: &AvatarParam, pool: &canvas_db::PgPool, now: NaiveDateTime) -> Result<(), Fallback> {
+        if self.state() == "locked" {
+            return Ok(());
+        }
+        let blank = |s: &Option<String>| s.as_deref().is_none_or(|x| x.trim().is_empty());
+        self.updated_at = Some(now);
+        if blank(&v.url) && blank(&v.kind) && !blank(&v.state) {
+            self.set_state(v.state.as_deref().unwrap_or_default(), now);
+            return Ok(());
+        }
+        let url = v.url.as_deref();
+        let external = match url {
+            Some(u) => {
+                // `Setting.get("avatar_external_url_patterns", default)`
+                if canvas_db::settings::get(pool, "avatar_external_url_patterns").await?.is_some() {
+                    return Err(Fallback("users#update custom avatar_external_url_patterns"));
+                }
+                host_url_matches(u, &["https://"], ".instructure.com/")
+            }
+            None => false,
+        };
+        if url.is_some_and(|u| host_url_matches(u, &["https://", "http://"], ".gravatar.com/")) {
+            self.source = Some("gravatar".into());
+            self.url = url.map(str::to_string);
+            self.state = Some("submitted".into());
+        } else if v.kind.as_deref() == Some("attachment") && url.is_some() {
+            self.source = Some("attachment".into());
+            self.url = url.map(str::to_string);
+            self.state = Some("submitted".into());
+        } else if external {
+            self.source = Some("external".into());
+            self.url = url.map(str::to_string);
+            self.state = Some("submitted".into());
+        } else {
+            self.source = Some("no_pic".into());
+            self.url = None;
+            self.state = Some("approved".into());
+        }
+        Ok(())
+    }
+}
+
+/// `^<scheme>[a-zA-Z0-9.-]+<suffix>` (the gravatar and default external patterns).
+fn host_url_matches(url: &str, schemes: &[&str], suffix: &str) -> bool {
+    schemes.iter().any(|scheme| {
+        let Some(rest) = url.strip_prefix(scheme) else { return false };
+        rest.match_indices(suffix).any(|(i, _)| {
+            i > 0 && rest[..i].bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        })
+    })
+}
+
+/// users#update `event`: suspend or unsuspend each live login the current
+/// user can `:delete`, with its `Auditors::Pseudonym` record.
+async fn suspend_pseudonyms(call: &Call, me: i64, target_id: i64, event: &str, now: NaiveDateTime) -> Result<(), Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let pseudos = db::user_live_pseudonyms(pool, target_id).await?;
+    if pseudos.is_empty() {
+        return Ok(());
+    }
+    let scope = GroupScope {
+        users: vec![UserId(me), UserId(target_id)],
+        accounts: pseudos.iter().map(|p| AccountId(p.1)).collect(),
+        ..GroupScope::default()
+    };
+    let mut perm = Perm::load(call, &scope).await?;
+    let killswitch = canvas_db::settings::get(pool, "pseudonym_auditor_killswitch").await?;
+    for (id, account_id, sis_user_id, state) in pseudos {
+        let can_delete = perm
+            .ask(|p| {
+                let acct = p.account(AccountId(account_id));
+                let update = p.grants(acct, Some(UserId(me)), "manage_user_logins")
+                    && p.has_subset_of_account_permissions(UserId(target_id), Some(UserId(me)), AccountId(account_id))
+                    && p.facts.users.get(&UserId(target_id)).is_some_and(|u| p.grants(u, Some(UserId(me)), "read"));
+                if sis_user_id.is_some() { update && p.grants(acct, Some(UserId(me)), "manage_sis") } else { update }
+            })
+            .await?;
+        if !can_delete
+            || (state == "active" && event == "unsuspend")
+            || (state == "suspended" && event == "suspend")
+        {
+            continue;
+        }
+        let (new_state, action) = if event == "suspend" { ("suspended", "suspended") } else { ("active", "unsuspended") };
+        if killswitch.as_deref() != Some("true") && (new_state == "suspended" || state == "suspended") {
+            let hostname = std::env::var("HOSTNAME").unwrap_or_else(|_| "rust".to_string());
+            canvas_db::auth_rows::insert_pseudonym_audit(
+                pool, id, account_id, me, action, &hostname, &std::process::id().to_string(), &random_uuid_v4(), None, now,
+            )
+            .await?;
+        }
+        db::set_pseudonym_state(pool, id, new_state, now).await?;
+    }
+    Ok(())
+}
+
+/// `user.associated_root_accounts.any? { |a| a.feature_enabled?(:file_association_access) }`.
+async fn file_association_access_any(call: &Call, user_id: i64) -> Result<bool, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let roots = db::user_associated_root_account_ids(pool, user_id).await?;
+    let site_admin_id = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
+    let env = canvas_flags::Env {
+        pool,
+        registry: &call.ctx.app.flags,
+        site_admin_id,
+        domain_root_account_id: Some(call.ctx.domain_root_account.id),
+        local: call.ctx.app.test_mode,
+    };
+    for root in roots {
+        let target = canvas_flags::Target::account(&env, root).await?;
+        if env.feature_enabled(&target, "file_association_access").await? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }

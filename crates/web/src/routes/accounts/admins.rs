@@ -459,6 +459,8 @@ async fn create_action(call: Call, raw_account: String, lang: Option<String>) ->
     if !can_manage {
         return Ok(unauthorized(&call));
     }
+    // a role no scoped user holds isn't in the facts yet
+    canvas_policy::load::load_roles(pool, &mut perm.facts, &[RoleId(role.id)]).await?;
     if !perm.facts.roles.contains_key(&RoleId(role.id)) {
         return Err(Fallback("admins#create role not in policy facts"));
     }
@@ -611,6 +613,8 @@ async fn destroy_action(
     if !can_manage {
         return Ok(unauthorized(&call));
     }
+    // a role no scoped user holds isn't in the facts yet
+    canvas_policy::load::load_roles(pool, &mut perm.facts, &[RoleId(admin.role_id)]).await?;
     if !perm.facts.roles.contains_key(&RoleId(admin.role_id)) {
         return Err(Fallback("admins#destroy role not in policy facts"));
     }
