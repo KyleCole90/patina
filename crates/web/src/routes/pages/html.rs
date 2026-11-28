@@ -1565,59 +1565,6 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-/// `lib/api/v1/wiki_page.rb:94` runs `wiki_page.context_module_action(user, context, :read)`
-/// whenever `wiki_page_json(..., include_body: true)` runs. For students viewing a page with
-/// a `must_view` module completion requirement, hand off to Rails so it updates
-/// `ContextModuleProgression` and enqueues module re-evaluation.
-async fn guard_context_module_read_action(
-    pool: &canvas_db::PgPool,
-    course_id: i64,
-    page_id: i64,
-    is_student: bool,
-) -> Result<(), Fallback> {
-    if !is_student {
-        return Ok(());
-    }
-    let items = pedb::find_mark_done_items_for_asset(pool, course_id, "WikiPage", page_id, true).await?;
-    for item in items {
-        if completion_requirement_is_must_view(
-            item.completion_requirements.as_deref(),
-            item.content_tag_id,
-        )? {
-            return Err(Fallback("context_module_action must_view"));
-        }
-    }
-    Ok(())
-}
-
-fn completion_requirement_is_must_view(
-    yaml_str: Option<&str>,
-    item_id: i64,
-) -> Result<bool, Fallback> {
-    let Some(raw) = yaml_str.filter(|s| !s.trim().is_empty()) else {
-        return Ok(false);
-    };
-    let doc = canvas_core::yaml::decode(raw).map_err(|_| Fallback("completion_requirements yaml"))?;
-    let canvas_core::yaml::Value::Array(entries) = doc else {
-        return Err(Fallback("completion_requirements yaml"));
-    };
-    for entry in entries {
-        let id = entry.get("id").and_then(|v| match v {
-            canvas_core::yaml::Value::Int(i) => Some(*i),
-            canvas_core::yaml::Value::Str(s) => s.parse::<i64>().ok(),
-            _ => None,
-        });
-        let kind = entry.get("type").and_then(|v| match v {
-            canvas_core::yaml::Value::Str(s) => Some(s.as_str()),
-            _ => None,
-        });
-        if id == Some(item_id) && kind == Some("must_view") {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 async fn guard_course_root_csp(
     fenv: &Env<'_>,
     shell: &Shell,
@@ -1779,7 +1726,15 @@ async fn build_html_wiki_page_json(
     let page_is_locked =
         eval_page_locked_deep(req, fenv, facts, pg.id, UserId(shell.user.id), now).await?;
     if pg.id != 0 && !page_is_locked {
-        guard_context_module_read_action(pool, course.id, pg.id, is_student).await?;
+        let _ = is_student;
+        crate::routes::discussions::module_action::context_module_action(
+            &req.ctx,
+            course.id,
+            shell.user.id,
+            &[("WikiPage", pg.id)],
+            crate::routes::discussions::module_action::ModuleAction::Read,
+        )
+        .await?;
     }
     let lookup_slug = if perm_links && pg.id != 0 {
         if let Some(lid) = pg.current_lookup_id {
@@ -2059,18 +2014,4 @@ fn parse_id(raw: &str) -> Result<i64, Fallback> {
         return Err(Fallback("cross-shard id"));
     }
     Ok(g.0)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::completion_requirement_is_must_view;
-
-    #[test]
-    fn detects_must_view_requirement_only_for_matching_item() {
-        let yaml = "---\n- :id: 42\n  :type: must_view\n- :id: 99\n  :type: must_mark_done\n";
-        assert_eq!(completion_requirement_is_must_view(Some(yaml), 42).ok(), Some(true));
-        assert_eq!(completion_requirement_is_must_view(Some(yaml), 99).ok(), Some(false));
-        assert_eq!(completion_requirement_is_must_view(Some(yaml), 7).ok(), Some(false));
-        assert_eq!(completion_requirement_is_must_view(None, 42).ok(), Some(false));
-    }
 }

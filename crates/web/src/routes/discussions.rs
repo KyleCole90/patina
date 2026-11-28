@@ -9,6 +9,9 @@ mod announcements;
 pub(crate) mod edit_page;
 mod group_edit;
 mod group_show;
+pub(crate) mod module_action;
+mod entry_create;
+mod topic_stream;
 pub(crate) mod entries;
 mod external_feeds;
 pub(crate) mod pages;
@@ -1300,7 +1303,10 @@ pub(crate) fn check_not_masquerading(call: &Call) -> Result<(), Fallback> {
 }
 
 pub(crate) fn check_no_method_override(call: &Call) -> Result<(), Fallback> {
-    if call.params.has("_method") {
+    // `Rack::MethodOverride` only reroutes a POST to another verb; `$.ajaxJSON` also
+    // sends `_method=POST`, which changes nothing.
+    let no_op = call.params.get("_method").is_some_and(|m| m.eq_ignore_ascii_case("post"));
+    if call.params.has("_method") && !no_op {
         return Err(Fallback("_method override"));
     }
     Ok(())

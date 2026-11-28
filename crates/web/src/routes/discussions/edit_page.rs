@@ -86,6 +86,64 @@ fn uuid_v4() -> String {
 }
 
 /// `AbstractAssignment.secure_params`: HS256 JWT with `{ "lti_assignment_id": "<uuid>" }`.
+/// `AssignmentUtil.name_length_required_for_account?`, `.assignment_max_name_length` and
+/// `.due_date_required_for_account?` for the context's account.
+pub(crate) struct SisAssignmentSettings {
+    name_length_required: bool,
+    max_name_length: i64,
+    due_date_required: bool,
+}
+
+impl SisAssignmentSettings {
+    /// `chain` is root-first, ending at `Context.get_account(@context)`.
+    pub(crate) fn load(new_sis_integrations: bool, chain: &[penv::AccountSettingRow]) -> Self {
+        let syncing = account_inherited_bool(chain, "sis_syncing", false);
+        SisAssignmentSettings {
+            name_length_required: syncing
+                && account_inherited_bool(chain, "sis_assignment_name_length", false)
+                && new_sis_integrations,
+            max_name_length: account_inherited_i64(chain, "sis_assignment_name_length_input"),
+            due_date_required: syncing
+                && account_inherited_bool(chain, "sis_require_assignment_due_date", false)
+                && new_sis_integrations,
+        }
+    }
+
+    pub(crate) fn insert(&self, env: &mut Map<String, Value>) {
+        env.insert("MAX_NAME_LENGTH_REQUIRED_FOR_ACCOUNT".into(), json!(self.name_length_required));
+        env.insert("MAX_NAME_LENGTH".into(), json!(self.max_name_length));
+        env.insert("DUE_DATE_REQUIRED_FOR_ACCOUNT".into(), json!(self.due_date_required));
+    }
+}
+
+/// `Account::Settings` inherited integer setting (`.to_i` of `[:value]`, 0 when unset).
+fn account_inherited_i64(chain: &[penv::AccountSettingRow], key: &str) -> i64 {
+    use canvas_core::yaml::Value as Y;
+    let mut value = 0;
+    for acc in chain {
+        let Some(raw) = acc.settings.as_deref() else { continue };
+        let Ok(doc) = canvas_core::yaml::decode(raw) else { continue };
+        let Some(v) = doc.get(key) else { continue };
+        let (val, locked) = match v {
+            Y::Hash(_) | Y::HashWithIndifferentAccess(_) => {
+                (v.get("value").cloned(), matches!(v.get("locked"), Some(Y::Bool(true))))
+            }
+            Y::Nil => continue,
+            other => (Some(other.clone()), false),
+        };
+        let parsed = match val {
+            Some(Y::Int(n)) => n,
+            Some(Y::Str(s)) => s.trim().parse().unwrap_or(0),
+            _ => 0,
+        };
+        value = parsed;
+        if locked {
+            break;
+        }
+    }
+    value
+}
+
 pub(crate) fn assignment_secure_params_jwt(jwt_key: &str) -> String {
     let header = URL_SAFE_NO_PAD.encode(br#"{"typ":"JWT","alg":"HS256"}"#);
     let payload_json = format!(r#"{{"lti_assignment_id":"{}"}}"#, uuid_v4());
@@ -209,11 +267,10 @@ pub(crate) async fn course_topic_edit_or_new_inner(
     if has_grading_periods {
         return Err(Fallback("discussion_topics#edit grading_periods"));
     }
-    if fenv.feature_enabled(&account_target, "new_sis_integrations").await?
-        && account_chain.iter().any(|a| a.settings.as_deref().is_some_and(|s| s.contains("sis_")))
-    {
-        return Err(Fallback("discussion_topics#edit sis_settings"));
-    }
+    let sis = SisAssignmentSettings::load(
+        fenv.feature_enabled(&account_target, "new_sis_integrations").await?,
+        &account_chain,
+    );
 
     // Check authorization (`:create` for new, `:update` for existing) and `visible_for?`
     let (can_action, can_attach, is_visible) = if let Some(ref topic) = existing_topic {
@@ -796,9 +853,7 @@ pub(crate) async fn course_topic_edit_or_new_inner(
         ),
     );
     env.insert("SECTION_SPECIFIC_DISCUSSIONS_ENABLED".into(), json!(true));
-    env.insert("MAX_NAME_LENGTH_REQUIRED_FOR_ACCOUNT".into(), json!(false));
-    env.insert("MAX_NAME_LENGTH".into(), json!(0));
-    env.insert("DUE_DATE_REQUIRED_FOR_ACCOUNT".into(), json!(false));
+    sis.insert(&mut env);
     env.insert("SIS_NAME".into(), json!(sis_name));
     env.insert("VALID_DATE_RANGE".into(), course_date_range_json(&course_env));
     env.insert("CANCEL_TO".into(), json!(cancel_to));
@@ -862,20 +917,17 @@ pub(crate) async fn course_topic_edit_or_new_inner(
         let sec = if topic.is_announcement() {
             Crumb::link(
                 "Announcements",
-                format!("{}/courses/{course_id}/announcements", shell.base_url),
+                format!("/courses/{course_id}/announcements"),
             )
         } else {
             Crumb::link(
                 "Discussions",
-                format!("{}/courses/{course_id}/discussion_topics", shell.base_url),
+                format!("/courses/{course_id}/discussion_topics"),
             )
         };
         let topic_crumb = Crumb::link(
             topic.title.clone().unwrap_or_default(),
-            format!(
-                "{}/courses/{course_id}/discussion_topics/{}",
-                shell.base_url, topic.id
-            ),
+            format!("/courses/{course_id}/discussion_topics/{}", topic.id),
         );
         (
             if topic.is_announcement() {
@@ -886,14 +938,8 @@ pub(crate) async fn course_topic_edit_or_new_inner(
             vec![sec, topic_crumb, Crumb::text("Edit")],
         )
     } else {
-        (
-            if is_announcement {
-                "announcements"
-            } else {
-                "discussions"
-            },
-            vec![],
-        )
+        // `#new` sets no active tab (`add_discussion_or_announcement_crumb` only runs on edit)
+        ("", vec![])
     };
 
     let page_title = match (is_announcement, is_new) {
@@ -915,8 +961,10 @@ pub(crate) async fn course_topic_edit_or_new_inner(
             ],
             mobile_embed: is_mobile_embed,
             env,
+            // `ungraded_discussion_overrides` are models, not hashes, when `js_env` stringifies
+            raw_env_keys: vec!["DISCUSSION_TOPIC.ATTRIBUTES.ungraded_discussion_overrides"],
             crumbs,
-            active_tab: Some(active_tab),
+            active_tab: (!active_tab.is_empty()).then_some(active_tab),
             context_in_env: true,
             instui_topnav: true,
             content: String::new(),

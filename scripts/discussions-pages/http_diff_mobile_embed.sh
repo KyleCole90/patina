@@ -9,6 +9,7 @@ export CANVAS_TEST_SERVER_ARGS="$slot_env -e USE_OPTIMIZED_JS=true $mounts"
 export CANVAS_RUST_SERVER_NAME="canvas-rust-test-server-$SLOT"
 export CANVAS_RUST_UPSTREAM="http://canvas-test-server-$SLOT:3000"
 export CANVAS_RUST_SERVER_ARGS="$slot_env -e USE_OPTIMIZED_JS=true"
+export CANVAS_RUST_BIN=${CANVAS_RUST_BIN:-rust/target/w12-discussions-pages/canvas-server}
 
 rails_env=$(rust/scripts/rails-test-server.sh | tail -1)
 rust_env=$(rust/scripts/rust-test-server.sh | tail -1)

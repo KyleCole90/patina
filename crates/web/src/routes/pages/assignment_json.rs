@@ -10,7 +10,7 @@ use canvas_policy::enrollment_facts::{GroupScope, load_groups};
 use canvas_policy::ids::AccountId;
 use canvas_serializers::assignment::{AssignmentArgs, AssignmentNeed, AssignmentRows, AssignmentView};
 use canvas_serializers::{Unported, View};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::PageContext;
 use crate::api::{Call, Fallback};
@@ -51,14 +51,6 @@ pub(super) async fn page_assignments_json(
         if !a.submission_types.as_deref().unwrap_or("").contains("wiki_page") {
             continue;
         }
-        // `overrides_for` with any active override goes through
-        // `AssignmentOverrideApplicator`, which Rails orders without ORDER BY.
-        if rows.overrides.iter().any(|o| {
-            o.workflow_state == "active"
-                && (o.assignment_id == Some(aid) || o.context_module_id.is_some())
-        }) {
-            return Err(Fallback("wiki_page assignment_json overrides"));
-        }
         kept.push(aid);
     }
     if kept.is_empty() {
@@ -89,7 +81,16 @@ pub(super) async fn page_assignments_json(
                         assignment: aid,
                         ..AssignmentArgs::default()
                     })?;
-                    aj.insert("assignment_overrides".into(), json!([]));
+                    let ovs = match me {
+                        Some(uid) => av
+                            .overrides_for_viewer(aid, uid)
+                            .ok_or(Unported("wiki_page assignment_json overrides"))?,
+                        None => vec![],
+                    };
+                    aj.insert(
+                        "assignment_overrides".into(),
+                        Value::Array(av.assignment_overrides_json(&ovs)?),
+                    );
                     Ok((aid, Value::Object(aj)))
                 })
                 .collect::<Result<Vec<_>, Unported>>()
@@ -130,12 +131,6 @@ pub(super) async fn page_assignments_json_for_req(
         };
         if !a.submission_types.as_deref().unwrap_or("").contains("wiki_page") {
             continue;
-        }
-        if rows.overrides.iter().any(|o| {
-            o.workflow_state == "active"
-                && (o.assignment_id == Some(aid) || o.context_module_id.is_some())
-        }) {
-            return Err(Fallback("wiki_page assignment_json overrides"));
         }
         kept.push(aid);
     }
@@ -187,7 +182,16 @@ pub(super) async fn page_assignments_json_for_req(
                         assignment: aid,
                         ..AssignmentArgs::default()
                     })?;
-                    aj.insert("assignment_overrides".into(), json!([]));
+                    let ovs = match me {
+                        Some(uid) => av
+                            .overrides_for_viewer(aid, uid)
+                            .ok_or(Unported("wiki_page assignment_json overrides"))?,
+                        None => vec![],
+                    };
+                    aj.insert(
+                        "assignment_overrides".into(),
+                        Value::Array(av.assignment_overrides_json(&ovs)?),
+                    );
                     Ok((aid, Value::Object(aj)))
                 })
                 .collect::<Result<Vec<_>, Unported>>()

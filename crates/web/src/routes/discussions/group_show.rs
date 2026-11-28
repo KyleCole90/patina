@@ -114,7 +114,17 @@ pub(crate) async fn group_topic_show_inner(
     }
     let ctx = GroupShell::load(&req, &shell, group_id, RIGHTS).await?;
     if !ctx.can("read") {
-        return Err(Fallback("discussion_topics#show group unauthorized"));
+        return super::pages::render_group_unauthorized(
+            &req,
+            &shell,
+            ctx,
+            &headers,
+            Map::new(),
+            None,
+            false,
+            true,
+        )
+        .await;
     }
     let course_id = ctx
         .parent_course

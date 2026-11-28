@@ -36,6 +36,8 @@ def get(base, path, who):
 
 def norm_html(html):
     html = html.replace("&#x2f;", "/")
+    # allowed difference: whitespace between tags after the student view button (layout)
+    html = re.sub(r"</a>\s+<div id=\"(mobile-)?top-nav-tools-mount-point\"", r'</a><div id="\1top-nav-tools-mount-point"', html)
     html = re.sub(r'"JWT":"[^"]*"', '"JWT":"<JWT>"', html)
     html = re.sub(r'"ASSIGNMENT_SECURE_PARAMS":"[^"]*"', '"ASSIGNMENT_SECURE_PARAMS":"<ASP>"', html)
     html = re.sub(r'token=[A-Za-z0-9_.-]+', 'token=<TOK>', html)
@@ -101,6 +103,13 @@ CASES = [
     ("page_show_missing", f"/groups/{g}/pages/nope", "student"),
     ("page_edit_student", f"/groups/{g}/pages/group-page/edit", "student"),
     ("page_edit_teacher", f"/groups/{g}/pages/group-page/edit", "teacher"),
+    ("course_index_teacher", f"/courses/{s['course_id']}/discussion_topics", "teacher"),
+    ("course_index_student", f"/courses/{s['course_id']}/discussion_topics", "other"),
+    ("course_ann_teacher", f"/courses/{s['course_id']}/announcements", "teacher"),
+    ("course_topic_edit_teacher", f"/courses/{s['course_id']}/discussion_topics/{s['sec_topic_id']}/edit", "teacher"),
+    ("course_sec_topic_teacher", f"/courses/{s['course_id']}/discussion_topics/{s['sec_topic_id']}", "teacher"),
+    ("course_sec_topic_visible", f"/courses/{s['course_id']}/discussion_topics/{s['sec_topic_id']}", "other"),
+    ("course_sec_topic_hidden", f"/courses/{s['course_id']}/discussion_topics/{s['sec_topic_id']}", "student"),
     ("topic_edit_other_401", f"/groups/{g}/discussion_topics/{s['topic_id']}/edit", "other"),
 ]
 ONLY = sys.argv[4:]

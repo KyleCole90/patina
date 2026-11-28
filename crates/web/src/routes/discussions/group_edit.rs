@@ -64,6 +64,7 @@ pub(crate) async fn group_topic_edit_or_new_inner(
     req: Req,
     raw_group: String,
     raw_id: Option<String>,
+    headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
     if raw_group.contains('.') || raw_id.as_deref().is_some_and(|s| s.contains('.')) {
         return Err(Fallback("discussion_topics#edit format suffix"));
@@ -81,6 +82,10 @@ pub(crate) async fn group_topic_edit_or_new_inner(
         return Err(Fallback("non-UTC user time zone"));
     }
     let ctx = GroupShell::load(&req, &shell, group_id, RIGHTS).await?;
+    if !ctx.can("read") {
+        return super::pages::render_group_unauthorized(&req, &shell, ctx, &headers, Map::new(), None, false, true)
+            .await;
+    }
     let course_id = ctx
         .parent_course
         .as_ref()
@@ -149,9 +154,10 @@ pub(crate) async fn group_topic_edit_or_new_inner(
     if ddb::course_has_grading_periods(pool, course_id, term_id).await? {
         return Err(Fallback("discussion_topics#edit grading_periods"));
     }
-    if fenv.feature_enabled(&course_account_target, "new_sis_integrations").await? {
-        return Err(Fallback("discussion_topics#edit sis_settings"));
-    }
+    let sis = super::edit_page::SisAssignmentSettings::load(
+        fenv.feature_enabled(&course_account_target, "new_sis_integrations").await?,
+        &account_chain,
+    );
     let usage_rights_required = course_settings.truthy("usage_rights_required")
         || account_inherited_bool(&course_chain, "usage_rights_required", false);
     let default_disc_opts = fenv.feature_enabled(&root_target, "default_discussion_options").await?;
@@ -435,9 +441,7 @@ pub(crate) async fn group_topic_edit_or_new_inner(
         ),
     );
     env.insert("SECTION_SPECIFIC_DISCUSSIONS_ENABLED".into(), json!(false));
-    env.insert("MAX_NAME_LENGTH_REQUIRED_FOR_ACCOUNT".into(), json!(false));
-    env.insert("MAX_NAME_LENGTH".into(), json!(0));
-    env.insert("DUE_DATE_REQUIRED_FOR_ACCOUNT".into(), json!(false));
+    sis.insert(&mut env);
     env.insert("SIS_NAME".into(), json!(sis_name));
     env.insert("CANCEL_TO".into(), json!(cancel_to));
     if ctx.can("read") {

@@ -35,10 +35,15 @@ pub(crate) async fn group_index(
     Path(group): Path<String>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| group_index_inner(req, group)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| group_index_inner(req, group, headers)).await
 }
 
-async fn group_index_inner(req: Req, raw_group: String) -> Result<Response, Fallback> {
+async fn group_index_inner(
+    req: Req,
+    raw_group: String,
+    headers: axum::http::HeaderMap,
+) -> Result<Response, Fallback> {
     if raw_group.contains('.') {
         return Err(Fallback("wiki_pages#index format suffix"));
     }
@@ -82,7 +87,34 @@ async fn group_index_inner(req: Req, raw_group: String) -> Result<Response, Fall
     let (wiki_rights, _, can_read_wiki) =
         eval_wiki_and_page_rights(&req, &fenv, &facts, wiki.id, None, me, now).await?;
     if !can_read_wiki {
-        return Err(Fallback("wiki_pages#index group unauthorized"));
+        // before_actions `set_js_rights`, `set_js_wiki_data` and `rce_js_env` already ran
+        let account_chain = pedb::account_chain_settings(pool, ctx.account_id).await?;
+        let mut env = Map::new();
+        insert_js_rights(&mut env, "WIKI_RIGHTS", &wiki_rights);
+        env.insert("WIKI_PAGES_PATH".into(), json!(format!("/groups/{gid}/pages")));
+        insert_rce_js_env(
+            &mut env,
+            &RceInputs {
+                pool,
+                test_mode: req.ctx.app.test_mode,
+                domain: &shell.host,
+                has_user: true,
+                context: ctx.rce_context(),
+                account_chain: Some(&account_chain),
+            },
+        )
+        .await?;
+        return crate::routes::discussions::pages::render_group_unauthorized(
+            &req,
+            &shell,
+            ctx,
+            &headers,
+            env,
+            Some("pages"),
+            false,
+            false,
+        )
+        .await;
     }
     if !ctx.tab_enabled(page::nav::GROUP_TAB_PAGES) {
         return Err(Fallback("wiki_pages#index group tab disabled"));

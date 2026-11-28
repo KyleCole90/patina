@@ -172,7 +172,7 @@ async fn visible_topic_ids(
     Ok(ids)
 }
 
-async fn serialize_entries(
+pub(super) async fn serialize_entries(
     call: &Call,
     ctx: &ResolvedContext,
     entry_ids: &[i64],
@@ -792,9 +792,7 @@ pub(crate) async fn add_entry(
     if !can_reply && !topic.is_announcement() {
         return Ok(unauthorized(&call));
     }
-    // Entry creation runs `create_participants`, `broadcast_policy`, `SendToStream`,
-    // `LiveEvents`, `update_materialized_view`, `submission` creation, `mentions`.
-    Err(Fallback("discussion_entry#add_entry broadcasts/streams/submissions"))
+    super::entry_create::create_entry(&call, &ctx, topic.id, None, me).await
 }
 
 /// `DiscussionTopicsApiController#add_reply` (`POST .../entries/:entry_id/replies`)
@@ -825,7 +823,8 @@ pub(crate) async fn add_reply(
     {
         return Ok(call.error(ApiError::NotFound));
     }
-    Err(Fallback("discussion_entry#add_reply broadcasts/streams/submissions"))
+    let parent = super::entry_create::Parent { id: entry_id };
+    super::entry_create::create_entry(&call, &ctx, topic.id, Some(parent), me).await
 }
 
 /// `DiscussionEntriesController#update` (`PUT .../entries/:entry_id`)

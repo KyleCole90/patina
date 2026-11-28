@@ -1,0 +1,375 @@
+//! `DiscussionTopicsApiController#add_entry` / `#add_reply` writes: `build_entry` +
+//! `save_entry` for a plain-message entry, with the `DiscussionEntry` save callbacks
+//! (participants, stream item, materialized view job, graded submission attachments)
+//! the GraphQL `CreateDiscussionEntry` port runs.
+
+use axum::http::StatusCode;
+use canvas_db::graphql_discussions as gdisc;
+use canvas_db::graphql_wave7 as gw7;
+use canvas_db::graphql_wave10 as gw10;
+use canvas_policy::coursework_facts::{CourseworkScope, DiscussionEntry as PolicyEntry};
+use canvas_policy::files_facts::FilesScope;
+use canvas_policy::ids::UserId;
+use canvas_serializers::discussion::EntryArgs;
+
+use super::super::courses::{Outcome, unauthorized};
+use super::{DiscPerm, ResolvedContext, context_base_scope, context_can};
+use crate::api::{Call, Fallback};
+use crate::routes::graphql::{build_topic_stream_item_yaml_ext, compute_subscription_hold};
+
+/// The entry being replied to by `add_reply`.
+pub(crate) struct Parent {
+    pub id: i64,
+}
+
+pub(crate) async fn create_entry(
+    call: &Call,
+    ctx: &ResolvedContext,
+    topic_id: i64,
+    parent: Option<Parent>,
+    me: i64,
+) -> Outcome {
+    if call.params.has("attachment") {
+        return Err(Fallback("discussion_entry#add_entry attachment"));
+    }
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+    let Some(topic) = gdisc::find_topic(pool, topic_id).await? else {
+        return Err(Fallback("discussion_entry#add_entry topic row"));
+    };
+
+    // `authorized_action(@entry, @current_user, :create)` on the unsaved entry
+    let mut cw_topics = vec![topic.id];
+    cw_topics.extend(topic.root_topic_id);
+    let root_assignment = match topic.root_topic_id {
+        Some(rt) => gdisc::find_topic(pool, rt).await?.and_then(|t| t.assignment_id),
+        None => None,
+    };
+    let assignment_id = topic.assignment_id.or(root_assignment);
+    let gscope = context_base_scope(ctx, Some(me));
+    let cw = CourseworkScope {
+        discussion_topics: cw_topics,
+        assignments: assignment_id.into_iter().collect(),
+        ..CourseworkScope::default()
+    };
+    let mut perm = DiscPerm::load(call, &gscope, &cw, &FilesScope::default()).await?;
+    let (can_create, is_student) = perm
+        .ask(|p| {
+            let draft = PolicyEntry {
+                id: 0,
+                discussion_topic_id: topic.id,
+                user_id: Some(UserId(me)),
+                workflow_state: "active".into(),
+            };
+            let stud = match ctx {
+                ResolvedContext::Course(_) => context_can(p, ctx, Some(UserId(me)), "participate_as_student"),
+                ResolvedContext::Group(_) => false,
+            };
+            (p.grants(&draft, Some(UserId(me)), "create"), stud)
+        })
+        .await?;
+    if !can_create {
+        return Ok(unauthorized(call));
+    }
+
+    let disc_type = topic.discussion_type.as_deref().unwrap_or("not_threaded");
+    if disc_type == "flat" || (disc_type != "threaded" && parent.is_some()) {
+        return Err(Fallback("discussion_entry#add_entry topic discussion_type"));
+    }
+    let (root_entry_id, depth) = match &parent {
+        Some(p) => {
+            let Some((pid, proot, pdepth)) = gw7::find_entry_for_parent(pool, topic.id, p.id).await? else {
+                return Err(Fallback("discussion_entry#add_reply parent row"));
+            };
+            let d = pdepth.unwrap_or(0) + 1;
+            if d > 50 {
+                return Err(Fallback("discussion_entry#add_reply max depth"));
+            }
+            (Some(proot.unwrap_or(pid)), d)
+        }
+        None => (None, 1),
+    };
+
+    // `process_incoming_html_content`, then `DiscussionEntry`'s sanitize on save, which
+    // strips `id` attributes; `parse_and_create_mentions` scans `[data-mention]`.
+    let raw = call.params.get("message").unwrap_or("");
+    let lower = raw.to_ascii_lowercase();
+    if raw.contains('@') || lower.contains("data-mention") || lower.contains("id=") {
+        return Err(Fallback("discussion_entry#add_entry html sanitize or mentions"));
+    }
+    let message = super::topics::sanitize_topic_message_html(call, raw).await?;
+    let ucreq = crate::user_content::Req::from(call);
+    let (ctx_type, ctx_id) = match ctx {
+        ResolvedContext::Course(c) => ("Course", c.id),
+        ResolvedContext::Group(g) => ("Group", g.id),
+    };
+    let associations = crate::user_content::plan_associations(
+        &ucreq,
+        Some(&message),
+        &crate::user_content::Owner {
+            class: "DiscussionEntry",
+            id: None,
+            context: Some((ctx_type, ctx_id)),
+            root_account_id: Some(topic.root_account_id),
+            concern: None,
+        },
+        Some(me),
+    )
+    .await?;
+
+    // Graded topics: students with an active `discussion_topic` submission only sync
+    // `attachment_ids`; a first submission (`ensure_submission`) isn't ported.
+    let mut graded_sub: Option<(i64, Option<String>)> = None;
+    if let Some(aid) = assignment_id {
+        if gdisc::assignment_has_lti_asset_processors(pool, aid).await? {
+            return Err(Fallback("discussion_entry#add_entry lti asset processor"));
+        }
+        let Some(asgn) = gw7::find_graded_topic_assignment(pool, aid).await? else {
+            return Err(Fallback("discussion_entry#add_entry graded topic"));
+        };
+        if asgn.has_sub_assignments
+            || asgn.only_visible_to_overrides
+            || gw7::has_context_module_tags_for_assignment(pool, aid).await?
+            || gw7::has_active_overrides_for_assignment(pool, aid).await?
+        {
+            return Err(Fallback("discussion_entry#add_entry graded topic"));
+        }
+        if is_student {
+            if asgn.group_category_id.is_some() || topic.root_topic_id.is_some() {
+                return Err(Fallback("discussion_entry#add_entry graded topic"));
+            }
+            match gw7::find_active_submission_for_user(pool, aid, me).await? {
+                Some((sid, Some(st), ws, att)) if st == "discussion_topic" && ws != "unsubmitted" => {
+                    graded_sub = Some((sid, att));
+                }
+                _ => return Err(Fallback("discussion_entry#add_entry graded submission")),
+            }
+        }
+    }
+    let mut tag_topics = vec![topic.id];
+    tag_topics.extend(topic.root_topic_id);
+    if gw7::has_context_module_tags_for_topics(pool, &tag_topics).await? {
+        return Err(Fallback("discussion_entry#add_entry module tag"));
+    }
+    if gw7::has_any_notification(pool, &["New Discussion Entry", "Announcement Reply"]).await? {
+        return Err(Fallback("discussion_entry#add_entry broadcast notification"));
+    }
+    if canvas_db::discussions_store::find_materialized_view(pool, topic.id).await?.is_none() {
+        return Err(Fallback("discussion_entry#add_entry missing materialized view"));
+    }
+
+    // `DiscussionEntry#create_stream_item` for a top-level entry on a recent topic
+    let (course, group) = match ctx {
+        ResolvedContext::Course(c) => (gdisc::find_course_meta(pool, c.id).await?, None),
+        ResolvedContext::Group(g) => (
+            if g.context_type == "Course" { gdisc::find_course_meta(pool, g.context_id).await? } else { None },
+            gdisc::find_group_context(pool, g.id).await?,
+        ),
+    };
+    let stream_recipients: Option<Vec<i64>> = if root_entry_id.is_none() {
+        if topic.workflow_state != "active"
+            || (now - topic.created_at).num_days() >= 14
+            || topic.delayed_post_at.is_some_and(|d| d > now)
+            || topic.unlock_at.is_some_and(|d| d > now)
+            || topic.lock_at.is_some_and(|d| d < now)
+            || gw7::has_active_overrides_for_topic(pool, topic.id).await?
+        {
+            return Err(Fallback("discussion_entry#add_entry complex stream item"));
+        }
+        let mut recips = match ctx {
+            ResolvedContext::Course(_) => {
+                let c = course.as_ref().ok_or(Fallback("discussion_entry#add_entry course row"))?;
+                if c.workflow_state != "available" || c.conclude_at.is_some_and(|d| d < now) {
+                    return Err(Fallback("discussion_entry#add_entry inactive course stream"));
+                }
+                let base = gw7::active_course_participant_ids(pool, c.id, now).await?;
+                if topic.is_section_specific {
+                    let sids = gw7::topic_section_visibility_ids(pool, topic.id).await?;
+                    gw10::filter_users_with_section_visibility(pool, c.id, &sids, &base).await?
+                } else {
+                    base
+                }
+            }
+            ResolvedContext::Group(_) => {
+                let g = group.as_ref().ok_or(Fallback("discussion_entry#add_entry group row"))?;
+                if topic.is_section_specific || g.workflow_state != "available" {
+                    return Err(Fallback("discussion_entry#add_entry complex stream item"));
+                }
+                if let Some(c) = &course {
+                    if c.workflow_state != "available" || c.conclude_at.is_some_and(|d| d < now) {
+                        return Err(Fallback("discussion_entry#add_entry inactive course stream"));
+                    }
+                }
+                gw7::active_group_participant_ids(pool, g.id, course.as_ref().map(|c| c.id), now).await?
+            }
+        };
+        recips.extend(topic.user_id);
+        recips.sort_unstable();
+        recips.dedup();
+        Some(recips)
+    } else {
+        None
+    };
+    super::check_utc_user_and_root(call).await?;
+
+    let entry_id = gw7::insert_discussion_entry(
+        pool,
+        &gw7::CreateEntryInput {
+            topic_id: topic.id,
+            root_topic_id: topic.root_topic_id,
+            user_id: me,
+            root_account_id: topic.root_account_id,
+            message: &message,
+            parent_id: parent.as_ref().map(|p| p.id),
+            root_entry_id,
+            depth,
+            attachment_id: None,
+            quoted_entry_id: None,
+            is_anonymous_author: false,
+            update_last_reply_at: topic.last_reply_at.is_none_or(|lr| (now - lr).num_seconds() > 60),
+            now,
+        },
+    )
+    .await?;
+    associations.apply(&ucreq, entry_id).await?;
+    enqueue_create_materialized_view(pool, topic.id, now).await?;
+    let hold = topic.is_announcement() || compute_subscription_hold(pool, &topic, me, false).await?;
+    let root_gcid = topic.is_root_topic().then_some(topic.group_category_id).flatten();
+    gw7::create_entry_participants(
+        pool,
+        topic.id,
+        entry_id,
+        me,
+        topic.root_account_id,
+        root_gcid,
+        topic.summary_enabled,
+        !hold,
+        now,
+    )
+    .await?;
+    if let Some((sid, att)) = graded_sub {
+        gw7::sync_discussion_submission_attachments(pool, topic.id, me, sid, att.as_deref(), now).await?;
+    }
+    if root_entry_id.is_some() && (topic.assignment_id.is_some() || topic.todo_date.is_some()) {
+        gw7::touch_topic_participant_users(pool, topic.id, now).await?;
+    }
+    if let Some(recips) = stream_recipients.filter(|r| !r.is_empty()) {
+        // `context.short_name`: a course's `course_code`
+        let course_code = match ctx {
+            ResolvedContext::Course(c) => canvas_db::discussions_store::course_code(pool, c.id).await?,
+            ResolvedContext::Group(_) => None,
+        };
+        let short_name = match ctx {
+            ResolvedContext::Course(_) => course_code.as_deref().unwrap_or(""),
+            ResolvedContext::Group(_) => group.as_ref().and_then(|g| g.name.as_deref()).unwrap_or(""),
+        };
+        let can_see = if topic.require_initial_post {
+            let cid = matches!(ctx, ResolvedContext::Course(_)).then_some(topic.context_id);
+            Some(gw7::topic_user_ids_who_have_posted_and_admins(pool, topic.id, cid).await?)
+        } else {
+            None
+        };
+        let fresh = gdisc::find_topic(pool, topic.id).await?.ok_or(Fallback("discussion_entry#add_entry topic row"))?;
+        if let Some(extra) = gw7::stream_topic_extra(pool, topic.id).await? {
+            let (total, latest) = gw7::latest_root_entries_for_stream(pool, topic.id, 3).await?;
+            let att = match fresh.attachment_id {
+                Some(a) => gw7::topic_attachment_summary(pool, a).await?,
+                None => None,
+            };
+            let yaml = build_topic_stream_item_yaml_ext(
+                &fresh,
+                &extra,
+                total,
+                &latest,
+                short_name,
+                can_see.as_deref(),
+                att.as_ref().map(|(id, name)| (*id, name.as_deref())),
+            );
+            let read_states = gw7::topic_participant_read_states(pool, topic.id, &recips).await?;
+            gw7::upsert_discussion_topic_stream_item(
+                pool,
+                topic.id,
+                &topic.context_type,
+                topic.context_id,
+                &yaml,
+                &recips,
+                &read_states,
+                now,
+            )
+            .await?;
+        }
+    }
+
+    // `log_asset_access(@topic, "topics", "topics", "participate")`
+    let (_, _, root_account, membership) = match ctx {
+        ResolvedContext::Course(c) => {
+            let enr = canvas_db::discussions_store::user_course_enrollment_feed(pool, c.id, me).await?;
+            ("Course", c.id, c.root_account_id, enr.map(|(_, t)| t))
+        }
+        ResolvedContext::Group(g) => {
+            let gm = canvas_db::discussions_store::user_group_membership_uuid(pool, g.id, me).await?;
+            ("Group", g.id, g.root_account_id, gm.map(|_| "GroupMembership".to_string()))
+        }
+    };
+    let asset = if topic.is_announcement() {
+        format!("announcement_{}", topic.id)
+    } else {
+        format!("discussion_topic_{}", topic.id)
+    };
+    canvas_db::discussions_store::log_asset_participate(
+        pool,
+        me,
+        ctx_type,
+        ctx_id,
+        root_account,
+        &asset,
+        "topics",
+        "topics",
+        topic.title.as_deref(),
+        membership.as_deref(),
+        now,
+    )
+    .await?;
+
+    let eargs = EntryArgs {
+        context: ctx.kind(),
+        include_user_name: true,
+        include_subentries: false,
+        include_display_user: true,
+        include_read_state: true,
+        placeholder_host: false,
+        no_avatar_fallback: false,
+    };
+    let out = super::entries::serialize_entries(call, ctx, &[entry_id], eargs)
+        .await?
+        .pop()
+        .ok_or(Fallback("discussion_entry#add_entry serialize"))?;
+    Ok(call.enc.render(StatusCode::CREATED, out))
+}
+
+/// `DiscussionEntry` `after_save :update_materialized_view` (as `CreateDiscussionEntry` enqueues it).
+async fn enqueue_create_materialized_view(
+    pool: &canvas_db::PgPool,
+    topic_id: i64,
+    now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+    let default_shard_id = canvas_db::default_shard_id(pool).await?;
+    let job = canvas_jobs::ruby::RubyJob::PerformableMethod(
+        canvas_jobs::ruby::PerformableMethod::on_record(
+            "DiscussionTopic::MaterializedView",
+            topic_id,
+            "update_materialized_view",
+        )
+        .kwargs(vec![("xlog_location".into(), canvas_jobs::ruby::RubyValue::Nil)]),
+    );
+    let opts = canvas_jobs::ruby::RubyOptions {
+        singleton: Some(format!("materialized_discussion:{topic_id}")),
+        shard_id: canvas_jobs::ruby::shard_id_from_default(default_shard_id),
+        ..canvas_jobs::ruby::RubyOptions::default()
+    };
+    let mut conn = pool.acquire().await?;
+    canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
+        .await
+        .map_err(|_| Fallback("materialized_view job enqueue"))?;
+    Ok(())
+}

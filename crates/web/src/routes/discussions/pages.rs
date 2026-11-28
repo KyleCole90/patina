@@ -34,6 +34,7 @@ use crate::policy_flags::PolicyFlags;
 
 const EXTRA_RIGHTS: &[&'static str] = &[
     "read",
+    "use_student_view",
     "read_forum",
     "read_announcements",
     "manage",
@@ -355,6 +356,47 @@ pub(crate) async fn render_course_unauthorized(
     Ok(res)
 }
 
+/// `show_student_view_button?` for a course page in `STUDENT_VIEW_PAGES`, whose tab
+/// (if any) must not be hidden.
+fn student_view_button(ctx: &CourseShell, tab: Option<i64>) -> Option<String> {
+    (ctx.can("use_student_view") && tab.is_none_or(|t| !ctx.tab_hidden(t)))
+        .then(|| format!("/courses/{}/student_view/1", ctx.course.id))
+}
+
+/// `render_unauthorized_action` on a group page. `halted` when
+/// `require_context_and_read_access` stopped the request before the action ran.
+pub(crate) async fn render_group_unauthorized(
+    req: &Req,
+    shell: &Shell,
+    ctx: page::GroupShell,
+    headers: &header::HeaderMap,
+    env: Map<String, Value>,
+    active_tab: Option<&'static str>,
+    instui_topnav: bool,
+    halted: bool,
+) -> Result<Response, Fallback> {
+    let public = ctx.group.is_public.unwrap_or(false).then(|| ctx.group.name.clone().unwrap_or_default());
+    let wrap = Box::new(move |mut p: Page| {
+        p.env = env;
+        ctx.page(p)
+    });
+    let mut res = crate::routes::groups_collab::pages::render_unauthorized_page(
+        req,
+        shell,
+        headers,
+        wrap,
+        public.as_deref(),
+        active_tab,
+        instui_topnav,
+    )
+    .await?;
+    if halted {
+        res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        res.headers_mut().remove(header::PRAGMA);
+    }
+    Ok(res)
+}
+
 /// `ApplicationController#render_tab_disabled` for an HTML request on a `Course`.
 pub(crate) fn redirect_course_tab_disabled(
     req: &Req,
@@ -414,7 +456,8 @@ pub(crate) async fn group_announcements_index(
         })
         .await;
     }
-    page::serve(app, req, move |req| group_announcements_index_inner(req, group)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| group_announcements_index_inner(req, group, headers)).await
 }
 
 const GROUP_ANN_RIGHTS: &[&'static str] = &[
@@ -427,7 +470,11 @@ const GROUP_ANN_RIGHTS: &[&'static str] = &[
     "manage_course_content_delete",
 ];
 
-async fn group_announcements_index_inner(req: Req, raw_group: String) -> Result<Response, Fallback> {
+async fn group_announcements_index_inner(
+    req: Req,
+    raw_group: String,
+    headers: header::HeaderMap,
+) -> Result<Response, Fallback> {
     if raw_group.contains('.') {
         return Err(Fallback("announcements#index format suffix"));
     }
@@ -435,7 +482,8 @@ async fn group_announcements_index_inner(req: Req, raw_group: String) -> Result<
     let shell = Shell::load(&req).await?;
     let ctx = page::GroupShell::load(&req, &shell, group_id, GROUP_ANN_RIGHTS).await?;
     if !ctx.can("read") {
-        return Err(Fallback("announcements#index group unauthorized"));
+        return render_group_unauthorized(&req, &shell, ctx, &headers, Map::new(), Some("announcements"), false, false)
+            .await;
     }
     if !ctx.tab_enabled(page::nav::GROUP_TAB_ANNOUNCEMENTS) {
         return Err(Fallback("announcements#index group tab disabled"));
@@ -649,7 +697,7 @@ async fn course_announcements_index_inner(
             &format!("/feeds/announcements/{fk}.atom"),
             "Course Announcements Atom Feed",
         ));
-        head_extra.push('\n');
+        head_extra.push_str("  ");
         head_extra.push_str(&auto_discovery_link(
             "rss",
             &format!("/feeds/announcements/{fk}.rss"),
@@ -658,10 +706,12 @@ async fn course_announcements_index_inner(
     }
 
     let course_name = ctx.course.name.clone().unwrap_or_default();
+    let student_view_button = student_view_button(&ctx, Some(page::nav::TAB_ANNOUNCEMENTS));
     let page = ctx.page_k5_mode(
         &shell,
         Page {
             title: Some(format!("Announcements: {course_name}")),
+            student_view_button,
             js_bundles: vec!["announcements"],
             css_bundles: vec!["announcements_index"],
             env,
@@ -707,7 +757,8 @@ pub(crate) async fn group_topics_index(
         })
         .await;
     }
-    page::serve(app, req, move |req| group_topics_index_inner(req, group)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| group_topics_index_inner(req, group, headers)).await
 }
 
 const GROUP_TOPIC_RIGHTS: &[&'static str] = &[
@@ -779,7 +830,11 @@ fn topic_lock_can_view(
     Ok(None)
 }
 
-async fn group_topics_index_inner(req: Req, raw_group: String) -> Result<Response, Fallback> {
+async fn group_topics_index_inner(
+    req: Req,
+    raw_group: String,
+    headers: header::HeaderMap,
+) -> Result<Response, Fallback> {
     if raw_group.contains('.') {
         return Err(Fallback("discussion_topics#index format suffix"));
     }
@@ -800,6 +855,9 @@ async fn group_topics_index_inner(req: Req, raw_group: String) -> Result<Respons
         return Err(Fallback("non-UTC user time zone"));
     }
     let ctx = page::GroupShell::load(&req, &shell, group_id, GROUP_TOPIC_RIGHTS).await?;
+    if !ctx.can("read") {
+        return render_group_unauthorized(&req, &shell, ctx, &headers, Map::new(), None, false, true).await;
+    }
     if !ctx.can("read_forum") {
         return Err(Fallback("discussion_topics#index group unauthorized"));
     }
@@ -1425,16 +1483,18 @@ async fn course_topics_index_inner(
     );
 
     let course_name = ctx.course.name.clone().unwrap_or_default();
+    let student_view_button = student_view_button(&ctx, Some(page::nav::TAB_DISCUSSIONS));
     let page = ctx.page_k5_mode(
         &shell,
         Page {
             title: Some(format!("Discussions: {course_name}")),
+            student_view_button,
             js_bundles: vec!["discussion_topics_index"],
             css_bundles: vec!["discussions_index"],
             env,
             crumbs: vec![Crumb::link(
                 "Discussions",
-                format!("{}/courses/{course_id}/discussion_topics", shell.base_url),
+                format!("/courses/{course_id}/discussion_topics"),
             )],
             active_tab: Some("discussions"),
             context_in_env: true,
@@ -1566,16 +1626,6 @@ async fn course_topic_show_inner(
     if topic.workflow_state == "deleted" {
         return Err(Fallback("discussion_topics#show deleted topic redirect"));
     }
-    if topic.is_section_specific || topic.only_visible_to_overrides {
-        // `visible_for?` also restricts section-limited instructors; not modeled.
-        return Err(Fallback("discussion_topics#show section/override visibility"));
-    }
-    if ctx.can("participate_as_student")
-        && ddb::has_context_module_tag(pool, topic.id, topic.assignment_id).await?
-    {
-        // `context_module_action(:read)` -> `ContextModule#update_for` writes progressions
-        return Err(Fallback("discussion_topics#show student module progression"));
-    }
 
     let fenv = flag_env(&req, &shell);
     let mut facts = load_course_disc_policy(
@@ -1638,7 +1688,8 @@ async fn course_topic_show_inner(
                 (other, _) => other,
             };
             (
-                p.grants(dt, u, "read"),
+                // `@topic.grants_right?(:read) && @topic.visible_for?(@current_user)`
+                p.grants(dt, u, "read") && p.topic_visible(dt, u),
                 p.grants(dt, u, "update"),
                 p.grants(dt, u, "attach"),
                 asg.is_some_and(|a| p.grants(a, u, "update")),
@@ -1782,6 +1833,17 @@ async fn course_topic_show_inner(
         .as_ref()
         .map(|p| p.workflow_state.as_str())
         .unwrap_or("unread");
+    if !locked_blocks_read_state {
+        // `change_read_state` runs `context_module_action(:read)` before its early return
+        super::module_action::topic_module_action(
+            &req.ctx,
+            course_id,
+            me,
+            &topic,
+            super::module_action::ModuleAction::Read,
+        )
+        .await?;
+    }
     if cur_state != "read" && !locked_blocks_read_state {
         let asset_type = if topic.is_announcement() {
             "Announcement"
@@ -2155,7 +2217,7 @@ async fn course_topic_show_inner(
             "announcements",
             Crumb::link(
                 "Announcements",
-                format!("{}/courses/{course_id}/announcements", shell.base_url),
+                format!("/courses/{course_id}/announcements"),
             ),
         )
     } else {
@@ -2163,19 +2225,21 @@ async fn course_topic_show_inner(
             "discussions",
             Crumb::link(
                 "Discussions",
-                format!("{}/courses/{course_id}/discussion_topics", shell.base_url),
+                format!("/courses/{course_id}/discussion_topics"),
             ),
         )
     };
     let topic_crumb = Crumb::link(
         topic_title.clone(),
-        format!("{}/courses/{course_id}/discussion_topics/{}", shell.base_url, topic.id),
+        format!("/courses/{course_id}/discussion_topics/{}", topic.id),
     );
 
+    let student_view_button = student_view_button(&ctx, None);
     let page = ctx.page_k5_mode(
         &shell,
         Page {
             title: Some(format!("Topic: {topic_title}")),
+            student_view_button,
             js_bundles: vec!["discussion_topics_post"],
             css_bundles: vec!["discussions_index", "learning_outcomes", "enhanced_rubrics"],
             body_classes: if is_mobile_embed {
@@ -2386,8 +2450,9 @@ pub(crate) async fn group_topics_new(
         })
         .await;
     }
+    let headers = req.headers().clone();
     page::serve(app, req, move |req| {
-        super::group_edit::group_topic_edit_or_new_inner(req, group, None)
+        super::group_edit::group_topic_edit_or_new_inner(req, group, None, headers)
     })
     .await
 }
@@ -2421,8 +2486,9 @@ pub(crate) async fn group_topic_edit(
         })
         .await;
     }
+    let headers = req.headers().clone();
     page::serve(app, req, move |req| {
-        super::group_edit::group_topic_edit_or_new_inner(req, group, Some(id))
+        super::group_edit::group_topic_edit_or_new_inner(req, group, Some(id), headers)
     })
     .await
 }

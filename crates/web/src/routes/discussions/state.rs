@@ -37,20 +37,16 @@ pub(crate) async fn mark_topic_read_state(
         Err(res) => return Ok(res),
     };
     let pool = call.ctx.app.db.default_pool();
-    if new_state == "read" && ddb::has_context_module_tag(pool, topic.id, topic.assignment_id).await? {
-        let gscope = context_base_scope(&ctx, Some(me));
-        let mut perm = DiscPerm::load(
-            &call,
-            &gscope,
-            &CourseworkScope::default(),
-            &FilesScope::default(),
-        )
-        .await?;
-        if perm
-            .ask(|p| context_can(p, &ctx, Some(UserId(me)), "participate_as_student"))
-            .await?
-        {
-            return Err(Fallback("mark_topic_read context_module_action"));
+    if new_state == "read" {
+        if let Some(cid) = super::module_action::context_course_id(&ctx) {
+            super::module_action::topic_module_action(
+                &call.ctx,
+                cid,
+                me,
+                &topic,
+                super::module_action::ModuleAction::Read,
+            )
+            .await?;
         }
     }
 
@@ -235,20 +231,16 @@ pub(crate) async fn mark_all_read_state(
         return Ok(forbidden_require_initial_post(&call));
     }
     let pool = call.ctx.app.db.default_pool();
-    if new_state == "read" && ddb::has_context_module_tag(pool, topic.id, topic.assignment_id).await? {
-        let gscope = context_base_scope(&ctx, Some(me));
-        let mut perm = DiscPerm::load(
-            &call,
-            &gscope,
-            &CourseworkScope::default(),
-            &FilesScope::default(),
-        )
-        .await?;
-        if perm
-            .ask(|p| context_can(p, &ctx, Some(UserId(me)), "participate_as_student"))
-            .await?
-        {
-            return Err(Fallback("mark_all_read context_module_action"));
+    if new_state == "read" {
+        if let Some(cid) = super::module_action::context_course_id(&ctx) {
+            super::module_action::topic_module_action(
+                &call.ctx,
+                cid,
+                me,
+                &topic,
+                super::module_action::ModuleAction::Read,
+            )
+            .await?;
         }
     }
 

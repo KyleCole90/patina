@@ -3049,8 +3049,10 @@ pub async fn course_visible_section_ids(
     course_id: i64,
     user_id: i64,
 ) -> Result<Option<Vec<i64>>, sqlx::Error> {
-    let rows: Vec<(Option<bool>, Option<i64>)> = sqlx::query_as(
-        "SELECT limit_privileges_to_course_section, course_section_id \
+    // `Course#course_section_visibility`: section-limited staff, and users whose every
+    // enrollment is a student, test student or observer one, see their own sections.
+    let rows: Vec<(Option<bool>, Option<i64>, String)> = sqlx::query_as(
+        "SELECT limit_privileges_to_course_section, course_section_id, type \
          FROM public.enrollments \
          WHERE course_id = $1 AND user_id = $2 \
            AND workflow_state IN ('active', 'completed', 'invited', 'creation_pending')",
@@ -3062,10 +3064,17 @@ pub async fn course_visible_section_ids(
     if rows.is_empty() {
         return Ok(None);
     }
-    if rows.iter().any(|(lim, _)| !lim.unwrap_or(false)) {
+    let restricted = |(lim, _, ty): &(Option<bool>, Option<i64>, String)| {
+        lim.unwrap_or(false)
+            || matches!(ty.as_str(), "StudentEnrollment" | "StudentViewEnrollment" | "ObserverEnrollment")
+    };
+    if !rows.iter().all(restricted) {
         return Ok(None); // :all
     }
-    Ok(Some(rows.into_iter().filter_map(|(_, sid)| sid).collect()))
+    let mut ids: Vec<i64> = rows.into_iter().filter_map(|(_, sid, _)| sid).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(Some(ids))
 }
 
 pub async fn user_enrolled_section_ids(
@@ -4264,6 +4273,7 @@ pub async fn duplicate_discussion_topic(
     user_id: i64,
     workflow_state: &str,
     position: Option<i32>,
+    last_reply_at: Option<NaiveDateTime>,
     now: NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
     let context_code = src
@@ -4279,7 +4289,8 @@ pub async fn duplicate_discussion_topic(
            pinned, position, locked, allow_rating, only_graders_can_rate, sort_by_rating, \
            sort_order, sort_order_locked, expanded, expanded_locked, todo_date, \
            is_section_specific, anonymous_state, reply_to_entry_required_count, \
-           posted_at, root_account_id, created_at, updated_at \
+           posted_at, root_account_id, created_at, updated_at, \
+           group_category_id, subtopics_refreshed_at, last_reply_at \
          ) VALUES ( \
            $1, $2, $3, $4, $5, $6, \
            $7, $8, $9, $10, \
@@ -4287,7 +4298,8 @@ pub async fn duplicate_discussion_topic(
            $15, $16, $17, $18, $19, $20, \
            $21, $22, $23, $24, $25, \
            $26, $27, $28, \
-           $29, $30, $29, $29 \
+           $29, $30, $29, $29, \
+           $31::bigint, CASE WHEN $31::bigint IS NULL THEN NULL ELSE TIMESTAMP '2000-01-01 00:00:00' END, $32 \
          ) RETURNING id",
     )
     .bind(new_title)
@@ -4320,6 +4332,8 @@ pub async fn duplicate_discussion_topic(
     .bind(src.reply_to_entry_required_count)
     .bind(now)
     .bind(src.root_account_id)
+    .bind(src.group_category_id)
+    .bind(last_reply_at)
     .fetch_one(&mut *tx)
     .await?;
 
@@ -4536,4 +4550,365 @@ pub async fn topics_have_overrides(pool: &PgPool, topic_ids: &[i64]) -> Result<b
     .bind(topic_ids)
     .fetch_one(pool)
     .await
+}
+
+/// `content.context_module_tags` (`tag_type = 'context_module'`, not deleted) for each
+/// `(content_type, content_id)`, as `(tag_id, context_module_id)` ordered by id.
+pub async fn context_module_tags_for_contents(
+    pool: &PgPool,
+    contents: &[(&str, i64)],
+) -> Result<Vec<(i64, Option<i64>)>, sqlx::Error> {
+    let types: Vec<&str> = contents.iter().map(|c| c.0).collect();
+    let ids: Vec<i64> = contents.iter().map(|c| c.1).collect();
+    sqlx::query_as(
+        "SELECT ct.id, ct.context_module_id FROM public.content_tags ct \
+         JOIN unnest($1::text[], $2::bigint[]) AS c(t, i) \
+           ON ct.content_type = c.t AND ct.content_id = c.i \
+         WHERE ct.tag_type = 'context_module' AND ct.workflow_state <> 'deleted' \
+         ORDER BY ct.id",
+    )
+    .bind(&types)
+    .bind(&ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// `log_asset_access(asset, category, group, "participate")` as `AssetUserAccess#log`
+/// records it: view and participate scores both bump, `action_level` becomes participate.
+pub async fn log_asset_participate(
+    pool: &PgPool,
+    user_id: i64,
+    context_type: &str,
+    context_id: i64,
+    root_account_id: i64,
+    asset_code: &str,
+    asset_category: &str,
+    asset_group_code: &str,
+    display_name: Option<&str>,
+    membership_type: Option<&str>,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let updated = sqlx::query(
+        "UPDATE public.asset_user_accesses \
+         SET view_score = COALESCE(view_score, 0) + 1, \
+             participate_score = COALESCE(participate_score, 0) + 1, \
+             action_level = 'participate', last_access = $5, updated_at = $5, \
+             membership_type = COALESCE(membership_type, $6) \
+         WHERE id = (SELECT id FROM public.asset_user_accesses \
+                     WHERE user_id = $1 AND context_id = $2 AND context_type = $3 AND asset_code = $4 \
+                     ORDER BY id ASC LIMIT 1)",
+    )
+    .bind(user_id)
+    .bind(context_id)
+    .bind(context_type)
+    .bind(asset_code)
+    .bind(now)
+    .bind(membership_type)
+    .execute(pool)
+    .await?;
+    if updated.rows_affected() > 0 {
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO public.asset_user_accesses \
+         (asset_code, asset_group_code, user_id, context_id, context_type, \
+          last_access, created_at, updated_at, asset_category, view_score, participate_score, \
+          action_level, display_name, membership_type, root_account_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $6, $6, $7, 1.0, 1.0, 'participate', $8, $9, $10)",
+    )
+    .bind(asset_code)
+    .bind(asset_group_code)
+    .bind(user_id)
+    .bind(context_id)
+    .bind(context_type)
+    .bind(now)
+    .bind(asset_category)
+    .bind(display_name)
+    .bind(membership_type)
+    .bind(root_account_id)
+    .execute(pool)
+    .await
+    .map(drop)
+}
+
+/// `StreamItem.delete_all_for(topic, topic)` (`item.destroy` with its instances).
+pub async fn delete_topic_stream_items(pool: &PgPool, topic_id: i64) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "DELETE FROM public.stream_item_instances WHERE stream_item_id IN ( \
+           SELECT id FROM public.stream_items WHERE asset_type = 'DiscussionTopic' AND asset_id = $1)",
+    )
+    .bind(topic_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM public.stream_items WHERE asset_type = 'DiscussionTopic' AND asset_id = $1")
+        .bind(topic_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await
+}
+
+/// What `DiscussionTopic#refresh_subtopics` would do, worked out before any write.
+pub enum SubtopicsPlan {
+    /// No group category: only lingering children get deleted.
+    None,
+    /// Children to create or sync, one per active group of the category (by id).
+    Groups(Vec<(i64, String)>),
+    /// A child title over 250 characters (`CanvasTextHelper.truncate_text`) or root
+    /// attachment associations to copy: not ported.
+    Unsupported(&'static str),
+}
+
+/// Plans `refresh_subtopics` for root topic `root_id`, whose title will be `title` when
+/// given (an update not written yet).
+pub async fn plan_subtopics(
+    pool: &PgPool,
+    root_id: i64,
+    title: Option<&str>,
+) -> Result<SubtopicsPlan, sqlx::Error> {
+    let title_override = title;
+    let row: Option<(Option<i64>, Option<i64>, String, Option<String>)> = sqlx::query_as(
+        "SELECT group_category_id, root_topic_id, workflow_state, title FROM public.discussion_topics WHERE id = $1",
+    )
+    .bind(root_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some((Some(cat), None, ws, title)) = row else {
+        return Ok(SubtopicsPlan::None);
+    };
+    if ws == "deleted" {
+        return Ok(SubtopicsPlan::None);
+    }
+    let has_assoc: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.attachment_associations \
+         WHERE context_type = 'DiscussionTopic' AND context_id = $1)",
+    )
+    .bind(root_id)
+    .fetch_one(pool)
+    .await?;
+    if has_assoc {
+        return Ok(SubtopicsPlan::Unsupported("refresh_subtopics attachment associations"));
+    }
+    let groups: Vec<(i64, Option<String>)> = sqlx::query_as(
+        "SELECT id, name FROM public.groups \
+         WHERE group_category_id = $1 AND workflow_state <> 'deleted' ORDER BY id",
+    )
+    .bind(cat)
+    .fetch_all(pool)
+    .await?;
+    let title = title.unwrap_or_default();
+    let title = title_override.map(str::to_string).unwrap_or(title);
+    let mut out = Vec::with_capacity(groups.len());
+    for (gid, name) in groups {
+        let t = format!("{title} - {}", name.unwrap_or_default());
+        if t.chars().count() > 250 {
+            return Ok(SubtopicsPlan::Unsupported("refresh_subtopics long title"));
+        }
+        out.push((gid, t));
+    }
+    Ok(SubtopicsPlan::Groups(out))
+}
+
+/// `DiscussionTopic#refresh_subtopics`: `ensure_child_topic_for` each planned group (a
+/// new child gets the after_create participant and materialized view), then deletes
+/// lingering children.
+pub async fn refresh_subtopics(
+    pool: &PgPool,
+    root_id: i64,
+    plan: &SubtopicsPlan,
+    now: NaiveDateTime,
+) -> Result<Vec<i64>, sqlx::Error> {
+    let groups: &[(i64, String)] = match plan {
+        SubtopicsPlan::Groups(g) => g,
+        _ => &[],
+    };
+    let mut tx = pool.begin().await?;
+    let mut ids = Vec::with_capacity(groups.len());
+    for (gid, title) in groups {
+        let existing: Option<i64> = sqlx::query_scalar(
+            "SELECT id FROM public.discussion_topics \
+             WHERE context_type = 'Group' AND context_id = $1 AND root_topic_id = $2 ORDER BY id LIMIT 1",
+        )
+        .bind(gid)
+        .bind(root_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let synced = "message = r.message, \
+             reply_to_entry_required_count = COALESCE(r.reply_to_entry_required_count, c.reply_to_entry_required_count), \
+             title = $3, assignment_id = r.assignment_id, attachment_id = r.attachment_id, \
+             group_category_id = r.group_category_id, user_id = r.user_id, \
+             discussion_type = r.discussion_type, workflow_state = r.workflow_state, \
+             allow_rating = r.allow_rating, only_graders_can_rate = r.only_graders_can_rate, \
+             sort_by_rating = r.sort_by_rating, sort_order = r.sort_order, \
+             sort_order_locked = r.sort_order_locked, expanded = r.expanded, \
+             expanded_locked = r.expanded_locked";
+        let id = match existing {
+            Some(cid) => {
+                // `topic.save if topic.changed?`
+                let changed: bool = sqlx::query_scalar(&format!(
+                    "SELECT (c.message, c.title, c.assignment_id, c.attachment_id, c.group_category_id, \
+                             c.user_id, c.discussion_type, c.workflow_state, c.allow_rating, \
+                             c.only_graders_can_rate, c.sort_by_rating, c.sort_order, c.sort_order_locked, \
+                             c.expanded, c.expanded_locked, \
+                             COALESCE(r.reply_to_entry_required_count, c.reply_to_entry_required_count)) \
+                       IS DISTINCT FROM \
+                            (r.message, $3::text, r.assignment_id, r.attachment_id, r.group_category_id, \
+                             r.user_id, r.discussion_type, r.workflow_state, r.allow_rating, \
+                             r.only_graders_can_rate, r.sort_by_rating, r.sort_order, r.sort_order_locked, \
+                             r.expanded, r.expanded_locked, c.reply_to_entry_required_count) \
+                     FROM public.discussion_topics c, public.discussion_topics r \
+                     WHERE c.id = $1 AND r.id = $2"
+                ))
+                .bind(cid)
+                .bind(root_id)
+                .bind(title)
+                .fetch_one(&mut *tx)
+                .await?;
+                if changed {
+                    sqlx::query(&format!(
+                        "UPDATE public.discussion_topics c SET {synced}, updated_at = $4 \
+                         FROM public.discussion_topics r WHERE c.id = $1 AND r.id = $2"
+                    ))
+                    .bind(cid)
+                    .bind(root_id)
+                    .bind(title)
+                    .bind(now)
+                    .execute(&mut *tx)
+                    .await?;
+                    sqlx::query("UPDATE public.groups SET updated_at = $1 WHERE id = $2")
+                        .bind(now)
+                        .bind(gid)
+                        .execute(&mut *tx)
+                        .await?;
+                }
+                cid
+            }
+            None => {
+                let cid: i64 = sqlx::query_scalar(
+                    "INSERT INTO public.discussion_topics ( \
+                       title, message, context_id, context_type, context_code, user_id, root_topic_id, \
+                       reply_to_entry_required_count, assignment_id, attachment_id, group_category_id, \
+                       workflow_state, discussion_type, posted_at, allow_rating, only_graders_can_rate, \
+                       sort_by_rating, sort_order, sort_order_locked, expanded, expanded_locked, \
+                       root_account_id, subtopics_refreshed_at, created_at, updated_at) \
+                     SELECT $3, r.message, $1, 'Group', 'group_' || $1, r.user_id, r.id, \
+                       COALESCE(r.reply_to_entry_required_count, 0), r.assignment_id, r.attachment_id, \
+                       r.group_category_id, r.workflow_state, r.discussion_type, $4, r.allow_rating, \
+                       r.only_graders_can_rate, r.sort_by_rating, r.sort_order, r.sort_order_locked, \
+                       r.expanded, r.expanded_locked, r.root_account_id, \
+                       CASE WHEN r.group_category_id IS NULL THEN NULL ELSE TIMESTAMP '2000-01-01 00:00:00' END, $4, $4 \
+                     FROM public.discussion_topics r WHERE r.id = $2 RETURNING id",
+                )
+                .bind(gid)
+                .bind(root_id)
+                .bind(title)
+                .bind(now)
+                .fetch_one(&mut *tx)
+                .await?;
+                // after_create :create_participant, :create_materialized_view; after_save :touch_context
+                sqlx::query(
+                    "INSERT INTO public.discussion_topic_participants \
+                     (discussion_topic_id, user_id, unread_entry_count, workflow_state, subscribed, \
+                      root_account_id, created_at, updated_at, sort_order, summary_enabled, \
+                      show_pinned_entries, has_unread_pinned_entry) \
+                     SELECT $1, t.user_id, 0, 'read', \
+                       EXISTS (SELECT 1 FROM public.group_memberships gm \
+                               WHERE gm.group_id = t.context_id AND gm.user_id = t.user_id \
+                                 AND gm.workflow_state = 'accepted'), \
+                       t.root_account_id, $2, $2, 'inherit', FALSE, FALSE, FALSE \
+                     FROM public.discussion_topics t WHERE t.id = $1 AND t.user_id IS NOT NULL",
+                )
+                .bind(cid)
+                .bind(now)
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query(
+                    "INSERT INTO public.discussion_topic_materialized_views \
+                     (discussion_topic_id, json_structure, participants_array, entry_ids_array, created_at, updated_at) \
+                     VALUES ($1, '[]', '--- []\n', '--- []\n', $2, $2)",
+                )
+                .bind(cid)
+                .bind(now)
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query("UPDATE public.groups SET updated_at = $1 WHERE id = $2")
+                    .bind(now)
+                    .bind(gid)
+                    .execute(&mut *tx)
+                    .await?;
+                cid
+            }
+        };
+        ids.push(id);
+    }
+    sqlx::query(
+        "UPDATE public.discussion_topics SET workflow_state = 'deleted' \
+         WHERE root_topic_id = $1 AND NOT (id = ANY($2))",
+    )
+    .bind(root_id)
+    .bind(&ids)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(ids)
+}
+
+/// Whether some active group of `category` would get a child title (`"{title} - {name}"`)
+/// over the 250 characters `CanvasTextHelper.truncate_text` keeps.
+pub async fn group_category_child_title_too_long(
+    pool: &PgPool,
+    category: Option<i64>,
+    title: &str,
+) -> Result<bool, sqlx::Error> {
+    let Some(cat) = category else { return Ok(false) };
+    let names: Vec<Option<String>> = sqlx::query_scalar(
+        "SELECT name FROM public.groups WHERE group_category_id = $1 AND workflow_state <> 'deleted'",
+    )
+    .bind(cat)
+    .fetch_all(pool)
+    .await?;
+    Ok(names
+        .iter()
+        .any(|n| format!("{title} - {}", n.as_deref().unwrap_or("")).chars().count() > 250))
+}
+
+/// `subscribed: !subscription_hold(user, nil)` for the author participant `create_participant`
+/// just made.
+pub async fn set_author_participant_subscribed(
+    pool: &PgPool,
+    topic_id: i64,
+    user_id: i64,
+    subscribed: bool,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.discussion_topic_participants SET subscribed = $3 \
+         WHERE discussion_topic_id = $1 AND user_id = $2",
+    )
+    .bind(topic_id)
+    .bind(user_id)
+    .bind(subscribed)
+    .execute(pool)
+    .await
+    .map(drop)
+}
+
+/// `Group#has_member?(user)`.
+pub async fn group_has_member(pool: &PgPool, group_id: i64, user_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.group_memberships \
+         WHERE group_id = $1 AND user_id = $2 AND workflow_state = 'accepted')",
+    )
+    .bind(group_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// `Course#short_name` (`course_code`), the stream item `context_short_name`.
+pub async fn course_code(pool: &PgPool, course_id: i64) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT course_code FROM public.courses WHERE id = $1")
+        .bind(course_id)
+        .fetch_optional(pool)
+        .await
+        .map(|o: Option<Option<String>>| o.flatten())
 }

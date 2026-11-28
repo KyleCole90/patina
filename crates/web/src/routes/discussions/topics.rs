@@ -882,10 +882,16 @@ pub(crate) async fn create(
             .render(StatusCode::BAD_REQUEST, json!({ "errors": model_errors })));
     }
 
-    // Active (non-delayed) newly created topics trigger broadcasts + stream items
-    if workflow_state == "active" {
-        return Err(Fallback("discussion_topic#create active broadcasts/streams"));
-    }
+    // An active (non-delayed) new topic goes to its participants' streams
+    let stream_recips = if workflow_state == "active" {
+        if should_lock_yet {
+            return Err(Fallback("discussion_topic#create active broadcasts/streams"));
+        }
+        let sids = is_section_specific.then_some(&section_ids[..]);
+        Some(super::topic_stream::topic_stream_recipients(pool, &ctx, me, sids, now).await?)
+    } else {
+        None
+    };
 
     // Pre-resolve outgoing `api_user_content` BEFORE writing to DB so a fallback
     // never double-creates the topic on Rails.
@@ -958,6 +964,9 @@ pub(crate) async fn create(
     if let Some(run_at) = delayed_post_at {
         enqueue_delayed_post_job(pool, new_id, run_at, now).await?;
     }
+    if let Some(recips) = &stream_recips {
+        super::topic_stream::upsert_topic_stream_item(pool, &ctx, new_id, recips, now).await?;
+    }
 
     associations.apply(&ucreq, new_id).await?;
     let rewritten_message = resolve_disc_api_user_content(&call, &ctx, me, message.as_deref(), &format!("discussion_topic_{new_id}")).await?;
@@ -1022,7 +1031,13 @@ pub(crate) async fn update(
     if call.params.has("attachment") || call.params.has("remove_attachment") {
         return Err(Fallback("discussion_topic#update attachment params"));
     }
-    if topic.group_category_id.is_some() || topic.root_topic_id.is_some() || call.params.has("group_category_id") {
+    if topic.root_topic_id.is_some() || call.params.has("group_category_id") {
+        return Err(Fallback("discussion_topic#update group params"));
+    }
+    // `after_save :update_subtopics` syncs each group's child topic
+    if topic.group_category_id.is_some()
+        && crate::routes::discussions::topic_stream::topic_notifications_exist(pool).await?
+    {
         return Err(Fallback("discussion_topic#update group params"));
     }
     if !can_update {
@@ -1472,19 +1487,42 @@ pub(crate) async fn update(
     // Check broadcast & stream triggers before writing!
     let check_state = if is_ann { "post_delayed" } else { "unpublished" };
     let became_active = topic.workflow_state == check_state && new_ws == "active";
-    if became_active {
+    if became_active && is_ann {
         return Err(Fallback("discussion_topic#update publish broadcasts/streams"));
     }
     let should_send_to_stream = new_ws != "unpublished"
         && !(is_ann && new_ws == "post_delayed")
         && !should_not_post_yet
         && topic.cloned_item_id.is_none();
-    if should_send_to_stream && content_changed {
+    if should_send_to_stream && content_changed && is_ann {
         return Err(Fallback("discussion_topic#update active content stream"));
     }
+    // `on_update_send_to_streams`: a published or edited topic regenerates its stream item
+    let stream_recips = if should_send_to_stream && (became_active || content_changed) {
+        if new_lock_at.is_some_and(|l| l < now)
+            || ddb::has_context_module_tag(pool, topic.id, topic.assignment_id).await?
+        {
+            // `locked_by_module?` / `in_unpublished_module?`
+            return Err(Fallback("discussion_topic#update active content stream"));
+        }
+        let kept = if new_is_section_specific && !replace_sections {
+            ddb::topic_section_visibility_ids(pool, topic.id).await?
+        } else {
+            new_section_ids.clone()
+        };
+        let sids = new_is_section_specific.then_some(&kept[..]);
+        Some(super::topic_stream::topic_stream_recipients(pool, &ctx, me, sids, now).await?)
+    } else {
+        None
+    };
     let left_active_or_delayed = (topic.workflow_state == "active" && new_ws != "active")
         || (old_effective_delayed.is_none_or(|d| d <= now) && should_not_post_yet);
-    if left_active_or_delayed && ddb::topic_has_stream_items(pool, topic.id).await? {
+    // `clear_non_applicable_stream_items`: everything goes when the topic is unpublished,
+    // or an announcement is pushed back; a partial clear (sections, module locks) isn't ported.
+    let clear_all_streams = (new_ws == "unpublished" && topic.workflow_state != "unpublished")
+        || (is_ann && should_not_post_yet && delayed_changed);
+    let has_stream_items = left_active_or_delayed && ddb::topic_has_stream_items(pool, topic.id).await?;
+    if has_stream_items && !clear_all_streams {
         return Err(Fallback("discussion_topic#update clear stream items"));
     }
     if is_ann && (new_ws == "active" && topic.workflow_state != "active") {
@@ -1544,6 +1582,14 @@ pub(crate) async fn update(
     } else {
         None
     };
+    let subtopics = if topic.group_category_id.is_some() {
+        match ddb::plan_subtopics(pool, topic.id, Some(&new_title)).await? {
+            ddb::SubtopicsPlan::Unsupported(why) => return Err(Fallback(why)),
+            plan => Some(plan),
+        }
+    } else {
+        None
+    };
     ddb::update_discussion_topic(
         pool,
         &ddb::UpdateTopicInput {
@@ -1597,6 +1643,15 @@ pub(crate) async fn update(
 
     if can_moderate {
         apply_positioning_params(&call, pool, &ctx, topic.id, now).await?;
+    }
+    if has_stream_items {
+        clear_topic_stream_items(&call, pool, topic.id, now).await?;
+    }
+    if let Some(recips) = &stream_recips {
+        super::topic_stream::upsert_topic_stream_item(pool, &ctx, topic.id, recips, now).await?;
+    }
+    if let Some(plan) = &subtopics {
+        ddb::refresh_subtopics(pool, topic.id, plan, now).await?;
     }
 
     if delayed_changed {
@@ -1872,27 +1927,8 @@ pub(crate) async fn destroy(
     )
     .await?;
 
-    // In production (`!test_mode`), `SendToStream#clear_stream_items` enqueues
-    // `StreamItem.delete_all_for(["DiscussionTopic", id], ["DiscussionTopic", id])`
-    // so Ruby workers delete stream_items/instances and invalidate StreamItemCache in Redis.
     if !call.ctx.app.test_mode {
-        let pair = canvas_jobs::ruby::RubyValue::Array(vec![
-            canvas_jobs::ruby::RubyValue::Str("DiscussionTopic".into()),
-            canvas_jobs::ruby::RubyValue::Int(topic.id),
-        ]);
-        let job = canvas_jobs::ruby::RubyJob::PerformableMethod(
-            canvas_jobs::ruby::PerformableMethod::on_class("StreamItem", "delete_all_for")
-                .args(vec![pair.clone(), pair]),
-        );
-        let default_shard_id = canvas_db::default_shard_id(pool).await?;
-        let opts = canvas_jobs::ruby::RubyOptions {
-            shard_id: canvas_jobs::ruby::shard_id_from_default(default_shard_id),
-            ..canvas_jobs::ruby::RubyOptions::default()
-        };
-        let mut conn = pool.acquire().await?;
-        canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
-            .await
-            .map_err(|_| Fallback("discussion_topic#destroy stream_item job enqueue"))?;
+        enqueue_stream_items_delete(pool, topic.id, now).await?;
     }
 
     let user_name = match deleted.user_id {
@@ -1901,6 +1937,48 @@ pub(crate) async fn destroy(
     };
 
     Ok(call.json(topic_raw_as_json(&deleted, user_name)))
+}
+
+/// `SendToStream#clear_stream_items`: `delay_if_production` runs it inline in test mode.
+async fn clear_topic_stream_items(
+    call: &Call,
+    pool: &canvas_db::PgPool,
+    topic_id: i64,
+    now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+    if call.ctx.app.test_mode {
+        ddb::delete_topic_stream_items(pool, topic_id).await?;
+        Ok(())
+    } else {
+        enqueue_stream_items_delete(pool, topic_id, now).await
+    }
+}
+
+/// Enqueues `StreamItem.delete_all_for(["DiscussionTopic", id], ["DiscussionTopic", id])`, so
+/// Ruby workers delete the items and invalidate `StreamItemCache` in Redis.
+async fn enqueue_stream_items_delete(
+    pool: &canvas_db::PgPool,
+    topic_id: i64,
+    now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+    let pair = canvas_jobs::ruby::RubyValue::Array(vec![
+        canvas_jobs::ruby::RubyValue::Str("DiscussionTopic".into()),
+        canvas_jobs::ruby::RubyValue::Int(topic_id),
+    ]);
+    let job = canvas_jobs::ruby::RubyJob::PerformableMethod(
+        canvas_jobs::ruby::PerformableMethod::on_class("StreamItem", "delete_all_for")
+            .args(vec![pair.clone(), pair]),
+    );
+    let default_shard_id = canvas_db::default_shard_id(pool).await?;
+    let opts = canvas_jobs::ruby::RubyOptions {
+        shard_id: canvas_jobs::ruby::shard_id_from_default(default_shard_id),
+        ..canvas_jobs::ruby::RubyOptions::default()
+    };
+    let mut conn = pool.acquire().await?;
+    canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
+        .await
+        .map_err(|_| Fallback("discussion_topic stream_item job enqueue"))?;
+    Ok(())
 }
 
 /// `DiscussionTopicsApiController#duplicate` (`POST /api/v1/{courses,groups}/:id/discussion_topics/:topic_id/duplicate`).
@@ -1969,14 +2047,42 @@ pub(crate) async fn duplicate(
         return Ok(unauthorized(&call));
     }
 
-    if topic.assignment_id.is_some()
-        || topic.group_category_id.is_some()
-        || !can_moderate
-    {
+    if topic.assignment_id.is_some() {
+        // `assignment.duplicate` isn't ported
         return Err(Fallback("discussion_topic#duplicate model duplication"));
     }
 
     let now = call.ctx.clock.now_naive();
+    // People who can't moderate get the copy published (`new_topic.publish`)
+    let (workflow_state, last_reply_at) = if can_moderate {
+        ("unpublished", None)
+    } else if topic.delayed_post_at.is_some_and(|d| d > now) {
+        ("post_delayed", Some(now))
+    } else {
+        ("active", Some(now))
+    };
+    let stream_recips = if workflow_state == "active" {
+        if topic.lock_at.is_some_and(|l| l < now) {
+            return Err(Fallback("discussion_topic#duplicate model duplication"));
+        }
+        let sids = if topic.is_section_specific {
+            Some(ddb::topic_section_visibility_ids(pool, topic.id).await?)
+        } else {
+            None
+        };
+        Some(super::topic_stream::topic_stream_recipients(pool, &ctx, me, sids.as_deref(), now).await?)
+    } else {
+        None
+    };
+    let subtopics = if topic.group_category_id.is_some() {
+        if super::topic_stream::topic_notifications_exist(pool).await? {
+            return Err(Fallback("discussion_topic#duplicate model duplication"));
+        }
+        // the copy's title decides its children's
+        Some(())
+    } else {
+        None
+    };
     let copy_title = compute_copy_title(
         pool,
         ctx.context_type(),
@@ -1990,16 +2096,38 @@ pub(crate) async fn duplicate(
         None
     };
 
+    if subtopics.is_some() && ddb::group_category_child_title_too_long(pool, topic.group_category_id, &copy_title).await? {
+        return Err(Fallback("refresh_subtopics long title"));
+    }
     let new_id = ddb::duplicate_discussion_topic(
         pool,
         &topic,
         &copy_title,
         me,
-        "unpublished",
+        workflow_state,
         initial_pos,
+        last_reply_at,
         now,
     )
     .await?;
+    // `create_participant` runs before the children exist, so a group-set root holds the
+    // author's subscription (`:not_in_group_set`), as does a group the author isn't in.
+    let hold = topic.group_category_id.is_some()
+        || (topic.require_initial_post && !can_moderate)
+        || match &ctx {
+            ResolvedContext::Group(g) => !ddb::group_has_member(pool, g.id, me).await?,
+            ResolvedContext::Course(_) => false,
+        };
+    if hold {
+        ddb::set_author_participant_subscribed(pool, new_id, me, false).await?;
+    }
+    if subtopics.is_some() {
+        let plan = ddb::plan_subtopics(pool, new_id, None).await?;
+        ddb::refresh_subtopics(pool, new_id, &plan, now).await?;
+    }
+    if let Some(recips) = &stream_recips {
+        super::topic_stream::upsert_topic_stream_item(pool, &ctx, new_id, recips, now).await?;
+    }
 
     let is_course = matches!(ctx, ResolvedContext::Course(_));
     let targs = TopicArgs {

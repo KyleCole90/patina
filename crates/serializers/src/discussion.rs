@@ -972,9 +972,14 @@ impl<'a> DiscussionView<'a> {
             }
         } else {
             if self.rows.topics_with_ungraded_overrides.contains(&t.id) {
-                return Err(Unported("discussion_topic lock_info with ungraded overrides"));
+                // `overridden_for(user)` on the topic itself
+                let Some(dt) = self.view.p.facts.coursework.discussion_topics.get(&t.id) else {
+                    return Err(Unported("discussion_topic lock_info with ungraded overrides"));
+                };
+                self.view.p.topic_overridden_dates(dt, self.me())
+            } else {
+                (t.effective_delayed_post_at(), t.lock_at)
             }
-            (t.effective_delayed_post_at(), t.lock_at)
         };
 
         let asset_string = t.asset_string();
@@ -1478,19 +1483,36 @@ impl<'a> DiscussionView<'a> {
             if !ovs.is_empty() {
                 let is_admin = t.context_type == "Course"
                     && self.view.course_can(t.context_id, "read_as_admin");
-                if !is_admin
-                    || ovs.iter().any(|o| {
-                        matches!(o.set_type.as_deref(), Some("ADHOC" | "Noop"))
-                    })
+                // `Noop` overrides stay unless conditional release is off; ADHOC visibility
+                // for section-limited admins goes through `enrollments_visible_to`.
+                let viewer = self.me().ok_or(Unported("ungraded_discussion_overrides non-empty"))?;
+                let limited = self.view.p.facts.coursework.cw_enrollments.iter().any(|e| {
+                    e.user_id == viewer
+                        && e.course_id == canvas_policy::ids::CourseId(t.context_id)
+                        && e.limit_privileges_to_course_section
+                });
+                if ovs.iter().any(|o| o.set_type.as_deref() == Some("Noop"))
+                    || (is_admin && limited && ovs.iter().any(|o| o.set_type.as_deref() == Some("ADHOC")))
                 {
                     return Err(Unported("ungraded_discussion_overrides non-empty"));
                 }
+                let ids = self
+                    .view
+                    .p
+                    .topic_overrides_for_user(t.id, canvas_policy::ids::CourseId(t.context_id), viewer)
+                    .ok_or(Unported("ungraded_discussion_overrides non-empty"))?;
+                let chosen = ids
+                    .iter()
+                    .map(|id| ovs.iter().find(|o| o.id == *id))
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or(Unported("ungraded_discussion_overrides non-empty"))?;
+                // the synthetic section overrides skip every active section override
                 for ov in ovs {
                     if ov.set_type.as_deref() == Some("CourseSection") {
-                        if let Some(sid) = ov.set_id {
-                            covered_sections.insert(sid);
-                        }
+                        covered_sections.extend(ov.set_id);
                     }
+                }
+                for ov in chosen {
                     out.push(serialize_ar_assignment_override(ov));
                 }
             }

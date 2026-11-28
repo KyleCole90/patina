@@ -55,8 +55,22 @@ ao.assignment_override_students.create!(user: student)
 ovr.assignment = a
 ovr.save!
 
+sec = course.default_section
+sec2 = course.course_sections.create!(name: "S2")
+one = course.wiki_pages.create!(title: "One Sec", body: "<p>one</p>")
+oa = course.assignments.create!(title: "One A", submission_types: "wiki_page", due_at: now + 3.days)
+oa.assignment_overrides.create!(set: sec, due_at: now + 5.days, due_at_overridden: true)
+one.assignment = oa
+one.save!
+two = course.wiki_pages.create!(title: "Two Sec", body: "<p>two</p>")
+ta = course.assignments.create!(title: "Two A", submission_types: "wiki_page", due_at: now + 3.days)
+ta.assignment_overrides.create!(set: sec, due_at: now + 4.days, due_at_overridden: true)
+ta.assignment_overrides.create!(set: sec2, due_at: now + 6.days, due_at_overridden: true)
+two.assignment = ta
+two.save!
+
 puts JSON.generate(
   now: now.iso8601, course_id: course.id,
   teacher: t_tok, student: s_tok, other: o_tok, observer: ob_tok, outsider: x_tok,
-  plain: plain.url, all: all.url, ovr: ovr.url, all_id: all.id
+  plain: plain.url, all: all.url, ovr: ovr.url, one: one.url, two: two.url, all_id: all.id
 )

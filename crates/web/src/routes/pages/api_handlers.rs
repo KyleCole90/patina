@@ -266,9 +266,7 @@ pub(crate) async fn index(
     let page_ids: Vec<i64> = pages.iter().map(|p| p.id).collect();
     let page_asg_ids: Vec<i64> = pages.iter().filter_map(|p| p.assignment_id).collect();
     let asg_json = super::assignment_json::page_assignments_json(&call, &ctx, &page_asg_ids).await?;
-    if include_body && !db::pages_with_module_tags(pool, &page_ids).await?.is_empty() {
-        return Err(Fallback("context_module_action read"));
-    }
+    let pages_with_tags = if include_body { db::pages_with_module_tags(pool, &page_ids).await? } else { vec![] };
     if perm.horizon_block_content_editor(&ctx).await? {
         return Err(Fallback("horizon_block_content_editor"));
     }
@@ -344,6 +342,32 @@ pub(crate) async fn index(
             )
             .await?;
             rewritten_bodies.insert(pg.id, rw);
+        }
+    }
+
+    // `wiki_page_json` runs `context_module_action(user, context, :read)` for each unlocked page
+    if let (PageContext::Course(c), Some(uid)) = (&ctx, me) {
+        for pg in pages.iter().filter(|p| pages_with_tags.contains(&p.id)) {
+            let locked = perm
+                .ask(|p| {
+                    p.facts.wiki.wiki_pages.get(&pg.id).is_some_and(|wp| {
+                        !matches!(
+                            p.wiki_page_lock_info(wp, me, true, false),
+                            canvas_policy::wiki_page::WikiPageLockInfo::Unlocked
+                        )
+                    })
+                })
+                .await?;
+            if !locked {
+                crate::routes::discussions::module_action::context_module_action(
+                    &call.ctx,
+                    c.id,
+                    uid.0,
+                    &[("WikiPage", pg.id)],
+                    crate::routes::discussions::module_action::ModuleAction::Read,
+                )
+                .await?;
+            }
         }
     }
 
@@ -579,9 +603,6 @@ pub(crate) async fn update(
         }
         if pg.migration_id.as_deref().is_some_and(|m| m.starts_with("mastercourse_")) {
             return Err(Fallback("master course child content restrictions"));
-        }
-        if !db::pages_with_module_tags(pool, &[pg.id]).await?.is_empty() {
-            return Err(Fallback("context_module_action contributed"));
         }
         if db::page_has_attachment_associations(pool, pg.id).await? {
             return Err(Fallback("versioned attachment_associations"));
@@ -1214,6 +1235,18 @@ async fn perform_save(
     tx.commit().await?;
     if let Some(a) = &associations {
         a.apply(&ucreq, saved.id).await?;
+    }
+
+    // `@page.context_module_action(@current_user, @context, :contributed)`
+    if let (PageContext::Course(c), Some(uid)) = (ctx, call.ctx.login.as_ref().map(|l| l.user.id)) {
+        crate::routes::discussions::module_action::context_module_action(
+            &call.ctx,
+            c.id,
+            uid,
+            &[("WikiPage", saved.id)],
+            crate::routes::discussions::module_action::ModuleAction::Contributed,
+        )
+        .await?;
     }
 
     let mut perm = WikiPerm::load(call, ctx, wiki.id, &[saved.id]).await?;
@@ -2162,8 +2195,19 @@ async fn render_single_page(
                 .is_some_and(|wp| p.wiki_page_locked_for(wp, me, true))
         })
         .await?;
-    if !page_is_locked && !db::pages_with_module_tags(pool, &[page.id]).await?.is_empty() {
-        return Err(Fallback("context_module_action read"));
+    if !page_is_locked {
+        if let PageContext::Course(c) = ctx {
+            if let Some(uid) = call.ctx.login.as_ref().map(|l| l.user.id) {
+                crate::routes::discussions::module_action::context_module_action(
+                    &call.ctx,
+                    c.id,
+                    uid,
+                    &[("WikiPage", page.id)],
+                    crate::routes::discussions::module_action::ModuleAction::Read,
+                )
+                .await?;
+            }
+        }
     }
     if use_block_editor && perm.horizon_block_content_editor(ctx).await? {
         if !db::pages_with_external_refs(pool, &[page.id]).await?.is_empty() {

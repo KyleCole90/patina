@@ -27,7 +27,7 @@ cases = []
 for who in ("teacher", "student", "other", "observer", "outsider", None):
     cases.append((who, f"/api/v1/courses/{c}/pages"))
     cases.append((who, f"/api/v1/courses/{c}/pages?include[]=body"))
-    for k in ("plain", "all", "ovr"):
+    for k in ("plain", "all", "ovr", "one", "two"):
         cases.append((who, f"/api/v1/courses/{c}/pages/{s[k]}"))
     cases.append((who, f"/api/v1/courses/{c}/pages/{s['all_id']}"))
 same = diffs = 0

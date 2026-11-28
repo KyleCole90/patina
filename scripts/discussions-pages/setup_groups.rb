@@ -40,7 +40,8 @@ other, x_ps = make_user(root, "other")
 outsider, o_ps = make_user(root, "outsider")
 course.enroll_teacher(teacher, enrollment_state: "active")
 course.enroll_student(student, enrollment_state: "active")
-course.enroll_student(other, enrollment_state: "active")
+sec_b = course.course_sections.create!(name: "Section B")
+course.enroll_student(other, enrollment_state: "active", section: sec_b)
 
 cat = course.group_categories.create!(name: "Set 1")
 group = course.groups.create!(name: "Group A", group_category: cat)
@@ -48,13 +49,16 @@ group.add_user(student, "accepted")
 group2 = course.groups.create!(name: "Group B", group_category: cat)
 group2.add_user(other, "accepted")
 
-topic = ann = root_topic = child = locked = entry = nil
+topic = ann = root_topic = child = locked = entry = sec_topic = nil
 Timecop.freeze(now) do
   topic = group.discussion_topics.create!(title: "Group Topic", message: "<p>gt</p>", user: student)
   entry = topic.reply_from(user: student, text: "reply in group")
   locked = group.discussion_topics.create!(title: "Locked Topic", message: "<p>lk</p>", user: student, lock_at: now - 1.day)
   group.wiki_pages.create!(title: "Group Page", body: "<p>gp</p>", user: student)
   ann = group.announcements.create!(title: "Group Ann", message: "<p>ga</p>", user: student)
+  sec_topic = course.discussion_topics.new(title: "Sec Topic", message: "<p>sec</p>", user: teacher, is_section_specific: true)
+  sec_topic.course_sections = [sec_b]
+  sec_topic.save!
   root_topic = course.discussion_topics.create!(title: "Course Group Disc", message: "<p>cg</p>", user: teacher, group_category: cat)
   root_topic.publish! unless root_topic.published?
   child = root_topic.child_topics.find_by(context: group) || root_topic.refresh_subtopics && root_topic.child_topics.find_by(context: group)
@@ -70,6 +74,7 @@ puts JSON.generate(
   locked_id: locked.id,
   ann_id: ann.id,
   root_topic_id: root_topic.id,
+  sec_topic_id: sec_topic.id,
   child_id: child&.id,
   teacher: t_ps,
   student: s_ps,

@@ -1,0 +1,67 @@
+# frozen_string_literal: true
+# Seeds identical pairs of topics for discussion_entry#add_entry and #add_reply parity checks (slot 10).
+
+require "json"
+require Rails.root.join("spec/support/test_database_utils").to_s
+
+conn = ActiveRecord::Base.connection
+probe = TestDatabaseUtils.send(:get_table_names, conn).map do |t|
+  "SELECT #{conn.quote(t)} WHERE EXISTS (SELECT 1 FROM #{conn.quote_table_name(t)})"
+end
+dirty = conn.select_values(probe.join(" UNION ALL "))
+conn.transaction do
+  conn.execute("SET LOCAL session_replication_role = replica")
+  dirty.each { |t| conn.execute("DELETE FROM #{conn.quote_table_name(t)}") }
+end
+Account.ensure_dummy_root_account
+Rails.cache.clear
+LocalCache.reset
+MultiCache.reset
+Setting.reset_cache!
+Account.clear_special_account_cache!(force: true)
+RequestCache.clear
+
+now = Time.utc(2026, 11, 23, 12, 0, 0)
+root = Account.default
+
+def make_user(root, name)
+  u = User.create!(name: name, short_name: name, sortable_name: name)
+  p = u.pseudonyms.create!(unique_id: "#{name}@example.com", account: root, workflow_state: "active")
+  [u, p.id]
+end
+
+course = Course.create!(name: "EntriesWriteCourse", account: root, workflow_state: "available")
+teacher, t_ps = make_user(root, "teacher")
+student, s_ps = make_user(root, "student")
+outsider, o_ps = make_user(root, "outsider")
+course.enroll_teacher(teacher, enrollment_state: "active")
+course.enroll_student(student, enrollment_state: "active")
+
+t_a = t_b = e_a = e_b = rip_a = rip_b = rip_ea = rip_eb = nil
+Timecop.freeze(now) do
+  t_a = course.discussion_topics.create!(title: "ThreadedA", message: "<p>A</p>", user: teacher, discussion_type: "threaded")
+  t_b = course.discussion_topics.create!(title: "ThreadedB", message: "<p>A</p>", user: teacher, discussion_type: "threaded")
+  e_a = t_a.reply_from(user: teacher, text: "seed parent")
+  e_b = t_b.reply_from(user: teacher, text: "seed parent")
+
+  rip_a = course.discussion_topics.create!(title: "RipA", message: "<p>R</p>", user: teacher, discussion_type: "threaded", require_initial_post: true)
+  rip_b = course.discussion_topics.create!(title: "RipB", message: "<p>R</p>", user: teacher, discussion_type: "threaded", require_initial_post: true)
+  rip_ea = rip_a.reply_from(user: teacher, text: "teacher seed")
+  rip_eb = rip_b.reply_from(user: teacher, text: "teacher seed")
+end
+
+puts JSON.generate(
+  now: now.iso8601,
+  course_id: course.id,
+  t_a: t_a.id,
+  t_b: t_b.id,
+  e_a: e_a.id,
+  e_b: e_b.id,
+  rip_a: rip_a.id,
+  rip_b: rip_b.id,
+  rip_ea: rip_ea.id,
+  rip_eb: rip_eb.id,
+  teacher: t_ps,
+  student: s_ps,
+  outsider: o_ps
+)
