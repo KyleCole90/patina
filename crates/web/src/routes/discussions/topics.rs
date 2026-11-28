@@ -1070,7 +1070,9 @@ pub(crate) async fn update(
     topic_raw: String,
     lang: Option<String>,
 ) -> Outcome {
-    if let Some(res) = check_prereqs(&call, lang.as_deref()).await? {
+    // a user time zone only enters through dates without a zone of their own
+    let zone_ok = super::zoned_dates_absolute(&call, &["delayed_post_at", "todo_date", "unlock_at"]);
+    if let Some(res) = super::check_prereqs_with(&call, lang.as_deref(), zone_ok).await? {
         return Ok(res);
     }
     let me = call.ctx.login.as_ref().unwrap().user.id;

@@ -1313,6 +1313,12 @@ pub(crate) fn check_no_method_override(call: &Call) -> Result<(), Fallback> {
 }
 
 pub(crate) async fn check_utc_user_and_root(call: &Call) -> Result<(), Fallback> {
+    check_utc_user_and_root_with(call, false).await
+}
+
+/// `check_utc_user_and_root`, letting a non-UTC user through when the caller
+/// only reads absolute times (`zoned_dates_absolute`).
+pub(crate) async fn check_utc_user_and_root_with(call: &Call, user_zone_ok: bool) -> Result<(), Fallback> {
     let pool = call.ctx.app.db.default_pool();
     if let Some(root) = canvas_db::accounts::layout(pool, call.ctx.domain_root_account.id).await? {
         if root.default_time_zone.as_deref().is_some_and(|tz| tz != "UTC") {
@@ -1321,7 +1327,7 @@ pub(crate) async fn check_utc_user_and_root(call: &Call) -> Result<(), Fallback>
     }
     if let Some(login) = &call.ctx.login {
         if let Some(profile) = canvas_db::users::profile(pool, login.user.id).await? {
-            if profile.time_zone.as_deref().is_some_and(|tz| tz != "UTC") {
+            if !user_zone_ok && profile.time_zone.as_deref().is_some_and(|tz| tz != "UTC") {
                 return Err(Fallback("non-UTC user time zone"));
             }
         }
@@ -1568,11 +1574,30 @@ pub(crate) fn parse_date_or_iso(raw: &str, end_of_day: bool) -> Option<NaiveDate
 }
 
 pub(crate) async fn check_prereqs(call: &Call, lang: Option<&str>) -> Result<Option<Response>, Fallback> {
+    check_prereqs_with(call, lang, false).await
+}
+
+/// `check_prereqs` for a handler that is zone-safe when `user_zone_ok`.
+pub(crate) async fn check_prereqs_with(call: &Call, lang: Option<&str>, user_zone_ok: bool) -> Result<Option<Response>, Fallback> {
     check_not_masquerading(call)?;
     check_no_method_override(call)?;
     english(call, lang).await?;
-    check_utc_user_and_root(call).await?;
+    check_utc_user_and_root_with(call, user_zone_ok).await?;
     require_user(call)
+}
+
+/// Whether every date param is blank or carries its own zone (`Z` or an offset),
+/// so `Time.zone.parse` gives the same instant in any user time zone. `lock_at`
+/// is excluded: its fancy-midnight check runs in the user's zone.
+pub(crate) fn zoned_dates_absolute(call: &Call, keys: &[&str]) -> bool {
+    !call.params.get("lock_at").is_some_and(|v| !v.trim().is_empty())
+        && keys.iter().all(|k| match call.params.get(k).map(str::trim) {
+            None | Some("") => true,
+            Some(v) => {
+                let tail = v.rsplit('T').next().unwrap_or("");
+                v.contains('T') && (tail.ends_with('Z') || tail.contains('+') || tail.rfind('-').is_some_and(|i| i > 0))
+            }
+        })
 }
 
 pub(crate) fn forbidden_require_initial_post(_call: &Call) -> Response {

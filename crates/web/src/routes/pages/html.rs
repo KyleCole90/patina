@@ -301,6 +301,7 @@ async fn front_page_inner(req: Req, raw_course: String) -> Result<Response, Fall
     js_bundles.push("wiki_page_show");
     let page = ctx.page(Page {
         csp,
+        immersive_reader_page: true,
         title: Some(title),
         js_bundles,
         css_bundles: vec!["wiki_page"],
@@ -547,7 +548,15 @@ async fn course_show_inner(
         let has_da = pg.only_visible_to_overrides
             || pg.assignment_id.is_some()
             || db::page_has_active_overrides(pool, pg.id).await?;
-        if !has_da {
+        // `authorized_action(:read) && enforce_assignment_visible`, then the redirect
+        let da_visible = if has_da {
+            let shell = Shell::load(&req).await?;
+            let ctx = CourseShell::load_any_root(&req, &shell, cid, WIKI_HTML_EXTRA_RIGHTS).await?;
+            check_page_da_visible(pool, &ctx, cid, shell.user.id, &pg).await?
+        } else {
+            true
+        };
+        if da_visible {
             let me = req.ctx.login.as_ref().map(|l| UserId(l.user.id));
             let facts = load_course_wiki_facts(pool, me, site_admin, req.ctx.domain_root_account.id, &course, wid, &[pg.id]).await?;
             let can_read = PolicyFlags::new(&req.ctx.app.flags)
@@ -707,6 +716,7 @@ async fn course_show_inner(
     js_bundles.push("wiki_page_show");
     let page = ctx.page(Page {
         csp,
+        immersive_reader_page: true,
         title: Some(title),
         js_bundles,
         css_bundles: vec!["wiki_page"],
@@ -1598,8 +1608,10 @@ async fn guard_show_flags(
     if flag_on(fenv, ContextRef::Account(course.root_account_id), "outcome_alignment_non_scoring_content").await? {
         return Err(Fallback("outcome_alignment_non_scoring_content"));
     }
-    if flag_on(fenv, ContextRef::Account(course.root_account_id), "immersive_reader_wiki_pages").await?
-        || flag_on(fenv, ContextRef::User(shell.user.id), "user_immersive_reader_wiki_pages").await?
+    // `show_immersive_reader?` reads `@context.root_account`; the layout's mount
+    // point (`Page.immersive_reader_page`) reads the shell's root
+    if course.root_account_id != shell.root.id
+        && flag_on(fenv, ContextRef::Account(course.root_account_id), "immersive_reader_wiki_pages").await?
     {
         return Err(Fallback("immersive_reader_wiki_pages"));
     }
