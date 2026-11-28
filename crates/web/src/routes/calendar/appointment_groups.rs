@@ -658,16 +658,67 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
         return Ok(call.error(ApiError::NotFound));
     };
 
-    if call.params.has("appointment_group[context_codes]")
-        || call.params.has("appointment_group[sub_context_codes]")
-    {
-        return Err(Fallback("appointment_group context update"));
-    }
-
     let (data, _perm) = load_render_data(&call, &[], &[ag.id], Some(viewer_id), &[]).await?;
     let ag_r = data.ag_rights.get(&ag.id);
     if !ag_r.is_some_and(|r| r.update) {
         return Ok(unauthorized(&call));
+    }
+
+    // `params.require(:appointment_group)` once get_contexts and the publish
+    // flag took their keys out
+    if let Some(Param::Hash(h)) = call.params.value("appointment_group") {
+        let rest = h.iter().any(|(k, _)| k != "context_codes" && k != "publish");
+        if !rest && call.params.get("appointment_group[publish]") != Some("1") {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({ "errors": [{ "message": "appointment_group is missing" }] }),
+            )));
+        }
+    }
+
+    // `contexts=` and `sub_context_codes=` (update_contexts_and_sub_contexts):
+    // a saved group only gains contexts, and only sections of courses it
+    // doesn't have yet would be new sub contexts
+    let old_ctxs = data.ag_contexts.get(&ag.id).map(Vec::as_slice).unwrap_or(&[]);
+    let old_subs = data.ag_sub_contexts.get(&ag.id).map(Vec::as_slice).unwrap_or(&[]);
+    let old_codes: Vec<&str> = old_ctxs.iter().filter_map(|c| c.context_code.as_deref()).collect();
+    let mut new_course_ids: Vec<i64> = Vec::new();
+    for code in param_strings(&call.params, "appointment_group[context_codes]") {
+        match ContextRef::parse(&code)? {
+            Some(ContextRef::Course(cid)) => {
+                if !old_codes.contains(&code.as_str()) && !new_course_ids.contains(&cid) {
+                    new_course_ids.push(cid);
+                }
+            }
+            None => {}
+            Some(_) => return Err(Fallback("non-course appointment_group context")),
+        }
+    }
+    let found: HashSet<i64> = cdb::courses_by_ids(pool, &new_course_ids).await?.iter().map(|c| c.id).collect();
+    new_course_ids.retain(|cid| found.contains(cid));
+    let sub_codes = param_strings(&call.params, "appointment_group[sub_context_codes]");
+    if !sub_codes.is_empty() {
+        let old_course_ids: Vec<i64> = old_ctxs
+            .iter()
+            .filter(|c| c.context_type.as_deref() == Some("Course"))
+            .filter_map(|c| c.context_id)
+            .collect();
+        let old_sections: HashSet<String> = cdb::all_sections_for_courses(pool, &old_course_ids)
+            .await?
+            .iter()
+            .map(|s| format!("course_section_{}", s.id))
+            .collect();
+        let adds_sub = sub_codes.iter().any(|c| {
+            !old_subs.iter().any(|s| s.sub_context_code.as_deref() == Some(c.as_str())) && !old_sections.contains(c)
+        });
+        if adds_sub {
+            return Err(Fallback("appointment_group sub context update"));
+        }
+    }
+    let group_category_only =
+        old_subs.len() == 1 && old_subs[0].sub_context_type.as_deref() == Some("GroupCategory");
+    if group_category_only {
+        new_course_ids.clear();
     }
 
     let publish = call.params.get("appointment_group[publish]") == Some("1");
@@ -731,10 +782,14 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
     }
 
     let now = call.ctx.clock.now_naive();
-    let ag_ctxs = data.ag_contexts.get(&ag.id).map(Vec::as_slice).unwrap_or(&[]);
-    let ecc = ag_ctxs
+    let ag_ctxs = old_ctxs;
+    for cid in &new_course_ids {
+        cdb::insert_appointment_group_context(pool, ag.id, "Course", *cid, &format!("course_{cid}"), now).await?;
+    }
+    let ecc = old_codes
         .iter()
-        .filter_map(|c| c.context_code.as_deref())
+        .map(|c| c.to_string())
+        .chain(new_course_ids.iter().map(|cid| format!("course_{cid}")))
         .collect::<Vec<_>>()
         .join(",");
     let root_acct = ag_ctxs
@@ -793,7 +848,12 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
     ag.end_at = all_ends.max();
 
     let updated = cdb::update_appointment_group(pool, &ag, now).await?;
-    cdb::sync_appointment_group_events(pool, &updated, None, None).await?;
+    // update_appointments: a context change rewrites every slot's root account and contexts
+    if new_course_ids.is_empty() {
+        cdb::sync_appointment_group_events(pool, &updated, None, None).await?;
+    } else {
+        cdb::sync_appointment_group_events(pool, &updated, root_acct, Some(&ecc)).await?;
+    }
 
     let (data2, mut perm2) =
         load_render_data(&call, &created_slots, &[updated.id], Some(viewer_id), &[]).await?;
@@ -993,10 +1053,17 @@ async fn users_action(call: Call, raw_id: String, lang: Option<String>) -> Outco
         Err(res) => return Ok(res),
     };
     ensure_single_shard(&call).await?;
-    if call.params.has("context_code") {
-        // normalize_recipients with context_code filtering (inbox visibility)
-        return Err(Fallback("appointment_group users normalize_recipients with context_code"));
-    }
+    // possible_participants(context_code:): one code filters through
+    // normalize_recipients in that context; several codes or none skip it
+    let context_code: Option<String> = match call.params.value("context_code") {
+        None | Some(Param::Null) => None,
+        Some(Param::Str(c)) => Some(c.clone()),
+        Some(Param::List(l)) if l.len() == 1 => match &l[0] {
+            Param::Str(c) => Some(c.clone()),
+            _ => return Err(Fallback("appointment_group users context_code")),
+        },
+        Some(_) => return Err(Fallback("appointment_group users normalize_recipients with context_code")),
+    };
     let id = parse_id(&raw_id)?;
     let pool = call.ctx.app.db.default_pool();
     let Some(ag) = cdb::appointment_group_by_id(pool, id).await? else {
@@ -1056,6 +1123,24 @@ async fn users_action(call: Call, raw_id: String, lang: Option<String>) -> Outco
         let k = ascii_collation_key(u.sortable_name.as_deref().unwrap_or(""))
             .ok_or(Fallback("non-ASCII user sortable_name ICU sort"))?;
         keyed.push((k, u.id));
+    }
+    if let Some(code) = context_code.as_deref().filter(|_| !keyed.is_empty()) {
+        use crate::routes::inbox::address_book::AddressBook;
+        use crate::routes::inbox::conversations::normalize_recipients;
+        let site_admin = canvas_db::accounts::special(pool, "site_admin")
+            .await?
+            .ok_or(Fallback("site_admin lookup"))?
+            .id;
+        let mut ab = AddressBook::load(&call, viewer_id, &[], &[]).await?;
+        let raw: Vec<String> = keyed.iter().map(|(_, id)| id.to_string()).collect();
+        let kept: HashSet<i64> =
+            match normalize_recipients(&call, pool, &mut ab, viewer_id, &raw, Some(code), None, false, false, site_admin)
+                .await?
+            {
+                Ok(users) => users.iter().map(|u| u.id).collect(),
+                Err(_) => return Err(Fallback("appointment_group users normalize_recipients error")),
+            };
+        keyed.retain(|(_, id)| kept.contains(id));
     }
     keyed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     let sorted_ids: Vec<i64> = keyed.into_iter().map(|(_, uid)| uid).collect();

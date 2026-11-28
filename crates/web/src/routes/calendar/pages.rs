@@ -1389,15 +1389,19 @@ async fn calendar_event_form_page(
             let ev = cdb::calendar_event_by_id(pool, id)
                 .await?
                 .ok_or(Fallback("calendar event not found"))?;
-            // :update_content on a plain course event: not locked or
-            // deleted, and the event's context :manage_calendar.
-            if ev.context_type != "Course"
-                || ev.context_id != cid
-                || ev.workflow_state != "active"
-                || ev.parent_calendar_event_id.is_some()
-                || ev.web_conference_id.is_some()
-                || !ctx.can("manage_calendar")
-            {
+            // :update_content: not locked or deleted, and the event's own context
+            // :manage_calendar. The page itself only reads the URL's course.
+            let manages = match ev.context_type.as_str() {
+                "Course" => ev.context_id == cid && ctx.can("manage_calendar"),
+                // a user manages their own calendar
+                "User" => ev.context_id == shell.user.id,
+                "CourseSection" => {
+                    let sec = cdb::sections_by_ids(pool, &[ev.context_id]).await?.pop();
+                    sec.is_some_and(|s| s.course_id == cid) && ctx.can("manage_calendar")
+                }
+                _ => false,
+            };
+            if ev.workflow_state != "active" || ev.web_conference_id.is_some() || !manages {
                 return Err(Fallback("calendar_events#edit event or rights"));
             }
             ev.title
@@ -1461,9 +1465,156 @@ async fn calendar_event_form_page(
     page::render(&req, &shell, page).await
 }
 
-pub async fn calendar_event_show_html(State(app): State<AppState>, req: Request) -> Response {
-    page::serve(app, req, |_| async {
-        Err(Fallback("calendar_events#show HTML"))
-    })
-    .await
+pub async fn calendar_event_show_html(
+    State(app): State<AppState>,
+    Path(path): Path<HashMap<String, String>>,
+    req: Request,
+) -> Response {
+    page::serve(app, req, move |req| calendar_event_show_page(req, path)).await
+}
+
+/// `calendar_events#show` HTML for a plain event of the URL's course.
+async fn calendar_event_show_page(req: Req, path: HashMap<String, String>) -> Result<Response, Fallback> {
+    let raw_course = path.get("course_id").ok_or(Fallback("calendar_events#show non-course"))?;
+    let cid = parse_id(raw_course)?;
+    let id = parse_id(path.get("id").ok_or(Fallback("calendar_events#show id"))?)?;
+    let shell = Shell::load_k5_tz(&req).await?;
+    let pool = req.ctx.app.db.default_pool();
+    let ctx = page::CourseShell::load_k5(&req, &shell, cid, &["read", "manage_calendar"]).await?;
+    let ev = cdb::calendar_event_by_id(pool, id)
+        .await?
+        .ok_or(Fallback("calendar event not found"))?;
+    if ev.context_type != "Course"
+        || ev.context_id != cid
+        || ev.workflow_state != "active"
+        || ev.parent_calendar_event_id.is_some()
+        || ev.effective_context_code.as_deref().is_some_and(|c| c != format!("course_{cid}"))
+        || ev.web_conference_id.is_some()
+        || !ctx.can("read")
+        || ctx.elementary_subject()
+    {
+        return Err(Fallback("calendar_events#show event or rights"));
+    }
+    let base = &shell.base_url;
+    let cal_url = format!("{base}/calendar?include_contexts=course_{cid}");
+    if req.params.get("calendar") == Some("1") {
+        return Ok(crate::redirect::found(&format!(
+            "{base}/calendar?event_id={id}&include_contexts=course_{cid}"
+        )));
+    }
+    // return_to_calendar(event:) for the back link; the edit link passes it on
+    let return_to = req.params.get("return_to");
+    if return_to.is_none() && req.params.has("return_to") {
+        return Err(Fallback("calendar_events#show return_to"));
+    }
+    let back_url = match return_to {
+        Some(raw) => calendar_return_to(raw, base)?.unwrap_or_else(|| cal_url.clone()),
+        None => cal_url.clone(),
+    };
+    let edit_query = return_to.map(|r| format!("?return_to={}", crate::api::params::cgi_escape(r))).unwrap_or_default();
+    let desc = match ev.description.as_deref() {
+        None | Some("") => "No Content".to_string(),
+        Some(d) if d.contains(['<', '&', '>']) => return Err(Fallback("calendar_events#show description html")),
+        Some(d) => d.to_string(),
+    };
+    let me = shell.user.id;
+    let now = req.ctx.clock.now_naive();
+    let membership_type = canvas_db::courses_rows::first_course_enrollment_type(pool, cid, me).await?;
+    let _ = canvas_db::courses_rows::log_course_asset_access(
+        pool,
+        me,
+        cid,
+        ctx.course.root_account_id,
+        &format!("calendar_event_{id}"),
+        "calendar",
+        "calendar",
+        membership_type.as_deref(),
+        ev.title.as_deref(),
+        now,
+    )
+    .await;
+
+    let tz = super::tz::CalTz::resolve(Some(&shell.time_zone))?;
+    let long_date = |d: chrono::NaiveDate| d.format("%b %-d, %Y").to_string();
+    let tiny = |utc: chrono::NaiveDateTime| {
+        let t = tz.utc_to_local(utc);
+        let f = if chrono::Timelike::minute(&t) == 0 { "%l%P" } else { "%l:%M%P" };
+        t.format(f).to_string().trim().to_string()
+    };
+    let hidden = |h: bool| if h { "display: none;" } else { "" };
+    let all_day = ev.all_day.unwrap_or(false);
+    let ranged = ev.end_at.is_some() && ev.end_at != ev.start_at;
+    let start_date = ev.start_at.map(|s| long_date(tz.utc_to_local(s).date())).unwrap_or_default();
+    let title = ev.title.clone().unwrap_or_default();
+    let content = format!(
+        r#"<div id="full_calendar_event_holder">
+  <div class="calendar_event" id="full_calendar_event">
+    <div style="float: right; text-align: right; font-size: 0.8em;">
+      <div class="date_text" style="{dt_hidden}">
+        <span class="start_at_date_string" title="{start_date}">{start_date}</span>
+        <span class="non_all_day" style="{ad_hidden}">
+          <span class="from_string" style="{nr}"> from </span>
+          <span class="at_string" style="{r}"> at </span>
+          <span class="start_at_time_string">{start_time}</span>
+          <span class="to_string" style="{nr}"> to </span>
+          <span class="end_at_time_string" style="{nr}">{end_time}</span>
+        </span>
+        <div style="display: none;">
+          <span class="all_day">{all_day}</span>
+          <span class="all_day_date">{all_day_date}</span>
+        </div>
+      </div>
+    </div>
+    <h2 class="title">
+      {title_h}
+    </h2>
+
+    <div class="description user_content">{desc}</div>
+    <div class="course_id" style="display: none;">{cid}</div>
+  </div>
+</div>
+"#,
+        dt_hidden = hidden(ev.start_at.is_none()),
+        ad_hidden = hidden(all_day),
+        nr = hidden(ranged),
+        r = hidden(!ranged),
+        start_time = ev.start_at.map(tiny).unwrap_or_default(),
+        end_time = ev.end_at.map(tiny).unwrap_or_default(),
+        all_day_date = ev.all_day_date.map(long_date).unwrap_or_default(),
+        title_h = html_escape(&title),
+        desc = html_escape(&desc),
+    );
+    let mut right = format!(
+        r#"<a class="base_calendar_url" href="{base}/calendar" style="display: none;">&nbsp;</a>
+  <div id="sidebar_content">
+    <ul class="page-action-list">
+      <li><a class="return_url calendar_url" href="{cal}"><i class="icon-arrow-left" aria-hidden='true'></i> Back to Calendar</a></li>
+"#,
+        cal = html_escape(&back_url),
+    );
+    if ctx.can("manage_calendar") {
+        right.push_str(&format!(
+            r#"        <li>
+          <a href="/courses/{cid}/calendar_events/{id}/edit{edit_query}">
+            <i class="icon-edit" aria-hidden='true'></i> Edit Calendar Event
+</a>        </li>
+          <li><a href="/courses/{cid}/calendar_events/{id}" class="delete_event_link" data-method="delete" rel="nofollow" data-confirm="Are you sure you want to delete this event?">
+            <i class="icon-trash" aria-hidden='true'></i>  Delete the Event</a>
+          </li>
+"#
+        ));
+    }
+    right.push_str("    </ul>\n  </div>\n");
+    let page = ctx.page(Page {
+        crumbs: vec![
+            page::nav::Crumb::link("Calendar Events", cal_url.clone()),
+            page::nav::Crumb::link(title, format!("/courses/{cid}/calendar_events/{id}")),
+        ],
+        content,
+        right_side: Some(right),
+        // show.html.erb never calls js_env
+        js_env_from_view: true,
+        ..Page::default()
+    });
+    page::render(&req, &shell, page).await
 }
