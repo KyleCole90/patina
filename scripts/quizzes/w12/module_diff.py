@@ -45,10 +45,40 @@ def state(s):
         f"from context_module_progressions where context_module_id={s['module']} and user_id={s['user']}"))
 
 
+def page_lock(base, path, ps):
+    h = {"Host": "www.example.com", "Accept": "text/html", "X-Canvas-Test-Reset": "1",
+         "X-Canvas-Test-Now": NOW, "X-Canvas-Test-Time-Frozen": "1", "X-Canvas-Test-Pseudonym": str(ps)}
+    try:
+        r = urllib.request.urlopen(urllib.request.Request(base + path, headers=h))
+    except urllib.error.HTTPError as e:
+        r = e
+    b = r.read().decode(errors="replace")
+    expl = re.findall(r'<div class="lock_explanation">(.*?)</div>', b, re.S)
+    li = re.search(r'"lock_info":(\{.*?\}\}?)', b)
+    twin = lambda x: re.sub(r"(ModN) [RS]\b", r"\1 T", re.sub(r"\d+", "N", x))
+    return r.status, [re.sub(r"\s+", " ", twin(x)).strip() for x in expl], twin(li.group(1) if li else "")
+
+
+def api_create(base, path, ps):
+    h = {"Host": "www.example.com", "Accept": "application/json", "X-Canvas-Test-Reset": "1",
+         "X-Canvas-Test-Now": NOW, "X-Canvas-Test-Time-Frozen": "1", "X-Canvas-Test-Pseudonym": str(ps), "Content-Type": "application/json"}
+    try:
+        r = urllib.request.urlopen(urllib.request.Request(base + path, data=b"{}", method="POST", headers=h))
+    except urllib.error.HTTPError as e:
+        r = e
+    return r.status, r.read().decode(errors="replace")[:200]
+
+
+def state2(s):
+    return psql(f"select workflow_state, current from context_module_progressions where context_module_id={s['module2']} and user_id={s['user']}")
+
+
 def flow(base, side):
     s = seed[side]
     c, ps, u = s["course"], s["student"], s["user"]
     res = []
+    res.append(("show gated quiz locked", page_lock(base, f"/courses/{c}/quizzes/{s['gated']}", ps), state2(s)))
+    res.append(("api create gated quiz", api_create(base, f"/api/v1/courses/{c}/quizzes/{s['gated']}/submissions", ps), state2(s)))
     res.append(("show view quiz", send(base, "GET", f"/courses/{c}/quizzes/{s['view']}", ps), state(s)))
     res.append(("show score quiz module_item_id", send(base, "GET", f"/courses/{c}/quizzes/{s['score']}?module_item_id=1", ps), state(s)))
     res.append(("take score quiz", send(base, "POST", f"/courses/{c}/quizzes/{s['score']}/take?user_id={u}", ps, {}), state(s)))
@@ -60,6 +90,7 @@ def flow(base, side):
     tok = psql(f"select validation_token from quiz_submissions where quiz_id={s['submit']} and user_id={u}")
     res.append(("submit submit quiz wrong", send(base, "POST", f"/courses/{c}/quizzes/{s['submit']}/submissions?user_id={u}", ps,
                                                   {"attempt": "1", "validation_token": tok, f"question_{s['submit_q'][0]}": "102"}), state(s)))
+    res.append(("show gated quiz unlocked", page_lock(base, f"/courses/{c}/quizzes/{s['gated']}", ps), state2(s)))
     return res
 
 

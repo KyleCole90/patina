@@ -635,10 +635,19 @@ pub(super) async fn quizzes_show_inner(
 
     // Students viewing a quiz in a module run `context_module_action(:read)`;
     // modules that could lock the quiz go to Rails.
-    let module_tags = if in_module && !rights.update {
-        Some(super::module_action::load_unlockable(pool, quiz.id, quiz.assignment_id, now).await?)
+    let (module_tags, module_lock) = if in_module && !rights.update {
+        let (tags, lock) = super::module_action::load_with_lock(
+            &req.ctx,
+            course_id,
+            quiz.id,
+            quiz.assignment_id,
+            me,
+            now,
+        )
+        .await?;
+        (Some(tags), lock)
     } else {
-        None
+        (None, None)
     };
     // Quizzes inside a module with module-level assignment overrides inherit dates via Rails'
     // `AssignmentOverride` module-override resolution; fall back so the Assign To table matches.
@@ -747,7 +756,12 @@ pub(super) async fn quizzes_show_inner(
         rights.update || rights.preview,
         in_paced,
         now,
-    );
+    )
+    .or_else(|| {
+        module_lock
+            .clone()
+            .filter(|_| !rights.update && submission.as_ref().and_then(|s| s.manually_unlocked) != Some(true))
+    });
     let locked = lock_info.is_some() && !rights.preview;
 
     // `can_take_quiz?` (`QuizEligibility#potentially_eligible?`)
@@ -961,7 +975,7 @@ pub(super) async fn quizzes_show_inner(
         can_unpublish,
         in_module,
         in_paced,
-        &QuizJsonOpts::default(),
+        &QuizJsonOpts { module_lock: Some(module_lock.clone()), ..QuizJsonOpts::default() },
     )
     .await?;
 
@@ -1794,7 +1808,7 @@ fn render_show_content(a: ShowContentArgs<'_>) -> String {
                     let _ = write!(
                         out,
                         "<div class=\"lock_explanation\">\n{}\n</div>\n",
-                        html_escape(&expl)
+                        expl
                     );
                 }
             }

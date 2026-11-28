@@ -1047,6 +1047,8 @@ pub struct QuizJsonOpts {
     pub skip_lock_tests: bool,
     pub skip_description: bool,
     pub skip_permissions: bool,
+    /// The module lock the caller already evaluated (`Some(None)`: none).
+    pub module_lock: Option<Option<LockInfo>>,
 }
 
 impl Default for QuizJsonOpts {
@@ -1057,6 +1059,7 @@ impl Default for QuizJsonOpts {
             skip_date_overrides: false,
             skip_lock_tests: false,
             skip_description: false,
+            module_lock: None,
             skip_permissions: false,
         }
     }
@@ -1230,8 +1233,10 @@ pub async fn serialize_quiz_json_parts(
                 manually_locked: None,
                 missing_permission: None,
             })
+        } else if let Some(lock) = opts.module_lock.clone().flatten().filter(|_| in_module && !cp.read_as_admin) {
+            Some(lock)
         } else if in_module && !cp.read_as_admin {
-            if qdb::quiz_modules_have_locks(pool, course.id, quiz.id, now).await? {
+            if opts.module_lock.is_none() && qdb::quiz_modules_have_locks(pool, course.id, quiz.id, now).await? {
                 return Err(Fallback("quiz locked_for module check"));
             }
             if !cp.course_is_public && !cp.participate_as_student && !cp.user_is_observer {

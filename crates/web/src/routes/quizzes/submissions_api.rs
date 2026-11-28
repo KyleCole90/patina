@@ -1946,8 +1946,31 @@ async fn submissions_create_action(
 
     // Module items that could be locked by their module (prerequisites,
     // `unlock_at`, sequential progress) go to Rails' `locked_for?`.
-    super::module_action::load_unlockable(pool, quiz.id, quiz.assignment_id, call.ctx.clock.now_naive())
-        .await?;
+    let module_locked = if cp.read_as_admin || rights.update {
+        super::module_action::load_unlockable(pool, quiz.id, quiz.assignment_id, call.ctx.clock.now_naive())
+            .await?;
+        false
+    } else {
+        super::module_action::load_with_lock(
+            &call.ctx,
+            course.id,
+            quiz.id,
+            quiz.assignment_id,
+            me,
+            call.ctx.clock.now_naive(),
+        )
+        .await?
+        .1
+        .is_some()
+    };
+
+    if module_locked {
+        // a `RequestError`, rendered status first
+        return Ok(call.enc.render(
+            StatusCode::BAD_REQUEST,
+            json!({ "status": "bad_request", "message": "you are not allowed to participate in this quiz" }),
+        ));
+    }
 
     // Security check: `module_locked?` (`locked_for?`) runs before `@service.create`,
     // returning 400 when missing `participate_as_student` on a non-public course,

@@ -24,8 +24,13 @@ def twin(account, l)
   tsub = m.add_item(id: submit.id, type: "quiz")
   m.completion_requirements = { tv.id => { type: "must_view" }, ts.id => { type: "min_score", min_score: 1 }, tsub.id => { type: "must_submit" } }
   m.save!
+  gated = mk.("Gated #{l}")
+  m2 = c.context_modules.create!(name: "Mod2 #{l}")
+  m2.add_item(id: gated.id, type: "quiz")
+  m2.prerequisites = [{ id: m.id, type: "context_module", name: m.name }]
+  m2.save!
   qids = ->(q) { q.quiz_questions.pluck(:id) }
-  { course: c.id, student: sp.id, user: s.id, module: m.id, view: view.id, score: score.id, submit: submit.id,
+  { course: c.id, student: sp.id, user: s.id, module: m.id, module2: m2.id, gated: gated.id, view: view.id, score: score.id, submit: submit.id,
     score_q: qids.(score), submit_q: qids.(submit) }
 end
 puts "SEED" + JSON.generate({ rails: twin(account, "R"), rust: twin(account, "S") })

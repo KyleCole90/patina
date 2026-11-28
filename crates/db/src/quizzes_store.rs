@@ -4609,3 +4609,39 @@ pub async fn quiz_has_groups(pool: &PgPool, quiz_id: i64) -> Result<bool, sqlx::
         .fetch_one(pool)
         .await
 }
+
+/// [`quiz_module_tags`] with each tag's position.
+pub async fn quiz_module_tags_positioned(
+    pool: &PgPool,
+    quiz_id: i64,
+    assignment_id: Option<i64>,
+) -> Result<Vec<(i64, i64, Option<i32>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT ct.id, ct.context_module_id, ct.position FROM public.content_tags ct \
+         WHERE ct.tag_type = 'context_module' AND ct.workflow_state <> 'deleted' \
+           AND ct.context_module_id IS NOT NULL \
+           AND ((ct.content_type IN ('Quizzes::Quiz', 'Quiz') AND ct.content_id = $1) \
+             OR (ct.content_type = 'Assignment' AND ct.content_id = $2)) \
+         ORDER BY (ct.content_type = 'Assignment'), ct.id",
+    )
+    .bind(quiz_id)
+    .bind(assignment_id.unwrap_or(0))
+    .fetch_all(pool)
+    .await
+}
+
+/// Modules that are unpublished or deleted, or locked until a future `unlock_at`.
+pub async fn modules_unpublished_or_pending(
+    pool: &PgPool,
+    module_ids: &[i64],
+    now: NaiveDateTime,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.context_modules cm WHERE cm.id = ANY($1) AND ( \
+           cm.workflow_state <> 'active' OR (cm.unlock_at IS NOT NULL AND cm.unlock_at > $2)))",
+    )
+    .bind(module_ids)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}

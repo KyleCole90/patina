@@ -198,3 +198,60 @@ pub(super) async fn run(
     }
     Ok(())
 }
+
+/// The quiz's module items and, for a module that could lock it, the
+/// `locked_for?` module lock (`context_module_tags.all? { locked_for? }`),
+/// evaluating the user's progressions as Rails does. Unpublished modules and
+/// ones waiting on `unlock_at` still go to Rails.
+pub(super) async fn load_with_lock(
+    ctx: &Ctx,
+    course_id: i64,
+    quiz_id: i64,
+    assignment_id: Option<i64>,
+    user_id: i64,
+    now: NaiveDateTime,
+) -> Result<(QuizModuleTags, Option<canvas_serializers::locked_for::LockInfo>), Fallback> {
+    let pool = ctx.app.db.default_pool();
+    let tags = canvas_db::quizzes_store::quiz_module_tags_positioned(pool, quiz_id, assignment_id).await?;
+    let out = QuizModuleTags { tags: tags.iter().map(|t| (t.0, t.1)).collect() };
+    if tags.is_empty() {
+        return Ok((out, None));
+    }
+    let module_ids: Vec<i64> = mdb::uniq_i64(tags.iter().map(|t| t.1).collect::<Vec<i64>>());
+    if canvas_db::quizzes_store::modules_unpublished_or_pending(pool, &module_ids, now).await? {
+        return Err(Fallback("quiz module item with module locks"));
+    }
+    if !canvas_db::quizzes_store::modules_can_lock(pool, &module_ids, now).await? {
+        return Ok((out, None));
+    }
+    let items: Vec<progression::ItemTag> = tags
+        .iter()
+        .map(|t| progression::ItemTag { tag_id: t.0, context_module_id: t.1, position: t.2 })
+        .collect();
+    let locks = progression::gated_tag_locks(ctx, course_id, user_id, &items).await?;
+    let all_locked = items.iter().all(|t| locks.get(&t.tag_id) == Some(&true));
+    if !all_locked {
+        return Ok((out, None));
+    }
+    let modules = mdb::context_modules_by_ids(pool, &module_ids).await?;
+    let Some(cm) = modules.iter().find(|m| m.id == items[0].context_module_id) else {
+        return Err(Fallback("quiz module lock module row"));
+    };
+    let lock = canvas_serializers::locked_for::LockInfo {
+        asset_string: format!("quizzes:quiz_{quiz_id}"),
+        unlock_at: None,
+        lock_at: None,
+        can_view: None,
+        context_module: Some(canvas_serializers::locked_for::ContextModuleLock {
+            id: cm.id,
+            name: cm.name.clone(),
+            context_type: cm.context_type.clone(),
+            context_id: cm.context_id,
+            workflow_state: cm.workflow_state.clone(),
+            unlock_at: cm.unlock_at,
+        }),
+        manually_locked: None,
+        missing_permission: None,
+    };
+    Ok((out, Some(lock)))
+}
