@@ -678,7 +678,94 @@ async fn register_from_website_page(req: Req) -> Result<Response, Fallback> {
     if fenv.feature_enabled(&root, "login_registration_ui_identity").await? {
         return Ok(crate::redirect::found(&format!("{}/login/canvas/register", req.base_url())));
     }
-    Err(Fallback("users#new anonymous registration form"))
+    registration_form(req, root_id).await
+}
+
+/// `users/new.html.erb` on the bare layout, for nobody logged in.
+async fn registration_form(req: Req, root_id: i64) -> Result<Response, Fallback> {
+    let shell = Shell::load_anonymous(&req).await?;
+    let pool = req.ctx.app.db.default_pool();
+    let root = canvas_db::accounts_rows::find_account(pool, root_id)
+        .await?
+        .ok_or(Fallback("users#new missing root account"))?;
+    let settings = Settings::parse(root.settings.as_deref());
+    // `recaptcha_enabled?`, `password_policy`, `fft_registration_url`
+    if settings.truthy("self_registration_captcha") {
+        return Err(Fallback("users#new recaptcha"));
+    }
+    if settings.get("password_policy").is_some() || settings.get("fft_registration_url").is_some() {
+        return Err(Fallback("users#new password policy or teacher signup url"));
+    }
+    if canvas_db::settings::get(pool, "registration_video").await?.is_some_and(|v| !v.is_empty()) {
+        return Err(Fallback("users#new registration video"));
+    }
+    let login_handle = match settings.str("login_handle_name").filter(|s| !s.is_empty()) {
+        Some(_) => return Err(Fallback("users#new custom login handle")),
+        None => {
+            match canvas_db::accounts_ext_rows::first_active_auth_provider_type(pool, root_id).await?.as_deref() {
+                Some(t) if t != "canvas" => "Login",
+                _ => "Email",
+            }
+        }
+    };
+    // `terms_required?` saves the default terms when there are none
+    let global_req = canvas_db::settings::get(pool, "terms_required").await?.is_none_or(|v| v == "true");
+    let acct_req = settings.get("account_terms_required").is_none() || settings.truthy("account_terms_required");
+    let now = req.ctx.clock.now_naive();
+    let (terms_type, passive) =
+        canvas_db::auth_rows::ensure_terms_of_service(pool, root_id, !(global_req && acct_req), now).await?;
+    let setting_or = |v: Option<String>, d: &str| v.filter(|s| !s.is_empty()).unwrap_or_else(|| d.to_string());
+    let tou = setting_or(canvas_db::settings::get(pool, "terms_of_use_url").await?, "/acceptable_use_policy");
+    let privacy = setting_or(
+        canvas_db::settings::get(pool, "privacy_policy_url").await?,
+        "http://www.canvaslms.com/policies/privacy-policy",
+    );
+    // `default_*_storage_quota_mb`: decimal megabytes, root defaults 500/50/50
+    let mb = |v: Option<i64>, d: i64| v.map_or(d, |b| b / 1_000_000);
+    let mut env = Map::new();
+    env.insert(
+        "ACCOUNT".into(),
+        json!({
+            "id": root.id,
+            "name": root.name,
+            "parent_account_id": null,
+            "root_account_id": null,
+            "workflow_state": root.workflow_state,
+            "uuid": root.uuid,
+            "default_storage_quota_mb": mb(root.default_storage_quota, 500),
+            "default_user_storage_quota_mb": mb(root.default_user_storage_quota, 50),
+            "default_group_storage_quota_mb": mb(root.default_group_storage_quota, 50),
+            "default_time_zone": "Etc/UTC",
+            "course_template_id": root.course_template_id,
+            "registration_settings": {
+                "login_handle_name": login_handle,
+                "require_email": settings.truthy("require_email_for_registration"),
+            },
+            "terms_required": !(terms_type == "no_terms" || passive),
+            "terms_of_use_url": tou,
+            "privacy_policy_url": privacy,
+            "recaptcha_key": null,
+        }),
+    );
+    env.insert("PASSWORD_POLICY".into(), json!({ "minimum_character_length": "8", "maximum_login_attempts": "10" }));
+    let year = req.ctx.clock.now().format("%Y");
+    let content = format!(
+        "\n\n<div id=\"main\">\n  <div id=\"registration_header\">\n    <div class=\"registration-content\">\n      <h1><a href=\"http://www.instructure.com\">Instructure</a></h1>\n      <a id=\"registration_login\" href=\"/login\">Login</a>\n    </div>\n  </div>\n\n  <div id=\"registration_content\">\n    <div class=\"registration-content\">\n      <div id=\"registration_options\">\n        <h2>Sign up now, it's free!</h2>\n          <a href=\"#\" id=\"signup_teacher\" class=\"signup_link\" data-template=\"teacherDialog\" title=\"Teacher Signup\">I'm a Teacher</a>\n        <a href=\"#\" id=\"signup_student\" class=\"signup_link\" data-template=\"studentDialog\" title=\"Student Signup\">I'm a Student</a>\n        <a id=\"signup_parent\" class=\"signup_link\" data-template=\"newParentDialog\" data-path=\"/users\" title=\"Parent Signup\" href=\"#\">Parents sign up here</a>\n      </div>\n    </div>\n  </div>\n\n  <div id=\"registration_footer\">\n    <div class=\"registration-content\">\n      <div class=\"left\">&copy; {year} <a href=\"http://www.instructure.com\">Instructure</a></div>\n      <div class=\"right\">\n        <span href=\"#\" class=\"terms_of_service_link\" id=\"terms_of_service_link\"></span>\n        <a href=\"{}\">Privacy Policy</a>\n      </div>\n    </div>\n  </div>\n</div>\n",
+        html_escape(&privacy)
+    );
+    let common = assets::get().map_err(Fallback)?.css_url("common", &shell.css_variant(false)).map_err(Fallback)?;
+    let ctx = AccountShell::load(&req, &shell, root_id, &[]).await?;
+    let page = Page {
+        title: Some("Create a Canvas Account".into()),
+        js_bundles: vec!["terms_of_service_modal", "registration"],
+        css_bundles: vec!["registration"],
+        head_before_css: format!("<link rel=\"stylesheet\" href=\"{common}\" media=\"all\" />\n  "),
+        env,
+        bare: true,
+        content,
+        ..Page::default()
+    };
+    page::render(&req, &shell, ctx.page(page)).await
 }
 
 /// `Time#to_s` in UTC (`Shell::load` keeps non-UTC users on Rails).
