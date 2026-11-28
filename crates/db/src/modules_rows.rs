@@ -496,6 +496,18 @@ pub struct AttachmentMeta {
     pub context_type: Option<String>,
     /// The `usage_rights` row's attributes as JSON (column order), if it exists.
     pub usage_rights_json: Option<String>,
+    pub could_be_locked: Option<bool>,
+    /// The `thumb` thumbnail (`has_one :thumbnail`) and a `media_objects` row.
+    pub thumb_id: Option<i64>,
+    pub thumb_uuid: Option<String>,
+    pub has_media_object: bool,
+    /// The folder and its ancestors: `[{locked, lock_at, unlock_at, workflow_state}]`.
+    pub folder_chain_json: Option<String>,
+    pub tag_module_states: Vec<String>,
+    pub tag_module_unlocks: Vec<Option<NaiveDateTime>>,
+    pub tag_module_gated: Vec<bool>,
+    pub tag_module_ids: Vec<i64>,
+    pub tag_positions: Vec<Option<i32>>,
 }
 
 #[derive(Clone, Debug, FromRow)]
@@ -515,6 +527,8 @@ pub struct QuizMeta {
     pub has_active_overrides: bool,
     /// Any quiz submission with `manually_unlocked` (for any user).
     pub any_manually_unlocked: bool,
+    /// Users whose quiz submission is `manually_unlocked`.
+    pub manually_unlocked_user_ids: Vec<i64>,
     pub assignment_could_be_locked: Option<bool>,
     pub assignment_unlock_at: Option<NaiveDateTime>,
     pub assignment_lock_at: Option<NaiveDateTime>,
@@ -1780,7 +1794,41 @@ pub async fn attachments_meta(
                                           'context_type', u.context_type,
                                           'use_justification', u.use_justification,
                                           'license', u.license, 'legal_copyright', u.legal_copyright)::text
-                 FROM public.usage_rights u WHERE u.id = attachments.usage_rights_id) AS usage_rights_json
+                 FROM public.usage_rights u WHERE u.id = attachments.usage_rights_id) AS usage_rights_json,
+                could_be_locked,
+                (SELECT th.id FROM public.thumbnails th
+                 WHERE th.parent_id = attachments.id AND th.thumbnail = 'thumb' ORDER BY th.id LIMIT 1) AS thumb_id,
+                (SELECT th.uuid FROM public.thumbnails th
+                 WHERE th.parent_id = attachments.id AND th.thumbnail = 'thumb' ORDER BY th.id LIMIT 1) AS thumb_uuid,
+                EXISTS (SELECT 1 FROM public.media_objects mo WHERE mo.attachment_id = attachments.id)
+                  AS has_media_object,
+                (WITH RECURSIVE ch AS (
+                   SELECT f.id, f.parent_folder_id, f.locked, f.lock_at, f.unlock_at, f.workflow_state, 0 AS depth
+                   FROM public.folders f WHERE f.id = attachments.folder_id
+                   UNION ALL
+                   SELECT p.id, p.parent_folder_id, p.locked, p.lock_at, p.unlock_at, p.workflow_state, ch.depth + 1
+                   FROM public.folders p JOIN ch ON p.id = ch.parent_folder_id WHERE ch.depth < 50)
+                 SELECT json_agg(json_build_object('locked', locked, 'lock_at', lock_at, 'unlock_at', unlock_at,
+                                                   'workflow_state', workflow_state) ORDER BY depth)::text FROM ch)
+                  AS folder_chain_json,
+                ARRAY(SELECT COALESCE(cm.workflow_state, 'deleted') FROM public.content_tags t LEFT JOIN public.context_modules cm ON cm.id = t.context_module_id
+                       WHERE t.content_type = 'Attachment' AND t.content_id = attachments.id AND t.tag_type = 'context_module'
+                         AND t.workflow_state <> 'deleted' ORDER BY t.id) AS tag_module_states,
+                ARRAY(SELECT cm.unlock_at FROM public.content_tags t LEFT JOIN public.context_modules cm ON cm.id = t.context_module_id
+                       WHERE t.content_type = 'Attachment' AND t.content_id = attachments.id AND t.tag_type = 'context_module'
+                         AND t.workflow_state <> 'deleted' ORDER BY t.id) AS tag_module_unlocks,
+                ARRAY(SELECT COALESCE(btrim(cm.prerequisites), '') NOT IN ('', '--- []')
+                             OR (COALESCE(cm.require_sequential_progress, false)
+                                 AND COALESCE(btrim(cm.completion_requirements), '') NOT IN ('', '--- []'))
+                      FROM public.content_tags t LEFT JOIN public.context_modules cm ON cm.id = t.context_module_id
+                       WHERE t.content_type = 'Attachment' AND t.content_id = attachments.id AND t.tag_type = 'context_module'
+                         AND t.workflow_state <> 'deleted' ORDER BY t.id) AS tag_module_gated,
+                ARRAY(SELECT COALESCE(t.context_module_id, 0) FROM public.content_tags t LEFT JOIN public.context_modules cm ON cm.id = t.context_module_id
+                       WHERE t.content_type = 'Attachment' AND t.content_id = attachments.id AND t.tag_type = 'context_module'
+                         AND t.workflow_state <> 'deleted' ORDER BY t.id) AS tag_module_ids,
+                ARRAY(SELECT t.position FROM public.content_tags t LEFT JOIN public.context_modules cm ON cm.id = t.context_module_id
+                       WHERE t.content_type = 'Attachment' AND t.content_id = attachments.id AND t.tag_type = 'context_module'
+                         AND t.workflow_state <> 'deleted' ORDER BY t.id) AS tag_positions
          FROM public.attachments WHERE id = ANY($1)",
     )
     .bind(ids)
@@ -1806,6 +1854,9 @@ pub async fn quizzes_meta(
                   AS has_active_overrides,
                 EXISTS (SELECT 1 FROM public.quiz_submissions qs
                         WHERE qs.quiz_id = q.id AND qs.manually_unlocked) AS any_manually_unlocked,
+                ARRAY(SELECT qs.user_id FROM public.quiz_submissions qs
+                      WHERE qs.quiz_id = q.id AND qs.manually_unlocked AND qs.user_id IS NOT NULL)
+                  AS manually_unlocked_user_ids,
                 a.could_be_locked AS assignment_could_be_locked,
                 a.unlock_at AS assignment_unlock_at, a.lock_at AS assignment_lock_at,
                 EXISTS (SELECT 1 FROM public.content_tags at

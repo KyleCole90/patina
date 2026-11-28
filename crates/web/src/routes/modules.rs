@@ -48,6 +48,11 @@ use crate::page::english_only;
 use crate::policy_flags::PolicyFlags;
 use crate::{AppState, Source};
 
+/// `HostUrl.default_host`: `X-Canvas-Test-Host` in test mode, else `localhost`.
+pub(crate) fn default_host(ctx: &crate::ctx::Ctx) -> Option<String> {
+    Some(ctx.test_host.clone().unwrap_or_else(|| "localhost".to_string()))
+}
+
 pub fn routes() -> Router<AppState> {
     Router::new()
         // --- ContextModulesController (web / AJAX JSON / redirects) ---

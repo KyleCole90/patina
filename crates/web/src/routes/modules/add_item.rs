@@ -411,7 +411,8 @@ async fn content_details_json(
         filter_da: false,
         da_user_ids: vec![],
     };
-    let mrows = ModuleRows::load(pool, &need, domain_root, now).await?;
+    let mut mrows = ModuleRows::load(pool, &need, domain_root, now).await?;
+    mrows.thumbnail_host = super::default_host(&call.ctx);
     let (mut gscope, cw_scope) = match &mrows.assignment_rows {
         Some(ar) => ar.policy_scopes(Some(me), domain_root),
         None => (GroupScope::default(), Default::default()),
@@ -492,9 +493,58 @@ fn tool_matches_host(t: &canvas_db::lti_rows::ExternalToolRow, url: &str) -> boo
         .is_some_and(|h| h.split(':').next() == Some(target_host.as_str()))
 }
 
-/// The subset of `Lti::ToolFinder.from_url` this port models: only LTI 1.1 tools in the
-/// context chain; the preferred tool when it matches the host; nothing when no tool
-/// matches the host at all. Anything else needs Rails' full sort and URL match.
+/// `ContextExternalTool.standardize_url`: scheme added when missing, scheme and host
+/// lowercased, default port dropped, empty path as `/`, query params sorted.
+/// `None` for input this port doesn't normalize like Addressable (escapes, non-ASCII).
+fn standardize_url(raw: &str) -> Option<(String, String, Vec<String>)> {
+    let u: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+    if u.is_empty() || !u.is_ascii() || u.contains('%') || u.contains('#') {
+        return None;
+    }
+    let u = if u.contains("://") { u } else { format!("http://{u}") };
+    let (scheme, rest) = u.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    let (hostport, path_q) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => match rest.find('?') {
+            Some(i) => (&rest[..i], &rest[i..]),
+            None => (rest, ""),
+        },
+    };
+    if hostport.contains('@') {
+        return None;
+    }
+    let mut hp = hostport.to_ascii_lowercase();
+    if (scheme == "http" && hp.ends_with(":80")) || (scheme == "https" && hp.ends_with(":443")) {
+        hp.truncate(hp.rfind(':')?);
+    }
+    let (path, query) = match path_q.split_once('?') {
+        Some((p, q)) => (p, q),
+        None => (path_q, ""),
+    };
+    let path = if path.is_empty() && matches!(scheme.as_str(), "http" | "https") { "/" } else { path };
+    let mut params: Vec<String> = query.split('&').filter(|p| !p.is_empty()).map(str::to_string).collect();
+    params.sort();
+    Some((format!("{scheme}://{hp}{path}"), hp, params))
+}
+
+/// `ContextExternalTool#matches_url?` (exact, or ignoring request params the tool lacks).
+fn tool_matches_url(t: &canvas_db::lti_rows::ExternalToolRow, url: &str, exact: bool) -> Option<bool> {
+    let Some(tool_url) = t.url.as_deref().filter(|u| !u.is_empty()) else { return Some(false) };
+    let (tb, _, tq) = standardize_url(tool_url)?;
+    let (ub, _, uq) = standardize_url(url)?;
+    if exact {
+        return Some(tb == ub && tq == uq);
+    }
+    let kept: Vec<String> = uq.into_iter().filter(|p| tq.contains(p)).collect();
+    Some(tb == ub && kept == tq)
+}
+
+/// `Lti::ToolFinder.from_url(url, context, preferred_tool_id:)` when every active tool in
+/// the context chain is LTI 1.1 (1.3 tools bring context controls and resource links,
+/// which are the LTI area's). Tools sort as Rails' `potential_matching_tools` does:
+/// non-duplicate first, closer context, more specific domain, preferred id. Rails has no
+/// further tiebreak, so a tie between matching tools falls back.
 pub(super) async fn tool_from_url_simple(
     pool: &canvas_db::PgPool,
     course: &mdb::CourseRow,
@@ -518,8 +568,50 @@ pub(super) async fn tool_from_url_simple(
             return Ok(Some(p.clone()));
         }
     }
-    if tools.iter().any(|t| tool_matches_host(t, url)) {
-        return Err(Fallback("add_item external tool url match"));
+    let ctx_rank = |t: &canvas_db::lti_rows::ExternalToolRow| -> usize {
+        match t.context_type.as_deref() {
+            Some("Course") => 0,
+            _ => t
+                .context_id
+                .and_then(|cid| account_ids.iter().position(|a| *a == cid))
+                .map_or(usize::MAX, |i| i + 1),
+        }
+    };
+    let key = |t: &canvas_db::lti_rows::ExternalToolRow| {
+        let dup = t.identity_hash.as_deref() == Some("duplicate");
+        let prec = match t.domain.as_deref() {
+            Some(d) => 25 - d.split('.').count() as i64,
+            None if t.url.is_some() => 25,
+            None => 26,
+        };
+        (dup, ctx_rank(t), prec, Some(t.id) != preferred)
+    };
+    for stage in 0..3 {
+        let mut hits = Vec::new();
+        for t in &tools {
+            let m = match stage {
+                0 => tool_matches_url(t, url, true),
+                1 => tool_matches_url(t, url, false),
+                _ => Some(t.domain.as_deref().is_some_and(|d| !d.is_empty()) && {
+                    let mut only_domain = t.clone();
+                    only_domain.url = None;
+                    tool_matches_host(&only_domain, url)
+                }),
+            };
+            match m {
+                None => return Err(Fallback("add_item external tool url normalization")),
+                Some(true) => hits.push(t),
+                Some(false) => {}
+            }
+        }
+        if hits.is_empty() {
+            continue;
+        }
+        hits.sort_by_key(|t| key(t));
+        if hits.len() > 1 && key(hits[0]) == key(hits[1]) {
+            return Err(Fallback("add_item external tool ambiguous match"));
+        }
+        return Ok(Some(hits[0].clone()));
     }
     Ok(None)
 }

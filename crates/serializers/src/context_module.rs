@@ -142,6 +142,9 @@ pub struct ModuleRows {
     pub visible_discussion_ids: HashSet<i64>,
     /// Reused shared serializer rows for `content_details` on Assignments and Attachments.
     pub assignment_rows: Option<AssignmentRows>,
+    /// `HostUrl.default_host`, for local-storage thumbnail URLs in `content_details`;
+    /// `None` leaves files with thumbnails unported.
+    pub thumbnail_host: Option<String>,
     pub attachment_rows: Option<AttachmentRows>,
     /// Progressions for `viewer` across loaded modules (used by `locked_for?`).
     pub viewer_progressions: HashMap<i64, ProgressionRow>,
@@ -329,7 +332,8 @@ impl ModuleRows {
                 asg_ids
                     .iter()
                     .copied()
-                    .chain(r.discussions.values().filter_map(|d| d.assignment_id)),
+                    .chain(r.discussions.values().filter_map(|d| d.assignment_id))
+                    .chain(r.quizzes.values().filter_map(|q| q.assignment_id)),
             );
             if !detail_asg_ids.is_empty() {
                 let aneed = AssignmentNeed {
@@ -913,7 +917,24 @@ impl<'a> ModuleView<'a> {
                 if att.locked == Some(true) {
                     details.insert("locked".into(), Value::Bool(true));
                 }
-                if att.file_state.as_deref() == Some("hidden") {
+                // Folder chain (the file's folder first) for `hidden?` and `Folder.is_locked?`.
+                let chain: Vec<Value> = match att.folder_chain_json.as_deref() {
+                    Some(raw) => serde_json::from_str(raw).map_err(|_| Unported("attachment folder chain"))?,
+                    None => vec![],
+                };
+                let ts = |v: &Value, k: &str| {
+                    v.get(k).and_then(Value::as_str).and_then(|t| {
+                        chrono::NaiveDateTime::parse_from_str(t, "%Y-%m-%dT%H:%M:%S%.f").ok()
+                    })
+                };
+                let folder_hidden =
+                    chain.iter().any(|f| f.get("workflow_state").and_then(Value::as_str) == Some("hidden"));
+                let folder_locked = chain.iter().any(|f| {
+                    f.get("locked").and_then(Value::as_bool) == Some(true)
+                        || ts(f, "lock_at").is_some_and(|l| self.now > l)
+                        || ts(f, "unlock_at").is_some_and(|u| self.now < u)
+                });
+                if att.file_state.as_deref() == Some("hidden") || folder_hidden {
                     details.insert("hidden".into(), Value::Bool(true));
                 }
                 if let Some(dn) = att.display_name.as_deref() {
@@ -926,26 +947,56 @@ impl<'a> ModuleView<'a> {
                     details.insert("lock_at".into(), time(Some(l)));
                 }
                 if !for_admin {
-                    if crate::attachment::is_thumbnailable(att.content_type.as_deref()) {
-                        return Err(Unported("content_details attachment thumbnail_url"));
-                    }
-                    details.insert("thumbnail_url".into(), Value::Null);
-                    // Check file lock (attachment locked/hidden/unlock_at/lock_at or module lock)
-                    if att.locked == Some(true)
-                        || att.file_state.as_deref() == Some("hidden")
-                        || att.unlock_at.is_some()
-                        || att.lock_at.is_some()
-                        || att.folder_id.is_some()
-                    {
-                        // Delegate complex attachment lock_info if potentially locked for non-admin
-                        if !self.cm_can(cm.id, "read_as_admin") {
-                            return Err(Unported("content_details attachment lock_for non-admin"));
+                    // `authenticated_thumbnail_url` -> `Attachment#thumbnail_url`: nil without a
+                    // `thumb` thumbnail or a media object (not inst-fs hosted in this setup).
+                    // `Thumbnail#cached_s3_url` on local storage: `local_storage_path`.
+                    let thumb = match (att.thumb_id, att.has_media_object, self.rows.thumbnail_host.as_deref()) {
+                        (None, false, _) => Value::Null,
+                        (Some(tid), _, Some(host)) => {
+                            let root = cm.root_account_id.unwrap_or(self.domain_root);
+                            let mut url = format!("http://{host}/images/thumbnails/show/{tid}");
+                            if !self.p.feature_enabled(canvas_policy::ids::AccountId(root), "file_association_access") {
+                                url.push('/');
+                                url.push_str(att.thumb_uuid.as_deref().unwrap_or(""));
+                            }
+                            Value::String(url)
                         }
-                    }
+                        _ => return Err(Unported("content_details attachment thumbnail_url")),
+                    };
+                    details.insert("thumbnail_url".into(), thumb);
+                    // `Attachment#locked_for?(user, check_policies: true)`
+                    let asset = format!("attachment_{cid}");
+                    let plain = |unlock_at, lock_at, manually_locked| LockInfo {
+                        asset_string: asset.clone(),
+                        unlock_at,
+                        lock_at,
+                        can_view: None,
+                        context_module: None,
+                        manually_locked,
+                        missing_permission: None,
+                    };
                     let lock_info = if self.cm_can(cm.id, "read_as_admin") {
                         None
+                    } else if att.locked == Some(true) || folder_locked {
+                        Some(plain(None, None, Some(true)))
+                    } else if att.unlock_at.is_some_and(|u| self.now < u) {
+                        Some(plain(att.unlock_at, None, None))
+                    } else if att.lock_at.is_some_and(|l| self.now > l) {
+                        Some(plain(None, att.lock_at, None))
+                    } else if att.could_be_locked == Some(true) {
+                        match module_status(&att.tag_module_states, &att.tag_module_unlocks, &att.tag_module_gated, &att.tag_module_ids, &att.tag_positions) {
+                            None => return Err(Unported("content_details attachment lock_for non-admin")),
+                            Some(false) => None,
+                            Some(true) => {
+                                let mut li = module_lock(asset.clone());
+                                if cm.unlock_at.is_some_and(|u| u > self.now) {
+                                    li.unlock_at = cm.unlock_at;
+                                }
+                                Some(li)
+                            }
+                        }
                     } else {
-                        self.content_tag_lock_info(tag, cm)?
+                        None
                     };
                     locked_json(
                         &mut details,
@@ -1010,10 +1061,11 @@ impl<'a> ModuleView<'a> {
                 if !q_admin {
                     // Non-admins: overrides, manual unlocks, and assignment or module
                     // locks change `overridden_for` / `locked_for?`; only the plain case is ported.
-                    let a_locks = q.assignment_unlock_at.is_some_and(|u| u > self.now)
-                        || q.assignment_lock_at.is_some_and(|l| l < self.now);
-                    if q.has_active_overrides
-                        || q.any_manually_unlocked
+                    // With overrides the assignment's dates are the quiz's overridden dates.
+                    let a_locks = !q.has_active_overrides
+                        && (q.assignment_unlock_at.is_some_and(|u| u > self.now)
+                            || q.assignment_lock_at.is_some_and(|l| l < self.now));
+                    if (q.has_active_overrides && q.assignment_id.is_none())
                         || q_status.is_none()
                         || q.assignment_has_module_tags
                         || (a_locks && !q.unlock_at.is_some_and(|u| u > self.now) && !q.lock_at.is_some_and(|l| l <= self.now))
@@ -1021,13 +1073,18 @@ impl<'a> ModuleView<'a> {
                         return Err(Unported("content_details for quiz non-admin"));
                     }
                 }
-                if let Some(d) = q.due_at {
+                // `item.overridden_for(user)`: a graded quiz's overrides are its assignment's.
+                let (q_due, q_unlock, q_lock) = match (q.has_active_overrides, q.assignment_id) {
+                    (true, Some(aid)) => self.overridden_assignment_dates(aid)?,
+                    _ => (q.due_at, q.unlock_at, q.lock_at),
+                };
+                if let Some(d) = q_due {
                     details.insert("due_at".into(), time(Some(d)));
                 }
-                if let Some(u) = q.unlock_at {
+                if let Some(u) = q_unlock {
                     details.insert("unlock_at".into(), time(Some(u)));
                 }
-                if let Some(l) = q.lock_at {
+                if let Some(l) = q_lock {
                     details.insert("lock_at".into(), time(Some(l)));
                 }
                 if let Some(pp) = q.points_possible {
@@ -1037,21 +1094,24 @@ impl<'a> ModuleView<'a> {
                     let course_id = cm.context_id;
                     let q_asset = format!("quizzes:quiz_{cid}");
                     let course = &self.p.facts.courses[&CourseId(course_id)];
-                    let lock_info = if q.unlock_at.is_some_and(|u| u > self.now) {
+                    let manually_unlocked = self.viewer.is_some_and(|v| q.manually_unlocked_user_ids.contains(&v));
+                    let lock_info = if manually_unlocked {
+                        None
+                    } else if q_unlock.is_some_and(|u| u > self.now) {
                         Some(LockInfo {
                             asset_string: q_asset,
-                            unlock_at: q.unlock_at,
+                            unlock_at: q_unlock,
                             lock_at: None,
                             can_view: None,
                             context_module: None,
                             manually_locked: None,
                             missing_permission: None,
                         })
-                    } else if q.lock_at.is_some_and(|l| l <= self.now) {
+                    } else if q_lock.is_some_and(|l| l <= self.now) {
                         Some(LockInfo {
                             asset_string: q_asset,
                             unlock_at: None,
-                            lock_at: q.lock_at,
+                            lock_at: q_lock,
                             can_view: Some(true),
                             context_module: None,
                             manually_locked: None,
@@ -1163,6 +1223,32 @@ impl<'a> ModuleView<'a> {
             }
         }
         Ok(details)
+    }
+
+    /// `(due_at, unlock_at, lock_at)` of an assignment overridden for the viewer.
+    fn overridden_assignment_dates(
+        &self,
+        cid: i64,
+    ) -> Result<(Option<NaiveDateTime>, Option<NaiveDateTime>, Option<NaiveDateTime>), Unported> {
+        let av = self
+            .assignment_view
+            .as_ref()
+            .ok_or(Unported("assignment_view not provided"))?;
+        if !av.rows.assignments.contains_key(&cid) {
+            return Err(Unported("assignment not loaded"));
+        }
+        let aj = av.assignment_json(&crate::assignment::AssignmentArgs {
+            assignment: cid,
+            include_discussion_topic: false,
+            override_dates: true,
+            ..Default::default()
+        })?;
+        let parse_t = |k: &str| {
+            aj.get(k)
+                .and_then(|v| v.as_str())
+                .and_then(|s| NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%SZ").ok())
+        };
+        Ok((parse_t("due_at"), parse_t("unlock_at"), parse_t("lock_at")))
     }
 
     fn assignment_content_details(

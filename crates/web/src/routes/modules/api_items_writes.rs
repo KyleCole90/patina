@@ -145,6 +145,17 @@ enum CompReqOp {
     },
 }
 
+/// `render json: @tag.errors, status: :bad_request` after `set_completion_requirement`.
+fn invalid_requirement_response(call: &Call) -> axum::response::Response {
+    let msg = "Invalid completion requirement type";
+    call.enc.render(
+        axum::http::StatusCode::BAD_REQUEST,
+        json!({ "errors": { "completion_requirement": [
+            { "attribute": "completion_requirement", "type": msg, "message": msg }
+        ] } }),
+    )
+}
+
 fn parse_comp_req(v: Option<&Param>) -> Result<CompReqOp, Fallback> {
     let Some(v) = v else {
         return Ok(CompReqOp::None);
@@ -210,6 +221,7 @@ enum CreatePlan {
         explicit_position: Option<i32>,
         comp_req: CompReqOp,
         link_settings: Option<String>,
+        index: usize,
     },
 }
 
@@ -487,9 +499,6 @@ pub(super) async fn create_action(
         };
 
         let comp_req = parse_comp_req(item.get("completion_requirement"))?;
-        if is_bulk && matches!(comp_req, CompReqOp::Invalid) {
-            return Err(Fallback("module_items_api invalid completion_requirement"));
-        }
         plans.push(CreatePlan::Insert {
             content_type,
             asset_table: table,
@@ -502,6 +511,7 @@ pub(super) async fn create_action(
             explicit_position,
             comp_req,
             link_settings,
+            index,
         });
     }
 
@@ -529,6 +539,7 @@ pub(super) async fn create_action(
                 explicit_position,
                 comp_req,
                 link_settings,
+                index,
             } => {
                 let init_pos = match explicit_position.filter(|&p| p > 0) {
                     Some(pos) => {
@@ -570,8 +581,13 @@ pub(super) async fn create_action(
                     mdb::touch_course_conn(&mut tx, course.id, now).await?;
                 }
                 if matches!(comp_req, CompReqOp::Invalid) {
-                    // The tag is saved; `set_completion_requirement` then fails.
+                    // The tag is saved; `set_completion_requirement` then fails, and the bulk
+                    // response lists `@tag.errors.full_messages`.
                     invalid_req = true;
+                    errors.push(json!({
+                        "index": index,
+                        "message": "Completion requirement Invalid completion requirement type",
+                    }));
                     continue;
                 }
                 if !matches!(comp_req, CompReqOp::None) {
@@ -586,15 +602,9 @@ pub(super) async fn create_action(
         mdb::touch_context_modules_conn(&mut tx, &[cm.id], now).await?;
     }
     tx.commit().await?;
-    if invalid_req {
+    if invalid_req && !is_bulk {
         // `render json: @tag.errors, status: :bad_request`
-        let msg = "Invalid completion requirement type";
-        return Ok(call.enc.render(
-            axum::http::StatusCode::BAD_REQUEST,
-            json!({ "errors": { "completion_requirement": [
-                { "attribute": "completion_requirement", "type": msg, "message": msg }
-            ] } }),
-        ));
+        return Ok(invalid_requirement_response(&call));
     }
 
     if need_reval {
@@ -830,9 +840,6 @@ pub(super) async fn update_action(
     };
 
     let mut comp_req = parse_comp_req(mi.get("completion_requirement"))?;
-    if matches!(comp_req, CompReqOp::Invalid) {
-        return Err(Fallback("module_items_api invalid completion_requirement"));
-    }
     if matches!(&comp_req, CompReqOp::Set { kind, .. } if kind == "must_contribute" && ct == "DiscussionTopic")
     {
         return Err(Fallback("module_items_api update discussion must_contribute"));
@@ -986,12 +993,22 @@ pub(super) async fn update_action(
         mdb::touch_course_conn(&mut tx, course.id, now).await?;
     }
 
-    if !matches!(comp_req, CompReqOp::None) {
+    let invalid_req = matches!(comp_req, CompReqOp::Invalid);
+    if !matches!(comp_req, CompReqOp::None | CompReqOp::Invalid) {
         apply_comp_req_conn(&mut tx, target_cm_id, tag.id, &comp_req, now).await?;
         need_reval_mods.push(target_cm_id);
     }
 
     tx.commit().await?;
+
+    if invalid_req {
+        // `@tag.save && set_position && set_completion_requirement` fails on the last step:
+        // the tag's changes stay, `update_asset_name!` is skipped, and the errors render.
+        for mid in uniq_i64(need_reval_mods) {
+            reevaluate_stale_progressions(pool, &mut perm, &course, mid, now).await?;
+        }
+        return Ok(invalid_requirement_response(&call));
+    }
 
     // Apply asset rename after commit (matches Rails `@tag.update_asset_name!(@current_user)`).
     if title_param.is_some() {
@@ -1207,7 +1224,8 @@ async fn render_module_items_json(
         filter_da: false,
         da_user_ids: vec![],
     };
-    let mrows = ModuleRows::load(pool, &need, domain_root, now).await?;
+    let mut mrows = ModuleRows::load(pool, &need, domain_root, now).await?;
+    mrows.thumbnail_host = super::default_host(&call.ctx);
     let scope = GroupScope {
         users: viewer.into_iter().map(UserId).collect(),
         courses: vec![CourseId(course.id)],

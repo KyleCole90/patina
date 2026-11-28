@@ -93,6 +93,50 @@ o.assignment_override_students.create!(user: other)
 da_tag = dm.add_item(id: da.id, type: "assignment")
 da_tag.publish! if da_tag.unpublished?
 
-puts({ crc: crc.id, course: c.id, mp: mp.id, fm: fm.id, sq: sq.id, ma: ma.id, mb: mb.id, ua: ua.id, ub: ub.id,
+# Round 4: student files (locked, hidden folder, image without thumbnail)
+locked_att = Attachment.create!(context: c, filename: "l.txt", display_name: "l.txt", uploaded_data: StringIO.new("x"), locked: true)
+hidden_folder = Folder.create!(context: c, name: "hidden", parent_folder: Folder.root_folders(c).first, workflow_state: "hidden")
+hid_att = Attachment.create!(context: c, folder: hidden_folder, filename: "h.txt", display_name: "h.txt", uploaded_data: StringIO.new("x"))
+img = Attachment.create!(context: c, filename: "p.png", display_name: "p.png", content_type: "image/png", uploaded_data: StringIO.new("x"))
+later_att = Attachment.create!(context: c, filename: "later.txt", display_name: "later.txt", uploaded_data: StringIO.new("x"), unlock_at: 3.days.from_now)
+[locked_att, hid_att, img, later_att].each { |a| fm.add_item(id: a.id, type: "attachment") }
+
+# Round 4: quiz with a student override, and a manually unlocked quiz
+oq = c.quizzes.create!(title: "override quiz", quiz_type: "assignment", unlock_at: 5.days.from_now)
+oq.publish!
+oqo = oq.assignment_overrides.create!(set_type: "ADHOC", unlock_at: 1.day.ago, unlock_at_overridden: true)
+oqo.assignment_override_students.create!(user: student)
+mq = c.quizzes.create!(title: "unlocked quiz", unlock_at: 5.days.from_now)
+mq.publish!
+mq.generate_submission(student).update!(manually_unlocked: true)
+qm = c.context_modules.create!(name: "Quiz dates")
+qm.add_item(id: oq.id, type: "quiz")
+qm.add_item(id: mq.id, type: "quiz")
+
+# Round 4: CR course with a pending target (trigger submitted, not graded)
+crq = crc.assignments.create!(title: "submit me", submission_types: "online_text_entry", points_possible: 10)
+crq.publish! if crq.unpublished?
+crf = crc.assignments.create!(title: "released", submission_types: "online_text_entry", points_possible: 5)
+crf.publish! if crf.unpublished?
+pm = crc.context_modules.create!(name: "Pending")
+pt1 = pm.add_item(id: crq.id, type: "assignment")
+pt2 = pm.add_item(id: crf.id, type: "assignment")
+pm.completion_requirements = { pt1.id => { type: "must_submit" }, pt2.id => { type: "must_submit" } }
+pm.require_sequential_progress = true
+pm.save!
+range2 = ConditionalRelease::ScoringRange.new(lower_bound: 0.0, upper_bound: 1.0, assignment_sets: [
+  ConditionalRelease::AssignmentSet.new(assignment_set_associations: [
+    ConditionalRelease::AssignmentSetAssociation.new(assignment_id: crf.id)
+  ])
+])
+crc.conditional_release_rules.create!(trigger_assignment_id: crq.id, scoring_ranges: [range2])
+crq.submit_homework(student, body: "x")
+Account.default.enable_feature!(:mastery_path_unreleased_items_block_progression)
+
+# Round 4: a second tool whose URL carries a query (URL-match lookups)
+tool2 = c.context_external_tools.create!(name: "Query Tool", consumer_key: "k", shared_secret: "s",
+                                         url: "https://q.example.com/launch?a=1", privacy_level: "public")
+
+puts({ qm: qm.id, pm: pm.id, tool2: tool2.id, crc: crc.id, course: c.id, mp: mp.id, fm: fm.id, sq: sq.id, ma: ma.id, mb: mb.id, ua: ua.id, ub: ub.id,
        tool: tool.id, asg: asg.id, h: h.id, hm: hm.id, hp_tag: hp_tag.id, dm: dm.id, da_tag: da_tag.id,
        teacher_p: teacher_p.id, student_p: student_p.id, other_p: other_p.id }.to_json)

@@ -16,6 +16,7 @@ opener = urllib.request.build_opener(NoRedirect())
 
 def req(base, method, path, who, form=None):
     h = {"Host": "127.0.0.1:3000", "Accept": "application/json", "X-Canvas-Test-Reset": "1",
+         "X-Canvas-Test-Host": "127.0.0.1:3000",
          "X-Canvas-Test-Now": "2026-11-25T12:00:00Z", "X-Canvas-Test-Time-Frozen": "1"}
     if who:
         h["X-Canvas-Test-Pseudonym"] = str(s[f"{who}_p"])
@@ -67,6 +68,9 @@ reads = [
     ("public horizon index anon", f"/api/v1/courses/{s['h']}/modules", None),
     ("public horizon show anon", f"/api/v1/courses/{s['h']}/modules/{s['hm']}?include[]=items", None),
     ("non-public anon refused", f"/api/v1/courses/{c}/modules", None),
+    ("files content_details student", f"/api/v1/courses/{c}/modules/{s['fm']}/items?include[]=content_details", "student"),
+    ("quiz override/manual unlock student", f"/api/v1/courses/{c}/modules/{s['qm']}/items?include[]=content_details", "student"),
+    ("CR pending target progression student", f"/api/v1/courses/{s['crc']}/modules/{s['pm']}/items?include[]=content_details", "student"),
     ("DA show hidden from student", f"/api/v1/courses/{c}/modules/{s['dm']}/items/{s['da_tag']}", "student"),
     ("DA show visible to other", f"/api/v1/courses/{c}/modules/{s['dm']}/items/{s['da_tag']}", "other"),
 ]
@@ -94,6 +98,14 @@ writes = [
     ("API create invalid completion requirement", "POST", "items", {"module_item[type]": "Assignment", "module_item[title]": "title",
       "module_item[content_id]": s["asg"], "module_item[completion_requirement][type]": "not a valid type"}),
     ("API update tool url other host", "PUT", "upd", {"module_item[external_url]": "https://elsewhere.example.net/z"}),
+    ("API create tool exact url match", "POST", "items", {"module_item[type]": "ExternalTool",
+      "module_item[external_url]": "http://tool.example.com/launch"}),
+    ("API create tool query-subset match", "POST", "items", {"module_item[type]": "ExternalTool",
+      "module_item[external_url]": "https://q.example.com/launch?b=2&a=1"}),
+    ("API bulk create with invalid requirement", "POST", "items", {"module_items[][type]": "Assignment",
+      "module_items[][content_id]": s["asg"], "module_items[][completion_requirement][type]": "bogus"}),
+    ("API update invalid requirement", "PUT", "upd", {"module_item[title]": "renamed",
+      "module_item[completion_requirement][type]": "bogus"}),
 ]
 ROWS = ("SELECT position, title, content_type, content_id, url, workflow_state, link_settings::text "
         "FROM content_tags WHERE context_module_id = %s ORDER BY position, id")

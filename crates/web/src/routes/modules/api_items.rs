@@ -365,7 +365,8 @@ pub(crate) async fn sequence_items_by_asset_id(
         filter_da: da_users.is_some(),
         da_user_ids: da_users.unwrap_or_default(),
     };
-    let mrows = ModuleRows::load(pool, &need, domain_root, now).await?;
+    let mut mrows = ModuleRows::load(pool, &need, domain_root, now).await?;
+    mrows.thumbnail_host = super::default_host(ctx);
 
     // Check CYOE / mastery paths only when returning items; Rails leaves
     // `mastery_path` null unless an active rule matches a returned item's assignment.
@@ -626,6 +627,7 @@ async fn index_action(
         da_user_ids: vec![],
     };
     let mut mrows = ModuleRows::load(pool, &need, domain_root, now).await?;
+    mrows.thumbnail_host = super::default_host(&call.ctx);
     // `ContextModule#available_for?` for this module's tags, from the evaluated progression,
     // so assignment locks in a gated module don't need Rails.
     if let (Some(ar), Some(p)) = (mrows.assignment_rows.as_mut(), prog.as_ref()) {
@@ -866,7 +868,8 @@ async fn show_action(
         filter_da: false,
         da_user_ids: vec![],
     };
-    let mrows = ModuleRows::load(pool, &need, domain_root, now).await?;
+    let mut mrows = ModuleRows::load(pool, &need, domain_root, now).await?;
+    mrows.thumbnail_host = super::default_host(&call.ctx);
     let (mut gscope, cw_scope) = match &mrows.assignment_rows {
         Some(ar) => ar.policy_scopes(target_user, domain_root),
         None => (GroupScope::default(), Default::default()),
@@ -997,7 +1000,8 @@ async fn destroy_action(
         filter_da: false,
         da_user_ids: vec![],
     };
-    let mrows = ModuleRows::load(pool, &need, domain_root, now).await?;
+    let mut mrows = ModuleRows::load(pool, &need, domain_root, now).await?;
+    mrows.thumbnail_host = super::default_host(&call.ctx);
     let ser_scope = GroupScope {
         users: me.into_iter().map(UserId).collect(),
         courses: vec![CourseId(course.id)],

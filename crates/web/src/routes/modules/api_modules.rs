@@ -328,7 +328,8 @@ async fn index_action(call: Call, raw_course: String, lang: Option<String>) -> O
         da_user_ids: da_users.unwrap_or_default(),
     };
     let domain_root = call.ctx.domain_root_account.id;
-    let mrows = ModuleRows::load(pool, &need, domain_root, now).await?;
+    let mut mrows = ModuleRows::load(pool, &need, domain_root, now).await?;
+    mrows.thumbnail_host = super::default_host(&call.ctx);
 
     let (mut gscope, cw_scope) = match &mrows.assignment_rows {
         Some(ar) => ar.policy_scopes(target_user, domain_root),
@@ -493,7 +494,8 @@ async fn show_action(
         da_user_ids: da_users.unwrap_or_default(),
     };
     let domain_root = call.ctx.domain_root_account.id;
-    let mrows = ModuleRows::load(pool, &need, domain_root, now).await?;
+    let mut mrows = ModuleRows::load(pool, &need, domain_root, now).await?;
+    mrows.thumbnail_host = super::default_host(&call.ctx);
 
     let (mut gscope, cw_scope) = match &mrows.assignment_rows {
         Some(ar) => ar.policy_scopes(target_user, domain_root),
@@ -982,7 +984,8 @@ pub(crate) async fn render_single_module_json(
         filter_da: false,
         da_user_ids: vec![],
     };
-    let mrows = ModuleRows::load(pool, &need, domain_root, now).await?;
+    let mut mrows = ModuleRows::load(pool, &need, domain_root, now).await?;
+    mrows.thumbnail_host = super::default_host(&call.ctx);
     let scope = GroupScope {
         users: viewer.into_iter().map(UserId).collect(),
         courses: vec![CourseId(course.id)],

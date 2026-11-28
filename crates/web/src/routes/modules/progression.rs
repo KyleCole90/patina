@@ -423,10 +423,49 @@ async fn load_student_tags_for_module(
             )
             .await?
     {
-        // Released-but-ungraded targets join the tags ahead of the visible ones; with none,
-        // `(tags + content_tags_visible_to(user)).uniq` is just the visible tags.
-        if !mdb::cr_pending_target_assignment_ids(pool, course.id, uid).await?.is_empty() {
-            return Err(Fallback("progression evaluation mastery_path_unreleased"));
+        // `(tags + content_tags_visible_to(user)).uniq`: active tags whose assignment a
+        // pending trigger releases come first, then the visible tags.
+        let targets: HashSet<i64> =
+            mdb::cr_pending_target_assignment_ids(pool, course.id, uid).await?.into_iter().collect();
+        if !targets.is_empty() {
+            let active = mdb::context_module_tags_for_modules(pool, &[cm.id], false).await?;
+            let (mut qids, mut dids, mut wids) = (vec![], vec![], vec![]);
+            for t in &active {
+                if let Some(id) = t.content_id {
+                    match t.content_type_str() {
+                        "Quizzes::Quiz" | "Quiz" => qids.push(id),
+                        "DiscussionTopic" => dids.push(id),
+                        "WikiPage" => wids.push(id),
+                        _ => {}
+                    }
+                }
+            }
+            let quizzes = mdb::quizzes_meta(pool, &qids).await?;
+            let discs = mdb::discussions_meta(pool, &dids).await?;
+            let pages = mdb::wiki_pages_meta(pool, &wids).await?;
+            let assignment_of = |t: &ContentTagRow| -> Option<i64> {
+                let id = t.content_id?;
+                match t.content_type_str() {
+                    "Assignment" => Some(id),
+                    "Quizzes::Quiz" | "Quiz" => quizzes.get(&id).and_then(|q| q.assignment_id),
+                    "DiscussionTopic" => discs.get(&id).and_then(|d| d.assignment_id),
+                    "WikiPage" => pages.get(&id).and_then(|w| w.assignment_id),
+                    _ => None,
+                }
+            };
+            let mut out: Vec<ContentTagRow> = active
+                .iter()
+                .filter(|t| assignment_of(t).is_some_and(|a| targets.contains(&a)))
+                .cloned()
+                .collect();
+            let mut visible = mdb::context_module_tags_for_modules(pool, &[cm.id], false).await?;
+            filter_tags_for_da(pool, course.id, &[uid], &mut visible, false).await?;
+            for t in visible {
+                if !out.iter().any(|o| o.id == t.id) {
+                    out.push(t);
+                }
+            }
+            return Ok(out);
         }
     }
 
