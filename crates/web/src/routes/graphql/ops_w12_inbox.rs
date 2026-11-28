@@ -202,9 +202,23 @@ fragment InboxMediaTrack on MediaTrack {
 }
 "#;
 
+const DOC_DELETE_CONVERSATIONS: &str = r#"
+mutation DeleteConversations($ids: [ID!]!) {
+  deleteConversations(input: {ids: $ids}) {
+    conversationIds
+    errors {
+      message
+      __typename
+    }
+    __typename
+  }
+}
+"#;
+
 struct Hashes {
     create: String,
     add: String,
+    delete: String,
 }
 
 fn hashes() -> &'static Hashes {
@@ -212,6 +226,7 @@ fn hashes() -> &'static Hashes {
     H.get_or_init(|| Hashes {
         create: doc_hash(DOC_CREATE_CONVERSATION),
         add: doc_hash(DOC_ADD_MESSAGE),
+        delete: doc_hash(DOC_DELETE_CONVERSATIONS),
     })
 }
 
@@ -221,6 +236,7 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
     match req.op_name.as_str() {
         "CreateConversation" if dh == h.create => Some(create_conversation(req).await),
         "AddConversationMessage" if dh == h.add => Some(add_message(req).await),
+        "DeleteConversations" if dh == h.delete => Some(delete_conversations(req).await),
         _ => None,
     }
 }
@@ -597,5 +613,63 @@ async fn add_message(req: &GqlRequest) -> Outcome {
     payload.insert("__typename".into(), Value::String("AddConversationMessagePayload".into()));
     let mut data = Map::new();
     data.insert("addConversationMessage".into(), Value::Object(payload));
+    Ok(req.call.json(data_response(data)))
+}
+
+// ---- DeleteConversations ----
+
+/// `Mutations::DeleteConversations`: `remove_messages(:all)` on the caller's
+/// participant row of each conversation (any ids that would error fall back).
+async fn delete_conversations(req: &GqlRequest) -> Outcome {
+    let pool = req.call.ctx.app.db.default_pool();
+    let now = req.call.ctx.clock.now_naive();
+    let ids: Vec<i64> = match req.variables.get("ids") {
+        Some(Value::Array(a)) if !a.is_empty() => a
+            .iter()
+            .map(|v| match v {
+                Value::String(s) => parse_relay_or_legacy_id(s, "Conversation").ok(),
+                Value::Number(n) => n.as_i64(),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or(Fallback("graphql: DeleteConversations bad id"))?,
+        _ => return Err(Fallback("graphql: DeleteConversations ids")),
+    };
+    if ids.iter().enumerate().any(|(i, id)| ids[..i].contains(id)) {
+        return Err(Fallback("graphql: DeleteConversations duplicate ids"));
+    }
+    if idb::feature_flag_row_exists(pool, "restrict_student_access").await.map_err(db_err)? {
+        return Err(Fallback("graphql: DeleteConversations restrict_student_access"));
+    }
+    let mut cps = Vec::with_capacity(ids.len());
+    for &id in &ids {
+        if inbox_store::find_conversation(pool, id).await.map_err(db_err)?.is_none() {
+            return Err(Fallback("graphql: DeleteConversations not found"));
+        }
+        let cp = inbox_store::find_participant(pool, req.user_id, id, true)
+            .await
+            .map_err(db_err)?
+            .ok_or(Fallback("graphql: DeleteConversations not a participant"))?;
+        rest::check_regenerate_supported(
+            pool,
+            id,
+            req.user_id,
+            req.call.ctx.domain_root_account.id,
+        )
+        .await?;
+        cps.push(cp);
+    }
+    for cp in cps {
+        let conv_id = cp.conversation_id;
+        rest::remove_all_messages(pool, cp, now).await?;
+        rest::regenerate_stream_item(pool, conv_id, now).await?;
+    }
+    let body = json!({
+        "conversationIds": ids.iter().map(|i| i.to_string()).collect::<Vec<_>>(),
+        "errors": null,
+        "__typename": "DeleteConversationsPayload",
+    });
+    let mut data = Map::new();
+    data.insert("deleteConversations".into(), body);
     Ok(req.call.json(data_response(data)))
 }

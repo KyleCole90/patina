@@ -1,0 +1,10 @@
+mutation DeleteConversations($ids: [ID!]!) {
+  deleteConversations(input: {ids: $ids}) {
+    conversationIds
+    errors {
+      message
+      __typename
+    }
+    __typename
+  }
+}

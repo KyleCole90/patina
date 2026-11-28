@@ -101,3 +101,11 @@ pub async fn private_conversation_exists(pool: &PgPool, a: i64, b: i64) -> Resul
     .fetch_one(pool)
     .await
 }
+
+/// Whether any account sets `feature` (a hidden flag is off without a row).
+pub async fn feature_flag_row_exists(pool: &PgPool, feature: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM feature_flags WHERE feature = $1)")
+        .bind(feature)
+        .fetch_one(pool)
+        .await
+}

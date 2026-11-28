@@ -1,0 +1,29 @@
+mutation UpdateSubmissionScore($submissionId: ID!, $score: Int!) {
+  updateSubmissionGrade(input: {submissionId: $submissionId, score: $score}) {
+    submission {
+      _id
+      id
+      grade
+      score
+      user {
+        _id
+        id
+        name
+        __typename
+      }
+      __typename
+    }
+    parentAssignmentSubmission {
+      _id
+      id
+      grade
+      score
+      __typename
+    }
+    errors {
+      message
+      __typename
+    }
+    __typename
+  }
+}

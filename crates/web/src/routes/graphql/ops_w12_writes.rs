@@ -22,8 +22,40 @@ use crate::api::Fallback;
 use crate::routes::outcomes_rubrics::common::{ContextObj, Perm, scope_for_context};
 
 use super::doc::doc_hash;
-use super::helpers::{data_response, parse_relay_or_legacy_id};
+use super::helpers::{data_response, encode_relay_id, parse_relay_or_legacy_id};
 use super::{GqlRequest, Outcome};
+
+const DOC_UPDATE_SUBMISSION_SCORE: &str = r#"
+mutation UpdateSubmissionScore($submissionId: ID!, $score: Int!) {
+  updateSubmissionGrade(input: {submissionId: $submissionId, score: $score}) {
+    submission {
+      _id
+      id
+      grade
+      score
+      user {
+        _id
+        id
+        name
+        __typename
+      }
+      __typename
+    }
+    parentAssignmentSubmission {
+      _id
+      id
+      grade
+      score
+      __typename
+    }
+    errors {
+      message
+      __typename
+    }
+    __typename
+  }
+}
+"#;
 
 const DOC_SET_OVERRIDE_SCORE: &str = r#"
 mutation SetOverrideScore($input: SetOverrideScoreInput!) {
@@ -132,6 +164,7 @@ struct Hashes {
     post_grades: String,
     allocation: String,
     override_score: String,
+    submission_score: String,
     create_label: String,
     delete_label: String,
 }
@@ -143,6 +176,7 @@ fn hashes() -> &'static Hashes {
         post_grades: doc_hash(DOC_POST_GRADES),
         allocation: doc_hash(DOC_CREATE_ALLOCATION_RULE),
         override_score: doc_hash(DOC_SET_OVERRIDE_SCORE),
+        submission_score: doc_hash(DOC_UPDATE_SUBMISSION_SCORE),
         create_label: doc_hash(DOC_CREATE_INBOX_LABEL),
         delete_label: doc_hash(DOC_DELETE_INBOX_LABEL),
     })
@@ -156,6 +190,7 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
         "PostAssignmentGrades" if dh == h.post_grades => Some(post_assignment_grades(req).await),
         "CreateAllocationRule" if dh == h.allocation => Some(create_allocation_rule(req).await),
         "SetOverrideScore" if dh == h.override_score => Some(set_override_score(req).await),
+        "UpdateSubmissionScore" if dh == h.submission_score => Some(update_submission_score(req).await),
         "CreateUserInboxLabel" if dh == h.create_label => Some(inbox_label(req, true).await),
         "DeleteUserInboxLabel" if dh == h.delete_label => Some(inbox_label(req, false).await),
         _ => None,
@@ -447,6 +482,101 @@ async fn post_assignment_grades(req: &GqlRequest) -> Outcome {
     body.insert("__typename".into(), Value::String("PostAssignmentGradesPayload".into()));
     let mut data = Map::new();
     data.insert("postAssignmentGrades".into(), Value::Object(body));
+    Ok(req.call.json(data_response(data)))
+}
+
+// ---- UpdateSubmissionScore ----
+
+/// `Mutations::UpdateSubmissionGrade`: `submission.update(score:)` when
+/// `grants_right?(:grade)`, through the ported Submission save callbacks.
+async fn update_submission_score(req: &GqlRequest) -> Outcome {
+    let v = &req.variables;
+    let pool = req.call.ctx.app.db.default_pool();
+    let now = req.call.ctx.clock.now_naive();
+    let fb = |r: &'static str| Fallback(r);
+    let sid = parse_id(v.get("submissionId"), "Submission")?.ok_or(fb("graphql: UpdateSubmissionScore bad id"))?;
+    let score = match v.get("score") {
+        Some(Value::Number(n)) if n.is_i64() => n.as_i64().unwrap_or(0) as f64,
+        _ => return Err(fb("graphql: UpdateSubmissionScore score")),
+    };
+    let t = wdb::score_target(pool, sid)
+        .await
+        .map_err(db_err)?
+        .ok_or(fb("graphql: UpdateSubmissionScore not found"))?;
+    // `can_grade_symbolic_status`: every branch but `:success` falls back
+    if t.moderated_grading && t.grades_published_at.is_none() {
+        return Err(fb("graphql: UpdateSubmissionScore moderation"));
+    }
+    if t.sub_state == "deleted" || t.asg_state != "published" || t.grading_period_id.is_some() {
+        return Err(fb("graphql: UpdateSubmissionScore cannot grade"));
+    }
+    if !matches!(t.asg_type.as_str(), "Assignment" | "SubAssignment") {
+        return Err(fb("graphql: UpdateSubmissionScore assignment type"));
+    }
+    let course = ordb::find_course(pool, t.course_id)
+        .await
+        .map_err(db_err)?
+        .ok_or(fb("graphql: UpdateSubmissionScore not found"))?;
+    let ctx = ContextObj::Course(course);
+    let me = Some(UserId(req.user_id));
+    let mut perm =
+        Perm::load(&req.call, scope_for_context(&ctx, me), &OutcomesRubricsScope::default()).await?;
+    if !perm.context_grants(&ctx, me, "manage_grades").await? {
+        return Err(fb("graphql: UpdateSubmissionScore not authorized"));
+    }
+    let env = super::flag_env(&req.call).await?;
+    let acct = canvas_flags::Target::account(&env, t.account_id)
+        .await
+        .map_err(|_| fb("graphql: flag eval error"))?;
+    let checkpoints = env.feature_enabled(&acct, "discussion_checkpoints").await.unwrap_or(false);
+    let (_, post_manually) = wdb::assignment_due_and_post_manually(pool, t.assignment_id)
+        .await
+        .map_err(db_err)?
+        .ok_or(fb("graphql: UpdateSubmissionScore not found"))?;
+    sgrading::update_submission_score(pool, sid, score, post_manually, checkpoints, "MISSING", now)
+        .await
+        .map_err(|_| fb("graphql: UpdateSubmissionScore save"))?;
+    crate::routes::submissions::enqueue_submission_save_jobs(pool, t.course_id, &[sid], now).await?;
+
+    let sub_json = |id: i64, grade: Option<String>, score: Option<f64>| {
+        let mut m = Map::new();
+        m.insert("_id".into(), json!(id.to_string()));
+        m.insert("id".into(), json!(encode_relay_id("Submission", id)));
+        m.insert("grade".into(), json!(grade));
+        m.insert("score".into(), json!(score));
+        m
+    };
+    let (_, grade, new_score) = wdb::submission_grade_score(pool, Some(sid), None)
+        .await
+        .map_err(db_err)?
+        .ok_or(fb("graphql: UpdateSubmissionScore vanished"))?;
+    let mut sub = sub_json(sid, grade, new_score);
+    sub.insert(
+        "user".into(),
+        json!({"_id": t.user_id.to_string(), "id": encode_relay_id("User", t.user_id), "name": t.user_name, "__typename": "User"}),
+    );
+    sub.insert("__typename".into(), json!("Submission"));
+    let parent = match (checkpoints, t.asg_type.as_str(), t.parent_assignment_id) {
+        (true, "SubAssignment", Some(pid)) => {
+            match wdb::submission_grade_score(pool, None, Some((pid, t.user_id))).await.map_err(db_err)? {
+                Some((id, g, sc)) => {
+                    let mut m = sub_json(id, g, sc);
+                    m.insert("__typename".into(), json!("Submission"));
+                    Value::Object(m)
+                }
+                None => Value::Null,
+            }
+        }
+        _ => Value::Null,
+    };
+    let body = json!({
+        "submission": Value::Object(sub),
+        "parentAssignmentSubmission": parent,
+        "errors": null,
+        "__typename": "UpdateSubmissionsGradePayload",
+    });
+    let mut data = Map::new();
+    data.insert("updateSubmissionGrade".into(), body);
     Ok(req.call.json(data_response(data)))
 }
 

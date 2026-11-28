@@ -493,3 +493,57 @@ pub async fn completed_review_comment_times(
     .await?;
     Ok((count, times))
 }
+
+// ---- UpdateSubmissionScore ----
+
+#[derive(Clone, Debug, FromRow)]
+pub struct ScoreTarget {
+    pub user_id: i64,
+    pub user_name: Option<String>,
+    pub sub_state: String,
+    pub grading_period_id: Option<i64>,
+    pub assignment_id: i64,
+    pub asg_state: String,
+    pub asg_type: String,
+    pub parent_assignment_id: Option<i64>,
+    pub moderated_grading: bool,
+    pub grades_published_at: Option<NaiveDateTime>,
+    pub context_type: String,
+    pub course_id: i64,
+    pub account_id: i64,
+}
+
+/// What `Submission#can_grade_symbolic_status` reads, plus the payload's user.
+pub async fn score_target(pool: &PgPool, submission_id: i64) -> Result<Option<ScoreTarget>, Error> {
+    sqlx::query_as(
+        "SELECT s.user_id, u.name AS user_name, s.workflow_state AS sub_state, s.grading_period_id, \
+           a.id AS assignment_id, a.workflow_state AS asg_state, COALESCE(a.type, 'Assignment') AS asg_type, \
+           a.parent_assignment_id, COALESCE(a.moderated_grading, FALSE) AS moderated_grading, \
+           a.grades_published_at, a.context_type, c.id AS course_id, c.account_id \
+         FROM submissions s JOIN assignments a ON a.id = s.assignment_id \
+         JOIN courses c ON c.id = a.context_id AND a.context_type = 'Course' \
+         JOIN users u ON u.id = s.user_id WHERE s.id = $1",
+    )
+    .bind(submission_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `(id, grade, score)` of a submission, by id or by `(assignment, user)`.
+pub async fn submission_grade_score(
+    pool: &PgPool,
+    id: Option<i64>,
+    assignment_user: Option<(i64, i64)>,
+) -> Result<Option<(i64, Option<String>, Option<f64>)>, Error> {
+    let (a, u) = assignment_user.unwrap_or((0, 0));
+    sqlx::query_as(
+        "SELECT id, grade, score FROM submissions \
+         WHERE ($1::int8 IS NOT NULL AND id = $1) OR ($1::int8 IS NULL AND assignment_id = $2 AND user_id = $3) \
+         ORDER BY id LIMIT 1",
+    )
+    .bind(id)
+    .bind(a)
+    .bind(u)
+    .fetch_optional(pool)
+    .await
+}
