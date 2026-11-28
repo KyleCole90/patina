@@ -570,13 +570,31 @@ async fn group_tabs_action(
         return Ok(call.error(ApiError::NotFound));
     }
 
-    let new_collab = if group.context_type == "Course" {
-        flag_enabled(&call, ContextRef::Course(group.context_id), "new_collaborations").await?
+    let out = group_tabs_values(&call, group.id, &group.context_type, group.context_id, group.account_id, host.as_deref()).await?;
+    Ok(call.json(Value::Array(out)))
+}
+
+/// `tabs_available_json(group, ...)` for a group the caller already authorized
+/// (also `group_json`'s `include[]=tabs`).
+pub(crate) async fn group_tabs_values(
+    call: &Call,
+    group_id: i64,
+    context_type: &str,
+    context_id: i64,
+    account_id: i64,
+    host: Option<&str>,
+) -> Result<Vec<Value>, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    if cdb::unported_tab_sources_for_courses_tabs(pool).await? {
+        return Err(Fallback("LTI 2 apps or plugin settings"));
+    }
+    let new_collab = if context_type == "Course" {
+        flag_enabled(call, ContextRef::Course(context_id), "new_collaborations").await?
     } else {
-        flag_enabled(&call, ContextRef::Account(group.account_id), "new_collaborations").await?
+        flag_enabled(call, ContextRef::Account(account_id), "new_collaborations").await?
     };
 
-    let b = format!("/groups/{}", group.id);
+    let b = format!("/groups/{group_id}");
     let mut tabs = vec![
         Tab::link(0, "Home", "home", b.clone()),
         Tab::link(1, "Announcements", "announcements", format!("{b}/announcements")),
@@ -589,13 +607,12 @@ async fn group_tabs_action(
         tabs.push(Tab::link(8, "Collaborations", "collaborations", format!("{b}/lti_collaborations")));
     }
 
-    let ctx_origin = context_origin(host.as_deref());
-    let out: Vec<Value> = tabs
+    let ctx_origin = context_origin(host);
+    Ok(tabs
         .iter()
         .enumerate()
-        .map(|(i, t)| tab_to_json(t, i + 1, &ctx_origin, &call.origin, "groups", group.id))
-        .collect();
-    Ok(call.json(Value::Array(out)))
+        .map(|(i, t)| tab_to_json(t, i + 1, &ctx_origin, &call.origin, "groups", group_id))
+        .collect())
 }
 
 // ============================================================================

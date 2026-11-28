@@ -277,7 +277,11 @@ pub async fn group_roster(
     Path(group_id): Path<String>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |r| group_roster_page(r, group_id)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |r| {
+        crate::routes::groups_collab::pages::group_roster_page_with_headers(r, group_id, Some(headers))
+    })
+    .await
 }
 
 pub async fn group_user_services(
@@ -1587,9 +1591,6 @@ async fn enrollment_invitation_action(
 // Group roster & group user services (`context#roster`, `context#roster_user_services`)
 // ============================================================================
 
-async fn group_roster_page(req: Req, raw_group: String) -> Result<Response, Fallback> {
-    crate::routes::groups_collab::pages::group_roster_page_inner(req, raw_group).await
-}
 
 async fn group_user_services_page(req: Req, raw_group: String) -> Result<Response, Fallback> {
     if raw_group.contains('.') {

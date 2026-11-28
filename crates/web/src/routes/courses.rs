@@ -12,7 +12,7 @@ mod settings;
 mod settings_html;
 pub(crate) use settings::new_quizzes_selection_update;
 mod show_index;
-mod tabs;
+pub(crate) mod tabs;
 mod writes;
 
 use axum::extract::{Path, Request, State};
