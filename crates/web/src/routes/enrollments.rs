@@ -23,7 +23,7 @@ use serde_json::Value;
 use super::courses::{accept_language, english, unauthorized};
 use super::ported;
 use crate::api::{self as web_api, ApiError, Call, Fallback};
-use crate::{AppState, Source};
+use crate::AppState;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -578,13 +578,10 @@ pub(self) async fn api_find_course(call: &Call, raw: &str) -> Result<Result<Cour
     let Some(c) = row else {
         return Ok(Err(call.error(ApiError::NotFound)));
     };
+    // `get_context`: `@token ? Course : Course.active`, where `@token` is an
+    // InstAccess token (not ported, so never present here)
     if c.workflow_state == "deleted" {
-        let token = call.ctx.login.as_ref().is_some_and(|l| matches!(l.source, Source::Token(_)));
-        return if token {
-            Err(Fallback("deleted course with a token"))
-        } else {
-            Ok(Err(call.error(ApiError::NotFound)))
-        };
+        return Ok(Err(call.error(ApiError::NotFound)));
     }
     Ok(Ok(c))
 }

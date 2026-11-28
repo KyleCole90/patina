@@ -536,6 +536,8 @@ async fn resolve_role_ids_for_index(
     for name in &role_names {
         let role = find_course_role_by_name(pool, root_account_id, &chain, name).await?;
         let Some(r) = role else {
+            // `ActionController::BadRequest` writes an ErrorReport (with a Ruby
+            // backtrace) and renders its `error_report_id`
             return Err(Fallback("role not found (BadRequest)"));
         };
         ids.push(r.id);
@@ -665,27 +667,28 @@ fn check_state_param_shape(call: &Call) -> Result<Option<Vec<String>>, Fallback>
     }
 }
 
-async fn check_index_common_guards(call: &Call) -> Result<(), Fallback> {
-    // Check `pagination_override_key_list` setting only when token auth matches a listed key
+/// `use_bookmarking?`: false when the token's developer key is in the
+/// `pagination_override_key_list` setting (numeric pagination instead).
+async fn uses_numeric_pagination(call: &Call) -> Result<bool, Fallback> {
     let Some(dev_key_id) = call.ctx.login.as_ref().and_then(|l| match &l.source {
         crate::auth::Source::Token(t) => Some(t.developer_key_id),
         _ => None,
     }) else {
-        return Ok(());
+        return Ok(false);
     };
     let pool = call.ctx.app.db.default_pool();
-    if let Some(v) = canvas_db::settings::get(pool, "pagination_override_key_list").await? {
-        if !v.trim().is_empty() {
-            let shard = canvas_db::default_shard_id(pool).await?;
-            let global_dk = shard * canvas_core::id::IDS_PER_SHARD + dev_key_id;
-            let matches = v.split(',').any(|s| {
-                let n = api::paginate::ruby_to_i(s.trim());
-                n == global_dk || n == dev_key_id
-            });
-            if matches {
-                return Err(Fallback("pagination_override_key_list"));
-            }
-        }
+    let Some(v) = canvas_db::settings::get(pool, "pagination_override_key_list").await? else {
+        return Ok(false);
+    };
+    let shard = canvas_db::default_shard_id(pool).await?;
+    let global_dk = shard * canvas_core::id::IDS_PER_SHARD + dev_key_id;
+    // `split(",").map(&:to_i).include?(@access_token&.global_developer_key_id)`
+    Ok(v.split(',').any(|s| api::paginate::ruby_to_i(s) == global_dk))
+}
+
+async fn check_index_common_guards(call: &Call) -> Result<(), Fallback> {
+    if uses_numeric_pagination(call).await? {
+        return Err(Fallback("pagination_override_key_list"));
     }
     Ok(())
 }
@@ -749,7 +752,7 @@ pub async fn course_or_section_index(
     lang: Option<String>,
 ) -> Outcome {
     check_english(&call, lang.as_deref()).await?;
-    check_index_common_guards(&call).await?;
+    let numeric = uses_numeric_pagination(&call).await?;
     if let Some(res) = require_user(&call)? {
         return Ok(res);
     }
@@ -879,9 +882,13 @@ pub async fn course_or_section_index(
         DefaultCourseState::ActiveOrPending
     };
 
-    let parsed_page = match parse_bookmark_page(&call)? {
-        Ok(p) => p,
-        Err(res) => return Ok(res),
+    let parsed_page = if numeric {
+        ParsedPage::First
+    } else {
+        match parse_bookmark_page(&call)? {
+            Ok(p) => p,
+            Err(res) => return Ok(res),
+        }
     };
     let per_page = call
         .params
@@ -910,6 +917,21 @@ pub async fn course_or_section_index(
         sis_course_ids: sis_course_ids.as_deref(),
         enrollment_term_id: None,
     };
+
+    if numeric {
+        // `enrollments.order(:type, User.sortable_name_order_by_clause("users"), :id)`
+        // through `Api.paginate`: the bookmark query's order, sliced by page
+        let all = store::query_course_enrollments(pool, course.id, &vis, default_state, &filter, None, i64::MAX)
+            .await?;
+        let Some(page) = api::paginate::Page::from_params(&call.params, all.len()) else {
+            return Ok(call.error(ApiError::Status(StatusCode::NOT_FOUND)));
+        };
+        let link = page.link_header(&base_url, &call.params);
+        let includes = ruby_array(&call.params, "include").unwrap_or_default();
+        let eids: Vec<i64> = page.slice(&all).iter().map(|k| k.id).collect();
+        let body = render_enrollments_json(&call, &eids, Some(course.id), &includes, true, grading_period_id).await?;
+        return Ok(api::with_link(call.json(Value::Array(body)), &link));
+    }
 
     let mut keys = store::query_course_enrollments(
         pool,
@@ -1819,7 +1841,9 @@ pub async fn create(
     }
 
     // Notifications (`notify=true`) or complex side effects -> fall back to Rails!
-    if params.boolean("enrollment[notify]") {
+    // `no_notify = false` lets the broadcast policy dispatch; with no
+    // `notifications` row for those messages BroadcastPolicy sends nothing
+    if params.boolean("enrollment[notify]") && store::enrollment_notifications_exist(pool).await? {
         return Err(Fallback("enroll_user with notify=true"));
     }
     if store::has_enrollment_write_side_effects(pool, course.id, target_user.id).await? {

@@ -2790,3 +2790,14 @@ pub async fn sync_section_account_associations(
     Ok(())
 }
 
+
+/// Whether any notification an enrollment's broadcast policy dispatches exists
+/// (`BroadcastPolicy` skips a dispatch whose `Notification` is missing).
+pub async fn enrollment_notifications_exist(pool: &PgPool) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.notifications WHERE name IN
+           ('Enrollment Invitation', 'Enrollment Registration', 'Enrollment Notification', 'Enrollment Accepted'))",
+    )
+    .fetch_one(pool)
+    .await
+}
