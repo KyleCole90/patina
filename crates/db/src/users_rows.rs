@@ -3672,3 +3672,28 @@ pub async fn create_user_list_user(
     tx.commit().await?;
     Ok(user_id)
 }
+
+/// Per user, how many logins (any state) it has in the root account and,
+/// when it has exactly one, that login's SIS and integration ids: what
+/// `UserSearch.order_scope`'s `sis_id` / `integration_id` subselect picks.
+pub async fn root_login_sis_ids(
+    pool: &PgPool,
+    root_id: i64,
+    user_ids: &[i64],
+) -> Result<Vec<(i64, i64, Option<String>, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT p.user_id, COUNT(*), MAX(p.sis_user_id), MAX(p.integration_id)
+         FROM public.pseudonyms p
+         WHERE p.account_id = $1 AND p.user_id = ANY($2)
+         GROUP BY p.user_id",
+    )
+    .bind(root_id)
+    .bind(user_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// `values` in the database collation's ascending order.
+pub async fn collation_order(pool: &PgPool, values: &[String]) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT v FROM unnest($1::text[]) AS v ORDER BY v").bind(values).fetch_all(pool).await
+}

@@ -25,7 +25,7 @@ root.account_users.create!(user: admin)
 token = admin.access_tokens.create!(purpose: "w12").full_token
 %w[testuser\ Bravo testuser\ Alpha testuser\ Charlie Delta\ Person].each_with_index do |n, i|
   u = User.create!(name: n)
-  u.pseudonyms.create!(account: root, unique_id: "u#{i}@example.com")
+  u.pseudonyms.create!(account: root, unique_id: "u#{i}@example.com", sis_user_id: (%w[s_20 S10 s-3][i] if i < 3))
 end
 root.enable_feature!(:temporary_enrollments)
 course = Course.create!(name: "Temp Course", account: root, workflow_state: "available")

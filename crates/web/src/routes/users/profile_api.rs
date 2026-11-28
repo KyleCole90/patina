@@ -1260,8 +1260,8 @@ async fn account_users_index_action(call: Call, account_id_raw: String) -> Outco
     let temp_providers = call.params.boolean("temporary_enrollment_providers");
     // `UserSearch.order_scope`: a sort it doesn't name is the default order
     let sort = match call.params.get("sort").unwrap_or("") {
-        s @ ("" | "username" | "name" | "email" | "last_login" | "id") => s,
-        "sis_id" | "integration_id" | "login_id" | "total_activity_time" | "last_activity_at"
+        s @ ("" | "username" | "name" | "email" | "last_login" | "id" | "sis_id" | "integration_id") => s,
+        "login_id" | "total_activity_time" | "last_activity_at"
         | "section_name" | "role" => return Err(Fallback("account users unsupported sort")),
         _ => "",
     };
@@ -1428,6 +1428,35 @@ async fn account_users_index_action(call: Call, account_id_raw: String) -> Outco
             if desc {
                 list.sort_by(|a, b| b.id.cmp(&a.id));
             }
+        }
+        "sis_id" | "integration_id" => {
+            // `ORDER BY sis_user_id` (or `integration_id`) in the database
+            // collation, NULLs last; only `desc` breaks ties by id
+            let ids: Vec<i64> = list.iter().map(|u| u.id).collect();
+            let rows = db::root_login_sis_ids(pool, root_id, &ids).await?;
+            if rows.iter().any(|r| r.1 > 1) {
+                return Err(Fallback("account users sis sort with several logins"));
+            }
+            let key: HashMap<i64, Option<String>> = rows
+                .into_iter()
+                .map(|(uid, _, sis, int)| (uid, if sort == "sis_id" { sis } else { int }))
+                .collect();
+            let val = |id: i64| key.get(&id).cloned().flatten();
+            // ascending ties (several NULLs or equal values) have no defined order
+            let mut seen = HashSet::new();
+            if !desc && list.len() > 1 && list.iter().any(|u| !seen.insert(val(u.id))) {
+                return Err(Fallback("account users sis sort ties"));
+            }
+            let values: Vec<String> = list.iter().filter_map(|u| val(u.id)).collect();
+            let rank: HashMap<String, usize> =
+                db::collation_order(pool, &values).await?.into_iter().enumerate().map(|(i, v)| (v, i)).collect();
+            list.sort_by(|a, b| match (val(a.id), val(b.id)) {
+                (Some(x), Some(y)) if desc => rank[&y].cmp(&rank[&x]).then(b.id.cmp(&a.id)),
+                (Some(x), Some(y)) => rank[&x].cmp(&rank[&y]),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => b.id.cmp(&a.id),
+            });
         }
         _ => {}
     }

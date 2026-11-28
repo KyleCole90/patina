@@ -34,6 +34,11 @@ CASES = [("admin", f"{U}?page=1&per_page=2&search_term=testuser&include%5B%5D=av
          ("student", f"/api/v1/users/{S['gone']}"),
          ("admin", f"{U}?search_term=a"),
          ("admin", f"{U}?search_term=%20a"),
+         ("admin", f"{U}?search_term=testuser&sort=sis_id"),
+         ("admin", f"{U}?search_term=testuser&sort=sis_id&order=desc"),
+         ("admin", f"{U}?search_term=Bravo&sort=sis_id"),
+         ("admin", f"{U}?sort=integration_id&search_term=testuser"),
+         ("admin", f"{U}?sort=integration_id&search_term=testuser&order=desc"),
          ("student", f"{U}?sort=sortable_name")]
 same = 0
 for who, path in CASES:
