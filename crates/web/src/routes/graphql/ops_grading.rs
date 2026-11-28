@@ -3486,6 +3486,8 @@ async fn gradebook_submissions(req: &GqlRequest) -> Outcome {
             }
         }
     }
+    // Course `submissionsConnection` has no ORDER BY; provisional grades rewrite
+    // submission rows on moderated assignments, so heap order is not stable.
     if page
         .edges
         .iter()
@@ -3729,12 +3731,11 @@ async fn gradebook_assignments(req: &GqlRequest) -> Outcome {
         return null_field(req, "course");
     }
 
-    if ggdb::course_has_active_grading_periods(pool, course.id)
+    // `filter: {gradingPeriodId: null}` lists every assignment; grading periods
+    // only feed `inClosedGradingPeriod`.
+    let has_grading_periods = ggdb::course_has_active_grading_periods(pool, course.id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?
-    {
-        return Err(Fallback("graphql: gradebook assignments with grading periods"));
-    }
+        .map_err(|_| Fallback("graphql: db error"))?;
 
     let hide_in_gb = if let Some(sa_id) = env.site_admin_id {
         let sa_target = Target::account(&env, sa_id)
@@ -3790,6 +3791,36 @@ async fn gradebook_assignments(req: &GqlRequest) -> Outcome {
     }
 
     let page = paginate_connection(&rows, Some(100), cursor, None, None, DEFAULT_MAX_PAGE_SIZE);
+
+    // `AbstractAssignment#in_closed_grading_period?` for the page.
+    let closed_gp_ids: HashSet<i64> = if has_grading_periods {
+        let cw_scope = CourseworkScope {
+            assignments: page.edges.iter().map(|(_, a)| a.id).collect(),
+            ..Default::default()
+        };
+        coursework_facts::load(pool, &mut facts, &cw_scope)
+            .await
+            .map_err(|_| Fallback("graphql: coursework policy load error"))?;
+        flags
+            .settle(&env, |f| {
+                let p = Policy::new(&facts, f, now);
+                page.edges
+                    .iter()
+                    .filter(|(_, a)| {
+                        facts
+                            .coursework
+                            .assignments
+                            .get(&a.id)
+                            .is_some_and(|pa| p.assignment_in_closed_grading_period(pa))
+                    })
+                    .map(|(_, a)| a.id)
+                    .collect()
+            })
+            .await
+            .map_err(|_| Fallback("graphql: policy eval error"))?
+    } else {
+        HashSet::new()
+    };
 
     let pr_enabled =
         course_feature_enabled(&env, course.id, "peer_review_allocation_and_grading").await?;
@@ -4022,7 +4053,7 @@ async fn gradebook_assignments(req: &GqlRequest) -> Outcome {
             "hasSubmittedSubmissions".into(),
             Value::Bool(submitted_ids.contains(&a.id)),
         );
-        m.insert("inClosedGradingPeriod".into(), Value::Bool(false));
+        m.insert("inClosedGradingPeriod".into(), Value::Bool(closed_gp_ids.contains(&a.id)));
         m
     };
 
@@ -4148,12 +4179,24 @@ async fn gradebook_student(req: &GqlRequest) -> Outcome {
         return Err(Fallback("graphql: section-limited gradebook student"));
     }
 
-    if ggdb::course_has_active_grading_periods(pool, course.id)
+    // `EnrollmentType#grades` defaults to the current grading period's score.
+    let current_gp: Option<i64> = if ggdb::course_has_active_grading_periods(pool, course.id)
         .await
         .map_err(|_| Fallback("graphql: db error"))?
     {
-        return Err(Fallback("graphql: gradebook student with grading periods"));
-    }
+        match canvas_db::dashboard_rows::current_grading_period_ids_for_courses(pool, &[course.id], now)
+            .await
+            .map_err(|_| Fallback("graphql: db error"))?
+            .get(&course.id)
+            .copied()
+            .flatten()
+        {
+            Some(gp) => Some(gp),
+            None => return Err(Fallback("graphql: gradebook student outside grading periods")),
+        }
+    } else {
+        None
+    };
 
     // Resolve grading standard (`course.grading_standard_or_default`) and whether `grading_standard_enabled?`
     let gs_course_row = ggdb::course_grading_standard_row(pool, course.id)
@@ -4220,6 +4263,20 @@ async fn gradebook_student(req: &GqlRequest) -> Outcome {
         let enrollments = ggdb::gradebook_student_enrollments(pool, course.id, student_id)
             .await
             .map_err(|_| Fallback("graphql: db error"))?;
+        let gp_scores: Option<HashMap<i64, (Option<f64>, Option<f64>)>> = match current_gp {
+            Some(gp) => {
+                let ids: Vec<i64> = enrollments.iter().map(|e| e.enrollment_id).collect();
+                Some(
+                    canvas_db::graphql_reads::grading_period_scores(pool, &ids, gp)
+                        .await
+                        .map_err(|_| Fallback("graphql: db error"))?
+                        .into_iter()
+                        .map(|(e, c, f)| (e, (c, f)))
+                        .collect(),
+                )
+            }
+            None => None,
+        };
         let login_id = if can_view_user_logins {
             ggdb::user_login_id_in_root_account(pool, student_id, course.root_account_id)
                 .await
@@ -4234,7 +4291,20 @@ async fn gradebook_student(req: &GqlRequest) -> Outcome {
             .into_iter()
             .filter(|_| student_id == req.user_id || can_read_roster || can_manage_or_view)
             .map(|e| {
-                let grades_val = if can_read_enr_grades {
+                let mut e = e;
+                let mut missing_gp_score = false;
+                if let Some(m) = &gp_scores {
+                    match m.get(&e.enrollment_id) {
+                        Some(&(c, f)) => {
+                            e.unposted_current_score = c;
+                            e.unposted_final_score = f;
+                        }
+                        None => missing_gp_score = true,
+                    }
+                }
+                let grades_val = if can_read_enr_grades && missing_gp_score {
+                    Value::Null
+                } else if can_read_enr_grades {
                     let mut g = Map::new();
                     g.insert(
                         "unpostedCurrentGrade".into(),
@@ -4348,6 +4418,7 @@ async fn gradebook_student(req: &GqlRequest) -> Outcome {
             }
         }
     }
+    // Same heap-order caveat as `GradebookSubmissionsQuery`.
     if page
         .edges
         .iter()
@@ -4627,7 +4698,7 @@ async fn gradebook_submission_comments(req: &GqlRequest) -> Outcome {
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
 
-    let (can_read_sub, can_view_all_grades, can_update_asgn) = flags
+    let (can_read_sub, can_view_all_grades, can_update_asgn, permits_moderation) = flags
         .settle(&env, |f| {
             let p = Policy::new(&facts, f, now);
             let u = Some(UserId(req.user_id));
@@ -4640,12 +4711,10 @@ async fn gradebook_submission_comments(req: &GqlRequest) -> Outcome {
                 .courses
                 .get(&CourseId(sub.course_id))
                 .is_some_and(|c| p.grants(c, u, "view_all_grades"));
-            let a_upd = facts
-                .coursework
-                .assignments
-                .get(&sub.assignment_id)
-                .is_some_and(|a| p.grants(a, u, "update"));
-            (s_read, vag, a_upd)
+            let pa = facts.coursework.assignments.get(&sub.assignment_id);
+            let a_upd = pa.is_some_and(|a| p.grants(a, u, "update"));
+            let moderates = pa.is_some_and(|a| p.permits_moderation(a, u));
+            (s_read, vag, a_upd, moderates)
         })
         .await
         .map_err(|_| Fallback("graphql: policy eval error"))?;
@@ -4653,9 +4722,30 @@ async fn gradebook_submission_comments(req: &GqlRequest) -> Outcome {
     if !can_read_sub {
         return null_field(req, "submission");
     }
-    if sub.moderated_grading {
-        return Err(Fallback("graphql: moderated submission comments"));
+    // `SubmissionComment#can_view_comment?` on a moderated assignment: the
+    // moderator sees every comment; provisional graders need the grader rules.
+    // Provisional graders: `grader_comments_visible_to_graders?`, else the
+    // student, final grader and chosen grader once grades are published, else
+    // only the student (plus their own comments).
+    let mut grader_authors: Option<Vec<Option<i64>>> = None;
+    if sub.moderated_grading && !permits_moderation {
+        if !can_update_asgn || req.user_id == sub.submission_user_id {
+            return Err(Fallback("graphql: moderated submission comments"));
+        }
+        let (visible_to_graders, final_grader, published, grader) =
+            canvas_db::graphql_reads::moderation_facts(pool, sub.submission_id)
+                .await
+                .map_err(|_| Fallback("graphql: db error"))?
+                .ok_or(Fallback("graphql: moderated submission comments"))?;
+        if !visible_to_graders {
+            grader_authors = Some(if published {
+                vec![Some(sub.submission_user_id), final_grader, grader, Some(req.user_id)]
+            } else {
+                vec![Some(sub.submission_user_id), Some(req.user_id)]
+            });
+        }
     }
+    let can_update_asgn = if sub.moderated_grading { permits_moderation || grader_authors.is_none() } else { can_update_asgn };
 
     let raw_comments = ggdb::submission_comments_for_submission(pool, sub.submission_id)
         .await
@@ -4677,6 +4767,13 @@ async fn gradebook_submission_comments(req: &GqlRequest) -> Outcome {
         }
         // If current user isn't an assignment updater (teacher), fall back on non-trivial
         // student/peer-review visibility when there are comments.
+        if let Some(authors) = &grader_authors {
+            if !authors.contains(&c.author_id) {
+                continue;
+            }
+            visible.push(c);
+            continue;
+        }
         if !can_update_asgn && c.author_id != Some(req.user_id) {
             return Err(Fallback("graphql: non-teacher submission comment visibility"));
         }
@@ -4719,8 +4816,12 @@ async fn gradebook_submission_comments(req: &GqlRequest) -> Outcome {
         .edges
         .into_iter()
         .map(|(_, c)| {
+            // `SubmissionCommentType#author`: hidden on moderated assignments
+            // unless the viewer owns the submission.
+            let moderated_hidden = sub.moderated_grading && req.user_id != sub.submission_user_id;
             let can_read_author = match c.author_id {
                 None => false,
+                Some(_) if moderated_hidden => false,
                 Some(aid) => {
                     let hidden_anon_student =
                         aid != req.user_id && aid == sub.submission_user_id && anonymize_students;

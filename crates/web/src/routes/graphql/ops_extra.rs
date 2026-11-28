@@ -1131,14 +1131,7 @@ async fn selective_release_students(req: &GqlRequest) -> Outcome {
             None => Value::Null,
             Some((course, facts)) => {
                 let pool = req.call.ctx.app.db.default_pool();
-                if gdb::user_has_section_limit_in_course(pool, course.id, req.user_id)
-                    .await
-                    .map_err(|_| Fallback("graphql: db error"))?
-                {
-                    return Err(Fallback(
-                        "graphql: Selective_Release_GetStudentsQuery section-limited",
-                    ));
-                }
+                let visible_enrollments = super::ops_reads::section_visible_enrollment_ids(req, course.id).await?;
 
                 let env = flag_env(&req.call).await?;
                 let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
@@ -1174,6 +1167,10 @@ async fn selective_release_students(req: &GqlRequest) -> Outcome {
                     let rows = gdb::course_student_enrollments(pool, course.id)
                         .await
                         .map_err(|_| Fallback("graphql: db error"))?;
+                    let rows: Vec<_> = rows
+                        .into_iter()
+                        .filter(|r| visible_enrollments.as_ref().is_none_or(|v| v.contains(&r.enrollment_id)))
+                        .collect();
                     let cursor = var_str(&req.variables, "cursor");
                     let page = paginate_connection(
                         &rows,

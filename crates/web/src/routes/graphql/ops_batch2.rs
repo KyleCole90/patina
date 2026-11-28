@@ -580,13 +580,11 @@ async fn get_course_query(req: &GqlRequest, with_typename: bool) -> Outcome {
         return null_field(req, "legacyNode");
     }
 
-    if can_read_users
-        && gdb::user_has_section_limit_in_course(pool, course.id, req.user_id)
-            .await
-            .map_err(|_| Fallback("graphql: db error"))?
-    {
-        return Err(Fallback("graphql: section-limited course users"));
-    }
+    let visible_users = if can_read_users {
+        super::ops_reads::section_visible_user_ids(req, course.id).await?
+    } else {
+        None
+    };
 
     let ags = gdb::gradebook_assignment_groups(pool, course.id)
         .await
@@ -688,6 +686,10 @@ async fn get_course_query(req: &GqlRequest, with_typename: bool) -> Outcome {
         let users = gdb::course_active_students_ordered(pool, course.id)
             .await
             .map_err(|_| Fallback("graphql: db error"))?;
+        let users: Vec<_> = users
+            .into_iter()
+            .filter(|u| visible_users.as_ref().is_none_or(|v| v.contains(&u.id)))
+            .collect();
         let user_nodes: Vec<Value> = users
             .into_iter()
             .map(|u| {

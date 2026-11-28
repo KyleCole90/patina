@@ -902,3 +902,127 @@ pub async fn any_external_tool(pool: &PgPool, course_id: i64, account_ids: &[i64
     .await?;
     Ok(found.is_some())
 }
+
+/// Active `scores` rows for a grading period: enrollment_id -> (unposted current, unposted final).
+pub async fn grading_period_scores(
+    pool: &PgPool,
+    enrollment_ids: &[i64],
+    grading_period_id: i64,
+) -> Result<Vec<(i64, Option<f64>, Option<f64>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT enrollment_id, unposted_current_score, unposted_final_score FROM public.scores
+         WHERE enrollment_id = ANY($1) AND grading_period_id = $2 AND workflow_state = 'active'",
+    )
+    .bind(enrollment_ids)
+    .bind(grading_period_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// The user's non-deleted enrollments in the course: (section, limit_privileges_to_course_section).
+pub async fn user_section_visibilities(pool: &PgPool, course_id: i64, user_id: i64) -> Result<Vec<(i64, bool)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT course_section_id, COALESCE(limit_privileges_to_course_section, FALSE) FROM public.enrollments
+         WHERE course_id = $1 AND user_id = $2 AND workflow_state <> 'deleted'",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Users with an active student enrollment in any of the sections.
+pub async fn users_in_sections(pool: &PgPool, course_id: i64, section_ids: &[i64]) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT user_id FROM public.enrollments
+         WHERE course_id = $1 AND course_section_id = ANY($2)
+           AND type = 'StudentEnrollment' AND workflow_state = 'active'",
+    )
+    .bind(course_id)
+    .bind(section_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// Enrollment ids in the course whose section is one of `section_ids`.
+pub async fn enrollment_ids_in_sections(pool: &PgPool, course_id: i64, section_ids: &[i64]) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar("SELECT id FROM public.enrollments WHERE course_id = $1 AND course_section_id = ANY($2)")
+        .bind(course_id)
+        .bind(section_ids)
+        .fetch_all(pool)
+        .await
+}
+
+/// Moderation facts for `SubmissionComment#can_view_comment?`:
+/// (grader_comments_visible_to_graders, final_grader_id, grades published, submission grader_id).
+pub async fn moderation_facts(
+    pool: &PgPool,
+    submission_id: i64,
+) -> Result<Option<(bool, Option<i64>, bool, Option<i64>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT COALESCE(a.grader_comments_visible_to_graders, FALSE), a.final_grader_id,
+                a.grades_published_at IS NOT NULL, s.grader_id
+         FROM public.submissions s JOIN public.assignments a ON a.id = s.assignment_id
+         WHERE s.id = $1",
+    )
+    .bind(submission_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// One submission in the `ViewableSubRow` shape.
+pub async fn viewable_submission_by_id(pool: &PgPool, id: i64) -> Result<Option<ViewableSubRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT s.id, s.user_id, s.assignment_id, a.context_id AS course_id, s.workflow_state,
+                s.posted_at, s.posted_comments_at, s.submitted_at, s.grade, s.score,
+                NULL::timestamp AS last_comment_created_at, s.last_comment_at, a.title AS assignment_title,
+                a.workflow_state = 'published' AS assignment_published,
+                a.moderated_grading, a.anonymous_grading, a.anonymous_peer_reviews
+         FROM public.submissions s JOIN public.assignments a ON a.id = s.assignment_id
+         WHERE s.id = $1 AND a.context_type = 'Course'",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Active `lti_asset_processors` of an assignment: (id, title, icon jsonb as text, tool id).
+pub async fn active_asset_processors(
+    pool: &PgPool,
+    assignment_id: i64,
+) -> Result<Vec<(i64, Option<String>, Option<String>, Option<i64>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, title, icon::text, context_external_tool_id FROM public.lti_asset_processors
+         WHERE assignment_id = $1 AND workflow_state = 'active'",
+    )
+    .bind(assignment_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `Lti::AssetProcessor#discussion_ap?` (the assignment takes discussion submissions).
+pub async fn assignment_is_discussion(pool: &PgPool, assignment_id: i64) -> Result<bool, sqlx::Error> {
+    let v: Option<Option<String>> = sqlx::query_scalar("SELECT submission_types FROM public.assignments WHERE id = $1")
+        .bind(assignment_id)
+        .fetch_optional(pool)
+        .await?;
+    Ok(v.flatten().is_some_and(|t| t.contains("discussion_topic")))
+}
+
+/// Any active LTI asset report for the submission (from an active processor),
+/// or a group assignment (whose mates' reports Rails merges in).
+pub async fn submission_has_asset_reports_or_group(pool: &PgPool, submission_id: i64) -> Result<bool, sqlx::Error> {
+    let found: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 WHERE EXISTS (
+           SELECT 1 FROM public.lti_asset_reports r
+           JOIN public.lti_assets la ON la.id = r.lti_asset_id
+           JOIN public.lti_asset_processors p ON p.id = r.lti_asset_processor_id AND p.workflow_state = 'active'
+           WHERE la.submission_id = $1 AND r.workflow_state = 'active')
+         OR EXISTS (SELECT 1 FROM public.submissions s JOIN public.assignments a ON a.id = s.assignment_id
+                    WHERE s.id = $1 AND a.group_category_id IS NOT NULL)",
+    )
+    .bind(submission_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(found.is_some())
+}

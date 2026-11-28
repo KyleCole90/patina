@@ -1,0 +1,8 @@
+  query GetTotalRecipients($userID: ID!, $context: String) {
+    legacyNode(_id: $userID, type: User) {
+      ... on User {
+        id
+        totalRecipients(context: $context)
+      }
+    }
+  }

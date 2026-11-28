@@ -1,0 +1,26 @@
+
+  query Selective_Release_GetStudentsQuery($courseId: ID!, $cursor: String) {
+    __typename
+    legacyNode(_id: $courseId, type: Course) {
+      ... on Course {
+        id
+        name
+        enrollmentsConnection(
+          filter: {types: StudentEnrollment, states: [invited, active]}
+          first: 100
+          after: $cursor
+        ) {
+          edges {
+            cursor
+            node {
+              user {
+                id: _id
+                name
+                sisId
+              }
+            }
+          }
+        }
+      }
+    }
+  }

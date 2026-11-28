@@ -1,0 +1,37 @@
+
+  query SpeedGrader_LtiAssetReportsQuery($assignmentId: ID!, $studentUserId: ID, $studentAnonymousId: ID) {
+    submission(assignmentId: $assignmentId, userId: $studentUserId, anonymousId: $studentAnonymousId) {
+      ltiAssetReportsConnection(first: 100) {
+        nodes {
+          ...LtiAssetReportCommonFields
+        }
+        pageInfo {
+          hasNextPage
+        }
+      }
+    }
+  }
+  fragment LtiAssetReportCommonFields on LtiAssetReport {
+    _id
+    comment
+    errorCode
+    indicationAlt
+    indicationColor
+    launchUrlPath
+    priority
+    processingProgress
+    processorId
+    resubmitAvailable
+    result
+    resultTruncated
+    title
+    asset {
+      attachmentId,
+      submissionAttempt,
+      discussionEntryVersion {
+        _id
+        messageIntro
+        createdAt
+      }
+    }
+  }

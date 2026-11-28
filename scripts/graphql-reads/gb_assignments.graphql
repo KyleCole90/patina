@@ -1,0 +1,67 @@
+
+  query GradebookAssignmentsQuery($courseId: ID!, $cursor: String) {
+    course(id: $courseId) {
+      assignmentsConnection(after: $cursor, first: 100, filter: {gradingPeriodId: null}) {
+        nodes {
+          anonymizeStudents
+          assignmentGroupId
+          gradingType
+          id: _id
+          name
+          omitFromFinalGrade
+          pointsPossible
+          position
+          submissionTypes
+          dueAt
+          groupCategoryId
+          gradeGroupStudentsIndividually
+          allowedAttempts
+          anonymousGrading
+          courseId
+          gradesPublished
+          htmlUrl
+          moderatedGrading: moderatedGradingEnabled
+          postManually
+          published
+          hasSubmittedSubmissions
+          inClosedGradingPeriod
+          checkpoints {
+            unlockAt
+            lockAt
+            dueAt
+            name
+            pointsPossible
+            tag
+          }
+          peerReviewSubAssignment {
+            anonymizeStudents
+            assignmentGroupId
+            gradingType
+            id: _id
+            name
+            omitFromFinalGrade
+            pointsPossible
+            position
+            submissionTypes
+            dueAt
+            groupCategoryId
+            gradeGroupStudentsIndividually
+            allowedAttempts
+            anonymousGrading
+            courseId
+            gradesPublished
+            htmlUrl
+            moderatedGrading: moderatedGradingEnabled
+            postManually
+            published
+            hasSubmittedSubmissions
+            inClosedGradingPeriod
+          }
+        }
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
+      }
+    }
+  }

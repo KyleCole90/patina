@@ -1,0 +1,81 @@
+
+  query GradebookStudentQuery($courseId: ID!, $userId: ID!, $cursor: String) {
+    course(id: $courseId) {
+      usersConnection(
+        first: 1
+        filter: {
+          enrollmentTypes: [StudentEnrollment, StudentViewEnrollment]
+          enrollmentStates: [active, invited, completed]
+          userIds: [$userId]
+        }
+      ) {
+        nodes {
+          enrollments(courseId: $courseId) {
+            id: _id
+            grades {
+              unpostedCurrentGrade
+              unpostedCurrentScore
+              unpostedFinalGrade
+              unpostedFinalScore
+            }
+            section {
+              id: _id
+              name
+            }
+          }
+          id: _id
+          loginId
+          name
+        }
+      }
+      submissionsConnection(
+        first: 100
+        after: $cursor
+        studentIds: [$userId]
+        filter: {
+          states: [graded, pending_review, submitted, ungraded, unsubmitted]
+          includePeerReviewSubmissions: true
+        }
+      ) {
+        nodes {
+          grade
+          id: _id
+          score
+          enteredScore
+          assignmentId
+          submissionType
+          submittedAt
+          state
+          sticker
+          proxySubmitter
+          excused
+          late
+          latePolicyStatus
+          missing
+          userId
+          cachedDueDate
+          gradingPeriodId
+          deductedPoints
+          enteredGrade
+          gradeMatchesCurrentSubmission
+          customGradeStatus
+          subAssignmentSubmissions {
+            grade
+            score
+            publishedGrade
+            publishedScore
+            assignmentId
+            gradeMatchesCurrentSubmission
+            subAssignmentTag
+            enteredGrade
+            enteredScore
+            excused
+          }
+        }
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
+      }
+    }
+  }

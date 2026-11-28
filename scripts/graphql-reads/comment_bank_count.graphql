@@ -1,0 +1,12 @@
+
+  query SpeedGraderLegacy_CommentBankItemsCount($userId: ID!) {
+    legacyNode(_id: $userId, type: User) {
+      ... on User {
+        commentBankItemsConnection {
+          pageInfo {
+            totalCount
+          }
+        }
+      }
+    }
+  }

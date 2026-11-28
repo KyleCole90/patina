@@ -1,0 +1,57 @@
+
+  query GetCourseQuery($courseId: ID!) {
+    legacyNode(_id: $courseId, type: Course) {
+      ...EditV2Course
+    }
+  }
+  fragment EditV2Course on Course {
+    _id
+    id
+    name
+    groupSets {
+      ...EditV2GroupSet
+    }
+    assignmentGroupsConnection {
+      nodes {
+        ...EditV2AssignmentGroup
+      }
+    }
+    assignmentGroups {
+      ...EditV2AssignmentGroup
+    }
+    usersConnection(filter: {enrollmentTypes: StudentEnrollment, enrollmentStates: active}) {
+      nodes {
+        _id
+        name
+      }
+    }
+    groupSetsConnection {
+      nodes {
+        ...EditV2GroupSet
+      }
+    }
+    sectionsConnection {
+      nodes {
+        _id
+        name
+      }
+    }
+  }
+  fragment EditV2AssignmentGroup on AssignmentGroup {
+    _id
+    id
+    name
+  }
+  fragment EditV2GroupSet on GroupSet {
+    _id
+    id
+    name
+    groups {
+      ...EditV2Group
+    }
+  }
+  fragment EditV2Group on Group {
+    _id
+    id
+    name
+  }

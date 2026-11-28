@@ -1,0 +1,18 @@
+
+  query SpeedGrader_LtiAssetProcessorsQuery($assignmentId: ID!) {
+    assignment(id: $assignmentId) {
+      ltiAssetProcessorsConnection {
+        nodes { ...LtiAssetProcessorFragment }
+      }
+    }
+  }
+  fragment LtiAssetProcessorFragment on LtiAssetProcessor {
+    _id
+    title
+    iconOrToolIconUrl
+    externalTool {
+      _id
+      name
+      labelFor(placement: ActivityAssetProcessor)
+    }
+  }

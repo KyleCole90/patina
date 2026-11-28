@@ -2386,6 +2386,7 @@ async fn get_discussion_query(
     let mut asgn_ids_for_policy = Vec::new();
     if let Some(asgn) = &assignment {
         asgn_ids_for_policy.push(asgn.id);
+        asgn_ids_for_policy.extend(checkpoints.iter().map(|c| c.id));
     }
 
     // Load initial entries (needed to evaluate entry permissions in the same policy pass!)
@@ -2891,19 +2892,75 @@ async fn get_discussion_query(
         };
         // For non-managers with overrides on the assignment or checkpoints, fall back so
         // `AssignmentOverrideApplicator` computes exact student-specific dates & overrides.
+        // Students: `AssignmentOverrideApplicator` dates and
+        // `overrides_for_assignment_and_user` from the policy port.
+        let mut student_dates = None;
+        let mut student_ov_ids: Option<Vec<i64>> = None;
+        let mut student_cp: Option<HashMap<i64, (Vec<i64>, Option<NaiveDateTime>)>> = None;
         if (!all_ovs.is_empty() || !mod_ovs.is_empty())
             && !(can_read_as_admin || can_manage_assignments)
         {
-            return Err(Fallback(
-                "graphql: GetDiscussionQuery student assignment overrides",
-            ));
+            let me = Some(UserId(req.user_id));
+            let cp_ids: Vec<i64> = checkpoints.iter().map(|c| c.id).collect();
+            let cp_res: Option<Vec<(Vec<i64>, Option<NaiveDateTime>)>> = flags
+                .settle(&env, |f| {
+                    let p = Policy::new(&facts, f, now);
+                    cp_ids
+                        .iter()
+                        .map(|id| {
+                            facts.coursework.assignments.get(id).map(|a| {
+                                (p.assignment_overrides_for_user(a, me), p.assignment_overridden_dates(a, me).2)
+                            })
+                        })
+                        .collect()
+                })
+                .await
+                .map_err(|_| Fallback("graphql: policy settle error"))?;
+            let Some(cp_res) = cp_res else {
+                return Err(Fallback("graphql: GetDiscussionQuery student checkpoint overrides"));
+            };
+            if cp_res.iter().any(|(ids, _)| ids.len() > 1) {
+                return Err(Fallback("graphql: GetDiscussionQuery several student overrides"));
+            }
+            student_cp = Some(cp_ids.into_iter().zip(cp_res).collect::<HashMap<_, _>>());
+            let (ids, dates) = flags
+                .settle(&env, |f| {
+                    let p = Policy::new(&facts, f, now);
+                    match facts.coursework.assignments.get(&asgn.id) {
+                        Some(a) => (
+                            Some(p.assignment_overrides_for_user(a, me)),
+                            Some(p.assignment_overridden_dates(a, me)),
+                        ),
+                        None => (None, None),
+                    }
+                })
+                .await
+                .map_err(|_| Fallback("graphql: policy settle error"))?;
+            let (Some(ids), Some(dates)) = (ids, dates) else {
+                return Err(Fallback("graphql: GetDiscussionQuery student assignment overrides"));
+            };
+            // Section and group overrides are loaded with no ORDER BY.
+            if ids.len() > 1 {
+                return Err(Fallback("graphql: GetDiscussionQuery several student overrides"));
+            }
+            student_dates = Some(dates);
+            student_ov_ids = Some(ids);
         }
         let main_direct: Vec<ddb::AssignmentOverrideFullRow> = all_ovs
             .iter()
             .filter(|o| o.assignment_id == Some(asgn.id))
             .cloned()
             .collect();
-        let main_ovs = merge_admin_overrides(&main_direct, &mod_ovs, cond_release_enabled);
+        let main_ovs = match &student_ov_ids {
+            Some(ids) => ids
+                .iter()
+                .filter_map(|id| all_ovs.iter().chain(mod_ovs.iter()).find(|o| o.id == *id).cloned())
+                .collect(),
+            None => merge_admin_overrides(&main_direct, &mod_ovs, cond_release_enabled),
+        };
+        if student_ov_ids.as_ref().is_some_and(|ids| ids.len() != main_ovs.len()) {
+            return Err(Fallback("graphql: GetDiscussionQuery student override rows"));
+        }
         let main_ov_nodes =
             serialize_post_assignment_overrides(pool, &main_ovs, with_typename).await?;
         let mut ov_conn = Map::new();
@@ -2918,8 +2975,23 @@ async fn get_discussion_query(
                     .filter(|o| o.assignment_id == Some(cp.id))
                     .cloned()
                     .collect();
-                let cp_ovs = merge_admin_overrides(&cp_direct, &mod_ovs, cond_release_enabled);
-                let cp_due_at = compute_checkpoint_overridden_due_at(cp, &cp_ovs);
+                let (cp_ovs, cp_due_at) = match student_cp.as_ref().and_then(|m| m.get(&cp.id)) {
+                    Some((ids, due)) => {
+                        let rows: Vec<ddb::AssignmentOverrideFullRow> = ids
+                            .iter()
+                            .filter_map(|id| all_ovs.iter().chain(mod_ovs.iter()).find(|o| o.id == *id).cloned())
+                            .collect();
+                        if rows.len() != ids.len() {
+                            return Err(Fallback("graphql: GetDiscussionQuery student override rows"));
+                        }
+                        (rows, *due)
+                    }
+                    None => {
+                        let cp_ovs = merge_admin_overrides(&cp_direct, &mod_ovs, cond_release_enabled);
+                        let due = compute_checkpoint_overridden_due_at(cp, &cp_ovs);
+                        (cp_ovs, due)
+                    }
+                };
                 let cp_ov_nodes =
                     serialize_post_assignment_overrides(pool, &cp_ovs, with_typename).await?;
                 let mut cp_ov_conn = Map::new();
@@ -3047,9 +3119,11 @@ async fn get_discussion_query(
             Value::String(encode_relay_id("Assignment", asgn.id)),
         );
         am.insert("_id".into(), Value::String(asgn.id.to_string()));
-        am.insert("dueAt".into(), opt_iso8601_utc(asgn.due_at));
-        am.insert("lockAt".into(), opt_iso8601_utc(asgn.lock_at));
-        am.insert("unlockAt".into(), opt_iso8601_utc(asgn.unlock_at));
+        let (unlock_at, lock_at, due_at) =
+            student_dates.unwrap_or((asgn.unlock_at, asgn.lock_at, asgn.due_at));
+        am.insert("dueAt".into(), opt_iso8601_utc(due_at));
+        am.insert("lockAt".into(), opt_iso8601_utc(lock_at));
+        am.insert("unlockAt".into(), opt_iso8601_utc(unlock_at));
         am.insert(
             "onlyVisibleToOverrides".into(),
             Value::Bool(asgn.only_visible_to_overrides),

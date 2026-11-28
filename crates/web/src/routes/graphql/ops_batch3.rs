@@ -456,14 +456,9 @@ async fn lti_asset_processors(req: &GqlRequest, with_typename: bool) -> Outcome 
     let conn_val = if !enabled {
         Value::Null
     } else {
-        if gdb::assignment_has_lti_asset_processors(pool, asgn.id)
-            .await
-            .map_err(|_| Fallback("graphql: db error"))?
-        {
-            return Err(Fallback("graphql: assignment has active lti asset processors"));
-        }
+        let nodes = asset_processor_nodes(pool, asgn.id, with_typename).await?;
         let mut conn = Map::new();
-        conn.insert("nodes".into(), Value::Array(vec![]));
+        conn.insert("nodes".into(), Value::Array(nodes));
         if with_typename {
             conn.insert(
                 "__typename".into(),
@@ -580,11 +575,16 @@ async fn lti_asset_reports(req: &GqlRequest, with_typename: bool) -> Outcome {
     let conn_val = if !enabled || disc_blocked {
         Value::Null
     } else {
+        // With active processors but no reports, `SubmissionLtiAssetReportsLoader`
+        // gives the same empty result as without processors.
         if gdb::assignment_has_lti_asset_processors(pool, asgn.id)
             .await
             .map_err(|_| Fallback("graphql: db error"))?
+            && canvas_db::graphql_reads::submission_has_asset_reports_or_group(pool, sub.id)
+                .await
+                .map_err(|_| Fallback("graphql: db error"))?
         {
-            return Err(Fallback("graphql: submission has active lti asset processors"));
+            return Err(Fallback("graphql: submission has lti asset reports"));
         }
         // Per `SubmissionLtiAssetReportsLoader`: students with no reports get `nil`,
         // graders with no reports get `[]` (`{ nodes: [], pageInfo: { hasNextPage: false } }`).
@@ -1106,4 +1106,64 @@ fn mod_stat_is_missing(s: &gdb::ModuleSubmissionStatRow, now: NaiveDateTime) -> 
     let st = s.assignment_submission_types.as_deref().unwrap_or("");
     let types: Vec<&str> = st.split(',').map(str::trim).filter(|x| !x.is_empty()).collect();
     !types.is_empty() && !types.iter().all(|x| matches!(*x, "none" | "not_graded" | "on_paper"))
+}
+
+/// `assignment.lti_asset_processors` (`LtiAssetProcessorType`). The association
+/// has no ORDER BY, so only zero or one processor is served.
+async fn asset_processor_nodes(pool: &canvas_db::PgPool, assignment_id: i64, with_typename: bool) -> Result<Vec<Value>, Fallback> {
+    use crate::routes::lti::settings as lti_settings;
+    let procs = canvas_db::graphql_reads::active_asset_processors(pool, assignment_id)
+        .await
+        .map_err(|_| Fallback("graphql: db error"))?;
+    if procs.len() > 1 {
+        return Err(Fallback("graphql: several lti asset processors"));
+    }
+    let mut out = Vec::new();
+    for (id, title, icon, tool_id) in procs {
+        if canvas_db::graphql_reads::assignment_is_discussion(pool, assignment_id)
+            .await
+            .map_err(|_| Fallback("graphql: db error"))?
+        {
+            return Err(Fallback("graphql: discussion lti asset processor"));
+        }
+        let tool_id = tool_id.ok_or(Fallback("graphql: asset processor without tool"))?;
+        let tool = canvas_db::lti_rows::find_external_tool(pool, tool_id)
+            .await
+            .map_err(|_| Fallback("graphql: db error"))?
+            .ok_or(Fallback("graphql: asset processor tool missing"))?;
+        if tool.settings.as_deref().is_some_and(|s| s.contains("environments")) {
+            return Err(Fallback("graphql: asset processor tool environment overrides"));
+        }
+        let settings = lti_settings::parse_settings(tool.settings.as_deref())?;
+        let placement = "ActivityAssetProcessor";
+        // `icon_url`: `icon["url"].presence`
+        let icon_url = icon
+            .as_deref()
+            .and_then(|i| serde_json::from_str::<Value>(i).ok())
+            .and_then(|v| v.get("url").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string));
+        let icon_val = match icon_url {
+            Some(u) => Value::String(u),
+            None => lti_settings::extension_setting_prop(&tool, &settings, placement, "icon_url"),
+        };
+        let mut et = Map::new();
+        et.insert("_id".into(), Value::String(tool.id.to_string()));
+        et.insert("name".into(), Value::String(tool.name.clone()));
+        et.insert(
+            "labelFor".into(),
+            Value::String(lti_settings::label_for(&tool, &settings, Some(placement), "en")),
+        );
+        if with_typename {
+            et.insert("__typename".into(), Value::String("ExternalTool".into()));
+        }
+        let mut m = Map::new();
+        m.insert("_id".into(), Value::String(id.to_string()));
+        m.insert("title".into(), title.map(Value::String).unwrap_or(Value::Null));
+        m.insert("iconOrToolIconUrl".into(), icon_val);
+        m.insert("externalTool".into(), Value::Object(et));
+        if with_typename {
+            m.insert("__typename".into(), Value::String("LtiAssetProcessor".into()));
+        }
+        out.push(Value::Object(m));
+    }
+    Ok(out)
 }

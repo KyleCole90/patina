@@ -1,0 +1,28 @@
+
+  query GradebookSubmissionCommentsQuery($courseId: ID!, $submissionId: ID!) {
+    submission(id: $submissionId) {
+      commentsConnection(first: 100) {
+        nodes {
+          id: _id
+          htmlComment
+          mediaObject {
+            id: _id
+            mediaDownloadUrl
+          }
+          attachments {
+            id: _id
+            displayName
+            mimeClass
+            url
+          }
+          author {
+            name
+            id: _id
+            avatarUrl
+            htmlUrl(courseId: $courseId)
+          }
+          updatedAt
+        }
+      }
+    }
+  }

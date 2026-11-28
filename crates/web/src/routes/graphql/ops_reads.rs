@@ -36,6 +36,7 @@ const DOC_GET_PROGRESS_OVERVIEW: &str = include_str!("ops_reads/get_progress_ove
 const DOC_GET_EDUCATOR_CONTENT_QUALITY: &str = include_str!("ops_reads/get_educator_content_quality.graphql");
 const DOC_STUDENT_CONTEXT_CARD: &str = include_str!("ops_reads/student_context_card.graphql");
 const DOC_GET_STUDENT_ASSIGNMENT: &str = include_str!("ops_reads/get_student_assignment.graphql");
+const DOC_INBOX_SUBMISSION_COMMENTS: &str = include_str!("ops_reads/inbox_submission_comments.graphql");
 const DOC_GET_EXTERNAL_TOOLS: &str = include_str!("ops_reads/get_external_tools.graphql");
 const DOC_VIEWABLE_SUBMISSIONS: &str = include_str!("ops_reads/viewable_submissions.graphql");
 const DOC_GET_RECIPIENTS_OBSERVERS: &str = include_str!("ops_reads/get_recipients_observers.graphql");
@@ -56,6 +57,7 @@ struct Hashes {
     get_recipients_observers: String,
     viewable_submissions: String,
     get_external_tools: String,
+    inbox_submission_comments: String,
 }
 
 fn hashes() -> &'static Hashes {
@@ -72,6 +74,7 @@ fn hashes() -> &'static Hashes {
         get_recipients_observers: doc_hash(DOC_GET_RECIPIENTS_OBSERVERS),
         viewable_submissions: doc_hash(DOC_VIEWABLE_SUBMISSIONS),
         get_external_tools: doc_hash(DOC_GET_EXTERNAL_TOOLS),
+        inbox_submission_comments: doc_hash(DOC_INBOX_SUBMISSION_COMMENTS),
     })
 }
 
@@ -112,6 +115,9 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
     }
     if req.doc_hash == h.get_external_tools && (op.is_empty() || op == "GetExternalToolsQuery") {
         return Some(get_external_tools(req).await);
+    }
+    if req.doc_hash == h.inbox_submission_comments && (op.is_empty() || op == "GetInboxSubmissionComments") {
+        return Some(inbox_submission_comments(req).await);
     }
     None
 }
@@ -2466,6 +2472,143 @@ async fn viewable_submissions(req: &GqlRequest) -> Outcome {
     let mut course_cache: HashMap<i64, (Option<String>, bool, bool)> = HashMap::new();
     let mut nodes = Vec::with_capacity(page.edges.len());
     for (_, s) in &page.edges {
+        let (read_state, cnodes) =
+            inbox_comment_nodes(req, s, &mut course_cache, &root, can_add_pronouns, origin, desc).await?;
+        nodes.push(obj(
+            vec![
+                ("_id", Value::String(s.id.to_string())),
+                ("readState", Value::String(read_state.into())),
+                ("commentsConnection", obj(vec![("nodes", Value::Array(cnodes))], "SubmissionCommentConnection")),
+            ],
+            "Submission",
+        ));
+    }
+    // `PatchedArrayConnection#cursor_for_submission_node`: the index of the first
+    // item with the same `submitted_at.to_i`.
+    let end_cursor = page.edges.last().map(|(_, last)| {
+        let secs = |s: &rdb::ViewableSubRow| s.submitted_at.map_or(0, |t| t.and_utc().timestamp());
+        let idx = subs.iter().position(|x| secs(x) == secs(last)).unwrap_or(0);
+        super::helpers::encode_cursor(idx + 1)
+    });
+    let pi = obj(
+        vec![
+            ("endCursor", str_val(end_cursor.as_deref())),
+            ("hasNextPage", Value::Bool(page.has_next_page)),
+            ("totalCount", json!(total)),
+        ],
+        "TotalCountPageInfo",
+    );
+    let conn = obj(vec![("nodes", Value::Array(nodes)), ("pageInfo", pi)], "SubmissionConnection");
+    let user = obj(
+        vec![
+            ("_id", Value::String(me.to_string())),
+            ("id", Value::String(encode_relay_id("User", me))),
+            ("viewableSubmissionsConnection", conn),
+        ],
+        "User",
+    );
+    let mut data = Map::new();
+    data.insert("legacyNode".into(), user);
+    Ok(req.call.json(data_response(data)))
+}
+
+/// `GetExternalToolsQuery` (modules "add item" tool list) when the course and
+/// its accounts have no tools: an empty `externalToolsConnection`.
+async fn get_external_tools(req: &GqlRequest) -> Outcome {
+    let pool = req.call.ctx.app.db.default_pool();
+    if var_str(&req.variables, "after").is_some() {
+        return Err(Fallback("graphql: GetExternalToolsQuery after cursor"));
+    }
+    let raw = var_id_str(req, "courseId")?.ok_or(Fallback("graphql: GetExternalToolsQuery missing courseId"))?;
+    let course_id = legacy_id(&raw).ok_or(Fallback("graphql: GetExternalToolsQuery non-numeric courseId"))?;
+    let course = gdb::find_course(pool, course_id).await.map_err(db_err)?;
+    let readable = match &course {
+        Some(_) => course_rights(req, course_id).await?.0,
+        None => false,
+    };
+    let Some(course) = course.filter(|_| readable) else {
+        let mut data = Map::new();
+        data.insert("course".into(), Value::Null);
+        return Ok(req.call.json(data_response(data)));
+    };
+    let chain: Vec<i64> = canvas_db::accounts_rows::account_chain(pool, course.account_id)
+        .await
+        .map_err(db_err)?
+        .into_iter()
+        .map(|a| a.id)
+        .collect();
+    if rdb::any_external_tool(pool, course_id, &chain).await.map_err(db_err)? {
+        return Err(Fallback("graphql: GetExternalToolsQuery course has tools"));
+    }
+    let mut pi = Map::new();
+    pi.insert("hasNextPage".into(), Value::Bool(false));
+    pi.insert("hasPreviousPage".into(), Value::Bool(false));
+    pi.insert("endCursor".into(), Value::Null);
+    pi.insert("startCursor".into(), Value::Null);
+    let mut conn = Map::new();
+    conn.insert("nodes".into(), Value::Array(vec![]));
+    conn.insert("pageInfo".into(), Value::Object(pi));
+    let mut c = Map::new();
+    c.insert("externalToolsConnection".into(), Value::Object(conn));
+    let mut data = Map::new();
+    data.insert("course".into(), Value::Object(c));
+    Ok(req.call.json(data_response(data)))
+}
+
+/// `Course#users_visible_to(current_user)` for roster queries: `None` when the
+/// user sees every section, or the users in their sections when every
+/// enrollment is limited to its section and they hold an admin-ish right
+/// (`enrollment_visibility_level_for` = `:sections`). Other levels fall back.
+pub(super) async fn section_visibility(req: &GqlRequest, course_id: i64) -> Result<Option<Vec<i64>>, Fallback> {
+    let pool = req.call.ctx.app.db.default_pool();
+    let vis = rdb::user_section_visibilities(pool, course_id, req.user_id).await.map_err(db_err)?;
+    if vis.is_empty() || !vis.iter().all(|(_, limited)| *limited) {
+        return Ok(None);
+    }
+    let (r1, r2) = course_rights_pair(req, course_id, "manage_grades", "view_all_grades").await?;
+    let (r3, r4) = course_rights_pair(req, course_id, "read_as_admin", "manage_students").await?;
+    let (r5, roster) = course_rights_pair(req, course_id, "allow_course_admin_actions", "read_roster").await?;
+    // `:sections` (an admin-ish right) and `:sections_limited` (roster only)
+    // filter student enrollments to the visible sections the same way;
+    // without either right the level is `:restricted`.
+    if !roster && !(r1 || r2 || r3 || r4 || r5) {
+        return Err(Fallback("graphql: section-limited visibility level"));
+    }
+    Ok(Some(vis.iter().map(|(s, _)| *s).collect()))
+}
+
+/// Users with an enrollment in the sections from [`section_visibility`].
+pub(super) async fn section_visible_user_ids(req: &GqlRequest, course_id: i64) -> Result<Option<HashSet<i64>>, Fallback> {
+    let pool = req.call.ctx.app.db.default_pool();
+    let Some(sections) = section_visibility(req, course_id).await? else {
+        return Ok(None);
+    };
+    Ok(Some(rdb::users_in_sections(pool, course_id, &sections).await.map_err(db_err)?.into_iter().collect()))
+}
+
+/// Enrollment ids `apply_enrollment_visibility` keeps (students in visible sections).
+pub(super) async fn section_visible_enrollment_ids(req: &GqlRequest, course_id: i64) -> Result<Option<HashSet<i64>>, Fallback> {
+    let pool = req.call.ctx.app.db.default_pool();
+    let Some(sections) = section_visibility(req, course_id).await? else {
+        return Ok(None);
+    };
+    Ok(Some(rdb::enrollment_ids_in_sections(pool, course_id, &sections).await.map_err(db_err)?.into_iter().collect()))
+}
+
+/// One submission's `commentsConnection` nodes (`InboxSubmissionComment`) and
+/// `readState` for a teacher or the student.
+async fn inbox_comment_nodes(
+    req: &GqlRequest,
+    s: &rdb::ViewableSubRow,
+    course_cache: &mut HashMap<i64, (Option<String>, bool, bool)>,
+    root: &canvas_db::inbox_store::AccountBrief,
+    can_add_pronouns: bool,
+    origin: &str,
+    desc: bool,
+) -> Result<(&'static str, Vec<Value>), Fallback> {
+    use canvas_db::inbox_store;
+    let pool = req.call.ctx.app.db.default_pool();
+    let me = req.user_id;
         if s.moderated_grading == Some(true) || s.anonymous_grading == Some(true) || s.anonymous_peer_reviews == Some(true) {
             return Err(Fallback("graphql: ViewableSubmissions moderated or anonymous"));
         }
@@ -2604,83 +2747,72 @@ async fn viewable_submissions(req: &GqlRequest) -> Outcome {
                 "SubmissionComment",
             ));
         }
-        nodes.push(obj(
-            vec![
-                ("_id", Value::String(s.id.to_string())),
-                ("readState", Value::String(read_state.into())),
-                ("commentsConnection", obj(vec![("nodes", Value::Array(cnodes))], "SubmissionCommentConnection")),
-            ],
-            "Submission",
-        ));
+    Ok((read_state, cnodes))
+}
+
+/// `GetInboxSubmissionComments` (inbox submission comment thread).
+async fn inbox_submission_comments(req: &GqlRequest) -> Outcome {
+    use canvas_db::inbox_store;
+    let pool = req.call.ctx.app.db.default_pool();
+    if req.variables.get("allComments").is_some_and(|v| v != &Value::Bool(true)) {
+        return Err(Fallback("graphql: GetInboxSubmissionComments allComments"));
     }
-    // `PatchedArrayConnection#cursor_for_submission_node`: the index of the first
-    // item with the same `submitted_at.to_i`.
-    let end_cursor = page.edges.last().map(|(_, last)| {
-        let secs = |s: &rdb::ViewableSubRow| s.submitted_at.map_or(0, |t| t.and_utc().timestamp());
-        let idx = subs.iter().position(|x| secs(x) == secs(last)).unwrap_or(0);
-        super::helpers::encode_cursor(idx + 1)
-    });
+    if var_str(&req.variables, "afterComment").is_some() {
+        return Err(Fallback("graphql: GetInboxSubmissionComments after cursor"));
+    }
+    let desc = match var_str(&req.variables, "sort") {
+        Some("desc") => true,
+        Some("asc") => false,
+        _ => return Err(Fallback("graphql: GetInboxSubmissionComments sort order")),
+    };
+    let raw = var_id_str(req, "submissionID")?.ok_or(Fallback("graphql: GetInboxSubmissionComments missing id"))?;
+    let sid = legacy_id(&raw).ok_or(Fallback("graphql: GetInboxSubmissionComments non-numeric id"))?;
+    let Some(s) = rdb::viewable_submission_by_id(pool, sid).await.map_err(db_err)? else {
+        let mut data = Map::new();
+        data.insert("legacyNode".into(), Value::Null);
+        return Ok(req.call.json(data_response(data)));
+    };
+    require_utc(req, "graphql: GetInboxSubmissionComments non-UTC time zone").await?;
+    if rdb::user_has_course_nicknames(pool, req.user_id).await.map_err(db_err)? {
+        return Err(Fallback("graphql: GetInboxSubmissionComments course nicknames"));
+    }
+    // `legacyNode(type: Submission)` checks `:read`.
+    let st = rdb::student_submission(pool, sid).await.map_err(db_err)?.ok_or(Fallback("graphql: db error"))?;
+    let (readable, _) = submission_rights(req, s.course_id, s.assignment_id, &st).await?;
+    if !readable {
+        let mut data = Map::new();
+        data.insert("legacyNode".into(), Value::Null);
+        return Ok(req.call.json(data_response(data)));
+    }
+    let root = inbox_store::find_account(pool, req.call.ctx.domain_root_account.id)
+        .await
+        .map_err(db_err)?
+        .ok_or(Fallback("graphql: root account"))?;
+    let can_add_pronouns = Settings::parse(root.settings.as_deref()).truthy("can_add_pronouns");
+    let mut cache = HashMap::new();
+    let (_, nodes) =
+        inbox_comment_nodes(req, &s, &mut cache, &root, can_add_pronouns, req.call.origin.as_str(), desc).await?;
+    let total = nodes.len();
+    let page = paginate_connection(&nodes, Some(20), None, None, None, DEFAULT_MAX_PAGE_SIZE);
+    let page_nodes: Vec<Value> = page.edges.iter().map(|(_, v)| (*v).clone()).collect();
     let pi = obj(
         vec![
-            ("endCursor", str_val(end_cursor.as_deref())),
+            ("endCursor", str_val(page.end_cursor.as_deref())),
             ("hasNextPage", Value::Bool(page.has_next_page)),
             ("totalCount", json!(total)),
         ],
         "TotalCountPageInfo",
     );
-    let conn = obj(vec![("nodes", Value::Array(nodes)), ("pageInfo", pi)], "SubmissionConnection");
-    let user = obj(
+    let node = obj(
         vec![
-            ("_id", Value::String(me.to_string())),
-            ("id", Value::String(encode_relay_id("User", me))),
-            ("viewableSubmissionsConnection", conn),
+            ("_id", Value::String(s.id.to_string())),
+            ("id", Value::String(encode_relay_id("Submission", s.id))),
+            ("commentsConnection", obj(vec![("nodes", Value::Array(page_nodes)), ("pageInfo", pi)], "SubmissionCommentConnection")),
+            ("user", obj(vec![("_id", Value::String(s.user_id.to_string()))], "User")),
         ],
-        "User",
+        "Submission",
     );
     let mut data = Map::new();
-    data.insert("legacyNode".into(), user);
-    Ok(req.call.json(data_response(data)))
-}
-
-/// `GetExternalToolsQuery` (modules "add item" tool list) when the course and
-/// its accounts have no tools: an empty `externalToolsConnection`.
-async fn get_external_tools(req: &GqlRequest) -> Outcome {
-    let pool = req.call.ctx.app.db.default_pool();
-    if var_str(&req.variables, "after").is_some() {
-        return Err(Fallback("graphql: GetExternalToolsQuery after cursor"));
-    }
-    let raw = var_id_str(req, "courseId")?.ok_or(Fallback("graphql: GetExternalToolsQuery missing courseId"))?;
-    let course_id = legacy_id(&raw).ok_or(Fallback("graphql: GetExternalToolsQuery non-numeric courseId"))?;
-    let course = gdb::find_course(pool, course_id).await.map_err(db_err)?;
-    let readable = match &course {
-        Some(_) => course_rights(req, course_id).await?.0,
-        None => false,
-    };
-    let Some(course) = course.filter(|_| readable) else {
-        let mut data = Map::new();
-        data.insert("course".into(), Value::Null);
-        return Ok(req.call.json(data_response(data)));
-    };
-    let chain: Vec<i64> = canvas_db::accounts_rows::account_chain(pool, course.account_id)
-        .await
-        .map_err(db_err)?
-        .into_iter()
-        .map(|a| a.id)
-        .collect();
-    if rdb::any_external_tool(pool, course_id, &chain).await.map_err(db_err)? {
-        return Err(Fallback("graphql: GetExternalToolsQuery course has tools"));
-    }
-    let mut pi = Map::new();
-    pi.insert("hasNextPage".into(), Value::Bool(false));
-    pi.insert("hasPreviousPage".into(), Value::Bool(false));
-    pi.insert("endCursor".into(), Value::Null);
-    pi.insert("startCursor".into(), Value::Null);
-    let mut conn = Map::new();
-    conn.insert("nodes".into(), Value::Array(vec![]));
-    conn.insert("pageInfo".into(), Value::Object(pi));
-    let mut c = Map::new();
-    c.insert("externalToolsConnection".into(), Value::Object(conn));
-    let mut data = Map::new();
-    data.insert("course".into(), Value::Object(c));
+    data.insert("legacyNode".into(), node);
     Ok(req.call.json(data_response(data)))
 }

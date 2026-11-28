@@ -1,0 +1,87 @@
+query GetInboxSubmissionComments($submissionID: ID!, $sort: SubmissionCommentsSortOrderType, $allComments: Boolean = true, $afterComment: String) {
+  legacyNode(_id: $submissionID, type: Submission) {
+    ... on Submission {
+      _id
+      id
+      commentsConnection(
+        sortOrder: $sort
+        filter: {allComments: $allComments}
+        first: 20
+        after: $afterComment
+      ) {
+        nodes {
+          ...InboxSubmissionComment
+          __typename
+        }
+        pageInfo {
+          ...InboxTotalCountPageInfo
+          __typename
+        }
+        __typename
+      }
+      user {
+        _id
+        __typename
+      }
+      __typename
+    }
+    __typename
+  }
+}
+
+fragment InboxSubmissionComment on SubmissionComment {
+  _id
+  id
+  submissionId
+  createdAt
+  attempt
+  canReply
+  author {
+    ...InboxUser
+    __typename
+  }
+  assignment {
+    ...InboxAssignment
+    __typename
+  }
+  comment
+  htmlComment
+  course {
+    ...InboxCourse
+    __typename
+  }
+  read
+  __typename
+}
+
+fragment InboxUser on User {
+  _id
+  id
+  avatarUrl
+  pronouns
+  name
+  shortName
+  __typename
+}
+
+fragment InboxAssignment on Assignment {
+  id
+  _id
+  name
+  __typename
+}
+
+fragment InboxCourse on Course {
+  _id
+  courseNickname
+  contextName: name
+  assetString
+  __typename
+}
+
+fragment InboxTotalCountPageInfo on TotalCountPageInfo {
+  endCursor
+  hasNextPage
+  totalCount
+  __typename
+}

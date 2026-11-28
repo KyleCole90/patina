@@ -1,0 +1,42 @@
+
+  query GradebookSubmissionsQuery($courseId: ID!, $cursor: String) {
+    course(id: $courseId) {
+      submissionsConnection(
+        after: $cursor
+        first: 100
+        filter: {
+          states: [graded, pending_review, submitted, ungraded, unsubmitted]
+          includePeerReviewSubmissions: true
+        }
+      ) {
+        nodes {
+          grade
+          id: _id
+          score
+          assignmentId
+          redoRequest
+          submittedAt
+          userId
+          state
+          gradingPeriodId
+          excused
+          subAssignmentSubmissions {
+            grade
+            score
+            publishedGrade
+            publishedScore
+            assignmentId
+            gradeMatchesCurrentSubmission
+            subAssignmentTag
+            enteredGrade
+            enteredScore
+            excused
+          }
+        }
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
+      }
+    }
+  }
