@@ -1,6 +1,6 @@
 # Wave 12 modules (slot 8)
 
-Round 1 (4 commits) moved about 45 cp11 fallback requests in this area; round 2 (1 commit) about 25 more; round 3 (1 commit) about 20 more (estimates; checkpoint 12 will measure): module-gated assignment locks, modal menu tools, and `content_details` for ungraded topics and plain quizzes. They also fix 2 progression-row drifts.
+Round 1 (4 commits) moved about 45 cp11 fallback requests in this area; round 2 (1 commit) about 25 more; round 3 (1 commit) about 20 more; round 4 (2 commits) about 12 more (estimates; checkpoint 12 will measure): module-gated assignment locks, modal menu tools, and `content_details` for ungraded topics and plain quizzes. They also fix 2 progression-row drifts.
 
 ## Commits
 1. `2ab494e8ddf` serializers (shared, `assignment.rs`): `assignment_lock_info` used to lock on the first locked tag. It now uses Rails' `locked_by_module_item?` rule, which locks only when every tag is locked. The new `module_tag_locks` map answers prerequisite and sequential-progress modules. Without the map, the code falls back as before.
@@ -71,6 +71,24 @@ Round 1 (4 commits) moved about 45 cp11 fallback requests in this area; round 2 
    - Gate 3: module routes 1758 rust / 43 proxied. The attachment cases now stop at the separate `content_details attachment thumbnail_url` and `lock_for non-admin` fallbacks.
    - Gate 4: I forced `mastery_paths` to `null`; both mastery cases diverged (15/17). I reverted the patch.
 
+## Round 4
+7. `a640e864f46` ctx (shared, additive): `Ctx::test_host` from `X-Canvas-Test-Host` in test mode, read like `X-Canvas-Test-Rcs-Host`.
+8. `1a9ee510fb0` modules (+ shared `serializers/context_module.rs`):
+   - Student file `content_details`:
+     - `thumbnail_url` is `Thumbnail#local_storage_path` on the `HostUrl.default_host`, or `null` without a thumbnail. Media objects (Kaltura) still fall back.
+     - Folder chains drive `hidden` and `Folder.is_locked?`.
+     - `Attachment#locked_for?` covers manual locks, dates, and module locks.
+   - Quiz `content_details` with overrides use the quiz's assignment override dates. A manual unlock clears the lock. Quiz-only overrides on practice quizzes still fall back.
+   - Bulk create and update with an invalid completion requirement keep the tag. Bulk reports the error in `errors`; update returns the 400 errors hash.
+   - `content_tags_for` with pending CR targets puts the released target tags ahead of the visible ones.
+   - `ToolFinder.from_url` URL matching (exact, query-subset, domain) among LTI 1.1 tools, in Rails' order. A tie between matching tools falls back, because Rails' order has no tiebreak. LTI 1.3 tools stay a blocker: they need context controls and `Lti::ResourceLink` creation, which is slot 13's LTI code.
+   - Gate 1: `modules-tail` 24/24 identical. With `X-Canvas-Test-Host` sent, all 23 API requests were served by Rust.
+   - Gate 2: the round-3 spec set again.
+     - Every file passes in both modes, except the 2 Rust-only `context_modules_student_spec` examples that come from slot 7's missing `prerequisites_lookup` bundle (reported above).
+     - One `context_modules_teacher_spec` drag-and-drop example (`[1:4:6:3:3]`) failed in external mode only and passed in Rust mode.
+   - Gate 3: module routes 1773 rust / 35 proxied. No file, quiz, mastery or CR fallbacks remain.
+   - Gate 4: I dropped the folder-hidden check. All 4 file cases diverged (20/24), and I reverted the patch. A first attempt (locked-file check) did not bite, because students are not shown locked files.
+
 ## Gates (slot 8; final binary built on HEAD `593034573c0` plus my changes)
 1. **HTTP parity**:
    - `rust/scripts/modules-locks`: 7/7 identical. It compares status, Location, `ENV` and the progression rows each request creates, for a student on unlocked, sequentially locked, prerequisite-locked and two-tag items, plus an observer, a teacher, and a refused outsider (401).
@@ -98,18 +116,17 @@ Round 1 (4 commits) moved about 45 cp11 fallback requests in this area; round 2 
   - `batch_update content item sync` (5): needs WikiPage and Assignment `publish!` with their versions and notifications (pages and assignments areas).
   - `module_redirect empty module flash` (1): needs a flash writer (session, slot 16).
 - **Remaining tail**:
-  - Attachment `thumbnail_url` and non-admin lock (newly exposed, 5)
-  - Quiz `content_details` with overrides or manual unlocks
-  - Bulk create and update with an invalid completion requirement
-  - LTI 1.3 / URL-match `ToolFinder` cases
-  - CR courses with pending targets
+  - Kaltura media-object thumbnails
+  - Quiz-only overrides on practice quizzes
+  - Ties among matching LTI 1.1 tools (Rails has no deterministic order)
+- **Slot 13**: the LTI 1.3 `ToolFinder` cases (context controls, `Lti::ResourceLink`).
 - **Slot 7**: the `prerequisites_lookup` bundle on the classic module-locked page (see the round 3 Gate 2 note).
 - **Not mine**: the classic module-locked assignment page (slot 7), and the locale and site-admin hits on other areas' routes.
 
 ## Cost
 | Item | Value |
 |---|---|
-| Wall clock (UTC) | round 1: 2026-11-27 ~15:30 to ~21:30; round 2: ~21:50 to 2026-11-28 ~03:30; round 3: ~03:40 to ~09:30 |
+| Wall clock (UTC) | round 1: 2026-11-27 ~15:30 to ~21:30; round 2: ~21:50 to 2026-11-28 ~03:30; round 3: ~03:40 to ~09:30; round 4: ~09:40 to ~16:00 |
 | Rust lines | round 1 ~600/+115-; round 2 ~560 insertions over 8 files; Gate 1 scripts in `rust/scripts/modules-*` |
 | Shared-layer changes | `serializers/assignment.rs`, `serializers/context_module.rs`, `lti.rs`/`lti_apps.rs` (visibility), `assignments/pages.rs` |
 | What slowed me | The host was out of memory with a load of ~80, so each release build took 20 to 40 minutes. A stale Rails cache after fixture truncation needed a server restart. |
