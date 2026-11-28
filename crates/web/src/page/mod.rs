@@ -183,7 +183,8 @@ pub struct Page {
     /// `layout: "mobile_embed"`: renders `layouts/mobile_embed.html.erb`
     /// (`_head`, notices, minimal `<body>` with `#content`, `_foot`).
     pub mobile_embed: bool,
-    /// Top-level `ENV` keys whose values skip `stringify_ids` (`ENV.ALERTS`).
+    /// `ENV` keys whose values skip `stringify_ids` (`ENV.ALERTS`); a dotted key names a
+    /// nested value (`DISCUSSION_TOPIC.ATTRIBUTES.ungraded_discussion_overrides`).
     pub raw_env_keys: Vec<&'static str>,
     /// `layout: "layouts/bare"`: `_head`, `<body class="bare-layout">`, the
     /// content, `_foot`.

@@ -277,9 +277,13 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     if let Some(csp) = page.csp.take() {
         js_env.insert("csp".into(), json!(csp));
     }
-    let raw: Vec<(&str, Value)> =
-        page.raw_env_keys.iter().filter_map(|&k| js_env.get(k).map(|v| (k, v.clone()))).collect();
     let mut js_env = Value::Object(js_env);
+    // a dotted key names a nested value (`DISCUSSION_TOPIC.ATTRIBUTES.x`)
+    let raw: Vec<(&str, Value)> = page
+        .raw_env_keys
+        .iter()
+        .filter_map(|&k| js_env.pointer(&format!("/{}", k.replace('.', "/"))).map(|v| (k, v.clone())))
+        .collect();
     env::stringify_ids(&mut js_env);
     // `js_env` returns `{}` for a non-HTML format
     let js_env_off = !req.html_format;
@@ -289,9 +293,9 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
         let m = n.min(page.crumb_ids.len());
         page.crumb_ids.drain(..m);
     }
-    if let Value::Object(m) = &mut js_env {
-        for (k, v) in raw {
-            m.insert(k.into(), v);
+    for (k, v) in raw {
+        if let Some(slot) = js_env.pointer_mut(&format!("/{}", k.replace('.', "/"))) {
+            *slot = v;
         }
     }
 
