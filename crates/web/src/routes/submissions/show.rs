@@ -537,6 +537,8 @@ async fn submission_show_action(
         assessor_can_manage_rubrics: HashMap<i64, bool>,
         /// per checkpoint: `(post_manually, can_grade_asg, read_grade)`, `None` without facts
         checkpoint_perms: Vec<Option<(bool, bool, bool)>>,
+        /// `course.account.grants_right?(user, :manage)`
+        account_manage: bool,
     }
 
     let perms = flags
@@ -624,7 +626,13 @@ async fn submission_show_action(
                 })
                 .collect();
 
+            let account_manage = p
+                .facts
+                .accounts
+                .get(&AccountId(course.account_id))
+                .is_some_and(|a| p.grants(a, Some(UserId(viewer)), "manage"));
             PermsOut {
+                account_manage,
                 checkpoint_perms,
                 asg_anonymize,
                 can_read_sub,
@@ -696,17 +704,32 @@ async fn submission_show_action(
         .as_deref()
         .and_then(|s| yaml::decode(s).ok())
         .is_some_and(|y| yaml_bool_key(&y, "restrict_quantitative_data"));
-    let restrict_quant = if restrict_quant_course {
-        env.feature_enabled(&course_root_target, "restrict_quantitative_data")
-            .await?
-            && !perms.can_manage_grades
-            && !perms.can_view_all_grades
-    } else {
-        false
-    };
-    if restrict_quant {
+    // `Course#restrict_quantitative_data?(user)`: only account admins are exempt
+    let restrict_quant = restrict_quant_course
+        && env.feature_enabled(&course_root_target, "restrict_quantitative_data").await?
+        && !perms.account_manage;
+    if restrict_quant && checkpoints_parent {
         return Err(Fallback("submissions#show restrict_quantitative_data"));
     }
+    // `ShowPresenter#entered_grade` under restricted quantitative data: the score as a letter grade
+    let rqd_letter_grade: Option<Option<String>> = if restrict_quant {
+        let grading_type = asg.grading_type.as_deref().unwrap_or("points");
+        match (sub.score, grading_type) {
+            (None, _) => Some(Some("-".to_string())),
+            (_, "pass_fail") => None,
+            (Some(score), _) => {
+                const WHY: Fallback = Fallback("submissions#show restrict_quantitative_data");
+                let pp = asg.points_possible.filter(|p| *p > 0.0).ok_or(WHY)?;
+                let ga = canvas_db::submissions_grading::load_grading_assignment(pool, asg.id).await?.ok_or(WHY)?;
+                let gc = canvas_db::submissions_grading::load_grading_course(pool, cid).await?.ok_or(WHY)?;
+                let gs = canvas_db::submissions_grading::resolve_grading_standard_or_default(pool, &ga, &gc, now).await?;
+                let g = canvas_db::submissions_grading::score_to_grade(score, None, Some(pp), "letter_grade", &gs);
+                Some(Some(replace_dash_with_minus(&g)))
+            }
+        }
+    } else {
+        None
+    };
 
     // Check outcome_proficiency (`SubmissionsBaseController#outcome_proficiency`)
     let non_scoring_rubrics = shell.flag(Owner::Root, "non_scoring_rubrics");
@@ -847,13 +870,15 @@ async fn submission_show_action(
     let grading_type = asg.grading_type.as_deref().unwrap_or("points");
     let points_deducted = sub.points_deducted.unwrap_or(0.0);
     let entered_score = sub.score.map(|sc| sc + points_deducted);
-    let entered_grade = presenter_entered_grade(
+    // `Submission#entered_grade` (the grading box) and `ShowPresenter#entered_grade` (display)
+    let submission_entered_grade = presenter_entered_grade(
         sub.score,
         sub.points_deducted,
         sub.grade.as_deref(),
         grading_type,
         asg.points_possible,
     )?;
+    let entered_grade = rqd_letter_grade.unwrap_or_else(|| submission_entered_grade.clone());
 
     // Presenter helpers
     let anonymize_owner = assessment_req.is_some() && asg_anon_peer_reviews;
@@ -1203,12 +1228,12 @@ async fn submission_show_action(
         .map(format_round_if_whole)
         .unwrap_or_default();
     let show_points_possible_suffix =
-        !is_excused && grading_type == "points" && asg.points_possible.is_some();
+        !is_excused && grading_type == "points" && asg.points_possible.is_some() && !restrict_quant;
 
     let grading_box_value = match grading_type {
         "points" | "letter_grade" | "gpa_scale" => entered_score.map(format_i18n_n).unwrap_or_default(),
         "percent" => {
-            let f = entered_grade
+            let f = submission_entered_grade
                 .as_deref()
                 .and_then(|g| g.trim_end_matches('%').parse::<f64>().ok())
                 .unwrap_or(0.0);
