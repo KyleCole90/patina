@@ -75,18 +75,22 @@ admin = mk.("Tail Admin"); root.account_users.create!(user: admin)
 course.enroll_teacher(admin, enrollment_state: "active")
 other = Course.create!(account: root, name: "Unrelated", workflow_state: "available")
 root.enable_feature!(:educator_dashboard)
+icu = mk.("Icu Student")
+["Ärzte 2", "Zebra", "apple 10", "apple 9", "Éclair", "zoo"].each do |n|
+  Course.create!(account: root, name: n, workflow_state: "available").enroll_student(icu, enrollment_state: "active")
+end
 puts JSON.generate(teacher: tok.(teacher), student: tok.(student), obs: tok.(obs), obs2: tok.(obs2),
-  student_pid: student.pseudonyms.first.id, admin_pid: admin.pseudonyms.first.id, course: course.id, other: other.id)
+  student_pid: student.pseudonyms.first.id, icu: tok.(icu), admin_pid: admin.pseudonyms.first.id, course: course.id, other: other.id)
 """)
 
 ok = fail = served = total = 0
 
-def check(label, path, who, expect_rust=True):
+def check(label, path, who, expect_rust=True, method="GET"):
     global ok, fail, served, total
     total += 1
     res = []
     for base in (RAILS, RUST):
-        req = urllib.request.Request(base + path, headers={"Host": "127.0.0.1:3000", "X-Canvas-Test-Reset": "1", "Authorization": "Bearer " + setup[who]})
+        req = urllib.request.Request(base + path, method=method, headers={"Host": "127.0.0.1:3000", "X-Canvas-Test-Reset": "1", "Authorization": "Bearer " + setup[who]})
         try:
             r = OPENER.open(req)
         except urllib.error.HTTPError as e:
@@ -138,6 +142,8 @@ check("observer in default section", cal, "obs2")
 check("student calendar assignments", cal, "student")
 check("todo sis course_ids", "/api/v1/users/self/todo?course_ids[]=sis_course_id:TAIL-SIS&course_ids[]=abc", "teacher")
 check("todo grading_counts", "/api/v1/users/self/todo?include[]=grading_counts", "teacher")
+check("dashboard cards ICU order", "/api/v1/dashboard/dashboard_cards", "icu")
+check("delete assignment_ event", "/api/v1/calendar_events/assignment_1", "teacher", method="DELETE")
 page_env("calendar2 with a group", "/calendar2", "student_pid")
 page_env("calendar2 extra include_contexts", f"/calendar2?include_contexts=course_{setup['other']}", "admin_pid")
 print(f"\nSUMMARY: {ok}/{total} same, {fail} differ, {served}/{total} served by Rust")

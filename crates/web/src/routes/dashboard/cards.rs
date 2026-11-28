@@ -40,24 +40,32 @@ pub(crate) async fn load_menu_courses(
     observee_user_id: Option<i64>,
     limit_override: Option<usize>,
 ) -> Result<(Vec<MenuCourseRow>, HashSet<i64>), Fallback> {
-    load_menu_courses_from_ctx(&call.ctx, user_id, observee_user_id, limit_override).await
+    // the API callers pass no enrollment_uuid and never read the session's page state
+    menu_courses(&call.ctx, user_id, observee_user_id, limit_override).await
 }
 
-/// Context-based `User#menu_courses` callable from both API (`Call`) and HTML (`Req`) handlers.
+/// [`load_menu_courses`] for an HTML page, which goes to Rails while the
+/// session holds page state the port doesn't render.
 pub(crate) async fn load_menu_courses_from_ctx(
     ctx: &crate::ctx::Ctx,
     user_id: i64,
     observee_user_id: Option<i64>,
     limit_override: Option<usize>,
 ) -> Result<(Vec<MenuCourseRow>, HashSet<i64>), Fallback> {
-    let pool = ctx.app.db.default_pool();
-    if ctx
-        .session
-        .as_ref()
-        .is_some_and(|s| s.unported_page_state)
-    {
+    if ctx.session.as_ref().is_some_and(|s| s.unported_page_state) {
         return Err(Fallback("session enrollment_uuid"));
     }
+    menu_courses(ctx, user_id, observee_user_id, limit_override).await
+}
+
+/// `User#menu_courses(nil, observee_user:, limit:)`.
+async fn menu_courses(
+    ctx: &crate::ctx::Ctx,
+    user_id: i64,
+    observee_user_id: Option<i64>,
+    limit_override: Option<usize>,
+) -> Result<(Vec<MenuCourseRow>, HashSet<i64>), Fallback> {
+    let pool = ctx.app.db.default_pool();
     if db::has_temporary_invitations(pool, user_id).await? {
         return Err(Fallback("temporary invitations"));
     }
@@ -80,10 +88,23 @@ pub(crate) async fn load_menu_courses_from_ctx(
             .await?
     };
 
-    // Guard non-ASCII course names for exact ICU collation parity when >1 course.
-    if courses.len() > 1 && courses.iter().any(|c| !c.name.as_deref().unwrap_or("").is_ascii()) {
-        return Err(Fallback("non-ASCII course name ICU sort"));
-    }
+    // Non-ASCII names take their ICU order from Postgres
+    let icu_ranks: Option<HashMap<i64, i64>> = if courses
+        .iter()
+        .chain(favorites.iter())
+        .any(|c| !c.name.as_deref().unwrap_or("").is_ascii())
+    {
+        let all: Vec<&_> = courses.iter().chain(favorites.iter()).collect();
+        let names: Vec<String> = all.iter().map(|c| c.name.clone().unwrap_or_default()).collect();
+        let ranks = db::icu_numeric_ranks(pool, &names).await?;
+        Some(all.iter().zip(ranks).map(|(c, r)| (c.id, r)).collect())
+    } else {
+        None
+    };
+    let name_cmp = |a: &db::MenuCourseRow, b: &db::MenuCourseRow| match &icu_ranks {
+        Some(r) => r.get(&a.id).cmp(&r.get(&b.id)),
+        None => ascii_natural_cmp(a.name.as_deref().unwrap_or(""), b.name.as_deref().unwrap_or("")),
+    };
 
     // Sort by [primary_enrollment_rank, now - primary_enrollment_date] -> newest first within rank.
     let now = ctx.clock.now_naive();
@@ -95,26 +116,8 @@ pub(crate) async fn load_menu_courses_from_ctx(
         })
     });
     courses.truncate(limit);
-    courses.sort_by(|a, b| {
-        a.primary_enrollment_rank
-            .cmp(&b.primary_enrollment_rank)
-            .then_with(|| {
-                ascii_natural_cmp(
-                    a.name.as_deref().unwrap_or(""),
-                    b.name.as_deref().unwrap_or(""),
-                )
-            })
-    });
-    favorites.sort_by(|a, b| {
-        a.primary_enrollment_rank
-            .cmp(&b.primary_enrollment_rank)
-            .then_with(|| {
-                ascii_natural_cmp(
-                    a.name.as_deref().unwrap_or(""),
-                    b.name.as_deref().unwrap_or(""),
-                )
-            })
-    });
+    courses.sort_by(|a, b| a.primary_enrollment_rank.cmp(&b.primary_enrollment_rank).then_with(|| name_cmp(a, b)));
+    favorites.sort_by(|a, b| a.primary_enrollment_rank.cmp(&b.primary_enrollment_rank).then_with(|| name_cmp(a, b)));
 
     // Check K5 / horizon on any course (if K5 is on, let Rails handle the k5 favorite rules).
     let all_course_ids: Vec<i64> = courses

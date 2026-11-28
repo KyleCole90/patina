@@ -5234,3 +5234,53 @@ pub async fn icu_numeric_ranks(pool: &PgPool, keys: &[String]) -> Result<Vec<i64
     }
     Ok(ranks)
 }
+
+/// `(topic id, course id)` for the course-context topics among `topic_ids`.
+pub async fn stream_topic_course_ids(pool: &PgPool, topic_ids: &[i64]) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, context_id FROM public.discussion_topics
+         WHERE id = ANY($1) AND context_type = 'Course' ORDER BY id",
+    )
+    .bind(topic_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// `user.conversation_participant(conversation_id)`: `(workflow_state, last_message_at)`.
+pub async fn stream_conversation_participant(
+    pool: &PgPool,
+    user_id: i64,
+    conversation_id: i64,
+) -> Result<Option<(Option<String>, Option<NaiveDateTime>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT workflow_state, last_message_at FROM public.conversation_participants
+         WHERE user_id = $1 AND conversation_id = $2 ORDER BY id LIMIT 1",
+    )
+    .bind(user_id)
+    .bind(conversation_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `participant.messages.human.first`: the newest undeleted, non-generated
+/// message the user takes part in, as `(author_id, body, author short name)`.
+pub async fn stream_conversation_last_message(
+    pool: &PgPool,
+    user_id: i64,
+    conversation_id: i64,
+) -> Result<Option<(Option<i64>, Option<String>, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT m.author_id, m.body, COALESCE(u.short_name, u.name)
+         FROM public.conversation_messages m
+         JOIN public.conversation_message_participants cmp ON cmp.conversation_message_id = m.id
+         LEFT JOIN public.users u ON u.id = m.author_id
+         WHERE m.conversation_id = $1 AND cmp.user_id = $2
+           AND (cmp.workflow_state <> 'deleted' OR cmp.workflow_state IS NULL)
+           AND NOT m.generated
+         ORDER BY m.created_at DESC, m.id DESC LIMIT 1",
+    )
+    .bind(conversation_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+}

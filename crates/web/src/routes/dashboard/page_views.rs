@@ -338,22 +338,20 @@ async fn user_dashboard_action(req: Req, cookie_hdr: Option<String>) -> Outcome 
                 .into_iter()
                 .collect();
             let mut sorted_pc = planner_courses;
-            if sorted_pc.len() > 1
-                && sorted_pc
-                    .iter()
-                    .any(|c| !c.name.as_deref().unwrap_or("").is_ascii())
-            {
-                return Err(Fallback("non-ASCII planner course sort"));
-            }
+            // non-ASCII names take their ICU order from Postgres
+            let icu_ranks: Option<HashMap<i64, i64>> =
+                if sorted_pc.iter().any(|c| !c.name.as_deref().unwrap_or("").is_ascii()) {
+                    let names: Vec<String> = sorted_pc.iter().map(|c| c.name.clone().unwrap_or_default()).collect();
+                    let ranks = db::icu_numeric_ranks(pool, &names).await?;
+                    Some(sorted_pc.iter().zip(ranks).map(|(c, r)| (c.id, r)).collect())
+                } else {
+                    None
+                };
             sorted_pc.sort_by(|a, b| {
-                a.primary_enrollment_rank
-                    .cmp(&b.primary_enrollment_rank)
-                    .then_with(|| {
-                        super::ascii_natural_cmp(
-                            a.name.as_deref().unwrap_or(""),
-                            b.name.as_deref().unwrap_or(""),
-                        )
-                    })
+                a.primary_enrollment_rank.cmp(&b.primary_enrollment_rank).then_with(|| match &icu_ranks {
+                    Some(r) => r.get(&a.id).cmp(&r.get(&b.id)),
+                    None => super::ascii_natural_cmp(a.name.as_deref().unwrap_or(""), b.name.as_deref().unwrap_or("")),
+                })
             });
             let pages_origin = format!("http://{}", shell.default_host);
             let mapped = map_courses_for_menu_parts(
@@ -2738,6 +2736,88 @@ pub(crate) fn format_readable_grade(
 // GET /dashboard/stream_items (`users#dashboard_stream_items`)
 // ============================================================================
 
+/// Topics among `topic_ids` that `visible_for?(user)` hides. The check reads
+/// today's rows, so a topic whose rows disagree with its stream item's
+/// snapshot, or one outside a course, goes to Rails.
+async fn invisible_stream_topics(
+    pool: &canvas_db::PgPool,
+    fenv: &Env<'_>,
+    call: &Call,
+    user: i64,
+    site_admin: i64,
+    snapshots: &HashMap<i64, TopicSnapshot>,
+    now: chrono::NaiveDateTime,
+) -> Result<HashSet<i64>, Fallback> {
+    let topic_ids: Vec<i64> = snapshots.keys().copied().collect();
+    let course_ids = db::stream_topic_course_ids(pool, &topic_ids).await?;
+    if course_ids.len() != topic_ids.len() {
+        return Err(Fallback("dashboard_stream_items special topic outside a course"));
+    }
+    let scope = GroupScope {
+        users: vec![UserId(user)],
+        accounts: vec![AccountId(call.ctx.domain_root_account.id), AccountId(site_admin)],
+        courses: course_ids.iter().map(|(_, c)| CourseId(*c)).collect(),
+        ..GroupScope::default()
+    };
+    let mut facts = load_groups(pool, &scope).await?;
+    let cw = canvas_policy::coursework_facts::CourseworkScope {
+        discussion_topics: topic_ids.clone(),
+        ..Default::default()
+    };
+    canvas_policy::coursework_facts::load(pool, &mut facts, &cw).await?;
+    let hidden = PolicyFlags::new(&call.ctx.app.flags)
+        .settle(fenv, |features| {
+            let p = Policy::new(&facts, features, now);
+            let mut hidden = HashSet::new();
+            for (id, snap) in snapshots {
+                let dt = p.facts.coursework.discussion_topics.get(id);
+                let Some(dt) = dt.filter(|dt| snap.matches(dt)) else {
+                    return Err(Fallback("dashboard_stream_items topic snapshot differs"));
+                };
+                if !p.topic_visible(dt, Some(UserId(user))) {
+                    hidden.insert(*id);
+                }
+            }
+            Ok(hidden)
+        })
+        .await??;
+    Ok(hidden)
+}
+
+/// The stream item's copy of a topic's attributes (`StreamItem#data`),
+/// which `visible_for?` reads instead of the live row.
+struct TopicSnapshot {
+    workflow_state: Option<String>,
+    is_section_specific: bool,
+    only_visible_to_overrides: bool,
+    user_id: Option<i64>,
+    assignment_id: Option<i64>,
+    times: [Option<chrono::NaiveDateTime>; 3],
+}
+
+impl TopicSnapshot {
+    fn of(yv: &Yaml) -> Self {
+        let t = |k: &str| yv.get(k).and_then(yaml_time_to_naive);
+        TopicSnapshot {
+            workflow_state: yv.get("workflow_state").and_then(|v| v.as_str()).map(str::to_string),
+            is_section_specific: yv.get("is_section_specific").and_then(|v| v.as_bool()).unwrap_or(false),
+            only_visible_to_overrides: yv.get("only_visible_to_overrides").and_then(|v| v.as_bool()).unwrap_or(false),
+            user_id: yv.get("user_id").and_then(|v| v.as_i64()),
+            assignment_id: yv.get("assignment_id").and_then(|v| v.as_i64()),
+            times: [t("delayed_post_at"), t("unlock_at"), t("lock_at")],
+        }
+    }
+
+    fn matches(&self, dt: &canvas_policy::coursework_facts::DiscussionTopic) -> bool {
+        self.workflow_state.as_deref() == Some(dt.workflow_state.as_str())
+            && self.is_section_specific == dt.is_section_specific
+            && self.only_visible_to_overrides == dt.only_visible_to_overrides
+            && self.user_id == dt.user_id.map(|u| u.0)
+            && self.assignment_id == dt.assignment_id
+            && self.times == [dt.delayed_post_at, dt.unlock_at, dt.lock_at]
+    }
+}
+
 pub async fn dashboard_stream_items(State(app): State<AppState>, req: Request) -> Response {
     api::serve(app, req, dashboard_stream_items_action).await
 }
@@ -2836,6 +2916,8 @@ async fn dashboard_stream_items_action(call: Call) -> Outcome {
 
     struct StreamPresenter {
         stream_item_id: i64,
+        /// the announcement or discussion topic, checked with `visible_for?`
+        topic_id: Option<i64>,
         updated_at: chrono::NaiveDateTime,
         unread: bool,
         path: String,
@@ -2845,6 +2927,7 @@ async fn dashboard_stream_items_action(call: Call) -> Outcome {
     }
     let mut categorized: HashMap<&'static str, Vec<StreamPresenter>> = HashMap::new();
     let mut topic_ids_to_check: Vec<i64> = Vec::new();
+    let mut topic_snapshots: HashMap<i64, TopicSnapshot> = HashMap::new();
 
     for r in &raw_rows {
         let Some(si_id) = r.stream_item_id else { continue };
@@ -2892,7 +2975,7 @@ async fn dashboard_stream_items_action(call: Call) -> Outcome {
             match data_type {
                 "Announcement" => "Announcement",
                 "DiscussionTopic" => "DiscussionTopic",
-                "Conversation" => return Err(Fallback("dashboard_stream_items conversation")),
+                "Conversation" => "Conversation",
                 "DiscussionEntry" => return Err(Fallback("dashboard_stream_items discussion_entry")),
                 "AssessmentRequest" => return Err(Fallback("dashboard_stream_items assessment_request")),
                 _ => continue,
@@ -2900,6 +2983,36 @@ async fn dashboard_stream_items_action(call: Call) -> Outcome {
         };
         if non_utc_user {
             return Err(Fallback("dashboard_stream_items non-UTC user tz"));
+        }
+        if category == "Conversation" {
+            // categorize_stream_items: skip when the user has no participant,
+            // no last message, or wrote the last message
+            let Some(conv_id) = r.asset_id else { continue };
+            let Some((cp_state, Some(last_at))) =
+                db::stream_conversation_participant(pool, target_user, conv_id).await?
+            else {
+                continue;
+            };
+            let Some((author_id, body, author_name)) =
+                db::stream_conversation_last_message(pool, target_user, conv_id).await?
+            else {
+                continue;
+            };
+            if author_id == Some(target_user) {
+                continue;
+            }
+            let author_id = author_id.ok_or(Fallback("dashboard_stream_items conversation author"))?;
+            categorized.entry("Conversation").or_default().push(StreamPresenter {
+                stream_item_id: si_id,
+                topic_id: None,
+                updated_at: last_at,
+                unread: cp_state.as_deref() == Some("unread"),
+                path: format!("/conversations/{conv_id}"),
+                ctx_name: author_name.unwrap_or_default(),
+                ctx_linked_to: Some(format!("/users/{author_id}")),
+                summary: crate::routes::inbox::serialize::truncate_text(body.as_deref().unwrap_or(""), 250),
+            });
+            continue;
         }
         let Some(ctx_type) = r.context_type.as_deref() else { continue };
         let Some(ctx_id) = r.context_id else { continue };
@@ -2924,6 +3037,7 @@ async fn dashboard_stream_items_action(call: Call) -> Outcome {
             "Announcement" => {
                 let aid = r.asset_id.ok_or(Fallback("dashboard_stream_items asset_id"))?;
                 topic_ids_to_check.push(aid);
+                topic_snapshots.insert(aid, TopicSnapshot::of(&yv));
                 (
                     format!("/{ctx_plural}/{ctx_id}/announcements/{aid}"),
                     Some(format!("/{ctx_plural}/{ctx_id}/announcements")),
@@ -2933,6 +3047,7 @@ async fn dashboard_stream_items_action(call: Call) -> Outcome {
             "DiscussionTopic" => {
                 let aid = r.asset_id.ok_or(Fallback("dashboard_stream_items asset_id"))?;
                 topic_ids_to_check.push(aid);
+                topic_snapshots.insert(aid, TopicSnapshot::of(&yv));
                 (
                     format!("/{ctx_plural}/{ctx_id}/discussion_topics/{aid}"),
                     Some(format!("/{ctx_plural}/{ctx_id}/discussion_topics")),
@@ -2954,6 +3069,7 @@ async fn dashboard_stream_items_action(call: Call) -> Outcome {
         };
         categorized.entry(category).or_default().push(StreamPresenter {
             stream_item_id: si_id,
+            topic_id: matches!(category, "Announcement" | "DiscussionTopic").then_some(r.asset_id).flatten(),
             updated_at,
             unread,
             path,
@@ -2967,7 +3083,11 @@ async fn dashboard_stream_items_action(call: Call) -> Outcome {
     if !topic_ids_to_check.is_empty()
         && db::has_special_stream_topic(pool, &topic_ids_to_check, now).await?
     {
-        return Err(Fallback("dashboard_stream_items special topic visibility"));
+        let hidden =
+            invisible_stream_topics(pool, &fenv, &call, target_user, site_admin, &topic_snapshots, now).await?;
+        for items in categorized.values_mut() {
+            items.retain(|i| i.topic_id.is_none_or(|t| !hidden.contains(&t)));
+        }
     }
 
     let mut html = if instui_nav {
@@ -3027,11 +3147,11 @@ async fn dashboard_stream_items_action(call: Call) -> Outcome {
         let mut link_parts: Vec<String> = Vec::new();
         let show_ctxs = if uniq_ctxs.len() > 4 { &uniq_ctxs[..4] } else { &uniq_ctxs[..] };
         for &(cname, url) in show_ctxs {
-            if let Some(u) = url {
+            if let Some(u) = url.filter(|_| cat != "Conversation") {
                 link_parts.push(format!(
-                    "<a aria-label=\"{a11y_label} for {}\" href=\"{}\">{}</a>",
-                    html_escape_attr(cname),
+                    "<a href=\"{}\" aria-label=\"{a11y_label} for {}\">{}</a>",
                     html_escape_attr(u),
+                    html_escape_attr(cname),
                     html_escape_attr(cname),
                 ));
             } else {
