@@ -749,9 +749,12 @@ async fn quizzes_take_get_inner(
     let Some(quiz) = qdb::find_course_quiz(pool, course_id, quiz_id).await? else {
         return Err(Fallback("quizzes#take quiz not found"));
     };
-    if quiz.workflow_state != "available" {
-        return Err(Fallback("quizzes#take quiz not available"));
+    // `authorized_action(@quiz, :read)` decides first for an unpublished quiz
+    // (a deleted one redirects before that)
+    if quiz.workflow_state == "deleted" {
+        return Err(Fallback("quizzes#take deleted quiz"));
     }
+    let unpublished = quiz.workflow_state != "available";
     if quiz.require_lockdown_browser
         || quiz.ip_filter.as_deref().is_some_and(|s| !s.trim().is_empty())
     {
@@ -760,7 +763,7 @@ async fn quizzes_take_get_inner(
     let sess = req.ctx.app.cookie_key.as_ref().map(|k| {
         SessionHash::from_headers(k, &headers, req.ctx.clock.now().timestamp())
     });
-    if let Some(code) = quiz.access_code.as_deref().filter(|s| !s.is_empty()) {
+    if let Some(code) = quiz.access_code.as_deref().filter(|s| !s.is_empty() && !unpublished) {
         if !preview_param
             && sess.as_ref().and_then(|s| session_access_code(s, quiz.id)).as_deref() != Some(code)
         {
@@ -799,7 +802,23 @@ async fn quizzes_take_get_inner(
 
     let has_gp = qdb::course_has_grading_periods(pool, course_id).await?;
     let rights = eval_quiz_rights(pool, &course_row, &quiz, &cp, Some(me), visible, has_gp, req.ctx.clock.now_naive()).await?;
-    if !rights.read || !rights.submit {
+    if !rights.read {
+        let public = course_is_public.then(|| course_env.name.clone().unwrap_or_default());
+        return crate::routes::groups_collab::pages::render_unauthorized_page(
+            &req,
+            &shell,
+            &headers,
+            Box::new(move |p| ctx.page(p)),
+            public.as_deref(),
+            Some("quizzes"),
+            false,
+        )
+        .await;
+    }
+    if unpublished {
+        return Err(Fallback("quizzes#take quiz not available"));
+    }
+    if !rights.submit {
         return Err(Fallback("quizzes#take unauthorized HTML"));
     }
 

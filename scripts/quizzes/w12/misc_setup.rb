@@ -24,6 +24,7 @@ def twin(account, l)
   qs.complete!({})
   sub = qs.reload.submission
   ContentParticipation.where(content: sub, user: s2).update_all(workflow_state: "read") if sub
-  { course: c.id, teacher: t.pseudonyms.first.id, s1: s1.pseudonyms.first.id, s2: s2.pseudonyms.first.id, s2_user: s2.id, hidden: hidden.id, qs: qs.id }
+  draft = c.quizzes.create!(title: "Q9 #{l}", quiz_type: "assignment")
+  { draft: draft.id, course: c.id, teacher: t.pseudonyms.first.id, s1: s1.pseudonyms.first.id, s2: s2.pseudonyms.first.id, s2_user: s2.id, hidden: hidden.id, qs: qs.id }
 end
 puts "SEED" + JSON.generate({ rails: twin(account, "R"), rust: twin(account, "S") })

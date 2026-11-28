@@ -24,6 +24,7 @@ def twin(account, l)
   qs.submission_data = { "question_#{q.quiz_questions.first.id}" => "2" }
   qs.save!
   Quizzes::SubmissionGrader.new(qs).grade_submission
-  { course: c.id, quiz: q.id, qs: qs.id, qq: q.quiz_questions.first.id, teacher: t.pseudonyms.first.id, version: qs.reload.version_number }
+  { course: c.id, quiz: q.id, qs: qs.id, qq: q.quiz_questions.first.id, teacher: t.pseudonyms.first.id, version: qs.reload.version_number,
+    student: s.pseudonyms.first.id, user: s.id, submission: qs.submission_id }
 end
 puts "SEED" + JSON.generate({ rails: twin(account, "R"), rust: twin(account, "S") })

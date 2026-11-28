@@ -1405,11 +1405,28 @@ async fn quizzes_history_page_inner(
             (current_sub.clone(), current_ver_num, "current".to_string())
         };
 
-    // Check if `mark_read` would have side effects (`@submission.user_id == @current_user.id`)
+    // `@submission&.submission&.mark_read(@current_user)` for the student's own
+    // attempt: `change_read_state("read")` (stream items, then the grade's
+    // content participation); repeating it is a no-op
     if active_sub.user_id == Some(me) {
         if let Some(sid) = active_sub.submission_id {
             if qdb::submission_needs_mark_read(pool, sid, me).await? {
-                return Err(Fallback("quizzes#history mark_read unread submission"));
+                let aid = quiz.assignment_id.ok_or(Fallback("quizzes#history mark_read without assignment"))?;
+                let post_manually = canvas_db::speedgrader_rows::assignment_post_manually(pool, course_id, aid).await?;
+                let content_posted = !post_manually || qdb::submission_posted_at(pool, sid).await?.is_some();
+                canvas_db::submissions_rows::update_stream_item_instances_read_state(pool, sid, me, "read").await?;
+                canvas_db::submissions_rows::participate_submission(
+                    pool,
+                    sid,
+                    course_id,
+                    me,
+                    course_env.root_account_id,
+                    "grade",
+                    "read",
+                    content_posted,
+                    req.ctx.clock.now_naive(),
+                )
+                .await?;
             }
         }
     }

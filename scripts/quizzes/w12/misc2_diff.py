@@ -52,6 +52,17 @@ def edit_facts(body):
     return [n(x) for x in out]
 
 
+def psql(q):
+    return subprocess.run(["docker", "exec", "canvas-lms-postgres-1", "psql", "-U", "postgres", "-d", f"canvas_test_{SLOT}", "-Atc", q],
+                          capture_output=True, text=True).stdout.strip()
+
+
+def read_state(s):
+    return psql(f"select string_agg(content_item || ':' || workflow_state, ',' order by content_item) from content_participations "
+                f"where content_type='Submission' and content_id={s['submission']} and user_id={s['user']}") + " | " + psql(
+        f"select string_agg(content_type || ':' || unread_count, ',') from content_participation_counts where context_id={s['course']} and user_id={s['user']}")
+
+
 def cases(s):
     c, q = s["course"], s["quiz"]
     return [
@@ -59,6 +70,7 @@ def cases(s):
         ("edit title only", "GET", f"/courses/{c}/quizzes/{q}/edit?title=Unnamed+Quiz", None),
         ("update headless", "PUT", f"/courses/{c}/quizzes/{q}/submissions/{s['qs']}",
          {"headless": "1", "hide_student_name": "0", "submission_version_number": str(s["version"]), f"question_score_{s['qq']}": "1"}),
+        ("history as the student (mark_read)", "GET", f"/courses/{c}/quizzes/{q}/history?quiz_submission_id={s['qs']}", None),
         ("update headless no hide", "PUT", f"/courses/{c}/quizzes/{q}/submissions/{s['qs']}",
          {"headless": "1", "submission_version_number": str(s["version"]), f"question_score_{s['qq']}": "0"}),
     ]
@@ -67,9 +79,13 @@ def cases(s):
 ok = 0
 rc, sc = cases(seed["rails"]), cases(seed["rust"])
 for (name, m, rp, rf), (_, _, sp, sf) in zip(rc, sc):
-    a, b = send(RAILS, m, rp, seed["rails"]["teacher"], rf), send(RUST, m, sp, seed["rust"]["teacher"], sf)
-    ra = (a[0], n(a[1]), edit_facts(a[2]) if m == "GET" else [])
-    rb = (b[0], n(b[1]), edit_facts(b[2]) if m == "GET" else [])
+    who = "student" if "student" in name else "teacher"
+    a, b = send(RAILS, m, rp, seed["rails"][who], rf), send(RUST, m, sp, seed["rust"][who], sf)
+    if who == "student":
+        ra, rb = (a[0], read_state(seed["rails"])), (b[0], read_state(seed["rust"]))
+    else:
+        ra = (a[0], n(a[1]), edit_facts(a[2]) if m == "GET" else [])
+        rb = (b[0], n(b[1]), edit_facts(b[2]) if m == "GET" else [])
     if ra == rb:
         ok += 1
         print("OK  ", name, ra)

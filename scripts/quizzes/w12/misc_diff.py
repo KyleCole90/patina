@@ -75,6 +75,8 @@ def cases(s):
                                                                  re.search(r'"REGRADE_OPTIONS":(\{[^}]*\})', r[3]).group(1) if '"REGRADE_OPTIONS"' in r[3] else None))(
             send(b, "GET", f"/courses/{c}/quizzes/{s['hidden']}/edit", s["teacher"], "text/html"))),
         ("show hidden, with submission, then index", lambda b: show_then_index(b, s)),
+        ("take unpublished as student", lambda b: (lambda r: (r[0], re.findall(r'<div id="unauthorized_message".*?</div>', re.sub(r"\s+", " ", r[3]))))(
+            send(b, "GET", f"/courses/{c}/quizzes/{s['draft']}/take", s["s1"], "text/html"))),
         ("edit as student", lambda b: (lambda r: (r[0], re.findall(r'<div id="unauthorized_message".*?</div>', re.sub(r"\s+", " ", r[3])),
                                                   re.findall(r"<title>[^<]*</title>", r[3]), 'class="active"' in r[3] and "quizzes" in r[3]))(
             send(b, "GET", f"/courses/{c}/quizzes/{s['hidden']}/edit", s["s1"], "text/html"))),

@@ -4796,3 +4796,12 @@ pub async fn quiz_submission_versions_with_times(
     .fetch_all(pool)
     .await
 }
+
+/// `submission.posted_at`.
+pub async fn submission_posted_at(pool: &PgPool, submission_id: i64) -> Result<Option<NaiveDateTime>, sqlx::Error> {
+    Ok(sqlx::query_scalar::<_, Option<NaiveDateTime>>("SELECT posted_at FROM public.submissions WHERE id = $1")
+        .bind(submission_id)
+        .fetch_optional(pool)
+        .await?
+        .flatten())
+}
