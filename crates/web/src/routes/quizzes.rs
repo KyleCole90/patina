@@ -18,6 +18,7 @@ mod questions_crud;
 mod score_updates;
 pub mod quizzes_api;
 mod show_page;
+mod statistics;
 mod stats_reports_api;
 mod submissions_api;
 mod submit;

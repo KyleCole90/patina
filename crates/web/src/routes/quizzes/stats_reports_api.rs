@@ -667,7 +667,7 @@ async fn statistics_index_action(
     raw_quiz_id: String,
     lang: Option<String>,
 ) -> Outcome {
-    let (_course, quiz, _include_sis) =
+    let (course, quiz, include_sis) =
         match authorize_quiz_statistics(&call, &raw_course_id, &raw_quiz_id, lang.as_deref())
             .await?
         {
@@ -685,8 +685,67 @@ async fn statistics_index_action(
     if q_count > max_q || s_count > max_s {
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
-    // Aggregate item/point-biserial statistics computation falls back to Rails.
-    Err(Fallback("quiz_statistics aggregate calculation"))
+    // `@service.generate_aggregate_statistics(all_versions, includes_sis_ids:, section_ids:)`
+    let all_versions = parse_bool_str(call.params.get("all_versions"));
+    let section_ids = match call.params.has("section_ids") {
+        false => None,
+        true => {
+            let raw = match call.params.get("section_ids") {
+                Some(one) => vec![one],
+                None => call.params.list("section_ids"),
+            };
+            let ids: Option<Vec<i64>> = raw.iter().map(|v| v.trim().parse().ok()).collect();
+            let ids = ids.ok_or(Fallback("quiz_statistics section_ids format"))?;
+            (!ids.is_empty()).then_some(ids)
+        }
+    };
+    let now = call.ctx.clock.now_naive();
+    let student = current_statistics_for(pool, &quiz, "student_analysis", all_versions, include_sis, now).await?;
+    let item = current_statistics_for(pool, &quiz, "item_analysis", true, false, now).await?;
+    let stats = super::statistics::Stats {
+        quiz: &quiz,
+        course_id: course.id,
+        all_versions: student.includes_all_versions.unwrap_or(false),
+        anonymous: student.anonymous.unwrap_or(false),
+        section_ids,
+    };
+    let (questions, submission_stats, multiple_attempts) = super::statistics::generate(pool, &stats).await?;
+    // `show_speed_grader?`
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let speed_grader_url = match quiz.assignment_id {
+        Some(aid) if quiz.is_published() => {
+            let mut perm = load_course_perm(&call, course.id, &[]).await?;
+            let cp = eval_course_perms(&mut perm, &course, me).await?;
+            if cp.manage_grades || cp.view_all_grades {
+                json!(format!("{}/courses/{}/gradebook/speed_grader?assignment_id={aid}", call.origin, course.id))
+            } else {
+                Value::Null
+            }
+        }
+        _ => Value::Null,
+    };
+    let base = format!("{}/courses/{}/quizzes/{}", call.origin, course.id, quiz.id);
+    let mut m = Map::new();
+    m.insert("id".into(), json!(student.id.to_string()));
+    m.insert("url".into(), json!(format!("{}/api/v1/courses/{}/quizzes/{}/statistics", call.origin, course.id, quiz.id)));
+    m.insert("html_url".into(), json!(format!("{base}/statistics")));
+    m.insert("multiple_attempts_exist".into(), multiple_attempts);
+    m.insert("generated_at".into(), fmt_time(Some(student.created_at.min(item.created_at))));
+    m.insert("includes_all_versions".into(), json!(student.includes_all_versions.unwrap_or(false)));
+    m.insert("includes_sis_ids".into(), json!(student.includes_sis_ids.unwrap_or(false)));
+    m.insert("points_possible".into(), quiz.points_possible.map_or(Value::Null, |p| json!(p)));
+    m.insert("anonymous_survey".into(), json!(quiz.is_survey() && quiz.anonymous_submissions));
+    m.insert("speed_grader_url".into(), speed_grader_url);
+    m.insert("quiz_submissions_zip_url".into(), json!(format!("{base}/submissions?zip=1")));
+    m.insert("question_statistics".into(), questions);
+    m.insert("submission_statistics".into(), submission_stats);
+    m.insert(
+        "links".into(),
+        json!({ "quiz": format!("{}/api/v1/courses/{}/quizzes/{}", call.origin, course.id, quiz.id) }),
+    );
+    let mut out = json!({ "quiz_statistics": [Value::Object(m)] });
+    super::statistics::oj_floats(&mut out);
+    Ok(call.json(out))
 }
 
 // ============================================================================

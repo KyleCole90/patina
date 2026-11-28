@@ -4645,3 +4645,50 @@ pub async fn modules_unpublished_or_pending(
     .fetch_one(pool)
     .await
 }
+
+/// Quiz submissions for `Quizzes::QuizStatistics` reports: `quiz.quiz_submissions.for_students(quiz)`
+/// (not previews, by `course.all_real_student_ids`), or `.logged_out` when `logged_out`, narrowed
+/// to `Enrollment.active.where(course_section_id: section_ids)` users when sections are given
+/// (`section_course` adds the item analysis `course_id` condition). No `ORDER BY`, like Rails.
+pub async fn statistics_quiz_submissions(
+    pool: &PgPool,
+    quiz_id: i64,
+    course_id: i64,
+    section_ids: Option<&[i64]>,
+    section_course: bool,
+    logged_out: bool,
+) -> Result<Vec<QuizSubmissionRow>, sqlx::Error> {
+    let who = if logged_out {
+        "temporary_user_code IS NOT NULL AND NOT was_preview".to_string()
+    } else {
+        "(was_preview IS NULL OR NOT was_preview) AND user_id = ANY(ARRAY(\
+         SELECT user_id FROM public.enrollments WHERE course_id = $2 \
+         AND type = 'StudentEnrollment' AND workflow_state <> 'deleted'))"
+            .to_string()
+    };
+    let sections = match section_ids {
+        Some(_) if section_course => " AND user_id = ANY(ARRAY(SELECT DISTINCT user_id FROM public.enrollments \
+             WHERE workflow_state <> 'deleted' AND course_section_id = ANY($3) AND course_id = $2))",
+        Some(_) => " AND user_id = ANY(ARRAY(SELECT user_id FROM public.enrollments \
+             WHERE workflow_state <> 'deleted' AND course_section_id = ANY($3)))",
+        None => "",
+    };
+    let sql = format!(
+        "SELECT {QS_COLS} FROM public.quiz_submissions WHERE quiz_id = $1 AND {who}{sections} \
+         AND $2::bigint IS NOT NULL AND $3::bigint[] IS NOT NULL"
+    );
+    sqlx::query_as(&sql)
+        .bind(quiz_id)
+        .bind(course_id)
+        .bind(section_ids.unwrap_or(&[]))
+        .fetch_all(pool)
+        .await
+}
+
+/// `User#name` for these ids.
+pub async fn user_names(pool: &PgPool, ids: &[i64]) -> Result<Vec<(i64, Option<String>)>, sqlx::Error> {
+    sqlx::query_as("SELECT id, name FROM public.users WHERE id = ANY($1)")
+        .bind(ids)
+        .fetch_all(pool)
+        .await
+}
