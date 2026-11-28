@@ -2665,6 +2665,15 @@ pub async fn courses_have_temporary_enrollments(pool: &PgPool, course_ids: &[i64
 /// `StreamItem.generate_all(conversation, user_ids)`: upserts the item and
 /// replaces the users' instances (`workflow_state` nil for conversations),
 /// then `touch_all_skip_locked`s the users.
+/// A conversation's stream item `data`, if it has one.
+pub async fn conversation_stream_item_data(pool: &PgPool, conversation_id: i64) -> Result<Option<String>, Error> {
+    sqlx::query_scalar("SELECT data FROM public.stream_items WHERE asset_type = 'Conversation' AND asset_id = $1")
+        .bind(conversation_id)
+        .fetch_optional(pool)
+        .await
+        .map(Option::flatten)
+}
+
 pub async fn upsert_conversation_stream_item(
     pool: &PgPool,
     conversation_id: i64,

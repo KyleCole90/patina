@@ -66,6 +66,41 @@ pub(super) async fn generate(
     Ok(())
 }
 
+/// [`check_supported`] for [`regenerate`] of `conversation_id` in a request by `user_id`.
+pub(crate) async fn check_regenerate_supported(
+    pool: &PgPool,
+    conversation_id: i64,
+    user_id: i64,
+    root_account_id: i64,
+) -> Result<(), Fallback> {
+    let conv = store::conversation_by_id(pool, conversation_id)
+        .await?
+        .ok_or(Fallback("conversation stream item without conversation"))?;
+    let tags = super::serialize::parse_context_tags(conv.tags.as_deref());
+    let utc = store::request_zone_is_utc(pool, user_id, root_account_id).await?;
+    check_supported(pool, &tags, utc).await
+}
+
+/// `StreamItem.generate_or_update(conversation)` (`remove_or_delete_messages`):
+/// rewrites the item's data, or adds an item, without touching its instances.
+pub(crate) async fn regenerate(pool: &PgPool, conversation_id: i64, now: NaiveDateTime) -> Result<(), Fallback> {
+    let conv = store::conversation_by_id(pool, conversation_id)
+        .await?
+        .ok_or(Fallback("conversation stream item without conversation"))?;
+    let context = match (conv.context_type.as_deref(), conv.context_id) {
+        (Some(t @ ("Course" | "Group" | "Account" | "User")), Some(id)) => Some((t, id)),
+        (None, _) | (_, None) => None,
+        _ => return Err(Fallback("conversation stream item context type")),
+    };
+    let data = data_yaml(pool, &conv, context, now).await?;
+    // `save` writes nothing when the data is unchanged
+    if store::conversation_stream_item_data(pool, conv.id).await?.as_deref() == Some(data.as_str()) {
+        return Ok(());
+    }
+    store::upsert_conversation_stream_item(pool, conv.id, context, &data, &[], now).await?;
+    Ok(())
+}
+
 fn time_with_zone(t: NaiveDateTime, first: bool) -> R {
     let yt = canvas_jobs::ruby::naive_utc_to_yaml_time(t);
     let zone = R::Object {

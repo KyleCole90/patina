@@ -981,27 +981,16 @@ pub async fn update(call: Call, raw_id: String, lang: Option<String>) -> Outcome
 // 5. DELETE /api/v1/conversations/:id (`conversations#destroy`)
 // ---------------------------------------------------------------------------
 
-pub async fn destroy(call: Call, raw_id: String, lang: Option<String>) -> Outcome {
-    let login = match require_inbox_user(&call, lang.as_deref(), true).await? {
-        Ok(l) => l,
-        Err(res) => return Ok(res),
-    };
-    let Some(conv_id) = parse_local_id(&raw_id)? else {
-        return Ok(call.error(ApiError::NotFound));
-    };
-    let me = login.user.id;
-    let pool = call.ctx.app.db.default_pool();
+pub(crate) use super::stream_items::{check_regenerate_supported, regenerate as regenerate_stream_item};
 
-    let Some(mut cp) = inbox_store::find_participant(pool, me, conv_id, false).await? else {
-        return Ok(call.error(ApiError::NotFound));
-    };
-    let Some(conv) = inbox_store::find_conversation(pool, conv_id).await? else {
-        return Ok(call.error(ApiError::NotFound));
-    };
-
+/// `ConversationParticipant#remove_messages(:all)`.
+pub(crate) async fn remove_all_messages(
+    pool: &canvas_db::PgPool,
+    mut cp: inbox_store::ConversationParticipantRow,
+    now: chrono::NaiveDateTime,
+) -> Result<inbox_store::ConversationParticipantRow, Fallback> {
     let old_ws = cp.workflow_state.clone();
-    let now = call.ctx.clock.now_naive();
-    inbox_store::soft_delete_message_participants(pool, conv_id, me, None, now).await?;
+    inbox_store::soft_delete_message_participants(pool, cp.conversation_id, cp.user_id, None, now).await?;
 
     cp.tags = Some(String::new());
     if cp.workflow_state == "unread" {
@@ -1016,8 +1005,31 @@ pub async fn destroy(call: Call, raw_id: String, lang: Option<String>) -> Outcom
 
     let cp = inbox_store::save_participant(pool, &cp, now).await?;
     if old_ws == "unread" {
-        inbox_store::bump_unread_count(pool, me, -1, now).await?;
+        inbox_store::bump_unread_count(pool, cp.user_id, -1, now).await?;
     }
+    Ok(cp)
+}
+
+pub async fn destroy(call: Call, raw_id: String, lang: Option<String>) -> Outcome {
+    let login = match require_inbox_user(&call, lang.as_deref(), true).await? {
+        Ok(l) => l,
+        Err(res) => return Ok(res),
+    };
+    let Some(conv_id) = parse_local_id(&raw_id)? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let me = login.user.id;
+    let pool = call.ctx.app.db.default_pool();
+
+    let Some(cp) = inbox_store::find_participant(pool, me, conv_id, false).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let Some(conv) = inbox_store::find_conversation(pool, conv_id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    let now = call.ctx.clock.now_naive();
+    let cp = remove_all_messages(pool, cp, now).await?;
 
     let spec = ScopeSpec {
         scope: ConversationScope::Inbox,
