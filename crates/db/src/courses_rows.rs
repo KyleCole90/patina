@@ -2353,6 +2353,13 @@ pub async fn course_home_facts(
                   AND a.workflow_state = 'published'
                   AND a.due_at >= $4 AND a.due_at <= $5
             ) OR EXISTS(
+                -- `upcoming_events` reads overridden due dates too
+                SELECT 1 FROM public.assignment_overrides ao
+                INNER JOIN public.assignments a ON a.id = ao.assignment_id
+                WHERE a.context_type = 'Course' AND a.context_id = $1
+                  AND a.workflow_state = 'published' AND ao.workflow_state = 'active'
+                  AND ao.due_at_overridden AND ao.due_at >= $4 AND ao.due_at <= $5
+            ) OR EXISTS(
                 SELECT 1 FROM public.calendar_events ce
                 WHERE ce.context_type = 'Course' AND ce.context_id = $1
                   AND ce.workflow_state = 'active'

@@ -875,9 +875,10 @@ async fn course_show_page(
         if rqd {
             return Err(Fallback("courses#show modules restrict_quantitative_data"));
         }
-        if !can_read_as_admin && mdb::course_has_selective_release_overrides(pool, cid).await? {
-            return Err(Fallback("courses#show modules selective release"));
-        }
+        // Selective release only changes `module_items_visible_to(user).count`,
+        // which this page reads against the pagination threshold below
+        let selective_release =
+            !can_read_as_admin && mdb::course_has_selective_release_overrides(pool, cid).await?;
         let modules = mdb::course_modules(pool, cid, can_read_as_admin).await?;
         let mod_ids: Vec<i64> = modules.iter().map(|m| m.id).collect();
         // Match context_modules#index V2 student test-mode 500ms collapse debounce guard
@@ -1002,6 +1003,9 @@ async fn course_show_page(
             .and_then(|s| s.trim().parse().ok())
             .unwrap_or(10);
         let tags_count = visible_tags.len() as i64;
+        if selective_release && tags_count > module_perf_threshold {
+            return Err(Fallback("courses#show modules selective release paginated"));
+        }
         let modules_are_paginated = tags_count > module_perf_threshold;
         let page_size = if modules_are_paginated {
             module_perf_page_size
