@@ -1122,6 +1122,17 @@ pub async fn wiki_page_estimated_duration(
     .await
 }
 
+/// `result.assignment = assignment.duplicate(...)` on a duplicated page.
+pub async fn set_wiki_page_assignment(conn: &mut PgConnection, page_id: i64, assignment_id: i64) -> Result<(), sqlx::Error> {
+    // `Submittable#default_submission_values`: `old_assignment_id` follows the assignment
+    sqlx::query("UPDATE public.wiki_pages SET assignment_id = $2, old_assignment_id = $2 WHERE id = $1")
+        .bind(page_id)
+        .bind(assignment_id)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 /// A page's `estimated_durations` row id, in the page save's transaction.
 pub async fn wiki_page_estimated_duration_id(conn: &mut PgConnection, wiki_page_id: i64) -> Result<Option<i64>, sqlx::Error> {
     sqlx::query_scalar("SELECT id FROM public.estimated_durations WHERE wiki_page_id = $1")

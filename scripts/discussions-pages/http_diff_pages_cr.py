@@ -2,7 +2,7 @@
 """Gate 1 for `wiki_page assignment_json`: pages API in a conditional-release
 course, Rails vs Rust, comparing status, headers and JSON body.
 Usage: http_diff_pages_cr.py RAILS_URL RUST_URL SETUP_JSON|-"""
-import json, sys, urllib.request, urllib.error
+import json, re, sys, urllib.request, urllib.error
 
 rails, rust = sys.argv[1], sys.argv[2]
 s = json.load(sys.stdin if sys.argv[3] == "-" else open(sys.argv[3]))
@@ -77,5 +77,30 @@ for side_a, side_b in (("A", "B"),):
     else:
         diffs += 1
         print(f"DIFF update_with_assignment:\n  rails={str(ua)[:600]}\n  rust ={str(ub)[:600]}")
+da = send(rails, "POST", f"/api/v1/courses/{c}/pages/{s['dup_a']}/duplicate", {})
+db_ = send(rust, "POST", f"/api/v1/courses/{c}/pages/{s['dup_b']}/duplicate", {})
+def dup_norm(v, side):
+    # parsed and compared as values (key order aside, like the reads above); each
+    # side's own ids and copy name are noise
+    t = json.dumps(strip(v, side)).replace(f"Dup {side}", "Dup X").replace(f"dup-{side.lower()}", "dup-x")
+    t = re.sub(r'"(id|assignment_id|discussion_topic_id|assignment_group_id)": \d+', r'"\1": 0', t)
+    d = json.loads(t)
+    if isinstance(d, dict) and isinstance(d.get("assignment"), dict):
+        d["assignment"] = {k: x for k, x in d["assignment"].items() if k not in ("secure_params", "lti_context_id", "html_url", "speed_grader_url", "submissions_download_url", "original_assignment_id")}
+    return d
+
+
+if (da[0], dup_norm(da[1], "A")) == (db_[0], dup_norm(db_[1], "B")):
+    same += 1
+else:
+    diffs += 1
+    na, nb = dup_norm(da[1], "A"), dup_norm(db_[1], "B")
+    print("DIFF duplicate_with_assignment", da[0], db_[0])
+    for k in sorted(set(na) | set(nb)):
+        if na.get(k) != nb.get(k):
+            if isinstance(na.get(k), dict) and isinstance(nb.get(k), dict):
+                print("   ", k, [(x, na[k].get(x), nb[k].get(x)) for x in sorted(set(na[k]) | set(nb[k])) if na[k].get(x) != nb[k].get(x)])
+            else:
+                print("   ", k, repr(na.get(k))[:200], "|", repr(nb.get(k))[:200])
 print(f"\nHTTP parity: {same} of {same + diffs} identical")
 sys.exit(1 if diffs else 0)

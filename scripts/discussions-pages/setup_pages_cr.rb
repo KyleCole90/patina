@@ -69,7 +69,15 @@ ta.assignment_overrides.create!(set: sec2, due_at: now + 6.days, due_at_overridd
 two.assignment = ta
 two.save!
 
+# a pair to duplicate, one per side
+dup = %w[A B].map do |x|
+  pg = course.wiki_pages.create!(title: "Dup #{x}", body: "<p>dup</p>")
+  pg.assignment = course.assignments.create!(title: "Dup #{x}", submission_types: "wiki_page", due_at: now + 4.days)
+  pg.save!
+  pg.url
+end
 puts JSON.generate(
+  dup_a: dup[0], dup_b: dup[1],
   now: now.iso8601, course_id: course.id,
   teacher: t_tok, student: s_tok, other: o_tok, observer: ob_tok, outsider: x_tok,
   plain: plain.url, all: all.url, ovr: ovr.url, one: one.url, two: two.url, all_id: all.id

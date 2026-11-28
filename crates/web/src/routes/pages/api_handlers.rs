@@ -1404,15 +1404,19 @@ pub(crate) async fn duplicate(
             json!({ "error": "cannot duplicate deleted page" }),
         )));
     }
-    if page.assignment_id.is_some() {
-        return Err(Fallback("duplicate wiki page with assignment"));
-    }
-
     let orig_title = page.title.as_deref().unwrap_or("");
     let copy_title = compute_copy_title(pool, wiki.id, orig_title).await?;
     let base_url = url_for_title(&copy_title).ok_or(Fallback("non-trivial Stringex to_url"))?;
 
     let now = call.ctx.clock.now_naive();
+    // `result.assignment = assignment.duplicate(duplicate_wiki_page: false, copy_title:)`,
+    // before the page is written so a fallback there leaves nothing behind
+    let new_assignment = match page.assignment_id {
+        Some(aid) => Some(
+            crate::routes::assignments::duplicate_assignment(&call, ctx.id(), ctx.root_account_id(), aid, &copy_title, now).await?,
+        ),
+        None => None,
+    };
     let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
     let existing_urls =
         db::existing_urls_with_prefix(&mut tx, ctx.context_type(), ctx.id(), &base_url, None)
@@ -1462,6 +1466,11 @@ pub(crate) async fn duplicate(
     )
     .await?;
     dup.current_lookup_id = Some(lid);
+    if let Some(aid) = new_assignment {
+        db::set_wiki_page_assignment(&mut tx, dup.id, aid).await?;
+        dup.assignment_id = Some(aid);
+        dup.old_assignment_id = Some(aid);
+    }
 
     // Duplicate block_editor if present
     if let Some(be) = db::find_block_editors(pool, &[page.id]).await?.pop() {
