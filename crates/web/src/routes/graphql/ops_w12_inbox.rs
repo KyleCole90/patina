@@ -274,7 +274,7 @@ fn truthy(v: Option<&Value>) -> bool {
 }
 
 /// Runs a ported REST handler with `params` as its request parameters.
-async fn rest_json<F, Fut>(req: &GqlRequest, params: Map<String, Value>, handler: F) -> Result<Value, Fallback>
+pub(super) async fn rest_json<F, Fut>(req: &GqlRequest, params: Map<String, Value>, handler: F) -> Result<Value, Fallback>
 where
     F: FnOnce(Call) -> Fut,
     Fut: std::future::Future<Output = Outcome>,

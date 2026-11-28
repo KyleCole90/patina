@@ -1282,11 +1282,50 @@ async fn create_action(call: Call, raw_course: String, lang: Option<String>) -> 
     Ok(call.enc.render(StatusCode::CREATED, body))
 }
 
+/// Who runs `update_api_assignment`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum UpdateCaller {
+    /// `PUT /api/v1/courses/:course_id/assignments/:id`
+    #[default]
+    Rest,
+    /// `Mutations::UpdateAssignment` from `UpdateDiscussionTopic`: the topic
+    /// saves itself and versions the assignment around this update.
+    Topic {
+        topic_id: i64,
+        /// `assignment.version_number` when the overrides save: the caller
+        /// versions the assignment around this update
+        override_assignment_version: i32,
+    },
+}
+
+/// `update_api_assignment` for a graded topic's assignment, with the params
+/// already shaped like the API's (`assignment[...]`).
+pub(crate) async fn update_for_topic(
+    call: Call,
+    course_id: i64,
+    asg_id: i64,
+    topic_id: i64,
+    override_assignment_version: i32,
+) -> Outcome {
+    let caller = UpdateCaller::Topic { topic_id, override_assignment_version };
+    update_action_as(call, course_id.to_string(), asg_id.to_string(), None, caller).await
+}
+
 async fn update_action(
     call: Call,
     raw_course: String,
     raw_asg: String,
     lang: Option<String>,
+) -> Outcome {
+    update_action_as(call, raw_course, raw_asg, lang, UpdateCaller::Rest).await
+}
+
+async fn update_action_as(
+    call: Call,
+    raw_course: String,
+    raw_asg: String,
+    lang: Option<String>,
+    caller: UpdateCaller,
 ) -> Outcome {
     let asg_id = parse_id(strip_json(&raw_asg), "assignment_id")?;
     english(&call, lang.as_deref()).await?;
@@ -1390,7 +1429,11 @@ async fn update_action(
         return Err(Fallback("assignment update master course child"));
     }
     // a linked quiz, topic or page saves itself from the assignment (`update_submittable`)
-    if store::assignment_has_submittables_or_tool_tag(pool, asg_id).await? {
+    let other_submittables = match caller {
+        UpdateCaller::Rest => store::assignment_has_submittables_or_tool_tag(pool, asg_id).await?,
+        UpdateCaller::Topic { topic_id, .. } => store::assignment_has_submittables_besides_topic(pool, asg_id, topic_id).await?,
+    };
+    if other_submittables {
         return Err(Fallback("assignment update linked submittable or module tag"));
     }
     if store::course_has_grading_periods(pool, course.id, cmeta.enrollment_term_id).await? {
@@ -1666,6 +1709,18 @@ async fn update_action(
     if needs_slm && store::course_has_graded_submissions(pool, course.id).await? {
         return Err(Fallback("assignment update graded submissions score recomputation"));
     }
+    // From a topic, `SubmissionLifecycleManager.recompute` runs the way Rails runs
+    // `delay_if_production` work: inline in test mode, as a job otherwise.
+    let inline_slm = matches!(caller, UpdateCaller::Topic { .. }) && call.ctx.app.test_mode && needs_slm;
+    let deprioritize_nonactive = if inline_slm {
+        if canvas_db::modules_rows::module_slm_blockers(pool, course.id, &[asg_id]).await? {
+            return Err(Fallback("assignment update test_mode sync SLM edge case"));
+        }
+        perm.ask(|p| p.feature_enabled(p.site_admin(), "deprioritize_section_overrides_for_nonactive_enrollments"))
+            .await?
+    } else {
+        false
+    };
 
     let new_peer_reviews = ap
         .get("peer_reviews")
@@ -1816,6 +1871,9 @@ async fn update_action(
         None
     };
 
+    if pr_plan.is_some() && matches!(caller, UpdateCaller::Topic { .. }) {
+        return Err(Fallback("assignment update topic peer review sub assignment"));
+    }
     let new_omit = ap.get("omit_from_final_grade").map(param_to_bool).unwrap_or(existing.omit_from_final_grade);
     let new_hide = ap.get("hide_in_gradebook").map(param_to_bool).unwrap_or(existing.hide_in_gradebook);
     if new_hide && (!new_omit || new_points.is_some_and(|p| p > 0.0)) {
@@ -1979,11 +2037,15 @@ async fn update_action(
     }
 
     if let Some(ref plan) = ov_plan {
+        let override_version = match caller {
+            UpdateCaller::Topic { override_assignment_version, .. } => override_assignment_version,
+            UpdateCaller::Rest => existing.version_number.unwrap_or(0),
+        };
         super::overrides::apply_sync_assignment_overrides(
             pool,
             course.root_account_id,
             asg_id,
-            existing.version_number.unwrap_or(0),
+            override_version,
             existing.root_account_id,
             plan,
             now,
@@ -2035,7 +2097,17 @@ async fn update_action(
         }
     }
 
-    if needs_slm {
+    if inline_slm {
+        canvas_db::modules_rows::recompute_slm_for_module_assignments(
+            pool,
+            course.id,
+            course.root_account_id,
+            &[asg_id],
+            deprioritize_nonactive,
+            now,
+        )
+        .await?;
+    } else if needs_slm {
         let grade_affecting = new_points != existing.points_possible
             || new_grading_type != existing.grading_type.as_deref().unwrap_or("points")
             || new_group_id != existing.assignment_group_id

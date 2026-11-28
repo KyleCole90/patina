@@ -1,0 +1,104 @@
+mutation UpdateDiscussionTopic($discussionTopicId: ID!, $title: String, $message: String, $published: Boolean, $requireInitialPost: Boolean, $delayedPostAt: DateTime, $lockAt: DateTime, $allowRating: Boolean, $onlyGradersCanRate: Boolean, $onlyVisibleToOverrides: Boolean, $todoDate: DateTime, $podcastEnabled: Boolean, $podcastHasStudentPosts: Boolean, $locked: Boolean, $expanded: Boolean, $expandedLocked: Boolean, $sortOrder: DiscussionSortOrderType, $sortOrderLocked: Boolean, $discussionType: DiscussionTopicDiscussionType, $specificSections: String, $fileId: ID, $groupCategoryId: ID, $removeAttachment: Boolean, $assignment: AssignmentUpdate, $checkpoints: [DiscussionCheckpoints!], $setCheckpoints: Boolean, $ungradedDiscussionOverrides: [AssignmentOverrideCreateOrUpdate!], $anonymousState: DiscussionTopicAnonymousStateType, $notifyUsers: Boolean) {
+  updateDiscussionTopic(
+    input: {discussionTopicId: $discussionTopicId, title: $title, message: $message, published: $published, requireInitialPost: $requireInitialPost, delayedPostAt: $delayedPostAt, lockAt: $lockAt, discussionType: $discussionType, allowRating: $allowRating, onlyGradersCanRate: $onlyGradersCanRate, onlyVisibleToOverrides: $onlyVisibleToOverrides, todoDate: $todoDate, podcastEnabled: $podcastEnabled, podcastHasStudentPosts: $podcastHasStudentPosts, locked: $locked, expanded: $expanded, expandedLocked: $expandedLocked, sortOrder: $sortOrder, sortOrderLocked: $sortOrderLocked, specificSections: $specificSections, groupCategoryId: $groupCategoryId, fileId: $fileId, removeAttachment: $removeAttachment, assignment: $assignment, checkpoints: $checkpoints, setCheckpoints: $setCheckpoints, ungradedDiscussionOverrides: $ungradedDiscussionOverrides, anonymousState: $anonymousState, notifyUsers: $notifyUsers}
+  ) {
+    discussionTopic {
+      _id
+      contextType
+      title
+      message
+      published
+      requireInitialPost
+      anonymousState
+      delayedPostAt
+      lockAt
+      discussionType
+      isAnonymousAuthor
+      allowRating
+      onlyGradersCanRate
+      onlyVisibleToOverrides
+      todoDate
+      podcastEnabled
+      podcastHasStudentPosts
+      isAnnouncement
+      replyToEntryRequiredCount
+      expanded
+      expandedLocked
+      sortOrder
+      sortOrderLocked
+      attachment {
+        ...EditV2Attachment
+        __typename
+      }
+      assignment {
+        _id
+        name
+        pointsPossible
+        gradingType
+        importantDates
+        assignmentGroupId
+        canDuplicate
+        canUnpublish
+        courseId
+        description
+        dueAt
+        groupCategoryId
+        id
+        published
+        restrictQuantitativeData
+        sisId
+        state
+        suppressAssignment
+        peerReviews {
+          automaticReviews
+          count
+          dueAt
+          enabled
+          __typename
+        }
+        checkpoints {
+          dueAt
+          name
+          onlyVisibleToOverrides
+          pointsPossible
+          tag
+          __typename
+        }
+        __typename
+      }
+      __typename
+    }
+    errors {
+      ...Error
+      __typename
+    }
+    __typename
+  }
+}
+
+fragment EditV2Attachment on File {
+  id
+  _id
+  displayName
+  url
+  usageRights {
+    ...EditV2UsageRights
+    __typename
+  }
+  __typename
+}
+
+fragment EditV2UsageRights on UsageRights {
+  id
+  legalCopyright
+  license
+  useJustification
+  _id
+  __typename
+}
+
+fragment Error on ValidationError {
+  attribute
+  message
+  __typename
+}

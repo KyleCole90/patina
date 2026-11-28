@@ -2491,8 +2491,18 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
         Some(Value::String(s)) => !s.trim().is_empty(),
         Some(_) => true,
     };
-    if nonempty("assignment") || nonempty("checkpoints") || vars.contains_key("setCheckpoints") {
-        return fb("graphql: UpdateDiscussionTopic assignment");
+    if nonempty("checkpoints") || vars.contains_key("setCheckpoints") {
+        return fb("graphql: UpdateDiscussionTopic checkpoints");
+    }
+    // A graded topic's `assignment` input runs `UpdateAssignment` (ported for
+    // an existing assignment, after the early `save!` a `groupCategoryId` key makes).
+    let graded_input = match vars.get("assignment") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(m)) if !m.is_empty() => Some(m),
+        Some(_) => return fb("graphql: UpdateDiscussionTopic assignment"),
+    };
+    if graded_input.is_some() && !vars.contains_key("groupCategoryId") {
+        return fb("graphql: UpdateDiscussionTopic assignment without early save");
     }
     if nonempty("groupCategoryId") {
         return fb("graphql: UpdateDiscussionTopic groupCategoryId");
@@ -2529,7 +2539,7 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
         || topic.workflow_state != "active"
         || topic.root_topic_id.is_some()
         || topic.group_category_id.is_some()
-        || topic.assignment_id.is_some()
+        || topic.assignment_id.is_some() != graded_input.is_some()
         || topic.attachment_id.is_some()
         || topic.is_section_specific
         || topic.require_initial_post
@@ -2538,7 +2548,8 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
         return fb("graphql: UpdateDiscussionTopic topic state");
     }
     let guards = gw12::topic_update_guards(pool, topic.id).await.map_err(db_err)?;
-    if guards.old_assignment_id.is_some()
+    // Rails keeps `old_assignment_id` at the current assignment once graded
+    if (guards.old_assignment_id.is_some() && guards.old_assignment_id != topic.assignment_id)
         || guards.has_content_tags
         || guards.blueprint
         || guards.has_child_topics
@@ -2566,7 +2577,11 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
     let mut facts = load_groups(pool, &scope)
         .await
         .map_err(|_| Fallback("graphql: policy load error"))?;
-    coursework_facts::load(pool, &mut facts, &CourseworkScope::default())
+    coursework_facts::load(
+        pool,
+        &mut facts,
+        &CourseworkScope { assignments: topic.assignment_id.into_iter().collect(), ..CourseworkScope::default() },
+    )
         .await
         .map_err(|_| Fallback("graphql: coursework policy load error"))?;
     let env = flag_env(&req.call).await?;
@@ -2582,7 +2597,7 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
         lock_at: topic.lock_at,
         locked: topic.locked,
         could_be_locked: topic.could_be_locked,
-        assignment_id: None,
+        assignment_id: topic.assignment_id,
         root_topic_id: None,
         group_category_id: None,
         allow_rating: topic.allow_rating,
@@ -2736,6 +2751,24 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
         }
     }
 
+    // Graded: check and run `update_api_assignment` before the topic's writes.
+    let graded = match (graded_input, topic.assignment_id) {
+        (Some(input), Some(asg_id)) => {
+            let plan = super::ops_w12_writes::plan_graded_topic(req, input, asg_id, &title, message.as_deref()).await?;
+            // the topic takes the assignment's `lock_at` / `unlock_at`
+            if plan.lock_at != lock_at || plan.unlock_at != unlock_at {
+                return fb("graphql: UpdateDiscussionTopic assignment dates differ");
+            }
+            let acct = Target::account(&env, course.account_id)
+                .await
+                .map_err(|_| Fallback("graphql: flag eval error"))?;
+            let checkpoints = env.feature_enabled(&acct, "discussion_checkpoints").await.unwrap_or(false);
+            let api = super::ops_w12_writes::run_graded_update(req, &plan, topic.id).await?;
+            Some((plan, api, checkpoints))
+        }
+        _ => None,
+    };
+
     let content_changed = message != topic.message || Some(&title) != topic.title.as_ref();
     let edited_at = if content_changed { Some(now) } else { topic.edited_at };
 
@@ -2842,7 +2875,14 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
     dt.insert("sortOrder".into(), Value::String(fresh.sort_order.clone()));
     dt.insert("sortOrderLocked".into(), Value::Bool(fresh.sort_order_locked));
     dt.insert("attachment".into(), Value::Null);
-    dt.insert("assignment".into(), Value::Null);
+    let assignment_json = match &graded {
+        Some((plan, api, checkpoints)) => {
+            super::ops_w12_writes::finish_graded_topic(req, plan, &title, message.as_deref(), *checkpoints, now).await?;
+            super::ops_w12_writes::graded_topic_assignment_json(req, plan.assignment.id, api, *checkpoints).await?
+        }
+        None => Value::Null,
+    };
+    dt.insert("assignment".into(), assignment_json);
     dt.insert("__typename".into(), Value::String("Discussion".into()));
     let mut payload = Map::new();
     payload.insert("discussionTopic".into(), Value::Object(dt));

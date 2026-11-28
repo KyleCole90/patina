@@ -2578,13 +2578,41 @@ pub async fn update_submission_score(
     request_id: &str,
     now: NaiveDateTime,
 ) -> Result<(), GradeError> {
+    save_loaded_submission(pool, submission_id, Some(score), post_manually, discussion_checkpoints_enabled, request_id, now).await
+}
+
+/// `submission.save!` with nothing assigned (`AbstractAssignment#update_submissions`
+/// after a `points_possible` change): its callbacks still run.
+pub async fn resave_submission(
+    pool: &PgPool,
+    submission_id: i64,
+    post_manually: bool,
+    discussion_checkpoints_enabled: bool,
+    request_id: &str,
+    now: NaiveDateTime,
+) -> Result<(), GradeError> {
+    save_loaded_submission(pool, submission_id, None, post_manually, discussion_checkpoints_enabled, request_id, now).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn save_loaded_submission(
+    pool: &PgPool,
+    submission_id: i64,
+    score: Option<f64>,
+    post_manually: bool,
+    discussion_checkpoints_enabled: bool,
+    request_id: &str,
+    now: NaiveDateTime,
+) -> Result<(), GradeError> {
     let before = load_submission_by_id(pool, submission_id).await?.ok_or(GradeError::NotFound)?;
     let asg = load_grading_assignment(pool, before.assignment_id).await?.ok_or(GradeError::NotFound)?;
     let course = load_grading_course(pool, asg.context_id).await?.ok_or(GradeError::NotFound)?;
     let gs = resolve_grading_standard_or_default(pool, &asg, &course, now).await?;
     let late_policy = load_late_policy(pool, course.id).await?;
     let mut sub = before.clone();
-    sub.score = Some(score);
+    if let Some(score) = score {
+        sub.score = Some(score);
+    }
     save_submission_with_callbacks(
         pool,
         &course,

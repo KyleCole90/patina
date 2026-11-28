@@ -5,6 +5,7 @@
 //! Only the success paths are served; errors fall back to Rails.
 
 use std::sync::OnceLock;
+use chrono::NaiveDateTime;
 
 use canvas_db::grading_config_rows as gcr;
 use canvas_jobs::progress as jprogress;
@@ -746,4 +747,403 @@ async fn submissions_read_state(req: &GqlRequest) -> Outcome {
     let mut data = Map::new();
     data.insert("updateSubmissionsReadState".into(), Value::Object(body));
     Ok(req.call.json(data_response(data)))
+}
+
+// ---- UpdateDiscussionTopic with an assignment ----
+
+/// A graded topic's `assignment` input, checked and shaped for
+/// `update_api_assignment` (`Mutations::UpdateAssignment#prepare_input_params!`
+/// after `set_discussion_assignment_association`).
+pub(super) struct GradedTopicPlan {
+    pub assignment: wdb::TopicAssignment,
+    pub params: Map<String, Value>,
+    /// the assignment input's `lockAt` / `unlockAt`, which the topic takes
+    pub lock_at: Option<NaiveDateTime>,
+    pub unlock_at: Option<NaiveDateTime>,
+    pre: canvas_db::assignment_versions::AssignmentAttrs,
+    /// `update_assignment`'s sync save changes something (so it versions)
+    sync_changes: bool,
+    /// the version `UpdateAssignment`'s save creates, which its overrides record
+    update_version: i32,
+    pre_overrides: Vec<(i64, Option<NaiveDateTime>)>,
+}
+
+fn graded_dt(v: Option<&Value>) -> Result<Option<NaiveDateTime>, Fallback> {
+    match v {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => chrono::DateTime::parse_from_rfc3339(s)
+            .map(|d| Some(d.naive_utc()))
+            .map_err(|_| Fallback("graphql: UpdateDiscussionTopic assignment date")),
+        Some(_) => Err(Fallback("graphql: UpdateDiscussionTopic assignment date")),
+    }
+}
+
+/// `GraphQL DateTime` -> `iso8601` string, as `prepare_dates!` passes it on.
+fn graded_iso(v: Option<&Value>) -> Result<Value, Fallback> {
+    Ok(match graded_dt(v)? {
+        Some(t) => Value::String(t.and_utc().format("%Y-%m-%dT%H:%M:%SZ").to_string()),
+        None => Value::Null,
+    })
+}
+
+fn graded_override(o: &Value) -> Result<Value, Fallback> {
+    let fb = Fallback("graphql: UpdateDiscussionTopic assignment override");
+    let Value::Object(m) = o else { return Err(fb) };
+    let mut out = Map::new();
+    for (k, v) in m {
+        let key = match k.as_str() {
+            "id" => {
+                if !v.is_null() {
+                    return Err(Fallback("graphql: UpdateDiscussionTopic existing override id"));
+                }
+                continue;
+            }
+            "dueAt" => "due_at",
+            "lockAt" => "lock_at",
+            "unlockAt" => "unlock_at",
+            "unassignItem" => "unassign_item",
+            "groupId" => "group_id",
+            "courseSectionId" | "sectionId" => {
+                if v.is_null() {
+                    if !out.contains_key("course_section_id") {
+                        out.insert("course_section_id".into(), Value::Null);
+                    }
+                    continue;
+                }
+                "course_section_id"
+            }
+            "courseId" => "course_id",
+            "studentIds" => "student_ids",
+            "noopId" => "noop_id",
+            "title" => "title",
+            _ => return Err(fb),
+        };
+        let v = match (key, v) {
+            ("due_at" | "lock_at" | "unlock_at", v) => graded_iso(Some(v))?,
+            (_, Value::Number(n)) => Value::String(n.to_string()),
+            (_, v) => v.clone(),
+        };
+        out.insert(key.into(), v);
+    }
+    Ok(Value::Object(out))
+}
+
+/// Check the input and shape the API params, before anything is written.
+pub(super) async fn plan_graded_topic(
+    req: &GqlRequest,
+    input: &Map<String, Value>,
+    assignment_id: i64,
+    title: &str,
+    message: Option<&str>,
+) -> Result<GradedTopicPlan, Fallback> {
+    let pool = req.call.ctx.app.db.default_pool();
+    let fb = |r: &'static str| Fallback(r);
+    let assignment = wdb::topic_assignment(pool, assignment_id)
+        .await
+        .map_err(db_err)?
+        .ok_or(fb("graphql: UpdateDiscussionTopic assignment type"))?;
+    if assignment.sis_source_id.is_some() {
+        return Err(fb("graphql: UpdateDiscussionTopic sis id"));
+    }
+    if assignment.has_sub_assignments || assignment.workflow_state == "deleted" {
+        return Err(fb("graphql: UpdateDiscussionTopic assignment state"));
+    }
+    let mut ap = Map::new();
+    for (k, v) in input {
+        match k.as_str() {
+            "setAssignment" => {
+                if !matches!(v, Value::Bool(true) | Value::Null) {
+                    return Err(fb("graphql: UpdateDiscussionTopic remove assignment"));
+                }
+            }
+            "forCheckpoints" => {
+                if !matches!(v, Value::Bool(false) | Value::Null) {
+                    return Err(fb("graphql: UpdateDiscussionTopic checkpoints"));
+                }
+            }
+            // `update_api_assignment` only reads it for a new record
+            "secureParams" => {}
+            // `suppress_assignment` isn't in the ported update
+            "suppressAssignment" => {
+                if v.as_bool().unwrap_or(false) != assignment.suppress_assignment {
+                    return Err(fb("graphql: UpdateDiscussionTopic suppressAssignment"));
+                }
+            }
+            "assetProcessors" => {
+                if !matches!(v, Value::Array(a) if a.is_empty()) {
+                    return Err(fb("graphql: UpdateDiscussionTopic asset processors"));
+                }
+                ap.insert("asset_processors".into(), v.clone());
+            }
+            "peerReviews" => match v {
+                Value::Null => {
+                    ap.insert("peer_reviews".into(), Value::Null);
+                }
+                Value::Object(pr) => {
+                    let keys = [
+                        ("enabled", "peer_reviews"),
+                        ("count", "peer_review_count"),
+                        ("anonymousReviews", "anonymous_peer_reviews"),
+                        ("automaticReviews", "automatic_peer_reviews"),
+                    ];
+                    for (gk, rk) in keys {
+                        // `present?`: false and nil are skipped
+                        match pr.get(gk) {
+                            None | Some(Value::Null) | Some(Value::Bool(false)) => {}
+                            Some(x) => {
+                                ap.insert(rk.into(), x.clone());
+                            }
+                        }
+                    }
+                    for (gk, rk) in [
+                        ("intraReviews", "intra_group_peer_reviews"),
+                        ("submissionRequired", "peer_review_submission_required"),
+                        ("acrossSections", "peer_review_across_sections"),
+                    ] {
+                        if let Some(x) = pr.get(gk) {
+                            ap.insert(rk.into(), x.clone());
+                        }
+                    }
+                    ap.insert("peer_reviews_assign_at".into(), graded_iso(pr.get("dueAt"))?);
+                    if pr.keys().any(|k| {
+                        !matches!(
+                            k.as_str(),
+                            "enabled" | "count" | "anonymousReviews" | "automaticReviews" | "intraReviews"
+                                | "submissionRequired" | "acrossSections" | "dueAt"
+                        )
+                    }) {
+                        return Err(fb("graphql: UpdateDiscussionTopic peer review input"));
+                    }
+                }
+                _ => return Err(fb("graphql: UpdateDiscussionTopic peer review input")),
+            },
+            "assignmentGroupId" => {
+                let v = match v {
+                    Value::String(s) => Value::String(
+                        parse_relay_or_legacy_id(s, "AssignmentGroup")
+                            .map_err(|_| fb("graphql: UpdateDiscussionTopic assignment group id"))?
+                            .to_string(),
+                    ),
+                    Value::Null => Value::Null,
+                    _ => return Err(fb("graphql: UpdateDiscussionTopic assignment group id")),
+                };
+                ap.insert("assignment_group_id".into(), v);
+            }
+            "assignmentOverrides" => {
+                // `overrides = [] if !overrides && assignment_params.key?(:assignment_overrides)`
+                let v = match v {
+                    Value::Null => Value::Array(vec![]),
+                    Value::Array(a) if a.is_empty() => Value::Array(vec![]),
+                    Value::Array(a) => Value::Array(a.iter().map(graded_override).collect::<Result<_, _>>()?),
+                    _ => return Err(fb("graphql: UpdateDiscussionTopic assignment override")),
+                };
+                ap.insert("assignment_overrides".into(), v);
+            }
+            "dueAt" | "lockAt" | "unlockAt" => {
+                let key = match k.as_str() {
+                    "dueAt" => "due_at",
+                    "lockAt" => "lock_at",
+                    _ => "unlock_at",
+                };
+                ap.insert(key.into(), graded_iso(Some(v))?);
+            }
+            "postToSis" => {
+                ap.insert("post_to_sis".into(), v.clone());
+            }
+            "gradingType" => {
+                ap.insert("grading_type".into(), v.clone());
+            }
+            "importantDates" => {
+                ap.insert("important_dates".into(), v.clone());
+            }
+            "onlyVisibleToOverrides" => {
+                ap.insert("only_visible_to_overrides".into(), v.clone());
+            }
+            "gradingStandardId" => {
+                let v = match v {
+                    Value::Number(n) => Value::String(n.to_string()),
+                    other => other.clone(),
+                };
+                ap.insert("grading_standard_id".into(), v);
+            }
+            "pointsPossible" => {
+                ap.insert("points_possible".into(), v.clone());
+            }
+            _ => return Err(fb("graphql: UpdateDiscussionTopic assignment input")),
+        }
+    }
+    // `set_discussion_assignment_association`
+    ap.insert("published".into(), Value::Bool(true));
+    ap.insert("name".into(), Value::String(title.to_string()));
+    if !assignment.has_submitted_submissions {
+        ap.insert("group_category_id".into(), Value::Null);
+    }
+    let lock_at = graded_dt(input.get("lockAt"))?;
+    let unlock_at = graded_dt(input.get("unlockAt"))?;
+    use canvas_db::assignment_versions as av;
+    let pre = av::load_attrs(pool, assignment_id)
+        .await
+        .map_err(|_| fb("graphql: UpdateDiscussionTopic assignment version"))?;
+    let sync_changes = sync_values(title, message).iter().any(|(k, v)| pre.get(k) != Some(v));
+    let update_version = av::max_version_number(pool, "Assignment", assignment_id).await.map_err(db_err)?
+        + i32::from(sync_changes)
+        + 1;
+    let pre_overrides = av::override_stamps(pool, assignment_id).await.map_err(db_err)?;
+    let mut params = Map::new();
+    params.insert("assignment".into(), Value::Object(ap));
+    Ok(GradedTopicPlan { assignment, params, lock_at, unlock_at, pre, sync_changes, update_version, pre_overrides })
+}
+
+/// What `sync_assignment` plus `description = message` assign.
+fn sync_values(title: &str, message: Option<&str>) -> [(&'static str, canvas_core::yaml::Value); 4] {
+    use canvas_core::yaml::Value as Y;
+    [
+        ("title", Y::Str(title.to_string())),
+        ("description", message.map_or(Y::Nil, |m| Y::Str(m.to_string()))),
+        ("submission_types", Y::Str("discussion_topic".into())),
+        ("workflow_state", Y::Str("published".into())),
+    ]
+}
+
+/// `update_api_assignment` through the ported REST update; returns its JSON.
+pub(super) async fn run_graded_update(req: &GqlRequest, plan: &GradedTopicPlan, topic_id: i64) -> Result<Value, Fallback> {
+    let (course_id, asg_id) = (plan.assignment.context_id, plan.assignment.id);
+    super::ops_w12_inbox::rest_json(req, plan.params.clone(), |call| {
+        crate::routes::assignments::update_for_topic(call, course_id, asg_id, topic_id, plan.update_version)
+    })
+    .await
+}
+
+/// After the topic's own writes: `update_assignment`'s sync save (a version
+/// when it changed anything) and `UpdateAssignment`'s save (always a version,
+/// `only_visible_to_overrides` and `due_at` first).
+pub(super) async fn finish_graded_topic(
+    req: &GqlRequest,
+    plan: &GradedTopicPlan,
+    title: &str,
+    message: Option<&str>,
+    checkpoints_enabled: bool,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    use canvas_db::assignment_versions as av;
+    let pool = req.call.ctx.app.db.default_pool();
+    let asg_id = plan.assignment.id;
+    wdb::sync_topic_assignment(pool, asg_id, title, message, "published", now)
+        .await
+        .map_err(db_err)?;
+    let mut synced = plan.pre.clone();
+    for (k, v) in sync_values(title, message) {
+        synced.set(k, v);
+    }
+    if plan.sync_changes {
+        synced.set("updated_at", av::yaml_time(now));
+        av::insert_version_now(pool, asg_id, &synced.version_yaml(&[]), now)
+            .await
+            .map_err(db_err)?;
+    }
+    let post = av::load_attrs(pool, asg_id)
+        .await
+        .map_err(|_| Fallback("graphql: UpdateDiscussionTopic assignment version"))?;
+    // `update_submissions_later`: a points change saves every submission
+    if plan.pre.get("points_possible") != post.get("points_possible") {
+        let (_, post_manually) = wdb::assignment_due_and_post_manually(pool, asg_id)
+            .await
+            .map_err(db_err)?
+            .ok_or(Fallback("graphql: UpdateDiscussionTopic assignment vanished"))?;
+        for sid in wdb::assignment_submission_ids(pool, asg_id).await.map_err(db_err)? {
+            sgrading::resave_submission(pool, sid, post_manually, checkpoints_enabled, "MISSING", now)
+                .await
+                .map_err(|_| Fallback("graphql: UpdateDiscussionTopic submission save"))?;
+        }
+    }
+    av::insert_version_now(pool, asg_id, &post.version_yaml(&["only_visible_to_overrides", "due_at"]), now)
+        .await
+        .map_err(db_err)?;
+    // the overrides `update_api_assignment` saved
+    for (id, stamp) in av::override_stamps(pool, asg_id).await.map_err(db_err)? {
+        let before = plan.pre_overrides.iter().find(|(pid, _)| *pid == id);
+        if before.is_some_and(|(_, s)| *s == stamp) {
+            continue;
+        }
+        if before.is_some() {
+            // `destroy` saves with the assignment's current version
+            wdb::set_override_assignment_version(pool, id, plan.update_version).await.map_err(db_err)?;
+        }
+        let attrs = av::load_override_attrs(pool, id)
+            .await
+            .map_err(|_| Fallback("graphql: UpdateDiscussionTopic override version"))?;
+        let body = if before.is_none() {
+            attrs.new_record_version_yaml()
+        } else {
+            attrs.version_yaml(&["assignment_id", "workflow_state", "assignment_version", "quiz_id"])
+        };
+        let mut tx = pool.begin().await.map_err(db_err)?;
+        av::insert_typed_version(&mut tx, "AssignmentOverride", id, &body, av::OVERRIDE_KEEP, now)
+            .await
+            .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+    }
+    Ok(())
+}
+
+/// The payload's `assignment` (`Types::AssignmentType` fields the edit page
+/// selects); the user-dependent ones come from the API JSON.
+pub(super) async fn graded_topic_assignment_json(
+    req: &GqlRequest,
+    asg_id: i64,
+    api: &Value,
+    checkpoints_enabled: bool,
+) -> Result<Value, Fallback> {
+    let pool = req.call.ctx.app.db.default_pool();
+    let a = wdb::topic_assignment(pool, asg_id)
+        .await
+        .map_err(db_err)?
+        .ok_or(Fallback("graphql: UpdateDiscussionTopic assignment vanished"))?;
+    let api_bool = |k: &str| api.get(k).and_then(Value::as_bool);
+    let description = match a.description.as_deref() {
+        None => Value::Null,
+        Some(d) if d.trim().is_empty() => Value::Null,
+        Some(d) => {
+            let location = format!("assignment_{asg_id}");
+            let c = crate::user_content::Content {
+                ctx_type: "Course",
+                ctx_id: a.context_id,
+                media_ctx: Some(("courses", a.context_id)),
+                location: Some(&location),
+                viewer: Some(req.user_id),
+                is_public: false,
+            };
+            Value::String(crate::user_content::rewrite(&req.call, d, &c).await?)
+        }
+    };
+    let iso = |t: Option<NaiveDateTime>| super::helpers::opt_iso8601_utc(t);
+    Ok(json!({
+        "_id": asg_id.to_string(),
+        "name": a.title,
+        "pointsPossible": a.points_possible,
+        "gradingType": a.grading_type,
+        "importantDates": a.important_dates,
+        "assignmentGroupId": a.assignment_group_id.map(|g| g.to_string()),
+        "canDuplicate": api_bool("can_duplicate").ok_or(Fallback("graphql: UpdateDiscussionTopic can_duplicate"))?,
+        "canUnpublish": api_bool("unpublishable").ok_or(Fallback("graphql: UpdateDiscussionTopic unpublishable"))?,
+        "courseId": a.context_id.to_string(),
+        "description": description,
+        "dueAt": api.get("due_at").cloned().unwrap_or(Value::Null),
+        "groupCategoryId": a.group_category_id,
+        "id": encode_relay_id("Assignment", asg_id),
+        "published": a.workflow_state == "published",
+        "restrictQuantitativeData": api_bool("restrict_quantitative_data").unwrap_or(false),
+        "sisId": null,
+        "state": a.workflow_state,
+        "suppressAssignment": a.suppress_assignment,
+        "peerReviews": {
+            "automaticReviews": a.automatic_peer_reviews,
+            "count": a.peer_review_count,
+            "dueAt": iso(a.peer_reviews_due_at),
+            "enabled": a.peer_reviews,
+            "__typename": "PeerReviews",
+        },
+        "checkpoints": if checkpoints_enabled { json!([]) } else { Value::Null },
+        "__typename": "Assignment",
+    }))
 }

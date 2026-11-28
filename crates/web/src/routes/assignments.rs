@@ -17,6 +17,8 @@ mod peer_review_crud;
 mod rubric_views;
 mod web_actions;
 
+pub(crate) use api_crud::update_for_topic;
+
 use std::collections::HashMap;
 use std::sync::OnceLock;
 

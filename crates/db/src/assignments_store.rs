@@ -5164,6 +5164,24 @@ pub async fn assignment_has_submittables_or_tool_tag(pool: &PgPool, assignment_i
     .await
 }
 
+/// [`assignment_has_submittables_or_tool_tag`] when `topic_id` is the
+/// assignment's own discussion topic, which the caller saves itself.
+pub async fn assignment_has_submittables_besides_topic(pool: &PgPool, assignment_id: i64, topic_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT ( \
+           EXISTS(SELECT 1 FROM quizzes WHERE assignment_id = $1 AND workflow_state <> 'deleted') \
+           OR EXISTS(SELECT 1 FROM discussion_topics WHERE assignment_id = $1 AND id <> $2 AND workflow_state <> 'deleted') \
+           OR EXISTS(SELECT 1 FROM wiki_pages WHERE assignment_id = $1 AND workflow_state <> 'deleted') \
+           OR EXISTS(SELECT 1 FROM content_tags WHERE context_type = 'Assignment' AND context_id = $1 AND workflow_state <> 'deleted') \
+           OR EXISTS(SELECT 1 FROM assignments WHERE parent_assignment_id = $1 AND type <> 'PeerReviewSubAssignment' AND workflow_state <> 'deleted') \
+         )",
+    )
+    .bind(assignment_id)
+    .bind(topic_id)
+    .fetch_one(pool)
+    .await
+}
+
 /// `AbstractAssignment#has_student_submissions?`: `submissions.having_submission.where.not(user_id: nil)`.
 pub async fn assignment_has_student_submissions(pool: &PgPool, assignment_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
