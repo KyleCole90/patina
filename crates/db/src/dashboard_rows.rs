@@ -2162,7 +2162,6 @@ pub struct DashboardHtmlFacts {
     pub has_active_student_enrollment: bool,
     pub has_non_student_enrollment: bool,
     pub has_pending_invitations: bool,
-    pub has_active_conferences: bool,
     pub pseudonym_login_count: Option<i32>,
 }
 
@@ -2207,10 +2206,6 @@ pub async fn dashboard_html_facts(
              WHERE e.user_id = $1 AND es.state = 'invited' AND es.restricted_access IS NOT TRUE
                AND c.workflow_state <> 'deleted'
            ) AS has_pending_invitations,
-           EXISTS (
-             SELECT 1 FROM public.web_conferences wc
-             WHERE wc.started_at IS NOT NULL AND wc.ended_at IS NULL
-           ) AS has_active_conferences,
            (SELECT login_count FROM public.pseudonyms WHERE id = $2) AS pseudonym_login_count",
     )
     .bind(user_id)
@@ -5282,5 +5277,40 @@ pub async fn stream_conversation_last_message(
     .bind(conversation_id)
     .bind(user_id)
     .fetch_optional(pool)
+    .await
+}
+
+/// One of `User#cached_invitations` (`enrollments.invited_by_date` in
+/// courses that aren't deleted) with what `shared/_dashboard_invitation` shows.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct DashboardInvitationRow {
+    pub uuid: Option<String>,
+    pub course_id: i64,
+    pub course_name: Option<String>,
+    pub course_settings: Option<String>,
+    pub section_name: Option<String>,
+    pub role_name: String,
+    pub role_workflow_state: String,
+    pub role_base_type: String,
+    pub role_account_settings: Option<String>,
+}
+
+pub async fn dashboard_invitations(pool: &PgPool, user_id: i64) -> Result<Vec<DashboardInvitationRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT e.uuid, e.course_id, c.name AS course_name, c.settings AS course_settings,
+                cs.name AS section_name, r.name AS role_name, r.workflow_state AS role_workflow_state,
+                r.base_role_type AS role_base_type, ra.settings AS role_account_settings
+         FROM public.enrollments e
+         JOIN public.enrollment_states es ON es.enrollment_id = e.id
+         JOIN public.courses c ON c.id = e.course_id
+         LEFT JOIN public.course_sections cs ON cs.id = e.course_section_id
+         JOIN public.roles r ON r.id = e.role_id
+         LEFT JOIN public.accounts ra ON ra.id = r.account_id
+         WHERE e.user_id = $1 AND es.restricted_access = FALSE
+           AND es.state IN ('invited', 'pending_invited') AND c.workflow_state <> 'deleted'
+         ORDER BY e.id",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
     .await
 }

@@ -180,18 +180,35 @@ async fn calendars_show_page(req: Req) -> Result<Response, Fallback> {
     // `get_all_pertinent_contexts(include_contexts:)`: other contexts the user can read
     // come last; only courses are ported
     let pertinent_courses = courses.len();
+    let pertinent_groups = groups.len();
+    // extras in include_contexts order, as indexes into `courses` and `groups`
+    let mut extras: Vec<(bool, usize)> = Vec::new();
     if let Some(ref inc) = include_contexts_list {
-        let mut extra_ids: Vec<i64> = Vec::new();
+        let mut extra_codes: Vec<(bool, i64)> = Vec::new();
         for code in inc.iter().filter(|code| !loaded_assets.contains(*code)) {
-            match code.strip_prefix("course_").map(str::parse::<i64>) {
-                Some(Ok(id)) if !extra_ids.contains(&id) => extra_ids.push(id),
-                Some(Ok(_)) => {}
-                _ => return Err(Fallback("calendars#show extra include_contexts")),
+            let parsed = match code.split_once('_') {
+                Some(("course", id)) => id.parse::<i64>().ok().map(|id| (false, id)),
+                Some(("group", id)) => id.parse::<i64>().ok().map(|id| (true, id)),
+                _ => None,
+            };
+            match parsed {
+                Some(c) if !extra_codes.contains(&c) => extra_codes.push(c),
+                Some(_) => {}
+                None => return Err(Fallback("calendars#show extra include_contexts")),
             }
         }
-        let rows = cdb::courses_by_ids(pool, &extra_ids).await?;
-        for id in extra_ids {
-            if let Some(row) = rows.iter().find(|r| r.id == id) {
+        let course_ids: Vec<i64> = extra_codes.iter().filter(|(g, _)| !g).map(|(_, id)| *id).collect();
+        let group_ids: Vec<i64> = extra_codes.iter().filter(|(g, _)| *g).map(|(_, id)| *id).collect();
+        let course_rows = cdb::courses_by_ids(pool, &course_ids).await?;
+        let group_rows = cdb::groups_by_ids(pool, &group_ids).await?;
+        for (is_group, id) in extra_codes {
+            if is_group {
+                if let Some(row) = group_rows.iter().find(|r| r.id == id) {
+                    extras.push((true, groups.len()));
+                    groups.push(row.clone());
+                }
+            } else if let Some(row) = course_rows.iter().find(|r| r.id == id) {
+                extras.push((false, courses.len()));
                 courses.push(row.clone());
             }
         }
@@ -432,14 +449,18 @@ async fn calendars_show_page(req: Req) -> Result<Response, Fallback> {
             let entries = courses[..pertinent_courses]
                 .iter()
                 .map(Entry::Course)
-                .chain(groups.iter().map(Entry::Group))
+                .chain(groups[..pertinent_groups].iter().map(Entry::Group))
                 .chain(enabled_accts.iter().map(Entry::Account))
-                .chain(
-                    courses[pertinent_courses..]
-                        .iter()
-                        .filter(|c| p.facts.courses.get(&CourseId(c.id)).is_some_and(|pc| p.grants(pc, u, "read")))
-                        .map(Entry::Course),
-                );
+                .chain(extras.iter().filter_map(|&(is_group, i)| {
+                    // `context.grants_right?(@current_user, session, :read)`
+                    if is_group {
+                        let g = &groups[i];
+                        p.facts.group_facts.groups.get(&g.id).is_some_and(|pg| p.grants(pg, u, "read")).then_some(Entry::Group(g))
+                    } else {
+                        let c = &courses[i];
+                        p.facts.courses.get(&CourseId(c.id)).is_some_and(|pc| p.grants(pc, u, "read")).then_some(Entry::Course(c))
+                    }
+                }));
             for entry in entries {
               match entry {
               Entry::Course(c) => {

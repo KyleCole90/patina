@@ -80,7 +80,7 @@ icu = mk.("Icu Student")
   Course.create!(account: root, name: n, workflow_state: "available").enroll_student(icu, enrollment_state: "active")
 end
 puts JSON.generate(teacher: tok.(teacher), student: tok.(student), obs: tok.(obs), obs2: tok.(obs2),
-  student_pid: student.pseudonyms.first.id, icu: tok.(icu), admin_pid: admin.pseudonyms.first.id, course: course.id, other: other.id)
+  student_pid: student.pseudonyms.first.id, icu: tok.(icu), admin_pid: admin.pseudonyms.first.id, course: course.id, other: other.id, grp: grp.id, other_grp: other.groups.create!(name: "Elsewhere").id)
 """)
 
 ok = fail = served = total = 0
@@ -146,5 +146,7 @@ check("dashboard cards ICU order", "/api/v1/dashboard/dashboard_cards", "icu")
 check("delete assignment_ event", "/api/v1/calendar_events/assignment_1", "teacher", method="DELETE")
 page_env("calendar2 with a group", "/calendar2", "student_pid")
 page_env("calendar2 extra include_contexts", f"/calendar2?include_contexts=course_{setup['other']}", "admin_pid")
+page_env("calendar2 extra groups and course", f"/calendar2?include_contexts=group_{setup['other_grp']},course_{setup['other']},group_{setup['grp']}", "admin_pid")
+page_env("calendar2 unreadable extra group", f"/calendar2?include_contexts=group_{setup['other_grp']}", "student_pid")
 print(f"\nSUMMARY: {ok}/{total} same, {fail} differ, {served}/{total} served by Rust")
 sys.exit(1 if fail else 0)

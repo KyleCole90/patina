@@ -193,9 +193,21 @@ async fn user_dashboard_action(req: Req, cookie_hdr: Option<String>) -> Outcome 
     let announcements_html = render_announcements(pool, &req.host, me, &announcements).await?;
     let pseud_id = req.ctx.login.as_ref().and_then(|l| l.pseudonym.as_ref().map(|p| p.id));
     let facts = db::dashboard_html_facts(pool, me, pseud_id).await?;
-    if facts.has_pending_invitations || facts.has_active_conferences {
-        return Err(Fallback("dashboard invitations or conferences"));
+    // users#user_dashboard sets no @current_conferences, so its
+    // dashboard_messages partial never lists conferences
+    // @pending_invitations: an invitation the session holds joins the list,
+    // and the list has no ORDER BY
+    if req.ctx.session.as_ref().is_some_and(|s| s.enrollment_uuid) {
+        return Err(Fallback("dashboard session enrollment_uuid"));
     }
+    let invitations = db::dashboard_invitations(pool, me).await?;
+    if invitations.len() > 1 {
+        return Err(Fallback("dashboard invitations without ORDER BY"));
+    }
+    let invitations_html = match invitations.first() {
+        Some(inv) => render_dashboard_invitation(inv)?,
+        None => String::new(),
+    };
     let roles = shell.roles();
     let is_observer = roles.contains(&"observer");
 
@@ -588,6 +600,7 @@ async fn user_dashboard_action(req: Req, cookie_hdr: Option<String>) -> Outcome 
 
     content.push_str("<div id=\"dashboard\" class=\"ic-dashboard-app\">\n");
     content.push_str(&format!("  <h1 class=\"screenreader-only\">{title}</h1>\n"));
+    content.push_str(&invitations_html);
     content.push_str(&format!("  <div id='announcementWrapper'>\n{announcements_html}</div>\n"));
 
     // users/_welcome
@@ -1413,6 +1426,63 @@ fn subtract_months_utc(dt: chrono::NaiveDateTime, months: u32) -> chrono::NaiveD
 fn url_escape_iso(dt: chrono::NaiveDateTime) -> String {
     let iso = dt.format("%Y-%m-%dT%H:%M:%S.000Z").to_string();
     iso.replace(':', "%3A")
+}
+
+/// `shared/_dashboard_invitation`.
+fn render_dashboard_invitation(inv: &db::DashboardInvitationRow) -> Result<String, Fallback> {
+    // Course#friendly_name (an elementary course's alt_name setting)
+    if inv.course_settings.as_deref().is_some_and(|s| s.contains("alt_name"))
+        || inv.role_account_settings.as_deref().is_some_and(|s| s.contains("horizon_account"))
+    {
+        return Err(Fallback("dashboard invitation friendly name or career labels"));
+    }
+    let uuid = inv.uuid.as_deref().ok_or(Fallback("dashboard invitation uuid"))?;
+    // Enrollment#long_name with no display user
+    let course_name = inv.course_name.clone().unwrap_or_else(|| "Course".into());
+    let long_name = match inv.section_name.as_deref() {
+        Some(sec) if sec != course_name => format!("{course_name}, {sec}"),
+        _ => course_name,
+    };
+    // Role#label
+    let role = if inv.role_workflow_state == "built_in" {
+        match inv.role_name.as_str() {
+            "StudentEnrollment" => "Student",
+            "TeacherEnrollment" => "Teacher",
+            "TaEnrollment" => "TA",
+            "DesignerEnrollment" => "Designer",
+            "ObserverEnrollment" => "Observer",
+            _ => return Err(Fallback("dashboard invitation role label")),
+        }
+        .to_string()
+    } else {
+        inv.role_name.clone()
+    };
+    let cid = inv.course_id;
+    let uuid_attr = html_escape_attr(uuid);
+    Ok(format!(
+        r#"<div class="ic-notification ic-notification--success">
+  <div class="ic-notification__icon" role="presentation">
+    <i class="icon-invitation"></i>
+    <span class="screenreader-only">
+      invitation
+    </span>
+  </div>
+  <div class="ic-notification__content">
+    <div class="ic-notification__message notification_message">
+      You have been invited to join <a href="/courses/{cid}?invitation={uuid_attr}">{}</a> with the following user role: {}
+    </div>
+    <div class="ic-notification__actions">
+      <form action="/courses/{cid}/enrollment_invitation" accept-charset="UTF-8" method="post"><input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" />
+        <input type="hidden" name="invitation" value="{uuid_attr}" />
+        <button type="submit" name="reject" class="Button Button--small">Decline</button>
+        <button type="submit" name="accept" class="Button Button--small Button--success">Accept</button>
+</form>    </div>
+  </div>
+</div>
+"#,
+        html_escape_attr(&long_name),
+        html_escape_attr(&role),
+    ))
 }
 
 /// `shared/_account_notification` for each of `@announcements` on the dashboard.
