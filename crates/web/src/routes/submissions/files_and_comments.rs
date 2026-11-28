@@ -914,7 +914,7 @@ fn zip_human_size(size: i64) -> String {
     format!("{trimmed} {}", UNITS[idx])
 }
 
-fn zip_attachment_json(att: &sdb::SubmissionZipAttachmentRow, now: chrono::NaiveDateTime) -> Value {
+pub(crate) fn zip_attachment_json(att: &sdb::SubmissionZipAttachmentRow, now: chrono::NaiveDateTime) -> Value {
     let opt_t = |dt: Option<chrono::NaiveDateTime>| {
         dt.map(|d| Value::String(crate::api::json::time(d.and_utc())))
             .unwrap_or(Value::Null)

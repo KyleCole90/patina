@@ -3353,7 +3353,7 @@ pub struct SubmissionZipAttachmentRow {
     pub only_visible_to_overrides: bool,
 }
 
-const ZIP_ATT_COLS: &str = "id, context_id, context_type, size, folder_id, content_type,
+pub(crate) const ZIP_ATT_COLS: &str = "id, context_id, context_type, size, folder_id, content_type,
     filename, uuid, display_name, created_at, updated_at, workflow_state, user_id, locked,
     file_state, deleted_at, position, lock_at, unlock_at, could_be_locked,
     root_attachment_id, cloned_item_id, migration_id, media_entry_id, md5, encoding,

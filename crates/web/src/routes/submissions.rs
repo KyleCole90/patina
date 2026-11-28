@@ -23,6 +23,7 @@ mod reads;
 pub(crate) use reads::render_submissions_batch;
 mod updates;
 pub(crate) use updates::ensure_provisional_grade;
+pub(crate) use files_and_comments::zip_attachment_json;
 
 pub(crate) use pending::{Pending, PendingContext, create_pending_intent};
 pub(crate) use updates::enqueue_submission_save_jobs;
