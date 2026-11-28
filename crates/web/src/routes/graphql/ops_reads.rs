@@ -36,6 +36,7 @@ const DOC_GET_PROGRESS_OVERVIEW: &str = include_str!("ops_reads/get_progress_ove
 const DOC_GET_EDUCATOR_CONTENT_QUALITY: &str = include_str!("ops_reads/get_educator_content_quality.graphql");
 const DOC_STUDENT_CONTEXT_CARD: &str = include_str!("ops_reads/student_context_card.graphql");
 const DOC_GET_STUDENT_ASSIGNMENT: &str = include_str!("ops_reads/get_student_assignment.graphql");
+const DOC_GET_EXTERNAL_TOOLS: &str = include_str!("ops_reads/get_external_tools.graphql");
 const DOC_VIEWABLE_SUBMISSIONS: &str = include_str!("ops_reads/viewable_submissions.graphql");
 const DOC_GET_RECIPIENTS_OBSERVERS: &str = include_str!("ops_reads/get_recipients_observers.graphql");
 const DOC_SEARCH_OUTCOME_ALIGNMENTS: &str = include_str!("ops_reads/search_outcome_alignments.graphql");
@@ -54,6 +55,7 @@ struct Hashes {
     search_outcome_alignments: String,
     get_recipients_observers: String,
     viewable_submissions: String,
+    get_external_tools: String,
 }
 
 fn hashes() -> &'static Hashes {
@@ -69,6 +71,7 @@ fn hashes() -> &'static Hashes {
         search_outcome_alignments: doc_hash(DOC_SEARCH_OUTCOME_ALIGNMENTS),
         get_recipients_observers: doc_hash(DOC_GET_RECIPIENTS_OBSERVERS),
         viewable_submissions: doc_hash(DOC_VIEWABLE_SUBMISSIONS),
+        get_external_tools: doc_hash(DOC_GET_EXTERNAL_TOOLS),
     })
 }
 
@@ -106,6 +109,9 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
     }
     if req.doc_hash == h.viewable_submissions && (op.is_empty() || op == "ViewableSubmissionsQuery") {
         return Some(viewable_submissions(req).await);
+    }
+    if req.doc_hash == h.get_external_tools && (op.is_empty() || op == "GetExternalToolsQuery") {
+        return Some(get_external_tools(req).await);
     }
     None
 }
@@ -2633,5 +2639,48 @@ async fn viewable_submissions(req: &GqlRequest) -> Outcome {
     );
     let mut data = Map::new();
     data.insert("legacyNode".into(), user);
+    Ok(req.call.json(data_response(data)))
+}
+
+/// `GetExternalToolsQuery` (modules "add item" tool list) when the course and
+/// its accounts have no tools: an empty `externalToolsConnection`.
+async fn get_external_tools(req: &GqlRequest) -> Outcome {
+    let pool = req.call.ctx.app.db.default_pool();
+    if var_str(&req.variables, "after").is_some() {
+        return Err(Fallback("graphql: GetExternalToolsQuery after cursor"));
+    }
+    let raw = var_id_str(req, "courseId")?.ok_or(Fallback("graphql: GetExternalToolsQuery missing courseId"))?;
+    let course_id = legacy_id(&raw).ok_or(Fallback("graphql: GetExternalToolsQuery non-numeric courseId"))?;
+    let course = gdb::find_course(pool, course_id).await.map_err(db_err)?;
+    let readable = match &course {
+        Some(_) => course_rights(req, course_id).await?.0,
+        None => false,
+    };
+    let Some(course) = course.filter(|_| readable) else {
+        let mut data = Map::new();
+        data.insert("course".into(), Value::Null);
+        return Ok(req.call.json(data_response(data)));
+    };
+    let chain: Vec<i64> = canvas_db::accounts_rows::account_chain(pool, course.account_id)
+        .await
+        .map_err(db_err)?
+        .into_iter()
+        .map(|a| a.id)
+        .collect();
+    if rdb::any_external_tool(pool, course_id, &chain).await.map_err(db_err)? {
+        return Err(Fallback("graphql: GetExternalToolsQuery course has tools"));
+    }
+    let mut pi = Map::new();
+    pi.insert("hasNextPage".into(), Value::Bool(false));
+    pi.insert("hasPreviousPage".into(), Value::Bool(false));
+    pi.insert("endCursor".into(), Value::Null);
+    pi.insert("startCursor".into(), Value::Null);
+    let mut conn = Map::new();
+    conn.insert("nodes".into(), Value::Array(vec![]));
+    conn.insert("pageInfo".into(), Value::Object(pi));
+    let mut c = Map::new();
+    c.insert("externalToolsConnection".into(), Value::Object(conn));
+    let mut data = Map::new();
+    data.insert("course".into(), Value::Object(c));
     Ok(req.call.json(data_response(data)))
 }

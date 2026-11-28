@@ -886,3 +886,19 @@ pub async fn user_has_course_nicknames(pool: &PgPool, user_id: i64) -> Result<bo
         .await?;
     Ok(prefs.flatten().is_some_and(|p| p.contains("course_nicknames")))
 }
+
+/// Any non-deleted, enabled external tool in the course or its account chain.
+pub async fn any_external_tool(pool: &PgPool, course_id: i64, account_ids: &[i64]) -> Result<bool, sqlx::Error> {
+    let found: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 FROM public.context_external_tools t
+         WHERE t.workflow_state NOT IN ('deleted', 'disabled')
+           AND ((t.context_type = 'Course' AND t.context_id = $1)
+             OR (t.context_type = 'Account' AND t.context_id = ANY($2)))
+         LIMIT 1",
+    )
+    .bind(course_id)
+    .bind(account_ids)
+    .fetch_optional(pool)
+    .await?;
+    Ok(found.is_some())
+}
