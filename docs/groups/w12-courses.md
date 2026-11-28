@@ -1,6 +1,6 @@
 # Wave 12: courses (slot 9)
 
-Ten commits on rust-port moved about 62 cp11 requests. The area is not finished: the items under "Not ported yet" can be ported and are left for the next pass. `/scratch/wave12-leftovers/courses/LOG.md` has the resume notes.
+Pass 1 landed ten commits (about 62 cp11 requests); pass 2 landed three more (7 requests). The area is not finished: the items under "Not ported yet" can be ported and are left for the next pass. `/scratch/wave12-leftovers/courses/LOG.md` has the resume notes.
 
 ## Commits (cp11 requests moved)
 - `69e3550c7f2` (shared, backwards-compatible) `Page.raw_env_keys` + `62a82e3b862` `courses#settings enable_alerts` (10).
@@ -12,6 +12,12 @@ Ten commits on rust-port moved about 62 cp11 requests. The area is not finished:
 - `6e69d2cbcef`: read-only CourseProgress (3) and conclude with enrollments (3), using Rails' order: recalculate states, then complete enrollments, then touch.
 - `829118b7aa3`: modules home under selective release (5). This also fixed a bug the old fallback was hiding: Coming Up now counts overridden due dates.
 - `a0a8c8fb34f`: `restore_version` (2).
+
+## Pass 2
+- Logged-out course pages: none left in my handlers. The one logged-out `/courses/N` hit in cp11 is a K5 subject page (page-k5's code); `/courses` is already handled by page-auth's `6ef4b47d377`.
+- `e71281b42dc` (shared, backwards-compatible): moves the `/dashboard/stream_items` list into `dashboard::page_views::recent_activity_html(context, heading)`. The dashboard output is unchanged (G1 4/4).
+- `04254be0c47`: course feed stream items (4). Courses with groups, or concluded courses, still go to Rails. G1 `w12-feed` 7/7; G2 on the 8 dynamic-sidebar spec files, 63/63 in Rust mode.
+- `f849afea1ac`: wiki homes with rich front pages (3), via the pages port's `resolve_page_body` and `find_wiki_page`. Under `permanent_page_links`, `find_wiki_page` looks pages up through `wiki_page_lookups`. G1 `w12-wiki` 6/6; G2 courses_original 26 + accessibility_checker_app 22, 0 failures in both modes.
 
 ## Gates
 - G1, all identical: alerts 7/7, recalc 12/12, reload 9/9, modprog 6/6, feedback 10/10, details 7/7, w11-home 11/11, roster_user 32/32 (with and without avatars, including bundle lists and asset access), blueprint 18/18, syllabus 14/14 (version YAML bytes), webjson 8/8, w10-update 11/11, w10-create 13/13, progress 9/9, conclude 4/4 (lock_versions match), selrel 6/6, restore 6/6.
@@ -26,10 +32,10 @@ Ten commits on rust-port moved about 62 cp11 requests. The area is not finished:
 - `group_weighting_scheme` (11+11): the code is in `writes.rs`, but wave12.md assigns it to slot 13.
 
 ## Not ported yet
-- Course home: pending invitation (5; the auto-accept write), feed stream items (4), Coming Up with DA due dates (2), teacher to-do (1), invitation, verification and embed params, wiki body or flags (3), web conferences, license banner, self-enrollment and claim-course branches.
-- `enroll_users` with `role_id` (8) and homeroom sync (2): both need the enrollment-creation core from `enrollments/api.rs` `create` extracted.
+- Course home: pending invitation (5; courses_spec, no assignments). Previews need the `session[:enrollment_uuid]` read rule, which the Rust Course policy leaves out; auto-accept needs session-cookie writes and a `flash.now`. Also: Coming Up and teacher to-do with DA due dates (3), the invitation, verification and embed params, web conferences, the license banner, and the self-enrollment and claim-course branches.
+- `enroll_users` with `role_id` (8) and homeroom sync (2): both need the enrollment-creation core extracted from `enrollments/api.rs` `create` (slot 13's file; their handler must stay byte-identical). On top of that, `EnrollmentsFromUserList` runs `SubmissionLifecycleManager.recompute_users_for_course(update_grades: true)` (score rows) and its own user and observer touches.
 - Course create with `syllabus_body` (1), `courses_for_user` with `course_progress` (3; not read-only, so it evaluates), delete with enrollments (2; needs a port of `User.update_account_associations`), ping activity (1; `Enrollment::RecentActivity`, the after_action on every course page), concluded and section-limited roster pages, `copy_course` `date_shift_options`, and the 1-request tail in LOG.md.
-- From page-shell and page-auth: courses under a non-domain root account, and adopting `Shell::load_anonymous` for logged-out public course pages (about 10).
+- From page-shell: courses under a non-domain root account.
 
 ## Cost
 | Start-end (UTC) | Rust lines (crates) | Shared-layer commits | Slowdowns |
