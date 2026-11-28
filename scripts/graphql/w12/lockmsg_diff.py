@@ -94,6 +94,10 @@ cases = [
     ("LM:student_post_delayed", "s1_pid", CT, lambda e: plain(e, "L1", delayedPostAt=FUTURE)),
     ("LM:student_past_lock", "s1_pid", CT, lambda e: plain(e, "L2", lockAt=PAST)),
     ("LM:teacher_post_delayed", "teacher_pid", CT, lambda e: plain(e, "L3", delayedPostAt=FUTURE)),
+    ("LM:ungraded_overrides", "teacher_pid", CT, lambda e: plain(e, "L4", ungradedDiscussionOverrides=[{
+        "dueAt": None, "lockAt": FUTURE, "unlockAt": None, "unassignItem": False, "groupId": None,
+        "courseSectionId": None, "courseId": None, "studentIds": [s(e["s1_id"])], "noopId": None, "title": None}])),
+    ("LM:teacher_past_lock", "teacher_pid", CT, lambda e: plain(e, "L5", lockAt=PAST)),
 ]
 
 ok = bad = 0

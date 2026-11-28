@@ -98,6 +98,8 @@ cases = [
     ("UE:ungraded_override", "teacher_pid", UT, lambda e: ungraded(e, "u1_id", "U1 x", OV(e))),
     ("UE:ungraded_override_removed", "teacher_pid", UT, lambda e: ungraded(e, "u2_id", "U2 x", [])),
     ("UE:post_delayed", "teacher_pid", UT, lambda e: {**ungraded(e, "u3_id", "U3 x", None), "delayedPostAt": FUTURE}),
+    ("UE:past_lock", "teacher_pid", UT, lambda e: {**ungraded(e, "u4_id", "U4 x", None), "lockAt": "2025-01-01T12:00:00Z"}),
+    ("UE:attach_file", "teacher_pid", UT, lambda e: {**ungraded(e, "u5_id", "U5 x", None), "fileId": s(e["att_id"])}),
     ("UE:student_refused", "s1_pid", UT, lambda e: ungraded(e, "u1_id", "U1 y", [])),
 ]
 

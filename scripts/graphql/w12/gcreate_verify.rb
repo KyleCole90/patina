@@ -10,7 +10,7 @@ def state(e)
   names = { e["teacher_id"] => "teacher", e["s1_id"] => "s1", e["course_id"] => "course", e["g1_id"] => "g1" }
   asgs.each { |a| names[a.id] = "a_#{a.title}" }
   topics.each { |t| names[t.id] = "t_#{t.title}" }
-  ovs = AssignmentOverride.where(assignment_id: asgs.map(&:id)).order(:assignment_id, :id).to_a
+  ovs = AssignmentOverride.where(assignment_id: asgs.map(&:id)).or(AssignmentOverride.where(discussion_topic_id: topics.map(&:id))).order(:assignment_id, :discussion_topic_id, :id).to_a
   ovs.each_with_index { |o, i| names[o.id] = "ov#{i}" }
   norm = lambda do |str|
     str.to_s.gsub(/^(lti_context_id|anonymous_id|lti_id|uuid): \S+$/, "\\1: X")
@@ -36,7 +36,7 @@ def state(e)
     topics: topics.map { |t| [names[t.id], names[t.assignment_id], names[t.old_assignment_id], tsx.call(t.attributes.except(*tskip)), names[t.user_id]] },
     versions: Version.where(versionable_type: "Assignment", versionable_id: asgs.map(&:id)).order(:versionable_id, :number)
                      .map { |v| [names[v.versionable_id], v.number, norm.call(v.yaml)] }.sort_by(&:inspect),
-    ovs: ovs.map { |o| [names[o.id], names[o.assignment_id], o.set_type, o.workflow_state, o.due_at&.utc&.iso8601, o.due_at_overridden, o.title&.gsub(/ [ru]\b/, " X"), o.assignment_version, o.assignment_override_students.map { |x| names[x.user_id] }] },
+    ovs: ovs.map { |o| [names[o.id], names[o.assignment_id], names[o.discussion_topic_id], o.set_type, o.workflow_state, o.due_at&.utc&.iso8601, o.due_at_overridden, o.title&.gsub(/ [ru]\b/, " X"), o.assignment_version, o.assignment_override_students.map { |x| names[x.user_id] }] },
     ovv: Version.where(versionable_type: "AssignmentOverride", versionable_id: ovs.map(&:id)).order(:versionable_id, :number).map { |v| [names[v.versionable_id], v.number, norm.call(v.yaml)] },
     subs: Submission.where(assignment_id: asgs.map(&:id)).order(:assignment_id, :user_id)
                     .map { |x| [names[x.assignment_id], names[x.user_id], x.workflow_state, x.cached_due_date&.utc&.iso8601, x.anonymous_id.present?, x.lti_id.present?] },

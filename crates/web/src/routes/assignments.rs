@@ -18,7 +18,7 @@ mod rubric_views;
 mod web_actions;
 
 pub(crate) use api_crud::{create_for_topic, destroy_assignment_saves, update_for_rest_topic, update_for_topic};
-pub(crate) use date_details::update_discussion_overrides;
+pub(crate) use date_details::{check_new_topic_overrides, update_discussion_overrides};
 
 use std::collections::HashMap;
 use std::sync::OnceLock;

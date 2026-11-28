@@ -96,6 +96,41 @@ pub(crate) async fn update_discussion_overrides(call: Call, course_id: i64, topi
     update_discussion_action(call, course_id.to_string(), topic_id.to_string(), None).await
 }
 
+/// The checks `update_discussion_overrides` makes on its `assignment_overrides`,
+/// for a topic not created yet: nothing is written.
+pub(crate) async fn check_new_topic_overrides(
+    call: &Call,
+    course_id: i64,
+    unlock_at: Option<NaiveDateTime>,
+    lock_at: Option<NaiveDateTime>,
+) -> Result<(), Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let me = call.ctx.login.as_ref().map(|l| l.user.id).ok_or(Fallback("date_details overrides no user"))?;
+    let sec_ids = store::active_course_section_ids(pool, course_id).await?;
+    let scope = GroupScope {
+        users: vec![UserId(me)],
+        courses: vec![CourseId(course_id)],
+        course_sections: sec_ids,
+        ..Default::default()
+    };
+    let mut perm = CwPerm::load(call, &scope, &CourseworkScope::default()).await?;
+    super::overrides::prepare_sync_object_overrides(
+        pool,
+        course_id,
+        vec![],
+        None,
+        false,
+        call.params.value("assignment_overrides"),
+        &mut perm,
+        me,
+        None,
+        unlock_at,
+        lock_at,
+    )
+    .await?;
+    Ok(())
+}
+
 pub async fn update_quiz(
     State(app): State<AppState>,
     Path((course, quiz)): Path<(String, String)>,

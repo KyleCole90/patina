@@ -22,10 +22,12 @@ def twin(root, tag, side)
   a.discussion_topic.update!(message: "<p>R1 body</p>", discussion_type: "threaded", user: teacher)
   out["r1_id"] = a.discussion_topic.id
   out["ra1_id"] = a.id
-  %w[U1 U2 U3].each_with_index do |t, i|
+  %w[U1 U2 U3 U4 U5].each_with_index do |t, i|
     topic = course.discussion_topics.create!(title: t, message: "<p>#{t} body</p>", user: teacher, discussion_type: "threaded")
     out["u#{i + 1}_id"] = topic.id
   end
+  att = Attachment.create!(context: teacher, filename: "f #{side}.txt", display_name: "f.txt", uploaded_data: StringIO.new("hi"), user: teacher)
+  out["att_id"] = att.id
   o = DiscussionTopic.find(out["u2_id"]).assignment_overrides.create!(set_type: "ADHOC", unlock_at: Time.utc(2026, 1, 1), unlock_at_overridden: true)
   o.assignment_override_students.create!(user: s1)
   out

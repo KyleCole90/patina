@@ -643,3 +643,41 @@ pub async fn unlink_topic_assignment(pool: &PgPool, topic_id: i64) -> Result<(),
         .await
         .map(drop)
 }
+
+/// `Course#participating_admins`: the stream recipients of a topic only
+/// admins can see (`visible_to_admins_only?`, e.g. its lock date has passed).
+pub async fn active_course_admin_ids(pool: &PgPool, course_id: i64, now: NaiveDateTime) -> Result<Vec<i64>, Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT e.user_id FROM public.enrollments e \
+         INNER JOIN public.users u ON u.id = e.user_id \
+         WHERE e.course_id = $1 AND e.workflow_state = 'active' \
+           AND e.type IN ('TeacherEnrollment', 'TaEnrollment', 'DesignerEnrollment') \
+           AND (e.start_at IS NULL OR e.start_at <= $2) AND (e.end_at IS NULL OR e.end_at >= $2) \
+           AND u.workflow_state <> 'deleted' ORDER BY e.user_id",
+    )
+    .bind(course_id)
+    .bind(now)
+    .fetch_all(pool)
+    .await
+}
+
+/// `discussion_topic.attachment = attachment`, then `sync_attachment_with_publish_state`
+/// (`update_attribute(:locked, ...)` writes only a change).
+pub async fn attach_topic_file(pool: &PgPool, topic_id: i64, attachment_id: i64, locked: bool, now: NaiveDateTime) -> Result<(), Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("UPDATE discussion_topics SET attachment_id = $2 WHERE id = $1")
+        .bind(topic_id)
+        .bind(attachment_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "UPDATE attachments SET locked = $2, updated_at = $3 \
+         WHERE id = $1 AND file_state <> 'hidden' AND locked IS DISTINCT FROM $2",
+    )
+    .bind(attachment_id)
+    .bind(locked)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await
+}

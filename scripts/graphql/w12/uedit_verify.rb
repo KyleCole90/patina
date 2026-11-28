@@ -5,8 +5,8 @@ setup = JSON.parse(File.read(ARGV[0]))
 def state(e)
   since = Time.zone.parse(e["since"])
   names = { e["teacher_id"] => "teacher", e["s1_id"] => "s1", e["course_id"] => "course", e["g1_id"] => "g1",
-            e["r1_id"] => "r1", e["ra1_id"] => "ra1", e["u1_id"] => "u1", e["u2_id"] => "u2", e["u3_id"] => "u3" }
-  tids = [e["r1_id"], e["u1_id"], e["u2_id"], e["u3_id"]]
+            e["r1_id"] => "r1", e["ra1_id"] => "ra1", e["u1_id"] => "u1", e["u2_id"] => "u2", e["u3_id"] => "u3", e["u4_id"] => "u4", e["u5_id"] => "u5", e["att_id"] => "att" }
+  tids = [e["r1_id"], e["u1_id"], e["u2_id"], e["u3_id"], e["u4_id"], e["u5_id"]]
   ovs = AssignmentOverride.where(discussion_topic_id: tids).or(AssignmentOverride.where(assignment_id: e["ra1_id"])).order(:id).to_a
   ovs.each_with_index { |o, i| names[o.id] = "ov#{i}" }
   norm = lambda do |str|
@@ -27,11 +27,11 @@ def state(e)
   end
   tsx = ->(h) { h.transform_values { |x| x.is_a?(Time) ? x.utc.iso8601 : x } }
   a = Assignment.find(e["ra1_id"])
-  tskip = %w[id created_at updated_at context_id assignment_id old_assignment_id user_id editor_id root_account_id last_reply_at edited_at posted_at context_code]
+  tskip = %w[id created_at updated_at context_id assignment_id old_assignment_id user_id editor_id root_account_id last_reply_at edited_at posted_at context_code attachment_id]
   {
     asg: [tsx.call(a.attributes.except(*%w[id created_at updated_at lti_context_id context_id assignment_group_id root_account_id])), a.updated_at > since],
     versions: Version.where(versionable_type: "Assignment", versionable_id: a.id).order(:number).map { |v| [v.number, norm.call(v.yaml)] },
-    topics: DiscussionTopic.where(id: tids).order(:id).map { |t| [names[t.id], names[t.assignment_id], names[t.old_assignment_id], tsx.call(t.attributes.except(*tskip)), names[t.editor_id], t.updated_at > since] },
+    topics: DiscussionTopic.where(id: tids).order(:id).map { |t| [names[t.id], names[t.attachment_id], names[t.assignment_id], names[t.old_assignment_id], tsx.call(t.attributes.except(*tskip)), names[t.editor_id], t.updated_at > since] },
     ovs: ovs.map { |o| [names[o.id], names[o.assignment_id], names[o.discussion_topic_id], o.set_type, o.workflow_state, o.lock_at&.utc&.iso8601, o.lock_at_overridden, o.unlock_at_overridden, o.title&.gsub(/ [ru]\b/, " X"), o.assignment_version, o.assignment_override_students.map { |x| [names[x.user_id], x.workflow_state] }] },
     ovv: Version.where(versionable_type: "AssignmentOverride", versionable_id: ovs.map(&:id)).order(:versionable_id, :number).map { |v| [names[v.versionable_id], v.number, norm.call(v.yaml)] },
     subs: Submission.where(assignment_id: a.id).order(:user_id).map { |x| [names[x.user_id], x.workflow_state, x.updated_at > since] },
@@ -39,9 +39,10 @@ def state(e)
     sis: StreamItem.where(asset_type: "DiscussionTopic", asset_id: tids).order(:asset_id).map { |si| [names[si.asset_id], canon.call(YAML.unsafe_load(si.read_attribute_before_type_cast("data"))), si.stream_item_instances.order(:user_id).map { |i| [names[i.user_id], i.workflow_state] }] },
     scores: Score.joins(:enrollment).where(enrollments: { course_id: e["course_id"] }).order("enrollments.user_id", :assignment_group_id, :course_score)
                  .map { |sc| [names[sc.enrollment.user_id], sc.course_score, names[sc.assignment_group_id], sc.current_score, sc.final_score, sc.workflow_state] },
+    att: Attachment.where(id: e["att_id"]).map { |x| [x.locked, x.updated_at > since] },
     groups: AssignmentGroup.where(id: e["g1_id"]).map { |g| g.updated_at > since },
     jobs: Delayed::Job.where("created_at >= ?", since).order(:id).map { |j| [j.tag, j.strand && norm.call(j.strand)] }
-                      .select { |j| j.inspect.match?(/course|ra1|r1|u1|u2|u3|s1|teacher/) }.sort_by(&:inspect)
+                      .select { |j| j.inspect.match?(/course|ra1|r1|u\d|s1|teacher/) }.sort_by(&:inspect)
   }
 end
 

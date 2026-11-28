@@ -1319,3 +1319,28 @@ pub(super) async fn version_ungraded_overrides(
     }
     Ok(())
 }
+
+/// A Call carrying `assignment_overrides` shaped like the date details API's.
+fn overrides_call(req: &GqlRequest, overrides: &[Value]) -> Result<crate::api::Call, Fallback> {
+    let list = overrides.iter().map(graded_override).collect::<Result<Vec<_>, _>>()?;
+    let mut params = Map::new();
+    params.insert("assignment_overrides".into(), Value::Array(list));
+    Ok(crate::api::Call {
+        ctx: req.call.ctx.clone(),
+        params: crate::api::Params::from_query("").with_json(params),
+        enc: crate::api::Encoding::default(),
+        origin: req.call.origin.clone(),
+    })
+}
+
+/// CreateDiscussionTopic's `update_ungraded_discussion`, checked before the insert.
+pub(super) async fn check_create_ungraded_overrides(
+    req: &GqlRequest,
+    course_id: i64,
+    overrides: &[Value],
+    unlock_at: Option<NaiveDateTime>,
+    lock_at: Option<NaiveDateTime>,
+) -> Result<(), Fallback> {
+    let call = overrides_call(req, overrides)?;
+    crate::routes::assignments::check_new_topic_overrides(&call, course_id, unlock_at, lock_at).await
+}

@@ -914,13 +914,16 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
     } {
         return Err(Fallback("graphql: CreateDiscussionTopic groupCategoryId"));
     }
-    if match vars.get("ungradedDiscussionOverrides") {
-        Some(Value::Array(a)) => !a.is_empty(),
-        Some(v) if !v.is_null() => true,
-        _ => false,
-    } {
-        return Err(Fallback("graphql: CreateDiscussionTopic overrides"));
-    }
+    let create_overrides: Option<Vec<Value>> = match vars.get("ungradedDiscussionOverrides") {
+        Some(Value::Array(a)) if !a.is_empty() => {
+            if graded_input.is_some() {
+                return Err(Fallback("graphql: CreateDiscussionTopic overrides"));
+            }
+            Some(a.clone())
+        }
+        Some(Value::Array(_)) | None | Some(Value::Null) => None,
+        Some(_) => return Err(Fallback("graphql: CreateDiscussionTopic overrides")),
+    };
 
     let Some(context_id) = parse_id_var(
         vars.get("contextId"),
@@ -1390,15 +1393,18 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
     if should_send_to_stream {
         if context_type == "Course" {
             let c = course_meta.as_ref().unwrap();
-            if c.workflow_state != "available"
-                || c.conclude_at.is_some_and(|d| d < now)
-                || should_lock_yet
-            {
+            if c.workflow_state != "available" || c.conclude_at.is_some_and(|d| d < now) {
                 return Err(Fallback("graphql: CreateDiscussionTopic inactive course stream"));
             }
-            let base = gw7::active_course_participant_ids(pool, c.id, now)
-                .await
-                .map_err(db_err)?;
+            // `not_available_anymore?`: only admins get the stream item
+            let base = if should_lock_yet {
+                if is_announcement {
+                    return Err(Fallback("graphql: CreateDiscussionTopic locked announcement stream"));
+                }
+                gw12::active_course_admin_ids(pool, c.id, now).await.map_err(db_err)?
+            } else {
+                gw7::active_course_participant_ids(pool, c.id, now).await.map_err(db_err)?
+            };
             let visible = if is_section_specific {
                 gw10::filter_users_with_section_visibility(pool, c.id, &section_ids, &base)
                     .await
@@ -1429,7 +1435,8 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
             .await
             .map_err(db_err)?;
         }
-        if !stream_recips.contains(&req.user_id) {
+        // `participants` adds the author; `participating_admins` (locked) doesn't
+        if !should_lock_yet && !stream_recips.contains(&req.user_id) {
             stream_recips.push(req.user_id);
         }
         stream_recips.sort_unstable();
@@ -1480,6 +1487,14 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
         }
         None => None,
     };
+
+    // `update_ungraded_discussion` after the save: checked now, applied below
+    if let Some(list) = &create_overrides {
+        if context_type != "Course" || is_announcement {
+            return Err(Fallback("graphql: CreateDiscussionTopic overrides context"));
+        }
+        super::ops_w12_writes::check_create_ungraded_overrides(req, context_id, list, delayed_post_at, lock_at).await?;
+    }
 
     // 10. Perform DB writes.
     if is_announcement {
@@ -1533,6 +1548,10 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
 
     if let Some(run_at) = delayed_post_at {
         enqueue_delayed_post_job(pool, topic_id, run_at, now).await?;
+    }
+    if let Some(list) = &create_overrides {
+        super::ops_w12_writes::apply_ungraded_overrides(req, context_id, topic_id, list).await?;
+        super::ops_w12_writes::version_ungraded_overrides(req, topic_id, &[], now).await?;
     }
 
     if should_send_to_stream && !stream_recips.is_empty() {
@@ -1656,79 +1675,7 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
                 "User" if att.context_id == req.user_id => true,
                 _ => false,
             };
-            let blocked = !is_att_admin
-                && (sync_attachment_locked
-                    || att.locked
-                    || att.unlock_at.is_some_and(|u| u > now)
-                    || att.lock_at.is_some_and(|l| l < now));
-            let url = if blocked {
-                Value::Null
-            } else {
-                let mut params = vec![("download_frd", "1".to_string())];
-                if !disable_uuid_verifier {
-                    if let Some(uuid) = att.uuid.as_deref() {
-                        params.push(("verifier", uuid.to_string()));
-                    }
-                }
-                params.sort_by(|a, b| a.0.cmp(b.0));
-                let qs = params
-                    .into_iter()
-                    .map(|(k, v)| format!("{k}={v}"))
-                    .collect::<Vec<_>>()
-                    .join("&");
-                Value::String(format!("{}/files/{}/download?{qs}", req.call.origin, att.id))
-            };
-            let ur_val = if let Some(ur_id) = att.usage_rights_id {
-                let urs = gdisc::usage_rights_by_ids(pool, &[ur_id])
-                    .await
-                    .map_err(db_err)?;
-                match urs.get(&ur_id) {
-                    Some(ur) => {
-                        let mut urm = Map::new();
-                        urm.insert(
-                            "id".into(),
-                            Value::String(encode_relay_id("UsageRights", ur.id)),
-                        );
-                        urm.insert(
-                            "legalCopyright".into(),
-                            ur.legal_copyright
-                                .as_ref()
-                                .map_or(Value::Null, |s| Value::String(s.clone())),
-                        );
-                        urm.insert(
-                            "license".into(),
-                            ur.license
-                                .as_ref()
-                                .map_or(Value::Null, |s| Value::String(s.clone())),
-                        );
-                        urm.insert(
-                            "useJustification".into(),
-                            ur.use_justification
-                                .as_ref()
-                                .map_or(Value::Null, |s| Value::String(s.clone())),
-                        );
-                        urm.insert("_id".into(), Value::String(ur.id.to_string()));
-                        typename(&mut urm, apollo, "UsageRights");
-                        Value::Object(urm)
-                    }
-                    None => Value::Null,
-                }
-            } else {
-                Value::Null
-            };
-            let mut am = Map::new();
-            am.insert("id".into(), Value::String(encode_relay_id("File", att.id)));
-            am.insert("_id".into(), Value::String(att.id.to_string()));
-            am.insert(
-                "displayName".into(),
-                att.display_name
-                    .as_ref()
-                    .map_or(Value::Null, |s| Value::String(s.clone())),
-            );
-            am.insert("url".into(), url);
-            am.insert("usageRights".into(), ur_val);
-            typename(&mut am, apollo, "File");
-            Value::Object(am)
+            edit_v2_attachment_json(req, &att, is_att_admin, sync_attachment_locked, disable_uuid_verifier, apollo, now).await?
         } else {
             Value::Null
         };
@@ -2568,9 +2515,13 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
     if !matches!(vars.get("anonymousState"), None | Some(Value::Null)) {
         return fb("graphql: UpdateDiscussionTopic anonymousState");
     }
-    if nonempty("fileId") {
-        return fb("graphql: UpdateDiscussionTopic fileId");
-    }
+    // `fileId`: a file of the user's own, attached to a topic without one
+    let file_id = match vars.get("fileId") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s.trim().is_empty() => None,
+        Some(Value::String(s)) => Some(s.trim().parse::<i64>().map_err(|_| Fallback("graphql: UpdateDiscussionTopic fileId"))?),
+        Some(_) => return fb("graphql: UpdateDiscussionTopic fileId"),
+    };
     if !matches!(vars.get("specificSections"), None | Some(Value::Null))
         && vars.get("specificSections").and_then(Value::as_str) != Some("all")
     {
@@ -2656,16 +2607,36 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
         is_section_specific: false,
         only_visible_to_overrides: topic.only_visible_to_overrides,
     };
-    let can_update = flags
+    let (can_update, can_attach) = flags
         .settle(&env, |f| {
             let p = Policy::new(&facts, f, now);
-            p.grants(&ptopic, Some(UserId(req.user_id)), "update")
+            (p.grants(&ptopic, Some(UserId(req.user_id)), "update"), p.grants(&ptopic, Some(UserId(req.user_id)), "attach"))
         })
         .await
         .map_err(|_| Fallback("graphql: policy eval error"))?;
     if !can_update {
         return fb("graphql: UpdateDiscussionTopic insufficient permission");
     }
+    let new_file = match file_id {
+        Some(fid) if Some(fid) != topic.attachment_id => {
+            if !can_attach {
+                return fb("graphql: UpdateDiscussionTopic attach permission");
+            }
+            let att = gdisc::attachments_by_ids(pool, &[fid])
+                .await
+                .map_err(db_err)?
+                .remove(&fid)
+                .ok_or(Fallback("graphql: UpdateDiscussionTopic fileId"))?;
+            if gw7::find_attachment_owner(pool, fid).await.map_err(db_err)?.flatten() != Some(req.user_id)
+                || att.context_type != "User"
+                || att.context_id != req.user_id
+            {
+                return fb("graphql: UpdateDiscussionTopic fileId owner");
+            }
+            Some(att)
+        }
+        _ => None,
+    };
     if gw7::has_any_notification(
         pool,
         &["New Discussion Topic", "New Announcement", "Announcement Created By You"],
@@ -2784,10 +2755,8 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
     let delayed_post_at = dt_in("delayedPostAt", cur_delayed)?;
     let unlock_at = if vars.contains_key("delayedPostAt") { delayed_post_at } else { topic.unlock_at };
     let lock_at = dt_in("lockAt", topic.lock_at)?;
-    // a past lock date changes who gets the stream item (`locked_for?`)
-    if lock_at.is_some_and(|d| d < now) {
-        return fb("graphql: UpdateDiscussionTopic availability dates");
-    }
+    // `not_available_anymore?`: only admins get the stream item
+    let admins_only = lock_at.is_some_and(|d| d < now);
     // `process_future_date_inputs`: a published topic posting later is post_delayed
     let post_delayed = delayed_post_at.is_some_and(|d| d > now);
     if topic.unlock_at.is_some_and(|d| d > now) {
@@ -2879,6 +2848,10 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
             enqueue_delayed_post_job(pool, topic.id, run_at, now).await?;
         }
     }
+    if let Some(att) = &new_file {
+        // `sync_attachment_with_publish_state`: locked while the topic isn't available
+        gw12::attach_topic_file(pool, topic.id, att.id, post_delayed || admins_only, now).await.map_err(db_err)?;
+    }
     // `update_associated_content_tags`: module items follow the title
     if guards.has_content_tags && Some(&title) != topic.title.as_ref() {
         canvas_db::assignments_store::sync_content_tags(pool, "DiscussionTopic", topic.id, &title, "active", now)
@@ -2893,7 +2866,11 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
         .ok_or(Fallback("graphql: UpdateDiscussionTopic topic vanished"))?;
     // a post_delayed topic isn't sent to streams
     if content_changed && !post_delayed {
-        let recips = gw7::active_course_participant_ids(pool, course.id, now).await.map_err(db_err)?;
+        let recips = if admins_only {
+            gw12::active_course_admin_ids(pool, course.id, now).await.map_err(db_err)?
+        } else {
+            gw7::active_course_participant_ids(pool, course.id, now).await.map_err(db_err)?
+        };
         if !recips.is_empty() {
             if let Some(extra) = gw7::stream_topic_extra(pool, topic.id).await.map_err(db_err)? {
                 let (total_root, latest) = gw7::latest_root_entries_for_stream(pool, topic.id, 3)
@@ -2913,7 +2890,7 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
                     &latest,
                     short_name.as_deref().unwrap_or(""),
                     None,
-                    None,
+                    new_file.as_ref().map(|a| (a.id, a.display_name.as_deref())),
                 );
                 let read_states = gw7::topic_participant_read_states(pool, topic.id, &recips)
                     .await
@@ -2951,7 +2928,17 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
     dt.insert("expandedLocked".into(), Value::Bool(fresh.expanded_locked));
     dt.insert("sortOrder".into(), Value::String(fresh.sort_order.clone()));
     dt.insert("sortOrderLocked".into(), Value::Bool(fresh.sort_order_locked));
-    dt.insert("attachment".into(), Value::Null);
+    let attachment_json = match &new_file {
+        Some(att) => {
+            let root = Target::account(&env, req.call.ctx.domain_root_account.id)
+                .await
+                .map_err(|_| Fallback("graphql: flag eval error"))?;
+            let no_verifier = env.feature_enabled(&root, "disable_adding_uuid_verifier_in_api").await.unwrap_or(false);
+            edit_v2_attachment_json(req, att, true, post_delayed || admins_only, no_verifier, true, now).await?
+        }
+        None => Value::Null,
+    };
+    dt.insert("attachment".into(), attachment_json);
     if let Some(before) = &ungraded_before {
         super::ops_w12_writes::version_ungraded_overrides(req, topic.id, before, now).await?;
     }
@@ -2981,4 +2968,91 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
     let mut data = Map::new();
     data.insert("updateDiscussionTopic".into(), Value::Object(payload));
     Ok(req.call.json(data_response(data)))
+}
+
+/// `EditV2Attachment` on the topic payload: the file's download url (none when
+/// it's locked for a viewer who doesn't manage the file) and its usage rights.
+async fn edit_v2_attachment_json(
+    req: &GqlRequest,
+    att: &gdisc::AttachmentFullRow,
+    is_att_admin: bool,
+    sync_attachment_locked: bool,
+    disable_uuid_verifier: bool,
+    apollo: bool,
+    now: NaiveDateTime,
+) -> Result<Value, Fallback> {
+    let pool = req.call.ctx.app.db.default_pool();
+    let blocked = !is_att_admin
+        && (sync_attachment_locked
+            || att.locked
+            || att.unlock_at.is_some_and(|u| u > now)
+            || att.lock_at.is_some_and(|l| l < now));
+    let url = if blocked {
+        Value::Null
+    } else {
+        let mut params = vec![("download_frd", "1".to_string())];
+        if !disable_uuid_verifier {
+            if let Some(uuid) = att.uuid.as_deref() {
+                params.push(("verifier", uuid.to_string()));
+            }
+        }
+        params.sort_by(|a, b| a.0.cmp(b.0));
+        let qs = params
+            .into_iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("&");
+        Value::String(format!("{}/files/{}/download?{qs}", req.call.origin, att.id))
+    };
+    let ur_val = if let Some(ur_id) = att.usage_rights_id {
+        let urs = gdisc::usage_rights_by_ids(pool, &[ur_id])
+            .await
+            .map_err(db_err)?;
+        match urs.get(&ur_id) {
+            Some(ur) => {
+                let mut urm = Map::new();
+                urm.insert(
+                    "id".into(),
+                    Value::String(encode_relay_id("UsageRights", ur.id)),
+                );
+                urm.insert(
+                    "legalCopyright".into(),
+                    ur.legal_copyright
+                        .as_ref()
+                        .map_or(Value::Null, |s| Value::String(s.clone())),
+                );
+                urm.insert(
+                    "license".into(),
+                    ur.license
+                        .as_ref()
+                        .map_or(Value::Null, |s| Value::String(s.clone())),
+                );
+                urm.insert(
+                    "useJustification".into(),
+                    ur.use_justification
+                        .as_ref()
+                        .map_or(Value::Null, |s| Value::String(s.clone())),
+                );
+                urm.insert("_id".into(), Value::String(ur.id.to_string()));
+                typename(&mut urm, apollo, "UsageRights");
+                Value::Object(urm)
+            }
+            None => Value::Null,
+        }
+    } else {
+        Value::Null
+    };
+    let mut am = Map::new();
+    am.insert("id".into(), Value::String(encode_relay_id("File", att.id)));
+    am.insert("_id".into(), Value::String(att.id.to_string()));
+    am.insert(
+        "displayName".into(),
+        att.display_name
+            .as_ref()
+            .map_or(Value::Null, |s| Value::String(s.clone())),
+    );
+    am.insert("url".into(), url);
+    am.insert("usageRights".into(), ur_val);
+    typename(&mut am, apollo, "File");
+    Ok(Value::Object(am))
 }
