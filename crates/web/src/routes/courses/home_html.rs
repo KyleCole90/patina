@@ -538,8 +538,11 @@ async fn course_show_page(
     if facts.has_pending_enrollment {
         return Err(Fallback("courses#show pending enrollment invitation"));
     }
-    if !is_non_feed && facts.has_stream_items {
-        return Err(Fallback("courses#show dynamic stream items"));
+    // the feed's stream items render below (`shared/_recent_activity`)
+    let feed_has_items = !is_non_feed && facts.has_stream_items;
+    if feed_has_items && (facts.has_course_groups_any || course.workflow_state == "completed") {
+        // `@contexts += groups`, or a concluded course the stream skips
+        return Err(Fallback("courses#show stream items with groups or concluded"));
     }
     if facts.has_sub_nav_tools {
         return Err(Fallback("courses#show course_home_sub_navigation tools"));
@@ -559,6 +562,27 @@ async fn course_show_page(
 
     let email = cdb::user_primary_email(pool, me).await?;
     let user_groups = cdb::course_user_groups(pool, cid, me).await?;
+    let stream_html = if feed_has_items {
+        let call = crate::api::Call {
+            ctx: req.ctx.clone(),
+            params: crate::api::Params::from_query(""),
+            enc: crate::api::Encoding::default(),
+            origin: req.base_url(),
+        };
+        let heading = format!("Recent Activity in {}", html_escape(display_short));
+        let (html, count) = crate::routes::dashboard::page_views::recent_activity_html(
+            &call,
+            me,
+            me,
+            None,
+            Some(("Course", cid)),
+            &heading,
+        )
+        .await?;
+        (count > 0).then_some(html)
+    } else {
+        None
+    };
     let notifications_enabled = if enrollment.is_some() {
         cdb::course_notifications_enabled_for_user(pool, cid, me).await?
     } else {
@@ -1742,22 +1766,26 @@ async fn course_show_page(
                 "<div class=\"ic-notification\">\n  <div class=\"ic-notification__icon\" role=\"presentation\">\n    <i class=\"icon-info\"></i>\n    <span class=\"screenreader-only\">\n      information\n    </span>\n  </div>\n  <div class=\"ic-notification__content\">\n    <div class=\"ic-notification__message\">\n      <h4 class=\"ic-notification__title\">\n        Notifications.\n      </h4>\n      <span class=\"notification_message\">\n        Tell us how and when you would like to be notified of events in Canvas.\n      </span>\n    </div>\n    <div class=\"ic-notification__actions\">\n      <a class=\"Button Button--small Button--primary element_toggler_inst_focus_ring\" role=\"button\" href=\"/profile/communication\">Notification Preferences</a>\n    </div>\n  </div>\n</div>\n",
             );
         }
-        let instui_nav = shell.flag(Owner::Root, "instui_nav");
-        let esc_short = html_escape(display_short);
-        if instui_nav {
-            content.push_str(&format!(
-                "<div class=\"page_header_container\">\n  <h1 class=\"page_header\">\n    Recent Activity in {esc_short}\n  </h1>\n</div>\n"
-            ));
+        if let Some(h) = &stream_html {
+            content.push_str(h);
         } else {
-            content.push_str(&format!(
-                "<div class=\"page_header_container\">\n    <h2 class=\"recent-activity-header\">\n        Recent Activity in {esc_short}\n    </h2>\n</div>\n"
-            ));
-        }
-        content.push_str("<ul class=\"recent_activity unstyled_list\">\n</ul>\n");
-        if !show_welcome {
-            content.push_str(
-                "<div class=\"ic-notification\">\n  <div class=\"ic-notification__icon\" role=\"presentation\">\n    <i class=\"icon-info\"></i>\n    <span class=\"screenreader-only\">\n      information\n    </span>\n  </div>\n  <div class=\"ic-notification__content\">\n    <div class=\"ic-notification__message\">\n      <div class=\"ic-notification__title no_recent_messages\">\n        No Recent Messages\n      </div>\n      <span class=\"notification_message\">\n      You don&#39;t have any messages to show in your stream yet.  Once you\nbegin participating in your courses you&#39;ll see this stream fill up\nwith messages from discussions, grading updates, private messages between\nyou and other users, etc.\n      </span>\n    </div>\n  </div>\n</div>\n",
-            );
+            let instui_nav = shell.flag(Owner::Root, "instui_nav");
+            let esc_short = html_escape(display_short);
+            if instui_nav {
+                content.push_str(&format!(
+                    "<div class=\"page_header_container\">\n  <h1 class=\"page_header\">\n    Recent Activity in {esc_short}\n  </h1>\n</div>\n"
+                ));
+            } else {
+                content.push_str(&format!(
+                    "<div class=\"page_header_container\">\n    <h2 class=\"recent-activity-header\">\n        Recent Activity in {esc_short}\n    </h2>\n</div>\n"
+                ));
+            }
+            content.push_str("<ul class=\"recent_activity unstyled_list\">\n</ul>\n");
+            if !show_welcome {
+                content.push_str(
+                    "<div class=\"ic-notification\">\n  <div class=\"ic-notification__icon\" role=\"presentation\">\n    <i class=\"icon-info\"></i>\n    <span class=\"screenreader-only\">\n      information\n    </span>\n  </div>\n  <div class=\"ic-notification__content\">\n    <div class=\"ic-notification__message\">\n      <div class=\"ic-notification__title no_recent_messages\">\n        No Recent Messages\n      </div>\n      <span class=\"notification_message\">\n      You don&#39;t have any messages to show in your stream yet.  Once you\nbegin participating in your courses you&#39;ll see this stream fill up\nwith messages from discussions, grading updates, private messages between\nyou and other users, etc.\n      </span>\n    </div>\n  </div>\n</div>\n",
+                );
+            }
         }
         content.push_str("</div>\n<div id=\"wizard_box\"></div>");
     }
