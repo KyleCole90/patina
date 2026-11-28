@@ -265,21 +265,7 @@ async fn create_action(call: Call, raw_group: String, lang: Option<String>) -> O
             return Err(Fallback("membership create triggers diff tag override recompute"));
         }
     }
-    // `update_cached_due_dates` (after commit) for a collaborative group
-    let due_date_assignments = match group.group_category_id {
-        Some(cat_id) if group.context_type == "Course" && !group.non_collaborative => {
-            let aids = canvas_db::gradebook_rows::group_category_due_date_assignments(pool, group.context_id, cat_id).await?;
-            // `LatePolicyApplicator.for_assignment` runs for a single assignment
-            if aids.len() == 1 && canvas_db::speedgrader_rows::has_late_policy_for_course(pool, group.context_id).await? {
-                return Err(Fallback("membership create triggers LatePolicyApplicator"));
-            }
-            if canvas_db::gradebook_rows::any_auditable_assignment(pool, &aids).await? {
-                return Err(Fallback("membership create audits due dates"));
-            }
-            aids
-        }
-        _ => Vec::new(),
-    };
+    let due_date_assignments = due_date_assignments(pool, &group).await?;
 
     let cat = match group.group_category_id {
         Some(cid) => gdb::find_active_group_category(pool, cid).await?,
@@ -590,19 +576,27 @@ async fn update_action(
     };
 
     let pool = call.ctx.app.db.default_pool();
-    if new_state != mem.workflow_state && group.context_type == "Course" {
-        if let Some(cat_id) = group.group_category_id {
-            if gdb::category_has_course_assignments(pool, "Course", group.context_id, cat_id).await? {
-                return Err(Fallback("membership update triggers SubmissionLifecycleManager"));
-            }
+    let state_changes = new_state != mem.workflow_state;
+    let due_date_assignments = if state_changes && group.context_type == "Course" {
+        if group.non_collaborative && gdb::active_group_overrides_exist(pool, group.id).await? {
+            return Err(Fallback("membership update triggers diff tag override recompute"));
         }
-    }
+        due_date_assignments(pool, &group).await?
+    } else {
+        Vec::new()
+    };
 
     let now = call.ctx.clock.now_naive();
     let mut tx = pool.begin().await?;
     let updated = gdb::update_group_membership(&mut tx, mem.id, new_state, new_mod, now).await?;
     gdb::touch_groups(&mut tx, &[group.id], now).await?;
     tx.commit().await?;
+    if state_changes {
+        canvas_db::gradebook_rows::membership_recompute_due_dates(
+            pool, group.context_id, group.root_account_id, &due_date_assignments, mem.user_id, now,
+        )
+        .await?;
+    }
 
     let mut rendered = render_memberships_json(&call, &group, &[updated], &[], false).await?;
     Ok(call.json(Value::Object(rendered.pop().unwrap())))
@@ -736,14 +730,8 @@ async fn destroy_action(
         if group.non_collaborative && gdb::active_group_overrides_exist(pool, group.id).await? {
             return Err(Fallback("membership destroy triggers diff tag override recompute"));
         }
-        if let Some(cat_id) = group.group_category_id {
-            if !group.non_collaborative
-                && gdb::category_has_course_assignments(pool, "Course", group.context_id, cat_id).await?
-            {
-                return Err(Fallback("membership destroy triggers SubmissionLifecycleManager"));
-            }
-        }
     }
+    let due_date_assignments = due_date_assignments(pool, &group).await?;
 
     let cat = match group.group_category_id {
         Some(cid) => gdb::find_active_group_category(pool, cid).await?,
@@ -762,6 +750,12 @@ async fn destroy_action(
     )
     .await?;
     tx.commit().await?;
+    if mem.workflow_state != "deleted" {
+        canvas_db::gradebook_rows::membership_recompute_due_dates(
+            pool, group.context_id, group.root_account_id, &due_date_assignments, mem.user_id, now,
+        )
+        .await?;
+    }
 
     Ok(call.json(json!({"ok": true})))
 }
@@ -796,14 +790,8 @@ async fn destroy_bulk_action(call: Call, raw_group: String, lang: Option<String>
         if group.non_collaborative && gdb::active_group_overrides_exist(pool, group.id).await? {
             return Err(Fallback("destroy_bulk with active overrides"));
         }
-        if let Some(cat_id) = group.group_category_id {
-            if !group.non_collaborative
-                && gdb::category_has_course_assignments(pool, "Course", group.context_id, cat_id).await?
-            {
-                return Err(Fallback("destroy_bulk triggers SubmissionLifecycleManager"));
-            }
-        }
     }
+    let due_date_assignments = if memberships.is_empty() { Vec::new() } else { due_date_assignments(pool, &group).await? };
 
     let mut scope_users = vec![UserId(me)];
     scope_users.extend(memberships.iter().map(|m| UserId(m.user_id)));
@@ -856,6 +844,12 @@ async fn destroy_bulk_action(call: Call, raw_group: String, lang: Option<String>
         )
         .await?;
         tx.commit().await?;
+        for uid in &deleted_user_ids {
+            canvas_db::gradebook_rows::membership_recompute_due_dates(
+                pool, group.context_id, group.root_account_id, &due_date_assignments, *uid, now,
+            )
+            .await?;
+        }
     }
 
     Ok(call.json(json!({
@@ -863,4 +857,23 @@ async fn destroy_bulk_action(call: Call, raw_group: String, lang: Option<String>
         "deleted_user_ids": deleted_user_ids,
         "unauthorized_user_ids": unauthorized_user_ids
     })))
+}
+
+/// `GroupMembership#update_cached_due_dates` for a collaborative course group:
+/// the assignments it recomputes (empty when it does nothing). The parts the
+/// port doesn't cover hand the request to Rails.
+async fn due_date_assignments(pool: &canvas_db::PgPool, group: &gdb::GroupRow) -> Result<Vec<i64>, Fallback> {
+    let Some(cat_id) = group.group_category_id.filter(|_| group.context_type == "Course" && !group.non_collaborative)
+    else {
+        return Ok(Vec::new());
+    };
+    let aids = canvas_db::gradebook_rows::group_category_due_date_assignments(pool, group.context_id, cat_id).await?;
+    // `LatePolicyApplicator.for_assignment` runs for a single assignment
+    if aids.len() == 1 && canvas_db::speedgrader_rows::has_late_policy_for_course(pool, group.context_id).await? {
+        return Err(Fallback("membership change triggers LatePolicyApplicator"));
+    }
+    if canvas_db::gradebook_rows::any_auditable_assignment(pool, &aids).await? {
+        return Err(Fallback("membership change audits due dates"));
+    }
+    Ok(aids)
 }

@@ -10,6 +10,21 @@ def q(sql):
                            "-Atc", sql], capture_output=True, text=True).stdout.strip()
 
 
+def send(base, tw, method, path, form):
+    h = {"Host": "www.example.com", "X-Canvas-Test-Reset": "1", "Accept": "application/json",
+         "Content-Type": "application/x-www-form-urlencoded", "X-Canvas-Test-Domain-Root-Account": str(s["root_id"]),
+         "X-Canvas-Test-Pseudonym": str(tw["p"])}
+    req = urllib.request.Request(base + path, data=urllib.parse.urlencode(form, doseq=True).encode(), headers=h, method=method)
+    try:
+        r = urllib.request.urlopen(req)
+    except urllib.error.HTTPError as e:
+        r = e
+    b = r.read().decode()
+    for k in ("ga", "gb", "s1", "s2"):
+        b = re.sub(rf"\b{tw[k]}\b", k.upper(), b)
+    return r.status, re.sub(r"\b\d{4,}\b", "N", b)
+
+
 def post(base, tw, group, uid):
     h = {"Host": "www.example.com", "X-Canvas-Test-Reset": "1", "Accept": "application/json",
          "Content-Type": "application/x-www-form-urlencoded", "X-Canvas-Test-Domain-Root-Account": str(s["root_id"]),
@@ -39,10 +54,18 @@ def rows(tw):
     return sub, asg, mem
 
 
-cases = [("join", "ga", "s1"), ("move", "gb", "s2")]
+def act(base, tw, name, g, u):
+    if name == "leave":
+        return send(base, tw, "DELETE", f"/api/v1/groups/{tw[g]}/users/{tw[u]}", {})
+    if name == "bulk_remove":
+        return send(base, tw, "DELETE", f"/api/v1/groups/{tw[g]}/users", {"user_ids[]": [tw[u]]})
+    return post(base, tw, g, u)
+
+
+cases = [("join", "ga", "s1"), ("move", "gb", "s2"), ("leave", "ga", "s1"), ("bulk_remove", "gb", "s2")]
 same = total = 0
 for name, g, u in cases:
-    a, b = post(rails, s["r"], g, u), post(rust, s["u"], g, u)
+    a, b = act(rails, s["r"], name, g, u), act(rust, s["u"], name, g, u)
     total += 2
     same += a == b
     if a != b:
