@@ -368,6 +368,18 @@ pub(crate) async fn item_redirect(
     Path((course, id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
+    // ExternalUrl tags render `url_show`, an HTML page.
+    if let Ok(tag_id) = id.parse::<i64>() {
+        let pool = app.db.default_pool();
+        if let Ok(tags) = mdb::content_tags_by_ids(pool, &[tag_id]).await {
+            if tags.iter().any(|t| t.content_type_str() == "ExternalUrl" && !t.deleted()) {
+                return crate::page::serve(app, req, move |r| {
+                    super::html_views::external_url_page(r, course, id)
+                })
+                .await;
+            }
+        }
+    }
     let lang = accept_language(&req);
     api::serve(app, req, move |call| item_redirect_action(call, course, id, lang)).await
 }

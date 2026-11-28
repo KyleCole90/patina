@@ -392,7 +392,10 @@ pub(crate) async fn reorder_items_action(
     if !can_update {
         return web_unauthorized(&call, wants_json(accept.as_deref()));
     }
-    if course_has_course_paces_setting(&course) {
+    // Saved tags run `update_course_pace_module_items`, which only acts on published paces.
+    if course_has_course_paces_setting(&course)
+        && mdb::course_has_published_paces(call.ctx.app.db.default_pool(), course.id).await?
+    {
         return Err(Fallback("context_modules#reorder_items with course_paces"));
     }
 

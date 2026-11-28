@@ -35,8 +35,8 @@ def send(base, path, who, form, accept="application/json"):
 
 
 def norm(o):
-    if isinstance(o, dict) and o.get("content_id") == 0:
-        o = {**o, "publishable_id": "<TAG ID>"}  # the tag's own id
+    if isinstance(o, dict) and (o.get("content_id") == 0 or o.get("content_type") == "ContextExternalTool"):
+        o = {**o, "publishable_id": "<TAG ID>"}  # the tag's own id (ExternalUrl, SubHeader, tools)
     if isinstance(o, dict):
         return {k: ("<N>" if k in ("id", "created_at", "updated_at", "context_module_id") else norm(v))
                 for k, v in o.items()}
@@ -64,6 +64,17 @@ cases = [
     ("teacher", {"item[type]": "assignment", "item[id]": "999999"}),
     ("teacher", {"item[type]": "bogus", "item[id]": "1"}),
     ("student", {"item[type]": "sub_header", "item[title]": "Nope"}),
+    ("teacher", {"item[type]": "external_tool", "item[id]": s["tool"], "item[url]": "http://tool.example.com/other?x=1",
+                 "item[new_tab]": "1", "item[indent]": "1"}),
+    ("teacher", {"item[type]": "context_external_tool", "item[id]": s["tool"], "item[title]": "Named",
+                 "item[url]": "http://tool.example.com/launch"}),
+    ("teacher", {"item[type]": "external_tool", "item[id]": "0", "item[url]": "https://elsewhere.example.org/x",
+                 "item[title]": "Unknown tool", "item[new_tab]": "0"}),
+    ("teacher", {"item[type]": "external_tool", "item[url]": "http://tool.example.com/launch"}),
+    ("teacher", {"item[type]": "external_tool", "item[id]": s["tool"], "item[url]": "http://tool.example.com/launch",
+                 "item[iframe][width]": "640", "item[iframe][height]": "480"}),
+    ("teacher", {"item[type]": "external_tool", "item[id]": s["tool"], "item[url]": "http://tool.example.com/launch",
+                 "item[iframe][width]": "640"}),
 ]
 
 same = diffs = 0
@@ -78,7 +89,14 @@ for who, form in cases:
         same += 1
     else:
         diffs += 1
-        print(f"DIFF {who} {form}\n  rails {a[0]} {a[1]} {str(ja)[:1500]}\n  rust  {b[0]} {b[1]} {str(jb)[:1500]}")
+        print(f"DIFF {who} {form} status {a[0]}/{b[0]}")
+        ca = ja.get("content_tag", {}) if isinstance(ja, dict) else {}
+        cb = jb.get("content_tag", {}) if isinstance(jb, dict) else {}
+        for k in sorted(set(ca) | set(cb)):
+            if ca.get(k) != cb.get(k):
+                print(f"   {k}: rails={str(ca.get(k))[:300]} rust={str(cb.get(k))[:300]}")
+        if not ca and not cb:
+            print(f"  rails {str(ja)[:800]}\n  rust  {str(jb)[:800]}")
 # HTML refusal (Rails renders the unauthorized page; Rust hands it to Rails)
 a = send(rails, f"/courses/{c}/modules/{s['ma']}/items", "student", {"item[type]": "sub_header"}, accept="text/html")
 b = send(rust, f"/courses/{c}/modules/{s['mb']}/items", "student", {"item[type]": "sub_header"}, accept="text/html")

@@ -2071,3 +2071,199 @@ pub(super) fn datetime_string_utc(dt: chrono::NaiveDateTime, now: chrono::NaiveD
     };
     format!("{date_part} at {}", time_part.trim())
 }
+
+// ============================================================================
+// GET /courses/:course_id/modules/items/:id for an ExternalUrl tag (`url_show`)
+// ============================================================================
+
+const URL_SHOW_RIGHTS: &[&str] = &["read", "read_as_admin", "participate_as_student"];
+
+/// `ContextModulesController#item_redirect` -> `content_tag_redirect` for `ExternalUrl`:
+/// renders `context_modules/url_show`.
+pub(super) async fn external_url_page(
+    req: Req,
+    raw_course: String,
+    raw_id: String,
+) -> Result<Response, Fallback> {
+    let cid = parse_id(&raw_course, "non-numeric course_id")?;
+    let tag_id = parse_id(&raw_id, "non-numeric item id")?;
+    let shell = Shell::load(&req).await?;
+    if shell.fake_student() {
+        return Err(Fallback("student view masquerade bar"));
+    }
+    let pool = req.ctx.app.db.default_pool();
+    let ctx = CourseShell::load(&req, &shell, cid, URL_SHOW_RIGHTS).await?;
+    if !ctx.can("read") {
+        return Err(Fallback("item_redirect url_show unauthorized"));
+    }
+    let me = shell.user.id;
+    let Some(tag) = mdb::content_tags_by_ids(pool, &[tag_id]).await?.into_iter().find(|t| {
+        t.context_id == cid
+            && t.context_type == "Course"
+            && t.tag_type.as_deref() == Some("context_module")
+            && !t.deleted()
+            && t.content_type_str() == "ExternalUrl"
+    }) else {
+        return Err(Fallback("item_redirect url_show missing tag"));
+    };
+    let cm_id = tag.context_module_id.ok_or(Fallback("item_redirect url_show module"))?;
+    let Some(cm) = mdb::context_modules_by_ids(pool, &[cm_id]).await?.into_iter().next() else {
+        return Err(Fallback("item_redirect url_show module"));
+    };
+    let Some(course) = mdb::find_course(pool, cid).await? else {
+        return Err(Fallback("item_redirect url_show course"));
+    };
+    let scope = GroupScope {
+        users: vec![UserId(me)],
+        courses: vec![CourseId(cid)],
+        ..Default::default()
+    };
+    let mut perm = super::ModPerm::load_ctx(&req.ctx, scope, None, &[cm.id], &[tag.id]).await?;
+    let (can_view_unpub, module_admin) = perm
+        .ask(|p| {
+            (
+                p.grants(p.context_module(cm.id), Some(UserId(me)), "view_unpublished_items"),
+                p.grants(p.context_module(cm.id), Some(UserId(me)), "read_as_admin"),
+            )
+        })
+        .await?;
+    if (tag.unpublished() || cm.unpublished()) && !can_view_unpub {
+        return Err(Fallback("item_redirect url_show unpublished unauthorized"));
+    }
+    if req.params.get("follow_redirect").is_some() && tag.new_tab == Some(true) {
+        return Err(Fallback("item_redirect url_show follow_redirect"));
+    }
+    let url = tag.url.clone().unwrap_or_default();
+    if url.contains("youtube.com") {
+        return Err(Fallback("item_redirect url_show youtube iframe"));
+    }
+
+    // `@progression = evaluate_for(user)`; `uncollapse!`.
+    let now = req.ctx.clock.now_naive();
+    if let Some(p) = super::progression::evaluate_for(pool, &mut perm, &course, &cm, me, now).await? {
+        if p.collapsed == Some(true) {
+            mdb::update_progression_collapsed(pool, p.id, false, now).await?;
+        }
+    }
+
+    // `tag.locked_for?(@current_user)` -> `ContextModule#low_level_locked_for?`.
+    let locked = if module_admin {
+        false
+    } else if !cm.active() || cm.unlock_at.is_some_and(|u| u > now) {
+        true
+    } else {
+        let item = super::progression::ItemTag {
+            tag_id: tag.id,
+            context_module_id: cm.id,
+            position: tag.position,
+        };
+        super::progression::gated_tag_locks(&req.ctx, cid, me, std::slice::from_ref(&item))
+            .await?
+            .get(&tag.id)
+            .copied()
+            .unwrap_or(false)
+    };
+    // `log_asset_access` runs before the lock check.
+    let title = tag.title.clone().unwrap_or_default();
+    let _ = canvas_db::courses_rows::log_course_asset_access(
+        pool,
+        me,
+        cid,
+        course.root_account_id,
+        &format!("content_tag_{}", tag.id),
+        "external_urls",
+        "external_urls",
+        None,
+        Some(&title),
+        now,
+    )
+    .await;
+    let footer = format!(
+        "<div id=\"sequence_footer\" data-course-id=\"{cid}\" data-asset-id=\"{}\" data-asset-type=\"ModuleItem\"></div>\n",
+        tag.id
+    );
+    if locked {
+        // `context_modules/lock_explanation`
+        let info = canvas_serializers::locked_for::LockInfo {
+            asset_string: format!("content_tag_{}", tag.id),
+            unlock_at: None,
+            lock_at: None,
+            can_view: None,
+            context_module: Some(canvas_serializers::locked_for::ContextModuleLock {
+                id: cm.id,
+                name: cm.name.clone(),
+                context_type: cm.context_type.clone(),
+                context_id: cm.context_id,
+                workflow_state: cm.workflow_state.clone(),
+                unlock_at: cm.unlock_at,
+            }),
+            manually_locked: None,
+            missing_permission: None,
+        };
+        let expl = canvas_serializers::locked_for::lock_explanation(&info, "", Some(cid), &shell.base_url, now)
+            .map_err(|e| Fallback(e.0))?;
+        let mut js = vec!["module_sequence_footer"];
+        // `lock_explanation` adds `js_bundle :prerequisites_lookup` unless the module is unpublished.
+        if !cm.unpublished() {
+            js.push("prerequisites_lookup");
+        }
+        let page = ctx.page(Page {
+            title: Some(title.clone()),
+            js_bundles: js,
+            crumbs: vec![
+                Crumb::link("Modules", format!("/courses/{cid}/modules")),
+                Crumb::link(cm.name.clone().unwrap_or_default(), format!("/courses/{cid}/modules")),
+                Crumb::text(title.clone()),
+            ],
+            active_tab: Some("modules"),
+            content: format!("<h2>{}</h2>\n{expl}\n\n{footer}", crate::redirect::html_escape(&title)),
+            ..Page::default()
+        });
+        return page::render(&req, &shell, page).await;
+    }
+    super::progression::read_action(
+        &req.ctx,
+        cid,
+        me,
+        &[super::progression::ItemTag { tag_id: tag.id, context_module_id: cm.id, position: tag.position }],
+    )
+    .await?;
+
+    let h = crate::redirect::html_escape;
+    let (t, u) = (h(&title), h(&url));
+    let new_tab = tag.new_tab == Some(true);
+    let mut content = format!("<h1 class=\"screenreader-only\">{t}</h1>\n");
+    if new_tab {
+        let open = h(&format!("Open {title} in a new window"));
+        content.push_str(&format!(
+            "This site was opened in a new browser window.\n<div>\nIf it didn't open automatically, select the button below.\n</div>\n<div style=\"margin-top: 1em;\">\n<a id=\"open_url_button\" target=\"_blank\" class=\"btn external\" href=\"{u}\" title=\"{open}\" aria-label=\"{open}\" rel=\"noopener noreferrer\">\n{open}\n</a>\n</div>\n"
+        ));
+    } else {
+        if url.starts_with("http://") {
+            content.push_str("<div class=\"alert alert-error\" id=\"insecure_content_msg\">\n<p>\nYou are trying to launch insecure content from within a secure site (canvas).\n            Some web browsers may prevent this content from loading.\n</p>\n</div>\n");
+        }
+        content.push_str(&format!(
+            "<ul style=\"margin-top:0\" class=\"ui-listview ui-listview-no-rounded-bottom\">\n<li class=\"active\">\n<span style=\"font-size:18px; text-align: center; padding: .2em\" class=\"ui-listview-text\">\n<a href=\"{u}\">{t}</a>\n</span>\n</li>\n<li>\n<span style=\"padding:0\" class=\"ui-listview-text\">\n<iframe src=\"{u}\" id=\"file_content\" title=\"{t}\" style=\"width:100%; height: 400px; float:left;\"></iframe>\n<div class=\"clear\"></div>\n</span>\n</li>\n</ul>\n"
+        ));
+    }
+    content.push_str(&footer);
+    if new_tab {
+        content.push_str("<script>\n  document.getElementById('open_url_button').click();\n</script>\n");
+    }
+
+    let page = ctx.page(Page {
+        title: Some(title.clone()),
+        js_bundles: vec!["file", "module_sequence_footer"],
+        css_bundles: if new_tab { vec![] } else { vec!["ui_listview"] },
+        // `content_tag_redirect` adds the Modules crumb; `url_show` adds the module's.
+        crumbs: vec![
+            Crumb::link("Modules", format!("/courses/{cid}/modules")),
+            Crumb::link(cm.name.clone().unwrap_or_default(), format!("/courses/{cid}/modules/{}", cm.id)),
+            Crumb::text(title),
+        ],
+        active_tab: Some("modules"),
+        content,
+        ..Page::default()
+    });
+    page::render(&req, &shell, page).await
+}

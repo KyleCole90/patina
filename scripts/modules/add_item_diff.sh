@@ -31,6 +31,7 @@ END \$\$;
 docker compose run --rm -T $slot_env -e RAILS_ENV=test -e DISABLE_SPRING=1 --env-from-file rust/config/test-mode.env \
   web bundle exec rails runner rust/scripts/modules/add_item_setup.rb 2>/dev/null | grep '^{' > "$setup_json"
 
+docker restart "canvas-test-server-$SLOT" >/dev/null; for i in $(seq 120); do docker compose run --rm -T --entrypoint curl web -s -o /dev/null -w "%{http_code}" "$rails_url/health_check" 2>/dev/null | grep -q 200 && break; sleep 3; done
 docker compose run --rm -T -v "$setup_json:$setup_json:ro" \
   --entrypoint python3 web rust/scripts/modules/add_item_diff.py "$rails_url" "$rust_url" "$setup_json"
 

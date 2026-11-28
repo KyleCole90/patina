@@ -60,11 +60,23 @@ fn parse_unlock_at(v: &Param) -> Result<Option<NaiveDateTime>, Fallback> {
     match v {
         Param::Null => Ok(None),
         Param::Str(s) if s.trim().is_empty() => Ok(None),
-        Param::Str(t) => Ok(Some(
-            chrono::DateTime::parse_from_rfc3339(t)
-                .map_err(|_| Fallback("context_modules_api unlock_at format"))?
-                .naive_utc(),
-        )),
+        Param::Str(t) => {
+            if let Ok(d) = chrono::DateTime::parse_from_rfc3339(t) {
+                return Ok(Some(d.naive_utc()));
+            }
+            // Ruby `Time#to_s` ("2026-11-28 17:00:00 UTC" or "... +0100"), which
+            // `Time.zone.parse` reads with its explicit zone.
+            let t = t.trim();
+            if let Some(base) = t.strip_suffix(" UTC") {
+                if let Ok(n) = NaiveDateTime::parse_from_str(base, "%Y-%m-%d %H:%M:%S") {
+                    return Ok(Some(n));
+                }
+            }
+            if let Ok(d) = chrono::DateTime::parse_from_str(t, "%Y-%m-%d %H:%M:%S %z") {
+                return Ok(Some(d.naive_utc()));
+            }
+            Err(Fallback("context_modules_api unlock_at format"))
+        }
         _ => Err(Fallback("context_modules_api unlock_at shape")),
     }
 }

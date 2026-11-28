@@ -33,10 +33,12 @@ att = Attachment.create!(context: course, filename: "doc.txt", display_name: "do
                          uploaded_data: StringIO.new("hello"))
 att_locked = Attachment.create!(context: course, filename: "l.txt", display_name: "locked.txt",
                                 uploaded_data: StringIO.new("hello"), locked: true)
+tool = course.context_external_tools.create!(name: "Launcher", consumer_key: "k", shared_secret: "s",
+                                             url: "http://tool.example.com/launch", privacy_level: "public")
 ma = course.context_modules.create!(name: "A")
 mb = course.context_modules.create!(name: "B")
 [ma, mb].each { |m| m.add_item(type: "context_module_sub_header", title: "Existing") }
 
 puts({ course: course.id, ma: ma.id, mb: mb.id, teacher_pid:, student_pid:,
        asg: asg.id, asg_unpub: asg_unpub.id, page: page.id, page_unpub: page_unpub.id,
-       quiz: quiz.id, quiz_unpub: quiz_unpub.id, att: att.id, att_locked: att_locked.id }.to_json)
+       quiz: quiz.id, quiz_unpub: quiz_unpub.id, att: att.id, att_locked: att_locked.id, tool: tool.id }.to_json)

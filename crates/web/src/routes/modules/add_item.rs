@@ -118,7 +118,8 @@ pub(crate) async fn add_item_action(
         return web_unauthorized(&call, wants_json(accept.as_deref()));
     }
     let me = me.ok_or(Fallback("add_item without user"))?;
-    if course_has_course_paces_setting(&course) {
+    // The new tag runs `update_course_pace_module_items`, which only acts on published paces.
+    if course_has_course_paces_setting(&course) && mdb::course_has_published_paces(pool, course.id).await? {
         return Err(Fallback("context_modules#add_item with course_paces"));
     }
     let p = |k: &str| call.params.get(&format!("item[{k}]"));
@@ -144,12 +145,27 @@ pub(crate) async fn add_item_action(
         },
         "external_url" | "context_module_sub_header" => None,
         "discussion_topic" => return Err(Fallback("add_item discussion stream items")),
-        "context_external_tool" | "external_tool" | "lti/message_handler" => {
-            return Err(Fallback("add_item external tool"));
-        }
+        "lti/message_handler" => return Err(Fallback("add_item lti message handler")),
+        "context_external_tool" | "external_tool" => None,
         _ => None,
     };
-    let tableless = matches!(kind.as_str(), "external_url" | "context_module_sub_header");
+    let is_tool = matches!(kind.as_str(), "context_external_tool" | "external_tool");
+    // `launch_dimensions` -> `params[:item][:link_settings]`, which only the tool branch of
+    // `ContextModule#add_item` stores.
+    let link_settings = if is_tool && call.params.has("item[iframe]") {
+        if call.params.get("item[iframe]").is_some() {
+            return Err(Fallback("add_item non-hash iframe param"));
+        }
+        let w = call.params.get("item[iframe][width]");
+        let h = call.params.get("item[iframe][height]");
+        Some(json!({ "selection_width": w, "selection_height": h }).to_string())
+    } else {
+        None
+    };
+    let tableless = matches!(
+        kind.as_str(),
+        "external_url" | "context_module_sub_header" | "context_external_tool" | "external_tool"
+    );
     if !tableless && asset.is_none() {
         return Ok(web_status_json(
             &call,
@@ -181,6 +197,7 @@ pub(crate) async fn add_item_action(
         "assignment" => ("Assignment", "assignments"),
         "quiz" => ("Quizzes::Quiz", "quizzes"),
         "external_url" => ("ExternalUrl", ""),
+        "context_external_tool" | "external_tool" => ("ContextExternalTool", ""),
         _ => ("ContextModuleSubHeader", ""),
     };
     let workflow_state = match (&asset, kind.as_str()) {
@@ -201,7 +218,7 @@ pub(crate) async fn add_item_action(
         Some("") => None,
         Some(s) => Some(i32::try_from(ruby_to_i(s)).map_err(|_| Fallback("add_item indent range"))?),
     };
-    let (url, new_tab) = if kind == "external_url" {
+    let (url, new_tab) = if kind == "external_url" || is_tool {
         let url: Option<String> = match p("url") {
             None => None,
             Some(u) => {
@@ -226,6 +243,18 @@ pub(crate) async fn add_item_action(
         (None, None)
     };
 
+    // `Lti::ToolFinder.from_url(url, context, preferred_tool_id: id.to_i)`, or a new tool (id 0).
+    let tool = if is_tool {
+        let pref = p("id").map(ruby_to_i).filter(|n| *n != 0);
+        tool_from_url_simple(pool, &course, url.as_deref(), pref).await?
+    } else {
+        None
+    };
+    let title = if is_tool && p("title").is_none() {
+        tool.as_ref().map_or_else(|| "No title".to_string(), |t| t.name.clone())
+    } else {
+        title
+    };
     let requested = p("position").map(ruby_to_i).filter(|n| *n > 0);
     let position = match requested {
         Some(n) => {
@@ -246,7 +275,7 @@ pub(crate) async fn add_item_action(
             course_id: course.id,
             root_account_id: course.root_account_id,
             module_id: cm.id,
-            content_id: asset.as_ref().map_or(0, |a| a.id),
+            content_id: tool.as_ref().map_or_else(|| asset.as_ref().map_or(0, |a| a.id), |t| t.id),
             content_type,
             title: &title,
             url: url.as_deref(),
@@ -258,7 +287,10 @@ pub(crate) async fn add_item_action(
         now,
     )
     .await?;
-    if kind == "external_url" {
+    if let Some(ls) = &link_settings {
+        mdb::set_tag_link_settings(pool, tag_id, ls).await?;
+    }
+    if kind == "external_url" || is_tool {
         let raw_prefs = mdb::user_preferences_raw(pool, me).await?;
         let mut prefs = super::update_item::decode_prefs_hash(raw_prefs.as_deref())?;
         super::update_item::update_module_link_default_tab(
@@ -434,4 +466,60 @@ async fn content_details_json(
         })
         .await?;
     Ok(obj?.remove("content_details").unwrap_or_else(|| json!({})))
+}
+
+/// `ContextExternalTool#matches_host?`: the tool's domain, or its URL's host.
+fn tool_matches_host(t: &canvas_db::lti_rows::ExternalToolRow, url: &str) -> bool {
+    fn host_port(u: &str) -> Option<String> {
+        let rest = u.split_once("://").map_or(u, |(_, r)| r);
+        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let hp = &rest[..end];
+        let hp = hp.rsplit_once('@').map_or(hp, |(_, h)| h);
+        Some(hp.to_ascii_lowercase()).filter(|s| !s.is_empty())
+    }
+    let Some(target) = host_port(url) else { return false };
+    let target_host = target.split(':').next().unwrap_or("").to_string();
+    if let Some(d) = t.domain.as_deref().filter(|d| !d.trim().is_empty()) {
+        let d = d.to_ascii_lowercase().replace("http://", "").replace("https://", "");
+        if format!(".{target}").ends_with(&format!(".{d}")) {
+            return true;
+        }
+    }
+    t.url
+        .as_deref()
+        .filter(|u| !u.is_empty())
+        .and_then(host_port)
+        .is_some_and(|h| h.split(':').next() == Some(target_host.as_str()))
+}
+
+/// The subset of `Lti::ToolFinder.from_url` this port models: only LTI 1.1 tools in the
+/// context chain; the preferred tool when it matches the host; nothing when no tool
+/// matches the host at all. Anything else needs Rails' full sort and URL match.
+async fn tool_from_url_simple(
+    pool: &canvas_db::PgPool,
+    course: &mdb::CourseRow,
+    url: Option<&str>,
+    preferred: Option<i64>,
+) -> Result<Option<canvas_db::lti_rows::ExternalToolRow>, Fallback> {
+    let chain = canvas_db::lti_rows::account_chain(pool, course.account_id).await?;
+    let account_ids: Vec<i64> = chain.iter().map(|a| a.id).collect();
+    let tools =
+        canvas_db::lti_rows::list_active_tools_for_contexts(pool, &[course.id], &account_ids, &[])
+            .await?;
+    if tools.iter().any(|t| t.lti_version != "1.1") {
+        return Err(Fallback("add_item external tool LTI 1.3 in context"));
+    }
+    let pref = preferred.and_then(|id| tools.iter().find(|t| t.id == id));
+    let Some(url) = url.filter(|u| !u.is_empty()) else {
+        return Ok(pref.cloned());
+    };
+    if let Some(p) = pref {
+        if tool_matches_host(p, url) {
+            return Ok(Some(p.clone()));
+        }
+    }
+    if tools.iter().any(|t| tool_matches_host(t, url)) {
+        return Err(Fallback("add_item external tool url match"));
+    }
+    Ok(None)
 }

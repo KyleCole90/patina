@@ -555,9 +555,21 @@ async fn index_action(
     };
 
     let includes = ruby_array(&call.params, "include");
-    if includes.iter().any(|s| s == "mastery_paths") {
-        return Err(Fallback("module_items_api mastery_paths"));
-    }
+    // `include[]=mastery_paths`: `conditional_release_json` is nil unless conditional release
+    // is on and the student has rules (`rules_data` is [] without a student).
+    let mastery_null = if includes.iter().any(|s| s == "mastery_paths") {
+        if course_conditional_release_enabled(&mut perm, &course).await?
+            && student.is_some()
+            && !mdb::conditional_release_rules_for_course(pool, course.id, None).await?.is_empty()
+        {
+            return Err(Fallback("module_items_api mastery_paths"));
+        }
+        true
+    } else {
+        false
+    };
+    // The serializer leaves `mastery_paths` to this handler.
+    let includes: Vec<String> = includes.into_iter().filter(|s| s != "mastery_paths").collect();
 
     let search_term = call.params.get("search_term").filter(|s| !s.is_empty());
     if let Some(st) = search_term {
@@ -692,6 +704,10 @@ async fn index_action(
                         for_admin: false,
                     })
                     .map_err(map_unported)?;
+                let mut obj = obj;
+                if mastery_null && !has_only {
+                    obj.insert("mastery_paths".into(), Value::Null);
+                }
                 list.push(Value::Object(obj));
             }
             Ok(list)
@@ -1094,9 +1110,14 @@ async fn redirect_action(
     if tag.content_type_str() != "ExternalUrl" {
         return Ok(bad_request_msg(&call, "incorrect module item type"));
     }
-    if is_student {
-        // Calls `@tag.context_module_action(@current_user, :read)`
-        return Err(Fallback("external_url redirect progression write"));
+    // `@tag.context_module_action(@current_user, :read)`; `update_for` skips non-students.
+    if let (true, Some(uid)) = (is_student, me) {
+        let item = super::progression::ItemTag {
+            tag_id: tag.id,
+            context_module_id: cm.id,
+            position: tag.position,
+        };
+        super::progression::read_action(&call.ctx, course.id, uid, std::slice::from_ref(&item)).await?;
     }
     let url = tag.url.as_deref().ok_or(Fallback("external_url missing url"))?;
     redirect_302(url, false)

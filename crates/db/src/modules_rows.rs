@@ -516,6 +516,16 @@ pub struct QuizMeta {
     pub assignment_could_be_locked: Option<bool>,
     pub assignment_unlock_at: Option<NaiveDateTime>,
     pub assignment_lock_at: Option<NaiveDateTime>,
+    /// The quiz's assignment has its own module tags.
+    pub assignment_has_module_tags: bool,
+    /// Per live module tag of this content (ordered by tag id): the module's
+    /// `workflow_state` (NULL module -> "deleted"), `unlock_at`, and whether
+    /// prerequisites or sequential progress gate it.
+    pub tag_module_states: Vec<String>,
+    pub tag_module_unlocks: Vec<Option<NaiveDateTime>>,
+    pub tag_module_gated: Vec<bool>,
+    pub tag_module_ids: Vec<i64>,
+    pub tag_positions: Vec<Option<i32>>,
 }
 
 #[derive(Clone, Debug, FromRow)]
@@ -536,6 +546,14 @@ pub struct DiscussionMeta {
     pub root_topic_id: Option<i64>,
     /// `all_assignment_overrides.active.exists?`
     pub has_active_overrides: bool,
+    /// Per live module tag of this content (ordered by tag id): the module's
+    /// `workflow_state` (NULL module -> "deleted"), `unlock_at`, and whether
+    /// prerequisites or sequential progress gate it.
+    pub tag_module_states: Vec<String>,
+    pub tag_module_unlocks: Vec<Option<NaiveDateTime>>,
+    pub tag_module_gated: Vec<bool>,
+    pub tag_module_ids: Vec<i64>,
+    pub tag_positions: Vec<Option<i32>>,
 }
 
 #[derive(Clone, Debug, FromRow)]
@@ -1782,7 +1800,29 @@ pub async fn quizzes_meta(
                 EXISTS (SELECT 1 FROM public.quiz_submissions qs
                         WHERE qs.quiz_id = q.id AND qs.manually_unlocked) AS any_manually_unlocked,
                 a.could_be_locked AS assignment_could_be_locked,
-                a.unlock_at AS assignment_unlock_at, a.lock_at AS assignment_lock_at
+                a.unlock_at AS assignment_unlock_at, a.lock_at AS assignment_lock_at,
+                EXISTS (SELECT 1 FROM public.content_tags at
+                        WHERE at.content_type = 'Assignment' AND at.content_id = q.assignment_id
+                          AND at.tag_type = 'context_module' AND at.workflow_state <> 'deleted')
+                  AS assignment_has_module_tags,
+                ARRAY(SELECT COALESCE(cm.workflow_state, 'deleted') FROM public.content_tags t LEFT JOIN public.context_modules cm ON cm.id = t.context_module_id
+                       WHERE t.content_type = 'Quizzes::Quiz' AND t.content_id = q.id AND t.tag_type = 'context_module'
+                         AND t.workflow_state <> 'deleted' ORDER BY t.id) AS tag_module_states,
+                ARRAY(SELECT cm.unlock_at FROM public.content_tags t LEFT JOIN public.context_modules cm ON cm.id = t.context_module_id
+                       WHERE t.content_type = 'Quizzes::Quiz' AND t.content_id = q.id AND t.tag_type = 'context_module'
+                         AND t.workflow_state <> 'deleted' ORDER BY t.id) AS tag_module_unlocks,
+                ARRAY(SELECT COALESCE(btrim(cm.prerequisites), '') NOT IN ('', '--- []')
+                             OR (COALESCE(cm.require_sequential_progress, false)
+                                 AND COALESCE(btrim(cm.completion_requirements), '') NOT IN ('', '--- []'))
+                      FROM public.content_tags t LEFT JOIN public.context_modules cm ON cm.id = t.context_module_id
+                       WHERE t.content_type = 'Quizzes::Quiz' AND t.content_id = q.id AND t.tag_type = 'context_module'
+                         AND t.workflow_state <> 'deleted' ORDER BY t.id) AS tag_module_gated,
+                ARRAY(SELECT COALESCE(t.context_module_id, 0) FROM public.content_tags t LEFT JOIN public.context_modules cm ON cm.id = t.context_module_id
+                       WHERE t.content_type = 'Quizzes::Quiz' AND t.content_id = q.id AND t.tag_type = 'context_module'
+                         AND t.workflow_state <> 'deleted' ORDER BY t.id) AS tag_module_ids,
+                ARRAY(SELECT t.position FROM public.content_tags t LEFT JOIN public.context_modules cm ON cm.id = t.context_module_id
+                       WHERE t.content_type = 'Quizzes::Quiz' AND t.content_id = q.id AND t.tag_type = 'context_module'
+                         AND t.workflow_state <> 'deleted' ORDER BY t.id) AS tag_positions
          FROM public.quizzes q LEFT JOIN public.assignments a ON a.id = q.assignment_id
          WHERE q.id = ANY($1)",
     )
@@ -1805,7 +1845,25 @@ pub async fn discussions_meta(
                 unlock_at, locked, root_topic_id,
                 EXISTS (SELECT 1 FROM public.assignment_overrides o
                         WHERE o.discussion_topic_id = discussion_topics.id
-                          AND o.workflow_state = 'active') AS has_active_overrides
+                          AND o.workflow_state = 'active') AS has_active_overrides,
+                ARRAY(SELECT COALESCE(cm.workflow_state, 'deleted') FROM public.content_tags t LEFT JOIN public.context_modules cm ON cm.id = t.context_module_id
+                       WHERE t.content_type = 'DiscussionTopic' AND t.content_id = discussion_topics.id AND t.tag_type = 'context_module'
+                         AND t.workflow_state <> 'deleted' ORDER BY t.id) AS tag_module_states,
+                ARRAY(SELECT cm.unlock_at FROM public.content_tags t LEFT JOIN public.context_modules cm ON cm.id = t.context_module_id
+                       WHERE t.content_type = 'DiscussionTopic' AND t.content_id = discussion_topics.id AND t.tag_type = 'context_module'
+                         AND t.workflow_state <> 'deleted' ORDER BY t.id) AS tag_module_unlocks,
+                ARRAY(SELECT COALESCE(btrim(cm.prerequisites), '') NOT IN ('', '--- []')
+                             OR (COALESCE(cm.require_sequential_progress, false)
+                                 AND COALESCE(btrim(cm.completion_requirements), '') NOT IN ('', '--- []'))
+                      FROM public.content_tags t LEFT JOIN public.context_modules cm ON cm.id = t.context_module_id
+                       WHERE t.content_type = 'DiscussionTopic' AND t.content_id = discussion_topics.id AND t.tag_type = 'context_module'
+                         AND t.workflow_state <> 'deleted' ORDER BY t.id) AS tag_module_gated,
+                ARRAY(SELECT COALESCE(t.context_module_id, 0) FROM public.content_tags t LEFT JOIN public.context_modules cm ON cm.id = t.context_module_id
+                       WHERE t.content_type = 'DiscussionTopic' AND t.content_id = discussion_topics.id AND t.tag_type = 'context_module'
+                         AND t.workflow_state <> 'deleted' ORDER BY t.id) AS tag_module_ids,
+                ARRAY(SELECT t.position FROM public.content_tags t LEFT JOIN public.context_modules cm ON cm.id = t.context_module_id
+                       WHERE t.content_type = 'DiscussionTopic' AND t.content_id = discussion_topics.id AND t.tag_type = 'context_module'
+                         AND t.workflow_state <> 'deleted' ORDER BY t.id) AS tag_positions
          FROM public.discussion_topics WHERE id = ANY($1)",
     )
     .bind(ids)
@@ -5844,4 +5902,26 @@ pub async fn upsert_planner_override_completion(
     .execute(pool)
     .await
     .map(drop)
+}
+
+/// `course.course_paces.published.exists?`
+pub async fn course_has_published_paces(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.course_paces
+                        WHERE course_id = $1 AND workflow_state = 'active'
+                          AND published_at IS NOT NULL)",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// `content_tags.link_settings` (jsonb) for a just-inserted tag.
+pub async fn set_tag_link_settings(pool: &PgPool, tag_id: i64, json: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.content_tags SET link_settings = $2::jsonb WHERE id = $1")
+        .bind(tag_id)
+        .bind(json)
+        .execute(pool)
+        .await
+        .map(drop)
 }

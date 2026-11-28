@@ -788,7 +788,7 @@ impl<'a> ModuleView<'a> {
 
         // content_details
         if args.includes.iter().any(|s| s == "content_details") {
-            let details = self.content_details(tag, cm, args.for_admin)?;
+            let details = self.content_details_for(tag, cm, args.for_admin, args.progression)?;
             h.insert("content_details".into(), Value::Object(details));
         }
 
@@ -818,6 +818,38 @@ impl<'a> ModuleView<'a> {
         cm: &ContextModuleRow,
         for_admin: bool,
     ) -> Json {
+        self.content_details_for(tag, cm, for_admin, None)
+    }
+
+    /// [`Self::content_details`] with the viewer's evaluated progression for `cm`, which
+    /// decides module locks from prerequisites or sequential progress in `cm`.
+    pub fn content_details_for(
+        &self,
+        tag: &ContentTagRow,
+        cm: &ContextModuleRow,
+        for_admin: bool,
+        progression: Option<&ProgressionRow>,
+    ) -> Json {
+        let module_open = |states: &[String],
+                           unlocks: &[Option<chrono::NaiveDateTime>],
+                           gated: &[bool],
+                           mod_ids: &[i64],
+                           positions: &[Option<i32>]| {
+            module_tags_leave_unlocked(states, unlocks, gated, self.now)
+                || states.iter().enumerate().any(|(i, st)| {
+                    st == "active"
+                        && !unlocks[i].is_some_and(|u| u > self.now)
+                        && gated[i]
+                        && mod_ids[i] == cm.id
+                        && progression.is_some_and(|p| {
+                            p.workflow_state != "locked"
+                                && !(cm.require_sequential_progress == Some(true)
+                                    && positions[i].is_some_and(|tp| {
+                                        p.current_position.is_some_and(|cp| cp < tp)
+                                    }))
+                        })
+                })
+        };
         let mut details = Map::new();
         let ct = tag.content_type_str();
         match ct {
@@ -941,8 +973,8 @@ impl<'a> ModuleView<'a> {
                         || q.assignment_lock_at.is_some_and(|l| l < self.now);
                     if q.has_active_overrides
                         || q.any_manually_unlocked
-                        || q.could_be_locked == Some(true)
-                        || q.assignment_could_be_locked == Some(true)
+                        || !module_open(&q.tag_module_states, &q.tag_module_unlocks, &q.tag_module_gated, &q.tag_module_ids, &q.tag_positions)
+                        || q.assignment_has_module_tags
                         || (a_locks && !q.unlock_at.is_some_and(|u| u > self.now) && !q.lock_at.is_some_and(|l| l <= self.now))
                     {
                         return Err(Unported("content_details for quiz non-admin"));
@@ -1041,7 +1073,7 @@ impl<'a> ModuleView<'a> {
                             None
                         } else if unlock.is_some_and(|u| u > self.now)
                             || dt.lock_at.is_some_and(|l| l < self.now)
-                            || dt.could_be_locked == Some(true)
+                            || !module_open(&dt.tag_module_states, &dt.tag_module_unlocks, &dt.tag_module_gated, &dt.tag_module_ids, &dt.tag_positions)
                         {
                             return Err(Unported("content_details for ungraded discussion"));
                         } else if dt.locked == Some(true) {
@@ -1407,4 +1439,19 @@ pub fn course_read_as_admin(p: &Policy<'_>, course_id: i64, viewer: Option<i64>)
         viewer.map(UserId),
         "read_as_admin",
     )
+}
+
+/// `locked_by_module_item?` is false for sure: no live module tags, or one tag whose module
+/// is deleted or active, already unlocked, and not gated by prerequisites or sequential
+/// progress. `false` means the answer needs progressions (or the lock hash).
+fn module_tags_leave_unlocked(
+    states: &[String],
+    unlocks: &[Option<chrono::NaiveDateTime>],
+    gated: &[bool],
+    now: chrono::NaiveDateTime,
+) -> bool {
+    states.is_empty()
+        || states.iter().zip(unlocks).zip(gated).any(|((st, u), g)| {
+            st == "deleted" || (st == "active" && !u.is_some_and(|u| u > now) && !g)
+        })
 }
