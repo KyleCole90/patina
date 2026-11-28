@@ -583,3 +583,16 @@ pub async fn available_deployment_ids(pool: &PgPool, paths: &[String]) -> Result
     .fetch_all(pool)
     .await
 }
+
+/// Whether the tool's developer key grants one of
+/// `TokenScopes::LTI_POSTMESSAGE_SCOPES` (`external_tool_display_hash` then
+/// adds `LTI_TOOL_SCOPES` to the page's `js_env`).
+pub async fn developer_key_has_postmessage_scope(pool: &PgPool, developer_key_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.developer_keys
+          WHERE id = $1 AND scopes LIKE '%https://canvas.instructure.com/lti/page_content/show%')",
+    )
+    .bind(developer_key_id)
+    .fetch_one(pool)
+    .await
+}

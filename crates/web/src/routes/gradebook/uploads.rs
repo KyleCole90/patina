@@ -133,6 +133,7 @@ pub async fn create(
         accept_language: h("accept-language"),
         user_agent: h("user-agent"),
         test_host: h("x-canvas-test-host").filter(|_| test),
+        html_format: true,
         cdn_host: h("x-canvas-test-cdn-host").filter(|_| test),
         ctx,
     };

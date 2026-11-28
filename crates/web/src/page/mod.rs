@@ -53,6 +53,10 @@ pub struct Req {
     pub test_host: Option<String>,
     /// `X-Canvas-Test-Cdn-Host`: `HostUrl.cdn_host`.
     pub cdn_host: Option<String>,
+    /// `request.format.html?` (or `*/*`). An XHR whose Accept list starts
+    /// with JSON is JSON: `js_env` stays empty and the layout skips what
+    /// reads it.
+    pub html_format: bool,
 }
 
 impl Req {
@@ -69,6 +73,7 @@ impl Req {
             user_agent: h("user-agent"),
             test_host: h("x-canvas-test-host").filter(|_| test),
             cdn_host: h("x-canvas-test-cdn-host").filter(|_| test),
+            html_format: format_of(parts) != Format::Other,
             ctx,
         }
     }
@@ -155,6 +160,9 @@ pub struct Page {
     /// `@js_env`, so `_head` omits its cookie consent script and `_foot` its
     /// `Object.assign(ENV, ...)`.
     pub js_env_from_view: bool,
+    /// How many leading `crumbs` `get_context` added, which it adds only for
+    /// an HTML request.
+    pub context_crumbs: usize,
     /// `@headers = false`: omits global nav (`nav_header.html`), `navigation_header`
     /// JS bundle, and `.ic-Layout-watermark`, and adds `no-headers` to `<body>`.
     pub no_headers: bool,
@@ -266,12 +274,53 @@ fn before_actions(ctx: &Ctx, parts: &Parts) -> Result<(), Fallback> {
     if Params::from_query(query).get("session_token").is_some() {
         return Err(Fallback("initiate_session_from_token"));
     }
-    // a JSON or JS request to a page action renders something else
-    let accept = parts.headers.get("accept").and_then(|v| v.to_str().ok()).unwrap_or("*/*");
-    if !(accept.contains("text/html") || accept.starts_with("*/*")) || parts.uri.path().ends_with(".json") {
+    // a JSON or JS request to a page action renders something else, except
+    // where the action has no `respond_to`
+    let format = format_of(parts);
+    if parts.uri.path().ends_with(".json")
+        || (format == Format::Other && !(format_of_xhr_json(parts) && renders_html_for_any_format(parts.uri.path())))
+    {
         return Err(Fallback("non-HTML format"));
     }
     Ok(())
+}
+
+#[derive(PartialEq)]
+enum Format {
+    Html,
+    Other,
+}
+
+/// `request.format` as `ActionDispatch::Http::MimeNegotiation` picks it:
+/// a browser-like Accept (`..., */*`) counts only on an XHR.
+fn format_of(parts: &Parts) -> Format {
+    let accept = parts.headers.get("accept").and_then(|v| v.to_str().ok()).unwrap_or("*/*");
+    let xhr = parts.headers.get("x-requested-with").and_then(|v| v.to_str().ok()) == Some("XMLHttpRequest");
+    let browser_like = accept.contains(",") && accept.split(',').any(|t| t.trim().starts_with("*/*"));
+    if accept.contains("text/html") || accept.starts_with("*/*") || (browser_like && !xhr) {
+        Format::Html
+    } else {
+        Format::Other
+    }
+}
+
+/// An XHR whose browser-like Accept list starts with a JSON type.
+fn format_of_xhr_json(parts: &Parts) -> bool {
+    let accept = parts.headers.get("accept").and_then(|v| v.to_str().ok()).unwrap_or("");
+    accept.split(',').next().is_some_and(|t| t.trim().starts_with("application/json"))
+        && accept.split(',').any(|t| t.trim().starts_with("*/*"))
+}
+
+/// Actions with no `respond_to`, so a JSON request still renders their HTML
+/// template (with an empty `js_env`). Their unauthorized paths, which Rails
+/// renders as JSON then, already fall back. Only actions checked against
+/// Rails are listed.
+fn renders_html_for_any_format(path: &str) -> bool {
+    let course_action = path
+        .strip_prefix("/courses/")
+        .and_then(|rest| rest.split_once('/'))
+        .is_some_and(|(id, action)| id.bytes().all(|b| b.is_ascii_digit()) && matches!(action, "modules" | "grades"));
+    path == "/" || course_action
 }
 
 pub use layout::render;

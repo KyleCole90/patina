@@ -149,6 +149,7 @@ impl CourseShell {
         if let Some(nick) = self.horizon {
             page.horizon_header = Some((self.course.id, nick));
         }
+        page.context_crumbs += 1;
         page.crumbs.insert(0, self.crumb);
         if !page.crumb_ids.is_empty() {
             page.crumb_ids.insert(0, None);
@@ -1102,11 +1103,11 @@ pub(super) fn tools_supported(tools: &[NavTool]) -> bool {
         if t.placements.is_empty() && t.lti_version == "1.3" {
             return true;
         }
-        // a 1.3 tool on navigation placements only: [`tool_tabs`] renders them
-        // the way it renders 1.1 tools
+        // a 1.3 tool on placements only [`tool_tabs`] and display hashes read,
+        // which render them the way they render 1.1 tools
         if (t.lti_version == "1.3" || t.developer_key_id.is_some())
             && !matches!(t.tool_id.as_deref(), Some(QUIZ_LTI | ADMIN_ANALYTICS))
-            && t.placements.iter().all(|p| NAV_PLACEMENTS.contains(&p.as_str()))
+            && t.placements.iter().all(|p| LTI13_PLACEMENTS.contains(&p.as_str()))
         {
             return true;
         }
@@ -1135,7 +1136,8 @@ async fn control_deployments(pool: &canvas_db::PgPool, root_first: &[i64], cours
     Ok(canvas_db::nav_tabs::available_deployment_ids(pool, &paths).await?)
 }
 
-const NAV_PLACEMENTS: &[&str] = &["course_navigation", "account_navigation"];
+const LTI13_PLACEMENTS: &[&str] =
+    &["course_navigation", "account_navigation", "submission_type_selection", "assignment_selection"];
 /// `ContextExternalTool::QUIZ_LTI`.
 const QUIZ_LTI: &str = "Quizzes 2";
 /// `ContextExternalTool::ADMIN_ANALYTICS`.
@@ -1386,7 +1388,8 @@ mod tests {
         let lti13 = |placements: &[&str]| NavTool { lti_version: "1.3".into(), developer_key_id: Some(1), ..mk(Some("LTI Test Tool"), placements) };
         assert!(tools_supported(&[lti13(&[])]));
         assert!(tools_supported(&[lti13(&["course_navigation", "account_navigation"])]));
-        assert!(!tools_supported(&[lti13(&["course_navigation", "submission_type_selection"])]));
+        assert!(tools_supported(&[lti13(&["course_navigation", "submission_type_selection"])]));
+        assert!(!tools_supported(&[lti13(&["module_menu_modal"])]));
         assert!(tools_supported(&[mk(Some("admin-analytics"), &["course_navigation", "student_context_card"])]));
         assert!(tools_supported(&[mk(None, &["post_grades"])]));
         assert!(tools_supported(&[mk(None, &["quiz_index_menu", "discussion_topic_index_menu"])]));

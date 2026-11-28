@@ -278,6 +278,14 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
         page.raw_env_keys.iter().filter_map(|&k| js_env.get(k).map(|v| (k, v.clone()))).collect();
     let mut js_env = Value::Object(js_env);
     env::stringify_ids(&mut js_env);
+    // `js_env` returns `{}` for a non-HTML format
+    let js_env_off = !req.html_format;
+    if js_env_off {
+        let n = page.context_crumbs.min(page.crumbs.len());
+        page.crumbs.drain(..n);
+        let m = n.min(page.crumb_ids.len());
+        page.crumb_ids.drain(..m);
+    }
     if let Value::Object(m) = &mut js_env {
         for (k, v) in raw {
             m.insert(k.into(), v);
@@ -343,14 +351,17 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     let user_zone = a
         .url_for(&format!("timezone/{}.js", shell.time_zone))
         .ok_or(missing("timezone js"))?;
-    let mut head_scripts = vec![a.default_brand_url("js", hc), user_zone];
-    if let Some(ctx_tz) = js_env.get("CONTEXT_TIMEZONE").and_then(Value::as_str) {
-        head_scripts.push(
-            a.url_for(&format!("timezone/{ctx_tz}.js"))
-                .ok_or(missing("timezone js"))?,
-        );
+    let mut head_scripts = vec![a.default_brand_url("js", hc)];
+    if !js_env_off {
+        head_scripts.push(user_zone);
+        if let Some(ctx_tz) = js_env.get("CONTEXT_TIMEZONE").and_then(Value::as_str) {
+            head_scripts.push(
+                a.url_for(&format!("timezone/{ctx_tz}.js"))
+                    .ok_or(missing("timezone js"))?,
+            );
+        }
+        head_scripts.push(a.url_for("timezone/en_US.js").ok_or(missing("locale js"))?);
     }
-    head_scripts.push(a.url_for("timezone/en_US.js").ok_or(missing("locale js"))?);
 
     let right_side = page.right_side.filter(|r| !r.trim().is_empty());
     let left_side = page.left_side.filter(|l| !l.trim().is_empty());
@@ -452,7 +463,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 font_preloads => fonts,
                 fonts_css,
                 brand_css => a.default_brand_url("css", hc),
-                head_js_env => !page.js_env_from_view,
+                head_js_env => !page.js_env_from_view && !js_env_off,
                 pre_cookie_consent => Tpl::from_safe_string(js_env["PRE_COOKIE_CONSENT"].as_str().unwrap_or("null").to_string()),
                 common_css,
                 css_bundles => css,
@@ -470,7 +481,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                     inst.insert("editorButtons".into(), json!(page.editor_buttons));
                     serde_json::Value::Object(inst)
                 })),
-                env => Tpl::from_safe_string(json_for_html(&js_env)),
+                env => Tpl::from_safe_string(if js_env_off { "{}".to_string() } else { json_for_html(&js_env) }),
                 handlebars_index => Tpl::from_safe_string(a.handlebars_index.clone()),
                 remotes => Tpl::from_safe_string(
                     page.remotes.as_ref().map(json_for_html).unwrap_or_else(|| "{}".into())

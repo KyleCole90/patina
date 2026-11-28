@@ -412,10 +412,35 @@ pub async fn display_hashes(
             .cmp(&b.name.to_lowercase())
             .then_with(|| a.id.cmp(&b.id))
     });
+    // `ToolFinderUtils.filter_by_unavailable_context_controls`: with the
+    // root's `lti_registrations_next` (not read here), a 1.3 tool shows only
+    // where a context control keeps it available, so one that isn't is
+    // ambiguous
+    let mut available: Option<Vec<i64>> = None;
     let mut out = Vec::with_capacity(tools.len());
     for tool in &tools {
-        if tool.lti_version != "1.1" || tool.developer_key_id.is_some() {
-            return Err(Fallback("LTI 1.3 display tool"));
+        if tool.lti_version != "1.1" {
+            if available.is_none() {
+                let mut paths = vec![];
+                let mut path = String::new();
+                for a in account_chain_ids.iter().rev() {
+                    path.push_str(&format!("a{a}."));
+                    paths.push(path.clone());
+                }
+                if let ToolContext::Course(c) = context {
+                    path.push_str(&format!("c{c}."));
+                    paths.push(path);
+                }
+                available = Some(canvas_db::nav_tabs::available_deployment_ids(pool, &paths).await?);
+            }
+            if !available.as_ref().is_some_and(|d| d.contains(&tool.id)) {
+                return Err(Fallback("LTI 1.3 display tool without an available context control"));
+            }
+        }
+        if let Some(dk) = tool.developer_key_id {
+            if canvas_db::nav_tabs::developer_key_has_postmessage_scope(pool, dk).await? {
+                return Err(Fallback("LTI tool postMessage scopes"));
+            }
         }
         // `ContextExternalTool::ADMIN_ANALYTICS`: shown per `feature_flag_enabled?`
         if tool.tool_id.as_deref() == Some("admin-analytics") {

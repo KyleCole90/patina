@@ -93,14 +93,14 @@ pub async fn masquerade_get(
 /// `users#masquerade` GET: `render html: ..., layout: "layouts/bare"` with
 /// `act_as_user_data` for the act-as modal.
 async fn masquerade_page(r: crate::page::Req, user_id: String, headers: HeaderMap) -> Outcome {
-    let crate::page::Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host } = r;
+    let crate::page::Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host, html_format } = r;
     let call = Call { ctx, params, enc: api::Encoding::from_headers(&headers), origin: format!("{scheme}://{host}") };
     let res = masquerade_action(&call, user_id, false, headers).await?;
     let Some(&MasqueradePage(target_id)) = res.extensions().get::<MasqueradePage>() else {
         return Ok(res);
     };
     let Call { ctx, params, .. } = call;
-    let req = crate::page::Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host };
+    let req = crate::page::Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host, html_format };
     let shell = crate::page::Shell::load(&req).await?;
     let pool = req.ctx.app.db.default_pool();
     let user = canvas_db::users::profile(pool, target_id).await?.ok_or(Fallback("masquerade target row"))?;

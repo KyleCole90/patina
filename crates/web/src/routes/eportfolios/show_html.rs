@@ -42,11 +42,11 @@ struct View {
 }
 
 async fn show_page(req: Req, raw: String) -> Result<Response, Fallback> {
-    let Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host } = req;
+    let Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host, html_format } = req;
     let call = Call { origin: format!("{scheme}://{host}"), ctx, params, enc: Encoding::default() };
     let view = load(&call, &raw).await;
     let Call { ctx, params, .. } = call;
-    let req = Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host };
+    let req = Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host, html_format };
     render(&req, view?).await
 }
 
