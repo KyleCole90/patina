@@ -2134,102 +2134,7 @@ async fn create_self_enrollment(
         return Err(Fallback("create_self_enrollment with side effects or new pseudonym"));
     }
 
-    let sec = match section {
-        Some(s) => s,
-        None => match store::default_section(pool, course.id).await? {
-            Some(s) => s,
-            None => store::create_default_section(pool, course, now).await?,
-        },
-    };
-    let Some(role) = store::built_in_role(pool, "StudentEnrollment", course.root_account_id).await?
-    else {
-        return Err(Fallback("missing built-in StudentEnrollment role"));
-    };
-    let term = store::term_by_id(pool, course.root_account_id, course.enrollment_term_id).await?;
-    let term_overrides = store::term_overrides(pool, &[course.enrollment_term_id]).await?;
-    let chain = store::account_chain_ids(pool, course.account_id).await?;
-
-    let mut tx = pool.begin().await?;
-    let existing = store::find_existing_enrollment(
-        &mut *tx,
-        course.id,
-        sec.id,
-        me,
-        "StudentEnrollment",
-        role.id,
-        None,
-    )
-    .await?;
-    let enrollment_id = if let Some(ex) = existing {
-        store::update_enrollment_reused(
-            &mut *tx,
-            ex.id,
-            course.id,
-            sec.id,
-            "active",
-            ex.limit_privileges_to_course_section,
-            Some(true),
-            ex.start_at,
-            ex.end_at,
-            ex.temporary_enrollment_source_user_id,
-            ex.temporary_enrollment_pairing_id,
-            false,
-            now,
-        )
-        .await?;
-        ex.id
-    } else {
-        let uuid = random_uuid();
-        store::insert_enrollment(
-            &mut *tx,
-            &NewEnrollment {
-                user_id: me,
-                course_id: course.id,
-                kind: "StudentEnrollment",
-                uuid: &uuid,
-                workflow_state: "active",
-                course_section_id: sec.id,
-                root_account_id: course.root_account_id,
-                role_id: role.id,
-                associated_user_id: None,
-                self_enrolled: Some(true),
-                limit_privileges_to_course_section: false,
-                start_at: None,
-                end_at: None,
-                temporary_enrollment_source_user_id: None,
-                temporary_enrollment_pairing_id: None,
-            },
-            now,
-        )
-        .await?
-    };
-
-    let (es_state, es_start, es_until) = compute_enrollment_state(
-        "active",
-        "StudentEnrollment",
-        None,
-        None,
-        course,
-        &sec,
-        term.as_ref(),
-        &term_overrides,
-        now,
-    );
-    store::upsert_enrollment_state(
-        &mut *tx,
-        enrollment_id,
-        course.root_account_id,
-        &es_state,
-        es_start,
-        es_until,
-        false,
-        now,
-    )
-    .await?;
-    store::ensure_user_account_associations(&mut *tx, me, &chain, course.root_account_id, now)
-        .await?;
-    store::touch_user(&mut *tx, me, now).await?;
-    tx.commit().await?;
+    let enrollment_id = self_enroll_student(pool, course, section, me, now).await?;
 
     let mut list =
         render_enrollments_json(call, &[enrollment_id], Some(course.id), &[], false, None).await?;
@@ -2796,4 +2701,114 @@ pub async fn bulk_enrollment(call: Call, raw_account: String, lang: Option<Strin
 #[allow(dead_code)]
 fn _keep() {
     let _ = unauthorized_with_no_cache;
+}
+
+/// `Course#self_enroll_student` for a course without enrollment side
+/// effects (the caller checks): an active, self-enrolled StudentEnrollment
+/// in `section` or the default section, its enrollment state, and the
+/// user's account associations.
+pub(crate) async fn self_enroll_student(
+    pool: &canvas_db::PgPool,
+    course: &CourseRow,
+    section: Option<SectionRow>,
+    me: i64,
+    now: NaiveDateTime,
+) -> Result<i64, Fallback> {
+    let sec = match section {
+        Some(s) => s,
+        None => match store::default_section(pool, course.id).await? {
+            Some(s) => s,
+            None => store::create_default_section(pool, course, now).await?,
+        },
+    };
+    let Some(role) = store::built_in_role(pool, "StudentEnrollment", course.root_account_id).await?
+    else {
+        return Err(Fallback("missing built-in StudentEnrollment role"));
+    };
+    let term = store::term_by_id(pool, course.root_account_id, course.enrollment_term_id).await?;
+    let term_overrides = store::term_overrides(pool, &[course.enrollment_term_id]).await?;
+    let chain = store::account_chain_ids(pool, course.account_id).await?;
+
+    let mut tx = pool.begin().await?;
+    let existing = store::find_existing_enrollment(
+        &mut *tx,
+        course.id,
+        sec.id,
+        me,
+        "StudentEnrollment",
+        role.id,
+        None,
+    )
+    .await?;
+    let enrollment_id = if let Some(ex) = existing {
+        store::update_enrollment_reused(
+            &mut *tx,
+            ex.id,
+            course.id,
+            sec.id,
+            "active",
+            ex.limit_privileges_to_course_section,
+            Some(true),
+            ex.start_at,
+            ex.end_at,
+            ex.temporary_enrollment_source_user_id,
+            ex.temporary_enrollment_pairing_id,
+            false,
+            now,
+        )
+        .await?;
+        ex.id
+    } else {
+        let uuid = random_uuid();
+        store::insert_enrollment(
+            &mut *tx,
+            &NewEnrollment {
+                user_id: me,
+                course_id: course.id,
+                kind: "StudentEnrollment",
+                uuid: &uuid,
+                workflow_state: "active",
+                course_section_id: sec.id,
+                root_account_id: course.root_account_id,
+                role_id: role.id,
+                associated_user_id: None,
+                self_enrolled: Some(true),
+                limit_privileges_to_course_section: false,
+                start_at: None,
+                end_at: None,
+                temporary_enrollment_source_user_id: None,
+                temporary_enrollment_pairing_id: None,
+            },
+            now,
+        )
+        .await?
+    };
+
+    let (es_state, es_start, es_until) = compute_enrollment_state(
+        "active",
+        "StudentEnrollment",
+        None,
+        None,
+        course,
+        &sec,
+        term.as_ref(),
+        &term_overrides,
+        now,
+    );
+    store::upsert_enrollment_state(
+        &mut *tx,
+        enrollment_id,
+        course.root_account_id,
+        &es_state,
+        es_start,
+        es_until,
+        false,
+        now,
+    )
+    .await?;
+    store::ensure_user_account_associations(&mut *tx, me, &chain, course.root_account_id, now)
+        .await?;
+    store::touch_user(&mut *tx, me, now).await?;
+    tx.commit().await?;
+    Ok(enrollment_id)
 }
