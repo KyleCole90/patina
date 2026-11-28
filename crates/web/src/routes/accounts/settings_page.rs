@@ -379,7 +379,7 @@ async fn settings_page(req: Req, account_raw: String) -> Result<Response, Fallba
     {
         return Err(Fallback("accounts#settings paginated announcements"));
     }
-    let shell = Shell::load_k5_any_services(&req).await?;
+    let shell = Shell::load_k5_any_services_root_tz(&req).await?;
     let account_id = parse_account_id(&account_raw, &shell)?;
     if account_id == shell.site_admin {
         return Err(Fallback("accounts#settings on site_admin"));
@@ -408,7 +408,7 @@ async fn settings_page(req: Req, account_raw: String) -> Result<Response, Fallba
         "manage_files_add",
         "manage_files_edit",
     ];
-    let ctx = AccountShell::load(&req, &shell, account_id, EXTRA_RIGHTS).await?;
+    let ctx = AccountShell::load_tz(&req, &shell, account_id, EXTRA_RIGHTS).await?;
     if !ctx.can("read_as_admin") {
         return Err(Fallback("accounts#settings unauthorized"));
     }
@@ -2736,6 +2736,7 @@ acknowledge that you have read and agreed to the
 </form>"#,
         );
     }
+    let announcement_tz = crate::routes::calendar::tz::CalTz::resolve(Some(&shell.time_zone))?;
     out.push_str("    <ul class=\"announcements_list unstyled_list\">\n      \n");
     for ann in &announcements {
         let ann_roles = ann_roles_by_id.get(&ann.id).map(Vec::as_slice).unwrap_or(&[]);
@@ -2752,6 +2753,7 @@ acknowledge that you have read and agreed to the
             &course_roles,
             &account_roles,
             now,
+            &announcement_tz,
         )?;
     }
     out.push_str("    </ul>\n  </div>\n");
@@ -2795,7 +2797,19 @@ acknowledge that you have read and agreed to the
         css_bundles.push("user_list_boxes");
     }
 
-    let page = ctx.page(Page {
+    // `@context.time_zone` (the account's, else the root's) for
+    // `ENV.CONTEXT_TIMEZONE`; the base env assumes UTC
+    let context_tz = ctx
+        .account
+        .default_time_zone
+        .clone()
+        .filter(|z| !z.is_empty())
+        .or_else(|| shell.root.default_time_zone.clone().filter(|z| !z.is_empty()));
+    let context_tz = match context_tz.as_deref() {
+        Some(z) if z != "UTC" && z != "Etc/UTC" => Some(crate::routes::calendar::tz::CalTz::resolve(Some(z))?.iana),
+        _ => None,
+    };
+    let mut page = ctx.page(Page {
         title: Some("Account Settings".into()),
         js_bundles,
         css_bundles,
@@ -2806,6 +2820,9 @@ acknowledge that you have read and agreed to the
         content: out,
         ..Page::default()
     });
+    if let Some(z) = context_tz {
+        page.env.insert("CONTEXT_TIMEZONE".into(), Value::String(z));
+    }
     page::render(&req, &shell, page).await
 }
 fn present_time_utc(dt: chrono::NaiveDateTime) -> String {
@@ -2905,6 +2922,7 @@ fn render_announcement_item(
     course_roles: &[rdb::RoleRow],
     account_roles: &[rdb::RoleRow],
     now: chrono::NaiveDateTime,
+    tz: &crate::routes::calendar::tz::CalTz,
 ) -> Result<(), Fallback> {
     let raw_msg = ann.message.as_deref().unwrap_or("");
     let safe_msg = announcement_message_safe(raw_msg)?;
@@ -2981,8 +2999,10 @@ fn render_announcement_item(
 "#,
         );
     }
-    let start_s = datetime_string_utc(ann.start_at, now);
-    let end_s = datetime_string_utc(ann.end_at, now);
+    // `datetime_string` / `iso8601` in `Time.zone`
+    let (start_l, end_l, now_l) = (tz.utc_to_local(ann.start_at), tz.utc_to_local(ann.end_at), tz.utc_to_local(now));
+    let start_s = datetime_string_utc(start_l, now_l);
+    let end_s = datetime_string_utc(end_l, now_l);
     let author_html = if let Some(uid) = ann.user_id {
         let base_name = ann
             .author_short_name
@@ -3157,10 +3177,10 @@ fn render_announcement_item(
             let sr = format!("Send this announcement to users with the account role of {lbl}");
             edit_role_cbx(out, &r.id.to_string(), role_ids.contains(&Some(r.id)), &lbl, &sr);
         }
-        let start_iso = ann.start_at.format("%Y-%m-%dT%H:%M:%SZ");
-        let end_iso = ann.end_at.format("%Y-%m-%dT%H:%M:%SZ");
-        let start_past = ann.start_at.date() < now.date();
-        let end_past = ann.end_at.date() < now.date();
+        let start_iso = iso8601_in(tz, ann.start_at);
+        let end_iso = iso8601_in(tz, ann.end_at);
+        let start_past = start_l.date() < now_l.date();
+        let end_past = end_l.date() < now_l.date();
         let start_input = if start_past {
             format!(
                 r#"<input value="{start_s}" id="account_notification_start_at_{aid}" class="datetime_field" aria-describedby="announcement_starts_at_hint" data-initial-value="{start_iso}" title="YYYY-MM-DD hh:mm" readonly="readonly" type="text" name="account_notification[start_at]" />"#
@@ -3230,4 +3250,16 @@ fn render_announcement_item(
 
     out.push_str("          </div>\n        </li>\n");
     Ok(())
+}
+
+/// `TimeWithZone#iso8601`: `Z` in UTC, else the offset.
+fn iso8601_in(tz: &crate::routes::calendar::tz::CalTz, utc: chrono::NaiveDateTime) -> String {
+    let local = tz.utc_to_local(utc).format("%Y-%m-%dT%H:%M:%S");
+    let off = tz.offset_at_utc(utc);
+    if off == 0 && tz.is_utc() {
+        return format!("{local}Z");
+    }
+    let sign = if off < 0 { '-' } else { '+' };
+    let a = off.abs();
+    format!("{local}{sign}{:02}:{:02}", a / 3600, (a % 3600) / 60)
 }
