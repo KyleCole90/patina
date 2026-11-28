@@ -1118,6 +1118,8 @@ async fn create_action(call: Call, raw_course: String, lang: Option<String>) -> 
         },
     )
     .await?;
+    // `update_cached_due_dates?` holds for a new record: `mark_module_progressions_outdated`
+    store::mark_course_progressions_outdated(pool, course.id).await?;
 
     store::update_assignment_peer_review_flags(pool, new_id, pr_sub_req, pr_across_sec).await?;
 
@@ -1281,7 +1283,8 @@ async fn update_action(
     if store::is_master_course_child_content(pool, "Assignment", asg_id).await? {
         return Err(Fallback("assignment update master course child"));
     }
-    if store::assignment_has_non_peer_review_submittables_or_tags(pool, asg_id).await? {
+    // a linked quiz, topic or page saves itself from the assignment (`update_submittable`)
+    if store::assignment_has_submittables_or_tool_tag(pool, asg_id).await? {
         return Err(Fallback("assignment update linked submittable or module tag"));
     }
     if store::course_has_grading_periods(pool, course.id, cmeta.enrollment_term_id).await? {
@@ -1384,8 +1387,8 @@ async fn update_action(
         if param_to_bool(p) {
             "published".into()
         } else {
-            // Unpublishing fails if student submissions exist.
-            if has_subs {
+            // `can_unpublish?` fails once a student has submitted
+            if store::assignment_has_student_submissions(pool, asg_id).await? {
                 return Err(Fallback("assignment update unpublish with submissions"));
             }
             "unpublished".into()
@@ -1777,6 +1780,27 @@ async fn update_action(
 
     store::update_assignment_peer_review_flags(pool, asg_id, pr_sub_req, pr_across_sec).await?;
 
+    // `HasContentTags#update_associated_content_tags`: module items follow the title,
+    // points and workflow state
+    if existing.title.as_deref() != Some(new_title.as_str())
+        || existing.points_possible != new_points
+        || existing.workflow_state != new_workflow_state
+    {
+        let tag_state = match new_workflow_state.as_str() {
+            "published" => "active",
+            "deleted" => "deleted",
+            _ => "unpublished",
+        };
+        store::sync_assignment_content_tags(pool, asg_id, &new_title, tag_state, now).await?;
+    }
+    // `mark_module_progressions_outdated` when `update_cached_due_dates?`
+    if existing.due_at != new_due
+        || existing.workflow_state != new_workflow_state
+        || existing.only_visible_to_overrides != new_only_visible
+    {
+        store::mark_course_progressions_outdated(pool, course.id).await?;
+    }
+
     if new_anonymous_peer_reviews != existing.anonymous_peer_reviews {
         store::touch_assessment_requests_for_assignment(pool, asg_id, now).await?;
     }
@@ -1795,6 +1819,10 @@ async fn update_action(
     }
 
     let mut pr_slm_id: Option<i64> = None;
+    // deleting the PeerReviewSubAssignment changes an assignment's workflow_state too
+    if existing.peer_reviews && !new_peer_reviews {
+        store::mark_course_progressions_outdated(pool, course.id).await?;
+    }
     if existing.peer_reviews && !new_peer_reviews {
         store::soft_delete_allocation_rules(pool, asg_id).await?;
         if peer_review_flag {
@@ -1935,6 +1963,8 @@ async fn destroy_action(
     let has_students = store::course_has_student_enrollments(pool, course.id).await?;
 
     store::soft_delete_assignment(pool, asg_id, existing.assignment_group_id, now).await?;
+    // the workflow change: `mark_module_progressions_outdated`
+    store::mark_course_progressions_outdated(pool, course.id).await?;
     if has_students {
         super::enqueue_course_score_recompute(pool, course.id, now).await?;
     }

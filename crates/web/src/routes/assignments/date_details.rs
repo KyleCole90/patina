@@ -1335,6 +1335,10 @@ async fn update_assignment_inner(
         now,
     )
     .await?;
+    // `mark_module_progressions_outdated` when `update_cached_due_dates?`
+    if new_due != existing.due_at || new_ov != existing.only_visible_to_overrides {
+        store::mark_course_progressions_outdated(pool, course.id).await?;
+    }
 
     if let Some(ref plan) = ov_plan {
         super::overrides::apply_sync_assignment_overrides(

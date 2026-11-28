@@ -5062,3 +5062,100 @@ pub async fn user_has_account_membership(
     .fetch_one(pool)
     .await
 }
+
+/// `ContentTag.update_for(assignment)` (`HasContentTags`): sync the title and
+/// workflow state of the assignment's non-deleted tags and touch their modules.
+pub async fn sync_assignment_content_tags(
+    pool: &PgPool,
+    assignment_id: i64,
+    title: &str,
+    tag_workflow_state: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let tags: Vec<(i64, Option<String>, Option<i64>)> = sqlx::query_as(
+        "SELECT id, tag_type, context_module_id FROM public.content_tags \
+         WHERE content_id = $1 AND content_type = 'Assignment' AND workflow_state <> 'deleted'",
+    )
+    .bind(assignment_id)
+    .fetch_all(pool)
+    .await?;
+    if tags.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<i64> = tags.iter().map(|t| t.0).collect();
+    let title_ids: Vec<i64> = tags
+        .iter()
+        .filter(|t| t.1.as_deref() != Some("learning_outcome_association"))
+        .map(|t| t.0)
+        .collect();
+    let mut module_ids: Vec<i64> = tags.iter().filter_map(|t| t.2).collect();
+    module_ids.sort_unstable();
+    module_ids.dedup();
+    if !title_ids.is_empty() {
+        sqlx::query("UPDATE public.content_tags SET title = $2, updated_at = $3 WHERE id = ANY($1)")
+            .bind(&title_ids)
+            .bind(title)
+            .bind(now)
+            .execute(pool)
+            .await?;
+    }
+    sqlx::query("UPDATE public.content_tags SET workflow_state = $2, updated_at = $3 WHERE id = ANY($1)")
+        .bind(&ids)
+        .bind(tag_workflow_state)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    if !module_ids.is_empty() {
+        sqlx::query("UPDATE public.context_modules SET updated_at = $2 WHERE id = ANY($1)")
+            .bind(&module_ids)
+            .bind(now)
+            .execute(pool)
+            .await?;
+    }
+    Ok(())
+}
+
+/// `AbstractAssignment#mark_module_progressions_outdated`: the course's current
+/// progressions stop being current. (Its `touch_all` re-reads `current: true`
+/// after the update, so it touches no users.)
+pub async fn mark_course_progressions_outdated(pool: &PgPool, course_id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.context_module_progressions p SET current = false \
+         FROM public.context_modules m \
+         WHERE m.id = p.context_module_id AND m.context_type = 'Course' AND m.context_id = $1 \
+           AND p.current = true",
+    )
+    .bind(course_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Linked quizzes, topics or pages, or an external tool tag (the parts of
+/// `assignment_has_non_peer_review_submittables_or_tags` other than module tags).
+pub async fn assignment_has_submittables_or_tool_tag(pool: &PgPool, assignment_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT ( \
+           EXISTS(SELECT 1 FROM quizzes WHERE assignment_id = $1 AND workflow_state <> 'deleted') \
+           OR EXISTS(SELECT 1 FROM discussion_topics WHERE assignment_id = $1 AND workflow_state <> 'deleted') \
+           OR EXISTS(SELECT 1 FROM wiki_pages WHERE assignment_id = $1 AND workflow_state <> 'deleted') \
+           OR EXISTS(SELECT 1 FROM content_tags WHERE context_type = 'Assignment' AND context_id = $1 AND workflow_state <> 'deleted') \
+           OR EXISTS(SELECT 1 FROM assignments WHERE parent_assignment_id = $1 AND type <> 'PeerReviewSubAssignment' AND workflow_state <> 'deleted') \
+         )",
+    )
+    .bind(assignment_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// `AbstractAssignment#has_student_submissions?`: `submissions.having_submission.where.not(user_id: nil)`.
+pub async fn assignment_has_student_submissions(pool: &PgPool, assignment_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.submissions \
+         WHERE assignment_id = $1 AND workflow_state <> 'deleted' \
+           AND submission_type IS NOT NULL AND user_id IS NOT NULL)",
+    )
+    .bind(assignment_id)
+    .fetch_one(pool)
+    .await
+}

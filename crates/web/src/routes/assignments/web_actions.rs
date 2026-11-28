@@ -667,6 +667,8 @@ async fn web_create_assignment_action(
         },
     )
     .await?;
+    // `update_cached_due_dates?` holds for a new record: `mark_module_progressions_outdated`
+    store::mark_course_progressions_outdated(pool, course.id).await?;
 
     if has_students {
         super::enqueue_slm_recompute(
@@ -881,6 +883,8 @@ async fn web_destroy_assignment_action(
     let has_students = store::course_has_student_enrollments(pool, course.id).await?;
 
     store::soft_delete_assignment(pool, asg_id, existing.assignment_group_id, now).await?;
+    // the workflow change: `mark_module_progressions_outdated`
+    store::mark_course_progressions_outdated(pool, course.id).await?;
     if has_students {
         super::enqueue_course_score_recompute(pool, course.id, now).await?;
     }

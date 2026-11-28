@@ -73,7 +73,7 @@
   </li>{% endif %}
 </ul>
     <div class="lock_explanation">
-      {{ lock_explanation }}
+      {{ lock_explanation|safe }}
     </div>
   </div>
 {% else %}
@@ -131,7 +131,7 @@
 
   <div class="clear"></div>
 
-  {% if lock_explanation %}{{ lock_explanation }}{% endif %}
+  {% if lock_explanation %}{{ lock_explanation|safe }}{% endif %}
 
   <div class="clear"></div>
 

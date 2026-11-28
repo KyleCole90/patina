@@ -342,7 +342,7 @@ async fn assignment_perm(
     Ok(granted)
 }
 
-async fn account_allows_right(
+pub(super) async fn account_allows_right(
     req: &Req,
     shell: &Shell,
     account_id: i64,
@@ -1577,7 +1577,8 @@ async fn show_assignment_inner(
             let can_update = p.grants(a_fact, Some(UserId(me)), "update");
             let can_grade = p.grants(a_fact, Some(UserId(me)), "grade");
             let can_manage_assign_to = p.grants(a_fact, Some(UserId(me)), "manage_assign_to");
-            let can_submit = p.grants(a_fact, Some(UserId(me)), "submit");
+            // the `submit` policy also needs `!locked_for?(user)`, module locks included
+            let can_submit = p.grants(a_fact, Some(UserId(me)), "submit") && lock.is_none();
             let can_read_own_sub = p.grants(a_fact, Some(UserId(me)), "read_own_submission");
             Ok::<_, Unported>((
                 true,
@@ -1968,10 +1969,9 @@ async fn show_assignment_inner(
         // `assignment_prereqs`: the lock hash when locked by `unlock_at`, the module
         // item sequence when locked without `can_view`.
         let prereqs = match &lock {
+            // a module lock carries its module: `@locked` as a whole
+            Some(l) if l.unlock_at.is_some() && l.context_module.is_some() => Value::Object(l.to_json()),
             Some(l) if l.unlock_at.is_some() => {
-                if l.context_module.is_some() {
-                    return Err(Fallback("assignments#show locked"));
-                }
                 let mut m = Map::new();
                 m.insert("unlock_at".into(), json!(l.unlock_at.map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string())));
                 m.insert("asset_string".into(), json!(l.asset_string));
@@ -2033,6 +2033,7 @@ async fn show_assignment_inner(
             lock_at: l.lock_at,
             can_view: l.can_view == Some(true),
             has_context_module: l.context_module.is_some(),
+            info: l.clone(),
         });
         return show_classic_student_view(
             &req,
@@ -2302,7 +2303,7 @@ async fn show_assignment_inner(
 
     // --- Branch C: Classic Teacher View ---
     let active_rubric =
-        super::rubric_views::load_active_rubric(pool, &ctx, course_id, asg_id).await?;
+        super::rubric_views::load_active_rubric(&req, &shell, pool, &ctx, course_id, asg_id).await?;
     let has_active_rubric = active_rubric.is_some();
     let enh_rubrics_site = fenv
         .feature_enabled(&site_admin_target, "enhanced_rubrics_assignments")
@@ -2894,6 +2895,7 @@ struct ClassicLockInfo {
     lock_at: Option<NaiveDateTime>,
     can_view: bool,
     has_context_module: bool,
+    info: canvas_serializers::locked_for::LockInfo,
 }
 
 fn parse_comma_ids(raw: Option<&str>) -> Vec<i64> {
@@ -3081,14 +3083,11 @@ async fn show_classic_student_view(
         lock
     };
 
-    // Module locks or date-locked items inside a module (which populate PREREQS from module sequence) stay fallback.
     let show_locked_page = lock.as_ref().is_some_and(|l| !l.can_view);
-    if lock.as_ref().is_some_and(|l| l.has_context_module) || (show_locked_page && in_module) {
-        return Err(Fallback("assignments#show locked"));
-    }
+    let _ = in_module;
 
     let active_rubric =
-        super::rubric_views::load_active_rubric(pool, &ctx, course_id, asg_id).await?;
+        super::rubric_views::load_active_rubric(req, shell, pool, &ctx, course_id, asg_id).await?;
     let has_active_rubric = active_rubric.is_some();
     if fenv
         .feature_enabled(root_target, "account_level_mastery_scales")
@@ -3339,14 +3338,26 @@ async fn show_classic_student_view(
     )
     .await?;
     env.insert("ASSIGNMENT_ID".into(), json!(asg_id));
-    env.insert(
-        "PREREQS".into(),
-        if show_locked_page {
-            json!({ "items": [], "modules": [] })
-        } else {
-            json!({})
-        },
-    );
+    // `context_module_sequence_items_by_asset_id` when locked without `can_view`
+    let prereqs = if show_locked_page {
+        let course_row = canvas_db::modules_rows::find_course(pool, course_id)
+            .await?
+            .ok_or(Fallback("assignments#show locked course row"))?;
+        crate::routes::modules::sequence_items_by_asset_id(
+            &req.ctx,
+            &shell.base_url,
+            false,
+            &course_row,
+            Some(me),
+            false,
+            "Assignment",
+            &asg_id.to_string(),
+        )
+        .await?
+    } else {
+        json!({})
+    };
+    env.insert("PREREQS".into(), prereqs);
 
     let confetti = fenv
         .feature_enabled(root_target, "confetti_for_assignments")
@@ -3471,15 +3482,21 @@ async fn show_classic_student_view(
     .await;
 
     // Lock explanation
-    let lock_explanation = lock.as_ref().map(|l| {
-        if let Some(u) = l.unlock_at {
+    // `lock_explanation(@locked, "assignment", @context)`: an html_safe string
+    let lock_explanation = match lock.as_ref() {
+        None => None,
+        Some(l) if l.has_context_module => Some(
+            canvas_serializers::locked_for::lock_explanation(&l.info, "assignment", Some(course_id), &shell.base_url, now)
+                .map_err(|e| Fallback(e.0))?,
+        ),
+        Some(l) => Some(if let Some(u) = l.unlock_at {
             format!("This assignment is locked until {}.", datetime_string_utc(u, now))
         } else if let Some(la) = l.lock_at {
             format!("This assignment was locked {}.", datetime_string_utc(la, now))
         } else {
             "This assignment is currently locked.".to_string()
-        }
-    });
+        }),
+    };
 
     // Submission types & allowed extensions
     let expects_external = matches!(st_raw, "on_paper" | "external_tool");
@@ -5550,7 +5567,7 @@ async fn rubric_inner(
         .await?;
 
     let active_rubric =
-        super::rubric_views::load_active_rubric(pool, &ctx, course_id, asg_id).await?;
+        super::rubric_views::load_active_rubric(&req, &shell, pool, &ctx, course_id, asg_id).await?;
     let has_active_rubric = active_rubric.is_some();
 
     let asset_manifest = assets::get().map_err(Fallback)?;

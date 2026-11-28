@@ -102,6 +102,8 @@ fn decode_rubric_data(raw: Option<&str>) -> Result<Value, Fallback> {
 }
 
 pub(super) async fn load_active_rubric(
+    req: &crate::page::Req,
+    shell: &crate::page::Shell,
     pool: &PgPool,
     ctx: &CourseShell,
     course_id: i64,
@@ -116,17 +118,26 @@ pub(super) async fn load_active_rubric(
     if rubric.workflow_state == "deleted" {
         return Ok(None);
     }
-    if rubric.context_type.as_deref() != Some("Course") || rubric.context_id != Some(course_id) {
-        return Err(Fallback("assignments#show cross-context rubric"));
-    }
+    // `Rubric` policy rights come from `rubric.context`: this course, or an account
+    // (an account rubric used here); another course's rubric still proxies
+    let account_ctx = match (rubric.context_type.as_deref(), rubric.context_id) {
+        (Some("Course"), Some(id)) if id == course_id => None,
+        (Some("Account"), Some(id)) => Some(id),
+        _ => return Err(Fallback("assignments#show cross-context rubric")),
+    };
     let assessments_count = sgdb::rubric_assessment_count_for_association(pool, assoc.id).await?;
     let for_grading_count = store::rubric_for_grading_association_count(pool, rubric.id).await?;
     let can_manage_rubrics = ctx.can("manage_rubrics");
     let can_update_assoc = can_manage_rubrics;
     let can_delete_assoc = can_manage_rubrics;
-    let can_update_rubric = !rubric.read_only.unwrap_or(false)
-        && for_grading_count < 2
-        && (ctx.can("manage_assignments_edit") || can_manage_rubrics);
+    let context_can_edit = match account_ctx {
+        None => ctx.can("manage_assignments_edit") || can_manage_rubrics,
+        Some(account_id) => {
+            super::pages::account_allows_right(req, shell, account_id, "manage_assignments_edit").await?
+                || super::pages::account_allows_right(req, shell, account_id, "manage_rubrics").await?
+        }
+    };
+    let can_update_rubric = !rubric.read_only.unwrap_or(false) && for_grading_count < 2 && context_can_edit;
     let data_json = decode_rubric_data(rubric.data.as_deref())?;
     Ok(Some(ActiveRubricCtx {
         assoc,
