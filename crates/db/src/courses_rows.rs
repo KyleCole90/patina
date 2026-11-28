@@ -5099,3 +5099,231 @@ pub async fn update_course_syllabus_and_settings(
         .await
         .map(drop)
 }
+
+/// The user's enrollments in a course with their `enrollment_states`
+/// (`state`, `restricted_access`), oldest first, for the course home's
+/// invitation check.
+#[derive(Debug, FromRow)]
+pub struct InvitationEnrollmentRow {
+    pub id: i64,
+    pub uuid: String,
+    pub workflow_state: String,
+    pub self_enrolled: Option<bool>,
+    pub state: Option<String>,
+    pub restricted_access: Option<bool>,
+}
+
+pub async fn course_user_invitation_enrollments(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<Vec<InvitationEnrollmentRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT e.id, e.uuid, e.workflow_state, e.self_enrolled, es.state, es.restricted_access
+         FROM public.enrollments e
+         LEFT JOIN public.enrollment_states es ON es.enrollment_id = e.id
+         WHERE e.course_id = $1 AND e.user_id = $2 AND e.workflow_state <> 'deleted'
+         ORDER BY e.id",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// A user `enroll_users` adds, with what its JSON shows: `User#token`'s
+/// uuid, `communication_channel` (first unretired), `email_channel` (first
+/// unretired email) and `pseudonym` (first not deleted), each by position.
+#[derive(Debug, FromRow)]
+pub struct EnrollUsersUserRow {
+    pub id: i64,
+    pub uuid: Option<String>,
+    pub name: Option<String>,
+    pub sortable_name: Option<String>,
+    pub short_name: Option<String>,
+    pub workflow_state: String,
+    pub preferences: Option<String>,
+    pub cc_id: Option<i64>,
+    pub email: Option<String>,
+    pub pseudonym_id: Option<i64>,
+}
+
+pub async fn enroll_users_users(pool: &PgPool, ids: &[i64]) -> Result<Vec<EnrollUsersUserRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT u.id, u.uuid, u.name, u.sortable_name, u.short_name, u.workflow_state, u.preferences,
+           (SELECT cc.id FROM public.communication_channels cc
+             WHERE cc.user_id = u.id AND cc.workflow_state <> 'retired' ORDER BY cc.position LIMIT 1) AS cc_id,
+           (SELECT cc.path FROM public.communication_channels cc
+             WHERE cc.user_id = u.id AND cc.workflow_state <> 'retired' AND cc.path_type IN ('email', 'personal_email')
+             ORDER BY cc.position LIMIT 1) AS email,
+           (SELECT p.id FROM public.pseudonyms p
+             WHERE p.user_id = u.id AND p.workflow_state <> 'deleted' ORDER BY p.position LIMIT 1) AS pseudonym_id
+         FROM public.users u WHERE u.id = ANY($1) ORDER BY u.id",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// Whether `user_id` has any enrollment `Course#enroll_user` could reuse:
+/// same type and role in the course, or in the section through another
+/// course (cross-listing).
+pub async fn enroll_user_reusable_exists(
+    pool: &PgPool,
+    course_id: i64,
+    section_id: i64,
+    user_id: i64,
+    kind: &str,
+    role_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.enrollments
+           WHERE user_id = $3 AND type = $4 AND role_id = $5 AND associated_user_id IS NULL
+             AND (course_id = $1 OR course_section_id = $2))",
+    )
+    .bind(course_id)
+    .bind(section_id)
+    .bind(user_id)
+    .bind(kind)
+    .bind(role_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// `@context.enrollments.where(uuid:).first`'s `workflow_state`.
+pub async fn course_enrollment_state_by_uuid(
+    pool: &PgPool,
+    course_id: i64,
+    uuid: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT workflow_state FROM public.enrollments WHERE course_id = $1 AND uuid = $2 ORDER BY id LIMIT 1")
+        .bind(course_id)
+        .bind(uuid)
+        .fetch_optional(pool)
+        .await
+}
+
+/// `User.update_account_associations(user_ids)` (non-incremental), in the
+/// caller's transaction. `Ok(false)`: the port leaves it to Rails, before any
+/// write (a new association, whose `after_commit` syncs the user's
+/// `root_account_ids`, or a student view user).
+pub async fn update_account_associations(conn: &mut PgConnection, user_ids: &[i64]) -> Result<bool, sqlx::Error> {
+    use std::collections::{BTreeMap, HashMap};
+    let mut ids = user_ids.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+    let users: Vec<(i64, String, Option<String>)> =
+        sqlx::query_as("SELECT id, workflow_state, preferences FROM public.users WHERE id = ANY($1)")
+            .bind(&ids)
+            .fetch_all(&mut *conn)
+            .await?;
+    if users.iter().any(|(_, _, p)| p.as_deref().is_some_and(|p| p.contains("fake_student"))) {
+        return Ok(false);
+    }
+    // enrollments (through the section's course and its non-xlisted
+    // course), active pseudonyms, active account users
+    let mappings: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT e.user_id, c.account_id FROM public.courses c
+           JOIN public.course_sections cs ON cs.course_id = c.id
+           JOIN public.enrollments e ON e.course_section_id = cs.id
+          WHERE e.user_id = ANY($1) AND e.workflow_state NOT IN ('deleted', 'rejected') AND e.type <> 'StudentViewEnrollment'
+         UNION
+         SELECT e.user_id, c.account_id FROM public.courses c
+           JOIN public.course_sections cs ON cs.nonxlist_course_id = c.id
+           JOIN public.enrollments e ON e.course_section_id = cs.id
+          WHERE e.user_id = ANY($1) AND e.workflow_state NOT IN ('deleted', 'rejected') AND e.type <> 'StudentViewEnrollment'
+         UNION
+         SELECT user_id, account_id FROM public.pseudonyms WHERE user_id = ANY($1) AND workflow_state <> 'deleted'
+         UNION
+         SELECT user_id, account_id FROM public.account_users WHERE user_id = ANY($1) AND workflow_state <> 'deleted'",
+    )
+    .bind(&ids)
+    .fetch_all(&mut *conn)
+    .await?;
+    let current: Vec<(i64, i64, i64, i32)> =
+        sqlx::query_as("SELECT id, user_id, account_id, depth FROM public.user_account_associations WHERE user_id = ANY($1)")
+            .bind(&ids)
+            .fetch_all(&mut *conn)
+            .await?;
+
+    let mut chains: HashMap<i64, Vec<i64>> = HashMap::new();
+    let mut desired: HashMap<i64, BTreeMap<i64, i32>> = HashMap::new();
+    for (uid, state, _) in &users {
+        let entry = desired.entry(*uid).or_default();
+        if matches!(state.as_str(), "creation_pending" | "deleted") {
+            continue;
+        }
+        for &(_, aid) in mappings.iter().filter(|(u, _)| u == uid) {
+            if !chains.contains_key(&aid) {
+                let mut chain = vec![aid];
+                let mut cur = aid;
+                while let Some(parent) = sqlx::query_scalar::<_, Option<i64>>(
+                    "SELECT parent_account_id FROM public.accounts WHERE id = $1 AND root_account_id <> 0",
+                )
+                .bind(cur)
+                .fetch_optional(&mut *conn)
+                .await?
+                .flatten()
+                {
+                    if chain.contains(&parent) || chain.len() > 32 {
+                        break;
+                    }
+                    chain.push(parent);
+                    cur = parent;
+                }
+                chains.insert(aid, chain);
+            }
+            for (depth, &a) in chains[&aid].iter().enumerate() {
+                let d = depth as i32;
+                entry.entry(a).and_modify(|x| *x = (*x).min(d)).or_insert(d);
+            }
+        }
+    }
+    let mut depth_updates = Vec::new();
+    let mut to_delete = Vec::new();
+    for (id, uid, aid, depth) in &current {
+        match desired.get(uid).and_then(|m| m.get(aid)) {
+            Some(d) if d != depth => depth_updates.push((*id, *d)),
+            Some(_) => {}
+            None => to_delete.push(*id),
+        }
+    }
+    let has_new = desired
+        .iter()
+        .any(|(uid, m)| m.keys().any(|aid| !current.iter().any(|(_, u, a, _)| u == uid && a == aid)));
+    if has_new {
+        return Ok(false);
+    }
+    for (id, d) in depth_updates {
+        sqlx::query("UPDATE public.user_account_associations SET depth = $2 WHERE id = $1")
+            .bind(id)
+            .bind(d)
+            .execute(&mut *conn)
+            .await?;
+    }
+    if !to_delete.is_empty() {
+        sqlx::query("DELETE FROM public.user_account_associations WHERE id = ANY($1)")
+            .bind(&to_delete)
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(true)
+}
+
+/// `Course#update_enrolled_users` for a deleted course: the course's
+/// not-deleted enrollments become deleted (`update_all`, no timestamps).
+/// Its enrollment-state update re-reads that scope after the flip and
+/// matches nothing, as in Rails. Returns the enrollments' user ids.
+pub async fn delete_course_enrollments(conn: &mut PgConnection, course_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    let user_ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT user_id FROM public.enrollments WHERE course_id = $1 AND workflow_state <> 'deleted' ORDER BY user_id",
+    )
+    .bind(course_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    sqlx::query("UPDATE public.enrollments SET workflow_state = 'deleted', archived_at = NULL WHERE course_id = $1 AND workflow_state <> 'deleted'")
+        .bind(course_id)
+        .execute(&mut *conn)
+        .await?;
+    Ok(user_ids)
+}

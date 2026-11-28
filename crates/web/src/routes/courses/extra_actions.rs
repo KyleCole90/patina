@@ -266,8 +266,9 @@ pub async fn enrollment_invitation(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
+    let headers = req.headers().clone();
     api::serve_json(app, req, move |call| {
-        enrollment_invitation_action(call, course_id, lang)
+        enrollment_invitation_action(call, course_id, headers, lang)
     })
     .await
 }
@@ -1370,14 +1371,36 @@ async fn enroll_users_action(call: Call, raw_course: String, lang: Option<String
         Ok(c) => c,
         Err(res) => return Ok(res),
     };
-    let enrollment_type = call
+    let pool = call.ctx.app.db.default_pool();
+    let param_type = call
         .params
         .get("enrollment_type")
         .filter(|s| !s.is_empty())
         .unwrap_or("StudentEnrollment");
-    if call.params.get("role_id").is_some_and(|s| !s.is_empty()) {
-        return Err(Fallback("enroll_users custom role_id"));
-    }
+    // `custom_role`: `account.get_role_by_id(role_id)`, a course role from
+    // the course account's chain or built in
+    let role = match call.params.get("role_id").filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let id = raw.parse::<i64>().map_err(|_| Fallback("enroll_users role_id format"))?;
+            let chain = estore::account_chain_ids(pool, course.account_id).await?;
+            let role = estore::role_by_id(pool, id)
+                .await?
+                .filter(|r| r.workflow_state == "built_in" || r.account_id.is_some_and(|a| chain.contains(&a)))
+                .ok_or(Fallback("enroll_users role by name"))?;
+            if !matches!(
+                role.base_role_type.as_str(),
+                "StudentEnrollment" | "TeacherEnrollment" | "TaEnrollment" | "DesignerEnrollment" | "ObserverEnrollment"
+            ) || role.workflow_state == "inactive"
+            {
+                return Err(Fallback("enroll_users role not found or inactive"));
+            }
+            role
+        }
+        None => estore::built_in_role(pool, param_type, course.root_account_id)
+            .await?
+            .ok_or(Fallback("enroll_users custom enrollment_type"))?,
+    };
+    let enrollment_type = role.base_role_type.as_str();
     let right = match enrollment_type {
         "StudentEnrollment" => "add_student_to_course",
         "TeacherEnrollment" => "add_teacher_to_course",
@@ -1397,10 +1420,173 @@ async fn enroll_users_action(call: Call, raw_course: String, lang: Option<String
     let allowed = perm
         .ask(|p| p.grants(&p.facts.courses[&CourseId(course.id)], Some(UserId(me)), right))
         .await?;
-    if !allowed {
+    // `can_create_enrollment_for?`
+    let blocked = course.template
+        || (matches!(enrollment_type, "StudentEnrollment" | "ObserverEnrollment")
+            && estore::is_master_course(pool, course.id).await?);
+    if !allowed || blocked {
         return Ok(unauthorized(&call));
     }
-    Err(Fallback("courses#enroll_users enrollment creation"))
+    enroll_users_create(&call, course.id, &role).await
+}
+
+/// `CanvasSlug.generate_securish_uuid`: the 40-character `Enrollment#uuid`.
+fn securish_uuid() -> String {
+    const ALPHABET: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let mut buf = [0u8; 40];
+    getrandom::fill(&mut buf).unwrap_or_default();
+    buf.iter().map(|&b| ALPHABET[(b as usize) % ALPHABET.len()] as char).collect()
+}
+
+/// `EnrollmentsFromUserList.process` over `user_tokens`, for new
+/// enrollments with no side effects (the enrollments API's create domain),
+/// and its JSON.
+async fn enroll_users_create(call: &Call, course_id: i64, role: &estore::RoleRow) -> Outcome {
+    let pool = call.ctx.app.db.default_pool();
+    let kind = role.base_role_type.as_str();
+    let course = estore::course_by_id(pool, course_id).await?.ok_or(Fallback("course row"))?;
+    let now = call.ctx.clock.now_naive();
+    let term = estore::term_by_id(pool, course.root_account_id, course.enrollment_term_id).await?;
+    if course.workflow_state == "completed"
+        || course.conclude_at.is_some_and(|c| c < now)
+        || term.as_ref().and_then(|t| t.end_at).is_some_and(|e| e < now)
+    {
+        return Err(Fallback("enroll_users concluded course"));
+    }
+    // `Array(params[:user_tokens])`
+    let tokens = match call.params.get("user_tokens") {
+        Some(t) => vec![t],
+        None if call.params.has("user_tokens") => call.params.list("user_tokens"),
+        None => return Err(Fallback("enroll_users user_list")),
+    };
+    // `User.from_tokens`: `"#{id}_#{sha256(uuid)}"`
+    let mut wanted: Vec<(i64, String)> = Vec::new();
+    for token in tokens {
+        let (id, hash) = token.split_once('_').unwrap_or((token, ""));
+        let id = id.parse::<i64>().map_err(|_| Fallback("enroll_users token id"))?;
+        if id >= 10_000_000_000_000 {
+            return Err(Fallback("enroll_users global token id"));
+        }
+        wanted.push((id, hash.to_string()));
+    }
+    let ids: Vec<i64> = wanted.iter().map(|(i, _)| *i).collect();
+    let users: Vec<_> = cdb::enroll_users_users(pool, &ids)
+        .await?
+        .into_iter()
+        .filter(|u| {
+            use sha2::Digest;
+            let h: String = sha2::Sha256::digest(u.uuid.as_deref().unwrap_or("").as_bytes())
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            wanted.iter().any(|(i, t)| *i == u.id && *t == h)
+        })
+        .collect();
+    // `User.where(id:)` has no ORDER BY; a primary-key IN list comes back in
+    // id order from both the index scan and the bitmap scan of fresh rows
+    // the section: an active one by id, else the default
+    let section = match call.params.get("course_section_id").and_then(|s| s.parse::<i64>().ok()) {
+        Some(id) => estore::section_by_id(pool, id).await?.filter(|s| s.course_id == course.id && s.workflow_state == "active"),
+        None => None,
+    };
+    let sec = match section {
+        Some(s) => s,
+        None => match estore::default_section(pool, course.id).await? {
+            Some(s) => s,
+            None => return Err(Fallback("enroll_users default section creation")),
+        },
+    };
+    let limit_priv = call.params.boolean("limit_privileges_to_course_section");
+    if !users.is_empty() && estore::enrollment_notifications_exist(pool).await? {
+        return Err(Fallback("enroll_users invitation notifications"));
+    }
+    for u in &users {
+        if canvas_policy::facts::Settings::parse(u.preferences.as_deref()).truthy("fake_student") {
+            return Err(Fallback("enroll_users student view user"));
+        }
+        if estore::has_enrollment_write_side_effects(pool, course.id, u.id).await? {
+            return Err(Fallback("enroll_users with assignments/observers/conferences/favorites/scores"));
+        }
+        if cdb::enroll_user_reusable_exists(pool, course.id, sec.id, u.id, kind, role.id).await? {
+            return Err(Fallback("enroll_users existing enrollment"));
+        }
+    }
+
+    // `Course#enroll_user`'s state
+    let available = course.workflow_state == "available";
+    let is_admin = matches!(kind, "TeacherEnrollment" | "TaEnrollment" | "DesignerEnrollment");
+    let overrides = estore::term_overrides(pool, &[course.enrollment_term_id]).await?;
+    let chain = estore::account_chain_ids(pool, course.account_id).await?;
+    let mut created = Vec::new();
+    let mut tx = pool.begin().await?;
+    for u in &users {
+        let state = if kind == "ObserverEnrollment" && u.workflow_state == "registered" {
+            "active"
+        } else if available || is_admin {
+            "invited"
+        } else {
+            "creation_pending"
+        };
+        let uuid = securish_uuid();
+        let id = estore::insert_enrollment(
+            &mut *tx,
+            &estore::NewEnrollment {
+                user_id: u.id,
+                course_id: course.id,
+                kind,
+                uuid: &uuid,
+                workflow_state: state,
+                course_section_id: sec.id,
+                root_account_id: course.root_account_id,
+                role_id: role.id,
+                associated_user_id: None,
+                self_enrolled: None,
+                limit_privileges_to_course_section: limit_priv,
+                start_at: None,
+                end_at: None,
+                temporary_enrollment_source_user_id: None,
+                temporary_enrollment_pairing_id: None,
+            },
+            now,
+        )
+        .await?;
+        let (es, start, until) = crate::routes::enrollments::compute_enrollment_state(
+            state, kind, None, None, &course, &sec, term.as_ref(), &overrides, now,
+        );
+        estore::upsert_enrollment_state(&mut *tx, id, course.root_account_id, &es, start, until, false, now).await?;
+        if course.workflow_state == "created" && is_admin {
+            estore::claim_course(&mut *tx, course.id, now).await?;
+        }
+        estore::ensure_user_account_associations(&mut *tx, u.id, &chain, course.root_account_id, now).await?;
+        created.push((id, state, u));
+    }
+    // `need_touch_user`: the users are touched after the batch
+    for u in &users {
+        estore::touch_user(&mut *tx, u.id, now).await?;
+    }
+    tx.commit().await?;
+
+    let list: Vec<Value> = created
+        .into_iter()
+        .map(|(id, state, u)| {
+            json!({"enrollment": {
+                "associated_user_id": null,
+                "communication_channel_id": u.cc_id,
+                "email": u.email,
+                "id": id,
+                "name": u.sortable_name.clone().or_else(|| u.name.clone()),
+                "pseudonym_id": u.pseudonym_id,
+                "section": sec.name,
+                "short_name": u.short_name.clone().or_else(|| u.name.clone()),
+                "type": kind,
+                "user_id": u.id,
+                "workflow_state": state,
+                "role_id": role.id,
+                "already_enrolled": null,
+            }})
+        })
+        .collect();
+    Ok(call.json(Value::Array(list)))
 }
 
 // ============================================================================
@@ -1582,6 +1768,7 @@ async fn reset_test_student_action(
 async fn enrollment_invitation_action(
     call: Call,
     raw_course: String,
+    headers: HeaderMap,
     lang: Option<String>,
 ) -> Outcome {
     english(&call, lang.as_deref()).await?;
@@ -1600,7 +1787,43 @@ async fn enrollment_invitation_action(
             call.origin, course.id
         )));
     }
-    Err(Fallback("courses#enrollment_invitation accept/reject"))
+    let Some(key) = call.ctx.app.cookie_key.as_ref() else {
+        return Err(Fallback("enrollment_invitation without a cookie key"));
+    };
+    let now_ts = call.ctx.clock.now().timestamp();
+    let mut sess = SessionHash::from_headers_with_expiry(key, &headers, now_ts, call.ctx.session_expire_after);
+    let invitation = call.params.get("invitation");
+    let Some(p) = super::invitation::pending(&call.ctx, &course, invitation, &sess).await? else {
+        return Err(Fallback("courses#enrollment_invitation pending enrollment"));
+    };
+    super::invitation::store_in_session(&mut sess, course.id, &p.enrollment);
+    // without previews `check_enrollment` reruns the action with `accept=1`
+    let accept = call.params.get("accept").is_some() || !p.previews;
+    let (notice, target) = if call.params.get("reject").is_some() {
+        super::invitation::transition(&call.ctx, &course, p.enrollment.id, "rejected").await?;
+        sess.delete("enrollment_uuid");
+        sess.set_str("permissions_key", &crate::routes::courses::settings::random_uuid());
+        ("Invitation canceled.".to_string(), format!("{}/", call.origin))
+    } else if accept {
+        super::invitation::transition(&call.ctx, &course, p.enrollment.id, "active").await?;
+        sess.set_str("accepted_enrollment_uuid", &p.enrollment.uuid);
+        // `redirect_back_or_to`: a same-host referer, else the course
+        let course_url = format!("{}/courses/{}", call.origin, course.id);
+        let target = match headers.get(header::REFERER).and_then(|v| v.to_str().ok()) {
+            None => course_url,
+            Some(r) if r == call.origin || r.starts_with(&format!("{}/", call.origin)) => r.to_string(),
+            Some(_) => return Err(Fallback("enrollment_invitation cross-host referer")),
+        };
+        (super::invitation::accepted_notice(&course), target)
+    } else {
+        (super::invitation::PREVIEW_NOTICE.to_string(), format!("{}/courses/{}", call.origin, course.id))
+    };
+    if !sess.flash_keep_set("notice", &notice) {
+        return Err(Fallback("enrollment_invitation stored flash shape"));
+    }
+    let mut res = crate::redirect::found(&target);
+    res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, now_ts));
+    Ok(res)
 }
 
 // ============================================================================

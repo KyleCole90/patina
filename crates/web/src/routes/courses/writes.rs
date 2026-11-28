@@ -3400,10 +3400,16 @@ async fn api_destroy_action(call: Call, raw_id: String, lang: Option<String>) ->
                 json!({ "delete": false }),
             )));
         }
-        if cdb::course_has_any_enrollments(pool, course.id).await? {
-            return Err(Fallback("courses#destroy delete with enrollments"));
-        }
+        let has_enrollments = cdb::course_has_any_enrollments(pool, course.id).await?;
         let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+        if has_enrollments {
+            // `update_enrolled_users` in the course's before_save
+            let user_ids = cdb::delete_course_enrollments(&mut tx, course.id).await?;
+            if !cdb::update_account_associations(&mut tx, &user_ids).await? {
+                let _ = tx.rollback().await;
+                return Err(Fallback("courses#destroy delete with new account associations"));
+            }
+        }
         cdb::delete_course_in_tx(&mut tx, course.id, now)
             .await
             .map_err(|_| Fallback("delete_course_in_tx"))?;
@@ -3433,6 +3439,10 @@ async fn api_destroy_action(call: Call, raw_id: String, lang: Option<String>) ->
             .await
             .map_err(|_| Fallback("touch user"))?;
         tx.commit().await.map_err(|_| Fallback("db commit"))?;
+        if has_enrollments {
+            // the after_commit enrollment and user touches
+            cdb::touch_course_enrollments_and_users(pool, course.id, now).await?;
+        }
         return Ok(call.json(json!({ "delete": true })));
     }
 

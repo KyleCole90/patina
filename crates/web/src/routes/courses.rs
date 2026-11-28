@@ -7,6 +7,7 @@ mod a11y_rules;
 mod extra_actions;
 mod home_html;
 mod html;
+mod invitation;
 mod misc;
 mod roster_user;
 mod settings;

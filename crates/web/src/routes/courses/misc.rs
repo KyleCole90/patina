@@ -287,9 +287,7 @@ async fn ping_action(call: Call, raw: String, lang: Option<String>) -> Outcome {
         Ok(c) => c,
         Err(res) => return Ok(res),
     };
-    if call.ctx.login.is_some() {
-        return Err(Fallback("update_course_activity on ping"));
-    }
+    // `update_enrollment_last_activity_at` runs in the shared `activity` layer
     Ok(call.json(json!({ "success": true })))
 }
 

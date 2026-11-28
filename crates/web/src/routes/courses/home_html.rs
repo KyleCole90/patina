@@ -396,6 +396,11 @@ async fn course_show_page(
         return Err(Fallback("courses#show self enrollment option"));
     }
 
+    let invite = check_invitation(&req, &course, cookie_header.as_deref()).await?;
+    if invite.is_some() && for_reload {
+        return Err(Fallback("courses#show invitation with for_reload"));
+    }
+
     let ctx = CourseShell::load(&req, &shell, cid, SHOW_RIGHTS).await?;
     let can_read = ctx.can("read");
     let can_read_as_admin = ctx.can("read_as_admin");
@@ -2029,7 +2034,13 @@ async fn course_show_page(
         keyboard_navigation: classic_kb_nav,
         padless: is_wiki_home,
         student_view_button,
-        flash_now: if for_reload { vec![("notice", "Course was successfully updated.".to_string())] } else { vec![] },
+        flash_now: if for_reload {
+            vec![("notice", "Course was successfully updated.".to_string())]
+        } else if let Some(notice) = invite.as_ref().and_then(|i| i.notice.clone()) {
+            vec![("notice", notice)]
+        } else {
+            vec![]
+        },
         ..Page::default()
     });
     let crumb_href = format!("{base_url}/courses/{cid}");
@@ -2038,7 +2049,13 @@ async fn course_show_page(
         first.url = Some(crumb_href);
     }
     page.crumb_ids = vec![Some(format!("crumb_course_{cid}"))];
-    page::render(&req, &shell, page).await
+    let mut res = page::render(&req, &shell, page).await?;
+    if let Some(i) = invite {
+        // `flash_notices` deletes the notice it renders, so the flash ends empty
+        res.headers_mut().append(axum::http::header::SET_COOKIE, i.cookie);
+        res.extensions_mut().insert(page::FlashSwept);
+    }
+    Ok(res)
 }
 
 // ============================================================================
@@ -3266,4 +3283,62 @@ fn avatars_service_enabled(allowed_services: Option<&str>) -> bool {
         }
     }
     on
+}
+
+/// What `check_enrollment` leaves for show: the flash notice it rendered
+/// and the session it wrote.
+struct Invite {
+    notice: Option<String>,
+    cookie: axum::http::HeaderValue,
+}
+
+/// `check_enrollment` on show with the user's own pending invitation:
+/// without previews, `enrollment_invitation` with `accept=1` accepts it and
+/// show renders on as a member. A preview renders the page for an invited
+/// user (`check_for_readonly_enrollment_state`'s notice), which goes to Rails.
+async fn check_invitation(req: &Req, course: &cdb::CourseFull, cookie_header: Option<&str>) -> Result<Option<Invite>, Fallback> {
+    use super::invitation;
+    if req.ctx.login.is_none() {
+        return Ok(None);
+    }
+    let key = req.ctx.app.cookie_key.as_ref().ok_or(Fallback("invitation without a cookie key"))?;
+    let now_ts = req.ctx.clock.now().timestamp();
+    let mut hdrs = axum::http::HeaderMap::new();
+    if let Some(c) = cookie_header.and_then(|c| axum::http::HeaderValue::from_str(c).ok()) {
+        hdrs.insert(axum::http::header::COOKIE, c);
+    }
+    let mut sess = crate::routes::auth::session_cookie::SessionHash::from_headers_with_expiry(key, &hdrs, now_ts, req.ctx.session_expire_after);
+    if let Some(accepted) = sess.get_str("accepted_enrollment_uuid") {
+        // the show after an accept: `check_enrollment` clears the invitation
+        // keys when the enrollment is in this course
+        let pool = req.ctx.app.db.default_pool();
+        let Some(state) = cdb::course_enrollment_state_by_uuid(pool, course.id, &accepted).await? else {
+            return Ok(None);
+        };
+        if state == "invited" {
+            return Err(Fallback("courses#show accepted invitation still invited"));
+        }
+        if sess.get_str("enrollment_uuid").as_deref() == Some(accepted.as_str()) {
+            sess.delete("enrollment_uuid");
+            sess.set_str("permissions_key", &crate::routes::courses::settings::random_uuid());
+        }
+        sess.delete("accepted_enrollment_uuid");
+        sess.delete("enrollment_uuid_course_id");
+        // the stored flash renders on this page and is discarded
+        sess.delete("flash");
+        return Ok(Some(Invite { notice: None, cookie: sess.to_set_cookie(key, now_ts) }));
+    }
+    let Some(p) = invitation::pending(&req.ctx, course, None, &sess).await? else {
+        return Ok(None);
+    };
+    if p.previews {
+        return Err(Fallback("courses#show invitation preview"));
+    }
+    if sess.get("flash").is_some() {
+        return Err(Fallback("courses#show invitation with a stored flash"));
+    }
+    invitation::store_in_session(&mut sess, course.id, &p.enrollment);
+    invitation::transition(&req.ctx, course, p.enrollment.id, "active").await?;
+    sess.set_str("accepted_enrollment_uuid", &p.enrollment.uuid);
+    Ok(Some(Invite { notice: Some(invitation::accepted_notice(course)), cookie: sess.to_set_cookie(key, now_ts) }))
 }
