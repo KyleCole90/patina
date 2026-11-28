@@ -575,37 +575,69 @@ async fn lti_asset_reports(req: &GqlRequest, with_typename: bool) -> Outcome {
     let conn_val = if !enabled || disc_blocked {
         Value::Null
     } else {
-        // With active processors but no reports, `SubmissionLtiAssetReportsLoader`
-        // gives the same empty result as without processors.
-        if gdb::assignment_has_lti_asset_processors(pool, asgn.id)
+        // `SubmissionLtiAssetReportsLoader#raw_asset_reports` (latest: false).
+        let rows = if gdb::assignment_has_lti_asset_processors(pool, asgn.id)
             .await
             .map_err(|_| Fallback("graphql: db error"))?
-            && canvas_db::graphql_reads::submission_has_asset_reports_or_group(pool, sub.id)
+        {
+            if canvas_db::graphql_reads::submission_in_group_assignment(pool, sub.id)
                 .await
                 .map_err(|_| Fallback("graphql: db error"))?
-        {
-            return Err(Fallback("graphql: submission has lti asset reports"));
-        }
-        // Per `SubmissionLtiAssetReportsLoader`: students with no reports get `nil`,
-        // graders with no reports get `[]` (`{ nodes: [], pageInfo: { hasNextPage: false } }`).
-        if !is_grader {
-            Value::Null
+            {
+                return Err(Fallback("graphql: group submission lti asset reports"));
+            }
+            canvas_db::graphql_reads::submission_asset_reports(pool, sub.id)
+                .await
+                .map_err(|_| Fallback("graphql: db error"))?
         } else {
-            let mut pi = Map::new();
-            pi.insert("hasNextPage".into(), Value::Bool(false));
-            if with_typename {
-                pi.insert("__typename".into(), Value::String("PageInfo".into()));
+            vec![]
+        };
+        if rows.iter().any(|r| r.discussion_entry_version_id.is_some()) {
+            return Err(Fallback("graphql: discussion lti asset reports"));
+        }
+        // Ordered by `lti_assets.created_at DESC` only: equal timestamps have no order.
+        let mut stamps = HashSet::new();
+        if rows.iter().any(|r| !stamps.insert(r.asset_created_at)) {
+            return Err(Fallback("graphql: lti asset reports created_at tie"));
+        }
+        let reports: Option<Vec<&canvas_db::graphql_reads::AssetReportRow>> = if is_grader {
+            Some(rows.iter().collect())
+        } else {
+            let visible: Vec<_> = rows.iter().filter(|r| r.visible_to_owner == Some(true)).collect();
+            let processed: Vec<_> = visible
+                .iter()
+                .copied()
+                .filter(|r| r.processing_progress.as_deref() == Some("Processed"))
+                .collect();
+            if !processed.is_empty() {
+                Some(processed)
+            } else if !visible.is_empty() {
+                Some(vec![])
+            } else {
+                None
             }
-            let mut conn = Map::new();
-            conn.insert("nodes".into(), Value::Array(vec![]));
-            conn.insert("pageInfo".into(), Value::Object(pi));
-            if with_typename {
-                conn.insert(
-                    "__typename".into(),
-                    Value::String("LtiAssetReportConnection".into()),
-                );
+        };
+        match reports {
+            None => Value::Null,
+            Some(list) => {
+                let nodes: Vec<Value> = list.iter().map(|r| asset_report_json(r, with_typename)).collect();
+                let mut pi = Map::new();
+                pi.insert("hasNextPage".into(), Value::Bool(nodes.len() > 100));
+                if with_typename {
+                    pi.insert("__typename".into(), Value::String("PageInfo".into()));
+                }
+                let nodes: Vec<Value> = nodes.into_iter().take(100).collect();
+                let mut conn = Map::new();
+                conn.insert("nodes".into(), Value::Array(nodes));
+                conn.insert("pageInfo".into(), Value::Object(pi));
+                if with_typename {
+                    conn.insert(
+                        "__typename".into(),
+                        Value::String("LtiAssetReportConnection".into()),
+                    );
+                }
+                Value::Object(conn)
             }
-            Value::Object(conn)
         }
     };
 
@@ -1166,4 +1198,62 @@ async fn asset_processor_nodes(pool: &canvas_db::PgPool, assignment_id: i64, wit
         out.push(Value::Object(m));
     }
     Ok(out)
+}
+
+const REPORT_PROGRESSES: &[&str] =
+    &["Processed", "Processing", "Pending", "PendingManual", "Failed", "NotProcessed", "NotReady"];
+
+/// `LtiAssetReportType` for the `LtiAssetReportCommonFields` fragment.
+fn asset_report_json(r: &canvas_db::graphql_reads::AssetReportRow, with_typename: bool) -> Value {
+    let progress = r.processing_progress.as_deref().unwrap_or_default();
+    let opt = |v: &Option<String>| v.clone().map(Value::String).unwrap_or(Value::Null);
+    let mut asset = Map::new();
+    asset.insert("attachmentId".into(), r.attachment_id.map(|a| Value::String(a.to_string())).unwrap_or(Value::Null));
+    asset.insert("submissionAttempt".into(), r.submission_attempt.map(|a| json!(a)).unwrap_or(Value::Null));
+    asset.insert("discussionEntryVersion".into(), Value::Null);
+    if with_typename {
+        asset.insert("__typename".into(), Value::String("LtiAsset".into()));
+    }
+    let truncated = match r.result.as_deref() {
+        Some(res) if !res.trim().is_empty() && res.chars().count() > 16 => {
+            Value::String(format!("{}\u{2026}", res.chars().take(15).collect::<String>()))
+        }
+        _ => Value::Null,
+    };
+    let mut m = Map::new();
+    m.insert("_id".into(), Value::String(r.id.to_string()));
+    m.insert("comment".into(), opt(&r.comment));
+    m.insert("errorCode".into(), opt(&r.error_code));
+    m.insert("indicationAlt".into(), opt(&r.indication_alt));
+    m.insert("indicationColor".into(), opt(&r.indication_color));
+    m.insert(
+        "launchUrlPath".into(),
+        if progress == "Processed" {
+            Value::String(format!("/asset_processors/{}/reports/{}/launch", r.processor_id, r.id))
+        } else {
+            Value::Null
+        },
+    );
+    m.insert("priority".into(), json!(r.priority));
+    m.insert(
+        "processingProgress".into(),
+        Value::String(if REPORT_PROGRESSES.contains(&progress) { progress } else { "NotReady" }.into()),
+    );
+    m.insert("processorId".into(), Value::String(r.processor_id.to_string()));
+    m.insert(
+        "resubmitAvailable".into(),
+        Value::Bool(
+            progress == "PendingManual"
+                || (progress == "Failed"
+                    && matches!(r.error_code.as_deref(), Some("EULA_NOT_ACCEPTED" | "DOWNLOAD_FAILED"))),
+        ),
+    );
+    m.insert("result".into(), opt(&r.result));
+    m.insert("resultTruncated".into(), truncated);
+    m.insert("title".into(), opt(&r.title));
+    m.insert("asset".into(), Value::Object(asset));
+    if with_typename {
+        m.insert("__typename".into(), Value::String("LtiAssetReport".into()));
+    }
+    Value::Object(m)
 }

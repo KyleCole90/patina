@@ -21,9 +21,9 @@ tool = course.context_external_tools.create!(name: "AP Tool", consumer_key: "k",
 a = course.assignments.create!(title: "AP", points_possible: 10, submission_types: "online_text_entry")
 ap = Lti::AssetProcessor.create!(assignment: a, context_external_tool: tool, title: "Checker", url: "http://example.com/ap")
 sub = a.submit_homework(s1, body: "x")
-asset1 = Lti::Asset.create!(submission: sub, submission_attempt: 1)
+asset1 = Lti::Asset.find_or_create_by!(submission: sub, submission_attempt: 1)
 asset1.update_column(:created_at, 2.minutes.ago)
-asset2 = Lti::Asset.create!(submission: sub, submission_attempt: 2)
+asset2 = Lti::Asset.find_or_create_by!(submission: sub, submission_attempt: 2)
 Lti::AssetReport.create!(asset: asset1, asset_processor: ap, report_type: "originality", timestamp: Time.zone.now,
                          processing_progress: "Processed", priority: 2, title: "Similarity",
                          result: "42% similar to other documents", visible_to_owner: true)

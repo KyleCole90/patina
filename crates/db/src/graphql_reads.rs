@@ -1026,3 +1026,53 @@ pub async fn submission_has_asset_reports_or_group(pool: &PgPool, submission_id:
     .await?;
     Ok(found.is_some())
 }
+
+#[derive(Clone, Debug, FromRow)]
+pub struct AssetReportRow {
+    pub id: i64,
+    pub comment: Option<String>,
+    pub error_code: Option<String>,
+    pub indication_alt: Option<String>,
+    pub indication_color: Option<String>,
+    pub priority: i32,
+    pub processing_progress: Option<String>,
+    pub processor_id: i64,
+    pub result: Option<String>,
+    pub title: Option<String>,
+    pub visible_to_owner: Option<bool>,
+    pub attachment_id: Option<i64>,
+    pub submission_attempt: Option<i32>,
+    pub discussion_entry_version_id: Option<i64>,
+    pub asset_created_at: NaiveDateTime,
+}
+
+/// `Lti::AssetReport.active.for_active_processors.for_submissions([id])`,
+/// ordered by `lti_assets.created_at DESC` (ties resolved by the caller).
+pub async fn submission_asset_reports(pool: &PgPool, submission_id: i64) -> Result<Vec<AssetReportRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT r.id, r.comment, r.error_code, r.indication_alt, r.indication_color, r.priority,
+                r.processing_progress, r.lti_asset_processor_id AS processor_id, r.result, r.title,
+                r.visible_to_owner, la.attachment_id, la.submission_attempt, la.discussion_entry_version_id,
+                la.created_at AS asset_created_at
+         FROM public.lti_asset_reports r
+         JOIN public.lti_assets la ON la.id = r.lti_asset_id
+         JOIN public.lti_asset_processors p ON p.id = r.lti_asset_processor_id AND p.workflow_state = 'active'
+         WHERE la.submission_id = $1 AND r.workflow_state = 'active'
+         ORDER BY la.created_at DESC",
+    )
+    .bind(submission_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// The submission is on a group assignment (Rails merges group mates' reports).
+pub async fn submission_in_group_assignment(pool: &PgPool, submission_id: i64) -> Result<bool, sqlx::Error> {
+    let found: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 FROM public.submissions s JOIN public.assignments a ON a.id = s.assignment_id
+         WHERE s.id = $1 AND (a.group_category_id IS NOT NULL OR s.group_id IS NOT NULL)",
+    )
+    .bind(submission_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(found.is_some())
+}
