@@ -1,6 +1,6 @@
 # Wave 12: courses (slot 9)
 
-Pass 1 landed ten commits (about 62 cp11 requests), pass 2 three more (7), and pass 3 one more (about 17). The area is not finished: the items under "Not ported yet" can be ported and are left for a later pass. `/scratch/wave12-leftovers/courses/LOG.md` has the resume notes.
+Pass 1 landed ten commits (about 62 cp11 requests), pass 2 three more (7), pass 3 one more (about 17), and pass 4 five more (about 25). The items under "Not ported yet" are still open; none of them is a real blocker. `/scratch/wave12-leftovers/courses/LOG.md` has the resume notes.
 
 ## Commits (cp11 requests moved)
 - `69e3550c7f2` (shared, backwards-compatible) `Page.raw_env_keys` + `62a82e3b862` `courses#settings enable_alerts` (10).
@@ -33,6 +33,57 @@ Pass 1 landed ten commits (about 62 cp11 requests), pass 2 three more (7), and p
   - G3: the auto-accept GET and both POSTs were served by Rust (the preview GETs went to Rails), and the 6 single-user `enroll_users` posts in the spec run.
   - G4: a broken "Invitation accepted" notice failed courses_spec 155 and 165.
 
+## Pass 4
+- Shared commits (each backwards-compatible):
+  - `43bdf8c7865` (db): `recompute_slm_for_users_with_grades` (`recompute_users_for_course` with `update_grades: true`). It also moves the `EffectiveDueDates` query out of `recompute_slm`, unchanged, as `effective_due_date_rows`.
+  - `435598b7ced` (page):
+    - `Page.flash_cleared` (`flash[key] = nil`). The unauthorized page keeps the nil key for the next request, as Rails does.
+    - `Shell::load_k5_observed_nicknames_embed`.
+    - `nav::course_tabs_api`: hidden external tools stay for admins, as in `tabs_available(api: true)`.
+  - `3d7404b4c7c` (serializers): `tz_name` maps Rails zone names through `ActiveSupport::TimeZone::MAPPING`, dumped from Rails.
+  - `730bc3959be` (dashboard): the sidebar's teacher to-do and Coming Up block becomes `teacher_todo_and_coming_up(TodoScope)`. The dashboard output is byte-identical: 14 of 14 `/dashboard` and `/dashboard-sidebar` responses compared between the pre-pass-4 binary and the final one. Every dashboard case in layout-dashboard's `http_diff.sh` passes.
+- `2e4d3b7eaa7` (courses):
+  - **`enroll_users` in courses with assignments:** it runs the SLM recompute with grades. Re-adding an unchanged, active enrollment in the same section returns it as is, the way Rails does (`e.changed?` is false). A re-add that would change or reactivate a row still goes to Rails.
+  - **The multi-user list:** `User.from_tokens` uses `User.where(id:)` with no ORDER BY, so Rails' order isn't defined. The port lists users in id order, and the gate compares the JSON as a set.
+  - **Invitation preview page:**
+    - the `shared/_dashboard_invitation` banner (plus `authenticity_token` while forgery protection is on);
+    - `check_for_readonly_enrollment_state`'s `html_notice`;
+    - the preview notice left in the session flash.
+  - **The `invitation`, `verification` and `embed` params on courses#show:**
+    - `embed` changes nothing outside K-5, and K-5 still goes to Rails.
+    - `verification` stores `claim_course_uuid`.
+    - An `invitation` naming no pending enrollment renders the normal page.
+  - **`user_is_student` and `participate_as_student`:** the course home now uses `user_is_student?` (course ENV, Recent Feedback, web export) and `participate_as_student` (`IS_STUDENT`, the modules home) where Rails does, instead of "any student enrollment". `OBSERVED_USERS_LIST` only lists the user when they have an `active_or_pending_by_date` enrollment.
+  - **Coming Up and the teacher to-do on the course home,** through the shared renderer with `contexts: [@context]`, including DA due dates. `select_available_assignments` drops assignments in a course where the user has no `active_by_date` enrollment.
+  - **`courses_for_user` with `course_progress`:** `evaluate_for` runs on every module. `next_requirement_url` uses the evaluated progressions, and the completed count and `completed_at` use the preloaded ones, as in Rails. The URL host is `HostUrl.context_host`. This also fixes the read-only and bulk progress endpoints, which used the request host.
+  - **Create with `syllabus_body`:** it reuses the update path. That covers `process_incoming`, CanvasSanitize, `syllabus_updated_at`, the attachment associations, and the first simply_versioned version (schema order, `user_id`).
+  - **The tail:**
+    - the confirm_action, prior_users and courses#show unauthorized pages (prior_users now grants on any of its rights, as Rails does);
+    - `users/sis_user_id:` and `users/self` on courses#user, and `root_account_id=self`;
+    - Rails time zone names on update;
+    - `effective_due_dates` with overrides;
+    - `update_settings` with `course_color` and `friendly_name` (the audit now walks `Course.settings_options` order);
+    - hidden external tools in the tabs API;
+    - the My Groups table on `/courses`. `current_groups` also has no ORDER BY, so the gate compares the rows as a set.
+- Found:
+  - **Section-limited TA counts:** the shared needs-grading count (`AssignmentRows`) limits a section-limited TA to their sections, but Rails' to-do list counts every section. This shows on the dashboard too. The course home sends that case to Rails, and the dashboard behavior is unchanged.
+  - **The dashboard's invitation banner** has no `authenticity_token` while forgery protection is on (the course home adds one).
+  - **The pass 1 modules-home markup** is whitespace-compacted, so layout-dashboard's line-based diff fails the course pages (`class="ig-list " >` and the like). The DOM is the same, and the student course pages failed it before pass 4 too.
+- Gates:
+  - G1:
+    - w12-enroll 140/140 (submissions and scores rows included; cached due dates compared as offsets);
+    - w12-invite 96/96;
+    - w12-comingup 20/20;
+    - w12-tail 72/72;
+    - layout-dashboard `http_diff.sh`: all dashboard cases pass.
+  - G2, both modes: courses_spec 11/11 (one stale-element flake in both modes, then 11/11 on rerun); courses_original 27/27; course_index 23/23; add_people 7/7; discussions_overrides 9/9; dashboard recent_activity 10/10; teacher_planner 2/2. courses_api and tabs_api fail the same examples in both modes.
+  - G3: Rust served:
+    - 36 course homes and 29 `/courses` pages;
+    - 8 `enroll_users` and 2 invitation posts;
+    - 11 `effective_due_dates` and 14 tabs requests;
+    - 3 `course_progress` lists, the ping, and the sis/self user lookups.
+  - G4: with the course scope keeping its context names, w12-comingup failed 8 of 20.
+
 ## Gates
 - G1, all identical: alerts 7/7, recalc 12/12, reload 9/9, modprog 6/6, feedback 10/10, details 7/7, w11-home 11/11, roster_user 32/32 (with and without avatars, including bundle lists and asset access), blueprint 18/18, syllabus 14/14 (version YAML bytes), webjson 8/8, w10-update 11/11, w10-create 13/13, progress 9/9, conclude 4/4 (lock_versions match), selrel 6/6, restore 6/6.
 - G2: 0 failures in Rust mode on alerts (22), account_admin_settings (28), course_settings (54), sub_accounts settings (8), courses_api (427, run 4 times), courses, courses_original, context_modules teacher homepage, student and menu_tools (166 together), people, people_settings and profile (146), blueprint_setting and blueprint_course_settings (13), syllabus_features (5), and da_calendar_dashboard (16). `fixDialogButtons` JS flakes hit different examples on each run under load; each one passed when rerun. `course_settings:451` and `blueprint_course_settings:94` also fail in external mode.
@@ -46,17 +97,15 @@ Pass 1 landed ten commits (about 62 cp11 requests), pass 2 three more (7), and p
 - `group_weighting_scheme` (11+11): the code is in `writes.rs`, but wave12.md assigns it to slot 13.
 
 ## Not ported yet
-- Course home:
-  - Invitation previews (2 GETs).
-  - Coming Up and teacher to-do with DA due dates (3). Plan: move the dashboard's teacher to-do and Coming Up block (`dashboard/page_views.rs`, about 740 lines, which already handles overrides) into a function that takes the contexts. Then parameterize it for `contexts_to_link_to` and `show_legacy_todo_list`. Not started in pass 3.
-  - The invitation, verification and embed params; web conferences; the license banner; and the self-enrollment and claim-course branches.
-- `courses_for_user` with `course_progress` (3, courses_api_spec): needs `modules::progression::evaluate_for_modules`. The completed count reads progressions preloaded before the evaluation, while the current module reads the evaluated ones.
-- Course create with `syllabus_body` (1): reuse the update path's processing (attachment associations, the `syllabus_updated_at` setting, versions).
-- Courses under a non-default root account: `CourseShell::load_any_root` exists, but courses#show reads `shell.root` in many places that need auditing first. Most of cp11's 25 "course state or root" hits are other areas' handlers.
-- `enroll_users` re-adding an existing enrollment with the same role (2), and with assignments (2).
-- Concluded and section-limited roster pages, `copy_course` `date_shift_options`, and the 1-request tail in LOG.md.
+None of these is a real blocker.
+- `enroll_users` re-adds that change or reactivate an enrollment (the reuse branch of `Course#enroll_user` with a save), and course homes with LTI tools.
+- Offer with invited enrollments (1): `invite_uninvited_students` runs `invite!` on each `creation_pending` enrollment.
+- courses#settings custom course roles (1): `Role.custom_roles_and_counts_for_course` and their summary rows.
+- K-5: `course_subject_tabs` (1) and the settings external tool nav tab (1).
+- `Course#reset_content` (1), the courses#index create course button (1), section-restricted, concluded and non-admin roster pages, `copy_course` `date_shift_options`, and the courses#show license banner and indexed-course `:description`.
+- Courses under a non-default root account: `CourseShell::load_any_root` exists. courses#show still reads `shell.root` for settings in several places.
 
 ## Cost
 | Start-end (UTC) | Rust lines (crates) | Shared-layer commits | Slowdowns |
 |---|---|---|---|
-| 2026-11-27 15:35Z to 2026-11-28 17:10Z | +3560 / -126 | `69e3550c7f2`, `f03f909029c` | 6-slot cargo limiter with 20+ builds queued (25-40 min per release build); stale copies of my files left in the shared checkout by other workers; a commit lost when another worker held the lock from a worktree (re-landed by the coordinator); `fixDialogButtons` flakes under load |
+| 2026-11-27 15:35Z to 2026-11-28 21:50Z | +5300 / -1250 | `69e3550c7f2`, `f03f909029c`, `43bdf8c7865`, `435598b7ced`, `3d7404b4c7c`, `730bc3959be` | 6-slot cargo limiter with 20+ builds queued (25-40 min per release build); stale copies of my files left in the shared checkout by other workers; a commit lost when another worker held the lock from a worktree (re-landed by the coordinator); `fixDialogButtons` flakes under load |
