@@ -1775,7 +1775,7 @@ fn render_right_side(
              <button type=\"button\" class=\"btn button-sidebar-wide show_guess_grades_link\"> <i class=\"icon-check-plus\"></i> Show Saved &quot;What-If&quot; Scores</button>\n\
              </div>\n\
              <div id=\"student-grades-revert\" class=\"revert_all_scores student-grades-revert-guess-button\">\n\
-             <strong>NOTE</strong>: This is NOT your official score.<br/>\n\
+             *NOTE*: This is NOT your official score.<br/>\n\
              <button href=\"#\" id=\"revert-all-to-actual-score\" class=\"btn revert_all_scores_link\"><i class=\"icon-reply-2\"></i> Revert to Actual Score</button>\n\
              </div>\n",
         );
@@ -2422,7 +2422,7 @@ fn render_grade_summary_body(
                 let dist = a.points_possible.is_some_and(|p| p > 0.0) && !hide;
                 match stat.filter(|_| dist) {
                     Some(st) => out.push_str(&render_score_details_td(a, sub, st, fake_student, enhanced_stats)),
-                    None => out.push_str("<td colspan=\"6\" style=\"padding-bottom: 20px;\"></td>"),
+                    None => out.push_str("<td colspan=\"6\" style=\"padding-bottom: 20px;\">"),
                 }
             }
             out.push_str("</tr>\n");
@@ -2528,10 +2528,9 @@ fn render_grade_summary_body(
                      <td class=\"details\"><span class=\"possible points_possible\">{pp_label}</span></td><td></td>\n\
                      </tr>\n\
                      <tr id=\"final_grade_info_period-{}\" class=\"comments\" style=\"display: none;\"></tr>\n\
-                     <tr id=\"grade_info_period-{}\" class=\"comments grade_details\" style=\"display: none;\"></tr>\n\
-                     <tr id=\"comments_thread_period-{}\" class=\"comments comments_thread\" style=\"display: none;\"><td colspan=\"6\"></td></tr>\n\
+                     <tr id=\"grade_info_period-{}\" class=\"comments grade_details\" style=\"display: none;\"></td></tr>\n\
                      <tr id=\"rubric_period-{}\" class=\"rubric_assessments\" style=\"display: none;\"></tr>\n",
-                    p.id, p.id, p.id, p.id, p.id, p.id, p.id, p.id
+                    p.id, p.id, p.id, p.id, p.id, p.id, p.id
                 ));
             }
         } else {
@@ -2569,10 +2568,9 @@ fn render_grade_summary_body(
                      <td class=\"details\"><span class=\"possible points_possible\">{pp_label}</span></td><td></td>\n\
                      </tr>\n\
                      <tr id=\"final_grade_info_group-{}\" class=\"comments\" style=\"display: none;\"></tr>\n\
-                     <tr id=\"grade_info_group-{}\" class=\"comments grade_details\" style=\"display: none;\"></tr>\n\
-                     <tr id=\"comments_thread_group-{}\" class=\"comments comments_thread\" style=\"display: none;\"><td colspan=\"6\"></td></tr>\n\
+                     <tr id=\"grade_info_group-{}\" class=\"comments grade_details\" style=\"display: none;\"></td></tr>\n\
                      <tr id=\"rubric_group-{}\" class=\"rubric_assessments\" style=\"display: none;\"></tr>\n",
-                    g.id, g.id, g.id, g.id, g.id, g.id, g.id, g.id
+                    g.id, g.id, g.id, g.id, g.id, g.id, g.id
                 ));
             }
         }
@@ -2602,8 +2600,7 @@ fn render_grade_summary_body(
                  <td class=\"details\"><span class=\"possible points_possible\"></span></td><td></td>\n\
                  </tr>\n\
                  <tr id=\"final_grade_info_final-grade\" class=\"comments\" style=\"display: none;\"></tr>\n\
-                 <tr id=\"grade_info_final-grade\" class=\"comments grade_details\" style=\"display: none;\"></tr>\n\
-                 <tr id=\"comments_thread_final-grade\" class=\"comments comments_thread\" style=\"display: none;\"><td colspan=\"6\"></td></tr>\n\
+                 <tr id=\"grade_info_final-grade\" class=\"comments grade_details\" style=\"display: none;\"></td></tr>\n\
                  <tr id=\"rubric_final-grade\" class=\"rubric_assessments\" style=\"display: none;\"></tr>\n",
             );
         }
@@ -2714,7 +2711,8 @@ fn render_score_details_td(
         }
         out.push_str("</svg></td>");
     }
-    out.push_str("</tr></tbody></table></td>");
+    // the outer `<td>` is left open, as the template leaves it
+    out.push_str("</tr></tbody></table>");
     out
 }
 
@@ -2760,7 +2758,7 @@ const RUBRIC_CRITERION_DIALOG: &str = r#"<div id="rubric_long_description_dialog
         <div><label id='rating_form_score_label' class="rating_form_label">Rating Score</label></div>
         <span id='rating_form_max_score_label' hidden>Rating max score</span>
         <input id="points" aria-labelledby="rating_form_score_label" type="text" size="2" name="points" class="no-margin-bottom span1" />
-        <span class="range_rating">to &gt; <input aria-label="Rating min score" type="text" size="2" name="min_points" class="no-margin-bottom span1 min_points" placeholder="min"/></span>pts
+        <span class="range_rating">to > <input aria-label="Rating min score" type="text" size="2" name="min_points" class="no-margin-bottom span1 min_points" placeholder="min"/></span>pts
       </div>
       <div>
         <label for="rating_form_title" class="rating_form_label">Rating Title</label>
