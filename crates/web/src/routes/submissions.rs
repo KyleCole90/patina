@@ -25,6 +25,7 @@ mod updates;
 pub(crate) use updates::ensure_provisional_grade;
 
 pub(crate) use pending::{Pending, PendingContext, create_pending_intent};
+pub(crate) use updates::enqueue_submission_save_jobs;
 use std::collections::{BTreeSet, HashSet};
 use std::sync::OnceLock;
 
