@@ -75,7 +75,8 @@ def get(base, who, tool, ctx="courses"):
 
 
 cases = [("student", "s", "plain"), ("teacher", "t", "plain"), ("custom", "s", "custom"), ("v11", "s", "tool11"),
-         ("outsider", "o", "plain"), ("account", "s", "acct", "accounts"), ("account_outsider", "o", "acct", "accounts")]
+         ("outsider", "o", "plain"), ("account", "s", "acct", "accounts"), ("account_outsider", "o", "acct", "accounts"),
+         ("student_view", "v", "plain")]
 same = 0
 for name, who, tool, *ctx in cases:
     a, b = get(rails, who + "1", tool, *ctx), get(rust, who + "2", tool, *ctx)

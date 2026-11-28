@@ -47,6 +47,10 @@ acct.settings["message_settings"] = [{ "type" => "LtiEulaRequest", "enabled" => 
 acct.save!
 tool11 = course.context_external_tools.create!(name: "EU 11", domain: "localhost", url: "#{base}/launch",
                                                consumer_key: "k", shared_secret: "s")
+root.context_external_tools.create!(name: "EU root dom", domain: "localhost", url: "#{base}/other", consumer_key: "k2",
+                                   shared_secret: "s2")
+root.context_external_tools.create!(name: "EU root del", url: "#{base}/ui", consumer_key: "kd", shared_secret: "sd")
+    .destroy
 out = { root_id: root.id, course_id: course.id, acct: acct.id, plain: plain.id, custom: custom.id, tool11: tool11.id }
 %w[s1 s2 t1 t2 o1 o2].each do |k|
   u, p = mk.("EU #{k}")
@@ -55,5 +59,11 @@ out = { root_id: root.id, course_id: course.id, acct: acct.id, plain: plain.id, 
   end
   out["#{k}_p"] = p
   out["#{k}_id"] = u.id
+end
+%w[1 2].each do |n|
+  sv = User.create!(name: "Test Student", preferences: { fake_student: true })
+  course.enroll_user(sv, "StudentViewEnrollment", enrollment_state: "active")
+  out["v#{n}_id"] = sv.id
+  out["v#{n}_p"] = sv.pseudonyms.create!(unique_id: "sv#{n}@example.com", account: root).id
 end
 puts out.to_json

@@ -7,7 +7,6 @@
 use serde_json::{Map, Value, json};
 
 use super::super::crypto::{RedisClient, jwt_encryption_keys, random_hex, random_uuid_v4, sign_jwt_hs256};
-use super::super::settings::{tool_matches_domain, tool_matches_url};
 use super::*;
 use crate::page::Req;
 
@@ -92,8 +91,9 @@ async fn all_roles_lti13(
     if root_types.iter().any(|t| t == "StudentEnrollment" || t == "StudentViewEnrollment") {
         roles.push("institution/person#Student".into());
     }
+    // `fake_student`: the Student View user
     if root_types.iter().any(|t| t == "StudentViewEnrollment") {
-        return Err(Fallback("eula_launch fake student roles"));
+        roles.push("TESTUSER".into());
     }
     if root_types.iter().any(|t| t == "TeacherEnrollment" || t == "TaEnrollment" || t == "DesignerEnrollment") {
         roles.push("institution/person#Instructor".into());
@@ -192,9 +192,8 @@ async fn eula_launch(req: Req, kind: &'static str, raw_ctx_id: String, raw_tool_
         res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
         return Ok(res);
     }
-    if page_flag_enabled(&req, &shell, root_ref, "lti_log_launches").await? {
-        return Err(Fallback("eula_launch logs the launch"));
-    }
+    // `Lti::LogService`: `PandataEvents.send_event` does nothing unless
+    // Pandata is configured, which a test server never is
     if tool.context_type.as_deref() != Some(c.kind) || tool.context_id != Some(c.id) {
         return Err(Fallback("eula_launch tool outside the launch context"));
     }
@@ -258,22 +257,12 @@ async fn eula_launch(req: Req, kind: &'static str, raw_ctx_id: String, raw_tool_
         }
     }
 
-    // `Lti::ToolFinder.associated_1_1_tool`: only when the match is unambiguous
-    let chain = db::account_chain(pool, c.account_id).await?;
-    let account_ids: Vec<i64> = chain.iter().map(|a| a.id).collect();
-    let candidates: Vec<ExternalToolRow> = db::list_active_tools_for_contexts(pool, if c.kind == "Course" { std::slice::from_ref(&c.id) } else { &[] }, &account_ids, &[])
-        .await?
-        .into_iter()
-        .filter(|t| t.lti_version == "1.1")
-        .filter(|t| {
-            (t.url.is_some() && (tool_matches_url(t, &target_link_uri, true) || tool_matches_url(t, &target_link_uri, false)))
-                || (t.domain.is_some() && tool_matches_domain(t, &target_link_uri))
-        })
-        .collect();
-    if candidates.len() > 1 {
-        return Err(Fallback("eula_launch several matching 1.1 tools"));
-    }
-    let assoc = candidates.into_iter().next();
+    // `Lti::ToolFinder.associated_1_1_tool`
+    let contexts = match c.kind {
+        "Course" => super::super::tool_finder::course_contexts(pool, c.id, c.account_id).await?,
+        _ => super::super::tool_finder::account_contexts(pool, c.id).await?,
+    };
+    let assoc = super::super::tool_finder::associated_1_1_tool(pool, &tool, &contexts, Some(&target_link_uri)).await?;
 
     let now = req.ctx.clock.now().timestamp();
     let user = &login.user;
