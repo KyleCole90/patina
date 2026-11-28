@@ -235,27 +235,64 @@ fn ruby_to_i_key(s: &str) -> i64 {
     trimmed[..end].parse::<i64>().unwrap_or(0)
 }
 
-fn needs_format_message(s: &str) -> bool {
-    if s.is_empty() {
-        return false;
-    }
-    if s.contains(['<', '>', '&', '"', '\'', '\n', '\r']) {
-        return true;
-    }
+/// Text twitter-text might linkify (`format_message` would add `<a>` tags).
+fn may_contain_url(s: &str) -> bool {
     let lower = s.to_ascii_lowercase();
-    if lower.contains("http://") || lower.contains("https://") || lower.contains("www.") {
+    if lower.contains("://") || lower.contains("www.") || !s.is_ascii() {
         return true;
     }
-    // Conservative check for bare domain URLs like example.com
-    for token in lower.split_whitespace() {
-        if let Some((_, tld)) = token.rsplit_once('.') {
-            let tld_clean = tld.trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
-            if matches!(tld_clean, "com" | "org" | "net" | "edu" | "gov" | "io" | "co") {
-                return true;
-            }
+    // any `word.word`, the shape of a bare domain
+    let b = lower.as_bytes();
+    (1..b.len().saturating_sub(1))
+        .any(|i| b[i] == b'.' && b[i - 1].is_ascii_alphanumeric() && b[i + 1].is_ascii_alphanumeric())
+}
+
+/// `HtmlTextHelper#format_message(text).first` for text with no links;
+/// `None` when twitter-text could find a URL.
+fn format_message_plain(s: &str) -> Option<String> {
+    if may_contain_url(s) {
+        return None;
+    }
+    let mut esc = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => esc.push_str("&amp;"),
+            '<' => esc.push_str("&lt;"),
+            '>' => esc.push_str("&gt;"),
+            '"' => esc.push_str("&quot;"),
+            '\'' => esc.push_str("&#39;"),
+            c => esc.push(c),
         }
     }
-    false
+    let msg = esc.replace("\r\n", "\n").replace('\n', "<br/>\r\n");
+    // Ruby `split("\n")` drops trailing empty fields
+    let mut lines: Vec<&str> = msg.split('\n').collect();
+    while lines.last() == Some(&"") {
+        lines.pop();
+    }
+    let clump = |q: &[&str]| {
+        format!(
+            "<div class='quoted_text_holder'><a href='#' class='show_quoted_text_link'>show quoted text</a><div class='quoted_text' style='display: none;'>{}</div></div>",
+            q.join("\n")
+        )
+    };
+    let mut out: Vec<String> = Vec::new();
+    let mut quote: Vec<&str> = Vec::new();
+    for line in lines {
+        if line.starts_with("&gt;") || line.starts_with('>') {
+            quote.push(line);
+        } else {
+            if !quote.is_empty() {
+                out.push(clump(&quote));
+                quote.clear();
+            }
+            out.push(line.to_string());
+        }
+    }
+    if !quote.is_empty() {
+        out.push(clump(&quote));
+    }
+    Some(out.join("\n"))
 }
 
 struct IdGen {
@@ -402,11 +439,11 @@ async fn generate_criteria(
                     .and_then(Param::text)
                     .unwrap_or("")
                     .trim();
-                if needs_format_message(raw_ld) {
+                let Some(formatted) = format_message_plain(raw_ld) else {
                     return Err(Fallback("rubric criterion HTML format_message"));
-                }
+                };
                 (
-                    raw_ld.to_string(),
+                    formatted,
                     None,
                     None,
                     None,
@@ -490,6 +527,43 @@ async fn generate_criteria(
         points_possible,
         title,
     })
+}
+
+/// `RubricAssociation#assert_uniqueness` (and each destroyed association's
+/// `after_destroy :update_rubric`), run after the grading association `keep_id` is saved.
+async fn replace_other_grading_associations(
+    pool: &canvas_db::PgPool,
+    others: &[(i64, i64)],
+    keep_rubric_id: i64,
+    now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+    let mut rubric_ids: Vec<i64> = Vec::new();
+    for &(id, rid) in others {
+        writes::destroy_rubric_association_permanently(pool, id).await?;
+        if rid != keep_rubric_id && !rubric_ids.contains(&rid) {
+            rubric_ids.push(rid);
+        }
+    }
+    for rid in rubric_ids {
+        writes::update_rubric_association_count(pool, rid, now).await?;
+    }
+    Ok(())
+}
+
+/// Grading associations `assert_uniqueness` would destroy; falls back when
+/// any has learning outcome results (`destroy_all` plus rollup jobs).
+async fn grading_associations_to_replace(
+    pool: &canvas_db::PgPool,
+    atype: &str,
+    aid: i64,
+    keep: Option<i64>,
+) -> Result<Vec<(i64, i64)>, Fallback> {
+    let others = writes::other_grading_rubric_associations(pool, atype, aid, keep).await?;
+    let ids: Vec<i64> = others.iter().map(|o| o.0).collect();
+    if !ids.is_empty() && writes::rubric_associations_have_outcome_results(pool, &ids).await? {
+        return Err(Fallback("replace existing grading rubric_association"));
+    }
+    Ok(others)
 }
 
 /// `Rubric#will_change_with_update?(params)`.
@@ -837,6 +911,43 @@ fn rubric_full_json(
         m.insert("permissions".into(), perms);
     }
     Ok(Value::Object(m))
+}
+
+/// `include: [:assessment_requests]` in the association's `as_json`.
+async fn with_assessment_requests(
+    pool: &canvas_db::PgPool,
+    mut json: Value,
+    assoc_id: i64,
+) -> Result<Value, Fallback> {
+    let t = |d: chrono::NaiveDateTime| d.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let reqs: Vec<Value> = writes::assessment_requests_for_association(pool, assoc_id)
+        .await?
+        .into_iter()
+        .map(|r| {
+            json!({
+                "id": r.id,
+                "rubric_assessment_id": r.rubric_assessment_id,
+                "user_id": r.user_id,
+                "asset_id": r.asset_id,
+                "asset_type": r.asset_type,
+                "assessor_asset_id": r.assessor_asset_id,
+                "assessor_asset_type": r.assessor_asset_type,
+                "workflow_state": r.workflow_state,
+                "created_at": t(r.created_at),
+                "updated_at": t(r.updated_at),
+                "uuid": r.uuid,
+                "rubric_association_id": r.rubric_association_id,
+                "assessor_id": r.assessor_id,
+                "peer_review_sub_assignment_id": r.peer_review_sub_assignment_id,
+            })
+        })
+        .collect();
+    if let Value::Object(m) = &mut json {
+        if m.contains_key("assessment_requests") {
+            m.insert("assessment_requests".into(), Value::Array(reqs));
+        }
+    }
+    Ok(json)
 }
 
 fn rubric_association_full_json(
@@ -1350,17 +1461,11 @@ async fn create_or_update(
                 }
             }
 
-            if purpose == "grading"
-                && writes::has_other_grading_rubric_association(
-                    pool,
-                    atype,
-                    aid,
-                    matched.as_ref().map(|m| m.id),
-                )
-                .await?
-            {
-                return Err(Fallback("replace existing grading rubric_association"));
-            }
+            let replaced = if purpose == "grading" {
+                grading_associations_to_replace(pool, atype, aid, matched.as_ref().map(|m| m.id)).await?
+            } else {
+                vec![]
+            };
 
             let assoc_title = ra_param
                 .and_then(|p| p.get("title"))
@@ -1413,6 +1518,7 @@ async fn create_or_update(
                 },
             )
             .await?;
+            replace_other_grading_associations(pool, &replaced, final_rubric.id, now).await?;
 
             // Update assignment points_possible + touch + alignments + link assessment_requests
             if let Some(asgn) = target.assignment() {
@@ -1537,7 +1643,12 @@ async fn create_or_update(
         let a_perms = assoc_permissions_json(&mut perm, a.id, me).await?;
         res.insert(
             "rubric_association".into(),
-            rubric_association_full_json(a, Some(a_perms), Some(skip_points_update), None, false),
+            with_assessment_requests(
+                pool,
+                rubric_association_full_json(a, Some(a_perms), Some(skip_points_update), None, false),
+                a.id,
+            )
+            .await?,
         );
     }
     Ok(web_or_api_json(&call, Value::Object(res), is_api))
@@ -1746,17 +1857,11 @@ async fn assoc_create(call: Call, raw_course_id: String, is_api: bool) -> Outcom
     } else {
         None
     };
-    if purpose == "grading"
-        && writes::has_other_grading_rubric_association(
-            pool,
-            atype,
-            aid,
-            matched.as_ref().map(|m| m.id),
-        )
-        .await?
-    {
-        return Err(Fallback("replace existing grading rubric_association"));
-    }
+    let replaced = if purpose == "grading" {
+        grading_associations_to_replace(pool, atype, aid, matched.as_ref().map(|m| m.id)).await?
+    } else {
+        vec![]
+    };
 
     let now = call.ctx.clock.now_naive();
     let context_code = format!("course_{cid}");
@@ -1796,6 +1901,8 @@ async fn assoc_create(call: Call, raw_course_id: String, is_api: bool) -> Outcom
         },
     )
     .await?;
+
+    replace_other_grading_associations(pool, &replaced, rubric.id, now).await?;
 
     let mut final_rubric = rubric;
     if let Some(asgn) = target.assignment() {
@@ -1846,12 +1953,17 @@ async fn assoc_create(call: Call, raw_course_id: String, is_api: bool) -> Outcom
 
     Ok(call.json(json!({
         "rubric": rubric_full_json(&final_rubric, true, Some(r_perms))?,
-        "rubric_association": rubric_association_full_json(
-            &saved_assoc,
-            Some(a_perms),
-            None,
-            Some(total_assoc_count),
-            true,
-        ),
+        "rubric_association": with_assessment_requests(
+            pool,
+            rubric_association_full_json(
+                &saved_assoc,
+                Some(a_perms),
+                None,
+                Some(total_assoc_count),
+                true,
+            ),
+            saved_assoc.id,
+        )
+        .await?,
     })))
 }

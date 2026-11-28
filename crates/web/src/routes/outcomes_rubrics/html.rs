@@ -661,6 +661,7 @@ async fn course_rubrics_page(
 
     if !enhanced {
         let legacy = build_legacy_rubrics_page(
+            &req,
             pool,
             &shell,
             "Course",
@@ -776,6 +777,7 @@ async fn account_rubrics_page(
 
     if !enhanced {
         let legacy = build_legacy_rubrics_page(
+            &req,
             pool,
             &shell,
             "Account",
@@ -1360,6 +1362,7 @@ fn render_find_outcome_partial(out: &mut String, ctx_prefix: &str) {
 
 #[allow(clippy::too_many_arguments)]
 async fn build_legacy_rubrics_page(
+    req: &Req,
     pool: &canvas_db::PgPool,
     shell: &Shell,
     ctx_type: &str,
@@ -1529,7 +1532,9 @@ async fn build_legacy_rubrics_page(
         let mut rubrics: Vec<db::RubricRow> = Vec::with_capacity(raw_rubrics.len());
         for r in raw_rubrics {
             if seen.insert(r.id) {
-                if r.context_type.as_deref() != Some(ctx_type) || r.context_id != Some(ctx_id) {
+                if (r.context_type.as_deref() != Some(ctx_type) || r.context_id != Some(ctx_id))
+                    && r.context_type.as_deref() != Some("Account")
+                {
                     return Err(Fallback("legacy rubrics#index cross-context rubric"));
                 }
                 if r.title.as_deref().is_some_and(|t| !t.is_ascii()) {
@@ -1606,8 +1611,16 @@ async fn build_legacy_rubrics_page(
             let r_title = r.title.as_deref().unwrap_or("");
             let r_title_esc = escape_html(r_title);
             let grading_cnt = grading_counts.get(&r.id).copied().unwrap_or(0);
-            let can_update =
-                !r.read_only.unwrap_or(false) && grading_cnt < 2 && can_rubric_ctx_edit;
+            // `can_do(rubric, :update)` checks the rubric's own context
+            let own_ctx = r.context_type.as_deref() == Some(ctx_type) && r.context_id == Some(ctx_id);
+            let ctx_edit = if own_ctx {
+                can_rubric_ctx_edit
+            } else {
+                let aid = r.context_id.ok_or(Fallback("rubric context id"))?;
+                let acct = page::AccountShell::load(req, shell, aid, &["manage_rubrics", "manage_assignments_edit"]).await?;
+                acct.can("manage_rubrics") || acct.can("manage_assignments_edit")
+            };
+            let can_update = !r.read_only.unwrap_or(false) && grading_cnt < 2 && ctx_edit;
             let crit_len = match super::rubrics_api::decode_rubric_data(r.data.as_deref())? {
                 Value::Array(arr) => arr.len(),
                 _ => 0,

@@ -1682,21 +1682,21 @@ pub async fn update_assignment_points_and_touch(
     }
 }
 
+/// `RubricAssociation#link_to_assessments`: an `update_all`, so no timestamps.
 pub async fn link_unlinked_assessment_requests(
     pool: &PgPool,
     assignment_id: i64,
     rubric_association_id: i64,
-    now: NaiveDateTime,
+    _now: NaiveDateTime,
 ) -> Result<(), Error> {
     sqlx::query(
         "UPDATE public.assessment_requests \
-         SET rubric_association_id = $2, workflow_state = 'assigned', updated_at = $3 \
+         SET rubric_association_id = $2, workflow_state = 'assigned' \
          WHERE asset_type = 'Submission' AND rubric_association_id IS NULL \
            AND asset_id IN (SELECT id FROM public.submissions WHERE assignment_id = $1)",
     )
     .bind(assignment_id)
     .bind(rubric_association_id)
-    .bind(now)
     .execute(pool)
     .await
     .map(drop)
@@ -2005,4 +2005,85 @@ pub async fn align_live_assessment_outcome(
         .fetch_one(pool)
         .await
     }
+}
+
+/// Other grading `rubric_associations` on the same object, `(id, rubric_id)`,
+/// that `RubricAssociation#assert_uniqueness` destroys.
+pub async fn other_grading_rubric_associations(
+    pool: &PgPool,
+    assoc_type: &str,
+    assoc_id: i64,
+    exclude_id: Option<i64>,
+) -> Result<Vec<(i64, i64)>, Error> {
+    sqlx::query_as(
+        "SELECT id, rubric_id FROM public.rubric_associations \
+         WHERE association_type = $1 AND association_id = $2 AND purpose = 'grading' \
+           AND id IS DISTINCT FROM $3 ORDER BY id",
+    )
+    .bind(assoc_type)
+    .bind(assoc_id)
+    .bind(exclude_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Whether any `learning_outcome_results` point at these associations.
+pub async fn rubric_associations_have_outcome_results(pool: &PgPool, ids: &[i64]) -> Result<bool, Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.learning_outcome_results \
+         WHERE association_type = 'RubricAssociation' AND association_id = ANY($1))",
+    )
+    .bind(ids)
+    .fetch_one(pool)
+    .await
+}
+
+/// `assert_uniqueness` for one association with no outcome results: unlink
+/// its assessments and requests, then `destroy_permanently!`.
+pub async fn destroy_rubric_association_permanently(pool: &PgPool, id: i64) -> Result<(), Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("UPDATE public.rubric_assessments SET rubric_association_id = NULL WHERE rubric_association_id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE public.assessment_requests SET rubric_association_id = NULL WHERE rubric_association_id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM public.rubric_associations WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await
+}
+
+#[derive(Debug, sqlx::FromRow)]
+pub struct AssessmentRequestRow {
+    pub id: i64,
+    pub rubric_assessment_id: Option<i64>,
+    pub user_id: i64,
+    pub asset_id: i64,
+    pub asset_type: String,
+    pub assessor_asset_id: i64,
+    pub assessor_asset_type: String,
+    pub workflow_state: String,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+    pub uuid: Option<String>,
+    pub rubric_association_id: Option<i64>,
+    pub assessor_id: i64,
+    pub peer_review_sub_assignment_id: Option<i64>,
+}
+
+/// `rubric_association.assessment_requests` (Rails reads them with no ORDER BY).
+pub async fn assessment_requests_for_association(pool: &PgPool, id: i64) -> Result<Vec<AssessmentRequestRow>, Error> {
+    sqlx::query_as(
+        "SELECT id, rubric_assessment_id, user_id, asset_id, asset_type, assessor_asset_id, assessor_asset_type,
+                workflow_state, created_at, updated_at, uuid, rubric_association_id, assessor_id,
+                peer_review_sub_assignment_id
+         FROM public.assessment_requests WHERE rubric_association_id = $1 ORDER BY id",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await
 }
