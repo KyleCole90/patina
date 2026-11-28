@@ -3787,3 +3787,52 @@ pub async fn user_sortable_names(
         .fetch_all(pool)
         .await
 }
+
+/// `GradingPeriod.active.find(id).assignments(course, scope)` for `submissions_api#for_students`:
+/// `None` when no active grading period has the id, else the course's assignment ids
+/// `GradebookGradingPeriodAssignments` puts in that period (empty without grading periods).
+pub async fn grading_period_assignment_ids(
+    pool: &PgPool,
+    course_id: i64,
+    grading_period_id: i64,
+) -> Result<Option<Vec<i64>>, sqlx::Error> {
+    let active: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.grading_periods WHERE id = $1 AND workflow_state = 'active')",
+    )
+    .bind(grading_period_id)
+    .fetch_one(pool)
+    .await?;
+    if !active {
+        return Ok(None);
+    }
+    // `Course#grading_periods?`: an active course group, or the term's active group
+    let has_periods: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.grading_period_groups g
+                        WHERE g.course_id = c.id AND g.workflow_state = 'active')
+             OR EXISTS (SELECT 1 FROM public.enrollment_terms t
+                        JOIN public.grading_period_groups g ON g.id = t.grading_period_group_id
+                        WHERE t.id = c.enrollment_term_id AND g.workflow_state = 'active')
+         FROM public.courses c WHERE c.id = $1",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await?;
+    if !has_periods {
+        return Ok(Some(vec![]));
+    }
+    sqlx::query_scalar(
+        "SELECT DISTINCT s.assignment_id
+         FROM public.submissions s
+         JOIN public.assignments a ON a.id = s.assignment_id
+         JOIN public.enrollments e ON e.user_id = s.user_id
+         WHERE s.workflow_state <> 'deleted' AND s.grading_period_id = $2
+           AND a.context_type = 'Course' AND a.context_id = $1 AND a.workflow_state <> 'deleted'
+           AND e.course_id = $1 AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
+           AND e.workflow_state NOT IN ('deleted', 'completed', 'inactive')",
+    )
+    .bind(course_id)
+    .bind(grading_period_id)
+    .fetch_all(pool)
+    .await
+    .map(Some)
+}

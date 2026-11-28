@@ -251,12 +251,6 @@ async fn for_students_action(
     let pool = call.ctx.app.db.default_pool();
     let domain_root = call.ctx.domain_root_account.id;
 
-    // `grading_period_id` filter requires grading period assignment scope.
-    if let Some(gp) = call.params.get("grading_period_id") {
-        if !gp.is_empty() {
-            return Err(Fallback("for_students grading_period_id"));
-        }
-    }
     if call.params.has("grading_period_id") && call.params.get("grading_period_id").is_none() {
         return Ok(call.error(ApiError::Json(
             StatusCode::BAD_REQUEST,
@@ -407,6 +401,17 @@ async fn for_students_action(
 
     let mut assignment_ids =
         sdb::published_course_assignment_ids(pool, ctx.course.id, filter_asg, post_to_sis).await?;
+    // `GradingPeriod.active.find(grading_period_id).assignments(@context, assignment_scope)`
+    if let Some(gp) = call.params.get("grading_period_id").filter(|g| !g.is_empty()) {
+        let Some(gp_id) = parse_local_id(gp)? else {
+            return Ok(call.error(ApiError::NotFound));
+        };
+        let Some(in_period) = sdb::grading_period_assignment_ids(pool, ctx.course.id, gp_id).await? else {
+            return Ok(call.error(ApiError::NotFound));
+        };
+        let in_period: HashSet<i64> = in_period.into_iter().collect();
+        assignment_ids.retain(|id| in_period.contains(id));
+    }
 
     if !requested_asg_ids.is_empty() {
         let found: HashSet<i64> = assignment_ids.iter().copied().collect();
