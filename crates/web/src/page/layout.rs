@@ -177,6 +177,9 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     };
     let key = req.ctx.app.encryption_keys.first().ok_or(Fallback("no encryption key"))?;
     let top_nav = shell.flag(Owner::Root, "top_navigation_placement");
+    let immersive_reader = page.immersive_reader_page
+        && (shell.flag(Owner::Root, "immersive_reader_wiki_pages")
+            || shell.flag(Owner::User, "user_immersive_reader_wiki_pages"));
     let tutorials_enabled =
         if !page.borderless_lti && !page.mobile_embed && shell.flag(Owner::Root, "new_user_tutorial")
         {
@@ -503,6 +506,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 prefetches => Tpl::from_safe_string(page.prefetches),
                 body_class => if bare { "bare-layout".to_string() } else { body.join(" ") },
                 top_nav,
+                immersive_reader,
                 tutorials_enabled,
                 instui_topnav,
                 crumbs,

@@ -146,10 +146,12 @@ const OTHER_SITE_ADMIN_FLAGS: &[&str] = &["confetti_branding"];
 const OTHER_ROOT_FLAGS: &[&str] = &[
     "k12", "ada_chatbot", "discussions_reporting", "new_user_tutorial", "full_width_everywhere",
     "responsive_student_grades_page", "eportfolio_deprecation_notice", "javascript_csp",
+    "immersive_reader_wiki_pages",
 ];
 const USER_FLAGS: &[&str] = &[
     "high_contrast", "use_dyslexic_font", "auto_show_cc", "disable_celebrations",
     "disable_keyboard_shortcuts", "disable_alert_timeouts", "underline_all_links",
+    "user_immersive_reader_wiki_pages",
 ];
 
 /// `users.preferences` keys whose every value the port renders (or that do not
