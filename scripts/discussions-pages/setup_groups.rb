@@ -74,7 +74,11 @@ Timecop.freeze(now) do
   cr_topic.save!
 end
 
+# an unpublished course page a student can't read (wiki_pages#show 401)
+hidden = course.wiki_pages.create!(title: "Hidden Page", body: "<p>h</p>", workflow_state: "unpublished")
 puts JSON.generate(
+  hidden_url: hidden.url,
+  hidden_id: hidden.id,
   cr_course_id: cr_course.id,
   cr_topic_id: cr_topic.id,
   now: now.iso8601,

@@ -592,9 +592,6 @@ pub(crate) async fn update(
     }
     // `wiki_page[assignment]` isn't a permitted page field (`get_update_params`), and
     // `assignment_params` is never applied, so the API ignores it
-    if horizon(&ctx) && call.params.has("wiki_page[estimated_duration_attributes]") {
-        return Err(Fallback("wiki_page estimated_duration update"));
-    }
     let permanent_links = perm
         .feature_enabled(ContextRef::Account(perm.site_admin), "permanent_page_links")
         .await?;
@@ -1253,6 +1250,10 @@ async fn perform_save(
     db::touch_wiki_and_context(&mut tx, wiki.id, ctx.context_type(), ctx.id(), now).await?;
     if !draft.is_new {
         db::touch_context_modules_for_page(&mut tx, saved.id, now).await?;
+        // a horizon page's nested `estimated_duration_attributes` save with it
+        if horizon(ctx) && call.params.has("wiki_page[estimated_duration_attributes]") {
+            apply_estimated_duration(call, &mut tx, saved.id, ctx.root_account_id(), now).await?;
+        }
     }
 
     tx.commit().await?;
@@ -2358,5 +2359,46 @@ fn param_to_json(p: &Param) -> Value {
                 .map(|(k, v)| (k.clone(), param_to_json(v)))
                 .collect(),
         ),
+    }
+}
+
+/// `accepts_nested_attributes_for :estimated_duration` on an existing page, inside
+/// its save's transaction (a fallback rolls the whole save back): update by `id`,
+/// `_destroy` by `id`, or build one when the page has none. Replacing an existing
+/// row without its `id`, or naming another row, stays on Rails.
+async fn apply_estimated_duration(
+    call: &Call,
+    tx: &mut canvas_db::PgConnection,
+    page_id: i64,
+    root_account_id: i64,
+    now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+    let p = |k: &str| call.params.get(&format!("wiki_page[estimated_duration_attributes][{k}]")).map(str::trim);
+    let existing = db::wiki_page_estimated_duration_id(tx, page_id).await?;
+    let id = match p("id").filter(|s| !s.is_empty()) {
+        Some(raw) => Some(raw.parse::<i64>().map_err(|_| Fallback("wiki_page estimated_duration id"))?),
+        None => None,
+    };
+    let destroy = p("_destroy").is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "t" | "on" | "yes"));
+    let minutes = match p("minutes").filter(|s| !s.is_empty()) {
+        Some(raw) => Some(raw.parse::<i64>().map_err(|_| Fallback("wiki_page estimated_duration minutes"))?),
+        None => None,
+    };
+    match (id, existing) {
+        (Some(i), Some(e)) if i == e => {
+            if destroy {
+                db::delete_wiki_page_estimated_duration(tx, e).await?;
+            } else if let Some(m) = minutes {
+                db::update_wiki_page_estimated_duration(tx, e, m, now).await?;
+            }
+            Ok(())
+        }
+        (None, None) if !destroy => {
+            if let Some(m) = minutes {
+                db::insert_wiki_page_estimated_duration(tx, page_id, m, root_account_id, now).await?;
+            }
+            Ok(())
+        }
+        _ => Err(Fallback("wiki_page estimated_duration update")),
     }
 }

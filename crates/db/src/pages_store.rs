@@ -1122,6 +1122,35 @@ pub async fn wiki_page_estimated_duration(
     .await
 }
 
+/// A page's `estimated_durations` row id, in the page save's transaction.
+pub async fn wiki_page_estimated_duration_id(conn: &mut PgConnection, wiki_page_id: i64) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar("SELECT id FROM public.estimated_durations WHERE wiki_page_id = $1")
+        .bind(wiki_page_id)
+        .fetch_optional(conn)
+        .await
+}
+
+/// Nested `estimated_duration_attributes: { id:, minutes: }`: the row's duration
+/// becomes `PT<minutes>M`, touching it only when that changes.
+pub async fn update_wiki_page_estimated_duration(conn: &mut PgConnection, id: i64, minutes: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.estimated_durations SET duration = make_interval(mins => $2::int), updated_at = $3 \
+         WHERE id = $1 AND duration IS DISTINCT FROM make_interval(mins => $2::int)",
+    )
+    .bind(id)
+    .bind(minutes)
+    .bind(now)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Nested `estimated_duration_attributes: { id:, _destroy: true }`.
+pub async fn delete_wiki_page_estimated_duration(conn: &mut PgConnection, id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM public.estimated_durations WHERE id = $1").bind(id).execute(conn).await?;
+    Ok(())
+}
+
 /// `estimated_duration_attributes: { minutes: }` on a new horizon page: `PT<minutes>M`.
 pub async fn insert_wiki_page_estimated_duration(
     conn: &mut PgConnection,

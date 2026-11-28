@@ -26,3 +26,5 @@ docker exec -i -e CANVAS_DATABASE_TEST="canvas_test_$SLOT" canvas-lms-web-1 pyth
 q() { docker exec canvas-lms-postgres-1 psql -U postgres -d canvas_test_$SLOT -At -c "$1"; }
 echo "-- created pages (title, editing_roles, duration, front page)"
 q "SELECT p.title, p.editing_roles, ed.duration, w.front_page_url = p.url FROM wiki_pages p JOIN wikis w ON w.id = p.wiki_id LEFT JOIN estimated_durations ed ON ed.wiki_page_id = p.id WHERE p.title LIKE 'New %' OR p.title LIKE 'Edit %' ORDER BY p.title"
+echo "-- page durations"
+q "SELECT p.title, ed.duration FROM wiki_pages p LEFT JOIN estimated_durations ed ON ed.wiki_page_id = p.id WHERE p.title LIKE 'Dur %' ORDER BY p.title"

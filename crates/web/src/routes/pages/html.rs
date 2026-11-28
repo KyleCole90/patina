@@ -572,8 +572,10 @@ async fn course_show_inner(
                 }
                 return Ok(crate::redirect::found(&loc));
             }
+            // unreadable: `authorized_action` renders the same 401 as the canonical URL
+        } else {
+            return Err(Fallback("wiki_pages#show non-canonical fallback"));
         }
-        return Err(Fallback("wiki_pages#show non-canonical fallback"));
     }
 
     // Canonical HTML render
@@ -587,10 +589,9 @@ async fn course_show_inner(
     let (wiki_rights, page_rights, _) = eval_wiki_and_page_rights(&req, &fenv, &facts, wid, Some(pg.id), me, now).await?;
     let page_rights = page_rights.expect("page rights");
     let can_read_page = page_rights.iter().any(|&(k, v)| k == "read" && v);
-    if !can_read_page {
-        return Err(Fallback("wiki_pages#show not authorized"));
-    }
-    if !check_page_da_visible(pool, &ctx, cid, shell.user.id, &pg).await? {
+    // `authorized_action(@page, :read)` runs after the before_actions, so its 401 page
+    // carries their env (rights, wiki data, conditional release); built below
+    if can_read_page && !check_page_da_visible(pool, &ctx, cid, shell.user.id, &pg).await? {
         let loc = format!("{}/courses/{cid}/pages", shell.base_url);
         return redirect_with_flash(
             &req,
@@ -657,6 +658,20 @@ async fn course_show_inner(
         &ConditionalReleaseOpts::default(),
     )
     .await?;
+    if !can_read_page {
+        return crate::routes::discussions::pages::render_course_unauthorized(
+            &req,
+            &shell,
+            ctx,
+            &headers,
+            crate::routes::discussions::pages::CourseUnauthOpts {
+                env,
+                active_tab: Some("pages"),
+                ..Default::default()
+            },
+        )
+        .await;
+    }
     // 4. wiki_pages_js_env(@context)
     insert_wiki_pages_js_env(
         &mut env,

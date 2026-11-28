@@ -112,6 +112,9 @@ CASES = [
     ("course_sec_topic_visible", f"/courses/{s['course_id']}/discussion_topics/{s['sec_topic_id']}", "other"),
     ("course_sec_topic_hidden", f"/courses/{s['course_id']}/discussion_topics/{s['sec_topic_id']}", "student"),
     ("topic_edit_other_401", f"/groups/{g}/discussion_topics/{s['topic_id']}/edit", "other"),
+    ("course_page_hidden_401", f"/courses/{s['course_id']}/pages/{s['hidden_url']}", "student"),
+    ("course_page_hidden_by_id_401", f"/courses/{s['course_id']}/pages/{s['hidden_id']}", "student"),
+    ("course_page_hidden_teacher", f"/courses/{s['course_id']}/pages/{s['hidden_url']}", "teacher"),
 ]
 ONLY = sys.argv[4:]
 if ONLY:

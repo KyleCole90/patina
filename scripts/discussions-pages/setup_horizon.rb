@@ -44,6 +44,16 @@ course.enroll_student(student, enrollment_state: "active")
 timed = course.wiki_pages.create!(title: "Timed", body: "<p>t</p>", workflow_state: "active", created_at: now, updated_at: now)
 EstimatedDuration.create!(wiki_page: timed, duration: "PT5M")
 plain = course.wiki_pages.create!(title: "Plain", body: "<p>p</p>", workflow_state: "active", created_at: now, updated_at: now)
-puts({ now: now.iso8601, course_id: course.id, teacher: t_tok, student: s_tok, timed: timed.url, plain: plain.url,
+# per-side pages for duration updates: [page url, duration id]
+dur = {}
+%w[a b].each do |x|
+  %w[mins drop].each do |k|
+    pg = course.wiki_pages.create!(title: "Dur #{k} #{x.upcase}", body: "<p>d</p>", workflow_state: "active")
+    ed = EstimatedDuration.create!(wiki_page: pg, duration: "PT5M")
+    dur["#{k}_#{x}"] = [pg.url, ed.id]
+  end
+  dur["none_#{x}"] = [course.wiki_pages.create!(title: "Dur none #{x.upcase}", body: "<p>d</p>", workflow_state: "active").url, nil]
+end
+puts({ now: now.iso8601, course_id: course.id, teacher: t_tok, student: s_tok, timed: timed.url, plain: plain.url, dur: dur,
        plain_a: course.wiki_pages.create!(title: "Edit A", workflow_state: "active").url,
        plain_b: course.wiki_pages.create!(title: "Edit B", workflow_state: "active").url }.to_json)

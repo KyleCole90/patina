@@ -61,5 +61,24 @@ for name, method, path, who, pa, pb in cases:
     else:
         diffs += 1
         print(f"DIFF {name}:\n  rails={json.dumps(a)[:700]}\n  rust ={json.dumps(b)[:700]}")
+# duration updates (nested attributes inside the page save)
+def dnorm(v):
+    t = json.dumps(v)
+    t = re.sub(r'Dur (mins|drop|none) [AB]', r'Dur \1 X', t)
+    t = re.sub(r'dur-(mins|drop|none)-[ab]', r'dur-\1-x', t)
+    return json.loads(re.sub(r'"(page_id|id)": \d+', '"\\1": 0', t))
+
+
+for k, attrs in (("mins", lambda i: {"id": i, "minutes": 12}), ("drop", lambda i: {"id": i, "_destroy": "1"}), ("none", lambda i: {"minutes": 7})):
+    ua, ia = s["dur"][f"{k}_a"]
+    ub, ib = s["dur"][f"{k}_b"]
+    a = req(rails, "PUT", f"/api/v1/courses/{c}/pages/{ua}", "teacher", {"wiki_page": {"estimated_duration_attributes": attrs(ia)}})
+    b = req(rust, "PUT", f"/api/v1/courses/{c}/pages/{ub}", "teacher", {"wiki_page": {"estimated_duration_attributes": attrs(ib)}})
+    if dnorm(a) == dnorm(b):
+        same += 1
+        print("SAME", "duration_" + k, a[0], b[0])
+    else:
+        diffs += 1
+        print(f"DIFF duration_{k}:\n  rails={json.dumps(a)[:600]}\n  rust ={json.dumps(b)[:600]}")
 print(f"\nHTTP parity: {same} of {same + diffs} identical")
 sys.exit(1 if diffs else 0)
