@@ -17,6 +17,7 @@ use crate::activity::{self, ActivitySlot, PendingActivity};
 use crate::auth::{self, Login, Source};
 use crate::session::{self, Session};
 
+#[derive(Clone)]
 pub struct Ctx {
     pub app: AppState,
     pub clock: Clock,
@@ -64,6 +65,7 @@ impl Clock {
     }
 }
 
+#[derive(Clone)]
 pub struct Csrf {
     /// The unmasked `_csrf_token` cookie, or a fresh token when it is missing or bad.
     pub token: csrf::Raw,

@@ -5,7 +5,7 @@
 pub(crate) mod address_book;
 pub(crate) mod conversations;
 mod page;
-mod serialize;
+pub(crate) mod serialize;
 mod stream_items;
 
 use axum::Router;

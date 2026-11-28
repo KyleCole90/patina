@@ -2483,7 +2483,7 @@ pub(super) fn inbox_user_json(
     Ok(Value::Object(m))
 }
 
-fn inbox_participant_json(
+pub(super) fn inbox_participant_json(
     cp_id: i64,
     label: Option<&str>,
     workflow_state: &str,
@@ -3108,7 +3108,7 @@ async fn get_conversations(req: &GqlRequest, apollo: bool) -> Outcome {
 // 2. GetConversationMessagesQuery (30 reqs) & ReplyConversationQuery (19 reqs)
 // ============================================================================
 
-async fn build_message_nodes(
+pub(super) async fn build_message_nodes(
     req: &GqlRequest,
     pool: &PgPool,
     messages: &[&gio::VisibleConversationMessageRow],
