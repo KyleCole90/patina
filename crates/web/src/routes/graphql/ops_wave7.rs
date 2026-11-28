@@ -14,6 +14,8 @@ use canvas_db::dashboard_rows as ddb;
 use canvas_db::graphql_discussions as gdisc;
 use canvas_db::graphql_wave7 as gw7;
 use canvas_db::graphql_wave10 as gw10;
+use canvas_db::graphql_w12_writes as gw12;
+use canvas_db::submissions_grading as sg;
 use canvas_policy::Policy;
 use canvas_policy::coursework_facts::{self, CourseworkScope, DiscussionEntry as PolicyEntry};
 use canvas_policy::enrollment_facts::{GroupScope, load_groups};
@@ -2269,6 +2271,7 @@ async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
     // Graded topic handling: non-students never create/update submissions; students
     // who already have an active `discussion_topic` submission only sync `attachment_ids`.
     let mut existing_graded_sub: Option<(i64, Option<String>)> = None;
+    let mut first_submission_assignment: Option<i64> = None;
     if let Some(aid) = effective_assignment_id {
         if gdisc::assignment_has_lti_asset_processors(pool, aid)
             .await
@@ -2306,8 +2309,21 @@ async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
                 {
                     existing_graded_sub = Some((sub_id, att_ids));
                 }
+                // `ensure_particular_submission`: the first entry submits.
                 _ => {
-                    return Err(Fallback("graphql: CreateDiscussionEntry graded topic"));
+                    if file_id.is_some()
+                        || gw12::user_entry_stats(pool, topic.id, req.user_id).await.map_err(db_err)?.1
+                    {
+                        return Err(Fallback("graphql: CreateDiscussionEntry graded topic attachments"));
+                    }
+                    let meta = sg::load_assignment_submit_meta(pool, aid)
+                        .await
+                        .map_err(db_err)?
+                        .ok_or(Fallback("graphql: CreateDiscussionEntry graded topic"))?;
+                    if meta.turnitin_enabled || meta.has_tool_lookup || meta.has_asset_processors {
+                        return Err(Fallback("graphql: CreateDiscussionEntry graded topic plagiarism"));
+                    }
+                    first_submission_assignment = Some(aid);
                 }
             }
         }
@@ -2501,14 +2517,23 @@ async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
         .map_err(db_err)?;
     }
 
+    if let Some(aid) = first_submission_assignment {
+        submit_first_discussion_entry(req, &topic, aid, now).await?;
+    }
+
     if root_entry_id.is_some() && (topic.assignment_id.is_some() || topic.todo_date.is_some()) {
         gw7::touch_topic_participant_users(pool, topic.id, now)
             .await
             .map_err(db_err)?;
     }
 
+    let course_short = match &ctx.course {
+        Some(c) => gw12::course_short_name(pool, c.id).await.map_err(db_err)?,
+        None => None,
+    };
     let ctx_short_name = match topic.context_type.as_str() {
-        "Course" => ctx.course.as_ref().and_then(|c| c.name.as_deref()).unwrap_or(""),
+        // `Course#short_name` is `course_code`.
+        "Course" => course_short.as_deref().unwrap_or(""),
         "Group" => ctx.group.as_ref().and_then(|g| g.name.as_deref()).unwrap_or(""),
         _ => "",
     };
@@ -2609,4 +2634,54 @@ async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
     let mut data = Map::new();
     data.insert("createDiscussionEntry".into(), Value::Object(payload));
     Ok(req.call.json(data_response(data)))
+}
+
+/// `DiscussionTopic#ensure_particular_submission` for a student's first entry:
+/// `assignment.submit_homework(user, submission_type: "discussion_topic",
+/// submitted_at: <earliest active entry>)`, then the submission save jobs.
+async fn submit_first_discussion_entry(
+    req: &GqlRequest,
+    topic: &gdisc::DiscussionTopicFullRow,
+    assignment_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    let pool = req.call.ctx.app.db.default_pool();
+    let (submitted_at, _) = gw12::user_entry_stats(pool, topic.id, req.user_id).await.map_err(db_err)?;
+    let (due_at, post_manually) = gw12::assignment_due_and_post_manually(pool, assignment_id)
+        .await
+        .map_err(db_err)?
+        .ok_or(Fallback("graphql: CreateDiscussionEntry graded topic"))?;
+    let course = gdisc::find_course_meta(pool, topic.context_id)
+        .await
+        .map_err(db_err)?
+        .ok_or(Fallback("graphql: CreateDiscussionEntry graded topic"))?;
+    let env = flag_env(&req.call).await?;
+    let acct = canvas_flags::Target::account(&env, course.account_id)
+        .await
+        .map_err(|_| Fallback("graphql: flag eval error"))?;
+    let checkpoints = env.feature_enabled(&acct, "discussion_checkpoints").await.unwrap_or(false);
+    let ek = crate::routes::submissions::sub_encryption_key(&req.call)?.to_string();
+    let opts = sg::SubmitHomeworkOpts {
+        submission_type: Some("discussion_topic"),
+        body: None,
+        url: None,
+        attachment_ids: vec![],
+        media_comment_id: None,
+        media_comment_type: None,
+        submitted_at,
+        comment: None,
+        group_comment: false,
+        eula_agreement_timestamp: None,
+        resource_link_lookup_uuid: None,
+        annotatable_attachment_id: None,
+        effective_due_date: due_at,
+        post_manually,
+        discussion_checkpoints_enabled: checkpoints,
+        encryption_key: &ek,
+        request_id: "MISSING",
+    };
+    let res = sg::submit_homework(pool, assignment_id, req.user_id, &opts, now)
+        .await
+        .map_err(|_| Fallback("graphql: CreateDiscussionEntry graded topic submit_homework"))?;
+    crate::routes::submissions::enqueue_submission_save_jobs(pool, course.id, &res.all_sub_ids, now).await
 }

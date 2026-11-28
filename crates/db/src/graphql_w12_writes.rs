@@ -397,3 +397,32 @@ pub async fn course_short_name(pool: &PgPool, course_id: i64) -> Result<Option<S
         .await?;
     Ok(r.and_then(|(c,)| c))
 }
+
+// ---- CreateDiscussionEntry graded first submission ----
+
+/// `assignment.due_at` and the post policy (`post_manually?`).
+pub async fn assignment_due_and_post_manually(pool: &PgPool, assignment_id: i64) -> Result<Option<(Option<NaiveDateTime>, bool)>, Error> {
+    sqlx::query_as(
+        "SELECT a.due_at, COALESCE( \
+           (SELECT p.post_manually FROM post_policies p WHERE p.assignment_id = a.id LIMIT 1), \
+           (SELECT p.post_manually FROM post_policies p WHERE p.course_id = a.context_id AND p.assignment_id IS NULL LIMIT 1), \
+           FALSE) \
+         FROM assignments a WHERE a.id = $1",
+    )
+    .bind(assignment_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `topic.discussion_entries.all_for_user(user)`: earliest `created_at` and
+/// whether any of them has an attachment.
+pub async fn user_entry_stats(pool: &PgPool, topic_id: i64, user_id: i64) -> Result<(Option<NaiveDateTime>, bool), Error> {
+    sqlx::query_as(
+        "SELECT MIN(created_at), COALESCE(BOOL_OR(attachment_id IS NOT NULL), FALSE) FROM discussion_entries \
+         WHERE discussion_topic_id = $1 AND user_id = $2 AND workflow_state = 'active'",
+    )
+    .bind(topic_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
