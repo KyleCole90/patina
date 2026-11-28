@@ -1886,14 +1886,16 @@ fn render_take_right_side(
 
 /// `start_quiz!` with `params[:preview]` and `can_preview?`: regenerate the
 /// session's preview submission from the live questions and redirect to it.
-async fn start_preview(
+/// `quiz.generate_submission(temporary_user_code, preview: true)` for the
+/// session's code (generating and storing one if needed): the preview
+/// submission's id and, when the session changed, its cookie.
+pub(super) async fn generate_preview_submission(
     call: &Call,
     headers: &axum::http::HeaderMap,
     course: &canvas_db::serializer_rows::Course,
     quiz: &QuizRow,
-    preview: &str,
     me: i64,
-) -> Outcome {
+) -> Result<(i64, Option<axum::http::HeaderValue>), Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let Some(key) = call.ctx.app.cookie_key.as_ref() else {
         return Err(Fallback("quizzes#take POST preview or special param"));
@@ -1919,7 +1921,7 @@ async fn start_preview(
     let (_, _, eff_lock_at) = effective_dates_for_user(quiz, &q_ovs, &ov_students, &student_secs, me);
     let existing = qdb::find_preview_quiz_submission(pool, quiz.id, &code).await?;
     let end_at = compute_submission_end_at(quiz, 0, false, eff_lock_at, in_paced, now);
-    qdb::start_preview_quiz_submission(
+    let qs_id = qdb::start_preview_quiz_submission(
         pool,
         existing.as_ref(),
         quiz.id,
@@ -1946,6 +1948,19 @@ async fn start_preview(
         now,
     )
     .await;
+    let cookie = generated.then(|| sess.to_set_cookie(key, ts));
+    Ok((qs_id, cookie))
+}
+
+async fn start_preview(
+    call: &Call,
+    headers: &axum::http::HeaderMap,
+    course: &canvas_db::serializer_rows::Course,
+    quiz: &QuizRow,
+    preview: &str,
+    me: i64,
+) -> Outcome {
+    let (_, cookie) = generate_preview_submission(call, headers, course, quiz, me).await?;
     let take_url = format!(
         "{}/courses/{}/quizzes/{}/take?preview={}",
         call.origin,
@@ -1954,8 +1969,8 @@ async fn start_preview(
         url_encode_path(preview)
     );
     let mut resp = redirect::found(&take_url).into_response();
-    if generated {
-        resp.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, ts));
+    if let Some(c) = cookie {
+        resp.headers_mut().append(header::SET_COOKIE, c);
     }
     Ok(resp)
 }

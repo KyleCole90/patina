@@ -449,8 +449,9 @@ pub async fn submissions_create(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
+    let headers = req.headers().clone();
     api::serve_json(app, req, move |call| {
-        submissions_create_action(call, course_id, quiz_id, lang)
+        submissions_create_action(call, headers, course_id, quiz_id, lang)
     })
     .await
 }
@@ -1894,6 +1895,7 @@ async fn flag_action(
 /// `POST /api/v1/courses/{course_id}/quizzes/{quiz_id}/submissions` (`Quizzes::QuizSubmissionsApiController#create`)
 async fn submissions_create_action(
     call: Call,
+    headers: axum::http::HeaderMap,
     raw_course_id: String,
     raw_quiz_id: String,
     lang: Option<String>,
@@ -1903,20 +1905,8 @@ async fn submissions_create_action(
     }
     english(&call, lang.as_deref()).await?;
 
-    // Teacher preview submissions use temporary_user_code + session state -> fallback
-    if call
-        .params
-        .value("preview")
-        .is_some_and(|p| match p {
-            Param::Bool(b) => *b,
-            Param::Str(s) | Param::Num(s) => {
-                matches!(s.trim().to_ascii_lowercase().as_str(), "true" | "1" | "t" | "yes" | "on")
-            }
-            _ => false,
-        })
-    {
-        return Err(Fallback("quiz_submissions create preview"));
-    }
+    // `previewing?`: `!!params[:preview]`
+    let previewing = call.params.value("preview").is_some_and(|p| !matches!(p, Param::Null | Param::Bool(false)));
 
     let course = match find_course(&call, &raw_course_id).await? {
         Ok(c) => c,
@@ -1952,6 +1942,25 @@ async fn submissions_create_action(
 
     let has_gp = qdb::course_has_grading_periods(pool, course.id).await?;
     let rights = eval_quiz_rights(pool, &course, &quiz, &cp, Some(me), visible, has_gp, call.ctx.clock.now_naive()).await?;
+
+    // `@service.create_preview(@quiz, session)`
+    if previewing {
+        if !rights.update {
+            return Ok(reject_json(&call, StatusCode::FORBIDDEN, "you are not allowed to preview this quiz"));
+        }
+        let (qs_id, cookie) =
+            super::take_page::generate_preview_submission(&call, &headers, &course, &quiz, me).await?;
+        let Some(created_qs) = qdb::find_quiz_submission(pool, Some(quiz.id), qs_id, false).await? else {
+            return Err(Fallback("quiz_submissions create preview reload"));
+        };
+        let body =
+            render_quiz_submissions_payload(&call, pool, &course, &quiz, &[created_qs], None, &cp, &rights).await?;
+        let mut resp = call.json(body);
+        if let Some(c) = cookie {
+            resp.headers_mut().append(axum::http::header::SET_COOKIE, c);
+        }
+        return Ok(resp);
+    }
 
     // Module items that could be locked by their module (prerequisites,
     // `unlock_at`, sequential progress) go to Rails' `locked_for?`.

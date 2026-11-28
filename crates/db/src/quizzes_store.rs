@@ -4446,8 +4446,8 @@ pub async fn start_preview_quiz_submission(
            quiz_id, temporary_user_code, workflow_state, attempt, quiz_version, \
            quiz_data, submission_data, quiz_points_possible, validation_token, \
            started_at, end_at, was_preview, question_references_fixed, root_account_id, \
-           created_at, updated_at \
-         ) VALUES ($1, $2, 'preview', 1, $3, $4, $5, $6, $7, $8, $9, true, true, $10, $8, $8) \
+           fudge_points, created_at, updated_at \
+         ) VALUES ($1, $2, 'preview', 1, $3, $4, $5, $6, $7, $8, $9, true, true, $10, NULL, $8, $8) \
          RETURNING id",
     )
     .bind(quiz_id)
