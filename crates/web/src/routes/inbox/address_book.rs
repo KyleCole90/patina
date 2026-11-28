@@ -2753,7 +2753,10 @@ pub(crate) async fn total_recipients_for_graphql(
                 return Err(Fallback("graphql: GetTotalRecipients missing group"));
             };
             if g.non_collaborative {
-                return Err(Fallback("graphql: GetTotalRecipients differentiation tag"));
+                // `normalize_recipients` raises unless the sender can manage tags in the course.
+                if g.context_type != "Course" || !can_manage_tags(call, me, g.context_id).await? {
+                    return Err(Fallback("graphql: GetTotalRecipients differentiation tag"));
+                }
             }
             extra_groups.push(parsed.id);
             if g.context_type == "Course" {
@@ -2771,4 +2774,34 @@ pub(crate) async fn total_recipients_for_graphql(
         ids.remove(&me);
     }
     Ok(ids.len() as i64)
+}
+
+/// `course.grants_any_right?(user, *RoleOverride::GRANULAR_MANAGE_TAGS_PERMISSIONS)`.
+async fn can_manage_tags(call: &Call, me: i64, course_id: i64) -> Result<bool, Fallback> {
+    use canvas_policy::Policy;
+    use canvas_policy::enrollment_facts::{GroupScope, load_groups};
+    use canvas_policy::ids::{CourseId, UserId};
+    let pool = call.ctx.app.db.default_pool();
+    let scope = GroupScope { users: vec![UserId(me)], courses: vec![CourseId(course_id)], ..Default::default() };
+    let facts = load_groups(pool, &scope).await?;
+    let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
+    let env = canvas_flags::Env {
+        pool,
+        registry: &call.ctx.app.flags,
+        site_admin_id: site_admin,
+        domain_root_account_id: Some(call.ctx.domain_root_account.id),
+        local: call.ctx.app.test_mode,
+    };
+    let mut flags = crate::policy_flags::PolicyFlags::new(&call.ctx.app.flags);
+    let now = call.ctx.clock.now_naive();
+    Ok(flags
+        .settle(&env, |f| {
+            let p = Policy::new(&facts, f, now);
+            facts.courses.get(&CourseId(course_id)).is_some_and(|c| {
+                ["manage_tags_add", "manage_tags_manage", "manage_tags_delete"]
+                    .iter()
+                    .any(|r| p.grants(c, Some(UserId(me)), r))
+            })
+        })
+        .await?)
 }
