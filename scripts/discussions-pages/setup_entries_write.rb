@@ -58,6 +58,13 @@ Timecop.freeze(now) do
   # differentiated: only visible to a section override the student is in
   section = course.course_sections.create!(name: "DA")
   @section_id = section.id
+  # topics in a module that unlocks later: an update clears the locked users' stream items
+  mod = course.context_modules.create!(name: "Later", unlock_at: now + 5.days)
+  @ml = %w[A B].map do |x|
+    t = course.discussion_topics.create!(title: "ML#{x}", message: "<p>ml</p>", user: teacher, workflow_state: "active")
+    mod.add_item(type: "discussion_topic", id: t.id)
+    t
+  end
   @other_section_id = course.course_sections.create!(name: "Other").id
   course.enroll_student(student, section: section, enrollment_state: "active", allow_multiple_enrollments: true)
   @da = %w[A B].map do |x|
@@ -74,6 +81,8 @@ puts JSON.generate(
   g_a: @graded[0].id,
   g_b: @graded[1].id,
   section_id: @section_id,
+  ml_a: @ml[0].id,
+  ml_b: @ml[1].id,
   other_section_id: @other_section_id,
   da_a: @da[0].id,
   da_b: @da[1].id,

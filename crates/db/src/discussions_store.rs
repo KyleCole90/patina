@@ -4853,6 +4853,35 @@ pub async fn delete_topic_stream_items(pool: &PgPool, topic_id: i64) -> Result<(
     tx.commit().await
 }
 
+/// `DiscussionTopic#locked_by_module?`: the topic has module tags and every active
+/// one's module waits on a future `unlock_at`.
+pub async fn topic_locked_by_module(pool: &PgPool, topic_id: i64, now: NaiveDateTime) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM content_tags WHERE content_type = 'DiscussionTopic' AND content_id = $1 \
+                          AND tag_type = 'context_module' AND workflow_state <> 'deleted') \
+            AND NOT EXISTS (SELECT 1 FROM content_tags ct JOIN context_modules cm ON cm.id = ct.context_module_id \
+                          WHERE ct.content_type = 'DiscussionTopic' AND ct.content_id = $1 \
+                            AND ct.tag_type = 'context_module' AND ct.workflow_state = 'active' \
+                            AND (cm.unlock_at IS NULL OR cm.unlock_at <= $2))",
+    )
+    .bind(topic_id)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
+
+/// The users holding an instance of the topic's stream item.
+pub async fn topic_stream_instance_users(pool: &PgPool, topic_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT sii.user_id FROM public.stream_item_instances sii \
+         JOIN public.stream_items si ON si.id = sii.stream_item_id \
+         WHERE si.asset_type = 'DiscussionTopic' AND si.asset_id = $1 ORDER BY sii.user_id",
+    )
+    .bind(topic_id)
+    .fetch_all(pool)
+    .await
+}
+
 /// `partially_clear_stream_items(section_specific: true)`: drop the topic's stream
 /// item instances for users outside its remaining `participants`.
 pub async fn delete_topic_stream_instances_except(pool: &PgPool, topic_id: i64, keep: &[i64]) -> Result<(), sqlx::Error> {

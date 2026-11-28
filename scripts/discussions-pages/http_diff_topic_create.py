@@ -147,5 +147,20 @@ for label, idx in (("delay_topic_keeps_stream", -1), ("delay_announcement_clears
         print("SAME" if same else "DIFF", label, sa, sb)
         if sa != sb:
             print("    rails:", json.dumps(ba)[:300], "\n    rust:", json.dumps(bb)[:300])
+# a non-content update of a module-locked topic drops its locked users' stream items
+if s.get("ml_a"):
+    ta, tb = s["ml_a"], s["ml_b"]
+    sa, ba = put(rails, f"/api/v1/courses/{c}/discussion_topics/{ta}", "teacher", {"allow_rating": True})
+    sb, bb = put(rust, f"/api/v1/courses/{c}/discussion_topics/{tb}", "teacher", {"allow_rating": True})
+    # each side's topic is its own setup row ("MLA" / "MLB")
+    retitle = lambda v: {**v, "title": "ML"} if isinstance(v, dict) else v
+    same = sa == sb and retitle(norm(ba, int(ta))) == retitle(norm(bb, int(tb)))
+    ok += same
+    total += 1
+    print("SAME" if same else "DIFF", "module_locked_clears_stream", sa, sb)
+    if not same:
+        na, nb = norm(ba, int(ta)), norm(bb, int(tb))
+        print("   ", [(k, str(na.get(k))[:200], str(nb.get(k))[:200]) for k in sorted(set(na) | set(nb)) if na.get(k) != nb.get(k)] if isinstance(na, dict) else (str(ba)[:400], str(bb)[:400]))
+    ids.append(f"{ta}:{tb}")
 print(f"{ok} of {total} identical")
 print("IDS " + " ".join(ids))

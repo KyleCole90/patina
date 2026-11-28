@@ -1739,8 +1739,32 @@ pub(crate) async fn update(
         } else {
             topic.is_section_specific
         };
-        if ddb::has_context_module_tag(pool, topic.id, topic.assignment_id).await? {
-            return Err(Fallback("discussion_topic#update module lock stream clear"));
+        // `lock = locked_by_module?`: every active module tag waits on its unlock date.
+        // Then each instance whose user `locked_by_module_item?` goes, per the modules
+        // area's lock evaluation
+        let module_locked = ddb::topic_locked_by_module(pool, topic.id, now).await?;
+        if module_locked {
+            let users = ddb::topic_stream_instance_users(pool, topic.id).await?;
+            let mut lscope = context_base_scope(&ctx, Some(me));
+            lscope.users.extend(users.iter().map(|&u| UserId(u)));
+            let lcw = CourseworkScope { discussion_topics: vec![topic.id], ..CourseworkScope::default() };
+            let mut lperm = DiscPerm::load(&call, &lscope, &lcw, &FilesScope::default()).await?;
+            let locked: Vec<bool> = lperm
+                .ask(|p| {
+                    users
+                        .iter()
+                        .map(|&u| match p.item_locked_by_module(&p.facts.wiki.module_locks, "DiscussionTopic", topic.id, Some(UserId(u)), false) {
+                            canvas_policy::module_lock::ModuleLockOutcome::Locked(_) => Ok(true),
+                            canvas_policy::module_lock::ModuleLockOutcome::Unlocked => Ok(false),
+                            canvas_policy::module_lock::ModuleLockOutcome::NeedsEvaluation => {
+                                Err(Fallback("discussion_topic#update module lock stream clear needs eval"))
+                            }
+                        })
+                        .collect::<Result<Vec<_>, Fallback>>()
+                })
+                .await??;
+            let keep: Vec<i64> = users.iter().zip(&locked).filter(|(_, l)| !**l).map(|(u, _)| *u).collect();
+            partial_clear_keep = Some(keep);
         }
         if sections_changed {
             // `participants`: course participants by date with section visibility, plus
@@ -1752,7 +1776,12 @@ pub(crate) async fn update(
             };
             let sids = new_is_section_specific.then_some(&kept[..]);
             let author = topic.user_id.ok_or(Fallback("discussion_topic#update stream clear without author"))?;
-            partial_clear_keep = Some(super::topic_stream::topic_stream_recipients(pool, &ctx, author, sids, now).await?);
+            let participants = super::topic_stream::topic_stream_recipients(pool, &ctx, author, sids, now).await?;
+            // both clears run in one pass: keep a user only if neither drops them
+            partial_clear_keep = Some(match partial_clear_keep.take() {
+                Some(k) => k.into_iter().filter(|u| participants.contains(u)).collect(),
+                None => participants,
+            });
         }
     }
     let clear_streams = has_stream_items && clear_all_streams;
