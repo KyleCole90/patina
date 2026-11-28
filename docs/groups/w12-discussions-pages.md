@@ -21,26 +21,29 @@ Area: `routes/discussions*`, `routes/pages*`, `serializers/src/discussion.rs`. P
   - `41dd330da05` graded `add_entry` with overrides (4).
   - `286ba66c7f6` horizon duration update inside the page save (1); wiki show 401 page (1).
   - `3a42765763a` partial stream clears on a section change; a saved topic's `user_count` counts enrollments, as Rails' single-topic JSON does.
+- Pass 4:
+  - `b03272bc2b4` `duplicate_assignment`, a new shared function in the assignments area porting `AbstractAssignment#duplicate`. It falls back before any write when side tables would be copied. No existing caller changes.
+  - `5089f22fa14` duplicating a wiki page that has an assignment (1).
+  - `e2f44e2937b` module-lock stream clears, using the policy crate's module lock evaluation per instance user.
 - Slot 17's resolver already served all of this area's user-content requests; pass 2 found none left.
 
 ## Gates
 Gate 1: every script identical. Pass 2 runs: graded_update 6/6, csp 5/5, tz 3/3, topic_att 11/11, entries 9/9. Pass 3 runs: topic_create 16/16 and graded_update 8/8 (versions, submissions, post policy), entries 11/11, pages_cr 50/50, horizon 10/10, groups 42/42. Gate 2, both modes: discussion_topics_api 245, discussions edit page 70, topic show 35, the wiki selenium specs and content_security_policy. graphql-writes' `gtopic.sh`/`gcreate.sh` still show 0 diffs on the changed assignments core. Gate 4 (pass 1): breaking group announcement `create` failed 6 examples.
 
 ## Allowed differences
-Stream item YAML style (equal values); `messageable_users` order (Rails' scope has no ORDER BY).
+Stream item YAML style (equal values). A new page version's YAML: Psych anchors its shared Time and zone, and the Rust page encoder writes the same values out (equal on load; seen on duplicates and likely on any new page). `messageable_users` order (Rails' scope has no ORDER BY).
 
 ## Blockers (accepted)
 LLM summary and insight; broadcasts when Notification rows exist; module actions over several modules (no ORDER BY). The CSP spec's page also hits slot 17's `youtube_overlay` guard.
 
-## Blockers (pass 3)
-- Duplicating a wiki page that has an assignment (1): needs `Assignment#duplicate`, which the assignments area hasn't ported.
-- Module-lock stream clears: need the module lock evaluation for every instance's user.
+## Not ported
+None of this area's cp11 reasons are left beyond the accepted blockers above. The narrower cases that still fall back are listed in the code by their `Fallback` reasons.
 
 ## Flakes
 - discussions_edit_page checkpoints example `:1218` failed once and passed once in Rust mode. It sends only GraphQL writes (graphql-writes' area).
 
 | Cost | |
 |---|---|
-| Wall time | pass 1 2026-11-27 15:40 to 11-28 07:45; pass 2 11-28 13:50 to 19:00; pass 3 11-28 19:30 to 11-29 ~01:30 UTC |
-| Builds | ~52 release builds, 15-25 min each |
+| Wall time | pass 1 2026-11-27 15:40 to 11-28 07:45; pass 2 11-28 13:50 to 19:00; pass 3 11-28 19:30 to 11-29 ~01:30; pass 4 11-29 ~01:45 to ~04:00 UTC |
+| Builds | ~56 release builds, 15-25 min each |
 | Model | Opus, low effort |
