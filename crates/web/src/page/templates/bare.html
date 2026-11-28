@@ -17,7 +17,7 @@
     window.CANVAS_COOKIE_CONSENT_STATE = {{ pre_cookie_consent }};
   </script>
 {%- endif %}
-  {% for c in css_bundles %}<link rel="stylesheet" href="{{ c }}" media="screen" />{% endfor %}
+  {{ head_before_css }}{% for c in css_bundles %}<link rel="stylesheet" href="{{ c }}" media="screen" />{% endfor %}
   <link rel="apple-touch-icon" href="{{ apple_touch_icon }}" />
   <link rel="icon" type="image/x-icon" href="{{ favicon }}" />
   {{ head_extra }}

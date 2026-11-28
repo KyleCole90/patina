@@ -144,6 +144,9 @@ pub struct Page {
     pub instui_topnav: bool,
     /// Extra `<head>` HTML from `content_for_head` (e.g. Atom feed link).
     pub head_extra: String,
+    /// The bare layout's `yield :head`, just before the CSS bundles
+    /// (`provide :head, include_common_stylesheets`).
+    pub head_before_css: String,
     /// `@padless`: adds `padless-content` to `<body>` after `with-right-side`.
     pub padless: bool,
     /// `INST.editorButtons`, set by [`CourseShell::page`] / [`AccountShell::page`]
