@@ -465,6 +465,11 @@ impl<'a> Policy<'a> {
     }
 
     /// `DiscussionTopic#visible_for?(user)`
+    /// `DiscussionTopic#visible_for?(user)`, for callers that check it apart from `:read`.
+    pub fn topic_visible(&self, dt: &DiscussionTopic, user: Option<UserId>) -> bool {
+        self.topic_visible_for(dt, user)
+    }
+
     pub(crate) fn topic_visible_for(&self, dt: &DiscussionTopic, user: Option<UserId>) -> bool {
         if dt.user_id.is_some() && dt.user_id == user {
             return true;

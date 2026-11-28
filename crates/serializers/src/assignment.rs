@@ -2667,6 +2667,59 @@ impl AssignmentView<'_> {
         })
     }
 
+    /// `DatesOverridable#overrides_for(user, ensure_set_not_empty: true)`, or `None` for an
+    /// observer (`observer_overrides` per observed student).
+    pub fn overrides_for_viewer(
+        &self,
+        assignment_id: i64,
+        uid: i64,
+    ) -> Option<Vec<&adb::AssignmentOverride>> {
+        let a = self.rows.assignments.get(&assignment_id)?;
+        let all = self.all_active_overrides_for(a);
+        let is_admin = (self.user_has_been_admin(a.context_id, uid) || self.user_has_no_enrollments(a.context_id, uid))
+            && self.view.course_can(a.context_id, "read_as_admin");
+        let cw = &self.view.p.facts.coursework;
+        let current = |u: &i64| {
+            cw.cw_enrollments.iter().any(|e| {
+                e.course_id == CourseId(a.context_id)
+                    && e.user_id == UserId(*u)
+                    && !matches!(e.workflow_state.as_str(), "rejected" | "completed" | "deleted" | "inactive")
+            })
+        };
+        let is_adhoc = |o: &adb::AssignmentOverride| o.set_type.as_deref() == Some("ADHOC");
+        let mut ovs: Vec<&adb::AssignmentOverride> = self
+            .overrides_for_user(a, uid, &all)
+            .into_iter()
+            .filter(|o| {
+                !is_adhoc(o)
+                    || self.rows.override_students.get(&o.id).is_some_and(|us| us.iter().any(current))
+            })
+            .collect();
+        if ovs.len() <= 1 {
+            return Some(ovs);
+        }
+        let observer = cw.cw_enrollments.iter().any(|e| {
+            e.course_id == CourseId(a.context_id)
+                && e.user_id == UserId(uid)
+                && e.kind == canvas_policy::facts::EnrollmentType::Observer
+        });
+        if observer {
+            return None;
+        }
+        // admin: one query for non-ADHOC, then ADHOC; otherwise ADHOC, Group, CourseSection,
+        // Course. Rails reads each with no ORDER BY; ids order them here.
+        let rank = |o: &adb::AssignmentOverride| match o.set_type.as_deref() {
+            Some("ADHOC") => if is_admin { 1 } else { 0 },
+            _ if is_admin => 0,
+            Some("Group") => 1,
+            Some("CourseSection") => 2,
+            Some("Course") => 3,
+            _ => 4,
+        };
+        ovs.sort_by_key(|o| (rank(o), o.id));
+        Some(ovs)
+    }
+
     fn overrides_for_user<'r>(
         &'r self,
         a: &adb::Assignment,

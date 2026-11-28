@@ -1757,6 +1757,17 @@ impl<'a> Policy<'a> {
             .collect()
     }
 
+    /// `AssignmentOverrideApplicator.overrides_for_assignment_and_user(topic, user)` ids: Rails
+    /// reads each kind with no ORDER BY, so ids order them within a kind.
+    pub fn topic_overrides_for_user(&self, topic_id: i64, course_id: CourseId, user: UserId) -> Option<Vec<i64>> {
+        let dt = self.facts.coursework.discussion_topics.get(&topic_id)?;
+        let course = self.facts.courses.get(&course_id)?;
+        let target = OverrideTarget::DiscussionTopic(topic_id);
+        let all = self.all_active_overrides_for(target);
+        let ovs = self.overrides_for_user(target, course, user, &all, dt.group_category_id);
+        Some(ovs.iter().map(|o| o.id).collect())
+    }
+
     fn overrides_for_user(
         &self,
         target: OverrideTarget,
