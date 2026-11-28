@@ -652,7 +652,6 @@ async fn quizzes_take_post_action(
     let qs_id = qdb::create_or_start_first_quiz_submission(
         pool,
         existing.as_ref().map(|s| s.id),
-        existing.as_ref().is_some_and(QuizSubmissionRow::is_completed),
         quiz.id,
         me,
         quiz.points_possible,

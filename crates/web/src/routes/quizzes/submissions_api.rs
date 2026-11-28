@@ -2094,11 +2094,9 @@ async fn submissions_create_action(
     );
     let token = random_hex_token();
 
-    let retake = existing.as_ref().is_some_and(QuizSubmissionRow::is_completed);
     let qs_id = qdb::create_or_start_first_quiz_submission(
         pool,
         settings_only_id,
-        retake,
         quiz.id,
         me,
         quiz.points_possible,

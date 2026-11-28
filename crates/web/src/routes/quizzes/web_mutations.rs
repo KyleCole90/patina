@@ -268,9 +268,9 @@ async fn backup_or_record_action(
     {
         return Err(Fallback("quiz_submissions backup preview or leaving"));
     }
-    let Some(me) = call.ctx.login.as_ref().map(|l| l.user.id) else {
-        return Err(Fallback("quiz_submissions backup anonymous"));
-    };
+    // a logged-out taker (a public course) is found by `temporary_user_code`
+    let me_opt = call.ctx.login.as_ref().map(|l| l.user.id);
+    let me = me_opt.unwrap_or(0);
 
     let course = match find_course(&call, &raw_course_id).await? {
         Ok(c) => c,
@@ -291,9 +291,9 @@ async fn backup_or_record_action(
 
 
     let mut perm = load_course_perm(&call, course.id, &[]).await?;
-    let cp = eval_course_perms(&mut perm, &course, Some(me)).await?;
+    let cp = eval_course_perms(&mut perm, &course, me_opt).await?;
     let has_gp = qdb::course_has_grading_periods(pool, course.id).await?;
-    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, Some(me), true, has_gp, call.ctx.clock.now_naive()).await?;
+    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me_opt, true, has_gp, call.ctx.clock.now_naive()).await?;
     if !rights.submit {
         return Ok(unauthorized(&call));
     }
@@ -307,7 +307,7 @@ async fn backup_or_record_action(
         );
         super::common::temporary_user_code(&sess)
     });
-    let sub = if previewing {
+    let sub = if previewing || me_opt.is_none() {
         match temp_code.as_deref() {
             Some(code) => qdb::find_preview_quiz_submission(pool, quiz.id, code).await?,
             None => None,
@@ -315,7 +315,7 @@ async fn backup_or_record_action(
     } else {
         qdb::find_quiz_submission_for_user(pool, quiz.id, me, false).await?
     };
-    if let Some(ref s) = sub.as_ref().filter(|_| !previewing) {
+    if let Some(ref s) = sub.as_ref().filter(|_| !previewing && me_opt.is_some()) {
         let provided_tok = call.params.get("validation_token");
         if s.validation_token.as_deref() != provided_tok || provided_tok.is_none() {
             if is_record_answer {
@@ -331,7 +331,10 @@ async fn backup_or_record_action(
     let ov_ids: Vec<i64> = all_ovs.iter().map(|o| o.id).collect();
     let ov_students = qdb::override_student_ids(pool, &ov_ids).await?;
     let q_ovs: Vec<&QuizOverrideRow> = all_ovs.iter().collect();
-    let student_secs = qdb::user_student_section_ids(pool, course.id, me).await?;
+    let student_secs = match me_opt {
+        Some(u) => qdb::user_student_section_ids(pool, course.id, u).await?,
+        None => Vec::new(),
+    };
     let hard_end_at = effective_lock_at_for_user(&quiz, &q_ovs, &ov_students, &student_secs, me);
 
     let Some(qs) = sub else {
@@ -352,7 +355,7 @@ async fn backup_or_record_action(
         &qs,
         &rights,
         &cp,
-        Some(me),
+        me_opt,
         now,
         timer_autosubmit_disabled,
         "update",
