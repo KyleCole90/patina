@@ -51,6 +51,7 @@
             <i class='icon-edit'></i> Edit
             {% if not can_update %}<span class="screenreader-only">You do not have permissions to edit this moderated assignment</span>{% endif %}
           </a>
+        {% endif %}{% if show_submit_button %}<button type="button" class="Button Button--primary submit_assignment_link {{ submit_late_class }}"{% if submit_disabled %} disabled="disabled"{% endif %}{% if first_annotation_submission %} style="display: none;"{% endif %}>{{ submit_button_text }}</button>
         {% endif %}{% if show_moderation_link %}<a
             href='{{ base_url }}/courses/{{ course_id }}/assignments/{{ assignment_id }}/moderate'
             id="moderated_grading_button"
@@ -174,6 +175,6 @@
     <span class="due_time_string">{{ due_time_string }}</span>
   </div>
 </div>
-<!--Show partial rubrics ERB if enhanced_rubrics_assignments is not enabled or in Student View-->
+{% include "submit_assignment.html" %}<!--Show partial rubrics ERB if enhanced_rubrics_assignments is not enabled or in Student View-->
 {% if not enhanced_rubrics %}{{ legacy_rubrics_html|safe }}{% if show_rubric_self_assessment %}<div id="enhanced-rubric-self-assessment-edit"></div>{% endif %}{% endif %}
 {% if enhanced_rubrics and has_module_tags %}<div id="sequence_footer" data-course-id="{{ course_id }}" data-asset-id="{{ assignment_id }}" data-asset-type="Assignment"></div>{% endif %}

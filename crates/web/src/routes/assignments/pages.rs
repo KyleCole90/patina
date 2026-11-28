@@ -136,6 +136,11 @@ fn templates() -> &'static Environment<'static> {
         )
         .expect("show_teacher.html template");
         e.add_template(
+            "submit_assignment.html",
+            include_str!("../../../templates/assignments/submit_assignment.html"),
+        )
+        .expect("submit_assignment.html template");
+        e.add_template(
             "show_student.html",
             include_str!("../../../templates/assignments/show_student.html"),
         )
@@ -1363,25 +1368,100 @@ fn default_grading_scheme_json() -> Value {
     )
 }
 
-fn default_grading_scheme_template_rows() -> Vec<Value> {
-    // `_grading_standard.html.erb` prints Floats (`I18n.n((x * 100).round(2))` is "94.0");
-    // only the top row's upper bound is the Integer `I18n.n(100)`
+/// `shared/_grading_standard`'s locals for the edit page's letter grade form.
+struct GradingStandardForm {
+    id: Option<i64>,
+    title: String,
+    update_url: String,
+    read_only: bool,
+    first_name: String,
+    rows: Vec<Value>,
+}
+
+impl GradingStandardForm {
+    /// `GradingStandard.default_instance` (no id, so the update URL rescues to "#").
+    fn default_instance() -> Self {
+        let data: Vec<(String, SchemeBound)> =
+            DEFAULT_GRADING_SCHEME.iter().map(|&(n, b)| (n.to_string(), SchemeBound::Float(b))).collect();
+        GradingStandardForm {
+            id: None,
+            title: "Default Grading Scheme".into(),
+            update_url: "#".into(),
+            read_only: false,
+            first_name: data[0].0.clone(),
+            rows: grading_scheme_template_rows(&data),
+        }
+    }
+
+    fn from_row(row: &store::EditGradingStandardRow, course_id: i64, assessed: bool) -> Result<Self, Fallback> {
+        if row.version.unwrap_or(1) != 2 {
+            return Err(Fallback("assignments#edit grading standard upgrade_data"));
+        }
+        let data = scheme_data(row.data.as_deref()).ok_or(Fallback("assignments#edit grading standard data"))?;
+        let first_name = data.first().map(|(n, _)| n.clone()).ok_or(Fallback("assignments#edit empty grading standard"))?;
+        // `context_url(grading_standard.context || @context, :context_grading_standard_url, id)`
+        let (kind, cid) = match (row.context_type.as_deref(), row.context_id) {
+            (Some("Course"), Some(id)) => ("courses", id),
+            (Some("Account"), Some(id)) => ("accounts", id),
+            (None, _) => ("courses", course_id),
+            _ => return Err(Fallback("assignments#edit grading standard context")),
+        };
+        Ok(GradingStandardForm {
+            id: Some(row.id),
+            title: row.title.clone().unwrap_or_default(),
+            update_url: format!("/{kind}/{cid}/grading_standards/{}", row.id),
+            read_only: assessed,
+            first_name,
+            rows: grading_scheme_template_rows(&data),
+        })
+    }
+}
+
+/// A `grading_standards.data` bound: Ruby Floats and Integers print differently
+/// through `I18n.n` ("94.0" vs "0").
+#[derive(Clone, Copy)]
+enum SchemeBound {
+    Float(f64),
+    Int(i64),
+}
+
+/// `grading_standards.data` when every bound is a YAML Float or Integer in 0..=1
+/// (a BigDecimal would print through `I18n.n` differently again).
+fn scheme_data(raw: Option<&str>) -> Option<Vec<(String, SchemeBound)>> {
+    let val = canvas_core::yaml::decode(raw?).ok()?;
+    val.as_array()?
+        .iter()
+        .map(|row| match row.as_array()? {
+            [name, canvas_core::yaml::Value::Float(f)] if f.is_finite() && (0.0..=1.0).contains(f) => {
+                Some((name.as_str()?.to_string(), SchemeBound::Float(*f)))
+            }
+            [name, canvas_core::yaml::Value::Int(n)] if (0..=1).contains(n) => {
+                Some((name.as_str()?.to_string(), SchemeBound::Int(*n)))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn grading_scheme_template_rows(data: &[(String, SchemeBound)]) -> Vec<Value> {
+    // `_grading_standard.html.erb` prints `I18n.n((x * 100).round(2))`: "94.0" for a
+    // Float, "0" for an Integer; only the top row's upper bound is the Integer `I18n.n(100)`
     let ruby_float = |v: f64| if v.fract() == 0.0 { format!("{v:.1}") } else { format!("{v}") };
-    let mut rows = Vec::with_capacity(DEFAULT_GRADING_SCHEME.len());
-    let mut prev_pct: Option<f64> = None;
-    for &(name, bound) in DEFAULT_GRADING_SCHEME {
-        let lower_pct = (bound * 100.0 * 100.0).round() / 100.0;
-        let lower_str = ruby_float(lower_pct);
-        let upper_str = prev_pct.map_or_else(|| "100".to_string(), ruby_float);
-        // the input is `I18n.n(row[1] * 100)` on the unrounded Float
-        let lower_raw = ruby_float(bound * 100.0);
+    let mut rows = Vec::with_capacity(data.len());
+    let mut prev: Option<String> = None;
+    for (name, bound) in data {
+        // the rounded bound, and the input's `I18n.n(row[1] * 100)` on the unrounded value
+        let (lower_str, lower_raw) = match *bound {
+            SchemeBound::Float(f) => (ruby_float((f * 100.0 * 100.0).round() / 100.0), ruby_float(f * 100.0)),
+            SchemeBound::Int(n) => ((n * 100).to_string(), (n * 100).to_string()),
+        };
         rows.push(json!({
             "name": name,
-            "upper": upper_str,
+            "upper": prev.clone().unwrap_or_else(|| "100".to_string()),
             "lower": lower_str,
             "lower_raw": lower_raw,
         }));
-        prev_pct = Some(lower_pct);
+        prev = Some(lower_str);
     }
     rows
 }
@@ -2079,7 +2159,7 @@ async fn show_assignment_inner(
                 ..Page::default()
             },
         );
-        return page::render(&req, &shell, page).await;
+        return page::render(&req, &shell, Page { immersive_reader_page: true, ..page }).await;
     }
 
     // --- Branch A2: Classic Student / Observer View (`!is_admin`) ---
@@ -2330,7 +2410,7 @@ async fn show_assignment_inner(
                 ..Page::default()
             },
         );
-        return page::render(&req, &shell, page).await;
+        return page::render(&req, &shell, Page { immersive_reader_page: true, ..page }).await;
     }
     if a2_enh_teacher {
         let page = ctx.page_k5_mode(
@@ -2358,7 +2438,7 @@ async fn show_assignment_inner(
                 ..Page::default()
             },
         );
-        return page::render(&req, &shell, page).await;
+        return page::render(&req, &shell, Page { immersive_reader_page: true, ..page }).await;
     }
 
     // --- Branch C: Classic Teacher View ---
@@ -2378,9 +2458,38 @@ async fn show_assignment_inner(
     {
         return Err(Fallback("assignments#show account_level_mastery_scales"));
     }
-    if can_submit {
-        return Err(Fallback("assignments#show teacher can_submit"));
-    }
+    // `_submit_assignment` renders for a teacher who can also submit
+    let submit = if can_submit {
+        Some(submit_form(&req, &fenv, &course_target, &root_target, &course_env, &account_chain, a_row, me).await?)
+    } else {
+        None
+    };
+    // `assignment_submission_button` in the teacher header, from `@current_user_submission`
+    let st_raw = a_row.submission_types.as_deref().unwrap_or("");
+    let expects_submission = !st_raw.is_empty()
+        && !matches!(st_raw, "on_paper" | "external_tool" | "none" | "not_graded" | "wiki_page");
+    let (show_submit_button, submit_button_text, submit_late_class, submit_disabled) = if can_submit && expects_submission {
+        let raw_sub = store::find_student_submission_for_page(pool, asg_id, me).await?;
+        let cur = if can_read_own_sub && ctx.can("read_grades") {
+            raw_sub.as_ref().filter(|s| submission_is_graded(s) || s.submission_type.is_some())
+        } else {
+            None
+        };
+        let attempts_left = cur.and_then(|s| {
+            a_row
+                .allowed_attempts
+                .filter(|&n| n > 0)
+                .map(|n| (n + s.extra_attempts.unwrap_or(0) - s.attempt.unwrap_or(0)).max(0))
+        });
+        (
+            true,
+            if cur.is_some_and(|s| s.submission_type.is_some()) { "New Attempt" } else { "Start Assignment" },
+            if cur.is_some_and(|s| submission_is_late(s, now)) { "late" } else { "" },
+            attempts_left == Some(0),
+        )
+    } else {
+        (false, "", "", false)
+    };
     if store::assignment_has_reupload_progress(pool, asg_id).await? {
         return Err(Fallback("assignments#show reupload progress"));
     }
@@ -2744,19 +2853,10 @@ async fn show_assignment_inner(
     } else {
         desc_raw.to_string()
     };
-    let file_types_display = if a_row
-        .submission_types
-        .as_deref()
-        .is_some_and(|st| st.contains("online_upload"))
-    {
-        a_row.allowed_extensions.as_deref().and_then(|ext| {
-            let parts: Vec<&str> = ext
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .collect();
-            to_sentence(&parts, " and ")
-        })
+    // `allowed_extensions.to_sentence` when the assignment takes uploads
+    let file_types_display = if a_row.submission_types.as_deref().is_some_and(|st| st.contains("online_upload")) {
+        let exts = allowed_extensions(a_row)?;
+        to_sentence(&exts.iter().map(String::as_str).collect::<Vec<_>>(), " and ")
     } else {
         None
     };
@@ -2874,6 +2974,11 @@ async fn show_assignment_inner(
             legacy_rubrics_html => &legacy_rubrics_html,
             show_rubric_self_assessment => false,
             has_module_tags => in_module,
+            show_submit_button => show_submit_button,
+            submit_button_text => submit_button_text,
+            submit_late_class => submit_late_class,
+            submit_disabled => submit_disabled,
+            ..submit.as_ref().map(|f| f.ctx.clone()).unwrap_or_default()
         })
         .map_err(|_| Fallback("show_teacher render"))?;
 
@@ -2906,7 +3011,7 @@ async fn show_assignment_inner(
         })
         .map_err(|_| Fallback("show_sidebar render"))?;
 
-    let (mut js_bundles, css_bundles) = if enhanced_rubrics {
+    let (mut js_bundles, mut css_bundles) = if enhanced_rubrics {
         (vec!["assignment_show"], vec!["assignments"])
     } else if can_update {
         (
@@ -2922,6 +3027,24 @@ async fn show_assignment_inner(
     // `submissions/_submission_download` (in the sidebar) calls `js_bundle :submission_download`
     if show_download_submissions {
         js_bundles.insert(1, "submission_download");
+    }
+    if let Some(f) = &submit {
+        // `_submit_assignment` renders after the details, before the rubrics component
+        let mut at = 1 + usize::from(show_download_submissions);
+        js_bundles.insert(at, "submit_assignment");
+        if f.reminder_bundle {
+            at += 1;
+            js_bundles.insert(at, "group_submission_reminder");
+        }
+        css_bundles.insert(1, "tinymce");
+        env.insert("SUBMIT_ASSIGNMENT".into(), f.env.clone());
+    }
+    // `asset_processor_eula_js_env`: only when `@context_enrollment` is a student's
+    if store::context_enrollment_type(pool, course_id, me)
+        .await?
+        .is_some_and(|t| matches!(t.as_str(), "StudentEnrollment" | "StudentViewEnrollment"))
+    {
+        env.insert("ASSET_PROCESSOR_EULA_LAUNCH_URLS".into(), json!([]));
     }
 
     let page = ctx.page_k5_mode(
@@ -2950,7 +3073,7 @@ async fn show_assignment_inner(
             ..Page::default()
         },
     );
-    page::render(&req, &shell, page).await
+    page::render(&req, &shell, Page { immersive_reader_page: true, ..page }).await
 }
 
 struct ClassicLockInfo {
@@ -3104,6 +3227,109 @@ fn submission_is_late(sub: &store::StudentSubmissionPageRow, now: NaiveDateTime)
     let time_of_sub = submitted_at;
     let _ = now;
     time_of_sub > due
+}
+
+/// `AbstractAssignment#score_to_grade(score, grade, force_letter_grade: true)`.
+fn forced_letter_grade(
+    score: Option<f64>,
+    given_grade: Option<&str>,
+    points_possible: Option<f64>,
+    gs: &canvas_db::submissions_grading::GradingStandardData,
+) -> Result<String, Fallback> {
+    let result = match (points_possible.filter(|&p| p > 0.0), given_grade, score) {
+        // `BigDecimal(score) / BigDecimal(points_possible) * 100`, then `.to_f`
+        (Some(pp), _, _) => gs.score_to_grade((score.unwrap_or(0.0) / pp * 100.0 * 1e9).round() / 1e9),
+        (None, Some(_), Some(s)) if s == 0.0 => "complete".to_string(),
+        (None, Some(g), Some(s)) if s < 0.0 => gs.matching_scheme_key(g).unwrap_or_else(|| g.to_string()),
+        (None, Some(_), Some(_)) => gs.score_to_grade(100.0),
+        (None, Some(_), None) => return Err(Fallback("assignments#show rqd grade without score")),
+        (None, None, s) => gs.score_to_grade(s.unwrap_or(0.0)),
+    };
+    // `round_if_whole(result).to_s`: a String stays as is
+    Ok(result)
+}
+
+/// `assignments/_submit_assignment`: the form's template locals, its `SUBMIT_ASSIGNMENT`
+/// env, and whether `group_submission_reminder` adds its bundle.
+struct SubmitForm {
+    ctx: minijinja::Value,
+    env: Value,
+    reminder_bundle: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn submit_form(
+    req: &Req,
+    fenv: &FlagEnv<'_>,
+    course_target: &Target,
+    root_target: &Target,
+    course_env: &penv::CourseEnvRow,
+    account_chain: &[penv::AccountSettingRow],
+    a_row: &adb::Assignment,
+    me: i64,
+) -> Result<SubmitForm, Fallback> {
+    let pool = req.ctx.app.db.default_pool();
+    let st_raw = a_row.submission_types.as_deref().unwrap_or("");
+    let has_media_recording = st_raw.contains("media_recording");
+    if has_media_recording && fenv.feature_enabled(course_target, "kaltura").await? {
+        return Err(Fallback("assignments#show kaltura media recording"));
+    }
+    let has_online_upload = st_raw.contains("online_upload");
+    let has_online_text_entry = st_raw.contains("online_text_entry");
+    let has_online_url = st_raw.contains("online_url");
+    let allowed_ext_vec = allowed_extensions(a_row)?;
+    let group_category_name = match a_row.group_category_id {
+        Some(gcid) => store::active_group_category_name(pool, gcid).await?,
+        None => None,
+    };
+    let has_group_category = group_category_name.is_some();
+    let group_id_for_user = match a_row.group_category_id {
+        Some(gcid) if has_group_category => store::user_group_id_for_category(pool, gcid, me).await?,
+        _ => None,
+    };
+    let env = json!({
+        "ALLOWED_EXTENSIONS": if has_online_upload { allowed_ext_vec.clone() } else { vec![] },
+        "ID": a_row.id,
+        "GROUP_ID_FOR_USER": group_id_for_user,
+    });
+    let user_has_attachments = has_online_upload && store::user_has_active_attachments(pool, me).await?;
+    let limited_access_ff = fenv
+        .feature_enabled(root_target, "allow_limited_access_for_students")
+        .await?;
+    let limited_access_setting = account_chain
+        .last()
+        .is_some_and(|a| Settings::parse(a.settings.as_deref()).truthy("enable_limited_access_for_students"));
+    let limited_for_user = limited_access_ff
+        && limited_access_setting
+        && store::user_has_active_student_enrollment_in_account(pool, course_env.account_id, me).await?;
+    let can_make_group_comment = has_group_category && a_row.workflow_state == "published";
+    let ctx = context! {
+        show_submit_form => true,
+        csrf_input => syllabus_csrf_input(req),
+        has_online_upload => has_online_upload,
+        has_online_text_entry => has_online_text_entry,
+        has_online_url => has_online_url,
+        has_media_recording => has_media_recording,
+        has_group_category => has_group_category,
+        show_group_submission_alert => has_group_category && !a_row.grade_group_students_individually,
+        group_category_name => group_category_name.as_deref().unwrap_or(""),
+        user_has_attachments => user_has_attachments,
+        show_comment_box => !limited_for_user,
+        show_group_comment_hidden => can_make_group_comment && !a_row.grade_group_students_individually,
+        show_group_comment_radios => can_make_group_comment && a_row.grade_group_students_individually,
+    };
+    Ok(SubmitForm {
+        ctx,
+        env,
+        reminder_bundle: has_group_category && (has_online_upload || has_online_text_entry || has_online_url),
+    })
+}
+
+/// `Assignment#allowed_extensions`, a YAML-serialized array.
+fn allowed_extensions(a_row: &adb::Assignment) -> Result<Vec<String>, Fallback> {
+    Ok(adb::yaml_string_array(a_row.allowed_extensions.as_deref())
+        .map_err(|_| Fallback("assignments#show allowed_extensions yaml"))?
+        .unwrap_or_default())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3284,9 +3510,21 @@ async fn show_classic_student_view(
             (submission_is_graded(sub) || resubmitted) && sub.posted_at.is_none()
         }
     });
-    if rqd && current_user_sub.is_some_and(|s| s.grade.is_some() && !hide_grade && s.excused != Some(true)) {
-        return Err(Fallback("assignments#show classic student rqd grade"));
-    }
+    // `_submission_sidebar` under restrict_quantitative_data: "Grade: %{grade}" from
+    // `score_to_grade(score, grade, force_letter_grade: true)`
+    let rqd_grade = match current_user_sub {
+        Some(sub) if rqd && sub.grade.is_some() && !hide_grade && sub.excused != Some(true) => {
+            let (Some(g_asg), Some(g_course)) = (
+                canvas_db::submissions_grading::load_grading_assignment(pool, asg_id).await?,
+                canvas_db::submissions_grading::load_grading_course(pool, course_id).await?,
+            ) else {
+                return Err(Fallback("assignments#show classic student rqd grade rows"));
+            };
+            let gs = canvas_db::submissions_grading::resolve_grading_standard_or_default(pool, &g_asg, &g_course, now).await?;
+            Some(forced_letter_grade(sub.score, sub.grade.as_deref(), a_row.points_possible, &gs)?.replace('-', "\u{2212}"))
+        }
+        _ => None,
+    };
 
     // Build ENV (matching AssignmentsController#show lines 318-577)
     let assign_to_tags =
@@ -3573,11 +3811,7 @@ async fn show_classic_student_view(
     let expects_submission_or_external = expects_submission || expects_external;
 
     let has_online_upload = st_raw.contains("online_upload");
-    let has_online_text_entry = st_raw.contains("online_text_entry");
-    let has_online_url = st_raw.contains("online_url");
-    let allowed_ext_vec: Vec<String> = adb::yaml_string_array(a_row.allowed_extensions.as_deref())
-        .map_err(|_| Fallback("assignments#show allowed_extensions yaml"))?
-        .unwrap_or_default();
+    let allowed_ext_vec = allowed_extensions(a_row)?;
     let file_types_display = if has_online_upload && !allowed_ext_vec.is_empty() {
         let refs: Vec<&str> = allowed_ext_vec.iter().map(String::as_str).collect();
         to_sentence(&refs, " and ")
@@ -3604,71 +3838,14 @@ async fn show_classic_student_view(
 
     // Submit assignment form (`!@locked && can_do(@assignment, @current_user, :submit)`)
     let show_submit_form = lock.is_none() && can_submit;
-    let group_category_name = if let Some(gcid) = a_row.group_category_id {
-        store::active_group_category_name(pool, gcid).await?
+    let submit = if show_submit_form {
+        Some(submit_form(req, fenv, course_target, root_target, course_env, account_chain, a_row, me).await?)
     } else {
         None
     };
-    let has_group_category = group_category_name.is_some();
-    let show_group_submission_alert = has_group_category && !a_row.grade_group_students_individually;
-    let group_id_for_user = if show_submit_form && has_group_category {
-        if let Some(gcid) = a_row.group_category_id {
-            store::user_group_id_for_category(pool, gcid, me).await?
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    let mut emit_group_reminder_bundle = false;
-    let mut user_has_attachments = false;
-    let mut show_comment_box = true;
-    let mut show_group_comment_hidden = false;
-    let mut show_group_comment_radios = false;
-    if show_submit_form {
-        let submit_allowed_exts: Vec<String> = if has_online_upload {
-            allowed_ext_vec.clone()
-        } else {
-            vec![]
-        };
-        env.insert(
-            "SUBMIT_ASSIGNMENT".into(),
-            json!({
-                "ALLOWED_EXTENSIONS": submit_allowed_exts,
-                "ID": asg_id,
-                "GROUP_ID_FOR_USER": group_id_for_user,
-            }),
-        );
-        if has_online_upload {
-            user_has_attachments = store::user_has_active_attachments(pool, me).await?;
-        }
-        let limited_access_ff = fenv
-            .feature_enabled(root_target, "allow_limited_access_for_students")
-            .await?;
-        let limited_access_setting = account_chain
-            .last()
-            .is_some_and(|a| Settings::parse(a.settings.as_deref()).truthy("enable_limited_access_for_students"));
-        let limited_for_user = if limited_access_ff && limited_access_setting {
-            store::user_has_active_student_enrollment_in_account(pool, course_env.account_id, me).await?
-        } else {
-            false
-        };
-        show_comment_box = !limited_for_user;
-        if has_group_category
-            && (has_online_upload || has_online_text_entry || has_online_url)
-        {
-            emit_group_reminder_bundle = true;
-        }
-        let can_make_group_comment = a_row.workflow_state == "published";
-        if has_group_category && can_make_group_comment {
-            if !a_row.grade_group_students_individually {
-                show_group_comment_hidden = true;
-            } else {
-                show_group_comment_radios = true;
-            }
-        }
+    if let Some(f) = &submit {
+        env.insert("SUBMIT_ASSIGNMENT".into(), f.env.clone());
     }
-
     // Overview dates
     let due_date_display = eff_due_at.map(|d| present_date_utc(d, now, false));
     let due_time_display = eff_due_at.map(present_time_utc);
@@ -3792,20 +3969,8 @@ async fn show_classic_student_view(
             due_timestamp => due_timestamp,
             due_date_string => &due_date_string,
             due_time_string => &due_time_string,
-            show_submit_form => show_submit_form,
-            csrf_input => syllabus_csrf_input(req),
-            has_online_upload => has_online_upload,
-            has_online_text_entry => has_online_text_entry,
-            has_online_url => has_online_url,
-            has_media_recording => has_media_recording,
-            has_group_category => has_group_category,
-            show_group_submission_alert => show_group_submission_alert,
-            group_category_name => group_category_name.as_deref().unwrap_or(""),
-            user_has_attachments => user_has_attachments,
-            show_comment_box => show_comment_box,
-            show_group_comment_hidden => show_group_comment_hidden,
-            show_group_comment_radios => show_group_comment_radios,
             legacy_rubrics_html => &legacy_rubrics_html,
+            ..submit.as_ref().map(|f| f.ctx.clone()).unwrap_or_default()
         })
         .map_err(|_| Fallback("show_student render"))?;
 
@@ -3851,11 +4016,14 @@ async fn show_classic_student_view(
             }
         }
         let show_grade = sub.grade.is_some() && !hide_grade;
-        let grade_display = sub
-            .grade
-            .as_deref()
-            .map(|g| format_i18n_grade(g, a_row.grading_type.as_deref()))
-            .unwrap_or_default();
+        let grade_display = match &rqd_grade {
+            Some(g) => g.clone(),
+            None => sub
+                .grade
+                .as_deref()
+                .map(|g| format_i18n_grade(g, a_row.grading_type.as_deref()))
+                .unwrap_or_default(),
+        };
         let has_rubric_assessment =
             store::submission_has_active_rubric_assessment(pool, sub.id).await?;
 
@@ -3921,6 +4089,7 @@ async fn show_classic_student_view(
                 sub_attachments => sub_attachments_json,
                 show_grade => show_grade,
                 grade_display => grade_display,
+                rqd_grade => rqd_grade.is_some(),
                 points_possible_display => format_points_display(a_row.points_possible),
                 graded_anonymously => sub.graded_anonymously == Some(true),
                 has_rubric_assessment => has_rubric_assessment,
@@ -3955,10 +4124,10 @@ async fn show_classic_student_view(
     {
         js_bundles.push("prerequisites_lookup");
     }
-    if show_submit_form {
+    if let Some(f) = &submit {
         js_bundles.push("submit_assignment");
         css_bundles.push("tinymce");
-        if emit_group_reminder_bundle {
+        if f.reminder_bundle {
             js_bundles.push("group_submission_reminder");
         }
     }
@@ -3996,7 +4165,7 @@ async fn show_classic_student_view(
             ..Page::default()
         },
     );
-    page::render(req, shell, page).await
+    page::render(req, shell, Page { immersive_reader_page: true, ..page }).await
 }
 
 // ---------------------------------------------------------------------------
@@ -4276,11 +4445,18 @@ async fn render_classic_edit_or_new(
     if store::course_has_grading_periods(pool, course_id, index_meta.enrollment_term_id).await? {
         return Err(Fallback("assignments#edit grading periods"));
     }
-    if index_meta.grading_standard_id.is_some()
-        || store::account_chain_has_default_grading_standard(pool, &account_ids).await?
-    {
-        return Err(Fallback("assignments#edit custom grading standard"));
-    }
+    // `Course#default_grading_standard`: its own standard, else the nearest account's
+    // unless the course is concluded
+    let nearest_first: Vec<i64> = account_ids.iter().rev().copied().collect();
+    let course_default_gs = match index_meta.grading_standard_id {
+        Some(id) => Some(id),
+        None => match store::account_chain_default_grading_standard_id(pool, &nearest_first).await? {
+            Some(_) if store::course_may_be_concluded(pool, course_id).await? => {
+                return Err(Fallback("assignments#edit account grading standard concluded course"));
+            }
+            other => other,
+        },
+    };
     let default_tool = default_tool_env(&root_settings);
     if store::course_has_active_lti2_tool_proxy(pool, course_id, &account_ids).await? {
         return Err(Fallback("assignments#edit similarity lti2 proxy"));
@@ -4349,8 +4525,7 @@ async fn render_classic_edit_or_new(
             .assignments
             .get(&aid)
             .ok_or(Fallback("assignments#edit row missing"))?;
-        if a_row.grading_standard_id.is_some()
-            || a_row.turnitin_enabled
+        if a_row.turnitin_enabled
             || a_row.vericite_enabled
             || store::assignment_has_config_tool_lookup(pool, aid).await?
             || store::assignment_has_active_asset_processors(pool, aid).await?
@@ -4632,6 +4807,18 @@ async fn render_classic_edit_or_new(
     let archived_gs = fenv
         .feature_enabled(&site_admin_target, "archived_grading_schemes")
         .await?;
+    // `shared/_grading_standard` for `@assignment.grading_standard_or_default`
+    let asg_gs = asg_id.and_then(|aid| rows.assignments.get(&aid)).and_then(|a| a.grading_standard_id);
+    let gs_form = match asg_gs.or(course_default_gs) {
+        None => GradingStandardForm::default_instance(),
+        Some(id) => {
+            let row = store::edit_grading_standard(pool, id)
+                .await?
+                .ok_or(Fallback("assignments#edit missing grading standard row"))?;
+            let assessed = store::grading_standard_assessed(pool, id, archived_gs).await?;
+            GradingStandardForm::from_row(&row, course_id, assessed)?
+        }
+    };
     let outcomes_decay = fenv
         .feature_enabled(&root_target, "outcomes_new_decaying_average_calculation")
         .await?;
@@ -5009,7 +5196,7 @@ async fn render_classic_edit_or_new(
     env.insert("allow_self_signup".into(), json!(true));
     env.insert("group_user_type".into(), json!("student"));
     if gs_updates {
-        env.insert("COURSE_DEFAULT_GRADING_SCHEME_ID".into(), Value::Null);
+        env.insert("COURSE_DEFAULT_GRADING_SCHEME_ID".into(), json!(course_default_gs));
     }
     // `hash[:ANNOTATED_DOCUMENT]` for an assignment with an annotatable attachment
     if let Some(att_id) = asg_id.and_then(|aid| rows.assignments.get(&aid)).and_then(|a| a.annotatable_attachment_id) {
@@ -5076,12 +5263,12 @@ async fn render_classic_edit_or_new(
             is_quiz_lti => quiz_tool.is_some(),
             course_id => course_id,
             module_links_default_new_tab => module_links_new_tab,
-            gs_id => "blank",
-            gs_update_url => "#",
-            gs_title => "Default Grading Scheme",
-            gs_read_only => false,
-            gs_first_name => "A",
-            gs_rows => default_grading_scheme_template_rows(),
+            gs_id => gs_form.id.map_or_else(|| "blank".to_string(), |id| id.to_string()),
+            gs_update_url => &gs_form.update_url,
+            gs_title => &gs_form.title,
+            gs_read_only => gs_form.read_only,
+            gs_first_name => &gs_form.first_name,
+            gs_rows => &gs_form.rows,
             find_png => &find_png,
         })
         .map_err(|_| Fallback("edit.html render"))?;
@@ -5356,18 +5543,6 @@ async fn syllabus_inner(req: Req, raw_course: String, headers: axum::http::Heade
         .await?
         .ok_or(Fallback("syllabus account flag target"))?;
     let versioning = fenv.feature_enabled(&acct_target, "syllabus_versioning").await?;
-    // `show_immersive_reader?` adds a layout mount point the port doesn't render.
-    let root_target = Target::load(&fenv, ContextRef::Account(course.root_account_id))
-        .await?
-        .ok_or(Fallback("syllabus root flag target"))?;
-    let user_target = Target::load(&fenv, ContextRef::User(shell.user.id))
-        .await?
-        .ok_or(Fallback("syllabus user flag target"))?;
-    if fenv.feature_enabled(&root_target, "immersive_reader_wiki_pages").await?
-        || fenv.feature_enabled(&user_target, "user_immersive_reader_wiki_pages").await?
-    {
-        return Err(Fallback("assignments#syllabus immersive reader"));
-    }
     let can_edit = ctx.can("manage_course_content_edit");
     let can_manage_content = ctx.can("manage_course_content_add")
         || ctx.can("manage_course_content_edit")
@@ -5540,7 +5715,7 @@ async fn syllabus_inner(req: Req, raw_course: String, headers: axum::http::Heade
             ..Page::default()
         },
     );
-    page::render(&req, &shell, page).await
+    page::render(&req, &shell, Page { immersive_reader_page: true, ..page }).await
 }
 
 const MONTH_NAMES: [&str; 12] = [

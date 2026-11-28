@@ -133,8 +133,10 @@ pub async fn web_create_assignment_group(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
+    let headers = req.headers().clone();
+    let wants_json = respond_to_picks_json(&req);
     api::serve_json(app, req, move |call| {
-        web_create_assignment_group_action(call, course, lang)
+        web_create_assignment_group_action(call, course, lang, headers, wants_json)
     })
     .await
 }
@@ -153,6 +155,32 @@ pub async fn external_content_success(
         Err::<Response, Fallback>(Fallback("external_content#success html view"))
     })
     .await
+}
+
+/// `respond_to { format.html; format.json }`: Rails ignores a browser-like Accept
+/// (one listing `*/*` with other types) unless the request is XHR, and otherwise
+/// takes the first of html and json the Accept header lists.
+fn respond_to_picks_json(req: &Request) -> bool {
+    if req.uri().path().ends_with(".json") {
+        return true;
+    }
+    let accept = req.headers().get(header::ACCEPT).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let xhr = req
+        .headers()
+        .get("x-requested-with")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
+    let types: Vec<&str> = accept.split(',').map(|t| t.split(';').next().unwrap_or("").trim()).collect();
+    let browser_like = types.len() > 1 && types.contains(&"*/*");
+    if browser_like && !xhr {
+        return false;
+    }
+    let pos = |t: &str| types.iter().position(|x| *x == t);
+    match (pos("application/json"), pos("text/html")) {
+        (Some(j), Some(h)) => j < h,
+        (Some(_), None) => true,
+        _ => false,
+    }
 }
 
 fn wants_json_request(req: &Request) -> bool {
@@ -274,7 +302,13 @@ async fn delete_peer_review_action(
     }
 
     let req_id = parse_id(strip_json(&raw_id), "assessment_request_id")?;
+    // an unknown id: `@request.asset` raises on nil before `respond_to`, a 500 whose
+    // body carries the error report's id
     let Some(ar) = store::find_assessment_request_for_assignment(pool, asg_id, req_id).await? else {
+        if !store::assessment_request_exists(pool, req_id).await? {
+            return Err(Fallback("delete_peer_review unknown request raises"));
+        }
+        // another assignment's request
         if wants_json {
             return Ok(call.error(ApiError::Json(
                 StatusCode::BAD_REQUEST,
@@ -301,8 +335,15 @@ async fn delete_peer_review_action(
         return Ok(crate::redirect::found(&loc));
     }
 
-    // ActiveModel `AssessmentRequest#as_json` returns root-wrapped `{"assessment_request": {...}}`.
-    Err(Fallback("delete_peer_review json active_model serialization"))
+    // `render json: @request`: the destroyed record's `as_json`, root-wrapped, without
+    // `serialization_excludes` (`uuid`)
+    let raw = store::assessment_request_row_json(pool, ar.id)
+        .await?
+        .ok_or(Fallback("delete_peer_review row"))?;
+    store::delete_assessment_request_by_id(pool, ar.id).await?;
+    let mut row = ar_row_as_json(&raw)?;
+    row.remove("uuid");
+    Ok(call.enc.render(StatusCode::OK, json!({ "assessment_request": row })))
 }
 
 async fn assign_peer_reviews_action(
@@ -457,22 +498,24 @@ async fn web_create_assignment_action(
 
     let pool = call.ctx.app.db.default_pool();
     let cmeta = store::course_write_meta(pool, course.id).await?;
-    if cmeta.time_zone.as_deref().is_some_and(|tz| tz != "UTC") {
-        return Err(Fallback("assignments#create web non-UTC course time zone"));
-    }
-    if let Some(uid) = me {
-        if let Some(u) = canvas_db::users::profile(pool, uid).await? {
-            if u.time_zone.as_deref().is_some_and(|tz| tz != "UTC") {
-                return Err(Fallback("assignments#create web non-UTC user time zone"));
-            }
-        }
+    // `set_time_zone`: Time.zone is the user's zone, else the root account's default
+    // (the course's own time zone does not enter a create)
+    let user_tz = match me {
+        Some(uid) => canvas_db::users::profile(pool, uid).await?.and_then(|u| u.time_zone),
+        None => None,
+    };
+    let request_tz = match user_tz {
+        Some(tz) => Some(tz),
+        None => canvas_db::accounts::layout(pool, call.ctx.domain_root_account.id).await?.and_then(|a| a.default_time_zone),
+    };
+    if request_tz.as_deref().is_some_and(|tz| !matches!(tz, "UTC" | "Etc/UTC")) {
+        return Err(Fallback("assignments#create web non-UTC user time zone"));
     }
     if store::course_has_grading_periods(pool, course.id, cmeta.enrollment_term_id).await? {
         return Err(Fallback("assignments#create web grading periods"));
     }
-    if store::any_notifications_exist(pool).await? {
-        return Err(Fallback("assignments#create web broadcast notifications"));
-    }
+    // no broadcast: the web create saves unpublished, so `should_dispatch_assignment_created?`
+    // is false, and new overrides notify only 3 hours after the assignment's creation
     let acct_chain = canvas_db::serializer_rows::accounts_with_chain(pool, &[course.account_id]).await?;
     for a in &acct_chain {
         if let Some(s) = a.settings.as_deref() {
@@ -930,6 +973,8 @@ async fn web_create_assignment_group_action(
     call: Call,
     raw_course: String,
     lang: Option<String>,
+    headers: axum::http::HeaderMap,
+    wants_json: bool,
 ) -> Outcome {
     english(&call, lang.as_deref()).await?;
     if call.ctx.login.is_none() {
@@ -948,12 +993,15 @@ async fn web_create_assignment_group_action(
         ..Default::default()
     };
     let mut perm = CwPerm::load(&call, &scope, &CourseworkScope::default()).await?;
-    let allowed = perm
+    let (allowed, can_read, can_update, can_delete) = perm
         .ask(|p| {
-            p.grants(
-                &p.facts.courses[&CourseId(course.id)],
-                me.map(UserId),
-                "manage_assignments_add",
+            let c = &p.facts.courses[&CourseId(course.id)];
+            let u = me.map(UserId);
+            (
+                p.grants(c, u, "manage_assignments_add"),
+                ["read", "view_all_grades", "manage_grades"].iter().any(|r| p.grants(c, u, r)),
+                p.grants(c, u, "manage_assignments_edit"),
+                p.grants(c, u, "manage_assignments_delete"),
             )
         })
         .await?;
@@ -961,8 +1009,114 @@ async fn web_create_assignment_group_action(
         return Ok(unauthorized(&call));
     }
 
-    Err(Fallback("assignment_groups#create web active_model as_json"))
+    let Some(crate::api::Param::Hash(gp)) = call.params.value("assignment_group") else {
+        return Err(Fallback("assignment_groups#create web missing assignment_group"));
+    };
+    if ["rules", "sis_source_id", "integration_data", "assignment_weighting_scheme", "position"]
+        .iter()
+        .any(|k| gp.contains_key(*k))
+    {
+        return Err(Fallback("assignment_groups#create web complex params"));
+    }
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+    // `course_grading_change`: the new group_weight (nil -> 0) recomputes percent weights
+    if store::course_group_weighting_scheme(pool, course.id).await?.as_deref() == Some("percent") {
+        return Err(Fallback("assignment_groups#create web percent weighting"));
+    }
+    // `generate_default_values`
+    let raw_name = gp.get("name").and_then(crate::api::Param::text).unwrap_or("").trim().to_string();
+    if raw_name.chars().count() > 255 {
+        return Err(Fallback("assignment_group name length validation"));
+    }
+    let name = if raw_name.is_empty() { "Assignments".to_string() } else { raw_name };
+    let group_weight = gp
+        .get("group_weight")
+        .and_then(super::param_to_f64)
+        .filter(|w| !w.is_nan())
+        .unwrap_or(0.0);
+    let position = store::next_assignment_group_position(pool, course.id).await?;
+    let created = store::create_assignment_group(
+        pool,
+        &store::NewAssignmentGroup {
+            course_id: course.id,
+            root_account_id: Some(course.root_account_id),
+            name: &name,
+            default_assignment_name: &super::singularize_en(&name),
+            position,
+            group_weight,
+            rules: None,
+            sis_source_id: None,
+            integration_data: None,
+            now,
+        },
+    )
+    .await?;
+    store::move_new_assignment_group_to_top(pool, course.id, created.id, position, now).await?;
+    // `update_student_grades`: group_weight changed from nil
+    if store::course_has_student_enrollments(pool, course.id).await? {
+        super::enqueue_course_score_recompute(pool, course.id, now).await?;
+    }
+
+    let flash = "Assignment Group was successfully created.";
+    if !wants_json {
+        let loc = format!("{}/courses/{}/assignments", call.origin, course.id);
+        return Ok(with_flash_notice(&call, &headers, crate::redirect::found(&loc), flash));
+    }
+    let raw = store::assignment_group_row_json(pool, created.id)
+        .await?
+        .ok_or(Fallback("assignment_groups#create web row"))?;
+    let mut row = ar_row_as_json(&raw)?;
+    // `serialize :integration_data, type: Hash` reads nil as {}
+    row.insert("integration_data".into(), json!({}));
+    if let Some(Value::Number(w)) = row.get("group_weight") {
+        row.insert("group_weight".into(), json!(w.as_f64().unwrap_or(0.0)));
+    }
+    row.insert(
+        "permissions".into(),
+        json!({ "read": can_read || allowed || can_update, "create": allowed, "update": can_update, "delete": can_delete }),
+    );
+    let res = call.enc.render(StatusCode::CREATED, json!({ "assignment_group": row }));
+    Ok(with_flash_notice(&call, &headers, res, flash))
 }
+
+/// A `row_to_json` row as `ActiveRecord#as_json` writes its plain columns: timestamps
+/// in API time format.
+fn ar_row_as_json(raw: &str) -> Result<serde_json::Map<String, Value>, Fallback> {
+    let Ok(Value::Object(mut row)) = serde_json::from_str::<Value>(raw) else {
+        return Err(Fallback("row_to_json not an object"));
+    };
+    for (k, v) in row.iter_mut() {
+        if let (true, Value::String(t)) = (k.ends_with("_at"), &*v) {
+            let t = chrono::NaiveDateTime::parse_from_str(t, "%Y-%m-%dT%H:%M:%S%.f")
+                .map_err(|_| Fallback("row_to_json timestamp"))?;
+            *v = json!(api::json::time(t.and_utc()));
+        }
+    }
+    Ok(row)
+}
+
+/// `flash[:notice] = msg`: the session cookie carries it to the next page.
+fn with_flash_notice(call: &Call, headers: &axum::http::HeaderMap, mut res: Response, msg: &str) -> Response {
+    use crate::routes::auth::session_cookie::{SessionHash, SessionVal, marshal_hash};
+    if let Some(key) = call.ctx.app.cookie_key.as_ref() {
+        let now = call.ctx.clock.now().timestamp();
+        let mut sess = SessionHash::from_headers(key, headers, now);
+        sess.set(
+            "flash",
+            marshal_hash(vec![
+                ("discard", SessionVal::Array(Vec::new())),
+                (
+                    "flashes",
+                    marshal_hash(vec![("notice", SessionVal::Str(msg.as_bytes().to_vec(), canvas_core::marshal::Encoding::Utf8))]),
+                ),
+            ]),
+        );
+        res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, now));
+    }
+    res
+}
+
 
 // ---------------------------------------------------------------------------
 // 4. `external_content#selection_test` (`POST /selection_test`)

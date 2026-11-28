@@ -12,13 +12,28 @@ use crate::serializer_assignment_rows::{AssignmentGroup, AssignmentOverride};
 pub struct CourseWriteMeta {
     pub time_zone: Option<String>,
     pub enrollment_term_id: Option<i64>,
+    pub workflow_state: String,
+}
+
+/// `BroadcastPolicies::AssignmentPolicy#should_dispatch_assignment_created?` on a create:
+/// a published assignment in an available course, when the notification exists (a
+/// concluded course sends nothing either; callers treat that as possible).
+pub async fn assignment_created_may_dispatch(
+    pool: &PgPool,
+    course: &CourseWriteMeta,
+    published: bool,
+) -> Result<bool, sqlx::Error> {
+    if !published || course.workflow_state != "available" {
+        return Ok(false);
+    }
+    crate::groups_collab_store::notification_exists(pool, "Assignment Created").await
 }
 
 pub async fn course_write_meta(
     pool: &PgPool,
     course_id: i64,
 ) -> Result<CourseWriteMeta, sqlx::Error> {
-    sqlx::query_as("SELECT time_zone, enrollment_term_id FROM courses WHERE id = $1")
+    sqlx::query_as("SELECT time_zone, enrollment_term_id, workflow_state FROM courses WHERE id = $1")
         .bind(course_id)
         .fetch_one(pool)
         .await
@@ -5289,5 +5304,195 @@ pub async fn user_cached_due_dates(
     .bind(ids)
     .bind(user_id)
     .fetch_all(pool)
+    .await
+}
+
+/// `GradingStandard.for(course).where(id:)`: the workflow state of a non-deleted standard
+/// on the course or its account chain, so the caller can take `active` ones only.
+pub async fn course_grading_standard_state(
+    pool: &PgPool,
+    course_id: i64,
+    account_chain_ids: &[i64],
+    standard_id: i64,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT workflow_state FROM public.grading_standards \
+         WHERE id = $1 AND workflow_state <> 'deleted' \
+           AND context_code = ANY(array_append(ARRAY(SELECT 'account_' || x FROM unnest($3::bigint[]) x), 'course_' || $2))",
+    )
+    .bind(standard_id)
+    .bind(course_id)
+    .bind(account_chain_ids)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `Assignment#update_grading_standard` (`grading_standard&.save!`): the standard's
+/// `before_save :update_usage_count` rewrites `usage_count` and `context_code`, and the
+/// row is touched only when either changed.
+pub async fn save_grading_standard_usage(pool: &PgPool, standard_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "WITH n AS (SELECT g.id, \
+             (SELECT COUNT(*) FROM public.assignments a WHERE a.type = 'Assignment' AND a.grading_standard_id = g.id \
+                AND a.workflow_state <> 'deleted')::int AS usage_count, \
+             CASE WHEN g.context_type IS NULL THEN NULL ELSE lower(g.context_type) || '_' || g.context_id END AS context_code \
+           FROM public.grading_standards g WHERE g.id = $1) \
+         UPDATE public.grading_standards g SET usage_count = n.usage_count, context_code = n.context_code, updated_at = $2 \
+         FROM n WHERE g.id = n.id \
+           AND (g.usage_count IS DISTINCT FROM n.usage_count OR g.context_code IS DISTINCT FROM n.context_code)",
+    )
+    .bind(standard_id)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// `insert_at(1)` on a new assignment group (acts_as_list scoped to the course's
+/// available groups): the groups above it move down one, then `update_attribute`
+/// saves position 1 and `touch_context` touches the course.
+pub async fn move_new_assignment_group_to_top(
+    pool: &PgPool,
+    course_id: i64,
+    group_id: i64,
+    current_position: i32,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    if current_position != 1 {
+        sqlx::query(
+            "UPDATE public.assignment_groups SET position = position + 1 \
+             WHERE context_id = $1 AND context_type = 'Course' AND workflow_state = 'available' \
+               AND position BETWEEN 1 AND $2",
+        )
+        .bind(course_id)
+        .bind(current_position - 1)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("UPDATE public.assignment_groups SET position = 1, updated_at = $2 WHERE id = $1")
+            .bind(group_id)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE public.courses SET updated_at = $1 WHERE id = $2")
+            .bind(now)
+            .bind(course_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await
+}
+
+/// The `assignment_groups` row as `row_to_json` text, for `ActiveRecord#as_json`.
+pub async fn assignment_group_row_json(pool: &PgPool, id: i64) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT row_to_json(g)::text FROM public.assignment_groups g WHERE g.id = $1")
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+}
+
+pub async fn course_group_weighting_scheme(pool: &PgPool, course_id: i64) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT group_weighting_scheme FROM public.courses WHERE id = $1")
+        .bind(course_id)
+        .fetch_one(pool)
+        .await
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct EditGradingStandardRow {
+    pub id: i64,
+    pub title: Option<String>,
+    pub data: Option<String>,
+    pub context_type: Option<String>,
+    pub context_id: Option<i64>,
+    pub version: Option<i32>,
+}
+
+/// `belongs_to :grading_standard`: the row whatever its workflow state.
+pub async fn edit_grading_standard(pool: &PgPool, id: i64) -> Result<Option<EditGradingStandardRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, title, data, context_type, context_id, version FROM public.grading_standards WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `Account#default_grading_standard`: the nearest account in the chain with a
+/// `grading_standard_id`. `nearest_first` lists the course's account first.
+pub async fn account_chain_default_grading_standard_id(
+    pool: &PgPool,
+    nearest_first: &[i64],
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT grading_standard_id FROM public.accounts \
+         WHERE id = ANY($1) AND grading_standard_id IS NOT NULL \
+         ORDER BY array_position($1, id) LIMIT 1",
+    )
+    .bind(nearest_first)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `GradingStandard#assessed_assignment?`: an active assignment using it has a graded
+/// submission, or (with `archived_grading_schemes`) an active account uses it.
+pub async fn grading_standard_assessed(pool: &PgPool, id: i64, archived_flag: bool) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.assignments a JOIN public.submissions s ON s.assignment_id = a.id \
+                        WHERE a.grading_standard_id = $1 AND a.type = 'Assignment' AND a.workflow_state <> 'deleted' \
+                          AND s.workflow_state = 'graded') \
+             OR ($2 AND EXISTS(SELECT 1 FROM public.accounts WHERE grading_standard_id = $1 AND workflow_state <> 'deleted'))",
+    )
+    .bind(id)
+    .bind(archived_flag)
+    .fetch_one(pool)
+    .await
+}
+
+/// Whether a course could be `concluded?`: completed, or with a course or term end date.
+pub async fn course_may_be_concluded(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT c.workflow_state = 'completed' OR c.conclude_at IS NOT NULL OR t.end_at IS NOT NULL \
+         FROM public.courses c LEFT JOIN public.enrollment_terms t ON t.id = c.enrollment_term_id WHERE c.id = $1",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// The `assessment_requests` row as `row_to_json` text, for `ActiveRecord#as_json`.
+pub async fn assessment_request_row_json(pool: &PgPool, id: i64) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT row_to_json(r)::text FROM public.assessment_requests r WHERE r.id = $1")
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+}
+
+pub async fn assessment_request_exists(pool: &PgPool, id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM public.assessment_requests WHERE id = $1)")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+}
+
+/// The type of `@context_enrollment` (`ApplicationController#get_context`): the user's
+/// enrollment ordered by `state_by_date_rank_sql`, then `type_rank_sql`.
+pub async fn context_enrollment_type(pool: &PgPool, course_id: i64, user_id: i64) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT e.type FROM public.enrollments e \
+         JOIN public.enrollment_states es ON es.enrollment_id = e.id \
+         WHERE e.course_id = $1 AND e.user_id = $2 AND e.workflow_state <> 'deleted' \
+         ORDER BY CASE WHEN es.restricted_access THEN 3 WHEN es.state = 'active' THEN 0 \
+                       WHEN es.state IN ('invited', 'creation_pending', 'pending_active', 'pending_invited') THEN 1 \
+                       WHEN es.state = 'completed' THEN 2 WHEN es.state = 'inactive' THEN 3 \
+                       WHEN es.state = 'rejected' THEN 4 WHEN es.state = 'deleted' THEN 5 ELSE 6 END, \
+                  CASE e.type WHEN 'TeacherEnrollment' THEN 0 WHEN 'TaEnrollment' THEN 1 \
+                       WHEN 'DesignerEnrollment' THEN 2 WHEN 'StudentEnrollment' THEN 3 \
+                       WHEN 'StudentViewEnrollment' THEN 4 WHEN 'ObserverEnrollment' THEN 5 ELSE 6 END \
+         LIMIT 1",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_optional(pool)
     .await
 }

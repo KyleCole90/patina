@@ -37,6 +37,8 @@
         <span class="react_pill_container"></span>
       {% endfor %}{% endif %}<div class="module">
       {% if show_grade %}{% if sub_excused %}<span>This assignment has been excused.</span>
+        {% elif rqd_grade %}<div>Grade: {{ grade_display }}</div>
+          <div>Graded Anonymously: {% if graded_anonymously %}yes{% else %}no{% endif %}</div>
         {% else %}<div>Grade: {{ grade_display }} <span style="font-size: 0.8em;">({{ points_possible_display }} pts possible)</span></div>
           <div>Graded Anonymously: {% if graded_anonymously %}yes{% else %}no{% endif %}</div>
         {% endif %}{% endif %}{% if has_rubric_assessment %}<a href="/courses/{{ course_id }}/assignments/{{ assignment_id }}/submissions/{{ user_id }}#rubric" class='Submission__Link--has-icon'>

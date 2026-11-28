@@ -690,19 +690,22 @@ async fn create_action(call: Call, raw_course: String, lang: Option<String>) -> 
     let pool = call.ctx.app.db.default_pool();
     let cmeta = store::course_write_meta(pool, course.id).await?;
     // Non-UTC time zone changes `fancy_midnight` / `all_day` interpretation.
-    if cmeta.time_zone.as_deref().is_some_and(|tz| tz != "UTC") {
-        return Err(Fallback("assignment create non-UTC course time zone"));
-    }
 
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
     let now = call.ctx.clock.now_naive();
 
-    if let Some(uid) = me {
-        if let Some(u) = canvas_db::users::profile(pool, uid).await? {
-            if u.time_zone.as_deref().is_some_and(|tz| tz != "UTC") {
-                return Err(Fallback("assignment create non-UTC user time zone"));
-            }
-        }
+    // `set_time_zone`: Time.zone is the user's zone, else the root account's default
+    // (the course's own time zone does not enter a create)
+    let user_tz = match me {
+        Some(uid) => canvas_db::users::profile(pool, uid).await?.and_then(|u| u.time_zone),
+        None => None,
+    };
+    let request_tz = match user_tz {
+        Some(tz) => Some(tz),
+        None => canvas_db::accounts::layout(pool, call.ctx.domain_root_account.id).await?.and_then(|a| a.default_time_zone),
+    };
+    if request_tz.as_deref().is_some_and(|tz| !matches!(tz, "UTC" | "Etc/UTC")) {
+        return Err(Fallback("assignment create non-UTC user time zone"));
     }
 
     let scope = GroupScope {
@@ -711,12 +714,12 @@ async fn create_action(call: Call, raw_course: String, lang: Option<String>) -> 
         ..Default::default()
     };
     let mut perm = CwPerm::load(&call, &scope, &CourseworkScope::default()).await?;
-    let (can_create, horizon_flag) = perm
+    let (can_create, horizon_flag, can_set_scheme) = perm
         .ask(|p| {
             let c = &p.facts.courses[&CourseId(course.id)];
             let can = p.grants(c, me.map(UserId), "manage_assignments_add");
             let hz = p.feature_enabled(AccountId(course.account_id), "horizon_course");
-            (can, hz)
+            (can, hz, p.grants(c, me.map(UserId), "set_grading_scheme"))
         })
         .await?;
     if !can_create {
@@ -761,9 +764,6 @@ async fn create_action(call: Call, raw_course: String, lang: Option<String>) -> 
         return Err(Fallback("assignment create grading periods"));
     }
     let has_students = store::course_has_student_enrollments(pool, course.id).await?;
-    if store::any_notifications_exist(pool).await? {
-        return Err(Fallback("assignment create broadcast notifications"));
-    }
 
     // Account settings that enforce due_date / name_length / sis_default_grade_export.
     let acct_chain = canvas_db::serializer_rows::accounts_with_chain(pool, &[course.account_id]).await?;
@@ -771,7 +771,6 @@ async fn create_action(call: Call, raw_course: String, lang: Option<String>) -> 
         if let Some(s) = a.settings.as_deref() {
             if s.contains("require_due_date")
                 || s.contains("max_assignment_name_length")
-                || s.contains("sis_default_grade_export")
                 || s.contains("post_grades_to_sis")
             {
                 return Err(Fallback("assignment create account SIS/name/due_date setting"));
@@ -799,11 +798,24 @@ async fn create_action(call: Call, raw_course: String, lang: Option<String>) -> 
     if !ALLOWED_GRADING_TYPES.contains(&grading_type) {
         return Err(Fallback("assignment create invalid grading_type validation"));
     }
-    if matches!(grading_type, "letter_grade" | "gpa_scale")
-        || ap.get("grading_standard_id").is_some_and(|v| !is_blank_param(v))
-    {
-        return Err(Fallback("assignment create grading_standard"));
-    }
+    // `update_api_assignment`: `GradingStandard.for(context).where(id:).first`, only with
+    // `:set_grading_scheme`; an unknown id leaves the standard unset.
+    let grading_standard_id = match ap.get("grading_standard_id").filter(|v| !is_blank_param(v)) {
+        Some(v) if can_set_scheme => {
+            let id = v
+                .text()
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .ok_or(Fallback("assignment create grading_standard non-integer id"))?;
+            let chain = canvas_db::page_env_store::account_chain_settings(pool, course.account_id).await?;
+            let chain_ids: Vec<i64> = chain.iter().map(|a| a.id).collect();
+            match store::course_grading_standard_state(pool, course.id, &chain_ids, id).await?.as_deref() {
+                Some("active") => Some(id),
+                None => None,
+                Some(_) => return Err(Fallback("assignment create archived grading_standard")),
+            }
+        }
+        _ => None,
+    };
 
     let peer_reviews = ap.get("peer_reviews").is_some_and(param_to_bool);
     let automatic_peer_reviews = ap.get("automatic_peer_reviews").is_some_and(param_to_bool);
@@ -946,6 +958,9 @@ async fn create_action(call: Call, raw_course: String, lang: Option<String>) -> 
         _ if grading_type == "not_graded" => "not_graded".to_string(),
         _ => "none".to_string(),
     };
+    // `gradeable?`; `before_validation` clears points_possible for an ungradeable one
+    let gradeable = !matches!(submission_types_str.as_str(), "not_graded" | "wiki_page");
+    let points_possible = if gradeable { points_possible } else { None };
     let effective_allowed_attempts = if matches!(submission_types_str.as_str(), "none" | "on_paper") {
         None
     } else {
@@ -971,12 +986,28 @@ async fn create_action(call: Call, raw_course: String, lang: Option<String>) -> 
 
     let published = ap.get("published").is_some_and(param_to_bool);
     let workflow_state = if published { "published" } else { "unpublished" };
+    // on a create only "Assignment Created" can broadcast; overrides notify 3 hours on
+    if store::assignment_created_may_dispatch(pool, &cmeta, published).await? {
+        return Err(Fallback("assignment create broadcast notifications"));
+    }
     let position = match ap.get("position").and_then(param_to_i32) {
         Some(p) => p,
         None => store::next_assignment_position(pool, group_id).await?,
     };
     let (all_day, all_day_date) = all_day_interpretation(due_at, None, false, None);
-    let post_to_sis = ap.get("post_to_sis").is_some_and(param_to_bool) && grading_type != "not_graded";
+    // `update_api_assignment`: without the param a new record takes the account's
+    // `sis_default_grade_export` unless `Assignment.sis_grade_export_enabled?`;
+    // `ensure_post_to_sis_valid` clears it for an ungradeable assignment
+    let post_to_sis = match ap.get("post_to_sis") {
+        Some(v) => param_to_bool(v),
+        None => {
+            let chain = canvas_db::page_env_store::account_chain_settings(pool, course.account_id).await?;
+            let chain_ids: Vec<i64> = chain.iter().map(|a| a.id).collect();
+            let export_enabled = course_feature_enabled(&call, course.id, "post_grades").await?
+                || store::has_post_grades_lti_tool(pool, course.id, &chain_ids).await?;
+            !export_enabled && crate::page::env_helpers::account_inherited_bool(&chain, "sis_default_grade_export", false)
+        }
+    } && gradeable;
     let muted = true;
     let lti_context_id = if let Some(sp) = ap.get("secure_params").and_then(Param::text).filter(|s| !s.is_empty()) {
         let lti_id = decode_secure_params_lti_id(sp)?;
@@ -1027,7 +1058,7 @@ async fn create_action(call: Call, raw_course: String, lang: Option<String>) -> 
                 assignment_group_id: Some(group_id),
                 points_possible,
                 grading_type: Some(grading_type.to_string()),
-                grading_standard_id: None,
+                grading_standard_id,
                 submission_types: Some(submission_types_str.clone()),
                 workflow_state: workflow_state.to_string(),
                 position: Some(position),
@@ -1131,7 +1162,7 @@ async fn create_action(call: Call, raw_course: String, lang: Option<String>) -> 
             position,
             points_possible,
             grading_type,
-            grading_standard_id: None,
+            grading_standard_id,
             submission_types: &submission_types_str,
             workflow_state,
             due_at,
@@ -1167,6 +1198,9 @@ async fn create_action(call: Call, raw_course: String, lang: Option<String>) -> 
     )
     .await?;
     associations.apply(&crate::user_content::Req::from(&call), new_id).await?;
+    if let Some(gs) = grading_standard_id {
+        store::save_grading_standard_usage(pool, gs, now).await?;
+    }
     // `update_cached_due_dates?` holds for a new record: `mark_module_progressions_outdated`
     store::mark_course_progressions_outdated(pool, course.id).await?;
     if let Some(ref tool) = quiz_tool {
@@ -1294,12 +1328,12 @@ async fn update_action(
     let rows = AssignmentRows::load(pool, &need, call.ctx.domain_root_account.id, now).await?;
     let (gscope, cw_scope) = rows.policy_scopes(me, call.ctx.domain_root_account.id);
     let mut perm = CwPerm::load(&call, &gscope, &cw_scope).await?;
-    let (can_update, can_grade) = perm
+    let (can_update, can_grade, can_set_scheme) = perm
         .ask(|p| {
             let a_fact = &p.facts.coursework.assignments[&asg_id];
             let upd = p.grants(a_fact, me.map(UserId), "update");
             let grd = p.grants(a_fact, me.map(UserId), "grade");
-            (upd, grd)
+            (upd, grd, p.grants(a_fact, me.map(UserId), "set_grading_scheme"))
         })
         .await?;
 
@@ -1405,10 +1439,33 @@ async fn update_action(
     } else {
         existing.grading_type.clone().unwrap_or_else(|| "points".into())
     };
-    if ap.get("grading_standard_id").is_some_and(|v| !is_blank_param(v))
-        || (ap.contains_key("grading_standard_id") && existing.grading_standard_id.is_some())
+    // `update_api_assignment`: with `:set_grading_scheme`, a blank id clears the standard and
+    // an id `GradingStandard.for(context)` finds sets it; an unknown id changes nothing.
+    let new_grading_standard_id = match ap.get("grading_standard_id") {
+        Some(v) if can_set_scheme => {
+            if is_blank_param(v) {
+                None
+            } else {
+                let id = v
+                    .text()
+                    .and_then(|s| s.trim().parse::<i64>().ok())
+                    .ok_or(Fallback("assignment update grading_standard non-integer id"))?;
+                let chain = canvas_db::page_env_store::account_chain_settings(pool, course.account_id).await?;
+                let chain_ids: Vec<i64> = chain.iter().map(|a| a.id).collect();
+                match store::course_grading_standard_state(pool, course.id, &chain_ids, id).await?.as_deref() {
+                    Some("active") => Some(id),
+                    None => existing.grading_standard_id,
+                    Some(_) => return Err(Fallback("assignment update archived grading_standard")),
+                }
+            }
+        }
+        _ => existing.grading_standard_id,
+    };
+    // `needs_to_update_submissions?` regrades graded submissions when the standard changes
+    if new_grading_standard_id != existing.grading_standard_id
+        && store::course_has_graded_submissions(pool, course.id).await?
     {
-        return Err(Fallback("assignment update grading_standard or group_category"));
+        return Err(Fallback("assignment update grading_standard graded submissions"));
     }
 
     let new_group_category_id: Option<i64> = if ap.contains_key("group_category_id") {
@@ -1829,7 +1886,7 @@ async fn update_action(
             position: new_position,
             points_possible: new_points,
             grading_type: &new_grading_type,
-            grading_standard_id: existing.grading_standard_id,
+            grading_standard_id: new_grading_standard_id,
             submission_types: &new_sub_types,
             workflow_state: &new_workflow_state,
             due_at: new_due,
@@ -1862,6 +1919,9 @@ async fn update_action(
     .await?;
     if let Some(a) = &associations {
         a.apply(&crate::user_content::Req::from(&call), asg_id).await?;
+    }
+    if let Some(gs) = new_grading_standard_id {
+        store::save_grading_standard_usage(pool, gs, now).await?;
     }
 
     store::update_assignment_peer_review_flags(pool, asg_id, pr_sub_req, pr_across_sec).await?;
