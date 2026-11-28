@@ -38,7 +38,10 @@ def parts(html):
     side = re.search(r'<aside id="right-side">(.*?)</aside>', html, re.S)
     crumbs = re.search(r"<nav id=\"breadcrumbs\".*?</nav>", html.replace("&#x2f;", "/"), re.S)
     g = lambda x, i=1: x.group(i) if x else None
-    return {"env": env, "title": g(title), "body": g(body), "main": g(main), "side": g(side), "crumbs": g(crumbs, 0)}
+    # js_bundle names, in order (`window.bundles.push('name')`)
+    bundles = re.findall(r"\.push\('([a-z0-9_]+)'\);", html)
+    return {"env": env, "title": g(title), "body": g(body), "main": g(main), "side": g(side), "crumbs": g(crumbs, 0),
+            "bundles": bundles}
 
 cases = []
 for kind in ("classic", "a2"):
@@ -60,7 +63,7 @@ for name, who, path in cases:
             diffs.append(f"main (whitespace collapsed)\n   rails={norm(px['main'])[:900]}\n   rust ={norm(py['main'])[:900]}")
         if norm(px["side"]) != norm(py["side"]):
             diffs.append(f"side (whitespace collapsed)\n   rails={norm(px['side'])[:600]}\n   rust ={norm(py['side'])[:600]}")
-        for k in [k for k in px if k == "env"]:
+        for k in [k for k in px if k in ("env", "bundles")]:
             if px[k] != py[k]:
                 if k == "env":
                     for ek in sorted(set(px[k] or {}) | set(py[k] or {})):

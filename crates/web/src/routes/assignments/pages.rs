@@ -3946,6 +3946,15 @@ async fn show_classic_student_view(
         css_bundles.push("assignments");
         js_bundles.push("assignment_show");
     }
+    // `lock_explanation` adds `js_bundle :prerequisites_lookup` for a module lock
+    // unless the module is unpublished
+    if lock
+        .as_ref()
+        .and_then(|l| l.info.context_module.as_ref())
+        .is_some_and(|cm| cm.workflow_state != "unpublished")
+    {
+        js_bundles.push("prerequisites_lookup");
+    }
     if show_submit_form {
         js_bundles.push("submit_assignment");
         css_bundles.push("tinymce");
