@@ -1,6 +1,6 @@
 # Wave 12 modules (slot 8)
 
-Round 1 (4 commits) moved about 45 cp11 fallback requests in this area; round 2 (1 commit) about 25 more (estimates; checkpoint 12 will measure): module-gated assignment locks, modal menu tools, and `content_details` for ungraded topics and plain quizzes. They also fix 2 progression-row drifts.
+Round 1 (4 commits) moved about 45 cp11 fallback requests in this area; round 2 (1 commit) about 25 more; round 3 (1 commit) about 20 more (estimates; checkpoint 12 will measure): module-gated assignment locks, modal menu tools, and `content_details` for ungraded topics and plain quizzes. They also fix 2 progression-row drifts.
 
 ## Commits
 1. `2ab494e8ddf` serializers (shared, `assignment.rs`): `assignment_lock_info` used to lock on the first locked tag. It now uses Rails' `locked_by_module_item?` rule, which locks only when every tag is locked. The new `module_tag_locks` map answers prerequisite and sequential-progress modules. Without the map, the code falls back as before.
@@ -43,6 +43,34 @@ Round 1 (4 commits) moved about 45 cp11 fallback requests in this area; round 2 
    - Gate 3: module routes 1199 rust / 52 proxied on the final binary.
    - Gate 4: I made `url_show` skip `read_action`. The http case then diverged on its `must_view` progression rows (8/9). I reverted the patch.
 
+## Round 3
+6. `06e4107d1d0` modules (+ shared `serializers/context_module.rs`):
+   - `include[]=mastery_paths` with rules (5): Rails' `rules_data` for the student (trigger score -> matching ranges and sets, `selected_set_id`, `locked`), with each association's `model` as `assignment_json` (`mastery_paths.rs`).
+   - File `content_details` includes `usage_rights` with its JSON root (5).
+   - Quiz and ungraded-topic `content_details` now render module locks from the tag modules and the evaluated progression (3).
+   - API create and update of external-tool items go through the same LTI 1.1 `ToolFinder` subset as `add_item`, with `link_settings` (2 + 4).
+   - The single-item create with an invalid completion requirement saves the tag, then returns Rails' 400 errors hash (1).
+   - Public horizon modules index and show work for anonymous users. Horizon item show marks `must_view` (2 + 1 + 1).
+   - Module item show checks DA for graded items (1).
+   - The evaluator no longer falls back in CR courses when the student has no pending targets.
+   - The items index fills `module_tag_locks` from the progression, so assignment `content_details` in a gated module don't need Rails.
+   - Gate 1: `rust/scripts/modules-tail` 17/17 identical (reads, the horizon read-action rows, API writes into twin modules with identical `content_tags` rows).
+   - Gate 2, external vs rust:
+
+     | Spec | External | Rust |
+     |---|---|---|
+     | `context_module_items_api_spec` | 121/121 | 121/121 |
+     | `context_modules_api_spec` | 98/98 | 98/98 |
+     | `course_modules2_student_spec` | 43/43 | 43/43 |
+     | `performance_update/context_modules_teacher_spec` | 132/132 | 132/132 |
+     | `context_modules_progressions_spec` | 21/21 | 21/21 |
+     | `conditional_release_spec` | 14/14 | 14/14 |
+     | `performance_update/context_modules_student_spec` | 93/93 | 91/93 |
+
+     The 2 Rust-only failures (`[1:1:1:1:8]`, `[1:1:1:2:1]`) are not from this diff. Slot 7's `77208b9bcaa` now serves the classic module-locked assignment page, but it doesn't add the `prerequisites_lookup` JS bundle, so `#module_prerequisites_list` never fills. My diff doesn't touch `assignments/`, and these examples passed in rounds 1 and 2 before that commit.
+   - Gate 3: module routes 1758 rust / 43 proxied. The attachment cases now stop at the separate `content_details attachment thumbnail_url` and `lock_for non-admin` fallbacks.
+   - Gate 4: I forced `mastery_paths` to `null`; both mastery cases diverged (15/17). I reverted the patch.
+
 ## Gates (slot 8; final binary built on HEAD `593034573c0` plus my changes)
 1. **HTTP parity**:
    - `rust/scripts/modules-locks`: 7/7 identical. It compares status, Location, `ENV` and the progression rows each request creates, for a student on unlocked, sequentially locked, prerequisite-locked and two-tag items, plus an observer, a teacher, and a refused outsider (401).
@@ -70,19 +98,18 @@ Round 1 (4 commits) moved about 45 cp11 fallback requests in this area; round 2 
   - `batch_update content item sync` (5): needs WikiPage and Assignment `publish!` with their versions and notifications (pages and assignments areas).
   - `module_redirect empty module flash` (1): needs a flash writer (session, slot 16).
 - **Remaining tail**:
-  - Mastery paths with CR rules (5)
-  - Attachment `usage_rights` (5)
-  - Quiz `content_details` with overrides or manual unlocks (3)
-  - API create and update of external-tool items (2 + 4)
-  - Invalid completion requirement (1)
-  - Horizon and public modules pages (2 + 1)
-  - DA visibility on module item show (1)
+  - Attachment `thumbnail_url` and non-admin lock (newly exposed, 5)
+  - Quiz `content_details` with overrides or manual unlocks
+  - Bulk create and update with an invalid completion requirement
+  - LTI 1.3 / URL-match `ToolFinder` cases
+  - CR courses with pending targets
+- **Slot 7**: the `prerequisites_lookup` bundle on the classic module-locked page (see the round 3 Gate 2 note).
 - **Not mine**: the classic module-locked assignment page (slot 7), and the locale and site-admin hits on other areas' routes.
 
 ## Cost
 | Item | Value |
 |---|---|
-| Wall clock (UTC) | round 1: 2026-11-27 ~15:30 to ~21:30; round 2: ~21:50 to 2026-11-28 ~03:30 |
+| Wall clock (UTC) | round 1: 2026-11-27 ~15:30 to ~21:30; round 2: ~21:50 to 2026-11-28 ~03:30; round 3: ~03:40 to ~09:30 |
 | Rust lines | round 1 ~600/+115-; round 2 ~560 insertions over 8 files; Gate 1 scripts in `rust/scripts/modules-*` |
 | Shared-layer changes | `serializers/assignment.rs`, `serializers/context_module.rs`, `lti.rs`/`lti_apps.rs` (visibility), `assignments/pages.rs` |
 | What slowed me | The host was out of memory with a load of ~80, so each release build took 20 to 40 minutes. A stale Rails cache after fixture truncation needed a server restart. |
