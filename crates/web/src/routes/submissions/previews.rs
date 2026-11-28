@@ -987,8 +987,9 @@ async fn preview_show_action(
     });
     page.tabs = None;
     page.crumbs.clear();
-    if flash_notice.is_some() {
-        return Err(Fallback("submissions/previews#show flash notice"));
+    // `flash.now[:notice] = flash_message`
+    if let Some(msg) = flash_notice {
+        page.flash_now.push(("notice", msg));
     }
     page::render(&req, &shell, page).await
 }

@@ -2608,6 +2608,8 @@ pub struct PreviewSubmissionRow {
     pub group_id: Option<i64>,
 }
 
+/// `assignment.submissions.where(user_id:).first`: the `active` scope skips deleted rows, and
+/// a missing row renders as `first_or_initialize`'s unsaved submission.
 pub async fn find_preview_submission_by_user(
     pool: &PgPool,
     assignment_id: i64,
@@ -2620,7 +2622,7 @@ pub async fn find_preview_submission_by_user(
                 score, grade, graded_at, posted_at, excused, grade_matches_current_submission,
                 grader_id, grading_period_id, submitted_at, cached_due_date, group_id
          FROM public.submissions
-         WHERE assignment_id = $1 AND user_id = $2
+         WHERE assignment_id = $1 AND user_id = $2 AND workflow_state <> 'deleted'
          ORDER BY id ASC
          LIMIT 1",
     )
