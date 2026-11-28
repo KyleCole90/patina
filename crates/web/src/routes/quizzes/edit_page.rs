@@ -235,9 +235,9 @@ async fn quizzes_edit_inner(
     }
 
     let groups = qdb::list_quiz_groups(pool, quiz.id).await?;
-    if groups.iter().any(|g| g.assessment_question_bank_id.is_some()) {
-        return Err(Fallback("quizzes#edit question bank group"));
-    }
+    // `@banks_hash = get_banks(@quiz)`
+    let bank_ids: Vec<i64> = groups.iter().filter_map(|g| g.assessment_question_bank_id).collect();
+    let banks = if bank_ids.is_empty() { Vec::new() } else { qdb::quiz_group_banks(pool, &bank_ids).await? };
     let questions = qdb::list_active_quiz_questions(pool, quiz.id).await?;
     if questions.len() > QUIZ_QUESTIONS_DETAIL_LIMIT {
         return Err(Fallback("quizzes#edit over detail limit"));
@@ -694,6 +694,7 @@ async fn quizzes_edit_inner(
         has_student_submissions,
         post_to_sis,
         locks,
+        banks: &banks,
     });
 
     let page_title = if !display_title.is_empty() {
@@ -771,6 +772,8 @@ struct EditContentArgs<'a> {
     /// The "Sync to SIS" option: whether it's checked, and the SIS name.
     post_to_sis: Option<(bool, String)>,
     locks: Locks,
+    /// `@banks_hash`: `(id, title, context_type, context_id, active question count)`
+    banks: &'a [(i64, Option<String>, String, i64, i64)],
 }
 
 fn render_edit_content(a: EditContentArgs<'_>) -> String {
@@ -1499,7 +1502,8 @@ fn render_edit_questions(out: &mut String, a: &EditContentArgs<'_>) {
     for entry in &entries {
         match entry {
             RootEntry::Group(g, gqs) => {
-                render_question_group(out, cid, qid, Some(g), gqs, a.can_read_question_banks, a.csrf, a.locks);
+                let bank = g.assessment_question_bank_id.and_then(|b| a.banks.iter().find(|x| x.0 == b));
+                render_question_group(out, cid, qid, Some(g), gqs, a.can_read_question_banks, a.csrf, a.locks, bank);
             }
             RootEntry::Question(q, qd) => {
                 render_display_question(out, cid, qid, Some((q, qd)), false, None, a.locks);
@@ -1515,7 +1519,7 @@ fn render_edit_questions(out: &mut String, a: &EditContentArgs<'_>) {
     render_display_answer(out, None, None, "select_answer", "radio", false);
     render_form_answer_template(out);
     render_form_question_template(out, a.locks);
-    render_question_group(out, cid, qid, None, &[], a.can_read_question_banks, a.csrf, a.locks);
+    render_question_group(out, cid, qid, None, &[], a.can_read_question_banks, a.csrf, a.locks, None);
     render_find_question_from_bank(out, cid, qid);
     render_move_question(out);
 
@@ -2195,6 +2199,7 @@ fn render_question_group(
     can_read_banks: bool,
     csrf: &str,
     locks: Locks,
+    bank: Option<&(i64, Option<String>, String, i64, i64)>,
 ) {
     // the edit inputs' `value='\1'` is Ruby's octal escape (U+0001), not a backreference
     let ro = if locks.points { "readonly" } else { "" };
@@ -2232,16 +2237,19 @@ fn render_question_group(
         .unwrap_or("Group");
     let pick_count = group.and_then(|g| g.pick_count).unwrap_or(1);
     let qpts = render_score(Some(group.and_then(|g| g.question_points).unwrap_or(1.0)));
+    // `<%= roles_stuff %>` is an escaped string, so its quotes come out as `&quot;`
     let role_attr = if is_some {
-        " role=\"region\" aria-label=\"Question Group\""
+        " role=&quot;region&quot; aria-label=&quot;Question Group&quot;"
     } else {
         ""
     };
     let hide_style = if is_some { "" } else { "display: none;" };
+    let bank_cls = if bank.is_some() { "question_bank_top" } else { "" };
+    let bank_count = bank.map(|b| format!("data-bank_question_count=\"{}\"", b.4)).unwrap_or_default();
 
     let _ = write!(
         out,
-        "<div{role_attr} class=\"quiz_sortable group_top \" style=\"{hide_style}\" id=\"group_top_{gid_attr}\">\n\
+        "<div{role_attr} class=\"quiz_sortable group_top {bank_cls}\" style=\"{hide_style}\" id=\"group_top_{gid_attr}\"\n  {bank_count}\n>\n\
          <form class=\"quiz_group_form\" action=\"/courses/{cid}/quizzes/{qid}/groups\" accept-charset=\"UTF-8\" method=\"post\">\n\
          <input type=\"hidden\" name=\"authenticity_token\" value=\"{}\" autocomplete=\"off\" />\n",
         html_escape(csrf)
@@ -2293,6 +2301,21 @@ fn render_question_group(
          </form>\n\
          </div>\n"
     );
+    if let Some((bid, title, ctype, cctx, _)) = bank {
+        let plural = match ctype.as_str() {
+            "Course" => "courses",
+            "Account" => "accounts",
+            _ => "",
+        };
+        let t = html_escape(title.as_deref().unwrap_or(""));
+        let _ = write!(
+            out,
+            "<div class=\"assessment_question_bank\" style=\"\">Questions will be pulled from the bank:\n\
+               <a href=\"/{plural}/{cctx}/question_banks/{bid}\" class=\"bank_name bank_name_link\" style=\"font-weight: bold; \">{t}</a>\n\
+               <span class=\"bank_name\" style=\"font-weight: bold; display: none;\">{t}</span>\n\
+             </div>\n"
+        );
+    }
     if !is_some {
         out.push_str(
             "<div class=\"assessment_question_bank\" style=\"display: none;\">Questions will be pulled from the bank:\n\

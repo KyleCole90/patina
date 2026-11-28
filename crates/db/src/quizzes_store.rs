@@ -4816,3 +4816,22 @@ pub async fn submission_posted_at(pool: &PgPool, submission_id: i64) -> Result<O
         .await?
         .flatten())
 }
+
+/// `get_banks(quiz)`: active banks linked from the quiz's groups, with
+/// `assessment_question_count` (active questions):
+/// `(id, title, context_type, context_id, count)`.
+pub async fn quiz_group_banks(
+    pool: &PgPool,
+    bank_ids: &[i64],
+) -> Result<Vec<(i64, Option<String>, String, i64, i64)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT b.id, b.title, b.context_type, b.context_id, \
+                (SELECT COUNT(*) FROM public.assessment_questions q \
+                  WHERE q.assessment_question_bank_id = b.id AND q.workflow_state <> 'deleted')::bigint \
+         FROM public.assessment_question_banks b \
+         WHERE b.id = ANY($1) AND b.workflow_state <> 'deleted'",
+    )
+    .bind(bank_ids)
+    .fetch_all(pool)
+    .await
+}
