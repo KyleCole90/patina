@@ -447,9 +447,6 @@ pub(crate) async fn load_context(
             if c.time_zone.as_deref().is_some_and(|z| z != "UTC" && z != "Etc/UTC") {
                 return Err(Fallback("course time zone"));
             }
-            if c.horizon_course {
-                return Err(Fallback("horizon course wiki page"));
-            }
             Ok(Ok(PageContext::Course(c)))
         }
         ContextKind::Group => {

@@ -1107,6 +1107,42 @@ pub struct NewWikiPage<'a> {
     pub now: NaiveDateTime,
 }
 
+/// A horizon page's `estimated_duration_json` (`id duration created_at updated_at`,
+/// the duration as whole seconds).
+pub async fn wiki_page_estimated_duration(
+    pool: &PgPool,
+    wiki_page_id: i64,
+) -> Result<Option<(i64, i64, NaiveDateTime, NaiveDateTime)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, EXTRACT(EPOCH FROM duration)::bigint, created_at, updated_at \
+         FROM public.estimated_durations WHERE wiki_page_id = $1",
+    )
+    .bind(wiki_page_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `estimated_duration_attributes: { minutes: }` on a new horizon page: `PT<minutes>M`.
+pub async fn insert_wiki_page_estimated_duration(
+    conn: &mut PgConnection,
+    wiki_page_id: i64,
+    minutes: i64,
+    root_account_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO public.estimated_durations (duration, wiki_page_id, root_account_id, created_at, updated_at) \
+         VALUES (make_interval(mins => $2::int), $1, $3, $4, $4)",
+    )
+    .bind(wiki_page_id)
+    .bind(minutes)
+    .bind(root_account_id)
+    .bind(now)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 pub async fn insert_wiki_page(
     conn: &mut PgConnection,
     p: &NewWikiPage<'_>,

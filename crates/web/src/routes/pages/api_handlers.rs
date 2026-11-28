@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 use super::a11y_rules;
 use super::json::{
     PageJsonOpts, build_revision_json, build_wiki_page_json, decode_version_yaml,
-    encode_version_yaml, has_mobile_brand_overrides, load_serializer_rows, lookup_map,
+    encode_version_yaml, has_mobile_brand_overrides, load_serializer_rows, lookup_map, opt_time,
     safe_incoming_html,
 };
 use super::{
@@ -415,6 +415,10 @@ pub(crate) async fn index(
                 .collect::<Result<Vec<_>, Fallback>>()
         })
         .await??;
+    let mut items = items;
+    for (v, pg) in items.iter_mut().zip(pages.iter()) {
+        insert_estimated_duration(&call, &ctx, v, pg.id).await?;
+    }
 
     let base_url = format!("{}/api/v1/{}/{}/pages", call.origin, ctx.path_prefix(), ctx.id());
     let link = pager.link_header(&base_url, &call.params);
@@ -499,7 +503,12 @@ pub(crate) async fn create(
     if call.params.has("wiki_page[assignment]") && ctx.conditional_release() {
         return Err(Fallback("wiki_page linked assignment"));
     }
-    if call.params.has("wiki_page[estimated_duration_attributes]") {
+    // Only a horizon course permits `estimated_duration_attributes`; a new page's
+    // nested attributes can only build a row
+    if horizon(&ctx)
+        && (call.params.has("wiki_page[estimated_duration_attributes][id]")
+            || call.params.has("wiki_page[estimated_duration_attributes][_destroy]"))
+    {
         return Err(Fallback("wiki_page estimated_duration"));
     }
     let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
@@ -584,6 +593,9 @@ pub(crate) async fn update(
     }
     if call.params.has("wiki_page[assignment]") && ctx.conditional_release() {
         return Err(Fallback("wiki_page linked assignment"));
+    }
+    if horizon(&ctx) && call.params.has("wiki_page[estimated_duration_attributes]") {
+        return Err(Fallback("wiki_page estimated_duration update"));
     }
     let permanent_links = perm
         .feature_enabled(ContextRef::Account(perm.site_admin), "permanent_page_links")
@@ -801,7 +813,10 @@ async fn perform_save(
     let mut parsed_roles: Option<Vec<String>> = None;
     if params.has("wiki_page[editing_roles]") {
         let raw = params.get("wiki_page[editing_roles]").unwrap_or("");
-        let roles: Vec<String> = if raw.is_empty() {
+        // a horizon course's pages are always teacher-edited
+        let roles: Vec<String> = if horizon(ctx) {
+            vec!["teachers".to_string()]
+        } else if raw.is_empty() {
             vec![]
         } else {
             raw.split(',').map(|r| r.trim().to_string()).collect()
@@ -818,7 +833,7 @@ async fn perform_save(
 
     // Parse front_page
     if params.has("wiki_page[front_page]") {
-        draft.set_as_front_page = params.boolean("wiki_page[front_page]");
+        draft.set_as_front_page = params.boolean("wiki_page[front_page]") && !horizon(ctx);
         if draft.was_front_page != draft.set_as_front_page {
             draft.set_front_page = true;
         }
@@ -1129,6 +1144,12 @@ async fn perform_save(
                 },
             )
             .await?;
+            if horizon(ctx) {
+                if let Some(raw) = call.params.get("wiki_page[estimated_duration_attributes][minutes]") {
+                    let minutes: i64 = raw.trim().parse().map_err(|_| Fallback("wiki_page estimated_duration minutes"))?;
+                    db::insert_wiki_page_estimated_duration(&mut tx, inserted.id, minutes, ctx.root_account_id(), now).await?;
+                }
+            }
             (inserted, true, true)
         }
         Some(pg) => {
@@ -2287,7 +2308,29 @@ async fn render_single_page(
         .await??;
     let mut body = body;
     insert_assignment(&mut body, page.assignment_id.and_then(|a| asg_json.get(&a)));
+    insert_estimated_duration(call, ctx, &mut body, page.id).await?;
     Ok(call.json(body))
+}
+
+fn horizon(ctx: &PageContext) -> bool {
+    ctx.course().is_some_and(|c| c.horizon_course)
+}
+
+/// `hash["estimated_duration"]` for a horizon course page, last in `wiki_page_json`.
+async fn insert_estimated_duration(call: &Call, ctx: &PageContext, page_json: &mut Value, page_id: i64) -> Result<(), Fallback> {
+    if !horizon(ctx) {
+        return Ok(());
+    }
+    let pool = call.ctx.app.db.default_pool();
+    if let (Some(obj), Some((id, secs, created, updated))) =
+        (page_json.as_object_mut(), db::wiki_page_estimated_duration(pool, page_id).await?)
+    {
+        obj.insert(
+            "estimated_duration".into(),
+            json!({ "id": id, "duration": secs, "created_at": opt_time(Some(created)), "updated_at": opt_time(Some(updated)) }),
+        );
+    }
+    Ok(())
 }
 
 /// `hash["assignment"] = ...` in `wiki_page_json`.
