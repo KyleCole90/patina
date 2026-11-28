@@ -604,10 +604,9 @@ pub(super) async fn quizzes_show_inner(
     if !rights.read {
         return Err(Fallback("quizzes#show unauthorized HTML"));
     }
-    if !visible && qdb::find_quiz_submission_for_user(pool, quiz.id, me, false).await?.is_some() {
-        // `flash[:notice]` (kept for the next request too)
-        return Err(Fallback("quizzes#show not visible to user"));
-    } else if !visible {
+    // `flash[:notice]`: the layout shows it here and consumes it
+    let not_counting_notice = !visible && qdb::find_quiz_submission_for_user(pool, quiz.id, me, false).await?.is_some();
+    if !visible && !not_counting_notice {
         // `flash[:error]` and redirect to the course's quizzes
         return redirect_with_flash_error(
             &req,
@@ -1394,7 +1393,9 @@ pub(super) async fn quizzes_show_inner(
         // `access_code.html.erb` adds `add_crumb(@quiz.quiz_title, ...)` again
         crumbs.push(Crumb::link(display_title.clone(), quiz_url));
     }
+    const NOT_COUNTING: &str = "This quiz will no longer count towards your grade.";
     let page = ctx.page(Page {
+        flash_now: if not_counting_notice { vec![("notice", NOT_COUNTING.to_string())] } else { Vec::new() },
         title: Some(title),
         js_bundles,
         css_bundles: vec!["quizzes", "learning_outcomes"],

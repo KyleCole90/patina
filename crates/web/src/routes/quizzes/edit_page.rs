@@ -74,7 +74,8 @@ pub async fn quizzes_edit(
     Path((course, id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| quizzes_edit_inner(req, course, id)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| quizzes_edit_inner(req, headers, course, id)).await
 }
 
 fn text_needs_user_content_rewrite(s: Option<&str>) -> bool {
@@ -133,6 +134,7 @@ fn course_default_due_time(settings: Option<&str>) -> Option<String> {
 
 async fn quizzes_edit_inner(
     req: Req,
+    headers: axum::http::HeaderMap,
     raw_course: String,
     raw_quiz: String,
 ) -> Result<Response, Fallback> {
@@ -194,7 +196,18 @@ async fn quizzes_edit_inner(
     let rights = eval_quiz_rights(pool, &course_row, &quiz, &cp, Some(me), visible, has_gp, req.ctx.clock.now_naive()).await?;
 
     if !rights.update {
-        return Err(Fallback("quizzes#edit unauthorized HTML"));
+        // `render_unauthorized_action`
+        let public = course_is_public.then(|| course_env.name.clone().unwrap_or_default());
+        return crate::routes::groups_collab::pages::render_unauthorized_page(
+            &req,
+            &shell,
+            &headers,
+            Box::new(move |p| ctx.page(p)),
+            public.as_deref(),
+            Some("quizzes"),
+            false,
+        )
+        .await;
     }
 
     let master_course_data =

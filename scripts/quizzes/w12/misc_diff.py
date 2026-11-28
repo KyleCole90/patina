@@ -21,6 +21,19 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 OPENER = urllib.request.build_opener(NoRedirect)
 
 
+def show_then_index(base, s):
+    """The not-counting notice shows on the page and again on the next one."""
+    h = {"Host": "www.example.com", "Accept": "text/html", "X-Canvas-Test-Reset": "1",
+         "X-Canvas-Test-Now": NOW, "X-Canvas-Test-Time-Frozen": "1", "X-Canvas-Test-Pseudonym": str(s["s2"])}
+    r = OPENER.open(urllib.request.Request(f"{base}/courses/{s['course']}/quizzes/{s['hidden']}", headers=h))
+    first = r.read().decode(errors="replace")
+    cookie = next((c.split(";")[0] for c in (r.headers.get_all("Set-Cookie") or []) if c.startswith("_normandy_session=")), None)
+    if cookie:
+        h["Cookie"] = cookie
+    r2 = OPENER.open(urllib.request.Request(f"{base}/courses/{s['course']}/quizzes", headers=h))
+    return r.status, notices(first), r2.status, notices(r2.read().decode(errors="replace"))
+
+
 def send(base, method, path, ps, accept="application/json", body=None, ctype=None):
     h = {"Host": "www.example.com", "Accept": accept, "X-Canvas-Test-Reset": "1",
          "X-Canvas-Test-Now": NOW, "X-Canvas-Test-Time-Frozen": "1", "X-Canvas-Test-Pseudonym": str(ps)}
@@ -61,6 +74,10 @@ def cases(s):
         ("edit with student submissions", lambda b: (lambda r: (r[0], notices(r[3]), "student_submissions_warning" in r[3],
                                                                  re.search(r'"REGRADE_OPTIONS":(\{[^}]*\})', r[3]).group(1) if '"REGRADE_OPTIONS"' in r[3] else None))(
             send(b, "GET", f"/courses/{c}/quizzes/{s['hidden']}/edit", s["teacher"], "text/html"))),
+        ("show hidden, with submission, then index", lambda b: show_then_index(b, s)),
+        ("edit as student", lambda b: (lambda r: (r[0], re.findall(r'<div id="unauthorized_message".*?</div>', re.sub(r"\s+", " ", r[3])),
+                                                  re.findall(r"<title>[^<]*</title>", r[3]), 'class="active"' in r[3] and "quizzes" in r[3]))(
+            send(b, "GET", f"/courses/{c}/quizzes/{s['hidden']}/edit", s["s1"], "text/html"))),
         ("history hidden, with submission", lambda b: (lambda r: (r[0], notices(r[3])))(
             send(b, "GET", f"/courses/{c}/quizzes/{s['hidden']}/history?quiz_submission_id={s['qs']}", s["s2"], "text/html"))),
     ]
