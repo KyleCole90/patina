@@ -43,7 +43,7 @@ t = User.create!(name: "nn_teacher"); tp = t.pseudonyms.create!(unique_id: "nnt@
 c1 = a.courses.create!(name: "Zeta Course", workflow_state: "available"); c1.enroll_teacher(t, enrollment_state: "active")
 c2 = a.courses.create!(name: "Alpha Course", workflow_state: "available"); c2.enroll_teacher(t, enrollment_state: "active")
 t.set_preference(:course_nicknames, c1.id, "Classic Course Nickname (Current)")
-puts JSON.generate({ c1: c1.id, tp: tp.id })
+puts JSON.generate({ c1: c1.id, c2: c2.id, tp: tp.id })
 ''')
 
 def fetch(base, path, pid):
@@ -81,7 +81,9 @@ cases = [
     ("courses_index", "/courses", setup["tp"]),
     ("courses_index_sort_nickname", "/courses?cc_sort=nickname", setup["tp"]),
     ("courses_index_sort_nickname_desc", "/courses?cc_sort=nickname&cc_order=desc", setup["tp"]),
-    ("course_home_falls_back", f"/courses/{setup['c1']}", setup["tp"]),
+    ("course_home_nickname", f"/courses/{setup['c1']}", setup["tp"]),
+    ("course_home_no_nickname", f"/courses/{setup['c2']}", setup["tp"]),
+    ("modules_nickname_falls_back", f"/courses/{setup['c1']}/modules", setup["tp"]),
 ]
 diffs = 0
 for name, path, pid in cases:

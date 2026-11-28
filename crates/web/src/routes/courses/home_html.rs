@@ -347,7 +347,7 @@ async fn course_show_page(
     }
 
     let for_reload = req.params.get("for_reload").is_some();
-    let shell = Shell::load_k5_observed(&req, Some(cid), cookie_header.as_deref()).await?;
+    let shell = Shell::load_k5_observed_nicknames(&req, Some(cid), cookie_header.as_deref()).await?;
     let pool = req.ctx.app.db.default_pool();
     let Some(course) = cdb::course_by_id(pool, cid).await? else {
         if shell.k5_user {

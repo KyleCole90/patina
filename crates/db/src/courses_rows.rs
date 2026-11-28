@@ -2443,6 +2443,8 @@ pub async fn course_nickname_for_user(
     .bind(course_id.to_string())
     .fetch_optional(pool)
     .await?;
+    // `value` is serialized YAML (`--- nickname`)
+    let val = val.map(|v| canvas_core::yaml::decode(&v).ok().and_then(|y| y.as_str().map(str::to_string)).unwrap_or(v));
     Ok(val.filter(|s| !s.is_empty()))
 }
 

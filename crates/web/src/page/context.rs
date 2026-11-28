@@ -473,8 +473,14 @@ impl CourseShell {
         let k5_display_name = k5_nick
             .clone()
             .unwrap_or_else(|| course.name.clone().unwrap_or_default());
-        let crumb_name = k5_nick
-            .unwrap_or_else(|| course.course_code.clone().unwrap_or_default());
+        // `nickname_for(@current_user, :short_name)`
+        let crumb_name = match k5_nick {
+            Some(n) => n,
+            None => match canvas_db::courses_rows::course_nickname_for_user(pool, me, id).await? {
+                Some(n) => n,
+                None => course.course_code.clone().unwrap_or_default(),
+            },
+        };
         let crumb = if can("read") {
             Crumb::link(crumb_name, format!("/courses/{id}"))
         } else {
