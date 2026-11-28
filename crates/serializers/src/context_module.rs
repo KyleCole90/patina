@@ -12,7 +12,7 @@ use canvas_db::modules_rows::{
 use canvas_policy::Policy;
 use canvas_policy::ids::{CourseId, UserId};
 use chrono::NaiveDateTime;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::assignment::{AssignmentNeed, AssignmentRows, AssignmentView};
 use crate::attachment::{AttachmentNeed, AttachmentRows};
@@ -830,25 +830,61 @@ impl<'a> ModuleView<'a> {
         for_admin: bool,
         progression: Option<&ProgressionRow>,
     ) -> Json {
-        let module_open = |states: &[String],
-                           unlocks: &[Option<chrono::NaiveDateTime>],
-                           gated: &[bool],
-                           mod_ids: &[i64],
-                           positions: &[Option<i32>]| {
-            module_tags_leave_unlocked(states, unlocks, gated, self.now)
-                || states.iter().enumerate().any(|(i, st)| {
-                    st == "active"
-                        && !unlocks[i].is_some_and(|u| u > self.now)
-                        && gated[i]
-                        && mod_ids[i] == cm.id
-                        && progression.is_some_and(|p| {
-                            p.workflow_state != "locked"
-                                && !(cm.require_sequential_progress == Some(true)
-                                    && positions[i].is_some_and(|tp| {
-                                        p.current_position.is_some_and(|cp| cp < tp)
-                                    }))
-                        })
-                })
+        // `locked_by_module_item?` for content tagged in modules: `Some(false)` when a tag is
+        // known open, `Some(true)` when every tag is known locked and the first tag is in
+        // `cm`, `None` when Rails' progressions are needed.
+        let module_status = |states: &[String],
+                             unlocks: &[Option<chrono::NaiveDateTime>],
+                             gated: &[bool],
+                             mod_ids: &[i64],
+                             positions: &[Option<i32>]|
+         -> Option<bool> {
+            if states.is_empty() {
+                return Some(false);
+            }
+            let mut unknown = false;
+            for i in 0..states.len() {
+                let st = states[i].as_str();
+                let future = unlocks[i].is_some_and(|u| u > self.now);
+                let tag_locked = match st {
+                    "deleted" => Some(false),
+                    "unpublished" => Some(true),
+                    _ if future => Some(true),
+                    _ if !gated[i] => Some(false),
+                    _ if mod_ids[i] == cm.id => progression.map(|p| {
+                        p.workflow_state == "locked"
+                            || (cm.require_sequential_progress == Some(true)
+                                && positions[i].is_some_and(|tp| p.current_position.is_some_and(|cp| cp < tp)))
+                    }),
+                    _ => None,
+                };
+                match tag_locked {
+                    Some(false) => return Some(false),
+                    None => unknown = true,
+                    Some(true) => {}
+                }
+            }
+            if unknown || mod_ids[0] != cm.id {
+                None
+            } else {
+                Some(true)
+            }
+        };
+        let module_lock = |asset_string: String| LockInfo {
+            asset_string,
+            unlock_at: None,
+            lock_at: None,
+            can_view: None,
+            context_module: Some(crate::locked_for::ContextModuleLock {
+                id: cm.id,
+                name: cm.name.clone(),
+                context_type: cm.context_type.clone(),
+                context_id: cm.context_id,
+                workflow_state: cm.workflow_state.clone(),
+                unlock_at: cm.unlock_at,
+            }),
+            manually_locked: None,
+            missing_permission: None,
         };
         let mut details = Map::new();
         let ct = tag.content_type_str();
@@ -868,8 +904,11 @@ impl<'a> ModuleView<'a> {
                     .attachments
                     .get(&cid)
                     .ok_or(Unported("attachment not loaded"))?;
-                if att.usage_rights_id.is_some() {
-                    return Err(Unported("content_details attachment usage_rights"));
+                // `details[:usage_rights] = attachment.usage_rights`, rendered with its JSON root.
+                if let Some(raw) = att.usage_rights_json.as_deref() {
+                    let ur: Value = serde_json::from_str(raw)
+                        .map_err(|_| Unported("content_details attachment usage_rights"))?;
+                    details.insert("usage_rights".into(), json!({ "usage_rights": ur }));
                 }
                 if att.locked == Some(true) {
                     details.insert("locked".into(), Value::Bool(true));
@@ -966,14 +1005,16 @@ impl<'a> ModuleView<'a> {
                     .quizzes
                     .get(&cid)
                     .ok_or(Unported("quiz not loaded"))?;
-                if !self.cm_can(cm.id, "read_as_admin") {
+                let q_admin = self.cm_can(cm.id, "read_as_admin");
+                let q_status = module_status(&q.tag_module_states, &q.tag_module_unlocks, &q.tag_module_gated, &q.tag_module_ids, &q.tag_positions);
+                if !q_admin {
                     // Non-admins: overrides, manual unlocks, and assignment or module
                     // locks change `overridden_for` / `locked_for?`; only the plain case is ported.
                     let a_locks = q.assignment_unlock_at.is_some_and(|u| u > self.now)
                         || q.assignment_lock_at.is_some_and(|l| l < self.now);
                     if q.has_active_overrides
                         || q.any_manually_unlocked
-                        || !module_open(&q.tag_module_states, &q.tag_module_unlocks, &q.tag_module_gated, &q.tag_module_ids, &q.tag_positions)
+                        || q_status.is_none()
                         || q.assignment_has_module_tags
                         || (a_locks && !q.unlock_at.is_some_and(|u| u > self.now) && !q.lock_at.is_some_and(|l| l <= self.now))
                     {
@@ -1016,6 +1057,9 @@ impl<'a> ModuleView<'a> {
                             manually_locked: None,
                             missing_permission: None,
                         })
+                    } else if !q_admin && q_status == Some(true) {
+                        // `locked_by_assignment?` reaches the same quiz module lock.
+                        Some(module_lock(q_asset))
                     } else if !course.is_public
                         && !self.p.grants(course, self.viewer.map(UserId), "participate_as_student")
                     {
@@ -1073,11 +1117,10 @@ impl<'a> ModuleView<'a> {
                             None
                         } else if unlock.is_some_and(|u| u > self.now)
                             || dt.lock_at.is_some_and(|l| l < self.now)
-                            || !module_open(&dt.tag_module_states, &dt.tag_module_unlocks, &dt.tag_module_gated, &dt.tag_module_ids, &dt.tag_positions)
                         {
                             return Err(Unported("content_details for ungraded discussion"));
-                        } else if dt.locked == Some(true) {
-                            Some(LockInfo {
+                        } else {
+                            let topic_lock = LockInfo {
                                 asset_string: format!("discussion_topic_{cid}"),
                                 unlock_at: None,
                                 lock_at: None,
@@ -1085,9 +1128,13 @@ impl<'a> ModuleView<'a> {
                                 context_module: None,
                                 manually_locked: None,
                                 missing_permission: None,
-                            })
-                        } else {
-                            None
+                            };
+                            match module_status(&dt.tag_module_states, &dt.tag_module_unlocks, &dt.tag_module_gated, &dt.tag_module_ids, &dt.tag_positions) {
+                                None => return Err(Unported("content_details for ungraded discussion")),
+                                Some(true) => Some(module_lock(format!("discussion_topic_{cid}"))),
+                                Some(false) if dt.locked == Some(true) => Some(topic_lock),
+                                Some(false) => None,
+                            }
                         };
                         locked_json(
                             &mut details,

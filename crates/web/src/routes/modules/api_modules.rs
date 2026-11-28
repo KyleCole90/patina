@@ -209,16 +209,16 @@ async fn relock_action(
 }
 
 async fn index_action(call: Call, raw_course: String, lang: Option<String>) -> Outcome {
+    // `require_user`, skipped by `allow_public_horizon_access` for public horizon courses.
     if call.ctx.login.is_none() {
-        // `ContextModulesApiController` requires user unless allow_public_horizon_access
-        if let Ok(Ok(c)) = find_course(&call, &raw_course).await {
-            if c.horizon_course == Some(true) {
-                return Err(Fallback("public horizon modules index"));
-            }
+        let public = match find_course(&call, &raw_course).await {
+            Ok(Ok(c)) => super::public_horizon_course(&call, &c).await?,
+            _ => false,
+        };
+        if !public {
+            return Ok(call.error(ApiError::Unauthenticated));
         }
-        return Ok(call.error(ApiError::Unauthenticated));
-    }
-    if let Some(res) = require_user(&call)? {
+    } else if let Some(res) = require_user(&call)? {
         return Ok(res);
     }
 
@@ -423,15 +423,16 @@ async fn show_action(
     raw_module: String,
     lang: Option<String>,
 ) -> Outcome {
+    // `require_user`, skipped by `allow_public_horizon_access` for public horizon courses.
     if call.ctx.login.is_none() {
-        if let Ok(Ok(c)) = find_course(&call, &raw_course).await {
-            if c.horizon_course == Some(true) {
-                return Err(Fallback("public horizon modules show"));
-            }
+        let public = match find_course(&call, &raw_course).await {
+            Ok(Ok(c)) => super::public_horizon_course(&call, &c).await?,
+            _ => false,
+        };
+        if !public {
+            return Ok(call.error(ApiError::Unauthenticated));
         }
-        return Ok(call.error(ApiError::Unauthenticated));
-    }
-    if let Some(res) = require_user(&call)? {
+    } else if let Some(res) = require_user(&call)? {
         return Ok(res);
     }
     let course = match find_course(&call, &raw_course).await? {

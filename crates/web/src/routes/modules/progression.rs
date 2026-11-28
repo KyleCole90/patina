@@ -423,7 +423,11 @@ async fn load_student_tags_for_module(
             )
             .await?
     {
-        return Err(Fallback("progression evaluation mastery_path_unreleased"));
+        // Released-but-ungraded targets join the tags ahead of the visible ones; with none,
+        // `(tags + content_tags_visible_to(user)).uniq` is just the visible tags.
+        if !mdb::cr_pending_target_assignment_ids(pool, course.id, uid).await?.is_empty() {
+            return Err(Fallback("progression evaluation mastery_path_unreleased"));
+        }
     }
 
     let mut tags = mdb::context_module_tags_for_modules(pool, &[cm.id], false).await?;

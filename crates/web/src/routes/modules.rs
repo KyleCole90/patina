@@ -14,6 +14,7 @@ mod api_modules_writes;
 mod assignment_info;
 mod html_fragments;
 mod html_views;
+mod mastery_paths;
 mod overrides_and_rules;
 pub(crate) mod progression;
 mod update_item;
@@ -765,6 +766,27 @@ pub(crate) async fn find_student(
         .ask(|p| p.grants(&p.facts.courses[&cid], me.map(UserId), "participate_as_student"))
         .await?;
     Ok(Ok(if is_student { me } else { None }))
+}
+
+/// `HorizonMode#public_horizon_course?`: a horizon course that is public and available,
+/// where `allow_public_horizon_access` lets anonymous requests through.
+pub(crate) async fn public_horizon_course(call: &Call, course: &CourseRow) -> Result<bool, Fallback> {
+    if course.horizon_course != Some(true) || course.workflow_state != "available" {
+        return Ok(false);
+    }
+    let (is_public, overridden) = mdb::course_is_public(call.ctx.app.db.default_pool(), course.id).await?;
+    if overridden {
+        return Err(Fallback("public horizon overridden_course_visibility"));
+    }
+    if !is_public {
+        return Ok(false);
+    }
+    let scope = GroupScope {
+        courses: vec![CourseId(course.id)],
+        ..Default::default()
+    };
+    let perm = ModPerm::load(call, scope, None, &[], &[]).await?;
+    is_horizon_course(&perm, course).await
 }
 
 /// `Course#horizon_course?`

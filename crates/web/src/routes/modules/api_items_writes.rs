@@ -136,6 +136,8 @@ fn param_blank(v: &Param) -> bool {
 enum CompReqOp {
     None,
     Clear,
+    /// A hash whose `type` Rails rejects (`Invalid completion requirement type`).
+    Invalid,
     Set {
         kind: String,
         min_score: Option<f64>,
@@ -155,7 +157,7 @@ fn parse_comp_req(v: Option<&Param>) -> Result<CompReqOp, Fallback> {
     };
     let kind = h.get("type").and_then(Param::text).unwrap_or("");
     if !VALID_REQ_TYPES.contains(&kind) {
-        return Err(Fallback("module_items_api invalid completion_requirement"));
+        return Ok(CompReqOp::Invalid);
     }
     let min_score = if kind == "min_score" {
         match h.get("min_score") {
@@ -207,6 +209,7 @@ enum CreatePlan {
         workflow_state: &'static str,
         explicit_position: Option<i32>,
         comp_req: CompReqOp,
+        link_settings: Option<String>,
     },
 }
 
@@ -291,12 +294,10 @@ pub(super) async fn create_action(
             "sub_header" => "context_module_sub_header".to_string(),
             other => other.to_string(),
         };
-        if matches!(
-            kind.as_str(),
-            "context_external_tool" | "external_tool" | "lti/message_handler"
-        ) {
-            return Err(Fallback("module_items_api create external tool"));
+        if kind == "lti/message_handler" {
+            return Err(Fallback("module_items_api create lti message handler"));
         }
+        let is_tool = matches!(kind.as_str(), "context_external_tool" | "external_tool");
         if kind == "discussion_topic" {
             return Err(Fallback("module_items_api create discussion"));
         }
@@ -340,7 +341,7 @@ pub(super) async fn create_action(
             None
         };
 
-        let tableless = matches!(kind.as_str(), "external_url" | "context_module_sub_header");
+        let tableless = is_tool || matches!(kind.as_str(), "external_url" | "context_module_sub_header");
         if !tableless && resolved_asset.is_none() {
             plans.push(CreatePlan::Err {
                 index,
@@ -373,10 +374,11 @@ pub(super) async fn create_action(
             "quiz" => ("Quizzes::Quiz", Some("quizzes")),
             "external_url" => ("ExternalUrl", None),
             "context_module_sub_header" => ("ContextModuleSubHeader", None),
+            _ if is_tool => ("ContextExternalTool", None),
             _ => return Err(Fallback("module_items_api unknown item type")),
         };
 
-        let (url, new_tab) = if kind == "external_url" {
+        let (url, new_tab) = if kind == "external_url" || is_tool {
             let u = match item.get("external_url") {
                 None | Some(Param::Null) => None,
                 Some(Param::Str(s)) => {
@@ -433,9 +435,31 @@ pub(super) async fn create_action(
             }
         };
 
+        // `Lti::ToolFinder.from_url(url, context, preferred_tool_id: content_id.to_i)`.
+        let tool = if is_tool {
+            let pref = item.get("content_id").and_then(Param::text).map(ruby_to_i).filter(|n| *n != 0);
+            super::add_item::tool_from_url_simple(pool, &course, url.as_deref(), pref).await?
+        } else {
+            None
+        };
+        // `module_item[iframe]` -> `link_settings`, stored by the tool branch of `add_item`.
+        let link_settings = match (is_tool, item.get("iframe")) {
+            (true, Some(Param::Hash(h))) => Some(
+                json!({
+                    "selection_width": h.get("width").and_then(Param::text),
+                    "selection_height": h.get("height").and_then(Param::text),
+                })
+                .to_string(),
+            ),
+            (true, Some(_)) => return Err(Fallback("module_items_api non-hash iframe")),
+            _ => None,
+        };
         let title = match item.get("title") {
             Some(Param::Str(s)) => s.clone(),
             Some(Param::Num(s)) => s.clone(),
+            Some(Param::Null) | None if is_tool => {
+                tool.as_ref().map_or_else(|| "No title".to_string(), |t| t.name.clone())
+            }
             Some(Param::Null) | None => resolved_asset
                 .as_ref()
                 .and_then(|a| a.title.clone())
@@ -463,10 +487,13 @@ pub(super) async fn create_action(
         };
 
         let comp_req = parse_comp_req(item.get("completion_requirement"))?;
+        if is_bulk && matches!(comp_req, CompReqOp::Invalid) {
+            return Err(Fallback("module_items_api invalid completion_requirement"));
+        }
         plans.push(CreatePlan::Insert {
             content_type,
             asset_table: table,
-            content_id: resolved_asset.as_ref().map_or(0, |a| a.id),
+            content_id: tool.as_ref().map_or_else(|| resolved_asset.as_ref().map_or(0, |a| a.id), |t| t.id),
             title,
             url,
             new_tab,
@@ -474,6 +501,7 @@ pub(super) async fn create_action(
             workflow_state,
             explicit_position,
             comp_req,
+            link_settings,
         });
     }
 
@@ -481,6 +509,7 @@ pub(super) async fn create_action(
     let mut created_tag_ids: Vec<i64> = Vec::new();
     let mut errors: Vec<Value> = Vec::new();
     let mut need_reval = false;
+    let mut invalid_req = false;
 
     let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
     for plan in plans {
@@ -499,6 +528,7 @@ pub(super) async fn create_action(
                 workflow_state,
                 explicit_position,
                 comp_req,
+                link_settings,
             } => {
                 let init_pos = match explicit_position.filter(|&p| p > 0) {
                     Some(pos) => {
@@ -525,6 +555,9 @@ pub(super) async fn create_action(
                     now,
                 )
                 .await?;
+                if let Some(ls) = &link_settings {
+                    mdb::set_tag_link_settings_conn(&mut tx, tag_id, ls).await?;
+                }
                 if let Some(t) = tbl {
                     mdb::mark_could_be_locked_conn(&mut tx, t, &[content_id]).await?;
                 }
@@ -536,6 +569,11 @@ pub(super) async fn create_action(
                     mdb::touch_context_modules_conn(&mut tx, &[cm.id], now).await?;
                     mdb::touch_course_conn(&mut tx, course.id, now).await?;
                 }
+                if matches!(comp_req, CompReqOp::Invalid) {
+                    // The tag is saved; `set_completion_requirement` then fails.
+                    invalid_req = true;
+                    continue;
+                }
                 if !matches!(comp_req, CompReqOp::None) {
                     apply_comp_req_conn(&mut tx, cm.id, tag_id, &comp_req, now).await?;
                     need_reval = true;
@@ -544,10 +582,20 @@ pub(super) async fn create_action(
             }
         }
     }
-    if !created_tag_ids.is_empty() {
+    if !created_tag_ids.is_empty() || invalid_req {
         mdb::touch_context_modules_conn(&mut tx, &[cm.id], now).await?;
     }
     tx.commit().await?;
+    if invalid_req {
+        // `render json: @tag.errors, status: :bad_request`
+        let msg = "Invalid completion requirement type";
+        return Ok(call.enc.render(
+            axum::http::StatusCode::BAD_REQUEST,
+            json!({ "errors": { "completion_requirement": [
+                { "attribute": "completion_requirement", "type": msg, "message": msg }
+            ] } }),
+        ));
+    }
 
     if need_reval {
         reevaluate_stale_progressions(pool, &mut perm, &course, cm.id, now).await?;
@@ -662,6 +710,7 @@ pub(super) async fn update_action(
         None => tag.title.clone(),
     };
 
+    let mut reassociated_tool: Option<i64> = None;
     let new_url = if matches!(ct, "ExternalUrl" | "ContextExternalTool") {
         match mi.get("external_url") {
             None | Some(Param::Null) | Some(Param::Bool(false)) => tag.url.clone(),
@@ -692,7 +741,13 @@ pub(super) async fn update_action(
                         _ => false,
                     };
                     if !same_host {
-                        return Err(Fallback("module_items_api update external_tool url"));
+                        // `associate_external_tool` with `reassociate_external_tool`: a tool
+                        // found for the new URL replaces the content; none keeps it.
+                        if let Some(t) =
+                            super::add_item::tool_from_url_simple(pool, &course, Some(&normalized), None).await?
+                        {
+                            reassociated_tool = Some(t.id);
+                        }
                     }
                 }
                 Some(normalized)
@@ -775,6 +830,9 @@ pub(super) async fn update_action(
     };
 
     let mut comp_req = parse_comp_req(mi.get("completion_requirement"))?;
+    if matches!(comp_req, CompReqOp::Invalid) {
+        return Err(Fallback("module_items_api invalid completion_requirement"));
+    }
     if matches!(&comp_req, CompReqOp::Set { kind, .. } if kind == "must_contribute" && ct == "DiscussionTopic")
     {
         return Err(Fallback("module_items_api update discussion must_contribute"));
@@ -851,6 +909,9 @@ pub(super) async fn update_action(
             now,
         )
         .await?;
+        if let Some(tid) = reassociated_tool {
+            mdb::set_tag_content_id_conn(&mut tx, tag.id, tid).await?;
+        }
     }
     if let (Some(tbl), Some(cid)) = (asset_table(ct), tag.content_id) {
         mdb::mark_could_be_locked_conn(&mut tx, tbl, &[cid]).await?;

@@ -557,16 +557,11 @@ async fn index_action(
     let includes = ruby_array(&call.params, "include");
     // `include[]=mastery_paths`: `conditional_release_json` is nil unless conditional release
     // is on and the student has rules (`rules_data` is [] without a student).
-    let mastery_null = if includes.iter().any(|s| s == "mastery_paths") {
-        if course_conditional_release_enabled(&mut perm, &course).await?
-            && student.is_some()
-            && !mdb::conditional_release_rules_for_course(pool, course.id, None).await?.is_empty()
-        {
-            return Err(Fallback("module_items_api mastery_paths"));
-        }
-        true
+    let mastery_null = includes.iter().any(|s| s == "mastery_paths");
+    let mastery_student = if mastery_null && course_conditional_release_enabled(&mut perm, &course).await? {
+        student
     } else {
-        false
+        None
     };
     // The serializer leaves `mastery_paths` to this handler.
     let includes: Vec<String> = includes.into_iter().filter(|s| s != "mastery_paths").collect();
@@ -630,7 +625,20 @@ async fn index_action(
         filter_da: false,
         da_user_ids: vec![],
     };
-    let mrows = ModuleRows::load(pool, &need, domain_root, now).await?;
+    let mut mrows = ModuleRows::load(pool, &need, domain_root, now).await?;
+    // `ContextModule#available_for?` for this module's tags, from the evaluated progression,
+    // so assignment locks in a gated module don't need Rails.
+    if let (Some(ar), Some(p)) = (mrows.assignment_rows.as_mut(), prog.as_ref()) {
+        let mut locks = HashMap::new();
+        for t in ar.module_tags.values().flatten() {
+            if t.context_module_id == cm.id {
+                let seq_locked = cm.require_sequential_progress == Some(true)
+                    && t.position.zip(p.current_position).is_some_and(|(tp, cp)| cp < tp);
+                locks.insert(t.id, p.workflow_state == "locked" || seq_locked);
+            }
+        }
+        ar.module_tag_locks = Some(locks);
+    }
     let (mut gscope, cw_scope) = match &mrows.assignment_rows {
         Some(ar) => ar.policy_scopes(target_user, domain_root),
         None => (GroupScope::default(), Default::default()),
@@ -662,6 +670,25 @@ async fn index_action(
     let enc_key = encryption_key(&call)?;
     let jwt_key = jwt_encryption_key()?;
     let origin = call.origin.clone();
+
+    // `conditional_release_json` per item, keyed by tag id.
+    let mastery: HashMap<i64, Value> = match (mastery_student, target_user) {
+        (Some(st), Some(viewer)) if !has_only => {
+            let mut items = Vec::with_capacity(page_tags.len());
+            for t in page_tags.iter() {
+                let aid = match (t.content_type_str(), t.content_id) {
+                    ("Assignment", Some(id)) => Some(id),
+                    ("Quizzes::Quiz" | "Quiz", Some(id)) => mrows.quizzes.get(&id).and_then(|q| q.assignment_id),
+                    ("DiscussionTopic", Some(id)) => mrows.discussions.get(&id).and_then(|d| d.assignment_id),
+                    ("WikiPage", Some(id)) => mrows.wiki_pages.get(&id).and_then(|w| w.assignment_id),
+                    _ => None,
+                };
+                items.push((t.id, aid));
+            }
+            super::mastery_paths::mastery_paths_for_items(&call, course.id, st, viewer, &items).await?
+        }
+        _ => HashMap::new(),
+    };
 
     let out: Result<Vec<Value>, Fallback> = ser_perm
         .ask(|p| {
@@ -706,7 +733,8 @@ async fn index_action(
                     .map_err(map_unported)?;
                 let mut obj = obj;
                 if mastery_null && !has_only {
-                    obj.insert("mastery_paths".into(), Value::Null);
+                    let mp = mastery.get(&t.id).cloned().unwrap_or(Value::Null);
+                    obj.insert("mastery_paths".into(), mp);
                 }
                 list.push(Value::Object(obj));
             }
@@ -779,15 +807,40 @@ async fn show_action(
         if !tag.active() {
             return Ok(call.error(ApiError::NotFound));
         }
-        if mdb::course_has_selective_release_overrides(pool, course.id).await? {
-            return Err(Fallback("module_item show DA visibility check"));
+        // `ContentTag#visible_to_user?`: the item's assignment (or quiz) must be visible;
+        // ungraded topics, pages and links always are.
+        let graded = match (tag.content_type_str(), tag.content_id) {
+            ("Assignment" | "Quizzes::Quiz" | "Quiz", _) => true,
+            ("DiscussionTopic", Some(id)) => mdb::discussions_meta(pool, &[id])
+                .await?
+                .get(&id)
+                .is_some_and(|d| d.assignment_id.is_some()),
+            ("WikiPage", Some(id)) => mdb::wiki_pages_meta(pool, &[id])
+                .await?
+                .get(&id)
+                .is_some_and(|w| w.assignment_id.is_some()),
+            _ => false,
+        };
+        if graded && mdb::course_has_selective_release_overrides(pool, course.id).await? {
+            if let Some(users) = da_filter_user_ids(pool, &mut perm, &course, target_user, false).await? {
+                let mut one = vec![tag.clone()];
+                super::progression::filter_tags_for_da(pool, course.id, &users, &mut one, false).await?;
+                if one.is_empty() {
+                    return Ok(call.error(ApiError::NotFound));
+                }
+            }
         }
     }
 
     let is_horizon = is_horizon_course(&perm, &course).await?;
-    if is_horizon && me.is_some() {
-        // Calls `@item.context_module_action(@current_user, :read)`
-        return Err(Fallback("horizon show context_module_action read"));
+    if let (true, Some(uid)) = (is_horizon, me) {
+        // `@item.context_module_action(@current_user, :read)`
+        let item = super::progression::ItemTag {
+            tag_id: tag.id,
+            context_module_id: cm.id,
+            position: tag.position,
+        };
+        super::progression::read_action(&call.ctx, course.id, uid, std::slice::from_ref(&item)).await?;
     }
 
     let now = call.ctx.clock.now_naive();

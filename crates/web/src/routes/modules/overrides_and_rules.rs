@@ -1289,7 +1289,7 @@ async fn rules_destroy_action(
     Ok(call.json(json!({ "success": true })))
 }
 
-fn cr_percent_from_points(points: Option<f64>, points_possible: Option<f64>) -> Option<f64> {
+pub(super) fn cr_percent_from_points(points: Option<f64>, points_possible: Option<f64>) -> Option<f64> {
     let pts = points?;
     let pp = points_possible.unwrap_or(0.0);
     if pp != 0.0 {
@@ -1316,7 +1316,7 @@ fn cr_scoring_range_contains(sr: &mdb::ScoringRangeRow, score: f64) -> bool {
     true
 }
 
-fn cr_matching_range_ids(ranges: &[mdb::ScoringRangeRow], score: f64) -> Vec<i64> {
+pub(super) fn cr_matching_range_ids(ranges: &[mdb::ScoringRangeRow], score: f64) -> Vec<i64> {
     let at_100 = (score * 100.0).round() as i64 == 100;
     let matching: Vec<&mdb::ScoringRangeRow> = ranges
         .iter()

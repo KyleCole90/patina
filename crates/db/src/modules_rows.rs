@@ -494,6 +494,8 @@ pub struct AttachmentMeta {
     pub uuid: Option<String>,
     pub context_id: Option<i64>,
     pub context_type: Option<String>,
+    /// The `usage_rights` row's attributes as JSON (column order), if it exists.
+    pub usage_rights_json: Option<String>,
 }
 
 #[derive(Clone, Debug, FromRow)]
@@ -1773,7 +1775,12 @@ pub async fn attachments_meta(
     let rows: Vec<AttachmentMeta> = sqlx::query_as(
         "SELECT id, display_name, filename, content_type, file_state, locked,
                 unlock_at, lock_at, visibility_level, folder_id,
-                usage_rights_id, workflow_state, uuid, context_id, context_type
+                usage_rights_id, workflow_state, uuid, context_id, context_type,
+                (SELECT json_build_object('id', u.id, 'context_id', u.context_id,
+                                          'context_type', u.context_type,
+                                          'use_justification', u.use_justification,
+                                          'license', u.license, 'legal_copyright', u.legal_copyright)::text
+                 FROM public.usage_rights u WHERE u.id = attachments.usage_rights_id) AS usage_rights_json
          FROM public.attachments WHERE id = ANY($1)",
     )
     .bind(ids)
@@ -5924,4 +5931,127 @@ pub async fn set_tag_link_settings(pool: &PgPool, tag_id: i64, json: &str) -> Re
         .execute(pool)
         .await
         .map(drop)
+}
+
+/// `course.assignments.where(id:)`: `(id, points_possible, workflow_state)`, any state.
+pub async fn cr_course_assignments(
+    pool: &PgPool,
+    course_id: i64,
+    ids: &[i64],
+) -> Result<Vec<(i64, Option<f64>, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, points_possible, workflow_state FROM public.assignments
+         WHERE context_type = 'Course' AND context_id = $1 AND id = ANY($2)",
+    )
+    .bind(course_id)
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// `course.submissions.where(assignment_id:).for_user(user).in_workflow_state(:graded).posted`:
+/// `assignment_id -> score`.
+pub async fn cr_graded_posted_scores(
+    pool: &PgPool,
+    user_id: i64,
+    assignment_ids: &[i64],
+) -> Result<HashMap<i64, Option<f64>>, sqlx::Error> {
+    let rows: Vec<(i64, Option<f64>)> = sqlx::query_as(
+        "SELECT assignment_id, score FROM public.submissions
+         WHERE user_id = $1 AND assignment_id = ANY($2)
+           AND workflow_state = 'graded' AND posted_at IS NOT NULL
+         ORDER BY id",
+    )
+    .bind(user_id)
+    .bind(assignment_ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
+/// [`set_tag_link_settings`] inside a transaction.
+pub async fn set_tag_link_settings_conn(
+    conn: &mut PgConnection,
+    tag_id: i64,
+    json: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.content_tags SET link_settings = $2::jsonb WHERE id = $1")
+        .bind(tag_id)
+        .bind(json)
+        .execute(conn)
+        .await
+        .map(drop)
+}
+
+/// Points a tag at another `ContextExternalTool` (`associate_external_tool`).
+pub async fn set_tag_content_id_conn(
+    conn: &mut PgConnection,
+    tag_id: i64,
+    content_id: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.content_tags SET content_id = $2 WHERE id = $1")
+        .bind(tag_id)
+        .bind(content_id)
+        .execute(conn)
+        .await
+        .map(drop)
+}
+
+/// `courses.is_public`, and whether `settings` carries `overridden_course_visibility`
+/// (which `course_visibility` prefers).
+pub async fn course_is_public(pool: &PgPool, course_id: i64) -> Result<(bool, bool), sqlx::Error> {
+    let v: Option<(Option<bool>, Option<String>)> =
+        sqlx::query_as("SELECT is_public, settings FROM public.courses WHERE id = $1")
+            .bind(course_id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(match v {
+        Some((p, settings)) => (
+            p == Some(true),
+            settings.is_some_and(|s| s.contains("overridden_course_visibility")),
+        ),
+        None => (false, false),
+    })
+}
+
+/// `ContextModule#content_tags_for`'s `target_assignment_ids`: assignments released by
+/// rules whose trigger the user has submitted but not had graded, or whose graded
+/// submission still has a pending `conditional_release_handler` progress.
+pub async fn cr_pending_target_assignment_ids(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "WITH graded AS (
+           SELECT id, assignment_id FROM public.submissions
+           WHERE course_id = $1 AND user_id = $2 AND workflow_state <> 'deleted'
+             AND ((score IS NOT NULL AND workflow_state = 'graded') OR excused = true)
+         ), pending AS (
+           SELECT g.assignment_id FROM graded g
+           JOIN public.progresses p ON p.context_type = 'Submission' AND p.context_id = g.id
+           WHERE p.tag = 'conditional_release_handler'
+             AND p.workflow_state IN ('queued', 'running', 'waiting_for_external_tool')
+         ), ungraded AS (
+           SELECT assignment_id FROM public.submissions
+           WHERE course_id = $1 AND user_id = $2 AND workflow_state <> 'deleted'
+             AND grade IS NULL AND submission_type IS NOT NULL
+         ), live AS (
+           SELECT r.id, r.trigger_assignment_id, a.assignment_id
+           FROM public.conditional_release_rules r
+           JOIN public.conditional_release_scoring_ranges sr ON sr.rule_id = r.id AND sr.deleted_at IS NULL
+           JOIN public.conditional_release_assignment_sets s ON s.scoring_range_id = sr.id AND s.deleted_at IS NULL
+           JOIN public.conditional_release_assignment_set_associations a
+             ON a.assignment_set_id = s.id AND a.deleted_at IS NULL
+           WHERE r.course_id = $1 AND r.deleted_at IS NULL
+         )
+         SELECT DISTINCT assignment_id FROM live
+         WHERE assignment_id IS NOT NULL
+           AND trigger_assignment_id IN (SELECT assignment_id FROM ungraded
+                                         UNION SELECT assignment_id FROM pending)",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
 }

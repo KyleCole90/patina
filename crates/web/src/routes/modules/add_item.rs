@@ -495,7 +495,7 @@ fn tool_matches_host(t: &canvas_db::lti_rows::ExternalToolRow, url: &str) -> boo
 /// The subset of `Lti::ToolFinder.from_url` this port models: only LTI 1.1 tools in the
 /// context chain; the preferred tool when it matches the host; nothing when no tool
 /// matches the host at all. Anything else needs Rails' full sort and URL match.
-async fn tool_from_url_simple(
+pub(super) async fn tool_from_url_simple(
     pool: &canvas_db::PgPool,
     course: &mdb::CourseRow,
     url: Option<&str>,
