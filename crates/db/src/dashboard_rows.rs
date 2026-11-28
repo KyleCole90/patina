@@ -5330,3 +5330,15 @@ pub async fn stream_submission_assignments(
     .fetch_all(pool)
     .await
 }
+
+/// `enrollments.where(course_id:).active_by_date.exists?` for the user.
+pub async fn course_user_has_active_by_date_enrollment(pool: &PgPool, course_id: i64, user_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.enrollments e JOIN public.enrollment_states es ON es.enrollment_id = e.id
+          WHERE e.course_id = $1 AND e.user_id = $2 AND es.state = 'active')",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}

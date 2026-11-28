@@ -1429,7 +1429,7 @@ fn url_escape_iso(dt: chrono::NaiveDateTime) -> String {
 }
 
 /// `shared/_dashboard_invitation`.
-fn render_dashboard_invitation(inv: &db::DashboardInvitationRow) -> Result<String, Fallback> {
+pub(crate) fn render_dashboard_invitation(inv: &db::DashboardInvitationRow) -> Result<String, Fallback> {
     // Course#friendly_name (an elementary course's alt_name setting)
     if inv.course_settings.as_deref().is_some_and(|s| s.contains("alt_name"))
         || inv.role_account_settings.as_deref().is_some_and(|s| s.contains("horizon_account"))
@@ -1778,780 +1778,8 @@ async fn dashboard_sidebar_action(call: Call, app: AppState, parts: axum::http::
             // `dashboard_sidebar` skips `prepare_current_user_dashboard_items` when observing
             return Err(Fallback("dashboard_sidebar observing teacher todo"));
         } else {
-            // Verify UTC user TZ (so `datetime_string_event` matches Rails `Time.zone`)
-            let me_row = db::user_prefs(pool, me).await?.ok_or(Fallback("user row"))?;
-            let root_layout_tz = canvas_db::accounts::layout(pool, root_id)
-                .await?
-                .ok_or(Fallback("root account row"))?;
-            let tz_name = me_row
-                .time_zone
-                .as_deref()
-                .or(root_layout_tz.default_time_zone.as_deref())
-                .unwrap_or("UTC");
-            if !matches!(tz_name, "UTC" | "Etc/UTC" | "GMT" | "") {
-                return Err(Fallback("dashboard_sidebar non-UTC tz"));
-            }
-            let me_prefs = decode_prefs_hash(me_row.preferences.as_deref())?;
-            let nicks = read_all_nicknames(pool, me, &me_prefs).await?;
-
-            // Guard unported todo/upcoming item types (moderated grading, peer reviews, ungraded quizzes, checkpoints)
-            let (uc_cids, uc_gids) = db::user_cached_context_ids(pool, me).await?;
-            let student_cids = db::participating_student_course_ids(pool, me).await?;
-            if db::ungraded_quizzes_needing_submitting_count(pool, me, &student_cids, now - Duration::days(28), end_at, now).await? > 0 {
-                return Err(Fallback("dashboard_sidebar ungraded quizzes"));
-            }
-            let pr_rows = db::planner_peer_reviews(pool, me, &student_cids, &[], now - Duration::days(14), now + Duration::days(14), None).await?;
-            if !pr_rows.is_empty() {
-                return Err(Fallback("dashboard_sidebar peer reviews"));
-            }
-            // Peer review sub-assignments (`peer_review_allocation_and_grading` courses): the
-            // coming-up list shows them; the to-do lists, which aren't ported, must be empty.
-            let mut pr_cids: Vec<i64> = Vec::new();
-            if db::has_active_peer_review_sub_assignments(pool, &cids).await?
-                || db::has_active_peer_review_sub_assignments(pool, &uc_cids).await?
-            {
-                let mut all: Vec<i64> = cids.iter().chain(&uc_cids).chain(&student_cids).copied().collect();
-                all.sort_unstable();
-                all.dedup();
-                for cid in all {
-                    let on = match Target::load(&flag_env, canvas_db::feature_flags::ContextRef::Course(cid)).await? {
-                        Some(t) => flag_env.feature_enabled(&t, "peer_review_allocation_and_grading").await?,
-                        None => false,
-                    };
-                    if on {
-                        pr_cids.push(cid);
-                    }
-                }
-            }
-            let in_pr = |list: &[i64]| -> Vec<i64> { list.iter().copied().filter(|c| pr_cids.contains(c)).collect() };
-            let prsa_submitting = db::todo_peer_review_sub_assignments_needing_submitting(
-                pool,
-                me,
-                &in_pr(&student_cids),
-                now - Duration::days(14),
-                now + Duration::days(14),
-            )
-            .await?;
-            if prsa_submitting.len() > 1 {
-                // `ORDER BY due_at` alone leaves ties unordered
-                if prsa_submitting.windows(2).any(|w| w[0].due_at == w[1].due_at) {
-                    return Err(Fallback("dashboard_sidebar peer review sub assignments tie"));
-                }
-            }
-            if db::peer_review_sub_assignments_may_need_grading(pool, &in_pr(&cids)).await? {
-                return Err(Fallback("dashboard_sidebar peer review sub assignments"));
-            }
-
-            // Compute manage_grades course IDs for To Do list
-            let mg_scope = GroupScope {
-                users: vec![UserId(me)],
-                courses: cids.iter().copied().map(CourseId).collect(),
-                accounts: vec![AccountId(root_id)],
-                ..GroupScope::default()
-            };
-            let mut mg_perm = Perm::load(&call, &mg_scope).await?;
-            let grading_cids: Vec<i64> = mg_perm
-                .ask(|p| {
-                    cids.iter()
-                        .copied()
-                        .filter(|&cid| {
-                            p.facts
-                                .courses
-                                .get(&CourseId(cid))
-                                .is_some_and(|c| p.grants(c, Some(UserId(me)), "manage_grades"))
-                        })
-                        .collect()
-                })
-                .await?;
-
-            // `course_ids_for_todo_lists(:select_final_grade)`
-            let moderate_cids: Vec<i64> = mg_perm
-                .ask(|p| {
-                    cids.iter()
-                        .copied()
-                        .filter(|&cid| {
-                            p.facts
-                                .courses
-                                .get(&CourseId(cid))
-                                .is_some_and(|c| p.grants(c, Some(UserId(me)), "select_final_grade"))
-                        })
-                        .collect()
-                })
-                .await?;
-
-            // Check checkpointed courses
-            let mut cp_cids: Vec<i64> = Vec::new();
-            let cinfo = db::course_basic_info(pool, &cids).await?;
-            let mut acct_cp: HashMap<i64, bool> = HashMap::new();
-            for &(cid, ..) in &cinfo {
-                let Some(aid) = mg_perm.facts.courses.get(&CourseId(cid)).map(|c| c.account.0) else {
-                    continue;
-                };
-                let on = if let Some(&v) = acct_cp.get(&aid) {
-                    v
-                } else {
-                    let t = Target::account(&flag_env, aid).await?;
-                    let v = flag_env.feature_enabled(&t, "discussion_checkpoints").await?;
-                    acct_cp.insert(aid, v);
-                    v
-                };
-                if on {
-                    cp_cids.push(cid);
-                }
-            }
-            // Checkpoints: sub-assignments needing grading or submitting in checkpoint
-            // courses, and upcoming ones in the user's checkpoint context codes.
-            let (sub_g, sub_s) = if cp_cids.is_empty() {
-                (vec![], vec![])
-            } else {
-                (
-                    db::todo_assignments_needing_grading(pool, me, &grading_cids, &cp_cids, true).await?,
-                    db::todo_assignments_needing_submitting(pool, me, &student_cids, &cp_cids, true, now - Duration::days(28), end_at, now).await?,
-                )
-            };
-            let mut uc_cp_cids: Vec<i64> = Vec::new();
-            for &(cid, _, _, aid, _, _) in &db::course_basic_info(pool, &uc_cids).await? {
-                let on = if let Some(&v) = acct_cp.get(&aid) {
-                    v
-                } else {
-                    let t = Target::account(&flag_env, aid).await?;
-                    let v = flag_env.feature_enabled(&t, "discussion_checkpoints").await?;
-                    acct_cp.insert(aid, v);
-                    v
-                };
-                if on {
-                    uc_cp_cids.push(cid);
-                }
-            }
-            let sub_u = db::upcoming_assignment_ids(pool, &uc_cp_cids, now, end_at, "SubAssignment").await?;
-
-            let mut grading_rows = db::todo_assignments_needing_grading(pool, me, &grading_cids, &cp_cids, false).await?;
-            grading_rows.extend(sub_g);
-            let mut submitting_rows = db::todo_assignments_needing_submitting(
-                pool,
-                me,
-                &student_cids,
-                &cp_cids,
-                false,
-                now - Duration::days(28),
-                end_at,
-                now,
-            )
-            .await?;
-            submitting_rows.extend(sub_s);
-            submitting_rows.extend(prsa_submitting);
-
-            // Upcoming calendar events + assignments (next 7 days)
-            let mut context_codes: Vec<String> = vec![format!("user_{me}")];
-            context_codes.extend(uc_cids.iter().map(|id| format!("course_{id}")));
-            context_codes.extend(uc_gids.iter().map(|id| format!("group_{id}")));
-            let section_codes =
-                crate::routes::calendar::user_section_context_codes(&call, me, &context_codes, false, false).await?;
-            let user_asset = format!("user_{me}");
-            let mut cal_events = canvas_db::calendar_rows::list_calendar_events(
-                pool,
-                &canvas_db::calendar_rows::CalendarEventQuery {
-                    user_asset: Some(&user_asset),
-                    context_codes: &context_codes,
-                    section_codes: &section_codes,
-                    date_filter: canvas_db::calendar_rows::DateFilter::Between(now, end_at),
-                    important_dates: false,
-                    blackout_date: false,
-                },
-            )
-            .await?;
-            if !cal_events.is_empty() {
-                let ev_ids: Vec<i64> = cal_events.iter().map(|e| e.id).collect();
-                let children = canvas_db::calendar_rows::calendar_events_by_parent_ids(pool, &ev_ids).await?;
-                let with_children: HashSet<i64> = children
-                    .into_iter()
-                    .filter_map(|c| c.parent_calendar_event_id)
-                    .collect();
-                cal_events.retain(|e| e.context_type == "AppointmentGroup" || !with_children.contains(&e.id));
-            }
-            cal_events.truncate(20);
-            let mut upcoming_asg_ids = db::upcoming_assignment_ids(pool, &uc_cids, now, end_at, "Assignment").await?;
-            upcoming_asg_ids.extend(sub_u);
-            upcoming_asg_ids.extend(
-                db::upcoming_assignment_ids(pool, &in_pr(&uc_cids), now, end_at, "PeerReviewSubAssignment").await?,
-            );
-
-            // Load AssignmentRows for all referenced assignments (grading, submitting, upcoming)
-            let moderation_rows = db::todo_assignments_needing_moderation(pool, me, &moderate_cids, &cp_cids).await?;
-            if moderation_rows.len() > 1 {
-                // the moderation scope has no ORDER BY
-                return Err(Fallback("dashboard_sidebar moderation items without ORDER BY"));
-            }
-            let mut all_asg_ids: Vec<i64> = Vec::new();
-            for r in grading_rows.iter().chain(&moderation_rows) {
-                all_asg_ids.push(r.id);
-            }
-            for r in &submitting_rows {
-                all_asg_ids.push(r.id);
-            }
-            for &aid in &upcoming_asg_ids {
-                all_asg_ids.push(aid);
-            }
-            all_asg_ids.sort_unstable();
-            all_asg_ids.dedup();
-
-            // Check if any assignment has moderated_grading (needs_moderation)
-            let arows_opt = if all_asg_ids.is_empty() {
-                None
-            } else {
-                let need = canvas_serializers::assignment::AssignmentNeed {
-                    assignments: all_asg_ids.clone(),
-                    viewer: Some(me),
-                    include_needs_grading: true,
-                    ..canvas_serializers::assignment::AssignmentNeed::default()
-                };
-                let rows = canvas_serializers::assignment::AssignmentRows::load(pool, &need, root_id, now).await?;
-                Some(rows)
-            };
-
-            // `parent_assignment.discussion_topic.reply_to_entry_required_count` per checkpoint
-            let sub_parents: Vec<i64> = arows_opt
-                .iter()
-                .flat_map(|ar| ar.assignments.values())
-                .filter(|a| a.kind == "SubAssignment")
-                .filter_map(|a| a.parent_assignment_id)
-                .collect();
-            let required_replies: HashMap<i64, Option<i32>> =
-                canvas_db::calendar_feed_rows::reply_to_entry_required_counts(pool, &sub_parents)
-                    .await?
-                    .into_iter()
-                    .collect();
-            // `Grade %{assignment} Reply to Topic`-style titles; `None` for a plain assignment
-            // (`courses/_recent_event` defaults a missing count to 1; the to-do list doesn't)
-            let checkpoint_suffix = |a: &canvas_db::serializer_assignment_rows::Assignment, default_one: bool| -> Result<Option<String>, Fallback> {
-                if a.kind != "SubAssignment" {
-                    return Ok(None);
-                }
-                match a.sub_assignment_tag.as_deref() {
-                    Some("reply_to_topic") => Ok(Some(" Reply to Topic".to_string())),
-                    Some("reply_to_entry") => {
-                        let n = a
-                            .parent_assignment_id
-                            .and_then(|p| required_replies.get(&p).copied().flatten())
-                            .or(default_one.then_some(1))
-                            .ok_or(Fallback("checkpoint without reply_to_entry_required_count"))?;
-                        Ok(Some(format!(" Required Replies ({n})")))
-                    }
-                    _ => Err(Fallback("checkpoint with unknown sub_assignment_tag")),
-                }
-            };
-
-            let open_in_new_tab = match Target::load(
-                &flag_env,
-                canvas_db::feature_flags::ContextRef::User(me),
-            )
-            .await?
-            {
-                Some(ut) => flag_env.feature_enabled(&ut, "open_todos_in_new_tab").await?,
-                None => false,
-            };
-
-            // Filter submitting_rows by DA visibility + compute per-assignment metadata via AssignmentView
-            let mut grading_counts: HashMap<i64, i64> = HashMap::new();
-            let mut asg_due_label: HashMap<i64, String> = HashMap::new();
-            let mut upcoming_asg_list: Vec<(i64, chrono::NaiveDateTime, String, i64, Option<f64>, Option<String>)> = Vec::new();
-            let mut course_short_names: HashMap<i64, String> = HashMap::new();
-            let mut all_sn_cids: Vec<i64> = cids.clone();
-            all_sn_cids.extend(uc_cids.iter().copied());
-            all_sn_cids.sort_unstable();
-            all_sn_cids.dedup();
-            for (cid, name, _, code, _, _) in db::course_sidebar_info(pool, &all_sn_cids).await? {
-                let sn = nicks
-                    .get(&cid)
-                    .map(String::as_str)
-                    .or(code.as_deref())
-                    .or(name.as_deref())
-                    .unwrap_or("")
-                    .to_string();
-                course_short_names.insert(cid, sn);
-            }
-
-            if let Some(ref arows) = arows_opt {
-                let (gscope, cw_scope) = arows.policy_scopes(Some(me), root_id);
-                let mut cw_perm = crate::routes::calendar::assignments_cal::CwCalPerm::load(&call, &gscope, &cw_scope).await?;
-                let enc_key = crate::routes::calendar::assignments_cal::encryption_key(&call)?.to_string();
-                let jwt_key = crate::routes::calendar::assignments_cal::jwt_encryption_key()?;
-                let (vis_sub, g_cnts, due_lbls, up_asgs) = cw_perm
-                    .ask(|p| {
-                        let v = canvas_serializers::View {
-                            p,
-                            rows: &arows.base,
-                            viewer: Some(me),
-                            domain_root: root_id,
-                            origin: &call.origin,
-                        };
-                        let av = canvas_serializers::assignment::AssignmentView {
-                            view: &v,
-                            rows: arows,
-                            encryption_key: &enc_key,
-                            jwt_key,
-                        };
-                        let mut vis: HashSet<i64> = HashSet::new();
-                        for r in &submitting_rows {
-                            if let Some(a) = arows.assignments.get(&r.id) {
-                                if av.assignment_visible_to_user(a, Some(me)) {
-                                    vis.insert(r.id);
-                                }
-                            }
-                        }
-                        let mut gcnt: HashMap<i64, i64> = HashMap::new();
-                        let mut dlbl: HashMap<i64, String> = HashMap::new();
-                        for &aid in &all_asg_ids {
-                            if let Some(a) = arows.assignments.get(&aid) {
-                                if let Some(c) = arows.needs_grading_counts.get(&aid) {
-                                    gcnt.insert(aid, *c);
-                                }
-                                let has_ovs = arows
-                                    .overrides
-                                    .iter()
-                                    .any(|o| o.assignment_id == Some(aid) && o.workflow_state == "active");
-                                // `due_at(assignment, @current_user)`
-                                let due = if has_ovs {
-                                    match av.due_at_label_date(a).map_err(|canvas_serializers::Unported(why)| Fallback(why))? {
-                                        canvas_serializers::assignment::DueAtLabel::Multiple => {
-                                            dlbl.insert(aid, "Multiple Due Dates".to_string());
-                                            continue;
-                                        }
-                                        canvas_serializers::assignment::DueAtLabel::Single(d) => d,
-                                    }
-                                } else {
-                                    a.due_at
-                                };
-                                let lbl = match due {
-                                    Some(dt) => canvas_serializers::locked_for::datetime_string_event(dt, now),
-                                    None => "No Due Date".to_string(),
-                                };
-                                dlbl.insert(aid, lbl);
-                            }
-                        }
-                        let mut ulist = Vec::new();
-                        for &aid in &upcoming_asg_ids {
-                            let Some(a) = arows.assignments.get(&aid) else { continue };
-                            if !av.assignment_visible_to_user(a, Some(me)) {
-                                continue;
-                            }
-                            let has_ovs = arows
-                                .overrides
-                                .iter()
-                                .any(|o| o.assignment_id == Some(aid) && o.workflow_state == "active");
-                            // `select_upcoming_assignments` over `overridden_for(user)`; the sort
-                            // key is the first due date of `dates_hash_visible_to(user)`
-                            let mut range_checked = false;
-                            let due = if !has_ovs {
-                                a.due_at
-                            } else if p.facts.courses.get(&CourseId(a.context_id)).is_some_and(|c| {
-                                ["manage_assignments_add", "manage_assignments_edit", "manage_assignments_delete"]
-                                    .iter()
-                                    .any(|r| p.grants(c, Some(UserId(me)), r))
-                            }) {
-                                let dates = av
-                                    .visible_due_dates(a)
-                                    .map_err(|canvas_serializers::Unported(why)| Fallback(why))?;
-                                if !dates.iter().flatten().any(|d| *d >= now && *d <= end_at) {
-                                    continue;
-                                }
-                                range_checked = true;
-                                dates.iter().flatten().next().copied()
-                            } else {
-                                av.overridden_dates_for(a, Some(me)).2
-                            };
-                            let Some(due) = due else { continue };
-                            if !range_checked && (due < now || due > end_at) {
-                                continue;
-                            }
-                            ulist.push((
-                                a.id,
-                                due,
-                                a.title.clone().unwrap_or_default(),
-                                a.context_id,
-                                a.points_possible,
-                                a.submission_types.clone(),
-                            ));
-                        }
-                        Ok::<_, Fallback>((vis, gcnt, dlbl, ulist))
-                    })
-                    .await??;
-                submitting_rows.retain(|r| vis_sub.contains(&r.id));
-                grading_counts = g_cnts;
-                // `assignments_arr.reject { |a| counts[a.global_id] == 0 }`
-                grading_rows.retain(|r| grading_counts.get(&r.id).copied().unwrap_or(0) > 0);
-                asg_due_label = due_lbls;
-                upcoming_asg_list = up_asgs;
-            }
-
-            // Sort grading & submitting matching `ToDoListPresenter`
-            grading_rows.sort_by_key(|r| (r.due_at.or(r.created_at), r.id));
-            submitting_rows.sort_by_key(|r| (r.due_at.or(r.created_at), r.id));
-
-            // Render `courses/_to_do_list.html.erb`
-            let mut out = String::new();
-            let visible_limit = 5usize;
-            if !grading_rows.is_empty() || !moderation_rows.is_empty() || !submitting_rows.is_empty() {
-                let heading = if render_both && facts.has_student_enrollment {
-                    "Teacher To Do"
-                } else {
-                    "To Do"
-                };
-                out.push_str(&format!(
-                    "\n      <h2 class=\"todo-list-header\" tabindex=\"-1\">\n          {heading}\n      </h2>\n      <ul class=\"right-side-list to-do-list\">\n"
-                ));
-                for (i, r) in grading_rows.iter().enumerate() {
-                    let hidden_style = if i >= visible_limit { "display: none;" } else { "" };
-                    let target_attr = if open_in_new_tab { "target=\"_blank\"" } else { "" };
-                    let cnt = grading_counts.get(&r.id).copied().unwrap_or(0);
-                    let badge = if cnt > 999 { "999+".to_string() } else { cnt.to_string() };
-                    let sr_label = if cnt > 999 {
-                        "More than 999 submissions need grading".to_string()
-                    } else if cnt == 1 {
-                        "1 submission needs grading".to_string()
-                    } else {
-                        format!("{cnt} submissions need grading")
-                    };
-                    let a_opt = arows_opt.as_ref().and_then(|ar| ar.assignments.get(&r.id));
-                    let title = a_opt.and_then(|a| a.title.as_deref()).unwrap_or("");
-                    let ctx_sn = nicks
-                        .get(&r.context_id)
-                        .map(String::as_str)
-                        .or(r.course_short_name.as_deref())
-                        .or(r.course_name.as_deref())
-                        .unwrap_or("");
-                    let due_lbl = asg_due_label.get(&r.id).map(String::as_str).unwrap_or("No Due Date");
-                    let pts_html = if let Some(pp) = a_opt.and_then(|a| a.points_possible) {
-                        let pts_txt = if (pp - 1.0).abs() < 1e-9 {
-                            "1 point".to_string()
-                        } else {
-                            format!("{} points", fmt_score_num(pp))
-                        };
-                        format!("{pts_txt}\n                    &bullet;\n                  ")
-                    } else {
-                        String::new()
-                    };
-                    let suffix = match a_opt {
-                        Some(a) => checkpoint_suffix(a, false)?,
-                        None => None,
-                    };
-                    let (grade_aid, asset) = match (&suffix, r.parent_assignment_id) {
-                        (Some(_), Some(pid)) => (pid, format!("sub_assignment_{}", r.id)),
-                        (Some(_), None) => return Err(Fallback("sub_assignment missing parent_assignment_id")),
-                        (None, _) => (r.id, format!("assignment_{}", r.id)),
-                    };
-                    let href = format!("/courses/{}/gradebook/speed_grader?assignment_id={grade_aid}", r.context_id);
-                    let ignore_href = format!("{}/api/v1/users/self/todo/{asset}/grading", call.origin);
-                    let sr_ignore = format!("Ignore {title} until new submission");
-                    out.push_str(&format!(
-                        "          <li class=\"todo\" style=\"{hidden_style}\">\n            <a\n              class=\"item\"\n              href=\"{href}\"\n              {target_attr}\n              data-track-category=\"dashboard\"\n              data-track-label=\"todo needs grading\"\n            >\n              <div class=\"todo-badge-wrapper\">\n                <div class=\"todo-badge\">\n                  <span aria-hidden=\"true\">{badge}</span>\n                  <span class=\"screenreader-only\">{sr_label}</span>\n                </div>\n              </div>\n              <div class=\"todo-details\">\n                  <b class=\"todo-details__title\">Grade {}</b>\n                  <p class=\"todo-details__context\">\n                    {}\n                  </p>\n                <p>\n                  {pts_html}{}\n                </p>\n              </div>\n            </a>\n            <button type=\"button\" class=\"Button Button--icon-action disable_item_link disable-todo-item-link\"\n   title=\"Ignore until new submission\"\n   href=\"#\"\n   data-api-href=\"{ignore_href}\"\n   data-flash-message=\"This item will reappear when a new submission is made.\"\n>\n  <i class=\"icon-x\" style=\"margin-top:6px\"></i>\n  <span class=\"screenreader-only\">{}</span>\n</button>\n          </li>\n",
-                        html_escape_attr(&format!("{title}{}", suffix.as_deref().unwrap_or(""))),
-                        html_escape_attr(ctx_sn),
-                        html_escape_attr(due_lbl),
-                        html_escape_attr(&sr_ignore),
-                    ));
-                }
-                for (i, r) in moderation_rows.iter().enumerate() {
-                    let hidden_style = if i >= visible_limit { "display: none;" } else { "" };
-                    let a_opt = arows_opt.as_ref().and_then(|ar| ar.assignments.get(&r.id));
-                    let st = a_opt.and_then(|a| a.submission_types.as_deref()).unwrap_or("");
-                    let (icon_aria, icon_class) = match st {
-                        "online_quiz" => ("Quiz", "icon-quiz"),
-                        "discussion_topic" => ("Discussion", "icon-discussion"),
-                        "peer_review" => ("Peer Review", "icon-peer-review"),
-                        _ => ("Assignment", "icon-assignment"),
-                    };
-                    let title = a_opt.and_then(|a| a.title.as_deref()).unwrap_or("");
-                    let ctx_sn = nicks
-                        .get(&r.context_id)
-                        .map(String::as_str)
-                        .or(r.course_short_name.as_deref())
-                        .or(r.course_name.as_deref())
-                        .unwrap_or("");
-                    let due_lbl = asg_due_label.get(&r.id).map(String::as_str).unwrap_or("No Due Date");
-                    let pts_html = if let Some(pp) = a_opt.and_then(|a| a.points_possible) {
-                        let pts_txt = if (pp - 1.0).abs() < 1e-9 {
-                            "1 point".to_string()
-                        } else {
-                            format!("{} points", fmt_score_num(pp))
-                        };
-                        format!("{pts_txt}\n                    &bullet;\n                  ")
-                    } else {
-                        String::new()
-                    };
-                    let href = format!("/courses/{}/assignments/{}/moderate", r.context_id, r.id);
-                    let ignore_href = format!("{}/api/v1/users/self/todo/assignment_{}/moderation", call.origin, r.id);
-                    let sr_ignore = format!("Ignore {title} until new mark");
-                    out.push_str(&format!(
-                        "          <li class=\"todo\" style=\"{hidden_style}\">\n            <a\n            class=\"item\"\n            href=\"{href}\"\n            data-track-category=\"dashboard\"\n            data-track-label=\"todo needs moderation\"\n            >\n              <i class=\"{icon_class}\" aria-label=\"{icon_aria}\"></i>\n              <div class=\"todo-details\">\n                <b class=\"todo-details__title\">Moderate {}</b>\n                  <p class=\"todo-details__context\">\n                    {}\n                  </p>\n                <p>\n                  {pts_html}{}\n                </p>\n              </div>\n            </a>\n            <button type=\"button\" class=\"Button Button--icon-action disable_item_link disable-todo-item-link\"\n   title=\"Ignore until new mark\"\n   href=\"#\"\n   data-api-href=\"{ignore_href}\"\n   data-flash-message=\"This item will reappear when there are new grades to moderate.\"\n>\n  <i class=\"icon-x\" style=\"margin-top:6px\"></i>\n  <span class=\"screenreader-only\">{}</span>\n</button>\n          </li>\n",
-                        html_escape_attr(title),
-                        html_escape_attr(ctx_sn),
-                        html_escape_attr(due_lbl),
-                        html_escape_attr(&sr_ignore),
-                    ));
-                }
-                for (i, r) in submitting_rows.iter().enumerate() {
-                    let hidden_style = if i >= visible_limit { "display: none;" } else { "" };
-                    let a_opt = arows_opt.as_ref().and_then(|ar| ar.assignments.get(&r.id));
-                    let st = a_opt.and_then(|a| a.submission_types.as_deref()).unwrap_or("");
-                    let (icon_aria, icon_class) = match st {
-                        "online_quiz" => ("Quiz", "icon-quiz"),
-                        "discussion_topic" => ("Discussion", "icon-discussion"),
-                        "peer_review" => ("Peer Review", "icon-peer-review"),
-                        _ => ("Assignment", "icon-assignment"),
-                    };
-                    let title = a_opt.and_then(|a| a.title.as_deref()).unwrap_or("");
-                    let action_str = if st == "online_quiz" {
-                        format!("Take {title}")
-                    } else if a_opt.is_some_and(|a| a.grading_type.as_deref() != Some("not_graded"))
-                        && !matches!(st, "" | "none" | "not_graded" | "on_paper" | "wiki_page")
-                    {
-                        format!("Turn in {title}")
-                    } else {
-                        format!("Complete {title}")
-                    };
-                    let ctx_sn = nicks
-                        .get(&r.context_id)
-                        .map(String::as_str)
-                        .or(r.course_short_name.as_deref())
-                        .or(r.course_name.as_deref())
-                        .unwrap_or("");
-                    let due_lbl = asg_due_label.get(&r.id).map(String::as_str).unwrap_or("No Due Date");
-                    let pts_html = if let Some(pp) = a_opt.and_then(|a| a.points_possible) {
-                        let pts_txt = if (pp - 1.0).abs() < 1e-9 {
-                            "1 point".to_string()
-                        } else {
-                            format!("{} points", fmt_score_num(pp))
-                        };
-                        format!("{pts_txt}\n                    &bullet;\n                  ")
-                    } else {
-                        String::new()
-                    };
-                    let suffix = match a_opt {
-                        Some(a) => checkpoint_suffix(a, false)?,
-                        None => None,
-                    };
-                    let (page_path, asset) = match (&suffix, r.parent_assignment_id) {
-                        _ if r.kind == "PeerReviewSubAssignment" => (
-                            format!(
-                                "{}/peer_reviews",
-                                r.parent_assignment_id
-                                    .ok_or(Fallback("peer review sub_assignment missing parent_assignment_id"))?
-                            ),
-                            format!("peer_review_sub_assignment_{}", r.id),
-                        ),
-                        (Some(_), Some(pid)) => (format!("{pid}#submit"), format!("sub_assignment_{}", r.id)),
-                        (Some(_), None) => return Err(Fallback("sub_assignment missing parent_assignment_id")),
-                        (None, _) => (format!("{}#submit", r.id), format!("assignment_{}", r.id)),
-                    };
-                    let action_str = format!("{action_str}{}", suffix.as_deref().unwrap_or(""));
-                    let href = format!("/courses/{}/assignments/{page_path}", r.context_id);
-                    let ignore_href = format!("{}/api/v1/users/self/todo/{asset}/submitting?permanent=1", call.origin);
-                    let sr_ignore = format!("Ignore {title}");
-                    out.push_str(&format!(
-                        "          <li class=\"todo\" style=\"{hidden_style}\">\n            <a\n              class=\"item\"\n              href=\"{href}\"\n              data-track-category=\"dashboard\"\n              data-track-label=\"todo needs submitting\"\n            >\n              <i class=\"{icon_class}\" aria-label=\"{icon_aria}\"></i>\n              <div class=\"todo-details\">\n                  <b  class=\"todo-details__title\">{}</b>\n                  <p class=\"todo-details__context\">\n                    {}\n                  </p>\n                <p>\n                  {pts_html}{}\n                </p>\n              </div>\n            </a>\n            <button type=\"button\" class=\"Button Button--icon-action disable_item_link disable-todo-item-link\"\n   title=\"Ignore this assignment\"\n   href=\"#\"\n   data-api-href=\"{ignore_href}\"\n   data-flash-message=\"\"\n>\n  <i class=\"icon-x\" style=\"margin-top:6px\"></i>\n  <span class=\"screenreader-only\">{}</span>\n</button>\n          </li>\n",
-                        html_escape_attr(&action_str),
-                        html_escape_attr(ctx_sn),
-                        html_escape_attr(due_lbl),
-                        html_escape_attr(&sr_ignore),
-                    ));
-                }
-                let hidden_count = grading_rows.len().saturating_sub(visible_limit)
-                    + moderation_rows.len().saturating_sub(visible_limit)
-                    + submitting_rows.len().saturating_sub(visible_limit);
-                if hidden_count > 0 {
-                    out.push_str(&format!(
-                        "          <li>\n          <a href=\"#\" class=\"more_link\">\n            {hidden_count} more...\n          </a>\n          </li>\n"
-                    ));
-                }
-                out.push_str("      </ul>\n");
-            }
-
-            // Render Coming Up (`shared/_event_list` + `courses/_recent_event`)
-            enum UpcomingItem {
-                Cal {
-                    id: i64,
-                    start_at: chrono::NaiveDateTime,
-                    title: String,
-                    ctx_name: String,
-                },
-                Asg {
-                    id: i64,
-                    due_at: chrono::NaiveDateTime,
-                    title: String,
-                    course_id: i64,
-                    ctx_name: String,
-                    points_possible: Option<f64>,
-                    submission_types: Option<String>,
-                    due_label: String,
-                    /// `readable_grade(submission)` unless the assignment is muted
-                    grade: Option<String>,
-                },
-            }
-            let mut up_items: Vec<UpcomingItem> = Vec::new();
-            let up_ids: Vec<i64> = upcoming_asg_list.iter().map(|u| u.0).collect();
-            let my_grades: HashMap<i64, (Option<String>, String)> =
-                db::user_submission_grades(pool, me, &up_ids)
-                    .await?
-                    .into_iter()
-                    .map(|(aid, g, ws)| (aid, (g, ws)))
-                    .collect();
-            let mut group_names_cache: HashMap<i64, String> = HashMap::new();
-            let ev_gids: Vec<i64> = cal_events
-                .iter()
-                .filter(|e| e.context_type == "Group")
-                .map(|e| e.context_id)
-                .collect();
-            if !ev_gids.is_empty() {
-                for (gid, gname) in db::group_names(pool, &ev_gids).await? {
-                    group_names_cache.insert(gid, gname.unwrap_or_default());
-                }
-            }
-            for ev in &cal_events {
-                let Some(sa) = ev.start_at else { continue };
-                let cname = match ev.context_type.as_str() {
-                    "Course" => course_short_names.get(&ev.context_id).cloned().unwrap_or_default(),
-                    "User" => canvas_db::users::profile(pool, me)
-                        .await?
-                        .map(|p| p.short_name().to_string())
-                        .unwrap_or_default(),
-                    "Group" => group_names_cache.get(&ev.context_id).cloned().unwrap_or_default(),
-                    _ => return Err(Fallback("dashboard_sidebar coming_up context")),
-                };
-                up_items.push(UpcomingItem::Cal {
-                    id: ev.id,
-                    start_at: sa,
-                    title: ev.title.clone().unwrap_or_default(),
-                    ctx_name: cname,
-                });
-            }
-            for (aid, due, title, cid, pp, st) in upcoming_asg_list {
-                let cname = course_short_names.get(&cid).cloned().unwrap_or_default();
-                // a checkpoint links to its parent and names its checkpoint
-                let (link_id, title) = match arows_opt.as_ref().and_then(|ar| ar.assignments.get(&aid)) {
-                    // `recent_event_url` links a peer review sub-assignment to its parent
-                    Some(a) if a.kind == "PeerReviewSubAssignment" => (
-                        a.parent_assignment_id
-                            .ok_or(Fallback("peer review sub_assignment missing parent_assignment_id"))?,
-                        title,
-                    ),
-                    Some(a) => match checkpoint_suffix(a, true)? {
-                        Some(sfx) => (
-                            a.parent_assignment_id
-                                .ok_or(Fallback("sub_assignment missing parent_assignment_id"))?,
-                            format!("{title}{sfx}"),
-                        ),
-                        None => (aid, title),
-                    },
-                    None => (aid, title),
-                };
-                let due_label = asg_due_label
-                    .get(&aid)
-                    .cloned()
-                    .unwrap_or_else(|| canvas_serializers::locked_for::datetime_string_event(due, now));
-                let grade = match (my_grades.get(&aid), arows_opt.as_ref().and_then(|ar| ar.assignments.get(&aid))) {
-                    (Some((g, ws)), Some(a)) if !a.muted => {
-                        format_readable_grade(g.as_deref(), ws, a.grading_type.as_deref(), pp)
-                    }
-                    _ => None,
-                };
-                up_items.push(UpcomingItem::Asg {
-                    grade,
-                    id: link_id,
-                    due_at: due,
-                    title,
-                    course_id: cid,
-                    ctx_name: cname,
-                    points_possible: pp,
-                    submission_types: st,
-                    due_label,
-                });
-            }
-            up_items.sort_by(|a, b| {
-                let ka = match a {
-                    UpcomingItem::Cal { start_at, title, .. } => (*start_at, title.to_lowercase()),
-                    UpcomingItem::Asg { due_at, title, .. } => (*due_at, title.to_lowercase()),
-                };
-                let kb = match b {
-                    UpcomingItem::Cal { start_at, title, .. } => (*start_at, title.to_lowercase()),
-                    UpcomingItem::Asg { due_at, title, .. } => (*due_at, title.to_lowercase()),
-                };
-                ka.cmp(&kb)
-            });
-            up_items.truncate(20);
-
-            let cal_url = format!("{}/calendar", call.origin);
-            out.push_str(&format!(
-                "\n<div class=\"events_list\n  coming_up\"\n>\n  <div class=\"h2 shared-space\">\n    <h2>Coming Up</h2>\n      <a\n        class='event-list-view-calendar icon-calendar-day standalone-icon element_toggler_inst_focus_ring'\n        href='{cal_url}'\n      >\n        View Calendar\n      </a>\n  </div>\n  <ul class=\"right-side-list events\">\n"
-            ));
-            if up_items.is_empty() {
-                out.push_str("    <li>\n      <small>\n          Nothing for the next week\n      </small>\n    </li>\n");
-            } else {
-                let mut display_count = 3usize;
-                if up_items.len() == display_count + 1 {
-                    display_count += 1;
-                }
-                for (i, item) in up_items.iter().enumerate() {
-                    let hidden_style = if i >= display_count { "display: none;" } else { "" };
-                    match item {
-                        UpcomingItem::Cal { start_at, title, ctx_name, .. } => {
-                            let href = format!(
-                                "{}/calendar?month={}&year={}",
-                                call.origin,
-                                start_at.month(),
-                                start_at.year()
-                            );
-                            let dt_str = canvas_serializers::locked_for::datetime_string_event(*start_at, now);
-                            out.push_str(&format!(
-                                "    <li style=\"{hidden_style}\" class=\"event\">\n  <a\n    data-track-category=\"dashboard\"\n    data-track-label=\"recent event\"\n    href=\"{href}\"\n  >\n    <i class=\"icon-calendar-day\" aria-label=\"Event\"></i>\n    <div class=\"event-details\">\n      <b class=\"event-details__title\">{}</b>\n        <p>{}</p>\n      <p>\n          {}\n      </p>\n    </div>\n  </a>\n</li>\n",
-                                html_escape_attr(title),
-                                html_escape_attr(ctx_name),
-                                html_escape_attr(&dt_str),
-                            ));
-                        }
-                        UpcomingItem::Asg { id, title, course_id, ctx_name, points_possible, submission_types, due_label, grade, .. } => {
-                            let href = format!("/courses/{course_id}/assignments/{id}");
-                            let (icon_aria, icon_class) = match submission_types.as_deref() {
-                                Some("online_quiz") => ("Quiz", "icon-quiz"),
-                                Some("discussion_topic") => ("Discussion", "icon-discussion"),
-                                Some("peer_review") => ("Peer Review", "icon-peer-review"),
-                                _ => ("Assignment", "icon-assignment"),
-                            };
-                            let pts_html = if let Some(g) = grade {
-                                format!("{}\n            &bullet;\n          ", html_escape_attr(g))
-                            } else if let Some(pp) = points_possible {
-                                let pts_txt = if (*pp - 1.0).abs() < 1e-9 {
-                                    "1 point".to_string()
-                                } else {
-                                    format!("{} points", fmt_score_num(*pp))
-                                };
-                                format!("{pts_txt}\n            &bullet;\n          ")
-                            } else {
-                                String::new()
-                            };
-                            out.push_str(&format!(
-                                "    <li style=\"{hidden_style}\" class=\"event\">\n  <a\n    data-track-category=\"dashboard\"\n    data-track-label=\"recent event\"\n    href=\"{href}\"\n  >\n    <i class=\"{icon_class}\" aria-label=\"{icon_aria}\"></i>\n    <div class=\"event-details\">\n      <b class=\"event-details__title\">{}</b>\n        <p>{}</p>\n      <p>\n          {pts_html}{}\n      </p>\n    </div>\n  </a>\n</li>\n",
-                                html_escape_attr(title),
-                                html_escape_attr(ctx_name),
-                                html_escape_attr(due_label),
-                            ));
-                        }
-                    }
-                }
-                if up_items.len() > display_count {
-                    let more = up_items.len() - display_count;
-                    let more_txt = if up_items.len() >= 20 {
-                        format!("at least {more} more in the next week")
-                    } else {
-                        format!("{more} more in the next week")
-                    };
-                    out.push_str(&format!(
-                        "    <li>\n      <a href=\"#\" class=\"more_link\">\n        {more_txt}\n        &hellip;</a>\n    </li>\n"
-                    ));
-                }
-            }
-            out.push_str("  </ul>\n</div>\n");
-            Some(out)
+            let parts = teacher_todo_and_coming_up(&call, me, root_id, &cids, now, end_at, TodoScope::Dashboard { render_both, has_student_enrollment: facts.has_student_enrollment }).await?;
+            Some(format!("{}{}", parts.todo, parts.coming_up))
         }
     } else {
         None
@@ -3547,4 +2775,856 @@ pub(crate) async fn find_or_create_mcc_account(
     );
     db::update_account_settings(pool, root_id, &yaml::encode(&Yaml::Hash(settings)), now).await?;
     Ok(mcc_id)
+}
+
+
+/// Which page renders `courses/_to_do_list` and the Coming Up `shared/_event_list`.
+#[derive(Clone, Copy)]
+pub(crate) enum TodoScope {
+    /// `dashboard_sidebar`: `contexts: nil`, the user's own context codes, and
+    /// the "Teacher To Do" heading under `render_both_to_do_lists`.
+    Dashboard { render_both: bool, has_student_enrollment: bool },
+    /// The course home: `contexts: [@context]` (no context names), Coming Up
+    /// over `course_N`, and the calendar link for the course.
+    Course(i64),
+}
+
+/// Stands in for a context name the course home doesn't show (`show_context`
+/// false); its wrapping lines are removed after rendering.
+const NO_CONTEXT: &str = "\u{1}no-context\u{1}";
+
+fn ctx_arg(show_context: bool, name: &str) -> String {
+    if show_context { html_escape_attr(name) } else { NO_CONTEXT.to_string() }
+}
+
+fn drop_context_lines(html: String) -> String {
+    html.replace(&format!("                  <p class=\"todo-details__context\">\n                    {NO_CONTEXT}\n                  </p>\n"), "")
+        .replace(&format!("        <p>{NO_CONTEXT}</p>\n"), "")
+}
+
+/// The to-do list and the Coming Up list, which the course home places apart.
+pub(crate) struct TodoComingUp {
+    pub todo: String,
+    pub coming_up: String,
+}
+
+/// `courses/_to_do_list` (`ToDoListPresenter`) and the Coming Up
+/// `shared/_event_list` over `User#upcoming_events` for a teacher. `cids`:
+/// the courses the to-do list is drawn from.
+pub(crate) async fn teacher_todo_and_coming_up(
+    call: &Call,
+    me: i64,
+    root_id: i64,
+    cids: &[i64],
+    now: chrono::NaiveDateTime,
+    end_at: chrono::NaiveDateTime,
+    scope: TodoScope,
+) -> Result<TodoComingUp, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
+    let flag_env = Env {
+        pool,
+        registry: &call.ctx.app.flags,
+        site_admin_id: site_admin,
+        domain_root_account_id: Some(root_id),
+        local: call.ctx.app.test_mode,
+    };
+    // Verify UTC user TZ (so `datetime_string_event` matches Rails `Time.zone`)
+    let me_row = db::user_prefs(pool, me).await?.ok_or(Fallback("user row"))?;
+    let root_layout_tz = canvas_db::accounts::layout(pool, root_id)
+        .await?
+        .ok_or(Fallback("root account row"))?;
+    let tz_name = me_row
+        .time_zone
+        .as_deref()
+        .or(root_layout_tz.default_time_zone.as_deref())
+        .unwrap_or("UTC");
+    if !matches!(tz_name, "UTC" | "Etc/UTC" | "GMT" | "") {
+        return Err(Fallback("dashboard_sidebar non-UTC tz"));
+    }
+    let me_prefs = decode_prefs_hash(me_row.preferences.as_deref())?;
+    let nicks = read_all_nicknames(pool, me, &me_prefs).await?;
+
+    // Guard unported todo/upcoming item types (moderated grading, peer reviews, ungraded quizzes, checkpoints)
+    let show_context = matches!(scope, TodoScope::Dashboard { .. });
+    // `contexts: [@context]` narrows every list to the course
+    let (uc_cids, uc_gids) = match scope {
+        TodoScope::Course(cid) => (vec![cid], vec![]),
+        TodoScope::Dashboard { .. } => db::user_cached_context_ids(pool, me).await?,
+    };
+    let mut student_cids = db::participating_student_course_ids(pool, me).await?;
+    if let TodoScope::Course(cid) = scope {
+        student_cids.retain(|&c| c == cid);
+    }
+    if db::ungraded_quizzes_needing_submitting_count(pool, me, &student_cids, now - Duration::days(28), end_at, now).await? > 0 {
+        return Err(Fallback("dashboard_sidebar ungraded quizzes"));
+    }
+    let pr_rows = db::planner_peer_reviews(pool, me, &student_cids, &[], now - Duration::days(14), now + Duration::days(14), None).await?;
+    if !pr_rows.is_empty() {
+        return Err(Fallback("dashboard_sidebar peer reviews"));
+    }
+    // Peer review sub-assignments (`peer_review_allocation_and_grading` courses): the
+    // coming-up list shows them; the to-do lists, which aren't ported, must be empty.
+    let mut pr_cids: Vec<i64> = Vec::new();
+    if db::has_active_peer_review_sub_assignments(pool, &cids).await?
+        || db::has_active_peer_review_sub_assignments(pool, &uc_cids).await?
+    {
+        let mut all: Vec<i64> = cids.iter().chain(&uc_cids).chain(&student_cids).copied().collect();
+        all.sort_unstable();
+        all.dedup();
+        for cid in all {
+            let on = match Target::load(&flag_env, canvas_db::feature_flags::ContextRef::Course(cid)).await? {
+                Some(t) => flag_env.feature_enabled(&t, "peer_review_allocation_and_grading").await?,
+                None => false,
+            };
+            if on {
+                pr_cids.push(cid);
+            }
+        }
+    }
+    let in_pr = |list: &[i64]| -> Vec<i64> { list.iter().copied().filter(|c| pr_cids.contains(c)).collect() };
+    let prsa_submitting = db::todo_peer_review_sub_assignments_needing_submitting(
+        pool,
+        me,
+        &in_pr(&student_cids),
+        now - Duration::days(14),
+        now + Duration::days(14),
+    )
+    .await?;
+    if prsa_submitting.len() > 1 {
+        // `ORDER BY due_at` alone leaves ties unordered
+        if prsa_submitting.windows(2).any(|w| w[0].due_at == w[1].due_at) {
+            return Err(Fallback("dashboard_sidebar peer review sub assignments tie"));
+        }
+    }
+    if db::peer_review_sub_assignments_may_need_grading(pool, &in_pr(&cids)).await? {
+        return Err(Fallback("dashboard_sidebar peer review sub assignments"));
+    }
+
+    // Compute manage_grades course IDs for To Do list
+    let mg_scope = GroupScope {
+        users: vec![UserId(me)],
+        courses: cids.iter().copied().map(CourseId).collect(),
+        accounts: vec![AccountId(root_id)],
+        ..GroupScope::default()
+    };
+    let mut mg_perm = Perm::load(&call, &mg_scope).await?;
+    let grading_cids: Vec<i64> = mg_perm
+        .ask(|p| {
+            cids.iter()
+                .copied()
+                .filter(|&cid| {
+                    p.facts
+                        .courses
+                        .get(&CourseId(cid))
+                        .is_some_and(|c| p.grants(c, Some(UserId(me)), "manage_grades"))
+                })
+                .collect()
+        })
+        .await?;
+
+    // `course_ids_for_todo_lists(:select_final_grade)`
+    let moderate_cids: Vec<i64> = mg_perm
+        .ask(|p| {
+            cids.iter()
+                .copied()
+                .filter(|&cid| {
+                    p.facts
+                        .courses
+                        .get(&CourseId(cid))
+                        .is_some_and(|c| p.grants(c, Some(UserId(me)), "select_final_grade"))
+                })
+                .collect()
+        })
+        .await?;
+
+    // Check checkpointed courses
+    let mut cp_cids: Vec<i64> = Vec::new();
+    let cinfo = db::course_basic_info(pool, &cids).await?;
+    let mut acct_cp: HashMap<i64, bool> = HashMap::new();
+    for &(cid, ..) in &cinfo {
+        let Some(aid) = mg_perm.facts.courses.get(&CourseId(cid)).map(|c| c.account.0) else {
+            continue;
+        };
+        let on = if let Some(&v) = acct_cp.get(&aid) {
+            v
+        } else {
+            let t = Target::account(&flag_env, aid).await?;
+            let v = flag_env.feature_enabled(&t, "discussion_checkpoints").await?;
+            acct_cp.insert(aid, v);
+            v
+        };
+        if on {
+            cp_cids.push(cid);
+        }
+    }
+    // Checkpoints: sub-assignments needing grading or submitting in checkpoint
+    // courses, and upcoming ones in the user's checkpoint context codes.
+    let (sub_g, sub_s) = if cp_cids.is_empty() {
+        (vec![], vec![])
+    } else {
+        (
+            db::todo_assignments_needing_grading(pool, me, &grading_cids, &cp_cids, true).await?,
+            db::todo_assignments_needing_submitting(pool, me, &student_cids, &cp_cids, true, now - Duration::days(28), end_at, now).await?,
+        )
+    };
+    let mut uc_cp_cids: Vec<i64> = Vec::new();
+    for &(cid, _, _, aid, _, _) in &db::course_basic_info(pool, &uc_cids).await? {
+        let on = if let Some(&v) = acct_cp.get(&aid) {
+            v
+        } else {
+            let t = Target::account(&flag_env, aid).await?;
+            let v = flag_env.feature_enabled(&t, "discussion_checkpoints").await?;
+            acct_cp.insert(aid, v);
+            v
+        };
+        if on {
+            uc_cp_cids.push(cid);
+        }
+    }
+    let sub_u = db::upcoming_assignment_ids(pool, &uc_cp_cids, now, end_at, "SubAssignment").await?;
+
+    let mut grading_rows = db::todo_assignments_needing_grading(pool, me, &grading_cids, &cp_cids, false).await?;
+    grading_rows.extend(sub_g);
+    let mut submitting_rows = db::todo_assignments_needing_submitting(
+        pool,
+        me,
+        &student_cids,
+        &cp_cids,
+        false,
+        now - Duration::days(28),
+        end_at,
+        now,
+    )
+    .await?;
+    submitting_rows.extend(sub_s);
+    submitting_rows.extend(prsa_submitting);
+
+    // Upcoming calendar events + assignments (next 7 days)
+    // `setup_context_lookups([course])` on the course home; `cached_context_codes` on the dashboard
+    let mut context_codes: Vec<String> = match scope {
+        TodoScope::Course(_) => vec![],
+        TodoScope::Dashboard { .. } => vec![format!("user_{me}")],
+    };
+    context_codes.extend(uc_cids.iter().map(|id| format!("course_{id}")));
+    context_codes.extend(uc_gids.iter().map(|id| format!("group_{id}")));
+    let section_codes =
+        crate::routes::calendar::user_section_context_codes(&call, me, &context_codes, false, false).await?;
+    let user_asset = format!("user_{me}");
+    let mut cal_events = canvas_db::calendar_rows::list_calendar_events(
+        pool,
+        &canvas_db::calendar_rows::CalendarEventQuery {
+            user_asset: Some(&user_asset),
+            context_codes: &context_codes,
+            section_codes: &section_codes,
+            date_filter: canvas_db::calendar_rows::DateFilter::Between(now, end_at),
+            important_dates: false,
+            blackout_date: false,
+        },
+    )
+    .await?;
+    if !cal_events.is_empty() {
+        let ev_ids: Vec<i64> = cal_events.iter().map(|e| e.id).collect();
+        let children = canvas_db::calendar_rows::calendar_events_by_parent_ids(pool, &ev_ids).await?;
+        let with_children: HashSet<i64> = children
+            .into_iter()
+            .filter_map(|c| c.parent_calendar_event_id)
+            .collect();
+        cal_events.retain(|e| e.context_type == "AppointmentGroup" || !with_children.contains(&e.id));
+    }
+    cal_events.truncate(20);
+    let mut upcoming_asg_ids = db::upcoming_assignment_ids(pool, &uc_cids, now, end_at, "Assignment").await?;
+    upcoming_asg_ids.extend(sub_u);
+    upcoming_asg_ids.extend(
+        db::upcoming_assignment_ids(pool, &in_pr(&uc_cids), now, end_at, "PeerReviewSubAssignment").await?,
+    );
+    // `select_available_assignments`: only courses with an `active_by_date`
+    // enrollment (the dashboard's cached contexts already are)
+    if let TodoScope::Course(cid) = scope {
+        if !db::course_user_has_active_by_date_enrollment(pool, cid, me).await? {
+            upcoming_asg_ids.clear();
+        }
+    }
+
+    // Load AssignmentRows for all referenced assignments (grading, submitting, upcoming)
+    let moderation_rows = db::todo_assignments_needing_moderation(pool, me, &moderate_cids, &cp_cids).await?;
+    if moderation_rows.len() > 1 {
+        // the moderation scope has no ORDER BY
+        return Err(Fallback("dashboard_sidebar moderation items without ORDER BY"));
+    }
+    let mut all_asg_ids: Vec<i64> = Vec::new();
+    for r in grading_rows.iter().chain(&moderation_rows) {
+        all_asg_ids.push(r.id);
+    }
+    for r in &submitting_rows {
+        all_asg_ids.push(r.id);
+    }
+    for &aid in &upcoming_asg_ids {
+        all_asg_ids.push(aid);
+    }
+    all_asg_ids.sort_unstable();
+    all_asg_ids.dedup();
+
+    // Check if any assignment has moderated_grading (needs_moderation)
+    let arows_opt = if all_asg_ids.is_empty() {
+        None
+    } else {
+        let need = canvas_serializers::assignment::AssignmentNeed {
+            assignments: all_asg_ids.clone(),
+            viewer: Some(me),
+            include_needs_grading: true,
+            ..canvas_serializers::assignment::AssignmentNeed::default()
+        };
+        let rows = canvas_serializers::assignment::AssignmentRows::load(pool, &need, root_id, now).await?;
+        Some(rows)
+    };
+
+    // `parent_assignment.discussion_topic.reply_to_entry_required_count` per checkpoint
+    let sub_parents: Vec<i64> = arows_opt
+        .iter()
+        .flat_map(|ar| ar.assignments.values())
+        .filter(|a| a.kind == "SubAssignment")
+        .filter_map(|a| a.parent_assignment_id)
+        .collect();
+    let required_replies: HashMap<i64, Option<i32>> =
+        canvas_db::calendar_feed_rows::reply_to_entry_required_counts(pool, &sub_parents)
+            .await?
+            .into_iter()
+            .collect();
+    // `Grade %{assignment} Reply to Topic`-style titles; `None` for a plain assignment
+    // (`courses/_recent_event` defaults a missing count to 1; the to-do list doesn't)
+    let checkpoint_suffix = |a: &canvas_db::serializer_assignment_rows::Assignment, default_one: bool| -> Result<Option<String>, Fallback> {
+        if a.kind != "SubAssignment" {
+            return Ok(None);
+        }
+        match a.sub_assignment_tag.as_deref() {
+            Some("reply_to_topic") => Ok(Some(" Reply to Topic".to_string())),
+            Some("reply_to_entry") => {
+                let n = a
+                    .parent_assignment_id
+                    .and_then(|p| required_replies.get(&p).copied().flatten())
+                    .or(default_one.then_some(1))
+                    .ok_or(Fallback("checkpoint without reply_to_entry_required_count"))?;
+                Ok(Some(format!(" Required Replies ({n})")))
+            }
+            _ => Err(Fallback("checkpoint with unknown sub_assignment_tag")),
+        }
+    };
+
+    let open_in_new_tab = match Target::load(
+        &flag_env,
+        canvas_db::feature_flags::ContextRef::User(me),
+    )
+    .await?
+    {
+        Some(ut) => flag_env.feature_enabled(&ut, "open_todos_in_new_tab").await?,
+        None => false,
+    };
+
+    // Filter submitting_rows by DA visibility + compute per-assignment metadata via AssignmentView
+    let mut grading_counts: HashMap<i64, i64> = HashMap::new();
+    let mut asg_due_label: HashMap<i64, String> = HashMap::new();
+    let mut upcoming_asg_list: Vec<(i64, chrono::NaiveDateTime, String, i64, Option<f64>, Option<String>)> = Vec::new();
+    let mut course_short_names: HashMap<i64, String> = HashMap::new();
+    let mut all_sn_cids: Vec<i64> = cids.to_vec();
+    all_sn_cids.extend(uc_cids.iter().copied());
+    all_sn_cids.sort_unstable();
+    all_sn_cids.dedup();
+    for (cid, name, _, code, _, _) in db::course_sidebar_info(pool, &all_sn_cids).await? {
+        let sn = nicks
+            .get(&cid)
+            .map(String::as_str)
+            .or(code.as_deref())
+            .or(name.as_deref())
+            .unwrap_or("")
+            .to_string();
+        course_short_names.insert(cid, sn);
+    }
+
+    if let Some(ref arows) = arows_opt {
+        let (gscope, cw_scope) = arows.policy_scopes(Some(me), root_id);
+        let mut cw_perm = crate::routes::calendar::assignments_cal::CwCalPerm::load(&call, &gscope, &cw_scope).await?;
+        let enc_key = crate::routes::calendar::assignments_cal::encryption_key(&call)?.to_string();
+        let jwt_key = crate::routes::calendar::assignments_cal::jwt_encryption_key()?;
+        let (vis_sub, g_cnts, due_lbls, up_asgs) = cw_perm
+            .ask(|p| {
+                let v = canvas_serializers::View {
+                    p,
+                    rows: &arows.base,
+                    viewer: Some(me),
+                    domain_root: root_id,
+                    origin: &call.origin,
+                };
+                let av = canvas_serializers::assignment::AssignmentView {
+                    view: &v,
+                    rows: arows,
+                    encryption_key: &enc_key,
+                    jwt_key,
+                };
+                let mut vis: HashSet<i64> = HashSet::new();
+                for r in &submitting_rows {
+                    if let Some(a) = arows.assignments.get(&r.id) {
+                        if av.assignment_visible_to_user(a, Some(me)) {
+                            vis.insert(r.id);
+                        }
+                    }
+                }
+                let mut gcnt: HashMap<i64, i64> = HashMap::new();
+                let mut dlbl: HashMap<i64, String> = HashMap::new();
+                for &aid in &all_asg_ids {
+                    if let Some(a) = arows.assignments.get(&aid) {
+                        if let Some(c) = arows.needs_grading_counts.get(&aid) {
+                            gcnt.insert(aid, *c);
+                        }
+                        let has_ovs = arows
+                            .overrides
+                            .iter()
+                            .any(|o| o.assignment_id == Some(aid) && o.workflow_state == "active");
+                        // `due_at(assignment, @current_user)`
+                        let due = if has_ovs {
+                            match av.due_at_label_date(a).map_err(|canvas_serializers::Unported(why)| Fallback(why))? {
+                                canvas_serializers::assignment::DueAtLabel::Multiple => {
+                                    dlbl.insert(aid, "Multiple Due Dates".to_string());
+                                    continue;
+                                }
+                                canvas_serializers::assignment::DueAtLabel::Single(d) => d,
+                            }
+                        } else {
+                            a.due_at
+                        };
+                        let lbl = match due {
+                            Some(dt) => canvas_serializers::locked_for::datetime_string_event(dt, now),
+                            None => "No Due Date".to_string(),
+                        };
+                        dlbl.insert(aid, lbl);
+                    }
+                }
+                let mut ulist = Vec::new();
+                for &aid in &upcoming_asg_ids {
+                    let Some(a) = arows.assignments.get(&aid) else { continue };
+                    if !av.assignment_visible_to_user(a, Some(me)) {
+                        continue;
+                    }
+                    let has_ovs = arows
+                        .overrides
+                        .iter()
+                        .any(|o| o.assignment_id == Some(aid) && o.workflow_state == "active");
+                    // `select_upcoming_assignments` over `overridden_for(user)`; the sort
+                    // key is the first due date of `dates_hash_visible_to(user)`
+                    let mut range_checked = false;
+                    let due = if !has_ovs {
+                        a.due_at
+                    } else if p.facts.courses.get(&CourseId(a.context_id)).is_some_and(|c| {
+                        ["manage_assignments_add", "manage_assignments_edit", "manage_assignments_delete"]
+                            .iter()
+                            .any(|r| p.grants(c, Some(UserId(me)), r))
+                    }) {
+                        let dates = av
+                            .visible_due_dates(a)
+                            .map_err(|canvas_serializers::Unported(why)| Fallback(why))?;
+                        if !dates.iter().flatten().any(|d| *d >= now && *d <= end_at) {
+                            continue;
+                        }
+                        range_checked = true;
+                        dates.iter().flatten().next().copied()
+                    } else {
+                        av.overridden_dates_for(a, Some(me)).2
+                    };
+                    let Some(due) = due else { continue };
+                    if !range_checked && (due < now || due > end_at) {
+                        continue;
+                    }
+                    ulist.push((
+                        a.id,
+                        due,
+                        a.title.clone().unwrap_or_default(),
+                        a.context_id,
+                        a.points_possible,
+                        a.submission_types.clone(),
+                    ));
+                }
+                Ok::<_, Fallback>((vis, gcnt, dlbl, ulist))
+            })
+            .await??;
+        submitting_rows.retain(|r| vis_sub.contains(&r.id));
+        grading_counts = g_cnts;
+        // `assignments_arr.reject { |a| counts[a.global_id] == 0 }`
+        grading_rows.retain(|r| grading_counts.get(&r.id).copied().unwrap_or(0) > 0);
+        asg_due_label = due_lbls;
+        upcoming_asg_list = up_asgs;
+    }
+
+    // Sort grading & submitting matching `ToDoListPresenter`
+    grading_rows.sort_by_key(|r| (r.due_at.or(r.created_at), r.id));
+    submitting_rows.sort_by_key(|r| (r.due_at.or(r.created_at), r.id));
+
+    // Render `courses/_to_do_list.html.erb`
+    let mut out = String::new();
+    let visible_limit = 5usize;
+    if !grading_rows.is_empty() || !moderation_rows.is_empty() || !submitting_rows.is_empty() {
+        let heading = if matches!(scope, TodoScope::Dashboard { render_both: true, has_student_enrollment: true }) {
+            "Teacher To Do"
+        } else {
+            "To Do"
+        };
+        out.push_str(&format!(
+            "\n      <h2 class=\"todo-list-header\" tabindex=\"-1\">\n          {heading}\n      </h2>\n      <ul class=\"right-side-list to-do-list\">\n"
+        ));
+        for (i, r) in grading_rows.iter().enumerate() {
+            let hidden_style = if i >= visible_limit { "display: none;" } else { "" };
+            let target_attr = if open_in_new_tab { "target=\"_blank\"" } else { "" };
+            let cnt = grading_counts.get(&r.id).copied().unwrap_or(0);
+            let badge = if cnt > 999 { "999+".to_string() } else { cnt.to_string() };
+            let sr_label = if cnt > 999 {
+                "More than 999 submissions need grading".to_string()
+            } else if cnt == 1 {
+                "1 submission needs grading".to_string()
+            } else {
+                format!("{cnt} submissions need grading")
+            };
+            let a_opt = arows_opt.as_ref().and_then(|ar| ar.assignments.get(&r.id));
+            let title = a_opt.and_then(|a| a.title.as_deref()).unwrap_or("");
+            let ctx_sn = nicks
+                .get(&r.context_id)
+                .map(String::as_str)
+                .or(r.course_short_name.as_deref())
+                .or(r.course_name.as_deref())
+                .unwrap_or("");
+            let due_lbl = asg_due_label.get(&r.id).map(String::as_str).unwrap_or("No Due Date");
+            let pts_html = if let Some(pp) = a_opt.and_then(|a| a.points_possible) {
+                let pts_txt = if (pp - 1.0).abs() < 1e-9 {
+                    "1 point".to_string()
+                } else {
+                    format!("{} points", fmt_score_num(pp))
+                };
+                format!("{pts_txt}\n                    &bullet;\n                  ")
+            } else {
+                String::new()
+            };
+            let suffix = match a_opt {
+                Some(a) => checkpoint_suffix(a, false)?,
+                None => None,
+            };
+            let (grade_aid, asset) = match (&suffix, r.parent_assignment_id) {
+                (Some(_), Some(pid)) => (pid, format!("sub_assignment_{}", r.id)),
+                (Some(_), None) => return Err(Fallback("sub_assignment missing parent_assignment_id")),
+                (None, _) => (r.id, format!("assignment_{}", r.id)),
+            };
+            let href = format!("/courses/{}/gradebook/speed_grader?assignment_id={grade_aid}", r.context_id);
+            let ignore_href = format!("{}/api/v1/users/self/todo/{asset}/grading", call.origin);
+            let sr_ignore = format!("Ignore {title} until new submission");
+            out.push_str(&format!(
+                "          <li class=\"todo\" style=\"{hidden_style}\">\n            <a\n              class=\"item\"\n              href=\"{href}\"\n              {target_attr}\n              data-track-category=\"dashboard\"\n              data-track-label=\"todo needs grading\"\n            >\n              <div class=\"todo-badge-wrapper\">\n                <div class=\"todo-badge\">\n                  <span aria-hidden=\"true\">{badge}</span>\n                  <span class=\"screenreader-only\">{sr_label}</span>\n                </div>\n              </div>\n              <div class=\"todo-details\">\n                  <b class=\"todo-details__title\">Grade {}</b>\n                  <p class=\"todo-details__context\">\n                    {}\n                  </p>\n                <p>\n                  {pts_html}{}\n                </p>\n              </div>\n            </a>\n            <button type=\"button\" class=\"Button Button--icon-action disable_item_link disable-todo-item-link\"\n   title=\"Ignore until new submission\"\n   href=\"#\"\n   data-api-href=\"{ignore_href}\"\n   data-flash-message=\"This item will reappear when a new submission is made.\"\n>\n  <i class=\"icon-x\" style=\"margin-top:6px\"></i>\n  <span class=\"screenreader-only\">{}</span>\n</button>\n          </li>\n",
+                html_escape_attr(&format!("{title}{}", suffix.as_deref().unwrap_or(""))),
+                ctx_arg(show_context, ctx_sn),
+                html_escape_attr(due_lbl),
+                html_escape_attr(&sr_ignore),
+            ));
+        }
+        for (i, r) in moderation_rows.iter().enumerate() {
+            let hidden_style = if i >= visible_limit { "display: none;" } else { "" };
+            let a_opt = arows_opt.as_ref().and_then(|ar| ar.assignments.get(&r.id));
+            let st = a_opt.and_then(|a| a.submission_types.as_deref()).unwrap_or("");
+            let (icon_aria, icon_class) = match st {
+                "online_quiz" => ("Quiz", "icon-quiz"),
+                "discussion_topic" => ("Discussion", "icon-discussion"),
+                "peer_review" => ("Peer Review", "icon-peer-review"),
+                _ => ("Assignment", "icon-assignment"),
+            };
+            let title = a_opt.and_then(|a| a.title.as_deref()).unwrap_or("");
+            let ctx_sn = nicks
+                .get(&r.context_id)
+                .map(String::as_str)
+                .or(r.course_short_name.as_deref())
+                .or(r.course_name.as_deref())
+                .unwrap_or("");
+            let due_lbl = asg_due_label.get(&r.id).map(String::as_str).unwrap_or("No Due Date");
+            let pts_html = if let Some(pp) = a_opt.and_then(|a| a.points_possible) {
+                let pts_txt = if (pp - 1.0).abs() < 1e-9 {
+                    "1 point".to_string()
+                } else {
+                    format!("{} points", fmt_score_num(pp))
+                };
+                format!("{pts_txt}\n                    &bullet;\n                  ")
+            } else {
+                String::new()
+            };
+            let href = format!("/courses/{}/assignments/{}/moderate", r.context_id, r.id);
+            let ignore_href = format!("{}/api/v1/users/self/todo/assignment_{}/moderation", call.origin, r.id);
+            let sr_ignore = format!("Ignore {title} until new mark");
+            out.push_str(&format!(
+                "          <li class=\"todo\" style=\"{hidden_style}\">\n            <a\n            class=\"item\"\n            href=\"{href}\"\n            data-track-category=\"dashboard\"\n            data-track-label=\"todo needs moderation\"\n            >\n              <i class=\"{icon_class}\" aria-label=\"{icon_aria}\"></i>\n              <div class=\"todo-details\">\n                <b class=\"todo-details__title\">Moderate {}</b>\n                  <p class=\"todo-details__context\">\n                    {}\n                  </p>\n                <p>\n                  {pts_html}{}\n                </p>\n              </div>\n            </a>\n            <button type=\"button\" class=\"Button Button--icon-action disable_item_link disable-todo-item-link\"\n   title=\"Ignore until new mark\"\n   href=\"#\"\n   data-api-href=\"{ignore_href}\"\n   data-flash-message=\"This item will reappear when there are new grades to moderate.\"\n>\n  <i class=\"icon-x\" style=\"margin-top:6px\"></i>\n  <span class=\"screenreader-only\">{}</span>\n</button>\n          </li>\n",
+                html_escape_attr(title),
+                ctx_arg(show_context, ctx_sn),
+                html_escape_attr(due_lbl),
+                html_escape_attr(&sr_ignore),
+            ));
+        }
+        for (i, r) in submitting_rows.iter().enumerate() {
+            let hidden_style = if i >= visible_limit { "display: none;" } else { "" };
+            let a_opt = arows_opt.as_ref().and_then(|ar| ar.assignments.get(&r.id));
+            let st = a_opt.and_then(|a| a.submission_types.as_deref()).unwrap_or("");
+            let (icon_aria, icon_class) = match st {
+                "online_quiz" => ("Quiz", "icon-quiz"),
+                "discussion_topic" => ("Discussion", "icon-discussion"),
+                "peer_review" => ("Peer Review", "icon-peer-review"),
+                _ => ("Assignment", "icon-assignment"),
+            };
+            let title = a_opt.and_then(|a| a.title.as_deref()).unwrap_or("");
+            let action_str = if st == "online_quiz" {
+                format!("Take {title}")
+            } else if a_opt.is_some_and(|a| a.grading_type.as_deref() != Some("not_graded"))
+                && !matches!(st, "" | "none" | "not_graded" | "on_paper" | "wiki_page")
+            {
+                format!("Turn in {title}")
+            } else {
+                format!("Complete {title}")
+            };
+            let ctx_sn = nicks
+                .get(&r.context_id)
+                .map(String::as_str)
+                .or(r.course_short_name.as_deref())
+                .or(r.course_name.as_deref())
+                .unwrap_or("");
+            let due_lbl = asg_due_label.get(&r.id).map(String::as_str).unwrap_or("No Due Date");
+            let pts_html = if let Some(pp) = a_opt.and_then(|a| a.points_possible) {
+                let pts_txt = if (pp - 1.0).abs() < 1e-9 {
+                    "1 point".to_string()
+                } else {
+                    format!("{} points", fmt_score_num(pp))
+                };
+                format!("{pts_txt}\n                    &bullet;\n                  ")
+            } else {
+                String::new()
+            };
+            let suffix = match a_opt {
+                Some(a) => checkpoint_suffix(a, false)?,
+                None => None,
+            };
+            let (page_path, asset) = match (&suffix, r.parent_assignment_id) {
+                _ if r.kind == "PeerReviewSubAssignment" => (
+                    format!(
+                        "{}/peer_reviews",
+                        r.parent_assignment_id
+                            .ok_or(Fallback("peer review sub_assignment missing parent_assignment_id"))?
+                    ),
+                    format!("peer_review_sub_assignment_{}", r.id),
+                ),
+                (Some(_), Some(pid)) => (format!("{pid}#submit"), format!("sub_assignment_{}", r.id)),
+                (Some(_), None) => return Err(Fallback("sub_assignment missing parent_assignment_id")),
+                (None, _) => (format!("{}#submit", r.id), format!("assignment_{}", r.id)),
+            };
+            let action_str = format!("{action_str}{}", suffix.as_deref().unwrap_or(""));
+            let href = format!("/courses/{}/assignments/{page_path}", r.context_id);
+            let ignore_href = format!("{}/api/v1/users/self/todo/{asset}/submitting?permanent=1", call.origin);
+            let sr_ignore = format!("Ignore {title}");
+            out.push_str(&format!(
+                "          <li class=\"todo\" style=\"{hidden_style}\">\n            <a\n              class=\"item\"\n              href=\"{href}\"\n              data-track-category=\"dashboard\"\n              data-track-label=\"todo needs submitting\"\n            >\n              <i class=\"{icon_class}\" aria-label=\"{icon_aria}\"></i>\n              <div class=\"todo-details\">\n                  <b  class=\"todo-details__title\">{}</b>\n                  <p class=\"todo-details__context\">\n                    {}\n                  </p>\n                <p>\n                  {pts_html}{}\n                </p>\n              </div>\n            </a>\n            <button type=\"button\" class=\"Button Button--icon-action disable_item_link disable-todo-item-link\"\n   title=\"Ignore this assignment\"\n   href=\"#\"\n   data-api-href=\"{ignore_href}\"\n   data-flash-message=\"\"\n>\n  <i class=\"icon-x\" style=\"margin-top:6px\"></i>\n  <span class=\"screenreader-only\">{}</span>\n</button>\n          </li>\n",
+                html_escape_attr(&action_str),
+                ctx_arg(show_context, ctx_sn),
+                html_escape_attr(due_lbl),
+                html_escape_attr(&sr_ignore),
+            ));
+        }
+        let hidden_count = grading_rows.len().saturating_sub(visible_limit)
+            + moderation_rows.len().saturating_sub(visible_limit)
+            + submitting_rows.len().saturating_sub(visible_limit);
+        if hidden_count > 0 {
+            out.push_str(&format!(
+                "          <li>\n          <a href=\"#\" class=\"more_link\">\n            {hidden_count} more...\n          </a>\n          </li>\n"
+            ));
+        }
+        out.push_str("      </ul>\n");
+    }
+
+    let todo = std::mem::take(&mut out);
+
+    // Render Coming Up (`shared/_event_list` + `courses/_recent_event`)
+    enum UpcomingItem {
+        Cal {
+            id: i64,
+            start_at: chrono::NaiveDateTime,
+            title: String,
+            ctx_name: String,
+        },
+        Asg {
+            id: i64,
+            due_at: chrono::NaiveDateTime,
+            title: String,
+            course_id: i64,
+            ctx_name: String,
+            points_possible: Option<f64>,
+            submission_types: Option<String>,
+            due_label: String,
+            /// `readable_grade(submission)` unless the assignment is muted
+            grade: Option<String>,
+        },
+    }
+    let mut up_items: Vec<UpcomingItem> = Vec::new();
+    let up_ids: Vec<i64> = upcoming_asg_list.iter().map(|u| u.0).collect();
+    let my_grades: HashMap<i64, (Option<String>, String)> =
+        db::user_submission_grades(pool, me, &up_ids)
+            .await?
+            .into_iter()
+            .map(|(aid, g, ws)| (aid, (g, ws)))
+            .collect();
+    let mut group_names_cache: HashMap<i64, String> = HashMap::new();
+    let ev_gids: Vec<i64> = cal_events
+        .iter()
+        .filter(|e| e.context_type == "Group")
+        .map(|e| e.context_id)
+        .collect();
+    if !ev_gids.is_empty() {
+        for (gid, gname) in db::group_names(pool, &ev_gids).await? {
+            group_names_cache.insert(gid, gname.unwrap_or_default());
+        }
+    }
+    for ev in &cal_events {
+        let Some(sa) = ev.start_at else { continue };
+        let cname = match ev.context_type.as_str() {
+            "Course" => course_short_names.get(&ev.context_id).cloned().unwrap_or_default(),
+            "User" => canvas_db::users::profile(pool, me)
+                .await?
+                .map(|p| p.short_name().to_string())
+                .unwrap_or_default(),
+            "Group" => group_names_cache.get(&ev.context_id).cloned().unwrap_or_default(),
+            _ => return Err(Fallback("dashboard_sidebar coming_up context")),
+        };
+        up_items.push(UpcomingItem::Cal {
+            id: ev.id,
+            start_at: sa,
+            title: ev.title.clone().unwrap_or_default(),
+            ctx_name: cname,
+        });
+    }
+    for (aid, due, title, cid, pp, st) in upcoming_asg_list {
+        let cname = course_short_names.get(&cid).cloned().unwrap_or_default();
+        // a checkpoint links to its parent and names its checkpoint
+        let (link_id, title) = match arows_opt.as_ref().and_then(|ar| ar.assignments.get(&aid)) {
+            // `recent_event_url` links a peer review sub-assignment to its parent
+            Some(a) if a.kind == "PeerReviewSubAssignment" => (
+                a.parent_assignment_id
+                    .ok_or(Fallback("peer review sub_assignment missing parent_assignment_id"))?,
+                title,
+            ),
+            Some(a) => match checkpoint_suffix(a, true)? {
+                Some(sfx) => (
+                    a.parent_assignment_id
+                        .ok_or(Fallback("sub_assignment missing parent_assignment_id"))?,
+                    format!("{title}{sfx}"),
+                ),
+                None => (aid, title),
+            },
+            None => (aid, title),
+        };
+        let due_label = asg_due_label
+            .get(&aid)
+            .cloned()
+            .unwrap_or_else(|| canvas_serializers::locked_for::datetime_string_event(due, now));
+        let grade = match (my_grades.get(&aid), arows_opt.as_ref().and_then(|ar| ar.assignments.get(&aid))) {
+            (Some((g, ws)), Some(a)) if !a.muted => {
+                format_readable_grade(g.as_deref(), ws, a.grading_type.as_deref(), pp)
+            }
+            _ => None,
+        };
+        up_items.push(UpcomingItem::Asg {
+            grade,
+            id: link_id,
+            due_at: due,
+            title,
+            course_id: cid,
+            ctx_name: cname,
+            points_possible: pp,
+            submission_types: st,
+            due_label,
+        });
+    }
+    up_items.sort_by(|a, b| {
+        let ka = match a {
+            UpcomingItem::Cal { start_at, title, .. } => (*start_at, title.to_lowercase()),
+            UpcomingItem::Asg { due_at, title, .. } => (*due_at, title.to_lowercase()),
+        };
+        let kb = match b {
+            UpcomingItem::Cal { start_at, title, .. } => (*start_at, title.to_lowercase()),
+            UpcomingItem::Asg { due_at, title, .. } => (*due_at, title.to_lowercase()),
+        };
+        ka.cmp(&kb)
+    });
+    up_items.truncate(20);
+
+    let cal_url = match scope {
+        TodoScope::Course(cid) => format!("{}/calendar?include_contexts=course_{cid}", call.origin),
+        TodoScope::Dashboard { .. } => format!("{}/calendar", call.origin),
+    };
+    out.push_str(&format!(
+        "\n<div class=\"events_list\n  coming_up\"\n>\n  <div class=\"h2 shared-space\">\n    <h2>Coming Up</h2>\n      <a\n        class='event-list-view-calendar icon-calendar-day standalone-icon element_toggler_inst_focus_ring'\n        href='{cal_url}'\n      >\n        View Calendar\n      </a>\n  </div>\n  <ul class=\"right-side-list events\">\n"
+    ));
+    if up_items.is_empty() {
+        out.push_str("    <li>\n      <small>\n          Nothing for the next week\n      </small>\n    </li>\n");
+    } else {
+        let mut display_count = 3usize;
+        if up_items.len() == display_count + 1 {
+            display_count += 1;
+        }
+        for (i, item) in up_items.iter().enumerate() {
+            let hidden_style = if i >= display_count { "display: none;" } else { "" };
+            match item {
+                UpcomingItem::Cal { start_at, title, ctx_name, .. } => {
+                    let href = format!(
+                        "{}/calendar?month={}&year={}",
+                        call.origin,
+                        start_at.month(),
+                        start_at.year()
+                    );
+                    let dt_str = canvas_serializers::locked_for::datetime_string_event(*start_at, now);
+                    out.push_str(&format!(
+                        "    <li style=\"{hidden_style}\" class=\"event\">\n  <a\n    data-track-category=\"dashboard\"\n    data-track-label=\"recent event\"\n    href=\"{href}\"\n  >\n    <i class=\"icon-calendar-day\" aria-label=\"Event\"></i>\n    <div class=\"event-details\">\n      <b class=\"event-details__title\">{}</b>\n        <p>{}</p>\n      <p>\n          {}\n      </p>\n    </div>\n  </a>\n</li>\n",
+                        html_escape_attr(title),
+                        ctx_arg(show_context, ctx_name),
+                        html_escape_attr(&dt_str),
+                    ));
+                }
+                UpcomingItem::Asg { id, title, course_id, ctx_name, points_possible, submission_types, due_label, grade, .. } => {
+                    let href = format!("/courses/{course_id}/assignments/{id}");
+                    let (icon_aria, icon_class) = match submission_types.as_deref() {
+                        Some("online_quiz") => ("Quiz", "icon-quiz"),
+                        Some("discussion_topic") => ("Discussion", "icon-discussion"),
+                        Some("peer_review") => ("Peer Review", "icon-peer-review"),
+                        _ => ("Assignment", "icon-assignment"),
+                    };
+                    let pts_html = if let Some(g) = grade {
+                        format!("{}\n            &bullet;\n          ", html_escape_attr(g))
+                    } else if let Some(pp) = points_possible {
+                        let pts_txt = if (*pp - 1.0).abs() < 1e-9 {
+                            "1 point".to_string()
+                        } else {
+                            format!("{} points", fmt_score_num(*pp))
+                        };
+                        format!("{pts_txt}\n            &bullet;\n          ")
+                    } else {
+                        String::new()
+                    };
+                    out.push_str(&format!(
+                        "    <li style=\"{hidden_style}\" class=\"event\">\n  <a\n    data-track-category=\"dashboard\"\n    data-track-label=\"recent event\"\n    href=\"{href}\"\n  >\n    <i class=\"{icon_class}\" aria-label=\"{icon_aria}\"></i>\n    <div class=\"event-details\">\n      <b class=\"event-details__title\">{}</b>\n        <p>{}</p>\n      <p>\n          {pts_html}{}\n      </p>\n    </div>\n  </a>\n</li>\n",
+                        html_escape_attr(title),
+                        ctx_arg(show_context, ctx_name),
+                        html_escape_attr(due_label),
+                    ));
+                }
+            }
+        }
+        if up_items.len() > display_count {
+            let more = up_items.len() - display_count;
+            let more_txt = if up_items.len() >= 20 {
+                format!("at least {more} more in the next week")
+            } else {
+                format!("{more} more in the next week")
+            };
+            out.push_str(&format!(
+                "    <li>\n      <a href=\"#\" class=\"more_link\">\n        {more_txt}\n        &hellip;</a>\n    </li>\n"
+            ));
+        }
+    }
+    out.push_str("  </ul>\n</div>\n");
+    Ok(TodoComingUp { todo: drop_context_lines(todo), coming_up: drop_context_lines(out) })
 }
