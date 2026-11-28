@@ -574,8 +574,22 @@ async fn render_events(
                 };
                 if let Some(&(enabled, std_id)) = course_scheme.get(&e.context_id) {
                     if enabled {
-                        if std_id.is_some() {
-                            return Err(Fallback("grade_change override custom grading_standard"));
+                        // `grading_standard_enabled = true` stores id 0: the default standard
+                        if let Some(sid) = std_id.filter(|&sid| sid != 0) {
+                            // `grading_standard_or_default.score_to_grade(score)`
+                            let gs = canvas_db::gradebook_rows::find_grading_standard(pool, sid)
+                                .await?
+                                .and_then(|g| {
+                                    canvas_db::submissions_grading::GradingStandardData::from_yaml(
+                                        g.data.as_deref(),
+                                        g.version,
+                                        g.points_based,
+                                        g.scaling_factor,
+                                    )
+                                })
+                                .ok_or(Fallback("grade_change override grading_standard data"))?;
+                            current_grades[i] = Some(gs.score_to_grade(*score));
+                            continue;
                         }
                         current_grades[i] = Some(default_scheme_grade(*score).to_string());
                         continue;
