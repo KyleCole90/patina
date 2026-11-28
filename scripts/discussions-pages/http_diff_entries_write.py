@@ -54,6 +54,11 @@ CASES = [
      f"/api/v1/courses/{c}/discussion_topics/{s['rip_b']}/entries/{s['rip_eb']}/replies", "student", {"message": "blocked"}),
     ("add_reply_missing_404", f"/api/v1/courses/{c}/discussion_topics/{s['t_a']}/entries/9999999/replies",
      f"/api/v1/courses/{c}/discussion_topics/{s['t_b']}/entries/9999999/replies", "student", {"message": "missing"}),
+    # graded and differentiated (section override): teacher entries, then a student's first
+    ("add_entry_da_teacher", f"/api/v1/courses/{c}/discussion_topics/{s['da_a']}/entries",
+     f"/api/v1/courses/{c}/discussion_topics/{s['da_b']}/entries", "teacher", {"message": "<p>teacher da</p>"}),
+    ("add_entry_da_student", f"/api/v1/courses/{c}/discussion_topics/{s['da_a']}/entries",
+     f"/api/v1/courses/{c}/discussion_topics/{s['da_b']}/entries", "student", {"message": "<p>student da</p>"}),
     # PUT: an entry edit with `plaintext_message` (format_message of plain text)
     ("update_plaintext", f"/api/v1/courses/{c}/discussion_topics/{s['t_a']}/entries/{s['e_a']}",
      f"/api/v1/courses/{c}/discussion_topics/{s['t_b']}/entries/{s['e_b']}", "teacher", {"plaintext_message": "i had a spleling error"}),

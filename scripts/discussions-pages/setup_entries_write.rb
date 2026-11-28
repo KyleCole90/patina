@@ -55,11 +55,26 @@ Timecop.freeze(now) do
   gb.assignment = course.assignments.build(title: "GradedB", points_possible: 10, submission_types: "discussion_topic")
   gb.save!
   @graded = [ga, gb]
+  # differentiated: only visible to a section override the student is in
+  section = course.course_sections.create!(name: "DA")
+  course.enroll_student(student, section: section, enrollment_state: "active", allow_multiple_enrollments: true)
+  @da = %w[A B].map do |x|
+    t = course.discussion_topics.build(title: "DA#{x}", message: "<p>d</p>", user: teacher, discussion_type: "threaded")
+    t.assignment = course.assignments.build(title: "DA#{x}", points_possible: 10, submission_types: "discussion_topic", only_visible_to_overrides: true)
+    t.save!
+    t.assignment.assignment_overrides.create!(set: section)
+    SubmissionLifecycleManager.recompute(t.assignment)
+    t
+  end
 end
 
 puts JSON.generate(
   g_a: @graded[0].id,
   g_b: @graded[1].id,
+  da_a: @da[0].id,
+  da_b: @da[1].id,
+  daa_asg: @da[0].assignment_id,
+  dab_asg: @da[1].assignment_id,
   ga_asg: @graded[0].assignment_id,
   gb_asg: @graded[1].assignment_id,
   now: now.iso8601,

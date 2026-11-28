@@ -130,12 +130,18 @@ pub(crate) async fn create_entry(
         let Some(asgn) = gw7::find_graded_topic_assignment(pool, aid).await? else {
             return Err(Fallback("discussion_entry#add_entry graded topic"));
         };
-        if asgn.has_sub_assignments
-            || asgn.only_visible_to_overrides
-            || gw7::has_context_module_tags_for_assignment(pool, aid).await?
-            || gw7::has_active_overrides_for_assignment(pool, aid).await?
-        {
-            return Err(Fallback("discussion_entry#add_entry graded topic"));
+        if asgn.has_sub_assignments {
+            return Err(Fallback("discussion_entry#add_entry graded checkpoints"));
+        }
+        if gw7::has_context_module_tags_for_assignment(pool, aid).await? {
+            return Err(Fallback("discussion_entry#add_entry graded module tag"));
+        }
+        // Overrides only shape a student's submission due dates, which
+        // `SubmissionLifecycleManager` already wrote on the row a first entry submits;
+        // an instructor's entry submits nothing
+        let differentiated = asgn.only_visible_to_overrides || gw7::has_active_overrides_for_assignment(pool, aid).await?;
+        if differentiated && is_student && gw7::find_active_submission_for_user(pool, aid, me).await?.is_none() {
+            return Err(Fallback("discussion_entry#add_entry graded overrides without submission"));
         }
         if is_student {
             if asgn.group_category_id.is_some() || topic.root_topic_id.is_some() {

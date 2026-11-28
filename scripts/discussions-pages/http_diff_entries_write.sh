@@ -40,7 +40,8 @@ side() {
 }
 sub() { q "SELECT workflow_state, submission_type, submitted_at IS NOT NULL, attempt, body, grade, score, posted_at IS NULL FROM submissions WHERE assignment_id = $1 AND user_id = (SELECT user_id FROM pseudonyms WHERE id = $(j student)) ORDER BY id"; }
 if diff <(sub "$(j ga_asg)") <(sub "$(j gb_asg)"); then echo "DB graded submission identical ($(sub "$(j ga_asg)"))"; else echo "DB graded submission DIFF"; status=1; fi
-for pair in "t_a t_b" "rip_a rip_b" "g_a g_b"; do
+if diff <(sub "$(j daa_asg)") <(sub "$(j dab_asg)"); then echo "DB differentiated submission identical ($(sub "$(j daa_asg)"))"; else echo "DB differentiated submission DIFF"; status=1; fi
+for pair in "t_a t_b" "rip_a rip_b" "g_a g_b" "da_a da_b"; do
   set -- $pair
   # stream data: Psych writes TimeWithZone objects and quotes some scalars; the Rust
 # YAML writes plain UTC times. Compare values, not that syntax.
