@@ -1485,14 +1485,36 @@ async fn classic_quizzes_update_action(
             None => quiz.lock_at,
         }
     };
-    // If due/unlock/lock dates changed on a graded quiz, Rails runs `SubmissionLifecycleManager.recompute`
-    // and `assignment.do_notifications!`; fall back when dates actually change on a graded quiz.
+    // `Assignment#due_date_ok?` (skipped while the assignment has overrides),
+    // run when the quiz save saves its assignment: a failed `save!` rolls back
+    // and the rescue answers `render json: @quiz.errors` (the quiz's own, empty)
+    if let Some(aid) = quiz.assignment_id {
+        let minute = |d: Option<NaiveDateTime>| d.map(|d| d.and_utc().timestamp().div_euclid(60));
+        let (due, start, end) = (minute(new_due_at), minute(new_unlock_at), minute(new_lock_at));
+        let out_of_range = (start.is_some() || end.is_some())
+            && due.is_some()
+            && !(start.is_none_or(|s| due >= Some(s)) && end.is_none_or(|e| due <= Some(e)));
+        if out_of_range && !qdb::assignment_has_any_overrides(pool, aid).await? {
+            if wants_json(accept.as_deref(), is_xhr) {
+                return Ok(add_web_no_store(call.enc.render(StatusCode::BAD_REQUEST, json!({ "errors": {} })), is_xhr));
+            }
+            return Err(Fallback("classic quizzes#update due date outside availability html"));
+        }
+        // `AssignmentUtil.due_date_ok?` wants a due date for SIS-synced assignments
+        if new_due_at.is_none()
+            && qdb::quiz_assignments_meta(pool, &[aid]).await?.get(&aid).and_then(|m| m.post_to_sis) == Some(true)
+        {
+            return Err(Fallback("classic quizzes#update SIS assignment without due date"));
+        }
+    }
+    // A changed due date on a graded quiz runs `assignment.do_notifications!`,
+    // which only matters when notifications exist.
+    let due_changed = new_due_at != quiz.due_at;
     if quiz.assignment_id.is_some()
-        && (new_due_at != quiz.due_at
-            || new_lock_at != quiz.lock_at
-            || new_unlock_at != quiz.unlock_at)
+        && due_changed
+        && canvas_db::assignments_store::any_notifications_exist(pool).await?
     {
-        return Err(Fallback("classic quizzes#update graded quiz dates changed"));
+        return Err(Fallback("classic quizzes#update due date change with notifications"));
     }
 
     let new_show_at = match qhash.get("show_correct_answers_at") {
@@ -1518,7 +1540,18 @@ async fn classic_quizzes_update_action(
         Some(s) if s.trim().is_empty() => None,
         Some(s) => {
             if !valid_ip_filter(&s) {
-                return Err(Fallback("classic quizzes#update invalid ip_filter"));
+                // `@quiz.save!` raises before anything is written; the `rescue`
+                // answers `render json: @quiz.errors, status: :bad_request`
+                if wants_json(accept.as_deref(), is_xhr) {
+                    let err = json!({ "errors": { "invalid_ip_filter": [{
+                        "attribute": "invalid_ip_filter",
+                        "message": "IP filter is not valid",
+                        "type": "IP filter is not valid",
+                    }] } });
+                    return Ok(add_web_no_store(call.enc.render(StatusCode::BAD_REQUEST, err), is_xhr));
+                }
+                // HTML sets `flash[:error]` and redirects to the quiz
+                return Err(Fallback("classic quizzes#update invalid ip_filter html"));
             }
             Some(s)
         }
@@ -1617,6 +1650,23 @@ async fn classic_quizzes_update_action(
         (ws, quiz.published_at, None, None)
     };
 
+    // `@quiz.update_cached_due_dates?` (`did_edit` already saved created -> edited,
+    // and a published quiz stays available): the assignment save runs
+    // `update_due_date_smart_alerts` and the controller then runs
+    // `SubmissionLifecycleManager.recompute(..., update_grades: true)`
+    let cached_due_dates_changed = quiz.assignment_id.is_some()
+        && (due_changed || new_only_overrides != quiz.only_visible_to_overrides);
+    let deprioritize_nonactive = if cached_due_dates_changed && call.ctx.app.test_mode {
+        let aid = quiz.assignment_id.unwrap_or_default();
+        if canvas_db::modules_rows::module_slm_blockers(pool, course.id, &[aid]).await? {
+            return Err(Fallback("classic quizzes#update test_mode sync SLM edge case"));
+        }
+        perm.ask(|p| p.feature_enabled(p.site_admin(), "deprioritize_section_overrides_for_nonactive_enrollments"))
+            .await?
+    } else {
+        false
+    };
+
     qdb::update_quiz_full_fields(
         pool,
         quiz.id,
@@ -1698,6 +1748,35 @@ async fn classic_quizzes_update_action(
                 now,
             )
             .await?;
+        }
+        if cached_due_dates_changed {
+            if asg_ws == "published" && qdb::course_active_now(pool, course.id, now).await? {
+                qdb::sync_due_date_smart_alert(pool, aid, new_due_at, now).await?;
+            }
+            if call.ctx.app.test_mode {
+                // `delay_if_production` runs the recompute inline
+                canvas_db::modules_rows::recompute_slm_for_module_assignments(
+                    pool, course.id, course.root_account_id, &[aid], deprioritize_nonactive, now,
+                )
+                .await?;
+            } else {
+                let default_shard = canvas_db::default_shard_id(pool).await?;
+                let (job, opts) = canvas_jobs::ruby::submission_lifecycle_manager_recompute_course(
+                    course.id,
+                    course.id,
+                    vec![aid],
+                    Vec::new(),
+                    true,
+                    me,
+                    "rust:quizzes#update",
+                    true,
+                    canvas_jobs::ruby::shard_id_from_default(default_shard),
+                );
+                let mut conn = pool.acquire().await?;
+                canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
+                    .await
+                    .map_err(|_| Fallback("classic quizzes#update SLM enqueue"))?;
+            }
         }
     }
 

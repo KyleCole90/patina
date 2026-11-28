@@ -4694,3 +4694,77 @@ pub async fn user_names(pool: &PgPool, ids: &[i64]) -> Result<Vec<(i64, Option<S
         .fetch_all(pool)
         .await
 }
+
+/// `Course#active_now?`: started and not concluded, by the course's own
+/// dates when it restricts enrollments to them, else by its term's.
+pub async fn course_active_now(pool: &PgPool, course_id: i64, now: NaiveDateTime) -> Result<bool, sqlx::Error> {
+    let row: Option<(bool, bool)> = sqlx::query_as(
+        "SELECT \
+           CASE WHEN COALESCE(c.restrict_enrollments_to_course_dates, false) \
+                THEN c.start_at IS NULL OR c.start_at <= $2 ELSE t.start_at IS NULL OR t.start_at <= $2 END, \
+           CASE WHEN COALESCE(c.restrict_enrollments_to_course_dates, false) \
+                THEN c.conclude_at IS NULL OR c.conclude_at > $2 ELSE t.end_at IS NULL OR t.end_at > $2 END \
+         FROM public.courses c LEFT JOIN public.enrollment_terms t ON t.id = c.enrollment_term_id WHERE c.id = $1",
+    )
+    .bind(course_id)
+    .bind(now)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.is_some_and(|(started, open)| started && open))
+}
+
+/// `Assignment#update_due_date_smart_alerts` for a published assignment in an
+/// active course: `ScheduledSmartAlert.upsert` for a future due date, else
+/// destroy the reminder.
+pub async fn sync_due_date_smart_alert(
+    pool: &PgPool,
+    assignment_id: i64,
+    due_at: Option<NaiveDateTime>,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    match due_at.filter(|d| *d >= now) {
+        None => {
+            sqlx::query(
+                "DELETE FROM public.scheduled_smart_alerts WHERE id = (SELECT id FROM public.scheduled_smart_alerts \
+                 WHERE context_type = 'Assignment' AND context_id = $1 AND alert_type = 'due_date_reminder' ORDER BY id LIMIT 1)",
+            )
+            .bind(assignment_id)
+            .execute(pool)
+            .await?;
+        }
+        Some(due) => {
+            let updated = sqlx::query(
+                "UPDATE public.scheduled_smart_alerts s SET due_at = $2, updated_at = CASE WHEN s.due_at = $2 THEN s.updated_at ELSE $3 END \
+                 WHERE s.id = (SELECT x.id FROM public.scheduled_smart_alerts x JOIN public.assignments a ON a.id = $1 \
+                   WHERE x.context_type = 'Assignment' AND x.context_id = $1 AND x.alert_type = 'due_date_reminder' \
+                     AND x.root_account_id = a.root_account_id ORDER BY x.id LIMIT 1)",
+            )
+            .bind(assignment_id)
+            .bind(due)
+            .bind(now)
+            .execute(pool)
+            .await?
+            .rows_affected();
+            if updated == 0 {
+                sqlx::query(
+                    "INSERT INTO public.scheduled_smart_alerts (context_type, alert_type, context_id, due_at, root_account_id, created_at, updated_at) \
+                     SELECT 'Assignment', 'due_date_reminder', a.id, $2, a.root_account_id, $3, $3 FROM public.assignments a WHERE a.id = $1",
+                )
+                .bind(assignment_id)
+                .bind(due)
+                .bind(now)
+                .execute(pool)
+                .await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `assignment.assignment_overrides.exists?` (any workflow state).
+pub async fn assignment_has_any_overrides(pool: &PgPool, assignment_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM public.assignment_overrides WHERE assignment_id = $1)")
+        .bind(assignment_id)
+        .fetch_one(pool)
+        .await
+}
