@@ -778,6 +778,17 @@ pub async fn has_brand_overrides(pool: &PgPool) -> Result<bool, sqlx::Error> {
     .await
 }
 
+/// `Assignment#has_submitted_submissions?`
+pub async fn assignment_has_submitted_submissions(pool: &PgPool, assignment_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.submissions WHERE assignment_id = $1 \
+         AND workflow_state <> 'deleted' AND submission_type IS NOT NULL)",
+    )
+    .bind(assignment_id)
+    .fetch_one(pool)
+    .await
+}
+
 /// Whether any role override touches `read_forum` (it decides `visible_for?`).
 pub async fn read_forum_overridden(pool: &PgPool) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM public.role_overrides WHERE permission = 'read_forum')")

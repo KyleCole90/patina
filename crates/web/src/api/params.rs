@@ -48,6 +48,20 @@ impl Param {
     }
 
     /// A JSON value as Rails' `params` holds it: `nil`s dropped from arrays.
+    /// The param as JSON (a form string stays a string), to re-run as another
+    /// endpoint's JSON body.
+    pub fn to_json(&self) -> serde_json::Value {
+        use serde_json::Value;
+        match self {
+            Param::Str(s) => Value::String(s.clone()),
+            Param::Num(n) => serde_json::from_str(n).unwrap_or_else(|_| Value::String(n.clone())),
+            Param::Bool(b) => Value::Bool(*b),
+            Param::Null => Value::Null,
+            Param::List(l) => Value::Array(l.iter().map(Param::to_json).collect()),
+            Param::Hash(h) => Value::Object(h.iter().map(|(k, v)| (k.clone(), v.to_json())).collect()),
+        }
+    }
+
     fn from_json(v: serde_json::Value) -> Param {
         use serde_json::Value;
         match v {

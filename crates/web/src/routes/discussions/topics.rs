@@ -1112,10 +1112,29 @@ pub(crate) async fn update(
         return Ok(unauthorized(&call));
     }
 
-    // Complex features stay on Rails
-    if topic.assignment_id.is_some() || call.params.has("assignment") {
-        return Err(Fallback("discussion_topic#update assignment params"));
-    }
+    // `apply_assignment_parameters` on a graded course topic: `update_api_assignment`
+    // through the assignments core's topic mode, before the topic's own writes so a
+    // fallback never follows a write. A graded save without `assignment` params syncs
+    // the assignment differently and stays on Rails, as do removal and creation.
+    let graded = match (topic.assignment_id, call.params.value("assignment")) {
+        (Some(asg_id), Some(crate::api::Param::Hash(ap))) => {
+            let removing = ap.get("set_assignment").is_some_and(|v| v.text().is_some_and(|t| !matches!(t.to_ascii_lowercase().as_str(), "yes" | "y" | "true" | "t" | "on" | "1")));
+            if removing
+                || !can_update
+                || !matches!(ctx, ResolvedContext::Course(_))
+                || topic.is_section_specific
+                || topic.group_category_id.is_some()
+                || ["delayed_post_at", "lock_at", "unlock_at", "specific_sections", "group_category_id"]
+                    .iter()
+                    .any(|k| call.params.has(k))
+            {
+                return Err(Fallback("discussion_topic#update assignment params"));
+            }
+            Some((asg_id, ap.clone()))
+        }
+        (None, None) => None,
+        _ => return Err(Fallback("discussion_topic#update assignment params")),
+    };
     // `apply_attachment_parameters` only acts on these params; an existing
     // attachment is otherwise left alone (see the publish sync check below).
     if call.params.has("attachment") || call.params.has("remove_attachment") {
@@ -1690,6 +1709,9 @@ pub(crate) async fn update(
     } else {
         None
     };
+    if let Some((asg_id, ap)) = &graded {
+        run_graded_topic_update(&call, ctx.id(), *asg_id, topic.id, ap, &new_title, new_ws == "active", new_message.as_deref()).await?;
+    }
     ddb::update_discussion_topic(
         pool,
         &ddb::UpdateTopicInput {
@@ -2621,4 +2643,42 @@ fn topic_raw_as_json(t: &TopicRow, user_name: Option<String>) -> Value {
     outer.insert("discussion_topic".into(), Value::Object(m));
     let _ = HashMap::<i64, i64>::new;
     Value::Object(outer)
+}
+
+/// `apply_assignment_parameters` for a graded topic's existing assignment: the
+/// submittable's `name`/`published` and the `group_category_id` reset go into the
+/// params, then `update_api_assignment` runs through the assignments core in topic
+/// mode (its sync save and versions), with the topic's message as the description.
+#[allow(clippy::too_many_arguments)]
+async fn run_graded_topic_update(
+    call: &Call,
+    course_id: i64,
+    asg_id: i64,
+    topic_id: i64,
+    ap: &indexmap::IndexMap<String, crate::api::Param>,
+    title: &str,
+    published: bool,
+    message: Option<&str>,
+) -> Result<(), Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let mut a: Map<String, Value> = ap.iter().map(|(k, v)| (k.clone(), v.to_json())).collect();
+    if !ddb::assignment_has_submitted_submissions(pool, asg_id).await? {
+        a.insert("group_category_id".into(), Value::Null);
+    }
+    a.insert("published".into(), Value::Bool(published));
+    a.insert("name".into(), Value::String(title.to_string()));
+    a.remove("anonymous_peer_reviews");
+    let mut body = Map::new();
+    body.insert("assignment".into(), Value::Object(a));
+    let inner = Call {
+        ctx: call.ctx.clone(),
+        params: crate::api::params::Params::from_query("").with_json(body),
+        enc: crate::api::json::Encoding::default(),
+        origin: call.origin.clone(),
+    };
+    let res = crate::routes::assignments::update_for_rest_topic(inner, course_id, asg_id, topic_id, message.map(str::to_string)).await?;
+    if res.status() != StatusCode::OK {
+        return Err(Fallback("discussion_topic#update assignment validation"));
+    }
+    Ok(())
 }

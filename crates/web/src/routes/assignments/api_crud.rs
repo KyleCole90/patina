@@ -1351,7 +1351,7 @@ pub(crate) enum UpdateCaller<'a> {
     Rest,
     /// `Mutations::UpdateAssignment` from `UpdateDiscussionTopic`: the topic's
     /// early save syncs its title and message into the assignment first.
-    Topic { topic_id: i64, description: Option<&'a str> },
+    Topic { topic_id: i64, description: Option<&'a str>, rest: bool },
 }
 
 /// `update_api_assignment` for a graded topic's assignment, with the params
@@ -1363,7 +1363,21 @@ pub(crate) async fn update_for_topic(
     topic_id: i64,
     description: Option<String>,
 ) -> Outcome {
-    let caller = UpdateCaller::Topic { topic_id, description: description.as_deref() };
+    let caller = UpdateCaller::Topic { topic_id, description: description.as_deref(), rest: false };
+    update_action_as(call, course_id.to_string(), asg_id.to_string(), None, caller).await
+}
+
+/// `update_for_topic` from `DiscussionTopicsController#update`'s
+/// `apply_assignment_parameters`: the topic saved first, so the sync writes its
+/// version and `update_api_assignment` versions only what it changes beyond that.
+pub(crate) async fn update_for_rest_topic(
+    call: Call,
+    course_id: i64,
+    asg_id: i64,
+    topic_id: i64,
+    description: Option<String>,
+) -> Outcome {
+    let caller = UpdateCaller::Topic { topic_id, description: description.as_deref(), rest: true };
     update_action_as(call, course_id.to_string(), asg_id.to_string(), None, caller).await
 }
 
@@ -2293,7 +2307,7 @@ async fn write_update_versions(
         .map_err(|_| Fallback("assignment update version yaml"))?;
     let mut tx = pool.begin().await?;
     match caller {
-        UpdateCaller::Topic { .. } => {
+        UpdateCaller::Topic { rest, .. } => {
             let mut synced = pre.clone();
             let mut changed = false;
             for k in ["title", "description", "submission_types", "workflow_state"] {
@@ -2307,7 +2321,19 @@ async fn write_update_versions(
                 synced.set("updated_at", av::yaml_time(now));
                 av::insert_version(&mut tx, asg_id, &synced.version_yaml(&[]), now).await?;
             }
-            av::insert_version(&mut tx, asg_id, &post.version_yaml(&["only_visible_to_overrides", "due_at"]), now).await?;
+            // GraphQL's `UpdateAssignment` always saves a version; REST's
+            // `update_api_assignment` only when it changes more than the sync did
+            if !rest || !post.same_except_updated_at(&synced) {
+                // REST's `update_api_assignment` writes a new `due_at` first, then
+                // `only_visible_to_overrides`
+                let due_changed = pre.get("due_at") != post.get("due_at");
+                let lead: &[&str] = if rest && due_changed {
+                    &["due_at", "only_visible_to_overrides"]
+                } else {
+                    &["only_visible_to_overrides", "due_at"]
+                };
+                av::insert_version(&mut tx, asg_id, &post.version_yaml(lead), now).await?;
+            }
         }
         UpdateCaller::Rest => {
             if !post.same_except_updated_at(pre) {
