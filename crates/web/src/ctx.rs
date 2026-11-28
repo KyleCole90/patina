@@ -33,6 +33,8 @@ pub struct Ctx {
     pub context_enrollment: Option<ContextEnrollment>,
     /// `X-Canvas-Test-Rcs-Host` (`stub_rcs_config`), only set in test mode.
     pub rcs_host: Option<String>,
+    /// `X-Canvas-Test-Host` (`HostUrl.default_host`), only set in test mode.
+    pub test_host: Option<String>,
     /// A non-XHR GET (or HEAD): the only requests `set_page_view` writes a
     /// page view for when no asset access is logged.
     pub page_view_request: bool,
@@ -144,6 +146,7 @@ struct TestHeaders<'a> {
     now: Option<&'a str>,
     frozen: bool,
     rcs_host: Option<&'a str>,
+    test_host: Option<&'a str>,
 }
 
 impl<'a> TestHeaders<'a> {
@@ -157,6 +160,7 @@ impl<'a> TestHeaders<'a> {
             now: h("x-canvas-test-now"),
             frozen: h("x-canvas-test-time-frozen") == Some("1"),
             rcs_host: h("x-canvas-test-rcs-host"),
+            test_host: h("x-canvas-test-host"),
         }
     }
 
@@ -307,6 +311,7 @@ impl Ctx {
             csrf,
             context_enrollment,
             rcs_host: test.rcs_host.map(str::to_string),
+            test_host: test.test_host.map(str::to_string),
             page_view_request: matches!(parts.method, Method::GET | Method::HEAD) && !is_xhr,
         })
     }
