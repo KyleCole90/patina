@@ -214,6 +214,44 @@ impl SessionHash {
         }
     }
 
+    /// `flash[key] = msg` in an action that then redirects. Canvas's
+    /// `redirect_to` runs `flash.keep`, so the flash this request loaded
+    /// (`flashes` minus the stored `discard`) survives, with `key` set.
+    /// `false` when the stored flash isn't the `FlashHash#to_session_value`
+    /// shape.
+    pub fn flash_keep_set(&mut self, key: &str, msg: &str) -> bool {
+        let mut flashes: Vec<(SessionVal, SessionVal)> = match self.get("flash") {
+            None | Some(SessionVal::Nil) => vec![],
+            Some(f @ SessionVal::Hash(..)) => {
+                let discard = match hash_get(f, "discard") {
+                    None | Some(SessionVal::Nil) => vec![],
+                    Some(SessionVal::Array(a)) => a.clone(),
+                    Some(_) => return false,
+                };
+                match hash_get(f, "flashes") {
+                    Some(SessionVal::Hash(entries, None)) => {
+                        entries.iter().filter(|(k, _)| !discard.contains(k)).cloned().collect()
+                    }
+                    _ => return false,
+                }
+            }
+            Some(_) => return false,
+        };
+        let val = SessionVal::str_utf8(msg);
+        match flashes.iter_mut().find(|(k, _)| matches!(k, SessionVal::Str(b, _) if b == key.as_bytes())) {
+            Some((_, v)) => *v = val,
+            None => flashes.push((SessionVal::str_utf8(key), val)),
+        }
+        self.set(
+            "flash",
+            marshal_hash(vec![
+                ("discard", SessionVal::Array(Vec::new())),
+                ("flashes", SessionVal::Hash(flashes, None)),
+            ]),
+        );
+        true
+    }
+
     /// `reset_session_saving_keys(*keys)`: fresh `session_id`, keeping only `keys`.
     pub fn reset_saving_keys(&mut self, keep: &[&str]) {
         let mut kept = Vec::new();

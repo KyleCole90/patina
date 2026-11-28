@@ -451,7 +451,59 @@ pub async fn quizzes_show(
     Path((course, id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| quizzes_show_inner(req, course, id)).await
+    let cookie = req.headers().get(axum::http::header::COOKIE).and_then(|v| v.to_str().ok()).map(str::to_string);
+    page::serve(app, req, move |req| async move {
+        if req.ctx.login.is_none() {
+            return anon_quizzes_show(&req, cookie.as_deref(), &course, &id).await;
+        }
+        quizzes_show_inner(req, course, id).await
+    })
+    .await
+}
+
+/// `quizzes#show` with nobody logged in: `require_context`, `require_quiz`
+/// and the deleted-quiz redirect come first, then `authorized_action(@quiz,
+/// nil, :read)`, which needs the course readable anonymously.
+async fn anon_quizzes_show(req: &Req, cookie: Option<&str>, raw_course: &str, raw_quiz: &str) -> Result<Response, Fallback> {
+    let (Some(course_id), Some(quiz_id)) = (
+        parse_id(raw_course).ok().flatten().filter(|_| !raw_course.contains('.')),
+        parse_id(raw_quiz).ok().flatten().filter(|_| !raw_quiz.contains('.')),
+    ) else {
+        return Err(Fallback("page without a login"));
+    };
+    if req.fullpath.contains('?') {
+        return Err(Fallback("page without a login"));
+    }
+    let pool = req.ctx.app.db.default_pool();
+    let Some(course_env) = penv::course_env(pool, course_id).await? else {
+        return Err(Fallback("quizzes#show course row"));
+    };
+    let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
+    let fenv = FlagEnv {
+        pool,
+        registry: &req.ctx.app.flags,
+        site_admin_id: site_admin,
+        domain_root_account_id: Some(req.ctx.domain_root_account.id),
+        local: req.ctx.app.test_mode,
+    };
+    let course_target = Target::load(&fenv, ContextRef::Course(course_id))
+        .await?
+        .ok_or(Fallback("quizzes#show course flag target"))?;
+    let root_target = Target::load(&fenv, ContextRef::Account(course_env.root_account_id))
+        .await?
+        .ok_or(Fallback("quizzes#show root flag target"))?;
+    if fenv.feature_enabled(&root_target, "ams_root_account_integration").await?
+        && fenv.feature_enabled(&course_target, "ams_course_integration").await?
+    {
+        return Err(Fallback("quizzes#show ams_integration_enabled"));
+    }
+    let Some(quiz) = qdb::find_course_quiz(pool, course_id, quiz_id).await? else {
+        return Err(Fallback("quizzes#show quiz not found"));
+    };
+    if quiz.is_deleted() {
+        return Err(Fallback("quizzes#show deleted quiz redirect"));
+    }
+    crate::routes::auth::login_redirect::anon_course_page(req, cookie, course_id).await
 }
 
 pub(super) async fn quizzes_show_inner(

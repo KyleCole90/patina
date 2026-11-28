@@ -33,8 +33,10 @@ pub struct Session {
     /// a flash or for one the port can't render.
     pub flash: Option<Vec<(String, String)>>,
     /// [`Session::unported_page_state`] for some key other than a `flash`
-    /// that [`Session::flash`] holds.
+    /// that [`Session::flash`] holds, or `require_terms`.
     pub page_state_besides_flash: bool,
+    /// `require_terms`: every HTML GET renders `shared/terms_required`.
+    pub require_terms: bool,
 }
 
 /// The `Set-Cookie` value for `raw_cookie`'s session without its `flash`
@@ -204,7 +206,7 @@ pub fn read_with_expiry(
         None
     };
     let flash = get("flash").filter(|v| **v != Value::Nil).and_then(flash_pairs);
-    let page_state_besides_flash = ["brand_config", "require_terms", "used_remember_me_token"]
+    let page_state_besides_flash = ["brand_config", "used_remember_me_token"]
         .iter()
         .any(|k| get(k).is_some_and(|v| *v != Value::Nil))
         || (get("flash").is_some_and(|v| *v != Value::Nil) && flash.is_none());
@@ -222,7 +224,94 @@ pub fn read_with_expiry(
             .any(|k| get(k).is_some_and(|v| *v != Value::Nil)),
         flash,
         page_state_besides_flash,
+        require_terms: get("require_terms").is_some_and(|v| !matches!(v, Value::Nil | Value::Bool(false))),
     })
+}
+
+/// `ApplicationController#require_reacceptance_of_terms`: an HTML GET while
+/// `session[:require_terms]` is set renders `shared/terms_required` with a 401.
+pub(crate) async fn terms_required(mut req: crate::page::Req) -> Result<axum::response::Response, crate::api::Fallback> {
+    use crate::api::Fallback;
+    use crate::page::{Page, Shell};
+    // `verified_file_request?` skips the filter
+    if req.params.get("verifier").is_some() {
+        return Err(Fallback("require_terms with a file verifier"));
+    }
+    if req.ctx.login.is_none() {
+        return Err(Fallback("require_terms without a login"));
+    }
+    if let Some(s) = req.ctx.session.as_mut() {
+        s.require_terms = false;
+    }
+    let shell = Shell::load(&req).await?;
+    let pool = req.ctx.app.db.default_pool();
+    // `terms_required?` creates the account's row when it has none
+    if shell.root.id == 0 {
+        return Err(Fallback("terms_required on the dummy root account"));
+    }
+    let setting_required = canvas_db::settings::get(pool, "terms_required").await?.is_none_or(|v| v == "true");
+    let account_required = shell.root_settings.get("account_terms_required").is_none()
+        || shell.root_settings.truthy("account_terms_required");
+    let (terms_type, passive) = canvas_db::auth_rows::ensure_terms_of_service(
+        pool,
+        shell.root.id,
+        !(setting_required && account_required),
+        req.ctx.clock.now_naive(),
+    )
+    .await?;
+    let terms_required = !(terms_type == "no_terms" || passive);
+    let a = crate::page::assets::get().map_err(Fallback)?;
+    let logo = a.url_for("images/login/canvas-logo@2x.png").ok_or(Fallback("asset login logo"))?;
+    // `form_tag` emits a token only while forgery protection is on
+    let csrf_input = if req.ctx.csrf.protect {
+        let mut pad = [0u8; canvas_core::csrf::TOKEN_LEN];
+        getrandom::fill(&mut pad).map_err(|_| Fallback("csrf pad"))?;
+        let token = canvas_core::csrf::mask(&req.ctx.csrf.token, pad);
+        format!(r#"<input type="hidden" name="authenticity_token" value="{}" autocomplete="off" />"#, crate::page::nav::esc(&token))
+    } else {
+        String::new()
+    };
+    let content = format!(
+        r#"<form class="reaccept_terms ic-Login-confirmation" id="modal-box" action="/api/v1/users/self" accept-charset="UTF-8" method="post"><input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" /><input type="hidden" name="_method" value="put" autocomplete="off" />{csrf_input}
+  <header class="ic-Login-confirmation__header">
+    <img class="ic-Login-confirmation__logo" alt="Canvas by Instructure" src="{logo}" />
+  </header>
+  <div class="ic-Login-confirmation__content">
+    <h2 class="ic-Login-confirmation__headline">Acceptable Use Policy</h2>
+    <p>
+      <p>
+        Either you&#39;re a new user or the <span class="terms_of_service_link">Acceptable Use Policy</span> has changed since you last agreed to it. Please agree to the <span class="terms_of_service_link">Acceptable Use Policy</span> before you continue.
+      </p>
+      <label class="checkbox">
+        <input type="checkbox" name="user[terms_of_use]" value="1">
+        I agree to the <span class="terms_of_service_link">Acceptable Use Policy</span>.
+      </label>
+      <input type="hidden" name="redirect_to_previous" value="true" />
+    </p>
+    <div class="button_box ic-Login-confirmation__actions">
+      <a class="btn logout" rel="nofollow" data-method="delete" href="/logout">Cancel</a>
+      <button type="submit" class="Button Button--primary">Submit</button>
+    </div>
+  </div>
+</form>"#,
+    );
+    let mut js_bundles = vec!["terms_of_use"];
+    if terms_required {
+        js_bundles.push("terms_of_service_modal");
+    }
+    let page = Page {
+        title: Some("Updated Acceptable Use Policy".into()),
+        js_bundles,
+        css_bundles: vec!["login_confirm"],
+        no_headers: true,
+        body_classes: vec!["modal", "body--login-confirmation"],
+        content,
+        js_env_from_view: true,
+        ..Default::default()
+    };
+    let mut res = crate::page::render(&req, &shell, page).await?;
+    *res.status_mut() = axum::http::StatusCode::UNAUTHORIZED;
+    Ok(res)
 }
 
 #[cfg(test)]

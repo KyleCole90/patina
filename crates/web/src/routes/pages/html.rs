@@ -1320,7 +1320,7 @@ fn redirect_with_flash(
     flash_key: &str,
     msg: &str,
 ) -> Result<Response, Fallback> {
-    use crate::routes::auth::session_cookie::{SessionHash, SessionVal, marshal_hash};
+    use crate::routes::auth::session_cookie::SessionHash;
     if !req.ctx.app.test_mode {
         return Err(Fallback("wiki_pages flash redirect outside test mode"));
     }
@@ -1329,17 +1329,14 @@ fn redirect_with_flash(
     };
     let now = req.ctx.clock.now().timestamp();
     let mut sess = SessionHash::from_headers(key, headers, now);
-    let val = SessionVal::Str(msg.as_bytes().to_vec(), canvas_core::marshal::Encoding::Utf8);
-    sess.set(
-        "flash",
-        marshal_hash(vec![
-            ("discard", SessionVal::Array(Vec::new())),
-            ("flashes", marshal_hash(vec![(flash_key, val)])),
-        ]),
-    );
+    // `redirect_to` keeps the incoming flash
+    if !sess.flash_keep_set(flash_key, msg) {
+        return Err(Fallback("wiki_pages flash shape"));
+    }
     let cookie = sess.to_set_cookie(key, now);
     let mut res = crate::routes::modules::redirect_302(loc, true)?;
     res.headers_mut().append(header::SET_COOKIE, cookie);
+    res.extensions_mut().insert(page::FlashSwept);
     Ok(res)
 }
 
@@ -1444,7 +1441,9 @@ async fn handle_missing_page_redirect(
         .iter()
         .any(|&(k, v)| (k == "update" || k == "update_content") && v);
 
-    let existing_deleted = db::find_page_by_urls(pool, wid, &[url.clone()], true)
+    // `deleted_last.where(url: @page.url)`: the built page's url is its title's slug
+    let deleted_url = url_for_title(&title).unwrap_or_else(|| url.clone());
+    let existing_deleted = db::find_page_by_urls(pool, wid, &[deleted_url], true)
         .await?
         .is_some_and(|p| p.workflow_state == "deleted");
 

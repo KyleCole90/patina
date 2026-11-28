@@ -29,6 +29,8 @@ fn templates() -> &'static Environment<'static> {
             .expect("borderless_lti template");
         e.add_template("mobile_embed.html", include_str!("templates/mobile_embed.html"))
             .expect("mobile_embed template");
+        e.add_template("bare.html", include_str!("templates/bare.html"))
+            .expect("bare template");
         e.add_template("nav_header.html", include_str!("templates/nav_header.html"))
             .expect("nav header template");
         e
@@ -105,6 +107,9 @@ fn dashboard_env(shell: &Shell) -> Result<Vec<(String, Value)>, Fallback> {
 }
 
 pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response, Fallback> {
+    // the bare layout is the borderless one inside `<body class="bare-layout">`
+    let bare = page.bare;
+    page.borderless_lti |= bare;
     let started = std::time::Instant::now();
     let a = assets::get().map_err(Fallback)?;
     // The forwarding frame's JWT is signed with the lti_platform_storage
@@ -430,7 +435,9 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     let favicon = a
         .url_for(if req.ctx.app.test_mode { "images/favicon-yellow.ico" } else { "images/favicon.ico" })
         .ok_or(missing("favicon"))?;
-    let template_name = if page.borderless_lti {
+    let template_name = if bare {
+        "bare.html"
+    } else if page.borderless_lti {
         "borderless_lti.html"
     } else if page.mobile_embed {
         "mobile_embed.html"
@@ -476,7 +483,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 foot_bundles,
                 foot_preloads,
                 prefetches => Tpl::from_safe_string(page.prefetches),
-                body_class => body.join(" "),
+                body_class => if bare { "bare-layout".to_string() } else { body.join(" ") },
                 top_nav,
                 tutorials_enabled,
                 instui_topnav,

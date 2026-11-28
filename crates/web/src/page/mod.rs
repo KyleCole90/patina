@@ -169,6 +169,9 @@ pub struct Page {
     pub mobile_embed: bool,
     /// Top-level `ENV` keys whose values skip `stringify_ids` (`ENV.ALERTS`).
     pub raw_env_keys: Vec<&'static str>,
+    /// `layout: "layouts/bare"`: `_head`, `<body class="bare-layout">`, the
+    /// content, `_foot`.
+    pub bare: bool,
 }
 
 /// Runs a page handler. A [`Fallback`] from it, or a context the port can't
@@ -189,6 +192,8 @@ where
         _ => None,
     };
     let outcome = match outcome {
+        // `require_reacceptance_of_terms` runs before the action's own filters
+        Ok(r) if r.ctx.session.as_ref().is_some_and(|s| s.require_terms) => crate::session::terms_required(r).await,
         Ok(r) => handler(r).await,
         Err(f) => Err(f),
     };
@@ -219,6 +224,10 @@ fn sweep_flash(app: &AppState, parts: &Parts, mut res: Response, now: i64) -> Re
     let prefix = format!("{}=", crate::session::COOKIE);
     if res.headers().get_all(SET_COOKIE).iter().any(|v| v.to_str().is_ok_and(|c| c.starts_with(&prefix))) {
         return Err(Fallback("flash with a session write"));
+    }
+    // Canvas's `redirect_to` runs `flash.keep`: the stored flash stays as is
+    if res.status().is_redirection() {
+        return Ok(res);
     }
     // the cookie carries the attributes test mode uses; force_ssl adds
     // `Secure; SameSite=None` (config/initializers/session_store.rb)

@@ -362,7 +362,7 @@ pub(crate) fn redirect_course_tab_disabled(
     base_url: &str,
     course_id: i64,
 ) -> Result<Response, Fallback> {
-    use crate::routes::auth::session_cookie::{SessionHash, SessionVal, marshal_hash};
+    use crate::routes::auth::session_cookie::SessionHash;
     if !req.ctx.app.test_mode {
         return Err(Fallback("tab disabled outside test mode"));
     }
@@ -371,20 +371,13 @@ pub(crate) fn redirect_course_tab_disabled(
     };
     let now = req.ctx.clock.now().timestamp();
     let mut sess = SessionHash::from_headers(key, headers, now);
-    let notice = SessionVal::Str(
-        b"That page has been disabled for this course".to_vec(),
-        canvas_core::marshal::Encoding::Utf8,
-    );
-    sess.set(
-        "flash",
-        marshal_hash(vec![
-            ("discard", SessionVal::Array(Vec::new())),
-            ("flashes", marshal_hash(vec![("notice", notice)])),
-        ]),
-    );
+    if !sess.flash_keep_set("notice", "That page has been disabled for this course") {
+        return Err(Fallback("tab disabled flash shape"));
+    }
     let cookie = sess.to_set_cookie(key, now);
     let mut res = crate::routes::modules::redirect_302(&format!("{base_url}/courses/{course_id}"), true)?;
     res.headers_mut().append(header::SET_COOKIE, cookie);
+    res.extensions_mut().insert(page::FlashSwept);
     Ok(res)
 }
 
@@ -1501,7 +1494,7 @@ fn unreadable_topic_redirect(
     course_id: i64,
     announcement: bool,
 ) -> Result<Response, Fallback> {
-    use crate::routes::auth::session_cookie::{SessionHash, SessionVal, marshal_hash};
+    use crate::routes::auth::session_cookie::SessionHash;
     let Some(key) = req.ctx.app.cookie_key.as_ref() else {
         return Err(Fallback("discussion_topics#show unauthorized redirect"));
     };
@@ -1512,17 +1505,13 @@ fn unreadable_topic_redirect(
     };
     let now = req.ctx.clock.now().timestamp();
     let mut sess = SessionHash::from_headers(key, headers, now);
-    let error = SessionVal::Str(msg.as_bytes().to_vec(), canvas_core::marshal::Encoding::Utf8);
-    sess.set(
-        "flash",
-        marshal_hash(vec![
-            ("discard", SessionVal::Array(Vec::new())),
-            ("flashes", marshal_hash(vec![("error", error)])),
-        ]),
-    );
+    if !sess.flash_keep_set("error", msg) {
+        return Err(Fallback("unreadable topic flash shape"));
+    }
     let cookie = sess.to_set_cookie(key, now);
     let mut res = crate::routes::modules::redirect_302(&format!("{base_url}/courses/{course_id}/{list}"), true)?;
     res.headers_mut().append(header::SET_COOKIE, cookie);
+    res.extensions_mut().insert(page::FlashSwept);
     Ok(res)
 }
 
@@ -1538,6 +1527,11 @@ async fn course_topic_show_inner(
     let is_mobile_embed = req.params.get("embed") == Some("true");
     let course_id = parse_local_id(&raw_course, "course_id")?;
     let topic_id = parse_local_id(&raw_id, "topic_id")?;
+    // `require_context_and_read_access` runs before the topic lookup
+    if req.ctx.login.is_none() {
+        let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
+        return crate::routes::auth::login_redirect::anon_course_page(&req, cookie, course_id).await;
+    }
     let shell = if is_mobile_embed {
         Shell::load_allow_embed(&req).await?
     } else {

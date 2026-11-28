@@ -260,7 +260,7 @@ impl Shell {
             return Err(Fallback("page with token auth"));
         }
         // a flash is rendered by `layout::render` and swept by `serve`
-        if ctx.session.as_ref().is_some_and(|s| s.page_state_besides_flash) {
+        if ctx.session.as_ref().is_some_and(|s| s.page_state_besides_flash || s.require_terms) {
             return Err(Fallback("session state"));
         }
         if UNPORTED_PARAMS

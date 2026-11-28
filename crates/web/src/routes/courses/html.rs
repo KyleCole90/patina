@@ -149,6 +149,9 @@ async fn root_flag_enabled(req: &Req, shell: &Shell, name: &str) -> Result<bool,
 async fn link_validator_page(req: Req, raw_course: String) -> Result<Response, Fallback> {
     let cid = parse_course_id(&raw_course)?;
     let shell = Shell::load(&req).await?;
+    if shell.fake_student() {
+        return Err(Fallback("student view user"));
+    }
     let ctx = CourseShell::load(&req, &shell, cid, LINK_VALIDATOR_RIGHTS).await?;
     let allowed = LINK_VALIDATOR_RIGHTS.iter().any(|r| ctx.can(r));
     if !allowed {
@@ -204,6 +207,9 @@ async fn link_validator_page(req: Req, raw_course: String) -> Result<Response, F
 async fn course_roster_page(req: Req, raw_course: String) -> Result<Response, Fallback> {
     let cid = parse_course_id(&raw_course)?;
     let shell = Shell::load(&req).await?;
+    if shell.fake_student() {
+        return Err(Fallback("student view user"));
+    }
     let ctx = CourseShell::load(&req, &shell, cid, ROSTER_RIGHTS).await?;
     if !ctx.can("read_roster") {
         return Err(Fallback("not authorized"));

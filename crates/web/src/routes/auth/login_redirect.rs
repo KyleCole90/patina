@@ -9,7 +9,7 @@ use axum::extract::Request;
 use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::Response;
 
-use super::session_cookie::{SessionHash, SessionVal, clean_return_to, marshal_hash};
+use super::session_cookie::{SessionHash, clean_return_to};
 use crate::AppState;
 use crate::api::Fallback;
 use crate::page::{self, Req};
@@ -32,6 +32,51 @@ where
 }
 
 pub(crate) fn redirect_to_login(req: &Req, cookie: Option<&str>) -> Result<Response, Fallback> {
+    login_redirect(req, cookie, true)
+}
+
+/// `render_unauthorized_action` with nobody logged in: `store_location`,
+/// then `302 /login` (no warning of its own; the flash is kept).
+pub(crate) fn unauthorized_to_login(req: &Req, cookie: Option<&str>) -> Result<Response, Fallback> {
+    login_redirect(req, cookie, false)
+}
+
+/// A course page whose first check is `authorized_action(@context, nil,
+/// :read)` (or a right that needs it), with nobody logged in: Rails
+/// redirects to the login page unless the course is readable anonymously,
+/// and that public page isn't ported.
+pub(crate) async fn anon_course_page(req: &Req, cookie: Option<&str>, course_id: i64) -> Result<Response, Fallback> {
+    use canvas_policy::Policy;
+    use canvas_policy::ids::{AccountId, CourseId};
+    use canvas_policy::load::{Scope, load};
+    let pool = req.ctx.app.db.default_pool();
+    let root = req.ctx.domain_root_account.id;
+    let facts = load(pool, &Scope { users: vec![], accounts: vec![AccountId(root)], courses: vec![CourseId(course_id)] }).await?;
+    let Some(course) = facts.courses.get(&CourseId(course_id)) else {
+        return Err(Fallback("anonymous course page without a course"));
+    };
+    if course.root_account != AccountId(root) || course.state == canvas_policy::facts::CourseState::Deleted {
+        return Err(Fallback("anonymous course page course state or root"));
+    }
+    let site_admin_id = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
+    let env = canvas_flags::Env {
+        pool,
+        registry: &req.ctx.app.flags,
+        site_admin_id,
+        domain_root_account_id: Some(root),
+        local: req.ctx.app.test_mode,
+    };
+    let now = req.ctx.clock.now_naive();
+    let readable = crate::policy_flags::PolicyFlags::new(&req.ctx.app.flags)
+        .settle(&env, |flags| Policy::new(&facts, flags, now).grants(course, None, "read"))
+        .await?;
+    if readable {
+        return Err(Fallback("page without a login"));
+    }
+    unauthorized_to_login(req, cookie)
+}
+
+fn login_redirect(req: &Req, cookie: Option<&str>, warning: bool) -> Result<Response, Fallback> {
     if req.ctx.login.is_some() {
         return Err(Fallback("redirect_to_login with a login"));
     }
@@ -47,7 +92,7 @@ pub(crate) fn redirect_to_login(req: &Req, cookie: Option<&str>) -> Result<Respo
         return Err(Fallback("login redirect outside test mode"));
     }
     let key = req.ctx.app.cookie_key.as_ref().ok_or(Fallback("login redirect without cookie key"))?;
-    if req.ctx.session.as_ref().is_some_and(|s| s.page_state_besides_flash) {
+    if req.ctx.session.as_ref().is_some_and(|s| s.page_state_besides_flash || s.require_terms) {
         return Err(Fallback("login redirect with session state"));
     }
     let now = req.ctx.clock.now().timestamp();
@@ -62,17 +107,9 @@ pub(crate) fn redirect_to_login(req: &Req, cookie: Option<&str>) -> Result<Respo
     let origin = req.base_url();
     let return_to = clean_return_to(&req.fullpath, &origin).ok_or(Fallback("login redirect return_to"))?;
     sess.set_str("return_to", &return_to);
-    // the incoming flash is swept; only this request's warning survives
-    sess.delete("flash");
-    if req.path != "/" {
-        let msg = "You must be logged in to access this page";
-        sess.set(
-            "flash",
-            marshal_hash(vec![
-                ("discard", SessionVal::Array(Vec::new())),
-                ("flashes", marshal_hash(vec![("warning", SessionVal::str_utf8(msg))])),
-            ]),
-        );
+    // `redirect_to` keeps the incoming flash
+    if warning && req.path != "/" && !sess.flash_keep_set("warning", "You must be logged in to access this page") {
+        return Err(Fallback("login redirect flash shape"));
     }
     let mut res = crate::redirect::found(&format!("{origin}/login"));
     res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, now));

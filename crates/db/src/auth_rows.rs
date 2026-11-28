@@ -1863,3 +1863,51 @@ pub async fn all_course_ids(pool: &PgPool, user_id: i64) -> Result<Vec<i64>, sql
         .fetch_all(pool)
         .await
 }
+
+/// `users.sortable_name`, which `users#masquerade`'s act-as data reads.
+pub async fn user_sortable_name(pool: &PgPool, user_id: i64) -> Result<Option<Option<String>>, sqlx::Error> {
+    sqlx::query_scalar("SELECT sortable_name FROM public.users WHERE id = $1")
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await
+}
+
+/// `User#all_active_pseudonyms` (`pseudonyms.active`, `acts_as_list`
+/// order): (position, unique_id, sis_user_id, integration_id).
+pub async fn active_pseudonyms_by_position(
+    pool: &PgPool,
+    user_id: i64,
+) -> Result<Vec<(Option<i32>, String, Option<String>, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT position, unique_id, sis_user_id, integration_id FROM public.pseudonyms
+         WHERE user_id = $1 AND workflow_state <> 'deleted' ORDER BY position, id",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `TermsOfService.ensure_terms_for_account`: the root account's row (any
+/// `workflow_state`, as `has_one :terms_of_service` reads it), created with
+/// the default type when there is none. Returns (terms_type, passive).
+pub async fn ensure_terms_of_service(
+    pool: &PgPool,
+    account_id: i64,
+    passive: bool,
+    now: NaiveDateTime,
+) -> Result<(String, bool), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO public.terms_of_services (terms_type, passive, account_id, workflow_state, created_at, updated_at)
+         VALUES ('default', $2, $1, 'active', $3, $3)
+         ON CONFLICT (account_id) DO NOTHING",
+    )
+    .bind(account_id)
+    .bind(passive)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    sqlx::query_as("SELECT terms_type, passive FROM public.terms_of_services WHERE account_id = $1")
+        .bind(account_id)
+        .fetch_one(pool)
+        .await
+}

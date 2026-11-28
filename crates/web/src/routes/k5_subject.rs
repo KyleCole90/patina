@@ -236,6 +236,9 @@ pub(crate) async fn course_show_k5_subject(
     course: cdb::CourseFull,
     cookie_header: Option<String>,
 ) -> Result<Response, Fallback> {
+    if shell.fake_student() {
+        return Err(Fallback("student view user"));
+    }
     let pool = req.ctx.app.db.default_pool();
     if unported::account_notifications(pool).await? {
         return Err(Fallback("courses#show global announcements"));
@@ -1003,6 +1006,9 @@ pub(crate) async fn course_show_k5_homeroom(
     cid: i64,
     course: cdb::CourseFull,
 ) -> Result<Response, Fallback> {
+    if shell.fake_student() {
+        return Err(Fallback("student view user"));
+    }
     let pool = req.ctx.app.db.default_pool();
     if unported::account_notifications(pool).await? {
         return Err(Fallback("courses#show global announcements"));

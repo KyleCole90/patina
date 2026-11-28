@@ -75,10 +75,72 @@ pub async fn masquerade_get(
     req: Request,
 ) -> Response {
     let headers = req.headers().clone();
-    api::serve(app, req, move |call| {
-        masquerade_action(call, user_id, false, headers)
+    let stop = form_urlencoded::parse(req.uri().query().unwrap_or("").as_bytes())
+        .any(|(k, v)| k == "stop_acting_as_user" && v == "true");
+    if !prefers_json(&headers) && !stop {
+        return crate::page::serve(app, req, move |r| masquerade_page(r, user_id, headers)).await;
+    }
+    api::serve(app, req, move |call| async move {
+        let res = masquerade_action(&call, user_id, false, headers).await?;
+        if res.extensions().get::<MasqueradePage>().is_some() {
+            return Err(Fallback("users#masquerade GET bare layout"));
+        }
+        Ok(res)
     })
     .await
+}
+
+/// `users#masquerade` GET: `render html: ..., layout: "layouts/bare"` with
+/// `act_as_user_data` for the act-as modal.
+async fn masquerade_page(r: crate::page::Req, user_id: String, headers: HeaderMap) -> Outcome {
+    let crate::page::Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host } = r;
+    let call = Call { ctx, params, enc: api::Encoding::from_headers(&headers), origin: format!("{scheme}://{host}") };
+    let res = masquerade_action(&call, user_id, false, headers).await?;
+    let Some(&MasqueradePage(target_id)) = res.extensions().get::<MasqueradePage>() else {
+        return Ok(res);
+    };
+    let Call { ctx, params, .. } = call;
+    let req = crate::page::Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host };
+    let shell = crate::page::Shell::load(&req).await?;
+    let pool = req.ctx.app.db.default_pool();
+    let user = canvas_db::users::profile(pool, target_id).await?.ok_or(Fallback("masquerade target row"))?;
+    let sortable_name = canvas_db::auth_rows::user_sortable_name(pool, target_id)
+        .await?
+        .flatten()
+        .ok_or(Fallback("masquerade target without sortable_name"))?;
+    let email = canvas_db::users::email(pool, target_id).await?;
+    let rows = canvas_db::auth_rows::active_pseudonyms_by_position(pool, target_id).await?;
+    // `acts_as_list` orders by position alone
+    if rows.windows(2).any(|w| w[0].0 == w[1].0) {
+        return Err(Fallback("masquerade target pseudonyms share a position"));
+    }
+    let pseudonyms: Vec<serde_json::Value> = rows
+        .into_iter()
+        .map(|(_, login_id, sis_id, integration_id)| json!({ "login_id": login_id, "sis_id": sis_id, "integration_id": integration_id }))
+        .collect();
+    let mut env = serde_json::Map::new();
+    env.insert(
+        "act_as_user_data".into(),
+        json!({ "user": {
+            "name": user.name,
+            "pronouns": user.pronouns,
+            "short_name": user.short_name(),
+            "id": user.id,
+            "avatar_image_url": user.avatar_image_url,
+            "sortable_name": sortable_name,
+            "email": email,
+            "pseudonyms": pseudonyms,
+        } }),
+    );
+    let page = crate::page::Page {
+        title: Some(format!("Act as {}", user.short_name())),
+        css_bundles: vec!["act_as_modal"],
+        env,
+        content: r#"<div id="application"></div><div id="act_as_modal"></div>"#.into(),
+        bare: true,
+        ..Default::default()
+    };
+    crate::page::render(&req, &shell, page).await
 }
 
 pub async fn masquerade_post(
@@ -87,8 +149,12 @@ pub async fn masquerade_post(
     req: Request,
 ) -> Response {
     let headers = req.headers().clone();
-    api::serve_json(app, req, move |call| {
-        masquerade_action(call, user_id, true, headers)
+    api::serve_json(app, req, move |call| async move {
+        let res = masquerade_action(&call, user_id, true, headers).await?;
+        if res.extensions().get::<MasqueradePage>().is_some() {
+            return Err(Fallback("users#masquerade GET bare layout"));
+        }
+        Ok(res)
     })
     .await
 }
@@ -492,7 +558,7 @@ fn prefers_json(headers: &HeaderMap) -> bool {
 }
 
 async fn masquerade_action(
-    call: Call,
+    call: &Call,
     user_id_raw: String,
     is_post: bool,
     headers: HeaderMap,
@@ -569,7 +635,7 @@ async fn masquerade_action(
                 accounts: vec![AccountId(root_id)],
                 ..GroupScope::default()
             };
-            let mut perm = Perm::load(&call, &scope).await?;
+            let mut perm = Perm::load(call, &scope).await?;
             let can_become = perm
                 .ask(|p| {
                     p.grants(
@@ -625,7 +691,7 @@ async fn masquerade_action(
 
     if !can_masquerade {
         return if accept_json {
-            Ok(unauthorized(&call))
+            Ok(unauthorized(call))
         } else {
             Err(Fallback("users#masquerade unauthorized HTML"))
         };
@@ -665,9 +731,17 @@ async fn masquerade_action(
         res.headers_mut().append(header::SET_COOKIE, set_cookie);
         Ok(res)
     } else {
-        Err(Fallback("users#masquerade GET bare layout"))
+        // the act-as page renders in the bare layout, which needs the page
+        // request: hand the target to `masquerade_page`
+        let mut res = Response::default();
+        res.extensions_mut().insert(MasqueradePage(target_id));
+        Ok(res)
     }
 }
+
+/// `masquerade_action` passed every check for a GET of the act-as page.
+#[derive(Clone, Copy)]
+struct MasqueradePage(i64);
 
 // ============================================================================
 // GET /profile & GET /about/:id (`profile#show`)
