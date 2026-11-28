@@ -632,6 +632,96 @@ fn course_tabs_with(c: &CourseFacts, can: &dyn Fn(&str) -> bool, horizon: bool, 
     tabs
 }
 
+/// `Course#tabs_available(user, course_subject_tabs: true, api: true)` for a
+/// K-5 subject course: `Course.course_subject_tabs` (Home, Schedule, Modules,
+/// Grades, Groups) plus the dynamic tabs, merged with `tab_configuration`.
+pub fn course_subject_tabs(c: &CourseFacts, can: &dyn Fn(&str) -> bool, has_active_groups: bool) -> Vec<Tab> {
+    use rights::*;
+    let any = |rights: &[&[&str]]| rights.iter().flat_map(|r| r.iter()).any(|r| can(r));
+    let b = format!("/courses/{}", c.id);
+    let base = course_defaults(c.id, c.content.conference_tab_name());
+    let pick = |id: i64| base.iter().find(|t| t.is(id)).cloned();
+    let mut defaults: Vec<Tab> = [
+        pick(TAB_HOME),
+        Some(Tab::link(TAB_SCHEDULE, "Schedule", "schedule", b.clone())),
+        pick(TAB_MODULES),
+        pick(TAB_GRADES),
+        Some(Tab::link(TAB_GROUPS, "Groups", "groups", format!("{b}/groups"))),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    // the dynamic tabs join these defaults too (AI Experiences is then dropped)
+    if c.course_paces && any(&[GRANULAR_MANAGE_COURSE_CONTENT]) {
+        let at = defaults.iter().position(|t| t.is(TAB_MODULES)).map_or(defaults.len(), |i| i + 1);
+        defaults.insert(at, Tab::link(TAB_COURSE_PACES, "Course Pacing", "course_paces", format!("{b}/course_pacing")));
+    }
+    if c.a11y_checker && any(&[GRANULAR_MANAGE_COURSE_CONTENT]) {
+        defaults.push(Tab::link(TAB_ACCESSIBILITY, "Accessibility", "accessibility", format!("{b}/accessibility")));
+    }
+    if c.notebook {
+        let mut t = Tab::link(TAB_NOTEBOOK, "Notebook", "notebook", format!("{b}/notebook"));
+        t.visibility = Some("members".into());
+        defaults.push(t);
+    }
+    let mut external: Vec<Tab> = c.tools.iter().map(|t| t.tab("courses", c.id)).collect();
+    let mut tabs = vec![];
+    for (id, hidden) in &c.config {
+        let found = defaults.iter().chain(external.iter()).find(|t| &t.id == id).cloned();
+        let Some(mut tab) = found else { continue };
+        tab.hidden = *hidden;
+        defaults.retain(|t| &t.id != id);
+        external.retain(|t| &t.id != id);
+        tabs.push(tab);
+    }
+    // an unsaved Schedule goes second
+    if let Some(at) = defaults.iter().position(|t| t.is(TAB_SCHEDULE))
+        && !tabs.is_empty()
+    {
+        let sched = defaults.remove(at);
+        tabs.insert(1, sched);
+    }
+    tabs.append(&mut defaults);
+    tabs.append(&mut external);
+    // tools at the bottom, with Groups last when it ended the list
+    let (ext, mut tabs): (Vec<Tab>, Vec<Tab>) = tabs.into_iter().partition(|t| t.external);
+    let groups = if tabs.last().is_some_and(|t| t.is(TAB_GROUPS)) { tabs.pop() } else { None };
+    tabs.extend(ext);
+    tabs.extend(groups);
+
+    if !can("read_as_admin") && !has_active_groups {
+        tabs.retain(|t| !t.is(TAB_GROUPS));
+    }
+    let delete_unless = |tabs: &mut Vec<Tab>, ids: &[i64], rights: &[&[&str]]| {
+        if tabs.iter().any(|t| ids.iter().any(|&i| t.is(i))) && !any(rights) {
+            tabs.retain(|t| !ids.iter().any(|&i| t.is(i)));
+        }
+    };
+    let read = &["read"][..];
+    delete_unless(&mut tabs, &[TAB_HOME, TAB_MODULES], &[read, GRANULAR_MANAGE_COURSE_CONTENT]);
+    delete_unless(&mut tabs, &[TAB_NOTEBOOK], &[&["participate_as_student"]]);
+    if !any(&[&["participate_as_student", "read_as_admin"]]) {
+        tabs.retain(|t| t.visibility.as_deref() != Some("members"));
+    }
+    if !can("read_as_admin") {
+        tabs.retain(|t| t.visibility.as_deref() != Some("admins"));
+    }
+    if !can("read_as_admin") {
+        tabs.retain(|t| !(t.external && t.hidden));
+    }
+    delete_unless(&mut tabs, &[TAB_GRADES], &[&["read_grades", "view_all_grades", "manage_grades"]]);
+    delete_unless(&mut tabs, &[TAB_GROUPS], &[&["read_roster"]]);
+    let staff = any(&[GRANULAR_MANAGE_COURSE_CONTENT, &["read_as_admin"]]);
+    tabs.retain(|t| {
+        let extra: &[&[&str]] = match t.id {
+            TabId::Builtin(TAB_GRADES) => &[&["view_all_grades", "manage_grades"]],
+            _ => &[],
+        };
+        !((t.hidden || t.unused) && !staff && (extra.is_empty() || !any(extra)))
+    });
+    tabs
+}
+
 /// `Course#tabs_available(user, include_external: true, include_hidden_unused: true)`
 /// for a K-5 subject course's left-hand course nav (`elementary_course_nav_tabs`),
 /// then `AvailableSectionTabs`' filter.
