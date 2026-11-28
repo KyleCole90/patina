@@ -1,6 +1,5 @@
 # Wave 12 slot 2: layout-dashboard
-
-Untimed run, 2026-11-27 16:18 UTC to 2026-11-28 14:05 UTC. Area: `page/layout.rs`, `routes/dashboard*`, `routes/calendar*`.
+Untimed run over `page/layout.rs`, `routes/dashboard*` and `routes/calendar*`.
 
 ## Ported (commits, cp11 requests moved)
 | Commits | What | cp11 |
@@ -16,15 +15,9 @@ Untimed run, 2026-11-27 16:18 UTC to 2026-11-28 14:05 UTC. Area: `page/layout.rs
 | `79e03453512` | timetables, BYSETPOS rrules, group reservations, appointment slot edits, `assignment_` delete 404 | 13 |
 | `ee8cca60f3b` | `calendar_events#show` page, section/user event edit page, appointment group context update, users `context_code` | 6 |
 | `b510a712138` (shared `session.rs`) `c681736d022` | dashboard invitations, live conferences elsewhere, extra `group_` include_contexts | 4 |
-
 ## Fallback (real blockers)
-- Calendar broadcast notifications (5): no Message/BroadcastPolicy port exists.
-- Lists Rails builds without ORDER BY: `appointment_groups/:id/groups` (5), two or more dashboard invitations, more than one `current_groups` on the calendar.
-- `activity_stream` submission items and `asset_type=Submission` (5): need `submission_json` comments (submissions serializer, slot 6).
-- `web_conference*` (15) and conference plugin types on the calendar pages: web conferences area (slot 18).
-- Assignment `due_at` through the calendar API (1): Assignment save side effects (assignments area).
-- Course `/todo` ungraded quizzes (2): the caller is in `courses/misc.rs` (courses, slot 9). Unauthorized feed and sidebar HTML (2): generic unauthorized page (page-auth/page-shell).
-
+- Calendar broadcast notifications (5): no Message/BroadcastPolicy port exists. Lists Rails builds without ORDER BY: `appointment_groups/:id/groups` (5), two or more dashboard invitations, several `current_groups` on the calendar.
+- Other areas' unlanded code: `activity_stream` submission items (5, submissions serializer, slot 6); `web_conference*` (15, slot 18); assignment `due_at` through the calendar API (1, assignments); course `/todo` quizzes (2, `courses/misc.rs`, slot 9); unauthorized feed and sidebar HTML (2, page-auth/page-shell).
 ## Gates
 - Gate 1 (`rust/scripts/layout-dashboard/*_diff.py 2`, final binary): all same. feed 10/10, show 10/10, stream 4/4, reserve 6/6, rrule 5/5, ag_update 6/6, ag_slot 4/4, ag_users 6/6, timetable 5/5, tail 11/11, invitations 4/4, conference 1/1, cards session 2/2.
 - Gate 2 (build rebased on `97ecce2f8a8`, 32 check-suite files, both modes): 867 examples each. One failure per mode was a flake: rust `calendar2_agenda_spec` stale element (a different example each run, 26/26 on rerun), external `dashcards_spec:299` (22/22 on rerun). After rebasing onto `e71281b42dc`: dashboard, recent_activity, dashcards, sidebar, stream_items, calendar2_general passed in both modes.
