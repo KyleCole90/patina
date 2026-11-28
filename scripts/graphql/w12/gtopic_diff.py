@@ -93,6 +93,7 @@ cases = [
         "dueAt": FUTURE, "lockAt": None, "unlockAt": None, "unassignItem": False, "groupId": None,
         "courseSectionId": None, "courseId": None, "studentIds": [s(e["s1_id"])], "noopId": None, "title": None}])),
     ("UT:override_removed", "teacher_pid", UT, lambda e: v(e, 8, assignmentOverrides=None)),
+    ("UT:in_module", "teacher_pid", UT, lambda e: v(e, 9)),
     ("UT:student_refused", "s1_pid", UT, lambda e: v(e, 6)),
 ]
 

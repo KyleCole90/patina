@@ -5,15 +5,15 @@ setup = JSON.parse(File.read(ARGV[0]))
 def state(e)
   since = Time.zone.parse(e["since"])
   names = { e["teacher_id"] => "teacher", e["s1_id"] => "s1", e["course_id"] => "course", e["g1_id"] => "g1", e["g2_id"] => "g2" }
-  (1..8).each { |i| names[e["t#{i}_id"]] = "t#{i}"; names[e["a#{i}_id"]] = "a#{i}" }
+  (1..9).each { |i| names[e["t#{i}_id"]] = "t#{i}"; names[e["a#{i}_id"]] = "a#{i}" }
   norm = lambda do |str|
     str.to_s.gsub(/^(lti_context_id|anonymous_id|lti_id): \S+$/, "\\1: X")
        .gsub(/\b(teacher|s1|GT) [ru]\b/, "\\1 X")
        .gsub(/(course|assignment|discussion_topic|user)_(\d+)/) { "#{$1}_#{names[$2.to_i] || "N"}" }
        .gsub(/\d{4}-\d\d-\d\d[ T][\d:.]+( ?Z|UTC)?/, "T").gsub(/\b\d+\b/) { |d| names[d.to_i] || "N" }
   end
-  ids = (1..8).map { |i| e["a#{i}_id"] }
-  tids = (1..8).map { |i| e["t#{i}_id"] }
+  ids = (1..9).map { |i| e["a#{i}_id"] }
+  tids = (1..9).map { |i| e["t#{i}_id"] }
   skip = %w[id created_at updated_at lti_context_id context_id assignment_group_id root_account_id]
   asgs = Assignment.where(id: ids).order(:id).map do |a|
     [names[a.id], a.attributes.except(*skip).transform_values { |x| x.is_a?(Time) ? x.utc.iso8601 : x }, names[a.assignment_group_id], a.updated_at > since]
@@ -47,13 +47,15 @@ def state(e)
   sis = StreamItem.where(asset_type: "DiscussionTopic", asset_id: tids).order(:asset_id).map do |si|
     [names[si.asset_id], canon.call(YAML.unsafe_load(si.read_attribute_before_type_cast("data"))), si.updated_at > since, si.stream_item_instances.order(:user_id).map { |i| [names[i.user_id], i.workflow_state] }]
   end
-  tags = ContentTag.where(content_type: "Assignment", content_id: ids).order(:id).map { |t| [names[t.content_id], t.title, t.workflow_state] }
+  tags = ContentTag.where(content_type: "Assignment", content_id: ids).or(ContentTag.where(content_type: "DiscussionTopic", content_id: tids))
+                   .order(:content_type, :id).map { |t| [t.content_type, names[t.content_id], t.title&.sub(/ [ru]$/, ""), t.workflow_state, t.updated_at > since] }
+  mods = ContextModule.where(context_id: e["course_id"], context_type: "Course").order(:id).map { |m| [m.workflow_state, m.updated_at > since] }
   scores = Score.joins(:enrollment).where(enrollments: { course_id: e["course_id"] }).order("enrollments.user_id", :assignment_group_id, :course_score)
                 .map { |sc| [names[sc.enrollment.user_id], sc.course_score, names[sc.assignment_group_id], sc.current_score, sc.final_score, sc.unposted_current_score, sc.workflow_state] }
   cmp = ContextModuleProgression.joins(:context_module).where(context_modules: { context_id: e["course_id"] }).count
   jobs = Delayed::Job.where("created_at >= ?", since).order(:id).map { |j| [j.tag, j.strand && norm.call(j.strand), j.singleton && norm.call(j.singleton)] }
                      .select { |j| j.inspect.match?(/course|a\d|t\d|s1|teacher/) }.sort_by(&:inspect)
-  { asgs:, versions:, topics:, ovs:, ovv:, subs:, groups:, sis:, tags:, scores:, cmp:, jobs: }
+  { asgs:, versions:, topics:, ovs:, ovv:, subs:, groups:, sis:, tags:, mods:, scores:, cmp:, jobs: }
 end
 
 r = state(setup["rails"])

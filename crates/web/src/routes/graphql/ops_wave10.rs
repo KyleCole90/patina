@@ -2592,7 +2592,6 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
     let guards = gw12::topic_update_guards(pool, topic.id).await.map_err(db_err)?;
     // Rails keeps `old_assignment_id` at the current assignment once graded
     if (guards.old_assignment_id.is_some() && guards.old_assignment_id != topic.assignment_id)
-        || guards.has_content_tags
         || guards.blueprint
         || guards.has_child_topics
     {
@@ -2850,6 +2849,12 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
         if let Some(run_at) = delayed_post_at {
             enqueue_delayed_post_job(pool, topic.id, run_at, now).await?;
         }
+    }
+    // `update_associated_content_tags`: module items follow the title
+    if guards.has_content_tags && Some(&title) != topic.title.as_ref() {
+        canvas_db::assignments_store::sync_content_tags(pool, "DiscussionTopic", topic.id, &title, "active", now)
+            .await
+            .map_err(db_err)?;
     }
 
     // `on_update_send_to_streams`: content changes regenerate the stream item.

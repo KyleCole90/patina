@@ -5088,11 +5088,25 @@ pub async fn sync_assignment_content_tags(
     tag_workflow_state: &str,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    sync_content_tags(pool, "Assignment", assignment_id, title, tag_workflow_state, now).await
+}
+
+/// `ContentTag.update_for(asset)` for an asset whose tags sync title and
+/// workflow state (assignments, discussion topics).
+pub async fn sync_content_tags(
+    pool: &PgPool,
+    content_type: &str,
+    content_id: i64,
+    title: &str,
+    tag_workflow_state: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
     let tags: Vec<(i64, Option<String>, Option<i64>)> = sqlx::query_as(
         "SELECT id, tag_type, context_module_id FROM public.content_tags \
-         WHERE content_id = $1 AND content_type = 'Assignment' AND workflow_state <> 'deleted'",
+         WHERE content_id = $1 AND content_type = $2 AND workflow_state <> 'deleted'",
     )
-    .bind(assignment_id)
+    .bind(content_id)
+    .bind(content_type)
     .fetch_all(pool)
     .await?;
     if tags.is_empty() {
