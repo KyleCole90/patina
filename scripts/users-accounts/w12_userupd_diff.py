@@ -27,7 +27,7 @@ def norm(x):
 
 def put(who, uid, form):
     st, body = call("PUT", f"/api/v1/users/{uid}", who, form)
-    if isinstance(body, dict): body = {k: v for k, v in body.items() if k in ("avatar_url", "avatar_state", "name", "errors", "status")}
+    if isinstance(body, dict): body = {k: v for k, v in body.items() if k in ("avatar_url", "avatar_state", "name", "email", "errors", "status")}
     return st, norm(body)
 
 out = []
@@ -50,4 +50,15 @@ out.append(("logins after suspend", (lambda r: (r[0], sorted(x.get("workflow_sta
 out.append(("admin unsuspend", put("admin", s1, {"user[event]": "unsuspend"})))
 out.append(("logins after unsuspend", (lambda r: (r[0], sorted(x.get("workflow_state") for x in r[1]) if isinstance(r[1], list) else r[1]))(call("GET", f"/api/v1/users/{s1}/logins", "admin"))))
 out.append(("student event", put("s2", "self", {"user[event]": "suspend"})))
+def channels(uid):
+    st, body = call("GET", f"/api/v1/users/{uid}/communication_channels", "admin")
+    return st, [(c.get("address"), c.get("position"), c.get("workflow_state")) for c in body] if isinstance(body, list) else body
+out.append(("admin new email", put("admin", s1, {"user[email]": "New.Email@example.com"})))
+out.append(("channels after new", channels(s1)))
+out.append(("admin existing email case", put("admin", s2, {"user[email]": "STUDENT_TWO@example.com"})))
+out.append(("channels after case", channels(s2)))
+out.append(("admin invalid email", put("admin", s1, {"user[name]": "New Name", "user[email]": "invalid@"})))
+out.append(("admin name and email", put("admin", s1, {"user[name]": "Renamed One", "user[email]": "second@example.com"})))
+out.append(("channels after second", channels(s1)))
+out.append(("student email", put("s2", "self", {"user[email]": "mine@example.com"})))
 print(json.dumps([{"case": c, "result": r} for c, r in out]))

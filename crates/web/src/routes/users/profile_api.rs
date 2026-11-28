@@ -803,10 +803,18 @@ async fn api_update_action(call: Call, id_raw: String) -> Outcome {
         Some(_) => return Err(Fallback("non-hash user param")),
     };
 
-    // `User#email=` (communication channel create/reorder) stays with Rails
-    if user_hash.contains_key("email") {
-        return Err(Fallback("users#update complex field"));
-    }
+    // `update_email = manage_user_details && user_params[:email]`
+    let new_email = match user_hash.get("email") {
+        Some(p) if can_manage_details => {
+            let e = p.text().ok_or(Fallback("users#update non-text email"))?;
+            if !plainly_valid_email(e) {
+                // `EmailAddressValidator` decides these
+                return Err(Fallback("users#update email validation"));
+            }
+            Some(e.to_string())
+        }
+        _ => None,
+    };
 
     let root_settings = &rows.accounts[&root_id].settings;
     let can_add_pronouns = root_settings.truthy("can_add_pronouns");
@@ -869,6 +877,9 @@ async fn api_update_action(call: Call, id_raw: String) -> Outcome {
     }
     if can_manage_details {
         managed.insert("event");
+    }
+    if new_email.is_some() {
+        managed.insert("email");
     }
     if can_update_profile {
         managed.extend(["time_zone", "locale"]);
@@ -1070,6 +1081,18 @@ async fn api_update_action(call: Call, id_raw: String) -> Outcome {
         includes.push("terms_of_use".into());
     }
     let now = call.ctx.clock.now_naive();
+    if new_email.is_some() {
+        // the new channel's validations: `banned_email_domains`, `under_user_cc_limit`
+        for root in db::user_associated_root_account_ids(pool, target_id).await? {
+            let layout = canvas_db::accounts::layout(pool, root).await?;
+            if layout.and_then(|l| l.settings).is_some_and(|s| s.contains("banned_email_domains")) {
+                return Err(Fallback("users#update email banned_email_domains"));
+            }
+        }
+        if db::user_channel_count(pool, target_id).await? >= 100 {
+            return Err(Fallback("users#update email channel limit"));
+        }
+    }
     // settle what `avatar_url` will need before writing, so a fallback can't
     // make Rails repeat these writes
     let mut avatar_cols = None;
@@ -1122,6 +1145,10 @@ async fn api_update_action(call: Call, id_raw: String) -> Outcome {
     .await?;
     if accept_terms {
         db::accept_user_terms(pool, target_id, now).await?;
+    }
+    if let Some(e) = &new_email {
+        let code = crate::routes::auth::crypto::canvas_slug(None, 25);
+        db::set_user_primary_email(pool, target_id, e, &code, now).await?;
     }
     if profile_dirty {
         db::upsert_user_profile(
@@ -3410,4 +3437,21 @@ async fn file_association_access_any(call: &Call, user_id: i64) -> Result<bool, 
         }
     }
     Ok(false)
+}
+
+/// An address any `EmailAddressValidator` accepts: `local@label.label`
+/// with plain characters (anything else goes to Rails).
+fn plainly_valid_email(e: &str) -> bool {
+    let Some((local, domain)) = e.split_once('@') else { return false };
+    let local_ok = !local.is_empty()
+        && local.bytes().all(|b| b.is_ascii_alphanumeric() || b"._%+-".contains(&b))
+        && !local.starts_with('.')
+        && !local.ends_with('.');
+    let labels: Vec<&str> = domain.split('.').collect();
+    local_ok
+        && labels.len() >= 2
+        && labels.iter().all(|l| {
+            !l.is_empty() && !l.starts_with('-') && !l.ends_with('-') && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        && labels.last().is_some_and(|t| t.len() >= 2 && t.bytes().all(|b| b.is_ascii_alphabetic()))
 }

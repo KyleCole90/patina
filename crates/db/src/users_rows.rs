@@ -2292,6 +2292,99 @@ pub async fn active_collaborative_group_name(pool: &PgPool, id: i64) -> Result<O
     .await
 }
 
+/// `User#email=(e)`: find or create the email channel (`acts_as_list`
+/// bottom on create), `move_to_top`, fix its path case, unretire it.
+pub async fn set_user_primary_email(
+    pool: &PgPool,
+    user_id: i64,
+    email: &str,
+    confirmation_code: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let found: Option<(i64, Option<i32>)> = sqlx::query_as(
+        "SELECT id, position FROM public.communication_channels
+         WHERE user_id = $1 AND path_type = 'email' AND LOWER(path) = LOWER($2)
+         ORDER BY position, id LIMIT 1",
+    )
+    .bind(user_id)
+    .bind(email)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let (cc_id, position) = match found {
+        Some(f) => f,
+        None => {
+            sqlx::query_as(
+                "INSERT INTO public.communication_channels
+                   (path, path_type, user_id, workflow_state, position, confirmation_code,
+                    root_account_ids, created_at, updated_at)
+                 SELECT $2, 'email', $1, 'unconfirmed',
+                        COALESCE((SELECT MAX(position) FROM public.communication_channels WHERE user_id = $1), 0) + 1,
+                        $3, u.root_account_ids, $4, $4
+                 FROM public.users u WHERE u.id = $1
+                 RETURNING id, position",
+            )
+            .bind(user_id)
+            .bind(email)
+            .bind(confirmation_code)
+            .bind(now)
+            .fetch_one(&mut *tx)
+            .await?
+        }
+    };
+    // `move_to_top` -> `insert_at(top_position)`
+    let top: Option<i32> =
+        sqlx::query_scalar("SELECT MIN(position) FROM public.communication_channels WHERE user_id = $1")
+            .bind(user_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    if let Some(top) = top {
+        let shift = match position {
+            Some(cur) if top < cur => Some((top, cur - 1)),
+            Some(_) => None,
+            None => Some((top, i32::MAX)),
+        };
+        if let Some((lo, hi)) = shift {
+            sqlx::query(
+                "UPDATE public.communication_channels SET position = position + 1
+                 WHERE user_id = $1 AND position BETWEEN $2 AND $3",
+            )
+            .bind(user_id)
+            .bind(lo)
+            .bind(hi)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("UPDATE public.communication_channels SET position = $1, updated_at = $2 WHERE id = $3")
+                .bind(top)
+                .bind(now)
+                .bind(cc_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+    sqlx::query(
+        "UPDATE public.communication_channels
+         SET path = $1,
+             workflow_state = CASE WHEN workflow_state = 'retired' THEN 'unconfirmed' ELSE workflow_state END,
+             updated_at = CASE WHEN path IS DISTINCT FROM $1 OR workflow_state = 'retired' THEN $2 ELSE updated_at END
+         WHERE id = $3",
+    )
+    .bind(email)
+    .bind(now)
+    .bind(cc_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await
+}
+
+/// Communication channel count (`under_user_cc_limit`).
+pub async fn user_channel_count(pool: &PgPool, user_id: i64) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar("SELECT COUNT(*) FROM public.communication_channels WHERE user_id = $1")
+        .bind(user_id)
+        .fetch_one(pool)
+        .await
+}
+
 // ============================================================================
 // Account Users Search (`UserSearch.for_user_in_context` on Account)
 // ============================================================================
