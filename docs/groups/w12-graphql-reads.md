@@ -38,9 +38,23 @@
 
 Second pass moved 31 more cp11 requests (102 total). Reviewer fallbacks left: several assigned assessments (no ORDER BY, blocker) and an unreadable submission.
 
-## Remaining (not blockers, not done)
-- `GetDiscussionQuery` student overrides (3) and message user_content (1); `GradebookStudentQuery`/`GradebookAssignmentsQuery` grading periods (2+2) and moderated cases (1+2+1); section-limited `GetCourseQuery` and `Selective_Release_GetStudentsQuery` (2+2).
-- `GetExternalToolsQuery` with tools (1, needs `Lti::ContextToolFinder`), `GetMentionableUsers` (1), `GetInboxSubmissionComments` (1), `IntrospectionQuery` (1, whole-schema dump), `GetTotalRecipients` differentiation tags (1), LTI asset processor cases (1+1).
-- `SpeedGraderLegacy_CommentBankItemsCount`: unauthenticated browser POST (2, Rails redirect and session) and other-user node (1, needs `legacyNode(User)` visibility).
-- Mutations in `graphql-proxied.txt` belong to slot 4.
-Captured documents for these are in `/scratch/wave12-leftovers/graphql-reads/docs/`.
+## Third pass (rebased on `0e7c465cd6a`, final build d10/d11)
+| Commit | Target | Gate 1 | Gate 2 (rust = external) | Gate 3 |
+| --- | --- | --- | --- | --- |
+| `c86d3b6b432` | shared policy: `assignment_overrides_for_user`, `assignment_in_closed_grading_period`, `permits_moderation` pub | - | - | - |
+| `17ceffcf5e6` | shared inbox: `GetTotalRecipients` on differentiation tags the sender can manage | 1/2 (other: Rails 500, proxied) | 30/30 | 9/9 |
+| `dcb01b3236c` | shared `graphql.rs`: logged-out non-JSON POST -> 302 /login with return_to=referer and warning flash | 3/3 status, Location, body; `log_session_id` not emitted (as in every Rust login redirect) | 4/4 comment library | 2/2 |
+| `a853ddf3331` | `GetDiscussionQuery` student overrides + checkpoints; gradebook grading periods, moderated comments (moderator, provisional grader); section-limited `GetCourseQuery` / `Selective_Release_GetStudentsQuery`; `GetInboxSubmissionComments`; LTI processors | 6/6, 6/6, 7/7, 2/2, 1/1 | 345/345 over 12 files (7 grade_detail + 1 comment_library flakes passed on rerun) | all served except blockers below |
+| `2af5f5d5b8c` | `SpeedGrader_LtiAssetReportsQuery` with reports | 2/2 | asset_processor 2/3 both modes (same failure) | 2/2 |
+
+## Blockers (no ORDER BY in Rails)
+- `GetAccountNotificationPreferences` (10), multi-course `GetProgressOverview` (7), `getCoursePeopleQuery` ties (4).
+- `GetMentionableUsers` (1): `messageable_users_in_discussion_scope` returns `MessageableUser.where(id:)`.
+- Moderated `GradebookSubmissionsQuery` / `GradebookStudentQuery` (1+1): course `submissionsConnection` has no ORDER BY and provisional grades rewrite rows.
+- `GetTotalRecipients` on a tag the sender can't manage: Rails raises (500 with a fresh error_report id).
+
+## Out of scope / other areas
+- `IntrospectionQuery` (1): whole-schema dump.
+- `GetExternalToolsQuery` with tools (1): needs slot 13's `Lti::ContextToolFinder` port (legacy 1.1 default placements, 1.3 context controls).
+- `SpeedGraderLegacy_CommentBankItemsCount` for another user (1): needs `legacyNode(User)` visibility (GraphQLNodeLoader shared-course check).
+- Mutations in `graphql-proxied.txt`: slot 4.
