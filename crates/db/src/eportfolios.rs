@@ -611,3 +611,17 @@ pub async fn user_recent_submissions(
     .fetch_all(pool)
     .await
 }
+
+/// `entry.page_comments` (`created_at DESC`): `(id, message, user name, created_at)`.
+pub async fn entry_page_comments(
+    pool: &PgPool,
+    entry_id: i64,
+) -> Result<Vec<(i64, Option<String>, Option<String>, NaiveDateTime)>, Error> {
+    sqlx::query_as(
+        "SELECT c.id, c.message, u.name, c.created_at FROM page_comments c LEFT JOIN users u ON u.id = c.user_id \
+         WHERE c.page_type = 'EportfolioEntry' AND c.page_id = $1 ORDER BY c.created_at DESC",
+    )
+    .bind(entry_id)
+    .fetch_all(pool)
+    .await
+}

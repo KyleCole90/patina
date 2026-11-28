@@ -42,6 +42,9 @@ struct View {
     manage: bool,
     update: bool,
     templates: Templates,
+    /// `@page.page_comments`: `(id, message, user name, created_at)`.
+    comments: Vec<(i64, Option<String>, Option<String>, chrono::NaiveDateTime)>,
+    now: chrono::NaiveDateTime,
 }
 
 async fn show_page(req: Req, raw: String) -> Result<Response, Fallback> {
@@ -105,12 +108,13 @@ async fn load(call: &Call, raw: &str) -> Result<View, Fallback> {
         }) {
             return Err(Fallback("eportfolio string section lookup"));
         }
-        if page.allow_comments == Some(true) {
-            return Err(Fallback("eportfolio page comment form"));
+        if me.is_none() && page.allow_comments == Some(true) {
+            return Err(Fallback("eportfolio page comment login link"));
         }
-        if store::entry_has_page_comments(e.pool, page.id).await? {
-            return Err(Fallback("eportfolio page comments"));
-        }
+    }
+    let comments = if owner_view { vec![] } else { store::entry_page_comments(e.pool, page.id).await? };
+    if comments.windows(2).any(|w| w[0].3 == w[1].3) {
+        return Err(Fallback("eportfolio page comments created_at ties"));
     }
     let entry_count = store::list_entries_for_eportfolio(e.pool, ep.id).await?.len();
     Ok(View {
@@ -126,6 +130,8 @@ async fn load(call: &Call, raw: &str) -> Result<View, Fallback> {
         manage,
         update,
         templates,
+        comments,
+        now: call.ctx.clock.now_naive(),
         ep,
     })
 }
@@ -572,32 +578,67 @@ fn page_content(v: &View, origin: &str, move_png: &str, loader_gif: &str, quota:
             },
         );
     }
-    // `#page_comments_holder`, with no comments on the page
+    // `#page_comments_holder`
     let heading_style = if show || allow || v.update { "" } else { "display: none;" };
     s += &format!(
         "<div id=\"page_comments_holder\" style=\"margin-top: 50px;\">\n<h2 style=\"{heading_style}\">Page Comments</h2>\n"
     );
-    if show || v.update {
-        s += &format!(
-            "<div id=\"page_comments\" style=\"padding: 5px 20px;\">
-  No Comments
-</div>
-<div class=\"comment\" id=\"comment_{{{{ blank }}}}\" style=\"display: none; border: 0px solid #aaa; margin-bottom: 10px;\">
-  <div class=\"user_name pull-left\">&nbsp;</div>
+    let comment_html = |c: Option<&(i64, Option<String>, Option<String>, chrono::NaiveDateTime)>| {
+        let delete = if v.update {
+            let target = c.map_or("%7B%7B%20id%20%7D%7D".to_string(), |c| c.0.to_string());
+            format!("<a href=\"/eportfolios/{id}/entries/{pid}/comments/{target}\" class=\"delete_comment_link no-hover\"><i class=\"icon-trash standalone-icon\"></i></a>")
+        } else {
+            String::new()
+        };
+        let (cid, style, name, at, msg) = match c {
+            Some((cid, msg, name, at)) => (
+                cid.to_string(),
+                "",
+                h(name.as_deref().unwrap_or("Anonymous")),
+                super::user_index_html::datetime_string(*at, v.now),
+                h(msg.as_deref().unwrap_or("")),
+            ),
+            None => ("{{ blank }}".to_string(), "display: none;", "&nbsp;".into(), "&nbsp;".into(), "&nbsp;".into()),
+        };
+        format!(
+            "<div class=\"comment\" id=\"comment_{cid}\" style=\"{style} border: 0px solid #aaa; margin-bottom: 10px;\">
+  <div class=\"user_name pull-left\">{name}</div>
   <div style=\"float: right;\">
-    <span class=\"created_at\" style=\"color: #888; font-size: 0.8em;\">&nbsp;</span>
-    {}
+    <span class=\"created_at\" style=\"color: #888; font-size: 0.8em;\">{at}</span>
+    {delete}
   </div>
   <div class=\"clear\" style=\"border-top: 1px solid #ccc;\"></div>
-  <div class=\"message message-eportfolios\">&nbsp;</div>
-</div>\n",
-            if v.update {
-                format!(
-                    "<a href=\"/eportfolios/{id}/entries/{pid}/comments/%7B%7B%20id%20%7D%7D\" class=\"delete_comment_link no-hover\"><i class=\"icon-trash standalone-icon\"></i></a>"
-                )
-            } else {
-                String::new()
-            }
+  <div class=\"message message-eportfolios\">{msg}</div>
+</div>\n"
+        )
+    };
+    if show || v.update {
+        if !v.comments.is_empty() && !show {
+            s += "<p>Right now only you can see the comments for this page. You can make the
+        comments public if you like by <a href=\"#\" class=\"edit_content_link\"><b>changing the settings for this page</b></a>.</p>\n";
+        }
+        s += "<div id=\"page_comments\" style=\"padding: 5px 20px;\">\n";
+        if v.comments.is_empty() {
+            s += "No Comments\n";
+        }
+        for c in &v.comments {
+            s += &comment_html(Some(c));
+        }
+        s += "</div>\n";
+        s += &comment_html(None);
+    } else if allow {
+        s += "<p>Comments for this page are private. You can make comments, but only the
+      portfolio&#39;s owner will be able to see them.</p>\n";
+    }
+    if allow {
+        s += &format!(
+            "<form id=\"add_page_comment_form\" style=\"margin-top: 20px;\" action=\"/eportfolios/{id}/entries/{pid}/comments\" accept-charset=\"UTF-8\" method=\"post\"><input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" />{csrf}
+<h3>Add a New Comment:</h3>
+<textarea style=\"width: 400px; height: 75px;\" name=\"page_comment[message]\" id=\"page_comment_message\">\n</textarea>
+<div class=\"button-container\">
+  <button type=\"submit\" class=\"btn btn-primary\"><i class=\"icon-discussion\"></i> Add Comment</button>
+</div>
+</form>"
         );
     }
     s + "</div>\n"

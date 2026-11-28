@@ -1028,8 +1028,11 @@ pub async fn destroy(call: Call, raw_id: String, lang: Option<String>) -> Outcom
         return Ok(call.error(ApiError::NotFound));
     };
 
+    // `remove_or_delete_messages` ends with `StreamItem.generate_or_update(conversation)`
+    check_regenerate_supported(pool, conv_id, me, call.ctx.domain_root_account.id).await?;
     let now = call.ctx.clock.now_naive();
     let cp = remove_all_messages(pool, cp, now).await?;
+    regenerate_stream_item(pool, conv_id, now).await?;
 
     let spec = ScopeSpec {
         scope: ConversationScope::Inbox,
@@ -1570,10 +1573,16 @@ pub async fn remove_messages(call: Call, raw_id: String, lang: Option<String>) -
         .filter_map(|s| s.parse::<i64>().ok())
         .collect();
     let old_ws = cp.workflow_state.clone();
+    check_regenerate_supported(pool, conv_id, me, call.ctx.domain_root_account.id).await?;
     let now = call.ctx.clock.now_naive();
 
     inbox_store::soft_delete_message_participants(pool, conv_id, me, Some(&remove_ids), now)
         .await?;
+    // "if the only messages left are generated ones ... delete those too"
+    let left = inbox_store::participant_messages(pool, conv_id, me).await?;
+    if !left.iter().any(|m| !m.generated.unwrap_or(false)) {
+        inbox_store::soft_delete_message_participants(pool, conv_id, me, None, now).await?;
+    }
     recalculate_cached_data(pool, &mut cp, conv.private_hash.is_some(), true, true, true).await?;
 
     let remaining = inbox_store::participant_messages(pool, conv_id, me).await?;
@@ -1585,6 +1594,8 @@ pub async fn remove_messages(call: Call, raw_id: String, lang: Option<String>) -
     if old_ws == "unread" && cp.workflow_state != "unread" {
         inbox_store::bump_unread_count(pool, me, -1, now).await?;
     }
+    // `remove_or_delete_messages` ends with `StreamItem.generate_or_update(conversation)`
+    regenerate_stream_item(pool, conv_id, now).await?;
 
     render_single_cp(&call, pool, &cp, &conv, &spec, None, None).await
 }
