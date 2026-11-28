@@ -287,7 +287,7 @@ async fn create_action(
     };
 
     if let Some(tags) = module_tags {
-        complete(&call, &course, &quiz, qs, stored_map, sanitized, &tags, now).await?;
+        complete(&call, &course, &quiz, qs, stored_map, sanitized, &tags, false, now).await?;
     } else {
         let snap = yaml::encode(&params_yaml(&sanitized));
         qdb::insert_quiz_submission_snapshot(pool, qs.id, attempt, &snap, now).await?;
@@ -329,6 +329,28 @@ fn deep_merge(dst: &mut Map<String, Value>, src: Map<String, Value>) {
     }
 }
 
+/// `QuizSubmission#complete!(params)` for the API (`QuizSubmissionService#complete`):
+/// a full snapshot of the params over the backed-up answers, then grading the
+/// backed-up answers; no `question_answered` event.
+pub(super) async fn complete_api(
+    call: &Call,
+    course: &canvas_db::serializer_rows::Course,
+    quiz: &QuizRow,
+    qs: QuizSubmissionRow,
+    params: Map<String, Value>,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let tags = guard_completion(pool, quiz, &qs, now).await?;
+    let stored = match decode_yaml_json(qs.submission_data.as_deref())? {
+        Some(Value::Object(m)) => m,
+        Some(Value::Array(_)) => return Err(Fallback("quiz complete already graded")),
+        _ => Map::new(),
+    };
+    complete(call, course, quiz, qs, stored, params, &tags, true, now).await
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn complete(
     call: &Call,
     course: &canvas_db::serializer_rows::Course,
@@ -337,6 +359,7 @@ async fn complete(
     stored: Map<String, Value>,
     sanitized: Map<String, Value>,
     module_tags: &super::module_action::QuizModuleTags,
+    api: bool,
     now: NaiveDateTime,
 ) -> Result<(), Fallback> {
     let pool = call.ctx.app.db.default_pool();
@@ -352,11 +375,17 @@ async fn complete(
 
     // `submission_data[:attempt] == attempt` (backups store it as an Integer)
     let same_attempt = stored.get("attempt").and_then(Value::as_i64) == Some(i64::from(attempt));
-    let snap = yaml::encode(&params_yaml(&sanitized));
-    let mut params_hash = if same_attempt { stored } else { Map::new() };
-    deep_merge(&mut params_hash, sanitized);
-
-    let event = question_answered_event(&quiz_data_yaml, &params_hash)?;
+    let (snap, params_hash, event) = if api {
+        // `complete!` with no data: `snapshot!({}, full_snapshot: true)` is the answers
+        let _ = sanitized;
+        (yaml::encode(&params_yaml(&stored)), stored, None)
+    } else {
+        let snap = yaml::encode(&params_yaml(&sanitized));
+        let mut params_hash = if same_attempt { stored } else { Map::new() };
+        deep_merge(&mut params_hash, sanitized);
+        let event = question_answered_event(&quiz_data_yaml, &params_hash)?;
+        (snap, params_hash, event)
+    };
     let survey = matches!(quiz.quiz_type.as_deref(), Some("survey" | "graded_survey"));
     let graded_survey = quiz.quiz_type.as_deref() == Some("graded_survey");
     let grade = grader::grade_questions(

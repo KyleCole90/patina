@@ -414,8 +414,22 @@ pub async fn submissions_complete(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
+    let (parts, body) = req.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, 2 * 1024 * 1024).await else {
+        return api::serve_json(app, Request::from_parts(parts, axum::body::Body::empty()), |_| async {
+            Err(Fallback("quiz complete body too large"))
+        })
+        .await;
+    };
+    let ct = parts
+        .headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let raw = super::web_mutations::parse_raw_incoming_map(parts.uri.query(), ct.as_deref(), &bytes);
+    let req = Request::from_parts(parts, axum::body::Body::from(bytes));
     api::serve_json(app, req, move |call| {
-        submissions_complete_action(call, course_id, quiz_id, submission_id, lang)
+        submissions_complete_action(call, course_id, quiz_id, submission_id, lang, raw)
     })
     .await
 }
@@ -985,6 +999,7 @@ async fn submissions_complete_action(
     raw_quiz_id: String,
     raw_sub_id: String,
     lang: Option<String>,
+    raw: Option<Map<String, Value>>,
 ) -> Outcome {
     if let Some(resp) = require_user(&call)? {
         return Ok(resp);
@@ -1085,10 +1100,31 @@ async fn submissions_complete_action(
         ));
     }
 
-    // Actual completion writes versions, snapshots, assignment submissions, module progressions,
-    // regrader hooks, planner overrides, and LiveEvents: verify grading via our verified grader
-    // module and hand off persistence to Rails when callbacks apply.
-    Err(Fallback("quiz_submissions complete full callbacks"))
+    // `@service.complete` -> `QuizSubmission#complete!(params)`
+    let Some(mut params) = raw else {
+        return Err(Fallback("quiz_submissions complete nested params"));
+    };
+    for (k, v) in [
+        ("controller", "quizzes/quiz_submissions_api".to_string()),
+        ("action", "complete".to_string()),
+        ("format", "json".to_string()),
+        ("course_id", raw_course_id.clone()),
+        ("quiz_id", raw_quiz_id.clone()),
+        ("id", raw_sub_id.clone()),
+    ] {
+        params.insert(k.to_string(), Value::String(v));
+    }
+    let now = call.ctx.clock.now_naive();
+    super::submit::complete_api(&call, &course, &quiz, qs.clone(), params, now).await?;
+    let seen = qs.has_seen_results;
+    let mut qs = qdb::find_quiz_submission(pool, Some(quiz.id), qs.id, false)
+        .await?
+        .ok_or(Fallback("quiz submission vanished"))?;
+    // the rendered model is the in-memory one: `mark_completed` went through `update_all`
+    qs.has_seen_results = seen;
+    let body = render_quiz_submissions_payload(&call, pool, &course, &quiz, &[qs], None, &cp, &rights)
+        .await?;
+    Ok(call.json(body))
 }
 
 // ============================================================================

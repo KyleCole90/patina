@@ -1115,6 +1115,7 @@ pub(super) async fn quizzes_show_inner(
             );
             let sub_ver =
                 qdb::version_number(pool, "Quizzes::QuizSubmission", sub.id).await? as i32;
+            let qs_attachments = qdb::quiz_submission_attachments(pool, sub.id).await?;
             let results_html = super::history_page::render_quiz_submission_results_html(
                 &shell.base_url,
                 course_id,
@@ -1131,6 +1132,8 @@ pub(super) async fn quizzes_show_inner(
                 false,
                 headers,
                 "",
+                &qs_attachments,
+                false,
                 now,
             )?;
             if sub_is_posted || sub.was_preview.unwrap_or(false) {

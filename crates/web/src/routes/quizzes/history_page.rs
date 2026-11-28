@@ -379,6 +379,8 @@ pub(super) fn render_quiz_submission_results_html(
     editable: bool,
     headers: bool,
     sub_user_name: &str,
+    attachments: &[(i64, String)],
+    grade_by_question: bool,
     now: NaiveDateTime,
 ) -> Result<String, Fallback> {
     if !is_posted && !sub.was_preview.unwrap_or(false) {
@@ -512,6 +514,8 @@ pub(super) fn render_quiz_submission_results_html(
                 | "essay_question"
                 | "numerical_question"
                 | "text_only_question"
+                | "fill_in_multiple_blanks_question"
+                | "file_upload_question"
         ) {
             return Err(Fallback("quiz results complex question type"));
         }
@@ -723,8 +727,13 @@ pub(super) fn render_quiz_submission_results_html(
             out,
             r#"</span></div>
     <div class="text">
-      <div id="question_{qid}_question_text" class="question_text user_content">{qtext}</div>
-      <div class="answers">"#
+      <div id="question_{qid}_question_text" class="question_text user_content">{}</div>
+      <div class="answers">"#,
+            if qtype == "fill_in_multiple_blanks_question" {
+                fill_in_blanks_text(qtext, q, ua)?
+            } else {
+                qtext.to_string()
+            }
         );
 
         let answers = q
@@ -738,6 +747,127 @@ pub(super) fn render_quiz_submission_results_html(
                 out.push_str("<div>Your Answer:<div class=\"user_content quiz_response_text\">");
                 out.push_str(ua_text);
                 out.push_str("</div></div>");
+            }
+            "file_upload_question" => {
+                // `_single_answer` for an entry of type `file`, not editable
+                let att = ua
+                    .and_then(|u| u.get("attachment_ids"))
+                    .and_then(|v| match v {
+                        Value::Array(a) => a.first().cloned(),
+                        other => Some(other.clone()),
+                    })
+                    .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
+                    .and_then(|id| attachments.iter().find(|a| a.0 == id));
+                out.push_str("<div><div class='answer selected_answer no_answer'><div class=\"form-control file-upload-question-holder\">");
+                if let Some((id, name)) = att {
+                    let _ = write!(
+                        out,
+                        r#"<a class="icon-download" href="{base_url}/files/{id}/download">{}</a>"#,
+                        html_escape(name)
+                    );
+                }
+                out.push_str(r#"<input type="hidden" id="fileupload_in_progress" value="false"/></div></div></div><div class="answers_wrapper"></div>"#);
+            }
+            "fill_in_multiple_blanks_question" => {
+                // The `multiple_sets` branch: one answer group per blank
+                let original = val_str(q.get("original_question_text"));
+                let source = if original.is_empty() { qtext } else { original };
+                let mut vars: Vec<String> = Vec::new();
+                let mut rest = source;
+                while let Some(i) = rest.find('[') {
+                    let tail = &rest[i + 1..];
+                    let Some(j) = tail.find(']') else { break };
+                    let name = &tail[..j];
+                    if !name.is_empty()
+                        && name.chars().all(|c| c.is_ascii_alphanumeric() || "_-.".contains(c))
+                        && answers.iter().any(|a| val_str(a.get("blank_id")) == name)
+                    {
+                        vars.push(name.to_string());
+                    }
+                    rest = &tail[j + 1..];
+                }
+                if let Some(u) = ua {
+                    for (idx, var) in vars.iter().enumerate() {
+                        let group: Vec<&Value> =
+                            answers.iter().filter(|a| val_str(a.get("blank_id")) == var).collect();
+                        let text = u
+                            .get(&format!("answer_for_{var}"))
+                            .and_then(Value::as_str)
+                            .filter(|t| !t.trim().is_empty());
+                        let aid = u
+                            .get(&format!("answer_id_for_{var}"))
+                            .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())));
+                        let matched = group.iter().find(|a| {
+                            text.is_some_and(|t| val_str(a.get("text")) == t)
+                                || (aid.is_some() && val_i64(a.get("id")) == aid)
+                        });
+                        let mut ac = vec!["answer", "selected_answer"];
+                        if show_correct_answers {
+                            ac.push(if matched.is_some_and(|m| val_f64(m.get("weight")) == Some(100.0)) {
+                                "correct_answer"
+                            } else {
+                                "wrong_answer"
+                            });
+                        }
+                        if text.is_none() {
+                            ac.push("no_answer");
+                        }
+                        let shown = matched
+                            .map(|m| val_str(m.get("text")).to_string())
+                            .or(text.map(str::to_string))
+                            .unwrap_or_else(|| "(You left this blank)".to_string());
+                        let _ = write!(
+                            out,
+                            r#"<div class="answer_group"><b class="answer-group-heading">Answer {}:</b><div class='{}'>{}"#,
+                            idx + 1,
+                            ac.join(" "),
+                            html_escape(&shown)
+                        );
+                        if let Some(m) = matched {
+                            // `comment_get`: `comments_html` when the key is there, even empty
+                            let comment = match m.get("comments_html") {
+                                Some(h) if !h.is_null() => canvas_a11y::sanitize::clean_canvas(val_str(Some(h)))
+                                    .map_err(|_| Fallback("quiz results answer comment html"))?,
+                                _ => html_escape(val_str(m.get("comments"))),
+                            };
+                            if !comment.trim().is_empty() {
+                                let _ = write!(
+                                    out,
+                                    r#"<div class="hide_right_arrow {}"><div class="quiz_comment">{comment}</div></div><div class="clear"></div>"#,
+                                    if show_correct_answers { "correct_answer" } else { "" }
+                                );
+                            }
+                        }
+                        out.push_str("</div>");
+                        if display_answer_show_corr {
+                            for a in &group {
+                                let a_id = val_i64(a.get("id")).unwrap_or(0);
+                                let atext = val_str(a.get("text"));
+                                let selected = matched.is_some_and(|m| val_i64(m.get("id")) == Some(a_id));
+                                let correct = val_f64(a.get("weight")) == Some(100.0) || selected;
+                                let skip = selected && correct || atext.trim().is_empty();
+                                let mut cls = vec!["answer".to_string(), format!("answer_for_{var}")];
+                                if skip {
+                                    cls.push("skipped".into());
+                                }
+                                if selected {
+                                    cls.push("selected_answer".into());
+                                }
+                                if val_f64(a.get("weight")) == Some(100.0) {
+                                    cls.push("correct_answer".into());
+                                }
+                                let title = answer_title_attr(atext, selected, val_f64(a.get("weight")) == Some(100.0), true);
+                                let _ = write!(
+                                    out,
+                                    r#"<div class="{}" id="answer_{a_id}"{title}><span class='hidden id'>{a_id}</span><div class="select_answer answer_type"><div class="answer_text">{}</div></div><div class="clear"></div></div>"#,
+                                    cls.join(" "),
+                                    html_escape(atext)
+                                );
+                            }
+                        }
+                        out.push_str("</div>");
+                    }
+                }
             }
             "short_answer_question" => {
                 let mut ac = vec!["answer", "selected_answer"];
@@ -939,7 +1069,11 @@ pub(super) fn render_quiz_submission_results_html(
     out.push_str("</div>"); // #questions
 
     // Bottom update_scores or final quiz_score block
-    out.push_str(r#"<div id="update_scores">"#);
+    if !headers && editable && grade_by_question {
+        out.push_str(r#"<div id="speed_update_scores_container">"#);
+    } else {
+        out.push_str(r#"<div id="update_scores">"#);
+    }
     if editable {
         let fudge = sub.fudge_points.unwrap_or(0.0);
         let fudge_display = if fudge == 0.0 {
@@ -964,7 +1098,7 @@ pub(super) fn render_quiz_submission_results_html(
   <label for="fudge_points_entry">Fudge Points:</label>
   <input id="fudge_points_input" type="hidden" name="fudge_points" value="{fudge}">
   <input id="fudge_points_entry" type="text" value="{fudge_display}" placeholder="--" autocomplete="off" />
-  <div><small>{}</small></div>
+  {}
 </div>
 <div class="update_scores">
   <div class="button-container">
@@ -974,7 +1108,14 @@ pub(super) fn render_quiz_submission_results_html(
 <div class="update_scores_final_score">
   <b>Final Score:</b> {}
 </div>"#,
-            html_escape(&fudge_text),
+            if grade_by_question {
+                format!(
+                    r#"<span class="non-screenreader" aria-hidden=true><i class="icon-question" data-tooltip='{{"tooltipClass":"popover", "position":"bottom", "tooltipClass":"center bottom vertical"}}' title="{0}"></i></span><span class="screenreader-only">{0}</span>"#,
+                    html_escape(&fudge_text)
+                )
+            } else {
+                format!("<div><small>{}</small></div>", html_escape(&fudge_text))
+            },
             score_out_of_html(
                 Some(sub.score.unwrap_or(0.0)),
                 Some(quiz.points_possible.unwrap_or(0.0)),
@@ -1110,9 +1251,8 @@ async fn quizzes_history_page_inner(
     // Check grade-by-question preference
     let raw_prefs = qdb::user_preferences_raw(pool, me).await?;
     let grade_by_q_pref = parse_grade_by_question_pref(raw_prefs.as_deref());
-    if grade_by_q_pref == Some(true) {
-        return Err(Fallback("quizzes#history grade_by_question pref"));
-    }
+    let grade_by_question = grade_by_q_pref == Some(true);
+
 
     // Locate target submission
     let sub_opt = if let Some(raw_qsid) = req.params.get("quiz_submission_id") {
@@ -1293,6 +1433,31 @@ async fn quizzes_history_page_inner(
 
     let csrf = masked_csrf_token(&req);
     let mut content = String::new();
+    if grade_by_question {
+        // the question navigation bar of `history.html.erb`
+        let nav_class = if req.params.get("headless").is_some() { "quiz-nav" } else { "quiz-nav-fullpage" };
+        let _ = write!(
+            content,
+            r#"<div class='{nav_class} pagination'><ul class='nav'><li class='nav-arrow' id='nav-prev'><a href='#' id='nav-link-prev' title='Previous questions'>&lt;</a></li><li><div id='quiz-nav-inner-wrapper'><ul>"#
+        );
+        let nav_questions: Vec<Value> = match decode_yaml_json(active_sub.quiz_data.as_deref())? {
+            Some(Value::Array(a)) => a,
+            _ => Vec::new(),
+        };
+        for (i, q) in nav_questions.iter().enumerate() {
+            let id = val_i64(q.get("id")).unwrap_or(0);
+            let _ = write!(
+                content,
+                r##"<li id='quiz_nav_{id}' class="q{} quiz-nav-li" data-id='{id}' data-index='{i}'><a class='question_{id} question-nav-link' data-id='{id}' href="#question_{id}">{}</a></li>"##,
+                i + 1,
+                i + 1
+            );
+        }
+        content.push_str(r#"</ul></div></li><li class='nav-arrow' id='nav-next'><a href='#' id='nav-link-next' title='Next questions'>&gt;</a></li></ul></div><div class=quizzes-speedgrader-padding></div>"#);
+        if qdb::quiz_has_groups(pool, quiz.id).await? {
+            content.push_str(r#"<div class="grade-by-question-warning">The grade by question feature is affected by questions that are shuffled in a group.</div>"#);
+        }
+    }
     let _ = write!(
         content,
         r#"<header class="quiz-header"><h2>{} Results for {}"#,
@@ -1315,6 +1480,7 @@ async fn quizzes_history_page_inner(
             content.push_str("Quiz hasn't been taken yet or is currently in progress");
         }
     } else {
+        let qs_attachments = qdb::quiz_submission_attachments(pool, active_sub.id).await?;
         let sub_html = render_quiz_submission_results_html(
             origin,
             course_id,
@@ -1331,6 +1497,8 @@ async fn quizzes_history_page_inner(
             rights.grade,
             headers,
             &raw_sub_user_name,
+            &qs_attachments,
+            grade_by_question,
             now,
         )?;
         let hide_sn_val = req.params.get("hide_student_name").unwrap_or("0");
@@ -1695,4 +1863,107 @@ pub(super) fn render_quiz_right_side_html(
         }
     }
     out
+}
+
+/// `QuizzesHelper#fill_in_multiple_blanks_question` with the user's answers:
+/// each blank's `<input>` shows the answer, read-only and labelled.
+fn fill_in_blanks_text(
+    qtext: &str,
+    q: &Value,
+    ua: Option<&Map<String, Value>>,
+) -> Result<String, Fallback> {
+    let answers = q.get("answers").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
+    let mut blanks: Vec<(String, String)> = Vec::new();
+    for a in answers {
+        let b = val_str(a.get("blank_id"));
+        if b.is_empty() || blanks.iter().any(|x| x.0 == super::grader::variable_id(b)) {
+            continue;
+        }
+        let ans = ua
+            .and_then(|u| u.get(&format!("answer_for_{b}")))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        blanks.push((super::grader::variable_id(b), ans));
+    }
+    let mut out = String::with_capacity(qtext.len() + 256);
+    let mut rest = qtext;
+    while let Some(start) = rest.find("<input") {
+        out.push_str(&rest[..start]);
+        let tail = &rest[start..];
+        let Some(end) = tail.find('>') else {
+            out.push_str(tail);
+            rest = "";
+            break;
+        };
+        let tag = &tail[..=end];
+        rest = &tail[end + 1..];
+        // Only the builder's plain `<input ...>` blanks are rewritten; anything
+        // a string scan could misread (a `>` or `<` inside a value, odd quoting)
+        // goes to Rails' HTML parser instead.
+        if tag[1..].contains('<')
+            || tag.matches('\'').count() % 2 != 0
+            || tag.matches('"').count() % 2 != 0
+        {
+            return Err(Fallback("quiz results blank input html"));
+        }
+        // `user_content` re-serializes the tag with double quotes and no `/`
+        let mut attrs: Vec<(String, String)> = Vec::new();
+        let inner = tag.trim_start_matches("<input").trim_end_matches('>').trim_end_matches('/');
+        let b = inner.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            while i < b.len() && b[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let ks = i;
+            while i < b.len() && b[i] != b'=' && !b[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let key = &inner[ks..i];
+            if key.is_empty() {
+                i += 1;
+                continue;
+            }
+            if i < b.len() && b[i] == b'=' {
+                i += 1;
+                let q = b.get(i).copied();
+                if q == Some(b'\'') || q == Some(b'"') {
+                    i += 1;
+                    let vs = i;
+                    while i < b.len() && Some(b[i]) != q {
+                        i += 1;
+                    }
+                    attrs.push((key.to_string(), inner[vs..i].to_string()));
+                    i += 1;
+                } else {
+                    let vs = i;
+                    while i < b.len() && !b[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    attrs.push((key.to_string(), inner[vs..i].to_string()));
+                }
+            } else {
+                attrs.push((key.to_string(), String::new()));
+            }
+        }
+        if attrs.iter().any(|(k, _)| !k.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')) {
+            return Err(Fallback("quiz results blank input html"));
+        }
+        let name = attrs.iter().find(|a| a.0 == "name").map(|a| a.1.clone()).unwrap_or_default();
+        if !name.starts_with("question_") {
+            out.push_str(tag);
+            continue;
+        }
+        let blank = name.rsplit('_').next().unwrap_or("");
+        let answer = blanks.iter().find(|x| x.0 == blank).map(|x| x.1.as_str()).unwrap_or("");
+        out.push_str("<input");
+        for (k, v) in &attrs {
+            let v = if k == "value" && v.starts_with("{{question_") { answer.to_string() } else { v.clone() };
+            let _ = write!(out, " {k}=\"{}\"", html_escape(&v));
+        }
+        out.push_str("readonly=\"readonly\" aria-label='Fill in the blank, read surrounding text' />");
+    }
+    out.push_str(rest);
+    Ok(out)
 }

@@ -96,6 +96,8 @@ def cases(s):
         ("graded survey", *web("survey", "mixed")),
         ("bad token", *web("badtok", "right", tok="nope")),
         ("wrong attempt", *web("badtok", "right", attempt=7)),
+        ("api complete", "POST", f"/api/v1/courses/{c}/quizzes/{Q['badtok']['quiz']}/submissions/{Q['badtok']['qs']}/complete", st,
+         None, {"attempt": Q["badtok"]["attempt"], "validation_token": Q["badtok"]["token"]}),
     ]
 
 
@@ -163,16 +165,27 @@ def strip_ids(v, idmap):
 
 
 def norm_body(b):
+    try:
+        b = json.dumps(json.loads(b), sort_keys=True)
+    except Exception:
+        pass
+    b = re.sub(r"[0-9a-f]{40,64}", "HEX", b)
+    b = re.sub(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", "T", b)
     b = re.sub(r"\d+", "N", b)
-    return b[:300]
+    return b[:3000]
 
 
 rc, sc = cases(seed["rails"]), cases(seed["rust"])
 ok = total = 0
-for (name, m, rp, rw, rf), (_, _, sp, sw, sf) in zip(rc, sc):
+for rcase, scase in zip(rc, sc):
+    name, m, rp, rw, rf = rcase[:5]
+    _, _, sp, sw, sf = scase[:5]
+    rj = rcase[5] if len(rcase) > 5 else None
+    sj = scase[5] if len(scase) > 5 else None
     total += 1
-    r = send(RAILS, m, rp, rw, form=rf)
-    s = send(RUST, m, sp, sw, form=sf)
+    acc = "application/json" if rj is not None else "text/html"
+    r = send(RAILS, m, rp, rw, form=rf, accept=acc, json_body=rj)
+    s = send(RUST, m, sp, sw, form=sf, accept=acc, json_body=sj)
     rn = (r[0], re.sub(r"\d+", "N", r[1]), norm_body(r[2]))
     sn = (s[0], re.sub(r"\d+", "N", s[1]), norm_body(s[2]))
     if rn == sn:

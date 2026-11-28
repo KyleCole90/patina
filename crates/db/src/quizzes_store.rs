@@ -4601,3 +4601,11 @@ pub async fn set_quiz_submission_submission_id(
     );
     sqlx::query_as(&sql).bind(qs_id).bind(submission_id).fetch_one(pool).await
 }
+
+/// `@quiz.quiz_groups.exists?`
+pub async fn quiz_has_groups(pool: &PgPool, quiz_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM public.quiz_groups WHERE quiz_id = $1)")
+        .bind(quiz_id)
+        .fetch_one(pool)
+        .await
+}
