@@ -1019,6 +1019,53 @@ impl SubmissionFullRow {
 
     /// Encode attributes to Psych YAML matching `SimplyVersioned::Version`.
     pub fn to_version_yaml(&self) -> String {
+        yaml::encode(&Yaml::Hash(self.version_entries()))
+    }
+
+    /// [`Self::to_version_yaml`] for a record loaded from the database and
+    /// saved: Rails lists the attributes the save assigned (`leading`) first,
+    /// and its times are `ActiveSupport::TimeWithZone`s sharing one zone.
+    pub fn to_loaded_version_yaml(&self, leading: &[&str]) -> String {
+        use canvas_core::yaml::RubyValue as R;
+        let mut entries = self.version_entries();
+        let key_is = |k: &Yaml, name: &str| matches!(k, Yaml::Str(s) if s == name);
+        let mut ordered = Vec::with_capacity(entries.len());
+        for name in leading {
+            if let Some(i) = entries.iter().position(|(k, _)| key_is(k, name)) {
+                ordered.push(entries.remove(i));
+            }
+        }
+        ordered.extend(entries);
+        let mut zone_written = false;
+        let out = ordered
+            .into_iter()
+            .map(|(k, v)| {
+                let v = match v {
+                    Yaml::Time(t) => {
+                        let zone = R::Object {
+                            class: "ActiveSupport::TimeZone".into(),
+                            ivars: vec![(R::Str("name".into()), R::Str("Etc/UTC".into()))],
+                        };
+                        let zone = if zone_written { R::Alias(1) } else { R::Anchor(1, Box::new(zone)) };
+                        zone_written = true;
+                        R::Object {
+                            class: "ActiveSupport::TimeWithZone".into(),
+                            ivars: vec![
+                                (R::Str("utc".into()), R::Time(t.clone())),
+                                (R::Str("zone".into()), zone),
+                                (R::Str("time".into()), R::Time(t)),
+                            ],
+                        }
+                    }
+                    other => R::from(other),
+                };
+                (R::from(k), v)
+            })
+            .collect();
+        yaml::encode_ruby(&R::Hash(out))
+    }
+
+    fn version_entries(&self) -> Vec<(Yaml, Yaml)> {
         let opt_str = |v: &Option<String>| match v {
             Some(s) => Yaml::Str(s.clone()),
             None => Yaml::Nil,
@@ -1125,7 +1172,7 @@ impl SubmissionFullRow {
             (Yaml::Str("real_submitter_id".into()), opt_i64(self.real_submitter_id)),
             (Yaml::Str("posted_comments_at".into()), opt_time(self.posted_comments_at)),
         ];
-        yaml::encode(&Yaml::Hash(entries))
+        entries
     }
 }
 
@@ -1375,9 +1422,9 @@ async fn previous_version_grade_snapshot(
 async fn insert_submission_version_and_index(
     pool: &PgPool,
     sub: &SubmissionFullRow,
+    yaml_body: String,
     now: NaiveDateTime,
 ) -> Result<i32, sqlx::Error> {
-    let yaml_body = sub.to_version_yaml();
     let (ver_id, ver_num): (i64, i32) = sqlx::query_as(
         "INSERT INTO public.versions (versionable_id, versionable_type, number, yaml, created_at)
          VALUES ($1, 'Submission',
@@ -1413,6 +1460,7 @@ async fn insert_submission_version_and_index(
 async fn update_current_submission_version(
     pool: &PgPool,
     sub: &SubmissionFullRow,
+    yaml_body: String,
     number: i32,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
@@ -1421,7 +1469,7 @@ async fn update_current_submission_version(
     )
     .bind(sub.id)
     .bind(number)
-    .bind(sub.to_version_yaml())
+    .bind(yaml_body)
     .execute(pool)
     .await?;
     Ok(())
@@ -1894,6 +1942,9 @@ struct SaveOpts<'a> {
     discussion_checkpoints_enabled: bool,
     suspend_delete_submission_drafts: bool,
     request_id: &'a str,
+    /// a record loaded and then saved: version yaml with these keys first
+    /// (see [`SubmissionFullRow::to_loaded_version_yaml`])
+    loaded_version_leading: Option<&'a [&'a str]>,
 }
 
 async fn save_submission_with_callbacks(
@@ -2258,12 +2309,16 @@ async fn save_submission_with_callbacks(
 
     // 7. simply_versioned
     let current = max_submission_version_number(pool, sub.id).await?;
+    let yaml_body = || match opts.loaded_version_leading {
+        Some(leading) => sub.to_loaded_version_yaml(leading),
+        None => sub.to_version_yaml(),
+    };
     let version_number = match opts.versioning {
-        Versioning::Explicit => insert_submission_version_and_index(pool, sub, now).await?,
+        Versioning::Explicit => insert_submission_version_and_index(pool, sub, yaml_body(), now).await?,
         Versioning::Save if !versionable_changed => current,
-        _ if current == 0 => insert_submission_version_and_index(pool, sub, now).await?,
+        _ if current == 0 => insert_submission_version_and_index(pool, sub, yaml_body(), now).await?,
         _ => {
-            update_current_submission_version(pool, sub, current).await?;
+            update_current_submission_version(pool, sub, yaml_body(), current).await?;
             current
         }
     };
@@ -2505,6 +2560,45 @@ pub async fn save_provisional_grade_submission_as(
             discussion_checkpoints_enabled: false,
             suspend_delete_submission_drafts: false,
             request_id,
+            loaded_version_leading: None,
+        },
+        now,
+    )
+    .await
+}
+
+/// `submission.update(score:)` (`Mutations::UpdateSubmissionGrade`): a plain
+/// `save` with only `score` assigned and no grader.
+pub async fn update_submission_score(
+    pool: &PgPool,
+    submission_id: i64,
+    score: f64,
+    post_manually: bool,
+    discussion_checkpoints_enabled: bool,
+    request_id: &str,
+    now: NaiveDateTime,
+) -> Result<(), GradeError> {
+    let before = load_submission_by_id(pool, submission_id).await?.ok_or(GradeError::NotFound)?;
+    let asg = load_grading_assignment(pool, before.assignment_id).await?.ok_or(GradeError::NotFound)?;
+    let course = load_grading_course(pool, asg.context_id).await?.ok_or(GradeError::NotFound)?;
+    let gs = resolve_grading_standard_or_default(pool, &asg, &course, now).await?;
+    let late_policy = load_late_policy(pool, course.id).await?;
+    let mut sub = before.clone();
+    sub.score = Some(score);
+    save_submission_with_callbacks(
+        pool,
+        &course,
+        &asg,
+        &gs,
+        late_policy.as_ref(),
+        &before,
+        &mut sub,
+        &SaveOpts {
+            post_manually,
+            discussion_checkpoints_enabled,
+            request_id,
+            loaded_version_leading: Some(&["score", "workflow_state", "grade"][..]),
+            ..SaveOpts::default()
         },
         now,
     )
@@ -2734,6 +2828,7 @@ pub async fn grade_student_as(
                 discussion_checkpoints_enabled: opts.discussion_checkpoints_enabled,
                 suspend_delete_submission_drafts: false,
                 request_id: opts.request_id,
+                loaded_version_leading: None,
             },
             now,
         )
@@ -2857,6 +2952,7 @@ pub async fn save_quiz_submission_grade(
             discussion_checkpoints_enabled: false,
             suspend_delete_submission_drafts: false,
             request_id: f.request_id,
+            loaded_version_leading: None,
         },
         now,
     )
@@ -3084,6 +3180,7 @@ pub async fn apply_status_and_sticker(
                 discussion_checkpoints_enabled: opts.discussion_checkpoints_enabled,
                 suspend_delete_submission_drafts: false,
                 request_id: opts.request_id,
+                loaded_version_leading: None,
             },
             now,
         )
@@ -4124,6 +4221,7 @@ pub async fn submit_homework(
             discussion_checkpoints_enabled: opts.discussion_checkpoints_enabled,
             suspend_delete_submission_drafts: group_id.is_some(),
             request_id: opts.request_id,
+            loaded_version_leading: None,
         };
         save_submission_with_callbacks(
             pool,
