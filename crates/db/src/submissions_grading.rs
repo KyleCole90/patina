@@ -4742,3 +4742,130 @@ pub async fn pending_asset_assignment(
     .fetch_optional(pool)
     .await
 }
+
+/// `ContentParticipationCount.potential_submissions_by_type(course, user)`:
+/// (with grades, with comments, with assessments), each as Rails plucks them.
+async fn potential_submissions_by_type(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<[Vec<i64>; 3], sqlx::Error> {
+    let base = "FROM public.submissions s
+         JOIN public.assignments a ON a.id = s.assignment_id
+         JOIN public.post_policies pp ON pp.assignment_id = a.id
+         WHERE s.workflow_state <> 'deleted' AND s.user_id = $1
+           AND a.context_type = 'Course' AND a.context_id = $2
+           AND a.workflow_state NOT IN ('deleted', 'unpublished')
+           AND a.submission_types <> 'not_graded'
+           AND (s.posted_at IS NOT NULL OR pp.post_manually IS FALSE)";
+    let grades = format!("SELECT s.id {base} AND s.workflow_state = 'graded' AND s.score IS NOT NULL");
+    let comments = format!(
+        "SELECT s.id FROM public.submissions s
+         JOIN public.submission_comments sc ON sc.submission_id = s.id
+         JOIN public.assignments a ON a.id = s.assignment_id
+         JOIN public.post_policies pp ON pp.assignment_id = a.id
+         {} AND (sc.hidden IS NULL OR NOT sc.hidden) AND NOT sc.draft
+           AND sc.provisional_grade_id IS NULL AND sc.author_id <> $1",
+        base.split_once("WHERE").map(|(_, w)| format!("WHERE{w}")).unwrap_or_default()
+    );
+    let assessments = format!(
+        "SELECT s.id FROM public.submissions s
+         JOIN public.rubric_assessments ra ON ra.artifact_type = 'Submission' AND ra.artifact_id = s.id
+         JOIN public.assignments a ON a.id = s.assignment_id
+         JOIN public.post_policies pp ON pp.assignment_id = a.id
+         {} AND ra.data IS NOT NULL",
+        base.split_once("WHERE").map(|(_, w)| format!("WHERE{w}")).unwrap_or_default()
+    );
+    let mut out: [Vec<i64>; 3] = Default::default();
+    for (i, sql) in [grades, comments, assessments].iter().enumerate() {
+        out[i] = sqlx::query_scalar(sql).bind(user_id).bind(course_id).fetch_all(pool).await?;
+    }
+    Ok(out)
+}
+
+/// `SubmissionsApiController#submissions_clear_unread` after authorization:
+/// `ContentParticipation.add_missing_content_participation_items` then
+/// `mark_all_as_read_for_user`. `Ok(false)` when the user has no
+/// `ContentParticipationCount` row for the course (Rails raises on `nil`).
+pub async fn clear_unread_submissions(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+    now: NaiveDateTime,
+) -> Result<bool, sqlx::Error> {
+    let count_row: Option<(i64, Option<i32>)> = sqlx::query_as(
+        "SELECT id, unread_count FROM public.content_participation_counts
+         WHERE user_id = $1 AND context_type = 'Course' AND context_id = $2
+         ORDER BY id LIMIT 1",
+    )
+    .bind(user_id)
+    .bind(course_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some((count_id, unread)) = count_row else {
+        return Ok(false);
+    };
+
+    let [grades, comments, assessments] = potential_submissions_by_type(pool, course_id, user_id).await?;
+    let mut all: Vec<i64> = grades.iter().chain(&comments).chain(&assessments).copied().collect();
+    all.sort_unstable();
+    all.dedup();
+    let existing: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT content_item, content_id FROM public.content_participations
+         WHERE user_id = $1 AND content_type = 'Submission' AND content_id = ANY($2)",
+    )
+    .bind(user_id)
+    .bind(&all)
+    .fetch_all(pool)
+    .await?;
+    let has = |item: &str, id: i64| existing.iter().any(|(i, c)| i == item && *c == id);
+    let mut rows: Vec<(i64, &str)> = Vec::new();
+    for (list, item) in [(&grades, "grade"), (&comments, "comment"), (&assessments, "rubric")] {
+        // `subs - existing` keeps duplicates from the joins, as Ruby's Array#- does
+        rows.extend(list.iter().filter(|&&id| !has(item, id)).map(|&id| (id, item)));
+    }
+    for (content_id, item) in rows {
+        // `insert_all`: no callbacks, so no root_account_id; duplicates are skipped by the unique index
+        sqlx::query(
+            "INSERT INTO public.content_participations
+                (content_type, content_id, user_id, workflow_state, content_item, created_at, updated_at)
+             VALUES ('Submission', $1, $2, 'read', $3, $4, $4)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(content_id)
+        .bind(user_id)
+        .bind(item)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    }
+
+    // `mark_all_as_read_for_user(user, course.submissions.where(user:), course)`: update_all
+    sqlx::query(
+        "UPDATE public.content_participations SET workflow_state = 'read'
+         WHERE user_id = $1 AND content_type = 'Submission' AND workflow_state = 'unread'
+           AND content_id IN (SELECT id FROM public.submissions WHERE user_id = $1 AND course_id = $2)",
+    )
+    .bind(user_id)
+    .bind(course_id)
+    .execute(pool)
+    .await?;
+    let fresh = crate::submissions_rows::compute_unread_submission_count(pool, course_id, user_id).await?;
+    if Some(fresh) != unread {
+        sqlx::query("UPDATE public.content_participation_counts SET unread_count = $2, updated_at = $3 WHERE id = $1")
+            .bind(count_id)
+            .bind(fresh)
+            .bind(now)
+            .execute(pool)
+            .await?;
+    }
+    Ok(true)
+}
+
+/// `User.find(id)` (any workflow state).
+pub async fn user_exists(pool: &PgPool, user_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM public.users WHERE id = $1)")
+        .bind(user_id)
+        .fetch_one(pool)
+        .await
+}

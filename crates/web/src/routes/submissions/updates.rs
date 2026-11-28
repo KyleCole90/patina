@@ -236,6 +236,25 @@ fn parse_i64_list_param(p: Option<&Param>) -> Vec<i64> {
     }
 }
 
+/// The non-empty `attachments[*][uploaded_data]` strings; `None` for any other shape.
+fn uploaded_data_names(p: Option<&Param>) -> Option<Vec<String>> {
+    let Some(Param::Hash(map)) = p else {
+        return None;
+    };
+    let mut names = Vec::new();
+    for entry in map.values() {
+        let Param::Hash(inner) = entry else {
+            return None;
+        };
+        match inner.get("uploaded_data") {
+            Some(Param::Str(s)) if !s.is_empty() => names.push(s.clone()),
+            Some(Param::Str(_)) => {}
+            _ => return None,
+        }
+    }
+    Some(names)
+}
+
 fn has_non_empty_uploaded_attachments(p: Option<&Param>) -> bool {
     match p {
         None | Some(Param::Null) => false,
@@ -2344,6 +2363,7 @@ async fn create_submission_action(
         .and_then(Param::text)
         .filter(|s| !s.is_empty());
     let raw_body = sub_map.and_then(|h| h.get("body")).and_then(Param::text);
+    let mut uploaded_names: Vec<String> = Vec::new();
 
     // `valid_text_entry?` (runs before `process_api_submission_params` in Rails)
     if st_opt == Some("online_text_entry") && raw_body.is_none_or(|b| b.trim().is_empty()) {
@@ -2383,8 +2403,12 @@ async fn create_submission_action(
             )));
         }
     } else {
-        if has_non_empty_uploaded_attachments(call.params.value("attachments")) {
-            return Err(Fallback("submissions#create web multipart attachments"));
+        // `online_upload?` runs `extensions_allowed?` on the form's
+        // `attachments[*][uploaded_data]` file names (the files themselves came
+        // through `create_pending`; the form only carries their names)
+        if st_opt == Some("online_upload") && has_non_empty_uploaded_attachments(call.params.value("attachments")) {
+            uploaded_names = uploaded_data_names(call.params.value("attachments"))
+                .ok_or(Fallback("submissions#create web multipart attachments"))?;
         }
         if st_opt == Some("media_recording")
             && sub_map
@@ -2445,7 +2469,12 @@ async fn create_submission_action(
                     .unwrap_or_default();
                 !allowed_exts.contains(&ext)
             });
-            if disallowed {
+            // `a[:uploaded_data].split(".").last`
+            let disallowed_name = uploaded_names.iter().any(|n| {
+                let ext = n.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+                !allowed_exts.contains(&ext)
+            });
+            if disallowed || disallowed_name {
                 return Err(Fallback("submissions#create web disallowed extension"));
             }
         }
@@ -2978,7 +3007,7 @@ async fn web_comment(call: Call, course_id: i64, asg_id: i64, uid: i64, wants_js
     let mut perm = SubPerm::load(&call, &gscope, &cw_scope, None).await?;
     let ek = sub_encryption_key(&call)?.to_string();
     let jk = sub_jwt_key()?;
-    let (can_comment, can_grade, can_read, admin, acct_admin, post_manually) = perm
+    let (can_comment, read_grades, can_read, admin, acct_admin, post_manually) = perm
         .ask(|p| {
             let v = view(&call, p, &rows.base);
             let av = AssignmentView { view: &v, rows: &rows, encryption_key: &ek, jwt_key: jk };
@@ -2987,7 +3016,10 @@ async fn web_comment(call: Call, course_id: i64, asg_id: i64, uid: i64, wants_js
             let c = &p.facts.courses[&CourseId(course_id)];
             (
                 p.grants(sf, me, "comment"),
-                p.grants(sf, me, "grade"),
+                // `user_can_read_grade?` via `assignment.user_can_read_grades?`, which
+                // `filter_attributes_for_user` keys on (`:grade` is off while moderating)
+                p.grants(c, me, "view_all_grades")
+                    || (asg_row.workflow_state == "published" && p.grants(c, me, "manage_grades")),
                 p.grants(sf, me, "read"),
                 p.grants(c, me, "manage_grades") || p.grants(c, me, "read_as_admin"),
                 sgc::course_account_membership_allows(p, c, UserId(viewer), None),
@@ -2995,7 +3027,7 @@ async fn web_comment(call: Call, course_id: i64, asg_id: i64, uid: i64, wants_js
             )
         })
         .await?;
-    if !(can_comment && can_grade && can_read && admin) {
+    if !(can_comment && read_grades && can_read && admin) {
         return Err(Fallback("submissions#update web comment not grader"));
     }
 
@@ -3152,6 +3184,9 @@ async fn web_comment(call: Call, course_id: i64, asg_id: i64, uid: i64, wants_js
         .await?;
     let use_body_wc = sgperm.site_admin_flag("use_body_word_count").await?;
     let mut obj = crate::routes::speedgrader::submission_attrs_map(&sub);
+    // methods in `json_serialization_full_parameters` order: attachments, entered_score,
+    // entered_grade, word_count
+    obj.insert("attachments".into(), json!([]));
     if let Some(ref pg) = provisional_grade {
         let matches_current = match (sub.submitted_at, pg.graded_at) {
             (None, _) | (_, None) => true,
@@ -3159,9 +3194,8 @@ async fn web_comment(call: Call, course_id: i64, asg_id: i64, uid: i64, wants_js
         };
         obj.insert("grade".into(), json!(pg.grade));
         obj.insert("score".into(), pg.score.map_or(Value::Null, sgc::json_f64));
+        // `apply_provisional_grade_filter!` overrides only these four attributes
         obj.insert("graded_at".into(), sgc::opt_time(pg.graded_at));
-        obj.insert("grader_id".into(), json!(pg.scorer_id));
-        obj.insert("graded_anonymously".into(), json!(pg.graded_anonymously));
         obj.insert("grade_matches_current_submission".into(), json!(matches_current));
         obj.insert("entered_score".into(), pg.score.map_or(Value::Null, sgc::json_f64));
         obj.insert("entered_grade".into(), json!(pg.grade));
@@ -3178,11 +3212,14 @@ async fn web_comment(call: Call, course_id: i64, asg_id: i64, uid: i64, wants_js
         obj.insert("entered_score".into(), entered_score.map_or(Value::Null, sgc::json_f64));
         obj.insert("entered_grade".into(), json!(entered_grade));
     }
-    obj.insert("attachments".into(), json!([]));
     obj.insert(
         "word_count".into(),
         json!(crate::routes::speedgrader::submission_word_count(&sub, use_body_wc)),
     );
+    // `json_args[:methods] << :provisional_grade_id if provisional`
+    if provisional {
+        obj.insert("provisional_grade_id".into(), json!(provisional_grade.as_ref().map(|pg| pg.id)));
+    }
     obj.insert("submission_comments".into(), Value::Array(comments_json));
     let mut res = call.enc.render(StatusCode::CREATED, json!([{ "submission": obj }]));
     let location = format!("{}/courses/{course_id}/gradebook", call.origin);

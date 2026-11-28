@@ -559,8 +559,15 @@ async fn mark_item_read_action(
 
     let item = super::strip_json_suffix(&item);
     if !VALID_CONTENT_ITEMS.contains(&item) {
-        // Invalid `content_item` triggers ActiveRecord::RecordInvalid -> 422 in Rails.
-        return Err(Fallback("mark_submission_item_read invalid item"));
+        // `ContentParticipation#save!` fails its inclusion validation before any write
+        return Ok(call.error(ApiError::Json(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({ "errors": [{
+                "field": "content_item",
+                "message": "is not included in the list",
+                "error_code": "inclusion"
+            }] }),
+        )));
     }
 
     if item == "comment" {
@@ -645,7 +652,7 @@ async fn clear_unread_action(
     call: Call,
     raw_course: Option<String>,
     raw_section: Option<String>,
-    _raw_user: String,
+    raw_user: String,
     lang: Option<String>,
 ) -> Outcome {
     english(&call, lang.as_deref()).await?;
@@ -673,8 +680,29 @@ async fn clear_unread_action(
     if !is_site_admin_mgr {
         return Ok(unauthorized(&call));
     }
-    // Site-admin path calls `Canvas::Errors.capture` (Sentry/error_reports); hand to Rails.
-    Err(Fallback("submissions_clear_unread site-admin error capture"))
+    // `User.find(params[:user_id])`, `Course.find(params[:course_id])`
+    let pool = call.ctx.app.db.default_pool();
+    let find_id = |raw: &str| super::strip_json_suffix(raw).parse::<i64>().ok();
+    // (`get_course_from_section` sets `params[:course_id]` on the section route)
+    let course_id = match raw_course.as_deref() {
+        Some(raw) => find_id(raw),
+        None => Some(ctx.course.id),
+    };
+    let Some(course_id) = course_id.filter(|&id| id == ctx.course.id) else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let Some(user_id) = find_id(&raw_user) else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    if !canvas_db::submissions_grading::user_exists(pool, user_id).await? {
+        return Ok(call.error(ApiError::NotFound));
+    }
+    let now = call.ctx.clock.now_naive();
+    // `Canvas::Errors.capture(..., :warn)` only logs: the error_report reporter runs at `:error`
+    if !canvas_db::submissions_grading::clear_unread_submissions(pool, course_id, user_id, now).await? {
+        return Err(Fallback("submissions_clear_unread without a participation count"));
+    }
+    Ok(no_content())
 }
 
 async fn pref_read_state_action(
