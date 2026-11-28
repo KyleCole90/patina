@@ -1244,9 +1244,21 @@ async fn run_course_update(
             json!({ "errors": errors }),
         )));
     }
-    // Non-API web JSON returns ActiveRecord `@course.as_json(methods: ...)`; fall back before writing
+    // Non-API web JSON renders `@course.as_json(methods: ...)`: the readers it
+    // can't reproduce fall back before writing
     if !api_req && accept_json {
-        return Err(Fallback("courses#update web non-api json"));
+        if fields.grading_standard_id.is_some() {
+            return Err(Fallback("courses#update web json grading_standard_title"));
+        }
+        if fields.self_enrollment == Some(true) && fields.self_enrollment_code.is_none() {
+            return Err(Fallback("courses#update web json self_enrollment_code"));
+        }
+        if !matches!(chain.last().and_then(|a| a.default_time_zone.as_deref()), None | Some("" | "UTC" | "Etc/UTC")) {
+            return Err(Fallback("courses#update web json root time_zone"));
+        }
+        if flag_enabled(&call, ContextRef::Course(course.id), "canvas_k6_theme").await? && course.tab_configuration.is_none() {
+            return Err(Fallback("courses#update web json k6 tab_configuration"));
+        }
     }
 
     fields.settings_yaml = yaml::encode(&YamlVal::Hash(yaml_entries));
@@ -1775,7 +1787,131 @@ async fn render_course_update_success(
             true,
         );
     }
+    if !api_req {
+        return render_web_course_json(call, course_id).await;
+    }
     render_updated_course_json(call, course_id, me).await
+}
+
+/// `@course.as_json(methods: %i[readable_license quota account_name term_name
+/// grading_standard_title storage_quota_mb])` (with the `course` root).
+async fn render_web_course_json(call: &Call, course_id: i64) -> Outcome {
+    let pool = call.ctx.app.db.default_pool();
+    let r = cdb::course_as_json_row(pool, course_id)
+        .await?
+        .ok_or(Fallback("courses#update web json course row"))?;
+    let ts = |t: Option<NaiveDateTime>| t.map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string());
+    let yaml_json = |raw: Option<&str>, empty: Value| -> Result<Value, Fallback> {
+        match raw.filter(|x| !x.trim().is_empty()) {
+            None => Ok(empty),
+            Some(raw) => {
+                let y = yaml::decode(raw).map_err(|_| Fallback("courses#update web json yaml"))?;
+                Ok(match yaml_to_json(Some(&y)) {
+                    Value::Null => empty,
+                    v => v,
+                })
+            }
+        }
+    };
+    let tabs = match yaml_json(r.tab_configuration.as_deref(), json!([]))? {
+        Value::Array(a) => Value::Array(a.into_iter().filter(|v| !v.is_null()).collect()),
+        _ => return Err(Fallback("courses#update web json tab_configuration")),
+    };
+    let chain = cdb::account_chain(pool, r.account_id).await?;
+    // `Course#storage_quota`: the column, else the account chain's default
+    let quota = r
+        .storage_quota
+        .or_else(|| chain.iter().find_map(|a| a.default_storage_quota))
+        .unwrap_or(500_000_000);
+    let license = r.license.as_deref().unwrap_or("private");
+    let readable_license = super::settings_html::readable_license(license);
+    let stuck: Vec<&str> = r
+        .stuck_sis_fields
+        .as_deref()
+        .map_or(vec![], |s| s.split(',').filter(|f| !f.is_empty()).collect());
+    let fields: Vec<(&str, Value)> = vec![
+        ("id", json!(r.id)),
+        ("name", json!(r.name)),
+        ("account_id", json!(r.account_id)),
+        ("group_weighting_scheme", json!(r.group_weighting_scheme)),
+        ("workflow_state", json!(r.workflow_state)),
+        ("start_at", json!(ts(r.start_at))),
+        ("conclude_at", json!(ts(r.conclude_at))),
+        ("grading_standard_id", json!(r.grading_standard_id)),
+        ("is_public", json!(r.is_public)),
+        ("allow_student_wiki_edits", json!(r.allow_student_wiki_edits)),
+        ("created_at", json!(ts(Some(r.created_at)))),
+        ("updated_at", json!(ts(Some(r.updated_at)))),
+        ("show_public_context_messages", json!(r.show_public_context_messages)),
+        ("syllabus_body", json!(r.syllabus_body)),
+        // `add_setting :allow_student_forum_attachments, boolean: true, default: true`
+        // shadows the column
+        (
+            "allow_student_forum_attachments",
+            json!(Settings::parse(r.settings.as_deref()).get("allow_student_forum_attachments").and_then(|v| v.as_bool()).unwrap_or(true)),
+        ),
+        ("default_wiki_editing_roles", json!(r.default_wiki_editing_roles)),
+        ("wiki_id", json!(r.wiki_id)),
+        ("allow_student_organized_groups", json!(r.allow_student_organized_groups)),
+        ("course_code", json!(r.course_code)),
+        ("default_view", json!(r.default_view)),
+        ("abstract_course_id", json!(r.abstract_course_id)),
+        ("root_account_id", json!(r.root_account_id)),
+        ("enrollment_term_id", json!(r.enrollment_term_id)),
+        ("sis_source_id", json!(r.sis_source_id)),
+        ("sis_batch_id", json!(r.sis_batch_id)),
+        ("open_enrollment", json!(r.open_enrollment)),
+        ("storage_quota", json!(quota)),
+        ("tab_configuration", json!(tabs)),
+        ("allow_wiki_comments", json!(r.allow_wiki_comments)),
+        ("turnitin_comments", json!(r.turnitin_comments)),
+        ("self_enrollment", json!(r.self_enrollment)),
+        ("license", json!(r.license)),
+        ("indexed", json!(r.indexed)),
+        ("restrict_enrollments_to_course_dates", json!(r.restrict_enrollments_to_course_dates)),
+        ("template_course_id", json!(r.template_course_id)),
+        ("locale", json!(r.locale)),
+        ("settings", json!(yaml_json(r.settings.as_deref(), json!({}))?)),
+        ("replacement_course_id", json!(r.replacement_course_id)),
+        ("stuck_sis_fields", json!(stuck)),
+        ("public_description", json!(r.public_description)),
+        ("self_enrollment_code", json!(r.self_enrollment_code)),
+        ("self_enrollment_limit", json!(r.self_enrollment_limit)),
+        ("integration_id", json!(r.integration_id)),
+        // `TimeZone#as_json` is the tzinfo identifier; no course zone means the
+        // root account's (UTC, checked before the write)
+        (
+            "time_zone",
+            json!(match r.time_zone.as_deref().filter(|z| !z.is_empty()) {
+                None | Some("UTC" | "Etc/UTC") => "Etc/UTC".to_string(),
+                Some(z) => crate::routes::calendar::tz::CalTz::resolve(Some(z))?.iana,
+            }),
+        ),
+        ("lti_context_id", json!(r.lti_context_id)),
+        ("turnitin_id", json!(r.turnitin_id)),
+        ("show_announcements_on_home_page", json!(r.show_announcements_on_home_page)),
+        ("home_page_announcement_limit", json!(r.home_page_announcement_limit)),
+        ("latest_outcome_import_id", json!(r.latest_outcome_import_id)),
+        ("grade_passback_setting", json!(r.grade_passback_setting)),
+        ("template", json!(r.template)),
+        ("homeroom_course", json!(r.homeroom_course)),
+        ("sync_enrollments_from_homeroom", json!(r.sync_enrollments_from_homeroom)),
+        ("homeroom_course_id", json!(r.homeroom_course_id)),
+        ("deleted_at", json!(ts(r.deleted_at))),
+        ("archived_at", json!(ts(r.archived_at))),
+        ("horizon_course", json!(r.horizon_course)),
+        ("content_library", json!(r.content_library)),
+        ("career_learning_library_only", json!(r.career_learning_library_only)),
+        ("readable_license", json!(readable_license)),
+        ("quota", json!(quota)),
+        ("account_name", json!(r.account_name)),
+        ("term_name", json!(r.term_name)),
+        ("grading_standard_title", json!(Value::Null)),
+        ("storage_quota_mb", json!(quota / 1_000_000)),
+    ];
+    let course: Map<String, Value> = fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+    let body = json!({ "course": Value::Object(course) });
+    Ok(call.json(body))
 }
 
 fn render_web_update_redirect(

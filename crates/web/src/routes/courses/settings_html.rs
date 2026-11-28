@@ -298,6 +298,15 @@ const NON_CC_LICENSES: &[(&str, &str)] = &[
     ("Public Domain", "public_domain"),
 ];
 
+/// `Course#readable_license`: the license's label, private when unknown.
+pub(crate) fn readable_license(id: &str) -> &'static str {
+    NON_CC_LICENSES
+        .iter()
+        .chain(CC_LICENSES)
+        .find(|(_, i)| *i == id)
+        .map_or("Private (Copyrighted)", |(label, _)| label)
+}
+
 const CC_LICENSES: &[(&str, &str)] = &[
     ("CC Attribution", "cc_by"),
     ("CC Attribution Share Alike", "cc_by_sa"),

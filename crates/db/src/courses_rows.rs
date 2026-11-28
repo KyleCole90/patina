@@ -4956,3 +4956,96 @@ pub async fn insert_course_version(conn: &mut PgConnection, course_id: i64, yaml
         .await
         .map(drop)
 }
+
+/// Every `courses` column `Course#as_json` reads (minus `uuid`), in column
+/// order, plus `account_name` and `term_name`.
+#[derive(Clone, Debug, FromRow)]
+pub struct CourseAsJsonRow {
+    pub id: i64,
+    pub name: Option<String>,
+    pub account_id: i64,
+    pub group_weighting_scheme: Option<String>,
+    pub workflow_state: String,
+    pub start_at: Option<NaiveDateTime>,
+    pub conclude_at: Option<NaiveDateTime>,
+    pub grading_standard_id: Option<i64>,
+    pub is_public: Option<bool>,
+    pub allow_student_wiki_edits: Option<bool>,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+    pub show_public_context_messages: Option<bool>,
+    pub syllabus_body: Option<String>,
+    pub allow_student_forum_attachments: Option<bool>,
+    pub default_wiki_editing_roles: Option<String>,
+    pub wiki_id: Option<i64>,
+    pub allow_student_organized_groups: Option<bool>,
+    pub course_code: Option<String>,
+    pub default_view: Option<String>,
+    pub abstract_course_id: Option<i64>,
+    pub root_account_id: i64,
+    pub enrollment_term_id: i64,
+    pub sis_source_id: Option<String>,
+    pub sis_batch_id: Option<i64>,
+    pub open_enrollment: Option<bool>,
+    pub storage_quota: Option<i64>,
+    pub tab_configuration: Option<String>,
+    pub allow_wiki_comments: Option<bool>,
+    pub turnitin_comments: Option<String>,
+    pub self_enrollment: Option<bool>,
+    pub license: Option<String>,
+    pub indexed: Option<bool>,
+    pub restrict_enrollments_to_course_dates: Option<bool>,
+    pub template_course_id: Option<i64>,
+    pub locale: Option<String>,
+    pub settings: Option<String>,
+    pub replacement_course_id: Option<i64>,
+    pub stuck_sis_fields: Option<String>,
+    pub public_description: Option<String>,
+    pub self_enrollment_code: Option<String>,
+    pub self_enrollment_limit: Option<i32>,
+    pub integration_id: Option<String>,
+    pub time_zone: Option<String>,
+    pub lti_context_id: Option<String>,
+    pub turnitin_id: Option<i64>,
+    pub show_announcements_on_home_page: Option<bool>,
+    pub home_page_announcement_limit: Option<i32>,
+    pub latest_outcome_import_id: Option<i64>,
+    pub grade_passback_setting: Option<String>,
+    pub template: Option<bool>,
+    pub homeroom_course: Option<bool>,
+    pub sync_enrollments_from_homeroom: Option<bool>,
+    pub homeroom_course_id: Option<i64>,
+    pub deleted_at: Option<NaiveDateTime>,
+    pub archived_at: Option<NaiveDateTime>,
+    pub horizon_course: Option<bool>,
+    pub content_library: Option<bool>,
+    pub career_learning_library_only: Option<bool>,
+    pub account_name: Option<String>,
+    pub term_name: Option<String>,
+}
+
+pub async fn course_as_json_row(pool: &PgPool, course_id: i64) -> Result<Option<CourseAsJsonRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT c.id, c.name, c.account_id, c.group_weighting_scheme, c.workflow_state, c.start_at, c.conclude_at,
+                c.grading_standard_id, c.is_public, c.allow_student_wiki_edits, c.created_at, c.updated_at,
+                c.show_public_context_messages, c.syllabus_body, c.allow_student_forum_attachments,
+                c.default_wiki_editing_roles, c.wiki_id, c.allow_student_organized_groups, c.course_code,
+                c.default_view, c.abstract_course_id, c.root_account_id, c.enrollment_term_id, c.sis_source_id,
+                c.sis_batch_id, c.open_enrollment, c.storage_quota, c.tab_configuration, c.allow_wiki_comments,
+                c.turnitin_comments, c.self_enrollment, c.license, c.indexed, c.restrict_enrollments_to_course_dates,
+                c.template_course_id, c.locale, c.settings, c.replacement_course_id, c.stuck_sis_fields,
+                c.public_description, c.self_enrollment_code, c.self_enrollment_limit, c.integration_id,
+                c.time_zone, c.lti_context_id, c.turnitin_id, c.show_announcements_on_home_page,
+                c.home_page_announcement_limit, c.latest_outcome_import_id, c.grade_passback_setting, c.template,
+                c.homeroom_course, c.sync_enrollments_from_homeroom, c.homeroom_course_id, c.deleted_at,
+                c.archived_at, c.horizon_course, c.content_library, c.career_learning_library_only,
+                a.name AS account_name, t.name AS term_name
+         FROM public.courses c
+         JOIN public.accounts a ON a.id = c.account_id
+         LEFT JOIN public.enrollment_terms t ON t.id = c.enrollment_term_id
+         WHERE c.id = $1",
+    )
+    .bind(course_id)
+    .fetch_optional(pool)
+    .await
+}
