@@ -681,3 +681,34 @@ pub async fn attach_topic_file(pool: &PgPool, topic_id: i64, attachment_id: i64,
     .await?;
     tx.commit().await
 }
+
+/// `ordered_sub_assignments`: a checkpointed assignment's active checkpoints,
+/// reply_to_topic first.
+#[derive(Clone, Debug, FromRow)]
+pub struct CheckpointBrief {
+    pub title: Option<String>,
+    pub sub_assignment_tag: Option<String>,
+    pub due_at: Option<NaiveDateTime>,
+    pub points_possible: Option<f64>,
+    pub only_visible_to_overrides: bool,
+}
+
+pub async fn ordered_checkpoints(pool: &PgPool, parent_id: i64) -> Result<Vec<CheckpointBrief>, Error> {
+    sqlx::query_as(
+        "SELECT title, sub_assignment_tag, due_at, points_possible, COALESCE(only_visible_to_overrides, FALSE) AS only_visible_to_overrides \
+         FROM assignments WHERE parent_assignment_id = $1 AND workflow_state <> 'deleted' AND type = 'SubAssignment' \
+         ORDER BY sub_assignment_tag DESC",
+    )
+    .bind(parent_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// A course's `restrict_quantitative_data` setting (checkpoints can't be created with it).
+pub async fn course_restricts_quantitative_data(pool: &PgPool, course_id: i64) -> Result<bool, Error> {
+    let settings: Option<String> = sqlx::query_scalar("SELECT settings FROM courses WHERE id = $1")
+        .bind(course_id)
+        .fetch_one(pool)
+        .await?;
+    Ok(settings.is_some_and(|s| s.contains("restrict_quantitative_data: true")))
+}

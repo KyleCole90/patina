@@ -900,11 +900,18 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
         Some(Value::Object(m)) if !m.is_empty() => Some(m),
         Some(_) => return Err(Fallback("graphql: CreateDiscussionTopic assignment")),
     };
-    if match vars.get("checkpoints") {
-        Some(Value::Array(a)) => !a.is_empty(),
-        Some(v) if !v.is_null() => true,
-        _ => false,
-    } {
+    // checkpoints: two "everyone"-dated checkpoints on a new graded topic
+    let create_checkpoints = match vars.get("checkpoints") {
+        Some(Value::Array(a)) if !a.is_empty() => {
+            if graded_input.is_none_or(|g| g.get("forCheckpoints") != Some(&Value::Bool(true))) {
+                return Err(Fallback("graphql: CreateDiscussionTopic checkpoints"));
+            }
+            Some(super::ops_w12_writes::parse_checkpoints(vars.get("checkpoints").unwrap_or(&Value::Null))?)
+        }
+        Some(Value::Array(_)) | None | Some(Value::Null) => None,
+        Some(_) => return Err(Fallback("graphql: CreateDiscussionTopic checkpoints")),
+    };
+    if create_checkpoints.is_none() && graded_input.is_some_and(|g| g.get("forCheckpoints") == Some(&Value::Bool(true))) {
         return Err(Fallback("graphql: CreateDiscussionTopic checkpoints"));
     }
     if match vars.get("groupCategoryId") {
@@ -1463,8 +1470,17 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
             if context_type != "Course" || is_announcement {
                 return Err(Fallback("graphql: CreateDiscussionTopic assignment context"));
             }
+            let for_checkpoints = create_checkpoints.is_some();
+            if for_checkpoints {
+                if input.get("postToSis") == Some(&Value::Bool(true))
+                    || gw12::course_restricts_quantitative_data(pool, context_id).await.map_err(db_err)?
+                {
+                    return Err(Fallback("graphql: CreateDiscussionTopic checkpoints validation"));
+                }
+                crate::routes::assignments::checkpoints::check_checkpoints_supported(pool, context_id).await?;
+            }
             let (params, a_lock, a_unlock) =
-                super::ops_w12_writes::plan_graded_create(input, context_id, final_ws == "active")?;
+                super::ops_w12_writes::plan_graded_create(input, context_id, final_ws == "active", for_checkpoints)?;
             if a_lock != lock_at || a_unlock != delayed_post_at {
                 return Err(Fallback("graphql: CreateDiscussionTopic assignment dates differ"));
             }
@@ -1477,6 +1493,7 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
                 params,
                 context_id,
                 stored_message.map(str::to_string),
+                for_checkpoints,
             )
             .await?;
             let asg_id = api
@@ -1597,6 +1614,20 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
     }
 
     // 11. Build GraphQL response.
+    // the checkpoints save after the topic (its stream item is already built)
+    if let (Some(list), Some((asg_id, _, _))) = (&create_checkpoints, &graded) {
+        let root = course_meta.as_ref().map_or(root_account_id, |c| c.root_account_id);
+        let mut required = 0;
+        for c in list {
+            crate::routes::assignments::checkpoints::create_discussion_checkpoint(
+                &req.call, context_id, root, *asg_id, topic_id, required, c, now,
+            )
+            .await?;
+            if c.tag == crate::routes::assignments::checkpoints::REPLY_TO_ENTRY {
+                required = c.replies_required;
+            }
+        }
+    }
     let mut dt_obj = Map::new();
     dt_obj.insert("_id".into(), Value::String(topic_id.to_string()));
     if widget {
@@ -1651,7 +1682,11 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
             Value::Bool(podcast_has_student_posts),
         );
         dt_obj.insert("isAnnouncement".into(), Value::Bool(is_announcement));
-        dt_obj.insert("replyToEntryRequiredCount".into(), json!(0));
+        let required_replies = create_checkpoints
+            .as_ref()
+            .and_then(|l| l.iter().find(|c| c.tag == crate::routes::assignments::checkpoints::REPLY_TO_ENTRY))
+            .map_or(0, |c| c.replies_required);
+        dt_obj.insert("replyToEntryRequiredCount".into(), json!(required_replies));
         dt_obj.insert("expanded".into(), Value::Bool(expanded));
         dt_obj.insert("expandedLocked".into(), Value::Bool(expanded_locked));
         dt_obj.insert("sortOrder".into(), Value::String(sort_order.to_string()));

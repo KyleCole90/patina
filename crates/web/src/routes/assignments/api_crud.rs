@@ -685,13 +685,14 @@ pub(crate) enum CreateCaller<'a> {
     Rest,
     /// `Mutations::CreateAssignment` from `CreateDiscussionTopic`: the caller
     /// creates the topic; its save syncs the message in and versions the result.
-    Topic { description: Option<&'a str> },
+    Topic { description: Option<&'a str>, for_checkpoints: bool },
 }
 
 /// `create_api_assignment` for a new graded topic, with API-shaped params
 /// (`assignment[submission_types]` is `["discussion_topic"]`).
-pub(crate) async fn create_for_topic(call: Call, course_id: i64, description: Option<String>) -> Outcome {
-    create_action_as(call, course_id.to_string(), None, CreateCaller::Topic { description: description.as_deref() }).await
+pub(crate) async fn create_for_topic(call: Call, course_id: i64, description: Option<String>, for_checkpoints: bool) -> Outcome {
+    let caller = CreateCaller::Topic { description: description.as_deref(), for_checkpoints };
+    create_action_as(call, course_id.to_string(), None, caller).await
 }
 
 async fn create_action(call: Call, raw_course: String, lang: Option<String>) -> Outcome {
@@ -1043,7 +1044,7 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
     };
     let time_zone_edited = due_at.map(|_| "UTC");
     let description_owned = match (caller, ap.get("description").and_then(Param::text)) {
-        (CreateCaller::Topic { description }, _) => description.map(str::to_string),
+        (CreateCaller::Topic { description, .. }, _) => description.map(str::to_string),
         (CreateCaller::Rest, Some(d)) => Some(incoming_description(&call, d).await?),
         (CreateCaller::Rest, None) => None,
     };
@@ -1304,6 +1305,10 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
         slm_ids.push(applied.pr_sub_id);
     }
 
+    // `CreateAssignment` with `for_checkpoints`: `has_sub_assignments = true`
+    if matches!(caller, CreateCaller::Topic { for_checkpoints: true, .. }) {
+        store::set_has_sub_assignments(pool, new_id).await?;
+    }
     write_create_versions(pool, caller, new_id, now).await?;
     // `create_default_post_policy`
     store::create_default_post_policy(pool, course.id, new_id, course.root_account_id, now).await?;

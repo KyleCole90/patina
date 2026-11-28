@@ -827,6 +827,16 @@ fn graded_override(o: &Value) -> Result<Value, Fallback> {
 /// `Mutations::AssignmentBase#prepare_input_params!` for an `AssignmentCreate`
 /// or `AssignmentUpdate` input, as API params; anything unported falls back.
 fn map_assignment_input(input: &Map<String, Value>, create: bool, existing_suppress: bool) -> Result<Map<String, Value>, Fallback> {
+    map_assignment_input_with(input, create, existing_suppress, false)
+}
+
+/// [`map_assignment_input`]; `for_checkpoints` accepts `forCheckpoints: true`.
+fn map_assignment_input_with(
+    input: &Map<String, Value>,
+    create: bool,
+    existing_suppress: bool,
+    for_checkpoints: bool,
+) -> Result<Map<String, Value>, Fallback> {
     let fb = |r: &'static str| Fallback(r);
     let mut ap = Map::new();
     for (k, v) in input {
@@ -842,7 +852,7 @@ fn map_assignment_input(input: &Map<String, Value>, create: bool, existing_suppr
                 }
             }
             "forCheckpoints" => {
-                if !matches!(v, Value::Bool(false) | Value::Null) {
+                if !matches!(v, Value::Bool(false) | Value::Null) && !(for_checkpoints && matches!(v, Value::Bool(true))) {
                     return Err(fb("graphql: UpdateDiscussionTopic checkpoints"));
                 }
             }
@@ -1000,13 +1010,21 @@ pub(super) fn plan_graded_create(
     input: &Map<String, Value>,
     course_id: i64,
     published: bool,
+    for_checkpoints: bool,
 ) -> Result<(Map<String, Value>, Option<NaiveDateTime>, Option<NaiveDateTime>), Fallback> {
     let fb = |r: &'static str| Fallback(r);
     match input.get("courseId") {
         Some(Value::String(c)) if parse_relay_or_legacy_id(c, "Course").ok() == Some(course_id) => {}
         _ => return Err(fb("graphql: CreateDiscussionTopic assignment course")),
     }
-    let mut ap = map_assignment_input(input, true, false)?;
+    let mut ap = map_assignment_input_with(input, true, false, for_checkpoints)?;
+    if for_checkpoints {
+        // a checkpointed parent has no points of its own until they aggregate
+        if ap.contains_key("points_possible") || ap.contains_key("due_at") || ap.contains_key("assignment_overrides") {
+            return Err(fb("graphql: CreateDiscussionTopic checkpoint parent dates"));
+        }
+        ap.insert("points_possible".into(), json!(0));
+    }
     if !matches!(ap.get("name"), Some(Value::String(n)) if !n.trim().is_empty()) {
         return Err(fb("graphql: CreateDiscussionTopic assignment name"));
     }
@@ -1023,8 +1041,11 @@ pub(super) async fn run_graded_create(
     params: Map<String, Value>,
     course_id: i64,
     description: Option<String>,
+    for_checkpoints: bool,
 ) -> Result<Value, Fallback> {
-    super::ops_w12_inbox::rest_json(req, params, |call| crate::routes::assignments::create_for_topic(call, course_id, description))
+    super::ops_w12_inbox::rest_json(req, params, |call| {
+        crate::routes::assignments::create_for_topic(call, course_id, description, for_checkpoints)
+    })
         .await
 }
 
@@ -1098,7 +1119,25 @@ pub(super) async fn graded_topic_assignment_json(
             "enabled": a.peer_reviews,
             "__typename": "PeerReviews",
         },
-        "checkpoints": if checkpoints_enabled { json!([]) } else { Value::Null },
+        "checkpoints": if checkpoints_enabled {
+            let list = wdb::ordered_checkpoints(pool, asg_id).await.map_err(db_err)?;
+            Value::Array(
+                list.into_iter()
+                    .map(|c| {
+                        json!({
+                            "dueAt": iso(c.due_at),
+                            "name": c.title,
+                            "onlyVisibleToOverrides": c.only_visible_to_overrides,
+                            "pointsPossible": c.points_possible,
+                            "tag": c.sub_assignment_tag,
+                            "__typename": "Checkpoint",
+                        })
+                    })
+                    .collect(),
+            )
+        } else {
+            Value::Null
+        },
         "__typename": "Assignment",
     });
     if with_grading_standard {
@@ -1343,4 +1382,59 @@ pub(super) async fn check_create_ungraded_overrides(
 ) -> Result<(), Fallback> {
     let call = overrides_call(req, overrides)?;
     crate::routes::assignments::check_new_topic_overrides(&call, course_id, unlock_at, lock_at).await
+}
+
+// ---- Discussion checkpoints ----
+
+/// The `checkpoints` input, when the port covers it: a reply-to-topic and a
+/// reply-to-entry checkpoint, each with one "everyone" date.
+pub(super) fn parse_checkpoints(v: &Value) -> Result<Vec<crate::routes::assignments::checkpoints::CheckpointInput>, Fallback> {
+    use crate::routes::assignments::checkpoints::{CheckpointInput, REPLY_TO_ENTRY, REPLY_TO_TOPIC};
+    let fb = |r: &'static str| Fallback(r);
+    let Value::Array(items) = v else { return Err(fb("graphql: checkpoints input")) };
+    let mut out = Vec::new();
+    for item in items {
+        let Value::Object(m) = item else { return Err(fb("graphql: checkpoints input")) };
+        if m.keys().any(|k| !matches!(k.as_str(), "checkpointLabel" | "pointsPossible" | "dates" | "repliesRequired")) {
+            return Err(fb("graphql: checkpoints input"));
+        }
+        let tag = match m.get("checkpointLabel").and_then(Value::as_str) {
+            Some(REPLY_TO_TOPIC) => REPLY_TO_TOPIC,
+            Some(REPLY_TO_ENTRY) => REPLY_TO_ENTRY,
+            _ => return Err(fb("graphql: checkpoints label")),
+        };
+        let points_possible = match m.get("pointsPossible") {
+            Some(Value::Number(n)) => n.as_f64(),
+            None | Some(Value::Null) => None,
+            _ => return Err(fb("graphql: checkpoints points")),
+        };
+        let dates = match m.get("dates") {
+            Some(Value::Array(d)) if d.len() == 1 => &d[0],
+            _ => return Err(fb("graphql: checkpoints override dates")),
+        };
+        let Value::Object(d) = dates else { return Err(fb("graphql: checkpoints dates")) };
+        if d.get("type").and_then(Value::as_str) != Some("everyone")
+            || d.keys().any(|k| !matches!(k.as_str(), "type" | "dueAt" | "unlockAt" | "lockAt"))
+        {
+            return Err(fb("graphql: checkpoints override dates"));
+        }
+        let replies_required = match m.get("repliesRequired") {
+            None | Some(Value::Null) => 1,
+            Some(Value::Number(n)) => n.as_i64().filter(|r| *r >= 1).ok_or(fb("graphql: checkpoints replies"))? as i32,
+            _ => return Err(fb("graphql: checkpoints replies")),
+        };
+        out.push(CheckpointInput {
+            tag,
+            points_possible,
+            due_at: graded_dt(d.get("dueAt"))?,
+            unlock_at: graded_dt(d.get("unlockAt"))?,
+            lock_at: graded_dt(d.get("lockAt"))?,
+            replies_required,
+        });
+    }
+    let tags: Vec<&str> = out.iter().map(|c| c.tag).collect();
+    if tags.len() != 2 || !tags.contains(&REPLY_TO_TOPIC) || !tags.contains(&REPLY_TO_ENTRY) {
+        return Err(fb("graphql: checkpoints count"));
+    }
+    Ok(out)
 }

@@ -5592,3 +5592,22 @@ pub async fn course_score_student_ids(pool: &PgPool, course_id: i64) -> Result<V
     .fetch_all(pool)
     .await
 }
+
+/// A checkpointed parent: `has_sub_assignments = true`.
+pub async fn set_has_sub_assignments(pool: &PgPool, assignment_id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE assignments SET has_sub_assignments = TRUE WHERE id = $1")
+        .bind(assignment_id)
+        .execute(pool)
+        .await
+        .map(drop)
+}
+
+/// The assignment group's `touch` after one of its assignments saves.
+pub async fn touch_assignment_group_of(pool: &PgPool, assignment_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE assignment_groups SET updated_at = $2 WHERE id = (SELECT assignment_group_id FROM assignments WHERE id = $1)")
+        .bind(assignment_id)
+        .bind(now)
+        .execute(pool)
+        .await
+        .map(drop)
+}
