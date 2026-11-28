@@ -1715,7 +1715,8 @@ impl<'a> DiscussionView<'a> {
         let Some(s) = html else {
             return Ok(None);
         };
-        if !no_verifiers && !placeholder_host {
+        // The pre-render read `params[:no_verifiers]` itself.
+        if !placeholder_host {
             if let Some(r) = crate::pre_rendered(&self.rows.base.user_content, location, Some(s)) {
                 return r;
             }

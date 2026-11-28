@@ -336,7 +336,8 @@ async fn serialize_assignment(
         include_peer_review,
         ..AssignmentNeed::default()
     };
-    let rows = AssignmentRows::load(pool, &need, call.ctx.domain_root_account.id, now).await?;
+    let mut rows = AssignmentRows::load(pool, &need, call.ctx.domain_root_account.id, now).await?;
+    crate::user_content::prerender_assignments(call, &mut rows, me).await;
     let (gscope, cw_scope) = rows.policy_scopes(me, call.ctx.domain_root_account.id);
     let mut perm = CwPerm::load(call, &gscope, &cw_scope).await?;
     let enc_key = encryption_key(call)?.to_string();
@@ -672,12 +673,6 @@ fn check_complex_assignment_params(
             return Err(Fallback("assignment complex param external_tool_tag_attributes"));
         }
     }
-    if let Some(desc) = ap.get("description").and_then(Param::text) {
-        let unchanged = existing.is_some_and(|e| e.description.as_deref().unwrap_or("") == desc);
-        if !unchanged && (desc.contains('<') || desc.contains("http://") || desc.contains("https://")) {
-            return Err(Fallback("assignment description HTML sanitization"));
-        }
-    }
     Ok(())
 }
 
@@ -993,7 +988,16 @@ async fn create_action(call: Call, raw_course: String, lang: Option<String>) -> 
         super::random_uuid_v4()?
     };
     let time_zone_edited = due_at.map(|_| "UTC");
-    let description = ap.get("description").and_then(Param::text);
+    let description_owned = match ap.get("description").and_then(Param::text) {
+        Some(d) => Some(incoming_description(&call, d).await?),
+        None => None,
+    };
+    let description = description_owned.as_deref();
+    let associations = plan_description_associations(&call, description, None, course.id, course.root_account_id).await?;
+    check_description_renders(&call, description, course.id).await?;
+    if !associations.is_empty() && ap.get("peer_reviews").is_some_and(param_to_bool) {
+        return Err(Fallback("assignment description associations with peer reviews"));
+    }
 
     let peer_review_count = ap.get("peer_review_count").and_then(param_to_i32).unwrap_or(0);
     let peer_reviews_due_at = parse_opt_date("peer_reviews_assign_at")?;
@@ -1162,6 +1166,7 @@ async fn create_action(call: Call, raw_course: String, lang: Option<String>) -> 
         },
     )
     .await?;
+    associations.apply(&crate::user_content::Req::from(&call), new_id).await?;
     // `update_cached_due_dates?` holds for a new record: `mark_module_progressions_outdated`
     store::mark_course_progressions_outdated(pool, course.id).await?;
     if let Some(ref tool) = quiz_tool {
@@ -1369,7 +1374,10 @@ async fn update_action(
     };
 
     let new_description: Option<String> = if ap.contains_key("description") {
-        ap.get("description").and_then(Param::text).map(str::to_string)
+        match ap.get("description").and_then(Param::text) {
+            Some(d) => Some(incoming_description(&call, d).await?),
+            None => None,
+        }
     } else {
         existing.description.clone()
     };
@@ -1793,6 +1801,23 @@ async fn update_action(
         None
     };
 
+    let associations = if new_description != existing.description {
+        let a = plan_description_associations(
+            &call,
+            new_description.as_deref(),
+            Some(asg_id),
+            course.id,
+            course.root_account_id,
+        )
+        .await?;
+        if !a.is_empty() && pr_plan.is_some() {
+            return Err(Fallback("assignment description associations with peer reviews"));
+        }
+        check_description_renders(&call, new_description.as_deref(), course.id).await?;
+        Some(a)
+    } else {
+        None
+    };
     store::update_assignment(
         pool,
         &store::UpdateAssignmentRow {
@@ -1835,6 +1860,9 @@ async fn update_action(
         },
     )
     .await?;
+    if let Some(a) = &associations {
+        a.apply(&crate::user_content::Req::from(&call), asg_id).await?;
+    }
 
     store::update_assignment_peer_review_flags(pool, asg_id, pr_sub_req, pr_across_sec).await?;
 
@@ -2159,4 +2187,49 @@ async fn create_extensions_action(
 
     store::update_submissions_extra_attempts(pool, &updates, now).await?;
     Ok(call.json(json!({ "assignment_extensions": out_items })))
+}
+
+/// `process_incoming_html_content(description)`, then `sanitize_field :description`.
+async fn incoming_description(call: &Call, raw: &str) -> Result<String, Fallback> {
+    if !raw.contains(['<', '>', '&']) && !raw.contains("http") {
+        return Ok(raw.to_string());
+    }
+    let html = crate::user_content::process_incoming(&crate::user_content::Req::from(call), raw).await?;
+    canvas_a11y::sanitize::clean_canvas(&html).map_err(|_| Fallback("assignment description HTML sanitization"))
+}
+
+/// `LinkedAttachmentHandler` for an assignment's `description`.
+async fn plan_description_associations(
+    call: &Call,
+    description: Option<&str>,
+    id: Option<i64>,
+    course_id: i64,
+    root_account_id: i64,
+) -> Result<crate::user_content::Associations, Fallback> {
+    let owner = crate::user_content::Owner {
+        class: "Assignment",
+        id,
+        context: Some(("Course", course_id)),
+        root_account_id: Some(root_account_id),
+        concern: None,
+    };
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    crate::user_content::plan_associations(&crate::user_content::Req::from(call), description, &owner, me).await
+}
+
+/// The response's `api_user_content(description)`, run before the write so a
+/// fallback can't follow it (the real render uses the saved id's location).
+async fn check_description_renders(call: &Call, description: Option<&str>, course_id: i64) -> Result<(), Fallback> {
+    let Some(d) = description.filter(|d| d.contains(['<', '>', '&', '\r', '\0'])) else {
+        return Ok(());
+    };
+    let c = crate::user_content::Content {
+        ctx_type: "Course",
+        ctx_id: course_id,
+        media_ctx: Some(("courses", course_id)),
+        location: Some("assignment_0"),
+        viewer: call.ctx.login.as_ref().map(|l| l.user.id),
+        is_public: false,
+    };
+    crate::user_content::rewrite(call, d, &c).await.map(|_| ())
 }

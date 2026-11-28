@@ -1692,17 +1692,6 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
         return Ok(unauthorized(&call));
     }
 
-    // Check file_association_access feature flag when description is present
-    if description.as_deref().is_some_and(|d| !d.is_empty()) {
-        if let Some(raid) = ctx_root_account_id.filter(|&id| id > 0) {
-            if perm
-                .feature_enabled_account(raid, "file_association_access")
-                .await?
-            {
-                return Err(Fallback("file_association_access"));
-            }
-        }
-    }
     // `LinkedAttachmentHandler` runs for each event saved; child events aren't wired.
     let associations = super::plan_event_associations(
         &call,
@@ -2141,18 +2130,6 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
         return Ok(unauthorized(&call));
     }
 
-    if sanitized_desc.is_some() {
-        let raid = event
-            .root_account_id
-            .filter(|&id| id > 0)
-            .unwrap_or(call.ctx.domain_root_account.id);
-        if perm
-            .feature_enabled_account(raid, "file_association_access")
-            .await?
-        {
-            return Err(Fallback("file_association_access"));
-        }
-    }
 
     let orig_ctx = ContextRef::from_type_id(&event.context_type, event.context_id);
     let mut moved_ctx: Option<(ContextRef, Option<i64>)> = None;

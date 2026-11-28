@@ -164,3 +164,25 @@ pub async fn insert_associations(
     }
     Ok(())
 }
+
+/// `attachment_associations.where(context_concern:, attachment_id: ids).destroy_all`.
+pub async fn delete_associations(
+    pool: &PgPool,
+    ctx_type: &str,
+    ctx_id: i64,
+    concern: Option<&str>,
+    attachment_ids: &[i64],
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "DELETE FROM public.attachment_associations
+         WHERE context_type = $1 AND context_id = $2 AND context_concern IS NOT DISTINCT FROM $3
+           AND attachment_id = ANY($4)",
+    )
+    .bind(ctx_type)
+    .bind(ctx_id)
+    .bind(concern)
+    .bind(attachment_ids)
+    .execute(pool)
+    .await?;
+    Ok(())
+}

@@ -63,6 +63,8 @@ descs = {
   "video_mc" => %(<a href="/media_objects/qwerty" class="instructure_inline_media_comment video_comment" id="media_comment_qwerty">Watch</a>),
   "audio_mc" => %(<a href="/media_objects/abcde" class="instructure_inline_media_comment audio_comment" id="media_comment_abcde">Listen</a>),
   "hostname" => "<p>\n  Hello, students.<br>\n  <img src='/equation_images/1234'>\n  <a href='/help'>click for teh help</a>\n  <a href='//example.com/quiz'>a quiz</a>\n  <a href='http://example.com/test1'>moar</a>\n  <a href='invalid url'>broke</a>\n</p>\n",
+  "object" => '<object width="100%" /><embed src="/courses/1/files/2/download"><object data="/files/3">x</object>',
+  "object_sizes" => '<p><object width="100" height="50px"><param key="width" value="9"></object><embed style="width: 20%; height:7" src="/x.swf"><object class="k" style="border:0">y</object></p>',
   "mailto" => '<a href="mailto:djmankiewicz@homestarrunner,com">e-nail</a>',
   "api_links" => %(<a href="#{c}/assignments">a</a><a href="#{c}/pages/foo">p</a><a href="#{c}/quizzes/5">q</a><a href="#{c}/modules">m</a><a href="#{c}/discussion_topics">d</a>),
 }
@@ -82,7 +84,15 @@ reply = topic.discussion_entries.create!(message: descs["group"] + descs["contex
 gtopic = group.discussion_topics.create!(title: "g", message: descs["group"], user: teacher, saving_user: teacher)
 page = course.wiki_pages.create!(title: "UC Page", body: descs["download"] + %(<iframe src="/media_attachments_iframe/#{video.id}?type=video"></iframe>), saving_user: teacher)
 
+links = %w[assignments assignments/9~123 wiki wiki/test-wiki-page wiki/test-wiki-page-2?titleize=0 pages pages/test-wiki-page
+           pages/test-wiki%20page-2?titleize=0 discussion_topics discussion_topics/456 files files/789/download?verifier=lolcats
+           quizzes quizzes/999 modules modules/1024].map { |l| %(<a href='#{c}/#{l}'>x</a>) }
+links << %(<a href='/files/789/download?verifier=lolcats'>f</a>)
+links << %(<a href='#{c}/external_tools/retrieve?url=http://lti-tool-provider.example.com/lti_tool'>LTI</a>)
+ep = course.wiki_pages.create!(title: "endpoints", body: "<p>#{links.join("\n")}</p>", saving_user: teacher)
+
 puts JSON.generate(
+  endpoints_url: ep.url,
   course_id: course.id,
   group_id: group.id,
   topic_id: topic.id,

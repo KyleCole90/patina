@@ -1195,9 +1195,6 @@ pub(crate) async fn update(
     // Message
     let (new_message, message_changed) = if let Some(m) = call.params.get("message") {
         let clean_m = sanitize_topic_message_html(&call, m).await?;
-        if ddb::topic_has_attachment_associations(pool, topic.id).await? {
-            return Err(Fallback("discussion_topic#update attachment associations"));
-        }
         if is_ann && (m.trim().is_empty() || clean_m.trim().is_empty()) {
             return Err(Fallback("discussion_topic#update blank announcement message"));
         }

@@ -68,6 +68,7 @@ def main():
             (f"entries/{role}", f"/api/v1/courses/{cid}/discussion_topics/{tid}/entries", who),
             (f"page show/{role}", f"/api/v1/courses/{cid}/pages/{s['page_url']}", who),
         ]
+    cases.append(("endpoints page", f"/api/v1/courses/{cid}/pages/{s['endpoints_url']}", s["users"]["teacher"]))
     cases.append(("group topic/teacher", f"/api/v1/groups/{gid}/discussion_topics/{s['gtopic_id']}", s["users"]["teacher"]))
     ok = 0
     for label, path, who in cases:

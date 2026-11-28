@@ -144,6 +144,9 @@ pub async fn rewrite_in(req: &Req<'_>, html: &str, c: &Content<'_>) -> Result<St
     let site_target = Target::account(&fenv, site_admin).await?;
     let precise = fenv.feature_enabled(&site_target, "precise_link_replacements").await?;
     let media_ctx = c.media_ctx.filter(|_| !media_refs.is_empty());
+    // `Canvas::Security.hmac_sha1(snippet)` for `object`/`embed` snapshots.
+    let key = call.ctx.app.encryption_keys.first().cloned();
+    let signer = key.map(|k| move |snippet: &str| canvas_core::token::hashed(snippet, &k));
     finish_api_user_content_full(
         &stage1,
         ctx_table,
@@ -152,6 +155,7 @@ pub async fn rewrite_in(req: &Req<'_>, html: &str, c: &Content<'_>) -> Result<St
         call.origin,
         &replacements,
         precise,
+        signer.as_ref().map(|f| f as &dyn Fn(&str) -> String),
     )
     .map_err(|_| Fallback("api_user_content HTML rewrite"))
 }
@@ -728,11 +732,13 @@ pub struct Associations {
     root_account_id: Option<i64>,
     user: Option<i64>,
     attachment_ids: Vec<i64>,
+    /// Associations to drop: linked no more, and the user may delete the file.
+    remove_ids: Vec<i64>,
 }
 
 /// `LinkedAttachmentHandler#associate_attachments_to_rce_object(html, user)`,
 /// worked out before the save so a case it can't port falls back before any
-/// write. Removing associations isn't ported.
+/// write.
 pub async fn plan_associations(
     req: &Req<'_>,
     html: Option<&str>,
@@ -745,6 +751,7 @@ pub async fn plan_associations(
         root_account_id: owner.root_account_id,
         user,
         attachment_ids: Vec::new(),
+        remove_ids: Vec::new(),
     };
     let links = match html {
         Some(h) if !h.is_empty() => {
@@ -766,16 +773,28 @@ pub async fn plan_associations(
         }
         wanted.push(id);
     }
-    if current.iter().any(|id| !wanted.contains(id)) {
-        return Err(Fallback("attachment association removal"));
-    }
+    let to_delete: Vec<i64> = current.iter().copied().filter(|id| !wanted.contains(id)).collect();
     let to_create: Vec<i64> = wanted.into_iter().filter(|id| !current.contains(id)).collect();
-    if to_create.is_empty() || !association_creation_enabled(req).await? {
+    if (to_create.is_empty() && to_delete.is_empty()) || !association_creation_enabled(req).await? {
         return Ok(plan);
     }
     let Some(uid) = user else {
         return Err(Fallback("attachment association without user"));
     };
+    if !to_delete.is_empty() {
+        // `keep_associations?`: a Submission keeps them all; otherwise keep the
+        // ones whose file the user can't delete.
+        if !matches!(owner.class, "Submission" | "Quizzes::QuizSubmission") {
+            let mut existing = Vec::new();
+            for id in &to_delete {
+                if store::find(pool, *id).await?.is_some() {
+                    existing.push(*id);
+                }
+            }
+            let can_delete = attachments_granting(req, &existing, uid, "delete").await?;
+            plan.remove_ids = existing.into_iter().filter(|id| can_delete.contains(id)).collect();
+        }
+    }
     let mut atts = Vec::new();
     for id in &to_create {
         if let Some(a) = store::find(pool, *id).await? {
@@ -806,17 +825,20 @@ pub async fn plan_associations(
 }
 
 impl Associations {
-    /// No rows to insert.
+    /// No rows to insert or delete.
     pub fn is_empty(&self) -> bool {
-        self.attachment_ids.is_empty()
+        self.attachment_ids.is_empty() && self.remove_ids.is_empty()
     }
 
     /// Inserts the planned rows for the saved model `id`.
     pub async fn apply(&self, req: &Req<'_>, id: i64) -> Result<(), Fallback> {
+        let pool = req.ctx.app.db.default_pool();
+        if !self.remove_ids.is_empty() {
+            store::delete_associations(pool, &self.class, id, self.concern.as_deref(), &self.remove_ids).await?;
+        }
         if self.attachment_ids.is_empty() {
             return Ok(());
         }
-        let pool = req.ctx.app.db.default_pool();
         let current = store::associated_attachment_ids(pool, &self.class, id, self.concern.as_deref()).await?;
         let rows: Vec<store::NewAssociation<'_>> = self
             .attachment_ids

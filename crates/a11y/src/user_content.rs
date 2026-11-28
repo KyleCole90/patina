@@ -272,7 +272,8 @@ fn prepare_api_user_content_inner(
     // Check for unsupported constructs and add `loading="lazy"` (`add_lazy_loading`).
     for node in &mut frag.nodes {
         if let FKind::Element { name, attrs } = &mut node.kind {
-            if matches!(name.as_str(), "object" | "embed" | "script" | "style" | "template") {
+            // Raw-text and template contents serialize differently from Nokogiri's.
+            if matches!(name.as_str(), "script" | "style" | "template") {
                 return Err(Unsupported("api_user_content special element"));
             }
             if name == "a" && has_class(attrs, "instructure_inline_media_comment") {
@@ -417,6 +418,7 @@ pub fn finish_api_user_content_full(
     origin: &str,
     replacements: &HashMap<String, String>,
     precise: bool,
+    sign: Option<&dyn Fn(&str) -> String>,
 ) -> Result<String, Unsupported> {
     let re = toplevel_regex(ctx_table, ctx_id)?;
     // `replacement(url)` ends with `converted.gsub("&amp;", "&")` for every match.
@@ -435,7 +437,7 @@ pub fn finish_api_user_content_full(
         re.replace_all(stage1, |caps: &regex::Captures<'_>| replace(caps.get(0).unwrap().as_str()))
             .into_owned()
     };
-    finish_rewritten(&substituted, media_ctx, origin)
+    finish_rewritten(&substituted, media_ctx, origin, sign)
 }
 
 /// `precise_translate_content`: replacement keys are matches in the serialized
@@ -500,13 +502,14 @@ fn finish_api_user_content_inner(
     origin: &str,
     replacements: &HashMap<String, String>,
 ) -> Result<String, Unsupported> {
-    finish_api_user_content_full(stage1, ctx_table, ctx_id, media_ctx, origin, replacements, false)
+    finish_api_user_content_full(stage1, ctx_table, ctx_id, media_ctx, origin, replacements, false, None)
 }
 
 fn finish_rewritten(
     substituted: &str,
     media_ctx: Option<(&str, i64)>,
     origin: &str,
+    sign: Option<&dyn Fn(&str) -> String>,
 ) -> Result<String, Unsupported> {
     let mut frag = Frag::parse(substituted)?;
     if let Some((m_table, m_id)) = media_ctx {
@@ -553,6 +556,7 @@ fn finish_rewritten(
             }
         }
     }
+    apply_user_content_attributes(&mut frag, sign)?;
     for node in &mut frag.nodes {
         if let FKind::Element { name, attrs } = &mut node.kind {
             let url_attr = match name.as_str() {
@@ -584,6 +588,154 @@ fn finish_rewritten(
         }
     }
     Ok(frag.to_html())
+}
+
+/// `UserContent.find_user_content` + `apply_user_content_attributes`: each
+/// `object`/`embed` (document order) gets its size and a signed snapshot of
+/// its own HTML, taken before later elements change.
+fn apply_user_content_attributes(frag: &mut Frag, sign: Option<&dyn Fn(&str) -> String>) -> Result<(), Unsupported> {
+    let targets: Vec<usize> = (0..frag.nodes.len())
+        .filter(|&i| matches!(&frag.nodes[i].kind, FKind::Element { name, .. } if name == "object" || name == "embed"))
+        .collect();
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let sign = sign.ok_or(Unsupported("api_user_content object without signer"))?;
+    // Document order: the arena is filled depth-first, parents first.
+    for idx in targets {
+        let mut html = String::new();
+        frag.write_node(idx, &mut html);
+        let snippet = base64_encode(html.as_bytes());
+        let hmac = sign(&snippet);
+        let params: Vec<(Option<String>, Option<String>)> = descendants(frag, idx)
+            .into_iter()
+            .filter_map(|d| match &frag.nodes[d].kind {
+                FKind::Element { name, attrs } if name == "param" => {
+                    Some((get_attr(attrs, "key").map(str::to_string), get_attr(attrs, "value").map(str::to_string)))
+                }
+                _ => None,
+            })
+            .collect();
+        let FKind::Element { attrs, .. } = &mut frag.nodes[idx].kind else {
+            continue;
+        };
+        let param = |k: &str| {
+            params
+                .iter()
+                .rev()
+                .find(|(key, _)| key.as_deref() == Some(k))
+                .and_then(|(_, v)| v.clone())
+        };
+        let mut styles: Vec<(String, Option<String>)> = Vec::new();
+        let style = get_attr(attrs, "style").unwrap_or("").to_string();
+        for part in ruby_split(&style, ';') {
+            let mut kv = ruby_split(part, ':').into_iter().map(str::trim);
+            let key = kv.next().unwrap_or("").to_string();
+            let val = kv.next().map(str::to_string);
+            styles.retain(|(k, _)| *k != key);
+            styles.push((key, val));
+        }
+        let style_of = |k: &str| styles.iter().find(|(key, _)| key == k).and_then(|(_, v)| v.clone());
+        let size = |attr: &str, default: &str| -> Result<String, Unsupported> {
+            for v in [get_attr(attrs, attr).map(str::to_string), param(attr), style_of(attr)] {
+                if let Some(s) = css_size(v.as_deref())? {
+                    return Ok(s);
+                }
+            }
+            Ok(default.to_string())
+        };
+        let width = size("width", "400px")?;
+        let height = size("height", "300px")?;
+        let class = format!("instructure_user_content {}", get_attr(attrs, "class").unwrap_or(""));
+        set_attr(attrs, "class", class);
+        set_attr(attrs, "data-uc_width", width);
+        set_attr(attrs, "data-uc_height", height);
+        set_attr(attrs, "data-uc_snippet", snippet);
+        set_attr(attrs, "data-uc_sig", hmac);
+    }
+    Ok(())
+}
+
+fn descendants(frag: &Frag, idx: usize) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut stack: Vec<usize> = frag.nodes[idx].children.iter().rev().copied().collect();
+    while let Some(n) = stack.pop() {
+        out.push(n);
+        stack.extend(frag.nodes[n].children.iter().rev().copied());
+    }
+    out
+}
+
+/// Ruby `String#split(sep)`: trailing empty fields dropped.
+fn ruby_split(s: &str, sep: char) -> Vec<&str> {
+    let mut parts: Vec<&str> = s.split(sep).collect();
+    while parts.last() == Some(&"") {
+        parts.pop();
+    }
+    parts
+}
+
+/// `UserContent.css_size(val)`.
+fn css_size(val: Option<&str>) -> Result<Option<String>, Unsupported> {
+    let Some(val) = val else {
+        return Ok(None);
+    };
+    // `String#to_f` on the leading `[+-]digits[.digits]`; exponents and
+    // underscores are where it gets subtle, so they aren't modeled.
+    let t = val.trim_start();
+    let num_end = t
+        .char_indices()
+        .take_while(|&(i, c)| c.is_ascii_digit() || c == '.' || (i == 0 && (c == '-' || c == '+')))
+        .map(|(i, c)| i + c.len_utf8())
+        .last()
+        .unwrap_or(0);
+    let rest = &t[num_end..];
+    let exp = rest.strip_prefix(['e', 'E']).map(|r| r.trim_start_matches(['+', '-']));
+    if rest.starts_with('_') || exp.is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit())) {
+        return Err(Unsupported("css_size exponent"));
+    }
+    let mut num = &t[..num_end];
+    if num.matches('.').count() > 1 {
+        let second = num.match_indices('.').nth(1).unwrap().0;
+        num = &num[..second];
+    }
+    let num = num.trim_end_matches('.');
+    let f: f64 = num.parse().unwrap_or(0.0);
+    if f == 0.0 {
+        return Ok(None);
+    }
+    let whole = f.fract() == 0.0 && f.abs() < 1e15;
+    if !whole && !(1e-4..1e15).contains(&f.abs()) {
+        return Err(Unsupported("css_size float format"));
+    }
+    let fmt = |x: f64| if x.fract() == 0.0 && x.abs() < 1e15 { format!("{}", x as i64) } else { format!("{x}") };
+    let to_f = fmt(f);
+    if val == format!("{to_f}%") || val == format!("{to_f}px") {
+        return Ok(Some(val.to_string()));
+    }
+    if to_f == val {
+        return Ok(Some(format!("{}px", fmt(f + 10.0))));
+    }
+    Ok(Some(to_f))
+}
+
+/// `Base64.encode64(s).delete("\n")`.
+fn base64_encode(b: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(b.len().div_ceil(3) * 4);
+    for chunk in b.chunks(3) {
+        let n = (u32::from(chunk[0]) << 16)
+            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*chunk.get(2).unwrap_or(&0));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(T[((n >> (18 - 6 * i)) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
 }
 
 struct ApiRouteRule {
@@ -630,22 +782,12 @@ fn api_route_rules() -> &'static [ApiRouteRule] {
             ApiRouteRule {
                 re: Regex::new(&format!(r"^/courses/({id})/(?:wiki|pages)/([^/?]+)(?:\?[^/]+)?")).unwrap(),
                 ret_type: "Page",
-                template: |c, o| {
-                    if c.get(0).unwrap().as_str().contains("titleize=0") {
-                        return Err(Unsupported("api_endpoint titleize=0"));
-                    }
-                    Ok(format!("{o}/api/v1/courses/{}/pages/{}", &c[1], &c[2]))
-                },
+                template: |c, o| Ok(format!("{o}/api/v1/courses/{}/pages/{}", &c[1], page_slug(c)?)),
             },
             ApiRouteRule {
                 re: Regex::new(&format!(r"^/groups/({id})/(?:wiki|pages)/([^/?]+)(?:\?[^/]+)?")).unwrap(),
                 ret_type: "Page",
-                template: |c, o| {
-                    if c.get(0).unwrap().as_str().contains("titleize=0") {
-                        return Err(Unsupported("api_endpoint titleize=0"));
-                    }
-                    Ok(format!("{o}/api/v1/groups/{}/pages/{}", &c[1], &c[2]))
-                },
+                template: |c, o| Ok(format!("{o}/api/v1/groups/{}/pages/{}", &c[1], page_slug(c)?)),
             },
             ApiRouteRule {
                 re: Regex::new(&format!(r"^/courses/({id})/assignments$")).unwrap(),
@@ -712,14 +854,76 @@ fn api_route_rules() -> &'static [ApiRouteRule] {
                 ret_type: "Module",
                 template: |c, o| Ok(format!("{o}/api/v1/courses/{}/modules/{}", &c[1], &c[2])),
             },
+            ApiRouteRule {
+                re: Regex::new(&format!(r"^/courses/({id})/external_tools/retrieve\?url=(.*)$")).unwrap(),
+                ret_type: "SessionlessLaunchUrl",
+                template: |c, o| {
+                    let url = percent_decode(&c[2])?;
+                    Ok(format!(
+                        "{o}/api/v1/courses/{}/external_tools/sessionless_launch?url={}",
+                        &c[1],
+                        cgi_escape(&url)
+                    ))
+                },
+            },
         ]
     })
 }
 
-fn api_endpoint_info(url: &str, origin: &str) -> Result<Option<(String, &'static str)>, Unsupported> {
-    if url.contains("/external_tools/retrieve?url=") {
-        return Err(Unsupported("api_endpoint sessionless_launch"));
+/// The `url_or_id` a page route helper gets, escaped as a path segment.
+/// (`api_endpoint_info` only unescapes `args[:url]`, which pages don't have.)
+fn page_slug(c: &regex::Captures<'_>) -> Result<String, Unsupported> {
+    Ok(escape_segment(&c[2]))
+}
+
+/// `URI::DEFAULT_PARSER.unescape`: `%XX` to bytes, which must be UTF-8 here.
+fn percent_decode(s: &str) -> Result<String, Unsupported> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() && s.is_char_boundary(i + 3) {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
     }
+    String::from_utf8(out).map_err(|_| Unsupported("api_endpoint non-utf8 escape"))
+}
+
+/// `ActionDispatch::Journey::Router::Utils.escape_segment`.
+fn escape_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// `CGI.escape`, as `Hash#to_query` writes a query value.
+fn cgi_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || b"_.-~".contains(&b) {
+            out.push(b as char);
+        } else if b == b' ' {
+            out.push('+');
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn api_endpoint_info(url: &str, origin: &str) -> Result<Option<(String, &'static str)>, Unsupported> {
     for rule in api_route_rules() {
         if let Some(caps) = rule.re.captures(url) {
             let ep = (rule.template)(&caps, origin)?;
@@ -996,5 +1200,28 @@ mod tests {
             out_a,
             r#"<audio preload="none" class="instructure_inline_media_comment" data-media_comment_id="abcde" data-media_comment_type="audio" controls="controls" src="http://www.example.com/courses/7/media_download?entryId=abcde&amp;media_type=audio&amp;redirect=1" data-alt="clip"><img></audio>"#
         );
+    }
+}
+
+#[cfg(test)]
+mod endpoint_tests {
+    use super::*;
+
+    #[test]
+    fn object_and_page_slugs_match_rails() {
+        let origin = "http://www.example.com";
+        // `data-uc_snippet` Rails wrote for this object (gate 1 fixture).
+        let html = r#"<object width="100%"><embed src="/courses/1/files/2/download"><object data="/files/3">x</object></object>"#;
+        assert_eq!(
+            base64_encode(html.as_bytes()),
+            "PG9iamVjdCB3aWR0aD0iMTAwJSI+PGVtYmVkIHNyYz0iL2NvdXJzZXMvMS9maWxlcy8yL2Rvd25sb2FkIj48b2JqZWN0IGRhdGE9Ii9maWxlcy8zIj54PC9vYmplY3Q+PC9vYmplY3Q+"
+        );
+        assert_eq!(css_size(Some("100%")).unwrap().as_deref(), Some("100%"));
+        assert_eq!(css_size(Some("100")).unwrap().as_deref(), Some("110px"));
+        assert_eq!(css_size(Some("0px")).unwrap(), None);
+        assert_eq!(css_size(Some("12em")).unwrap().as_deref(), Some("12"));
+        let (s1, _) = prepare_api_user_content("<a href='/courses/1/pages/a%20b?titleize=0'>x</a>", "courses", 1).unwrap();
+        let out = finish_api_user_content(&s1, "courses", 1, origin, &HashMap::new()).unwrap();
+        assert!(out.contains(r#"data-api-endpoint="http://www.example.com/api/v1/courses/1/pages/a%2520b""#), "{out}");
     }
 }
