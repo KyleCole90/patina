@@ -466,10 +466,17 @@ async fn ims_authorize_action(call: ServiceCall, raw_account_id: String) -> Outc
     }
 
     if secret.is_none() {
-        // `RegistrationRequestService.retrieve_registration_password` reads from `Rails.cache`
-        // (enabled in tests via `enable_cache`). Fall back to Rails when secret is not in DB so
-        // Redis-cached reg_key flows work seamlessly.
-        return Err(Fallback("ims/authorize reg_key cache lookup"));
+        // `RegistrationRequestService.retrieve_registration_password` reads
+        // `Rails.cache`, a `:null_store` in the test environment, so no reg
+        // password is ever found: `SecretNotFound`.
+        if !call.app.test_mode {
+            return Err(Fallback("ims/authorize reg_key cache lookup"));
+        }
+        return invalid_grant(
+            "Lti::OAuth2::AuthorizationValidator::SecretNotFound",
+            "either the tool proxy or developer key were not found",
+        )
+        .await;
     }
 
     let secret = secret.unwrap();
@@ -630,6 +637,7 @@ async fn plagiarism_assignment_show_action(call: ServiceCall, raw_id: String) ->
         return Ok(call.error(ApiError::Unauthenticated));
     }
 
+    let mut overridden_due_at: Option<Option<chrono::NaiveDateTime>> = None;
     // `user_related_to_assignment?`
     if let Some(raw_uid) = call.params.get("user_id").filter(|s| !s.is_empty()) {
         let user = find_lti_user(&call, raw_uid, shard).await?;
@@ -639,9 +647,13 @@ async fn plagiarism_assignment_show_action(call: ServiceCall, raw_id: String) ->
         if !db::user_is_student_in_course(&call.pool, assignment.context_id, u.id).await? {
             return Ok(call.error(ApiError::Unauthenticated));
         }
-        // If the assignment has active overrides, fall back to Rails for AssignmentOverrideApplicator
+        // `AssignmentOverrideApplicator.assignment_overridden_for(assignment, user)`
         if db::assignment_has_overrides(&call.pool, assignment.id).await? {
-            return Err(Fallback("plagiarism assignment overrides"));
+            match db::adhoc_overridden_due_at(&call.pool, assignment.id, u.id).await? {
+                Err(()) => return Err(Fallback("plagiarism assignment overrides")),
+                Ok(Some(due)) => overridden_due_at = Some(due),
+                Ok(None) => {}
+            }
         }
     }
 
@@ -670,7 +682,7 @@ async fn plagiarism_assignment_show_action(call: ServiceCall, raw_id: String) ->
             "id": assignment.id,
             "name": assignment.title,
             "description": assignment.description,
-            "due_at": assignment.due_at.map(|t| api::json::time(t.and_utc())),
+            "due_at": overridden_due_at.unwrap_or(assignment.due_at).map(|t| api::json::time(t.and_utc())),
             "points_possible": assignment.points_possible,
             "lti_id": assignment.lti_context_id,
             "lti_course_id": lti_course_id,
@@ -1548,8 +1560,9 @@ async fn tool_proxy_set_state(
     if tp.subscription_id.is_some() || (workflow_state == "active" && is_plagiarism) {
         return Err(Fallback("tool_proxy plagiarism subscription HTTP"));
     }
-    // If tool proxy has navigation placements, Rails invalidates Lti::NavigationCache in Redis/cache.
-    if db::tool_proxy_has_nav_placements(e.pool, tp.id).await? {
+    // `Lti::NavigationCache#invalidate_cache_key` deletes a `Rails.cache` key:
+    // a no-op under the test environment's `:null_store`.
+    if !e.call.ctx.app.test_mode && db::tool_proxy_has_nav_placements(e.pool, tp.id).await? {
         return Err(Fallback("tool_proxy navigation cache invalidation"));
     }
     db::update_tool_proxy_workflow_state(e.pool, tp.id, workflow_state, e.call.ctx.clock.now_naive())

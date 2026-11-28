@@ -2068,3 +2068,75 @@ pub async fn tool_migration_ids(pool: &PgPool, ids: &[i64]) -> Result<Vec<(i64, 
         .fetch_all(pool)
         .await
 }
+
+/// `DeveloperKey.last.id`.
+pub async fn last_developer_key_id(pool: &PgPool) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar("SELECT id FROM public.developer_keys ORDER BY id DESC LIMIT 1")
+        .fetch_optional(pool)
+        .await
+}
+
+/// `AssignmentOverrideApplicator.assignment_overridden_for(assignment, user).due_at`
+/// when every active override is ADHOC: `Err(())` for anything else.
+/// `Ok(None)`: no override for the user sets a due date.
+pub async fn adhoc_overridden_due_at(
+    pool: &PgPool,
+    assignment_id: i64,
+    user_id: i64,
+) -> Result<Result<Option<Option<NaiveDateTime>>, ()>, sqlx::Error> {
+    let rows: Vec<(i64, Option<String>, Option<NaiveDateTime>, bool, bool)> = sqlx::query_as(
+        "SELECT id, set_type, due_at, COALESCE(due_at_overridden, false), COALESCE(unassign_item, false)
+         FROM public.assignment_overrides WHERE assignment_id = $1 AND workflow_state = 'active'",
+    )
+    .bind(assignment_id)
+    .fetch_all(pool)
+    .await?;
+    if rows.iter().any(|r| r.1.as_deref() != Some("ADHOC") || r.4) {
+        return Ok(Err(()));
+    }
+    let module_overrides: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.assignment_overrides ao
+           JOIN public.content_tags ct ON ct.context_module_id = ao.context_module_id
+          WHERE ct.content_type = 'Assignment' AND ct.content_id = $1 AND ct.workflow_state <> 'deleted'
+            AND ao.workflow_state = 'active')",
+    )
+    .bind(assignment_id)
+    .fetch_one(pool)
+    .await?;
+    if module_overrides {
+        return Ok(Err(()));
+    }
+    let mine: Vec<i64> = sqlx::query_scalar(
+        "SELECT assignment_override_id FROM public.assignment_override_students
+         WHERE assignment_id = $1 AND user_id = $2 AND workflow_state = 'active'",
+    )
+    .bind(assignment_id)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?;
+    let dues: Vec<Option<NaiveDateTime>> =
+        rows.iter().filter(|r| r.3 && mine.contains(&r.0)).map(|r| r.2).collect();
+    if dues.is_empty() {
+        return Ok(Ok(None));
+    }
+    // the most lenient date: no due date beats any date
+    if dues.iter().any(Option::is_none) {
+        return Ok(Ok(Some(None)));
+    }
+    Ok(Ok(Some(dues.into_iter().flatten().max())))
+}
+
+/// Whether `Lti::ListRegistrationService` could list anything for `account_id`:
+/// any active registration in the account or site admin, or a binding for it.
+pub async fn lti_registrations_visible(pool: &PgPool, account_id: i64, site_admin_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.lti_registrations
+                        WHERE account_id IN ($1, $2) AND workflow_state <> 'deleted')
+             OR EXISTS(SELECT 1 FROM public.lti_registration_account_bindings
+                        WHERE account_id = $1 AND workflow_state <> 'deleted')",
+    )
+    .bind(account_id)
+    .bind(site_admin_id)
+    .fetch_one(pool)
+    .await
+}

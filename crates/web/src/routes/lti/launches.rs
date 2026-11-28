@@ -452,10 +452,10 @@ async fn external_tool_show_html_action(
         "resource_link_lookup_uuid",
         "resource_link_id",
         "launch_token",
-        "context_module_id",
         "parent_frame_context",
         "selection",
     ] {
+        // `context_module_id` only reaches 1.3 deep linking (falls back below)
         if req.params.get(complex).is_some() {
             return Err(Fallback("lti html show complex param"));
         }
@@ -505,7 +505,7 @@ async fn external_tool_show_html_action(
     {
         return Err(Fallback("lti required_permissions"));
     }
-    if has_unported_variables(&settings, Some(placement)) {
+    if has_unported_html_variables(&settings, Some(placement)) {
         return Err(Fallback("lti custom variable expansion"));
     }
 
@@ -777,7 +777,6 @@ async fn resource_selection_action(
         "resource_link_lookup_uuid",
         "resource_link_id",
         "launch_token",
-        "context_module_id",
         "parent_frame_context",
         "selection",
         "url",
@@ -846,7 +845,7 @@ async fn resource_selection_action(
     {
         return Err(Fallback("lti required_permissions"));
     }
-    if has_unported_variables(&settings, Some(selection_type)) {
+    if has_unported_html_variables(&settings, Some(selection_type)) {
         return Err(Fallback("lti custom variable expansion"));
     }
     if tool.tool_id.as_deref() == Some("quizzes-2") {
@@ -1006,6 +1005,121 @@ async fn resource_selection_action(
 }
 
 // ============================================================================
+// `Test::MockLtiController#login` and `Lti::IMS::AuthenticationController#authorize_redirect`
+// ============================================================================
+
+pub async fn mock_lti_login(State(app): State<AppState>, req: Request) -> Response {
+    page::serve(app, req, mock_lti_login_action).await
+}
+
+/// `Test::MockLtiController#login` (`test/mock_lti/login.html.erb`, no layout).
+async fn mock_lti_login_action(req: page::Req) -> Result<Response, Fallback> {
+    if !req.ctx.app.test_mode {
+        return Err(Fallback("mock_lti outside the test environment"));
+    }
+    let pool = req.ctx.app.db.default_pool();
+    let Some(dk) = db::last_developer_key_id(pool).await? else {
+        return Err(Fallback("mock_lti login without a developer key"));
+    };
+    let shard = canvas_db::default_shard_id(pool).await?;
+    let client_id = shard * IDS_PER_SHARD + dk;
+    let host = req.test_host.clone().unwrap_or_else(|| "localhost".into());
+    let mut pad = [0u8; 32];
+    let _ = getrandom::fill(&mut pad);
+    let csrf = canvas_core::csrf::mask(&req.ctx.csrf.token, pad);
+    let field = |name: &str, value: Option<&str>| match value {
+        Some(v) => format!(
+            "<input type=\"hidden\" name=\"{name}\" id=\"{name}\" value=\"{}\" autocomplete=\"off\" />",
+            esc(v)
+        ),
+        None => format!("<input type=\"hidden\" name=\"{name}\" id=\"{name}\" autocomplete=\"off\" />"),
+    };
+    let client = client_id.to_string();
+    let redirect_uri = format!("http://{host}/test/mock_lti/ui");
+    let fields = [
+        field("scope", Some("openid")),
+        field("response_type", Some("id_token")),
+        field("client_id", Some(&client)),
+        field("redirect_uri", Some(&redirect_uri)),
+        field("login_hint", req.params.get("login_hint")),
+        field("lti_message_hint", req.params.get("lti_message_hint")),
+        field("state", Some("asdf")),
+        field("response_mode", Some("form_post")),
+        field("nonce", Some("jkl")),
+        field("prompt", Some("none")),
+    ];
+    let mut body = format!(
+        "<html>\n  <body>\n    <form id=\"redirect-form\" action=\"http://{host}/api/lti/authorize_redirect\" accept-charset=\"UTF-8\" method=\"post\"><input type=\"hidden\" name=\"authenticity_token\" value=\"{}\" autocomplete=\"off\" />",
+        esc(&csrf)
+    );
+    for f in fields {
+        body.push_str("\n      ");
+        body.push_str(&f);
+    }
+    body.push_str("\n</form>\n    <script type=\"text/javascript\">\n      document.getElementById('redirect-form').submit();\n    </script>\n  </body>\n</html>\n");
+    let mut res = (StatusCode::OK, body).into_response();
+    res.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
+    Ok(res)
+}
+
+pub async fn authorize_redirect(State(app): State<AppState>, req: Request) -> Response {
+    page::serve(app, req, authorize_redirect_action).await
+}
+
+/// Ruby's `CGI.escape` (what `Hash#to_query` uses).
+fn cgi_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'.' | b'-' | b'~' => out.push(b as char),
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// `redirect_to authorize_redirect_url`: `lti_1_3_authorization_url(params:
+/// oidc_params)` moved to the hint's `canvas_domain`.
+async fn authorize_redirect_action(req: page::Req) -> Result<Response, Fallback> {
+    let hint = req.params.get("lti_message_hint").ok_or(Fallback("authorize_redirect without lti_message_hint"))?;
+    let claims = super::crypto::decode_canvas_jwt(hint, req.ctx.clock.now(), false)
+        .map_err(|_| Fallback("authorize_redirect invalid lti_message_hint"))?;
+    let domain = claims
+        .get("canvas_domain")
+        .and_then(Value::as_str)
+        .filter(|d| !d.is_empty())
+        .ok_or(Fallback("authorize_redirect without canvas_domain"))?;
+    // `params.permit(*(OPTIONAL_PARAMS + REQUIRED_PARAMS))`, then `to_query` (sorted)
+    let mut pairs = Vec::new();
+    for k in [
+        "client_id", "login_hint", "lti_message_hint", "nonce", "prompt", "redirect_uri",
+        "response_mode", "response_type", "scope", "state",
+    ] {
+        if let Some(v) = req.params.get(k) {
+            pairs.push(format!("{}={}", cgi_escape(k), cgi_escape(v)));
+        }
+    }
+    // `url.host = parts.first; url.port = parts.last if parts.size > 1`
+    let (dhost, dport) = match domain.split_once(':') {
+        Some((h, p)) => (h.to_string(), Some(p.to_string())),
+        None => (domain.to_string(), req.host.split_once(':').map(|(_, p)| p.to_string())),
+    };
+    let default_port = if req.scheme == "https" { "443" } else { "80" };
+    let authority = match dport.filter(|p| p != default_port) {
+        Some(p) => format!("{dhost}:{p}"),
+        None => dhost,
+    };
+    let mut url = format!("{}://{authority}/api/lti/authorize", req.scheme);
+    if !pairs.is_empty() {
+        url.push('?');
+        url.push_str(&pairs.join("&"));
+    }
+    Ok(crate::redirect::found(&url))
+}
+
+// ============================================================================
 // Helpers
 // ============================================================================
 
@@ -1040,6 +1154,26 @@ fn find_tool_from_url(
         .iter()
         .find(|t| tool_matches_domain(t, url))
         .cloned()
+}
+
+const LOGOUT_SERVICE_VAR: &str = "$Canvas.logoutService.url";
+
+/// [`has_unported_variables`] for the 1.1 HTML launches, which expand
+/// `$Canvas.logoutService.url`.
+fn has_unported_html_variables(settings: &Map<String, Value>, placement: Option<&str>) -> bool {
+    let mut s = settings.clone();
+    let strip = |m: &mut Map<String, Value>| m.retain(|_, v| v.as_str() != Some(LOGOUT_SERVICE_VAR));
+    if let Some(Value::Object(cf)) = s.get_mut("custom_fields") {
+        strip(cf);
+    }
+    if let Some(pl) = placement {
+        if let Some(Value::Object(p)) = s.get_mut(pl) {
+            if let Some(Value::Object(cf)) = p.get_mut("custom_fields") {
+                strip(cf);
+            }
+        }
+    }
+    has_unported_variables(&s, placement)
 }
 
 fn has_unported_variables(settings: &Map<String, Value>, placement: Option<&str>) -> bool {
@@ -1393,6 +1527,17 @@ async fn build_lti1_html_params(
     out.insert("oauth_callback".into(), "about:blank".into());
 
     append_custom_fields(&mut out, settings, Some(placement));
+    // `$Canvas.logoutService.url`: `lti_logout_service_url(Lti::LogoutService.create_token(tool, current_pseudonym))`
+    if out.values().any(|v| v == LOGOUT_SERVICE_VAR) {
+        if let Some(pid) = req.ctx.login.as_ref().and_then(|l| l.pseudonym.as_ref()).map(|p| p.id) {
+            let payload = format!("{}-{pid}-{}-{}", tool.id, req.ctx.clock.now().timestamp(), random_hex(8));
+            let token = format!("{payload}-{}", hmac_sha1_hex(&payload, key));
+            let url = format!("{}/api/lti/v1/logout_service/{token}", req.base_url());
+            for v in out.values_mut().filter(|v| *v == LOGOUT_SERVICE_VAR) {
+                *v = url.clone();
+            }
+        }
+    }
     Ok(out)
 }
 
