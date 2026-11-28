@@ -762,6 +762,7 @@ pub(super) struct GradedTopicPlan {
     pub unlock_at: Option<NaiveDateTime>,
     /// the topic's message, which its early save makes the description
     description: Option<String>,
+    checkpointed: bool,
 }
 
 fn graded_dt(v: Option<&Value>) -> Result<Option<NaiveDateTime>, Fallback> {
@@ -977,6 +978,7 @@ pub(super) async fn plan_graded_topic(
     assignment_id: i64,
     title: &str,
     message: Option<&str>,
+    checkpointed: bool,
 ) -> Result<GradedTopicPlan, Fallback> {
     let pool = req.call.ctx.app.db.default_pool();
     let fb = |r: &'static str| Fallback(r);
@@ -987,10 +989,10 @@ pub(super) async fn plan_graded_topic(
     if assignment.sis_source_id.is_some() {
         return Err(fb("graphql: UpdateDiscussionTopic sis id"));
     }
-    if assignment.has_sub_assignments || assignment.workflow_state == "deleted" {
+    if assignment.has_sub_assignments != checkpointed || assignment.workflow_state == "deleted" {
         return Err(fb("graphql: UpdateDiscussionTopic assignment state"));
     }
-    let mut ap = map_assignment_input(input, false, assignment.suppress_assignment)?;
+    let mut ap = map_assignment_input_with(input, false, assignment.suppress_assignment, checkpointed)?;
     // `set_discussion_assignment_association`
     ap.insert("published".into(), Value::Bool(true));
     ap.insert("name".into(), Value::String(title.to_string()));
@@ -1001,7 +1003,7 @@ pub(super) async fn plan_graded_topic(
     let unlock_at = graded_dt(input.get("unlockAt"))?;
     let mut params = Map::new();
     params.insert("assignment".into(), Value::Object(ap));
-    Ok(GradedTopicPlan { assignment, params, lock_at, unlock_at, description: message.map(str::to_string) })
+    Ok(GradedTopicPlan { assignment, params, lock_at, unlock_at, description: message.map(str::to_string), checkpointed })
 }
 
 /// `CreateAssignment(input: assignment, submittable: topic)`: API params for
@@ -1053,7 +1055,7 @@ pub(super) async fn run_graded_create(
 pub(super) async fn run_graded_update(req: &GqlRequest, plan: &GradedTopicPlan, topic_id: i64) -> Result<Value, Fallback> {
     let (course_id, asg_id) = (plan.assignment.context_id, plan.assignment.id);
     super::ops_w12_inbox::rest_json(req, plan.params.clone(), |call| {
-        crate::routes::assignments::update_for_topic(call, course_id, asg_id, topic_id, plan.description.clone())
+        crate::routes::assignments::update_for_topic(call, course_id, asg_id, topic_id, plan.description.clone(), plan.checkpointed)
     })
     .await
 }

@@ -1356,7 +1356,9 @@ pub(crate) enum UpdateCaller<'a> {
     Rest,
     /// `Mutations::UpdateAssignment` from `UpdateDiscussionTopic`: the topic's
     /// early save syncs its title and message into the assignment first.
-    Topic { topic_id: i64, description: Option<&'a str>, rest: bool },
+    /// `checkpointed`: the parent of discussion checkpoints, which the
+    /// caller updates itself (`DiscussionCheckpointUpdaterService`).
+    Topic { topic_id: i64, description: Option<&'a str>, rest: bool, checkpointed: bool },
 }
 
 /// `update_api_assignment` for a graded topic's assignment, with the params
@@ -1367,8 +1369,9 @@ pub(crate) async fn update_for_topic(
     asg_id: i64,
     topic_id: i64,
     description: Option<String>,
+    checkpointed: bool,
 ) -> Outcome {
-    let caller = UpdateCaller::Topic { topic_id, description: description.as_deref(), rest: false };
+    let caller = UpdateCaller::Topic { topic_id, description: description.as_deref(), rest: false, checkpointed };
     update_action_as(call, course_id.to_string(), asg_id.to_string(), None, caller).await
 }
 
@@ -1382,7 +1385,7 @@ pub(crate) async fn update_for_rest_topic(
     topic_id: i64,
     description: Option<String>,
 ) -> Outcome {
-    let caller = UpdateCaller::Topic { topic_id, description: description.as_deref(), rest: true };
+    let caller = UpdateCaller::Topic { topic_id, description: description.as_deref(), rest: true, checkpointed: false };
     update_action_as(call, course_id.to_string(), asg_id.to_string(), None, caller).await
 }
 
@@ -1501,7 +1504,7 @@ async fn update_action_as(
         && existing.grader_section_id.is_none();
     if (existing.moderated_grading && !moderated_publish_only)
         || existing.anonymous_grading
-        || existing.has_sub_assignments
+        || (existing.has_sub_assignments && !matches!(caller, UpdateCaller::Topic { checkpointed: true, .. }))
         || existing.annotatable_attachment_id.is_some()
     {
         return Err(Fallback("assignment update complex existing assignment"));
@@ -1512,7 +1515,9 @@ async fn update_action_as(
     // a linked quiz, topic or page saves itself from the assignment (`update_submittable`)
     let other_submittables = match caller {
         UpdateCaller::Rest => store::assignment_has_submittables_or_tool_tag(pool, asg_id).await?,
-        UpdateCaller::Topic { topic_id, .. } => store::assignment_has_submittables_besides_topic(pool, asg_id, topic_id).await?,
+        UpdateCaller::Topic { topic_id, checkpointed, .. } => {
+            store::assignment_has_submittables_besides(pool, asg_id, topic_id, checkpointed).await?
+        }
     };
     if other_submittables {
         return Err(Fallback("assignment update linked submittable or module tag"));

@@ -5181,17 +5181,29 @@ pub async fn assignment_has_submittables_or_tool_tag(pool: &PgPool, assignment_i
 /// [`assignment_has_submittables_or_tool_tag`] when `topic_id` is the
 /// assignment's own discussion topic, which the caller saves itself.
 pub async fn assignment_has_submittables_besides_topic(pool: &PgPool, assignment_id: i64, topic_id: i64) -> Result<bool, sqlx::Error> {
+    assignment_has_submittables_besides(pool, assignment_id, topic_id, false).await
+}
+
+/// [`assignment_has_submittables_besides_topic`]; `checkpoints` also allows
+/// the topic's own checkpoints (`SubAssignment`s, which the caller updates).
+pub async fn assignment_has_submittables_besides(
+    pool: &PgPool,
+    assignment_id: i64,
+    topic_id: i64,
+    checkpoints: bool,
+) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT ( \
            EXISTS(SELECT 1 FROM quizzes WHERE assignment_id = $1 AND workflow_state <> 'deleted') \
            OR EXISTS(SELECT 1 FROM discussion_topics WHERE assignment_id = $1 AND id <> $2 AND workflow_state <> 'deleted') \
            OR EXISTS(SELECT 1 FROM wiki_pages WHERE assignment_id = $1 AND workflow_state <> 'deleted') \
            OR EXISTS(SELECT 1 FROM content_tags WHERE context_type = 'Assignment' AND context_id = $1 AND workflow_state <> 'deleted') \
-           OR EXISTS(SELECT 1 FROM assignments WHERE parent_assignment_id = $1 AND type <> 'PeerReviewSubAssignment' AND workflow_state <> 'deleted') \
+           OR EXISTS(SELECT 1 FROM assignments WHERE parent_assignment_id = $1 AND type <> 'PeerReviewSubAssignment' AND NOT ($3 AND type = 'SubAssignment') AND workflow_state <> 'deleted') \
          )",
     )
     .bind(assignment_id)
     .bind(topic_id)
+    .bind(checkpoints)
     .fetch_one(pool)
     .await
 }

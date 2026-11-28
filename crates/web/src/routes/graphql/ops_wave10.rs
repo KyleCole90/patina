@@ -2523,7 +2523,7 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
         Some(Value::String(s)) => !s.trim().is_empty(),
         Some(_) => true,
     };
-    if nonempty("checkpoints") || vars.contains_key("setCheckpoints") {
+    if vars.contains_key("setCheckpoints") {
         return fb("graphql: UpdateDiscussionTopic checkpoints");
     }
     // A graded topic's `assignment` input runs `UpdateAssignment` (ported for
@@ -2536,6 +2536,15 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
     if graded_input.is_some() && !vars.contains_key("groupCategoryId") {
         return fb("graphql: UpdateDiscussionTopic assignment without early save");
     }
+    // checkpoints of an already checkpointed topic (`DiscussionCheckpointUpdaterService`)
+    let update_checkpoints = if nonempty("checkpoints") {
+        if graded_input.is_none_or(|g| g.get("forCheckpoints") != Some(&Value::Bool(true))) {
+            return fb("graphql: UpdateDiscussionTopic checkpoints");
+        }
+        Some(super::ops_w12_writes::parse_checkpoints(vars.get("checkpoints").unwrap_or(&Value::Null))?)
+    } else {
+        None
+    };
     if nonempty("groupCategoryId") {
         return fb("graphql: UpdateDiscussionTopic groupCategoryId");
     }
@@ -2828,7 +2837,28 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
     };
     let graded = match (graded_input, topic.assignment_id) {
         (Some(input), Some(asg_id)) if !removing => {
-            let plan = super::ops_w12_writes::plan_graded_topic(req, input, asg_id, &title, message.as_deref()).await?;
+            let plan = super::ops_w12_writes::plan_graded_topic(
+                req,
+                input,
+                asg_id,
+                &title,
+                message.as_deref(),
+                update_checkpoints.is_some(),
+            )
+            .await?;
+            if let Some(list) = &update_checkpoints {
+                if input.get("postToSis") == Some(&Value::Bool(true)) {
+                    return fb("graphql: UpdateDiscussionTopic checkpoints validation");
+                }
+                crate::routes::assignments::checkpoints::check_checkpoint_update_supported(
+                    pool,
+                    course.id,
+                    asg_id,
+                    list,
+                    req.call.ctx.app.test_mode,
+                )
+                .await?;
+            }
             // the topic takes the assignment's `lock_at` / `unlock_at`
             if plan.lock_at != lock_at || plan.unlock_at != unlock_at {
                 return fb("graphql: UpdateDiscussionTopic assignment dates differ");
@@ -2980,6 +3010,27 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
     if let Some(plan) = &graded_remove {
         super::ops_w12_writes::finish_graded_remove(req, plan, topic.id, topic.root_account_id, &title, message.as_deref(), now)
             .await?;
+    }
+    if let (Some(list), Some((plan, _, _))) = (&update_checkpoints, &graded) {
+        let mut required = fresh.reply_to_entry_required_count;
+        for c in list {
+            crate::routes::assignments::checkpoints::update_discussion_checkpoint(
+                &req.call,
+                course.id,
+                topic.root_account_id,
+                plan.assignment.id,
+                topic.id,
+                required,
+                c,
+                now,
+            )
+            .await?;
+            if c.tag == crate::routes::assignments::checkpoints::REPLY_TO_ENTRY {
+                required = c.replies_required;
+            }
+        }
+        canvas_db::checkpoint_writes::aggregate_checkpoint_parent(pool, plan.assignment.id).await.map_err(db_err)?;
+        dt.insert("replyToEntryRequiredCount".into(), json!(required));
     }
     let assignment_json = match (&graded, &graded_remove) {
         (Some((plan, api, checkpoints)), _) => {
