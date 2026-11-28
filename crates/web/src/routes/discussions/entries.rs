@@ -901,14 +901,6 @@ pub(crate) async fn update_entry(
         .or_else(|| call.params.get("message"));
     let clean_msg: Option<String> = match new_msg {
         Some(m) => {
-            let req_host = call
-                .origin
-                .split("://")
-                .nth(1)
-                .unwrap_or("")
-                .split(':')
-                .next()
-                .unwrap_or("");
             let lower = m.to_ascii_lowercase();
             // `DiscussionEntry#sanitize_config` strips `id` attributes (except
             // `instructure_inline_media_comment`), and `parse_and_create_mentions`
@@ -916,7 +908,7 @@ pub(crate) async fn update_entry(
             if m.contains('@') || lower.contains("data-mention") || lower.contains("id=") {
                 return Err(Fallback("discussion_entry#update html sanitize or mentions"));
             }
-            Some(super::topics::sanitize_topic_message_html(m, req_host)?)
+            Some(super::topics::sanitize_topic_message_html(&call, m).await?)
         }
         None => None,
     };
@@ -927,8 +919,14 @@ pub(crate) async fn update_entry(
 
     let rewritten_msg: Option<Option<String>> = if let Some(ref cm) = clean_msg {
         Some(
-            super::topics::resolve_disc_api_user_content(&call, &ctx, me, Some(cm.as_str()))
-                .await?,
+            super::topics::resolve_disc_api_user_content(
+                &call,
+                &ctx,
+                me,
+                Some(cm.as_str()),
+                &format!("discussion_entry_{}", entry.id),
+            )
+            .await?,
         )
     } else {
         None
@@ -941,6 +939,25 @@ pub(crate) async fn update_entry(
         == Some("1")
         || !call.params.has("attachment");
 
+    let ucreq = crate::user_content::Req::from(&call);
+    let associations = match clean_msg.as_deref() {
+        Some(m) if entry.message.as_deref() != Some(m) => Some(
+            crate::user_content::plan_associations(
+                &ucreq,
+                Some(m),
+                &crate::user_content::Owner {
+                    class: "DiscussionEntry",
+                    id: Some(entry.id),
+                    context: Some((ctx.context_type(), ctx.id())),
+                    root_account_id: Some(entry.root_account_id),
+                    concern: None,
+                },
+                Some(me),
+            )
+            .await?,
+        ),
+        _ => None,
+    };
     let updated = ddb::update_entry_message(
         pool,
         entry.id,
@@ -954,6 +971,9 @@ pub(crate) async fn update_entry(
         now,
     )
     .await?;
+    if let Some(a) = &associations {
+        a.apply(&ucreq, entry.id).await?;
+    }
     if has_mv {
         enqueue_materialized_view_update(pool, topic.id, now).await?;
     }

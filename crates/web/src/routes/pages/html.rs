@@ -1809,28 +1809,6 @@ async fn build_html_wiki_page_json(
     };
     let rows = Rows::load(pool, &need, shell.root.id).await?;
     let has_brand_overrides = db::account_has_brand_config(pool, course.root_account_id).await?;
-    let disable_verifiers = flag_on(
-        fenv,
-        ContextRef::Account(shell.root.id),
-        "disable_adding_uuid_verifier_in_api",
-    )
-    .await?;
-    let file_assoc_flag = flag_on(
-        fenv,
-        ContextRef::Account(shell.root.id),
-        "file_association_access",
-    )
-    .await?;
-    let is_file_admin = PolicyFlags::new(&req.ctx.app.flags)
-        .settle(fenv, |fl| {
-            let p = Policy::new(facts, fl, req.ctx.clock.now_naive());
-            let cp = &facts.courses[&CourseId(course.id)];
-            let u = Some(UserId(shell.user.id));
-            ["read_as_admin", "manage_files_add", "manage_files_edit", "manage_files_delete"]
-                .iter()
-                .any(|r| p.grants(cp, u, r))
-        })
-        .await?;
     let rewritten_body = if !page_is_locked && !(editor_feature != EditorFeature::None && block_editor.is_some()) {
         Some(
             super::json::resolve_page_body(

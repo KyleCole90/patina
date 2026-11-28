@@ -1660,7 +1660,7 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
         .map(str::to_string);
 
     let description = match call.params.get("calendar_event[description]") {
-        Some(d) if !d.is_empty() => Some(super::sanitize_incoming_html(&call, d)?),
+        Some(d) if !d.is_empty() => Some(super::sanitize_incoming_html(&call, d).await?),
         other => other.map(str::to_string),
     };
 
@@ -1702,6 +1702,18 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
                 return Err(Fallback("file_association_access"));
             }
         }
+    }
+    // `LinkedAttachmentHandler` runs for each event saved; child events aren't wired.
+    let associations = super::plan_event_associations(
+        &call,
+        description.as_deref(),
+        None,
+        (ctx.context_type(), ctx.id()),
+        ctx_root_account_id,
+    )
+    .await?;
+    if !associations.is_empty() && child_specs.is_some() {
+        return Err(Fallback("calendar_event attachment associations"));
     }
 
     // Duplicate options
@@ -1874,6 +1886,7 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
                 },
             )
             .await?;
+            associations.apply(&crate::user_content::Req::from(&call), row.id).await?;
             created.push(row);
         }
     } else {
@@ -1947,6 +1960,7 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
                 },
             )
             .await?;
+            associations.apply(&crate::user_content::Req::from(&call), row.id).await?;
             if let Some(ref specs) = child_specs {
                 let shifted: Vec<ChildEventSpec> = if offset.is_zero() {
                     specs.clone()
@@ -2086,7 +2100,7 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
         Some(v) => match v.text() {
             None => Some(None),
             Some(d) if d.is_empty() => Some(Some(String::new())),
-            Some(d) => Some(Some(super::sanitize_incoming_html(&call, d)?)),
+            Some(d) => Some(Some(super::sanitize_incoming_html(&call, d).await?)),
         },
     };
     let user_row = cdb::users_by_ids(pool, &[viewer_id]).await?.pop();
@@ -2242,6 +2256,25 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
         .params
         .get("calendar_event[rrule]")
         .is_some_and(|s| !s.trim().is_empty());
+    let associations = match &sanitized_desc {
+        Some(Some(d)) if event.description.as_deref() != Some(d.as_str()) => Some(
+            super::plan_event_associations(
+                &call,
+                Some(d),
+                Some(event.id),
+                (event.context_type.as_str(), event.context_id),
+                event.root_account_id,
+            )
+            .await?,
+        ),
+        _ => None,
+    };
+    if associations.as_ref().is_some_and(|a| !a.is_empty())
+        && (event.series_uuid.is_some() || param_rrule_nonempty || child_specs.is_some())
+    {
+        return Err(Fallback("calendar_event series attachment associations"));
+    }
+
     if event.series_uuid.is_some() || param_rrule_nonempty {
         if child_specs.as_ref().is_some_and(|v| !v.is_empty()) {
             let converting = event.series_uuid.is_none();
@@ -2426,6 +2459,9 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
     }
     let now = call.ctx.clock.now_naive();
     let mut updated = cdb::update_calendar_event_row(pool, &event, now).await?;
+    if let Some(a) = &associations {
+        a.apply(&crate::user_content::Req::from(&call), event.id).await?;
+    }
     if let Some(ref specs) = child_specs {
         updated = replace_child_events(
             pool,

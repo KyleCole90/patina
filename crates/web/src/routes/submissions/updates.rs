@@ -2099,15 +2099,18 @@ fn extract_submission_attachment_ids(
         .collect()
 }
 
-fn html_needs_rails_rewrite(html: &str, origin: &str) -> bool {
-    let lower = html.to_ascii_lowercase();
-    lower.contains("verifier=")
-        || lower.contains("/files/")
-        || lower.contains("/courses/")
-        || lower.contains("instructure_inline_media_comment")
-        || lower.contains("data-api-endpoint")
-        || lower.contains("file_ref")
-        || (!origin.is_empty() && lower.contains(&origin.to_ascii_lowercase()))
+/// `api_user_content(hash["body"], context, user, location: attempt.asset_string)`.
+async fn submission_body_json(call: &Call, course_id: i64, viewer: i64, body: &str, sub_id: i64) -> Result<String, Fallback> {
+    let location = format!("submission_{sub_id}");
+    let c = crate::user_content::Content {
+        ctx_type: "Course",
+        ctx_id: course_id,
+        media_ctx: Some(("courses", course_id)),
+        location: Some(&location),
+        viewer: Some(viewer),
+        is_public: false,
+    };
+    crate::user_content::rewrite(call, body, &c).await
 }
 
 fn build_media_comment_json(
@@ -2464,19 +2467,45 @@ async fn create_submission_action(
         }
     }
 
-    // Sanitize `body` if present (fall back if `process_incoming_html_content` would rewrite links)
+    // `process_incoming_html_content(body)`, then `sanitize_field :body` on save.
+    let ucreq = crate::user_content::Req::from(&call);
     let clean_body = match raw_body {
         Some(raw) => {
-            if html_needs_rails_rewrite(raw, &call.origin) {
+            let lower = raw.to_ascii_lowercase();
+            if lower.contains("data-api-endpoint") || lower.contains("file_ref") {
                 return Err(Fallback("submissions#create html rewrite"));
             }
-            match canvas_a11y::sanitize::clean_canvas(raw) {
+            let raw = crate::user_content::process_incoming(&ucreq, raw).await?;
+            match canvas_a11y::sanitize::clean_canvas(&raw) {
                 Ok(sanitized) => Some(sanitized),
                 Err(_) => return Err(Fallback("submissions#create html sanitize unsupported")),
             }
         }
         None => None,
     };
+    // `LinkedAttachmentHandler` on the saved submission. A Submission keeps old
+    // associations, so only new ones matter; `apply` skips ones it already has.
+    let associations = crate::user_content::plan_associations(
+        &ucreq,
+        clean_body.as_deref(),
+        &crate::user_content::Owner {
+            class: "Submission",
+            id: None,
+            context: None,
+            root_account_id: Some(asg.root_account_id),
+            concern: None,
+        },
+        Some(submission_uid),
+    )
+    .await?;
+    if !associations.is_empty() && (asg.group_category_id.is_some() || viewer != submission_uid) {
+        return Err(Fallback("submissions#create attachment associations"));
+    }
+    // `api_user_content(hash["body"], ..., location: attempt.asset_string)` on the
+    // response, checked before writing so a fallback can't follow the save.
+    if let Some(b) = clean_body.as_deref().filter(|b| !b.trim().is_empty()) {
+        submission_body_json(&call, ctx.course.id, viewer, b, 0).await?;
+    }
 
     // Parse `submitted_at` if present
     let parsed_submitted_at = match submitted_at_raw {
@@ -2571,6 +2600,7 @@ async fn create_submission_action(
         Ok(r) => r,
         Err(e) => return grade_error_to_outcome(&call, e),
     };
+    associations.apply(&ucreq, res.primary_sub_id).await?;
 
     enqueue_submission_save_jobs(pool, ctx.course.id, &res.all_sub_ids, now).await?;
 
@@ -2654,10 +2684,8 @@ async fn create_submission_action(
                 let att_id = s.attachment_id;
                 Some((mid, mtype, att_id))
             });
-        // `html_needs_rails_rewrite` already verified no Canvas URLs/files/media/verifiers,
-        // and we checked `!rows.has_brand_overrides` before mutating DB, so `api_user_content`
-        // returns `body` unchanged. Save/restore around `full_submission_json` so it does not
-        // return `Unported("api_user_content")` after DB mutation.
+        // The body was rendered once before the write (`submission_body_json`), so
+        // render it outside `full_submission_json`, which can't run the async resolver.
         let saved_body: Option<String> = if !rows2.has_brand_overrides {
             rows2
                 .submissions
@@ -2728,6 +2756,11 @@ async fn create_submission_action(
             })
             .await??;
         if let Some(b) = saved_body {
+            let b = if b.trim().is_empty() {
+                b
+            } else {
+                submission_body_json(&call, ctx.course.id, viewer, &b, res.primary_sub_id).await?
+            };
             obj.insert("body".into(), Value::String(b));
         }
         if let Some(aj) = media_att_json {

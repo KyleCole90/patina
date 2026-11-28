@@ -1171,6 +1171,7 @@ fn sanitize_children(
     kids: &[Handle],
     depth: usize,
     out: &mut Vec<OutNode>,
+    strip_all: bool,
 ) -> Result<(), Unsupported> {
     if depth > MAX_TREE_DEPTH {
         return Err(Unsupported("html-tree-too-deep"));
@@ -1185,7 +1186,7 @@ fn sanitize_children(
             }
             NodeData::Document => {
                 let inner = kid.children.borrow().clone();
-                sanitize_children(&inner, depth + 1, out)?;
+                sanitize_children(&inner, depth + 1, out, strip_all)?;
             }
             NodeData::Element {
                 name,
@@ -1209,14 +1210,14 @@ fn sanitize_children(
                     // svg is not allowlisted and is in REMOVE_CONTENTS
                     continue;
                 }
-                if ALLOWED_ELEMENTS.binary_search(&lower.as_str()).is_err() {
+                if strip_all || ALLOWED_ELEMENTS.binary_search(&lower.as_str()).is_err() {
                     let inner = kid.children.borrow().clone();
                     let is_ws = WHITESPACE_ELEMENTS.binary_search(&lower.as_str()).is_ok();
                     if is_ws {
                         out.push(OutNode::Text(" ".to_string()));
                     }
                     if REMOVE_CONTENTS.binary_search(&lower.as_str()).is_err() && !inner.is_empty() {
-                        sanitize_children(&inner, depth + 1, out)?;
+                        sanitize_children(&inner, depth + 1, out, strip_all)?;
                     }
                     if is_ws && !inner.is_empty() {
                         out.push(OutNode::Text(" ".to_string()));
@@ -1279,7 +1280,7 @@ fn sanitize_children(
                 let mut clean_children = Vec::new();
                 if lower != "iframe" {
                     let inner = kid.children.borrow().clone();
-                    sanitize_children(&inner, depth + 1, &mut clean_children)?;
+                    sanitize_children(&inner, depth + 1, &mut clean_children, strip_all)?;
                 }
                 out.push(OutNode::Element {
                     name: lower,
@@ -1347,6 +1348,16 @@ fn serialize_nodes(nodes: &[OutNode], out: &mut String) {
 
 /// Ports `Sanitize.clean(html, CanvasSanitize::SANITIZE)`.
 pub fn clean_canvas(html: &str) -> Result<String, Unsupported> {
+    clean_with(html, false)
+}
+
+/// Ports `Sanitize.clean(html)` with `Sanitize::Config::DEFAULT`: every element
+/// is removed, keeping its text (and a space around whitespace elements).
+pub fn clean_default(html: &str) -> Result<String, Unsupported> {
+    clean_with(html, true)
+}
+
+fn clean_with(html: &str, strip_all: bool) -> Result<String, Unsupported> {
     if html.is_empty() {
         return Ok(String::new());
     }
@@ -1374,7 +1385,7 @@ pub fn clean_canvas(html: &str) -> Result<String, Unsupported> {
         }
     };
     let mut cleaned = Vec::new();
-    sanitize_children(&root_kids, 0, &mut cleaned)?;
+    sanitize_children(&root_kids, 0, &mut cleaned, strip_all)?;
     let mut out = String::with_capacity(pre.len());
     serialize_nodes(&cleaned, &mut out);
     Ok(out)
@@ -1622,5 +1633,31 @@ mod tests {
         assert!(REMOVE_CONTENTS.windows(2).all(|w| w[0] < w[1]));
         assert!(WHITESPACE_ELEMENTS.windows(2).all(|w| w[0] < w[1]));
         assert!(VOID_ELEMENTS.windows(2).all(|w| w[0] < w[1]));
+    }
+}
+
+#[cfg(test)]
+mod clean_default_tests {
+    use super::clean_default;
+
+    /// Outputs from Rails' `Sanitize.clean` (rust/scripts/user-content/sanitize_oracle.rb).
+    #[test]
+    fn matches_rails_sanitize_clean() {
+        for (input, want) in [
+            ("<p>Hello <b>world</b></p>", " Hello world "),
+            ("a<br>b", "a b"),
+            ("<div>x</div><div>y</div>", " x  y "),
+            ("<script>alert(1)</script>ok", "ok"),
+            ("1 &lt; 2 &amp; 3 > 2", "1 &lt; 2 &amp; 3 &gt; 2"),
+            ("<p>café&nbsp;bar</p>", " café&nbsp;bar "),
+            ("<ul><li>one</li><li>two</li></ul>", "  one  two  "),
+            ("<a href=\"x\">link</a> \"quoted\" 'single'", "link \"quoted\" 'single'"),
+            ("<p></p>text", " text"),
+            ("<style>p{}</style><iframe>x</iframe>z", "z"),
+            ("<img src=x>pic", "pic"),
+            ("<p>Outcome <em>desc</em><br/>line2</p>\n<p>more</p>", " Outcome desc line2 \n more "),
+        ] {
+            assert_eq!(clean_default(input).unwrap(), want, "input: {input:?}");
+        }
     }
 }

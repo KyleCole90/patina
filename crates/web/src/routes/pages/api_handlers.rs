@@ -311,35 +311,6 @@ pub(crate) async fn index(
     };
     let mut rewritten_bodies: HashMap<i64, Option<String>> = HashMap::new();
     if include_body {
-        let disable_verifiers = perm
-            .feature_enabled(
-                ContextRef::Account(call.ctx.domain_root_account.id),
-                "disable_adding_uuid_verifier_in_api",
-            )
-            .await?;
-        let file_assoc_flag = perm
-            .feature_enabled(
-                ContextRef::Account(call.ctx.domain_root_account.id),
-                "file_association_access",
-            )
-            .await?;
-        let no_verifiers = call.params.has("no_verifiers") && call.params.boolean("no_verifiers");
-        let is_file_admin = perm
-            .ask(|p| match &ctx {
-                PageContext::Course(c) => {
-                    let cp = &p.facts.courses[&canvas_policy::ids::CourseId(c.id)];
-                    [
-                        "read_as_admin",
-                        "manage_files_add",
-                        "manage_files_edit",
-                        "manage_files_delete",
-                    ]
-                    .iter()
-                    .any(|r| p.grants(cp, me, r))
-                }
-                PageContext::Group(_) => false,
-            })
-            .await?;
         for pg in &pages {
             let has_be = block_editors.contains_key(&pg.id);
             if (bce_enabled && has_be) || (be_flag && has_be) {
@@ -923,15 +894,7 @@ async fn perform_save(
 
     let new_body = if field_allowed("body") && params.has("wiki_page[body]") {
         let raw_body = params.get("wiki_page[body]");
-        let req_host = call
-            .origin
-            .split("://")
-            .nth(1)
-            .unwrap_or("")
-            .split(':')
-            .next()
-            .unwrap_or("");
-        safe_incoming_html(raw_body, req_host)?
+        safe_incoming_html(&crate::user_content::Req::from(call), raw_body).await?
     } else {
         draft.body.clone()
     };
@@ -1030,6 +993,27 @@ async fn perform_save(
     let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
     let me_id = call.ctx.login.as_ref().map(|l| l.user.id);
+    let ucreq = crate::user_content::Req::from(call);
+    let body_changed = existing.is_none_or(|pg| pg.body.as_deref() != new_body.as_deref());
+    let associations = if body_changed {
+        Some(
+            crate::user_content::plan_associations(
+                &ucreq,
+                new_body.as_deref(),
+                &crate::user_content::Owner {
+                    class: "WikiPage",
+                    id: existing.map(|pg| pg.id),
+                    context: Some((ctx.context_type(), ctx.id())),
+                    root_account_id: Some(ctx.root_account_id()),
+                    concern: None,
+                },
+                me_id,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
     let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
 
     // `ensure_unique_title` (when permanent_page_links is OFF)
@@ -1217,6 +1201,9 @@ async fn perform_save(
     }
 
     tx.commit().await?;
+    if let Some(a) = &associations {
+        a.apply(&ucreq, saved.id).await?;
+    }
 
     let mut perm = WikiPerm::load(call, ctx, wiki.id, &[saved.id]).await?;
     render_single_page(call, ctx, &updated_wiki, &saved, &mut perm, true).await
@@ -2198,30 +2185,6 @@ async fn render_single_page(
     let user_ids = page.user_id.into_iter().collect();
     let rows = load_serializer_rows(call, ctx, user_ids).await?;
     let has_brand = has_mobile_brand_overrides(call, ctx).await?;
-    let disable_verifiers = perm
-        .feature_enabled(
-            ContextRef::Account(call.ctx.domain_root_account.id),
-            "disable_adding_uuid_verifier_in_api",
-        )
-        .await?;
-    let file_assoc_flag = perm
-        .feature_enabled(
-            ContextRef::Account(call.ctx.domain_root_account.id),
-            "file_association_access",
-        )
-        .await?;
-    let no_verifiers = call.params.has("no_verifiers") && call.params.boolean("no_verifiers");
-    let is_file_admin = perm
-        .ask(|p| match ctx {
-            PageContext::Course(c) => {
-                let cp = &p.facts.courses[&canvas_policy::ids::CourseId(c.id)];
-                ["read_as_admin", "manage_files_add", "manage_files_edit", "manage_files_delete"]
-                    .iter()
-                    .any(|r| p.grants(cp, me, r))
-            }
-            PageContext::Group(_) => false,
-        })
-        .await?;
     let rewritten_body = if !page_is_locked && !(bce_enabled && be.is_some()) && !(be_flag && be.is_some()) {
         Some(
             super::json::resolve_page_body(

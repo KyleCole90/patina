@@ -729,6 +729,200 @@ fn api_endpoint_info(url: &str, origin: &str) -> Result<Option<(String, &'static
     Ok(None)
 }
 
+
+/// `Api::Html::Link::FILE_LINK_REGEX`.
+fn file_link_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"/files/(\d+)/?(?:download|preview|\?wrap=1)").unwrap())
+}
+
+/// `Api::Html::Content#might_need_modification?`.
+pub fn incoming_needs_modification(html: &str, host: Option<&str>) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r#"verifier=|['"]/files|instructure_inline_media_comment"#).unwrap());
+    re.is_match(html) || host.is_some_and(|h| html.contains(h))
+}
+
+/// Attachment ids `Api::Html::Link` looks up for the `href`/`src` links in `html`.
+pub fn incoming_attachment_ids(html: &str) -> Result<Vec<i64>, Unsupported> {
+    let frag = Frag::parse(html)?;
+    let mut ids = Vec::new();
+    for node in &frag.nodes {
+        if let FKind::Element { attrs, .. } = &node.kind {
+            for attr in ["href", "src"] {
+                if let Some(link) = get_attr(attrs, attr) {
+                    if let Some(c) = file_link_regex().captures(link) {
+                        let id = c[1].parse::<i64>().map_err(|_| Unsupported("incoming file id"))?;
+                        if !ids.contains(&id) {
+                            ids.push(id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(ids)
+}
+
+/// `Api::Html::Content.process_incoming(html, host:, port:)`.
+/// `attachments` maps the ids from [`incoming_attachment_ids`] that exist to
+/// their `(context_type, context_id)`.
+pub fn process_incoming(
+    html: &str,
+    host: Option<&str>,
+    port: u16,
+    attachments: &HashMap<i64, (String, i64)>,
+) -> Result<String, Unsupported> {
+    if html.is_empty() || !incoming_needs_modification(html, host) {
+        return Ok(html.to_string());
+    }
+    let mut frag = Frag::parse(html)?;
+    for node in &mut frag.nodes {
+        let FKind::Element { name, attrs } = &mut node.kind else {
+            continue;
+        };
+        if has_class(attrs, "instructure_inline_media_comment")
+            && matches!(name.as_str(), "a" | "audio" | "video")
+        {
+            return Err(Unsupported("process_incoming media comment"));
+        }
+        for attr in ["href", "src"] {
+            let Some(link) = get_attr(attrs, attr).map(str::to_string) else {
+                continue;
+            };
+            let fixed = corrected_link(&link, host, port, attachments)?;
+            set_attr(attrs, attr, fixed);
+        }
+    }
+    Ok(frag.to_html())
+}
+
+/// `Api::Html::Link#to_corrected_s`.
+fn corrected_link(
+    link: &str,
+    host: Option<&str>,
+    port: u16,
+    attachments: &HashMap<i64, (String, i64)>,
+) -> Result<String, Unsupported> {
+    let local = strip_host(link, host, port)?;
+    let Some(caps) = file_link_regex().captures(link) else {
+        return Ok(local);
+    };
+    let att = caps[1].parse::<i64>().ok().and_then(|id| attachments.get(&id));
+    if att.is_some_and(|(t, _)| t == "User") {
+        return Ok(local);
+    }
+    let scoped = match att {
+        Some((t, id)) if local.starts_with("/files") && matches!(t.as_str(), "Course" | "Group" | "Account") => {
+            format!("/{}s/{id}{local}", t.to_ascii_lowercase())
+        }
+        _ => local,
+    };
+    static ASSESSMENT: OnceLock<Regex> = OnceLock::new();
+    let aq = ASSESSMENT.get_or_init(|| Regex::new(r"/assessment_questions/\d+/files/\d+").unwrap());
+    if scoped.contains("verifier=") && !aq.is_match(&scoped) {
+        static VERIFIER: OnceLock<Regex> = OnceLock::new();
+        let v = VERIFIER.get_or_init(|| Regex::new(r"(\?)verifier=[^&]*&?|&verifier=[^&]*").unwrap());
+        return Ok(v.replace_all(&scoped, "$1").into_owned());
+    }
+    Ok(scoped)
+}
+
+/// `Api::Html::Link.strip_host`: a link to this host becomes its request URI.
+fn strip_host(link: &str, host: Option<&str>, port: u16) -> Result<String, Unsupported> {
+    let Some(host) = host else {
+        return Ok(link.to_string());
+    };
+    let lower = link.to_ascii_lowercase();
+    let (scheme_port, rest) = if lower.starts_with("http://") {
+        (80, &link[7..])
+    } else if lower.starts_with("https://") {
+        (443, &link[8..])
+    } else {
+        if link.contains(host) && link.contains("//") {
+            return Err(Unsupported("process_incoming host link"));
+        }
+        return Ok(link.to_string());
+    };
+    let (authority, path_etc) = match rest.find(['/', '?', '#']) {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    // Plain characters only: anything else is where `URI.parse` may reject or normalize.
+    let plain = |s: &str| {
+        s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~/?#=&%:;,+!*()@$'".contains(&b))
+    };
+    if authority.contains('@') || !plain(path_etc) || !plain(authority) {
+        return Err(Unsupported("process_incoming host link"));
+    }
+    let (h, p) = match authority.rsplit_once(':') {
+        Some((h, p)) => (h, p.parse::<u16>().map_err(|_| Unsupported("process_incoming host link"))?),
+        None => (authority, scheme_port),
+    };
+    // `URI#host` keeps the link's case, so only an exact match strips.
+    if h != host || p != port {
+        return Ok(link.to_string());
+    }
+    // `"#{uri.request_uri}#{fragment}"`: request_uri is path (or "/") plus "?query".
+    let (before_frag, frag) = match path_etc.split_once('#') {
+        Some((a, f)) => (a, Some(f)),
+        None => (path_etc, None),
+    };
+    let (path, query) = match before_frag.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (before_frag, None),
+    };
+    let mut out = if path.is_empty() { "/".to_string() } else { path.to_string() };
+    if let Some(q) = query {
+        out.push('?');
+        out.push_str(q);
+    }
+    if let Some(f) = frag {
+        out.push('#');
+        out.push_str(f);
+    }
+    Ok(out)
+}
+
+
+/// `Api::Html::Content.collect_attachment_ids` up to `canvas_url?`: each
+/// `href`/`src` with a `/files/:id` or `/media_attachments_iframe/:id` link,
+/// with the link's host (`None` for a relative link).
+pub fn associable_links(html: &str) -> Result<Vec<(Option<String>, i64)>, Unsupported> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"/(?:files|media_attachments_iframe)/([0-9~]+)").unwrap());
+    if !re.is_match(html) {
+        return Ok(Vec::new());
+    }
+    let frag = Frag::parse(html)?;
+    let mut out: Vec<(Option<String>, i64)> = Vec::new();
+    for node in &frag.nodes {
+        let FKind::Element { attrs, .. } = &node.kind else {
+            continue;
+        };
+        for attr in ["href", "src"] {
+            let Some(link) = get_attr(attrs, attr) else {
+                continue;
+            };
+            let Some(c) = re.captures(link) else {
+                continue;
+            };
+            let id = c[1].parse::<i64>().map_err(|_| Unsupported("associable link shard id"))?;
+            let host = if let Some(rest) = link.split_once("://").map(|(_, r)| r).or_else(|| link.strip_prefix("//")) {
+                Some(rest.split(['/', '?', '#']).next().unwrap_or("").to_string())
+            } else if link.contains(':') && !link.starts_with('/') {
+                return Err(Unsupported("associable link scheme"));
+            } else {
+                None
+            };
+            if !out.iter().any(|(_, i)| *i == id) {
+                out.push((host, id));
+            }
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

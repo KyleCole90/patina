@@ -690,14 +690,6 @@ pub(crate) async fn create(
     let react_disc = fenv.feature_enabled(&ctx_target, "react_discussions_post").await?;
 
     let is_group = matches!(ctx, ResolvedContext::Group(_));
-    let req_host = call
-        .origin
-        .split("://")
-        .nth(1)
-        .unwrap_or("")
-        .split(':')
-        .next()
-        .unwrap_or("");
 
     let raw_title = call.params.get("title").unwrap_or("");
     if raw_title.chars().count() > 255 {
@@ -710,7 +702,7 @@ pub(crate) async fn create(
     };
 
     let message: Option<String> = match call.params.get("message") {
-        Some(m) => Some(sanitize_topic_message_html(m, req_host)?),
+        Some(m) => Some(sanitize_topic_message_html(&call, m).await?),
         None => None,
     };
 
@@ -897,8 +889,7 @@ pub(crate) async fn create(
 
     // Pre-resolve outgoing `api_user_content` BEFORE writing to DB so a fallback
     // never double-creates the topic on Rails.
-    let rewritten_message =
-        resolve_disc_api_user_content(&call, &ctx, me, message.as_deref()).await?;
+    resolve_disc_api_user_content(&call, &ctx, me, message.as_deref(), "discussion_topic_0").await?;
 
     let pinned = call.params.boolean("pinned");
     let position = if pinned {
@@ -911,6 +902,20 @@ pub(crate) async fn create(
         ResolvedContext::Course(c) => c.root_account_id,
         ResolvedContext::Group(g) => g.root_account_id,
     };
+    let ucreq = crate::user_content::Req::from(&call);
+    let associations = crate::user_content::plan_associations(
+        &ucreq,
+        message.as_deref(),
+        &crate::user_content::Owner {
+            class: "DiscussionTopic",
+            id: None,
+            context: Some((ctx.context_type(), ctx.id())),
+            root_account_id: Some(ctx_root_account_id),
+            concern: None,
+        },
+        Some(me),
+    )
+    .await?;
     let new_id = ddb::insert_discussion_topic(
         pool,
         &ddb::CreateTopicInput {
@@ -954,6 +959,8 @@ pub(crate) async fn create(
         enqueue_delayed_post_job(pool, new_id, run_at, now).await?;
     }
 
+    associations.apply(&ucreq, new_id).await?;
+    let rewritten_message = resolve_disc_api_user_content(&call, &ctx, me, message.as_deref(), &format!("discussion_topic_{new_id}")).await?;
     render_saved_topic(&call, &ctx, new_id, me, now, Some(rewritten_message)).await
 }
 
@@ -1074,14 +1081,6 @@ pub(crate) async fn update(
 
     let is_group = matches!(ctx, ResolvedContext::Group(_));
     let is_ann = topic.is_announcement();
-    let req_host = call
-        .origin
-        .split("://")
-        .nth(1)
-        .unwrap_or("")
-        .split(':')
-        .next()
-        .unwrap_or("");
 
     let allowed_non_pinned: &[&str] = if is_group {
         &[
@@ -1195,7 +1194,7 @@ pub(crate) async fn update(
 
     // Message
     let (new_message, message_changed) = if let Some(m) = call.params.get("message") {
-        let clean_m = sanitize_topic_message_html(m, req_host)?;
+        let clean_m = sanitize_topic_message_html(&call, m).await?;
         if ddb::topic_has_attachment_associations(pool, topic.id).await? {
             return Err(Fallback("discussion_topic#update attachment associations"));
         }
@@ -1522,12 +1521,32 @@ pub(crate) async fn update(
     };
 
     let rewritten_message = if new_message.is_some() {
-        Some(resolve_disc_api_user_content(&call, &ctx, me, new_message.as_deref()).await?)
+        Some(resolve_disc_api_user_content(&call, &ctx, me, new_message.as_deref(), &format!("discussion_topic_{}", topic.id)).await?)
     } else {
         None
     };
 
     let _ = (&mut new_delayed_post_at, &mut new_unlock_at);
+    let ucreq = crate::user_content::Req::from(&call);
+    let associations = if message_changed {
+        Some(
+            crate::user_content::plan_associations(
+                &ucreq,
+                new_message.as_deref(),
+                &crate::user_content::Owner {
+                    class: "DiscussionTopic",
+                    id: Some(topic.id),
+                    context: Some((ctx.context_type(), ctx.id())),
+                    root_account_id: Some(topic.root_account_id),
+                    concern: None,
+                },
+                Some(me),
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
     ddb::update_discussion_topic(
         pool,
         &ddb::UpdateTopicInput {
@@ -1566,6 +1585,9 @@ pub(crate) async fn update(
         },
     )
     .await?;
+    if let Some(a) = &associations {
+        a.apply(&ucreq, topic.id).await?;
+    }
 
     if sync_attachment_locked {
         if let Some(att_id) = topic.attachment_id {
@@ -1592,28 +1614,33 @@ pub(crate) async fn update(
     render_saved_topic(&call, &ctx, topic.id, me, now, rewritten_message).await
 }
 
+/// `api_user_content(topic.message, context, location: topic.asset_string)`.
+/// A record not saved yet renders with id 0, to find a fallback before writing.
 pub(crate) async fn resolve_disc_api_user_content(
     call: &Call,
     ctx: &ResolvedContext,
     me: i64,
     html: Option<&str>,
+    location: &str,
 ) -> Result<Option<String>, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let has_brand = ddb::has_brand_overrides(pool).await?;
-    crate::routes::pages::json::resolve_api_user_content(
-        pool,
-        &call.origin,
-        ctx.context_type(),
-        ctx.id(),
-        Some(me),
-        false,
-        false,
-        false,
-        false,
-        has_brand,
-        html,
-    )
-    .await
+    if let Ok(plain) = crate::routes::pages::json::safe_api_user_content(html, has_brand) {
+        return Ok(plain);
+    }
+    let Some(html) = html else {
+        return Ok(None);
+    };
+    let table = if ctx.context_type() == "Group" { "groups" } else { "courses" };
+    let c = crate::user_content::Content {
+        ctx_type: ctx.context_type(),
+        ctx_id: ctx.id(),
+        media_ctx: Some((table, ctx.id())),
+        location: Some(location),
+        viewer: Some(me),
+        is_public: false,
+    };
+    crate::user_content::rewrite(call, html, &c).await.map(Some)
 }
 
 async fn render_saved_topic(
@@ -1739,23 +1766,21 @@ fn is_midnight_utc(dt: chrono::NaiveDateTime) -> bool {
     dt.hour() == 0 && dt.minute() == 0 && dt.second() == 0
 }
 
-pub(crate) fn sanitize_topic_message_html(s: &str, req_host: &str) -> Result<String, Fallback> {
+/// `params[:message] = process_incoming_html_content(params[:message])`, then
+/// the model's `CanvasSanitize` on save.
+pub(crate) async fn sanitize_topic_message_html(call: &Call, s: &str) -> Result<String, Fallback> {
     if s.len() > 65_535 || s.contains('\0') {
         return Err(Fallback("discussion_topic message sanitize"));
     }
     let lower = s.to_ascii_lowercase();
-    if lower.contains("verifier=")
-        || lower.contains("/files")
-        || lower.contains("media_attachments_iframe")
-        || lower.contains("instructure_inline_media_comment")
-        || (!req_host.is_empty() && s.contains(req_host))
-    {
+    if lower.contains("media_attachments_iframe") {
         return Err(Fallback("discussion_topic message rewrite"));
     }
+    let s = crate::user_content::process_incoming(&crate::user_content::Req::from(call), s).await?;
     if !s.contains(['<', '>', '&']) {
-        return Ok(s.to_string());
+        return Ok(s);
     }
-    canvas_a11y::sanitize::clean_canvas(s)
+    canvas_a11y::sanitize::clean_canvas(&s)
         .map_err(|_| Fallback("discussion_topic message sanitize"))
 }
 

@@ -1364,36 +1364,36 @@ pub(crate) fn html_needs_ruby_rewrite(html: &str) -> bool {
 }
 
 /// Sanitize incoming HTML for `process_incoming_html_content` + `CanvasSanitize::SANITIZE`.
-/// Falls back when `Api::Html::Content#might_need_modification?` is true or `clean_canvas`
-/// encounters an unsupported HTML/CSS edge case.
-pub(crate) fn sanitize_incoming_html(call: &Call, raw: &str) -> Result<String, Fallback> {
+pub(crate) async fn sanitize_incoming_html(call: &Call, raw: &str) -> Result<String, Fallback> {
     if raw.is_empty() {
         return Ok(String::new());
     }
-    let host = call
-        .origin
-        .strip_prefix("https://")
-        .or_else(|| call.origin.strip_prefix("http://"))
-        .unwrap_or(&call.origin)
-        .split(':')
-        .next()
-        .unwrap_or("");
-    if raw.contains("verifier=")
-        || raw.contains("\"/files")
-        || raw.contains("'/files")
-        || raw.contains("instructure_inline_media_comment")
-        || (!host.is_empty() && raw.contains(host))
-    {
-        return Err(Fallback("incoming HTML content rewrite"));
-    }
-    canvas_a11y::sanitize::clean_canvas(raw)
-        .map_err(|_| Fallback("CanvasSanitize HTML sanitization"))
+    let req = crate::user_content::Req::from(call);
+    let html = crate::user_content::process_incoming(&req, raw).await?;
+    canvas_a11y::sanitize::clean_canvas(&html).map_err(|_| Fallback("CanvasSanitize HTML sanitization"))
 }
 
-/// Port of `Api#api_user_content` for `calendar` and `dashboard` JSON responses.
-/// Handles HTML5 fragment rewriting, `loading="lazy"`, Canvas file URL verifiers / `location`
-/// tags (with authoritative `Attachment` `:download` policy checks), `a.instructure_inline_media_comment`
-/// to `<video>`/`<audio>` conversion, and `UrlProxy` absolute URL / `data-api-endpoint` attributes.
+/// `LinkedAttachmentHandler` for a calendar event's `description`.
+pub(crate) async fn plan_event_associations(
+    call: &Call,
+    description: Option<&str>,
+    event_id: Option<i64>,
+    context: (&str, i64),
+    root_account_id: Option<i64>,
+) -> Result<crate::user_content::Associations, Fallback> {
+    let owner = crate::user_content::Owner {
+        class: "CalendarEvent",
+        id: event_id,
+        context: Some(context),
+        root_account_id,
+        concern: None,
+    };
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    crate::user_content::plan_associations(&crate::user_content::Req::from(call), description, &owner, me).await
+}
+
+/// `Api#api_user_content` for `calendar` and `dashboard` JSON responses
+/// (the shared port in `crate::user_content`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn rewrite_api_user_content(
     call: &Call,
@@ -1405,9 +1405,15 @@ pub(crate) async fn rewrite_api_user_content(
     viewer: Option<i64>,
     is_public: bool,
 ) -> Result<String, Fallback> {
-    let origin = call.origin.clone();
-    rewrite_api_user_content_at(call, &origin, html, ctx_type, ctx_id, media_ctx, location, viewer, is_public)
-        .await
+    let c = crate::user_content::Content {
+        ctx_type,
+        ctx_id,
+        media_ctx,
+        location,
+        viewer,
+        is_public,
+    };
+    crate::user_content::rewrite(call, html, &c).await
 }
 
 /// [`rewrite_api_user_content`] with absolute URLs on `origin` instead of the

@@ -841,6 +841,15 @@ fn json_as_f64(v: &Value) -> Option<f64> {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// `<%= value %>` for a rubric data scalar: strings as-is, numbers as Ruby prints them.
+fn erb_scalar(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) if n.is_i64() => Some(n.to_string()),
+        _ => None,
+    }
+}
+
 fn render_legacy_rubric_criterion(
     out: &mut String,
     criterion: Option<&Value>,
@@ -850,11 +859,13 @@ fn render_legacy_rubric_criterion(
     learning_outcome_ids: &[i64],
     comment_img: &str,
 ) -> Result<(), Fallback> {
-    let cid = criterion.and_then(|c| c.get("id")).and_then(Value::as_str);
+    // ERB interpolates `criterion.id`, so a numeric id renders as its digits.
+    let cid_owned = criterion.and_then(|c| c.get("id")).and_then(erb_scalar);
+    let cid = cid_owned.as_deref();
+    // `'ignore_criterion_for_scoring' if criterion.ignore_for_scoring`: Ruby truthiness.
     let ignore_for_scoring = criterion
         .and_then(|c| c.get("ignore_for_scoring"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+        .is_some_and(|v| !matches!(v, Value::Null | Value::Bool(false)));
     let learning_outcome_id = criterion
         .and_then(|c| c.get("learning_outcome_id"))
         .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())));
@@ -872,17 +883,26 @@ fn render_legacy_rubric_criterion(
         .and_then(|c| c.get("long_description"))
         .and_then(Value::as_str)
         .unwrap_or("");
-    if learning_outcome_id.is_some() && long_desc.contains('<') {
-        return Err(Fallback("legacy rubric outcome long_description sanitize"));
-    }
+    // `long_description_text = Sanitize.clean(long_description_text) if learning_outcome_criterion`
+    let long_desc = if learning_outcome_id.is_some() {
+        canvas_a11y::sanitize::clean_default(long_desc)
+            .map_err(|_| Fallback("legacy rubric outcome long_description sanitize"))?
+    } else {
+        long_desc.to_string()
+    };
     let desc = criterion
         .and_then(|c| c.get("description"))
         .and_then(Value::as_str)
         .unwrap_or("Description of criterion");
-    let mastery_pts = criterion
-        .and_then(|c| c.get("mastery_points"))
-        .and_then(json_as_f64)
-        .unwrap_or(5.0);
+    // `n((criterion.mastery_points rescue 5))`: 5 only without a criterion;
+    // a criterion with no mastery_points renders `n(nil)`, which is blank.
+    let mastery_pts = match criterion {
+        None => Some(5.0),
+        Some(c) => match c.get("mastery_points") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(json_as_f64(v).ok_or(Fallback("legacy rubric mastery_points"))?),
+        },
+    };
     let crit_pts = criterion
         .and_then(|c| c.get("points"))
         .and_then(json_as_f64)
@@ -938,7 +958,7 @@ fn render_legacy_rubric_criterion(
         learning_outcome_id.is_none(),
         escape_html(desc),
         escape_html(cid_str),
-        format_criterion_number(mastery_pts),
+        mastery_pts.map(format_criterion_number).unwrap_or_default(),
     );
     if learning_outcome_id.is_none() {
         out.push_str(
@@ -979,7 +999,8 @@ fn render_legacy_rubric_criterion(
         let use_range = use_range_flag && !infinitesimal && range_rating_enabled;
         let r_desc = rating.get("description").and_then(Value::as_str).unwrap_or("");
         let r_long = rating.get("long_description").and_then(Value::as_str).unwrap_or("");
-        let r_id = rating.get("id").and_then(Value::as_str).unwrap_or("");
+        let r_id_owned = rating.get("id").and_then(erb_scalar).unwrap_or_default();
+        let r_id = r_id_owned.as_str();
         let edge_cls = if edge { "edge_rating" } else { "" };
         let inf_cls = if infinitesimal { "infinitesimal" } else { "" };
         let range_style = if !use_range { "display: none;" } else { "" };

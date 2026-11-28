@@ -110,3 +110,57 @@ pub async fn context_exists(pool: &PgPool, class: &str, id: i64) -> Result<bool,
     };
     sqlx::query_scalar::<_, bool>(sql).bind(id).fetch_one(pool).await
 }
+
+/// `attachment_associations` attachment ids for a model and `context_concern`.
+pub async fn associated_attachment_ids(
+    pool: &PgPool,
+    ctx_type: &str,
+    ctx_id: i64,
+    concern: Option<&str>,
+) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar::<_, Option<i64>>(
+        "SELECT attachment_id FROM public.attachment_associations
+         WHERE context_type = $1 AND context_id = $2 AND context_concern IS NOT DISTINCT FROM $3",
+    )
+    .bind(ctx_type)
+    .bind(ctx_id)
+    .bind(concern)
+    .fetch_all(pool)
+    .await
+    .map(|v| v.into_iter().flatten().collect())
+}
+
+/// One `AttachmentAssociation.insert_all` row.
+pub struct NewAssociation<'a> {
+    pub ctx_type: &'a str,
+    pub ctx_id: i64,
+    pub attachment_id: i64,
+    pub user_id: Option<i64>,
+    pub concern: Option<&'a str>,
+    pub root_account_id: Option<i64>,
+}
+
+/// `AttachmentAssociation.insert_all(rows)` (timestamps set to `now`).
+pub async fn insert_associations(
+    pool: &PgPool,
+    rows: &[NewAssociation<'_>],
+    now: chrono::NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    for r in rows {
+        sqlx::query(
+            "INSERT INTO public.attachment_associations
+               (attachment_id, context_id, context_type, root_account_id, created_at, updated_at, user_id, context_concern)
+             VALUES ($1, $2, $3, $4, $5, $5, $6, $7)",
+        )
+        .bind(r.attachment_id)
+        .bind(r.ctx_id)
+        .bind(r.ctx_type)
+        .bind(r.root_account_id)
+        .bind(now)
+        .bind(r.user_id)
+        .bind(r.concern)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}

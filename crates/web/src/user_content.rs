@@ -463,10 +463,9 @@ fn processed_url(
         return Err(Fallback("api_user_content file link path"));
     }
     let mut qv: BTreeMap<String, String> = BTreeMap::new();
-    if let Some(q) = query {
-        if q.is_empty() {
-            return Err(Fallback("api_user_content file link query"));
-        }
+    // `uri.query_values = query_values unless query_values.blank?` leaves a bare `?`.
+    let bare_query = query == Some("");
+    if let Some(q) = query.filter(|q| !q.is_empty()) {
         for pair in q.split('&') {
             let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
             if !plain(k) || !plain(v) || k.is_empty() || !pair.contains('=') || qv.contains_key(k) {
@@ -516,6 +515,8 @@ fn processed_url(
         url.push('?');
         let pairs: Vec<String> = qv.iter().map(|(k, v)| format!("{k}={v}")).collect();
         url.push_str(&pairs.join("&"));
+    } else if bare_query {
+        url.push('?');
     }
     Ok(url)
 }
@@ -652,4 +653,225 @@ pub async fn prerender_discussions(
         };
         prerender(call, &mut rows.base.user_content, &location, &raw, &c).await;
     }
+}
+
+/// `Api#process_incoming_html_content(html)`: strips this host and file
+/// verifiers from links and scopes `/files/:id` links to the file's context.
+/// Models that save the result also need [`plan_associations`].
+pub async fn process_incoming(req: &Req<'_>, html: &str) -> Result<String, Fallback> {
+    use canvas_a11y::user_content as uc;
+    let (host, port) = host_and_port(req.origin);
+    let pool = req.ctx.app.db.default_pool();
+    if !uc::incoming_needs_modification(html, Some(host)) {
+        return Ok(html.to_string());
+    }
+    let ids = uc::incoming_attachment_ids(html).map_err(|_| Fallback("process_incoming_html_content rewrite"))?;
+    let mut atts = HashMap::new();
+    for id in ids {
+        if let Some(a) = store::find(pool, id).await? {
+            atts.insert(id, (a.context_type, a.context_id));
+        }
+    }
+    uc::process_incoming(html, Some(host), port, &atts).map_err(|_| Fallback("process_incoming_html_content rewrite"))
+}
+
+/// `request.host` and `request.port` from the request origin.
+fn host_and_port(origin: &str) -> (&str, u16) {
+    let (default, rest) = match origin.split_once("://") {
+        Some(("https", r)) => (443, r),
+        Some((_, r)) => (80, r),
+        None => (80, origin),
+    };
+    match rest.rsplit_once(':') {
+        Some((h, p)) => (h, p.parse().unwrap_or(default)),
+        None => (rest, default),
+    }
+}
+
+/// `root_account.feature_enabled?(:allow_attachment_association_creation)`.
+async fn association_creation_enabled(req: &Req<'_>) -> Result<bool, Fallback> {
+    let app = &req.ctx.app;
+    let pool = app.db.default_pool();
+    let root = req.ctx.domain_root_account.id;
+    let site_admin = canvas_db::accounts::special(pool, "site_admin")
+        .await?
+        .ok_or(Fallback("no site admin"))?
+        .id;
+    let fenv = Env {
+        pool,
+        registry: &app.flags,
+        site_admin_id: Some(site_admin),
+        domain_root_account_id: Some(root),
+        local: app.test_mode,
+    };
+    let t = Target::account(&fenv, root).await?;
+    Ok(fenv.feature_enabled(&t, "allow_attachment_association_creation").await?)
+}
+
+/// The model a `LinkedAttachmentHandler` html field belongs to.
+pub struct Owner<'a> {
+    /// `self.class.polymorphic_name` (`DiscussionTopic`, `WikiPage`, ...).
+    pub class: &'a str,
+    /// `None` for a record not saved yet.
+    pub id: Option<i64>,
+    /// The model's `context_type`/`context_id`, for the cross-course rule.
+    pub context: Option<(&'a str, i64)>,
+    pub root_account_id: Option<i64>,
+    /// `context_concern` (`syllabus_body` for a course syllabus).
+    pub concern: Option<&'a str>,
+}
+
+/// The `attachment_associations` rows an after_save will insert.
+pub struct Associations {
+    class: String,
+    concern: Option<String>,
+    root_account_id: Option<i64>,
+    user: Option<i64>,
+    attachment_ids: Vec<i64>,
+}
+
+/// `LinkedAttachmentHandler#associate_attachments_to_rce_object(html, user)`,
+/// worked out before the save so a case it can't port falls back before any
+/// write. Removing associations isn't ported.
+pub async fn plan_associations(
+    req: &Req<'_>,
+    html: Option<&str>,
+    owner: &Owner<'_>,
+    user: Option<i64>,
+) -> Result<Associations, Fallback> {
+    let mut plan = Associations {
+        class: owner.class.to_string(),
+        concern: owner.concern.map(str::to_string),
+        root_account_id: owner.root_account_id,
+        user,
+        attachment_ids: Vec::new(),
+    };
+    let links = match html {
+        Some(h) if !h.is_empty() => {
+            canvas_a11y::user_content::associable_links(h).map_err(|_| Fallback("attachment association links"))?
+        }
+        _ => Vec::new(),
+    };
+    let pool = req.ctx.app.db.default_pool();
+    let current = match owner.id {
+        Some(id) => store::associated_attachment_ids(pool, owner.class, id, owner.concern).await?,
+        None => Vec::new(),
+    };
+    let (host, _) = host_and_port(req.origin);
+    let mut wanted: Vec<i64> = Vec::new();
+    for (link_host, id) in links {
+        // `canvas_url?` asks `LoadAccount.from_host`; only this host is known here.
+        if link_host.as_deref().is_some_and(|h| h != host && h != req.origin.split("://").nth(1).unwrap_or("")) {
+            return Err(Fallback("attachment association foreign host"));
+        }
+        wanted.push(id);
+    }
+    if current.iter().any(|id| !wanted.contains(id)) {
+        return Err(Fallback("attachment association removal"));
+    }
+    let to_create: Vec<i64> = wanted.into_iter().filter(|id| !current.contains(id)).collect();
+    if to_create.is_empty() || !association_creation_enabled(req).await? {
+        return Ok(plan);
+    }
+    let Some(uid) = user else {
+        return Err(Fallback("attachment association without user"));
+    };
+    let mut atts = Vec::new();
+    for id in &to_create {
+        if let Some(a) = store::find(pool, *id).await? {
+            atts.push(a);
+        }
+    }
+    // `Attachment.where(id:).find_each` walks by id.
+    atts.sort_by_key(|a| a.id);
+    let target = match owner.class {
+        "Course" | "Group" => owner.id.map(|id| (owner.class, id)),
+        _ => owner.context.filter(|(t, _)| matches!(*t, "Course" | "Group")),
+    };
+    if matches!(owner.class, "Course" | "Group") && owner.id.is_none() {
+        return Err(Fallback("attachment association new context"));
+    }
+    let atts: Vec<FileRow> = atts
+        .into_iter()
+        .filter(|a| {
+            // `exclude_cross_course_attachment_association?`
+            !(matches!(a.context_type.as_str(), "Course" | "Group")
+                && target.is_some_and(|(t, id)| a.context_type != t || a.context_id != id))
+        })
+        .collect();
+    let ids: Vec<i64> = atts.iter().map(|a| a.id).collect();
+    let can_update = attachments_granting(req, &ids, uid, "update").await?;
+    plan.attachment_ids = ids.into_iter().filter(|id| can_update.contains(id)).collect();
+    Ok(plan)
+}
+
+impl Associations {
+    /// No rows to insert.
+    pub fn is_empty(&self) -> bool {
+        self.attachment_ids.is_empty()
+    }
+
+    /// Inserts the planned rows for the saved model `id`.
+    pub async fn apply(&self, req: &Req<'_>, id: i64) -> Result<(), Fallback> {
+        if self.attachment_ids.is_empty() {
+            return Ok(());
+        }
+        let pool = req.ctx.app.db.default_pool();
+        let current = store::associated_attachment_ids(pool, &self.class, id, self.concern.as_deref()).await?;
+        let rows: Vec<store::NewAssociation<'_>> = self
+            .attachment_ids
+            .iter()
+            .filter(|id| !current.contains(id))
+            .map(|&attachment_id| store::NewAssociation {
+                ctx_type: &self.class,
+                ctx_id: id,
+                attachment_id,
+                user_id: self.user,
+                concern: self.concern.as_deref(),
+                root_account_id: self.root_account_id,
+            })
+            .collect();
+        Ok(store::insert_associations(pool, &rows, req.ctx.clock.now_naive()).await?)
+    }
+}
+
+/// Attachments among `ids` on which `user` has `right` (`Attachment` policy).
+async fn attachments_granting(req: &Req<'_>, ids: &[i64], user: i64, right: &str) -> Result<HashSet<i64>, Fallback> {
+    if ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let app = &req.ctx.app;
+    let pool = app.db.default_pool();
+    let root = req.ctx.domain_root_account.id;
+    let site_admin = canvas_db::accounts::special(pool, "site_admin")
+        .await?
+        .ok_or(Fallback("no site admin"))?
+        .id;
+    let fenv = Env {
+        pool,
+        registry: &app.flags,
+        site_admin_id: Some(site_admin),
+        domain_root_account_id: Some(root),
+        local: app.test_mode,
+    };
+    let scope = FilesScope {
+        accounts: vec![AccountId(site_admin), AccountId(root)],
+        users: vec![UserId(user)],
+        attachments: ids.to_vec(),
+        ..FilesScope::default()
+    };
+    let facts = load_files(pool, &scope).await?;
+    let mut pflags = PolicyFlags::new(&app.flags);
+    let now = req.ctx.clock.now_naive();
+    let allowed: Vec<i64> = pflags
+        .settle(&fenv, |features| {
+            let p = Policy::new(&facts, features, now);
+            ids.iter()
+                .copied()
+                .filter(|id| facts.files.attachments.get(id).is_some_and(|af| p.grants(af, Some(UserId(user)), right)))
+                .collect()
+        })
+        .await
+        .map_err(|_| Fallback("policy flags"))?;
+    Ok(allowed.into_iter().collect())
 }
