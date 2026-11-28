@@ -18,6 +18,7 @@ mod login_pages;
 mod oauth2;
 mod providers;
 mod pseudonyms;
+pub(crate) use pseudonyms::validate_password_policy;
 pub mod redis_client;
 pub mod session_cookie;
 mod tokens;

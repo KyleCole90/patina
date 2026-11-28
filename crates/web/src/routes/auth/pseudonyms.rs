@@ -1325,7 +1325,7 @@ fn parse_stuck_sis_fields(raw: Option<&str>) -> HashSet<String> {
 }
 
 /// `Canvas::Security::PasswordPolicy.validate` (`lib/canvas/security/password_policy.rb`).
-async fn validate_password_policy(
+pub(crate) async fn validate_password_policy(
     ctx: &crate::Ctx,
     account: &AuthAccountRow,
     password: &str,
