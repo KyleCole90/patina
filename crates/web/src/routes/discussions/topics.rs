@@ -623,7 +623,13 @@ pub(crate) async fn create(
 
     let is_announcement = call.params.boolean("is_announcement") && can_create_ann;
     if is_announcement {
-        return Err(Fallback("discussion_topic#create announcement broadcasts"));
+        // `Announcement`'s broadcast policy, and `process_pin_parameters` on its list
+        if super::topic_stream::topic_notifications_exist(pool).await? {
+            return Err(Fallback("discussion_topic#create announcement broadcasts"));
+        }
+        if call.params.has("pinned") {
+            return Err(Fallback("discussion_topic#create pinned announcement"));
+        }
     }
 
     // Check DiscussionTopic#user_can_create
@@ -651,7 +657,8 @@ pub(crate) async fn create(
         .as_ref()
         .map_or(true, |cs| cs.not_false("allow_student_discussion_topics"));
     let can_create = (can_create_forum || can_moderate) && (can_read_as_admin || allow_student_topics);
-    if !can_create {
+    // An announcement is authorized by its own policy (`can_create_ann`)
+    if !can_create && !is_announcement {
         return Ok(unauthorized(&call));
     }
 
@@ -705,7 +712,15 @@ pub(crate) async fn create(
         None => None,
     };
 
-    let discussion_type = match call.params.get("discussion_type").filter(|s| !s.is_empty()) {
+    // An announcement's `locked` comes from `lock_comment`, then `locked`, else false;
+    // a locked one ignores `discussion_type` and `require_initial_post`
+    let announcement_locked = is_announcement
+        && if call.params.get("lock_comment").is_some_and(|s| !s.trim().is_empty()) {
+            call.params.boolean("lock_comment")
+        } else {
+            call.params.get("locked").is_some_and(|s| !s.trim().is_empty()) && call.params.boolean("locked")
+        };
+    let discussion_type = match call.params.get("discussion_type").filter(|s| !s.is_empty() && !announcement_locked) {
         Some(dt @ ("side_comment" | "threaded" | "not_threaded")) => dt,
         Some(_) => return Err(Fallback("discussion_topic#create invalid discussion_type")),
         None => {
@@ -821,7 +836,7 @@ pub(crate) async fn create(
         !is_group && can_moderate && call.params.boolean("podcast_has_student_posts");
     let podcast_enabled =
         can_moderate && (podcast_has_student_posts || call.params.boolean("podcast_enabled"));
-    let require_initial_post = !is_group && call.params.boolean("require_initial_post");
+    let require_initial_post = !is_group && !announcement_locked && call.params.boolean("require_initial_post");
     let allow_rating = call.params.boolean("allow_rating");
     let only_graders_can_rate = call.params.boolean("only_graders_can_rate");
     let sort_by_rating = call.params.boolean("sort_by_rating");
@@ -843,8 +858,8 @@ pub(crate) async fn create(
     } else {
         false
     };
-    if lock_at.is_none() && call.params.has("locked") {
-        let sl = call.params.boolean("locked");
+    if lock_at.is_none() && (is_announcement || call.params.has("locked")) {
+        let sl = if is_announcement { announcement_locked } else { call.params.boolean("locked") };
         if sl != locked {
             locked = sl;
         }
@@ -868,7 +883,7 @@ pub(crate) async fn create(
                 );
             }
         }
-    } else if can_moderate {
+    } else if can_moderate && !is_announcement {
         workflow_state = "unpublished";
     }
 
@@ -880,6 +895,20 @@ pub(crate) async fn create(
 
     // ActiveRecord model validations (run on `@topic.update` after `@errors` check)
     let mut model_errors = Map::new();
+    if is_announcement && workflow_state == "unpublished" {
+        // `Announcement#validate_draft_state_change`, reported under `published`
+        let m = "This topic cannot be set to draft state because it is an announcement.";
+        model_errors.insert(
+            "published".into(),
+            json!([{ "attribute": "workflow_state", "message": m, "type": m }]),
+        );
+    }
+    if is_announcement && message.as_deref().is_none_or(|m| m.trim().is_empty()) {
+        model_errors.insert(
+            "message".into(),
+            json!([{ "attribute": "message", "type": "blank", "message": "can't be blank" }]),
+        );
+    }
     if expanded_locked && !expanded {
         model_errors.insert(
             "expanded_locked".into(),
@@ -906,6 +935,18 @@ pub(crate) async fn create(
             .render(StatusCode::BAD_REQUEST, json!({ "errors": model_errors })));
     }
 
+    if is_announcement {
+        if let ResolvedContext::Course(c) = &ctx {
+            // `respect_context_lock_rules`, and `create_observer_alerts_job`
+            if ddb::course_may_lock_all_announcements(pool, c.id).await? {
+                return Err(Fallback("discussion_topic#create lock_all_announcements"));
+            }
+            if workflow_state == "active" && ddb::course_has_linked_observers(pool, c.id).await? {
+                return Err(Fallback("discussion_topic#create announcement observer alerts"));
+            }
+        }
+    }
+
     // An active (non-delayed) new topic goes to its participants' streams
     let stream_recips = if workflow_state == "active" {
         if should_lock_yet {
@@ -922,7 +963,10 @@ pub(crate) async fn create(
     resolve_disc_api_user_content(&call, &ctx, me, message.as_deref(), "discussion_topic_0").await?;
 
     let pinned = call.params.boolean("pinned");
-    let position = if pinned {
+    // `acts_as_list`: announcements list by type, other topics only when pinned
+    let position = if is_announcement {
+        Some(ddb::max_announcement_position(pool, ctx.context_type(), ctx.id()).await? + 1)
+    } else if pinned {
         Some(ddb::max_pinned_topic_position(pool, ctx.context_type(), ctx.id()).await? + 1)
     } else {
         None
@@ -985,6 +1029,12 @@ pub(crate) async fn create(
             is_section_specific,
             section_ids: &section_ids,
             group_category_id,
+            is_announcement,
+            // `create_participants_for_course` runs when `should_send_to_stream`
+            announcement_participant_ids: match (&stream_recips, &ctx) {
+                (Some(r), ResolvedContext::Course(_)) if is_announcement => r,
+                _ => &[],
+            },
             now,
         },
     )

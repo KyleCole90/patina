@@ -46,6 +46,9 @@ def put(base, path, who, payload):
 
 
 def norm(d, tid):
+    # announcements list by type, so Rust's row sits one position after Rails'
+    if isinstance(d, dict) and d.get("is_announcement"):
+        d = {**d, "position": "<pos>"}
     t = json.dumps(d).replace(f"/discussion_topics/{tid}", "/discussion_topics/<id>").replace(f"_{tid}", "_<id>")
     d = json.loads(t)
     if isinstance(d, dict):
@@ -59,6 +62,15 @@ CASES = [
     ("create_section_specific", "teacher", {"title": "Sec", "message": "<p>x</p>", "published": True, "specific_sections": str(s.get("section_id", ""))}),
 ]
 CASES = [cs for cs in CASES if cs[0] != "create_section_specific" or s.get("section_id")]
+# `Announcement` rows: its own lock, draft and message rules
+ANN = [
+    ("announcement_teacher", "teacher", {"title": "Ann", "message": "test <b>message</b>", "is_announcement": True, "published": True}),
+    ("announcement_lock_comment", "teacher", {"title": "Ann L", "message": "<p>l</p>", "is_announcement": True, "lock_comment": True, "discussion_type": "threaded", "require_initial_post": True}),
+    ("announcement_draft_400", "teacher", {"title": "Ann D", "message": "<p>d</p>", "is_announcement": True, "published": "false"}),
+    ("announcement_blank_message_400", "teacher", {"title": "Ann B", "is_announcement": True}),
+    ("announcement_by_student_is_topic", "student", {"title": "Ann S", "message": "<p>s</p>", "is_announcement": True}),
+]
+CASES = CASES[:2] + ANN + CASES[2:]
 ok = 0
 ids = []
 for name, who, payload in CASES:
@@ -69,7 +81,9 @@ for name, who, payload in CASES:
     same = sa == sb and norm(ba, ta) == norm(bb, tb)
     ok += same
     print("SAME" if same else "DIFF", name, sa, sb)
-    if not same and isinstance(ba, dict) and isinstance(bb, dict):
+    if sa != sb:
+        print("    rails:", json.dumps(ba)[:400], "\n    rust:", json.dumps(bb)[:400])
+    elif not same and isinstance(ba, dict) and isinstance(bb, dict):
         na, nb = norm(ba, ta), norm(bb, tb)
         print("   ", [(k, na.get(k), nb.get(k)) for k in sorted(set(na) | set(nb)) if na.get(k) != nb.get(k)][:8])
     if ta and tb:

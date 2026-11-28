@@ -31,10 +31,13 @@ side() {
   echo "-- stream short name"; q "SELECT replace(substring(data from 'context_short_name: [^[:cntrl:]]*'), chr(34), '') FROM stream_items WHERE asset_type = 'DiscussionTopic' AND asset_id = $1"
   echo "-- stream item title"; q "SELECT replace(substring(data from 'title: [^[:cntrl:]]*'), chr(34), '') FROM stream_items WHERE asset_type = 'DiscussionTopic' AND asset_id = $1"
   echo "-- topic participants"; q "SELECT user_id, workflow_state, unread_entry_count, subscribed FROM discussion_topic_participants WHERE discussion_topic_id = $1 ORDER BY user_id"
-  echo "-- topic"; q "SELECT workflow_state, type, posted_at IS NOT NULL FROM discussion_topics WHERE id = $1"
+  echo "-- topic"; q "SELECT workflow_state, type, posted_at IS NOT NULL, locked, discussion_type, require_initial_post, pinned, position IS NULL FROM discussion_topics WHERE id = $1"
 }
 for pair in $(echo "$out" | grep '^IDS' | cut -d' ' -f2-); do
   a=${pair%%:*} b=${pair##*:}
   if diff <(side "$a") <(side "$b"); then echo "DB side effects identical ($a vs $b)"; else echo "DB side effects DIFF ($a vs $b)"; status=1; fi
+  # Rails creates first, so an announcement Rust lists right after it
+  pa=$(q "SELECT position FROM discussion_topics WHERE id = $a AND type = 'Announcement'"); pb=$(q "SELECT position FROM discussion_topics WHERE id = $b")
+  if [[ -n $pa ]]; then if (( pb == pa + 1 )); then echo "announcement position follows ($pa, $pb)"; else echo "announcement position DIFF ($pa, $pb)"; status=1; fi; fi
 done
 exit $status

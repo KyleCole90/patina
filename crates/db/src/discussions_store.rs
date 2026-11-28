@@ -3542,7 +3542,41 @@ pub struct CreateTopicInput<'a> {
     pub section_ids: &'a [i64],
     /// A group-set topic; `subtopics_refreshed_at` starts at 2000-01-01 (`default_values`).
     pub group_category_id: Option<i64>,
+    /// An `Announcement` row: `type` is set and the author's participant is unsubscribed
+    /// (`subscription_hold` is `:topic_is_announcement`).
+    pub is_announcement: bool,
+    /// `Announcement#create_participants_for_course`: other visible users, as unread
+    pub announcement_participant_ids: &'a [i64],
     pub now: NaiveDateTime,
+}
+
+/// `Announcement`'s `acts_as_list` bottom: every row of the type in the context.
+pub async fn max_announcement_position(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+) -> Result<i32, sqlx::Error> {
+    let max_pos: Option<i32> = sqlx::query_scalar(
+        "SELECT MAX(position) FROM public.discussion_topics \
+         WHERE context_type = $1 AND context_id = $2 AND type = 'Announcement'",
+    )
+    .bind(context_type)
+    .bind(context_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(max_pos.unwrap_or(0))
+}
+
+/// Whether `create_observer_alerts` would find an observer linked to a student.
+pub async fn course_has_linked_observers(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.enrollments \
+         WHERE course_id = $1 AND type = 'ObserverEnrollment' \
+           AND workflow_state = 'active' AND associated_user_id IS NOT NULL)",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await
 }
 
 pub async fn insert_discussion_topic(
@@ -3567,7 +3601,7 @@ pub async fn insert_discussion_topic(
            require_initial_post, pinned, position, locked, allow_rating, \
            only_graders_can_rate, sort_by_rating, sort_order, sort_order_locked, \
            expanded, expanded_locked, anonymous_state, is_section_specific, \
-           root_account_id, created_at, updated_at, group_category_id, subtopics_refreshed_at \
+           root_account_id, created_at, updated_at, group_category_id, subtopics_refreshed_at, type \
          ) VALUES ( \
            $1, $2, $3, $4, $5, $6, \
            $7, $8, $9, $9, $10, \
@@ -3576,7 +3610,8 @@ pub async fn insert_discussion_topic(
            $20, $21, $22, $23, \
            $24, $25, $26, $27, \
            $28, $12, $12, $29::bigint, \
-           CASE WHEN $29::bigint IS NULL THEN NULL ELSE TIMESTAMP '2000-01-01 00:00:00' END \
+           CASE WHEN $29::bigint IS NULL THEN NULL ELSE TIMESTAMP '2000-01-01 00:00:00' END, \
+           CASE WHEN $30 THEN 'Announcement' END \
          ) RETURNING id",
     )
     .bind(inp.title)
@@ -3608,6 +3643,7 @@ pub async fn insert_discussion_topic(
     .bind(inp.is_section_specific)
     .bind(inp.root_account_id)
     .bind(inp.group_category_id)
+    .bind(inp.is_announcement)
     .fetch_one(&mut *tx)
     .await?;
 
@@ -3632,14 +3668,33 @@ pub async fn insert_discussion_topic(
          (discussion_topic_id, user_id, unread_entry_count, workflow_state, subscribed, \
           root_account_id, created_at, updated_at, sort_order, summary_enabled, \
           show_pinned_entries, has_unread_pinned_entry) \
-         VALUES ($1, $2, 0, 'read', TRUE, $3, $4, $4, 'inherit', FALSE, FALSE, FALSE)",
+         VALUES ($1, $2, 0, 'read', $5, $3, $4, $4, 'inherit', FALSE, FALSE, FALSE)",
     )
     .bind(id)
     .bind(inp.user_id)
     .bind(inp.root_account_id)
     .bind(inp.now)
+    .bind(!inp.is_announcement)
     .execute(&mut *tx)
     .await?;
+    let others: Vec<i64> = inp.announcement_participant_ids.iter().copied().filter(|&u| u != inp.user_id).collect();
+    if !others.is_empty() {
+        sqlx::query(
+            "INSERT INTO public.discussion_topic_participants \
+             (discussion_topic_id, user_id, unread_entry_count, workflow_state, subscribed, \
+              root_account_id, created_at, updated_at, sort_order, summary_enabled, \
+              show_pinned_entries, has_unread_pinned_entry) \
+             SELECT $1, u.uid, 0, 'unread', FALSE, $2, $3, $3, 'inherit', FALSE, FALSE, FALSE \
+             FROM UNNEST($4::bigint[]) AS u(uid) \
+             ON CONFLICT (discussion_topic_id, user_id) DO NOTHING",
+        )
+        .bind(id)
+        .bind(inp.root_account_id)
+        .bind(inp.now)
+        .bind(&others)
+        .execute(&mut *tx)
+        .await?;
+    }
 
     // after_create :create_materialized_view
     sqlx::query(
