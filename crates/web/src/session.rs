@@ -25,7 +25,8 @@ pub struct Session {
     /// `pending_otp`: mid multi-factor login (`check_pending_otp`).
     pub pending_otp: bool,
     /// Keys a page can't be rendered without: `brand_config` (theme editor
-    /// preview), `flash`, `require_terms`, `used_remember_me_token`.
+    /// preview), `flash`, `microfrontend_overrides` (the layout's override
+    /// indicator), `require_terms`, `used_remember_me_token`.
     pub unported_page_state: bool,
     /// The `flash` a redirect left (`FlashHash#from_session_value`, discarded
     /// keys dropped) as (key, message) pairs, when every key is one
@@ -206,7 +207,7 @@ pub fn read_with_expiry(
         None
     };
     let flash = get("flash").filter(|v| **v != Value::Nil).and_then(flash_pairs);
-    let page_state_besides_flash = ["brand_config", "used_remember_me_token"]
+    let page_state_besides_flash = ["brand_config", "microfrontend_overrides", "used_remember_me_token"]
         .iter()
         .any(|k| get(k).is_some_and(|v| *v != Value::Nil))
         || (get("flash").is_some_and(|v| *v != Value::Nil) && flash.is_none());
@@ -219,7 +220,7 @@ pub fn read_with_expiry(
         external_login: get("cas_session").is_some_and(|v| *v != Value::Nil)
             || get("oidc_id_token_iss").is_some_and(|v| *v != Value::Nil),
         pending_otp: get("pending_otp").is_some_and(|v| !matches!(v, Value::Nil | Value::Bool(false))),
-        unported_page_state: ["brand_config", "flash", "require_terms", "used_remember_me_token"]
+        unported_page_state: ["brand_config", "flash", "microfrontend_overrides", "require_terms", "used_remember_me_token"]
             .iter()
             .any(|k| get(k).is_some_and(|v| *v != Value::Nil)),
         flash,
