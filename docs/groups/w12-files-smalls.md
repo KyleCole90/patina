@@ -15,10 +15,10 @@ both-modes on the listed specs, served="rust" counts, negative control.
 | 1e50699e34e | content_shares POST, /dashboard/eportfolios | 8 |
 | c64676a4b1f | eportfolio page sections, file tree | tail |
 | b13af72b438 | conv DELETE stream items, page comments | tail |
+| cbec889bb98 | ai_experiences 401/404, group files 401 (G1 7/7) | 3+2 |
 
 Blockers: Kaltura media (61, external); inline_view CSRF 422 page
 (slot 3); migration_selection LTI (8); quizzes2 export (New Quizzes);
 AccessVerifier/session writes: safer files domain, verifier, flash
-(slot 16); shared 401/404 pages: ai_experiences, react_files (page
-shell); Rails lacks ORDER BY: eportfolio file lists, multi-receiver
+(slot 16); Rails lacks ORDER BY: eportfolio file lists, multi-receiver
 shares, /files with several enrollments (nondeterministic).
