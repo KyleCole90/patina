@@ -135,6 +135,7 @@ pub fn routes() -> Router<AppState> {
             "/api/v1/accounts/{account_id}/admins/{user_id}",
             ported(delete(admins::destroy)),
         )
+        .route("/accounts/{account_id}/account_users", ported(post(admins::web_add_account_user)))
         .route(
             "/accounts/{account_id}/account_users/{id}",
             ported(post(admins::post_account_user).delete(admins::remove_account_user)),

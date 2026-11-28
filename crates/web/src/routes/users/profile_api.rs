@@ -2669,10 +2669,22 @@ fn user_token(id: i64, uuid: &str) -> String {
     format!("{id}_{hex}")
 }
 
-async fn user_lists_create_action(call: Call, ctx_kind: UserListContext) -> Outcome {
-    if !call.params.boolean("v2") {
-        return Err(Fallback("user_lists v1 parser"));
+/// `user_list_search_mode_for`: `:preferred` when the viewer has
+/// `manage_user_logins` on the root account, else `:closed`; open
+/// registration (`:open` or `:preferred` by context) stays in Rails.
+pub(crate) async fn user_list_v1_preferred(call: &Call, root_id: i64, me: i64) -> Result<bool, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let root = canvas_db::accounts_rows::find_account(pool, root_id).await?.ok_or(Fallback("user_list missing root account"))?;
+    if canvas_policy::facts::Settings::parse(root.settings.as_deref()).truthy("open_registration") {
+        return Err(Fallback("user_list v1 open registration"));
     }
+    let scope = GroupScope { users: vec![UserId(me)], accounts: vec![AccountId(root_id)], ..GroupScope::default() };
+    let mut perm = Perm::load(call, &scope).await?;
+    Ok(perm.ask(|p| p.grants(p.account(AccountId(root_id)), Some(UserId(me)), "manage_user_logins")).await?)
+}
+
+async fn user_lists_create_action(call: Call, ctx_kind: UserListContext) -> Outcome {
+    let v2 = call.params.boolean("v2");
     let me = match require_user(&call).await? {
         Ok(u) => u,
         Err(res) => return Ok(res),
@@ -2749,6 +2761,14 @@ async fn user_lists_create_action(call: Call, ctx_kind: UserListContext) -> Outc
     };
     if !allowed {
         return Ok(unauthorized(&call));
+    }
+    if !v2 {
+        if site_admin_id.is_some_and(|sa| sa != ctx_root_id) && has_sa_pseudonym {
+            return Err(Fallback("user_lists v1 trusted site admin"));
+        }
+        let preferred = user_list_v1_preferred(&call, ctx_root_id, me).await?;
+        let list = super::user_list_v1::resolve(pool, ctx_root_id, preferred, call.params.value("user_list")).await?;
+        return Ok(call.json(list.json()));
     }
 
     let search_type = call.params.get("search_type").unwrap_or("");
@@ -2943,10 +2963,10 @@ fn securish_uuid() -> String {
 
 /// One parsed address: `{ name:, address:, type: }`.
 #[derive(Debug, Clone, PartialEq)]
-struct ParsedAddr {
-    name: Option<String>,
-    address: String,
-    kind: &'static str,
+pub(super) struct ParsedAddr {
+    pub(super) name: Option<String>,
+    pub(super) address: String,
+    pub(super) kind: &'static str,
 }
 
 /// Ruby's `\s` (ASCII only).
@@ -3055,7 +3075,7 @@ fn is_sms_path(path: &str) -> bool {
 }
 
 /// `UserList::Parsing#parse_single_user`.
-fn parse_single_user(path: &str, out: &mut Vec<ParsedAddr>, errors: &mut Vec<Value>) -> Result<(), Fallback> {
+pub(super) fn parse_single_user(path: &str, out: &mut Vec<ParsedAddr>, errors: &mut Vec<Value>) -> Result<(), Fallback> {
     if path.chars().all(char::is_whitespace) {
         return Ok(());
     }
@@ -3085,12 +3105,12 @@ fn parse_single_user(path: &str, out: &mut Vec<ParsedAddr>, errors: &mut Vec<Val
 }
 
 /// Ruby `String#strip` (whitespace and NUL).
-fn rb_strip(s: &str) -> &str {
+pub(super) fn rb_strip(s: &str) -> &str {
     s.trim_matches(|c: char| rb_space(c) || c == '\0')
 }
 
 /// `UserList::Parsing#parse_list` for a String.
-fn parse_user_list_str(list_in: &str, out: &mut Vec<ParsedAddr>, errors: &mut Vec<Value>) -> Result<(), Fallback> {
+pub(super) fn parse_user_list_str(list_in: &str, out: &mut Vec<ParsedAddr>, errors: &mut Vec<Value>) -> Result<(), Fallback> {
     // strip, “” -> ", /\n+/ -> ",", /\s+/ -> " ", ; -> ","
     let mut norm = String::with_capacity(list_in.len() + 1);
     let mut prev_nl = false;

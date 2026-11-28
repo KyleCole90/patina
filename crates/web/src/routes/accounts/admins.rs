@@ -818,3 +818,167 @@ async fn resolve_target_user(
     };
     Ok(Ok(u))
 }
+
+// ============================================================================
+// `POST /accounts/:account_id/account_users` (`accounts#add_account_user`)
+// ============================================================================
+
+pub async fn web_add_account_user(
+    State(app): State<AppState>,
+    Path(account_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| web_add_account_user_action(call, account_id, lang)).await
+}
+
+/// Adds the `UserList` v1 users as admins with `role_id` (or `AccountAdmin`).
+/// Lists that would create users, or add several (`User.where` has no
+/// order), stay in Rails.
+async fn web_add_account_user_action(call: Call, raw_account: String, lang: Option<String>) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let account = match resolve_account(&call, &raw_account).await? {
+        Ok(a) => a,
+        Err(res) => return Ok(res),
+    };
+    english_account(&call, account.id).await?;
+    let pool = call.ctx.app.db.default_pool();
+    let me = call.ctx.login.as_ref().unwrap().user.id;
+    let root_id = account.resolved_root_account_id();
+
+    let role = match call.params.get("role_id") {
+        Some(raw) => {
+            let found = match raw.parse::<i64>() {
+                Ok(rid) if raw.bytes().all(|b| b.is_ascii_digit()) => rdb::find_role_by_id(pool, rid).await?,
+                _ => None,
+            };
+            found.ok_or(Fallback("add_account_user unknown role"))?
+        }
+        None => rdb::built_in_roles(pool, root_id)
+            .await?
+            .into_iter()
+            .find(|r| r.name == "AccountAdmin")
+            .ok_or(Fallback("add_account_user missing AccountAdmin role"))?,
+    };
+
+    let site_admin_id = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
+    let mut accounts = vec![AccountId(account.id), AccountId(root_id)];
+    if let Some(sa) = site_admin_id {
+        accounts.push(AccountId(sa));
+    }
+    let scope = GroupScope { users: vec![UserId(me)], accounts, ..Default::default() };
+    let mut perm = Perm::load(&call, &scope).await?;
+    let trusted_sa = perm
+        .ask(|p| {
+            site_admin_id.is_some_and(|sa| {
+                sa != root_id && p.pseudonyms_of(UserId(me)).any(|ps| ps.active && ps.account == AccountId(sa))
+            })
+        })
+        .await?;
+    if trusted_sa {
+        return Err(Fallback("add_account_user trusted site admin"));
+    }
+    let preferred = crate::routes::users::profile_api_user_list_preferred(&call, root_id, me).await?;
+    let list = crate::routes::users::user_list_v1::resolve(pool, root_id, preferred, call.params.value("user_list")).await?;
+    let [target] = list.addresses.as_slice() else {
+        if list.addresses.is_empty() {
+            return Ok(call.json(json!([])));
+        }
+        return Err(Fallback("add_account_user several users"));
+    };
+
+    // every fallback runs before `UserList#users` saves a new user
+    canvas_policy::load::load_roles(pool, &mut perm.facts, &[RoleId(role.id)]).await?;
+    if !perm.facts.roles.contains_key(&RoleId(role.id)) {
+        return Err(Fallback("add_account_user role not in policy facts"));
+    }
+    let chain_ids: Vec<i64> = adb::account_chain(pool, account.id).await?.into_iter().map(|a| a.id).collect();
+    if !role.is_built_in()
+        && (!role.is_account_role() || !role.account_id.is_some_and(|aid| chain_ids.contains(&aid)))
+    {
+        return Err(Fallback("add_account_user invalid role"));
+    }
+    if rdb::any_admin_notifications_configured(pool).await? {
+        return Err(Fallback("add_account_user broadcast notification"));
+    }
+    let new_name = match target.user_id {
+        Some(_) => None,
+        None => Some(user_list_user_names(target)?),
+    };
+    // `UserList#users` saves the new user before `authorized_action`
+    let target_uid = match (target.user_id, new_name) {
+        (Some(uid), _) => uid,
+        (None, Some((name, sortable))) => {
+            canvas_db::users_rows::create_user_list_user(
+                pool,
+                root_id,
+                &name,
+                &sortable,
+                &generate_uuid(),
+                &canvas_db::submissions_grading::generate_uuid_v4(),
+                &target.address,
+                &crate::routes::auth::crypto::canvas_slug(None, 25),
+                call.ctx.clock.now_naive(),
+            )
+            .await?
+        }
+        (None, None) => unreachable!(),
+    };
+    let plugins = rdb::enabled_plugins(pool).await?;
+    let allowed = perm
+        .ask(|p| {
+            p.grants(p.account(AccountId(account.id)), Some(UserId(me)), "manage_account_memberships")
+                && account_user_is_subset_of(p, UserId(me), AccountId(account.id), RoleId(role.id), &plugins)
+        })
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+    let user = canvas_db::users_rows::find_user(pool, target_uid)
+        .await?
+        .ok_or(Fallback("add_account_user missing user"))?;
+    let now = call.ctx.clock.now_naive();
+    let au_id = rdb::create_or_reactivate_account_user(
+        pool,
+        account.id,
+        target_uid,
+        role.id,
+        root_id,
+        &chain_ids,
+        &user.workflow_state,
+        now,
+    )
+    .await?;
+    let membership_type = if role.name == "AccountAdmin" || role.name.is_empty() { "Account Admin".to_string() } else { role.name.clone() };
+    let email = canvas_db::users::email(pool, target_uid).await?;
+    Ok(call.json(json!([{ "enrollment": {
+        "id": au_id,
+        "name": user.name,
+        "role_id": role.id,
+        "membership_type": membership_type,
+        "workflow_state": "active",
+        "user_id": target_uid,
+        "type": "admin",
+        "email": email,
+    } }])))
+}
+
+/// `User.new(name: a[:name] || a[:address])`'s name and sortable name, for
+/// names whose sortable form needs no suffix or prefix rules.
+fn user_list_user_names(a: &crate::routes::users::user_list_v1::Resolved) -> Result<(String, String), Fallback> {
+    let name = a.name.clone().unwrap_or_else(|| a.address.clone());
+    let words: Vec<&str> = name.split(' ').collect();
+    if words.len() > 2
+        || words.iter().any(|w| w.is_empty() || !w.chars().all(|c| c.is_ascii_alphanumeric() || "@._-+".contains(c)))
+    {
+        return Err(Fallback("add_account_user new user name parts"));
+    }
+    let sortable = match words.as_slice() {
+        [first, last] => format!("{last}, {first}"),
+        _ => name.clone(),
+    };
+    Ok((name, sortable))
+}

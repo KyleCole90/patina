@@ -3563,3 +3563,112 @@ pub async fn has_active_sis_login_in(pool: &PgPool, user_id: i64, account_id: i6
     .fetch_one(pool)
     .await
 }
+
+// ============================================================================
+// UserList v1 (`lib/user_list.rb` `resolve`)
+// ============================================================================
+
+#[derive(Clone, Debug, FromRow)]
+pub struct UserListV1Row {
+    pub address: String,
+    pub name: Option<String>,
+    pub user_id: i64,
+    pub sis_user_id: Option<String>,
+}
+
+/// Active logins in the root account whose `unique_id` (case-insensitive)
+/// or SIS id is one of the addresses.
+pub async fn user_list_v1_logins(
+    pool: &PgPool,
+    root_id: i64,
+    lower: &[String],
+    raw: &[String],
+) -> Result<Vec<UserListV1Row>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT p.unique_id AS address, u.name, p.user_id, p.sis_user_id
+         FROM public.pseudonyms p JOIN public.users u ON u.id = p.user_id
+         WHERE p.workflow_state = 'active' AND p.account_id = $1
+           AND (LOWER(p.unique_id) = ANY($2) OR p.sis_user_id = ANY($3))
+         ORDER BY p.id",
+    )
+    .bind(root_id)
+    .bind(lower)
+    .bind(raw)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct UserListV1EmailRow {
+    pub address: String,
+    pub name: Option<String>,
+    pub user_id: i64,
+}
+
+/// Active channels, of users with an active login in the root account, whose
+/// path (case-insensitive) is one of the emails.
+pub async fn user_list_v1_emails(pool: &PgPool, root_id: i64, lower: &[String]) -> Result<Vec<UserListV1EmailRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT cc.path AS address, u.name, cc.user_id
+         FROM public.pseudonyms p
+         JOIN public.users u ON u.id = p.user_id
+         JOIN public.communication_channels cc ON cc.user_id = u.id
+         WHERE p.workflow_state = 'active' AND p.account_id = $1
+           AND cc.workflow_state = 'active' AND LOWER(cc.path) = ANY($2)
+         ORDER BY p.id, cc.id",
+    )
+    .bind(root_id)
+    .bind(lower)
+    .fetch_all(pool)
+    .await
+}
+
+/// Whether `switchman_shards` has any row (else Rails runs on the default shard).
+pub async fn any_switchman_shard(pool: &PgPool) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM public.switchman_shards)").fetch_one(pool).await
+}
+
+/// `UserList#users` for an address with no user: a `creation_pending` user
+/// named after the address with an unconfirmed email channel.
+#[allow(clippy::too_many_arguments)]
+pub async fn create_user_list_user(
+    pool: &PgPool,
+    root_id: i64,
+    name: &str,
+    sortable_name: &str,
+    uuid: &str,
+    lti_id: &str,
+    path: &str,
+    confirmation_code: &str,
+    now: NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let user_id: i64 = sqlx::query_scalar(
+        "INSERT INTO public.users (name, sortable_name, workflow_state, uuid, lti_id, stuck_sis_fields,
+                                   root_account_ids, created_at, updated_at)
+         VALUES ($1, $2, 'creation_pending', $3, $4, 'name,sortable_name', ARRAY[$5::bigint], $6, $6)
+         RETURNING id",
+    )
+    .bind(name)
+    .bind(sortable_name)
+    .bind(uuid)
+    .bind(lti_id)
+    .bind(root_id)
+    .bind(now)
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO public.communication_channels (path, path_type, position, user_id, workflow_state,
+                                                    confirmation_code, root_account_ids, created_at, updated_at)
+         VALUES ($1, 'email', 1, $2, 'unconfirmed', $3, ARRAY[$4::bigint], $5, $5)",
+    )
+    .bind(path)
+    .bind(user_id)
+    .bind(confirmation_code)
+    .bind(root_id)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(user_id)
+}

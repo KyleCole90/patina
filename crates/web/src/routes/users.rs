@@ -18,6 +18,8 @@ mod prefs;
 mod profile_api;
 mod profile_settings;
 mod show_page;
+pub(crate) mod user_list_v1;
+pub(crate) use profile_api::user_list_v1_preferred as profile_api_user_list_preferred;
 
 use axum::Router;
 use axum::response::Response;
