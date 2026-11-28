@@ -5082,3 +5082,20 @@ pub async fn course_has_appointment_participants(pool: &PgPool, course_id: i64) 
     .fetch_one(pool)
     .await
 }
+
+pub async fn update_course_syllabus_and_settings(
+    conn: &mut PgConnection,
+    course_id: i64,
+    syllabus_body: Option<&str>,
+    settings: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.courses SET syllabus_body = $2, settings = $3, updated_at = $4 WHERE id = $1")
+        .bind(course_id)
+        .bind(syllabus_body)
+        .bind(settings)
+        .bind(now)
+        .execute(conn)
+        .await
+        .map(drop)
+}

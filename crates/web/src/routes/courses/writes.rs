@@ -1341,7 +1341,7 @@ async fn run_course_update(
         .await
         .map_err(|_| Fallback("update_course_full"))?;
     if syllabus_changed && syllabus_versioning {
-        save_syllabus_versions(&mut tx, course.id, course.syllabus_body.as_deref(), me, now).await?;
+        save_syllabus_versions(&mut tx, course.id, course.syllabus_body.as_deref(), me, UPDATE_VERSION_LEADING, now).await?;
     }
     if public_visibility_changed {
         cdb::touch_course_public_content(&mut tx, course.id, course.wiki_id, now)
@@ -1405,11 +1405,12 @@ async fn run_course_update(
 
 /// simply_versioned on a syllabus change: the original (old body) version
 /// when the course has none yet, then the new one; `keep: 5`.
-async fn save_syllabus_versions(
+pub(super) async fn save_syllabus_versions(
     conn: &mut canvas_db::PgConnection,
     course_id: i64,
     old_body: Option<&str>,
     user_id: i64,
+    leading: &[&str],
     now: NaiveDateTime,
 ) -> Result<(), Fallback> {
     let row = cdb::course_version_row(conn, course_id).await?;
@@ -1418,17 +1419,22 @@ async fn save_syllabus_versions(
     }
     if !row.has_versions && old_body.is_some_and(|b| !b.is_empty()) {
         // `versions.create` directly: no `on_create` user_id, no versioned associations
-        let original = course_version_yaml(&row, old_body, None)?;
+        let original = course_version_yaml(&row, old_body, None, leading)?;
         cdb::insert_course_version(conn, course_id, &original, 5, now).await?;
     }
-    let current = course_version_yaml(&row, row.syllabus_body.as_deref(), Some(user_id))?;
+    let current = course_version_yaml(&row, row.syllabus_body.as_deref(), Some(user_id), leading)?;
     cdb::insert_course_version(conn, course_id, &current, 5, now).await?;
     Ok(())
 }
 
-/// `attributes.except(...)` after courses#update assigned its fields (those
-/// lead, in assignment order), plus `user_id` from the `on_create` hook.
-fn course_version_yaml(r: &cdb::CourseVersionRow, body: Option<&str>, user_id: Option<i64>) -> Result<String, Fallback> {
+/// `attributes.except(...)` (ActiveRecord lists the attributes an action read
+/// or wrote first), plus `user_id` from the `on_create` hook.
+fn course_version_yaml(
+    r: &cdb::CourseVersionRow,
+    body: Option<&str>,
+    user_id: Option<i64>,
+    leading: &[&str],
+) -> Result<String, Fallback> {
     let s = |v: &Option<String>| v.clone().map_or(YamlVal::Nil, YamlVal::Str);
     let b = |v: Option<bool>| v.map_or(YamlVal::Nil, YamlVal::Bool);
     let i = |v: Option<i32>| v.map_or(YamlVal::Nil, |n| YamlVal::Int(n as i64));
@@ -1436,15 +1442,16 @@ fn course_version_yaml(r: &cdb::CourseVersionRow, body: Option<&str>, user_id: O
         None => YamlVal::Nil,
         Some(raw) => yaml::decode(raw).map_err(|_| Fallback("course version settings yaml"))?,
     };
+    // column order; `leading` names the attributes the action touched first
     let mut pairs: Vec<(&str, YamlVal)> = vec![
-        ("group_weighting_scheme", s(&r.group_weighting_scheme)),
-        ("syllabus_body", body.map_or(YamlVal::Nil, |x| YamlVal::Str(x.to_string()))),
-        ("conclude_at", YamlVal::Nil),
         ("name", s(&r.name)),
+        ("group_weighting_scheme", s(&r.group_weighting_scheme)),
         ("start_at", YamlVal::Nil),
+        ("conclude_at", YamlVal::Nil),
         ("is_public", b(r.is_public)),
         ("allow_student_wiki_edits", b(r.allow_student_wiki_edits)),
         ("show_public_context_messages", b(r.show_public_context_messages)),
+        ("syllabus_body", body.map_or(YamlVal::Nil, |x| YamlVal::Str(x.to_string()))),
         ("allow_student_forum_attachments", b(r.allow_student_forum_attachments)),
         ("default_wiki_editing_roles", s(&r.default_wiki_editing_roles)),
         ("allow_student_organized_groups", b(r.allow_student_organized_groups)),
@@ -1472,12 +1479,24 @@ fn course_version_yaml(r: &cdb::CourseVersionRow, body: Option<&str>, user_id: O
         ("horizon_course", b(r.horizon_course)),
         ("content_library", b(r.content_library)),
     ];
+    for (n, key) in leading.iter().enumerate() {
+        if let Some(pos) = pairs.iter().position(|(k, _)| k == key) {
+            let item = pairs.remove(pos);
+            pairs.insert(n, item);
+        }
+    }
     if let Some(u) = user_id {
         pairs.push(("attachment_associations", YamlVal::Array(vec![])));
         pairs.push(("user_id", YamlVal::Int(u)));
     }
     Ok(yaml::encode(&YamlVal::Hash(pairs.into_iter().map(|(k, v)| (YamlVal::Str(k.into()), v)).collect())))
 }
+
+/// Attributes courses#update touches before a syllabus version is written.
+const UPDATE_VERSION_LEADING: &[&str] = &["group_weighting_scheme", "syllabus_body", "conclude_at", "name", "start_at"];
+/// Attributes `restore_version` touches first.
+pub(super) const RESTORE_VERSION_LEADING: &[&str] =
+    &["syllabus_body", "group_weighting_scheme", "allow_student_wiki_edits", "default_view", "template", "locale"];
 
 /// `MasterCourses::LOCK_TYPES`
 const BLUEPRINT_LOCK_TYPES: &[&str] = &["content", "settings", "points", "due_dates", "availability_dates", "state"];
@@ -1975,8 +1994,12 @@ fn render_web_update_redirect(
 }
 
 async fn render_updated_course_json(call: &Call, course_id: i64, me: i64) -> Outcome {
+    render_course_json(call, course_id, me, &["hide_final_grades".to_string()]).await
+}
+
+/// `course_json(@course, @current_user, session, includes, nil)`.
+pub(super) async fn render_course_json(call: &Call, course_id: i64, me: i64, includes: &[String]) -> Outcome {
     let pool = call.ctx.app.db.default_pool();
-    let includes = vec!["hide_final_grades".to_string()];
     let need = Need {
         course: Some(course_id),
         course_json: vec![course_id],
@@ -1995,7 +2018,7 @@ async fn render_updated_course_json(call: &Call, course_id: i64, me: i64) -> Out
             let v = view(call, p, &rows);
             v.course_json(&CourseArgs {
                 course: course_id,
-                includes: &includes,
+                includes,
                 enrollments: None,
                 prefer_friendly_name: true,
             })

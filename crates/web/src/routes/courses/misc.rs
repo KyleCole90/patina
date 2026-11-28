@@ -1211,6 +1211,57 @@ async fn user_progress_action(
     Ok(call.json(prog_json))
 }
 
+/// `@context.save` after `restore_version` set `syllabus_body`: the
+/// `syllabus_updated_at` stamp, a new simply_versioned version, and the
+/// syllabus attachment associations.
+async fn save_restored_syllabus(call: &Call, course: &cdb::CourseFull, body: Option<&str>, me: i64) -> Result<(), Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let mut conn = pool.acquire().await.map_err(|_| Fallback("db acquire"))?;
+    let row = cdb::course_version_row(&mut conn, course.id).await?;
+    drop(conn);
+    if row.has_attachment_associations || row.tab_configuration.is_some() || row.start_at.is_some() || row.conclude_at.is_some() {
+        return Err(Fallback("restore_version version yaml"));
+    }
+    let owner = crate::user_content::Owner {
+        class: "Course",
+        id: Some(course.id),
+        context: Some(("Course", course.id)),
+        root_account_id: Some(course.root_account_id),
+        concern: Some("syllabus_body"),
+    };
+    let assoc = crate::user_content::plan_associations(&crate::user_content::Req::from(call), body, &owner, Some(me)).await?;
+    let now = call.ctx.clock.now_naive();
+    // `update_syllabus_timestamp`: a `Time#to_s` string setting
+    let mut entries = match course.settings.as_deref().filter(|s| !s.trim().is_empty()) {
+        None => vec![],
+        Some(raw) => match yaml::decode(raw) {
+            Ok(YamlVal::Hash(e)) => e,
+            Ok(YamlVal::Nil) => vec![],
+            _ => return Err(Fallback("restore_version settings yaml")),
+        },
+    };
+    let stamp = YamlVal::Str(now.format("%Y-%m-%d %H:%M:%S UTC").to_string());
+    match entries.iter_mut().find(|(k, _)| matches!(k, YamlVal::Symbol(s) | YamlVal::Str(s) if s == "syllabus_updated_at")) {
+        Some(e) => e.1 = stamp,
+        None => entries.push((YamlVal::Symbol("syllabus_updated_at".into()), stamp)),
+    }
+    let settings = yaml::encode(&YamlVal::Hash(entries));
+    let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+    cdb::update_course_syllabus_and_settings(&mut tx, course.id, body, &settings, now).await?;
+    super::writes::save_syllabus_versions(
+        &mut tx,
+        course.id,
+        course.syllabus_body.as_deref(),
+        me,
+        super::writes::RESTORE_VERSION_LEADING,
+        now,
+    )
+    .await?;
+    tx.commit().await.map_err(|_| Fallback("db commit"))?;
+    assoc.apply(&crate::user_content::Req::from(call), course.id).await?;
+    Ok(())
+}
+
 async fn bulk_user_progress_action(
     call: Call,
     raw_course: String,
@@ -1597,11 +1648,29 @@ async fn restore_version_action(
 
     let ver_num: i32 = strip_json(&raw_version).parse().unwrap_or(0);
     let pool = call.ctx.app.db.default_pool();
-    let Some(_ver) = cdb::course_version_by_number(pool, course.id, ver_num).await? else {
+    let Some(ver) = cdb::course_version_by_number(pool, course.id, ver_num).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
-    // Restoring a version creates a new `versions` row via `has_versioned_field` callback
-    Err(Fallback("restore_version creates new version row"))
+    // `@version.model.syllabus_body`, then `sanitize_field` on save
+    let body = match yaml::decode(ver.yaml.as_deref().unwrap_or("")) {
+        Ok(YamlVal::Hash(entries)) => entries.into_iter().find_map(|(k, v)| match (k, v) {
+            (YamlVal::Str(k), YamlVal::Str(b)) if k == "syllabus_body" => Some(Some(b)),
+            (YamlVal::Str(k), YamlVal::Nil) if k == "syllabus_body" => Some(None),
+            _ => None,
+        }),
+        _ => None,
+    }
+    .ok_or(Fallback("restore_version version yaml"))?;
+    let body = match body {
+        Some(b) if b.contains(['<', '>', '&']) => {
+            Some(canvas_a11y::sanitize::clean_canvas(&b).map_err(|_| Fallback("CanvasSanitize html sanitization"))?)
+        }
+        other => other,
+    };
+    if body != course.syllabus_body {
+        save_restored_syllabus(&call, &course, body.as_deref(), me).await?;
+    }
+    super::writes::render_course_json(&call, course.id, me, &[]).await
 }
 
 async fn conversion_job_status_action(
