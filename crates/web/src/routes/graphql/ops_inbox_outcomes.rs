@@ -2462,7 +2462,7 @@ fn user_avatar_url_no_fallback(
     }
 }
 
-fn inbox_user_json(
+pub(super) fn inbox_user_json(
     u: &UserBrief,
     origin: &str,
     root: &AccountBrief,
