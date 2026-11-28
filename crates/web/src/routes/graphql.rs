@@ -145,6 +145,7 @@ async fn execute_action(call: Call, accept_json: bool) -> Outcome {
     // 3. Per-operation dispatch (checks BOTH operationName and normalized document hash).
     if let Some(res) = ops_w12_outcomes::dispatch(&gql).await { return res; }
     if let Some(res) = ops_w12_writes::dispatch(&gql).await { return res; }
+    if let Some(res) = ops_w12_inbox::dispatch(&gql).await { return res; }
     if let Some(res) = ops_reads::dispatch(&gql).await { return res; }
     if let Some(res) = ops_modules::dispatch(&gql).await {
         return res;
