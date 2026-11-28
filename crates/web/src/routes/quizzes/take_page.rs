@@ -101,6 +101,7 @@ pub async fn quizzes_take_post(
 ) -> Response {
     let lang = accept_language(&req);
     let headers = req.headers().clone();
+    let uri = req.uri().clone();
     let app2 = app.clone();
     api::serve_json(app, req, move |call| async move {
         let given = call.params.get("access_code").map(str::to_string);
@@ -114,6 +115,7 @@ pub async fn quizzes_take_post(
             quizzes_take_post_action(
                 call,
                 headers.clone(),
+                uri,
                 course,
                 id.clone(),
                 lang,
@@ -488,6 +490,7 @@ pub fn compute_submission_end_at(
 async fn quizzes_take_post_action(
     call: Call,
     headers: axum::http::HeaderMap,
+    uri: axum::http::Uri,
     raw_course_id: String,
     raw_quiz_id: String,
     lang: Option<String>,
@@ -526,7 +529,23 @@ async fn quizzes_take_post_action(
     }
     if let Some(code) = quiz.access_code.as_deref().filter(|s| !s.is_empty()) {
         if preview_param.is_none() && access_code.as_deref() != Some(code) {
-            return Err(Fallback("quizzes#take POST access code form"));
+            // `render @quiz_eligibility.declined_reason_renders`: the show
+            // action's page with `access_code.html.erb`, as a page request
+            if call.ctx.session.as_ref().is_some_and(|s| s.flash.is_some() || s.require_terms) {
+                return Err(Fallback("quizzes#take POST access code form with session state"));
+            }
+            let (mut parts, ()) = axum::http::Request::post(uri)
+                .body(())
+                .map_err(|_| Fallback("quizzes#take POST request parts"))?
+                .into_parts();
+            parts.headers = headers.clone();
+            let params = call.params;
+            let mut req = Req::from_parts(call.ctx, &parts);
+            req.params = params;
+            return super::show_page::quizzes_show_inner(
+                req, headers, raw_course_id, raw_quiz_id, super::show_page::ShowMode::AccessCode,
+            )
+            .await;
         }
     }
 
@@ -745,7 +764,10 @@ async fn quizzes_take_get_inner(
         if !preview_param
             && sess.as_ref().and_then(|s| session_access_code(s, quiz.id)).as_deref() != Some(code)
         {
-            return Err(Fallback("quizzes#take access code form"));
+            return super::show_page::quizzes_show_inner(
+                req, headers, raw_course, raw_quiz, super::show_page::ShowMode::AccessCode,
+            )
+            .await;
         }
     }
     if qdb::course_has_master_course(pool, course_id).await? {
@@ -809,7 +831,7 @@ async fn quizzes_take_get_inner(
     let sub = match found {
         Some(s) if s.is_untaken() || s.is_preview() => s,
         _ if req_question_id.is_none() => {
-            return super::show_page::quizzes_show_inner(req, headers, raw_course, raw_quiz).await;
+            return super::show_page::quizzes_show_inner(req, headers, raw_course, raw_quiz, super::show_page::ShowMode::Show).await;
         }
         None => return Err(Fallback("quizzes#take no submission")),
         Some(_) => return Err(Fallback("quizzes#take submission not untaken")),

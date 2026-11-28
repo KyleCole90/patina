@@ -457,7 +457,7 @@ pub async fn quizzes_show(
         if req.ctx.login.is_none() {
             return anon_quizzes_show(&req, cookie.as_deref(), &course, &id).await;
         }
-        quizzes_show_inner(req, headers, course, id).await
+        quizzes_show_inner(req, headers, course, id, ShowMode::Show).await
     })
     .await
 }
@@ -507,11 +507,20 @@ async fn anon_quizzes_show(req: &Req, cookie: Option<&str>, raw_course: &str, ra
     crate::routes::auth::login_redirect::anon_course_page(req, cookie, course_id).await
 }
 
+/// What `quizzes#show` renders: the quiz page, or (`take` with a missing or
+/// wrong access code) `access_code.html.erb` after the same controller work.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ShowMode {
+    Show,
+    AccessCode,
+}
+
 pub(super) async fn quizzes_show_inner(
     req: Req,
     headers: axum::http::HeaderMap,
     raw_course: String,
     raw_quiz: String,
+    mode: ShowMode,
 ) -> Result<Response, Fallback> {
     if raw_course.contains('.') || raw_quiz.contains('.') {
         return Err(Fallback("quizzes#show format suffix"));
@@ -1079,10 +1088,12 @@ pub(super) async fn quizzes_show_inner(
     }
 
     // `show.html.erb:19`
-    env.insert(
-        "context_rubric_associations_url".into(),
-        json!(format!("/courses/{course_id}/rubric_associations")),
-    );
+    if mode == ShowMode::Show {
+        env.insert(
+            "context_rubric_associations_url".into(),
+            json!(format!("/courses/{course_id}/rubric_associations")),
+        );
+    }
     if let Some(mc) = master_course_data {
         env.insert("MASTER_COURSE_DATA".into(), mc);
     }
@@ -1151,7 +1162,9 @@ pub(super) async fn quizzes_show_inner(
                 now,
             )?;
             if sub_is_posted || sub.was_preview.unwrap_or(false) {
-                env.insert("IS_SURVEY".into(), json!(quiz.is_survey()));
+                if mode == ShowMode::Show {
+                    env.insert("IS_SURVEY".into(), json!(quiz.is_survey()));
+                }
                 if results_visible {
                     js_bundles.push("quiz_submission");
                 }
@@ -1207,8 +1220,39 @@ pub(super) async fn quizzes_show_inner(
         .collect();
     let adhoc_counts = qdb::override_current_student_counts(pool, course_id, &adhoc_ids).await?;
 
+    let access_code_page = (mode == ShowMode::AccessCode).then(|| {
+        let preview = (req.params.get("preview").is_some() && rights.update)
+            .then_some("<input type=\"hidden\" name=\"preview\" value=\"1\"/>\n")
+            .unwrap_or("");
+        let kind = if quiz.is_survey() { "survey" } else { "quiz" };
+        // `form_tag` adds the token only while forgery protection is on
+        let token = if req.ctx.csrf.protect {
+            format!("<input type=\"hidden\" name=\"authenticity_token\" value=\"{}\" autocomplete=\"off\" />", html_escape(&csrf))
+        } else {
+            String::new()
+        };
+        format!(
+            "<div style=\"width: 600px; margin: 10px auto;\">\n\
+             <h2>{}</h2>\n\
+             <p>\nThis {kind} is restricted by an access code. You&#39;ll need to ask your teacher or proctor to type in or tell you the access code in order to take the {kind}.\n</p>\n\
+             <form class=\"access_code_form\" action=\"{}\" accept-charset=\"UTF-8\" method=\"post\"><input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" />{token}\n\
+             {preview}\
+             <label for=\"quiz_access_code\" style=\"font-size: 1.2em;\">Access Code:</label>\n\
+             <input type=\"password\" name=\"access_code\" style=\"font-size: 1.2em;margin-bottom:0px;\" title=\"Access Code:\" id=\"quiz_access_code\"/>\n\
+             <button class=\"btn\" type=\"submit\" class=\"btn btn-large\" disabled>Submit</button>\n\
+             </form></div>\n",
+            html_escape(&display_title),
+            html_escape(&format!("{}://{}{}", req.scheme, req.host, req.fullpath)),
+        )
+    });
+    if access_code_page.is_some() {
+        js_bundles = vec!["quiz_show", "quizzes_access_code"];
+    }
     // Main content HTML (`show.html.erb`)
-    let content = render_show_content(ShowContentArgs {
+    let content = if let Some(body) = access_code_page {
+        body
+    } else {
+        render_show_content(ShowContentArgs {
         base_url: &shell.base_url,
         course_id,
         quiz: &quiz,
@@ -1242,7 +1286,9 @@ pub(super) async fn quizzes_show_inner(
         me,
         now,
         csrf: &csrf,
-    });
+    })
+    };
+    let right_side = if mode == ShowMode::AccessCode { None } else { right_side };
 
     let course_name = course_env.name.as_deref().unwrap_or("");
     let title = if course_name.is_empty() {
@@ -1264,18 +1310,21 @@ pub(super) async fn quizzes_show_inner(
         }
     }
 
+    let quiz_url = format!("{}/courses/{course_id}/quizzes/{quiz_id}", shell.base_url);
+    let mut crumbs = vec![
+        Crumb::link("Quizzes", format!("{}/courses/{course_id}/quizzes", shell.base_url)),
+        Crumb::link(quiz.title.as_deref().unwrap_or(&display_title).to_string(), quiz_url.clone()),
+    ];
+    if mode == ShowMode::AccessCode {
+        // `access_code.html.erb` adds `add_crumb(@quiz.quiz_title, ...)` again
+        crumbs.push(Crumb::link(display_title.clone(), quiz_url));
+    }
     let page = ctx.page(Page {
         title: Some(title),
         js_bundles,
         css_bundles: vec!["quizzes", "learning_outcomes"],
         env,
-        crumbs: vec![
-            Crumb::link("Quizzes", format!("{}/courses/{course_id}/quizzes", shell.base_url)),
-            Crumb::link(
-                quiz.title.as_deref().unwrap_or(&display_title).to_string(),
-                format!("{}/courses/{course_id}/quizzes/{quiz_id}", shell.base_url),
-            ),
-        ],
+        crumbs,
         active_tab: Some("quizzes"),
         context_in_env: true,
         content,
