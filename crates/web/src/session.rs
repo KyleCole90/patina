@@ -43,6 +43,9 @@ pub struct Session {
     /// `used_remember_me_token`: `require_password_session` actions send
     /// the user to log in again.
     pub used_remember_me_token: bool,
+    /// `enrollment_uuid`: an invitation the session accepted the link to,
+    /// which the dashboard lists with the user's own.
+    pub enrollment_uuid: bool,
 }
 
 /// The `Set-Cookie` value for `raw_cookie`'s session without its `flash`
@@ -234,6 +237,7 @@ pub fn read_with_expiry(
         require_terms: get("require_terms").is_some_and(|v| !matches!(v, Value::Nil | Value::Bool(false))),
         has_oauth2: get("oauth2").is_some_and(|v| *v != Value::Nil),
         used_remember_me_token: get("used_remember_me_token").is_some_and(|v| !matches!(v, Value::Nil | Value::Bool(false))),
+        enrollment_uuid: get("enrollment_uuid").is_some_and(|v| *v != Value::Nil),
     })
 }
 
