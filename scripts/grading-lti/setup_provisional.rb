@@ -40,4 +40,18 @@ asg = course.assignments.create!(title: "PV Moderated", points_possible: 10, mod
                                  grader_count: 1, final_grader: final_grader, submission_types: "online_text_entry")
 pct = course.assignments.create!(title: "PV Percent", points_possible: 10, grading_type: "percent", moderated_grading: true,
                                  grader_count: 2, final_grader: final_grader, submission_types: "online_text_entry")
-puts({ root_id: root.id, course_id: course.id, grader_p:, final_p:, other_p:, student_p:, twins:, asg_id: asg.id, pct_id: pct.id }.to_json)
+adm, adm_p = mk.("PV Admin")
+root.account_users.create!(user: adm)
+g2, = mk.("PV Grader Two")
+course.enroll_teacher(g2, enrollment_state: "active")
+g3, = mk.("PV Grader Three")
+course.enroll_teacher(g3, enrollment_state: "active")
+full = course.assignments.create!(title: "PV Full", points_possible: 15, moderated_grading: true, anonymous_grading: true,
+                                  grader_count: 2, final_grader: final_grader, submission_types: "online_text_entry")
+twins.each_value do |sid|
+  st = User.find(sid)
+  full.grade_student(st, grade: "2", grader: g2, provisional: true)
+  full.grade_student(st, grade: "3", grader: g3, provisional: true)
+end
+anon = twins.transform_values { |sid| full.submission_for_student_id(sid).anonymous_id }
+puts({ full_id: full.id, anon:, admin_p: adm_p, root_id: root.id, course_id: course.id, grader_p:, final_p:, other_p:, student_p:, twins:, asg_id: asg.id, pct_id: pct.id }.to_json)

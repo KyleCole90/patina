@@ -321,6 +321,8 @@ async fn handle_update_submission(
         None
     };
 
+    // `permits_moderation?(grader)` per moderated assignment graded provisionally
+    let mut moderators: HashMap<i64, bool> = HashMap::new();
     // Pre-mutation fallback checks across ALL entries before writing anything!
     for e in &entries {
         let asg = &asg_map[&e.assignment_id];
@@ -352,18 +354,25 @@ async fn handle_update_submission(
             // `permits_moderation?(grader)` (the final grader, or an admin with
             // `select_final_grade`) also assigns `grader`/`excused` and stays in Rails
             let sga = &sga_map[&e.assignment_id];
-            let moderator = sga.final_grader_id == Some(viewer);
-            if is_account_admin || moderator {
-                return Err(Fallback("gradebooks#update_submission provisional moderator"));
-            }
+            let moderator = sgperm.ask(|p| sgc::permits_moderation(p, sga, viewer)).await?;
+            moderators.insert(e.assignment_id, moderator);
             // `ensure_grader_can_adjudicate`: a new grader needs a free slot
             let graders = sgdb::moderation_graders_for_assignment(pool, sga.id).await?;
             let is_grader = graders.iter().any(|g| g.user_id == viewer);
             if !is_grader
-                && !moderator
-                && graders.iter().filter(|g| g.slot_taken).count() as i32 >= sga.grader_count
+                && sga.final_grader_id != Some(viewer)
+                && graders
+                    .iter()
+                    .filter(|g| g.slot_taken && Some(g.user_id) != sga.final_grader_id)
+                    .count() as i32
+                    >= sga.grader_count
             {
                 return Err(Fallback("gradebooks#update_submission provisional grader limit"));
+            }
+            // a final mark: `ensure_grader_can_adjudicate` first adds the moderator
+            // as a grader, which `ensure_provisional_grade` skips for `final`
+            if moderator && param_bool(e.raw.get("final")) && !is_grader {
+                return Err(Fallback("gradebooks#update_submission provisional final new grader"));
             }
 
         }
@@ -580,7 +589,7 @@ async fn handle_update_submission(
                     )
                     .await?;
                     let sga = &sga_map[&e.assignment_id];
-                    let moderator = sga.final_grader_id == Some(viewer);
+                    let moderator = moderators.get(&e.assignment_id).copied().unwrap_or(false);
                     // `submission.delete(:final) if submission[:final] && !permits_moderation?`
                     let is_final = moderator && param_bool(e.raw.get("final"));
                     if let Err(err) = sg::save_provisional_grade_submission_as(

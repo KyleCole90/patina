@@ -52,10 +52,13 @@ def graders(aid):
 
 a, p = s["asg_id"], s["pct_id"]
 cases = [
+    ("admin_moderator_full", "admin", s["full_id"], [("submission[grade]", "11"), ("submission[provisional]", "true"), ("submission[graded_anonymously]", "true")]),
+    ("moderator_custom_full", "final", s["full_id"], [("submission[grade]", "12"), ("submission[provisional]", "true"), ("submission[graded_anonymously]", "true"), ("originator", "speed_grader")]),
     ("provisional_new", "grader", a, [("submission[grade]", "7"), ("submission[provisional]", "true")]),
     ("provisional_update", "grader", a, [("submission[grade]", "8"), ("submission[provisional]", "true")]),
     ("provisional_percent", "grader", p, [("submission[grade]", "55"), ("submission[provisional]", "true")]),
     ("provisional_anon_true", "grader", p, [("submission[grade]", "60"), ("submission[provisional]", "true"), ("submission[graded_anonymously]", "true"), ("originator", "speed_grader")]),
+    ("admin_moderator_percent", "admin", p, [("submission[grade]", "45"), ("submission[provisional]", "true")]),
     ("provisional_score_points", "grader", a, [("submission[score]", "6.5"), ("submission[provisional]", "true"), ("submission[graded_anonymously]", "false")]),
     ("provisional_score_percent", "grader", p, [("submission[score]", "4.25"), ("submission[provisional]", "true")]),
     ("provisional_anon_false", "grader", p, [("submission[grade]", "65"), ("submission[provisional]", "true"), ("submission[graded_anonymously]", "false")]),
@@ -73,7 +76,8 @@ for name, who, aid, extra in cases:
     res = {}
     for t, base in (("r", rails), ("u", rust)):
         uid = s["twins"][t]
-        st, b = post(base, who, [("submission[assignment_id]", aid), ("submission[user_id]", uid)] + extra)
+        ident = ("submission[anonymous_id]", s["anon"][t]) if aid == s["full_id"] else ("submission[user_id]", uid)
+        st, b = post(base, who, [("submission[assignment_id]", aid), ident] + extra)
         res[t] = ((st, norm(b)), state(uid, aid))
     g = graders(aid)
     total += 1
