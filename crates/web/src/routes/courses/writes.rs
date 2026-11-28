@@ -3410,8 +3410,18 @@ async fn api_destroy_action(call: Call, raw_id: String, lang: Option<String>) ->
     if !matches!(course.workflow_state.as_str(), "created" | "claimed" | "available") {
         return Err(Fallback("courses#destroy conclude from unexpected state"));
     }
-    if cdb::course_has_any_enrollments(pool, course.id).await? {
-        return Err(Fallback("courses#destroy conclude with enrollments"));
+    let has_enrollments = cdb::course_has_any_enrollments(pool, course.id).await?;
+    if has_enrollments {
+        // the `update_enrolled_users` / enrollment-state paths this port covers
+        if cdb::course_enrollment_state_precheck(pool, course.id).await?
+            || cdb::course_has_appointment_participants(pool, course.id).await?
+        {
+            return Err(Fallback("courses#destroy conclude with enrollments"));
+        }
+        let chain = cdb::account_chain(pool, course.account_id).await?;
+        if chain.iter().any(|a| a.settings.as_deref().is_some_and(|s| s.contains("restrict_student_"))) {
+            return Err(Fallback("courses#destroy conclude inherited view restriction"));
+        }
     }
     let chain = cdb::account_chain(pool, course.account_id).await?;
     let root_gs = chain.last().and_then(|a| a.grading_standard_id);
@@ -3434,6 +3444,7 @@ async fn api_destroy_action(call: Call, raw_id: String, lang: Option<String>) ->
     cdb::conclude_course_in_tx(&mut tx, course.id, set_gs, now)
         .await
         .map_err(|_| Fallback("conclude_course_in_tx"))?;
+
     let audit_uuid = random_uuid();
     let req_id = random_uuid();
     let inserted = cdb::insert_course_audit_record(
@@ -3460,6 +3471,16 @@ async fn api_destroy_action(call: Call, raw_id: String, lang: Option<String>) ->
         .await
         .map_err(|_| Fallback("touch user"))?;
     tx.commit().await.map_err(|_| Fallback("db commit"))?;
+    if has_enrollments {
+        // As Rails runs it: `update_enrollment_states_if_necessary` recalculates
+        // every state against the completed course first; `update_enrolled_users`
+        // then completes the active/invited enrollments, and its state update
+        // re-reads that scope after the flip and matches nothing. Then the
+        // after_commit enrollment and user touches.
+        recalculate_course_enrollment_states(pool, course.id, now).await?;
+        cdb::complete_course_enrollments(pool, course.id, now).await?;
+        cdb::touch_course_enrollments_and_users(pool, course.id, now).await?;
+    }
     Ok(call.json(json!({ "conclude": true })))
 }
 

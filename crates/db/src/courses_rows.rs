@@ -5049,3 +5049,29 @@ pub async fn course_as_json_row(pool: &PgPool, course_id: i64) -> Result<Option<
     .fetch_optional(pool)
     .await
 }
+
+/// `update_enrolled_users` on `complete`: active/invited enrollments become
+/// completed (the matching state update finds none after this, so none runs).
+pub async fn complete_course_enrollments(pool: &PgPool, course_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.enrollments SET workflow_state = 'completed', completed_at = $2
+         WHERE course_id = $1 AND workflow_state IN ('active', 'invited')",
+    )
+    .bind(course_id)
+    .bind(now)
+    .execute(pool)
+    .await
+    .map(drop)
+}
+
+/// `course.appointment_participants.active.current` exists (left to Rails).
+pub async fn course_has_appointment_participants(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.calendar_events
+                        WHERE effective_context_code = 'course_' || $1::text AND workflow_state = 'locked'
+                          AND parent_calendar_event_id IS NOT NULL)",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await
+}

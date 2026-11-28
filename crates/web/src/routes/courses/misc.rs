@@ -1195,14 +1195,9 @@ async fn user_progress_action(
         return Err(Fallback("CourseProgress with module overrides"));
     }
     let mod_ids: Vec<i64> = modules.iter().map(|m| m.id).collect();
+    // `CourseProgress.new(@context, target_user, read_only: true)`: a missing
+    // progression counts as incomplete and nothing is evaluated
     let progs = cdb::course_module_progressions_for_users(pool, &mod_ids, &[target_uid]).await?;
-    // `read_only: false`: Rails calls `m.evaluate_for(user)` which creates missing progression rows.
-    if mod_ids
-        .iter()
-        .any(|mid| !progs.iter().any(|p| p.context_module_id == *mid))
-    {
-        return Err(Fallback("CourseProgress missing progression evaluation"));
-    }
     let tags = cdb::course_active_module_tags_positions(pool, course.id, &mod_ids).await?;
     let req_counts = cdb::course_module_requirement_counts(pool, &mod_ids).await?;
     let prog_json = compute_course_progress_json(
