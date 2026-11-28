@@ -17,7 +17,6 @@ const UNPORTED_INCLUDES: &[(&str, &str)] = &[
     ("tabs", "course_json tabs"),
     ("post_manually", "course_json post_manually"),
     ("needs_grading_count", "course_json needs_grading_count"),
-    ("html_url", "course_json html_url"),
 ];
 
 /// `BASE_ATTRIBUTES`, the `only:` list before the includes.
@@ -409,6 +408,11 @@ impl View<'_> {
                 )?,
             };
             json.insert("syllabus_body".into(), opt(body));
+        }
+        // `course_url(course, host: HostUrl.context_host(course, request.host_with_port))`
+        if has_i("html_url") {
+            let origin = self.rows.context_origin.as_deref().ok_or(Unported("course_json html_url"))?;
+            json.insert("html_url".into(), format!("{origin}/courses/{}", c.id).into());
         }
         let zone = match &c.time_zone {
             Some(z) => z.clone(),

@@ -133,6 +133,9 @@ pub struct Rows {
     pub final_grades_override: HashMap<i64, bool>,
     /// True when any `brand_configs` row has mobile CSS/JS overrides (for `api_user_content`).
     pub has_brand_overrides: bool,
+    /// `request.protocol` + `HostUrl.context_host`, for `course_json`'s
+    /// `html_url`; `None` leaves that include unported.
+    pub context_origin: Option<String>,
     /// `api_user_content` output the web layer rendered before serializing.
     pub user_content: PreRendered,
     /// Course -> its `accessibility_course_statistics` row.

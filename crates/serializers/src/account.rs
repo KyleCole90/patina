@@ -7,6 +7,16 @@ use serde_json::{Map, Value};
 use crate::course::tz_name;
 use crate::{Json, Unported, View, opt};
 
+/// `Account.time_zone_attribute_defaults[:default_time_zone]`: "America/Denver",
+/// or "UTC" under the Rails test harness (`rails_test_mode.rb`).
+static UTC_DEFAULT_TIME_ZONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Test mode: a root account without a time zone defaults to UTC, as the
+/// Rails test harness sets it. Call once at startup.
+pub fn use_utc_default_time_zone() {
+    UTC_DEFAULT_TIME_ZONE.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// The includes `account_json` reads that the port doesn't build.
 const UNPORTED_INCLUDES: &[(&str, &str)] = &[
     ("registration_settings", "account_json registration_settings"),
@@ -33,6 +43,7 @@ impl View<'_> {
         let a = self.account_row(id);
         match (&a.default_time_zone, a.root_account_id) {
             (Some(z), _) => Ok(z.clone()),
+            (None, 0) if UTC_DEFAULT_TIME_ZONE.load(std::sync::atomic::Ordering::Relaxed) => Ok("UTC".into()),
             (None, 0) => Ok("America/Denver".into()),
             (None, root) => self.default_time_zone(root),
         }

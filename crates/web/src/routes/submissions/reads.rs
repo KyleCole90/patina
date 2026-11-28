@@ -2086,6 +2086,9 @@ pub(crate) async fn render_submissions_batch(
         super::checkpoints::finish(&mut rows, cp);
     }
 
+    // `course_json(..., ["html_url"])` names the course on `HostUrl.context_host`
+    let scheme = call.origin.split_once("://").map_or("http", |(s, _)| s);
+    rows.base.context_origin = crate::routes::modules::default_host(&call.ctx).map(|h| format!("{scheme}://{h}"));
     let (gscope, cw_scope) = rows.policy_scopes(viewer, domain_root);
     let fscope = extras.files_scope(viewer, domain_root);
     let mut perm = SubPerm::load(call, &gscope, &cw_scope, Some(&fscope)).await?;

@@ -41,6 +41,9 @@ pub struct App {
 pub type AppState = Arc<App>;
 
 pub fn app(state: AppState) -> Router {
+    if state.test_mode {
+        canvas_serializers::account::use_utc_default_time_zone();
+    }
     routes::table()
         .fallback(proxy::forward)
         .layer(axum::middleware::from_fn_with_state(state.clone(), activity::layer))
