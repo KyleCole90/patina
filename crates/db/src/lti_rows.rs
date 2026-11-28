@@ -2168,3 +2168,22 @@ pub async fn find_past_lti_user_id(
     .fetch_optional(pool)
     .await
 }
+
+/// Every tool (any workflow_state) in the given courses and accounts, for
+/// `Lti::ToolFinder#potential_matching_tools`, which keeps deleted tools.
+pub async fn tools_in_contexts_any_state(
+    pool: &PgPool,
+    course_ids: &[i64],
+    account_ids: &[i64],
+) -> Result<Vec<ExternalToolRow>, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "SELECT {TOOL_COLUMNS} FROM public.context_external_tools
+         WHERE (context_type = 'Course' AND context_id = ANY($1))
+            OR (context_type = 'Account' AND context_id = ANY($2))
+         ORDER BY id"
+    ))
+    .bind(course_ids)
+    .bind(account_ids)
+    .fetch_all(pool)
+    .await
+}

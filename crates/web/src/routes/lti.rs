@@ -18,6 +18,7 @@ mod lti_apps;
 pub(crate) use lti_apps::lti1_launch_definition;
 mod originality_reports;
 pub mod settings;
+pub(crate) mod tool_finder;
 mod tool_settings;
 
 use axum::Router;
