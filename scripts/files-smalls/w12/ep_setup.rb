@@ -16,6 +16,7 @@ course.enroll_student(other, enrollment_state: "active")
 fresh = owner.eportfolios.create!(name: "Fresh Portfolio")
 pub = owner.eportfolios.create!(name: "Public Portfolio", public: true)
 pub.ensure_defaults
+pub.eportfolio_entries.first.update!(content: [{ section_type: "rich_text", content: "<p>Hi <script>x()</script> \"q\" #{"#"}{x}</p>" }, { section_type: "html", content: "<b>bold</b>" }])
 priv = owner.eportfolios.create!(name: "Private One")
 priv.ensure_defaults
 cat = priv.eportfolio_categories.first
@@ -28,6 +29,7 @@ pages = [
   ["public other", "/eportfolios/#{pub.id}", "other", 200],
   ["public anon", "/eportfolios/#{pub.id}", nil, 200],
   ["private owner", "/eportfolios/#{priv.id}", "owner", 200],
+  ["private preview", "/eportfolios/#{priv.id}?view=preview", "owner", 200],
   ["private other refused", "/eportfolios/#{priv.id}", "other", 401],
   ["private anon refused", "/eportfolios/#{priv.id}", nil, 302],
 ]

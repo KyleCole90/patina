@@ -65,7 +65,7 @@ async fn load(call: &Call) -> Result<View, Fallback> {
 }
 
 /// `datetime_string(t)` in UTC: `Nov 28 at 7:37am`, the year when it isn't this one.
-fn datetime_string(t: NaiveDateTime, now: NaiveDateTime) -> String {
+pub(super) fn datetime_string(t: NaiveDateTime, now: NaiveDateTime) -> String {
     let date = if t.year() == now.year() { t.format("%b %-d").to_string() } else { t.format("%b %-d, %Y").to_string() };
     let time = if t.minute() == 0 { t.format("%-l%P").to_string() } else { t.format("%-l:%M%P").to_string() };
     format!("{date} at {}", time.trim())

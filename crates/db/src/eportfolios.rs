@@ -564,3 +564,50 @@ pub async fn entry_has_page_comments(pool: &PgPool, entry_id: i64) -> Result<boo
         .fetch_one(pool)
         .await
 }
+
+/// A user file for the eportfolio editing templates: `(id, uuid, file_state, display_name, content_type, folder_id)`.
+pub type OwnerFile = (i64, Option<String>, Option<String>, Option<String>, Option<String>, Option<i64>);
+
+/// `user.attachments` (every file state).
+pub async fn user_attachments(pool: &PgPool, user_id: i64) -> Result<Vec<OwnerFile>, Error> {
+    sqlx::query_as(
+        "SELECT id, uuid, file_state, display_name, content_type, folder_id FROM attachments \
+         WHERE context_type = 'User' AND context_id = $1",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `user.active_folders` (`workflow_state <> 'deleted'`, by name): `(id, name, parent_folder_id, locked, lock_at, unlock_at)`.
+pub async fn user_active_folders(
+    pool: &PgPool,
+    user_id: i64,
+) -> Result<Vec<(i64, Option<String>, Option<i64>, Option<bool>, Option<NaiveDateTime>, Option<NaiveDateTime>)>, Error> {
+    sqlx::query_as(
+        "SELECT id, name, parent_folder_id, locked, lock_at, unlock_at FROM folders \
+         WHERE context_type = 'User' AND context_id = $1 AND workflow_state <> 'deleted' ORDER BY name, id",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `eportfolio_page_attributes`' `@recent_submissions`: `(id, assignment title, course name,
+/// submitted_at, updated_at, attachment_ids, created_at)`, newest first.
+pub async fn user_recent_submissions(
+    pool: &PgPool,
+    user_id: i64,
+) -> Result<Vec<(i64, Option<String>, Option<String>, Option<NaiveDateTime>, NaiveDateTime, Option<String>, NaiveDateTime)>, Error> {
+    sqlx::query_as(
+        "SELECT s.id, a.title, c.name, s.submitted_at, s.updated_at, s.attachment_ids, s.created_at \
+         FROM submissions s JOIN courses c ON c.id = s.course_id JOIN assignments a ON a.id = s.assignment_id \
+         WHERE s.user_id = $1 AND s.workflow_state IN ('submitted', 'graded') \
+           AND c.workflow_state NOT IN ('created', 'claimed', 'deleted') \
+           AND a.workflow_state NOT IN ('unpublished', 'deleted') \
+         ORDER BY s.created_at DESC",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
