@@ -17,6 +17,7 @@ mod pages;
 mod prefs;
 mod profile_api;
 mod profile_settings;
+mod show_page;
 
 use axum::Router;
 use axum::response::Response;
@@ -251,7 +252,7 @@ pub fn routes() -> Router<AppState> {
             "/accounts/{account_id}/users",
             ported(post(extra_actions::web_account_users_create)),
         )
-        .route("/users/{id}", ported(axum::routing::patch(profile_api::api_update)))
+        .route("/users/{id}", ported(get(show_page::show).patch(profile_api::api_update)))
         .route(
             "/users/{user_id}/masquerade",
             ported(

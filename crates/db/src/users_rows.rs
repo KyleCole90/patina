@@ -3431,3 +3431,135 @@ pub async fn find_known_user_row(
     .fetch_one(pool)
     .await
 }
+
+// ============================================================================
+// users#show (`GET /users/:id`, `users/show.html.erb`)
+// ============================================================================
+
+#[derive(Clone, Debug, FromRow)]
+pub struct ShowUserRow {
+    pub id: i64,
+    pub name: Option<String>,
+    pub short_name: Option<String>,
+    pub sortable_name: Option<String>,
+    pub pronouns: Option<String>,
+    pub time_zone: Option<String>,
+    pub workflow_state: String,
+    pub has_otp: bool,
+    pub preferences: Option<String>,
+}
+
+pub async fn show_user(pool: &PgPool, id: i64) -> Result<Option<ShowUserRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, name, short_name, sortable_name, pronouns, time_zone, workflow_state,
+                otp_secret_key_enc IS NOT NULL AS has_otp, preferences
+         FROM public.users WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `@user.enrollments` joined to their course, term, section, role and
+/// cached `enrollment_states`, skipping deleted enrollments and courses.
+#[derive(Clone, Debug, FromRow)]
+pub struct ShowEnrollmentRow {
+    pub id: i64,
+    pub course_id: i64,
+    pub kind: String,
+    pub workflow_state: String,
+    pub role_name: String,
+    pub role_built_in: bool,
+    pub associated_user_id: Option<i64>,
+    pub temporary_source: Option<i64>,
+    pub course_name: Option<String>,
+    pub course_state: String,
+    pub term_name: Option<String>,
+    pub section_name: Option<String>,
+    pub date_state: Option<String>,
+    pub state_current: bool,
+    pub restricted_access: bool,
+}
+
+pub async fn show_enrollments(pool: &PgPool, user_id: i64) -> Result<Vec<ShowEnrollmentRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT e.id, e.course_id, e.type AS kind, e.workflow_state, r.name AS role_name,
+                r.workflow_state = 'built_in' AS role_built_in, e.associated_user_id,
+                e.temporary_enrollment_source_user_id AS temporary_source,
+                c.name AS course_name, c.workflow_state AS course_state, t.name AS term_name,
+                cs.name AS section_name, es.state AS date_state,
+                COALESCE(es.state_is_current AND es.access_is_current, false) AS state_current,
+                COALESCE(es.restricted_access, false) AS restricted_access
+         FROM public.enrollments e
+         JOIN public.courses c ON c.id = e.course_id
+         JOIN public.roles r ON r.id = e.role_id
+         LEFT JOIN public.enrollment_terms t ON t.id = c.enrollment_term_id
+         LEFT JOIN public.course_sections cs ON cs.id = e.course_section_id
+         LEFT JOIN public.enrollment_states es ON es.enrollment_id = e.id
+         WHERE e.user_id = $1 AND e.workflow_state <> 'deleted' AND c.workflow_state <> 'deleted'
+         ORDER BY e.id",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// What the page lists or checks that the Rust port leaves to Rails when
+/// present: admin accounts, group memberships, linked observers, splittable
+/// merges, account outcomes.
+#[derive(Clone, Debug, FromRow)]
+pub struct ShowExtras {
+    pub account_users: bool,
+    pub group_memberships: bool,
+    pub observers: bool,
+    pub splittable: bool,
+    pub root_outcomes: bool,
+}
+
+pub async fn show_extras(pool: &PgPool, user_id: i64, root_id: i64) -> Result<ShowExtras, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT
+           EXISTS (SELECT 1 FROM public.account_users WHERE user_id = $1 AND workflow_state <> 'deleted') AS account_users,
+           EXISTS (SELECT 1 FROM public.group_memberships WHERE user_id = $1 AND workflow_state <> 'deleted') AS group_memberships,
+           EXISTS (SELECT 1 FROM public.user_observers WHERE user_id = $1 AND workflow_state <> 'deleted') AS observers,
+           EXISTS (SELECT 1 FROM public.user_merge_data WHERE user_id = $1 AND workflow_state <> 'deleted') AS splittable,
+           EXISTS (SELECT 1 FROM public.content_tags WHERE context_type = 'Account' AND context_id = $2
+                   AND tag_type = 'learning_outcome_association' AND workflow_state <> 'deleted') AS root_outcomes",
+    )
+    .bind(user_id)
+    .bind(root_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// `Account#canvas_authentication?` inputs: whether the account has any
+/// active non-Canvas provider.
+pub async fn has_non_canvas_auth(pool: &PgPool, account_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.authentication_providers
+                        WHERE account_id = $1 AND workflow_state = 'active' AND auth_type <> 'canvas')",
+    )
+    .bind(account_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// `user.associated_accounts.exists?`
+pub async fn has_account_associations(pool: &PgPool, user_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM public.user_account_associations WHERE user_id = $1)")
+        .bind(user_id)
+        .fetch_one(pool)
+        .await
+}
+
+/// `account.pseudonyms.active.where(user_id:).sis.exists?`
+pub async fn has_active_sis_login_in(pool: &PgPool, user_id: i64, account_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.pseudonyms
+                        WHERE user_id = $1 AND account_id = $2 AND workflow_state = 'active' AND sis_user_id IS NOT NULL)",
+    )
+    .bind(user_id)
+    .bind(account_id)
+    .fetch_one(pool)
+    .await
+}

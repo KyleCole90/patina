@@ -15,7 +15,7 @@ mod courses_api;
 mod csp;
 mod notifications;
 pub(crate) use notifications::notifications_for_user_and_account;
-mod pages;
+pub(crate) mod pages;
 mod reports_misc;
 mod roles;
 pub(crate) mod settings_data;

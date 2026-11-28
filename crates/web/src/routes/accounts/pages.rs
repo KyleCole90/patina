@@ -503,77 +503,7 @@ async fn course_user_search_page(
             EvalError::Db(_) => Fallback("database error"),
         })?;
 
-    // Build `COURSE_ROLES` = `Role.course_role_data_for_account(@account, @current_user)`
-    let built_in = rdb::built_in_roles(pool, root_id).await?;
-    let chain = canvas_db::accounts_rows::account_chain(pool, account_id).await?;
-    let chain_ids: Vec<i64> = chain.iter().map(|a| a.id).collect();
-    let custom_roles = rdb::custom_roles_in_accounts(pool, &chain_ids, &["active"]).await?;
-
-    let role_defs: &[(&str, &str, &str, bool, bool)] = &[
-        (
-            "StudentEnrollment",
-            "Student",
-            "Students",
-            ctx.can("add_student_to_course"),
-            ctx.can("remove_student_from_course"),
-        ),
-        (
-            "TeacherEnrollment",
-            "Teacher",
-            "Teachers",
-            ctx.can("add_teacher_to_course"),
-            ctx.can("remove_teacher_from_course"),
-        ),
-        (
-            "TaEnrollment",
-            "TA",
-            "TAs",
-            ctx.can("add_ta_to_course"),
-            ctx.can("remove_ta_from_course"),
-        ),
-        (
-            "DesignerEnrollment",
-            "Designer",
-            "Designers",
-            ctx.can("add_designer_to_course"),
-            ctx.can("remove_designer_from_course"),
-        ),
-        (
-            "ObserverEnrollment",
-            "Observer",
-            "Observers",
-            ctx.can("add_observer_to_course"),
-            ctx.can("remove_observer_from_course"),
-        ),
-    ];
-
-    let mut course_roles = Vec::new();
-    for &(base_name, label, plural, addable, deleteable) in role_defs {
-        let Some(bi) = built_in.iter().find(|r| r.name == base_name) else {
-            return Err(Fallback("missing built-in course role"));
-        };
-        course_roles.push(json!({
-            "base_role_name": base_name,
-            "name": base_name,
-            "label": label,
-            "plural_label": plural,
-            "id": bi.id,
-            "addable_by_user": addable,
-            "deleteable_by_user": deleteable,
-        }));
-        for cr in custom_roles.iter().filter(|r| r.base_role_type == base_name) {
-            course_roles.push(json!({
-                "id": cr.id,
-                "base_role_name": cr.base_role_type,
-                "name": cr.name,
-                "label": cr.name,
-                "asset_string": format!("role_{}", cr.id),
-                "workflow_state": cr.workflow_state,
-                "addable_by_user": addable,
-                "deleteable_by_user": deleteable,
-            }));
-        }
-    }
+    let course_roles = course_roles_json(pool, root_id, account_id, &ctx).await?;
 
     let first_auth = canvas_db::accounts_ext_rows::first_active_auth_provider_type(pool, root_id)
         .await?;
@@ -1103,4 +1033,85 @@ async fn statistics_page(req: Req, account_raw: String) -> Result<Response, Fall
         ..Page::default()
     });
     page::render(&req, &shell, page).await
+}
+
+/// `Role.course_role_data_for_account(account, current_user)` for `COURSE_ROLES`;
+/// `ctx` must have the `add_*_to_course` and `remove_*_from_course` rights loaded.
+pub(crate) async fn course_roles_json(
+    pool: &canvas_db::PgPool,
+    root_id: i64,
+    account_id: i64,
+    ctx: &AccountShell,
+) -> Result<Vec<Value>, Fallback> {
+    let built_in = rdb::built_in_roles(pool, root_id).await?;
+    let chain = canvas_db::accounts_rows::account_chain(pool, account_id).await?;
+    let chain_ids: Vec<i64> = chain.iter().map(|a| a.id).collect();
+    let custom_roles = rdb::custom_roles_in_accounts(pool, &chain_ids, &["active"]).await?;
+
+    let role_defs: &[(&str, &str, &str, bool, bool)] = &[
+        (
+            "StudentEnrollment",
+            "Student",
+            "Students",
+            ctx.can("add_student_to_course"),
+            ctx.can("remove_student_from_course"),
+        ),
+        (
+            "TeacherEnrollment",
+            "Teacher",
+            "Teachers",
+            ctx.can("add_teacher_to_course"),
+            ctx.can("remove_teacher_from_course"),
+        ),
+        (
+            "TaEnrollment",
+            "TA",
+            "TAs",
+            ctx.can("add_ta_to_course"),
+            ctx.can("remove_ta_from_course"),
+        ),
+        (
+            "DesignerEnrollment",
+            "Designer",
+            "Designers",
+            ctx.can("add_designer_to_course"),
+            ctx.can("remove_designer_from_course"),
+        ),
+        (
+            "ObserverEnrollment",
+            "Observer",
+            "Observers",
+            ctx.can("add_observer_to_course"),
+            ctx.can("remove_observer_from_course"),
+        ),
+    ];
+
+    let mut course_roles = Vec::new();
+    for &(base_name, label, plural, addable, deleteable) in role_defs {
+        let Some(bi) = built_in.iter().find(|r| r.name == base_name) else {
+            return Err(Fallback("missing built-in course role"));
+        };
+        course_roles.push(json!({
+            "base_role_name": base_name,
+            "name": base_name,
+            "label": label,
+            "plural_label": plural,
+            "id": bi.id,
+            "addable_by_user": addable,
+            "deleteable_by_user": deleteable,
+        }));
+        for cr in custom_roles.iter().filter(|r| r.base_role_type == base_name) {
+            course_roles.push(json!({
+                "id": cr.id,
+                "base_role_name": cr.base_role_type,
+                "name": cr.name,
+                "label": cr.name,
+                "asset_string": format!("role_{}", cr.id),
+                "workflow_state": cr.workflow_state,
+                "addable_by_user": addable,
+                "deleteable_by_user": deleteable,
+            }));
+        }
+    }
+    Ok(course_roles)
 }
