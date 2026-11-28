@@ -1955,7 +1955,7 @@ async fn render_single_cp(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn normalize_recipients(
+pub(crate) async fn normalize_recipients(
     call: &Call,
     pool: &PgPool,
     ab: &mut AddressBook,

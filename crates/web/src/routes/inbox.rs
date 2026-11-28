@@ -3,7 +3,7 @@
 //! and `SearchController` (`recipients` and `all_courses`).
 
 pub(crate) mod address_book;
-mod conversations;
+pub(crate) mod conversations;
 mod page;
 mod serialize;
 
