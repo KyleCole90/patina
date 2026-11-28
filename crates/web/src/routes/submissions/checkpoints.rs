@@ -60,9 +60,13 @@ pub(crate) async fn preload(
             });
         }
 
-        // Group topics search child topics; leave those unported.
-        if let Some((tid, None, _)) = topic {
-            let eids = cdb::active_entry_ids_for_user(pool, tid, user_id).await?;
+        // Group topics search their child topics (one per group) for the user's entries.
+        if let Some((tid, group_category, _)) = topic {
+            let eids = if group_category.is_some() {
+                cdb::active_child_topic_entry_ids_for_user(pool, tid, user_id).await?
+            } else {
+                cdb::active_entry_ids_for_user(pool, tid, user_id).await?
+            };
             let json = serialize_entries(call, course_id, &eids).await?;
             // Sub-assignments reach the same topic through `parent_assignment`.
             for sub in &list {

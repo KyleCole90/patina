@@ -104,3 +104,22 @@ pub async fn active_entry_ids_for_user(
     .fetch_all(pool)
     .await
 }
+
+/// A group topic's entries for a user: `DiscussionEntry.active.where(discussion_topic_id:
+/// topic.child_topics.select(:id)).for_user(user_id).sort_by(&:created_at)`.
+pub async fn active_child_topic_entry_ids_for_user(
+    pool: &PgPool,
+    root_topic_id: i64,
+    user_id: i64,
+) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT e.id FROM public.discussion_entries e
+         WHERE e.discussion_topic_id IN (SELECT t.id FROM public.discussion_topics t WHERE t.root_topic_id = $1)
+           AND e.user_id = $2 AND e.workflow_state <> 'deleted'
+         ORDER BY e.created_at, e.id",
+    )
+    .bind(root_topic_id)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
