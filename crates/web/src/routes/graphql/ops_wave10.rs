@@ -1348,10 +1348,15 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
         final_locked = true;
     }
 
-    // If non-admin creates a delayed/locked topic, message field may render lock_explanation -> fallback.
-    if !can_read_as_admin && (should_not_post_yet || should_lock_yet) {
-        return Err(Fallback("graphql: CreateDiscussionTopic non-admin locked msg"));
-    }
+    // `DiscussionType#message` for a non-admin: a topic posting later is locked
+    // until then (`lock_explanation`); a past lock date still lets them view it.
+    let lock_message = match delayed_post_at {
+        Some(d) if !can_read_as_admin && should_not_post_yet => Some(format!(
+            "This topic is locked until {}.",
+            canvas_serializers::locked_for::datetime_string_event(d, now)
+        )),
+        _ => None,
+    };
 
     // 8. Broadcast & observer-alert side-effect guards BEFORE writing.
     if gw7::has_any_notification(
@@ -1583,7 +1588,10 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
         dt_obj.insert("title".into(), Value::String(stored_title.to_string()));
         dt_obj.insert(
             "message".into(),
-            stored_message.map_or(Value::Null, |m| Value::String(m.to_string())),
+            match &lock_message {
+                Some(m) => Value::String(m.clone()),
+                None => stored_message.map_or(Value::Null, |m| Value::String(m.to_string())),
+            },
         );
         dt_obj.insert("published".into(), Value::Bool(effective_published));
         dt_obj.insert("requireInitialPost".into(), Value::Bool(require_initial_post));
