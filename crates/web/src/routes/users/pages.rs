@@ -659,6 +659,25 @@ async fn register_from_website_page(req: Req) -> Result<Response, Fallback> {
         );
         return Ok(resp);
     }
+    // `require_self_registration`: refused ones get a flash and a redirect
+    let pool = req.ctx.app.db.default_pool();
+    let root_id = req.ctx.domain_root_account.id;
+    match db::canvas_auth_provider_self_registration(pool, root_id).await? {
+        Some((true, Some(t))) if t == "all" => {}
+        _ => return Err(Fallback("users#new self registration not allowed")),
+    }
+    let site_admin_id = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
+    let fenv = canvas_flags::Env {
+        pool,
+        registry: &req.ctx.app.flags,
+        site_admin_id,
+        domain_root_account_id: Some(root_id),
+        local: req.ctx.app.test_mode,
+    };
+    let root = canvas_flags::Target::account(&fenv, root_id).await?;
+    if fenv.feature_enabled(&root, "login_registration_ui_identity").await? {
+        return Ok(crate::redirect::found(&format!("{}/login/canvas/register", req.base_url())));
+    }
     Err(Fallback("users#new anonymous registration form"))
 }
 
