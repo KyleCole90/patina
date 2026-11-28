@@ -348,6 +348,27 @@ pub async fn confirmation_redirect_after_login(
 // GET /login/oauth2/auth
 // ============================================================================
 
+/// `oauth2_provider#auth` with `code` or `error`: the out-of-band failsafe
+/// page (`auth.html.erb`) in the application layout.
+async fn oob_page(ctx: Ctx, parts: &axum::http::request::Parts) -> Outcome {
+    if ctx.login.is_none() {
+        return Err(Fallback("oauth2 oob page without a login"));
+    }
+    // `require_reacceptance_of_terms` isn't skipped here, and the layout
+    // renders and sweeps a flash
+    if ctx.session.as_ref().is_some_and(|s| s.flash.is_some() || s.page_state_besides_flash || s.require_terms) {
+        return Err(Fallback("oauth2 oob page with session state"));
+    }
+    let req = crate::page::Req::from_parts(ctx, parts);
+    let shell = crate::page::Shell::load(&req).await?;
+    let page = crate::page::Page {
+        content: "\nThe application has finished the login workflow, and should reactivate shortly.\n".into(),
+        js_env_from_view: true,
+        ..Default::default()
+    };
+    crate::page::render(&req, &shell, page).await
+}
+
 async fn auth_action(
     ctx: Ctx,
     parts: axum::http::request::Parts,
@@ -355,8 +376,7 @@ async fn auth_action(
     origin: String,
 ) -> Outcome {
     if params.get("code").is_some() || params.get("error").is_some() {
-        // OOB response HTML page
-        return Err(Fallback("oauth2 oob HTML page"));
+        return oob_page(ctx, &parts).await;
     }
 
     let pool = ctx.app.db.default_pool();

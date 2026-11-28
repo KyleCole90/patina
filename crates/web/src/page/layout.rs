@@ -509,6 +509,8 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 left_side => left_side.map(Tpl::from_safe_string),
                 wizard_box => wizard_box.map(Tpl::from_safe_string),
                 show_footer => page.show_footer,
+                // `lti/platform_storage/_forwarding_frame`: none on login pages
+                forwarding_frame => !req.path.starts_with("/login"),
                 forwarding_url => format!(
                     "{}/post_message_forwarding?rev={}&token={}",
                     shell.base_url, a.forwarding_rev, parent_domain_jwt(&shell.host, &a.jwt_key)

@@ -68,7 +68,9 @@
         <div id='aria_alerts' class='hide-text affix' role="alert" aria-live="assertive"></div>
         
 
+{%- if forwarding_frame %}
   <iframe src="{{ forwarding_url }}" name="post_message_forwarding" title="post_message_forwarding" id="post_message_forwarding" sandbox="allow-scripts allow-same-origin" style="display:none;"></iframe>
+{%- endif %}
 
 
   <script>

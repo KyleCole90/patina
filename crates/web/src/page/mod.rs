@@ -73,6 +73,11 @@ impl Req {
         }
     }
 
+    /// [`serve`]'s request for a handler that runs its own filters first.
+    pub(crate) fn from_parts(ctx: Ctx, parts: &Parts) -> Req {
+        Req::new(ctx, parts)
+    }
+
     pub fn base_url(&self) -> String {
         format!("{}://{}", self.scheme, self.host)
     }

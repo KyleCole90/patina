@@ -1089,7 +1089,7 @@ async fn logout_landing_action(
     origin: String,
 ) -> Outcome {
     if ctx.login.is_some() {
-        return Err(Fallback("logout_confirm HTML page"));
+        return logout_confirm_page(ctx, &parts).await;
     }
     let has_flash_logged_out = ctx.app.cookie_key.as_ref().is_some_and(|k| {
         let sess = SessionHash::from_headers_with_expiry(
@@ -1107,6 +1107,78 @@ async fn logout_landing_action(
         return Err(Fallback("logout_landing HTML page"));
     }
     Ok(redirect::found(&format!("{origin}/login")))
+}
+
+/// `login#logout_landing` for a logged-in user: `render :logout_confirm`.
+async fn logout_confirm_page(ctx: Ctx, parts: &axum::http::request::Parts) -> Outcome {
+    // the layout renders and sweeps a flash, which this handler can't
+    if ctx.session.as_ref().is_some_and(|s| s.flash.is_some() || s.page_state_besides_flash || s.require_terms) {
+        return Err(Fallback("logout_confirm with session state"));
+    }
+    let accept = header_str(&parts.headers, "accept").unwrap_or("*/*");
+    if !(accept.contains("text/html") || accept.starts_with("*/*")) {
+        return Err(Fallback("logout_confirm non-HTML format"));
+    }
+    let req = crate::page::Req::from_parts(ctx, parts);
+    let shell = crate::page::Shell::load(&req).await?;
+    let a = crate::page::assets::get().map_err(Fallback)?;
+    let logo = a.url_for("images/login/canvas-logo.svg").ok_or(Fallback("asset login logo"))?;
+    let csrf_input = if req.ctx.csrf.protect {
+        let mut pad = [0u8; canvas_core::csrf::TOKEN_LEN];
+        getrandom::fill(&mut pad).map_err(|_| Fallback("csrf pad"))?;
+        let token = canvas_core::csrf::mask(&req.ctx.csrf.token, pad);
+        format!(r#"<input type="hidden" name="authenticity_token" value="{}" autocomplete="off" />"#, crate::page::nav::esc(&token))
+    } else {
+        String::new()
+    };
+    let content = format!(
+        r#"<div class="ic-Login">
+  <div class="ic-Login__container">
+    <div class="ic-Login__content">
+      <div class="ic-Login__innerContent">
+        <div class="ic-Login__header">
+          <div class="ic-Login-header__logo">
+    <img alt="Canvas by Instructure" src="{logo}" />
+</div>
+        </div>
+        <div class="ic-Login__body">
+          <h1 class="ic-Login__title">
+            Log Out
+          </h1>
+          <p class="ic-Login__text">
+            Are you sure you want to log out of Canvas?
+          </p>
+          <form action="/logout" accept-charset="UTF-8" method="post"><input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" /><input type="hidden" name="_method" value="delete" autocomplete="off" />{csrf_input}
+            <div class="ic-Form-control ic-Form-control--login">
+              <div class="ic-Login__actions">
+                <div class="ic-Login__actions--left">
+                  <button type="button" onclick="window.location.href='/'" class="ic-Login__link ic-Login__link--button">
+                    Cancel
+                  </button>
+                </div> <!-- end ic-Login__actions--left -->
+                <div class="ic-Login__actions--right">
+                  <button type="submit" class="Button Button--login" id="Button--logout-confirm">
+                    Log Out
+                  </button>
+                </div> <!-- end ic-Login__actions--right -->
+              </div> <!-- end ic-Login__actions -->
+            </div> <!-- end ic-Form-control -->
+</form>        </div> <!-- end ic-Login__body -->
+      </div> <!-- end ic-Login__innerContent -->
+    </div> <!-- end ic-Login__content -->
+  </div> <!-- end ic-Login__content -->
+</div> <!-- end ic-Login__container -->"#
+    );
+    let page = crate::page::Page {
+        title: Some("Log Out".into()),
+        css_bundles: vec!["login"],
+        no_headers: true,
+        body_classes: vec!["full-width", "ic-Login-Body"],
+        content,
+        js_env_from_view: true,
+        ..Default::default()
+    };
+    crate::page::render(&req, &shell, page).await
 }
 
 // ============================================================================

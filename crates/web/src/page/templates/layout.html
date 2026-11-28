@@ -254,7 +254,9 @@
 {%- endif %}
   <div id="react-router-portals"></div>
 
+{%- if forwarding_frame %}
   <iframe src="{{ forwarding_url }}" name="post_message_forwarding" title="post_message_forwarding" id="post_message_forwarding" sandbox="allow-scripts allow-same-origin" style="display:none;"></iframe>
+{%- endif %}
 
 {%- if head_js_env %}
   <script>
