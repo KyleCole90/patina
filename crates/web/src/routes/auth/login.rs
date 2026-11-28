@@ -1266,7 +1266,7 @@ async fn logout_confirm_page(ctx: Ctx, parts: &axum::http::request::Parts) -> Ou
 // ============================================================================
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LoginError {
+pub(crate) enum LoginError {
     RemainingAttempts2,
     RemainingAttempts1,
     FinalAttempt,
@@ -1274,7 +1274,7 @@ enum LoginError {
     TooRecentLogin,
 }
 
-async fn audit_login_registry(
+pub(crate) async fn audit_login_registry(
     pool: &canvas_db::PgPool,
     test_mode: bool,
     ps: &AuthPseudonymRow,

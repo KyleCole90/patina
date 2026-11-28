@@ -12,6 +12,7 @@ mod auth_providers_page;
 mod communication_channels;
 pub mod crypto;
 mod login;
+pub(crate) use login::{LoginError, audit_login_registry};
 pub(crate) mod login_redirect;
 mod login_pages;
 mod oauth2;
