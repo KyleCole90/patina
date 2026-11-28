@@ -1870,6 +1870,17 @@ async fn sessionless_launch_html(
     let params = api::Params::from_query(query);
     if params.get("session_token").is_some() {
         let (parts, body) = req.into_parts();
+        // `initiate_session_from_token` logs the token in and redirects
+        // without it; the launch runs on the next request
+        if let Ok(ctx) = crate::ctx::Ctx::build(&app, &parts).await
+            && !ctx.session.as_ref().is_some_and(|s| s.pending_otp || s.require_terms)
+        {
+            let cookie = crate::routes::auth::session_cookie::cookie_raw(&parts.headers, crate::session::COOKIE).map(str::to_string);
+            let r = crate::page::Req::from_parts(ctx, &parts);
+            if let Ok(Some(res)) = crate::session::initiate_session_from_token(&r, cookie.as_deref()).await {
+                return res;
+            }
+        }
         return crate::proxy::forward_parts(&app, parts, body, "sessionless launch session_token")
             .await;
     }

@@ -215,6 +215,21 @@ where
     let outcome = match outcome {
         // `require_reacceptance_of_terms` runs before the action's own filters
         Ok(r) if r.ctx.session.as_ref().is_some_and(|s| s.require_terms) => crate::session::terms_required(r).await,
+        // `initiate_session_from_token` runs next
+        Ok(r) if r.params.get("session_token").is_some() => {
+            let raw = parts
+                .headers
+                .get_all(axum::http::header::COOKIE)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .flat_map(|v| v.split(';'))
+                .find_map(|pair| pair.trim().strip_prefix(&format!("{}=", crate::session::COOKIE)).map(str::to_string));
+            match crate::session::initiate_session_from_token(&r, raw.as_deref()).await {
+                Ok(Some(res)) => Ok(res),
+                Ok(None) => handler(r).await,
+                Err(f) => Err(f),
+            }
+        }
         Ok(r) => handler(r).await,
         Err(f) => Err(f),
     };
@@ -278,10 +293,7 @@ fn before_actions(ctx: &Ctx, parts: &Parts) -> Result<(), Fallback> {
     if ctx.session.as_ref().is_some_and(|s| s.pending_otp) {
         return Err(Fallback("check_pending_otp"));
     }
-    let query = parts.uri.query().unwrap_or("");
-    if Params::from_query(query).get("session_token").is_some() {
-        return Err(Fallback("initiate_session_from_token"));
-    }
+
     // a JSON or JS request to a page action renders something else, except
     // where the action has no `respond_to`
     let format = format_of(parts);

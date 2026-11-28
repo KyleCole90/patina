@@ -35,6 +35,10 @@ pub async fn profile_show_self(State(app): State<AppState>, req: Request) -> Res
 }
 
 async fn profile_show_self_page(req: Req) -> Result<Response, Fallback> {
+    // `require_password_session`
+    if req.ctx.session.as_ref().is_some_and(|s| s.used_remember_me_token) {
+        return Err(Fallback("require_password_session"));
+    }
     let shell = Shell::load(&req).await?;
     if shell.root_settings.truthy("enable_profiles") {
         return profile_show_own(req, shell).await;
@@ -797,6 +801,10 @@ pub(crate) async fn settings_page(req: Req) -> Result<Response, Fallback> {
 }
 
 async fn settings_page_with_shell(req: Req, shell: Shell) -> Result<Response, Fallback> {
+    // `require_password_session`
+    if req.ctx.session.as_ref().is_some_and(|s| s.used_remember_me_token) {
+        return Err(Fallback("require_password_session"));
+    }
     if shell.fake_student() {
         return Err(Fallback("student view user"));
     }

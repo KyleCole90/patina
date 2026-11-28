@@ -26,6 +26,10 @@ calendar,conversation_message,course_content,discussion_mention,reported_reply,d
 invitation,student_appointment_signups,submission_comment,discussion,discussion_entry";
 
 async fn communication_page(req: Req) -> Result<Response, Fallback> {
+    // `require_password_session`
+    if req.ctx.session.as_ref().is_some_and(|s| s.used_remember_me_token) {
+        return Err(Fallback("require_password_session"));
+    }
     let shell = Shell::load(&req).await?;
     // reject_student_view_student
     if shell.fake_student() {
