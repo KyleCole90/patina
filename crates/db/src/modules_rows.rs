@@ -4976,6 +4976,31 @@ pub async fn recompute_slm_for_module_assignments(
     deprioritize_nonactive: bool,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    recompute_slm(pool, course_id, root_account_id, assignment_ids, None, true, deprioritize_nonactive, now).await
+}
+
+/// `SubmissionLifecycleManager.recompute_users_for_course(user_ids, course, assignments)`
+pub async fn recompute_slm_for_users(
+    pool: &PgPool,
+    course_id: i64,
+    root_account_id: i64,
+    assignment_ids: &[i64],
+    user_ids: &[i64],
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    recompute_slm(pool, course_id, root_account_id, assignment_ids, Some(user_ids), false, false, now).await
+}
+
+async fn recompute_slm(
+    pool: &PgPool,
+    course_id: i64,
+    root_account_id: i64,
+    assignment_ids: &[i64],
+    only_users: Option<&[i64]>,
+    update_grades: bool,
+    deprioritize_nonactive: bool,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
     if assignment_ids.is_empty() {
         return Ok(());
     }
@@ -4987,9 +5012,11 @@ pub async fn recompute_slm_for_module_assignments(
          FROM public.enrollments
          WHERE course_id = $1
            AND type IN ('StudentEnrollment', 'StudentViewEnrollment')
+           AND ($2::int8[] IS NULL OR user_id = ANY($2))
          GROUP BY user_id",
     )
     .bind(course_id)
+    .bind(only_users)
     .fetch_all(pool)
     .await?;
 
@@ -5229,10 +5256,12 @@ pub async fn recompute_slm_for_module_assignments(
             sqlx::query(
                 "UPDATE public.submissions
                  SET workflow_state = 'deleted', updated_at = $2
-                 WHERE assignment_id = $1 AND workflow_state <> 'deleted'",
+                 WHERE assignment_id = $1 AND workflow_state <> 'deleted'
+                   AND ($3::int8[] IS NULL OR user_id = ANY($3))",
             )
             .bind(aid)
             .bind(now)
+            .bind(only_users)
             .execute(pool)
             .await?;
         } else {
@@ -5373,13 +5402,15 @@ pub async fn recompute_slm_for_module_assignments(
         "SELECT DISTINCT user_id FROM public.enrollments
          WHERE course_id = $1
            AND type IN ('StudentEnrollment', 'StudentViewEnrollment')
-           AND workflow_state IN ('active', 'invited', 'creation_pending', 'completed', 'inactive')",
+           AND workflow_state IN ('active', 'invited', 'creation_pending', 'completed', 'inactive')
+           AND ($2::int8[] IS NULL OR user_id = ANY($2))",
     )
     .bind(course_id)
+    .bind(only_users)
     .fetch_all(pool)
     .await?;
 
-    if !visible_students.is_empty() {
+    if update_grades && !visible_students.is_empty() {
         crate::grade_calculator::recompute_final_score(
             pool,
             &visible_students,
