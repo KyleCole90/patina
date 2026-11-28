@@ -115,22 +115,6 @@ const PAGE_POLICY_RIGHTS: &[&str] = &[
     "manage_assign_to",
 ];
 
-fn wiki_body_needs_rewrite(body: Option<&str>) -> bool {
-    let Some(s) = body else { return false };
-    let lower = s.to_ascii_lowercase();
-    lower.contains("instructure_file_link")
-        || lower.contains("data-api-endpoint")
-        || lower.contains("media_objects")
-        || lower.contains("/files/")
-        || lower.contains("/courses/")
-        || lower.contains("/groups/")
-        || lower.contains("/users/")
-        || lower.contains("<iframe")
-        || lower.contains("<object")
-        || lower.contains("<embed")
-        || lower.contains("equation_image")
-        || lower.contains("external_tools")
-}
 
 const PRIOR_USERS_RIGHTS: &[&str] = &[
     "manage_students",
@@ -691,7 +675,15 @@ async fn course_show_page(
         let Some(fp_url) = wiki.get_front_page_url() else {
             return Err(Fallback("courses#show wiki front_page_url missing"));
         };
-        let Some(pg) = pgdb::find_page_by_urls(pool, wid, &[fp_url.to_string()], false).await? else {
+        let perm_links = flag_enabled_on(
+            &req,
+            &shell,
+            ContextRef::Account(shell.site_admin),
+            "permanent_page_links",
+        )
+        .await?;
+        // `Wiki#front_page` -> `find_page`, which reads `wiki_page_lookups` under permanent_page_links
+        let Some(pg) = crate::routes::pages::find_wiki_page(pool, wid, fp_url, perm_links).await? else {
             return Err(Fallback("courses#show wiki front_page row missing"));
         };
         if pg.workflow_state == "deleted" {
@@ -700,19 +692,24 @@ async fn course_show_page(
         if pgdb::course_has_master_course(pool, cid).await? {
             return Err(Fallback("courses#show wiki master course"));
         }
-        let perm_links = flag_enabled_on(
-            &req,
-            &shell,
-            ContextRef::Account(shell.site_admin),
-            "permanent_page_links",
-        )
-        .await?;
         let block_ed = flag_enabled_on(&req, &shell, ContextRef::Course(cid), "block_editor").await?;
         let block_content_ed =
             flag_enabled_on(&req, &shell, ContextRef::Course(cid), "block_content_editor").await?;
-        if perm_links || block_ed || block_content_ed || wiki_body_needs_rewrite(pg.body.as_deref()) {
-            return Err(Fallback("courses#show wiki complex body/flags"));
+        if block_ed || block_content_ed {
+            return Err(Fallback("courses#show wiki block editor"));
         }
+        // `api_user_content(wiki_page.body, ...)` through the pages port
+        let has_brand_overrides = canvas_db::pages_store::account_has_brand_config(pool, course.root_account_id).await?;
+        let page_body = crate::routes::pages::json::resolve_page_body(
+            &crate::user_content::Req { ctx: &req.ctx, origin: &base_url, no_verifiers: false },
+            "Course",
+            cid,
+            pg.id,
+            Some(me),
+            has_brand_overrides,
+            pg.body.as_deref(),
+        )
+        .await?;
 
         let wscope = WikiScope {
             users: vec![UserId(me)],
@@ -815,7 +812,7 @@ async fn course_show_page(
                 h.insert("publish_at".into(), pg.publish_at.map(iso8601).map_or(Value::Null, Value::String));
                 h.insert("updated_at".into(), pg.revised_at.map(iso8601).map_or(Value::Null, Value::String));
                 h.insert("locked_for_user".into(), json!(false));
-                h.insert("body".into(), json!(pg.body));
+                h.insert("body".into(), json!(page_body));
                 (wr, pr, Ok(Value::Object(h)))
             })
             .await?;
