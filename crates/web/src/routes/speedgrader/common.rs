@@ -1159,3 +1159,235 @@ fn ryaml_to_json(y: &yaml_rust2::Yaml) -> Value {
         | yaml_rust2::Yaml::Alias(_) => Value::Null,
     }
 }
+
+/// One `representatives` entry: the group's representative, its other visible members, and
+/// the name and sortable name Rails gives the representative (`groups_and_ungrouped`).
+pub(crate) struct RepGroup {
+    pub rep: i64,
+    pub others: Vec<i64>,
+    pub name: Option<String>,
+    pub sortable_name: Option<String>,
+}
+
+/// `AbstractAssignment#representatives` for a group assignment, in group order (before the
+/// ICU sort). `visible` is `visible_students_for_speed_grader`; `state` the accepted student
+/// enrollment state per user; `users` each visible user's `(name, sortable_name)`.
+/// `None` when a candidate isn't in `users`.
+pub(crate) fn pick_representatives(
+    inputs: &canvas_db::submissions_rows::RepresentativeInputs,
+    visible: &[i64],
+    state: &HashMap<i64, String>,
+    users: &HashMap<i64, (Option<String>, Option<String>)>,
+    plagiarism_users: &std::collections::HashSet<i64>,
+) -> Option<Vec<RepGroup>> {
+    use std::collections::HashSet;
+    let mut with_submission = HashSet::new();
+    let mut unexcused = HashSet::new();
+    for (uid, has_sub, _, excused) in &inputs.submissions {
+        if *has_sub {
+            with_submission.insert(*uid);
+        }
+        if !excused {
+            unexcused.insert(*uid);
+        }
+    }
+    let priority = |uid: i64| match state.get(&uid).map(String::as_str) {
+        Some("active") => 1,
+        Some("inactive") => 2,
+        _ => 100,
+    };
+    let visible_set: HashSet<i64> = visible.iter().copied().collect();
+    let in_group: Vec<i64> = inputs.groups.iter().flat_map(|(_, _, m)| m.iter().copied()).collect();
+    let in_group_set: HashSet<i64> = in_group.iter().copied().collect();
+    let mut buckets: Vec<(Vec<i64>, Option<String>, Option<String>)> = inputs
+        .groups
+        .iter()
+        .map(|(_, name, m)| (m.clone(), name.clone(), name.clone()))
+        .collect();
+    for u in visible.iter().filter(|u| !in_group_set.contains(u)) {
+        let (name, sortable) = users.get(u).cloned().unwrap_or((None, None));
+        let sortable = if in_group.is_empty() {
+            Some(sortable_name_or_derived(name.as_deref(), sortable.as_deref()))
+        } else {
+            name.clone()
+        };
+        buckets.push((vec![*u], name, sortable));
+    }
+    let mut out = Vec::new();
+    for (members, name, sortable_name) in buckets {
+        let visible_members: Vec<i64> = members.into_iter().filter(|u| visible_set.contains(u)).collect();
+        let mut candidates: Vec<i64> = visible_members.iter().copied().filter(|u| unexcused.contains(u)).collect();
+        if candidates.is_empty() {
+            candidates = visible_members.clone();
+        }
+        let mut keyed = Vec::with_capacity(candidates.len());
+        for u in candidates {
+            let (n, sn) = users.get(&u)?;
+            let sn = sortable_name_or_derived(n.as_deref(), sn.as_deref());
+            keyed.push(((priority(u), sn, u), u));
+        }
+        keyed.sort_by(|a, b| a.0.cmp(&b.0));
+        let sorted: Vec<i64> = keyed.into_iter().map(|(_, u)| u).collect();
+        let rep = sorted
+            .iter()
+            .find(|u| plagiarism_users.contains(u))
+            .or_else(|| sorted.iter().find(|u| with_submission.contains(u)))
+            .or_else(|| sorted.first())
+            .copied();
+        if let Some(rep) = rep {
+            let others = visible_members.into_iter().filter(|u| *u != rep).collect();
+            out.push(RepGroup { rep, others, name, sortable_name });
+        }
+    }
+    Some(out)
+}
+
+/// `User::SUFFIXES`
+fn is_name_suffix(s: &str) -> bool {
+    matches!(
+        s.to_lowercase().as_str(),
+        "sr" | "sr." | "snr" | "snr." | "senior" | "jr" | "jr." | "jnr" | "jnr." | "junior" | "ii" | "iii"
+            | "iv" | "v" | "vi" | "esq" | "esq." | "esquire"
+    )
+}
+
+/// `User.name_parts(name)` (no prior surname, not already surname-first)
+fn name_parts(name: &str) -> (Option<String>, Option<String>, Option<String>) {
+    let mut pieces = name.trim().splitn(3, ',').map(|p| p.trim().to_string());
+    let mut surname = pieces.next();
+    let mut given = pieces.next();
+    let mut suffix = pieces.next();
+    if let Some(sf) = suffix.clone() {
+        if !is_name_suffix(&sf) {
+            given = Some(format!("{} {sf}", given.clone().unwrap_or_default()));
+            suffix = None;
+        }
+    }
+    if let Some(g) = given.clone() {
+        if suffix.is_none() && surname.as_deref().is_some_and(|s| s.chars().any(char::is_whitespace)) && is_name_suffix(&g) {
+            suffix = Some(g);
+            given = surname.take();
+        }
+    } else {
+        given = Some(name.trim().to_string());
+        surname = None;
+    }
+    let mut parts: Vec<String> = given.unwrap_or_default().split_whitespace().map(str::to_string).collect();
+    if suffix.is_none() && parts.len() > 1 && parts.last().is_some_and(|l| is_name_suffix(l)) {
+        suffix = parts.pop();
+    }
+    if surname.is_none() && parts.len() > 1 {
+        surname = parts.pop();
+    }
+    ((!parts.is_empty()).then(|| parts.join(" ")), surname, suffix)
+}
+
+/// `User#sortable_name`: the column, else `User.last_name_first(name)`.
+pub(crate) fn sortable_name_or_derived(name: Option<&str>, sortable: Option<&str>) -> String {
+    if let Some(s) = sortable {
+        return s.to_string();
+    }
+    let Some(name) = name else { return String::new() };
+    let (given, surname, suffix) = name_parts(name);
+    let given = [given, suffix].into_iter().flatten().collect::<Vec<_>>().join(" ");
+    match surname {
+        Some(sn) => format!("{sn}, {given}").trim().to_string(),
+        None => given,
+    }
+}
+
+/// What `submission_provisional_grades_json` reads for one moderated assignment.
+pub(crate) struct ApiProvisionalGrades {
+    assignment: SgAssignment,
+    anonymize_students: bool,
+    graders: Vec<ModerationGraderRow>,
+    submissions: Vec<SgSubmission>,
+    grades: Vec<ProvisionalGradeRow>,
+}
+
+/// Loads `include[]=provisional_grades` data for the moderated assignments among `assignment_ids`.
+pub(crate) async fn load_api_provisional_grades(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    assignment_ids: &[i64],
+    submission_users: &[(i64, i64)],
+) -> Result<Vec<ApiProvisionalGrades>, Fallback> {
+    let mut out = Vec::new();
+    for &aid in assignment_ids {
+        let Some(a) = db::assignment_in_course(pool, course_id, aid, false).await? else { continue };
+        if !a.moderated_grading {
+            continue;
+        }
+        let user_ids: Vec<i64> =
+            submission_users.iter().filter(|(asg, _)| *asg == aid).map(|(_, u)| *u).collect();
+        let submissions = db::submissions_for_assignment_and_users(pool, aid, &user_ids).await?;
+        let sub_ids: HashSet<i64> = submissions.iter().map(|s| s.id).collect();
+        let grades = db::provisional_grades_for_assignment(pool, aid)
+            .await?
+            .into_iter()
+            .filter(|g| sub_ids.contains(&g.submission_id))
+            .collect();
+        out.push(ApiProvisionalGrades {
+            anonymize_students: anonymize_students(pool, &a).await?,
+            graders: db::moderation_graders_for_assignment(pool, aid).await?,
+            assignment: a,
+            submissions,
+            grades,
+        });
+    }
+    Ok(out)
+}
+
+/// `Api::V1::Submission#submission_provisional_grades_json` without the comment, rubric and
+/// crocodoc includes, keyed by submission id (moderated assignments only).
+pub(crate) fn api_provisional_grades_json(
+    p: &Policy,
+    origin: &str,
+    data: &[ApiProvisionalGrades],
+    viewer_id: i64,
+) -> HashMap<i64, Value> {
+    let mut out = HashMap::new();
+    for d in data {
+        let a = &d.assignment;
+        let moderates = permits_moderation(p, a, viewer_id);
+        let names = can_view_student_names(p, a, viewer_id, d.anonymize_students);
+        let identities = can_view_other_grader_identities(p, a, viewer_id);
+        let anon_graders = grader_ids_to_anonymous_ids(&d.graders);
+        for sub in &d.submissions {
+            let mut pgs: Vec<&ProvisionalGradeRow> = d.grades.iter().filter(|g| g.submission_id == sub.id).collect();
+            if moderates {
+                // `sort_by { |pg| pg.final ? CanvasSort::Last : pg.created_at }`
+                pgs.sort_by_key(|g| (g.r#final, g.created_at));
+            } else {
+                pgs.retain(|g| g.scorer_id == viewer_id);
+            }
+            let list = pgs
+                .into_iter()
+                .map(|pg| {
+                    let mut obj = provisional_grade_attributes(pg, sub);
+                    let url = if names {
+                        format!(
+                            "{origin}/courses/{}/gradebook/speed_grader?assignment_id={}&student_id={}",
+                            a.context_id, a.id, sub.user_id
+                        )
+                    } else {
+                        format!(
+                            "{origin}/courses/{}/gradebook/speed_grader?anonymous_id={}&assignment_id={}",
+                            a.context_id,
+                            sub.anonymous_id.as_deref().unwrap_or(""),
+                            a.id
+                        )
+                    };
+                    obj.insert("speedgrader_url".into(), json!(url));
+                    if !identities {
+                        obj.shift_remove("scorer_id");
+                        obj.insert("anonymous_grader_id".into(), json!(anon_graders.get(&pg.scorer_id)));
+                    }
+                    Value::Object(obj)
+                })
+                .collect();
+            out.insert(sub.id, Value::Array(list));
+        }
+    }
+    out
+}

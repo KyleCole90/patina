@@ -90,9 +90,6 @@ pub(crate) async fn speed_grader_json_action(call: Call, course_raw: String) -> 
     if is_quiz_lti(&assignment) {
         return Err(Fallback("speed_grader.json quiz_lti"));
     }
-    if grade_as_group(&assignment) {
-        return Err(Fallback("speed_grader.json group grading"));
-    }
     if db::has_external_tool_tag(pool, assignment.id).await? {
         return Err(Fallback("speed_grader.json external_tool_tag"));
     }
@@ -256,6 +253,75 @@ pub(crate) async fn speed_grader_json_action(call: Call, course_raw: String) -> 
             })
             .then_with(|| a.id.cmp(&b.id))
     });
+    // `as_json` calls `User#sortable_name`, which derives one when the column is NULL
+    for u in &mut students {
+        if u.sortable_name.is_none() {
+            u.sortable_name = Some(super::common::sortable_name_or_derived(u.name.as_deref(), None));
+        }
+    }
+    // Group grading: `representatives` stand in for their groups, renamed and ICU-sorted
+    let group_mode = grade_as_group(&assignment);
+    // `assignment.has_groups?`
+    let has_groups = match assignment.group_category_id {
+        Some(gc) => db::category_has_active_groups(pool, gc).await?,
+        None => false,
+    };
+    let mut rep_for_student = Map::new();
+    if group_mode {
+        const WHY: Fallback = Fallback("speed_grader.json group grading");
+        let gc = assignment.group_category_id.ok_or(WHY)?;
+        let inputs = canvas_db::submissions_rows::representative_inputs(pool, assignment.id, gc).await?;
+        // `visible_students_for_speed_grader` ignores the section and group filters here
+        let mut seen = HashSet::new();
+        let visible: Vec<i64> =
+            visible_enrolls.iter().filter(|e| seen.insert(e.user_id)).map(|e| e.user_id).collect();
+        let mut state: HashMap<i64, String> = HashMap::new();
+        for e in canvas_db::submissions_rows::course_enrollments(pool, course.id).await? {
+            if matches!(e.kind.as_str(), "StudentEnrollment" | "StudentViewEnrollment")
+                && !matches!(e.workflow_state.as_str(), "rejected" | "deleted")
+            {
+                if state.insert(e.user_id, e.workflow_state.clone()).is_some_and(|prev| prev != e.workflow_state) {
+                    return Err(WHY);
+                }
+            }
+        }
+        let mut plagiarism = HashSet::new();
+        if inputs.turnitin_enabled || inputs.vericite_enabled {
+            for (uid, _, tii, _) in &inputs.submissions {
+                if let Some(raw) = tii.as_deref().filter(|r| !r.trim().is_empty()) {
+                    if !canvas_db::serializer_assignment_rows::parse_yaml_hash(Some(raw)).map_err(|_| WHY)?.is_empty() {
+                        plagiarism.insert(*uid);
+                    }
+                }
+            }
+        }
+        let user_rows: HashMap<i64, db::SgUserRow> =
+            db::users_by_ids(pool, &visible).await?.into_iter().map(|u| (u.id, u)).collect();
+        let names: HashMap<i64, (Option<String>, Option<String>)> = user_rows
+            .iter()
+            .map(|(id, u)| (*id, (u.name.clone(), u.sortable_name.clone())))
+            .collect();
+        let groups = super::common::pick_representatives(&inputs, &visible, &state, &names, &plagiarism)
+            .ok_or(WHY)?;
+        let keys: Vec<Option<String>> = groups.iter().map(|g| g.sortable_name.clone()).collect();
+        if keys.iter().any(Option::is_none) {
+            return Err(WHY);
+        }
+        let order = canvas_db::gradebook_rubrics_rows::icu_numeric_order(pool, &keys).await?;
+        let mut reps = Vec::with_capacity(order.len());
+        for i in order {
+            let g = &groups[i];
+            let mut u = user_rows.get(&g.rep).cloned().ok_or(WHY)?;
+            u.name = g.name.clone();
+            u.sortable_name = g.sortable_name.clone();
+            u.short_name = g.name.clone();
+            for o in &g.others {
+                rep_for_student.insert(o.to_string(), json!(g.rep));
+            }
+            reps.push(u);
+        }
+        students = reps;
+    }
     if !anon_students_asg {
         // Fake students sorted last (stable)
         let (real, fake): (Vec<_>, Vec<_>) =
@@ -584,7 +650,7 @@ pub(crate) async fn speed_grader_json_action(call: Call, course_raw: String) -> 
     let mut ctx_obj = Map::new();
     ctx_obj.insert("id".into(), json!(course.id));
     ctx_obj.insert("concluded".into(), json!(course_concluded));
-    ctx_obj.insert("rep_for_student".into(), Value::Object(Map::new()));
+    ctx_obj.insert("rep_for_student".into(), Value::Object(rep_for_student.clone()));
 
     let students_json: Vec<Value> = students
         .iter()
@@ -823,7 +889,16 @@ pub(crate) async fn speed_grader_json_action(call: Call, course_raw: String) -> 
 
                     // Visible submission comments (filtered + anonymized)
                     let raw_comments = comments_by_sub.get(&sub.id).map(Vec::as_slice).unwrap_or(&[]);
-                    let visible = filter_visible_comments(p, &assignment, sub, raw_comments, me);
+                    // `all_submission_comments_for_groups` when grading as a group with groups
+                    let group_comments: Vec<db::SgCommentRow>;
+                    let shown = if group_mode && has_groups {
+                        group_comments =
+                            raw_comments.iter().filter(|c| c.group_comment_id.is_some()).cloned().collect();
+                        group_comments.as_slice()
+                    } else {
+                        raw_comments
+                    };
+                    let visible = filter_visible_comments(p, &assignment, sub, shown, me);
                     let comments_json = sg_comments_json(
                         p,
                         &assignment,
@@ -923,8 +998,8 @@ pub(crate) async fn speed_grader_json_action(call: Call, course_raw: String) -> 
         .await?;
 
     res.insert("submissions".into(), Value::Array(submissions_json));
-    res.insert("GROUP_GRADING_MODE".into(), json!(false));
-    res.insert("HAS_GROUPS".into(), json!(false));
+    res.insert("GROUP_GRADING_MODE".into(), json!(group_mode));
+    res.insert("HAS_GROUPS".into(), json!(has_groups));
     res.insert("quiz_lti".into(), json!(false));
 
     let mut val = Value::Object(res);

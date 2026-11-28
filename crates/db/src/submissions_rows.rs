@@ -3715,8 +3715,8 @@ pub struct RepresentativeInputs {
     pub turnitin_enabled: bool,
     pub vericite_enabled: bool,
     pub only_visible_to_overrides: bool,
-    /// active groups of the category: `(group_id, member user ids)`, members not deleted
-    pub groups: Vec<(i64, Vec<i64>)>,
+    /// active groups of the category by id: `(group_id, name, member user ids)`, members not deleted
+    pub groups: Vec<(i64, Option<String>, Vec<i64>)>,
     /// every group of the category, deleted included (`group_category.groups.count`)
     pub group_count: i64,
     /// active submissions: `(user_id, has_submission, turnitin_data blank?, excused)`
@@ -3736,8 +3736,8 @@ pub async fn representative_inputs(
     .bind(assignment_id)
     .fetch_one(pool)
     .await?;
-    let rows: Vec<(i64, Option<i64>)> = sqlx::query_as(
-        "SELECT g.id, m.user_id
+    let rows: Vec<(i64, Option<String>, Option<i64>)> = sqlx::query_as(
+        "SELECT g.id, g.name, m.user_id
          FROM public.groups g
          LEFT JOIN LATERAL (
            SELECT gm.user_id, gm.id FROM public.group_memberships gm
@@ -3750,13 +3750,13 @@ pub async fn representative_inputs(
     .bind(group_category_id)
     .fetch_all(pool)
     .await?;
-    let mut groups: Vec<(i64, Vec<i64>)> = Vec::new();
-    for (gid, uid) in rows {
-        if groups.last().map(|(g, _)| *g) != Some(gid) {
-            groups.push((gid, Vec::new()));
+    let mut groups: Vec<(i64, Option<String>, Vec<i64>)> = Vec::new();
+    for (gid, name, uid) in rows {
+        if groups.last().map(|(g, _, _)| *g) != Some(gid) {
+            groups.push((gid, name, Vec::new()));
         }
         if let Some(uid) = uid {
-            groups.last_mut().unwrap().1.push(uid);
+            groups.last_mut().unwrap().2.push(uid);
         }
     }
     let group_count: i64 =
@@ -3774,12 +3774,15 @@ pub async fn representative_inputs(
     Ok(RepresentativeInputs { turnitin_enabled, vericite_enabled, only_visible_to_overrides, groups, group_count, submissions })
 }
 
-/// `(id, sortable_name)` of users.
-pub async fn user_sortable_names(pool: &PgPool, ids: &[i64]) -> Result<Vec<(i64, Option<String>)>, sqlx::Error> {
+/// `(id, name, sortable_name)` of users.
+pub async fn user_sortable_names(
+    pool: &PgPool,
+    ids: &[i64],
+) -> Result<Vec<(i64, Option<String>, Option<String>)>, sqlx::Error> {
     if ids.is_empty() {
         return Ok(vec![]);
     }
-    sqlx::query_as("SELECT id, sortable_name FROM public.users WHERE id = ANY($1)")
+    sqlx::query_as("SELECT id, name, sortable_name FROM public.users WHERE id = ANY($1)")
         .bind(ids)
         .fetch_all(pool)
         .await

@@ -3136,3 +3136,13 @@ pub async fn originality_reports_for_submissions(
     .fetch_all(pool)
     .await
 }
+
+/// `Group.active.where(group_category_id:).exists?`
+pub async fn category_has_active_groups(pool: &PgPool, group_category_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.groups WHERE group_category_id = $1 AND workflow_state <> 'deleted')",
+    )
+    .bind(group_category_id)
+    .fetch_one(pool)
+    .await
+}

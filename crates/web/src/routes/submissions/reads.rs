@@ -26,7 +26,7 @@ use serde_json::{Map, Value, json};
 
 use super::{
     StudentScopeKind, SubPerm, enrollment_state_rank, get_user_considering_section,
-    has_str, includes_param, observer_student_ids, parse_local_id, parse_student_ids,
+    has_str, includes_param, observer_student_ids, parse_local_id,
     resolve_course_or_section, sub_encryption_key, sub_jwt_key, unique_user_ids, value_to_boolean,
     visible_student_enrollments,
 };
@@ -269,7 +269,7 @@ async fn for_students_action(
     let mut requested_student_ids: Vec<i64> = if is_all {
         vec![]
     } else {
-        let mut ids = parse_student_ids(&call, &raw_student_ids)?;
+        let mut ids = super::map_student_ids(&call, &raw_student_ids).await?;
         if ids.is_empty() {
             ids.push(viewer);
         }
@@ -1000,18 +1000,10 @@ async fn group_representative_ids(
         let Some(raw) = t.as_deref().filter(|r| !r.trim().is_empty()) else { return Ok(true) };
         Ok(canvas_db::serializer_assignment_rows::parse_yaml_hash(Some(raw)).map_err(|_| Fallback(why))?.is_empty())
     };
-    let mut with_submission = HashSet::new();
     let mut with_plagiarism = HashSet::new();
-    let mut unexcused = HashSet::new();
-    for (uid, has_sub, tii, excused) in &inputs.submissions {
-        if *has_sub {
-            with_submission.insert(*uid);
-        }
+    for (uid, _, tii, _) in &inputs.submissions {
         if (inputs.turnitin_enabled || inputs.vericite_enabled) && !blank(tii)? {
             with_plagiarism.insert(*uid);
-        }
-        if !excused {
-            unexcused.insert(*uid);
         }
     }
     // `all_accepted_student_enrollments.pluck(:user_id, :workflow_state).to_h`
@@ -1024,11 +1016,6 @@ async fn group_representative_ids(
             return Err(Fallback(why));
         }
     }
-    let priority = |uid: i64| match state.get(&uid) {
-        Some(&"active") => 1,
-        Some(&"inactive") => 2,
-        _ => 100,
-    };
     // `visible_students_for_speed_grader(user:, includes: [:inactive])`
     let visible: Vec<i64> = unique_user_ids(&visible_student_enrollments(
         all_enrolls,
@@ -1037,37 +1024,52 @@ async fn group_representative_ids(
         None,
         StudentScopeKind::Accepted { include_inactive: true, include_completed: false },
     ));
-    let visible_set: HashSet<i64> = visible.iter().copied().collect();
-    let in_group: HashSet<i64> = inputs.groups.iter().flat_map(|(_, m)| m.iter().copied()).collect();
-    let mut buckets: Vec<Vec<i64>> = inputs.groups.iter().map(|(_, m)| m.clone()).collect();
-    buckets.extend(visible.iter().filter(|u| !in_group.contains(u)).map(|u| vec![*u]));
-    let all_ids: Vec<i64> = visible.clone();
-    let names: HashMap<i64, Option<String>> =
-        sdb::user_sortable_names(pool, &all_ids).await?.into_iter().collect();
-    let mut reps = Vec::new();
-    for members in buckets {
-        let visible_members: Vec<i64> = members.into_iter().filter(|u| visible_set.contains(u)).collect();
-        let mut candidates: Vec<i64> = visible_members.iter().copied().filter(|u| unexcused.contains(u)).collect();
-        if candidates.is_empty() {
-            candidates = visible_members.clone();
-        }
-        let mut keyed = Vec::with_capacity(candidates.len());
-        for u in candidates {
-            let name = names.get(&u).cloned().flatten().ok_or(Fallback(why))?;
-            keyed.push(((priority(u), name, u), u));
-        }
-        keyed.sort_by(|a, b| a.0.cmp(&b.0));
-        let sorted: Vec<i64> = keyed.into_iter().map(|(_, u)| u).collect();
-        let rep = sorted
-            .iter()
-            .find(|u| with_plagiarism.contains(u))
-            .or_else(|| sorted.iter().find(|u| with_submission.contains(u)))
-            .or_else(|| sorted.first());
-        if let Some(r) = rep {
-            reps.push(*r);
-        }
-    }
+    let names: HashMap<i64, (Option<String>, Option<String>)> = sdb::user_sortable_names(pool, &visible)
+        .await?
+        .into_iter()
+        .map(|(id, n, sn)| (id, (n, sn)))
+        .collect();
+    let state: HashMap<i64, String> = state.into_iter().map(|(k, v)| (k, v.to_string())).collect();
+    let groups = crate::routes::speedgrader::common::pick_representatives(
+        &inputs,
+        &visible,
+        &state,
+        &names,
+        &with_plagiarism,
+    )
+    .ok_or(Fallback(why))?;
+    let reps: Vec<i64> = groups.iter().map(|g| g.rep).collect();
     Ok((reps, inputs.group_count))
+}
+
+/// `include[]=provisional_grades` for `sub_ids`: the moderated assignments' provisional grades,
+/// rendered with the request's policy. The comment, rubric and crocodoc includes stay with Rails.
+async fn provisional_grades_for(
+    call: &Call,
+    perm: &mut SubPerm<'_>,
+    course_id: i64,
+    rows: &AssignmentRows,
+    sub_ids: &[i64],
+    includes: &[String],
+    viewer: Option<i64>,
+) -> Result<HashMap<i64, Value>, Fallback> {
+    if ["submission_comments", "rubric_assessment", "crocodoc_urls"].iter().any(|i| has_str(includes, i)) {
+        return Err(Fallback("submission_json provisional_grades"));
+    }
+    // `current_user && ... assignment.moderated_grading?`
+    let Some(viewer) = viewer else { return Ok(HashMap::new()) };
+    let pairs: Vec<(i64, i64)> = sub_ids
+        .iter()
+        .filter_map(|sid| rows.submissions.get(sid))
+        .map(|s| (s.assignment_id, s.user_id))
+        .collect();
+    let asg_ids: Vec<i64> = pairs.iter().map(|(a, _)| *a).collect::<BTreeSet<_>>().into_iter().collect();
+    let pool = call.ctx.app.db.default_pool();
+    let data = crate::routes::speedgrader::common::load_api_provisional_grades(pool, course_id, &asg_ids, &pairs)
+        .await?;
+    let origin = call.origin.clone();
+    perm.ask(|p| crate::routes::speedgrader::common::api_provisional_grades_json(p, &origin, &data, viewer))
+        .await
 }
 
 async fn show_action(
@@ -1178,6 +1180,11 @@ async fn show_action(
     if has_str(&includes, "peer_review_submissions") {
         let on = perm.course_feature_enabled(ctx.course.id, "peer_review_allocation_and_grading").await?;
         extras.load_peer_review_submissions(pool, &rows, on).await?;
+    }
+    if has_str(&includes, "provisional_grades") {
+        extras.provisional_grades_json = Some(
+            provisional_grades_for(&call, &mut perm, ctx.course.id, &rows, &[sub_id], &includes, Some(viewer)).await?,
+        );
     }
 
     let ek = sub_encryption_key(&call)?.to_string();
@@ -2053,6 +2060,11 @@ pub(crate) async fn render_submissions_batch(
     if has_str(includes, "peer_review_submissions") {
         let on = perm.course_feature_enabled(course_id, "peer_review_allocation_and_grading").await?;
         extras.load_peer_review_submissions(pool, &rows, on).await?;
+    }
+
+    if has_str(includes, "provisional_grades") {
+        extras.provisional_grades_json =
+            Some(provisional_grades_for(call, &mut perm, course_id, &rows, sub_ids, includes, viewer).await?);
     }
 
     let ek = sub_encryption_key(call)?.to_string();

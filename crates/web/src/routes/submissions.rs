@@ -546,6 +546,29 @@ pub(crate) fn parse_user_id_param(call: &Call, raw: &str) -> Result<i64, Fallbac
     Ok(id)
 }
 
+/// `Api.map_ids(student_ids, User, @domain_root_account, @current_user)`: `self` and numeric ids
+/// in order, then the users the `sis_user_id:` / `sis_login_id:` / `sis_integration_id:` ids
+/// match in the domain root account, deduplicated when there were any SIS ids.
+pub(crate) async fn map_student_ids(call: &Call, raw_ids: &[String]) -> Result<Vec<i64>, Fallback> {
+    let mut plain = Vec::new();
+    let mut sis = Vec::new();
+    for raw in raw_ids {
+        match sis_user_id(call, raw).await? {
+            Some(found) => sis.push(found),
+            None => plain.push(raw.clone()),
+        }
+    }
+    let mut out = parse_student_ids(call, &plain)?;
+    if !sis.is_empty() {
+        for id in sis.into_iter().flatten() {
+            out.push(id);
+        }
+        let mut seen = std::collections::HashSet::new();
+        out.retain(|id| seen.insert(*id));
+    }
+    Ok(out)
+}
+
 /// Maps `params[:student_ids]` (`self` -> viewer, numeric IDs -> i64; bails on SIS IDs).
 pub(crate) fn parse_student_ids(call: &Call, raw_ids: &[String]) -> Result<Vec<i64>, Fallback> {
     let mut out = Vec::with_capacity(raw_ids.len());

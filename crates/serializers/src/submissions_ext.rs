@@ -73,6 +73,9 @@ pub struct SubmissionExtrasRows {
     pub peer_review_allocation_and_grading: Option<bool>,
     /// Unscoped submissions on peer review sub assignments, for `PeerReviewSubmissionSerializer`.
     pub peer_review_metas: Vec<sdb::SubAssignmentSubMetaRow>,
+    /// `include[]=provisional_grades`, rendered by the caller per submission of a moderated
+    /// assignment (`None`: not loaded, fall back).
+    pub provisional_grades_json: Option<HashMap<i64, Value>>,
     /// `submission_id` -> `content_participations` for `viewer`.
     pub participations_by_submission: HashMap<i64, Vec<sdb::ContentParticipationRow>>,
     /// Preloaded attachments for submission attachments & comment attachments.
@@ -1135,10 +1138,7 @@ pub fn full_submission_json(
     args: &SubmissionArgs<'_>,
 ) -> Result<(Map<String, Value>, bool), Unported> {
     // Still unported includes:
-    for (inc, why) in [
-        ("provisional_grades", "submission_json provisional_grades"),
-        ("webhook_info", "submission_json webhook_info"),
-    ] {
+    for (inc, why) in [("webhook_info", "submission_json webhook_info")] {
         if has(args.includes, inc) {
             return Err(Unported(why));
         }
@@ -1266,6 +1266,17 @@ pub fn full_submission_json(
             history_json.push(Value::Object(hj));
         }
         hash.insert("submission_history".into(), Value::Array(history_json));
+        }
+    }
+
+    // `provisional_grades` (only moderated assignments have an entry)
+    if has_i("provisional_grades") {
+        let map = extras
+            .provisional_grades_json
+            .as_ref()
+            .ok_or(Unported("submission_json provisional_grades"))?;
+        if let Some(v) = map.get(&s.id) {
+            hash.insert("provisional_grades".into(), v.clone());
         }
     }
 
