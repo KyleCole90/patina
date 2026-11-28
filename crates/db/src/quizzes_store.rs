@@ -2279,6 +2279,8 @@ pub async fn insert_api_quiz(
 pub async fn create_or_start_first_quiz_submission(
     pool: &PgPool,
     existing_settings_only_id: Option<i64>,
+    // a completed submission's next attempt: its `submission_data = {}` is a plain Hash
+    retake: bool,
     quiz_id: i64,
     user_id: i64,
     quiz_points_possible: Option<f64>,
@@ -2289,7 +2291,7 @@ pub async fn create_or_start_first_quiz_submission(
     end_at: Option<NaiveDateTime>,
     now: NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
-    let empty_sub_data = "--- !ruby/hash:ActiveSupport::HashWithIndifferentAccess {}\n";
+    let empty_sub_data = if retake { "--- {}\n" } else { "--- !ruby/hash:ActiveSupport::HashWithIndifferentAccess {}\n" };
     if let Some(id) = existing_settings_only_id {
         // `generate_submission` on a settings-only or completed submission
         // (`retake`): the next attempt; the token stays (`before_create` only).

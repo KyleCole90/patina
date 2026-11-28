@@ -53,10 +53,11 @@ fn status_symbol(status: StatusCode) -> &'static str {
     }
 }
 
+/// `reject!` / a service error: a `RequestError`, rendered status first.
 fn reject_json(call: &Call, status: StatusCode, msg: &str) -> Response {
     call.enc.render(
         status,
-        json!({ "message": msg, "status": status_symbol(status) }),
+        json!({ "status": status_symbol(status), "message": msg }),
     )
 }
 
@@ -1973,11 +1974,7 @@ async fn submissions_create_action(
     };
 
     if module_locked {
-        // a `RequestError`, rendered status first
-        return Ok(call.enc.render(
-            StatusCode::BAD_REQUEST,
-            json!({ "status": "bad_request", "message": "you are not allowed to participate in this quiz" }),
-        ));
+        return Ok(reject_json(&call, StatusCode::BAD_REQUEST, "you are not allowed to participate in this quiz"));
     }
 
     // Security check: `module_locked?` (`locked_for?`) runs before `@service.create`,
@@ -2057,8 +2054,8 @@ async fn submissions_create_action(
                     "a quiz submission already exists",
                 ));
             }
-            // Retry (attempt >= 2) creates a version snapshot of the previous attempt -> fallback
-            return Err(Fallback("quiz_submissions create retry attempt"));
+            // a retry: `generate_submission` starts the next attempt on this row
+            Some(ex.id)
         }
     } else {
         None
@@ -2072,7 +2069,7 @@ async fn submissions_create_action(
         }
         Vec::new()
     };
-    let quiz_data_yaml = yaml::encode(&json_to_yaml(&Value::Array(sub_questions.clone())));
+    let quiz_data_yaml = super::take_page::submission_quiz_data_yaml(&sub_questions, quiz.quiz_data.as_deref(), None);
     let ver = qdb::version_number(pool, "Quizzes::Quiz", quiz.id).await?;
     let extra_time = existing.as_ref().and_then(|s| s.extra_time).unwrap_or(0);
     let manually_unlocked = existing
@@ -2088,9 +2085,11 @@ async fn submissions_create_action(
     );
     let token = random_hex_token();
 
+    let retake = existing.as_ref().is_some_and(QuizSubmissionRow::is_completed);
     let qs_id = qdb::create_or_start_first_quiz_submission(
         pool,
         settings_only_id,
+        retake,
         quiz.id,
         me,
         quiz.points_possible,
@@ -2105,13 +2104,14 @@ async fn submissions_create_action(
 
     let ev_data = json!({
         "quiz_version": ver,
-        "quiz_data": sub_questions,
+        "quiz_data": super::take_page::event_quiz_data(sub_questions, quiz.quiz_data.as_deref()),
     });
     let ev_data_str = serde_json::to_string(&ev_data).unwrap_or_default();
+    let new_attempt = existing.as_ref().map_or(1, |s| s.attempt.unwrap_or(0) + 1);
     let _ = qdb::insert_quiz_submission_event(
         pool,
         qs_id,
-        1,
+        new_attempt,
         "submission_created",
         Some(&ev_data_str),
         None,

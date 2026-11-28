@@ -346,7 +346,7 @@ fn decorate_submission_question(
 /// The submission's `quiz_data` YAML. A JSON round trip turns each entry's
 /// `published_at` (a `TimeWithZone`) into a plain hash, so put back the
 /// quiz's own value, or `now` for a preview's freshly generated data.
-fn submission_quiz_data_yaml(
+pub(super) fn submission_quiz_data_yaml(
     questions: &[Value],
     quiz_data: Option<&str>,
     now: Option<NaiveDateTime>,
@@ -396,7 +396,7 @@ fn submission_quiz_data_yaml(
 
 /// `quiz_data` as the `submission_created` event's JSON stores it: each
 /// `published_at` is `TimeWithZone#as_json` (milliseconds).
-fn event_quiz_data(mut questions: Vec<Value>, quiz_data: Option<&str>) -> Vec<Value> {
+pub(super) fn event_quiz_data(mut questions: Vec<Value>, quiz_data: Option<&str>) -> Vec<Value> {
     use canvas_core::yaml::Value as Y;
     fn time_of(v: &Y) -> Option<String> {
         match v {
@@ -652,6 +652,7 @@ async fn quizzes_take_post_action(
     let qs_id = qdb::create_or_start_first_quiz_submission(
         pool,
         existing.as_ref().map(|s| s.id),
+        existing.as_ref().is_some_and(QuizSubmissionRow::is_completed),
         quiz.id,
         me,
         quiz.points_possible,

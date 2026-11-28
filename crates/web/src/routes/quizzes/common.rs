@@ -1894,17 +1894,8 @@ pub fn serialize_quiz_submission_json(
     };
 
     let mut m = Map::new();
+    // `Quizzes::QuizSubmissionSerializer` attribute order
     m.insert("id".into(), Value::Number(qs.id.into()));
-    m.insert(
-        "quiz_id".into(),
-        Value::Number(qs.quiz_id.into()),
-    );
-    m.insert(
-        "quiz_version".into(),
-        qs.quiz_version
-            .map(|v| Value::Number(v.into()))
-            .unwrap_or(Value::Null),
-    );
     m.insert(
         "user_id".into(),
         qs.user_id
@@ -1917,25 +1908,25 @@ pub fn serialize_quiz_submission_json(
             .map(|v| Value::Number(v.into()))
             .unwrap_or(Value::Null),
     );
-    m.insert("score".into(), fmt_opt_f64(qs.score));
-    m.insert("kept_score".into(), fmt_opt_f64(qs.kept_score));
-    m.insert("started_at".into(), fmt_time(qs.started_at));
-    m.insert("end_at".into(), fmt_time(qs.end_at));
-    m.insert("finished_at".into(), fmt_time(qs.finished_at));
+    m.insert(
+        "quiz_id".into(),
+        Value::Number(qs.quiz_id.into()),
+    );
+    m.insert(
+        "quiz_points_possible".into(),
+        fmt_opt_f64(qs.quiz_points_possible),
+    );
+    m.insert(
+        "quiz_version".into(),
+        qs.quiz_version
+            .map(|v| Value::Number(v.into()))
+            .unwrap_or(Value::Null),
+    );
     m.insert(
         "attempt".into(),
         qs.attempt
             .map(|v| Value::Number(v.into()))
             .unwrap_or(Value::Null),
-    );
-    m.insert(
-        "workflow_state".into(),
-        Value::String(qs.workflow_state.clone()),
-    );
-    m.insert("fudge_points".into(), fmt_opt_f64(qs.fudge_points));
-    m.insert(
-        "quiz_points_possible".into(),
-        fmt_opt_f64(qs.quiz_points_possible),
     );
     m.insert(
         "extra_attempts".into(),
@@ -1955,10 +1946,12 @@ pub fn serialize_quiz_submission_json(
             .map(Value::Bool)
             .unwrap_or(Value::Null),
     );
-    m.insert(
-        "validation_token".into(),
-        fmt_opt_str(qs.validation_token.as_deref()),
-    );
+    m.insert("started_at".into(), fmt_time(qs.started_at));
+    m.insert("finished_at".into(), fmt_time(qs.finished_at));
+    m.insert("end_at".into(), fmt_time(qs.end_at));
+    m.insert("fudge_points".into(), fmt_opt_f64(qs.fudge_points));
+    m.insert("kept_score".into(), fmt_opt_f64(qs.kept_score));
+    m.insert("score".into(), fmt_opt_f64(qs.score));
     m.insert(
         "score_before_regrade".into(),
         fmt_opt_f64(qs.score_before_regrade),
@@ -1966,6 +1959,14 @@ pub fn serialize_quiz_submission_json(
     m.insert(
         "has_seen_results".into(),
         qs.has_seen_results.map(Value::Bool).unwrap_or(Value::Null),
+    );
+    m.insert(
+        "validation_token".into(),
+        fmt_opt_str(qs.validation_token.as_deref()),
+    );
+    m.insert(
+        "workflow_state".into(),
+        Value::String(qs.workflow_state.clone()),
     );
     m.insert("time_spent".into(), time_spent);
     m.insert("attempts_left".into(), Value::Number(attempts_left.into()));
