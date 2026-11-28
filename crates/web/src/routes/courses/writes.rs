@@ -10,7 +10,6 @@ use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::Response;
 use canvas_core::id::GlobalId;
 use canvas_core::yaml::{self, RubyValue, Value as YamlVal};
-use canvas_db::assignments_store as astore;
 use canvas_db::courses_rows::{self as cdb, CourseAuditRecord, CourseUpdateFields, NewCourseRow};
 use canvas_db::feature_flags::ContextRef;
 use canvas_db::migrations_rows::{self as mdb, NewContentMigration};
@@ -573,20 +572,21 @@ async fn run_course_update(
     // `apply_assignment_group_weights` & `group_weighting_scheme`
     if cm.contains_key("apply_assignment_group_weights") {
         let b = param_to_bool(cm.get("apply_assignment_group_weights"))?;
-        fields.group_weighting_scheme = if b { Some("percent".into()) } else { None };
+        fields.group_weighting_scheme = Some(if b { "percent" } else { "equal" }.into());
     }
     if cm.contains_key("group_weighting_scheme") {
         fields.group_weighting_scheme =
             get_str("group_weighting_scheme").filter(|s| !s.is_empty());
     }
     if fields.group_weighting_scheme != course.group_weighting_scheme {
-        if astore::course_has_grading_periods(pool, course.id, Some(course.enrollment_term_id))
-            .await?
-        {
-            return Err(Fallback("group_weighting_scheme with grading periods"));
-        }
-        if cdb::course_has_student_enrollments(pool, course.id).await? {
-            return Err(Fallback("group_weighting_scheme recompute student scores"));
+        // `can_change_group_weighting_scheme?`
+        if canvas_db::assignments_store::course_has_grading_periods(pool, course.id, Some(course.enrollment_term_id)).await? {
+            let chain_ids: Vec<i64> = chain.iter().map(|a| a.id).collect();
+            if !canvas_db::assignments_store::user_has_account_membership(pool, me, &chain_ids).await?
+                && canvas_db::gradebook_rows::any_assignment_in_closed_grading_period(pool, course.id, call.ctx.clock.now_naive()).await?
+            {
+                return Ok(unauthorized(&call));
+            }
         }
         if fields.group_weighting_scheme.as_deref() == Some("percent") {
             set_yaml("show_total_grade_as_points", Some(YamlVal::Bool(false)));
@@ -1390,6 +1390,13 @@ async fn run_course_update(
         || fields.enrollment_term_id != course.enrollment_term_id
         || fields.workflow_state != course.workflow_state;
     tx.commit().await.map_err(|_| Fallback("db commit"))?;
+    // `update_final_scores_on_weighting_scheme_change`: `recompute_student_scores`
+    // runs inline outside production (`delay_if_production`)
+    if fields.group_weighting_scheme != course.group_weighting_scheme {
+        let students = canvas_db::gradebook_rows::admin_visible_student_ids(pool, course.id).await?;
+        canvas_db::grade_calculator::recompute_final_score(pool, &students, course.id, now, Default::default())
+            .await?;
+    }
     if let Some(a) = &syllabus_associations {
         a.apply(&crate::user_content::Req::from(&call), course.id).await?;
     }

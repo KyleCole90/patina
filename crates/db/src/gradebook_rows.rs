@@ -3407,3 +3407,112 @@ pub async fn grade_summary_sub_assignments(
     .fetch_all(pool)
     .await
 }
+
+/// `Course#admin_visible_student_enrollments.pluck(:user_id)`
+pub async fn admin_visible_student_ids(pool: &PgPool, course_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT user_id FROM public.enrollments
+         WHERE course_id = $1
+           AND workflow_state NOT IN ('rejected', 'completed', 'deleted')
+           AND type IN ('StudentEnrollment', 'StudentViewEnrollment')",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Assignments `GroupMembership#update_cached_due_dates` recomputes for a
+/// collaborative group: the category's assignments and graded discussions,
+/// plus their active sub-assignments.
+pub async fn group_category_due_date_assignments(
+    pool: &PgPool,
+    course_id: i64,
+    category_id: i64,
+) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "WITH parents AS (
+             SELECT id FROM public.assignments
+             WHERE context_type = 'Course' AND context_id = $1 AND group_category_id = $2
+             UNION
+             SELECT assignment_id FROM public.discussion_topics
+             WHERE context_type = 'Course' AND context_id = $1 AND group_category_id = $2
+               AND assignment_id IS NOT NULL
+         )
+         SELECT id FROM parents
+         UNION
+         SELECT a.id FROM public.assignments a JOIN parents p ON a.parent_assignment_id = p.id
+         WHERE a.type = 'SubAssignment' AND a.workflow_state <> 'deleted'",
+    )
+    .bind(course_id)
+    .bind(category_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `process_cache_for_assignments`: soft-delete the user's submissions, touch
+/// the assignments, then `SubmissionLifecycleManager.recompute_users_for_course`
+/// (inline outside production; `update_grades: false`).
+pub async fn membership_recompute_due_dates(
+    pool: &PgPool,
+    course_id: i64,
+    root_account_id: i64,
+    assignment_ids: &[i64],
+    user_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    if assignment_ids.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE public.submissions SET workflow_state = 'deleted', updated_at = $3
+         WHERE user_id = $1 AND assignment_id = ANY($2) AND workflow_state <> 'deleted'",
+    )
+    .bind(user_id)
+    .bind(assignment_ids)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    sqlx::query("UPDATE public.assignments SET updated_at = $2 WHERE id = ANY($1)")
+        .bind(assignment_ids)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    crate::modules_rows::recompute_slm_for_users(pool, course_id, root_account_id, assignment_ids, &[user_id], now)
+        .await
+}
+
+/// Any anonymous or moderated assignment (`SubmissionLifecycleManager` audits
+/// their due date changes).
+pub async fn any_auditable_assignment(pool: &PgPool, ids: &[i64]) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.assignments WHERE id = ANY($1)
+           AND (COALESCE(anonymous_grading, FALSE) OR COALESCE(moderated_grading, FALSE)))",
+    )
+    .bind(ids)
+    .fetch_one(pool)
+    .await
+}
+
+/// `Course#any_assignment_in_closed_grading_period?`, read from the grading
+/// periods `SubmissionLifecycleManager` cached on the students' submissions.
+pub async fn any_assignment_in_closed_grading_period(
+    pool: &PgPool,
+    course_id: i64,
+    now: NaiveDateTime,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(
+           SELECT 1 FROM public.submissions s
+           JOIN public.assignments a ON a.id = s.assignment_id
+           JOIN public.grading_periods gp ON gp.id = s.grading_period_id
+           JOIN public.enrollments e ON e.user_id = s.user_id AND e.course_id = a.context_id
+           WHERE a.context_type = 'Course' AND a.context_id = $1 AND a.workflow_state <> 'deleted'
+             AND s.workflow_state <> 'deleted' AND gp.workflow_state = 'active' AND gp.close_date < $2
+             AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
+             AND e.workflow_state NOT IN ('rejected', 'deleted', 'inactive'))",
+    )
+    .bind(course_id)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
