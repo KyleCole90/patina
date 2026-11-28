@@ -23,5 +23,24 @@
 - `GetProgressOverview` multi-course (7): `Course.where(id: ids)` with no ORDER BY.
 - `getCoursePeopleQuery` asc tie (4): existing nondeterministic-order fallback.
 
-## Left undone (not blockers; leftovers in `/scratch/wave12-leftovers/graphql-reads/`)
-`GetStudentAssignmentWithReviewerSubmission` (13, peer review assessments), `SearchOutcomeAlignmentsQuery` (6, port the loader SQL; dedupe only safe without ties), `GetRecipientsObservers` (5), `ViewableSubmissionsQuery` (5), `GetCourseAlignmentStatsQuery` (4), and the 1-3 request tail in `graphql-proxied.txt`. Captured real query documents are in `leftovers/docs/`.
+## Continuation (second pass, same slot)
+| Commit | Target | cp11 moved | Gate 1 | Gate 2 (rust = external) | Gate 3 |
+| --- | --- | --- | --- | --- | --- |
+| `44b920cdbc7` | shared: rubric parser + RQD check `pub(super)` (ops_grading) | - | - | - | - |
+| `3ab64d2aefa` | `GetStudentAssignmentWithReviewerSubmission` + 2 peer-review `GetStudentAssignment` | 9 + 2 | 4/4 (+6/6 plain) | 36/36 (4 files) | 18/18 plain, 9/13 reviewer |
+| `a64fa1f464d` | shared: `authorize_outcome_group_read` `pub(super)` | - | - | - | - |
+| `012bbb24665` | `SearchOutcomeAlignmentsQuery`, `GetCourseAlignmentStatsQuery` | 6 + 4 | 5/5, 4/4 | 18/18 | 10/10 |
+| `44c4b19b3b5` | shared: inbox `normalize_recipients` `pub(crate)` | - | - | - | - |
+| `9a9635a4954` | `GetRecipientsObservers` | 5 | 5/5 | 30/30 | 5/5 |
+| `2d7b3e69a5c` | shared: `inbox_user_json` `pub(super)` | - | - | - | - |
+| `ef113519e43` | `ViewableSubmissionsQuery` (ports `PatchedArrayConnection` cursors) | 5 | 5/5 | 2/2 | 5/5 |
+| `07f774cedcd` | `GetExternalToolsQuery`, courses with no tools | 0 | 3/3 | 21/21 | 0/1 (spec course has tools) |
+
+Second pass moved 31 more cp11 requests (102 total). Reviewer fallbacks left: several assigned assessments (no ORDER BY, blocker) and an unreadable submission.
+
+## Remaining (not blockers, not done)
+- `GetDiscussionQuery` student overrides (3) and message user_content (1); `GradebookStudentQuery`/`GradebookAssignmentsQuery` grading periods (2+2) and moderated cases (1+2+1); section-limited `GetCourseQuery` and `Selective_Release_GetStudentsQuery` (2+2).
+- `GetExternalToolsQuery` with tools (1, needs `Lti::ContextToolFinder`), `GetMentionableUsers` (1), `GetInboxSubmissionComments` (1), `IntrospectionQuery` (1, whole-schema dump), `GetTotalRecipients` differentiation tags (1), LTI asset processor cases (1+1).
+- `SpeedGraderLegacy_CommentBankItemsCount`: unauthenticated browser POST (2, Rails redirect and session) and other-user node (1, needs `legacyNode(User)` visibility).
+- Mutations in `graphql-proxied.txt` belong to slot 4.
+Captured documents for these are in `/scratch/wave12-leftovers/graphql-reads/docs/`.
