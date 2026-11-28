@@ -583,6 +583,27 @@ impl AccountShell {
         any_root: bool,
         site_admin: bool,
     ) -> Result<AccountShell, Fallback> {
+        Self::load_with_tz(req, shell, id, extra, any_root, site_admin, false).await
+    }
+
+    /// [`AccountShell::load`] for a page that sets `ENV.CONTEXT_TIMEZONE` and
+    /// formats its times itself, so the account may have a time zone.
+    pub async fn load_tz(req: &Req, shell: &Shell, id: i64, extra: &[&'static str]) -> Result<AccountShell, Fallback> {
+        if shell.fake_student() {
+            return Err(Fallback("student view user"));
+        }
+        Self::load_with_tz(req, shell, id, extra, false, false, true).await
+    }
+
+    async fn load_with_tz(
+        req: &Req,
+        shell: &Shell,
+        id: i64,
+        extra: &[&'static str],
+        any_root: bool,
+        site_admin: bool,
+        allow_tz: bool,
+    ) -> Result<AccountShell, Fallback> {
         let pool = req.ctx.app.db.default_pool();
         let me = shell.user.id;
         let account = db::account(pool, id).await?.ok_or(Fallback("account row"))?;
@@ -593,7 +614,7 @@ impl AccountShell {
         if (!any_root && root != shell.root.id) || (id == shell.site_admin) != site_admin {
             return Err(Fallback("account outside the domain root"));
         }
-        if account.default_time_zone.as_deref().is_some_and(|z| z != "UTC" && z != "Etc/UTC") {
+        if !allow_tz && account.default_time_zone.as_deref().is_some_and(|z| z != "UTC" && z != "Etc/UTC") {
             return Err(Fallback("account time zone"));
         }
         if db::unported_tab_sources(pool).await? {

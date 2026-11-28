@@ -254,6 +254,21 @@ impl Shell {
         Self::load_inner(req, false, None, None, false, false, Allow { root_services: true, ..Allow::default() }).await
     }
 
+    /// [`Shell::load_k5_any_services`] that also allows a root time zone
+    /// (the page formats its times in `shell.time_zone`).
+    pub async fn load_k5_any_services_root_tz(req: &Req) -> Result<Shell, Fallback> {
+        Self::load_inner(
+            req,
+            false,
+            None,
+            None,
+            false,
+            false,
+            Allow { root_services: true, root_time_zone: true, ..Allow::default() },
+        )
+        .await
+    }
+
     /// Like [`Shell::load_k5`] for pages that read `course_nicknames`
     /// preference rows themselves (`courses#index`).
     pub async fn load_k5_nicknames(req: &Req) -> Result<Shell, Fallback> {
@@ -329,20 +344,23 @@ impl Shell {
         if !allow_user_tz && !user_tz.is_utc() {
             return Err(Fallback("user locale, time zone or pronouns"));
         }
-        let time_zone = user_tz.iana;
+        let mut time_zone = user_tz.iana;
         let root = accounts::layout(pool, ctx.domain_root_account.id)
             .await?
             .ok_or(Fallback("root account row"))?;
         let root_settings = Settings::parse(root.settings.as_deref());
+        let root_tz = root.default_time_zone.as_deref().filter(|z| !z.is_empty() && *z != "UTC" && *z != "Etc/UTC");
+        if let Some(z) = root_tz.filter(|_| allow.root_time_zone) {
+            if tz_user.time_zone.as_deref().is_none_or(str::is_empty) {
+                time_zone = crate::routes::calendar::tz::CalTz::resolve(Some(z))?.iana;
+            }
+        }
         if user.pronouns.is_some() && root_settings.truthy("can_add_pronouns") {
             return Err(Fallback("user locale, time zone or pronouns"));
         }
         let root_locale_en = matches!(root.default_locale.as_deref(), Some("en"));
         if root.default_locale.as_deref().is_some_and(|l| !l.is_empty() && l != "en")
-            || root
-                .default_time_zone
-                .as_deref()
-                .is_some_and(|z| !z.is_empty() && z != "UTC" && z != "Etc/UTC")
+            || (root_tz.is_some() && !allow.root_time_zone)
             || (!allow.root_services && !root_services_supported(root.allowed_services.as_deref()))
         {
             return Err(Fallback("root locale, time zone or services"));
@@ -1135,6 +1153,10 @@ struct Allow {
     course_nicknames: bool,
     /// The root's `javascript_csp` (the page adds `ENV.csp` itself).
     csp: bool,
+    /// A root `default_time_zone` other than UTC; `time_zone` then follows
+    /// `Time.zone` (the user's zone, else the root's). The page must format
+    /// its own times in `time_zone`.
+    root_time_zone: bool,
 }
 
 /// `BrandAccountChainResolver#resolve`, or the root when it finds nothing.
