@@ -15,6 +15,20 @@ pub struct RoleData {
     /// Distinct current users per enrollment type on built-in roles, for a
     /// viewer with `:full` enrollment visibility.
     pub base_counts: HashMap<String, i64>,
+    /// `available_custom_course_roles(include_inactive: true)` with counts:
+    /// active first, then by the account's place in the chain (the course's
+    /// account first). Rails' `sort_by` leaves ties unordered; here by id.
+    pub custom_roles: Vec<CustomRole>,
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct CustomRole {
+    pub id: i64,
+    pub base_role_type: String,
+    pub name: String,
+    pub workflow_state: String,
+    pub depth: i32,
+    pub count: i64,
 }
 
 /// `Role.custom_roles_and_counts_for_course(course, user, include_inactive: true)`
@@ -58,7 +72,26 @@ pub async fn role_data_full(
     .bind(&ids)
     .fetch_all(pool)
     .await?;
+    let custom_roles: Vec<CustomRole> = sqlx::query_as(&format!(
+        "WITH RECURSIVE chain AS (
+           SELECT id, parent_account_id, 0 AS depth FROM public.accounts WHERE id = $1
+           UNION ALL
+           SELECT a.id, a.parent_account_id, c.depth + 1 FROM public.accounts a JOIN chain c ON a.id = c.parent_account_id
+         )
+         SELECT r.id, r.base_role_type, r.name, r.workflow_state, c.depth,
+                (SELECT COUNT(DISTINCT e.user_id) FROM public.enrollments e
+                  WHERE e.course_id = $2 AND e.role_id = r.id
+                    AND e.workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive')) AS count
+           FROM public.roles r JOIN chain c ON c.id = r.account_id
+          WHERE r.workflow_state IN ('active', 'inactive') AND r.base_role_type IN {COURSE_ROLE_TYPES}
+          ORDER BY (r.workflow_state = 'active') DESC, c.depth, r.id"
+    ))
+    .bind(account_id)
+    .bind(course_id)
+    .fetch_all(pool)
+    .await?;
     Ok(RoleData {
+        custom_roles,
         has_custom_roles,
         built_in_role_ids: built.into_iter().collect(),
         base_counts: counts.into_iter().collect(),

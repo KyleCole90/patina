@@ -36,6 +36,7 @@ const LINK_VALIDATOR_RIGHTS: &[&str] = &[
 
 const ROSTER_RIGHTS: &[&str] = &[
     "read_roster",
+    "send_messages",
     "manage",
     "manage_students",
     "read_sis",
@@ -116,7 +117,8 @@ pub async fn course_roster(
     Path(course_id): Path<String>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| course_roster_page(req, course_id)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| course_roster_page(req, course_id, headers)).await
 }
 
 fn parse_course_id(raw: &str) -> Result<i64, Fallback> {
@@ -204,26 +206,30 @@ async fn link_validator_page(req: Req, raw_course: String) -> Result<Response, F
     page::render(&req, &shell, page).await
 }
 
-async fn course_roster_page(req: Req, raw_course: String) -> Result<Response, Fallback> {
+async fn course_roster_page(req: Req, raw_course: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     let cid = parse_course_id(&raw_course)?;
     let shell = Shell::load(&req).await?;
     if shell.fake_student() {
         return Err(Fallback("student view user"));
     }
     let ctx = CourseShell::load(&req, &shell, cid, ROSTER_RIGHTS).await?;
-    if !ctx.can("read_roster") {
-        return Err(Fallback("not authorized"));
-    }
-    if !ctx.tab_enabled(TAB_PEOPLE) {
-        return Err(Fallback("people tab disabled"));
-    }
-    let modernized_people = root_flag_enabled(&req, &shell, "people_page_modernization").await?;
-
     let pool = req.ctx.app.db.default_pool();
     let me = shell.user.id;
     let Some(course) = cdb::course_by_id(pool, cid).await? else {
         return Err(Fallback("course not found"));
     };
+    if !ctx.can("read_roster") {
+        // `render_unauthorized_action`, before `page_has_instui_topnav`
+        let public = course.is_public.unwrap_or(false).then(|| course.name.clone().unwrap_or_default());
+        return crate::routes::groups_collab::pages::render_unauthorized_page(
+            &req, &shell, &headers, Box::new(move |p| ctx.page(p)), public.as_deref(), None, false,
+        )
+        .await;
+    }
+    if !ctx.tab_enabled(TAB_PEOPLE) {
+        return Err(Fallback("people tab disabled"));
+    }
+    let modernized_people = root_flag_enabled(&req, &shell, "people_page_modernization").await?;
 
     let now = req.ctx.clock.now_naive();
     let completed = course.workflow_state == "completed";
@@ -238,13 +244,7 @@ async fn course_roster_page(req: Req, raw_course: String) -> Result<Response, Fa
         term_end_at.is_some_and(|e| e < now)
     };
     let concluded = completed || soft_concluded;
-    if concluded {
-        return Err(Fallback("concluded course roster"));
-    }
     let is_master_course = !cdb::master_course_ids(pool, &[cid]).await?.is_empty();
-    if cdb::course_has_section_restricted_enrollment(pool, cid, me).await? {
-        return Err(Fallback("section restricted course roster"));
-    }
 
     let roles = cdb::course_roles_for_account(pool, course.root_account_id).await?;
     let builtin_role_ids: HashMap<&str, i64> = roles
@@ -261,10 +261,22 @@ async fn course_roster_page(req: Req, raw_course: String) -> Result<Response, Fa
 
     // Check if viewer can see full roster for accurate role counts and CONTEXTS
     let read_as_admin = ctx.can("read_as_admin");
-    if !read_as_admin && !ctx.can("view_all_grades") && !ctx.can("manage_students") {
-        // Student/observer visibility filters may hide invited enrollments from counts
-        return Err(Fallback("non-admin course roster counts"));
-    }
+    // `enrollment_visibility_level_for(@current_user)`: what `users_visible_to` counts
+    let vis_rows = cdb::course_section_visibilities(pool, cid, me).await?;
+    let limited_to_section = !vis_rows.is_empty() && vis_rows.iter().all(|v| v.1);
+    let has_admin = ["read_as_admin", "view_all_grades", "manage_grades", "manage_students", "allow_course_admin_actions"]
+        .iter()
+        .any(|r| ctx.can(r));
+    let sections_of = || vis_rows.iter().map(|v| v.0).collect::<Vec<_>>();
+    let visibility = if !(ctx.can("read_roster") || has_admin) {
+        cdb::Visibility::Restricted(vis_rows.iter().filter_map(|v| v.2).chain([me]).collect())
+    } else if limited_to_section {
+        if has_admin { cdb::Visibility::Sections(sections_of()) } else { cdb::Visibility::SectionsLimited(sections_of()) }
+    } else if has_admin {
+        cdb::Visibility::Full
+    } else {
+        cdb::Visibility::Limited
+    };
 
     let chain_rows = pedb::account_chain_settings(pool, course.account_id).await?;
     let chain_ids: Vec<i64> = chain_rows.iter().map(|a| a.id).collect();
@@ -272,7 +284,7 @@ async fn course_roster_page(req: Req, raw_course: String) -> Result<Response, Fa
         account_inherited_bool(&chain_rows, "allow_assign_to_differentiation_tags", false);
 
     let role_counts: HashMap<String, i64> =
-        cdb::course_builtin_role_counts(pool, cid, course.root_account_id)
+        cdb::course_builtin_role_counts(pool, cid, course.root_account_id, &visibility)
             .await?
             .into_iter()
             .collect();
@@ -280,7 +292,7 @@ async fn course_roster_page(req: Req, raw_course: String) -> Result<Response, Fa
     let custom_role_counts: HashMap<i64, i64> = if custom_roles.is_empty() {
         HashMap::new()
     } else {
-        cdb::course_custom_role_counts(pool, cid, course.root_account_id)
+        cdb::course_custom_role_counts(pool, cid, course.root_account_id, &visibility)
             .await?
             .into_iter()
             .collect()
@@ -332,17 +344,9 @@ async fn course_roster_page(req: Req, raw_course: String) -> Result<Response, Fa
     let course_name = course.name.clone().unwrap_or_default();
     let base_url = req.base_url();
     let available = course.workflow_state == "available";
-    let recently_ended = course.conclude_at.is_some_and(|e| {
-        e < now && e > (now - chrono::Duration::days(30))
-    });
-    let course_ctx_state = if !concluded {
-        "active"
-    } else if recently_ended {
-        "recently_active"
-    } else {
-        "inactive"
-    };
-    let course_ctx_available = !concluded && available;
+    // `load_all_contexts(context: @context)` adds the course as `:current`
+    let course_ctx_state = "active";
+    let course_ctx_available = available;
     let mut contexts_courses = Map::new();
     contexts_courses.insert(
         cid.to_string(),
@@ -395,8 +399,13 @@ async fn course_roster_page(req: Req, raw_course: String) -> Result<Response, Fa
             );
         }
     }
+    // `enrollment_visibility_level_for(require_message_permission: true)`:
+    // `:restricted` without `send_messages`, else `:sections` or `:full`
     let mut contexts_sections = Map::new();
-    for s in &sections {
+    let ctx_sections = sections.iter().filter(|s| {
+        ctx.can("send_messages") && (!limited_to_section || vis_rows.iter().any(|v| v.0 == s.id))
+    });
+    for s in ctx_sections {
         contexts_sections.insert(
             s.id.to_string(),
             json!({
@@ -450,7 +459,7 @@ async fn course_roster_page(req: Req, raw_course: String) -> Result<Response, Fa
             .iter()
             .all(|t| t == "StudentEnrollment" || t == "StudentViewEnrollment");
 
-    let pending_invitations = cdb::course_invited_distinct_user_count(pool, cid).await?;
+    let pending_invitations = cdb::course_invited_distinct_user_count(pool, cid, &visibility).await?;
     let student_count = if allow_assign_to_diff_tags {
         Some(cdb::course_student_enrollment_count(pool, cid).await?)
     } else {
@@ -620,9 +629,10 @@ async fn course_roster_page(req: Req, raw_course: String) -> Result<Response, Fa
 
     // Render `app/views/context/roster.html.erb` + `_roster_right_side.html.erb`
     let mut menu = String::new();
+    // `can_do` with several rights is `grants_any_right?`
     if ctx.can("allow_course_admin_actions")
-        && ctx.can("manage_students")
-        && ctx.can("read_prior_roster")
+        || ctx.can("manage_students")
+        || ctx.can("read_prior_roster")
     {
         menu.push_str(&format!(
             "        <li role=\"presentation\">\n        <a href=\"/courses/{cid}/users/prior\"><i class=\"icon-clock\"></i>View Prior Enrollments</a>\n        </li>\n"

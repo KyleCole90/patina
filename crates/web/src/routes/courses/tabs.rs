@@ -243,11 +243,10 @@ async fn course_tabs_action(
     english_context_full(&call, &course).await?;
 
     let includes = ruby_array(&call.params, "include").unwrap_or_default();
-    if includes.iter().any(|i| i == "course_subject_tabs") {
-        return Err(Fallback("course_subject_tabs"));
-    }
+    // `course_subject_tabs` only changes a K-5 subject course
+    let subject_tabs = includes.iter().any(|i| i == "course_subject_tabs");
 
-    let (can_read, tabs) = match compute_course_tabs(&call, &course, true).await? {
+    let (can_read, tabs) = match compute_course_tabs(&call, &course, true, subject_tabs).await? {
         Some(v) => v,
         None => return Ok(call.error(ApiError::NotFound)),
     };
@@ -302,7 +301,7 @@ async fn update_course_tab_action(
         return Ok(unauthorized(&call));
     }
 
-    let Some((_can_read, tabs)) = compute_course_tabs(&call, &course, false).await? else {
+    let Some((_can_read, tabs)) = compute_course_tabs(&call, &course, false, false).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
 
@@ -624,6 +623,7 @@ async fn compute_course_tabs(
     call: &Call,
     course: &cdb::CourseFull,
     allow_k5: bool,
+    subject_tabs: bool,
 ) -> Result<Option<(bool, Vec<Tab>)>, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     if course.horizon_course || course.homeroom_course {
@@ -711,7 +711,10 @@ async fn compute_course_tabs(
         tools,
     };
     let can = |r: &str| rights.get(r).copied().unwrap_or(false);
-    let tabs = if k5_subject {
+    let tabs = if k5_subject && subject_tabs {
+        let groups = cdb::course_has_active_groups(pool, course.id).await?;
+        nav::course_subject_tabs(&cf, &can, groups)
+    } else if k5_subject {
         if hidden_tools {
             return Err(Fallback("k5 course tabs with hidden external tool"));
         }

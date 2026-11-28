@@ -754,9 +754,6 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
         return Err(Fallback("courses#settings section-limited roster"));
     }
     let role_data = sdb::role_data_full(pool, cid, course.account_id, course.root_account_id).await?;
-    if role_data.has_custom_roles {
-        return Err(Fallback("courses#settings custom course roles"));
-    }
 
     let sections = sdb::sections(pool, cid).await?;
     if sdb::has_name_ties(&sections) {
@@ -976,7 +973,20 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
             "label": label,
             "plural_label": plural,
             "id": rid,
-            "custom_roles": [],
+            "custom_roles": role_data
+                .custom_roles
+                .iter()
+                .filter(|cr| cr.base_role_type == name)
+                .map(|cr| json!({
+                    "id": cr.id,
+                    "base_role_name": cr.base_role_type,
+                    "name": cr.name,
+                    "label": cr.name,
+                    "asset_string": format!("role_{}", cr.id),
+                    "workflow_state": cr.workflow_state,
+                    "count": cr.count,
+                }))
+                .collect::<Vec<_>>(),
             "count": count,
         }));
     }
@@ -1239,8 +1249,11 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
     let mut sortable_tabs_json: Vec<Value> = Vec::new();
     if can_update && !elementary_homeroom {
         if elementary_subject {
-            if ctx.tabs().iter().any(|t| t.external) {
-                return Err(Fallback("courses#settings external tool nav tab"));
+            // tools saved in `tab_configuration` keep their saved position and flag
+            if ctx.tabs().iter().any(|t| t.external)
+                && course.tab_configuration.as_deref().is_some_and(|c| c.contains("context_external_tool"))
+            {
+                return Err(Fallback("courses#settings configured external tool nav tab"));
             }
             let disabled_msg = "Tab disabled, won't appear in subject navigation";
             // `Course#tabs_available(user, for_reordering: true, course_subject_tabs: true)`
@@ -1337,6 +1350,11 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
                 obj.insert("disabled_message".into(), json!(disabled_msg));
                 sortable_tabs_json.push(Value::Object(obj));
             }
+            // `course_subject_tabs`: tools go to the bottom (Groups stays put
+            // when reordering)
+            for t in ctx.tabs().iter().filter(|t| t.external) {
+                sortable_tabs_json.push(tool_tab_json(t, cid, disabled_msg));
+            }
         } else {
             let raw_tabs = ctx.tabs();
             for t in raw_tabs {
@@ -1353,7 +1371,8 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
                 // Rails serializes the raw `tabs_available` hashes: the route
                 // helper name as `href`, plus `icon`, `visibility`, `hidden_unused`.
                 let TabId::Builtin(n) = t.id else {
-                    return Err(Fallback("courses#settings external tool nav tab"));
+                    sortable_tabs_json.push(tool_tab_json(t, cid, disabled_msg));
+                    continue;
                 };
                 let (href_name, icon) = match n {
                     0 => ("course_path", None),
@@ -1498,6 +1517,19 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
             right,
             "      <tr>\n        <th>{plural}:</th>\n        <td>{disp}</td>\n      </tr>\n"
         );
+        // `skip_custom_role?`: inactive with nobody in it
+        for cr in role_data.custom_roles.iter().filter(|cr| cr.base_role_type == name) {
+            if cr.count == 0 && cr.workflow_state == "inactive" {
+                continue;
+            }
+            let inactive = if cr.workflow_state == "inactive" { " (inactive)" } else { "" };
+            let disp = if cr.count == 0 { "None".to_string() } else { cr.count.to_string() };
+            let _ = write!(
+                right,
+                "        <tr>\n          <th>\n            {}{inactive}:\n          </th>\n          <td>{disp}</td>\n        </tr>\n",
+                html_escape(&cr.name)
+            );
+        }
     }
     right.push_str("    </tbody>\n  </table>\n</div>\n");
 
@@ -2631,4 +2663,28 @@ fn parse_grading_standard_data(raw: Option<&str>) -> Option<Vec<(String, f64)>> 
         }
     }
     (!out.is_empty()).then_some(out)
+}
+
+/// `Lti::ExternalToolTab#tabs`' hash for a tool, as `tabs_available` returns it
+/// for reordering, plus the settings page's `disabled_message`.
+fn tool_tab_json(t: &crate::page::Tab, course_id: i64, disabled_msg: &str) -> Value {
+    let TabId::Tool(tool_id) = t.id else { unreachable!("tool tab") };
+    let mut args = vec![json!(course_id), json!(tool_id)];
+    let mut obj = Map::new();
+    obj.insert("id".into(), json!(format!("context_external_tool_{tool_id}")));
+    obj.insert("label".into(), json!(t.label));
+    obj.insert("css_class".into(), json!(format!("context_external_tool_{tool_id}")));
+    obj.insert("visibility".into(), t.visibility.as_ref().map_or(Value::Null, |v| json!(v)));
+    obj.insert("href".into(), json!("course_external_tool_path"));
+    obj.insert("external".into(), json!(true));
+    obj.insert("hidden".into(), json!(t.hidden));
+    if t.target.as_deref() == Some("_blank") {
+        args.push(json!({"display": "borderless"}));
+        obj.insert("args".into(), Value::Array(args));
+        obj.insert("target".into(), json!("_blank"));
+    } else {
+        obj.insert("args".into(), Value::Array(args));
+    }
+    obj.insert("disabled_message".into(), json!(disabled_msg));
+    Value::Object(obj)
 }

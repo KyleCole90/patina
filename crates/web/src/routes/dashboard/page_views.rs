@@ -205,7 +205,7 @@ async fn user_dashboard_action(req: Req, cookie_hdr: Option<String>) -> Outcome 
         return Err(Fallback("dashboard invitations without ORDER BY"));
     }
     let invitations_html = match invitations.first() {
-        Some(inv) => render_dashboard_invitation(inv)?,
+        Some(inv) => render_dashboard_invitation(inv, &req.ctx.csrf)?,
         None => String::new(),
     };
     let roles = shell.roles();
@@ -1429,7 +1429,7 @@ fn url_escape_iso(dt: chrono::NaiveDateTime) -> String {
 }
 
 /// `shared/_dashboard_invitation`.
-pub(crate) fn render_dashboard_invitation(inv: &db::DashboardInvitationRow) -> Result<String, Fallback> {
+pub(crate) fn render_dashboard_invitation(inv: &db::DashboardInvitationRow, csrf: &crate::ctx::Csrf) -> Result<String, Fallback> {
     // Course#friendly_name (an elementary course's alt_name setting)
     if inv.course_settings.as_deref().is_some_and(|s| s.contains("alt_name"))
         || inv.role_account_settings.as_deref().is_some_and(|s| s.contains("horizon_account"))
@@ -1459,6 +1459,15 @@ pub(crate) fn render_dashboard_invitation(inv: &db::DashboardInvitationRow) -> R
     };
     let cid = inv.course_id;
     let uuid_attr = html_escape_attr(uuid);
+    // `form_tag` adds the token while forgery protection is on
+    let token = if csrf.protect {
+        let mut pad = [0u8; canvas_core::csrf::TOKEN_LEN];
+        getrandom::fill(&mut pad).map_err(|_| Fallback("csrf pad"))?;
+        let t = canvas_core::csrf::mask(&csrf.token, pad);
+        format!(r#"<input type="hidden" name="authenticity_token" value="{}" autocomplete="off" />"#, html_escape_attr(&t))
+    } else {
+        String::new()
+    };
     Ok(format!(
         r#"<div class="ic-notification ic-notification--success">
   <div class="ic-notification__icon" role="presentation">
@@ -1472,7 +1481,7 @@ pub(crate) fn render_dashboard_invitation(inv: &db::DashboardInvitationRow) -> R
       You have been invited to join <a href="/courses/{cid}?invitation={uuid_attr}">{}</a> with the following user role: {}
     </div>
     <div class="ic-notification__actions">
-      <form action="/courses/{cid}/enrollment_invitation" accept-charset="UTF-8" method="post"><input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" />
+      <form action="/courses/{cid}/enrollment_invitation" accept-charset="UTF-8" method="post"><input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" />{token}
         <input type="hidden" name="invitation" value="{uuid_attr}" />
         <button type="submit" name="reject" class="Button Button--small">Decline</button>
         <button type="submit" name="accept" class="Button Button--small Button--success">Accept</button>
@@ -1590,7 +1599,7 @@ fn render_sidebar_new_course_form(csrf_raw: &canvas_core::csrf::Raw, can_manage_
 }
 
 /// Renders `app/views/shared/_new_course_form.html.erb`.
-fn render_new_course_form(csrf_raw: &canvas_core::csrf::Raw, can_manage_vis: bool) -> String {
+pub(crate) fn render_new_course_form(csrf_raw: &canvas_core::csrf::Raw, can_manage_vis: bool) -> String {
     let mut pad = [0u8; canvas_core::csrf::TOKEN_LEN];
     getrandom::fill(&mut pad).expect("OS randomness");
     let masked = canvas_core::csrf::mask(csrf_raw, pad);
@@ -3270,17 +3279,30 @@ pub(crate) async fn teacher_todo_and_coming_up(
         out.push_str(&format!(
             "\n      <h2 class=\"todo-list-header\" tabindex=\"-1\">\n          {heading}\n      </h2>\n      <ul class=\"right-side-list to-do-list\">\n"
         ));
+        // the label reads `assignment.needs_grading_count` (`manual_count`, every
+        // section) while the badge is the viewer's (section-filtered) count
+        let mut full_counts: HashMap<i64, i64> = HashMap::new();
+        let mut by_course: HashMap<i64, Vec<i64>> = HashMap::new();
+        for r in &grading_rows {
+            by_course.entry(r.context_id).or_default().push(r.id);
+        }
+        for (cid, ids) in &by_course {
+            for (aid, n) in canvas_db::serializer_assignment_rows::needs_grading_counts(pool, *cid, ids, None).await? {
+                full_counts.insert(aid, n);
+            }
+        }
         for (i, r) in grading_rows.iter().enumerate() {
             let hidden_style = if i >= visible_limit { "display: none;" } else { "" };
             let target_attr = if open_in_new_tab { "target=\"_blank\"" } else { "" };
             let cnt = grading_counts.get(&r.id).copied().unwrap_or(0);
+            let total = full_counts.get(&r.id).copied().unwrap_or(cnt);
             let badge = if cnt > 999 { "999+".to_string() } else { cnt.to_string() };
             let sr_label = if cnt > 999 {
                 "More than 999 submissions need grading".to_string()
-            } else if cnt == 1 {
+            } else if total == 1 {
                 "1 submission needs grading".to_string()
             } else {
-                format!("{cnt} submissions need grading")
+                format!("{total} submissions need grading")
             };
             let a_opt = arows_opt.as_ref().and_then(|ar| ar.assignments.get(&r.id));
             let title = a_opt.and_then(|a| a.title.as_deref()).unwrap_or("");
@@ -3571,7 +3593,7 @@ pub(crate) async fn teacher_todo_and_coming_up(
             match item {
                 UpcomingItem::Cal { start_at, title, ctx_name, .. } => {
                     let href = format!(
-                        "{}/calendar?month={}&year={}",
+                        "{}/calendar?month={}&amp;year={}",
                         call.origin,
                         start_at.month(),
                         start_at.year()

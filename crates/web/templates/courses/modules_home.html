@@ -1,0 +1,953 @@
+
+{% if tag_conv %}
+    <div id="differentiation-tag-converter-message-root"></div>
+{% endif %}
+      
+
+{% if can_edit %}
+  <div tabindex="0" class="drag_and_drop_warning screenreader-only" >
+    Warning: For improved accessibility in reordering Modules (or Module items), please use the Move To Dialog option found in the menu.
+  </div>
+{% endif %}
+
+
+{% if instui_header %}
+<div id="context-modules-header-root" data-props='{{ header_props }}'></div>
+
+{% else %}
+
+  <div class="screenreader-only">{{ course_name }}</div>
+  <h2 class="context-modules-title screenreader-only">Course Modules</h2>
+
+<div class="header-bar">
+  <div class="header-bar-right header-bar__module-layout">
+    <div class="header-bar-right__buttons">
+      <button class="btn" id="expand_collapse_all" aria-expanded="false" data-expand="false" data-url="/courses/{{ cid }}/collapse_all_modules" aria-label="Collapse All Modules">Collapse All</button>
+{% if can_view_grades %}
+        <a class="btn module_progressions_link" href="/courses/{{ cid }}/modules/progressions">View Progress</a>
+{% endif %}
+{% if can_publish %}
+        <div id="context-modules-publish-menu" data-course-id="{{ cid }}" data-progress-id="" style="display: inline-block;" data-disabled="true"></div>
+{% endif %}
+{% if can_add %}
+        <button class="btn btn-primary add_module_link">
+          <i class="icon-plus" role="presentation"></i>
+          <span class="screenreader-only">Add</span>
+          Module
+        </button>
+{% endif %}
+    </div>
+  </div>
+</div>
+{% endif %}
+
+<div id="external-tool-mount-point"></div>
+<div id="direct-share-mount-point"></div>
+<div id="differentiated-modules-mount-point"></div>
+<div id="vdd_tooltip_mount"></div>
+<div class="item-group-container" id="context_modules_sortable_container">
+  <div class="module-selector-container">
+{% if can_edit and feature_teacher_mod_sel %}
+        <div class="module-selector" id="teacher_module_view_selection">
+          <label for="show_teacher_only_module_id">
+            Teachers View
+          </label>
+          <select id="show_teacher_only_module_id" class="module-select" aria-describedby="show_teacher_only_module_id_description">
+            <option value="0"
+              selected=selected >
+              All Modules
+            </option>
+          </select>
+          <span class="description" id="show_teacher_only_module_id_description">Selected module will be visible to teachers</span>
+        </div>
+{% endif %}
+  </div>
+
+  <div id="no_context_modules_message" style="display:none;">
+{% if can_create_module %}
+      <div id="modules_homepage_user_create"></div>
+{% else %}
+      <p>No modules have been defined for this course.</p>
+{% endif %}
+  </div>
+  <div
+    id="context_modules"
+    aria-label="Course Modules"
+    class="ig-list {% if can_add or can_edit %}editable{% endif %}"
+  >
+      
+  </div>
+
+</div>
+
+
+
+<div
+  class="item-group-condensed context_module
+    {%+ if can_add %}editable_context_module{% endif +%}
+    
+    "
+    aria-label=""
+    data-workflow-state="{{ '{{' }} workflow_state {{ '}}' }}"
+    data-module-url="/courses/{{ cid }}/modules/{{ '{{' }} id {{ '}}' }}"
+    data-module-id="{{ '{{' }} id {{ '}}' }}"
+    id="context_module_blank"
+    style="display: none;"
+>
+  <a id="module_"></a>
+  <div class="ig-header header" id="">
+    <span
+      class="sortable-handle reorder_module_link"
+      title="Drag to reorder modules"
+      style="display: none;"
+    >
+      <i aria-hidden="true" class="icon-drag-handle"></i>
+    </span>
+    <h2 class='screenreader-only'>&nbsp;</h2>
+    <span
+      role="button"
+      tabindex="0"
+      href="/courses/{{ cid }}/modules/{{ '{{' }} id {{ '}}' }}/collapse"
+      class="ig-header-title collapse_module_link ellipsis"
+      aria-controls="context_module_content_"
+      aria-expanded="true"
+      aria-label="&nbsp; toggle module visibility"
+      title="&nbsp;"
+    >
+      <i class="icon-mini-arrow-down"></i>
+      <span class="name">&nbsp;</span>
+    </span>
+    <span
+      role="button"
+      tabindex="0"
+      href="/courses/{{ cid }}/modules/{{ '{{' }} id {{ '}}' }}/collapse"
+      class="ig-header-title expand_module_link ellipsis"
+      aria-controls="context_module_content_"
+      aria-expanded="false"
+      aria-label="&nbsp; toggle module visibility"
+      title="&nbsp;"
+    >
+      <i class="icon-mini-arrow-right"></i>
+      <span class="name ellipsis">&nbsp;</span>
+    </span>
+    
+
+<div class="prerequisites">
+
+  <div class="prerequisites_message" title='Prerequisites: ' style="display: none;">
+    Prerequisites:
+    
+  </div>
+</div>
+
+    <div class="module_header_items">
+      <div class="ig-header-admin">
+
+        <div class="requirements_message" data-requirement-type="">
+        </div>
+
+
+{% if can_edit %}
+          <div
+            data-course-id=""
+            data-module-id=""
+            data-published="false"
+            class="module-publish-icon">
+          </div>
+{% endif %}
+
+{% if can_add %}
+          <button
+            aria-label="Add Content to module"
+            rel="/courses/{{ cid }}/modules/{{ '{{' }} id {{ '}}' }}/items"
+            class="add_module_item_link Button--icon-action"><i class="icon-plus"></i><span class="screenreader-only">Add Content to module</span>
+          </button>
+{% endif %}
+
+{% if can_view or can_direct_share %}
+          <button class="Button--icon-action al-trigger" aria-label="Manage module" aria-haspopup="false">
+            <i class="icon-more" aria-hidden="true"></i>
+          </button>
+          <ul class="al-options">
+{% if can_edit %}
+              <li role="presentation">
+                <a
+                  href="/courses/{{ cid }}/modules/{{ '{{' }} id {{ '}}' }}"
+                  class="icon-edit edit_module_link"
+                  title="Edit">Edit</a>
+              </li>
+              <li role="presentation" class="move-contents-container" style="display:none;">
+                <a
+                  href="#{{ '{{' }} id {{ '}}' }}"
+                  class="move_module_contents_link icon-move-down"
+                  title="Move module contents">Move Contents...
+                </a>
+              </li>
+              <li role="presentation">
+                <a
+                  href="#{{ '{{' }} id {{ '}}' }}"
+                  class="move_module_link icon-updown"
+                  title="Move this module">Move Module...</a>
+              </li>
+              <li role="presentation">
+                  <a
+                    href="#{{ '{{' }} id {{ '}}' }}"
+                    class="assign_module_link icon-permissions"
+                    title="Assign this module">Assign To...
+                  </a>
+              </li>
+{% endif %}
+{% if can_delete %}
+              <li role="presentation">
+                <a
+                  href="/courses/{{ cid }}/modules/{{ '{{' }} id {{ '}}' }}"
+                  class="delete_module_link icon-trash"
+                  title="Delete this module">Delete</a>
+              </li>
+{% endif %}
+{% if can_add %}
+              <li role="presentation" class="duplicate_module_menu_item">
+                <a
+                  href="/api/v1/courses/{{ cid }}/modules/{{ '{{' }} id {{ '}}' }}/duplicate"
+                  class="duplicate_module_link icon-copy-course"
+                  aria-label="Duplicate module"
+                  title="Duplicate this module">Duplicate</a>
+              </li>
+{% endif %}
+{% if can_direct_share %}
+              <li role="presentation">
+                <a
+                  href="#"
+                  class="module_send_to icon-user"
+                  aria-label="Send this module to another user..."
+                  title="Send this module to another user...">
+                    Send To...
+                </a>
+              </li>
+              <li role="presentation">
+                <a
+                  href="#"
+                  class="module_copy_to icon-duplicate"
+                  aria-label="Copy this module to a course..."
+                  title="Copy this module to a course...">
+                    Copy To...
+                </a>
+              </li>
+{% endif %}
+          </ul>
+{% endif %}
+        <span style="display: none;">
+          <span class="name"></span>
+          <span class="id"></span>
+          <span class="publish_final_grade">&nbsp;</span>
+          <span class="require_sequential_progress"></span>
+        </span>
+      </div>
+{% if can_edit %}
+        <div class="view_assign">
+        </div>
+{% endif %}
+    </div>
+  </div>
+
+  <div class="content" id="context_module_content_">
+{% if not modules_perf_active %}
+      <ul class="ig-list items context_module_items {% if can_view %}manageable{% endif %}">
+      </ul>
+{% endif %}
+      <div class='module_dnd' data-context-module-id=""></div>
+
+    <div class="footer">
+      <div class="progression_container">
+        <a href="#" class="progression_details_link" title="See Student Progress for this Module" style="display: none;">
+          <span class="progression_started"><span class="progression_started_count">0</span> In Progress</span> <span class="progression_complete"><span class="progression_complete_count">0</span> Complete</span>
+        </a>
+        <div class="unlock_details" style="display: none;">
+          <div class="unlock_at" style="display: none;"></div>
+          Will unlock <span class="displayed_unlock_at" >&nbsp;</span>
+        </div>
+      </div><!-- progression_container -->
+    </div><!-- footer -->
+  </div>
+</div>
+
+
+
+<li
+  id="context_module_item_blank"
+  style="display: none;"
+  class="
+    context_module_item
+    {%+ if is_student %}student-view{% endif +%}
+    
+    
+    indent_0
+    
+    _requirement
+    
+    
+  "
+>
+  <div class="ig-row   {% if is_student %}student-view{% endif %} no-estimated-duration">
+    <div aria-hidden="true" class="ig-handle">
+      <span
+        class="draggable-handle move_item_link"
+        title="Drag to reorder or move item to another module"
+      >
+        <i class="icon-drag-handle" aria-hidden="true"></i>
+      </span>
+    </div>
+
+    <span class="type_icon" title="" role="none">
+      <span class="screenreader-only"></span>
+      <span class="ig-type-icon" aria-hidden="true">
+        <i class="icon-document"></i>
+        <i class="icon-paperclip"></i>
+        <i class="icon-discussion"></i>
+        <i class="icon-assignment"></i>
+        <i class="icon-quiz"></i>
+        <i class="icon-quiz icon-Solid"></i>
+        <i class="icon-link"></i>
+        <img id="mc_icon" src="/images/icons/mc-assignment-unpub-v2.svg"
+            alt="Mastery Connect" style="display: none; width: 1rem; height: 1rem;"/>
+      </span>
+    </span>
+
+    <div class="ig-info">
+
+      <div class="module-item-title">
+        <span class="item_name">
+            <a
+              title=""
+              class="ig-title title item_link"
+              href="/courses/{{ cid }}/modules/items/{{ '{{' }} id {{ '}}' }}"
+              aria-describedby="module-item-{{ '{{' }} id {{ '}}' }}-details"
+            >
+              
+            </a>
+
+          <span title="" class="title locked_title"></span>
+          <span class="points_possible" style="display: none;">&nbsp;</span>
+          <span class="requirement" style="display: none;">&nbsp;</span>
+          <span class="completion_requirement" style="display: none;">&nbsp;</span>
+          <span class="position" style="display: none;"></span>
+          <span class="url" style="display: none;"></span>
+          <span class="new_tab" style="display: none;">{% if can_view %}0{% endif %}</span>
+          <span class="estimated_duration_minutes" style="display: none;"></span>
+          <span class="can_set_estimated_duration" style="display: none;"></span>
+        </span>
+      </div>
+
+      <div class="module_item_icons nobr">
+        <!-- dead code? -->
+        <span class="criterion ">
+          <span class="min_score" style="display: none;">&nbsp;</span>
+          <span class="min_percentage" style="display: none;">&nbsp;</span>
+          <span class="criterion_type" style="display: none;">&nbsp;</span>
+        </span>
+        <!-- /dead code -->
+        <span class="type" style="display: none;">&nbsp;</span>
+        <span class="id" style="display: none;">&nbsp;</span>
+        <span class="graded" style="display: none;">0</span>
+      </div>
+
+      <div id="module-item-{{ '{{' }} id {{ '}}' }}-details" class="ig-details">
+          <div id="module-item-{{ '{{' }} id {{ '}}' }}-due-date" class="due_date_display ig-details__item"></div>
+{% if not is_student %}
+            <div id="module-item-{{ '{{' }} id {{ '}}' }}-points" class="points_possible_display ig-details__item"></div>
+{% endif %}
+{% if not is_student and peer_review_alloc %}
+          <div class="peer-review-info-container" id="module_teacher_peer_review_info_{{ '{{' }} content_id {{ '}}' }}_{{ '{{' }} context_module_id {{ '}}' }}" style="display: none;"></div>
+{% endif %}
+        <div id="module-item-{{ '{{' }} id {{ '}}' }}-requirement" class="requirement-description ig-details__item">
+          <span class="completion_requirement">
+            <span class="requirement_type min_score_requirement">
+              <span class="unfulfilled">
+                Score at least <span class="min_score">&nbsp;</span>
+                <span class="screenreader-only">Must score at least <span class="min_score">&nbsp;</span> to complete this module item</span>
+              </span>
+              <span class="fulfilled">
+                Scored at least <span class="min_score">&nbsp;</span>
+                <span class="screenreader-only">Module item has been completed by scoring at least <span class="min_score">&nbsp;</span></span>
+              </span>
+            </span>
+            <span class="requirement_type min_percentage_requirement">
+              <span class="unfulfilled">
+                Score at least <span class="min_percentage">&nbsp;</span>%
+                <span class="screenreader-only">Must score at least <span class="min_percentage">&nbsp;</span>% to complete this module item</span>
+              </span>
+              <span class="fulfilled">
+                Scored at least <span class="min_percentage">&nbsp;</span>%
+                <span class="screenreader-only">Module item has been completed by scoring at least <span class="min_percentage">&nbsp;</span>%</span>
+              </span>
+            </span>
+            <span class="requirement_type must_view_requirement">
+              <span class="unfulfilled">
+                View
+                <span class="screenreader-only">Must view in order to complete this module item</span>
+              </span>
+              <span class="fulfilled">
+                Viewed
+                <span class="screenreader-only">Module item has been viewed and is complete</span>
+              </span>
+            </span>
+            <span class="requirement_type must_mark_done_requirement">
+              <span class="unfulfilled">
+                Mark done
+                <span class="screenreader-only">Must mark this module item done in order to complete</span>
+              </span>
+              <span class="fulfilled">
+                Marked done
+                <span class="screenreader-only">Module item marked as done and is complete</span>
+              </span>
+            </span>
+            <span class="requirement_type must_contribute_requirement">
+              <span class="unfulfilled">
+                Contribute
+                <span class="screenreader-only">Must contribute to this module item to complete it</span>
+              </span>
+              <span class="fulfilled">
+                Contributed
+                <span class="screenreader-only">Contributed to this module item and is complete</span>
+              </span>
+            </span>
+            <span class="requirement_type must_submit_requirement">
+              <span class="unfulfilled">
+                Submit
+                <span class="screenreader-only">Must submit this module item to complete it</span>
+              </span>
+              <span class="fulfilled">
+                Submitted
+                <span class="screenreader-only">Module item submitted and is complete</span>
+              </span>
+            </span>
+          </span>
+        </div> <!-- requirement description end -->
+        <div class="estimated_duration_display ig-details__item"></div>
+        <div class="mc_objectives ig-details__item"></div>
+      </div>
+        </div>
+{% if not can_view %}
+      <div class="module-item-status-icon"></div> 
+{% endif %}
+      <div class="ig-admin">
+          <span
+            data-module-item-id=""
+            data-module-type=""
+            data-content-id=""
+            class="lock-icon"
+          >
+          </span>
+          <span
+            data-module-item-name=""
+            data-module-type=""
+            data-content-id=""
+            data-id=""
+            data-course-id=""
+            data-module-id=""
+            data-module-item-id=""
+            data-assignment-id=""
+            data-is-cyoeable=""
+            data-published=""
+            data-publishable="true"
+            data-unpublishable="true"
+            data-publish-at=""
+            data-publish-title=""
+            title=""
+            data-tooltip
+            class="publish-icon unpublished"
+          >
+            <i class="icon-unpublished"></i>
+          </span>
+
+        <div class="inline-block cog-menu-container">
+          <a class="al-trigger al-trigger-gray" role="button" tabindex="0">
+            <i class="icon-more" aria-hidden="true"></i>
+            <span class="screenreader-only">Manage item</span>
+          </a>
+{% if additional_speedgrader_links %}
+            <ul class="al-options">
+                <li role="presentation"><a href="/courses/{{ cid }}/modules/items/{{ '{{' }} id {{ '}}' }}" class="edit_item_link edit_link" title="Edit item details"><i class='icon-edit'></i> Edit</a></li>
+{% if can_manage_speed_grader %}
+                <li id="speed-grader-container-blank" role='presentation' class="speed-grader-link-container hidden">
+                  <a href="/courses/{{ cid }}/gradebook/speed_grader?assignment_id={{ '{{' }} assignment_id {{ '}}' }}" target="_blank" rel="noopener" title="SpeedGrader"><i class='icon-speed-grader'></i> SpeedGrader</a>
+                </li>
+{% endif %}
+                <li class="assign-to-option hidden" role="presentation">
+                  <a
+                    class="module-item-assign-to-link"
+                    href="#{{ '{{' }} id {{ '}}' }}"
+                    title="Assign this module"
+                  >
+                  <span class="assign-to-link-resources"
+                    translate="no"
+                    data-item-id=""
+                    data-item-name=""
+                    data-item-type=""
+                    data-item-context-id=""
+                    data-item-content-id=""
+                    data-item-has-assignment=""
+                    data-item-has-assignment-checkpoint=""></span>
+                    <i class='icon-permissions'></i> Assign To...
+                  </a>
+                </li>
+                <li class="dupe-option" role="presentation"><a href="/api/v1/courses/{{ cid }}/modules/items/{{ '{{' }} id {{ '}}' }}/duplicate" class="duplicate_item_link" title="Duplicate Item"><i class='icon-copy-course'></i> Duplicate</a></li>
+                <li role="presentation">
+                  <a href="#{{ '{{' }} id {{ '}}' }}"
+                    aria-label="Move this item"
+                    class="move_module_item_link"
+                    title="Move this item"
+                  ><i class='icon-updown'></i> Move to...</a>
+                </li>
+                <li role="presentation"><a href="/courses/{{ cid }}/modules/items/{{ '{{' }} id {{ '}}' }}" class="outdent_item_link" title="Decrease indent"><i class='icon-arrow-left'></i> Decrease indent</a></li>
+                <li role="presentation"><a href="/courses/{{ cid }}/modules/items/{{ '{{' }} id {{ '}}' }}" class="indent_item_link" title="Increase indent"><i class='icon-arrow-right'></i> Increase indent</a></li>
+{% if can_direct_share %}
+                <li role="presentation">
+                  <a
+                    href="#"
+                    class="module_item_send_to"
+                    data-content-id=""
+                    data-content-type=""
+                    title="Send this module item to another user..."
+                    aria-label="Send this module item to another user..."
+                    ><i class='icon-user'></i> Send To...
+                  </a>
+                </li>
+                <li role="presentation">
+                  <a
+                    href="#"
+                    class="module_item_copy_to"
+                    data-select-id=""
+                    data-select-class=""
+                    title="Copy this module item to a course..."
+                    aria-label="Copy this module item to a course..."
+                    ><i class='icon-duplicate'></i> Copy To...
+                  </a>
+                </li>
+{% endif %}
+                    
+                    
+                    
+                    
+                    
+                  <li role="presentation"><a href="/courses/{{ cid }}/modules/items/{{ '{{' }} id {{ '}}' }}" class="delete_item_link delete_link" title="Remove this item from the module"><i class="icon-trash"></i> Remove</a></li>
+            </ul>
+{% else %}
+            <ul class="al-options">
+                <li role="presentation"><a href="/courses/{{ cid }}/modules/items/{{ '{{' }} id {{ '}}' }}" class="edit_item_link edit_link" title="Edit item details"><i class='icon-edit'></i> Edit</a></li>
+                <li role="presentation">
+                  <a href="#{{ '{{' }} id {{ '}}' }}"
+                    aria-label="Move this item"
+                    class="move_module_item_link icon-updown"
+                    title="Move this item"
+                  >Move to...</a>
+                </li>
+                <li role="presentation"><a href="/courses/{{ cid }}/modules/items/{{ '{{' }} id {{ '}}' }}" class="outdent_item_link" title="Decrease indent"><i class='icon-arrow-left'></i> Decrease indent</a></li>
+                <li role="presentation"><a href="/courses/{{ cid }}/modules/items/{{ '{{' }} id {{ '}}' }}" class="indent_item_link" title="Increase indent"><i class='icon-arrow-right'></i> Increase indent</a></li>
+                <li class="dupe-option" role="presentation"><a href="/api/v1/courses/{{ cid }}/modules/items/{{ '{{' }} id {{ '}}' }}/duplicate" class="duplicate_item_link" title="Duplicate Item"><i class='icon-copy-course'></i> Duplicate</a></li>
+                <li role="presentation"><a href="/courses/{{ cid }}/modules/items/{{ '{{' }} id {{ '}}' }}" class="delete_item_link delete_link" title="Remove this item from the module"><i class="icon-trash"></i> Remove</a></li>
+{% if can_direct_share %}
+                <li role="presentation">
+                  <a
+                    href="#"
+                    class="module_item_send_to"
+                    data-content-id=""
+                    data-content-type=""
+                    title="Send this module item to another user..."
+                    aria-label="Send this module item to another user..."
+                    ><i class='icon-user'></i> Send To...
+                  </a>
+                </li>
+                <li role="presentation">
+                  <a
+                    href="#"
+                    class="module_item_copy_to"
+                    data-select-id=""
+                    data-select-class=""
+                    title="Copy this module item to a course..."
+                    aria-label="Copy this module item to a course..."
+                    ><i class='icon-duplicate'></i> Copy To...
+                  </a>
+                </li>
+{% endif %}
+                    
+                    
+                    
+                    
+                    
+            </ul>
+{% endif %}
+        </div>
+      </div>
+  </div>
+</li>
+
+
+
+{% if can_add or can_edit %}
+
+  
+  <div id="select_context_content_dialog" style="display: none;">
+    <div style="margin-bottom: 5px; ">
+      <a href="/courses/{{ cid }}/external_tools/%7B%7B%20id%20%7D%7D/resource_selection" id="select_content_resource_selection_url" style="display: none;">&nbsp;</a>
+Add       <select style="margin-bottom: 0px" id="add_module_item_select" aria-label="Select the type of content to add.">
+        <option value="assignment">Assignment</option>
+        <option value="quiz">Quiz</option>
+        <option value="attachment">File</option>
+        <option value="wiki_page">Page</option>
+        <option value="discussion_topic">Discussion</option>
+        <option value="context_module_sub_header" class="context_module_content">Text Header</option>
+        <option value="external_url" class="context_module_content">External URL</option>
+        <option value="context_external_tool" class="context_module_content">External Tool</option>
+      </select>
+ to <span class="holder_name">module</span>    </div>
+      <div id="context_module_sub_headers_select" class="module_item_option">
+        <div style="font-size: 0.8em;">
+          Type the text you&#39;d like to add as a <span class="holder_type">module</span> sub-header
+        </div>
+        <table>
+          <tr>
+            <td><label for="sub_header_title">Header:</label></td>
+            <td><input type="text" name="title" id="sub_header_title" style="width: 200px;"/></td>
+          </tr>
+        </table>
+      </div>
+      <div id="external_urls_select" class="module_item_option">
+        <div style="font-size: 0.8em;">
+          <i class="icon-link"></i>
+          Enter a URL and page name to add a link to any website URL to this <span class="holder_type">module</span>.
+        </div>
+        <table>
+          <tr>
+            <td><label for="content_tag_create_url">URL:</label></td>
+            <td>
+              <input type="text" name="url" id="content_tag_create_url" style="width: 200px;"/>
+              <div id="content_tag_services">
+
+              </div>
+            </td>
+          </tr>
+          <tr class='select_item_name'>
+            <td><label for="content_tag_create_title">Page Name:</label></td>
+            <td><input type="text" name="title" id="content_tag_create_title" style="width: 120px;"/></td>
+          </tr>
+          <tr>
+            <td colspan="2">
+              <input type="checkbox" name="new_tab" id="external_url_create_new_tab" {% if default_new_tab %}checked{% endif %} />
+              <label for="external_url_create_new_tab">Load in a new tab</label>
+            </td>
+          </tr>
+        </table>
+      </div>
+      <div id="context_external_tools_select" class="module_item_option">
+        <div style="font-size: 0.8em;" role="alert">
+          <i class="icon-link"></i>
+          Select a tool from the list below, or enter a URL for an external tool you already know is configured with Basic LTI to add a link to it to this <span class="holder_type">module</span>.
+        </div>
+        <a href="/api/v1/courses/{{ cid }}/lti_apps/launch_definitions?per_page=100&amp;placements%5B%5D=link_selection&amp;placements%5B%5D=resource_selection" class="external_tools_url" style="display: none;">&nbsp;</a>
+        <input type="hidden" name="custom_params" id="external_tool_create_custom_params" />
+        <input type="hidden" name="assignment_id" id="external_tool_create_assignment_id" />
+        <input type="hidden" name="iframe_width" id="external_tool_create_iframe_width"/>
+        <input type="hidden" name="iframe_height" id="external_tool_create_iframe_height"/>
+        <input type="hidden" name="line_item" id="external_tool_create_line_item"/>
+        <input type="hidden" name="description" id="external_tool_create_description"/>
+        <input type="hidden" name="available" id="external_tool_create_available"/>
+        <input type="hidden" name="submission" id="external_tool_create_submission"/>
+        <input type="hidden" id="external_tool_create_preserve_existing_assignment_name" />
+        <table>
+          <tr>
+            <td colspan="2">
+              <ul class="tools" style="max-height: 250px; overflow: auto;">
+                <li class="message" style="margin: 10px 0;">Loading...</li>
+                <li class="tool" style="display: none;">
+                  <a href="#" class="name"></a>
+                  <div class="description"></div>
+                </li>
+              </ul>
+            </td>
+          </tr>
+          <tr>
+            <td><label for="external_tool_create_url">URL:</label></td>
+            <td>
+              <input type="text" name="url" id="external_tool_create_url" style="width: 200px;"/>
+              <div class="domain_message" style="font-size: 0.8em; display: none;">
+                to use this tool the domain must match <span class="domain">&nbsp;</span>
+              </div>
+            </td>
+          </tr>
+          <tr class='select_item_name'>
+            <td><label for="external_tool_create_title">Page Name:</label></td>
+            <td><input type="text" name="title" id="external_tool_create_title" style="width: 120px;"/></td>
+          </tr>
+          <tr>
+              <td colspan="2">
+              <input type="checkbox" name="new_tab" id="external_tool_create_new_tab" {% if default_new_tab %}checked{% endif %} />
+              <label for="external_tool_create_new_tab">Load in a new tab</label>
+            </td>
+          </tr>
+        </table>
+      </div>
+      <div id="wiki_pages_select" class="module_item_option">
+        <div style="font-size: 0.8em;">
+          <i class="icon-document"></i>
+          Select the page you want to associate with this <span class="holder_type">module</span>, or add a new page by selecting &quot;Create Page&quot;.
+        </div>
+        <div style="margin-top: 5px;">
+        <select class="module_item_select mathjax_ignore" aria-label="Select the page you want to associate, or add a new page by selecting &quot;Create Page&quot;." multiple>
+          <option value="new">[ Create Page ]</option>
+{% for p in wiki_pages %}
+                <option value="{{ p.id }}">{{ p.title }}</option>
+{% endfor %}
+        </select>
+        </div>
+        <div class="new" style="margin-top: 5px;">
+          Page Name:
+          <input type="text" name="wiki_page[title]" class="item_title" aria-label="Page Name:"/>
+          <a href="{{ base_url }}/api/v1/courses/{{ cid }}/pages" style="display: none;" class="add_item_url">&nbsp;</a>
+        </div>
+      </div>
+      <div id="attachments_select" class="module_item_option">
+        <div style="font-size: 0.8em;" id="file_select_label">
+          <i class="icon-paperclip" aria-hidden="true"></i>
+          Select the files you want to associate with this <span class="holder_type">module</span>, or add files by selecting &quot;Create File(s)&quot;.
+        </div>
+        <div style="margin-top: 5px;">
+          <div id="module_item_select_file">
+          </div>
+        </div>
+        <div class="new" style="margin-top: 5px;">
+          <table>
+            <tr>
+              <td>Files:</td>
+              <td style="width:100%;">
+                <div id="module_attachment_upload_form"></div>
+                <div id="module_attachment_upload_progress" style="display: none"></div>
+              </td>
+            </tr>
+            <tr>
+              <td>
+                <a href="/courses/{{ cid }}/files.text" style="display: none;" class="add_item_url">&nbsp;</a>
+                Folder:
+              </td>
+              <td>
+                <select name="attachment[folder_id]" id="attachment_folder_id">
+                  {{ folder_options|safe }}
+                </select>
+              </td>
+            </tr>
+          </table>
+        </div>
+      </div>
+      <div id="quizs_select" class="module_item_option">
+        <div style="font-size: 0.8em;">
+          <i class="icon-quiz"></i>
+          Select the quiz you want to associate with this <span class="holder_type">module</span>, or add a new one by selecting &quot;Create Quiz&quot;.
+        </div>
+        <div style="margin-top: 5px;">
+        <select class="module_item_select mathjax_ignore" aria-label="Select the quiz you want to associate, or add a new one by selecting &quot;Create Quiz&quot;." multiple>
+{% if can_add_assignments %}
+            <option value="new">[ Create Quiz ]</option>
+{% endif %}
+{% for q in quizzes %}
+            <option value="{{ q.value }}">{{ q.text }}</option>
+{% endfor %}
+        </select>
+        </div>
+        <div class="new" style="margin-top: 5px;">
+          <input type="hidden" name="quiz[quiz_type]" value="assignment" />
+          <table>
+            <tr>
+              <td>Quiz Name:</td>
+              <td><input type="text" name="quiz[title]" class="item_title" aria-label="Quiz Name:"/></td>
+            </tr>
+            <tr>
+              <td>Group:</td>
+              <td>
+                <select name="quiz[assignment_group_id]" aria-label="Group:">
+{% for g in asg_groups %}
+                    <option value="{{ g.id }}">{{ g.name }}</option>
+{% else %}
+                    <option value="">Assignments</option>
+{% endfor %}
+                </select>
+              </td>
+            </tr>
+          </table>
+          <a href="/courses/{{ cid }}/quizzes" style="display: none;" class="add_item_url">&nbsp;</a>
+          <a href="/courses/{{ cid }}/assignments" style="display: none;" class="add_item_url">&nbsp;</a>
+        </div>
+      </div>
+      <div id="assignments_select" class="module_item_option">
+        <div style="font-size: 0.8em;">
+          <i class="icon-assignment"></i>
+          Select the assignment you want to associate with this <span class="holder_type">module</span>, or add an assignment by selecting &quot;Create Assignment&quot;.
+        </div>
+        <div style="margin-top: 5px;">
+        <select class="module_item_select mathjax_ignore" aria-label="Select the assignment you want to associate, or add an assignment by selecting &quot;Create Assignment&quot;." multiple>
+{% if can_add_assignments %}
+            <option value="new">[ Create Assignment ]</option>
+{% endif %}
+{% for g in asg_groups %}
+            <optgroup label="{{ g.name }}">
+{% for a in g.assignments %}
+              <option value="{{ a.id }}">{{ a.title }}</option>
+{% endfor %}
+            </optgroup>
+{% endfor %}
+        </select>
+        </div>
+        <div class="new" style="margin-top: 5px;">
+          Assignment Name:
+          <input type="text" name="assignment[title]" class="item_title" style="margin-bottom: 5px;" aria-label="Assignment Name:"/>
+          <a href="/courses/{{ cid }}/assignments" style="display: none;" class="add_item_url">&nbsp;</a>
+        </div>
+      </div>
+      <div id="discussion_topics_select" class="module_item_option">
+        <div style="font-size: 0.8em;">
+          <i class="icon-discussion"></i>
+          Select the topic you want to associate with this <span class="holder_type">module</span>, or add a topic by selecting &quot;Create Topic&quot;.
+        </div>
+        <div style="margin-top: 5px;">
+        <select class="module_item_select mathjax_ignore" aria-label="Select the topic you want to associate, or add a topic by selecting &quot;Create Topic&quot;." multiple>
+          <option value="new">[ Create Topic ]</option>
+{% for d in discussions %}
+            <option value="{{ d.id }}">{{ d.title }}</option>
+{% endfor %}
+        </select>
+        </div>
+        <div class="new" style="margin-top: 5px;">
+          Topic Name:
+          <input type="text" name="title" class="item_title" aria-label="Topic Name:" />
+          <input type="hidden" name="published" value="false"/>
+          <a href="/api/v1/courses/{{ cid }}/discussion_topics" style="display: none;" class="add_item_url">&nbsp;</a>
+        </div>
+      </div>
+      <div class="context_module_content">
+        Indentation:
+        <select name="content_tag[indent]" id="content_tag_indent" aria-label="Indentation:">
+            <option value="0">Don&#39;t Indent</option>
+            <option value="1">Indent 1 Level</option>
+            <option value="2">Indent 2 levels</option>
+            <option value="3">Indent 3 levels</option>
+        </select>
+      </div>
+    <div class="button-container">
+      <button type="button" class="cancel_button btn">Cancel</button>
+      <button type="button" class="add_item_button btn btn-primary">Add Item</button>
+    </div>
+  </div>
+
+  <div id="edit_item_dialog" style="display: none;">
+    <form id="edit_item_form" style="margin: 20px 10px;" action="" accept-charset="UTF-8" method="post"><input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" /><input type="hidden" name="_method" value="put" autocomplete="off" />{% if csrf_token %}<input type="hidden" name="authenticity_token" value="{{ csrf_token }}" autocomplete="off" />{% endif +%}
+      <p tabindex="0"> </p>
+      <table class="formtable">
+        <tr>
+          <td><label for="content_tag_title">Title:</label></td>
+          <td><input style="width: 200px;" type="text" name="content_tag[title]" id="content_tag_title" /></td>
+        </tr>
+        <tr class="external external_url">
+          <td><label for="content_tag_url">URL:</label></td>
+          <td><input style="width: 200px;" type="text" name="content_tag[url]" id="content_tag_url" /></td>
+        </tr>
+        <tr>
+          <td><label for="content_tag_indent_select">Indent:</label></td>
+          <td>
+            <select name="content_tag[indent]" id="content_tag_indent_select">
+                <option value="0">Don&#39;t Indent</option>
+                <option value="1">Indent 1 Level</option>
+                <option value="2">Indent 2 Levels</option>
+                <option value="3">Indent 3 Levels</option>
+            </select>
+          </td>
+        </tr>
+        <tr class="external">
+          <td colspan="2">
+            <input name="content_tag[new_tab]" type="hidden" value="0" autocomplete="off" /><input type="checkbox" value="1" name="content_tag[new_tab]" id="content_tag_new_tab" />
+            <label for="content_tag_new_tab">Load in a new tab</label>
+          </td>
+        </tr>
+        <tr>
+          <td colspan="2">
+            <div class="button-container">
+              <button type="button" class="btn cancel_button">Cancel</button>
+              <button type="submit" class="btn btn-primary">Update</button>
+            </div>
+          </td>
+        </tr>
+      </table>
+</form>    <form>
+    <table>
+    </table>
+    </form>
+  </div>
+  <div id="add_prerequisite_dialog" style="display: none;">
+    <h3>Add Prerequisite to <span class="name">&nbsp;</span></h3>
+    <p style="display: none;">Select the type of prerequisite.  Students cannot see a module until all prerequisites are satisfied.
+      <div>
+        <label class="screenreader-only" for="prerequisite_type_select">Select type of prerequisite</label>
+        <select id="prerequisite_type_select" class="type" style="display: none;">
+          <option value="module">Another Module</option>
+        </select>
+      </div>
+    </p>
+    <p class="module_details">Modules are shown in sequential order, so only modules that are above <span class="name">&nbsp;</span> can be set as prerequisites.
+      <div>
+        <label class="screenreader-only" for="prerequisite_module_select">Select prerequite module</label>
+        <select id="prerequisite_module_select" class="module_id">
+        </select>
+      </div>
+    </p>
+  </div>
+{% endif %}
+<div style="display: none;">
+  <a href="/courses/{{ cid }}/modules/progressions" class="progression_list_url">&nbsp;</a>
+  <select id="module_list" aria-label="Select prerequisite module">
+    <option value="">[ Select Module ]</option>
+  </select>
+  <div id="display_criterion_blank" class="criterion pull-left" style="display: none;">
+    <span class="id" style="display: none;">&nbsp;</span>
+    <span class="type" style="display: none;">&nbsp;</span>
+    <span class="name">module</span>
+    <span><a href="#" class="delete_prerequisite_link" title="Remove this prerequisite">&#215;</a></span>
+  </div>
+  <div id="completion_criterion_option" class="completion_criterion_option">
+    <span style="padding: 0 4px;">
+      <select class="id assignment_picker" tabindex="0" aria-label="Requirement subject"></select>
+    </span>
+     <span style="padding: 0 4px;">
+      <select class="type assignment_requirement_picker" tabindex="0" aria-label="Requirement">
+        <option class="any" value="must_view">view the item</option>
+        <option class="assignment wiki_page" value="must_mark_done">mark as done</option>
+        <option class="wiki_page discussion_topic" value="must_contribute">contribute to the page</option>
+        <option class="assignment quiz graded" value="must_submit">submit the assignment</option>
+        <option class="assignment quiz graded" value="min_score">score at least</option>
+      </select>
+    </span>
+    <span class="min_score_box" style="display: none;" tabindex="0">
+      <label class="screenreader-only" for="criterion_min_score">Minimum Score</label>
+      <input id="criterion_min_score" type="text" class="min_score" style="width: 30px; margin-right: 5px;"/>
+      <span class="points_possible_parent">/ <span class="points_possible">&nbsp;</span></span>
+    </span>
+  </div>
+  <img id="criterion_image_min_score" class="image not_blank" alt="minimum score" title="Students must get at least a {{ '{{' }} min_score {{ '}}' }} on this item before the module is considered complete" src="{{ img_min_score }}" />
+  <img id="criterion_image_must_view" class="image not_blank" alt="must view" title="Students must view this item before the module is considered complete" src="{{ img_must_view }}" />
+  <img id="criterion_image_must_submit" class="image not_blank" alt="must submit" title="Students must submit this assignment before the module is considered complete" src="{{ img_text_entry }}" />
+  <img id="criterion_image_must_contribute" class="image not_blank" alt="must contribute" title="Students must contribute to this item before the module is considered complete" src="{{ img_text_entry }}" />
+  <img id="criterion_image_blank" class="image" alt="" src="{{ img_blank }}" />
+</div>
+<div id="current_user_progression_list" class="user_{{ me }}" style="display: none;">
+  <div class="progression progression_blank">
+    <div class="context_module_id">&nbsp;</div>
+    <div class="workflow_state">&nbsp;</div>
+    <div class="requirements_met">&nbsp;</div>
+    <div class="current_position">&nbsp;</div>
+    <div class="collapsed">&nbsp;</div>
+  </div>
+</div>
+
+{% if keyboard_nav %}
+  
+
+
+{% endif %}
+</div>

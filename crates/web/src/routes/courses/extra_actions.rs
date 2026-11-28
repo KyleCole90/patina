@@ -847,12 +847,44 @@ async fn course_copy_post_action(
             None => return Err(Fallback("copy_course fuzzy conclude_at")),
         },
     };
-    if call.params.get("adjust_dates[enabled]").is_some_and(param_truthy)
-        || call.params.get("date_shift_options[shift_dates]").is_some_and(param_truthy)
-        || call.params.get("date_shift_options[remove_dates]").is_some_and(param_truthy)
-    {
-        return Err(Fallback("copy_course date_shift_options"));
+    // `set_date_shift_options(params[:date_shift_options])`, after `adjust_dates`
+    // sets its operation to "1": `opts.slice(...)` (argument order) when it
+    // shifts or removes dates
+    let mut shift: Vec<(String, String)> = Vec::new();
+    for key in ["shift_dates", "remove_dates", "old_start_date", "old_end_date", "new_start_date", "new_end_date", "day_substitutions", "time_zone"] {
+        if call.params.has(&format!("date_shift_options[{key}]")) {
+            let Some(v) = call.params.get(&format!("date_shift_options[{key}]")) else {
+                return Err(Fallback("copy_course nested date_shift_options"));
+            };
+            shift.push((key.to_string(), v.to_string()));
+        }
     }
+    if call.params.get("adjust_dates[enabled]").is_some_and(param_truthy) {
+        if !call.params.has("date_shift_options") && shift.is_empty() {
+            // Rails indexes a missing `params[:date_shift_options]`
+            return Err(Fallback("copy_course adjust_dates without date_shift_options"));
+        }
+        if let Some(op) = call.params.get("adjust_dates[operation]").filter(|o| matches!(*o, "shift_dates" | "remove_dates")) {
+            match shift.iter_mut().find(|(k, _)| k == op) {
+                Some(entry) => entry.1 = "1".into(),
+                None => {
+                    shift.push((op.to_string(), "1".into()));
+                    let order = ["shift_dates", "remove_dates"];
+                    shift.sort_by_key(|(k, _)| order.iter().position(|o| o == k).unwrap_or(order.len()));
+                }
+            }
+        }
+    }
+    let truthy = |k: &str| shift.iter().any(|(key, v)| key == k && param_truthy(v));
+    if truthy("shift_dates") && truthy("remove_dates") {
+        // `valid_date_shift_options` fails the save
+        return Err(Fallback("copy_course shift and remove dates"));
+    }
+    let date_shift = (truthy("shift_dates") || truthy("remove_dates")).then(|| {
+        RubyValue::HashWithIndifferentAccess(
+            shift.iter().map(|(k, v)| (RubyValue::Str(k.clone()), RubyValue::Str(v.clone()))).collect(),
+        )
+    });
 
     let target_root_id = target_acct
         .root_account_id
@@ -1063,6 +1095,9 @@ async fn course_copy_post_action(
         ));
     }
 
+    if let Some(ds) = date_shift {
+        ms_entries.push((RubyValue::Str("date_shift_options".into()), ds));
+    }
     let cm_wf = if selective {
         ms_entries.push((RubyValue::Str("import_immediately".into()), RubyValue::Bool(false)));
         "exported"
@@ -1508,12 +1543,14 @@ async fn enroll_users_create(call: &Call, course_id: i64, role: &estore::RoleRow
             return Err(Fallback("enroll_users student view user"));
         }
         if let Some(e) = cdb::enroll_user_reusable(pool, course.id, sec.id, u.id, kind, role.id).await? {
-            if e.course_id != course.id
-                || e.workflow_state != "active"
-                || e.limit_privileges_to_course_section != limit_priv
-                || e.has_reset_fields
-            {
+            // cross-listed sections, `sis_pseudonym_id` (reset to nil) and a
+            // reactivation to `active` (favorites job) go to Rails
+            if e.course_id != course.id || e.has_sis_pseudonym {
                 return Err(Fallback("enroll_users existing enrollment changes"));
+            }
+            let changes = e.workflow_state != "active" || e.limit_privileges_to_course_section != limit_priv || e.has_reset_fields;
+            if changes && cdb::enrollment_side_effects_besides_assignments(pool, course.id, u.id).await? {
+                return Err(Fallback("enroll_users with observers/conferences/favorites/scores"));
             }
             reused.insert(u.id, e);
             continue;
@@ -1530,11 +1567,9 @@ async fn enroll_users_create(call: &Call, course_id: i64, role: &estore::RoleRow
     let chain = estore::account_chain_ids(pool, course.account_id).await?;
     let mut created: Vec<(i64, String, &cdb::EnrollUsersUserRow)> = Vec::new();
     let mut tx = pool.begin().await?;
+    let mut already: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    let mut touch: Vec<i64> = Vec::new();
     for u in &users {
-        if let Some(e) = reused.get(&u.id) {
-            created.push((e.id, e.workflow_state.clone(), u));
-            continue;
-        }
         let state = if kind == "ObserverEnrollment" && u.workflow_state == "registered" {
             "active"
         } else if available || is_admin {
@@ -1542,6 +1577,39 @@ async fn enroll_users_create(call: &Call, course_id: i64, role: &estore::RoleRow
         } else {
             "creation_pending"
         };
+        if let Some(e) = reused.get(&u.id) {
+            // `Course#enroll_user` on a found enrollment: a non-active one is
+            // `already_enrolled` and moves to the desired state; the reset
+            // columns and `limit_privileges` apply either way
+            let mut wf = e.workflow_state.clone();
+            if e.workflow_state != "active" {
+                already.insert(e.id);
+                if matches!(wf.as_str(), "completed" | "rejected" | "deleted") || wf != state {
+                    wf = state.to_string();
+                }
+            }
+            let changed = wf != e.workflow_state || e.limit_privileges_to_course_section != limit_priv || e.has_reset_fields;
+            if changed {
+                if wf == "active" && e.workflow_state != "active" {
+                    return Err(Fallback("enroll_users reactivation to active"));
+                }
+                let clear_sis = e.workflow_state == "deleted";
+                estore::update_enrollment_reused(
+                    &mut *tx, e.id, course.id, e.course_section_id, &wf, limit_priv, None, None, None, None, None, clear_sis, now,
+                )
+                .await?;
+                let (es, start, until) = crate::routes::enrollments::compute_enrollment_state(
+                    &wf, kind, None, None, &course, &sec, term.as_ref(), &overrides, now,
+                );
+                estore::upsert_enrollment_state(&mut *tx, e.id, course.root_account_id, &es, start, until, false, now).await?;
+                estore::ensure_user_account_associations(&mut *tx, u.id, &chain, course.root_account_id, now).await?;
+                // `need_touch_user`
+                touch.push(u.id);
+            }
+            created.push((e.id, wf, u));
+            continue;
+        }
+        touch.push(u.id);
         let uuid = securish_uuid();
         let id = estore::insert_enrollment(
             &mut *tx,
@@ -1584,10 +1652,10 @@ async fn enroll_users_create(call: &Call, course_id: i64, role: &estore::RoleRow
         canvas_db::modules_rows::recompute_slm_for_users_with_grades(pool, course.id, course.root_account_id, &aids, &uids, now)
             .await?;
     }
-    // `need_touch_user`: the users with a new enrollment are touched last
+    // `need_touch_user`: the users whose enrollment saved are touched last
     let mut conn = pool.acquire().await?;
-    for u in users.iter().filter(|u| !reused.contains_key(&u.id)) {
-        estore::touch_user(&mut conn, u.id, now).await?;
+    for uid in &touch {
+        estore::touch_user(&mut conn, *uid, now).await?;
     }
     drop(conn);
 
@@ -1607,7 +1675,7 @@ async fn enroll_users_create(call: &Call, course_id: i64, role: &estore::RoleRow
                 "user_id": u.id,
                 "workflow_state": state,
                 "role_id": role.id,
-                "already_enrolled": null,
+                "already_enrolled": if already.contains(&id) { json!(true) } else { Value::Null },
             }})
         })
         .collect();

@@ -1209,12 +1209,11 @@ async fn run_course_update(
                     if !matches!(course.workflow_state.as_str(), "created" | "claimed") {
                         return Err(Fallback("offer from non-unpublished state"));
                     }
-                    if cdb::course_has_active_or_invited_enrollments(pool, course.id).await? {
-                        return Err(Fallback("offer with invited enrollments notification"));
-                    }
                     if !cdb::master_course_ids(pool, &[course.id]).await?.is_empty() {
                         return Err(Fallback("offer blueprint course"));
                     }
+                    // `do_offer` runs before the course saves
+                    invite_uninvited_students(&call, course.id).await?;
                     fields.workflow_state = "available".to_string();
                     mixed_event_audit = Some("published");
                 }
@@ -3865,12 +3864,10 @@ async fn handle_course_event_only(
             if !matches!(course.workflow_state.as_str(), "created" | "claimed") {
                 return Err(Fallback("offer from non-unpublished state"));
             }
-            if cdb::course_has_active_or_invited_enrollments(pool, course.id).await? {
-                return Err(Fallback("offer with invited enrollments notification"));
-            }
             if !cdb::master_course_ids(pool, &[course.id]).await?.is_empty() {
                 return Err(Fallback("offer blueprint course"));
             }
+            invite_uninvited_students(&call, course.id).await?;
             let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
             cdb::set_course_workflow_state(&mut tx, course.id, "available", now)
                 .await
@@ -3898,6 +3895,8 @@ async fn handle_course_event_only(
                 return Err(Fallback("auditor_course_records partition missing"));
             }
             tx.commit().await.map_err(|_| Fallback("db commit"))?;
+            // `update_enrolled_users`' after_commit touches (a `workflow_state` change)
+            cdb::touch_course_enrollments_and_users(pool, course.id, now).await?;
             if api_req {
                 return render_updated_course_json(call, course.id, me).await;
             }
@@ -4177,4 +4176,45 @@ fn parse_course_timestamp(p: Option<&Param>) -> Result<Option<NaiveDateTime>, Fa
         }
         _ => Err(Fallback("course update non-string timestamp")),
     }
+}
+
+/// `Course#invite_uninvited_students` (`do_offer`, run inline in test):
+/// `invite!` on each `creation_pending` enrollment. Each enrollment loads its
+/// course afresh, so its state is computed against the unpublished course.
+/// Invitation notifications and future-dated invitations go to Rails.
+async fn invite_uninvited_students(call: &Call, course_id: i64) -> Result<(), Fallback> {
+    use canvas_db::enrollments_store as estore;
+    let pool = call.ctx.app.db.default_pool();
+    let ids = cdb::course_creation_pending_enrollment_ids(pool, course_id).await?;
+    if ids.is_empty() {
+        return Ok(());
+    }
+    if estore::enrollment_notifications_exist(pool).await? {
+        return Err(Fallback("offer invitation notifications"));
+    }
+    let course = estore::course_by_id(pool, course_id).await?.ok_or(Fallback("course row"))?;
+    let term = estore::term_by_id(pool, course.root_account_id, course.enrollment_term_id).await?;
+    let overrides = estore::term_overrides(pool, &[course.enrollment_term_id]).await?;
+    let now = call.ctx.clock.now_naive();
+    let mut plans = Vec::new();
+    for id in ids {
+        let e = estore::enrollment_in_course(pool, course_id, id).await?.ok_or(Fallback("enrollment row"))?;
+        let sec = estore::section_by_id(pool, e.course_section_id).await?.ok_or(Fallback("section row"))?;
+        let st = crate::routes::enrollments::compute_enrollment_state(
+            "invited", &e.kind, e.start_at, e.end_at, &course, &sec, term.as_ref(), &overrides, now,
+        );
+        // `dispatch_invitations_later` schedules a job for a future-dated invitation
+        if st.0 != "invited" {
+            return Err(Fallback("offer future-dated invitation"));
+        }
+        plans.push((e, st));
+    }
+    let mut tx = pool.begin().await?;
+    for (e, (state, start, until)) in plans {
+        estore::update_enrollment_workflow_state(&mut *tx, e.id, "invited", None, now).await?;
+        estore::upsert_enrollment_state(&mut *tx, e.id, e.root_account_id, &state, start, until, false, now).await?;
+        estore::touch_user(&mut *tx, e.user_id, now).await?;
+    }
+    tx.commit().await?;
+    Ok(())
 }
