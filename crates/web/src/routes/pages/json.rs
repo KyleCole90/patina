@@ -60,7 +60,7 @@ pub(crate) fn safe_api_user_content(
 /// True iff `s` is a well-formed static HTML5 fragment using only non-URL, non-media,
 /// non-embed tags that `Nokogiri::HTML5.fragment(s).to_html` and `Html::Content.rewrite_outgoing`
 /// are guaranteed to return byte-for-byte unchanged.
-fn is_identity_html5_fragment(s: &str) -> bool {
+pub(crate) fn is_identity_html5_fragment(s: &str) -> bool {
     if s.contains('\r') || s.contains('\u{a0}') {
         return false;
     }

@@ -178,6 +178,18 @@ pub(super) async fn serialize_entries(
     entry_ids: &[i64],
     eargs: EntryArgs,
 ) -> Result<Vec<Value>, Fallback> {
+    serialize_entries_with(call, ctx, entry_ids, eargs, false).await
+}
+
+/// `serialize_entries`; `brand_added_after` means the caller adds the mobile brand
+/// overrides itself (`include_mobile_overrides`), so messages render without them.
+async fn serialize_entries_with(
+    call: &Call,
+    ctx: &ResolvedContext,
+    entry_ids: &[i64],
+    eargs: EntryArgs,
+    brand_added_after: bool,
+) -> Result<Vec<Value>, Fallback> {
     if entry_ids.is_empty() {
         return Ok(vec![]);
     }
@@ -204,6 +216,9 @@ pub(super) async fn serialize_entries(
         now,
     )
     .await?;
+    if brand_added_after {
+        drows.has_brand_overrides = false;
+    }
     crate::user_content::prerender_discussions(&call, &mut drows, me).await;
     let (gs, cw, fs) = drows.policy_scopes(me, call.ctx.domain_root_account.id);
     let mut perm = DiscPerm::load(call, &gs, &cw, &fs).await?;
@@ -484,9 +499,19 @@ pub(crate) async fn view_action(
     }
 
     let pool = call.ctx.app.db.default_pool();
-    if ddb::has_brand_overrides(pool).await? {
-        return Err(Fallback("discussion_topic#view mobile brand overrides"));
-    }
+    // `mobile_brand_config = !in_app? && @context.account.effective_brand_config`: a token
+    // request (no pseudonym session) gets each message re-serialized with the overrides
+    let in_app = call.ctx.login.as_ref().is_some_and(|l| !matches!(l.source, crate::auth::Source::Token(_)));
+    let mobile_overrides = if in_app {
+        None
+    } else {
+        let account_id = match &ctx {
+            ResolvedContext::Course(c) => c.account_id,
+            ResolvedContext::Group(g) => g.account_id,
+        };
+        let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.ok_or(Fallback("no site admin"))?.id;
+        ddb::mobile_brand_overrides(pool, account_id, site_admin).await?.map_err(Fallback)?
+    };
 
     // Check materialized view: if missing or empty, fallback to Rails; if stale (`updated_at < topic.updated_at`),
     // Rails `handle_asynchronously :update_materialized_view` enqueues a delayed job and serves the existing JSON.
@@ -538,7 +563,8 @@ pub(crate) async fn view_action(
                 placeholder_host: false,
                 no_avatar_fallback: false,
             };
-            new_entries_json = serialize_entries(&call, &ctx, &new_eids, eargs).await?;
+            new_entries_json =
+                serialize_entries_with(&call, &ctx, &new_eids, eargs, mobile_overrides.is_some()).await?;
         }
     }
 
@@ -689,6 +715,13 @@ pub(crate) async fn view_action(
 
     // Match Rails `DiscussionTopicsApiController#view` manual JSON framing:
     // `"{ \"unread_entries\": ..., \"forced_entries\": ..., ... }"`
+    if let Some((css, js)) = &mobile_overrides {
+        // `MaterializedView.include_mobile_overrides` on the view and new entries
+        include_mobile_overrides(&mut view_val, css, js)?;
+        for e in &mut new_entries_json {
+            include_mobile_overrides(e, css, js)?;
+        }
+    }
     let s_unread = call.enc.encode(Value::Array(unread_entries));
     let s_forced = call.enc.encode(Value::Array(forced_entries));
     let s_ratings = call.enc.encode(Value::Object(entry_ratings));
@@ -1164,5 +1197,43 @@ pub(crate) async fn enqueue_materialized_view_update(
     canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
         .await
         .map_err(|_| Fallback("materialized_view job enqueue"))?;
+    Ok(())
+}
+
+/// `Nokogiri::HTML5.fragment(message)` plus `Api::Html::Content.add_overrides_to_html`:
+/// a `<link>` per CSS override first, a `<script>` per JS override last. Only messages
+/// Nokogiri serializes unchanged, and plain URLs, are rewritten here.
+fn include_mobile_overrides(v: &mut Value, css: &[String], js: &[String]) -> Result<(), Fallback> {
+    match v {
+        Value::Array(items) => {
+            for item in items {
+                include_mobile_overrides(item, css, js)?;
+            }
+        }
+        Value::Object(entry) => {
+            if let Some(Value::String(m)) = entry.get_mut("message") {
+                let plain = !m.contains(['<', '>', '&', '\r', '\u{a0}']);
+                if !plain && !crate::routes::pages::json::is_identity_html5_fragment(m) {
+                    return Err(Fallback("discussion_topic#view mobile overrides html"));
+                }
+                if css.iter().chain(js).any(|u| !u.is_ascii() || u.contains(['&', '"', '<', '>'])) {
+                    return Err(Fallback("discussion_topic#view mobile overrides url"));
+                }
+                let mut out = String::new();
+                for u in css {
+                    out.push_str(&format!("<link rel=\"stylesheet\" href=\"{u}\">"));
+                }
+                out.push_str(m);
+                for u in js {
+                    out.push_str(&format!("<script src=\"{u}\"></script>"));
+                }
+                *m = out;
+            }
+            if let Some(replies) = entry.get_mut("replies") {
+                include_mobile_overrides(replies, css, js)?;
+            }
+        }
+        _ => {}
+    }
     Ok(())
 }

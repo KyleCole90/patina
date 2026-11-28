@@ -778,6 +778,69 @@ pub async fn has_brand_overrides(pool: &PgPool) -> Result<bool, sqlx::Error> {
     .await
 }
 
+/// `account.effective_brand_config&.css_and_js_overrides` for mobile: `None` without a
+/// brand config, else its chain's `(mobile_css_overrides, mobile_js_overrides)`, ancestors
+/// first. `Err` names a case not ported (a branded sub-account, or a federated root).
+pub async fn mobile_brand_overrides(
+    pool: &PgPool,
+    account_id: i64,
+    site_admin_id: i64,
+) -> Result<Result<Option<(Vec<String>, Vec<String>)>, &'static str>, sqlx::Error> {
+    // `brand_config_chain(include_self: true)`: the account chain, then site admin
+    let chain: Vec<(i64, Option<i64>, Option<String>, Option<String>)> = sqlx::query_as(
+        "WITH RECURSIVE ch(id, parent_account_id, brand_config_md5, settings, depth) AS ( \
+           SELECT id, parent_account_id, brand_config_md5, settings, 0 FROM public.accounts WHERE id = $1 \
+           UNION ALL \
+           SELECT a.id, a.parent_account_id, a.brand_config_md5, a.settings, ch.depth + 1 \
+           FROM public.accounts a JOIN ch ON a.id = ch.parent_account_id \
+         ) SELECT id, parent_account_id, brand_config_md5, settings FROM ch ORDER BY depth",
+    )
+    .bind(account_id)
+    .fetch_all(pool)
+    .await?;
+    if chain.last().and_then(|r| r.3.as_deref()).is_some_and(|s| s.contains("consortium")) {
+        return Ok(Err("brand config federated chain"));
+    }
+    let mut md5 = None;
+    for (_, parent, m, _) in &chain {
+        if let Some(m) = m {
+            if parent.is_some() {
+                // `branding_allowed?` reads the root's `sub_account_includes`
+                return Ok(Err("brand config on a sub-account"));
+            }
+            md5 = Some(m.clone());
+            break;
+        }
+    }
+    if md5.is_none() && !chain.iter().any(|r| r.0 == site_admin_id) {
+        md5 = sqlx::query_scalar("SELECT brand_config_md5 FROM public.accounts WHERE id = $1")
+            .bind(site_admin_id)
+            .fetch_optional(pool)
+            .await?
+            .flatten();
+    }
+    let Some(md5) = md5 else { return Ok(Ok(None)) };
+    // `chain_of_ancestor_configs`, self first; `unshift` puts ancestors first
+    let configs: Vec<(Option<String>, Option<String>)> = sqlx::query_as(
+        "WITH RECURSIVE bc(md5, parent_md5, css, js, depth) AS ( \
+           SELECT md5, parent_md5, mobile_css_overrides, mobile_js_overrides, 0 FROM public.brand_configs WHERE md5 = $1 \
+           UNION ALL \
+           SELECT b.md5, b.parent_md5, b.mobile_css_overrides, b.mobile_js_overrides, bc.depth + 1 \
+           FROM public.brand_configs b JOIN bc ON b.md5 = bc.parent_md5 WHERE bc.depth < 20 \
+         ) SELECT css, js FROM bc ORDER BY depth DESC",
+    )
+    .bind(&md5)
+    .fetch_all(pool)
+    .await?;
+    if configs.is_empty() {
+        return Ok(Ok(None));
+    }
+    let present = |v: &Option<String>| v.as_deref().filter(|s| !s.trim().is_empty()).map(str::to_string);
+    let css = configs.iter().filter_map(|c| present(&c.0)).collect();
+    let js = configs.iter().filter_map(|c| present(&c.1)).collect();
+    Ok(Ok(Some((css, js))))
+}
+
 // ---------------------------------------------------------------------------
 // Announcements API & Discussion Topics Index queries
 // ---------------------------------------------------------------------------
