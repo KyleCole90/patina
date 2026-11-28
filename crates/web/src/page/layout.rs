@@ -274,7 +274,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 js_env.insert("badge_counts".into(), json!({ "submissions": c.badge }));
             }
         }
-        js_env.insert("notices".into(), flash_notices(req, &page.flash_now));
+        js_env.insert("notices".into(), flash_notices(req, &page.flash_now, &page.flash_cleared));
     }
     if page.active_tab.is_some() || !js_env.contains_key("active_context_tab") {
         js_env.insert("active_context_tab".into(), json!(page.active_tab));
@@ -635,14 +635,14 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
 
 /// `ApplicationController#flash_notices` for the session's flash.
 /// `flash_now` entries win over the session's, as `flash.now[key]=` overwrites.
-fn flash_notices(req: &Req, flash_now: &[(&'static str, String)]) -> Value {
+fn flash_notices(req: &Req, flash_now: &[(&'static str, String)], cleared: &[&'static str]) -> Value {
     let flash = req.ctx.session.as_ref().and_then(|s| s.flash.as_deref()).unwrap_or(&[]);
     let get = |k: &str| {
         flash_now
             .iter()
             .find(|(key, _)| *key == k)
             .map(|(_, v)| v.as_str())
-            .or_else(|| flash.iter().find(|(key, _)| key == k).map(|(_, v)| v.as_str()))
+            .or_else(|| flash.iter().find(|(key, _)| key == k && !cleared.contains(&k)).map(|(_, v)| v.as_str()))
     };
     let mut out = vec![];
     for (key, icon) in [("error", "warning"), ("warning", "warning"), ("info", "info")] {

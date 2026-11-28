@@ -472,7 +472,13 @@ fn course_defaults(id: i64, conference_label: &str) -> Vec<Tab> {
 /// `Course#tabs_available(user, include_external: true,
 /// include_hidden_unused: true)`, then `AvailableSectionTabs`' filter.
 pub fn course_tabs(c: &CourseFacts, can: &dyn Fn(&str) -> bool) -> Vec<Tab> {
-    course_tabs_with(c, can, false)
+    course_tabs_with(c, can, false, false)
+}
+
+/// [`course_tabs`] for the tabs API (`tabs_available(api: true)`): hidden
+/// external tools stay for a user who can `read_as_admin`.
+pub fn course_tabs_api(c: &CourseFacts, can: &dyn Fn(&str) -> bool) -> Vec<Tab> {
+    course_tabs_with(c, can, false, true)
 }
 
 /// `Course::HORIZON_HIDDEN_TABS`.
@@ -482,10 +488,10 @@ const HORIZON_HIDDEN_TABS: [i64; 6] =
 /// [`course_tabs`] for a horizon course: `Course.horizon_course_nav_tabs`
 /// drops `HORIZON_HIDDEN_TABS` and renames Syllabus to Overview.
 pub fn horizon_course_nav_tabs(c: &CourseFacts, can: &dyn Fn(&str) -> bool) -> Vec<Tab> {
-    course_tabs_with(c, can, true)
+    course_tabs_with(c, can, true, false)
 }
 
-fn course_tabs_with(c: &CourseFacts, can: &dyn Fn(&str) -> bool, horizon: bool) -> Vec<Tab> {
+fn course_tabs_with(c: &CourseFacts, can: &dyn Fn(&str) -> bool, horizon: bool, api: bool) -> Vec<Tab> {
     use rights::*;
     let any = |rights: &[&[&str]]| rights.iter().flat_map(|r| r.iter()).any(|r| can(r));
     let p = |s: &str| format!("/courses/{}{s}", c.id);
@@ -585,8 +591,10 @@ fn course_tabs_with(c: &CourseFacts, can: &dyn Fn(&str) -> bool, horizon: bool) 
     if !can("read_as_admin") {
         tabs.retain(|t| t.visibility.as_deref() != Some("admins"));
     }
-    // hidden tools never show in the nav
-    tabs.retain(|t| !(t.external && t.hidden));
+    // hidden tools never show in the nav (the API keeps them for admins)
+    if !(api && can("read_as_admin")) {
+        tabs.retain(|t| !(t.external && t.hidden));
+    }
     delete_unless(&mut tabs, &[TAB_GRADES], &[&["read_grades", "view_all_grades", "manage_grades"]]);
     delete_unless(&mut tabs, &[TAB_PEOPLE], &[&["read_roster"]]);
     delete_unless(&mut tabs, &[TAB_DISCUSSIONS], &[&["read_forum", "post_to_forum", "create_forum", "moderate_forum"]]);

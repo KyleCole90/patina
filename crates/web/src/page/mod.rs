@@ -160,6 +160,8 @@ pub struct Page {
     pub collapse_course_menu: bool,
     /// `flash.now[key] = message`: shown in `ENV.notices` for this response only.
     pub flash_now: Vec<(&'static str, String)>,
+    /// `flash[key] = nil`: keys of the session's flash this response doesn't show.
+    pub flash_cleared: Vec<&'static str>,
     /// The action is one of `show_immersive_reader?`'s pages (`assignments#show`,
     /// `assignments#syllabus`, ...): the layout adds `#immersive_reader_mount_point`
     /// when the root account or user turned immersive reader on.

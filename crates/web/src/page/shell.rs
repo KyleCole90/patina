@@ -248,6 +248,17 @@ impl Shell {
         Self::load_inner(req, true, course_id, cookie_hdr, false, false, Allow { course_nicknames: true, ..Allow::default() }).await
     }
 
+    /// [`Shell::load_k5_observed_nicknames`] that also ignores `?embed=`, for
+    /// an action that renders its usual layout with it (`courses#show`;
+    /// `in_mobile_webview?` has no callers).
+    pub async fn load_k5_observed_nicknames_embed(
+        req: &Req,
+        course_id: Option<i64>,
+        cookie_hdr: Option<&str>,
+    ) -> Result<Shell, Fallback> {
+        Self::load_inner(req, true, course_id, cookie_hdr, true, false, Allow { course_nicknames: true, ..Allow::default() }).await
+    }
+
     /// Like [`Shell::load_k5`] for pages that read the root's
     /// `allowed_services` themselves (the account settings page).
     pub async fn load_k5_any_services(req: &Req) -> Result<Shell, Fallback> {

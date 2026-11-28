@@ -1123,8 +1123,6 @@ async fn unauthorized_page_inner(
     let now = req.ctx.clock.now().timestamp();
     let mut sess = SessionHash::from_headers(key, headers, now);
     sess.set_str("return_to", &format!("{}://{}{}", req.scheme, req.host, req.fullpath));
-    sess.delete("flash");
-    let set_cookie = sess.to_set_cookie(key, now);
 
     let mut body_classes = Vec::with_capacity(2);
     if req.params.has("embedded") {
@@ -1144,6 +1142,19 @@ async fn unauthorized_page_inner(
     page.tabs = None;
     page.crumbs.clear();
     page.crumb_ids.clear();
+    // the incoming flash is swept; a key the action set to nil
+    // (`flash[:notice] = nil`) is this request's, so it stays, as nil
+    if page.flash_cleared.is_empty() {
+        sess.delete("flash");
+    } else {
+        use crate::routes::auth::session_cookie::{SessionVal, marshal_hash};
+        let flashes = page.flash_cleared.iter().map(|k| (SessionVal::str_utf8(k), SessionVal::Nil)).collect();
+        sess.set(
+            "flash",
+            marshal_hash(vec![("discard", SessionVal::Array(Vec::new())), ("flashes", SessionVal::Hash(flashes, None))]),
+        );
+    }
+    let set_cookie = sess.to_set_cookie(key, now);
     let mut res = page::render(req, shell, page).await?;
     *res.status_mut() = StatusCode::UNAUTHORIZED;
     res.headers_mut().append(header::SET_COOKIE, set_cookie);
