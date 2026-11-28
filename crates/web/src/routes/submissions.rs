@@ -22,6 +22,7 @@ mod read_state;
 mod reads;
 pub(crate) use reads::render_submissions_batch;
 mod updates;
+pub(crate) use updates::ensure_provisional_grade;
 
 pub(crate) use pending::{Pending, PendingContext, create_pending_intent};
 use std::collections::{BTreeSet, HashSet};
