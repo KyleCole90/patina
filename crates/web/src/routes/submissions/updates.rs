@@ -1486,7 +1486,7 @@ async fn api_update_action(
 /// Mirror `Submission` `after_save` delayed jobs (`app/models/submission.rb`):
 /// - `touch_graders` -> `Course#clear_todo_list_cache_later(:admins)` (15s future singleton)
 /// - `update_assignment` -> `Submission#context_module_action` (immediate singleton)
-async fn enqueue_submission_save_jobs(
+pub(crate) async fn enqueue_submission_save_jobs(
     pool: &canvas_db::PgPool,
     course_id: i64,
     sub_ids: &[i64],
