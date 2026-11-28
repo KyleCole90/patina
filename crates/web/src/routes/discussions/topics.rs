@@ -1119,21 +1119,27 @@ pub(crate) async fn update(
     let graded = match (topic.assignment_id, call.params.value("assignment")) {
         (Some(asg_id), Some(crate::api::Param::Hash(ap))) => {
             let removing = ap.get("set_assignment").is_some_and(|v| v.text().is_some_and(|t| !matches!(t.to_ascii_lowercase().as_str(), "yes" | "y" | "true" | "t" | "on" | "1")));
-            if removing
-                || !can_update
-                || !matches!(ctx, ResolvedContext::Course(_))
-                || topic.is_section_specific
-                || topic.group_category_id.is_some()
-                || ["delayed_post_at", "lock_at", "unlock_at", "specific_sections", "group_category_id"]
-                    .iter()
-                    .any(|k| call.params.has(k))
-            {
+            if removing {
+                return Err(Fallback("discussion_topic#update remove assignment"));
+            }
+            if !can_update || !matches!(ctx, ResolvedContext::Course(_)) {
                 return Err(Fallback("discussion_topic#update assignment params"));
+            }
+            if topic.is_section_specific || topic.group_category_id.is_some() {
+                return Err(Fallback("discussion_topic#update graded sections or group set"));
+            }
+            if ["delayed_post_at", "lock_at", "unlock_at", "specific_sections", "group_category_id"]
+                .iter()
+                .any(|k| call.params.has(k))
+            {
+                return Err(Fallback("discussion_topic#update graded dates or sections"));
             }
             Some((asg_id, ap.clone()))
         }
         (None, None) => None,
-        _ => return Err(Fallback("discussion_topic#update assignment params")),
+        (Some(_), None) => return Err(Fallback("discussion_topic#update graded without assignment params")),
+        (None, Some(_)) => return Err(Fallback("discussion_topic#update add assignment")),
+        (Some(_), Some(_)) => return Err(Fallback("discussion_topic#update assignment params")),
     };
     // `apply_attachment_parameters` only acts on these params; an existing
     // attachment is otherwise left alone (see the publish sync check below).

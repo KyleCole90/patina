@@ -23,7 +23,19 @@ pub async fn course_policy(
     course_id: i64,
     chain: &[i64],
 ) -> Result<Option<Policy>, Fallback> {
-    if !shell.flag(Owner::Root, "javascript_csp") {
+    course_policy_with_flag(pool, shell, course_id, chain, shell.flag(Owner::Root, "javascript_csp")).await
+}
+
+/// [`course_policy`] with `javascript_csp` read off the course's own root
+/// account (`csp_context.root_account`), for a course outside the domain root.
+pub async fn course_policy_with_flag(
+    pool: &PgPool,
+    shell: &Shell,
+    course_id: i64,
+    chain: &[i64],
+    root_flag: bool,
+) -> Result<Option<Policy>, Fallback> {
+    if !root_flag {
         return Ok(None);
     }
     let AccountCsp { enabled, account: csp_account, locked } = account_csp(pool, chain).await?;

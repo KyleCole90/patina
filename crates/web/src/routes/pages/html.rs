@@ -218,7 +218,7 @@ async fn front_page_inner(req: Req, raw_course: String) -> Result<Response, Fall
     if !check_page_da_visible(pool, &ctx, cid, shell.user.id, &pg).await? {
         return Err(Fallback("wiki_pages#front_page da unauthorized"));
     }
-    guard_show_flags(&fenv, &shell, &course, false).await?;
+    let csp = guard_show_flags(&fenv, &shell, &course, false).await?;
 
     let me = UserId(shell.user.id);
     let facts = load_course_wiki_facts(pool, Some(me), shell.site_admin, shell.root.id, &course, wiki.id, &[pg.id]).await?;
@@ -300,6 +300,7 @@ async fn front_page_inner(req: Req, raw_course: String) -> Result<Response, Fall
     }
     js_bundles.push("wiki_page_show");
     let page = ctx.page(Page {
+        csp,
         title: Some(title),
         js_bundles,
         css_bundles: vec!["wiki_page"],
@@ -570,7 +571,7 @@ async fn course_show_inner(
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load_any_root(&req, &shell, cid, WIKI_HTML_EXTRA_RIGHTS).await?;
     let is_student = ctx.can("participate_as_student");
-    guard_show_flags(&fenv, &shell, &course, is_student).await?;
+    let csp = guard_show_flags(&fenv, &shell, &course, is_student).await?;
 
     let me = UserId(shell.user.id);
     let facts = load_course_wiki_facts(pool, Some(me), shell.site_admin, shell.root.id, &course, wid, &[pg.id]).await?;
@@ -705,6 +706,7 @@ async fn course_show_inner(
     }
     js_bundles.push("wiki_page_show");
     let page = ctx.page(Page {
+        csp,
         title: Some(title),
         js_bundles,
         css_bundles: vec!["wiki_page"],
@@ -754,9 +756,10 @@ async fn course_edit_inner(
     let perm_links = shell.flag(Owner::SiteAdmin, "permanent_page_links");
     let me = UserId(shell.user.id);
 
+    let mut csp = None;
     let (pg, facts) = match find_wiki_page(pool, wid, &raw_id, perm_links).await? {
         Some(pg) => {
-            guard_course_root_csp(&fenv, &shell, &course).await?;
+            csp = course_root_csp(&fenv, &shell, &course).await?;
             let facts = load_course_wiki_facts(
                 pool,
                 Some(me),
@@ -1003,6 +1006,7 @@ async fn course_edit_inner(
     let page_title = pg.title.as_deref().unwrap_or("");
     let title = join_title(page_title, course.name.as_deref().unwrap_or(""));
     let page = ctx.page(Page {
+        csp,
         title: Some(title),
         js_bundles: vec!["wiki_page_edit"],
         css_bundles: vec!["wiki_page", "tinymce"],
@@ -1051,7 +1055,7 @@ async fn course_revisions_inner(
     let Some(pg) = find_wiki_page(pool, wid, &raw_page, perm_links).await? else {
         return Err(Fallback("wiki_pages#revisions page not found"));
     };
-    guard_course_root_csp(&fenv, &shell, &course).await?;
+    let csp = course_root_csp(&fenv, &shell, &course).await?;
 
     let me = UserId(shell.user.id);
     let facts = load_course_wiki_facts(pool, Some(me), shell.site_admin, shell.root.id, &course, wid, &[pg.id]).await?;
@@ -1126,6 +1130,7 @@ async fn course_revisions_inner(
         course.name.as_deref().unwrap_or("")
     );
     let page = ctx.page(Page {
+        csp,
         title: Some(title),
         js_bundles: vec!["wiki_page_revisions"],
         css_bundles: vec![],
@@ -1565,17 +1570,22 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-async fn guard_course_root_csp(
+/// `ENV.csp` for a course under another root account than the domain's:
+/// `csp_enabled?` reads `csp_context.root_account`, the course's own. (The
+/// shell already falls back when the domain root has the flag.)
+async fn course_root_csp(
     fenv: &Env<'_>,
     shell: &Shell,
     course: &CourseRow,
-) -> Result<(), Fallback> {
-    if course.root_account_id != shell.root.id
-        && flag_on(fenv, ContextRef::Account(course.root_account_id), "javascript_csp").await?
+) -> Result<Option<String>, Fallback> {
+    if course.root_account_id == shell.root.id
+        || !flag_on(fenv, ContextRef::Account(course.root_account_id), "javascript_csp").await?
     {
-        return Err(Fallback("javascript_csp on course root account"));
+        return Ok(None);
     }
-    Ok(())
+    let pool = fenv.pool;
+    let chain = crate::page::csp::chain_ids(pool, course.account_id).await?;
+    Ok(crate::page::csp::course_policy_with_flag(pool, shell, course.id, &chain, true).await?.map(|p| p.env))
 }
 
 async fn guard_show_flags(
@@ -1583,8 +1593,8 @@ async fn guard_show_flags(
     shell: &Shell,
     course: &CourseRow,
     is_student: bool,
-) -> Result<(), Fallback> {
-    guard_course_root_csp(fenv, shell, course).await?;
+) -> Result<Option<String>, Fallback> {
+    let csp = course_root_csp(fenv, shell, course).await?;
     if flag_on(fenv, ContextRef::Account(course.root_account_id), "outcome_alignment_non_scoring_content").await? {
         return Err(Fallback("outcome_alignment_non_scoring_content"));
     }
@@ -1600,7 +1610,7 @@ async fn guard_show_flags(
             return Err(Fallback("study_assist or notebook"));
         }
     }
-    Ok(())
+    Ok(csp)
 }
 
 async fn determine_editor_feature(
