@@ -2593,3 +2593,138 @@ pub async fn update_progress_completion_and_job(
     .await
     .map(drop)
 }
+
+/// One of `StreamItem#prepare_conversation`'s `latest_messages`.
+#[derive(Clone, Debug, FromRow)]
+pub struct StreamMessageRow {
+    pub id: i64,
+    pub created_at: Option<NaiveDateTime>,
+    pub author_id: Option<i64>,
+    pub body: Option<String>,
+}
+
+/// `conversation.conversation_messages.human.order(created_at: :desc).limit(n)`.
+pub async fn latest_human_messages(pool: &PgPool, conversation_id: i64, limit: i64) -> Result<Vec<StreamMessageRow>, Error> {
+    sqlx::query_as(
+        "SELECT id, created_at, author_id, body FROM public.conversation_messages \
+         WHERE conversation_id = $1 AND NOT generated ORDER BY created_at DESC, id DESC LIMIT $2",
+    )
+    .bind(conversation_id)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+}
+
+/// `conversation_message_participants.active.pluck(:user_id).sort`.
+pub async fn active_message_participant_ids_sorted(pool: &PgPool, message_id: i64) -> Result<Vec<i64>, Error> {
+    sqlx::query_scalar(
+        "SELECT user_id FROM public.conversation_message_participants \
+         WHERE conversation_message_id = $1 AND user_id IS NOT NULL \
+           AND (workflow_state = 'active' OR workflow_state IS NULL) ORDER BY user_id",
+    )
+    .bind(message_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn conversation_by_id(pool: &PgPool, id: i64) -> Result<Option<ConversationRow>, Error> {
+    sqlx::query_as(
+        "SELECT id, private_hash, has_attachments, has_media_objects, tags, root_account_ids, subject, \
+                context_type, context_id, updated_at FROM public.conversations WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `context.short_name`: a course's `course_code`, a group's or account's
+/// `name`, a user's `short_name || name`.
+pub async fn context_short_name(pool: &PgPool, context_type: &str, context_id: i64) -> Result<Option<String>, Error> {
+    let sql = match context_type {
+        "Course" => "SELECT course_code FROM public.courses WHERE id = $1",
+        "Account" => "SELECT name FROM public.accounts WHERE id = $1",
+        "User" => "SELECT COALESCE(short_name, name) FROM public.users WHERE id = $1",
+        _ => "SELECT name FROM public.groups WHERE id = $1",
+    };
+    let v: Option<Option<String>> = sqlx::query_scalar(sql).bind(context_id).fetch_optional(pool).await?;
+    Ok(v.flatten())
+}
+
+/// Whether any of the courses has a temporary enrollment
+/// (`exclude_pending_temporary_enrollment_recipients` may drop recipients).
+pub async fn courses_have_temporary_enrollments(pool: &PgPool, course_ids: &[i64]) -> Result<bool, Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.enrollments WHERE course_id = ANY($1) \
+         AND temporary_enrollment_source_user_id IS NOT NULL)",
+    )
+    .bind(course_ids)
+    .fetch_one(pool)
+    .await
+}
+
+/// `StreamItem.generate_all(conversation, user_ids)`: upserts the item and
+/// replaces the users' instances (`workflow_state` nil for conversations),
+/// then `touch_all_skip_locked`s the users.
+pub async fn upsert_conversation_stream_item(
+    pool: &PgPool,
+    conversation_id: i64,
+    context: Option<(&str, i64)>,
+    data_yaml: &str,
+    user_ids: &[i64],
+    now: NaiveDateTime,
+) -> Result<(), Error> {
+    let (ct, cid) = context.map_or((None, None), |(t, i)| (Some(t), Some(i)));
+    let stream_item_id: i64 = sqlx::query_scalar(
+        "INSERT INTO public.stream_items \
+         (asset_type, asset_id, context_type, context_id, data, created_at, updated_at) \
+         VALUES ('Conversation', $1, $2, $3, $4, $5, $5) \
+         ON CONFLICT (asset_type, asset_id) \
+         DO UPDATE SET data = EXCLUDED.data, updated_at = EXCLUDED.updated_at \
+         RETURNING id",
+    )
+    .bind(conversation_id)
+    .bind(ct)
+    .bind(cid)
+    .bind(data_yaml)
+    .bind(now)
+    .fetch_one(pool)
+    .await?;
+    let mut ids = user_ids.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+    sqlx::query("DELETE FROM public.stream_item_instances WHERE stream_item_id = $1 AND user_id = ANY($2)")
+        .bind(stream_item_id)
+        .bind(&ids)
+        .execute(pool)
+        .await?;
+    sqlx::query(
+        "INSERT INTO public.stream_item_instances \
+         (stream_item_id, user_id, hidden, workflow_state, context_type, context_id) \
+         SELECT $1, u, false, NULL, $2, $3 FROM UNNEST($4::bigint[]) AS u",
+    )
+    .bind(stream_item_id)
+    .bind(ct)
+    .bind(cid)
+    .bind(&ids)
+    .execute(pool)
+    .await?;
+    sqlx::query("UPDATE public.users SET updated_at = $2 WHERE id = ANY($1)")
+        .bind(&ids)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Whether `set_time_zone` leaves `Time.zone` at UTC: neither the user's
+/// `time_zone` nor the root account's `default_time_zone` is set.
+pub async fn request_zone_is_utc(pool: &PgPool, user_id: i64, root_account_id: i64) -> Result<bool, Error> {
+    sqlx::query_scalar(
+        "SELECT COALESCE((SELECT NULLIF(time_zone, '') FROM public.users WHERE id = $1), \
+                         (SELECT NULLIF(default_time_zone, '') FROM public.accounts WHERE id = $2)) IS NULL",
+    )
+    .bind(user_id)
+    .bind(root_account_id)
+    .fetch_one(pool)
+    .await
+}

@@ -2693,6 +2693,9 @@ async fn add_message_to_conversation(
         .collect::<Vec<_>>()
         .join(",");
 
+    let utc = inbox_store::request_zone_is_utc(pool, author_id, root_account_id).await?;
+    super::stream_items::check_supported(pool, &conv_tags, utc).await?;
+
     let conv_has_att = conv.has_attachments || extras.has_attachments;
     let conv_has_media = conv.has_media_objects || extras.has_media_objects;
     let conv_tags_csv = conv_tags.join(",");
@@ -2825,6 +2828,8 @@ async fn add_message_to_conversation(
         .await?;
         inbox_store::reset_unread_counts_for_users(pool, &all_uids).await?;
     }
+    // `after_participants_created_broadcast` -> `queue_create_stream_items`
+    super::stream_items::generate(pool, conv.id, msg.id, author_id, now).await?;
 
     Ok(msg)
 }
