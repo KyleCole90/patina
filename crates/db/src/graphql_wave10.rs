@@ -143,6 +143,8 @@ pub struct CreateGqlTopicInput<'a> {
     pub section_ids: &'a [i64],
     pub author_subscribed: bool,
     pub announcement_participant_ids: &'a [i64],
+    /// a graded topic's new assignment (Rails sets `old_assignment_id` with it)
+    pub assignment_id: Option<i64>,
     pub now: NaiveDateTime,
 }
 
@@ -185,7 +187,8 @@ pub async fn insert_gql_discussion_topic(
            allow_rating, only_graders_can_rate, only_visible_to_overrides, \
            sort_by_rating, sort_order, sort_order_locked, expanded, expanded_locked, \
            anonymous_state, is_anonymous_author, is_section_specific, \
-           reply_to_entry_required_count, root_account_id, created_at, updated_at \
+           reply_to_entry_required_count, root_account_id, created_at, updated_at, \
+           assignment_id, old_assignment_id \
          ) VALUES ( \
            $1, $2, $3, $4, $5, $6, $7, \
            $8, $9, $10, $10, $11, \
@@ -194,7 +197,8 @@ pub async fn insert_gql_discussion_topic(
            $20, $21, $22, \
            FALSE, $23, $24, $25, $26, \
            $27, $28, $29, \
-           0, $30, $13, $13 \
+           0, $30, $13, $13, \
+           $31, $31 \
          ) RETURNING id",
     )
     .bind(inp.title)
@@ -227,6 +231,7 @@ pub async fn insert_gql_discussion_topic(
     .bind(inp.is_anonymous_author)
     .bind(inp.is_section_specific)
     .bind(inp.root_account_id)
+    .bind(inp.assignment_id)
     .fetch_one(&mut *tx)
     .await?;
 

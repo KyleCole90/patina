@@ -894,9 +894,12 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
     };
 
     // Unsupported complex features fall back cleanly before any write.
-    if vars.get("assignment").is_some_and(|v| !v.is_null()) {
-        return Err(Fallback("graphql: CreateDiscussionTopic assignment"));
-    }
+    // A graded topic runs `CreateAssignment` with the topic as its submittable.
+    let graded_input = match vars.get("assignment") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(m)) if !m.is_empty() => Some(m),
+        Some(_) => return Err(Fallback("graphql: CreateDiscussionTopic assignment")),
+    };
     if match vars.get("checkpoints") {
         Some(Value::Array(a)) => !a.is_empty(),
         Some(v) if !v.is_null() => true,
@@ -1441,6 +1444,38 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
         None
     };
 
+    // Graded: `CreateAssignment` before the topic's writes; the topic takes the
+    // assignment's `lock_at` / `unlock_at`.
+    let graded = match graded_input {
+        Some(input) => {
+            if context_type != "Course" || is_announcement {
+                return Err(Fallback("graphql: CreateDiscussionTopic assignment context"));
+            }
+            let (params, a_lock, a_unlock) =
+                super::ops_w12_writes::plan_graded_create(input, context_id, final_ws == "active")?;
+            if a_lock != lock_at || a_unlock != delayed_post_at {
+                return Err(Fallback("graphql: CreateDiscussionTopic assignment dates differ"));
+            }
+            let acct = Target::account(&env, course_meta.as_ref().map_or(0, |c| c.account_id))
+                .await
+                .map_err(|_| Fallback("graphql: flag eval error"))?;
+            let checkpoints = env.feature_enabled(&acct, "discussion_checkpoints").await.unwrap_or(false);
+            let api = super::ops_w12_writes::run_graded_create(
+                req,
+                params,
+                context_id,
+                stored_message.map(str::to_string),
+            )
+            .await?;
+            let asg_id = api
+                .get("id")
+                .and_then(Value::as_i64)
+                .ok_or(Fallback("graphql: CreateDiscussionTopic assignment id"))?;
+            Some((asg_id, api, checkpoints))
+        }
+        None => None,
+    };
+
     // 10. Perform DB writes.
     if is_announcement {
         update_user_ann_lock_pref(req, !input_locked.unwrap_or(false), now).await?;
@@ -1484,6 +1519,7 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
             section_ids: &section_ids,
             author_subscribed,
             announcement_participant_ids: &ann_part_ids,
+            assignment_id: graded.as_ref().map(|(id, _, _)| *id),
             now,
         },
     )
@@ -1593,7 +1629,13 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
         dt_obj.insert("expandedLocked".into(), Value::Bool(expanded_locked));
         dt_obj.insert("sortOrder".into(), Value::String(sort_order.to_string()));
         dt_obj.insert("sortOrderLocked".into(), Value::Bool(sort_order_locked));
-        dt_obj.insert("assignment".into(), Value::Null);
+        let assignment_json = match &graded {
+            Some((asg_id, api, checkpoints)) => {
+                super::ops_w12_writes::graded_topic_assignment_json(req, *asg_id, api, *checkpoints, true).await?
+            }
+            None => Value::Null,
+        };
+        dt_obj.insert("assignment".into(), assignment_json);
 
         let att_val = if let Some(att) = att_row {
             let is_att_admin = match att.context_type.as_str() {
@@ -2877,8 +2919,7 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
     dt.insert("attachment".into(), Value::Null);
     let assignment_json = match &graded {
         Some((plan, api, checkpoints)) => {
-            super::ops_w12_writes::finish_graded_topic(req, plan, &title, message.as_deref(), *checkpoints, now).await?;
-            super::ops_w12_writes::graded_topic_assignment_json(req, plan.assignment.id, api, *checkpoints).await?
+            super::ops_w12_writes::graded_topic_assignment_json(req, plan.assignment.id, api, *checkpoints, false).await?
         }
         None => Value::Null,
     };

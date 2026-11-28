@@ -560,6 +560,7 @@ pub struct TopicAssignment {
     pub grading_type: Option<String>,
     pub important_dates: bool,
     pub assignment_group_id: Option<i64>,
+    pub grading_standard_id: Option<i64>,
     pub group_category_id: Option<i64>,
     pub sis_source_id: Option<String>,
     pub suppress_assignment: bool,
@@ -575,7 +576,7 @@ pub struct TopicAssignment {
 pub async fn topic_assignment(pool: &PgPool, assignment_id: i64) -> Result<Option<TopicAssignment>, Error> {
     sqlx::query_as(
         "SELECT a.id, a.context_id, a.title, a.workflow_state, a.points_possible, a.grading_type, \
-           COALESCE(a.important_dates, FALSE) AS important_dates, a.assignment_group_id, a.group_category_id, \
+           COALESCE(a.important_dates, FALSE) AS important_dates, a.assignment_group_id, a.grading_standard_id, a.group_category_id, \
            a.sis_source_id, COALESCE(a.suppress_assignment, FALSE) AS suppress_assignment, \
            COALESCE(a.peer_reviews, FALSE) AS peer_reviews, COALESCE(a.automatic_peer_reviews, FALSE) AS automatic_peer_reviews, \
            a.peer_review_count, a.peer_reviews_due_at, COALESCE(a.has_sub_assignments, FALSE) AS has_sub_assignments, \
@@ -589,51 +590,5 @@ pub async fn topic_assignment(pool: &PgPool, assignment_id: i64) -> Result<Optio
     .await
 }
 
-/// `DiscussionTopic#update_assignment`: `sync_assignment` and
-/// `description = message`, then `save` (and the group's `touch`).
-pub async fn sync_topic_assignment(
-    pool: &PgPool,
-    assignment_id: i64,
-    title: &str,
-    description: Option<&str>,
-    workflow_state: &str,
-    now: NaiveDateTime,
-) -> Result<(), Error> {
-    let mut tx = pool.begin().await?;
-    sqlx::query(
-        "UPDATE assignments SET title = $2, description = $3, submission_types = 'discussion_topic', \
-           workflow_state = $4, updated_at = $5 WHERE id = $1",
-    )
-    .bind(assignment_id)
-    .bind(title)
-    .bind(description)
-    .bind(workflow_state)
-    .bind(now)
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query("UPDATE assignment_groups SET updated_at = $2 WHERE id = (SELECT assignment_group_id FROM assignments WHERE id = $1)")
-        .bind(assignment_id)
-        .bind(now)
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await
-}
 
-/// `submissions.find_each` ids (every row, as `update_submissions` saves them).
-pub async fn assignment_submission_ids(pool: &PgPool, assignment_id: i64) -> Result<Vec<i64>, Error> {
-    sqlx::query_scalar("SELECT id FROM submissions WHERE assignment_id = $1 ORDER BY id")
-        .bind(assignment_id)
-        .fetch_all(pool)
-        .await
-}
 
-/// A destroyed override's `assignment_version` (its save records the
-/// assignment's current version).
-pub async fn set_override_assignment_version(pool: &PgPool, override_id: i64, version: i32) -> Result<(), Error> {
-    sqlx::query("UPDATE assignment_overrides SET assignment_version = $2 WHERE id = $1")
-        .bind(override_id)
-        .bind(version)
-        .execute(pool)
-        .await
-        .map(drop)
-}

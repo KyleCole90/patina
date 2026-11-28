@@ -5515,3 +5515,45 @@ pub async fn context_enrollment_type(pool: &PgPool, course_id: i64, user_id: i64
     .fetch_optional(pool)
     .await
 }
+
+
+/// `submissions.find_each` ids, every row (`update_submissions`).
+pub async fn assignment_submission_ids(pool: &PgPool, assignment_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar("SELECT id FROM submissions WHERE assignment_id = $1 ORDER BY id")
+        .bind(assignment_id)
+        .fetch_all(pool)
+        .await
+}
+
+/// An override's save records the assignment's current version.
+pub async fn set_override_assignment_version(pool: &PgPool, override_id: i64, version: i32) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE assignment_overrides SET assignment_version = $2 WHERE id = $1")
+        .bind(override_id)
+        .bind(version)
+        .execute(pool)
+        .await
+        .map(drop)
+}
+
+/// `AbstractAssignment#create_default_post_policy`: the course default's
+/// `post_manually`, else false.
+pub async fn create_default_post_policy(
+    pool: &PgPool,
+    course_id: i64,
+    assignment_id: i64,
+    root_account_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO post_policies (course_id, assignment_id, post_manually, root_account_id, created_at, updated_at) \
+         SELECT $1, $2, COALESCE((SELECT post_manually FROM post_policies WHERE course_id = $1 AND assignment_id IS NULL LIMIT 1), FALSE), $3, $4, $4 \
+         WHERE NOT EXISTS (SELECT 1 FROM post_policies WHERE assignment_id = $2)",
+    )
+    .bind(course_id)
+    .bind(assignment_id)
+    .bind(root_account_id)
+    .bind(now)
+    .execute(pool)
+    .await
+    .map(drop)
+}

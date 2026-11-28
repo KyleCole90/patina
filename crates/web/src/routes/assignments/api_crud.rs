@@ -8,6 +8,7 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use canvas_db::assignment_versions as av;
 use canvas_db::assignments_store as store;
 use canvas_db::feature_flags::ContextRef;
 use canvas_db::serializer_assignment_rows as adb;
@@ -676,7 +677,28 @@ fn check_complex_assignment_params(
     Ok(())
 }
 
+/// Who runs `create_api_assignment`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CreateCaller<'a> {
+    /// `POST /api/v1/courses/:course_id/assignments`
+    #[default]
+    Rest,
+    /// `Mutations::CreateAssignment` from `CreateDiscussionTopic`: the caller
+    /// creates the topic; its save syncs the message in and versions the result.
+    Topic { description: Option<&'a str> },
+}
+
+/// `create_api_assignment` for a new graded topic, with API-shaped params
+/// (`assignment[submission_types]` is `["discussion_topic"]`).
+pub(crate) async fn create_for_topic(call: Call, course_id: i64, description: Option<String>) -> Outcome {
+    create_action_as(call, course_id.to_string(), None, CreateCaller::Topic { description: description.as_deref() }).await
+}
+
 async fn create_action(call: Call, raw_course: String, lang: Option<String>) -> Outcome {
+    create_action_as(call, raw_course, lang, CreateCaller::Rest).await
+}
+
+async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, caller: CreateCaller<'_>) -> Outcome {
     english(&call, lang.as_deref()).await?;
     if let Some(res) = require_user(&call)? {
         return Ok(res);
@@ -785,7 +807,8 @@ async fn create_action(call: Call, raw_course: String, lang: Option<String>) -> 
                 json!({ "errors": { "assignment[submission_types]": [{ "attribute": "assignment[submission_types]", "type": "Invalid submission types", "message": "Invalid submission types" }] } }),
             ));
         }
-        if quiz_tool.is_none() && !st.iter().all(|s| SIMPLE_SUBMISSION_TYPES.contains(&s.as_str())) {
+        let topic_types = matches!(caller, CreateCaller::Topic { .. }) && st.len() == 1 && st[0] == "discussion_topic";
+        if quiz_tool.is_none() && !topic_types && !st.iter().all(|s| SIMPLE_SUBMISSION_TYPES.contains(&s.as_str())) {
             return Err(Fallback("assignment create non-simple submission_types"));
         }
     }
@@ -1019,13 +1042,18 @@ async fn create_action(call: Call, raw_course: String, lang: Option<String>) -> 
         super::random_uuid_v4()?
     };
     let time_zone_edited = due_at.map(|_| "UTC");
-    let description_owned = match ap.get("description").and_then(Param::text) {
-        Some(d) => Some(incoming_description(&call, d).await?),
-        None => None,
+    let description_owned = match (caller, ap.get("description").and_then(Param::text)) {
+        (CreateCaller::Topic { description }, _) => description.map(str::to_string),
+        (CreateCaller::Rest, Some(d)) => Some(incoming_description(&call, d).await?),
+        (CreateCaller::Rest, None) => None,
     };
     let description = description_owned.as_deref();
     let associations = plan_description_associations(&call, description, None, course.id, course.root_account_id).await?;
     check_description_renders(&call, description, course.id).await?;
+    // the version yaml would list them (`versioned_associations`)
+    if !associations.is_empty() {
+        return Err(Fallback("assignment create description attachment associations"));
+    }
     if !associations.is_empty() && ap.get("peer_reviews").is_some_and(param_to_bool) {
         return Err(Fallback("assignment description associations with peer reviews"));
     }
@@ -1152,6 +1180,17 @@ async fn create_action(call: Call, raw_course: String, lang: Option<String>) -> 
         None
     };
 
+    let create_deprioritize_nonactive = if has_students && call.ctx.app.test_mode {
+        if canvas_db::modules_rows::module_slm_blockers(pool, course.id, &[-1]).await? {
+            return Err(Fallback("assignment create test_mode sync SLM edge case"));
+        }
+        let gscope = GroupScope { courses: vec![CourseId(course.id)], ..GroupScope::default() };
+        let mut perm = CwPerm::load(&call, &gscope, &CourseworkScope::default()).await?;
+        perm.ask(|p| p.feature_enabled(p.site_admin(), "deprioritize_section_overrides_for_nonactive_enrollments"))
+            .await?
+    } else {
+        false
+    };
     let new_id = store::create_assignment(
         pool,
         &store::NewAssignmentRow {
@@ -1265,7 +1304,29 @@ async fn create_action(call: Call, raw_course: String, lang: Option<String>) -> 
         slm_ids.push(applied.pr_sub_id);
     }
 
-    if has_students {
+    write_create_versions(pool, caller, new_id, now).await?;
+    // `create_default_post_policy`
+    store::create_default_post_policy(pool, course.id, new_id, course.root_account_id, now).await?;
+    // `workflow_change_refresh_content_partication_counts`: the column default is
+    // "published"; from a topic, its sync save publishes and both saves see it
+    let refreshes = match caller {
+        CreateCaller::Rest => usize::from(!published),
+        CreateCaller::Topic { .. } => if published { 2 } else { 0 },
+    };
+    super::refresh_participation_counts(pool, course.id, refreshes, now).await?;
+
+    if has_students && call.ctx.app.test_mode {
+        // `delay_if_production` runs inline in test mode
+        canvas_db::modules_rows::recompute_slm_for_module_assignments(
+            pool,
+            course.id,
+            course.root_account_id,
+            &slm_ids,
+            create_deprioritize_nonactive,
+            now,
+        )
+        .await?;
+    } else if has_students {
         super::enqueue_slm_recompute(
             pool,
             course.id,
@@ -1284,18 +1345,13 @@ async fn create_action(call: Call, raw_course: String, lang: Option<String>) -> 
 
 /// Who runs `update_api_assignment`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum UpdateCaller {
+pub(crate) enum UpdateCaller<'a> {
     /// `PUT /api/v1/courses/:course_id/assignments/:id`
     #[default]
     Rest,
-    /// `Mutations::UpdateAssignment` from `UpdateDiscussionTopic`: the topic
-    /// saves itself and versions the assignment around this update.
-    Topic {
-        topic_id: i64,
-        /// `assignment.version_number` when the overrides save: the caller
-        /// versions the assignment around this update
-        override_assignment_version: i32,
-    },
+    /// `Mutations::UpdateAssignment` from `UpdateDiscussionTopic`: the topic's
+    /// early save syncs its title and message into the assignment first.
+    Topic { topic_id: i64, description: Option<&'a str> },
 }
 
 /// `update_api_assignment` for a graded topic's assignment, with the params
@@ -1305,9 +1361,9 @@ pub(crate) async fn update_for_topic(
     course_id: i64,
     asg_id: i64,
     topic_id: i64,
-    override_assignment_version: i32,
+    description: Option<String>,
 ) -> Outcome {
-    let caller = UpdateCaller::Topic { topic_id, override_assignment_version };
+    let caller = UpdateCaller::Topic { topic_id, description: description.as_deref() };
     update_action_as(call, course_id.to_string(), asg_id.to_string(), None, caller).await
 }
 
@@ -1325,7 +1381,7 @@ async fn update_action_as(
     raw_course: String,
     raw_asg: String,
     lang: Option<String>,
-    caller: UpdateCaller,
+    caller: UpdateCaller<'_>,
 ) -> Outcome {
     let asg_id = parse_id(strip_json(&raw_asg), "assignment_id")?;
     english(&call, lang.as_deref()).await?;
@@ -1459,7 +1515,10 @@ async fn update_action_as(
         existing.title.clone().unwrap_or_else(|| "Assignment".into())
     };
 
-    let new_description: Option<String> = if ap.contains_key("description") {
+    let new_description: Option<String> = if let UpdateCaller::Topic { description, .. } = caller {
+        // `update_assignment`'s `description = message`
+        description.map(str::to_string)
+    } else if ap.contains_key("description") {
         match ap.get("description").and_then(Param::text) {
             Some(d) => Some(incoming_description(&call, d).await?),
             None => None,
@@ -1711,7 +1770,7 @@ async fn update_action_as(
     }
     // From a topic, `SubmissionLifecycleManager.recompute` runs the way Rails runs
     // `delay_if_production` work: inline in test mode, as a job otherwise.
-    let inline_slm = matches!(caller, UpdateCaller::Topic { .. }) && call.ctx.app.test_mode && needs_slm;
+    let inline_slm = call.ctx.app.test_mode && needs_slm;
     let deprioritize_nonactive = if inline_slm {
         if canvas_db::modules_rows::module_slm_blockers(pool, course.id, &[asg_id]).await? {
             return Err(Fallback("assignment update test_mode sync SLM edge case"));
@@ -1960,6 +2019,16 @@ async fn update_action_as(
     } else {
         None
     };
+    // simply_versioned and `update_submissions_later` need the row before the save
+    let pre_attrs = av::load_attrs(pool, asg_id)
+        .await
+        .map_err(|_| Fallback("assignment update version yaml"))?;
+    let pre_override_stamps = av::override_stamps(pool, asg_id).await?;
+    let points_resave = new_points != existing.points_possible && has_subs;
+    if points_resave && !call.ctx.app.test_mode {
+        // `delay_if_production.update_submissions` is a job outside test mode
+        return Err(Fallback("assignment update points re-save job"));
+    }
     store::update_assignment(
         pool,
         &store::UpdateAssignmentRow {
@@ -2037,15 +2106,12 @@ async fn update_action_as(
     }
 
     if let Some(ref plan) = ov_plan {
-        let override_version = match caller {
-            UpdateCaller::Topic { override_assignment_version, .. } => override_assignment_version,
-            UpdateCaller::Rest => existing.version_number.unwrap_or(0),
-        };
+        // `assignment_version` is set once the assignment's own version is known
         super::overrides::apply_sync_assignment_overrides(
             pool,
             course.root_account_id,
             asg_id,
-            override_version,
+            existing.version_number.unwrap_or(0),
             existing.root_account_id,
             plan,
             now,
@@ -2097,6 +2163,20 @@ async fn update_action_as(
         }
     }
 
+    if new_workflow_state != existing.workflow_state && matches!(new_workflow_state.as_str(), "published" | "unpublished") {
+        super::refresh_participation_counts(pool, course.id, 1, now).await?;
+    }
+    write_update_versions(
+        pool,
+        caller,
+        asg_id,
+        &pre_attrs,
+        &pre_override_stamps,
+        ap.contains_key("due_at") || !ap.contains_key("assignment_overrides"),
+        now,
+    )
+    .await?;
+
     if inline_slm {
         canvas_db::modules_rows::recompute_slm_for_module_assignments(
             pool,
@@ -2127,6 +2207,16 @@ async fn update_action_as(
             super::enqueue_course_score_recompute(pool, course.id, now).await?;
         }
     }
+    // `update_submissions_later`: a points change saves every submission
+    if points_resave {
+        let post_manually = store::assignment_post_manually(pool, course.id, asg_id).await?;
+        let checkpoints = course_feature_enabled(&call, course.id, "discussion_checkpoints").await?;
+        for sid in store::assignment_submission_ids(pool, asg_id).await? {
+            canvas_db::submissions_grading::resave_submission(pool, sid, post_manually, checkpoints, "MISSING", now)
+                .await
+                .map_err(|_| Fallback("assignment update submission re-save"))?;
+        }
+    }
     if let Some(sub_id) = pr_slm_id {
         if has_students {
             super::enqueue_slm_recompute(
@@ -2145,6 +2235,107 @@ async fn update_action_as(
     let override_dates = ap.get("override_dates").map(param_to_bool).unwrap_or(true);
     let body = serialize_assignment(&call, course.id, asg_id, override_dates, peer_review_flag).await?;
     Ok(call.json(body))
+}
+
+/// The version a create's save makes: the API's insert versions the new
+/// record (its timestamps one `Time`); from a topic, the topic's sync save does.
+/// Overrides saved with the create record the version then current.
+async fn write_create_versions(
+    pool: &canvas_db::PgPool,
+    caller: CreateCaller<'_>,
+    asg_id: i64,
+    now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+    let attrs = av::load_attrs(pool, asg_id)
+        .await
+        .map_err(|_| Fallback("assignment create version yaml"))?;
+    let (body, override_version) = match caller {
+        CreateCaller::Rest => (attrs.new_record_version_yaml(), 1),
+        CreateCaller::Topic { .. } => (attrs.version_yaml(&[]), 1),
+    };
+    let mut tx = pool.begin().await?;
+    av::insert_version(&mut tx, asg_id, &body, now).await?;
+    tx.commit().await?;
+    for (id, _) in av::override_stamps(pool, asg_id).await? {
+        store::set_override_assignment_version(pool, id, override_version).await?;
+        let o = av::load_override_attrs(pool, id)
+            .await
+            .map_err(|_| Fallback("assignment create override version yaml"))?;
+        let mut tx = pool.begin().await?;
+        av::insert_typed_version(&mut tx, "AssignmentOverride", id, &o.new_record_version_yaml(), av::OVERRIDE_KEEP, now).await?;
+        tx.commit().await?;
+    }
+    Ok(())
+}
+
+/// The versions an update's saves create. `UpdateAssignment` from a topic
+/// first versions the topic's sync save (when it changes something) and then
+/// always versions its own; the API versions a change to any column. The
+/// overrides the update saved record that version and are versioned too.
+async fn write_update_versions(
+    pool: &canvas_db::PgPool,
+    caller: UpdateCaller<'_>,
+    asg_id: i64,
+    pre: &av::AssignmentAttrs,
+    pre_overrides: &[(i64, Option<chrono::NaiveDateTime>)],
+    due_at_leads: bool,
+    now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+    use canvas_core::yaml::Value as Y;
+    let post = av::load_attrs(pool, asg_id)
+        .await
+        .map_err(|_| Fallback("assignment update version yaml"))?;
+    let mut tx = pool.begin().await?;
+    match caller {
+        UpdateCaller::Topic { .. } => {
+            let mut synced = pre.clone();
+            let mut changed = false;
+            for k in ["title", "description", "submission_types", "workflow_state"] {
+                let v = post.get(k).cloned().unwrap_or(Y::Nil);
+                if pre.get(k) != Some(&v) {
+                    changed = true;
+                    synced.set(k, v);
+                }
+            }
+            if changed {
+                synced.set("updated_at", av::yaml_time(now));
+                av::insert_version(&mut tx, asg_id, &synced.version_yaml(&[]), now).await?;
+            }
+            av::insert_version(&mut tx, asg_id, &post.version_yaml(&["only_visible_to_overrides", "due_at"]), now).await?;
+        }
+        UpdateCaller::Rest => {
+            if !post.same_except_updated_at(pre) {
+                let lead: &[&str] = if due_at_leads {
+                    &["context_id", "only_visible_to_overrides", "due_at"]
+                } else {
+                    &["context_id", "only_visible_to_overrides"]
+                };
+                av::insert_version(&mut tx, asg_id, &post.version_yaml(lead), now).await?;
+            }
+        }
+    }
+    tx.commit().await?;
+    let version = av::max_version_number(pool, "Assignment", asg_id).await?;
+    for (id, stamp) in av::override_stamps(pool, asg_id).await? {
+        let before = pre_overrides.iter().find(|(pid, _)| *pid == id);
+        if before.is_some_and(|(_, s)| *s == stamp) {
+            continue;
+        }
+        store::set_override_assignment_version(pool, id, version).await?;
+        let attrs = av::load_override_attrs(pool, id)
+            .await
+            .map_err(|_| Fallback("assignment update override version yaml"))?;
+        let body = if before.is_none() {
+            attrs.new_record_version_yaml()
+        } else {
+            // `destroy`'s save
+            attrs.version_yaml(&["assignment_id", "workflow_state", "assignment_version", "quiz_id"])
+        };
+        let mut tx = pool.begin().await?;
+        av::insert_typed_version(&mut tx, "AssignmentOverride", id, &body, av::OVERRIDE_KEEP, now).await?;
+        tx.commit().await?;
+    }
+    Ok(())
 }
 
 pub(super) async fn destroy_action_inner(

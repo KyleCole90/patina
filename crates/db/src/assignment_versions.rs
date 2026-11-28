@@ -62,6 +62,12 @@ impl RowAttrs {
         self.attrs.iter().find(|(k, _)| k == name).map(|(_, v)| v)
     }
 
+    /// Whether a save changed anything worth a version (`changes - updated_at`).
+    pub fn same_except_updated_at(&self, other: &RowAttrs) -> bool {
+        self.attrs.len() == other.attrs.len()
+            && self.attrs.iter().zip(other.attrs.iter()).all(|((k, a), (_, b))| k == "updated_at" || a == b)
+    }
+
     /// The version yaml, with `leading` attributes first.
     pub fn version_yaml(&self, leading: &[&str]) -> String {
         self.yaml(leading, false)

@@ -760,12 +760,8 @@ pub(super) struct GradedTopicPlan {
     /// the assignment input's `lockAt` / `unlockAt`, which the topic takes
     pub lock_at: Option<NaiveDateTime>,
     pub unlock_at: Option<NaiveDateTime>,
-    pre: canvas_db::assignment_versions::AssignmentAttrs,
-    /// `update_assignment`'s sync save changes something (so it versions)
-    sync_changes: bool,
-    /// the version `UpdateAssignment`'s save creates, which its overrides record
-    update_version: i32,
-    pre_overrides: Vec<(i64, Option<NaiveDateTime>)>,
+    /// the topic's message, which its early save makes the description
+    description: Option<String>,
 }
 
 fn graded_dt(v: Option<&Value>) -> Result<Option<NaiveDateTime>, Fallback> {
@@ -828,30 +824,19 @@ fn graded_override(o: &Value) -> Result<Value, Fallback> {
     Ok(Value::Object(out))
 }
 
-/// Check the input and shape the API params, before anything is written.
-pub(super) async fn plan_graded_topic(
-    req: &GqlRequest,
-    input: &Map<String, Value>,
-    assignment_id: i64,
-    title: &str,
-    message: Option<&str>,
-) -> Result<GradedTopicPlan, Fallback> {
-    let pool = req.call.ctx.app.db.default_pool();
+/// `Mutations::AssignmentBase#prepare_input_params!` for an `AssignmentCreate`
+/// or `AssignmentUpdate` input, as API params; anything unported falls back.
+fn map_assignment_input(input: &Map<String, Value>, create: bool, existing_suppress: bool) -> Result<Map<String, Value>, Fallback> {
     let fb = |r: &'static str| Fallback(r);
-    let assignment = wdb::topic_assignment(pool, assignment_id)
-        .await
-        .map_err(db_err)?
-        .ok_or(fb("graphql: UpdateDiscussionTopic assignment type"))?;
-    if assignment.sis_source_id.is_some() {
-        return Err(fb("graphql: UpdateDiscussionTopic sis id"));
-    }
-    if assignment.has_sub_assignments || assignment.workflow_state == "deleted" {
-        return Err(fb("graphql: UpdateDiscussionTopic assignment state"));
-    }
     let mut ap = Map::new();
     for (k, v) in input {
         match k.as_str() {
-            "setAssignment" => {
+            // `CreateAssignment`'s own keys: the course is the topic's, the name its title
+            "courseId" if create => {}
+            "name" if create => {
+                ap.insert("name".into(), v.clone());
+            }
+            "setAssignment" if !create => {
                 if !matches!(v, Value::Bool(true) | Value::Null) {
                     return Err(fb("graphql: UpdateDiscussionTopic remove assignment"));
                 }
@@ -865,7 +850,7 @@ pub(super) async fn plan_graded_topic(
             "secureParams" => {}
             // `suppress_assignment` isn't in the ported update
             "suppressAssignment" => {
-                if v.as_bool().unwrap_or(false) != assignment.suppress_assignment {
+                if v.as_bool().unwrap_or(false) != existing_suppress {
                     return Err(fb("graphql: UpdateDiscussionTopic suppressAssignment"));
                 }
             }
@@ -972,6 +957,30 @@ pub(super) async fn plan_graded_topic(
             _ => return Err(fb("graphql: UpdateDiscussionTopic assignment input")),
         }
     }
+    Ok(ap)
+}
+
+/// Check the input and shape the API params, before anything is written.
+pub(super) async fn plan_graded_topic(
+    req: &GqlRequest,
+    input: &Map<String, Value>,
+    assignment_id: i64,
+    title: &str,
+    message: Option<&str>,
+) -> Result<GradedTopicPlan, Fallback> {
+    let pool = req.call.ctx.app.db.default_pool();
+    let fb = |r: &'static str| Fallback(r);
+    let assignment = wdb::topic_assignment(pool, assignment_id)
+        .await
+        .map_err(db_err)?
+        .ok_or(fb("graphql: UpdateDiscussionTopic assignment type"))?;
+    if assignment.sis_source_id.is_some() {
+        return Err(fb("graphql: UpdateDiscussionTopic sis id"));
+    }
+    if assignment.has_sub_assignments || assignment.workflow_state == "deleted" {
+        return Err(fb("graphql: UpdateDiscussionTopic assignment state"));
+    }
+    let mut ap = map_assignment_input(input, false, assignment.suppress_assignment)?;
     // `set_discussion_assignment_association`
     ap.insert("published".into(), Value::Bool(true));
     ap.insert("name".into(), Value::String(title.to_string()));
@@ -980,110 +989,52 @@ pub(super) async fn plan_graded_topic(
     }
     let lock_at = graded_dt(input.get("lockAt"))?;
     let unlock_at = graded_dt(input.get("unlockAt"))?;
-    use canvas_db::assignment_versions as av;
-    let pre = av::load_attrs(pool, assignment_id)
-        .await
-        .map_err(|_| fb("graphql: UpdateDiscussionTopic assignment version"))?;
-    let sync_changes = sync_values(title, message).iter().any(|(k, v)| pre.get(k) != Some(v));
-    let update_version = av::max_version_number(pool, "Assignment", assignment_id).await.map_err(db_err)?
-        + i32::from(sync_changes)
-        + 1;
-    let pre_overrides = av::override_stamps(pool, assignment_id).await.map_err(db_err)?;
     let mut params = Map::new();
     params.insert("assignment".into(), Value::Object(ap));
-    Ok(GradedTopicPlan { assignment, params, lock_at, unlock_at, pre, sync_changes, update_version, pre_overrides })
+    Ok(GradedTopicPlan { assignment, params, lock_at, unlock_at, description: message.map(str::to_string) })
 }
 
-/// What `sync_assignment` plus `description = message` assign.
-fn sync_values(title: &str, message: Option<&str>) -> [(&'static str, canvas_core::yaml::Value); 4] {
-    use canvas_core::yaml::Value as Y;
-    [
-        ("title", Y::Str(title.to_string())),
-        ("description", message.map_or(Y::Nil, |m| Y::Str(m.to_string()))),
-        ("submission_types", Y::Str("discussion_topic".into())),
-        ("workflow_state", Y::Str("published".into())),
-    ]
+/// `CreateAssignment(input: assignment, submittable: topic)`: API params for
+/// the create (the topic's sync save then publishes it with the topic).
+pub(super) fn plan_graded_create(
+    input: &Map<String, Value>,
+    course_id: i64,
+    published: bool,
+) -> Result<(Map<String, Value>, Option<NaiveDateTime>, Option<NaiveDateTime>), Fallback> {
+    let fb = |r: &'static str| Fallback(r);
+    match input.get("courseId") {
+        Some(Value::String(c)) if parse_relay_or_legacy_id(c, "Course").ok() == Some(course_id) => {}
+        _ => return Err(fb("graphql: CreateDiscussionTopic assignment course")),
+    }
+    let mut ap = map_assignment_input(input, true, false)?;
+    if !matches!(ap.get("name"), Some(Value::String(n)) if !n.trim().is_empty()) {
+        return Err(fb("graphql: CreateDiscussionTopic assignment name"));
+    }
+    ap.insert("submission_types".into(), json!(["discussion_topic"]));
+    ap.insert("published".into(), Value::Bool(published));
+    let mut params = Map::new();
+    params.insert("assignment".into(), Value::Object(ap));
+    Ok((params, graded_dt(input.get("lockAt"))?, graded_dt(input.get("unlockAt"))?))
+}
+
+/// `create_api_assignment` through the ported REST create; returns its JSON.
+pub(super) async fn run_graded_create(
+    req: &GqlRequest,
+    params: Map<String, Value>,
+    course_id: i64,
+    description: Option<String>,
+) -> Result<Value, Fallback> {
+    super::ops_w12_inbox::rest_json(req, params, |call| crate::routes::assignments::create_for_topic(call, course_id, description))
+        .await
 }
 
 /// `update_api_assignment` through the ported REST update; returns its JSON.
 pub(super) async fn run_graded_update(req: &GqlRequest, plan: &GradedTopicPlan, topic_id: i64) -> Result<Value, Fallback> {
     let (course_id, asg_id) = (plan.assignment.context_id, plan.assignment.id);
     super::ops_w12_inbox::rest_json(req, plan.params.clone(), |call| {
-        crate::routes::assignments::update_for_topic(call, course_id, asg_id, topic_id, plan.update_version)
+        crate::routes::assignments::update_for_topic(call, course_id, asg_id, topic_id, plan.description.clone())
     })
     .await
-}
-
-/// After the topic's own writes: `update_assignment`'s sync save (a version
-/// when it changed anything) and `UpdateAssignment`'s save (always a version,
-/// `only_visible_to_overrides` and `due_at` first).
-pub(super) async fn finish_graded_topic(
-    req: &GqlRequest,
-    plan: &GradedTopicPlan,
-    title: &str,
-    message: Option<&str>,
-    checkpoints_enabled: bool,
-    now: NaiveDateTime,
-) -> Result<(), Fallback> {
-    use canvas_db::assignment_versions as av;
-    let pool = req.call.ctx.app.db.default_pool();
-    let asg_id = plan.assignment.id;
-    wdb::sync_topic_assignment(pool, asg_id, title, message, "published", now)
-        .await
-        .map_err(db_err)?;
-    let mut synced = plan.pre.clone();
-    for (k, v) in sync_values(title, message) {
-        synced.set(k, v);
-    }
-    if plan.sync_changes {
-        synced.set("updated_at", av::yaml_time(now));
-        av::insert_version_now(pool, asg_id, &synced.version_yaml(&[]), now)
-            .await
-            .map_err(db_err)?;
-    }
-    let post = av::load_attrs(pool, asg_id)
-        .await
-        .map_err(|_| Fallback("graphql: UpdateDiscussionTopic assignment version"))?;
-    // `update_submissions_later`: a points change saves every submission
-    if plan.pre.get("points_possible") != post.get("points_possible") {
-        let (_, post_manually) = wdb::assignment_due_and_post_manually(pool, asg_id)
-            .await
-            .map_err(db_err)?
-            .ok_or(Fallback("graphql: UpdateDiscussionTopic assignment vanished"))?;
-        for sid in wdb::assignment_submission_ids(pool, asg_id).await.map_err(db_err)? {
-            sgrading::resave_submission(pool, sid, post_manually, checkpoints_enabled, "MISSING", now)
-                .await
-                .map_err(|_| Fallback("graphql: UpdateDiscussionTopic submission save"))?;
-        }
-    }
-    av::insert_version_now(pool, asg_id, &post.version_yaml(&["only_visible_to_overrides", "due_at"]), now)
-        .await
-        .map_err(db_err)?;
-    // the overrides `update_api_assignment` saved
-    for (id, stamp) in av::override_stamps(pool, asg_id).await.map_err(db_err)? {
-        let before = plan.pre_overrides.iter().find(|(pid, _)| *pid == id);
-        if before.is_some_and(|(_, s)| *s == stamp) {
-            continue;
-        }
-        if before.is_some() {
-            // `destroy` saves with the assignment's current version
-            wdb::set_override_assignment_version(pool, id, plan.update_version).await.map_err(db_err)?;
-        }
-        let attrs = av::load_override_attrs(pool, id)
-            .await
-            .map_err(|_| Fallback("graphql: UpdateDiscussionTopic override version"))?;
-        let body = if before.is_none() {
-            attrs.new_record_version_yaml()
-        } else {
-            attrs.version_yaml(&["assignment_id", "workflow_state", "assignment_version", "quiz_id"])
-        };
-        let mut tx = pool.begin().await.map_err(db_err)?;
-        av::insert_typed_version(&mut tx, "AssignmentOverride", id, &body, av::OVERRIDE_KEEP, now)
-            .await
-            .map_err(db_err)?;
-        tx.commit().await.map_err(db_err)?;
-    }
-    Ok(())
 }
 
 /// The payload's `assignment` (`Types::AssignmentType` fields the edit page
@@ -1093,6 +1044,7 @@ pub(super) async fn graded_topic_assignment_json(
     asg_id: i64,
     api: &Value,
     checkpoints_enabled: bool,
+    with_grading_standard: bool,
 ) -> Result<Value, Fallback> {
     let pool = req.call.ctx.app.db.default_pool();
     let a = wdb::topic_assignment(pool, asg_id)
@@ -1117,7 +1069,10 @@ pub(super) async fn graded_topic_assignment_json(
         }
     };
     let iso = |t: Option<NaiveDateTime>| super::helpers::opt_iso8601_utc(t);
-    Ok(json!({
+    let grading_standard = a
+        .grading_standard_id
+        .map_or(Value::Null, |g| json!({"_id": g.to_string(), "__typename": "GradingStandard"}));
+    let mut out = json!({
         "_id": asg_id.to_string(),
         "name": a.title,
         "pointsPossible": a.points_possible,
@@ -1145,5 +1100,9 @@ pub(super) async fn graded_topic_assignment_json(
         },
         "checkpoints": if checkpoints_enabled { json!([]) } else { Value::Null },
         "__typename": "Assignment",
-    }))
+    });
+    if with_grading_standard {
+        out["gradingStandard"] = grading_standard;
+    }
+    Ok(out)
 }

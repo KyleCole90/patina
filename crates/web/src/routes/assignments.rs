@@ -17,7 +17,7 @@ mod peer_review_crud;
 mod rubric_views;
 mod web_actions;
 
-pub(crate) use api_crud::update_for_topic;
+pub(crate) use api_crud::{create_for_topic, update_for_topic};
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -684,6 +684,43 @@ pub(super) async fn enqueue_course_score_recompute(
 }
 
 /// Enqueue `SubmissionLifecycleManager.recompute_course` onto `delayed_jobs` (`canvas_queue`).
+/// `AbstractAssignment#refresh_course_content_participation_counts`, once per
+/// save that triggers it: a queued Progress and its singleton job.
+pub(super) async fn refresh_participation_counts(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    times: usize,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    if times == 0 {
+        return Ok(());
+    }
+    let default_shard = canvas_db::default_shard_id(pool).await?;
+    let gid = default_shard * canvas_core::id::IDS_PER_SHARD + course_id;
+    let mut conn = pool.acquire().await?;
+    for _ in 0..times {
+        let progress = canvas_jobs::progress::create(&mut conn, "refresh_content_participation_counts", "Course", course_id, None, now)
+            .await
+            .map_err(|_| Fallback("refresh_content_participation_counts progress"))?;
+        let mut opts = canvas_jobs::ruby::progress_job_options(canvas_jobs::ruby::shard_id_from_default(default_shard));
+        opts.singleton = Some(format!("refresh_content_participation_counts:{gid}"));
+        canvas_jobs::ruby::progress_process_job(
+            &mut conn,
+            &progress,
+            canvas_jobs::ruby::Target::ActiveRecord { class: "Course".into(), id: course_id },
+            "refresh_content_participation_counts",
+            vec![],
+            vec![],
+            opts,
+            false,
+            now,
+        )
+        .await
+        .map_err(|_| Fallback("refresh_content_participation_counts job"))?;
+    }
+    Ok(())
+}
+
 pub(super) async fn enqueue_slm_recompute(
     pool: &canvas_db::PgPool,
     course_id: i64,
