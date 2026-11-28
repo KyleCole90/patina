@@ -299,8 +299,28 @@ pub(crate) async fn speed_grader_json_action(call: Call, course_raw: String) -> 
             }
         }
     }
-    if db::any_originality_reports_for_submissions(pool, &sub_ids).await? {
-        return Err(Fallback("speed_grader.json originality reports"));
+    // Originality reports render through `originality_data`; LTI-linked reports, unscored
+    // "scored" ones, sort ties and tool-lookup or vericite assignments keep Rails.
+    let reports = db::originality_reports_for_submissions(pool, &sub_ids).await?;
+    if !reports.is_empty() {
+        const WHY: Fallback = Fallback("speed_grader.json originality reports");
+        if assignment.vericite_enabled.unwrap_or(false)
+            || !canvas_db::submissions_rows::assignment_ids_with_tool_lookups(pool, &[assignment.id])
+                .await?
+                .is_empty()
+            || reports
+                .iter()
+                .any(|o| o.has_lti_link || (o.workflow_state == "scored" && o.originality_score.is_none()))
+        {
+            return Err(WHY);
+        }
+        let mut seen = HashSet::new();
+        if !reports
+            .iter()
+            .all(|o| seen.insert((o.submission_id, report_state_index(o), o.updated_at)))
+        {
+            return Err(WHY);
+        }
     }
 
     // Preload versions, comments, rubric assessments, provisional grades, selections
@@ -679,7 +699,9 @@ pub(crate) async fn speed_grader_json_action(call: Call, course_raw: String) -> 
                     // `submission_history` ran `originality_data`, which adds
                     // `view_report_url` to the legacy hashes in place.
                     if let Some(Value::Object(td)) = obj.get_mut("turnitin_data") {
-                        td.extend(current_originality_data(sub, &assignment, anon_students_asg));
+                        let (merged, data_keys) =
+                            current_originality_data(sub, &assignment, anon_students_asg, &reports);
+                        td.extend(merged.into_iter().filter(|(k, _)| !data_keys.contains(k)));
                     }
 
                     // `submission_history` & collected versioned attachments for moderator crocodoc_urls
@@ -708,6 +730,7 @@ pub(crate) async fn speed_grader_json_action(call: Call, course_raw: String) -> 
                                 &failed_uploads,
                                 &user_groups,
                                 &mut sub_history_att_ids,
+                                &reports,
                             )
                         }
                     } else {
@@ -727,6 +750,7 @@ pub(crate) async fn speed_grader_json_action(call: Call, course_raw: String) -> 
                             &failed_uploads,
                             &user_groups,
                             &mut sub_history_att_ids,
+                            &reports,
                         )
                     };
                     let mut history = history;
@@ -741,7 +765,21 @@ pub(crate) async fn speed_grader_json_action(call: Call, course_raw: String) -> 
 
                     let (late, seconds_late, missing, lp_status) =
                         submission_tardiness(sub, &assignment, now);
-                    let wc = submission_word_count(sub, use_body_wc);
+                    // `Submission#word_count`: the body's, else the versioned attachments' sum
+                    let wc = {
+                        let mut unused = Vec::new();
+                        let vatts = sg_versioned_attachments_json(
+                            sub,
+                            &assignment,
+                            now,
+                            include_att_viewed_at,
+                            &attachments_by_id,
+                            &failed_uploads,
+                            &user_groups,
+                            &mut unused,
+                        );
+                        word_count_with_attachments(submission_word_count(sub, use_body_wc), &vatts)
+                    };
 
                     obj.insert("late".into(), json!(late));
                     obj.insert("external_tool_url".into(), Value::Null);
@@ -1419,6 +1457,7 @@ fn build_submission_history(
     failed_uploads: &HashSet<i64>,
     user_groups: &HashSet<(i64, i64)>,
     collected_att_ids: &mut Vec<i64>,
+    reports: &[db::SgOriginalityRow],
 ) -> Vec<Value> {
     if versions.is_empty() {
         let mut inner = submission_base_json(
@@ -1443,7 +1482,7 @@ fn build_submission_history(
         );
         // `[self]`: the raw hash `merge!`d with `originality_data`
         if let Some(Value::Object(td)) = inner.get_mut("turnitin_data") {
-            td.extend(current_originality_data(sub, a, anon_students_asg));
+            td.extend(current_originality_data(sub, a, anon_students_asg, reports).0);
         }
         let wc = word_count_with_attachments(wc, &vatts);
         inner.insert("versioned_attachments".into(), Value::Array(vatts));
@@ -1452,9 +1491,10 @@ fn build_submission_history(
         inner.insert("external_tool_url".into(), Value::Null);
         inner.insert("late_policy_status".into(), json!(lp_status));
         inner.insert("word_count".into(), json!(wc));
-        inner.insert("has_originality_report".into(), json!(false));
+        let own = reports_for_display(sub, reports);
+        inner.insert("has_originality_report".into(), json!(!own.is_empty()));
         inner.insert("has_plagiarism_tool".into(), json!(false));
-        inner.insert("has_originality_score".into(), json!(false));
+        inner.insert("has_originality_score".into(), json!(own.iter().any(|o| o.originality_score.is_some())));
         inner.insert("proxy_submitter".into(), Value::Null);
         inner.insert("proxy_submitter_id".into(), json!(sub.proxy_submitter_id));
         return vec![json!({ "submission": Value::Object(inner) })];
@@ -1571,10 +1611,10 @@ fn build_submission_history(
             );
             // `submission_history` sets each version model's `turnitin_data` to the
             // current `originality_data`.
-            inner.insert(
-                "turnitin_data".into(),
-                Value::Object(current_originality_data(sub, a, anon_students_asg)),
-            );
+            // `.merge!(version.originality_data)`: the version's own reports on top
+            let mut td = current_originality_data(sub, a, anon_students_asg, reports).0;
+            td.extend(report_data(&vsub, a, anon_students_asg, reports));
+            inner.insert("turnitin_data".into(), Value::Object(td));
             let wc = word_count_with_attachments(wc, &vatts);
             inner.insert("versioned_attachments".into(), Value::Array(vatts));
             inner.insert("late".into(), json!(late));
@@ -1582,9 +1622,10 @@ fn build_submission_history(
             inner.insert("external_tool_url".into(), Value::Null);
             inner.insert("late_policy_status".into(), json!(lp_status));
             inner.insert("word_count".into(), json!(wc));
-            inner.insert("has_originality_report".into(), json!(false));
+            let own = reports_for_display(&vsub, reports);
+            inner.insert("has_originality_report".into(), json!(!own.is_empty()));
             inner.insert("has_plagiarism_tool".into(), json!(false));
-            inner.insert("has_originality_score".into(), json!(false));
+            inner.insert("has_originality_score".into(), json!(own.iter().any(|o| o.originality_score.is_some())));
             inner.insert("proxy_submitter".into(), Value::Null);
             inner.insert("proxy_submitter_id".into(), json!(vsub.proxy_submitter_id));
             json!({ "submission": Value::Object(inner) })
@@ -1599,7 +1640,8 @@ fn current_originality_data(
     sub: &db::SgSubmission,
     a: &db::SgAssignment,
     anon_students_asg: bool,
-) -> Map<String, Value> {
+    reports: &[db::SgOriginalityRow],
+) -> (Map<String, Value>, HashSet<String>) {
     use canvas_db::serializer_assignment_rows::SimpleVal;
     fn to_json(v: SimpleVal) -> Value {
         match v {
@@ -1620,10 +1662,13 @@ fn current_originality_data(
         ("submissions", sub.user_id.to_string())
     };
     let attempt = sub.attempt.map(|n| n.to_string()).unwrap_or_default();
+    // `legacy_turnitin_data.merge(data)`, then `view_report_url` on legacy hashes data didn't replace
+    let data = report_data(sub, a, anon_students_asg, reports);
+    let data_keys: HashSet<String> = data.keys().cloned().collect();
     let mut out = Map::new();
     for (key, val, needs_url) in td.entries {
         let mut v = to_json(val);
-        if let (true, Value::Object(m)) = (needs_url, &mut v) {
+        if let (true, false, Value::Object(m)) = (needs_url, data_keys.contains(&key), &mut v) {
             m.insert(
                 "view_report_url".into(),
                 Value::String(format!(
@@ -1633,6 +1678,106 @@ fn current_originality_data(
             );
         }
         out.insert(key, v);
+    }
+    out.extend(data);
+    (out, data_keys)
+}
+
+/// `OriginalityReport::ORDERED_VALID_WORKFLOW_STATES.index(workflow_state) || -1`
+fn report_state_index(o: &db::SgOriginalityRow) -> i32 {
+    match o.workflow_state.as_str() {
+        "pending" => 0,
+        "error" => 1,
+        "scored" => 2,
+        _ => -1,
+    }
+}
+
+/// `Submission#originality_reports_for_display` for a submission or version model:
+/// `versioned_originality_reports` sorted by state then `updated_at`.
+fn reports_for_display<'r>(
+    s: &db::SgSubmission,
+    reports: &'r [db::SgOriginalityRow],
+) -> Vec<&'r db::SgOriginalityRow> {
+    // `submitted_at` falls back to `updated_at` when there is a submission_type
+    let Some(sat) = s.submission_type.as_ref().and(s.submitted_at.or(s.updated_at)) else {
+        return vec![];
+    };
+    let micros = |t: NaiveDateTime| t.and_utc().timestamp_micros();
+    let ids: Vec<String> = s
+        .attachment_ids
+        .as_deref()
+        .map(|x| x.split(',').map(str::to_string).collect())
+        .unwrap_or_default();
+    let blank: Vec<String> = vec![String::new()];
+    let id_or_blank = if ids.iter().all(|i| i.is_empty()) { &blank } else { &ids };
+    let mut out: Vec<&db::SgOriginalityRow> = reports
+        .iter()
+        .filter(|o| o.submission_id == s.id)
+        .filter(|o| {
+            let aid = o.attachment_id.map(|a| a.to_string());
+            o.submission_time.map(micros) == Some(micros(sat))
+                || aid.as_ref().is_some_and(|a| ids.contains(a))
+                || (o.submission_time.is_none()
+                    && o.created_at > sat
+                    && id_or_blank.contains(&aid.unwrap_or_default()))
+        })
+        .collect();
+    out.sort_by_key(|o| (report_state_index(o), o.updated_at));
+    out
+}
+
+/// The `data` half of `Submission#originality_data`: each displayed report by `asset_key`.
+fn report_data(
+    s: &db::SgSubmission,
+    a: &db::SgAssignment,
+    anon_students_asg: bool,
+    reports: &[db::SgOriginalityRow],
+) -> Map<String, Value> {
+    let (prefix, ident) = if anon_students_asg {
+        ("anonymous_submissions", s.anonymous_id.clone().unwrap_or_default())
+    } else {
+        ("submissions", s.user_id.to_string())
+    };
+    let attempt = s.attempt.map(|n| n.to_string()).unwrap_or_default();
+    let mut out = Map::new();
+    for o in reports_for_display(s, reports) {
+        let key = match (o.attachment_id, o.submission_time) {
+            (Some(aid), _) => format!("attachment_{aid}"),
+            (None, Some(t)) => format!("submission_{}_{}", o.submission_id, t.format("%Y-%m-%dT%H:%M:%SZ")),
+            (None, None) => format!("submission_{}", o.submission_id),
+        };
+        let score = o.originality_score.map(|v| (v * 100.0).round() / 100.0);
+        let state = if o.workflow_state != "scored" {
+            o.workflow_state.clone()
+        } else {
+            // `Turnitin.state_from_similarity_score`
+            match score.unwrap_or(0.0) {
+                v if v == 0.0 => "none",
+                v if v < 25.0 => "acceptable",
+                v if v < 50.0 => "warning",
+                v if v < 75.0 => "problem",
+                _ => "failure",
+            }
+            .to_string()
+        };
+        out.insert(
+            key.clone(),
+            json!({
+                "similarity_score": score.map_or(Value::Null, json_f64),
+                "state": state,
+                "attachment_id": o.attachment_id,
+                "report_url": o.originality_report_url,
+                "view_report_url": format!(
+                    "/courses/{}/assignments/{}/{prefix}/{ident}/originality_report/{key}?attempt={attempt}",
+                    a.context_id, a.id
+                ),
+                "status": o.workflow_state,
+                "error_message": o.error_message,
+                "created_at": opt_time(Some(o.created_at)),
+                "updated_at": opt_time(Some(o.updated_at)),
+            }),
+        );
     }
     out
 }

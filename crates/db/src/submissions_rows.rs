@@ -3706,3 +3706,79 @@ pub async fn assignment_row_json(
     .await?;
     Ok(Some((row, types)))
 }
+
+/// What `AbstractAssignment#representatives` reads for a group assignment.
+#[derive(Clone, Debug, Default)]
+pub struct RepresentativeInputs {
+    pub turnitin_enabled: bool,
+    pub vericite_enabled: bool,
+    pub only_visible_to_overrides: bool,
+    /// active groups of the category: `(group_id, member user ids)`, members not deleted
+    pub groups: Vec<(i64, Vec<i64>)>,
+    /// every group of the category, deleted included (`group_category.groups.count`)
+    pub group_count: i64,
+    /// active submissions: `(user_id, has_submission, turnitin_data blank?, excused)`
+    pub submissions: Vec<(i64, bool, Option<String>, bool)>,
+}
+
+pub async fn representative_inputs(
+    pool: &PgPool,
+    assignment_id: i64,
+    group_category_id: i64,
+) -> Result<RepresentativeInputs, sqlx::Error> {
+    let (turnitin_enabled, vericite_enabled, only_visible_to_overrides): (bool, bool, bool) = sqlx::query_as(
+        "SELECT COALESCE(turnitin_enabled, false), COALESCE(vericite_enabled, false),
+                COALESCE(only_visible_to_overrides, false)
+         FROM public.assignments WHERE id = $1",
+    )
+    .bind(assignment_id)
+    .fetch_one(pool)
+    .await?;
+    let rows: Vec<(i64, Option<i64>)> = sqlx::query_as(
+        "SELECT g.id, m.user_id
+         FROM public.groups g
+         LEFT JOIN LATERAL (
+           SELECT gm.user_id, gm.id FROM public.group_memberships gm
+           JOIN public.users u ON u.id = gm.user_id AND u.workflow_state <> 'deleted'
+           WHERE gm.group_id = g.id AND gm.workflow_state <> 'deleted'
+         ) m ON true
+         WHERE g.group_category_id = $1 AND g.workflow_state <> 'deleted'
+         ORDER BY g.id, m.id",
+    )
+    .bind(group_category_id)
+    .fetch_all(pool)
+    .await?;
+    let mut groups: Vec<(i64, Vec<i64>)> = Vec::new();
+    for (gid, uid) in rows {
+        if groups.last().map(|(g, _)| *g) != Some(gid) {
+            groups.push((gid, Vec::new()));
+        }
+        if let Some(uid) = uid {
+            groups.last_mut().unwrap().1.push(uid);
+        }
+    }
+    let group_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM public.groups WHERE group_category_id = $1")
+            .bind(group_category_id)
+            .fetch_one(pool)
+            .await?;
+    let submissions: Vec<(i64, bool, Option<String>, bool)> = sqlx::query_as(
+        "SELECT user_id, submission_type IS NOT NULL, turnitin_data, COALESCE(excused, false)
+         FROM public.submissions WHERE assignment_id = $1 AND workflow_state <> 'deleted'",
+    )
+    .bind(assignment_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(RepresentativeInputs { turnitin_enabled, vericite_enabled, only_visible_to_overrides, groups, group_count, submissions })
+}
+
+/// `(id, sortable_name)` of users.
+pub async fn user_sortable_names(pool: &PgPool, ids: &[i64]) -> Result<Vec<(i64, Option<String>)>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as("SELECT id, sortable_name FROM public.users WHERE id = ANY($1)")
+        .bind(ids)
+        .fetch_all(pool)
+        .await
+}

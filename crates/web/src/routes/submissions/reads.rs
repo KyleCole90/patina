@@ -803,9 +803,7 @@ async fn index_action(
         return Ok(call.error(ApiError::NotFound));
     };
 
-    if value_to_boolean(call.params.get("grouped")) && asg.group_category_id.is_some() && !asg.grade_group_students_individually {
-        return Err(Fallback("submissions index grouped representatives"));
-    }
+    let grouped = value_to_boolean(call.params.get("grouped"));
 
     let includes = includes_param(&call.params);
     let exclude_response_fields =
@@ -813,14 +811,31 @@ async fn index_action(
     let response_fields = ruby_array(&call.params, "response_fields");
 
     let all_enrolls = sdb::course_enrollments(pool, ctx.course.id).await?;
-    let vis = visible_student_enrollments(
-        &all_enrolls,
-        viewer,
-        is_acct_admin,
-        ctx.section_id,
-        StudentScopeKind::Current,
-    );
-    let student_ids = unique_user_ids(&vis);
+    let student_ids = if grouped {
+        // `@assignment.representatives(user: @current_user)`; without a group category
+        // (or graded individually) that's `visible_students_for_speed_grader`
+        let gc = asg.group_category_id.filter(|_| !asg.grade_group_students_individually);
+        group_representative_ids(
+            pool,
+            asg.id,
+            gc,
+            &all_enrolls,
+            viewer,
+            is_acct_admin,
+            "submissions index grouped representatives",
+        )
+        .await?
+        .0
+    } else {
+        let vis = visible_student_enrollments(
+            &all_enrolls,
+            viewer,
+            is_acct_admin,
+            ctx.section_id,
+            StudentScopeKind::Current,
+        );
+        unique_user_ids(&vis)
+    };
 
     let sub_pairs = sdb::assignment_submissions_ordered_by_user(pool, asg.id, &student_ids).await?;
 
@@ -952,6 +967,107 @@ async fn unsaved_submission_show(
         hash.insert("submission_html_comments".into(), json!([]));
     }
     Ok(call.json(Value::Object(hash)))
+}
+
+/// `AbstractAssignment#representatives(user:)` for a group assignment, as the set of user ids
+/// (callers order by `user_id` or only count, so the ICU sort of groups doesn't matter).
+/// Differentiated assignments and ambiguous enrollment states stay with Rails.
+async fn group_representative_ids(
+    pool: &canvas_db::PgPool,
+    assignment_id: i64,
+    group_category_id: Option<i64>,
+    all_enrolls: &[sdb::CourseEnrollmentRow],
+    viewer: i64,
+    is_acct_admin: bool,
+    why: &'static str,
+) -> Result<(Vec<i64>, i64), Fallback> {
+    // without group grading this is `visible_students_for_speed_grader`: everyone visible
+    let inputs = sdb::representative_inputs(pool, assignment_id, group_category_id.unwrap_or(0)).await?;
+    if inputs.only_visible_to_overrides {
+        return Err(Fallback(why));
+    }
+    if group_category_id.is_none() {
+        let visible = unique_user_ids(&visible_student_enrollments(
+            all_enrolls,
+            viewer,
+            is_acct_admin,
+            None,
+            StudentScopeKind::Accepted { include_inactive: true, include_completed: false },
+        ));
+        return Ok((visible, 0));
+    }
+    let blank = |t: &Option<String>| -> Result<bool, Fallback> {
+        let Some(raw) = t.as_deref().filter(|r| !r.trim().is_empty()) else { return Ok(true) };
+        Ok(canvas_db::serializer_assignment_rows::parse_yaml_hash(Some(raw)).map_err(|_| Fallback(why))?.is_empty())
+    };
+    let mut with_submission = HashSet::new();
+    let mut with_plagiarism = HashSet::new();
+    let mut unexcused = HashSet::new();
+    for (uid, has_sub, tii, excused) in &inputs.submissions {
+        if *has_sub {
+            with_submission.insert(*uid);
+        }
+        if (inputs.turnitin_enabled || inputs.vericite_enabled) && !blank(tii)? {
+            with_plagiarism.insert(*uid);
+        }
+        if !excused {
+            unexcused.insert(*uid);
+        }
+    }
+    // `all_accepted_student_enrollments.pluck(:user_id, :workflow_state).to_h`
+    let mut state: HashMap<i64, &str> = HashMap::new();
+    for e in all_enrolls.iter().filter(|e| {
+        matches!(e.kind.as_str(), "StudentEnrollment" | "StudentViewEnrollment")
+            && !matches!(e.workflow_state.as_str(), "rejected" | "deleted")
+    }) {
+        if state.insert(e.user_id, e.workflow_state.as_str()).is_some_and(|prev| prev != e.workflow_state) {
+            return Err(Fallback(why));
+        }
+    }
+    let priority = |uid: i64| match state.get(&uid) {
+        Some(&"active") => 1,
+        Some(&"inactive") => 2,
+        _ => 100,
+    };
+    // `visible_students_for_speed_grader(user:, includes: [:inactive])`
+    let visible: Vec<i64> = unique_user_ids(&visible_student_enrollments(
+        all_enrolls,
+        viewer,
+        is_acct_admin,
+        None,
+        StudentScopeKind::Accepted { include_inactive: true, include_completed: false },
+    ));
+    let visible_set: HashSet<i64> = visible.iter().copied().collect();
+    let in_group: HashSet<i64> = inputs.groups.iter().flat_map(|(_, m)| m.iter().copied()).collect();
+    let mut buckets: Vec<Vec<i64>> = inputs.groups.iter().map(|(_, m)| m.clone()).collect();
+    buckets.extend(visible.iter().filter(|u| !in_group.contains(u)).map(|u| vec![*u]));
+    let all_ids: Vec<i64> = visible.clone();
+    let names: HashMap<i64, Option<String>> =
+        sdb::user_sortable_names(pool, &all_ids).await?.into_iter().collect();
+    let mut reps = Vec::new();
+    for members in buckets {
+        let visible_members: Vec<i64> = members.into_iter().filter(|u| visible_set.contains(u)).collect();
+        let mut candidates: Vec<i64> = visible_members.iter().copied().filter(|u| unexcused.contains(u)).collect();
+        if candidates.is_empty() {
+            candidates = visible_members.clone();
+        }
+        let mut keyed = Vec::with_capacity(candidates.len());
+        for u in candidates {
+            let name = names.get(&u).cloned().flatten().ok_or(Fallback(why))?;
+            keyed.push(((priority(u), name, u), u));
+        }
+        keyed.sort_by(|a, b| a.0.cmp(&b.0));
+        let sorted: Vec<i64> = keyed.into_iter().map(|(_, u)| u).collect();
+        let rep = sorted
+            .iter()
+            .find(|u| with_plagiarism.contains(u))
+            .or_else(|| sorted.iter().find(|u| with_submission.contains(u)))
+            .or_else(|| sorted.first());
+        if let Some(r) = rep {
+            reps.push(*r);
+        }
+    }
+    Ok((reps, inputs.group_count))
 }
 
 async fn show_action(
@@ -1736,14 +1852,28 @@ async fn submission_summary_action(
     let should_group = value_to_boolean(call.params.get("grouped"))
         && asg.group_category_id.is_some()
         && !asg.grade_group_students_individually;
-    if should_group {
-        return Err(Fallback("submission_summary grouped representatives"));
-    }
-
     let include_deactivated = value_to_boolean(call.params.get("include_deactivated"));
     let all_enrolls = sdb::course_enrollments(pool, ctx.course.id).await?;
+    let grouped_reps = if should_group {
+        Some(
+            group_representative_ids(
+                pool,
+                asg.id,
+                asg.group_category_id,
+                &all_enrolls,
+                viewer,
+                is_acct_admin,
+                "submission_summary grouped representatives",
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
 
-    let student_ids: Vec<i64> = if include_deactivated {
+    let student_ids: Vec<i64> = if let Some((reps, _)) = &grouped_reps {
+        reps.clone()
+    } else if include_deactivated {
         let vis = visible_student_enrollments(
             &all_enrolls,
             viewer,
@@ -1813,7 +1943,8 @@ async fn submission_summary_action(
 
     let (graded, ungraded) =
         sdb::submission_summary_counts(pool, ctx.course.id, asg.id, &student_ids).await?;
-    let total = student_ids.len() as i64;
+    // `group_category.groups.count` when grouped
+    let total = grouped_reps.map_or(student_ids.len() as i64, |(_, groups)| groups);
     let not_submitted = total - graded - ungraded;
 
     Ok(call.json(json!({

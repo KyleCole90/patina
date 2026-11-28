@@ -3099,3 +3099,40 @@ pub async fn viewer_enrollment_types(
     .fetch_all(pool)
     .await
 }
+
+/// `originality_reports` of submissions, by id, with whether each has an `Lti::Link`.
+#[derive(Clone, Debug, sqlx::FromRow)]
+pub struct SgOriginalityRow {
+    pub id: i64,
+    pub submission_id: i64,
+    pub attachment_id: Option<i64>,
+    pub originality_score: Option<f64>,
+    pub originality_report_url: Option<String>,
+    pub workflow_state: String,
+    pub error_message: Option<String>,
+    pub submission_time: Option<NaiveDateTime>,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+    pub has_lti_link: bool,
+}
+
+pub async fn originality_reports_for_submissions(
+    pool: &PgPool,
+    submission_ids: &[i64],
+) -> Result<Vec<SgOriginalityRow>, sqlx::Error> {
+    if submission_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as::<_, SgOriginalityRow>(
+        "SELECT o.id, o.submission_id, o.attachment_id, o.originality_score, o.originality_report_url,
+                o.workflow_state, o.error_message, o.submission_time, o.created_at, o.updated_at,
+                EXISTS (SELECT 1 FROM public.lti_links l
+                        WHERE l.linkable_type = 'OriginalityReport' AND l.linkable_id = o.id) AS has_lti_link
+         FROM public.originality_reports o
+         WHERE o.submission_id = ANY($1)
+         ORDER BY o.id",
+    )
+    .bind(submission_ids)
+    .fetch_all(pool)
+    .await
+}
