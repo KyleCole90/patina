@@ -39,14 +39,15 @@ _outsider, x_tok = make_user(root, "outsider")
 course.enroll_teacher(teacher, enrollment_state: "active")
 course.enroll_student(student, enrollment_state: "active")
 
-cases = %w[title message podcast type unpublish lock student outsider anon]
+cases = %w[title message podcast type unpublish lock student outsider anon destroy destroy_locked]
 pairs = {}
 Timecop.freeze(now) do
   cases.each do |c|
     pairs[c] = %w[rails rust].map do |side|
       att = course.attachments.create!(uploaded_data: StringIO.new("hello #{c}"), filename: "f.txt", display_name: "f.txt")
       t = course.discussion_topics.create!(title: "T #{c}", message: "<p>m</p>", user: teacher,
-                                           podcast_enabled: true, attachment: att)
+                                           podcast_enabled: true, attachment: att,
+                                           lock_at: (c == "destroy_locked" ? now - 1.day : nil))
       [side, { topic: t.id, att: att.id, uuid: att.uuid }]
     end.to_h
   end

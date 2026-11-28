@@ -12,14 +12,14 @@ DB = os.environ.get("CANVAS_DATABASE_TEST", "canvas_test_10")
 c = s["course_id"]
 
 
-def put(base, topic, token, form):
+def put(base, topic, token, form, method="PUT"):
     h = {"Host": "www.example.com", "X-Canvas-Test-Reset": "1",
          "X-Canvas-Test-Now": s["now"], "X-Canvas-Test-Time-Frozen": "1",
          "Content-Type": "application/x-www-form-urlencoded"}
     if token:
         h["Authorization"] = "Bearer " + s[token]
     data = urllib.parse.urlencode(form).encode()
-    r = urllib.request.Request(f"{base}/api/v1/courses/{c}/discussion_topics/{topic}", data=data, headers=h, method="PUT")
+    r = urllib.request.Request(f"{base}/api/v1/courses/{c}/discussion_topics/{topic}", data=data, headers=h, method=method)
     try:
         resp = urllib.request.urlopen(r)
     except urllib.error.HTTPError as e:
@@ -53,11 +53,15 @@ CASES = {
     "student": ("student", {"title": "x"}),
     "outsider": ("outsider", {"title": "x"}),
     "anon": (None, {"title": "x"}),
+    # destroy re-syncs the file's lock: a deleted topic locks it only by its dates
+    "destroy": ("teacher", None),
+    "destroy_locked": ("teacher", None),
 }
 same = diffs = 0
 for name, (who, form) in CASES.items():
     pr, pu = s["pairs"][name]["rails"], s["pairs"][name]["rust"]
-    a, b = put(rails, pr["topic"], who, form), put(rust, pu["topic"], who, form)
+    m = "DELETE" if form is None else "PUT"
+    a, b = put(rails, pr["topic"], who, form or {}, m), put(rust, pu["topic"], who, form or {}, m)
     na, nb = norm(a, pr), norm(b, pu)
     ra, rb = rows(pr), rows(pu)
     if na == nb and ra == rb:

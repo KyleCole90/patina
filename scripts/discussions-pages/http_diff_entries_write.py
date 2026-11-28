@@ -8,7 +8,7 @@ s = json.load(sys.stdin if sys.argv[3] == "-" else open(sys.argv[3]))
 c = s["course_id"]
 
 
-def post(base, path, who, payload):
+def post(base, path, who, payload, method="POST"):
     h = {
         "Host": "www.example.com",
         "Accept": "application/json",
@@ -19,7 +19,7 @@ def post(base, path, who, payload):
         "X-Canvas-Test-Pseudonym": str(s[who]),
     }
     data = json.dumps(payload).encode("utf-8")
-    r_obj = urllib.request.Request(base + path, data=data, headers=h, method="POST")
+    r_obj = urllib.request.Request(base + path, data=data, headers=h, method=method)
     try:
         r = urllib.request.urlopen(r_obj, timeout=60)
     except urllib.error.HTTPError as e:
@@ -54,12 +54,18 @@ CASES = [
      f"/api/v1/courses/{c}/discussion_topics/{s['rip_b']}/entries/{s['rip_eb']}/replies", "student", {"message": "blocked"}),
     ("add_reply_missing_404", f"/api/v1/courses/{c}/discussion_topics/{s['t_a']}/entries/9999999/replies",
      f"/api/v1/courses/{c}/discussion_topics/{s['t_b']}/entries/9999999/replies", "student", {"message": "missing"}),
+    # PUT: an entry edit with `plaintext_message` (format_message of plain text)
+    ("update_plaintext", f"/api/v1/courses/{c}/discussion_topics/{s['t_a']}/entries/{s['e_a']}",
+     f"/api/v1/courses/{c}/discussion_topics/{s['t_b']}/entries/{s['e_b']}", "teacher", {"plaintext_message": "i had a spleling error"}),
+    ("update_plaintext_lines", f"/api/v1/courses/{c}/discussion_topics/{s['t_a']}/entries/{s['e_a']}",
+     f"/api/v1/courses/{c}/discussion_topics/{s['t_b']}/entries/{s['e_b']}", "teacher", {"plaintext_message": "two\nlines"}),
 ]
 
 ok = 0
 for name, pa, pb, who, payload in CASES:
-    sa, ba = post(rails, pa, who, payload)
-    sb, bb = post(rust, pb, who, payload)
+    m = "PUT" if name.startswith("update_") else "POST"
+    sa, ba = post(rails, pa, who, payload, m)
+    sb, bb = post(rust, pb, who, payload, m)
     diffs = []
     if sa != sb:
         diffs.append(f"status {sa} != {sb}")

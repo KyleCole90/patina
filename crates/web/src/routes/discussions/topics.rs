@@ -2042,9 +2042,6 @@ pub(crate) async fn destroy(
     if ddb::topic_has_child_topics(pool, topic.id).await? {
         return Err(Fallback("discussion_topic#destroy with child topics"));
     }
-    if topic.attachment_id.is_some() {
-        return Err(Fallback("discussion_topic#destroy with attachment"));
-    }
     if topic.is_announcement() && topic.title.is_none() {
         return Err(Fallback("discussion_topic#destroy untitled announcement"));
     }
@@ -2073,6 +2070,12 @@ pub(crate) async fn destroy(
         now,
     )
     .await?;
+    // `sync_attachment_with_publish_state` on the save: a deleted topic isn't
+    // unpublished, so only its dates lock the file (a hidden file is left alone)
+    if let Some(att_id) = topic.attachment_id {
+        let locked = topic.delayed_post_at.is_some_and(|d| d > now) || topic.lock_at.is_some_and(|d| d < now);
+        ddb::sync_attachment_publish_state(pool, att_id, locked, now).await?;
+    }
 
     if !call.ctx.app.test_mode {
         enqueue_stream_items_delete(pool, topic.id, now).await?;

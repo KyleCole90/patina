@@ -871,8 +871,8 @@ pub(crate) async fn update_entry(
     if let Some(res) = check_prereqs(&call, lang.as_deref()).await? {
         return Ok(res);
     }
-    if call.params.has("attachment") || call.params.has("plaintext_message") {
-        return Err(Fallback("discussion_entry#update attachment or plaintext"));
+    if call.params.has("attachment") {
+        return Err(Fallback("discussion_entry#update attachment"));
     }
     let me = call.ctx.login.as_ref().unwrap().user.id;
     let ctx = match resolve_context(&call, &ctx_param).await? {
@@ -927,10 +927,26 @@ pub(crate) async fn update_entry(
     }
 
     // Extract message from `discussion_entry[message]` or top-level `message`
-    let new_msg: Option<&str> = call
+    let html_msg: Option<&str> = call
         .params
         .get("discussion_entry[message]")
         .or_else(|| call.params.get("message"));
+    // `plaintext_message=` is `format_message(val)`: escaping, `<br/>` for newlines and
+    // autolinked URLs; text that needs none of them comes through unchanged
+    let plaintext: Option<&str> = call
+        .params
+        .get("discussion_entry[plaintext_message]")
+        .or_else(|| call.params.get("plaintext_message"));
+    let new_msg: Option<&str> = match (html_msg, plaintext) {
+        (m, None) => m,
+        (None, Some(t))
+            if !t.contains(['<', '>', '&', '"', '\'', '\n', '\r', '@', '/', ':'])
+                && !t.to_ascii_lowercase().contains("www.") =>
+        {
+            Some(t)
+        }
+        _ => return Err(Fallback("discussion_entry#update plaintext_message")),
+    };
     let clean_msg: Option<String> = match new_msg {
         Some(m) => {
             let lower = m.to_ascii_lowercase();
