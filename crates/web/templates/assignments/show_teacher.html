@@ -85,7 +85,12 @@
 
   <div class="clear"></div>
 
-  <div class="description user_content teacher-version" data-resource-type="assignment.body" data-resource-id={{ assignment_id }}>{{ description_html|safe }}</div>
+  {% if annotated_document %}<div class="accessibility_warning">
+      <span id="accessibility_warning" class="screenreader-only" tabindex="0">
+        Warning: For improved accessibility with Annotated Assignments, please use File Upload or Text Entry to leave comments.
+      </span>
+    </div>
+  {% endif %}<div class="description user_content teacher-version" data-resource-type="assignment.body" data-resource-id={{ assignment_id }}>{{ description_html|safe }}</div>
 
     <!--Teacher view-->
 

@@ -215,7 +215,8 @@ pub async fn show_moderate(
     Path((course, assignment)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| show_moderate_inner(req, course, assignment)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| show_moderate_inner(req, course, assignment, headers)).await
 }
 
 pub async fn peer_reviews(
@@ -223,7 +224,8 @@ pub async fn peer_reviews(
     Path((course, assignment)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| peer_reviews_inner(req, course, assignment)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| peer_reviews_inner(req, course, assignment, headers)).await
 }
 
 pub async fn show_assignment(
@@ -240,7 +242,8 @@ pub async fn new_assignment(
     Path(course): Path<String>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| new_assignment_inner(req, course)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| new_assignment_inner(req, course, headers)).await
 }
 
 pub async fn edit_assignment(
@@ -248,7 +251,8 @@ pub async fn edit_assignment(
     Path((course, id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| edit_assignment_inner(req, course, id)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| edit_assignment_inner(req, course, id, headers)).await
 }
 
 pub async fn syllabus(
@@ -256,7 +260,8 @@ pub async fn syllabus(
     Path(course): Path<String>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| syllabus_inner(req, course)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| syllabus_inner(req, course, headers)).await
 }
 
 pub async fn rubric(
@@ -264,7 +269,8 @@ pub async fn rubric(
     Path((course, assignment)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| rubric_inner(req, course, assignment)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| rubric_inner(req, course, assignment, headers)).await
 }
 
 // ---------------------------------------------------------------------------
@@ -376,6 +382,7 @@ async fn show_moderate_inner(
     req: Req,
     raw_course: String,
     raw_asg: String,
+    headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
     if raw_asg.contains('.') {
         return Err(Fallback("assignments#show_moderate format suffix"));
@@ -401,7 +408,14 @@ async fn show_moderate_inner(
         account_allows_right(&req, &shell, course_env.account_id, "select_final_grade").await?;
     let permits_moderation = asg.final_grader_id == Some(me) || acct_select_final;
     if !permits_moderation {
-        return Err(Fallback("assignments#show_moderate unauthorized HTML"));
+        return crate::routes::discussions::pages::render_course_unauthorized(
+            &req,
+            &shell,
+            ctx,
+            &headers,
+            crate::routes::discussions::pages::CourseUnauthOpts { env: Map::new(), active_tab: Some("assignments"), ..Default::default() },
+        )
+        .await;
     }
 
     let grades_published = !asg.moderated_grading || asg.grades_published_at.is_some();
@@ -545,6 +559,7 @@ async fn peer_reviews_inner(
     req: Req,
     raw_course: String,
     raw_asg: String,
+    headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
     if raw_asg.contains('.') {
         return Err(Fallback("assignments#peer_reviews format suffix"));
@@ -656,7 +671,7 @@ async fn peer_reviews_inner(
         return Err(Fallback("assignments#peer_reviews pr_alloc unauthorized"));
     }
 
-    peer_reviews_classic(&req, &shell, ctx, &fenv, course_id, &asg).await
+    peer_reviews_classic(&req, &shell, ctx, &fenv, course_id, &asg, &headers).await
 }
 
 /// `conditional_release_js_env(@assignment, includes: :rule)` on `#show`:
@@ -866,12 +881,23 @@ async fn peer_reviews_classic(
     fenv: &canvas_flags::Env<'_>,
     course_id: i64,
     asg: &store::AssignmentPageRow,
+    headers: &axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
     use canvas_db::gradebook_rows as gdb;
     let pool = req.ctx.app.db.default_pool();
     let me = shell.user.id;
     if !assignment_perm(req, shell, course_id, asg.id, "grade").await? {
-        return Err(Fallback("assignments#peer_reviews unauthorized HTML"));
+        let mut env = Map::new();
+        env.insert("ASSIGNMENT_ID".into(), json!(asg.id));
+        env.insert("COURSE_ID".into(), json!(course_id));
+        return crate::routes::discussions::pages::render_course_unauthorized(
+            req,
+            shell,
+            ctx,
+            headers,
+            crate::routes::discussions::pages::CourseUnauthOpts { env, active_tab: Some("assignments"), ..Default::default() },
+        )
+        .await;
     }
     if req.params.get("search_term").is_some_and(|v| !v.is_empty()) {
         return Err(Fallback("assignments#peer_reviews search_term filter"));
@@ -1315,26 +1341,24 @@ fn default_grading_scheme_json() -> Value {
 }
 
 fn default_grading_scheme_template_rows() -> Vec<Value> {
+    // `_grading_standard.html.erb` prints Floats (`I18n.n((x * 100).round(2))` is "94.0");
+    // only the top row's upper bound is the Integer `I18n.n(100)`
+    let ruby_float = |v: f64| if v.fract() == 0.0 { format!("{v:.1}") } else { format!("{v}") };
     let mut rows = Vec::with_capacity(DEFAULT_GRADING_SCHEME.len());
-    let mut prev_pct: f64 = 100.0;
+    let mut prev_pct: Option<f64> = None;
     for &(name, bound) in DEFAULT_GRADING_SCHEME {
         let lower_pct = (bound * 100.0 * 100.0).round() / 100.0;
-        let fmt_pct = |v: f64| -> String {
-            if (v - v.round()).abs() < 1e-9 {
-                format!("{}", v.round() as i64)
-            } else {
-                format!("{v}")
-            }
-        };
-        let lower_str = fmt_pct(lower_pct);
-        let upper_str = fmt_pct(prev_pct);
+        let lower_str = ruby_float(lower_pct);
+        let upper_str = prev_pct.map_or_else(|| "100".to_string(), ruby_float);
+        // the input is `I18n.n(row[1] * 100)` on the unrounded Float
+        let lower_raw = ruby_float(bound * 100.0);
         rows.push(json!({
             "name": name,
             "upper": upper_str,
             "lower": lower_str,
-            "lower_raw": lower_str,
+            "lower_raw": lower_raw,
         }));
-        prev_pct = lower_pct;
+        prev_pct = Some(lower_pct);
     }
     rows
 }
@@ -1620,7 +1644,17 @@ async fn show_assignment_inner(
     ) = settled?;
 
     if !can_read {
-        return Err(Fallback("assignments#show unauthorized HTML"));
+        // `js_env({ ASSIGNMENT_POINTS_POSSIBLE: nil })` ran first
+        let mut env = Map::new();
+        env.insert("ASSIGNMENT_POINTS_POSSIBLE".into(), Value::Null);
+        return crate::routes::discussions::pages::render_course_unauthorized(
+            &req,
+            &shell,
+            ctx,
+            &headers,
+            crate::routes::discussions::pages::CourseUnauthOpts { env: env, active_tab: Some("assignments"), ..Default::default() },
+        )
+        .await;
     }
     if !visible {
         let loc = format!("{}/courses/{course_id}/assignments", shell.base_url);
@@ -1690,7 +1724,6 @@ async fn show_assignment_inner(
     }
     if a_row.turnitin_enabled
         || a_row.vericite_enabled
-        || a_row.annotatable_attachment_id.is_some()
         || store::assignment_has_config_tool_lookup(pool, asg_id).await?
         || store::assignment_has_active_asset_processors(pool, asg_id).await?
     {
@@ -2169,7 +2202,11 @@ async fn show_assignment_inner(
     let a11y_checker = (fenv.feature_enabled(&account_target, "a11y_checker").await?
         && fenv.feature_enabled(&course_target, "a11y_checker_eap").await?)
         || fenv.feature_enabled(&account_target, "a11y_checker_ga1").await?;
-    env.insert("FIRST_ANNOTATION_SUBMISSION".into(), json!(false));
+    // `!submission&.has_submission? && @assignment.annotated_document?`
+    let annotated_document = a_row.submission_types.as_deref().is_some_and(|t| t.contains("student_annotation"));
+    let first_annotation_submission =
+        annotated_document && !user_sub.as_ref().is_some_and(|s| s.submission_type.is_some());
+    env.insert("FIRST_ANNOTATION_SUBMISSION".into(), json!(first_annotation_submission));
     env.insert(
         "SETTINGS".into(),
         json!({
@@ -2778,6 +2815,9 @@ async fn show_assignment_inner(
         .get_template("show_teacher.html")
         .map_err(|_| Fallback("show_teacher template"))?
         .render(context! {
+            annotated_document => annotated_document,
+            first_annotation_submission => first_annotation_submission,
+            annotatable_attachment_id => a_row.annotatable_attachment_id,
             omit_from_final_grade => a_row.omit_from_final_grade,
             title => &title,
             assignment_id => asg_id,
@@ -3297,7 +3337,11 @@ async fn show_classic_student_view(
     let a11y_checker = (fenv.feature_enabled(account_target, "a11y_checker").await?
         && fenv.feature_enabled(course_target, "a11y_checker_eap").await?)
         || fenv.feature_enabled(account_target, "a11y_checker_ga1").await?;
-    env.insert("FIRST_ANNOTATION_SUBMISSION".into(), json!(false));
+    // `!submission&.has_submission? && @assignment.annotated_document?`
+    let annotated_document = a_row.submission_types.as_deref().is_some_and(|t| t.contains("student_annotation"));
+    let first_annotation_submission =
+        annotated_document && !raw_sub.as_ref().is_some_and(|s| s.submission_type.is_some());
+    env.insert("FIRST_ANNOTATION_SUBMISSION".into(), json!(first_annotation_submission));
     env.insert(
         "SETTINGS".into(),
         json!({
@@ -3693,6 +3737,9 @@ async fn show_classic_student_view(
         .get_template("show_student.html")
         .map_err(|_| Fallback("show_student template"))?
         .render(context! {
+            annotated_document => annotated_document,
+            first_annotation_submission => first_annotation_submission,
+            annotatable_attachment_id => a_row.annotatable_attachment_id,
             show_locked_page => show_locked_page,
             omit_from_final_grade => a_row.omit_from_final_grade,
             title => &title,
@@ -3955,7 +4002,7 @@ fn append_index_edit_query(mut loc: String, params: &crate::api::Params) -> Stri
     loc
 }
 
-async fn new_assignment_inner(req: Req, raw_course: String) -> Result<Response, Fallback> {
+async fn new_assignment_inner(req: Req, raw_course: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     if raw_course.contains('.') {
         return Err(Fallback("assignments#new format suffix"));
     }
@@ -3963,9 +4010,6 @@ async fn new_assignment_inner(req: Req, raw_course: String) -> Result<Response, 
     let shell = Shell::load_k5(&req).await?;
     let ctx = CourseShell::load_k5(&req, &shell, course_id, SHOW_RIGHTS).await?;
 
-    if req.params.has("quiz_lti") {
-        return Err(Fallback("assignments#new quiz_lti"));
-    }
     if req.params.get("submission_types") == Some("discussion_topic") {
         let loc = append_index_edit_query(
             format!("{}/courses/{course_id}/discussion_topics/new", shell.base_url),
@@ -3978,7 +4022,16 @@ async fn new_assignment_inner(req: Req, raw_course: String) -> Result<Response, 
     }
 
     if !ctx.can("manage_assignments_add") {
-        return Err(Fallback("assignments#new unauthorized HTML"));
+        // `rce_js_env` ran first
+        let env = crate::routes::discussions::pages::rce_env_for_course(&req, &shell, &ctx, course_id).await?;
+        return crate::routes::discussions::pages::render_course_unauthorized(
+            &req,
+            &shell,
+            ctx,
+            &headers,
+            crate::routes::discussions::pages::CourseUnauthOpts { env: env, active_tab: Some("assignments"), ..Default::default() },
+        )
+        .await;
     }
 
     let pool = req.ctx.app.db.default_pool();
@@ -4019,6 +4072,7 @@ async fn edit_assignment_inner(
     req: Req,
     raw_course: String,
     raw_asg: String,
+    headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
     if raw_asg.contains('.') {
         return Err(Fallback("assignments#edit format suffix"));
@@ -4038,7 +4092,16 @@ async fn edit_assignment_inner(
 
     let can_update = assignment_perm(&req, &shell, course_id, asg.id, "update").await?;
     if !can_update {
-        return Err(Fallback("assignments#edit unauthorized HTML"));
+        // `rce_js_env` ran first
+        let env = crate::routes::discussions::pages::rce_env_for_course(&req, &shell, &ctx, course_id).await?;
+        return crate::routes::discussions::pages::render_course_unauthorized(
+            &req,
+            &shell,
+            ctx,
+            &headers,
+            crate::routes::discussions::pages::CourseUnauthOpts { env: env, active_tab: Some("assignments"), ..Default::default() },
+        )
+        .await;
     }
 
     let course_env = penv::course_env(pool, course_id)
@@ -4111,8 +4174,8 @@ async fn render_classic_edit_or_new(
     let me = shell.user.id;
     let now = req.ctx.clock.now_naive();
 
-    // `quiz_lti` param needs New Quizzes LTI setup on Rails
-    if req.params.has("quiz_lti") {
+    // `quiz_lti` on #edit changes crumbs and tabs (`on_quizzes_page?`); #new runs `quiz_lti!`
+    if req.params.has("quiz_lti") && (asg_id.is_some() || req.params.has("submission_types")) {
         return Err(Fallback("assignments#edit/new quiz_lti param"));
     }
     if asg_id.is_none() {
@@ -4150,6 +4213,17 @@ async fn render_classic_edit_or_new(
         .ok_or(Fallback("assignments#edit course meta"))?;
     let account_chain = penv::account_chain_settings(pool, course_env.account_id).await?;
     let account_ids: Vec<i64> = account_chain.iter().map(|a| a.id).collect();
+    // `@assignment.quiz_lti!` on #new: the course's quiz tool, if it has one
+    let quiz_tool = if asg_id.is_none() && req.params.has("quiz_lti") {
+        let nearest_first: Vec<i64> = account_ids.iter().rev().copied().collect();
+        let tool = store::course_quiz_lti_tool(pool, course_id, &nearest_first).await?;
+        if tool.as_ref().is_some_and(|t| t.lti_version.as_deref() == Some("1.3")) {
+            return Err(Fallback("assignments#new quiz_lti 1.3 tool"));
+        }
+        tool
+    } else {
+        None
+    };
     let root_settings = account_chain
         .first()
         .map(|a| Settings::parse(a.settings.as_deref()))
@@ -4198,6 +4272,10 @@ async fn render_classic_edit_or_new(
     let site_admin_target = Target::load(&fenv, ContextRef::Account(shell.site_admin))
         .await?
         .ok_or(Fallback("assignments#edit site_admin flag target"))?;
+    // `on_quizzes_page?` moves a quiz_lti #new to the Quizzes tab and crumbs
+    if quiz_tool.is_some() && fenv.feature_enabled(&root_target, "newquizzes_on_quiz_page").await? {
+        return Err(Fallback("assignments#new quiz_lti on quizzes page"));
+    }
 
     if fenv.feature_enabled(&course_target, "horizon_course").await? {
         return Err(Fallback("assignments#edit horizon course"));
@@ -4223,6 +4301,8 @@ async fn render_classic_edit_or_new(
         assignment_groups: active_group_ids.clone(),
         viewer: Some(me),
         include_peer_review: true,
+        // `assignment_json` reports `needs_grading_count` to graders
+        include_needs_grading: true,
         ..AssignmentNeed::default()
     };
     let rows = AssignmentRows::load(pool, &need, shell.root.id, now).await?;
@@ -4243,7 +4323,6 @@ async fn render_classic_edit_or_new(
             .get(&aid)
             .ok_or(Fallback("assignments#edit row missing"))?;
         if a_row.grading_standard_id.is_some()
-            || a_row.annotatable_attachment_id.is_some()
             || a_row.turnitin_enabled
             || a_row.vericite_enabled
             || store::assignment_has_config_tool_lookup(pool, aid).await?
@@ -4450,15 +4529,20 @@ async fn render_classic_edit_or_new(
     };
 
     // Group categories
-    let group_cats: Vec<Value> = store::course_collaborative_group_categories(pool, course_id)
+    let mut group_cats: Vec<Value> = store::course_collaborative_group_categories(pool, course_id)
         .await?
         .into_iter()
         .map(|(id, name)| json!({ "id": id, "name": name }))
         .collect();
+    // `group_category_deleted_with_submissions?`: the deleted set stays listed
     if let Some(aid) = asg_id {
         if let Some(gc_id) = rows.assignments.get(&aid).and_then(|a| a.group_category_id) {
             if !group_cats.iter().any(|c| c.get("id").and_then(Value::as_i64) == Some(gc_id)) {
-                return Err(Fallback("assignments#edit deleted group_category with submissions"));
+                if let Some((name, true)) = store::group_category_name_deleted(pool, gc_id).await? {
+                    if store::assignment_has_student_submissions(pool, aid).await? {
+                        group_cats.push(json!({ "id": gc_id, "name": name }));
+                    }
+                }
             }
         }
     }
@@ -4624,6 +4708,16 @@ async fn render_classic_edit_or_new(
             Value::Object(m)
         }
     };
+    if let (Some(tool), Value::Object(m)) = (&quiz_tool, &mut asg_val) {
+        // `assignment_json` for a `quiz_lti?` assignment with its unsaved tool tag
+        m.insert("submission_types".into(), json!(["external_tool"]));
+        m.insert("is_quiz_lti_assignment".into(), json!(true));
+        let mut frozen = m.get("frozen_attributes").and_then(Value::as_array).cloned().unwrap_or_default();
+        frozen.push(json!("submission_types"));
+        m.insert("frozen_attributes".into(), Value::Array(frozen));
+        m.insert("settings".into(), Value::Null);
+        m.insert("external_tool_tag_attributes".into(), json!({ "url": tool.url }));
+    }
     if let Value::Object(ref mut m) = asg_val {
         if let Some(t) = req.params.get("title").or_else(|| req.params.get("name")) {
             m.insert("name".into(), Value::String(t.to_string()));
@@ -4822,7 +4916,16 @@ async fn render_classic_edit_or_new(
         )),
     );
     env.insert("CANCEL_TO".into(), Value::String(cancel_to.clone()));
-    env.insert("CAN_CANCEL_TO".into(), json!([cancel_to]));
+    // `generate_cancel_to_urls`
+    if quiz_tool.is_some() {
+        let base = format!("{}/courses/{course_id}", shell.base_url);
+        env.insert(
+            "CAN_CANCEL_TO".into(),
+            json!([format!("{base}/quizzes"), format!("{base}/assignments"), format!("{base}/modules"), format!("{base}/gradebook")]),
+        );
+    } else {
+        env.insert("CAN_CANCEL_TO".into(), json!([cancel_to]));
+    }
     env.insert("CONTEXT_ID".into(), json!(course_id));
     env.insert("CONTEXT_ACTION_SOURCE".into(), json!("assignments"));
     env.insert("MODERATED_GRADING_GRADER_LIMIT".into(), json!(10));
@@ -4881,6 +4984,16 @@ async fn render_classic_edit_or_new(
     if gs_updates {
         env.insert("COURSE_DEFAULT_GRADING_SCHEME_ID".into(), Value::Null);
     }
+    // `hash[:ANNOTATED_DOCUMENT]` for an assignment with an annotatable attachment
+    if let Some(att_id) = asg_id.and_then(|aid| rows.assignments.get(&aid)).and_then(|a| a.annotatable_attachment_id) {
+        let (display_name, context_type, context_id) = store::attachment_display_context(pool, att_id)
+            .await?
+            .ok_or(Fallback("assignments#edit annotatable attachment row"))?;
+        env.insert(
+            "ANNOTATED_DOCUMENT".into(),
+            json!({ "display_name": display_name, "context_type": context_type, "context_id": context_id, "id": att_id }),
+        );
+    }
     env.insert("USAGE_RIGHTS_REQUIRED".into(), json!(usage_rights_required));
     env.insert("restrict_quantitative_data".into(), json!(rqd));
 
@@ -4911,7 +5024,7 @@ async fn render_classic_edit_or_new(
     }
     let sections = penv::active_course_sections(pool, course_id).await?;
     env.insert("SECTION_LIST".into(), section_list_json(&sections, true));
-    env.insert("assignment_attempts_enabled".into(), json!(true));
+    env.insert("assignment_attempts_enabled".into(), json!(quiz_tool.is_none()));
 
     let omit_from_final = asg_id
         .and_then(|aid| rows.assignments.get(&aid))
@@ -4930,7 +5043,7 @@ async fn render_classic_edit_or_new(
         .map_err(|_| Fallback("edit.html template"))?
         .render(context! {
             omit_from_final_grade => omit_from_final,
-            is_quiz_lti => false,
+            is_quiz_lti => quiz_tool.is_some(),
             course_id => course_id,
             module_links_default_new_tab => module_links_new_tab,
             gs_id => "blank",
@@ -5155,7 +5268,7 @@ async fn build_edit_overrides_json(
 // 5. `assignments#syllabus` & `assignments#rubric`
 // ---------------------------------------------------------------------------
 
-async fn syllabus_inner(req: Req, raw_course: String) -> Result<Response, Fallback> {
+async fn syllabus_inner(req: Req, raw_course: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     if raw_course.contains('.') {
         return Err(Fallback("assignments#syllabus format suffix"));
     }
@@ -5164,7 +5277,16 @@ async fn syllabus_inner(req: Req, raw_course: String) -> Result<Response, Fallba
     let opts = LoadOpts { k5: true, horizon: true, ..LoadOpts::default() };
     let ctx = CourseShell::load_opts(&req, &shell, course_id, SYLLABUS_RIGHTS, opts).await?;
     if !ctx.can("read") && !ctx.can("read_syllabus") {
-        return Err(Fallback("assignments#syllabus unauthorized HTML"));
+        // `rce_js_env` ran first
+        let env = crate::routes::discussions::pages::rce_env_for_course(&req, &shell, &ctx, course_id).await?;
+        return crate::routes::discussions::pages::render_course_unauthorized(
+            &req,
+            &shell,
+            ctx,
+            &headers,
+            crate::routes::discussions::pages::CourseUnauthOpts { env: env, active_tab: Some("assignments"), ..Default::default() },
+        )
+        .await;
     }
     // `syllabus_user_content` passes `user: nil, is_public: true` without `read`.
     if !ctx.can("read") {
@@ -5529,6 +5651,7 @@ async fn rubric_inner(
     req: Req,
     raw_course: String,
     raw_asg: String,
+    headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
     if raw_asg.contains('.') {
         return Err(Fallback("assignments#rubric format suffix"));
@@ -5546,7 +5669,14 @@ async fn rubric_inner(
     }
     let can_read = assignment_perm(&req, &shell, course_id, asg_id, "read").await?;
     if !can_read {
-        return Err(Fallback("assignments#rubric unauthorized HTML"));
+        return crate::routes::discussions::pages::render_course_unauthorized(
+            &req,
+            &shell,
+            ctx,
+            &headers,
+            crate::routes::discussions::pages::CourseUnauthOpts { env: Map::new(), active_tab: Some("assignments"), ..Default::default() },
+        )
+        .await;
     }
     let can_update = assignment_perm(&req, &shell, course_id, asg_id, "update").await?;
 

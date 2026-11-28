@@ -654,7 +654,23 @@ async fn destroy_action(call: Call, raw_course: String, raw_group: String, lang:
             needs_recompute = store::course_has_student_enrollments(pool, course.id).await?;
             Some(tid)
         } else {
-            return Err(Fallback("assignment_group destroy cascading active assignments"));
+            // `dependent: :destroy` on `active_assignments`: each assignment's own destroy
+            let ids = store::group_active_assignment_ids(pool, course.id, group_id).await?;
+            for &aid in &ids {
+                if store::is_master_course_child_content(pool, "Assignment", aid).await?
+                    || store::assignment_has_submittables_or_tags(pool, aid).await?
+                    || store::assignment_grading_rubric_association_active(pool, aid).await?
+                    || store::assignment_has_conditional_release_rows(pool, aid).await?
+                {
+                    return Err(Fallback("assignment_group destroy cascading active assignments"));
+                }
+            }
+            for &aid in &ids {
+                store::soft_delete_assignment(pool, aid, Some(group_id), now).await?;
+            }
+            store::mark_course_progressions_outdated(pool, course.id).await?;
+            needs_recompute = store::course_has_student_enrollments(pool, course.id).await?;
+            None
         }
     } else {
         None

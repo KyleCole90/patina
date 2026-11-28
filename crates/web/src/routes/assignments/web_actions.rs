@@ -396,9 +396,6 @@ async fn web_create_assignment_action(
     if !wants_json {
         return Err(Fallback("assignments#create web html flash redirect"));
     }
-    if call.params.has("quiz_lti") {
-        return Err(Fallback("assignments#create web quiz_lti"));
-    }
     let Some(crate::api::Param::Hash(ap)) = call.params.value("assignment") else {
         return Err(Fallback("assignments#create web missing assignment param"));
     };
@@ -428,6 +425,7 @@ async fn web_create_assignment_action(
         "intra_group_peer_reviews",
         "grade_group_students_individually",
         "time_zone_edited",
+        "quiz_lti",
     ];
     for (k, v) in ap {
         if !ALLOWED_WEB_KEYS.contains(&k.as_str()) {
@@ -508,7 +506,23 @@ async fn web_create_assignment_action(
         return Err(Fallback("assignments#create web grading_type"));
     }
 
+    // `@assignment.quiz_lti! if params.key?(:quiz_lti) || params[:assignment][:quiz_lti]`:
+    // with the course's quiz tool, an external tool assignment tagged with that tool
+    let quiz_lti = call.params.has("quiz_lti") || ap.get("quiz_lti").is_some_and(|v| !matches!(v, crate::api::Param::Null));
+    let quiz_tool = if quiz_lti {
+        let chain = canvas_db::page_env_store::account_chain_settings(pool, course.account_id).await?;
+        // `contexts_to_search`: the course, then its accounts nearest first
+        let chain_ids: Vec<i64> = chain.iter().rev().map(|a| a.id).collect();
+        let tool = store::course_quiz_lti_tool(pool, course.id, &chain_ids).await?;
+        if tool.as_ref().is_some_and(|t| t.lti_version.as_deref() == Some("1.3")) {
+            return Err(Fallback("assignments#create web quiz_lti 1.3 tool"));
+        }
+        tool
+    } else {
+        None
+    };
     let submission_types_str = match ap.get("submission_types").and_then(crate::api::Param::text) {
+        _ if quiz_tool.is_some() => "external_tool".to_string(),
         None | Some("") => {
             if grading_type == "not_graded" {
                 "not_graded".to_string()
@@ -669,6 +683,22 @@ async fn web_create_assignment_action(
     .await?;
     // `update_cached_due_dates?` holds for a new record: `mark_module_progressions_outdated`
     store::mark_course_progressions_outdated(pool, course.id).await?;
+    // `setup_valid_quiz_lti_settings!` runs before `quiz_lti!` looks for the tool
+    if quiz_lti {
+        store::update_assignment_peer_review_flags(pool, new_id, Some(false), Some(false)).await?;
+    }
+    if let Some(ref tool) = quiz_tool {
+        store::insert_assignment_external_tool_tag(
+            pool,
+            new_id,
+            tool.id,
+            tool.name.as_deref().unwrap_or("No title"),
+            tool.url.as_deref(),
+            Some(course.root_account_id),
+            now,
+        )
+        .await?;
+    }
 
     if has_students {
         super::enqueue_slm_recompute(
@@ -814,8 +844,8 @@ async fn web_create_assignment_action(
     a.insert("has_sub_assignments".into(), json!(false));
     a.insert("rubric_self_assessment_enabled".into(), json!(false));
     a.insert("suppress_assignment".into(), json!(false));
-    a.insert("peer_review_submission_required".into(), json!(true));
-    a.insert("peer_review_across_sections".into(), json!(true));
+    a.insert("peer_review_submission_required".into(), json!(!quiz_lti));
+    a.insert("peer_review_across_sections".into(), json!(!quiz_lti));
     a.insert("lti_resource_link_custom_params".into(), Value::Null);
     a.insert("lti_resource_link_lookup_uuid".into(), Value::Null);
     a.insert("lti_resource_link_url".into(), Value::Null);
@@ -875,8 +905,11 @@ async fn web_destroy_assignment_action(
     if store::is_master_course_child_content(pool, "Assignment", asg_id).await? {
         return Err(Fallback("assignment destroy master course child"));
     }
-    if store::assignment_has_any_submissions(pool, asg_id).await?
-        || store::assignment_has_submittables_or_tags(pool, asg_id).await?
+    // submissions stay (the lifecycle job removes them later); linked items,
+    // the grading rubric association and Mastery Paths rows need their own destroys
+    if store::assignment_has_submittables_or_tags(pool, asg_id).await?
+        || store::assignment_grading_rubric_association_active(pool, asg_id).await?
+        || store::assignment_has_conditional_release_rows(pool, asg_id).await?
     {
         return Err(Fallback("assignment destroy cascading submissions or linked items"));
     }

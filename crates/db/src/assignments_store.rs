@@ -5159,3 +5159,106 @@ pub async fn assignment_has_student_submissions(pool: &PgPool, assignment_id: i6
     .fetch_one(pool)
     .await
 }
+
+#[derive(Clone, Debug, FromRow)]
+pub struct QuizLtiToolRow {
+    pub id: i64,
+    pub name: Option<String>,
+    pub url: Option<String>,
+    pub lti_version: Option<String>,
+}
+
+/// `Course#quiz_lti_tool`: `Lti::ContextToolFinder.ordered_by_context_for(course).quiz_lti.first`,
+/// active tools with `tool_id = 'Quizzes 2'` in the course, then its accounts nearest
+/// first, then by name and id. `account_ids` is the chain, nearest first.
+pub async fn course_quiz_lti_tool(
+    pool: &PgPool,
+    course_id: i64,
+    account_ids: &[i64],
+) -> Result<Option<QuizLtiToolRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT t.id, t.name, t.url, t.lti_version FROM public.context_external_tools t \
+         WHERE t.tool_id = 'Quizzes 2' AND t.workflow_state NOT IN ('deleted', 'disabled') \
+           AND ((t.context_type = 'Course' AND t.context_id = $1) \
+             OR (t.context_type = 'Account' AND t.context_id = ANY($2))) \
+         ORDER BY CASE WHEN t.context_type = 'Course' THEN 0 ELSE array_position($2, t.context_id) END, \
+                  (t.name COLLATE public.\"und-u-kn-true\"), t.id \
+         LIMIT 1",
+    )
+    .bind(course_id)
+    .bind(account_ids)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `assignment.external_tool_tag_attributes = { content: tool, url: tool.url }` saved:
+/// the tag `ContentTag#default_values` and `set_root_account` fill in.
+pub async fn insert_assignment_external_tool_tag(
+    pool: &PgPool,
+    assignment_id: i64,
+    tool_id: i64,
+    title: &str,
+    url: Option<&str>,
+    root_account_id: Option<i64>,
+    now: NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO public.content_tags \
+           (content_id, content_type, context_id, context_type, title, url, comments, tag_type, \
+            context_code, workflow_state, root_account_id, created_at, updated_at) \
+         VALUES ($1, 'ContextExternalTool', $2, 'Assignment', $3, $4, '', 'default', \
+                 'assignment_' || $2::text, 'active', $5, $6, $6) RETURNING id",
+    )
+    .bind(tool_id)
+    .bind(assignment_id)
+    .bind(title)
+    .bind(url)
+    .bind(root_account_id)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
+
+/// `(name, deleted_at IS NOT NULL)` of a group category.
+pub async fn group_category_name_deleted(pool: &PgPool, id: i64) -> Result<Option<(Option<String>, bool)>, sqlx::Error> {
+    sqlx::query_as("SELECT name, deleted_at IS NOT NULL FROM public.group_categories WHERE id = $1")
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+}
+
+/// `(display_name, context_type, context_id)` of an attachment (`ANNOTATED_DOCUMENT`).
+pub async fn attachment_display_context(
+    pool: &PgPool,
+    id: i64,
+) -> Result<Option<(Option<String>, Option<String>, Option<i64>)>, sqlx::Error> {
+    sqlx::query_as("SELECT display_name, context_type, context_id FROM public.attachments WHERE id = $1")
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+}
+
+/// Whether `AbstractAssignment#destroy` has conditional release rows to destroy
+/// (`conditional_release_rules`, `conditional_release_associations`).
+pub async fn assignment_has_conditional_release_rows(pool: &PgPool, assignment_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.conditional_release_rules WHERE trigger_assignment_id = $1 AND deleted_at IS NULL) \
+             OR EXISTS(SELECT 1 FROM public.conditional_release_assignment_set_associations WHERE assignment_id = $1 AND deleted_at IS NULL)",
+    )
+    .bind(assignment_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// `assignment_group.active_assignments` ids.
+pub async fn group_active_assignment_ids(pool: &PgPool, course_id: i64, group_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM assignments \
+         WHERE context_id = $1 AND context_type = 'Course' AND type = 'Assignment' \
+           AND assignment_group_id = $2 AND workflow_state <> 'deleted' ORDER BY id",
+    )
+    .bind(course_id)
+    .bind(group_id)
+    .fetch_all(pool)
+    .await
+}

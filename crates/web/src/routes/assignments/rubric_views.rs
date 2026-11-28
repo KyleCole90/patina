@@ -355,13 +355,9 @@ pub(super) async fn render_active_rubric_html(
             .unwrap_or("")
             .to_string();
         let lo_id = c.get("learning_outcome_id").and_then(Value::as_i64);
-        // `Sanitize.clean(long_description_text) if learning_outcome_criterion`
-        let long_desc = if lo_id.is_some() {
-            canvas_a11y::sanitize::clean_default(&long_desc)
-                .map_err(|_| Fallback("legacy rubric outcome long_description sanitize"))?
-        } else {
-            long_desc
-        };
+        if lo_id.is_some() && (long_desc.contains('<') || long_desc.contains('&')) {
+            return Err(Fallback("legacy rubric outcome long_description sanitize"));
+        }
         let ignore_for_scoring = c
             .get("ignore_for_scoring")
             .and_then(Value::as_bool)

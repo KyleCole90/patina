@@ -63,10 +63,11 @@ pub async fn assignments_index(
     Path(course): Path<String>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| assignments_index_inner(req, course)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| assignments_index_inner(req, course, headers)).await
 }
 
-async fn assignments_index_inner(req: Req, raw_course: String) -> Result<Response, Fallback> {
+async fn assignments_index_inner(req: Req, raw_course: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     if raw_course.contains('.') {
         return Err(Fallback("assignments#index format suffix"));
     }
@@ -74,7 +75,14 @@ async fn assignments_index_inner(req: Req, raw_course: String) -> Result<Respons
     let shell = Shell::load_k5(&req).await?;
     let ctx = CourseShell::load_k5(&req, &shell, course_id, EXTRA_RIGHTS).await?;
     if !ctx.can("read") {
-        return Err(Fallback("assignments#index unauthorized HTML"));
+        return crate::routes::discussions::pages::render_course_unauthorized(
+            &req,
+            &shell,
+            ctx,
+            &headers,
+            crate::routes::discussions::pages::CourseUnauthOpts { active_tab: Some("assignments"), ..Default::default() },
+        )
+        .await;
     }
     if !ctx.tab_enabled(page::nav::TAB_ASSIGNMENTS) {
         return Err(Fallback("assignments#index tab disabled"));

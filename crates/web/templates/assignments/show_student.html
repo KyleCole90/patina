@@ -89,7 +89,7 @@
         </h1>
       </div>
       <div class='assignment-buttons'>
-        {% if show_submit_button %}<button type="button" class="Button Button--primary submit_assignment_link {{ submit_late_class }}"{% if submit_disabled %} disabled="disabled"{% endif %}>{{ submit_button_text }}</button>{% endif %}
+        {% if show_submit_button %}<button type="button" class="Button Button--primary submit_assignment_link {{ submit_late_class }}"{% if submit_disabled %} disabled="disabled"{% endif %}{% if first_annotation_submission %} style="display: none;"{% endif %}>{{ submit_button_text }}</button>{% endif %}
       </div>
     </div>
     {% if lti_asset_processor %}<div id="assignment_asset_processor_eula"></div>{% endif %}
@@ -137,7 +137,12 @@
 
   {% if show_external_tools_before_results %}<div id="assignment_external_tools"></div>{% endif %}
 
-  <div class="description user_content " data-resource-type="assignment.body" data-resource-id={{ assignment_id }}>{{ description_html|safe }}</div>
+  {% if annotated_document %}<div class="accessibility_warning">
+      <span id="accessibility_warning" class="screenreader-only" tabindex="0">
+        Warning: For improved accessibility with Annotated Assignments, please use File Upload or Text Entry to leave comments.
+      </span>
+    </div>
+  {% endif %}<div class="description user_content " data-resource-type="assignment.body" data-resource-id={{ assignment_id }}>{{ description_html|safe }}</div>
 
   <div style="display: none;">
     <span class="timestamp">{{ due_timestamp }}</span>
@@ -148,8 +153,10 @@
 {% endif %}
 
 {% if show_submit_form %}<div style="display: none;" id="submit_assignment" data-context_code="course_{{ course_id }}" data-asset_string="assignment_{{ assignment_id }}">
-  <div class="content" id="submit_assignment_tabs">
+  {% if annotated_document %}<div id="annotated-screenreader-alert"></div>
+  {% endif %}<div class="content" id="submit_assignment_tabs">
     <ul>
+      {% if annotated_document %}<li><a href="#submit_annotated_document_form" class="submit_annotated_document_option">Student Annotation</a></li>{% endif %}
       {% if has_online_upload %}<li><a href="#submit_online_upload_form" class="submit_online_upload_option">File Upload</a></li>{% endif %}
       {% if has_online_text_entry %}<li><a href="#submit_online_text_entry_form" class="submit_online_text_entry_option">Text Entry</a></li>{% endif %}
       {% if has_online_url %}<li><a href="#submit_online_url_form" class="submit_online_url_option">Website URL</a></li>{% endif %}
@@ -335,6 +342,29 @@
           </tr>
         </table>
       </form>{% endif %}
+    {% if annotated_document %}<form id="submit_annotated_document_form" class="submit_assignment_form" action="/courses/{{ course_id }}/assignments/{{ assignment_id }}/submissions" accept-charset="UTF-8" method="post"><input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" />{{ csrf_input|safe }}
+        <input value="student_annotation" autocomplete="off" type="hidden" name="submission[submission_type]" id="submission_submission_type" />
+        <input value="{{ annotatable_attachment_id }}" autocomplete="off" type="hidden" name="submission[annotatable_attachment_id]" id="submission_annotatable_attachment_id" />
+            <table class="formtable" style="width: 100%;">
+              <tr>
+                <div class="ef-file-preview-stretch">
+                  <iframe allowfullscreen title="Document to annotate" src=""
+                    class="ef-file-preview-frame annotated-document-submission" style="width: 100%;">
+                  </iframe>
+                </div>
+              </tr>
+              <tr>
+                <td colspan="2" class='button-container'>
+                  <button type="button" class="cancel_button btn">
+                    Cancel
+                  </button>
+                  <button type="submit" class="btn btn-primary">
+                    Submit Assignment
+                  </button>
+                </td>
+              </tr>
+            </table>
+</form>    {% endif %}
     <style>
     #google_docs_tree li.folder {
       cursor: pointer;

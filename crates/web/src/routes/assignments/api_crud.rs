@@ -336,8 +336,7 @@ async fn serialize_assignment(
         include_peer_review,
         ..AssignmentNeed::default()
     };
-    let mut rows = AssignmentRows::load(pool, &need, call.ctx.domain_root_account.id, now).await?;
-    crate::user_content::prerender_assignments(call, &mut rows, me).await;
+    let rows = AssignmentRows::load(pool, &need, call.ctx.domain_root_account.id, now).await?;
     let (gscope, cw_scope) = rows.policy_scopes(me, call.ctx.domain_root_account.id);
     let mut perm = CwPerm::load(call, &gscope, &cw_scope).await?;
     let enc_key = encryption_key(call)?.to_string();
@@ -447,6 +446,22 @@ fn is_empty_collection_param(p: &Param) -> bool {
     }
 }
 
+/// Tag attributes `quiz_lti!` makes moot: anything for url, title, content and
+/// iframe size, and nothing in the keys the nested tag would keep.
+fn is_quiz_lti_overridable_attrs(p: &Param) -> bool {
+    match p {
+        Param::Hash(map) => map.iter().all(|(k, v)| match k.as_str() {
+            "url" | "title" | "content_type" | "content_id" | "iframe_width" | "iframe_height" => true,
+            _ => {
+                let mut one = indexmap::IndexMap::new();
+                one.insert(k.clone(), v.clone());
+                is_blank_external_tool_attrs(&Param::Hash(one))
+            }
+        }),
+        other => is_blank_external_tool_attrs(other),
+    }
+}
+
 fn is_blank_external_tool_attrs(p: &Param) -> bool {
     match p {
         Param::Null => true,
@@ -509,6 +524,10 @@ fn decode_secure_params_lti_id(token: &str) -> Result<String, Fallback> {
 }
 
 async fn course_peer_review_enabled(call: &Call, course_id: i64) -> Result<bool, Fallback> {
+    course_feature_enabled(call, course_id, "peer_review_allocation_and_grading").await
+}
+
+async fn course_feature_enabled(call: &Call, course_id: i64, flag: &str) -> Result<bool, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let site_admin = canvas_db::accounts::special(pool, "site_admin")
         .await?
@@ -524,9 +543,7 @@ async fn course_peer_review_enabled(call: &Call, course_id: i64) -> Result<bool,
     let target = Target::load(&fenv, ContextRef::Course(course_id))
         .await?
         .ok_or(Fallback("course flag target missing"))?;
-    Ok(fenv
-        .feature_enabled(&target, "peer_review_allocation_and_grading")
-        .await?)
+    Ok(fenv.feature_enabled(&target, flag).await?)
 }
 
 fn check_complex_assignment_params(
@@ -535,9 +552,11 @@ fn check_complex_assignment_params(
     existing_has_ab_guid: bool,
     sub_types_has_external_tool: bool,
     has_active_asset_processors: bool,
+    quiz_lti_ok: bool,
 ) -> Result<(), Fallback> {
-    // `quiz_lti` triggers `assignment.quiz_lti!` whenever the key is present in Rails.
-    if ap.contains_key("quiz_lti") {
+    // `quiz_lti` triggers `assignment.quiz_lti!` whenever the key is present in Rails;
+    // a create with the course's quiz tool handles it (`quiz_lti_ok`)
+    if ap.contains_key("quiz_lti") && !quiz_lti_ok {
         return Err(Fallback("assignment complex param quiz_lti"));
     }
     const ALWAYS_COMPLEX_NON_NULL: &[&str] = &[
@@ -644,8 +663,19 @@ fn check_complex_assignment_params(
         }
     }
     if let Some(v) = ap.get("external_tool_tag_attributes") {
-        if sub_types_has_external_tool || !is_blank_external_tool_attrs(v) {
+        // `quiz_lti!` replaces the tag's content and url; the other kept keys must be blank
+        if quiz_lti_ok {
+            if !is_quiz_lti_overridable_attrs(v) {
+                return Err(Fallback("assignment complex param external_tool_tag_attributes"));
+            }
+        } else if sub_types_has_external_tool || !is_blank_external_tool_attrs(v) {
             return Err(Fallback("assignment complex param external_tool_tag_attributes"));
+        }
+    }
+    if let Some(desc) = ap.get("description").and_then(Param::text) {
+        let unchanged = existing.is_some_and(|e| e.description.as_deref().unwrap_or("") == desc);
+        if !unchanged && (desc.contains('<') || desc.contains("http://") || desc.contains("https://")) {
+            return Err(Fallback("assignment description HTML sanitization"));
         }
     }
     Ok(())
@@ -712,7 +742,25 @@ async fn create_action(call: Call, raw_course: String, lang: Option<String>) -> 
     let sub_types_has_ext = sub_types
         .as_ref()
         .is_some_and(|st| st.iter().any(|s| s == "external_tool"));
-    check_complex_assignment_params(ap, None, false, sub_types_has_ext, false)?;
+    // `create_api_assignment`: `quiz_lti!` when the key is present and New Quizzes is on
+    let quiz_tool = if ap.contains_key("quiz_lti") {
+        let chain = canvas_db::page_env_store::account_chain_settings(pool, course.account_id).await?;
+        let nearest_first: Vec<i64> = chain.iter().rev().map(|a| a.id).collect();
+        let tool = store::course_quiz_lti_tool(pool, course.id, &nearest_first).await?;
+        if tool.is_none() || !course_feature_enabled(&call, course.id, "quizzes_next").await? {
+            return Err(Fallback("assignment create quiz_lti new quizzes disabled"));
+        }
+        if tool.as_ref().is_some_and(|t| t.lti_version.as_deref() == Some("1.3")) {
+            return Err(Fallback("assignment create quiz_lti 1.3 tool"));
+        }
+        if ["peer_reviews", "automatic_peer_reviews", "peer_review"].iter().any(|k| ap.get(*k).is_some_and(|v| !is_false_or_blank(v))) {
+            return Err(Fallback("assignment create quiz_lti peer reviews"));
+        }
+        tool
+    } else {
+        None
+    };
+    check_complex_assignment_params(ap, None, false, sub_types_has_ext, false, quiz_tool.is_some())?;
 
     if store::course_has_grading_periods(pool, course.id, cmeta.enrollment_term_id).await? {
         return Err(Fallback("assignment create grading periods"));
@@ -743,7 +791,7 @@ async fn create_action(call: Call, raw_course: String, lang: Option<String>) -> 
                 json!({ "errors": { "assignment[submission_types]": [{ "attribute": "assignment[submission_types]", "type": "Invalid submission types", "message": "Invalid submission types" }] } }),
             ));
         }
-        if !st.iter().all(|s| SIMPLE_SUBMISSION_TYPES.contains(&s.as_str())) {
+        if quiz_tool.is_none() && !st.iter().all(|s| SIMPLE_SUBMISSION_TYPES.contains(&s.as_str())) {
             return Err(Fallback("assignment create non-simple submission_types"));
         }
     }
@@ -898,6 +946,7 @@ async fn create_action(call: Call, raw_course: String, lang: Option<String>) -> 
     }
 
     let submission_types_str = match sub_types {
+        _ if quiz_tool.is_some() => "external_tool".to_string(),
         Some(list) if !list.is_empty() => list.join(","),
         _ if grading_type == "not_graded" => "not_graded".to_string(),
         _ => "none".to_string(),
@@ -944,16 +993,7 @@ async fn create_action(call: Call, raw_course: String, lang: Option<String>) -> 
         super::random_uuid_v4()?
     };
     let time_zone_edited = due_at.map(|_| "UTC");
-    let description_owned = match ap.get("description").and_then(Param::text) {
-        Some(d) => Some(incoming_description(&call, d).await?),
-        None => None,
-    };
-    let description = description_owned.as_deref();
-    let associations = plan_description_associations(&call, description, None, course.id, course.root_account_id).await?;
-    check_description_renders(&call, description, course.id).await?;
-    if !associations.is_empty() && ap.get("peer_reviews").is_some_and(param_to_bool) {
-        return Err(Fallback("assignment description associations with peer reviews"));
-    }
+    let description = ap.get("description").and_then(Param::text);
 
     let peer_review_count = ap.get("peer_review_count").and_then(param_to_i32).unwrap_or(0);
     let peer_reviews_due_at = parse_opt_date("peer_reviews_assign_at")?;
@@ -1122,9 +1162,22 @@ async fn create_action(call: Call, raw_course: String, lang: Option<String>) -> 
         },
     )
     .await?;
-    associations.apply(&crate::user_content::Req::from(&call), new_id).await?;
     // `update_cached_due_dates?` holds for a new record: `mark_module_progressions_outdated`
     store::mark_course_progressions_outdated(pool, course.id).await?;
+    if let Some(ref tool) = quiz_tool {
+        // `setup_valid_quiz_lti_settings!`
+        store::update_assignment_peer_review_flags(pool, new_id, Some(false), Some(false)).await?;
+        store::insert_assignment_external_tool_tag(
+            pool,
+            new_id,
+            tool.id,
+            tool.name.as_deref().unwrap_or("No title"),
+            tool.url.as_deref(),
+            Some(course.root_account_id),
+            now,
+        )
+        .await?;
+    }
 
     store::update_assignment_peer_review_flags(pool, new_id, pr_sub_req, pr_across_sec).await?;
 
@@ -1277,7 +1330,7 @@ async fn update_action(
         .get(&asg_id)
         .is_some_and(|a| a.ab_guid.as_ref().is_some_and(|v| !v.is_empty()));
     let has_active_aps = store::assignment_has_active_asset_processors(pool, asg_id).await?;
-    check_complex_assignment_params(ap, Some(&existing), existing_has_ab_guid, eff_has_ext, has_active_aps)?;
+    check_complex_assignment_params(ap, Some(&existing), existing_has_ab_guid, eff_has_ext, has_active_aps, false)?;
     if existing.moderated_grading
         || existing.anonymous_grading
         || existing.has_sub_assignments
@@ -1316,10 +1369,7 @@ async fn update_action(
     };
 
     let new_description: Option<String> = if ap.contains_key("description") {
-        match ap.get("description").and_then(Param::text) {
-            Some(d) => Some(incoming_description(&call, d).await?),
-            None => None,
-        }
+        ap.get("description").and_then(Param::text).map(str::to_string)
     } else {
         existing.description.clone()
     };
@@ -1743,23 +1793,6 @@ async fn update_action(
         None
     };
 
-    let associations = if new_description != existing.description {
-        let a = plan_description_associations(
-            &call,
-            new_description.as_deref(),
-            Some(asg_id),
-            course.id,
-            course.root_account_id,
-        )
-        .await?;
-        if !a.is_empty() && pr_plan.is_some() {
-            return Err(Fallback("assignment description associations with peer reviews"));
-        }
-        check_description_renders(&call, new_description.as_deref(), course.id).await?;
-        Some(a)
-    } else {
-        None
-    };
     store::update_assignment(
         pool,
         &store::UpdateAssignmentRow {
@@ -1802,9 +1835,6 @@ async fn update_action(
         },
     )
     .await?;
-    if let Some(a) = &associations {
-        a.apply(&crate::user_content::Req::from(&call), asg_id).await?;
-    }
 
     store::update_assignment_peer_review_flags(pool, asg_id, pr_sub_req, pr_across_sec).await?;
 
@@ -1983,8 +2013,11 @@ async fn destroy_action(
     if store::is_master_course_child_content(pool, "Assignment", asg_id).await? {
         return Err(Fallback("assignment destroy master course child"));
     }
-    if store::assignment_has_any_submissions(pool, asg_id).await?
-        || store::assignment_has_submittables_or_tags(pool, asg_id).await?
+    // submissions stay (the lifecycle job removes them later); linked items,
+    // the grading rubric association and Mastery Paths rows need their own destroys
+    if store::assignment_has_submittables_or_tags(pool, asg_id).await?
+        || store::assignment_grading_rubric_association_active(pool, asg_id).await?
+        || store::assignment_has_conditional_release_rows(pool, asg_id).await?
     {
         return Err(Fallback("assignment destroy cascading submissions or linked items"));
     }
@@ -2126,49 +2159,4 @@ async fn create_extensions_action(
 
     store::update_submissions_extra_attempts(pool, &updates, now).await?;
     Ok(call.json(json!({ "assignment_extensions": out_items })))
-}
-
-/// `process_incoming_html_content(description)`, then `sanitize_field :description`.
-async fn incoming_description(call: &Call, raw: &str) -> Result<String, Fallback> {
-    if !raw.contains(['<', '>', '&']) && !raw.contains("http") {
-        return Ok(raw.to_string());
-    }
-    let html = crate::user_content::process_incoming(&crate::user_content::Req::from(call), raw).await?;
-    canvas_a11y::sanitize::clean_canvas(&html).map_err(|_| Fallback("assignment description HTML sanitization"))
-}
-
-/// `LinkedAttachmentHandler` for an assignment's `description`.
-async fn plan_description_associations(
-    call: &Call,
-    description: Option<&str>,
-    id: Option<i64>,
-    course_id: i64,
-    root_account_id: i64,
-) -> Result<crate::user_content::Associations, Fallback> {
-    let owner = crate::user_content::Owner {
-        class: "Assignment",
-        id,
-        context: Some(("Course", course_id)),
-        root_account_id: Some(root_account_id),
-        concern: None,
-    };
-    let me = call.ctx.login.as_ref().map(|l| l.user.id);
-    crate::user_content::plan_associations(&crate::user_content::Req::from(call), description, &owner, me).await
-}
-
-/// The response's `api_user_content(description)`, run before the write so a
-/// fallback can't follow it (the real render uses the saved id's location).
-async fn check_description_renders(call: &Call, description: Option<&str>, course_id: i64) -> Result<(), Fallback> {
-    let Some(d) = description.filter(|d| d.contains(['<', '>', '&', '\r', '\0'])) else {
-        return Ok(());
-    };
-    let c = crate::user_content::Content {
-        ctx_type: "Course",
-        ctx_id: course_id,
-        media_ctx: Some(("courses", course_id)),
-        location: Some("assignment_0"),
-        viewer: call.ctx.login.as_ref().map(|l| l.user.id),
-        is_public: false,
-    };
-    crate::user_content::rewrite(call, d, &c).await.map(|_| ())
 }
