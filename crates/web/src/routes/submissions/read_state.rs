@@ -415,7 +415,7 @@ async fn change_read_state_action(
     Ok(no_content())
 }
 
-async fn apply_change_read_state(
+pub(crate) async fn apply_change_read_state(
     call: &Call,
     course_id: i64,
     asg_id: i64,

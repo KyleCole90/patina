@@ -18,7 +18,7 @@ mod files_and_comments;
 mod peer_reviews;
 mod pending;
 mod previews;
-mod read_state;
+pub(crate) mod read_state;
 mod reads;
 pub(crate) use reads::render_submissions_batch;
 mod updates;
