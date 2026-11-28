@@ -130,6 +130,15 @@ def norm_atom(xml):
 
 ok = fail = served = total = 0
 
+def norm_html(t):
+    t = t.replace("&#x2f;", "/")
+    t = re.sub(r"\s+", " ", t)
+    t = re.sub(r">\s*<", ">\n<", t).strip()
+    for pat, rep in [(r'authenticity_token" value="[^"]+"', 'authenticity_token" value="X"'), (r'csrf-token" content="[^"]+"', 'csrf-token" content="X"'),
+                     (r'nonce="[^"]+"', 'nonce="X"'), (r'"nonce":"[^"]+"', '"nonce":"X"'), (r'"(SESSION_TIMEOUT|TIMEZONE_OFFSET|DEEP_LINKING_POST_MESSAGE_ORIGIN)":[^,]+,', '')]:
+        t = re.sub(pat, rep, t)
+    return t
+
 def check(label, path, kind="ics", expect_rust=True):
     global ok, fail, served, total
     total += 1
@@ -149,6 +158,8 @@ def check(label, path, kind="ics", expect_rust=True):
     ba, bb = ra[2], rb[2]
     if kind == "atom":
         ba, bb = norm_atom(ba), norm_atom(bb)
+    if kind == "html":
+        ba, bb = norm_html(ba), norm_html(bb)
     if ba != bb:
         # Find first differing line for clear diagnosis
         la, lb = ba.splitlines(), bb.splitlines()
@@ -176,7 +187,8 @@ check("teacher user.atom", f"/feeds/calendars/{setup['teacher_code']}.atom", "at
 check("student user.atom", f"/feeds/calendars/{setup['student_code']}.atom", "atom")
 check("course.atom", f"/feeds/calendars/{setup['course_code']}.atom", "atom", expect_rust=False)
 check("outsider user.atom", f"/feeds/calendars/{setup['outsider_code']}.atom", "atom")
-check("bad code user_garbage.ics", "/feeds/calendars/user_garbage.ics", "html", expect_rust=False)
+check("bad code user_garbage.ics", "/feeds/calendars/user_garbage.ics", "html")
+check("bad code course_nope.atom", "/feeds/calendars/course_nope.atom", "html")
 
 print(f"\nSUMMARY: {ok}/{total} same, {fail} differ, {served}/{total} served by Rust")
 sys.exit(1 if fail else 0)

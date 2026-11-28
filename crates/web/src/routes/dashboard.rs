@@ -601,3 +601,16 @@ pub(crate) fn course_friendly_name(
         .filter(|s| !s.is_empty())
         .map(str::to_string)
 }
+
+/// `render_unauthorized_action` for a request an API-style handler took:
+/// `parts` served again as an HTML page (`shared/unauthorized`, no context).
+pub(crate) async fn unauthorized_page(app: AppState, parts: axum::http::request::Parts) -> Response {
+    let headers = parts.headers.clone();
+    let req = axum::extract::Request::from_parts(parts, axum::body::Body::empty());
+    crate::page::serve(app, req, move |req| async move {
+        let shell = crate::page::Shell::load(&req).await?;
+        crate::routes::groups_collab::pages::render_unauthorized_no_context(&req, &shell, &headers)
+            .await
+    })
+    .await
+}

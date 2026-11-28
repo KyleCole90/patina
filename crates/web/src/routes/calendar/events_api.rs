@@ -210,6 +210,14 @@ pub(crate) async fn load_render_data<'a>(
         now: call.ctx.clock.now_naive(),
         ..EventRenderData::default()
     };
+    if includes.iter().any(|i| i == "web_conference") {
+        let ids: Vec<i64> = events.iter().filter_map(|e| e.web_conference_id).collect();
+        data.conferences = Some(if ids.is_empty() {
+            HashMap::new()
+        } else {
+            crate::routes::groups_collab::collab_conf::calendar_event_conferences_json(call, &ids).await?
+        });
+    }
 
     // 1. Load parent events and child events for all top-level events
     let event_ids: Vec<i64> = events.iter().map(|e| e.id).collect();
@@ -1228,10 +1236,8 @@ async fn show_action(call: Call, raw_id: String, lang: Option<String>) -> Outcom
         return Ok(call.error(ApiError::NotFound));
     };
 
-    let mut includes = compute_includes(&call, None);
-    if !includes.iter().any(|s| s == "web_conference") {
-        includes.push("web_conference".into());
-    }
+    // `includes + [:web_conference]`: a Symbol, which `include.include?("web_conference")` never matches
+    let includes = compute_includes(&call, None);
     let excludes = param_strings(&call.params, "excludes");
     let (data, mut perm) =
         load_render_data(&call, &[event.clone()], &[], Some(viewer_id), &includes).await?;
@@ -2065,8 +2071,38 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
     if let Some(res) = check_limited_access(&call, None).await? {
         return Ok(res);
     }
-    if raw_id.starts_with("assignment_") {
-        return Err(Fallback("assignment due_at update via calendar"));
+    if let Some(rest) = raw_id.strip_prefix("assignment_") {
+        // update: `@event.update(due_at: params[:calendar_event][:start_at])`
+        if call.params.has("calendar_event[context_code]") {
+            return Err(Fallback("assignment due_at update via calendar with context_code"));
+        }
+        let aid = parse_id(rest)?;
+        let pool = call.ctx.app.db.default_pool();
+        let Some(stub) = cdb::calendar_assignment_by_id(pool, aid).await? else {
+            return Ok(call.error(ApiError::NotFound));
+        };
+        if stub.workflow_state == "deleted" || stub.parent_assignment_id.is_some() || stub.has_sub_assignments {
+            return Err(Fallback("assignment due_at update via calendar"));
+        }
+        // render once first: falling back after the write would make Rails write again
+        assignments_cal::show_assignment_event(&call, &raw_id, viewer_id).await?;
+        let due = call.params.get("calendar_event[start_at]").unwrap_or("");
+        let sub = Call {
+            ctx: call.ctx.clone(),
+            params: crate::api::Params::from_query(&format!(
+                "assignment%5Bdue_at%5D={}",
+                crate::api::params::cgi_escape(due)
+            )),
+            enc: call.enc,
+            origin: call.origin.clone(),
+        };
+        let res = crate::routes::assignments::api_crud::update_for_calendar(sub, stub.context_id, aid).await?;
+        match res.status() {
+            StatusCode::OK => {}
+            StatusCode::UNAUTHORIZED => return Ok(res),
+            _ => return Err(Fallback("assignment due_at update via calendar error")),
+        }
+        return assignments_cal::show_assignment_event(&call, &raw_id, viewer_id).await;
     }
     let pool = call.ctx.app.db.default_pool();
     if (call.params.has("calendar_event[start_at]")

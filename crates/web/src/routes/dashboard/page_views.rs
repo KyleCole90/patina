@@ -1677,10 +1677,12 @@ const EMPTY_CARD_SVG: &str = r#"      <div class="ic-DashboardCard">
 // ============================================================================
 
 pub async fn dashboard_sidebar(State(app): State<AppState>, req: Request) -> Response {
-    api::serve(app, req, dashboard_sidebar_action).await
+    let (parts, body) = req.into_parts();
+    let (again, app2) = (parts.clone(), app.clone());
+    api::serve(app, Request::from_parts(parts, body), move |call| dashboard_sidebar_action(call, app2, again)).await
 }
 
-async fn dashboard_sidebar_action(call: Call) -> Outcome {
+async fn dashboard_sidebar_action(call: Call, app: AppState, parts: axum::http::request::Parts) -> Outcome {
     let me = match require_user(&call).await? {
         Ok(id) => id,
         Err(res) => return Ok(res),
@@ -1695,7 +1697,7 @@ async fn dashboard_sidebar_action(call: Call) -> Outcome {
             if obs_id != me {
                 let cids = db::observer_course_ids(pool, me, obs_id).await?;
                 if cids.is_empty() {
-                    return Err(Fallback("dashboard_sidebar unauthorized HTML"));
+                    return Ok(super::unauthorized_page(app, parts).await);
                 }
                 (obs_id, Some(cids))
             } else {
@@ -3250,10 +3252,12 @@ pub(crate) async fn recent_activity_html(
 }
 
 pub async fn dashboard_stream_items(State(app): State<AppState>, req: Request) -> Response {
-    api::serve(app, req, dashboard_stream_items_action).await
+    let (parts, body) = req.into_parts();
+    let (again, app2) = (parts.clone(), app.clone());
+    api::serve(app, Request::from_parts(parts, body), move |call| dashboard_stream_items_action(call, app2, again)).await
 }
 
-async fn dashboard_stream_items_action(call: Call) -> Outcome {
+async fn dashboard_stream_items_action(call: Call, app: AppState, parts: axum::http::request::Parts) -> Outcome {
     let me = match require_user(&call).await? {
         Ok(id) => id,
         Err(res) => return Ok(res),
@@ -3268,7 +3272,7 @@ async fn dashboard_stream_items_action(call: Call) -> Outcome {
             if obs_id != me {
                 let cids = db::observer_course_ids(pool, me, obs_id).await?;
                 if cids.is_empty() {
-                    return Err(Fallback("dashboard_stream_items unauthorized HTML"));
+                    return Ok(super::unauthorized_page(app, parts).await);
                 }
                 (obs_id, Some(cids))
             } else {

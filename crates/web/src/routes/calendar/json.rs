@@ -11,7 +11,7 @@ use canvas_db::calendar_rows::{
     CalendarEventRow, CourseCalRow, GroupCalRow, SectionCalRow, UserCalRow,
 };
 use canvas_policy::Policy;
-use canvas_policy::ids::{AccountId, UserId};
+use canvas_policy::ids::{AccountId, CourseId, UserId};
 use canvas_serializers::group::{GroupJsonOpts, GroupRows, group_json};
 use canvas_serializers::{Rows, Unported, View};
 use chrono::{NaiveDate, NaiveDateTime};
@@ -57,6 +57,9 @@ pub(crate) struct EventRenderData {
     pub now: NaiveDateTime,
     /// Pre-rewritten `api_user_content` descriptions keyed by `calendar_event.id`.
     pub rewritten_descriptions: HashMap<i64, Result<String, &'static str>>,
+    /// `api_conference_json` per web conference id, when `include` asked for
+    /// `web_conference` (`None`: not loaded).
+    pub conferences: Option<HashMap<i64, Value>>,
 }
 
 impl EventRenderData {
@@ -565,8 +568,26 @@ pub(crate) fn calendar_event_json(
         }
     }
 
-    if opts.includes.iter().any(|i| i == "web_conference") && event.web_conference_id.is_some() {
-        return Err(Fallback("web_conference serializer"));
+    if let Some(wid) = event.web_conference_id.filter(|_| opts.includes.iter().any(|i| i == "web_conference")) {
+        let confs = data.conferences.as_ref().ok_or(Fallback("web_conference serializer"))?;
+        // a disabled plugin's conference isn't rendered
+        if let Some(conf) = confs.get(&wid) {
+            if conf["context_type"].as_str() != Some("Course") {
+                return Err(Fallback("web_conference serializer non-course context"));
+            }
+            let cid = conf["context_id"].as_i64().ok_or(Fallback("web_conference serializer"))?;
+            let c = p.facts.courses.get(&CourseId(cid)).ok_or(Fallback("web_conference serializer context facts"))?;
+            // WebConference policy `:read`
+            let participant = viewer.is_some_and(|v| conf["users"].as_array().is_some_and(|a| a.contains(&json!(v))));
+            let manages = viewer.is_some()
+                && p.grants(c, viewer_uid, "create_conferences")
+                && ["manage_course_content_add", "manage_course_content_delete", "manage_course_content_edit"]
+                    .iter()
+                    .any(|r| p.grants(c, viewer_uid, r));
+            if (participant && p.grants(c, viewer_uid, "read")) || manages {
+                h.insert("web_conference".into(), conf.clone());
+            }
+        }
     }
 
     let include_url = match opts.url_override {

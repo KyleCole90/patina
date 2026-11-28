@@ -241,9 +241,6 @@ pub(crate) async fn render_activity_stream(
     let asset_types: Option<Vec<String>> = {
         let arr = ruby_array(&call.params, "asset_type");
         if !arr.is_empty() {
-            if arr.iter().any(|t| t == "Submission") {
-                return Err(Fallback("activity_stream submission asset_type filter"));
-            }
             Some(arr)
         } else {
             None
@@ -321,11 +318,12 @@ pub(crate) async fn render_activity_stream(
     let mut ar_ids: Vec<i64> = Vec::new();
     let mut de_topic_ids: Vec<i64> = Vec::new();
     let mut de_user_ids: Vec<i64> = Vec::new();
+    let mut sub_ids: Vec<i64> = Vec::new();
 
     for r in &rows {
         let at = r.asset_type.as_deref().unwrap_or("");
         if at == "Submission" {
-            return Err(Fallback("activity_stream submission item"));
+            sub_ids.push(r.asset_id.ok_or(Fallback("activity_stream submission asset_id"))?);
         }
         let raw_yaml = r.data.as_deref().ok_or(Fallback("activity_stream empty data"))?;
         let yv = canvas_core::yaml::decode(raw_yaml)
@@ -370,6 +368,35 @@ pub(crate) async fn render_activity_stream(
         .await?
         .into_iter()
         .collect();
+
+    // submission_json(submission, assignment, user, session, nil,
+    //   %w[submission_comments assignment course html_url user], params), per course
+    let mut sub_json: HashMap<i64, Value> = HashMap::new();
+    if !sub_ids.is_empty() {
+        let found = db::stream_submission_assignments(pool, &sub_ids).await?;
+        if found.len() != sub_ids.iter().collect::<std::collections::HashSet<_>>().len()
+            || found.iter().any(|(_, _, _, parent)| parent.is_some())
+        {
+            return Err(Fallback("activity_stream checkpoint or non-course submission"));
+        }
+        let includes: Vec<String> =
+            ["submission_comments", "assignment", "course", "html_url", "user"].iter().map(|s| s.to_string()).collect();
+        let mut by_course: HashMap<i64, (Vec<i64>, Vec<i64>)> = HashMap::new();
+        for (sid, aid, cid, _) in &found {
+            let e = by_course.entry(*cid).or_default();
+            e.0.push(*sid);
+            if !e.1.contains(aid) {
+                e.1.push(*aid);
+            }
+        }
+        for (cid, (sids, aids)) in by_course {
+            let rendered = crate::routes::submissions::render_submissions_batch(
+                call, cid, &sids, &aids, &[], &includes, None, &[], false,
+            )
+            .await?;
+            sub_json.extend(rendered);
+        }
+    }
 
     let mut out = Vec::with_capacity(rows.len());
     for (r, yv) in rows.iter().zip(parsed_data.iter()) {
@@ -520,6 +547,31 @@ pub(crate) async fn render_activity_stream(
                     }
                 }
                 h.insert("root_discussion_entries".into(), Value::Array(entries_json));
+            }
+            "Submission" => {
+                let sid = r.asset_id.ok_or(Fallback("activity_stream submission asset_id"))?;
+                let Some(Value::Object(mut json)) = sub_json.get(&sid).cloned() else {
+                    return Err(Fallback("activity_stream submission not rendered"));
+                };
+                json.remove("id");
+                for (k, v) in json {
+                    h.insert(k, v);
+                }
+                h.insert("submission_id".into(), json!(sid));
+                // backwards compat from before using submission_json
+                let name = h.get("assignment").and_then(|a| a.get("name")).cloned().unwrap_or(Value::Null);
+                if let Some(Value::Object(a)) = h.get_mut("assignment") {
+                    a.insert("title".into(), name.clone());
+                }
+                h.insert("title".into(), name);
+                if let Some(Value::Array(cs)) = h.get_mut("submission_comments") {
+                    for c in cs.iter_mut() {
+                        if let Value::Object(c) = c {
+                            let body = c.get("comment").cloned().unwrap_or(Value::Null);
+                            c.insert("body".into(), body);
+                        }
+                    }
+                }
             }
             "ContextMessage" => {}
             "Conversation" => {
@@ -1079,6 +1131,18 @@ pub(crate) async fn render_todo_items(
     include_checkpoints: bool,
 ) -> Outcome {
     render_todo_items_with(call, me, fixed_course_id, base_url, include_checkpoints, None).await
+}
+
+/// [`render_todo_items`] for a caller that knows whether the request `accepts_jsonapi?`.
+pub(crate) async fn render_todo_items_jsonapi(
+    call: &Call,
+    me: i64,
+    fixed_course_id: Option<i64>,
+    base_url: &str,
+    include_checkpoints: bool,
+    jsonapi: bool,
+) -> Outcome {
+    render_todo_items_with(call, me, fixed_course_id, base_url, include_checkpoints, Some(jsonapi)).await
 }
 
 /// [`render_todo_items`] knowing whether the request `accepts_jsonapi?`

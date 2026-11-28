@@ -5314,3 +5314,19 @@ pub async fn dashboard_invitations(pool: &PgPool, user_id: i64) -> Result<Vec<Da
     .fetch_all(pool)
     .await
 }
+
+/// `(submission id, assignment id, course id, parent assignment id)` for
+/// submission stream items.
+pub async fn stream_submission_assignments(
+    pool: &PgPool,
+    submission_ids: &[i64],
+) -> Result<Vec<(i64, i64, i64, Option<i64>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT s.id, s.assignment_id, a.context_id, a.parent_assignment_id
+         FROM public.submissions s JOIN public.assignments a ON a.id = s.assignment_id
+         WHERE s.id = ANY($1) AND a.context_type = 'Course'",
+    )
+    .bind(submission_ids)
+    .fetch_all(pool)
+    .await
+}
