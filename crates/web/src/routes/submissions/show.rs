@@ -87,8 +87,9 @@ pub(super) async fn submission_show(
     anonymous_id: Option<String>,
     req: Request,
 ) -> Response {
+    let headers = req.headers().clone();
     page::serve(app, req, move |r| {
-        submission_show_action(r, course_id, assignment_id, user_id, anonymous_id)
+        submission_show_action(r, course_id, assignment_id, user_id, anonymous_id, headers)
     })
     .await
 }
@@ -285,11 +286,11 @@ async fn submission_show_action(
     raw_asg: String,
     raw_user: Option<String>,
     raw_anon: Option<String>,
+    headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
     let is_anon = raw_anon.is_some();
-    if req.params.get("embed") == Some("true") {
-        return Err(Fallback("submissions#show mobile_embed"));
-    }
+    // `layout: (params[:embed] == "true") ? "mobile_embed" : true`
+    let mobile_embed = req.params.get("embed") == Some("true");
 
     let Some(cid) = parse_local_id(&raw_course)? else {
         return Err(Fallback("submissions#show invalid course id"));
@@ -298,7 +299,7 @@ async fn submission_show_action(
         return Err(Fallback("submissions#show invalid assignment id"));
     };
 
-    let shell = Shell::load_k5(&req).await?;
+    let shell = if mobile_embed { Shell::load_allow_embed(&req).await? } else { Shell::load_k5(&req).await? };
     let course_shell = CourseShell::load_k5(
         &req,
         &shell,
@@ -668,18 +669,39 @@ async fn submission_show_action(
             || perms.is_site_admin_update);
 
     if !can_view_details {
-        return Err(Fallback(if is_anon {
-            "anonymous_submissions#show unauthorized"
-        } else {
-            "submissions#show unauthorized"
-        }));
+        if is_anon {
+            return Err(Fallback("anonymous_submissions#show unauthorized"));
+        }
+        // `return render_unauthorized_action unless @submission.can_view_details?(@current_user)`
+        if invitation_notice_pending(&shell, cid) {
+            return Err(Fallback("submissions#show unauthorized enrollment invitation notice"));
+        }
+        return crate::routes::discussions::pages::render_course_unauthorized(
+            &req,
+            &shell,
+            course_shell,
+            &headers,
+            crate::routes::discussions::pages::CourseUnauthOpts::default(),
+        )
+        .await;
     }
     let asg_anon_peer_reviews = asg.anonymous_peer_reviews.unwrap_or(false);
     if !is_anon && asg_anon_peer_reviews && is_peer_reviewer {
         return Err(Fallback("submissions#show anonymous peer review unauthorized"));
     }
     if !perms.can_read_course {
-        return Err(Fallback("submissions#show course unauthorized"));
+        // `SubmissionsBaseController#show`: `authorized_action(@submission.context, @current_user, :read)`
+        if invitation_notice_pending(&shell, cid) {
+            return Err(Fallback("submissions#show course unauthorized enrollment invitation notice"));
+        }
+        return crate::routes::discussions::pages::render_course_unauthorized(
+            &req,
+            &shell,
+            course_shell,
+            &headers,
+            crate::routes::discussions::pages::CourseUnauthOpts::default(),
+        )
+        .await;
     }
 
     // Check plagiarism reports (turnitin / vericite)
@@ -1629,6 +1651,7 @@ async fn submission_show_action(
             context_in_env: true,
             content,
             right_side: None,
+            mobile_embed,
             ..Default::default()
         },
     );
@@ -2000,6 +2023,20 @@ async fn assignment_attributes_json(pool: &canvas_db::PgPool, id: i64) -> Result
         out.insert(virt.into(), Value::Null);
     }
     Ok(out)
+}
+
+/// Whether `check_for_readonly_enrollment_state` would flash its enrollment-invitation or
+/// not-started notice: the viewer has an invited, or active but pending, enrollment here.
+fn invitation_notice_pending(shell: &Shell, course_id: i64) -> bool {
+    shell.facts.enrollments.iter().any(|e| {
+        e.user == shell.me()
+            && e.course == CourseId(course_id)
+            && (e.workflow_state == "invited"
+                || matches!(
+                    e.date_state,
+                    canvas_policy::facts::DateState::PendingInvited | canvas_policy::facts::DateState::PendingActive
+                ))
+    })
 }
 
 /// `Submission.new(assignment:, user:)` with the column defaults Rails gives it.
