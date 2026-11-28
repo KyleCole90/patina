@@ -316,17 +316,21 @@ async fn quizzes_edit_inner(
         0
     };
     // `Assignment.sis_grade_export_enabled?`: the `post_grades` flag or a tool
-    let sis_grade_export_enabled = sis_syncing
-        || fenv.feature_enabled(&course_target, "post_grades").await?
+    let sis_grade_export_enabled = fenv.feature_enabled(&course_target, "post_grades").await?
         || qdb::has_post_grades_lti_tool(
             pool,
             course_id,
             &account_chain.iter().map(|a| a.id).collect::<Vec<_>>(),
         )
         .await?;
-    if sis_grade_export_enabled {
-        return Err(Fallback("quizzes#edit sis grade export enabled"));
-    }
+    // `AssignmentUtil.post_to_sis_friendly_name`: the root account's `sis_name`
+    let sis_name = account_chain
+        .first()
+        .and_then(|a| match Settings::parse(a.settings.as_deref()).get("sis_name") {
+            Some(Yaml::String(s)) => Some(s.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| "SIS".to_string());
 
     let suppress_assignments =
         account_inherited_bool(&account_chain, "suppress_assignments", false);
@@ -367,6 +371,15 @@ async fn quizzes_edit_inner(
     let asg_meta = quiz.assignment_id.and_then(|aid| asg_meta_map.get(&aid));
     let asg_title = asg_meta.and_then(|m| m.title.as_deref());
     let display_title = quiz_display_title(&quiz, asg_title);
+    // `check_box :quiz, :post_to_sis, checked: assignment ? assignment.post_to_sis
+    //   : @context.account.sis_default_grade_export[:value]`
+    let post_to_sis = sis_grade_export_enabled.then(|| {
+        let checked = match quiz.assignment_id {
+            Some(_) => asg_meta.and_then(|m| m.post_to_sis).unwrap_or(false),
+            None => account_inherited_bool(&account_chain, "sis_default_grade_export", false),
+        };
+        (checked, sis_name.clone())
+    });
     let mod_ids = qdb::quiz_ids_in_modules(pool, course_id, &[quiz.id]).await?;
     let is_module_item = mod_ids.contains(&quiz.id);
 
@@ -656,6 +669,7 @@ async fn quizzes_edit_inner(
         csrf: &csrf,
         cancel_url: &cancel_url,
         has_student_submissions,
+        post_to_sis,
     });
 
     let page_title = if !display_title.is_empty() {
@@ -721,6 +735,8 @@ struct EditContentArgs<'a> {
     csrf: &'a str,
     cancel_url: &'a str,
     has_student_submissions: bool,
+    /// The "Sync to SIS" option: whether it's checked, and the SIS name.
+    post_to_sis: Option<(bool, String)>,
 }
 
 fn render_edit_content(a: EditContentArgs<'_>) -> String {
@@ -1038,9 +1054,15 @@ fn render_edit_details(out: &mut String, a: &EditContentArgs<'_>) {
              <div class=\"control-group\">\n\
                <div class=\"controls\">\n\
                  <p class=\"option-caption\"><strong>Options</strong></p>\n\
-                 <label class=\"checkbox\" for=\"quiz_shuffle_answers\">\n",
+",
         html_escape(&pts_display)
     );
+    if let Some((checked, name)) = &a.post_to_sis {
+        out.push_str("<label class=\"checkbox\" id=post_to_sis_option>\n");
+        render_checkbox(out, "quiz[post_to_sis]", "quiz_post_to_sis", *checked);
+        let _ = write!(out, "\n Sync to {}\n        </label>\n", html_escape(name));
+    }
+    out.push_str("<label class=\"checkbox\" for=\"quiz_shuffle_answers\">\n");
     render_checkbox(out, "quiz[shuffle_answers]", "quiz_shuffle_answers", q.shuffle_answers);
     out.push_str(" Shuffle Answers\n        </label>\n");
 
