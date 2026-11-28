@@ -28,6 +28,17 @@ enum Kind {
     Group,
 }
 
+/// An `ActiveSupport::TimeWithZone` in UTC, its zone given (an alias to one
+/// already in the document, or the zone object itself).
+fn twz_in_utc(t: NaiveDateTime, zone: RubyValue) -> RubyValue {
+    let s = |v: &str| RubyValue::Str(v.to_string());
+    let time = canvas_jobs::ruby::naive_utc_to_yaml_time(t);
+    RubyValue::Object {
+        class: "ActiveSupport::TimeWithZone".into(),
+        ivars: vec![(s("utc"), RubyValue::Time(time)), (s("zone"), zone), (s("time"), RubyValue::Time(time))],
+    }
+}
+
 /// A conference plugin the port models.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Plugin {
@@ -471,6 +482,8 @@ async fn create_action(call: Call, kind: Kind, raw_ctx: String, lang: Option<Str
         context_code: &context_code,
         settings: &settings,
         user_short_name: gdb::user_short_name(pool, me).await?,
+        start_at: None,
+        end_at: None,
     }
     .yaml();
     gdb::insert_conference_stream_item(&mut tx, conf_id, ctx.type_name(), ctx.id, &data, me, now).await?;
@@ -644,6 +657,9 @@ struct StreamData<'a> {
     context_code: &'a str,
     settings: &'a [(&'a str, Setting)],
     user_short_name: Option<String>,
+    /// The calendar event's dates a conference built through it starts with.
+    start_at: Option<NaiveDateTime>,
+    end_at: Option<NaiveDateTime>,
 }
 
 impl StreamData<'_> {
@@ -689,8 +705,8 @@ impl StreamData<'_> {
             ("uuid", s(self.uuid)),
             ("invited_user_ids", RubyValue::Nil),
             ("ended_at", RubyValue::Nil),
-            ("start_at", RubyValue::Nil),
-            ("end_at", RubyValue::Nil),
+            ("start_at", self.start_at.map_or(RubyValue::Nil, |t| twz_in_utc(t, RubyValue::Alias(2)))),
+            ("end_at", self.end_at.map_or(RubyValue::Nil, |t| twz_in_utc(t, RubyValue::Alias(2)))),
             ("context_code", s(self.context_code)),
             ("type", s("WebConference")),
             ("settings", settings_ruby(self.settings)),
@@ -702,4 +718,444 @@ impl StreamData<'_> {
         ];
         yaml::encode_ruby(&RubyValue::Hash(entries.into_iter().map(|(k, v)| (s(k), v)).collect()))
     }
+}
+
+// ============================================================================
+// Conferences saved through a calendar event: `CalendarConferencesHelper
+// #find_or_initialize_conference`, the event's `belongs_to :web_conference,
+// autosave: true`, and `CalendarEvent#sync_conference`. Course events only.
+// ============================================================================
+
+/// What `find_or_initialize_conference` makes of `calendar_event[web_conference]`.
+pub(crate) enum EventConference {
+    /// Blank params: the event's `web_conference` becomes `nil`.
+    Detach,
+    /// Rails answers before saving: 401 (`authorize_user_for_conference`) or
+    /// 400 (the autosaved conference's validation errors).
+    Respond(Response),
+    Plan(ConferencePlan),
+}
+
+/// A conference the event will point at, not yet written.
+pub(crate) struct ConferencePlan {
+    course_id: i64,
+    kind: PlanKind,
+}
+
+enum PlanKind {
+    /// `context.web_conferences.build(valid_params)`: a `WebConference` (the
+    /// base class), so later saves in this request merge no user settings.
+    New {
+        plugin: Plugin,
+        title: Option<String>,
+        description: Option<String>,
+        start_at: Option<NaiveDateTime>,
+        end_at: Option<NaiveDateTime>,
+        user_settings: Option<Vec<(String, Option<String>)>>,
+    },
+    /// `WebConference.find(id)`, with `assign_attributes` when the user may update it.
+    Existing { id: i64, assign: Option<Assign> },
+}
+
+struct Assign {
+    title: Option<String>,
+    description: Option<Option<String>>,
+    start_at: Option<NaiveDateTime>,
+    end_at: Option<NaiveDateTime>,
+    user_settings: Option<Vec<(String, Option<String>)>>,
+}
+
+/// The response's `web_conference` for the conference object this request
+/// holds: `invitees` as loaded before `invite_users_from_context`, and a built
+/// `WebConference`'s `user_settings` (the base class has no fields).
+pub(crate) fn patch_event_conference_json(body: &mut Value, built_here: bool, invitees_before: &[i64]) {
+    if let Some(Value::Object(wc)) = body.get_mut("web_conference") {
+        wc.insert("invitees".into(), json!(invitees_before));
+        if built_here {
+            wc.insert("user_settings".into(), json!({}));
+        }
+    }
+}
+
+impl ConferencePlan {
+    /// The conference object is the one built in this request.
+    pub(crate) fn is_new(&self) -> bool {
+        matches!(self.kind, PlanKind::New { .. })
+    }
+}
+
+fn web_conference_text<'a>(h: &'a indexmap::IndexMap<String, Param>, key: &str) -> Result<Option<&'a str>, Fallback> {
+    match h.get(key) {
+        None | Some(Param::Null) => Ok(None),
+        Some(p @ (Param::Str(_) | Param::Num(_) | Param::Bool(_))) => Ok(p.text()),
+        Some(_) => Err(Fallback("calendar web_conference param shape")),
+    }
+}
+
+fn web_conference_user_settings(h: &indexmap::IndexMap<String, Param>) -> Result<Option<Vec<(String, Option<String>)>>, Fallback> {
+    match h.get("user_settings") {
+        None => Ok(None),
+        Some(Param::Hash(us)) => us
+            .iter()
+            .map(|(k, v)| match v {
+                Param::Null => Ok((k.clone(), None)),
+                Param::Str(_) | Param::Num(_) | Param::Bool(_) => Ok((k.clone(), v.text().map(str::to_string))),
+                _ => Err(Fallback("calendar web_conference user_settings shape")),
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some),
+        Some(_) => Err(Fallback("calendar web_conference user_settings shape")),
+    }
+}
+
+/// `find_or_initialize_conference(@context, calendar_event[web_conference])` and
+/// `authorize_user_for_conference`, before anything is written. `start_at` and
+/// `end_at` are the event params the controller copies into a non-empty hash.
+pub(crate) async fn prepare_event_conference(
+    call: &Call,
+    course_id: i64,
+    start_at: Option<NaiveDateTime>,
+    end_at: Option<NaiveDateTime>,
+) -> Result<EventConference, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let me = viewer_id(call).expect("require_user");
+    let h = match call.params.value("calendar_event[web_conference]") {
+        Some(Param::Hash(h)) if !h.is_empty() => h,
+        // `return nil if conference_params.blank?` / `unless respond_to?(:merge)`
+        _ => return Ok(EventConference::Detach),
+    };
+    if h.contains_key("lti_settings") {
+        return Err(Fallback("calendar web_conference lti_settings"));
+    }
+    let (ctx, r) = load_ctx(call, Kind::Course, &course_id.to_string()).await?;
+    let title = web_conference_text(h, "title")?.map(str::to_string);
+    let description = web_conference_text(h, "description")?.map(str::to_string);
+    let user_settings = web_conference_user_settings(h)?;
+    if let Some(raw_id) = h.get("id").filter(|p| !matches!(p, Param::Null)) {
+        let id = raw_id.text().and_then(|t| t.trim().parse::<i64>().ok()).ok_or(Fallback("calendar web_conference id"))?;
+        let Some(conf) = canvas_db::calendar_rows::web_conferences_by_ids(pool, &[id]).await?.pop() else {
+            return Err(Fallback("calendar web_conference not found"));
+        };
+        if conf.context_type != "Course" || conf.context_id != course_id {
+            return Err(Fallback("calendar web_conference from another context"));
+        }
+        // `finished?` asks the plugin once a conference has started
+        if conf.started_at.is_some() {
+            return Err(Fallback("calendar web_conference started"));
+        }
+        if let Some(t) = web_conference_text(h, "conference_type")? {
+            if Some(t) != conf.conference_type.as_deref() {
+                return Err(Fallback("calendar web_conference type change"));
+            }
+        }
+        if !matches!(conf.kind.as_deref(), Some("BigBlueButtonConference" | "WimbaConference")) {
+            return Err(Fallback("calendar web_conference plugin"));
+        }
+        let can_update = r.create_conferences && r.content_edit;
+        let assign = can_update.then(|| Assign {
+            title: title.clone(),
+            description: h.contains_key("description").then(|| description.clone()),
+            start_at,
+            end_at,
+            user_settings: user_settings.clone(),
+        });
+        let changed = assign.as_ref().is_some_and(|a| {
+            a.title.as_ref().is_some_and(|t| Some(t.as_str()) != conf.title.as_deref())
+                || a.description.as_ref().is_some_and(|d| d.as_deref() != conf.description.as_deref())
+                || a.start_at != conf.start_at
+                || a.end_at != conf.end_at
+                || a.user_settings.is_some()
+        });
+        // `authorize_user_for_conference`: :update when changed, else :read
+        if !changed {
+            let participants = gdb::conference_participants(pool, id).await?;
+            let participant = participants.iter().any(|(u, _)| *u == me);
+            let read = (participant && r.read) || (r.create_conferences && (r.content_add || r.content_delete || r.content_edit));
+            if !read {
+                return Ok(EventConference::Respond(unauthorized(call)));
+            }
+        }
+        return Ok(EventConference::Plan(ConferencePlan { course_id: ctx.id, kind: PlanKind::Existing { id, assign } }));
+    }
+    // `valid_params.values.any?(&:present?)`, start_at/end_at included
+    let present = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.trim().is_empty());
+    let raw_type = web_conference_text(h, "conference_type")?.map(str::to_string);
+    if !(present(&title) || present(&description) || present(&raw_type) || start_at.is_some() || end_at.is_some()
+        || user_settings.as_ref().is_some_and(|u| !u.is_empty()))
+    {
+        return Ok(EventConference::Detach);
+    }
+    // `authorized_action(conference, user, :create)`
+    if !r.create_conferences {
+        return Ok(EventConference::Respond(unauthorized(call)));
+    }
+    if raw_type.as_deref() == Some("LtiConference") {
+        return Err(Fallback("calendar web_conference LTI"));
+    }
+    let enabled: Vec<String> = gdb::enabled_conference_plugins(pool).await?.into_iter().map(|p| p.name).collect();
+    let plugin = raw_type
+        .as_deref()
+        .and_then(Plugin::from_type)
+        .filter(|p| enabled.iter().any(|n| n == p.plugin_name()));
+    let Some(plugin) = plugin else {
+        if raw_type.as_deref().is_some_and(|t| !t.is_empty()) && Plugin::from_type(raw_type.as_deref().unwrap()).is_none() {
+            return Err(Fallback("calendar web_conference unmodeled plugin"));
+        }
+        // conference_type= found no such type: the autosave validation fails
+        return Ok(EventConference::Respond(call.error(crate::api::ApiError::Json(
+            axum::http::StatusCode::BAD_REQUEST,
+            json!({ "errors": { "web_conference.conference_type": [{
+                "attribute": "web_conference.conference_type", "message": "can't be blank", "type": "blank"
+            }] } }),
+        ))));
+    };
+    if title.as_ref().is_some_and(|t| t.chars().count() > 255)
+        || description.as_ref().is_some_and(|d| d.len() > 64 * 1024)
+    {
+        return Err(Fallback("calendar web_conference validation error"));
+    }
+    Ok(EventConference::Plan(ConferencePlan {
+        course_id: ctx.id,
+        kind: PlanKind::New { plugin, title, description, start_at, end_at, user_settings },
+    }))
+}
+
+/// Writes nothing; refuses what `sync_conference`'s saves would broadcast.
+pub(crate) async fn event_conference_precheck(call: &Call) -> Result<(), Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    // `web_conference_invitation` goes to the invitees `invite_users_from_context` adds
+    if gdb::notification_exists(pool, "Web Conference Invitation").await? {
+        return Err(Fallback("web_conference invitation notification"));
+    }
+    // `scheduled_date` is written as a TimeWithZone in the request's zone
+    let me = viewer_id(call).expect("require_user");
+    let zone = canvas_db::users::profile(pool, me).await?.and_then(|u| u.time_zone);
+    if zone.as_deref().is_some_and(|z| !matches!(z, "UTC" | "Etc/UTC")) {
+        return Err(Fallback("calendar web_conference non-UTC zone"));
+    }
+    Ok(())
+}
+
+/// `cast_setting(value, type)` for one user setting field.
+fn cast_user_setting(value: RubyValue, boolean: bool) -> RubyValue {
+    if !boolean {
+        return value;
+    }
+    let text = match &value {
+        RubyValue::Str(s) => s.clone(),
+        RubyValue::Bool(b) => b.to_string(),
+        RubyValue::Int(n) => n.to_string(),
+        RubyValue::Nil => String::new(),
+        _ => "x".into(),
+    };
+    RubyValue::Bool(matches!(text.as_str(), "1" | "on" | "true"))
+}
+
+/// `merge_user_settings` on a `settings` hash: each field of `plugin` set to the
+/// cast of `user`'s value (the given user settings, else the stored ones).
+fn merge_user_settings(settings: &mut Vec<(RubyValue, RubyValue)>, plugin: Plugin, user: Option<&[(String, RubyValue)]>) {
+    for (name, boolean) in plugin.user_setting_fields() {
+        let key = RubyValue::Symbol((*name).to_string());
+        let current = match user {
+            Some(u) => u.iter().find(|(k, _)| k == name).map_or(RubyValue::Nil, |(_, v)| v.clone()),
+            None => settings.iter().find(|(k, _)| *k == key).map_or(RubyValue::Nil, |(_, v)| v.clone()),
+        };
+        let v = cast_user_setting(current, *boolean);
+        match settings.iter_mut().find(|(k, _)| *k == key) {
+            Some(entry) => entry.1 = v,
+            None => settings.push((key, v)),
+        }
+    }
+}
+
+fn decode_settings(raw: Option<&str>) -> Result<Vec<(RubyValue, RubyValue)>, Fallback> {
+    let Some(raw) = raw.filter(|r| !r.trim().is_empty()) else { return Ok(vec![]) };
+    match yaml::decode(raw).map_err(|_| Fallback("web_conference settings yaml"))? {
+        yaml::Value::Hash(entries) => Ok(entries.into_iter().map(|(k, v)| (k.into(), v.into())).collect()),
+        yaml::Value::Nil => Ok(vec![]),
+        _ => Err(Fallback("web_conference settings shape")),
+    }
+}
+
+fn plugin_of_kind(kind: Option<&str>) -> Option<Plugin> {
+    match kind {
+        Some("BigBlueButtonConference") => Some(Plugin::BigBlueButton),
+        Some("WimbaConference") => Some(Plugin::Wimba),
+        _ => None,
+    }
+}
+
+/// The autosave: a built conference's first save (row, stream item for its
+/// author, `touch_context`), or an assigned existing one's save. Returns its id.
+pub(crate) async fn save_event_conference(call: &Call, plan: &ConferencePlan) -> Result<i64, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let me = viewer_id(call).expect("require_user");
+    let now = call.ctx.clock.now_naive();
+    let (ctx, _) = load_ctx(call, Kind::Course, &plan.course_id.to_string()).await?;
+    match &plan.kind {
+        PlanKind::New { plugin, title, description, start_at, end_at, user_settings } => {
+            let title = match title.as_deref().filter(|t| !t.trim().is_empty()) {
+                Some(t) => t.to_string(),
+                None => "Course Web Conference".to_string(),
+            };
+            let conference_type = match plugin {
+                Plugin::Wimba => "Wimba",
+                Plugin::BigBlueButton => "BigBlueButton",
+            };
+            // `settings[:default_return_url] = named_context_url(context, :context_url, include_host: true)`
+            let mut settings: Vec<(&str, Setting)> =
+                vec![("default_return_url", Setting::Str(format!("{}{}", call.origin, ctx.path())))];
+            // `user_settings=` then `merge_user_settings` (the built type's fields)
+            if let Some(us) = user_settings.as_ref().filter(|u| !u.is_empty()) {
+                for (name, boolean) in plugin.user_setting_fields() {
+                    let raw = us.iter().find(|(k, _)| k == name).and_then(|(_, v)| v.clone());
+                    let v = if *boolean {
+                        Setting::Bool(raw.as_deref().is_some_and(|s| matches!(s, "1" | "on" | "true")))
+                    } else {
+                        raw.map_or(Setting::Nil, Setting::Str)
+                    };
+                    settings.push((name, v));
+                }
+            }
+            let uuid = securish_uuid();
+            let context_code = ctx.code();
+            let encoded = yaml::encode_ruby(&settings_ruby(&settings));
+            let mut tx = pool.begin().await?;
+            let conf_id = gdb::insert_web_conference(
+                &mut tx,
+                &NewConference {
+                    title: &title,
+                    conference_type,
+                    class_name: plugin.class_name(),
+                    context_type: ctx.type_name(),
+                    context_id: ctx.id,
+                    user_id: me,
+                    description: description.as_deref(),
+                    duration: None,
+                    uuid: &uuid,
+                    context_code: &context_code,
+                    settings: &encoded,
+                    root_account_id: ctx.root_account_id,
+                    now,
+                },
+            )
+            .await?;
+            gdb::set_web_conference_dates(&mut tx, conf_id, *start_at, *end_at).await?;
+            let data = StreamData {
+                id: conf_id,
+                title: &title,
+                conference_type,
+                ctx: &ctx,
+                user_id: me,
+                description: description.as_deref(),
+                duration: None,
+                now,
+                uuid: &uuid,
+                context_code: &context_code,
+                settings: &settings,
+                user_short_name: gdb::user_short_name(pool, me).await?,
+                start_at: *start_at,
+                end_at: *end_at,
+            }
+            .yaml();
+            gdb::insert_conference_stream_item(&mut tx, conf_id, ctx.type_name(), ctx.id, &data, me, now).await?;
+            tx.commit().await?;
+            Ok(conf_id)
+        }
+        PlanKind::Existing { id, assign } => {
+            let Some(a) = assign else { return Ok(*id) };
+            let conf = canvas_db::calendar_rows::web_conferences_by_ids(pool, &[*id])
+                .await?
+                .pop()
+                .ok_or(Fallback("conference vanished"))?;
+            let plugin = plugin_of_kind(conf.kind.as_deref()).ok_or(Fallback("calendar web_conference plugin"))?;
+            let title = a.title.clone().or(conf.title.clone()).unwrap_or_default();
+            let title = if title.trim().is_empty() { "Course Web Conference".to_string() } else { title };
+            let description = a.description.clone().unwrap_or(conf.description.clone());
+            let mut settings = decode_settings(conf.settings.as_deref())?;
+            let given: Option<Vec<(String, RubyValue)>> = a.user_settings.as_ref().map(|u| {
+                u.iter().map(|(k, v)| (k.clone(), v.clone().map_or(RubyValue::Nil, RubyValue::Str))).collect()
+            });
+            merge_user_settings(&mut settings, plugin, given.as_deref());
+            let encoded = yaml::encode_ruby(&RubyValue::Hash(settings));
+            let mut tx = pool.begin().await?;
+            gdb::update_web_conference_fields(
+                &mut tx, *id, &title, description.as_deref(), a.start_at, a.end_at, &encoded, "Course", conf.context_id, now,
+            )
+            .await?;
+            tx.commit().await?;
+            Ok(*id)
+        }
+    }
+}
+
+/// `CalendarEvent#sync_conference` after the event saved: a changed event title,
+/// a changed start as `scheduled_date` (on a conference loaded from the
+/// database), `invite_users_from_context`, and its saves. Returns the invitees
+/// before the invitations: the `invitees` association the response reads was
+/// loaded then.
+pub(crate) async fn sync_event_conference(
+    call: &Call,
+    conf_id: i64,
+    built_here: bool,
+    title_change: Option<&str>,
+    start_change: Option<Option<NaiveDateTime>>,
+) -> Result<Vec<i64>, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+    let conf = canvas_db::calendar_rows::web_conferences_by_ids(pool, &[conf_id])
+        .await?
+        .pop()
+        .ok_or(Fallback("conference vanished"))?;
+    if conf.context_type != "Course" {
+        return Err(Fallback("calendar web_conference non-course context"));
+    }
+    let course_id = conf.context_id;
+    let root = conf.root_account_id;
+    let mut title = title_change.map(str::to_string).or(conf.title.clone()).unwrap_or_default();
+    if title.trim().is_empty() {
+        title = "Course Web Conference".to_string();
+    }
+    let mut settings = decode_settings(conf.settings.as_deref())?;
+    // a conference loaded from the database merges its type's fields on every save
+    let loaded_plugin = if built_here { None } else { plugin_of_kind(conf.kind.as_deref()) };
+    if let Some(plugin) = loaded_plugin {
+        let mut user: Vec<(String, RubyValue)> = plugin
+            .user_setting_fields()
+            .iter()
+            .map(|(n, _)| {
+                let key = RubyValue::Symbol((*n).to_string());
+                (n.to_string(), settings.iter().find(|(k, _)| *k == key).map_or(RubyValue::Nil, |(_, v)| v.clone()))
+            })
+            .collect();
+        if let Some(start) = start_change {
+            if let Some(slot) = user.iter_mut().find(|(k, _)| k == "scheduled_date") {
+                let zone = RubyValue::Object {
+                    class: "ActiveSupport::TimeZone".into(),
+                    ivars: vec![(RubyValue::Str("name".into()), RubyValue::Str("Etc/UTC".into()))],
+                };
+                slot.1 = start.map_or(RubyValue::Nil, |t| twz_in_utc(t, zone));
+            }
+        }
+        merge_user_settings(&mut settings, plugin, Some(&user));
+    }
+    // `invite_users_from_context`: participating members who aren't invitees yet
+    let members = gdb::course_participating_user_ids(pool, course_id, &gdb::course_user_ids(pool, course_id).await?).await?;
+    let invitees: Vec<i64> = gdb::conference_participants(pool, conf_id)
+        .await?
+        .into_iter()
+        .filter(|(_, t)| t.as_deref() == Some("invitee"))
+        .map(|(u, _)| u)
+        .collect();
+    let mut tx = pool.begin().await?;
+    for uid in members.iter().filter(|u| !invitees.contains(u)) {
+        gdb::upsert_conference_participant(&mut tx, conf_id, *uid, "invitee", root, now).await?;
+    }
+    let encoded = yaml::encode_ruby(&RubyValue::Hash(settings));
+    gdb::update_web_conference_fields(
+        &mut tx, conf_id, &title, conf.description.as_deref(), conf.start_at, conf.end_at, &encoded, "Course", course_id, now,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(invitees)
 }

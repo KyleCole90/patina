@@ -2280,3 +2280,17 @@ pub async fn plugin_setting_disabled(pool: &PgPool, name: &str) -> Result<Option
         .await
         .map(Option::flatten)
 }
+
+/// `calendar_event.web_conference = conference` (or `nil`), saved with the event.
+pub async fn set_calendar_event_web_conference(
+    pool: &PgPool,
+    event_id: i64,
+    web_conference_id: Option<i64>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.calendar_events SET web_conference_id = $2 WHERE id = $1")
+        .bind(event_id)
+        .bind(web_conference_id)
+        .execute(pool)
+        .await
+        .map(drop)
+}

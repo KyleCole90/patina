@@ -1053,6 +1053,15 @@ fn bbb_user_settings_json(settings_yaml: Option<&str>) -> Value {
                             Yaml::Integer(i) => json!(*i),
                             Yaml::String(st) => Value::String(st.clone()),
                             Yaml::Null => Value::Null,
+                            // a TimeWithZone (`scheduled_date` a calendar event set) renders its UTC time
+                            Yaml::Hash(t) => t
+                                .iter()
+                                .find(|(tk, _)| matches!(tk, Yaml::String(n) if n == "utc"))
+                                .and_then(|(_, tv)| match tv {
+                                    Yaml::String(u) => chrono::NaiveDateTime::parse_from_str(u, "%Y-%m-%d %H:%M:%S%.f Z").ok(),
+                                    _ => None,
+                                })
+                                .map_or(Value::Null, |t| Value::String(t.format("%Y-%m-%dT%H:%M:%SZ").to_string())),
                             _ => Value::Null,
                         };
                     }

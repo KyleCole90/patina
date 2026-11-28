@@ -3960,3 +3960,49 @@ pub async fn user_current_groups(pool: &PgPool, user_id: i64) -> Result<Vec<Curr
     .fetch_all(pool)
     .await
 }
+
+/// `start_at` and `end_at` a calendar event gave a conference on its first save.
+pub async fn set_web_conference_dates(
+    conn: &mut PgConnection,
+    conference_id: i64,
+    start_at: Option<NaiveDateTime>,
+    end_at: Option<NaiveDateTime>,
+) -> Result<(), Error> {
+    sqlx::query("UPDATE public.web_conferences SET start_at = $2, end_at = $3 WHERE id = $1")
+        .bind(conference_id)
+        .bind(start_at)
+        .bind(end_at)
+        .execute(conn)
+        .await
+        .map(drop)
+}
+
+/// A later `save` of a conference a calendar event changed, with `touch_context`.
+#[allow(clippy::too_many_arguments)]
+pub async fn update_web_conference_fields(
+    conn: &mut PgConnection,
+    conference_id: i64,
+    title: &str,
+    description: Option<&str>,
+    start_at: Option<NaiveDateTime>,
+    end_at: Option<NaiveDateTime>,
+    settings: &str,
+    context_type: &str,
+    context_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), Error> {
+    sqlx::query(
+        "UPDATE public.web_conferences SET title = $2, description = $3, start_at = $4, end_at = $5, \
+         settings = $6, updated_at = $7 WHERE id = $1",
+    )
+    .bind(conference_id)
+    .bind(title)
+    .bind(description)
+    .bind(start_at)
+    .bind(end_at)
+    .bind(settings)
+    .bind(now)
+    .execute(&mut *conn)
+    .await?;
+    touch_context_table(conn, context_type, context_id, now).await
+}
