@@ -534,7 +534,6 @@ pub(super) async fn quizzes_show_inner(
 
     // Query params that mutate session or render special views -> fallback.
     if req.params.get("persist_headless").is_some()
-        || req.params.get("preview").is_some()
         || req.params.get("viewing").is_some()
         || req.params.get("refresh_ldb").is_some()
     {
@@ -669,7 +668,25 @@ pub(super) async fn quizzes_show_inner(
         .await?;
     let timer_autosubmit_disabled = quiz.disable_timer_autosubmission && timer_autosubmit_flag;
 
-    let submission = qdb::find_quiz_submission_for_user(pool, quiz.id, me, false).await?;
+    // `get_submission`: `params[:preview] && can_preview?` looks the session's
+    // preview submission up by `temporary_user_code`; the templates test the bare param
+    let preview = req.params.get("preview").is_some();
+    if preview && !rights.preview {
+        return Err(Fallback("quizzes#show preview param without preview rights"));
+    }
+    let submission = if preview {
+        let key = req.ctx.app.cookie_key.as_ref().ok_or(Fallback("quizzes#show preview without a cookie key"))?;
+        let sess = crate::routes::auth::session_cookie::SessionHash::from_headers(key, &headers, req.ctx.clock.now().timestamp());
+        let Some(code) = super::common::temporary_user_code(&sess) else {
+            return Err(Fallback("quizzes#show preview without a temporary user code"));
+        };
+        qdb::find_preview_quiz_submission(pool, quiz.id, &code).await?
+    } else {
+        qdb::find_quiz_submission_for_user(pool, quiz.id, me, false).await?
+    };
+    if preview && !submission.as_ref().is_some_and(QuizSubmissionRow::is_completed) {
+        return Err(Fallback("quizzes#show preview without a completed preview submission"));
+    }
     if let Some(ref sub) = submission {
         if submission_needs_grading(sub, &quiz, now, timer_autosubmit_disabled, false) {
             return Err(Fallback("quizzes#show submission needs grading"));
@@ -1141,6 +1158,24 @@ pub(super) async fn quizzes_show_inner(
             let sub_ver =
                 qdb::version_number(pool, "Quizzes::QuizSubmission", sub.id).await? as i32;
             let qs_attachments = qdb::quiz_submission_attachments(pool, sub.id).await?;
+            // `@submission.points_possible_at_submission_time` under `params[:preview]`
+            let preview_points = if preview {
+                let qd = match super::common::decode_yaml_json(sub.quiz_data.as_deref())? {
+                    Some(Value::Array(a)) => a,
+                    _ => vec![],
+                };
+                let pts: Vec<f64> = qd
+                    .iter()
+                    .map(|q| match q.get("points_possible") {
+                        Some(Value::Number(n)) => n.as_f64().unwrap_or(0.0),
+                        Some(Value::String(t)) => t.trim().parse().unwrap_or(0.0),
+                        _ => 0.0,
+                    })
+                    .collect();
+                Some(super::statistics::ruby_float_sum(&pts))
+            } else {
+                None
+            };
             let results_html = super::history_page::render_quiz_submission_results_html(
                 &shell.base_url,
                 course_id,
@@ -1160,6 +1195,7 @@ pub(super) async fn quizzes_show_inner(
                 &qs_attachments,
                 false,
                 now,
+                preview_points,
             )?;
             if sub_is_posted || sub.was_preview.unwrap_or(false) {
                 if mode == ShowMode::Show {
@@ -1170,8 +1206,9 @@ pub(super) async fn quizzes_show_inner(
                 }
             }
             completed_results_html = Some(results_html);
-            completed_right_side_html = Some(super::history_page::render_quiz_right_side_html(
-                &shell.base_url,
+            // `context_url` is `only_path`: the partial's links are relative
+            let side = super::history_page::render_quiz_right_side_html(
+                "",
                 course_id,
                 &quiz,
                 sub,
@@ -1182,7 +1219,17 @@ pub(super) async fn quizzes_show_inner(
                 rights.submit,
                 locked,
                 me,
-            ));
+                preview_points,
+            );
+            completed_right_side_html = Some(if preview {
+                let title = if quiz.is_survey() { "Keep Editing This Survey" } else { "Keep Editing This Quiz" };
+                format!(
+                    "<ul class=\"page-action-list\">\n<li>\n<a href=\"/courses/{course_id}/quizzes/{}/edit\">\n<i class=\"icon-edit\"><span class=\"screenreader-only\">{title}</span></i> {title}\n</a>\n</li>\n</ul>\n{side}",
+                    quiz.id
+                )
+            } else {
+                side
+            });
             if quiz.one_time_results
                 && !rights.preview
                 && results_visible
@@ -1195,8 +1242,8 @@ pub(super) async fn quizzes_show_inner(
 
     // Right sidebar HTML (`provide :right_side`)
     let right_side = if headers {
+        // `context_url` is `only_path`: the sidebar's links are relative
         let mut rs = render_show_right_side(
-            &shell.base_url,
             course_id,
             &quiz,
             &rights,
@@ -1253,6 +1300,8 @@ pub(super) async fn quizzes_show_inner(
         body
     } else {
         render_show_content(ShowContentArgs {
+        preview,
+        csrf_protect: req.ctx.csrf.protect,
         base_url: &shell.base_url,
         course_id,
         quiz: &quiz,
@@ -1342,7 +1391,6 @@ pub(super) async fn quizzes_show_inner(
 }
 
 fn render_show_right_side(
-    base_url: &str,
     course_id: i64,
     quiz: &QuizRow,
     rights: &super::common::QuizRights,
@@ -1371,7 +1419,7 @@ fn render_show_right_side(
             if submitted_student_count > 0 {
                 let _ = write!(
                     out,
-                    "<li>\n<a href=\"{base_url}/courses/{course_id}/quizzes/{qid}/statistics\">\n\
+                    "<li>\n<a href=\"/courses/{course_id}/quizzes/{qid}/statistics\">\n\
                      <i class=\"icon-stats\"><span class=\"screenreader-only\">{qos_stats}</span></i> {qos_stats}\n\
                      </a>\n</li>\n"
                 );
@@ -1379,7 +1427,7 @@ fn render_show_right_side(
             if quiz.is_published() {
                 let _ = write!(
                     out,
-                    "<li>\n<a href=\"{base_url}/courses/{course_id}/quizzes/{qid}/moderate\">\n\
+                    "<li>\n<a href=\"/courses/{course_id}/quizzes/{qid}/moderate\">\n\
                      <i class=\"icon-settings\"><span class=\"screenreader-only\">{qos_mod}</span></i> {qos_mod}\n\
                      </a>\n</li>\n"
                 );
@@ -1389,14 +1437,14 @@ fn render_show_right_side(
         if submitted_student_count > 0 {
             let _ = write!(
                 out,
-                "<li>\n<a href=\"{base_url}/courses/{course_id}/quizzes/{qid}/statistics\">\n\
+                "<li>\n<a href=\"/courses/{course_id}/quizzes/{qid}/statistics\">\n\
                  <i class=\"icon-stats\"><span class=\"screenreader-only\">{qos_stats}</span></i> {qos_stats}\n\
                  </a>\n</li>\n"
             );
         }
         let _ = write!(
             out,
-            "<li>\n<a href=\"{base_url}/courses/{course_id}/quizzes/{qid}/read_only\">\n\
+            "<li>\n<a href=\"/courses/{course_id}/quizzes/{qid}/read_only\">\n\
              <i class=\"icon-quiz\"><span class=\"screenreader-only\">See Full Quiz</span></i> See Full Quiz\n\
              </a>\n</li>\n"
         );
@@ -1409,7 +1457,7 @@ fn render_show_right_side(
         if let Some(aid) = quiz.assignment_id {
             let _ = write!(
                 out,
-                "<li>\n<a target=\"_blank\" href=\"{base_url}/courses/{course_id}/gradebook/speed_grader?assignment_id={aid}\">\n\
+                "<li>\n<a target=\"_blank\" href=\"/courses/{course_id}/gradebook/speed_grader?assignment_id={aid}\">\n\
                  <i class=\"icon-speed-grader\"><span class=\"screenreader-only\">SpeedGrader</span></i> SpeedGrader\n\
                  </a>\n</li>\n"
             );
@@ -1425,7 +1473,7 @@ fn render_show_right_side(
              <div class=\"status_box\" style=\"text-align: center;\">\n\
              <img style=\"visibility: hidden;\" class=\"status_loader\" alt=\"Loading\" src=\"/images/ajax-loader-small.gif\" />&nbsp;<span class=\"status\">Gathering Files...</span>\n\
              </div>\n</div>\n\
-             <a href=\"{base_url}/courses/{course_id}/quizzes/{qid}/submissions?zip=1\" id=\"download_submission_button\" class=\"download_submissions_link icon-download\">Download All Files</a>\n</li>\n"
+             <a href=\"/courses/{course_id}/quizzes/{qid}/submissions?zip=1\" id=\"download_submission_button\" class=\"download_submissions_link icon-download\">Download All Files</a>\n</li>\n"
         );
     }
 
@@ -1434,6 +1482,9 @@ fn render_show_right_side(
 }
 
 struct ShowContentArgs<'a> {
+    /// `params[:preview]` (with the preview submission loaded)
+    preview: bool,
+    csrf_protect: bool,
     base_url: &'a str,
     course_id: i64,
     quiz: &'a QuizRow,
@@ -1508,17 +1559,23 @@ pub(super) fn link_to_take_quiz(
         attrs.push_str(" role=\"button\"");
     }
     format!(
-        "<a{attrs} rel=\"nofollow\" href=\"{}\">{}</a>",
+        // `data-method` is set directly, so `link_to` adds no `rel="nofollow"`
+        "<a{attrs} href=\"{}\">{}</a>",
         html_escape(&href),
         html_escape(body)
     )
 }
 
 fn render_show_content(a: ShowContentArgs<'_>) -> String {
+    // `form_for` adds the token only while forgery protection is on
+    let form_token = if a.csrf_protect {
+        format!("<input type=\"hidden\" name=\"authenticity_token\" value=\"{}\" autocomplete=\"off\" />", html_escape(a.csrf))
+    } else {
+        String::new()
+    };
     let q = a.quiz;
     let qid = q.id;
     let cid = a.course_id;
-    let base = a.base_url;
     let can_publish = a.rights.update || a.rights.manage;
     let unpublished_changes = q
         .last_edited_at
@@ -1555,9 +1612,10 @@ fn render_show_content(a: ShowContentArgs<'_>) -> String {
         out.push('\n');
 
         if a.rights.manage_assign_to {
+            // `@quiz.points_possible` is a Float
             let pts_attr = q
                 .points_possible
-                .map(|p| p.to_string())
+                .map(|p| if p.fract() == 0.0 && p.abs() < 1e16 { format!("{p:.1}") } else { p.to_string() })
                 .unwrap_or_default();
             let _ = write!(
                 out,
@@ -1594,10 +1652,10 @@ fn render_show_content(a: ShowContentArgs<'_>) -> String {
                     let _ = write!(
                         out,
                         "<li role=\"presentation\">\n\
-                         <a href=\"#\" rel=\"{base}/courses/{cid}/assignments/{aid}/rubric\" class=\"show_rubric_link\" tabindex=\"-1\" role=\"menuitem\">\n\
+                         <a href=\"#\" rel=\"/courses/{cid}/assignments/{aid}/rubric\" class=\"show_rubric_link\" tabindex=\"-1\" role=\"menuitem\">\n\
                          <i class=\"icon-rubric\"><span class=\"screenreader-only\">Show Rubric</span></i> Show Rubric\n\
                          </a>\n</li>\n\
-                         <a href=\"{base}/courses/{cid}/rubrics\" class=\"icon-rubric\" id=\"add_rubric_url\" style=\"display:none\">&nbsp;</a>\n"
+                         <a href=\"/courses/{cid}/rubrics\" class=\"icon-rubric\" id=\"add_rubric_url\" style=\"display:none\">&nbsp;</a>\n"
                     );
                 }
                 if !needs_unpub_warning {
@@ -1622,9 +1680,10 @@ fn render_show_content(a: ShowContentArgs<'_>) -> String {
                     };
                     let _ = write!(
                         out,
-                        "<form id=\"quiz_unlock_form\" class=\"edit_quiz\" action=\"{base}/courses/{cid}/quizzes/{qid}\" accept-charset=\"UTF-8\" method=\"post\">\
+                        "<form class=\"edit_quiz\" id=\"quiz_unlock_form\" action=\"/courses/{cid}/quizzes/{qid}\" accept-charset=\"UTF-8\" method=\"post\">\
+                         <input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" />\
                          <input type=\"hidden\" name=\"_method\" value=\"put\" autocomplete=\"off\" />\
-                         <input type=\"hidden\" name=\"authenticity_token\" value=\"{}\" autocomplete=\"off\" />\
+                         {form_token}\
                          <input type=\"hidden\" name=\"quiz[locked]\" id=\"quiz_locked\" value=\"false\" autocomplete=\"off\" />\
                          <div id=\"unlock_for_how_long_dialog\" title=\"How long would you like to unlock the quiz for?\" style=\"display:none;\">\
                          <label class=\"pull-left\" for=\"no_time_limit\">\
@@ -1641,7 +1700,6 @@ fn render_show_content(a: ShowContentArgs<'_>) -> String {
                          <a href=\"#\" id=\"let_students_take_this_quiz_button\" tabindex=\"-1\" role=\"menuitem\">\n\
                          <i class=\"icon-unlock\"><span class=\"screenreader-only\">{qos_unlock}</span></i> {qos_unlock}\n\
                          </a>\n</li>\n",
-                        html_escape(a.csrf),
                         html_escape(&lock_val),
                     );
                 } else {
@@ -1652,16 +1710,17 @@ fn render_show_content(a: ShowContentArgs<'_>) -> String {
                     };
                     let _ = write!(
                         out,
-                        "<form id=\"quiz_lock_form\" class=\"edit_quiz\" action=\"{base}/courses/{cid}/quizzes/{qid}\" accept-charset=\"UTF-8\" method=\"post\">\
+                        "<form class=\"edit_quiz\" id=\"quiz_lock_form\" action=\"/courses/{cid}/quizzes/{qid}\" accept-charset=\"UTF-8\" method=\"post\">\
+                         <input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" />\
                          <input type=\"hidden\" name=\"_method\" value=\"put\" autocomplete=\"off\" />\
-                         <input type=\"hidden\" name=\"authenticity_token\" value=\"{}\" autocomplete=\"off\" />\
+                         {}\
                          <input type=\"hidden\" name=\"quiz[locked]\" id=\"quiz_locked\" value=\"true\" autocomplete=\"off\" />\
                          </form>\n\
                          <li role=\"presentation\">\n\
                          <a href=\"#\" id=\"lock_this_quiz_now_link\" tabindex=\"-1\" role=\"menuitem\">\n\
                          <i class=\"icon-lock\"><span class=\"screenreader-only\">{qos_lock}</span></i> {qos_lock}\n\
                          </a>\n</li>\n",
-                        html_escape(a.csrf),
+                        form_token,
                     );
                 }
             }
@@ -1706,7 +1765,7 @@ fn render_show_content(a: ShowContentArgs<'_>) -> String {
             if a.rights.delete {
                 let _ = write!(
                     out,
-                    "<a href=\"{base}/courses/{cid}/quizzes/{qid}\" class=\"delete_quiz_link\" tabindex=\"-1\" role=\"menuitem\">\n\
+                    "<a href=\"/courses/{cid}/quizzes/{qid}\" class=\"delete_quiz_link\" tabindex=\"-1\" role=\"menuitem\">\n\
                      <i class=\"icon-trash\"><span class=\"screenreader-only\">Delete</span></i> Delete\n</a>\n"
                 );
             } else {
@@ -1761,14 +1820,14 @@ fn render_show_content(a: ShowContentArgs<'_>) -> String {
         if q.is_published() && can_publish {
             let _ = write!(
                 out,
-                "<div>\n<form class=\"edit_quizzes_quiz\" id=\"edit_quizzes_quiz_{qid}\" action=\"{base}/courses/{cid}/quizzes/{qid}\" accept-charset=\"UTF-8\" method=\"post\">\
+                "<div>\n<form class=\"edit_quizzes_quiz\" id=\"edit_quizzes_quiz_{qid}\" action=\"/courses/{cid}/quizzes/{qid}\" accept-charset=\"UTF-8\" method=\"post\">\
+                 <input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" />\
                  <input type=\"hidden\" name=\"_method\" value=\"put\" autocomplete=\"off\" />\
-                 <input type=\"hidden\" name=\"authenticity_token\" value=\"{}\" autocomplete=\"off\" />\
+                 {form_token}\
                  <input type=\"hidden\" name=\"quizzes[]\" id=\"quizzes_\" value=\"{qid}\" autocomplete=\"off\" />\
                  <img src='/images/ajax-loader-black-on-white.gif' class='hidden loading' alt=\"\"/>\
                  <input type=\"submit\" name=\"commit\" value=\"Save It Now\" class=\"btn btn-primary\" data-disable-with=\"Save It Now\" />\
                  </form>\n</div>\n",
-                html_escape(a.csrf),
             );
         }
         out.push_str("</div>\n</div>\n</div>\n");
@@ -1779,6 +1838,11 @@ fn render_show_content(a: ShowContentArgs<'_>) -> String {
         "<h1 id=\"quiz_title\">\n{}\n</h1>\n",
         html_escape(a.display_title)
     );
+    if a.preview && a.submission.is_some() {
+        out.push_str(
+            "<p>\n<div class=\"alert\">\n<i class=\"icon-warning\" aria-hidden=\"true\"></i>\nThis is a preview of the draft version of the quiz\n</div>\n</p>\n",
+        );
+    }
 
     out.push_str("<div class=\"row-fluid\">\n");
     if q.is_published() {
@@ -1853,7 +1917,7 @@ fn render_show_content(a: ShowContentArgs<'_>) -> String {
             }
         } else if a.locked && !a.rights.update {
             if let Some(li) = a.lock_info {
-                if let Ok(expl) = lock_explanation(li, "quiz", Some(cid), base, a.now) {
+                if let Ok(expl) = lock_explanation(li, "quiz", Some(cid), a.base_url, a.now) {
                     let _ = write!(
                         out,
                         "<div class=\"lock_explanation\">\n{}\n</div>\n",
@@ -2136,7 +2200,8 @@ fn render_date_td(out: &mut String, raw: Option<NaiveDateTime>, display: &str, n
         None => {
             let _ = write!(
                 out,
-                "<td>\n<span aria-hidden=\"true\">{}</span>\n\
+                // the tooltip attributes interpolate to nothing: `<td >`
+                "<td >\n<span aria-hidden=\"true\">{}</span>\n\
                  <span class=\"screenreader-only\">N/A</span>\n</td>\n",
                 html_escape(display)
             );

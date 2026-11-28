@@ -86,6 +86,15 @@ def flow(base, side):
         st, loc, body, _ = send(base, "POST", f"/courses/{c}/quizzes/{q}/submissions?user_id={s['user']}", ps, cookie,
                                 {"attempt": "1", "preview": "1", f"question_{qids[1]}": "hello"})
         res.append((f"{kind} submit preview", st, norm(loc, side)))
+        # the redirect target: `show?preview=1` with the finished preview submission
+        st, loc, body, _ = send(base, "GET", f"/courses/{c}/quizzes/{q}?preview=1", ps, cookie)
+        content, _env = take_body(body)
+        rs = re.search(r'id="right-side".*?(?=</aside>|<footer|$)', body, re.S)
+        res.append((f"{kind} GET show preview", st, norm(content, side)))
+        res.append((f"{kind} GET show preview right side", norm(rs.group(0) if rs else "", side)))
+        st, loc, body, _ = send(base, "GET", f"/courses/{c}/quizzes/{q}", ps, cookie)
+        content, _env = take_body(body)
+        res.append((f"{kind} GET show teacher", st, norm(content, side)))
         rows = subprocess.run(["docker", "exec", "canvas-lms-postgres-1", "psql", "-U", "postgres", "-d", f"canvas_test_{SLOT}", "-Atc",
                                f"select workflow_state, score, kept_score, attempt, user_id is null, temporary_user_code like 'tmp_%', was_preview, "
                                f"(select count(*) from versions where versionable_type='Quizzes::QuizSubmission' and versionable_id=qs.id), "

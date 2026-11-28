@@ -153,6 +153,11 @@ fn oj_round(d: f64) -> f64 {
     sci.parse().unwrap_or(d)
 }
 
+/// `floats.sum` in Ruby.
+pub(super) fn ruby_float_sum(floats: &[f64]) -> f64 {
+    rsum(floats.iter().map(|f| Num::F(*f))).f()
+}
+
 /// `SimpleStats.variance` (population).
 fn simple_variance(items: &[Num]) -> Num {
     if items.len() < 2 {

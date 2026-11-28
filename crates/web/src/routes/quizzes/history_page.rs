@@ -382,7 +382,10 @@ pub(super) fn render_quiz_submission_results_html(
     attachments: &[(i64, String)],
     grade_by_question: bool,
     now: NaiveDateTime,
+    preview_points: Option<f64>,
 ) -> Result<String, Fallback> {
+    // `params[:preview] ? @submission.points_possible_at_submission_time : @quiz.points_possible`
+    let shown_points = preview_points.or(quiz.points_possible);
     if !is_posted && !sub.was_preview.unwrap_or(false) {
         return Ok(r#"<div class="muted-notice">
   <h3>Your quiz has been muted</h3>
@@ -448,7 +451,7 @@ pub(super) fn render_quiz_submission_results_html(
         let _ = write!(
             out,
             r#"<div class="quiz_score" style="{hidden_ungraded}">{score_label} {}"#,
-            score_out_of_html(sub.score, quiz.points_possible, Some("score_value"), None, None)
+            score_out_of_html(sub.score, shown_points, Some("score_value"), None, None)
         );
         if sub.workflow_state == "pending_review" {
             out.push_str(" *");
@@ -580,7 +583,7 @@ pub(super) fn render_quiz_submission_results_html(
     let _ = write!(
         out,
         r#"<div class="quiz_score" style="{hidden_ungraded}">{score_label} {}{}</div>"#,
-        score_out_of_html(sub.score, quiz.points_possible, Some("score_value"), None, None),
+        score_out_of_html(sub.score, shown_points, Some("score_value"), None, None),
         if sub.workflow_state == "pending_review" {
             " *"
         } else {
@@ -1133,7 +1136,7 @@ pub(super) fn render_quiz_submission_results_html(
         let _ = write!(
             out,
             r#"<div class="quiz_score" style="text-align: right; font-size: 1.2em; {hidden_ungraded}">{label} {}"#,
-            score_out_of_html(sub.score, quiz.points_possible, Some("score_value"), None, None)
+            score_out_of_html(sub.score, shown_points, Some("score_value"), None, None)
         );
         if let Some(fudge) = sub.fudge_points {
             if fudge != 0.0 {
@@ -1500,6 +1503,7 @@ async fn quizzes_history_page_inner(
             &qs_attachments,
             grade_by_question,
             now,
+            None,
         )?;
         let hide_sn_val = req.params.get("hide_student_name").unwrap_or("0");
         let _ = write!(
@@ -1741,10 +1745,13 @@ pub(super) fn render_quiz_right_side_html(
     can_submit: bool,
     locked: bool,
     me: i64,
+    preview_points: Option<f64>,
 ) -> String {
-    if !quiz.is_published() {
+    // `@quiz.available? || (params[:preview] && @submission)`
+    if !quiz.is_published() && preview_points.is_none() {
         return String::new();
     }
+    let shown_points = preview_points.or(quiz.points_possible);
     let mut out = String::new();
     let heading = if quiz.allowed_attempts == Some(1) {
         "Submission Details:"
@@ -1803,8 +1810,8 @@ pub(super) fn render_quiz_right_side_html(
             out,
             r#"<tr style="{hidden_survey}"><th>Current Score:</th><td>{}{star}</td></tr>
 <tr style="{hidden_survey}"><th>Kept Score:</th><td>{}</td></tr>"#,
-            score_out_of_html(sub.score, quiz.points_possible, None, None, None),
-            score_out_of_html(sub.kept_score, quiz.points_possible, None, None, None),
+            score_out_of_html(sub.score, shown_points, None, None, None),
+            score_out_of_html(sub.kept_score, shown_points, None, None, None),
         );
         if sub.manually_scored.unwrap_or(false) {
             out.push_str(r#"<tr><td colspan="2">This score was set by the teacher</td></tr>"#);
@@ -1814,7 +1821,14 @@ pub(super) fn render_quiz_right_side_html(
 
     let single_attempt = quiz.allowed_attempts == Some(1);
     let unlimited = quiz.allowed_attempts == Some(-1);
-    if !single_attempt || can_update {
+    if preview_points.is_some() {
+        let label = if quiz.is_survey() { "Preview the Survey Again" } else { "Preview the Quiz Again" };
+        let _ = write!(
+            out,
+            r#"<a rel="nofollow" data-method="post" href="{base_url}/courses/{course_id}/quizzes/{}/take?preview=1">{label}</a><br/>"#,
+            quiz.id
+        );
+    } else if !single_attempt || can_update {
         let att = sub.attempt.unwrap_or(0);
         let left = attempts_left(quiz, sub);
         out.push_str(r#"<div style="margin-left: 20px; margin-top: 20px; line-height: 1.3em;">"#);

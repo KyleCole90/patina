@@ -1935,8 +1935,10 @@ pub async fn quiz_submission_counts(
     };
 
     let logged_out_count: i64 = sqlx::query_scalar(
+        // `quiz_submissions.logged_out.not_settings_only`
         "SELECT COUNT(*)::bigint FROM public.quiz_submissions \
-         WHERE quiz_id = $1 AND user_id IS NULL AND workflow_state <> 'settings_only'",
+         WHERE quiz_id = $1 AND temporary_user_code IS NOT NULL AND NOT was_preview \
+           AND workflow_state <> 'settings_only'",
     )
     .bind(quiz_id)
     .fetch_one(pool)
