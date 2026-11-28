@@ -166,8 +166,16 @@ pub(crate) fn tz_name(name: &str) -> Result<&str, Unported> {
     match name {
         "UTC" => Ok("Etc/UTC"),
         n if n.contains('/') => Ok(n),
-        _ => Err(Unported("a Rails time zone name")),
+        n => rails_zone_iana(n).ok_or(Unported("a Rails time zone name")),
     }
+}
+
+/// `ActiveSupport::TimeZone::MAPPING` (Rails name to IANA name), dumped from Rails.
+pub fn rails_zone_iana(name: &str) -> Option<&'static str> {
+    static MAP: std::sync::OnceLock<std::collections::HashMap<String, String>> = std::sync::OnceLock::new();
+    MAP.get_or_init(|| serde_json::from_str(include_str!("rails_time_zones.json")).expect("rails_time_zones.json"))
+        .get(name)
+        .map(String::as_str)
 }
 
 impl View<'_> {
