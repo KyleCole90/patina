@@ -1,7 +1,7 @@
 //! `GET /courses/{course_id}/gradebook/speed_grader`
 //! (`GradebooksController#speed_grader` HTML + Accept-header JSON dispatch).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
 
 use axum::extract::{Path, Request, State};
@@ -213,9 +213,8 @@ async fn speed_grader_page_action(
     if filter_speed_grader_by_student_group(&course, filter_sg_flag) {
         return Err(Fallback("speed_grader student_group_filter"));
     }
-    if assignment.only_visible_to_overrides.unwrap_or(false) {
-        return Err(Fallback("speed_grader assignment overrides"));
-    }
+    // `differentiated_assignments_applies?`: no base date, only the overrides'
+    let only_overrides = assignment.only_visible_to_overrides.unwrap_or(false);
     // `translated_due_date_for_speedgrader`: `multiple_due_dates_apply_to?(@current_user)`
     let overrides = db::override_due_dates_for_assignment(pool, assignment.id).await?;
     let multiple_due_dates = if overrides.is_empty() {
@@ -236,13 +235,15 @@ async fn speed_grader_page_action(
             return Err(Fallback("speed_grader assignment overrides"));
         }
         if enrollments.is_empty() {
-            // `all_due_dates.length > 1`: the base date plus at least one override
-            true
+            // `all_due_dates.length > 1`: the overrides plus the base date unless differentiated
+            overrides.len() + usize::from(!only_overrides) > 1
         } else {
             // admin: `all_dates_visible_to(user).map { due_at.to_i / 60 }.uniq.size > 1`
             let minute = |d: Option<NaiveDateTime>| d.map(|d| d.and_utc().timestamp().div_euclid(60));
             let mut seen: HashSet<Option<i64>> = overrides.iter().map(|o| minute(o.due_at)).collect();
-            seen.insert(minute(assignment.due_at));
+            if !only_overrides {
+                seen.insert(minute(assignment.due_at));
+            }
             seen.len() > 1
         }
     };
@@ -748,6 +749,14 @@ async fn speed_grader_page_action(
 
     let due_date_text = if multiple_due_dates {
         "Due: Multiple Due Dates".to_string()
+    } else if assignment.due_at.is_none() && only_overrides {
+        // `active_assignment_overrides.where(due_at_overridden: true).pluck(:due_at).uniq`
+        let dates: BTreeSet<Option<NaiveDateTime>> =
+            db::active_overrides_for_assignment(pool, assignment.id).await?.into_iter().filter(|o| o.due_at_overridden).map(|o| o.due_at).collect();
+        if assignment.has_sub_assignments.unwrap_or(false) || dates.contains(&None) || dates.len() > 1 {
+            return Err(Fallback("speed_grader assignment overrides"));
+        }
+        format_speedgrader_due_date(dates.into_iter().next().flatten(), now)
     } else {
         format_speedgrader_due_date(assignment.due_at, now)
     };

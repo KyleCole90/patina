@@ -43,7 +43,7 @@ def walk(x, y, path=""):
             walk(u, v, f"{path}[{i}]")
 c = s["course"]
 cases = []
-for k in ["a0", "a1", "a2", "a3"]:
+for k in ["a0", "a1", "a2", "a3", "da", "da2"]:
     for tok in ["teacher", "admin"]:
         cases += [(tok, f"/courses/{c}/gradebook/speed_grader?assignment_id={s[k]}"),
                   (tok, f"/courses/{c}/gradebook/speed_grader.json?assignment_id={s[k]}"),
