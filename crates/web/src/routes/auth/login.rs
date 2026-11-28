@@ -723,19 +723,16 @@ async fn canvas_create_action(
     }
 
     // 7. Check MFA / wrong-account redirect / terms of use
-    if user.otp_secret_key_enc.is_some() {
-        return Err(Fallback("MFA login"));
-    }
-    if ps.account_id != ctx.domain_root_account.id {
-        return Err(Fallback("cross-account login redirect/flash"));
-    }
-    let require_terms = check_require_acceptance_of_terms(
-        pool,
-        ctx.domain_root_account.id,
-        root_row.as_ref(),
-        &user,
-    )
-    .await?;
+    let login_aac_id = ps.authentication_provider_id.unwrap_or(canvas_aac.id);
+    let pending_otp = mfa_required_at_login(pool, &parts.headers, &user, login_aac_id, &canvas_aac).await?;
+    let require_terms = if pending_otp {
+        false
+    } else {
+        if ps.account_id != ctx.domain_root_account.id {
+            return Err(Fallback("cross-account login redirect/flash"));
+        }
+        check_require_acceptance_of_terms(pool, ctx.domain_root_account.id, root_row.as_ref(), &user).await?
+    };
 
     // 8. `login_assertions_for_user` + persistence_token + optional scrypt rehash
     let new_persistence = if ps.persistence_token.is_empty() {
@@ -800,10 +797,23 @@ async fn canvas_create_action(
     .await;
 
     // 10. Persist session cookie + rotate CSRF cookie
-    let login_aac_id = ps.authentication_provider_id.unwrap_or(canvas_aac.id);
     sess.set_str("pseudonym_credentials", &ps.persistence_token);
     sess.set_i64("pseudonym_credentials_id", ps.id);
     sess.set_i64("login_aac", login_aac_id);
+    if pending_otp {
+        // `successful_login` stops here: the next page is the OTP prompt
+        sess.set("pending_otp", SessionVal::Bool(true));
+        let (_, csrf_cookie) = fresh_csrf_cookie();
+        let sess_cookie = sess.to_set_cookie(cookie_key, now_ts);
+        let mut res = if is_json {
+            api_json::Encoding::from_headers(&parts.headers).render(StatusCode::OK, json!({ "otp_required": true }))
+        } else {
+            redirect::found(&format!("{origin}/login/otp"))
+        };
+        res.headers_mut().append(header::SET_COOKIE, sess_cookie);
+        res.headers_mut().append(header::SET_COOKIE, csrf_cookie);
+        return Ok(res);
+    }
     sess.delete("shown_instfs_pixel");
     if require_terms {
         sess.set("require_terms", SessionVal::Bool(true));
@@ -878,6 +888,76 @@ fn yaml_hash_time(raw: Option<&str>, key: &str) -> Option<chrono::NaiveDateTime>
         }
     }
     None
+}
+
+/// `successful_login`'s MFA step: `User#mfa_settings` (no pseudonym hint at
+/// login) and the login provider's `mfa_required?` / `skip_internal_mfa`.
+async fn mfa_required_at_login(
+    pool: &canvas_db::PgPool,
+    headers: &HeaderMap,
+    user: &db::AuthUserRow,
+    login_aac_id: i64,
+    canvas_aac: &db::AuthProviderRow,
+) -> Result<bool, Fallback> {
+    if crate::routes::auth::session_cookie::cookie_raw(headers, "canvas_otp_remember_me").is_some() {
+        return Err(Fallback("otp remember-me cookie"));
+    }
+    let provider_settings = if login_aac_id == canvas_aac.id {
+        Some(canvas_aac.settings.clone())
+    } else {
+        db::find_auth_provider_settings(pool, login_aac_id).await.map_err(|_| Fallback("db error"))?
+    };
+    let flag = |settings: Option<&str>, key: &str| {
+        settings
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .and_then(|v| v.get(key).cloned())
+            .is_some_and(|v| matches!(v, Value::Bool(true)) || v.as_str().is_some_and(|s| matches!(s, "1" | "true")))
+    };
+    if flag(provider_settings.as_deref(), "skip_internal_mfa") {
+        return Ok(false);
+    }
+    // `Account#mfa_settings`: the setting, else :disabled
+    let mfa_of = |account_settings: Option<&str>| -> Result<u8, Fallback> {
+        match crate::routes::auth::account_setting_str(account_settings, "mfa_settings").as_deref().map(|v| v.trim_start_matches(':')) {
+            None | Some("disabled") => Ok(0),
+            Some("optional") => Ok(1),
+            Some("required") => Ok(2),
+            Some("required_for_admins") => Err(Fallback("mfa required_for_admins")),
+            Some(_) => Err(Fallback("unknown mfa_settings")),
+        }
+    };
+    // `AuthenticationProvider#mfa_required?`
+    let provider_mfa_required = |provider: Option<&str>, provider_account: Option<&str>| -> Result<bool, Fallback> {
+        Ok(match mfa_of(provider_account)? {
+            0 => false,
+            2 => true,
+            _ => flag(provider, "mfa_required"),
+        })
+    };
+    let rows = db::mfa_pseudonyms(pool, user.id).await.map_err(|_| Fallback("db error"))?;
+    let mut setting: Option<u8> = None;
+    for r in &rows {
+        if r.provider_settings.is_some()
+            && provider_mfa_required(r.provider_settings.as_deref(), r.provider_account_settings.as_deref())?
+        {
+            setting = Some(2);
+            break;
+        }
+    }
+    if setting.is_none() {
+        for r in rows.iter().filter(|r| r.active_root) {
+            setting = setting.max(Some(mfa_of(r.account_settings.as_deref())?));
+        }
+    }
+    let login_provider_account = db::find_auth_provider_account_settings(pool, login_aac_id)
+        .await
+        .map_err(|_| Fallback("db error"))?;
+    let login_provider_required = provider_mfa_required(provider_settings.as_deref(), login_provider_account.as_deref())?;
+    Ok(match setting.unwrap_or(0) {
+        2 => true,
+        1 => user.otp_secret_key_enc.is_some() || login_provider_required,
+        _ => false,
+    })
 }
 
 /// Exact port of `Account#terms_required?` + `Account#require_acceptance_of_terms?(user)`.
@@ -993,8 +1073,8 @@ fn login_success_json(ps: &AuthPseudonymRow, user_uuid: Option<&str>, location: 
     );
     m.insert("declared_user_type".into(), json!(ps.declared_user_type));
     m.insert("user_code".into(), json!(user_uuid));
-    m.insert("location".into(), json!(location));
-    Value::Object(m)
+    // `pseudonym.as_json(methods: :user_code)` keeps its root, then `merge(location:)`
+    json!({ "pseudonym": Value::Object(m), "location": location })
 }
 
 // ============================================================================

@@ -1911,3 +1911,49 @@ pub async fn ensure_terms_of_service(
         .fetch_one(pool)
         .await
 }
+
+/// What `User#mfa_settings` reads for each active pseudonym: its account
+/// (settings, active root?) and its authentication provider (settings and
+/// that provider's account settings).
+#[derive(Clone, Debug, FromRow)]
+pub struct MfaPseudonymRow {
+    pub account_settings: Option<String>,
+    pub active_root: bool,
+    pub provider_settings: Option<String>,
+    pub provider_account_settings: Option<String>,
+}
+
+pub async fn mfa_pseudonyms(pool: &PgPool, user_id: i64) -> Result<Vec<MfaPseudonymRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT a.settings AS account_settings,
+                (a.root_account_id = 0 AND a.id <> 0 AND a.workflow_state <> 'deleted') AS active_root,
+                ap.settings::text AS provider_settings, apa.settings AS provider_account_settings
+         FROM public.pseudonyms p
+         JOIN public.accounts a ON a.id = p.account_id
+         LEFT JOIN public.authentication_providers ap ON ap.id = p.authentication_provider_id
+         LEFT JOIN public.accounts apa ON apa.id = ap.account_id
+         WHERE p.user_id = $1 AND p.workflow_state <> 'deleted'",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `authentication_providers.settings` (JSON text).
+pub async fn find_auth_provider_settings(pool: &PgPool, id: i64) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT settings::text FROM public.authentication_providers WHERE id = $1")
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+}
+
+/// The settings of the account that owns an authentication provider.
+pub async fn find_auth_provider_account_settings(pool: &PgPool, id: i64) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT a.settings FROM public.authentication_providers ap JOIN public.accounts a ON a.id = ap.account_id WHERE ap.id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+    .map(Option::flatten)
+}
