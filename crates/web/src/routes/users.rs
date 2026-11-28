@@ -90,6 +90,7 @@ pub fn routes() -> Router<AppState> {
             "/api/v1/users/{id}/split",
             ported(post(extra_actions::split_user)),
         )
+        .route("/api/v1/users/{id}/split/", ported(post(extra_actions::split_user)))
         .route("/api/v1/users/mobile_sessions", ported(delete(profile_api::expire_mobile_sessions)))
         .route(
             "/api/v1/users/self/pandata_events_token",
