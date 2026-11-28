@@ -343,25 +343,29 @@ async fn handle_update_submission(
                 .any(|k| e.raw.contains_key(*k))
                 || (e.raw.contains_key("score") && !score_only)
                 || !(e.raw.contains_key("grade") || score_only)
-                || param_bool(e.raw.get("final"))
                 || (asg.group_category_id.is_some() && !asg.grade_group_students_individually)
                 || dont_overwrite_grade
                 || sub_assignment_tag.is_some();
             if unported {
                 return Err(Fallback("gradebooks#update_submission provisional grading"));
             }
-            // `permits_moderation?(grader)` also assigns `grader`/`excused`
+            // `permits_moderation?(grader)` (the final grader, or an admin with
+            // `select_final_grade`) also assigns `grader`/`excused` and stays in Rails
             let sga = &sga_map[&e.assignment_id];
-            if sga.final_grader_id == Some(viewer) || is_account_admin {
+            let moderator = sga.final_grader_id == Some(viewer);
+            if is_account_admin || moderator {
                 return Err(Fallback("gradebooks#update_submission provisional moderator"));
             }
             // `ensure_grader_can_adjudicate`: a new grader needs a free slot
             let graders = sgdb::moderation_graders_for_assignment(pool, sga.id).await?;
-            if !graders.iter().any(|g| g.user_id == viewer)
+            let is_grader = graders.iter().any(|g| g.user_id == viewer);
+            if !is_grader
+                && !moderator
                 && graders.iter().filter(|g| g.slot_taken).count() as i32 >= sga.grader_count
             {
                 return Err(Fallback("gradebooks#update_submission provisional grader limit"));
             }
+
         }
         if param_bool(e.raw.get("graded_anonymously"))
             && !(param_bool(e.raw.get("provisional")) && asg.moderated_grading)
@@ -575,11 +579,16 @@ async fn handle_update_submission(
                         now,
                     )
                     .await?;
-                    if let Err(err) = sg::save_provisional_grade_submission(
+                    let sga = &sga_map[&e.assignment_id];
+                    let moderator = sga.final_grader_id == Some(viewer);
+                    // `submission.delete(:final) if submission[:final] && !permits_moderation?`
+                    let is_final = moderator && param_bool(e.raw.get("final"));
+                    if let Err(err) = sg::save_provisional_grade_submission_as(
                         pool,
                         course.id,
                         e.assignment_id,
                         e.user_id,
+                        moderator.then_some(viewer),
                         post_manually_map[&e.assignment_id],
                         "MISSING",
                         now,
@@ -595,14 +604,13 @@ async fn handle_update_submission(
                             }
                         };
                     }
-                    let sga = &sga_map[&e.assignment_id];
                     match crate::routes::submissions::ensure_provisional_grade(
                         pool,
                         sga,
                         course.id,
                         sub.id,
                         viewer,
-                        false,
+                        is_final,
                         Some((grade_str, false)),
                         now,
                     )
@@ -756,8 +764,19 @@ async fn handle_update_submission(
     for v in all_versions {
         versions_by_sub.entry(v.versionable_id).or_default().push(v);
     }
+    // Versions the save created went through the loaded association, so Rails
+    // has them too; an updated one stays as it was loaded.
     for id in &stale_ids {
-        versions_by_sub.insert(*id, pre_save_versions.remove(id).unwrap_or_default());
+        let before = pre_save_versions.remove(id).unwrap_or_default();
+        let created: Vec<sgdb::SgVersionRow> = versions_by_sub
+            .remove(id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|v| !before.iter().any(|b| b.id == v.id))
+            .collect();
+        let mut merged = before;
+        merged.extend(created);
+        versions_by_sub.insert(*id, merged);
     }
     let mut comments_by_sub: HashMap<i64, Vec<sgdb::SgCommentRow>> = HashMap::new();
     let mut comment_user_ids: Vec<i64> = vec![viewer];

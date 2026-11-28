@@ -61,6 +61,10 @@ cases = [
     ("provisional_anon_false", "grader", p, [("submission[grade]", "65"), ("submission[provisional]", "true"), ("submission[graded_anonymously]", "false")]),
     ("provisional_other_grader_limit", "other", a, [("submission[grade]", "6"), ("submission[provisional]", "true")]),
     ("provisional_invalid", "grader", p, [("submission[grade]", "abc"), ("submission[provisional]", "true")]),
+    ("moderator_provisional", "final", p, [("submission[grade]", "70"), ("submission[provisional]", "true")]),
+    ("moderator_final_new_grader", "final", a, [("submission[grade]", "9"), ("submission[provisional]", "true"), ("submission[final]", "true")]),
+    ("moderator_final", "final", p, [("submission[grade]", "75"), ("submission[provisional]", "true"), ("submission[final]", "true")]),
+    ("grader_final_ignored", "grader", p, [("submission[grade]", "50"), ("submission[provisional]", "true"), ("submission[final]", "true")]),
     ("provisional_final", "final", a, [("submission[grade]", "9"), ("submission[provisional]", "true"), ("submission[final]", "true")]),
     ("provisional_student", "student", a, [("submission[grade]", "9"), ("submission[provisional]", "true")]),
 ]
