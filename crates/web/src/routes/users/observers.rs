@@ -281,17 +281,15 @@ async fn render_observed_users_json(
             };
             let mut out = Vec::with_capacity(users_ids.len());
             for &uid in users_ids {
-                let mut obj = if includes.is_empty() {
-                    view.user_json_in_account(uid, root_id, &[], &[])?
-                } else {
-                    view.user_json(&UserArgs {
-                        user: uid,
-                        includes,
-                        course: None,
-                        enrollments: None,
-                        excludes: &[],
-                    })?
-                };
+                // `user_json(user, @current_user, session)` with no `@context`:
+                // `user_json_is_admin?` is false, so no login or SIS fields
+                let mut obj = view.user_json(&UserArgs {
+                    user: uid,
+                    includes,
+                    course: None,
+                    enrollments: None,
+                    excludes: &[],
+                })?;
                 let ra_ids = ra_map.get(&uid).cloned().unwrap_or_default();
                 obj.insert("observation_link_root_account_ids".into(), Value::Array(ra_ids));
                 out.push(Value::Object(obj));
@@ -479,9 +477,12 @@ async fn observees_create_action(call: Call, user_id_raw: String) -> Outcome {
         Err(res) => return Ok(res),
     };
 
-    // Port the `pairing_code` path cleanly; password/access_token/SAML auth goes to Rails.
+    // `access_token` and SAML parent registration go to Rails.
     let Some(code_str) = call.params.get("pairing_code") else {
-        return Err(Fallback("observees create via credentials or access_token"));
+        if call.params.get("access_token").is_some() {
+            return Err(Fallback("observees create via access_token"));
+        }
+        return observees_create_by_credentials(call, me, observer_id, admin_ras).await;
     };
     let now = call.ctx.clock.now_naive();
     let Some(code_row) = db::find_active_pairing_code(pool, code_str, now).await? else {
@@ -535,6 +536,127 @@ async fn observees_create_action(call: Call, user_id_raw: String) -> Outcome {
         admin_ras.as_deref(),
     )
     .await?;
+    Ok(call.json(data.pop().unwrap()))
+}
+
+/// `UserObserveesController#create` with `observee[unique_id]` and
+/// `observee[password]`: the observee's login in the domain root account,
+/// then `Pseudonym.authenticate` against the root and its trusted accounts.
+async fn observees_create_by_credentials(
+    call: Call,
+    me: i64,
+    observer_id: i64,
+    admin_ras: Option<Vec<i64>>,
+) -> Outcome {
+    use canvas_db::auth_rows as adb;
+    use crate::routes::auth::crypto::{normalize_unique_id_ascii, verify_pseudonym_password};
+    let pool = call.ctx.app.db.default_pool();
+    let root_id = call.ctx.domain_root_account.id;
+    let (Some(unique_id), password) = (call.params.get("observee[unique_id]"), call.params.get("observee[password]").unwrap_or(""))
+    else {
+        return Err(Fallback("observees create without observee[unique_id]"));
+    };
+    let unknown = || {
+        call.error(ApiError::Json(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({ "errors": [{ "message": "Unknown observee." }] }),
+        ))
+    };
+    let Some(norm) = normalize_unique_id_ascii(unique_id) else {
+        return Err(Fallback("observees create non-ASCII unique_id"));
+    };
+    // `@domain_root_account.pseudonyms.active_only.by_unique_id(...).first`
+    let Some(observee) = adb::find_pseudonyms_in_accounts_by_unique_id(pool, &[root_id], &norm).await?.into_iter().next() else {
+        return Ok(unknown());
+    };
+    let student_id = observee.user_id;
+    let filter_ra = match resolve_new_link_root_account(&call).await? {
+        Ok(ra) => ra,
+        Err(res) => return Ok(res),
+    };
+    let mut common_ras = db::common_root_account_ids(pool, &[observer_id, student_id], filter_ra).await?;
+    if common_ras.is_empty() {
+        return Ok(unknown());
+    }
+    let root_row = adb::find_account(pool, root_id).await?.ok_or(Fallback("root account row"))?;
+    if root_row.settings.as_deref().is_some_and(|s| s.contains("parent_registration")) {
+        return Err(Fallback("observees create parent_registration SAML"));
+    }
+    if adb::find_active_auth_provider_by_type(pool, root_id, "ldap").await?.is_some() {
+        return Err(Fallback("observees create LDAP credentials"));
+    }
+    // `Pseudonym.authenticate(params[:observee], [root] + trusted_account_ids)`
+    let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
+    let mut accounts = vec![root_id];
+    accounts.extend(site_admin.filter(|&sa| sa != root_id));
+    let mut matched: Vec<(i64, i64)> = Vec::new();
+    if !unique_id.trim().is_empty() && !password.trim().is_empty() {
+        if unique_id.len() > 255 {
+            return Err(Fallback("observees create impossible credentials"));
+        }
+        for ps in adb::find_pseudonyms_in_accounts_by_unique_id(pool, &accounts, &norm).await? {
+            if ps.authentication_provider_type.as_deref().is_some_and(|t| t != "canvas") {
+                return Err(Fallback("observees create non-canvas login"));
+            }
+            let (valid, needs_rehash) = verify_pseudonym_password(
+                &ps.crypted_password,
+                &ps.password_salt,
+                ps.sis_ssha.as_deref(),
+                ps.password_auto_generated.unwrap_or(false),
+                password,
+            );
+            if valid && needs_rehash {
+                return Err(Fallback("observees create password rehash"));
+            }
+            let acct = adb::find_account(pool, ps.account_id).await?;
+            let now = call.ctx.clock.now_naive();
+            if crate::routes::auth::audit_login_registry(pool, call.ctx.app.test_mode, &ps, acct.as_ref(), valid, now)
+                .await
+                .is_some()
+            {
+                // the error Symbol is truthy, so Rails links anyway; leave that to it
+                return Err(Fallback("observees create login registry error"));
+            }
+            if valid {
+                matched.push((ps.user_id, ps.account_id));
+            }
+        }
+    }
+    let one_user = matched.iter().map(|m| m.0).collect::<HashSet<_>>().len() == 1;
+    let has_site_admin = matched.iter().any(|m| Some(m.1) == site_admin);
+    if !(one_user || has_site_admin) {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::UNAUTHORIZED,
+            json!({ "errors": [{ "message": "Invalid credentials provided." }] }),
+        )));
+    }
+    if student_id == observer_id {
+        return Err(Fallback("self-observation validation"));
+    }
+    if observer_id != me {
+        let allowed_set: HashSet<i64> = admin_ras.clone().unwrap_or_default().into_iter().collect();
+        common_ras.retain(|ra| allowed_set.contains(ra));
+        if common_ras.is_empty() {
+            return Ok(unauthorized(&call));
+        }
+    }
+    if db::student_has_active_or_pending_enrollments(pool, student_id, &common_ras).await? {
+        return Err(Fallback("observees create linked enrollments"));
+    }
+    let now = call.ctx.clock.now_naive();
+    let mut updated = false;
+    for &ra in &common_ras {
+        if !db::has_observation_link(pool, observer_id, student_id, Some(ra)).await? {
+            db::create_or_restore_observation_link(pool, student_id, observer_id, ra, now).await?;
+            db::touch_user(pool, student_id, now).await?;
+            updated = true;
+        }
+    }
+    if updated {
+        db::touch_user(pool, observer_id, now).await?;
+    }
+    let mut data = render_observed_users_json(&call, me, &[student_id], &[], false, observer_id, admin_ras.as_deref())
+        .await?;
     Ok(call.json(data.pop().unwrap()))
 }
 
