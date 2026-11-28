@@ -38,5 +38,44 @@ for who, path in cases:
     else:
         diffs += 1
         print(f"DIFF {who} {path}:\n  rails={str(a)[:600]}\n  rust ={str(b)[:600]}")
+
+
+# writes, after the reads: `wiki_page[assignment]` is ignored by the API
+def send(base, method, path, payload):
+    h = {"Host": "www.example.com", "X-Canvas-Test-Reset": "1", "Content-Type": "application/json",
+         "X-Canvas-Test-Now": s["now"], "X-Canvas-Test-Time-Frozen": "1", "Authorization": "Bearer " + s["teacher"]}
+    r = urllib.request.Request(base + path, data=json.dumps(payload).encode(), headers=h, method=method)
+    try:
+        resp = urllib.request.urlopen(r)
+    except urllib.error.HTTPError as e:
+        resp = e
+    body = resp.read()
+    return resp.status, json.loads(body) if body else None
+
+
+def strip(v, side):
+    t = json.dumps(v).replace(f"Linked {side}", "Linked X").replace(f"linked-{side.lower()}", "linked-x")
+    d = json.loads(t)
+    if isinstance(d, dict):
+        d.pop("page_id", None)
+    return d
+
+
+asg = {"set_assignment": "1", "assignment_group_id": "", "points_possible": "5"}
+for side_a, side_b in (("A", "B"),):
+    a = send(rails, "POST", f"/api/v1/courses/{c}/pages", {"wiki_page": {"title": f"Linked {side_a}", "assignment": asg}})
+    b = send(rust, "POST", f"/api/v1/courses/{c}/pages", {"wiki_page": {"title": f"Linked {side_b}", "assignment": asg}})
+    if (a[0], strip(a[1], side_a)) == (b[0], strip(b[1], side_b)):
+        same += 1
+    else:
+        diffs += 1
+        print(f"DIFF create_with_assignment:\n  rails={str(a)[:600]}\n  rust ={str(b)[:600]}")
+    ua = send(rails, "PUT", f"/api/v1/courses/{c}/pages/linked-a", {"wiki_page": {"body": "<p>x</p>", "assignment": asg}})
+    ub = send(rust, "PUT", f"/api/v1/courses/{c}/pages/linked-b", {"wiki_page": {"body": "<p>x</p>", "assignment": asg}})
+    if (ua[0], strip(ua[1], side_a)) == (ub[0], strip(ub[1], side_b)):
+        same += 1
+    else:
+        diffs += 1
+        print(f"DIFF update_with_assignment:\n  rails={str(ua)[:600]}\n  rust ={str(ub)[:600]}")
 print(f"\nHTTP parity: {same} of {same + diffs} identical")
 sys.exit(1 if diffs else 0)

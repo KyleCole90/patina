@@ -500,9 +500,8 @@ pub(crate) async fn create(
     if perm.horizon_block_content_editor(&ctx).await? {
         return Err(Fallback("horizon_block_content_editor"));
     }
-    if call.params.has("wiki_page[assignment]") && ctx.conditional_release() {
-        return Err(Fallback("wiki_page linked assignment"));
-    }
+    // `wiki_page[assignment]` isn't a permitted page field (`get_update_params`), and
+    // `assignment_params` is never applied, so the API ignores it
     // Only a horizon course permits `estimated_duration_attributes`; a new page's
     // nested attributes can only build a row
     if horizon(&ctx)
@@ -591,9 +590,8 @@ pub(crate) async fn update(
     if perm.horizon_block_content_editor(&ctx).await? {
         return Err(Fallback("horizon_block_content_editor"));
     }
-    if call.params.has("wiki_page[assignment]") && ctx.conditional_release() {
-        return Err(Fallback("wiki_page linked assignment"));
-    }
+    // `wiki_page[assignment]` isn't a permitted page field (`get_update_params`), and
+    // `assignment_params` is never applied, so the API ignores it
     if horizon(&ctx) && call.params.has("wiki_page[estimated_duration_attributes]") {
         return Err(Fallback("wiki_page estimated_duration update"));
     }
