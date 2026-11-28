@@ -579,7 +579,7 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
     }
     let cid = gid.0;
 
-    let shell = Shell::load_k5(&req).await?;
+    let shell = Shell::load_k5_csp(&req).await?;
     if shell.fake_student() {
         return Err(Fallback("student view user"));
     }
@@ -896,6 +896,10 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
         "javascript_csp",
     )
     .await?;
+    let csp_chain: Vec<i64> = crate::page::csp::chain_ids(pool, course.account_id).await?;
+    // `can_view_csp_settings?`: the flag and `account.csp_enabled?`
+    let can_view_csp = javascript_csp_flag && crate::page::csp::account_csp(pool, &csp_chain).await?.enabled;
+    let csp_policy = crate::page::csp::course_policy(pool, &shell, cid, &csp_chain).await?;
 
     let (rqd_acct_val, rqd_acct_locked) = account_setting_locked(&account_chain, "restrict_quantitative_data");
     // A plain (non-inheritable) course setting.
@@ -2258,7 +2262,7 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
         );
 
         // CSP setting if `javascript_csp` feature flag is enabled on account
-        if javascript_csp_flag {
+        if can_view_csp {
             let csp_disabled = course_settings.truthy("csp_disabled");
             let can_update_csp = can_manage_account_settings;
             let _ = write!(
@@ -2586,6 +2590,7 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
             content,
             right_side: Some(right),
             raw_env_keys: vec!["ALERTS"],
+            csp: csp_policy.map(|p| p.env),
             ..Page::default()
         },
     );

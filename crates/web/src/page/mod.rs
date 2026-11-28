@@ -13,6 +13,7 @@ mod env;
 pub mod env_helpers;
 mod layout;
 pub mod nav;
+pub mod csp;
 pub mod rce;
 pub mod services_jwt;
 mod shell;
@@ -163,6 +164,8 @@ pub struct Page {
     /// How many leading `crumbs` `get_context` added, which it adds only for
     /// an HTML request.
     pub context_crumbs: usize,
+    /// `ENV.csp` when CSP is enforced (see [`csp::course_policy`]).
+    pub csp: Option<String>,
     /// `@headers = false`: omits global nav (`nav_header.html`), `navigation_header`
     /// JS bundle, and `.ic-Layout-watermark`, and adds `no-headers` to `<body>`.
     pub no_headers: bool,

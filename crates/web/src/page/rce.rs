@@ -421,10 +421,18 @@ pub async fn display_hashes(
     for tool in &tools {
         if tool.lti_version != "1.1" {
             if available.is_none() {
+                // `Lti::ContextControl.calculate_path`: the account chain,
+                // root first, then the course
+                let leaf = match context {
+                    ToolContext::Course(c) => canvas_db::nav_tabs::course_account_id(pool, c).await?.ok_or(Fallback("course row"))?,
+                    ToolContext::Account(a) => a,
+                    ToolContext::Group(_) => unreachable!("groups return early"),
+                };
+                let chain = canvas_db::page_env_store::account_chain_settings(pool, leaf).await?;
                 let mut paths = vec![];
                 let mut path = String::new();
-                for a in account_chain_ids.iter().rev() {
-                    path.push_str(&format!("a{a}."));
+                for a in &chain {
+                    path.push_str(&format!("a{}.", a.id));
                     paths.push(path.clone());
                 }
                 if let ToolContext::Course(c) = context {

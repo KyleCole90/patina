@@ -59,7 +59,13 @@ dep.primary_context_control.update!(available: true)
 reg2 = lti_registration_with_tool(account: a, configuration_params: { placements: cfg.values })
 dep2 = reg2.new_external_tool(c2); dep2.update!(name: "Sel Tool Off")
 dep2.primary_context_control.update!(available: false)
-puts JSON.generate({ c: c.id, c2: c2.id, a1: asg.id, a2: asg2.id, aid: a.id, ap: ap.id, sp: sp.id, placements: ContextExternalTool.all.map { |t| [t.id, t.lti_version, t.context_external_tool_placements.pluck(:placement_type)] } })
+sub = a.sub_accounts.create!(name: "sel sub")
+c3 = sub.courses.create!(name: "Sub Sel Course", workflow_state: "available"); c3.enroll_teacher(admin, enrollment_state: "active")
+asg3 = c3.assignments.create!(title: "A3", points_possible: 5, submission_types: "online_text_entry", workflow_state: "published")
+reg3 = lti_registration_with_tool(account: a, configuration_params: { placements: cfg.values })
+dep3 = reg3.new_external_tool(c3); dep3.update!(name: "Sub Sel Tool")
+dep3.primary_context_control.update!(available: true)
+puts JSON.generate({ c: c.id, c2: c2.id, c3: c3.id, a3: asg3.id, a1: asg.id, a2: asg2.id, aid: a.id, ap: ap.id, sp: sp.id, placements: ContextExternalTool.all.map { |t| [t.id, t.lti_version, t.context_external_tool_placements.pluck(:placement_type)] } })
 ''')
 
 def fetch(base, path, pid):
@@ -100,6 +106,7 @@ cases = [
     ("asg_show_available", f"/courses/{setup['c']}/assignments/{setup['a1']}", setup["ap"]),
     ("asg_index_available", f"/courses/{setup['c']}/assignments", setup["ap"]),
     ("asg_edit_unavailable_falls_back", f"/courses/{setup['c2']}/assignments/{setup['a2']}/edit", setup["ap"]),
+    ("sub_account_asg_edit_available", f"/courses/{setup['c3']}/assignments/{setup['a3']}/edit", setup["ap"]),
     ("course_home_available", f"/courses/{setup['c']}", setup["ap"]),
     ("dashboard_student", "/", setup["sp"]),
 ]

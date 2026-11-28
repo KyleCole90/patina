@@ -596,3 +596,39 @@ pub async fn developer_key_has_postmessage_scope(pool: &PgPool, developer_key_id
     .fetch_one(pool)
     .await
 }
+
+/// `Csp::Domain.domains_for_account`: the account's active CSP domains.
+pub async fn csp_domains(pool: &PgPool, account_id: i64) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT domain FROM public.csp_domains WHERE account_id = $1 AND workflow_state = 'active' ORDER BY domain")
+        .bind(account_id)
+        .fetch_all(pool)
+        .await
+}
+
+/// Active tools in a context, as `(lti_version, domain, url)`, for
+/// `Csp::Domain.domains_for_tool`.
+pub async fn csp_tools(pool: &PgPool, context_type: &str, context_ids: &[i64]) -> Result<Vec<(String, Option<String>, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT lti_version, domain, url FROM public.context_external_tools
+         WHERE context_type = $1 AND context_id = ANY($2) AND workflow_state NOT IN ('deleted', 'disabled')",
+    )
+    .bind(context_type)
+    .bind(context_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// `accounts.settings` and `courses.settings` YAML for the CSP checks.
+pub async fn settings_yaml(pool: &PgPool, table: &str, id: i64) -> Result<Option<String>, sqlx::Error> {
+    let sql = match table {
+        "courses" => "SELECT settings FROM public.courses WHERE id = $1",
+        _ => "SELECT settings FROM public.accounts WHERE id = $1",
+    };
+    let v: Option<Option<String>> = sqlx::query_scalar(sql).bind(id).fetch_optional(pool).await?;
+    Ok(v.flatten())
+}
+
+/// `courses.account_id`.
+pub async fn course_account_id(pool: &PgPool, course_id: i64) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar("SELECT account_id FROM public.courses WHERE id = $1").bind(course_id).fetch_optional(pool).await
+}

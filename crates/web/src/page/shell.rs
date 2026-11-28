@@ -245,6 +245,12 @@ impl Shell {
         Self::load_inner(req, false, None, None, false, false, Allow { course_nicknames: true, ..Allow::default() }).await
     }
 
+    /// Like [`Shell::load_k5`] for course pages that add `ENV.csp`
+    /// themselves ([`super::csp::course_policy`]).
+    pub async fn load_k5_csp(req: &Req) -> Result<Shell, Fallback> {
+        Self::load_inner(req, false, None, None, false, false, Allow { csp: true, ..Allow::default() }).await
+    }
+
     async fn load_inner(
         req: &Req,
         allow_observer_links: bool,
@@ -422,7 +428,9 @@ impl Shell {
                 user_target = Some(target);
             }
         }
-        if flags[&(Owner::Root, "javascript_csp")] {
+        // `csp_enforced?` adds `ENV.csp`; [`super::csp`] works it out for
+        // the pages that opt in
+        if flags[&(Owner::Root, "javascript_csp")] && !allow.csp {
             return Err(Fallback("javascript_csp"));
         }
         if flags[&(Owner::Root, "nav_menu_links")] && unported::nav_menu_links(pool).await? {
@@ -943,6 +951,8 @@ struct Allow {
     root_services: bool,
     /// `course_nicknames` rows in `user_preference_values`.
     course_nicknames: bool,
+    /// The root's `javascript_csp` (the page adds `ENV.csp` itself).
+    csp: bool,
 }
 
 /// `BrandAccountChainResolver#resolve`, or the root when it finds nothing.
