@@ -15,10 +15,16 @@ Area: `routes/discussions*`, `routes/pages*`, `serializers/src/discussion.rs`. P
   - `032b0469944` graded save without `assignment` params (3).
   - `78dc0f7975b` non-UTC user update with zoned dates (1), non-canonical wiki redirect with assignment differentiation, immersive reader mount (1).
   - `83a12b60a8b` destroy with an attachment (1), `plaintext_message` entry edit (1).
+- Pass 3:
+  - `a45a8251e8a` assignments added on REST topic create and update (9). It runs `apply_assignment_parameters` as Rails does: a bare sync create (`create_bare_for_rest_topic`: no points default, no submission recompute), then `update_api_assignment`, then `publish!` for a published new topic (`publish_for_rest_topic`). That gives Rails' versions and no submissions. A fallback in a later step deletes the bare assignment. Assignment params without assignment rights are a 403. graphql-writes' `create_for_topic` and `update_for_topic` behave as before.
+  - `62a452dfb5e` `wiki_page[assignment]` ignored, as Rails does (3): it isn't a permitted field.
+  - `41dd330da05` graded `add_entry` with overrides (4).
+  - `286ba66c7f6` horizon duration update inside the page save (1); wiki show 401 page (1).
+  - `3a42765763a` partial stream clears on a section change; a saved topic's `user_count` counts enrollments, as Rails' single-topic JSON does.
 - Slot 17's resolver already served all of this area's user-content requests; pass 2 found none left.
 
 ## Gates
-Gate 1: every script identical. Pass 2 runs: graded_update 6/6, csp 5/5, tz 3/3, topic_att 11/11, entries 9/9. Gate 2, both modes: discussion_topics_api 245, discussions edit page 70, topic show 35, the wiki selenium specs and content_security_policy. graphql-writes' `gtopic.sh`/`gcreate.sh` still show 0 diffs on the changed assignments core. Gate 4 (pass 1): breaking group announcement `create` failed 6 examples.
+Gate 1: every script identical. Pass 2 runs: graded_update 6/6, csp 5/5, tz 3/3, topic_att 11/11, entries 9/9. Pass 3 runs: topic_create 16/16 and graded_update 8/8 (versions, submissions, post policy), entries 11/11, pages_cr 50/50, horizon 10/10, groups 42/42. Gate 2, both modes: discussion_topics_api 245, discussions edit page 70, topic show 35, the wiki selenium specs and content_security_policy. graphql-writes' `gtopic.sh`/`gcreate.sh` still show 0 diffs on the changed assignments core. Gate 4 (pass 1): breaking group announcement `create` failed 6 examples.
 
 ## Allowed differences
 Stream item YAML style (equal values); `messageable_users` order (Rails' scope has no ORDER BY).
@@ -26,15 +32,15 @@ Stream item YAML style (equal values); `messageable_users` order (Rails' scope h
 ## Blockers (accepted)
 LLM summary and insight; broadcasts when Notification rows exist; module actions over several modules (no ORDER BY). The CSP spec's page also hits slot 17's `youtube_overlay` guard.
 
-## Not done
-- Adding an assignment to a topic (update 5, create 4): Rails creates it through the topic's sync save, then runs `update_api_assignment` (two versions, no submissions). One `create_for_topic` call gives one version and a submission. This needs a bare sync create plus undo in the assignments core (`wip-add-assignment.patch`).
-- Wiki pages linked to an assignment (3) and their duplicate (1): need a wiki-page mode in that core.
-- Graded `add_entry` with overrides, module tags or sub-assignments (4).
-- Horizon duration update (1): needs the nested write inside `perform_save`'s transaction.
-- Wiki show 401 page (1).
+## Blockers (pass 3)
+- Duplicating a wiki page that has an assignment (1): needs `Assignment#duplicate`, which the assignments area hasn't ported.
+- Module-lock stream clears: need the module lock evaluation for every instance's user.
+
+## Flakes
+- discussions_edit_page checkpoints example `:1218` failed once and passed once in Rust mode. It sends only GraphQL writes (graphql-writes' area).
 
 | Cost | |
 |---|---|
-| Wall time | pass 1 2026-11-27 15:40 to 11-28 07:45; pass 2 11-28 13:50 to 19:00 UTC |
-| Builds | ~40 release builds, 15-25 min each |
+| Wall time | pass 1 2026-11-27 15:40 to 11-28 07:45; pass 2 11-28 13:50 to 19:00; pass 3 11-28 19:30 to 11-29 ~01:30 UTC |
+| Builds | ~52 release builds, 15-25 min each |
 | Model | Opus, low effort |
