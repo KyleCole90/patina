@@ -2818,36 +2818,19 @@ impl TopicSnapshot {
     }
 }
 
-pub async fn dashboard_stream_items(State(app): State<AppState>, req: Request) -> Response {
-    api::serve(app, req, dashboard_stream_items_action).await
-}
-
-async fn dashboard_stream_items_action(call: Call) -> Outcome {
-    let me = match require_user(&call).await? {
-        Ok(id) => id,
-        Err(res) => return Ok(res),
-    };
+/// `shared/_recent_activity` down to its `</ul>`: the user's stream items
+/// (in `context` when given), categorized under `heading` (HTML-safe).
+/// Returns the HTML and the item count. Also used by `courses#show` (feed).
+pub(crate) async fn recent_activity_html(
+    call: &Call,
+    me: i64,
+    target_user: i64,
+    obs_course_ids: Option<&[i64]>,
+    context: Option<(&str, i64)>,
+    heading: &str,
+) -> Result<(String, usize), Fallback> {
     let pool = call.ctx.app.db.default_pool();
-    let (target_user, obs_course_ids): (i64, Option<Vec<i64>>) =
-        if let Some(obs_raw) = call.params.get("observed_user_id").filter(|s| !s.is_empty()) {
-            let obs_id = super::parse_local_id(obs_raw)?;
-            if db::user_prefs(pool, obs_id).await?.is_none() {
-                return Err(Fallback("dashboard_stream_items observed_user not found"));
-            }
-            if obs_id != me {
-                let cids = db::observer_course_ids(pool, me, obs_id).await?;
-                if cids.is_empty() {
-                    return Err(Fallback("dashboard_stream_items unauthorized HTML"));
-                }
-                (obs_id, Some(cids))
-            } else {
-                (me, None)
-            }
-        } else {
-            (me, None)
-        };
     let is_observing = target_user != me;
-
     let root_id = call.ctx.domain_root_account.id;
     let site_admin = canvas_db::accounts::special(pool, "site_admin")
         .await?
@@ -2867,14 +2850,14 @@ async fn dashboard_stream_items_action(call: Call) -> Outcome {
         .await?
         .and_then(|s| s.trim().parse().ok())
         .unwrap_or(100);
-    if db::has_cross_shard_stream_items(pool, target_user, None, obs_course_ids.as_deref()).await? {
+    if db::has_cross_shard_stream_items(pool, target_user, context, obs_course_ids).await? {
         return Err(Fallback("dashboard_stream_items cross-shard"));
     }
     let (_, raw_rows) = db::visible_stream_items_page(
         pool,
         target_user,
-        None,
-        obs_course_ids.as_deref(),
+        context,
+        obs_course_ids,
         None,
         None,
         limit,
@@ -3091,9 +3074,9 @@ async fn dashboard_stream_items_action(call: Call) -> Outcome {
     }
 
     let mut html = if instui_nav {
-        "<div class=\"page_header_container\">\n    <h1 class=\"page_header\">\n        Recent Activity\n    </h1>\n</div>\n\n<ul class=\"recent_activity unstyled_list\">\n".to_string()
+        format!("<div class=\"page_header_container\">\n    <h1 class=\"page_header\">\n        {heading}\n    </h1>\n</div>\n\n<ul class=\"recent_activity unstyled_list\">\n")
     } else {
-        "<div class=\"page_header_container\">\n    <h2 class=\"recent-activity-header\">\n        Recent Activity\n    </h2>\n</div>\n\n<ul class=\"recent_activity unstyled_list\">\n".to_string()
+        format!("<div class=\"page_header_container\">\n    <h2 class=\"recent-activity-header\">\n        {heading}\n    </h2>\n</div>\n\n<ul class=\"recent_activity unstyled_list\">\n")
     };
 
     let mut total_items = 0usize;
@@ -3193,6 +3176,39 @@ async fn dashboard_stream_items_action(call: Call) -> Outcome {
     }
 
     html.push_str("</ul>\n\n");
+    Ok((html, total_items))
+}
+
+pub async fn dashboard_stream_items(State(app): State<AppState>, req: Request) -> Response {
+    api::serve(app, req, dashboard_stream_items_action).await
+}
+
+async fn dashboard_stream_items_action(call: Call) -> Outcome {
+    let me = match require_user(&call).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
+    let pool = call.ctx.app.db.default_pool();
+    let (target_user, obs_course_ids): (i64, Option<Vec<i64>>) =
+        if let Some(obs_raw) = call.params.get("observed_user_id").filter(|s| !s.is_empty()) {
+            let obs_id = super::parse_local_id(obs_raw)?;
+            if db::user_prefs(pool, obs_id).await?.is_none() {
+                return Err(Fallback("dashboard_stream_items observed_user not found"));
+            }
+            if obs_id != me {
+                let cids = db::observer_course_ids(pool, me, obs_id).await?;
+                if cids.is_empty() {
+                    return Err(Fallback("dashboard_stream_items unauthorized HTML"));
+                }
+                (obs_id, Some(cids))
+            } else {
+                (me, None)
+            }
+        } else {
+            (me, None)
+        };
+    let (mut html, total_items) =
+        recent_activity_html(&call, me, target_user, obs_course_ids.as_deref(), None, "Recent Activity").await?;
     if total_items == 0 {
         let facts = db::dashboard_html_facts(pool, target_user, None).await?;
         if facts.has_active_enrollment {
