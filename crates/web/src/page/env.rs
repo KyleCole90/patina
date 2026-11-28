@@ -278,6 +278,23 @@ pub fn base(i: &Inputs) -> Result<Map<String, Value>, &'static str> {
     if let Some(Value::Object(f)) = env.get_mut("FEATURES") {
         f.insert("new_math_equation_handling".into(), json!(true));
     }
+    if s.anonymous {
+        // `@current_user&.…` is nil for every user key
+        for k in [
+            "current_user_id", "current_user_global_id", "current_user_uuid", "current_user_usage_metrics_id",
+            "current_user_roles", "current_user_types", "current_user_disabled_inbox", "current_user_visited_tabs",
+            "use_high_contrast", "auto_show_cc", "disable_celebrations", "disable_keyboard_shortcuts",
+            "comment_library_suggestions_enabled", "CAN_VIEW_CONTENT_SHARES",
+        ] {
+            env.insert(k.into(), Value::Null);
+        }
+        env.insert("current_user".into(), json!({}));
+        env.remove("user_cache_key");
+        if let Some(settings) = env.get_mut("SETTINGS").and_then(Value::as_object_mut) {
+            settings.insert("collapse_global_nav".into(), Value::Null);
+            settings.insert("release_notes_badge_disabled".into(), Value::Null);
+        }
+    }
     Ok(env)
 }
 

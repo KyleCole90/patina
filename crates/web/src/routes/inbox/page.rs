@@ -274,7 +274,9 @@ async fn all_courses_xhr(
 }
 
 async fn all_courses_page(req: Req) -> Result<Response, Fallback> {
-    let shell = Shell::load(&req).await?;
+    // `search#all_courses` skips `require_user`
+    let logged_in = req.ctx.login.is_some();
+    let shell = if logged_in { Shell::load(&req).await? } else { Shell::load_anonymous(&req).await? };
     if !shell.root_settings.truthy("enable_course_catalog") {
         return Err(Fallback("course catalog disabled (unauthorized)"));
     }
@@ -283,7 +285,7 @@ async fn all_courses_page(req: Req) -> Result<Response, Fallback> {
         pool,
         shell.root.id,
         &req.params,
-        true,
+        logged_in,
         &shell.root_settings,
     )
     .await?;
@@ -296,11 +298,11 @@ async fn all_courses_page(req: Req) -> Result<Response, Fallback> {
          <input type=\"search\" class=\"ic-Input\" placeholder=\"Name\" aria-label=\"Search\" name=\"search\" value=\"{}\" />\n\
          <div class=\"ic-Form-control ic-Form-control--checkbox\">\n\
            <input type=\"checkbox\" id=\"public_only\" name=\"public_only\"{} />\n\
-           <label class=\"ic-Label\" for=\"public_only\">Public courses only</label>\n\
+           <label class=\"ic-Label\" for=\"public_only\">\n      Public courses only\n    </label>\n\
          </div>\n\
          <div class=\"ic-Form-control ic-Form-control--checkbox\">\n\
            <input type=\"checkbox\" id=\"open_enrollment_only\" name=\"open_enrollment_only\"{} />\n\
-           <label class=\"ic-Label\" for=\"open_enrollment_only\">Open enrollment courses only</label>\n\
+           <label class=\"ic-Label\" for=\"open_enrollment_only\">\n      Open enrollment courses only\n    </label>\n\
          </div>\n\
          <button class=\"btn\" type=\"submit\">Search</button>\n\
          </form>\n\
@@ -313,6 +315,8 @@ async fn all_courses_page(req: Req) -> Result<Response, Fallback> {
         title: Some("All Courses".into()),
         css_bundles: vec!["all_courses"],
         content,
+        // the action never calls `js_env`
+        js_env_from_view: true,
         ..Page::default()
     };
     let mut res = page::render(&req, &shell, page).await?;

@@ -1957,3 +1957,12 @@ pub async fn find_auth_provider_account_settings(pool: &PgPool, id: i64) -> Resu
     .await
     .map(Option::flatten)
 }
+
+/// `users.merged_into_user_id`.
+pub async fn user_merged_into(pool: &PgPool, user_id: i64) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar("SELECT merged_into_user_id FROM public.users WHERE id = $1")
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await
+        .map(Option::flatten)
+}

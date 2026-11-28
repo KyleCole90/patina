@@ -49,6 +49,7 @@ macro_rules! svg {
 fn svgs(help_icon: &str) -> Tpl {
     context! {
         accounts => svg!("_svg_icon_accounts_new_styles.svg"),
+        login => svg!("_svg_login_new_styles.svg"),
         dashboard => svg!("_svg_icon_dashboard.svg"),
         home => svg!("_svg_icon_home.svg"),
         courses => svg!("_svg_icon_courses_new_styles.svg"),
@@ -148,6 +149,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     let page_views_enabled = match pv_mode {
         PageViewMode::Disabled => false,
         PageViewMode::Unsupported => return Err(Fallback("page views")),
+        PageViewMode::Db if shell.anonymous => return Err(Fallback("anonymous page view")),
         PageViewMode::Db => {
             if page.context.is_some()
                 || (req.params.get("page_view_token").is_some()
@@ -544,6 +546,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 adminable => shell.adminable(),
                 has_groups => shell.has_groups,
                 k5_user => shell.k5_user,
+                anonymous => shell.anonymous,
                 masquerade => shell.acting_as().map(|m| context! {
                     real_user_id => m.real_user_id,
                     student_view_course => m.student_view_course,
@@ -615,7 +618,9 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     set(h, "x-download-options", "noopen");
     set(h, "x-permitted-cross-domain-policies", "none");
     set(h, "referrer-policy", "no-referrer-when-downgrade");
-    set(h, "x-canvas-user-id", &shell.global_id(shell.user.id).to_string());
+    if !shell.anonymous {
+        set(h, "x-canvas-user-id", &shell.global_id(shell.user.id).to_string());
+    }
     if let Some(m) = &shell.masquerade {
         set(h, "x-canvas-real-user-id", &shell.global_id(m.real_user_id).to_string());
     }

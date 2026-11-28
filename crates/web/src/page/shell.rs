@@ -75,6 +75,9 @@ pub struct Shell {
     pub time_zone: String,
     /// `@real_current_user` when it isn't `@current_user`.
     pub masquerade: Option<Masquerade>,
+    /// Nobody is logged in ([`Shell::load_anonymous`]): `user` is a
+    /// placeholder, and the layout and `ENV` leave out the user.
+    pub anonymous: bool,
 }
 
 /// What the layout shows while `@real_current_user` acts as `@current_user`.
@@ -398,10 +401,7 @@ impl Shell {
         if !super::context::tools_supported(&tools) {
             return Err(Fallback("LTI tools"));
         }
-        let site_admin = accounts::special(pool, "site_admin")
-            .await?
-            .ok_or(Fallback("no site admin"))?
-            .id;
+        let site_admin = site_admin_id(req).await?;
         let shard = canvas_db::default_shard_id(pool).await?;
 
         let facts = load(
@@ -578,6 +578,7 @@ impl Shell {
             k5_disabled_user: false,
             time_zone,
             masquerade,
+            anonymous: false,
         };
         let roles = shell.roles();
         let selected_observed_id = if allow_observer_links && roles.contains(&"observer") {
@@ -605,6 +606,152 @@ impl Shell {
             }
         }
         Ok(shell)
+    }
+
+    /// The layout for nobody logged in, for an action that skips
+    /// `require_user`: the domain root account's half of [`Shell::load`].
+    pub async fn load_anonymous(req: &Req) -> Result<Shell, Fallback> {
+        let ctx = &req.ctx;
+        if ctx.login.is_some() {
+            return Err(Fallback("anonymous layout with a login"));
+        }
+        if ctx.session.as_ref().is_some_and(|s| s.page_state_besides_flash || s.require_terms) {
+            return Err(Fallback("session state"));
+        }
+        if UNPORTED_PARAMS.iter().any(|p| req.params.get(p).is_some()) {
+            return Err(Fallback("layout param"));
+        }
+        let pool = ctx.app.db.default_pool();
+        let root = accounts::layout(pool, ctx.domain_root_account.id)
+            .await?
+            .ok_or(Fallback("root account row"))?;
+        let root_settings = Settings::parse(root.settings.as_deref());
+        let root_locale_en = matches!(root.default_locale.as_deref(), Some("en"));
+        if root.default_locale.as_deref().is_some_and(|l| !l.is_empty() && l != "en")
+            || root
+                .default_time_zone
+                .as_deref()
+                .is_some_and(|z| !z.is_empty() && z != "UTC" && z != "Etc/UTC")
+            || !root_services_supported(root.allowed_services.as_deref())
+        {
+            return Err(Fallback("root locale, time zone or services"));
+        }
+        // `infer_locale` from the browser alone; nothing is saved
+        if !root_locale_en {
+            english_only(req.accept_language.as_deref(), None)?;
+        }
+        for key in ["dashboard_url", "horizon_account_ids"] {
+            if root_settings.truthy(key) {
+                return Err(Fallback("root account setting"));
+            }
+        }
+        let help_link_name = match root_settings.get("help_link_name") {
+            None => "Help".to_string(),
+            Some(v) => v.as_str().ok_or(Fallback("root account setting"))?.to_string(),
+        };
+        let help_link_icon = match root_settings.get("help_link_icon") {
+            None => "help",
+            Some(v) => HELP_ICONS
+                .iter()
+                .copied()
+                .find(|&i| v.as_str() == Some(i))
+                .ok_or(Fallback("root account setting"))?,
+        };
+        let open_registration = root_settings.truthy("open_registration")
+            && canvas_db::nav_tabs::has_canvas_auth_provider(pool, root.id).await?;
+        if accounts::any_brand_config(pool).await? {
+            return Err(Fallback("brand_config"));
+        }
+        let tools = canvas_db::nav_tabs::active_tools(pool).await?;
+        if !super::context::tools_supported(&tools) {
+            return Err(Fallback("LTI tools"));
+        }
+        let site_admin = site_admin_id(req).await?;
+        let shard = canvas_db::default_shard_id(pool).await?;
+        let facts = load(
+            pool,
+            &Scope { users: vec![], accounts: vec![AccountId(root.id), AccountId(site_admin)], courses: vec![] },
+        )
+        .await?;
+        let env = Env {
+            pool,
+            registry: &ctx.app.flags,
+            site_admin_id: Some(site_admin),
+            domain_root_account_id: Some(root.id),
+            local: ctx.app.test_mode,
+        };
+        let mut flags = HashMap::new();
+        let targets = [
+            (Owner::SiteAdmin, ContextRef::Account(site_admin), [SITE_ADMIN_FEATURES, OTHER_SITE_ADMIN_FLAGS].concat()),
+            (Owner::Root, ContextRef::Account(root.id), [ROOT_ACCOUNT_FEATURES, BRAND_ACCOUNT_FEATURES, OTHER_ROOT_FLAGS].concat()),
+        ];
+        for (owner, context, names) in targets {
+            let target = Target::load(&env, context).await?.ok_or(Fallback("flag target"))?;
+            for name in names {
+                flags.insert((owner, name), env.feature_enabled(&target, name).await?);
+            }
+        }
+        // `@current_user&.feature_enabled?` is nil
+        for &name in USER_FLAGS {
+            flags.insert((Owner::User, name), false);
+        }
+        if flags[&(Owner::Root, "javascript_csp")] {
+            return Err(Fallback("javascript_csp"));
+        }
+        if flags[&(Owner::Root, "nav_menu_links")] && unported::nav_menu_links(pool).await? {
+            return Err(Fallback("nav_menu_links"));
+        }
+        let default_avatar = match &req.cdn_host {
+            Some(cdn) => format!("{}://{cdn}/images/messages/avatar-50.png", req.scheme),
+            None => format!("{}/images/messages/avatar-50.png", req.base_url()),
+        };
+        let user = Profile {
+            id: 0,
+            name: None,
+            short_name: None,
+            uuid: None,
+            preferences: None,
+            avatar_image_url: None,
+            pronouns: None,
+            locale: None,
+            browser_locale: None,
+            time_zone: None,
+            features_used: None,
+            created_at: chrono::DateTime::UNIX_EPOCH.naive_utc(),
+        };
+        Ok(Shell {
+            user,
+            email: None,
+            prefs: Settings::parse(None),
+            root_settings,
+            site_admin,
+            shard,
+            facts,
+            base_url: req.base_url(),
+            fullpath: req.fullpath.clone(),
+            default_host: req.test_host.clone().unwrap_or_else(|| "localhost".into()),
+            avatar_url: default_avatar,
+            avatars_enabled: root_service_enabled(root.allowed_services.as_deref(), "avatars"),
+            avatar_is_fallback: true,
+            host: req.host.clone(),
+            google_previews_disabled: !root_service_enabled(root.allowed_services.as_deref(), "google_docs_previews"),
+            survey_notifications: root_service_enabled(root.allowed_services.as_deref(), "account_survey_notifications"),
+            root,
+            flags,
+            brand_flags: None,
+            can_see_dyslexic: false,
+            has_groups: false,
+            open_registration,
+            help_link_name,
+            help_link_icon,
+            tools,
+            k5_user: false,
+            k5_classic_font: false,
+            k5_disabled_user: false,
+            time_zone: "Etc/UTC".into(),
+            masquerade: None,
+            anonymous: true,
+        })
     }
 
     async fn load_k5_account_lists(
@@ -873,6 +1020,29 @@ impl Shell {
     pub fn collapse_course_nav(&self) -> bool {
         self.prefs.truthy("collapse_course_nav")
     }
+}
+
+/// `Account.site_admin`, which outside production creates the account the
+/// first time anything asks for it.
+async fn site_admin_id(req: &Req) -> Result<i64, Fallback> {
+    let ctx = &req.ctx;
+    let pool = ctx.app.db.default_pool();
+    if let Some(a) = accounts::special(pool, "site_admin").await? {
+        return Ok(a.id);
+    }
+    if !ctx.app.test_mode {
+        return Err(Fallback("no site admin"));
+    }
+    let a = accounts::ensure_special(
+        pool,
+        "site_admin",
+        "Site Admin",
+        &crate::ctx::random_alnum(40),
+        &crate::ctx::random_alnum(40),
+        ctx.clock.now_naive(),
+    )
+    .await?;
+    Ok(a.id)
 }
 
 /// `infer_locale` for a user and root with no locale of their own: the

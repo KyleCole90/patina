@@ -419,10 +419,21 @@ async fn masquerade(
         let real = Real { user: login.user.clone(), pseudonym: login.pseudonym.clone() };
         return Ok(Some(Login { real: Some(real), ..login }));
     }
-    if target.unavailable() {
-        return Err(CtxError::Unsupported("masquerade deleted target"));
-    }
     let pool = app.db.default_pool();
+    if target.unavailable() {
+        // `can_masquerade?` needs the target's SisPseudonym, gone with the user
+        if pseudonyms::sis_for(pool, target.id, root.id).await?.is_some() {
+            return Err(CtxError::Unsupported("masquerade deleted target with a pseudonym"));
+        }
+        if !api {
+            return Ok(Some(login));
+        }
+        // the error names `merged_into_user_id` when the user may read it
+        if canvas_db::auth_rows::user_merged_into(pool, target.id).await?.is_some() {
+            return Err(CtxError::Unsupported("masquerade merged user"));
+        }
+        return Err(invalid());
+    }
     // `User#can_masquerade?(masquerader, @domain_root_account)`
     let (target_prefs, has_student_view) = chrome_counts::fake_student_facts(pool, target.id).await?;
     let is_fake_student = has_student_view && Settings::parse(target_prefs.as_deref()).truthy("fake_student");

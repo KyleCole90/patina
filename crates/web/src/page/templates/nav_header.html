@@ -42,7 +42,7 @@
 </header>
 <nav id="mobileContextNavContainer"></nav>
 
-<header id="header" class="ic-app-header no-print " aria-label="Global Header">
+<header id="header" class="ic-app-header no-print {% if anonymous %}no-user{% endif %}" aria-label="Global Header">
   <a href="#content" id="skip_navigation_link">Skip To Content</a>
   <div role="region" class="ic-app-header__main-navigation" aria-label="Global Navigation">
 {%- if not high_contrast %}
@@ -53,6 +53,18 @@
       </div>
 {%- endif %}
     <ul id="menu" class="ic-app-header__menu-list">
+{%- if anonymous %}
+        <li class="menu-item ic-app-header__menu-list-item">
+          <a id="global_nav_login_link" href="/login" class="ic-app-header__menu-list-link">
+            <div class="menu-item-icon-container" aria-hidden="true">
+              {{ svg.login }}
+            </div>
+            <div class="menu-item__text">
+              Login
+            </div>
+          </a>
+        </li>
+{%- else %}
         <li class="menu-item ic-app-header__menu-list-item {% if active.profile %} ic-app-header__menu-list-item--active{% endif %}">
           <a id="global_nav_profile_link" role="button" href="/profile/settings" class="ic-app-header__menu-list-link">
             <div class="menu-item-icon-container">
@@ -66,6 +78,7 @@
             </div>
           </a>
         </li>
+{%- endif %}
 {%- if adminable %}
         <li class="menu-item ic-app-header__menu-list-item {% if active.accounts %} ic-app-header__menu-list-item--active{% endif %}">
           <a id="global_nav_accounts_link" role="button" href="/accounts" class="ic-app-header__menu-list-link">
@@ -88,6 +101,7 @@
           </div>
         </a>
       </li>
+{%- if not anonymous %}
         <li class="menu-item ic-app-header__menu-list-item {% if active.courses %}ic-app-header__menu-list-item--active{% endif %}">
           <a id="global_nav_courses_link" role="button" href="/courses" class="ic-app-header__menu-list-link">
             <div class="menu-item-icon-container" aria-hidden="true">
@@ -98,6 +112,7 @@
             </div>
           </a>
         </li>
+{%- endif %}
 {%- if has_groups %}
         <li class="menu-item ic-app-header__menu-list-item {% if active.groups %} ic-app-header__menu-list-item--active{% endif %}">
           <a id="global_nav_groups_link" role="button" href="/groups" class="ic-app-header__menu-list-link">

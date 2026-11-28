@@ -1449,16 +1449,18 @@ async fn oauth2_confirm_page(
         let mut res = redirect::found(&target);
         res.headers_mut()
             .append(header::SET_COOKIE, sess.to_set_cookie(cookie_key, now_ts));
+        // `redirect_to` keeps the flash, which `sess` still holds
+        res.extensions_mut().insert(page::FlashSwept);
         return Ok(res);
     }
 
-    // Special Commons confirmation message -> fall back if Commons developer key matches
-    if let Some(commons_id) = canvas_db::settings::get(pool, "commons_developer_key_id").await?
-        && !commons_id.is_empty()
-        && (commons_id == key.id.to_string() || commons_id == shell.global_id(key.id).to_string())
-    {
-        return Err(Fallback("oauth2 confirm commons special message"));
-    }
+    // `special_confirm_message`: the Commons key's data residency notice
+    let special_message = match canvas_db::settings::get(pool, "commons_developer_key_id").await? {
+        Some(commons_id) if !commons_id.is_empty() && commons_id == shell.global_id(key.id).to_string() => {
+            Some(commons_residency_message(&redirect_uri))
+        }
+        _ => None,
+    };
 
     // Generate `custom_csrf_token = SecureRandom.hex(24)` (48 hex chars) and persist in session[:oauth2]
     let custom_csrf_token = random_hex(24);
@@ -1517,7 +1519,7 @@ async fn oauth2_confirm_page(
         "    <p><strong>{app_name} is requesting access to your account.</strong></p>\n"
     ));
     content.push_str(&format!(
-        "    <p>You are authorizing this app as <a popup=\"true\" target=\"_blank\" href=\"{}\">{short_name}</a>.",
+        "    <p>\n      You are authorizing this app as <a popup=\"true\" target=\"_blank\" href=\"{}\">{short_name}</a>.\n",
         html_escape(&profile_url)
     ));
     if let Some(ref email) = shell.email
@@ -1525,20 +1527,31 @@ async fn oauth2_confirm_page(
         && email != shell.user.short_name()
     {
         content.push_str(&format!(
-            "<br/>Your email address is {}.",
+            "      <br/>\n      Your email address is {}.\n",
             html_escape(email)
         ));
     }
-    content.push_str("</p>\n");
+    content.push_str("    </p>\n");
+    if let Some(msg) = &special_message {
+        content.push_str(&format!("    <p>{msg}</p>\n"));
+    }
 
-    let csrf_esc = html_escape(&masked_csrf);
+    // `form_tag`: the utf8 enforcer, then a token while forgery protection is on
+    let token_tags = if req.ctx.csrf.protect {
+        format!(
+            "<input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" /><input type=\"hidden\" name=\"authenticity_token\" value=\"{}\" autocomplete=\"off\" />",
+            html_escape(&masked_csrf)
+        )
+    } else {
+        "<input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" />".to_string()
+    };
     if deny_post {
         content.push_str(&format!(
-            "    <form id=\"oauth2_deny_form\" style=\"display:none\" action=\"/login/oauth2/deny\" accept-charset=\"UTF-8\" method=\"post\"><input type=\"hidden\" name=\"authenticity_token\" value=\"{csrf_esc}\" autocomplete=\"off\" /></form>\n"
+            "    <form id=\"oauth2_deny_form\" style=\"display:none\" action=\"/login/oauth2/deny\" accept-charset=\"UTF-8\" method=\"post\">{token_tags}</form>\n"
         ));
     }
     content.push_str(&format!(
-        "    <form id=\"oauth2_accept_form\" action=\"/login/oauth2/accept\" accept-charset=\"UTF-8\" method=\"post\"><input type=\"hidden\" name=\"authenticity_token\" value=\"{csrf_esc}\" autocomplete=\"off\" />\n"
+        "    <form id=\"oauth2_accept_form\" action=\"/login/oauth2/accept\" accept-charset=\"UTF-8\" method=\"post\">{token_tags}\n"
     ));
     content.push_str(&format!(
         "      <input type=\"hidden\" name=\"custom_csrf_token\" id=\"custom_csrf_token\" value=\"{}\" autocomplete=\"off\" />\n",
@@ -1571,14 +1584,19 @@ async fn oauth2_confirm_page(
         no_headers: true,
         body_classes: vec!["full-width", "modal", "body--login-confirmation"],
         content,
+        // `oauth2_provider#confirm` never calls `js_env`
+        js_env_from_view: true,
         ..Page::default()
     };
     let mut res = page::render(&req, &shell, page).await?;
+    // the page rendered the incoming flash, which its session write sweeps
+    sess.delete("flash");
     res.headers_mut()
         .append(header::SET_COOKIE, sess.to_set_cookie(cookie_key, now_ts));
     if let Some(c) = csrf_set_cookie {
         res.headers_mut().append(header::SET_COOKIE, c);
     }
+    res.extensions_mut().insert(page::FlashSwept);
     Ok(res)
 }
 
@@ -1623,4 +1641,25 @@ mod tests {
         )]);
         assert!(extract_flash_notices(&unknown).is_none());
     }
+}
+
+/// `OAuth2ProviderController#special_confirm_message` for the Commons key:
+/// the region its redirect URI names, else the US (`mt` renders the link).
+fn commons_residency_message(redirect_uri: &str) -> String {
+    let has = |host: &str| redirect_uri.contains(host);
+    let any_env = |site: &str| ["prod", "beta"].iter().any(|e| redirect_uri.contains(&format!("commons-{site}-{e}.instructure.com")));
+    let (region, place) = if has("commons.ca-central.canvaslms.com") || any_env("yul") {
+        ("Canada", "Canada")
+    } else if has("commons.eu-central.canvaslms.com") || any_env("fra") {
+        ("Europe", "Germany")
+    } else if has("commons.sydney.canvaslms.com") || any_env("syd") {
+        ("Australia", "Australia")
+    } else if has("commons.singapore.canvaslms.com") || any_env("sin") {
+        ("Asia Pacific", "Singapore")
+    } else {
+        ("the US", "the United States")
+    };
+    format!(
+        "Instructure hosts Canvas Commons in the region chosen by your institution, which is {region}. This means that when you use Canvas Commons your personal data will be stored and processed in {place}. These personal data elements include: name, email address, Canvas User ID, Canvas login name, Canvas Avatar, IP Address, Canvas Commons resources favorited by you, and comments you make to any resources in Canvas Commons. You can find more information about Instructure\u{2019}s privacy practices <a href=\"https://www.instructure.com/policies/privacy\">here</a>."
+    )
 }

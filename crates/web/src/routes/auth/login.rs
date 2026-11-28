@@ -343,7 +343,7 @@ async fn login_new_action(
         };
         let Some(ap) = found else {
             // Rails raises ActiveRecord::RecordNotFound -> 404 HTML page
-            return Err(Fallback("login unknown authentication_provider 404"));
+            return not_found_page(ctx, &parts).await;
         };
         let t = ap.auth_type.unwrap_or_else(|| "canvas".to_string());
         if req_prov != &t {
@@ -1187,6 +1187,66 @@ async fn logout_landing_action(
         return Err(Fallback("logout_landing HTML page"));
     }
     Ok(redirect::found(&format!("{origin}/login")))
+}
+
+/// `rescue_action_in_public` for a `RecordNotFound` in an HTML request:
+/// `render_rescue_action` writes `session[:last_error_id]` (nil, as no
+/// `ErrorReport` is kept for a 404) and renders `shared/errors/404_message`.
+async fn not_found_page(ctx: Ctx, parts: &axum::http::request::Parts) -> Outcome {
+    // `send_broken_content!` notifies a context's admins when the referer is
+    // one of its assets linking here; other referers find no record
+    if let Some(referer) = header_str(&parts.headers, "referer") {
+        let path = referer.split_once("://").map_or(referer, |(_, rest)| rest.find('/').map_or("", |i| &rest[i..]));
+        if ["/courses/", "/groups/", "/users/", "/accounts/", "/api/"].iter().any(|p| path.starts_with(p)) {
+            return Err(Fallback("404 page with a context referer"));
+        }
+    }
+    if ctx.session.as_ref().is_some_and(|s| s.page_state_besides_flash || s.require_terms) {
+        return Err(Fallback("404 page with session state"));
+    }
+    // `render_rescue_action`: xhr and text requests get JSON; anything else
+    // the HTML page, after `js_env` saw the request's own format
+    let accept = header_str(&parts.headers, "accept").unwrap_or("*/*");
+    let ext = parts.uri.path().rsplit('/').next().and_then(|seg| seg.rsplit_once('.')).map(|(_, e)| e);
+    if header_str(&parts.headers, "x-requested-with").is_some() || accept.starts_with("text/plain") || ext == Some("txt") {
+        return Err(Fallback("404 page xhr or text format"));
+    }
+    let html_format = ext.is_none() && (accept.contains("text/html") || accept.starts_with("*/*"));
+    let key = ctx.app.cookie_key.as_ref().ok_or(Fallback("404 page without a cookie key"))?;
+    let now_ts = ctx.clock.now().timestamp();
+    let mut sess = match ctx.session {
+        Some(_) => SessionHash::from_headers_with_expiry(key, &parts.headers, now_ts, ctx.session_expire_after),
+        None => SessionHash::default(),
+    };
+    let req = crate::page::Req::from_parts(ctx, parts);
+    let shell = if req.ctx.login.is_some() {
+        crate::page::Shell::load(&req).await?
+    } else {
+        crate::page::Shell::load_anonymous(&req).await?
+    };
+    // `/login/:id(.:format)` or a non-HTML Accept: the request isn't HTML
+    // until `render_rescue_action` sets it, so its `js_env` call does nothing
+    let mut env = Map::new();
+    if html_format {
+        env.insert("SENTRY_BOOT_MESSAGE".into(), json!("Invalid authenticity token on post"));
+    }
+    let page = crate::page::Page {
+        title: Some("Page Not Found".into()),
+        js_bundles: vec!["not_found_index"],
+        css_bundles: vec!["not_found_index"],
+        env,
+        js_env_from_view: !html_format,
+        content: "<div>\n  <div id=\"not_found_root\"></div>\n\n<div class=\"ic-Error-page\">\n  <h1>Page Not Found</h1>\n</div>\n</div>\n".into(),
+        ..Default::default()
+    };
+    let mut res = crate::page::render(&req, &shell, page).await?;
+    *res.status_mut() = StatusCode::NOT_FOUND;
+    // the layout rendered the flash; `last_error_id` is nil, which
+    // `session[]=` doesn't store
+    sess.delete("flash");
+    let key = req.ctx.app.cookie_key.as_ref().ok_or(Fallback("404 page without a cookie key"))?;
+    res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, now_ts));
+    Ok(res)
 }
 
 /// `login#logout_landing` for a logged-in user: `render :logout_confirm`.

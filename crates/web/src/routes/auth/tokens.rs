@@ -96,7 +96,14 @@ async fn load_token_ctx(call: &Call, raw_user_id: &str) -> Result<Result<(i64, i
         return Ok(Err(call.error(ApiError::Unauthenticated)));
     };
     if login.user.workflow_state != "registered" {
-        return Err(Fallback("require_registered_user non-registered"));
+        // `require_registered_user`'s JSON answer
+        return Ok(Err(call.enc.render(
+            axum::http::StatusCode::UNAUTHORIZED,
+            serde_json::json!({
+                "status": "unauthorized",
+                "message": "You need to confirm your email address before you can view this page",
+            }),
+        )));
     }
     if call.ctx.session.as_ref().is_some_and(|s| s.unported_page_state) {
         return Err(Fallback("require_password_session / session state"));
