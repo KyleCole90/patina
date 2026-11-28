@@ -69,9 +69,10 @@ const SHOW_RIGHTS: &[&'static str] = &[
 pub async fn gradebook_show(
     State(app): State<AppState>,
     Path(course_id): Path<String>,
+    headers: axum::http::HeaderMap,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| handle_gradebook_show(req, course_id)).await
+    page::serve(app, req, move |req| handle_gradebook_show(req, course_id, headers)).await
 }
 
 pub(crate) fn masked_csrf(token: &canvas_core::csrf::Raw) -> String {
@@ -319,7 +320,11 @@ pub(crate) async fn restrict_quantitative_data(
     Ok(!is_account_admin)
 }
 
-async fn handle_gradebook_show(req: Req, raw_course_id: String) -> Result<Response, Fallback> {
+async fn handle_gradebook_show(
+    req: Req,
+    raw_course_id: String,
+    headers: axum::http::HeaderMap,
+) -> Result<Response, Fallback> {
     if raw_course_id.contains('.') {
         return Err(Fallback("gradebooks#show format suffix"));
     }
@@ -327,7 +332,14 @@ async fn handle_gradebook_show(req: Req, raw_course_id: String) -> Result<Respon
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load(&req, &shell, course_id, SHOW_RIGHTS).await?;
     if !(ctx.can("manage_grades") || ctx.can("view_all_grades")) {
-        return Err(Fallback("gradebooks#show unauthorized HTML"));
+        return crate::routes::discussions::pages::render_course_unauthorized(
+            &req,
+            &shell,
+            ctx,
+            &headers,
+            crate::routes::discussions::pages::CourseUnauthOpts { active_tab: Some("grades"), js_env_from_view: true, ..Default::default() },
+        )
+        .await;
     }
 
     let pool = req.ctx.app.db.default_pool();

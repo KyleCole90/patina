@@ -195,6 +195,9 @@ pub(crate) struct CourseUnauthOpts {
     pub active_tab: Option<&'static str>,
     pub instui_topnav: bool,
     pub halted_before_action: bool,
+    /// The action never called `js_env`, so only the layout's body does
+    /// (no head `CANVAS_COOKIE_CONSENT_STATE` script)
+    pub js_env_from_view: bool,
 }
 
 /// Populate `before_action :rce_js_env` for a course context (used when
@@ -334,6 +337,7 @@ pub(crate) async fn render_course_unauthorized(
             active_tab: opts.active_tab,
             context_in_env: true,
             instui_topnav: opts.instui_topnav,
+            js_env_from_view: opts.js_env_from_view,
             content,
             ..Page::default()
         },
