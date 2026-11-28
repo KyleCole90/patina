@@ -1914,8 +1914,10 @@ async fn folder_method_override(
     Path(raw_id): Path<String>,
     req: Request,
 ) -> Response {
+    // Rack::MethodOverride: the form's `_method`, else the header
+    let header = crate::routes::gradebook::header_method_override(&req);
     api::serve_json(app, req, |call| async move {
-        let method = call.params.get("_method").map(str::to_ascii_lowercase);
+        let method = call.params.get("_method").map(str::to_ascii_lowercase).or(header);
         match method.as_deref() {
             Some("put") | Some("patch") => folder_update_inner(call, raw_id).await,
             Some("delete") => folder_api_destroy_inner(call, raw_id).await,
@@ -2953,8 +2955,10 @@ async fn files_api_method_override(
     Path(raw_id): Path<String>,
     req: Request,
 ) -> Response {
+    // Rack::MethodOverride: the form's `_method`, else the header
+    let header = crate::routes::gradebook::header_method_override(&req);
     api::serve_json(app, req, |call| async move {
-        let method = call.params.get("_method").map(str::to_ascii_lowercase);
+        let method = call.params.get("_method").map(str::to_ascii_lowercase).or(header);
         match method.as_deref() {
             Some("put") | Some("patch") => files_api_update_inner(call, raw_id).await,
             Some("delete") => files_destroy_inner(call, raw_id).await,

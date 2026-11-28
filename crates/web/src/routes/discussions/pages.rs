@@ -1875,6 +1875,7 @@ async fn course_topic_show_inner(
             ToolContext::Course(course_id),
             &account_ids,
             |r| ctx.try_can(r),
+            ctx.analytics_2,
         )
         .await?;
     }

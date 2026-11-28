@@ -570,6 +570,7 @@ async fn course_roster_page(req: Req, raw_course: String) -> Result<Response, Fa
             ToolContext::Course(cid),
             &chain_ids,
             |r| ctx.try_can(r),
+            ctx.analytics_2,
         )
         .await?;
     }

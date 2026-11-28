@@ -16,7 +16,7 @@ use chrono::{NaiveDate, NaiveDateTime, TimeZone, Utc};
 use serde_json::{Map, Value, json};
 use yaml_rust2::Yaml;
 
-use super::rce::{ToolContext, external_tools_display_hashes};
+use super::rce::ToolContext;
 use super::{Owner, Shell};
 use crate::api::Fallback;
 
@@ -434,7 +434,8 @@ pub fn section_list_json(sections: &[SectionRow], include_name: bool) -> Value {
     )
 }
 
-/// `ApplicationController#set_student_context_cards_js_env`.
+/// `ApplicationController#set_student_context_cards_js_env`. `analytics_2`
+/// is the course's flag (see [`super::CourseShell::analytics_2`]).
 pub async fn insert_student_context_cards_js_env(
     env: &mut Map<String, Value>,
     pool: &PgPool,
@@ -442,8 +443,9 @@ pub async fn insert_student_context_cards_js_env(
     context: ToolContext,
     account_chain_ids: &[i64],
     can_right: impl Fn(&str) -> Option<bool>,
+    analytics_2: bool,
 ) -> Result<(), Fallback> {
-    let tools = external_tools_display_hashes(
+    let tools = super::rce::display_hashes(
         pool,
         base_url,
         "student_context_card",
@@ -451,6 +453,7 @@ pub async fn insert_student_context_cards_js_env(
         account_chain_ids,
         &[],
         can_right,
+        Some(analytics_2),
     )
     .await?;
     env.insert("STUDENT_CONTEXT_CARDS_ENABLED".into(), json!(true));

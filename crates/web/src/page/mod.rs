@@ -146,6 +146,10 @@ pub struct Page {
     pub collapse_course_menu: bool,
     /// `flash.now[key] = message`: shown in `ENV.notices` for this response only.
     pub flash_now: Vec<(&'static str, String)>,
+    /// The action's first `js_env` call is in its view: the view copied a nil
+    /// `@js_env`, so `_head` omits its cookie consent script and `_foot` its
+    /// `Object.assign(ENV, ...)`.
+    pub js_env_from_view: bool,
     /// `@headers = false`: omits global nav (`nav_header.html`), `navigation_header`
     /// JS bundle, and `.ic-Layout-watermark`, and adds `no-headers` to `<body>`.
     pub no_headers: bool,

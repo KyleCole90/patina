@@ -97,9 +97,20 @@ pub async fn preference_value(
 /// stored outside `users.preferences`. Keys that do not affect the shared
 /// page layout shell are excluded.
 pub async fn user_preference_values(pool: &PgPool, user_id: i64) -> Result<bool, sqlx::Error> {
-    exists(
-        pool,
-        "SELECT EXISTS (
+    user_preference_values_besides(pool, user_id, false).await
+}
+
+/// [`user_preference_values`], also allowing `course_nicknames` rows for
+/// pages that read them.
+pub async fn user_preference_values_besides(pool: &PgPool, user_id: i64, nicknames: bool) -> Result<bool, sqlx::Error> {
+    let sql = USER_PREFERENCE_VALUES_SQL.replace(
+        "'unread_submission_annotations',",
+        if nicknames { "'unread_submission_annotations', 'course_nicknames'," } else { "'unread_submission_annotations'," },
+    );
+    exists(pool, &sql, Some(user_id)).await
+}
+
+const USER_PREFERENCE_VALUES_SQL: &str = "SELECT EXISTS (
             SELECT 1 FROM public.user_preference_values
             WHERE user_id = $1
               AND key NOT IN (
@@ -115,11 +126,7 @@ pub async fn user_preference_values(pool: &PgPool, user_id: i64) -> Result<bool,
                 'unread_submission_annotations', 'unread_rubric_comments',
                 'module_links_default_new_tab', 'new_user_tutorial_statuses'
               )
-        )",
-        Some(user_id),
-    )
-    .await
-}
+        )";
 
 /// Whether any of `start` accounts, or an ancestor of one, is a K5 account:
 /// it has an `enable_as_k5_account` setting (any value, so inherited and

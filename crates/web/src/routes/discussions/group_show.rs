@@ -317,6 +317,7 @@ pub(crate) async fn group_topic_show_inner(
             ToolContext::Group(group_id),
             &account_ids,
             |r| ctx.try_can(r),
+            false,
         )
         .await?;
     }

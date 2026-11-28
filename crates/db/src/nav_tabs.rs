@@ -533,3 +533,53 @@ pub async fn user_has_group_membership_row(
     .fetch_one(pool)
     .await
 }
+
+/// `BrandAccountChainResolver#associated_accounts`: the user's
+/// `user_account_associations` accounts in `root`, as `(id, parent_account_id)`.
+pub async fn brand_associated_accounts(pool: &PgPool, user_id: i64, root: i64) -> Result<Vec<(i64, Option<i64>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT a.id, a.parent_account_id FROM public.user_account_associations ua
+         JOIN public.accounts a ON a.id = ua.account_id
+         WHERE ua.user_id = $1 AND (a.id = $2 OR a.root_account_id = $2)
+         ORDER BY ua.depth, a.id",
+    )
+    .bind(user_id)
+    .bind(root)
+    .fetch_all(pool)
+    .await
+}
+
+/// `BrandAccountChainResolver#enrollment_account_ids`:
+/// `root.all_enrollments.current.where(user_id:)` course accounts.
+pub async fn brand_enrollment_account_ids(pool: &PgPool, user_id: i64, root: i64) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT c.account_id FROM public.enrollments e
+         JOIN public.courses c ON c.id = e.course_id
+         WHERE e.root_account_id = $2 AND e.user_id = $1
+           AND e.workflow_state = 'active'
+           AND (c.workflow_state = 'available'
+                OR c.workflow_state IN ('created', 'claimed')
+                   AND e.type IN ('TeacherEnrollment', 'TaEnrollment', 'DesignerEnrollment', 'StudentViewEnrollment'))",
+    )
+    .bind(user_id)
+    .bind(root)
+    .fetch_all(pool)
+    .await
+}
+
+/// `Lti::ContextControl.deployment_ids_for_context`: for each deployment,
+/// the active control nearest the context (longest of `paths`), kept when
+/// it is `available`.
+pub async fn available_deployment_ids(pool: &PgPool, paths: &[String]) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT deployment_id FROM (
+             SELECT DISTINCT ON (deployment_id) deployment_id, available
+             FROM public.lti_context_controls
+             WHERE workflow_state NOT IN ('deleted', 'deleted_with_context') AND path = ANY($1)
+             ORDER BY deployment_id, LENGTH(path) DESC
+         ) nearest WHERE available",
+    )
+    .bind(paths)
+    .fetch_all(pool)
+    .await
+}

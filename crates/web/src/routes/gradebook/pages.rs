@@ -860,6 +860,7 @@ async fn handle_gradebook_show(req: Req, raw_course_id: String) -> Result<Respon
         ToolContext::Course(cid),
         &account_chain_ids,
         |r| ctx.try_can(r),
+        ctx.analytics_2,
     )
     .await?;
     env.insert("EMOJIS_ENABLED".into(), json!(emojis_enabled));
@@ -1176,6 +1177,7 @@ async fn render_learning_mastery(
         ToolContext::Course(cid),
         &account_chain_ids,
         |r| ctx.try_can(r),
+        ctx.analytics_2,
     )
     .await?;
     env.insert("GRADEBOOK_OPTIONS".into(), Value::Object(gb_options));

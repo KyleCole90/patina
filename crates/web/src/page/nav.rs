@@ -201,6 +201,8 @@ impl ToolTab {
 pub struct AccountFacts {
     pub id: i64,
     pub root: bool,
+    /// `root_account.site_admin?`: the site admin account's own tab list.
+    pub site_admin: bool,
     pub allow_sis_import: bool,
     /// `feature_enabled?(:new_account_reports_ui)`.
     pub new_reports_ui: bool,
@@ -241,7 +243,7 @@ pub mod rights {
         "manage_account_calendar_visibility", "manage_rate_limiting", "manage_sis", "import_sis",
         "manage_developer_keys", "view_analytics_hub", "manage_lti_registrations",
         "moderate_user_content", "manage", "undelete_courses", "view_course_changes",
-        "view_grade_changes", "view_notifications",
+        "view_grade_changes", "view_notifications", "manage_site_settings", "view_jobs",
     ];
 
     /// Every right `course_tabs` asks for.
@@ -265,7 +267,8 @@ pub mod rights {
 /// `Account#tabs_available(user)` for an account below site admin, after
 /// `AvailableSectionTabs` (which removes nothing from an account's list).
 pub fn account_tabs(a: &AccountFacts, can: &dyn Fn(&str) -> bool) -> Vec<Tab> {
-    let base = format!("/accounts/{}", a.id);
+    // `Account#to_param`
+    let base = if a.site_admin { "/accounts/site_admin".to_string() } else { format!("/accounts/{}", a.id) };
     let p = |suffix: &str| format!("{base}{suffix}");
     let manage_settings = can("manage_account_settings");
     let mut tabs = vec![];
@@ -274,33 +277,44 @@ pub fn account_tabs(a: &AccountFacts, can: &dyn Fn(&str) -> bool) -> Vec<Tab> {
             tabs.push(Tab::link(id, label, css, href));
         }
     };
-    add(can("read_course_list"), 0, "Courses", "courses", base.clone());
-    add(can("read_roster"), 6, "People", "users", p("/users"));
-    add(can("view_statistics"), 1, "Statistics", "statistics", p("/statistics"));
-    add(a.new_reports_ui && can("read_reports"), 23, "Reports", "account_reports", p("/reports"));
-    add(can("manage_role_overrides"), 2, "Permissions", "permissions", p("/permissions"));
-    add(can("manage_outcomes"), 7, "Outcomes", "outcomes", p("/outcomes"));
-    add(can("manage_rubrics"), 8, "Rubrics", "rubrics", p("/rubrics"));
-    let grading = if a.grading_scheme_updates { "/grading_settings" } else { "/grading_standards" };
-    add(can("manage_grades"), 12, "Grading", "grading_standards", p(grading));
-    add(
-        rights::GRANULAR_MANAGE_ASSIGNMENT.iter().any(|r| can(r)),
-        13, "Question Banks", "question_banks", p("/question_banks"),
-    );
-    add(can("read_course_list") && a.a11y_statistics, 25, "Accessibility", "accessibility", p("/accessibility"));
-    add(manage_settings, 3, "Sub-Accounts", "sub_accounts", p("/sub_accounts"));
-    add(can("manage_account_calendar_visibility"), 22, "Account Calendars", "account_calendars", p("/calendar_settings"));
-    add(a.root && manage_settings, 4, "Terms", "terms", p("/terms"));
-    add(a.root && manage_settings, 5, "Authentication", "authentication", p("/authentication_providers"));
-    add(can("manage_rate_limiting"), 24, "Rate Limiting", "rate_limiting", p("/rate_limiting"));
-    add(
-        a.root && a.allow_sis_import && (can("manage_sis") || can("import_sis")),
-        11, "SIS Import", "sis_import", p("/sis_import"),
-    );
+    if a.site_admin {
+        add(can("read_roster"), 6, "People", "users", p("/users"));
+        add(can("manage_role_overrides"), 2, "Permissions", "permissions", p("/permissions"));
+        add(manage_settings, 3, "Sub-Accounts", "sub_accounts", p("/sub_accounts"));
+        add(a.root && manage_settings, 5, "Authentication", "authentication", p("/authentication_providers"));
+        add(a.root && can("manage_site_settings"), 14, "Plugins", "plugins", "/plugins".into());
+        // `ReleaseNote.enabled?` is false without its dynamic settings
+        add(can("manage_rate_limiting"), 24, "Rate Limiting", "rate_limiting", p("/rate_limiting"));
+        add(a.root && can("view_jobs"), 15, "Jobs", "jobs", "/jobs".into());
+    } else {
+        add(can("read_course_list"), 0, "Courses", "courses", base.clone());
+        add(can("read_roster"), 6, "People", "users", p("/users"));
+        add(can("view_statistics"), 1, "Statistics", "statistics", p("/statistics"));
+        add(a.new_reports_ui && can("read_reports"), 23, "Reports", "account_reports", p("/reports"));
+        add(can("manage_role_overrides"), 2, "Permissions", "permissions", p("/permissions"));
+        add(can("manage_outcomes"), 7, "Outcomes", "outcomes", p("/outcomes"));
+        add(can("manage_rubrics"), 8, "Rubrics", "rubrics", p("/rubrics"));
+        let grading = if a.grading_scheme_updates { "/grading_settings" } else { "/grading_standards" };
+        add(can("manage_grades"), 12, "Grading", "grading_standards", p(grading));
+        add(
+            rights::GRANULAR_MANAGE_ASSIGNMENT.iter().any(|r| can(r)),
+            13, "Question Banks", "question_banks", p("/question_banks"),
+        );
+        add(can("read_course_list") && a.a11y_statistics, 25, "Accessibility", "accessibility", p("/accessibility"));
+        add(manage_settings, 3, "Sub-Accounts", "sub_accounts", p("/sub_accounts"));
+        add(can("manage_account_calendar_visibility"), 22, "Account Calendars", "account_calendars", p("/calendar_settings"));
+        add(a.root && manage_settings, 4, "Terms", "terms", p("/terms"));
+        add(a.root && manage_settings, 5, "Authentication", "authentication", p("/authentication_providers"));
+        add(can("manage_rate_limiting"), 24, "Rate Limiting", "rate_limiting", p("/rate_limiting"));
+        add(
+            a.root && a.allow_sis_import && (can("manage_sis") || can("import_sis")),
+            11, "SIS Import", "sis_import", p("/sis_import"),
+        );
+    }
     add(manage_settings && a.branding_allowed, 20, "Themes", "brand_configs", p("/brand_configs"));
     let keys = a.root && can("manage_developer_keys");
     add(keys, 16, "Developer Keys", "developer_keys", p("/developer_keys"));
-    add(can("view_analytics_hub"), 17, "Analytics Hub", "analytics_hub", p("/analytics_hub"));
+    add(!a.site_admin && can("view_analytics_hub"), 17, "Analytics Hub", "analytics_hub", p("/analytics_hub"));
     add(
         keys || (a.sub_account_apps && !a.root && can("manage_lti_registrations")),
         18, "Apps", "apps", p("/apps"),

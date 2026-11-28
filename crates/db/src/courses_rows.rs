@@ -365,13 +365,21 @@ pub async fn user_course_nicknames(
     pool: &PgPool,
     user_id: i64,
 ) -> Result<Vec<(String, String)>, sqlx::Error> {
-    sqlx::query_as(
+    let rows: Vec<(String, String)> = sqlx::query_as(
         "SELECT sub_key, value FROM public.user_preference_values
          WHERE user_id = $1 AND key = 'course_nicknames'",
     )
     .bind(user_id)
     .fetch_all(pool)
-    .await
+    .await?;
+    // `value` is serialized YAML (`--- nickname`)
+    Ok(rows
+        .into_iter()
+        .map(|(k, v)| {
+            let decoded = canvas_core::yaml::decode(&v).ok().and_then(|y| y.as_str().map(str::to_string));
+            (k, decoded.unwrap_or(v))
+        })
+        .collect())
 }
 
 /// Check if user has an active observer link for another user (`User#grants_right?(:read)` / observer check).

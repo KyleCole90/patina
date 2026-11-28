@@ -115,10 +115,11 @@ pub fn base(i: &Inputs) -> Result<Map<String, Value>, &'static str> {
     for f in ROOT_ACCOUNT_FEATURES {
         features.insert(f.to_string(), json!(s.flag(Owner::Root, f)));
     }
-    // JS_ENV_ROOT_ACCOUNT_SERVICES: allowed_services is unset (the shell checks)
-    features.insert("account_survey_notifications".into(), json!(false));
+    // JS_ENV_ROOT_ACCOUNT_SERVICES
+    features.insert("account_survey_notifications".into(), json!(s.survey_notifications));
     for f in BRAND_ACCOUNT_FEATURES {
-        features.insert(f.to_string(), json!(s.flag(Owner::Root, f)));
+        let on = s.brand_flags.as_ref().map_or_else(|| s.flag(Owner::Root, f), |b| b[f]);
+        features.insert(f.to_string(), json!(on));
     }
     let cx = i.context;
     features.insert("canvas_k6_theme".into(), cx.map_or(Value::Null, |c| c.k6_theme.clone()));
@@ -213,6 +214,10 @@ pub fn base(i: &Inputs) -> Result<Map<String, Value>, &'static str> {
     }
     if user_flag("disable_alert_timeouts") {
         put("flashAlertTimeout", json!(86_400_000));
+    }
+    // `@domain_root_account.kill_joy?`
+    if s.root_settings.truthy("kill_joy") {
+        put("KILL_JOY", json!(true));
     }
     put("DIRECT_SHARE_ENABLED", json!(cx.is_some_and(|c| c.direct_share)));
     put("CAN_VIEW_CONTENT_SHARES", json!(s.non_student_enrollment() || s.account_membership()));

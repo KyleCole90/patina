@@ -44,8 +44,7 @@ fn wants_json(req: &Request) -> bool {
 
 async fn index_v1(State(app): State<AppState>, req: Request) -> Response {
     if !wants_json(&req) {
-        let (parts, body) = req.into_parts();
-        return crate::proxy::forward_parts(&app, parts, body, "jobs#index HTML page (site_admin layout)").await;
+        return crate::page::serve(app, req, html::index_page).await;
     }
     api::serve(app, req, |call| index_action(call, false)).await
 }
@@ -294,4 +293,220 @@ async fn batch_update_action(call: Call, is_api: bool) -> Outcome {
     };
 
     Ok(call.json(json!({ "status": "OK", "count": count })))
+}
+
+/// `GET /jobs_v1` (HTML): `JobsController#index` `format.html`, the site
+/// admin "Jobs CP" page. The grids load their rows from `/jobs_v1?only=`.
+mod html {
+use axum::response::Response;
+use serde_json::{Map, json};
+
+use crate::api::Fallback;
+use crate::page::{self, AccountShell, Crumb, Page, Req, Shell};
+use crate::redirect::html_escape;
+
+const STYLE: &str = r##"<style type="text/css">
+  #content {
+    position: relative;
+    padding: 10px;
+  }
+  span.has-failed-attempts, span.on-hold, span.slow {
+    color: orange;
+  }
+  span.has-failed-max-attempts, span.super-slow {
+    color: red;
+  }
+  dl#job-attributes dt {
+    float:left;
+    clear:left;
+  }
+  dl#job-attributes dd {
+    padding-left: 2em;
+    float:left;
+  }
+  #show-job {
+    margin-left: 25px;
+    float:left;
+  }
+  #show-job dt {
+    font-weight: bold;
+  }
+  #show-job h4 {
+    font-size: 14px;
+  }
+  h2 {
+    font-size: 16px;
+  }
+  div.grid {
+    border: 2px solid #ccc;
+    margin-bottom: 10px;
+  }
+  #tags-wrapper h2 { float:left; }
+  #tags-flavor {
+    float:right;
+  }
+  #jobs-grid { float:left; margin-top: 6px; }
+  .slick-row.ui-state-active {
+    color: black;
+    font-weight: normal;
+  }
+  .selected {
+    background-color: #ddd;
+  }
+  .show-field-wrapper { display: none; }
+  textarea.show-field { width: 850px; height: 630px; }
+  .unloaded-id { color: #aaa; }
+</style>"##;
+
+const SHOW_JOB: &str = r##"<div id="show-job">
+  <h2>Selected Job</h2>
+  <h4>id: <a href="#" id="job-id-link"><span id="job-id" class="show-field">&nbsp;</span></a></h4>
+  <h4>tag: <span id='job-tag' class='show-field'>&nbsp;</span></h4>
+  <h4>strand: <span id='job-strand' class='show-field'>&nbsp;</span></h4>
+  <h4>singleton: <span id='job-singleton' class='show-field'>&nbsp;</span></h4>
+  <h4>shard: <span id='job-shard_id' class='show-field'>&nbsp;</span></h4>
+  <table id='job-attributes' cellspacing="0">
+    <tr>
+      <td width="150">Priority:</td>
+      <td id="job-priority" class="show-field">&nbsp;</td>
+    </tr>
+    <tr>
+      <td>Attempts:</td>
+      <td id="job-attempts" class="show-field">&nbsp;</td>
+    </tr>
+    <tr>
+      <td>Max Attempts:</td>
+      <td id="job-max_attempts" class="show-field">&nbsp;</td>
+    </tr>
+    <tr>
+      <td>Locked By:</td>
+      <td id="job-locked_by" class="show-field">&nbsp;</td>
+    </tr>
+    <tr>
+      <td>Run At:</td>
+      <td id="job-run_at" class="show-field">&nbsp;</td>
+    </tr>
+    <tr>
+      <td>Locked At:</td>
+      <td id="job-locked_at" class="show-field">&nbsp;</td>
+    </tr>
+    <tr>
+      <td>Failed At:</td>
+      <td id="job-failed_at" class="show-field">&nbsp;</td>
+    </tr>
+    <tr>
+      <td>Original Job ID:</td>
+      <td id="job-original_job_id" class="show-field">&nbsp;</td>
+    </tr>
+    <tr>
+      <td>Handler:</td>
+      <td><div id='job-handler-wrapper' /></td>
+    </tr>
+    <tr>
+      <td>Last Error:</td>
+      <td><div id='job-last_error-wrapper' /></td>
+    </tr>
+  </table>
+</div>"##;
+
+/// `options_for_select(pairs, selected)`.
+fn options(pairs: &[(&str, &str)], selected: &str) -> String {
+    pairs
+        .iter()
+        .map(|(label, value)| {
+            let sel = if *value == selected { "selected=\"selected\" " } else { "" };
+            format!("<option {sel}value=\"{}\">{label}</option>", html_escape(value))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub async fn index_page(req: Req) -> Result<Response, Fallback> {
+    let shell = Shell::load(&req).await?;
+    // `set_site_admin_context`; `require_site_admin_with_permission(:view_jobs)`
+    let ctx = AccountShell::load_site_admin(&req, &shell, &["manage_jobs"]).await?;
+    if !ctx.can("view_jobs") {
+        return Err(Fallback("jobs#index unauthorized"));
+    }
+    let manage = ctx.can("manage_jobs");
+    let flavor = req.params.get("flavor").filter(|f| !f.is_empty()).unwrap_or("current").to_string();
+    let q = req.params.get("q").filter(|q| !q.is_empty()).map(str::to_string);
+    let base = format!("{}/jobs_v1", req.base_url());
+
+    let jobs_opts = json!({
+        "max_attempts": 1,
+        "flavor": flavor,
+        "url": format!("{base}?only=jobs"),
+        "batch_update_url": format!("{base}/batch_update"),
+        "job_url": base,
+        "on_hold_attempt_count": 50,
+        "limit": 100,
+        "starting_query": q,
+        "slow_threshold": 600,
+        "super_slow_threshold": 3600,
+    });
+    let mut running_opts = jobs_opts.clone();
+    running_opts["url"] = json!(format!("{base}?only=running"));
+    running_opts["starting_query"] = json!(null);
+    running_opts["refresh_rate"] = json!(2000);
+    let tags_opts = json!({ "url": format!("{base}?only=tags"), "refresh_rate": 10000 });
+    let mut env = Map::new();
+    env.insert("JOBS".into(), json!({ "opts": jobs_opts, "running_opts": running_opts, "tags_opts": tags_opts }));
+
+    let manage_buttons = if manage {
+        "\n      <button id='select-all-jobs'>select all</button>\n      With Selection: \n      <button id='hold-jobs'>hold</button>\n      <button id='un-hold-jobs'>un-hold</button>\n      <button id='delete-jobs'>delete</button>"
+    } else {
+        ""
+    };
+    let content = format!(
+        r##"{STYLE}
+
+<div id="running-wrapper" style="float:left">
+  <h2>Running Jobs</h2>
+  <div id="running-grid" style="width:700px; height:250px;" class='grid'>
+  </div>
+</div>
+<div id="tags-wrapper" style="float:right">
+  <h2>Popular Tags</h2>
+  <select id="tags-flavor">
+    {tags}
+  </select>
+  <div id="tags-grid" style="clear:both; width:250px; height:250px" class='grid'>
+  </div>
+</div>
+<div style="clear:both">
+  <h2>Jobs List</h2>
+  <div id="jobs-grid-controls">
+    <select id="jobs-flavor">
+      {jobs}
+    </select>
+    <input type='search' results='15' placeholder='Search Jobs' autosave='canvas-jobs-search' id='jobs-search' name='q' value="{qv}" />
+    <button id='jobs-refresh'>refresh</button>
+    Total: <span id='jobs-total'></span>{manage_buttons}
+  </div>
+  <div id="jobs-grid" style="width:700px; height:300px;" class='grid'>
+  </div>
+{SHOW_JOB}
+</div>
+"##,
+        tags = options(&[("Current", "current"), ("All", "all")], &flavor),
+        jobs = options(
+            &[("Current", "current"), ("Future", "future"), ("Failed", "failed"), ("ID", "id"), ("Strand", "strand"), ("Tag", "tag")],
+            &flavor
+        ),
+        qv = q.as_deref().map(html_escape).unwrap_or_default(),
+    );
+    let page = ctx.page(Page {
+        title: Some("Jobs CP".into()),
+        css_bundles: vec!["slickgrid"],
+        deferred_js_bundles: vec!["jobs"],
+        env,
+        crumbs: vec![Crumb::text("Jobs")],
+        active_tab: Some("jobs"),
+        js_env_from_view: true,
+        content,
+        ..Page::default()
+    });
+    page::render(&req, &shell, page).await
+}
 }

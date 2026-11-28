@@ -117,6 +117,11 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     if UNPORTED_ROOT_FLAGS.iter().any(|f| shell.flag(Owner::Root, f)) {
         return Err(Fallback("layout feature flag"));
     }
+    // `brand_config_account` is the context's account, which the shell
+    // didn't resolve
+    if shell.brand_flags.is_some() && page.context.is_some() {
+        return Err(Fallback("brand account below the root"));
+    }
     let ua = req.user_agent.as_deref().unwrap_or_default().to_ascii_lowercase();
     if ["ipod", "iphone", "ipad", "android"].iter().any(|m| ua.contains(m)) {
         return Err(Fallback("mobile_device?"));
@@ -440,17 +445,24 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 font_preloads => fonts,
                 fonts_css,
                 brand_css => a.default_brand_url("css", hc),
+                head_js_env => !page.js_env_from_view,
                 pre_cookie_consent => Tpl::from_safe_string(js_env["PRE_COOKIE_CONSENT"].as_str().unwrap_or("null").to_string()),
                 common_css,
                 css_bundles => css,
                 apple_touch_icon,
                 favicon,
                 head_extra => Tpl::from_safe_string(page.head_extra),
-                inst => Tpl::from_safe_string(json_for_html(&json!({
-                    "environment": if req.ctx.app.test_mode { "test" } else { "production" },
-                    "logPageViews": true,
-                    "editorButtons": page.editor_buttons,
-                }))),
+                inst => Tpl::from_safe_string(json_for_html(&{
+                    let mut inst = serde_json::Map::new();
+                    inst.insert("environment".into(), json!(if req.ctx.app.test_mode { "test" } else { "production" }));
+                    // `global_inst_object` keeps only truthy values
+                    if shell.google_previews_disabled {
+                        inst.insert("disableGooglePreviews".into(), json!(true));
+                    }
+                    inst.insert("logPageViews".into(), json!(true));
+                    inst.insert("editorButtons".into(), json!(page.editor_buttons));
+                    serde_json::Value::Object(inst)
+                })),
                 env => Tpl::from_safe_string(json_for_html(&js_env)),
                 handlebars_index => Tpl::from_safe_string(a.handlebars_index.clone()),
                 remotes => Tpl::from_safe_string(

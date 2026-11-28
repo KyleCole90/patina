@@ -44,6 +44,14 @@ pub struct Shell {
     /// `user.avatar_image_url.nil?`, emitted in `ENV.current_user` when `avatars_enabled`.
     pub avatar_is_fallback: bool,
     flags: HashMap<(Owner, &'static str), bool>,
+    /// `JS_ENV_BRAND_ACCOUNT_FEATURES` on `BrandAccountChainResolver`'s account,
+    /// set when an account below the root overrides one of them. Pages with a
+    /// course, account or group context read their own account instead.
+    pub brand_flags: Option<HashMap<&'static str, bool>>,
+    /// `!service_enabled?(:google_docs_previews)`: `INST.disableGooglePreviews`.
+    pub google_previews_disabled: bool,
+    /// `JS_ENV_ROOT_ACCOUNT_SERVICES`: `service_enabled?(:account_survey_notifications)`.
+    pub survey_notifications: bool,
     /// `Account.site_admin.lookup_feature_flag("use_dyslexic_font")` on the
     /// user, as `can_see_dyslexic_font_feature_flag?` reads it.
     pub can_see_dyslexic: bool,
@@ -187,7 +195,7 @@ impl Shell {
 
     /// Like [`Shell::load`] for actions that handle `?embed=true` (`mobile_embed` layout).
     pub async fn load_allow_embed(req: &Req) -> Result<Shell, Fallback> {
-        let shell = Self::load_inner(req, false, None, None, true, false).await?;
+        let shell = Self::load_inner(req, false, None, None, true, false, Allow::default()).await?;
         if shell.k5_user {
             return Err(Fallback("k5 user"));
         }
@@ -207,12 +215,12 @@ impl Shell {
     /// Like [`Shell::load`] but also for K-5 users; the page must render
     /// what `k5_user?` changes.
     pub async fn load_k5(req: &Req) -> Result<Shell, Fallback> {
-        Self::load_inner(req, false, None, None, false, false).await
+        Self::load_inner(req, false, None, None, false, false, Allow::default()).await
     }
 
     /// Like [`Shell::load_k5`], allowing non-UTC user time zones.
     pub async fn load_k5_tz(req: &Req) -> Result<Shell, Fallback> {
-        Self::load_inner(req, false, None, None, false, true).await
+        Self::load_inner(req, false, None, None, false, true, Allow::default()).await
     }
 
     /// Like [`Shell::load_k5`] for pages that handle observers with
@@ -222,7 +230,19 @@ impl Shell {
         course_id: Option<i64>,
         cookie_hdr: Option<&str>,
     ) -> Result<Shell, Fallback> {
-        Self::load_inner(req, true, course_id, cookie_hdr, false, false).await
+        Self::load_inner(req, true, course_id, cookie_hdr, false, false, Allow::default()).await
+    }
+
+    /// Like [`Shell::load_k5`] for pages that read the root's
+    /// `allowed_services` themselves (the account settings page).
+    pub async fn load_k5_any_services(req: &Req) -> Result<Shell, Fallback> {
+        Self::load_inner(req, false, None, None, false, false, Allow { root_services: true, ..Allow::default() }).await
+    }
+
+    /// Like [`Shell::load_k5`] for pages that read `course_nicknames`
+    /// preference rows themselves (`courses#index`).
+    pub async fn load_k5_nicknames(req: &Req) -> Result<Shell, Fallback> {
+        Self::load_inner(req, false, None, None, false, false, Allow { course_nicknames: true, ..Allow::default() }).await
     }
 
     async fn load_inner(
@@ -232,6 +252,7 @@ impl Shell {
         cookie_hdr: Option<&str>,
         allow_embed: bool,
         allow_user_tz: bool,
+        allow: Allow,
     ) -> Result<Shell, Fallback> {
         let ctx = &req.ctx;
         let login = ctx.login.as_ref().ok_or(Fallback("page without a login"))?;
@@ -301,7 +322,7 @@ impl Shell {
                 .default_time_zone
                 .as_deref()
                 .is_some_and(|z| !z.is_empty() && z != "UTC" && z != "Etc/UTC")
-            || !root_services_supported(root.allowed_services.as_deref())
+            || (!allow.root_services && !root_services_supported(root.allowed_services.as_deref()))
         {
             return Err(Fallback("root locale, time zone or services"));
         }
@@ -325,7 +346,7 @@ impl Shell {
             prefs = replace_external_pref(user.preferences.as_deref(), "files_ui_version", ext.as_deref())
                 .ok_or(Fallback("external files_ui_version yaml"))?;
         }
-        for key in ["dashboard_url", "horizon_account_ids", "kill_joy"] {
+        for key in ["dashboard_url", "horizon_account_ids"] {
             if root_settings.truthy(key) {
                 return Err(Fallback("root account setting"));
             }
@@ -350,7 +371,7 @@ impl Shell {
             return Err(Fallback("brand_config"));
         }
         let k5_association = unported::k5_user_association(pool, me).await?;
-        if unported::user_preference_values(pool, me).await? {
+        if unported::user_preference_values_besides(pool, me, allow.course_nicknames).await? {
             return Err(Fallback("user_preference_values"));
         }
         let has_groups = unported::has_current_active_groups(pool, me, ctx.clock.now_naive()).await?;
@@ -411,8 +432,9 @@ impl Shell {
         // false, so a subaccount of `root` differs from `root` only if one of
         // `BRAND_ACCOUNT_FEATURES` differs on it. Accounts outside `root` are
         // ignored by `BrandAccountChainResolver`.
+        let mut brand_varies = false;
         for &(u, a, _) in &facts.user_accounts {
-            if u != UserId(me) || a == AccountId(root.id) {
+            if u != UserId(me) || a == AccountId(root.id) || brand_varies {
                 continue;
             }
             let acc_root = match facts.accounts.get(&a) {
@@ -427,10 +449,23 @@ impl Shell {
             };
             for &name in BRAND_ACCOUNT_FEATURES {
                 if env.feature_enabled(&target, name).await? != flags[&(Owner::Root, name)] {
-                    return Err(Fallback("brand account below the root"));
+                    brand_varies = true;
                 }
             }
         }
+        let brand_flags = if brand_varies {
+            let brand = resolve_brand_account(pool, me, root.id).await?;
+            let target = Target::load(&env, ContextRef::Account(brand))
+                .await?
+                .ok_or(Fallback("brand account below the root"))?;
+            let mut m = HashMap::new();
+            for &name in BRAND_ACCOUNT_FEATURES {
+                m.insert(name, env.feature_enabled(&target, name).await?);
+            }
+            Some(m)
+        } else {
+            None
+        };
         let user_target = user_target.expect("loaded above");
         let site_admin_reader = env.site_admin_reader(Some(me)).await?;
         let dyslexic = env
@@ -490,6 +525,8 @@ impl Shell {
                 }
             }
         };
+        let google_previews_disabled = !root_service_enabled(root.allowed_services.as_deref(), "google_docs_previews");
+        let survey_notifications = root_service_enabled(root.allowed_services.as_deref(), "account_survey_notifications");
         let mut shell = Shell {
             user,
             email,
@@ -507,6 +544,9 @@ impl Shell {
             host: req.host.clone(),
             root,
             flags,
+            brand_flags,
+            google_previews_disabled,
+            survey_notifications,
             can_see_dyslexic,
             has_groups,
             open_registration,
@@ -896,6 +936,44 @@ pub(crate) fn root_service_enabled(allowed_services: Option<&str>, service: &str
 
 /// Whether `allowed_services` leaves every built-in Canvas service that affects
 /// the page shell (other than `avatars`, which the shell renders) at its default.
+/// Shell checks a page opts out of because it handles the state itself.
+#[derive(Clone, Copy, Default)]
+struct Allow {
+    /// Non-default root `allowed_services`.
+    root_services: bool,
+    /// `course_nicknames` rows in `user_preference_values`.
+    course_nicknames: bool,
+}
+
+/// `BrandAccountChainResolver#resolve`, or the root when it finds nothing.
+async fn resolve_brand_account(pool: &canvas_db::PgPool, user: i64, root: i64) -> Result<i64, Fallback> {
+    let assoc = canvas_db::nav_tabs::brand_associated_accounts(pool, user, root).await?;
+    if assoc.is_empty() {
+        return Ok(root);
+    }
+    let enrolled = canvas_db::nav_tabs::brand_enrollment_account_ids(pool, user, root).await?;
+    Ok(brand_chain(&assoc, &enrolled, root))
+}
+
+fn brand_chain(assoc: &[(i64, Option<i64>)], enrolled: &[i64], root: i64) -> i64 {
+    let actives: Vec<i64> = enrolled.iter().copied().filter(|e| assoc.iter().any(|&(a, _)| a == *e)).collect();
+    if actives.len() == 1 {
+        return actives[0];
+    }
+    let mut last = root;
+    loop {
+        if enrolled.contains(&last) {
+            break;
+        }
+        let children: Vec<i64> = assoc.iter().filter(|&&(_, p)| p == Some(last)).map(|&(a, _)| a).collect();
+        if children.len() != 1 {
+            break;
+        }
+        last = children[0];
+    }
+    last
+}
+
 fn root_services_supported(allowed_services: Option<&str>) -> bool {
     root_service_enabled(allowed_services, "google_drive")
         && root_service_enabled(allowed_services, "google_docs_previews")
@@ -905,7 +983,17 @@ fn root_services_supported(allowed_services: Option<&str>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{english_only, replace_external_pref, root_service_enabled, root_services_supported};
+    use super::{brand_chain, english_only, replace_external_pref, root_service_enabled, root_services_supported};
+
+    #[test]
+    fn brand_chain_matches_brand_account_chain_resolver() {
+        // root 1 > sub 2 > nested 3; enrolled in courses of 2 and 3
+        let assoc = [(1, None), (2, Some(1)), (3, Some(2))];
+        assert_eq!(brand_chain(&assoc, &[2, 3], 1), 2);
+        assert_eq!(brand_chain(&assoc, &[3], 1), 3);
+        assert_eq!(brand_chain(&assoc, &[], 1), 3);
+        assert_eq!(brand_chain(&[(1, None), (2, Some(1)), (4, Some(1))], &[], 1), 1);
+    }
 
     #[test]
     fn root_services_match_rails_allowed_services_hash() {

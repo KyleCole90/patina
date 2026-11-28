@@ -493,6 +493,7 @@ async fn account_tabs_action(
     let af = AccountFacts {
         id: account.id,
         root: is_root,
+        site_admin: false,
         allow_sis_import: account.allow_sis_import,
         new_reports_ui: flag_enabled(&call, ContextRef::Account(account.id), "new_account_reports_ui").await?,
         grading_scheme_updates: flag_enabled(&call, ContextRef::Account(site_admin), "grading_scheme_updates").await?,

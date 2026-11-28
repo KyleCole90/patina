@@ -1562,6 +1562,7 @@ pub async fn web_show_html(req: Req, raw_course: String, raw_id: String) -> Resu
             ToolContext::Course(course.id),
             &acct_chain,
             |r| Some(ctx.can(r)),
+            ctx.analytics_2,
         )
         .await?;
     }

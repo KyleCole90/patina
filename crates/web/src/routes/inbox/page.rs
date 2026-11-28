@@ -34,7 +34,8 @@ async fn inbox_index_page(req: Req) -> Result<Response, Fallback> {
         return Ok(res);
     }
 
-    let shell = Shell::load(&req).await?;
+    // `conversations#index` ignores `embed`
+    let shell = Shell::load_allow_embed(&req).await?;
     // reject_student_view_student
     if shell.fake_student() {
         return Err(Fallback("student view user"));

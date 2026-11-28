@@ -2981,7 +2981,7 @@ async fn notes_update_action(call: Call, raw_id: String) -> Outcome {
 }
 
 pub async fn notes_destroy(State(app): State<AppState>, Path(id): Path<String>, req: Request) -> Response {
-    api::serve(app, req, move |call| notes_destroy_action(call, id)).await
+    api::serve_json(app, req, move |call| notes_destroy_action(call, id)).await
 }
 
 pub async fn notes_method_override(

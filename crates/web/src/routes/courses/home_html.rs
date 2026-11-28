@@ -2140,7 +2140,7 @@ async fn courses_index_page(req: Req) -> Result<Response, Fallback> {
         }
     }
     // `set_k5_mode(require_k5_theme: true)` and the K-5 titles are ported
-    let shell = Shell::load_k5(&req).await?;
+    let shell = Shell::load_k5_nicknames(&req).await?;
     let pool = req.ctx.app.db.default_pool();
     let me = shell.user.id;
     let now = req.ctx.clock.now_naive();

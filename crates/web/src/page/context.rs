@@ -26,6 +26,9 @@ use crate::policy_flags::PolicyFlags;
 /// A course page's `@context`.
 pub struct CourseShell {
     pub course: NavCourse,
+    /// `feature_enabled?(:analytics_2)`: whether the admin analytics tool
+    /// shows here (`ContextExternalTool#feature_flag_enabled?`).
+    pub analytics_2: bool,
     rights: HashMap<&'static str, bool>,
     tabs: Vec<Tab>,
     crumb: Crumb,
@@ -297,7 +300,18 @@ impl CourseShell {
         let rights = flags.rights(&facts, c, me, &names, req.ctx.clock.now_naive()).await?;
         let can = |r: &str| rights[r];
 
-        let tools = tool_tabs(&shell.tools, "course_navigation", |t| {
+        let gate = ToolGate {
+            deployments: if flags.get(ContextRef::Account(course.root_account_id), "lti_registrations_next").await? {
+                let mut chain_ids = chain(&facts, course.account_id);
+                chain_ids.reverse();
+                Some(control_deployments(pool, &chain_ids, Some(id)).await?)
+            } else {
+                None
+            },
+            analytics: flags.get(ContextRef::Course(id), "analytics_2").await?,
+        };
+        let analytics_2 = gate.analytics;
+        let tools = tool_tabs(&shell.tools, "course_navigation", gate, |t| {
             (t.context_type == "Course" && t.context_id == id)
                 || (t.context_type == "Account" && chain(&facts, course.account_id).contains(&t.context_id))
         })?;
@@ -481,6 +495,7 @@ impl CourseShell {
             vec![]
         };
         Ok(CourseShell {
+            analytics_2,
             course,
             rights,
             tabs,
@@ -535,7 +550,13 @@ impl AccountShell {
         if shell.fake_student() {
             return Err(Fallback("student view user"));
         }
-        Self::load_with(req, shell, id, extra, false).await
+        Self::load_with(req, shell, id, extra, false, false).await
+    }
+
+    /// [`AccountShell::load`] for the site admin account
+    /// (`set_site_admin_context`), with its own tab list.
+    pub async fn load_site_admin(req: &Req, shell: &Shell, extra: &[&'static str]) -> Result<AccountShell, Fallback> {
+        Self::load_with(req, shell, shell.site_admin, extra, true, true).await
     }
 
     /// [`AccountShell::load`] for an account under another root account. Only
@@ -544,7 +565,7 @@ impl AccountShell {
         if shell.fake_student() {
             return Err(Fallback("student view user"));
         }
-        Self::load_with(req, shell, id, extra, true).await
+        Self::load_with(req, shell, id, extra, true, false).await
     }
 
     async fn load_with(
@@ -553,6 +574,7 @@ impl AccountShell {
         id: i64,
         extra: &[&'static str],
         any_root: bool,
+        site_admin: bool,
     ) -> Result<AccountShell, Fallback> {
         let pool = req.ctx.app.db.default_pool();
         let me = shell.user.id;
@@ -561,7 +583,7 @@ impl AccountShell {
             return Err(Fallback("account state"));
         }
         let root = account.root_account_id.filter(|&r| r != 0).unwrap_or(account.id);
-        if (!any_root && root != shell.root.id) || id == shell.site_admin {
+        if (!any_root && root != shell.root.id) || (id == shell.site_admin) != site_admin {
             return Err(Fallback("account outside the domain root"));
         }
         if account.default_time_zone.as_deref().is_some_and(|z| z != "UTC" && z != "Etc/UTC") {
@@ -599,7 +621,17 @@ impl AccountShell {
         let can = |r: &str| rights[r];
 
         let account_chain = chain(&facts, id);
-        let tools = tool_tabs(&shell.tools, "account_navigation", |t| {
+        let gate = ToolGate {
+            deployments: if flags.get(rootc, "lti_registrations_next").await? {
+                let mut chain_ids = account_chain.clone();
+                chain_ids.reverse();
+                Some(control_deployments(pool, &chain_ids, None).await?)
+            } else {
+                None
+            },
+            analytics: flags.get(ctx, "admin_analytics").await?,
+        };
+        let tools = tool_tabs(&shell.tools, "account_navigation", gate, |t| {
             t.context_type == "Account" && account_chain.contains(&t.context_id)
         })?;
         if !is_root && !tools.is_empty() {
@@ -618,6 +650,7 @@ impl AccountShell {
         let af = AccountFacts {
             id,
             root: is_root,
+            site_admin,
             allow_sis_import: account.allow_sis_import,
             new_reports_ui: flags.get(ctx, "new_account_reports_ui").await?,
             grading_scheme_updates: flags.get(sa, "grading_scheme_updates").await?,
@@ -625,7 +658,8 @@ impl AccountShell {
             branding_allowed: branding_allowed(&facts, id, is_root),
             sub_account_apps: flags.get(rootc, "canvas_apps_sub_account_access").await?
                 && flags.get(rootc, "lti_registrations_usage_data").await?,
-            admin_tools: ["undelete_courses", "view_course_changes", "view_grade_changes", "view_notifications"]
+            // `can_see_admin_tools_tab?` is false on site admin
+            admin_tools: !site_admin && ["undelete_courses", "view_course_changes", "view_grade_changes", "view_notifications"]
                 .iter()
                 .any(|p| manageable(&facts, &flags, id, is_root, p) && can(p)),
             eportfolios_deprecated,
@@ -664,7 +698,9 @@ impl AccountShell {
             crumb_ids.extend(anc_ids);
         }
         let name = account.name.clone().unwrap_or_default();
-        crumbs.push(if can("read") { Crumb::link(name.clone(), format!("/accounts/{id}")) } else { Crumb::text(name.clone()) });
+        // `Account#to_param`
+        let param = if site_admin { "site_admin".to_string() } else { id.to_string() };
+        crumbs.push(if can("read") { Crumb::link(name.clone(), format!("/accounts/{param}")) } else { Crumb::text(name.clone()) });
         crumb_ids.push(None);
         let env = ContextEnv {
             asset_string: format!("account_{id}"),
@@ -682,7 +718,7 @@ impl AccountShell {
             }),
             group: None,
             current_context: (can("read") || can("read_as_admin")).then(|| {
-                json!({ "id": id, "name": name, "type": "Account", "url": format!("{}/accounts/{id}", shell.base_url) })
+                json!({ "id": id, "name": name, "type": "Account", "url": format!("{}/accounts/{param}", shell.base_url) })
             }),
         };
         let editor_buttons = if shell.tools.iter().any(|t| t.placements.iter().any(|p| p == "editor_button")) {
@@ -1066,22 +1102,71 @@ pub(super) fn tools_supported(tools: &[NavTool]) -> bool {
         if t.placements.is_empty() && t.lti_version == "1.3" {
             return true;
         }
+        // a 1.3 tool on navigation placements only: [`tool_tabs`] renders them
+        // the way it renders 1.1 tools
+        if (t.lti_version == "1.3" || t.developer_key_id.is_some())
+            && !matches!(t.tool_id.as_deref(), Some(QUIZ_LTI | ADMIN_ANALYTICS))
+            && t.placements.iter().all(|p| NAV_PLACEMENTS.contains(&p.as_str()))
+        {
+            return true;
+        }
         t.lti_version == "1.1"
             && t.developer_key_id.is_none()
-            && (t.tool_id.is_none() || t.tool_id.as_deref() == Some("Quizzes 2"))
+            && (t.tool_id.is_none() || matches!(t.tool_id.as_deref(), Some(QUIZ_LTI | ADMIN_ANALYTICS)))
             && t.placements
                 .iter()
                 .all(|p| super::rce::SUPPORTED_TOOL_PLACEMENTS.contains(&p.as_str()))
     })
 }
 
+/// `Lti::ContextControl.self_and_all_parent_paths(context)` (`a1.a2.c3.`,
+/// root first) and the deployments available there.
+async fn control_deployments(pool: &canvas_db::PgPool, root_first: &[i64], course: Option<i64>) -> Result<Vec<i64>, Fallback> {
+    let mut paths = vec![];
+    let mut path = String::new();
+    for a in root_first {
+        path.push_str(&format!("a{a}."));
+        paths.push(path.clone());
+    }
+    if let Some(c) = course {
+        path.push_str(&format!("c{c}."));
+        paths.push(path);
+    }
+    Ok(canvas_db::nav_tabs::available_deployment_ids(pool, &paths).await?)
+}
+
+const NAV_PLACEMENTS: &[&str] = &["course_navigation", "account_navigation"];
+/// `ContextExternalTool::QUIZ_LTI`.
+const QUIZ_LTI: &str = "Quizzes 2";
+/// `ContextExternalTool::ADMIN_ANALYTICS`.
+const ADMIN_ANALYTICS: &str = "admin-analytics";
+
+/// What [`tool_tabs`] reads besides the tools.
+pub(super) struct ToolGate {
+    /// With the root's `lti_registrations_next`, the 1.3 deployments an
+    /// available `Lti::ContextControl` keeps
+    /// (`ToolFinderUtils.filter_by_unavailable_context_controls`).
+    pub deployments: Option<Vec<i64>>,
+    /// `feature_flag_enabled?` for the admin analytics tool: `analytics_2`
+    /// on a course, `admin_analytics` on an account.
+    pub analytics: bool,
+}
+
 /// `Lti::ExternalToolTab#tabs` for the tools `scope` keeps that have the
 /// placement, sorted by id.
-fn tool_tabs(tools: &[NavTool], placement: &str, scope: impl Fn(&NavTool) -> bool) -> Result<Vec<ToolTab>, Fallback> {
+fn tool_tabs(tools: &[NavTool], placement: &str, gate: ToolGate, scope: impl Fn(&NavTool) -> bool) -> Result<Vec<ToolTab>, Fallback> {
     let mut out = vec![];
     for t in tools.iter().filter(|t| scope(t) && t.placements.iter().any(|p| p == placement)) {
-        if t.lti_version != "1.1" || t.developer_key_id.is_some() || t.tool_id.is_some() {
-            return Err(Fallback("LTI tool nav tab"));
+        let lti13 = t.lti_version != "1.1" || t.developer_key_id.is_some();
+        if t.lti_version != "1.1" && gate.deployments.as_ref().is_some_and(|d| !d.contains(&t.id)) {
+            continue;
+        }
+        match t.tool_id.as_deref() {
+            Some(ADMIN_ANALYTICS) if !gate.analytics => continue,
+            Some(ADMIN_ANALYTICS) => {}
+            Some(_) if !lti13 => return Err(Fallback("LTI tool nav tab")),
+            Some(QUIZ_LTI) => return Err(Fallback("LTI tool nav tab")),
+            _ => {}
         }
         let s = Settings::parse(t.settings.as_deref());
         let Some(Yaml::Hash(p)) = s.get(placement) else { return Err(Fallback("tool placement settings")) };
@@ -1300,7 +1385,9 @@ mod tests {
         assert!(tools_supported(&[mk(Some("Quizzes 2"), &[])]));
         let lti13 = |placements: &[&str]| NavTool { lti_version: "1.3".into(), developer_key_id: Some(1), ..mk(Some("LTI Test Tool"), placements) };
         assert!(tools_supported(&[lti13(&[])]));
-        assert!(!tools_supported(&[lti13(&["course_navigation"])]));
+        assert!(tools_supported(&[lti13(&["course_navigation", "account_navigation"])]));
+        assert!(!tools_supported(&[lti13(&["course_navigation", "submission_type_selection"])]));
+        assert!(tools_supported(&[mk(Some("admin-analytics"), &["course_navigation", "student_context_card"])]));
         assert!(tools_supported(&[mk(None, &["post_grades"])]));
         assert!(tools_supported(&[mk(None, &["quiz_index_menu", "discussion_topic_index_menu"])]));
         assert!(!tools_supported(&[mk(Some("chat"), &[])]));

@@ -378,6 +378,22 @@ pub async fn external_tools_display_hashes(
     custom_settings: &[&str],
     can_right: impl Fn(&str) -> Option<bool>,
 ) -> Result<Vec<Value>, Fallback> {
+    display_hashes(pool, base_url, placement, context, account_chain_ids, custom_settings, can_right, None).await
+}
+
+/// [`external_tools_display_hashes`], with the admin analytics tool's
+/// `feature_flag_enabled?` when the caller knows it.
+#[allow(clippy::too_many_arguments)]
+pub async fn display_hashes(
+    pool: &PgPool,
+    base_url: &str,
+    placement: &str,
+    context: ToolContext,
+    account_chain_ids: &[i64],
+    custom_settings: &[&str],
+    can_right: impl Fn(&str) -> Option<bool>,
+    admin_analytics: Option<bool>,
+) -> Result<Vec<Value>, Fallback> {
     if matches!(context, ToolContext::Group(_)) {
         return Ok(vec![]);
     }
@@ -401,8 +417,13 @@ pub async fn external_tools_display_hashes(
         if tool.lti_version != "1.1" || tool.developer_key_id.is_some() {
             return Err(Fallback("LTI 1.3 display tool"));
         }
-        if tool.tool_id.as_deref() == Some("admin_analytics") {
-            return Err(Fallback("admin_analytics tool"));
+        // `ContextExternalTool::ADMIN_ANALYTICS`: shown per `feature_flag_enabled?`
+        if tool.tool_id.as_deref() == Some("admin-analytics") {
+            match admin_analytics {
+                None => return Err(Fallback("admin_analytics tool")),
+                Some(false) => continue,
+                Some(true) => {}
+            }
         }
         let s = Settings::parse(tool.settings.as_deref());
         let vis = ext_setting_str(&s, placement, "visibility");
