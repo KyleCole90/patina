@@ -1937,7 +1937,7 @@ pub(super) fn build_topic_stream_item_yaml(
     )
 }
 
-pub(super) fn build_topic_stream_item_yaml_ext(
+pub(crate) fn build_topic_stream_item_yaml_ext(
     topic: &gdisc::DiscussionTopicFullRow,
     extra: &gw7::StreamTopicExtraRow,
     total_root_entries: i64,

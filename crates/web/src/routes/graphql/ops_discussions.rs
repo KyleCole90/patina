@@ -1110,7 +1110,7 @@ async fn compute_initial_post_required(
 }
 
 /// Evaluates `DiscussionTopic#subscription_hold(user, session).present?`.
-pub(super) async fn compute_subscription_hold(
+pub(crate) async fn compute_subscription_hold(
     pool: &canvas_db::PgPool,
     topic: &ddb::DiscussionTopicFullRow,
     user_id: i64,
