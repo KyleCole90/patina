@@ -145,6 +145,12 @@ pub struct CreateGqlTopicInput<'a> {
     pub announcement_participant_ids: &'a [i64],
     /// a graded topic's new assignment (Rails sets `old_assignment_id` with it)
     pub assignment_id: Option<i64>,
+    /// a group discussion's category (its sub-topics share it)
+    pub group_category_id: Option<i64>,
+    /// a group sub-topic's root topic
+    pub root_topic_id: Option<i64>,
+    /// `subtopics_refreshed_at ||= Jan 1 2000` when the topic has a group category
+    pub subtopics_refreshed: bool,
     pub now: NaiveDateTime,
 }
 
@@ -188,7 +194,7 @@ pub async fn insert_gql_discussion_topic(
            sort_by_rating, sort_order, sort_order_locked, expanded, expanded_locked, \
            anonymous_state, is_anonymous_author, is_section_specific, \
            reply_to_entry_required_count, root_account_id, created_at, updated_at, \
-           assignment_id, old_assignment_id \
+           assignment_id, old_assignment_id, group_category_id, root_topic_id, subtopics_refreshed_at \
          ) VALUES ( \
            $1, $2, $3, $4, $5, $6, $7, \
            $8, $9, $10, $10, $11, \
@@ -198,7 +204,7 @@ pub async fn insert_gql_discussion_topic(
            FALSE, $23, $24, $25, $26, \
            $27, $28, $29, \
            0, $30, $13, $13, \
-           $31, $31 \
+           $31, $31, $32, $33, CASE WHEN $34 THEN TIMESTAMP '2000-01-01 00:00:00' END \
          ) RETURNING id",
     )
     .bind(inp.title)
@@ -232,6 +238,9 @@ pub async fn insert_gql_discussion_topic(
     .bind(inp.is_section_specific)
     .bind(inp.root_account_id)
     .bind(inp.assignment_id)
+    .bind(inp.group_category_id)
+    .bind(inp.root_topic_id)
+    .bind(inp.subtopics_refreshed)
     .fetch_one(&mut *tx)
     .await?;
 

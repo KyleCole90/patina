@@ -712,3 +712,122 @@ pub async fn course_restricts_quantitative_data(pool: &PgPool, course_id: i64) -
         .await?;
     Ok(settings.is_some_and(|s| s.contains("restrict_quantitative_data: true")))
 }
+
+/// A course group category's active groups, by id (`category.groups.active.order(:id)`);
+/// `None` when the category isn't the course's or is deleted.
+pub async fn course_category_groups(pool: &PgPool, course_id: i64, category_id: i64) -> Result<Option<Vec<(i64, String)>>, Error> {
+    let ok: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM group_categories WHERE id = $1 AND context_type = 'Course' AND context_id = $2 AND deleted_at IS NULL)",
+    )
+    .bind(category_id)
+    .bind(course_id)
+    .fetch_one(pool)
+    .await?;
+    if !ok {
+        return Ok(None);
+    }
+    let groups = sqlx::query_as(
+        "SELECT id, COALESCE(name, '') FROM groups WHERE group_category_id = $1 AND workflow_state <> 'deleted' ORDER BY id",
+    )
+    .bind(category_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(Some(groups))
+}
+
+/// The topic's `group_category_id` (with `subtopics_refreshed_at ||= Jan 1 2000`).
+pub async fn set_topic_group_category(pool: &PgPool, topic_id: i64, category_id: Option<i64>) -> Result<(), Error> {
+    sqlx::query(
+        "UPDATE discussion_topics SET group_category_id = $2, \
+           subtopics_refreshed_at = CASE WHEN $2::int8 IS NOT NULL THEN COALESCE(subtopics_refreshed_at, TIMESTAMP '2000-01-01 00:00:00') ELSE subtopics_refreshed_at END \
+         WHERE id = $1",
+    )
+    .bind(topic_id)
+    .bind(category_id)
+    .execute(pool)
+    .await
+    .map(drop)
+}
+
+/// The values `ensure_child_topic_for` copies from the root topic.
+pub struct ChildTopicSync<'a> {
+    pub title: &'a str,
+    pub message: Option<&'a str>,
+    pub reply_to_entry_required_count: i32,
+    pub assignment_id: Option<i64>,
+    pub attachment_id: Option<i64>,
+    pub group_category_id: i64,
+    pub user_id: Option<i64>,
+    pub discussion_type: &'a str,
+    pub workflow_state: &'a str,
+    pub allow_rating: bool,
+    pub only_graders_can_rate: bool,
+    pub sort_by_rating: bool,
+    pub sort_order: &'a str,
+    pub sort_order_locked: bool,
+    pub expanded: bool,
+    pub expanded_locked: bool,
+}
+
+/// An existing child topic's sync: `topic.save if topic.changed?`.
+pub async fn sync_child_topic(pool: &PgPool, child_id: i64, c: &ChildTopicSync<'_>, now: NaiveDateTime) -> Result<(), Error> {
+    sqlx::query(
+        "UPDATE discussion_topics SET title = $2, message = $3, reply_to_entry_required_count = $4, assignment_id = $5, \
+           attachment_id = $6, group_category_id = $7, user_id = $8, discussion_type = $9, workflow_state = $10, \
+           allow_rating = $11, only_graders_can_rate = $12, sort_by_rating = $13, sort_order = $14, sort_order_locked = $15, \
+           expanded = $16, expanded_locked = $17, updated_at = $18 \
+         WHERE id = $1 AND (title, message, reply_to_entry_required_count, assignment_id, attachment_id, group_category_id, \
+           user_id, discussion_type, workflow_state, allow_rating, only_graders_can_rate, sort_by_rating, sort_order, \
+           sort_order_locked, expanded, expanded_locked) IS DISTINCT FROM ($2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)",
+    )
+    .bind(child_id)
+    .bind(c.title)
+    .bind(c.message)
+    .bind(c.reply_to_entry_required_count)
+    .bind(c.assignment_id)
+    .bind(c.attachment_id)
+    .bind(c.group_category_id)
+    .bind(c.user_id)
+    .bind(c.discussion_type)
+    .bind(c.workflow_state)
+    .bind(c.allow_rating)
+    .bind(c.only_graders_can_rate)
+    .bind(c.sort_by_rating)
+    .bind(c.sort_order)
+    .bind(c.sort_order_locked)
+    .bind(c.expanded)
+    .bind(c.expanded_locked)
+    .bind(now)
+    .execute(pool)
+    .await
+    .map(drop)
+}
+
+/// A group's child topic of `root_topic_id`, if any.
+pub async fn child_topic_id(pool: &PgPool, root_topic_id: i64, group_id: i64) -> Result<Option<i64>, Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM discussion_topics WHERE root_topic_id = $1 AND context_type = 'Group' AND context_id = $2 ORDER BY id LIMIT 1",
+    )
+    .bind(root_topic_id)
+    .bind(group_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `DiscussionTopic.where(root_topic_id:).where.not(id: kept).update_all(workflow_state: "deleted")`.
+pub async fn delete_other_child_topics(pool: &PgPool, root_topic_id: i64, kept: &[i64]) -> Result<(), Error> {
+    sqlx::query("UPDATE discussion_topics SET workflow_state = 'deleted' WHERE root_topic_id = $1 AND NOT (id = ANY($2))")
+        .bind(root_topic_id)
+        .bind(kept)
+        .execute(pool)
+        .await
+        .map(drop)
+}
+
+/// Whether a topic has any entries (`can_group?` is false once it has).
+pub async fn topic_has_entries(pool: &PgPool, topic_id: i64) -> Result<bool, Error> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM discussion_entries WHERE discussion_topic_id = $1 AND workflow_state <> 'deleted')")
+        .bind(topic_id)
+        .fetch_one(pool)
+        .await
+}
