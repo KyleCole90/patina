@@ -289,7 +289,8 @@ pub fn base(i: &Inputs) -> Result<Map<String, Value>, &'static str> {
             env.insert(k.into(), Value::Null);
         }
         env.insert("current_user".into(), json!({}));
-        env.remove("user_cache_key");
+        // keep the remaining keys in order (`remove` swaps the last one in)
+        env.shift_remove("user_cache_key");
         if let Some(settings) = env.get_mut("SETTINGS").and_then(Value::as_object_mut) {
             settings.insert("collapse_global_nav".into(), Value::Null);
             settings.insert("release_notes_badge_disabled".into(), Value::Null);

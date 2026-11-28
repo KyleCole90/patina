@@ -56,7 +56,7 @@ cases = [
 diffs = 0
 for name, path, pid in cases:
     r, u = fetch(RAILS, path, pid), fetch(RUST, path, pid)
-    ok = r[0] == u[0] and r[1] == u[1] and norm(r[2]) == norm(u[2]) and env(r[2]) == env(u[2])
+    ok = r[0] == u[0] and r[1] == u[1] and norm(r[2]) == norm(u[2]) and list((env(r[2]) or {}).items()) == list((env(u[2]) or {}).items())
     diffs += not ok
     print(f"{'OK  ' if ok else 'DIFF'} {name:32s} rails={r[0]} rust={u[0]}")
     if not ok:

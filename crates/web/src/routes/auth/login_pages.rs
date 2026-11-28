@@ -65,6 +65,16 @@ const DEFAULT_LOGIN_LOGO_URL: &str =
     "https://du11hjcvx0uqb.cloudfront.net/dist/images/canvas_logomark_only@2x-e197434829.png";
 
 pub async fn canvas_new(State(app): State<AppState>, req: Request) -> Response {
+    provider_new(app, req, "canvas").await
+}
+
+/// `Login::LdapController` is `Login::CanvasController`: the same page,
+/// behind an active `ldap` provider.
+pub async fn ldap_new(State(app): State<AppState>, req: Request) -> Response {
+    provider_new(app, req, "ldap").await
+}
+
+async fn provider_new(app: AppState, req: Request, auth_type: &'static str) -> Response {
     let (parts, body) = req.into_parts();
     let ctx = match Ctx::build(&app, &parts).await {
         Ok(c) => c,
@@ -74,7 +84,7 @@ pub async fn canvas_new(State(app): State<AppState>, req: Request) -> Response {
         Err(e) => return e.into_response(),
     };
     let parts_for_fallback = parts.clone();
-    match canvas_new_action(ctx, parts).await {
+    match canvas_new_action(ctx, parts, auth_type).await {
         Ok(res) => res,
         Err(Fallback(why)) => proxy::forward_parts(&app, parts_for_fallback, body, why).await,
     }
@@ -193,12 +203,14 @@ fn extract_password_policy(settings_yaml: Option<&str>) -> Value {
 }
 
 /// `Login::CanvasController#new` (HTML)
-async fn canvas_new_action(ctx: Ctx, parts: axum::http::request::Parts) -> Outcome {
+async fn canvas_new_action(ctx: Ctx, parts: axum::http::request::Parts, auth_type: &'static str) -> Outcome {
     if !ctx.app.test_mode {
         return Err(Fallback("login/canvas outside test mode"));
     }
     let accept = header_str(&parts.headers, "accept").unwrap_or("*/*");
-    if !(accept.contains("text/html") || accept.starts_with("*/*"))
+    // `BROWSER_LIKE_ACCEPTS`: a list holding `*/*` is read as HTML
+    let browser_like = accept.split(',').count() > 1 && accept.split(',').any(|a| a.trim().starts_with("*/*"));
+    if !(accept.contains("text/html") || accept.starts_with("*/*") || browser_like)
         || parts.uri.path().ends_with(".json")
     {
         return Err(Fallback("non-HTML format on login/canvas"));
@@ -264,17 +276,24 @@ async fn canvas_new_action(ctx: Ctx, parts: axum::http::request::Parts) -> Outco
         .map(|a| a.id);
 
     // SECURITY: `before_action :validate_auth_type`
-    // `@domain_root_account.authentication_providers.where(auth_type: "canvas").active.take!`
-    let canvas_ap = db::find_active_auth_provider_by_type(pool, root_id, "canvas")
+    // `@domain_root_account.authentication_providers.where(auth_type: <controller>).active.take!`
+    let aac = db::find_active_auth_provider_by_type(pool, root_id, auth_type)
         .await
         .map_err(|_| Fallback("db error"))?;
+    // the page reads the canvas provider (`Account#canvas_authentication_provider`)
+    let canvas_ap = match (aac.is_some(), auth_type) {
+        (_, "canvas") => aac,
+        (false, _) => None,
+        (true, _) => Some(
+            db::find_active_auth_provider_by_type(pool, root_id, "canvas")
+                .await
+                .map_err(|_| Fallback("db error"))?
+                .ok_or(Fallback("login/ldap without a canvas provider"))?,
+        ),
+    };
     let Some(canvas_ap) = canvas_ap else {
-        let mut res = (StatusCode::NOT_FOUND, "<h1>Page Not Found</h1>").into_response();
-        res.headers_mut().insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("text/html; charset=utf-8"),
-        );
-        return Ok(res);
+        // `take!` raises RecordNotFound: the 404 page
+        return super::login::not_found_page(ctx, &parts).await;
     };
 
     // Custom brand config modifies login logo / bg color / bg image / CSS
@@ -331,7 +350,7 @@ async fn canvas_new_action(ctx: Ctx, parts: axum::http::request::Parts) -> Outco
     if let Some(sa) = site_admin_id {
         acc_ids.push(sa);
     }
-    let (new_login_ui, default_recaptcha, custom_labels_flag, confetti_branding, discovery_allowed) =
+    let (new_login_ui, default_recaptcha, _custom_labels_flag, confetti_branding, discovery_allowed) =
         eval_policy(&ctx, &[], &acc_ids, |p| {
             let root = AccountId(root_id);
             let new_ui = p.feature_enabled(root, "login_registration_ui_identity");
@@ -416,11 +435,16 @@ async fn canvas_new_action(ctx: Ctx, parts: axum::http::request::Parts) -> Outco
         None
     };
 
-    let html = if new_login_ui {
-        if custom_labels_flag {
-            // Custom messages come from active_brand_config which we already verified is None above
+    // the classic page posts to the controller's own path, which the port
+    // renders for Canvas only; the new UI reads it from `window.location`
+    if auth_type != "canvas" && !new_login_ui {
+        return Err(Fallback("login/ldap classic page"));
+    }
+    if new_login_ui {
+        if allow_robot_indexing {
+            return Err(Fallback("new login page with robot indexing"));
         }
-        render_new_login_html(
+        let content = render_new_login_html(
             pool,
             a,
             shard,
@@ -438,8 +462,47 @@ async fn canvas_new_action(ctx: Ctx, parts: axum::http::request::Parts) -> Outco
             discovery_allowed,
             &flash_notices,
         )
-        .await?
-    } else {
+        .await?;
+        let mut req = Req::from_parts(ctx, &parts);
+        // the bare layout renders no flash; the handler's own session write sweeps it
+        if let Some(sess) = req.ctx.session.as_mut() {
+            sess.flash = None;
+            sess.page_state_besides_flash = false;
+        }
+        let shell = if req.ctx.login.is_some() { Shell::load(&req).await? } else { Shell::load_anonymous(&req).await? };
+        let page = Page {
+            title: Some("Log in to Canvas".into()),
+            content,
+            bare: true,
+            js_env_from_view: true,
+            // `@headers = false`: no navigation_header bundle
+            no_headers: true,
+            ..Page::default()
+        };
+        let mut res = page::render(&req, &shell, page).await?;
+        let h = res.headers_mut();
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache, no-store, max-age=0, must-revalidate"));
+        h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("SAMEORIGIN"));
+        if let Some(c) = csrf_set_cookie {
+            // a rotated token replaces the layout's masked copy
+            let keep: Vec<HeaderValue> = h
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .filter(|v| !v.to_str().is_ok_and(|v| v.starts_with("_csrf_token=")))
+                .cloned()
+                .collect();
+            h.remove(header::SET_COOKIE);
+            for v in keep {
+                h.append(header::SET_COOKIE, v);
+            }
+            h.append(header::SET_COOKIE, c);
+        }
+        if let Some(c) = outgoing_session_cookie {
+            h.append(header::SET_COOKIE, c);
+        }
+        return Ok(res);
+    }
+    let html = {
         // Classic login page (`login/canvas/new.html.erb`)
         if self_reg_type == Some("observer") {
             return Err(Fallback("classic login observer coenrollment banner"));
@@ -1030,24 +1093,14 @@ async fn render_new_login_html(
     discovery_allowed: bool,
     notices: &[Value],
 ) -> Result<String, Fallback> {
-    let env_val = build_anon_env(a, shard, root, base_url, default_host, confetti_branding, true, notices)?;
-
-    // Terms of service (`TermsOfService.ensure_terms_for_account`)
-    let tos = db::find_terms_of_service(pool, root.id)
-        .await
-        .map_err(|_| Fallback("db error"))?;
-    let (terms_type, passive) = match tos {
-        Some(t) => (t.terms_type, t.passive),
-        None => {
-            let global_req = canvas_db::settings::get(pool, "terms_required")
-                .await?
-                .unwrap_or_else(|| "true".into())
-                == "true";
-            let acct_req =
-                account_setting_bool(root.settings.as_deref(), "account_terms_required", true);
-            ("default".to_string(), !(global_req && acct_req))
-        }
-    };
+    let _ = (a, shard, base_url, default_host, allow_robot_indexing, confetti_branding, notices);
+    // `TermsOfService.ensure_terms_for_account` creates the row when missing
+    let global_req = canvas_db::settings::get(pool, "terms_required").await?.is_none_or(|v| v == "true");
+    let acct_req = account_setting_bool(root.settings.as_deref(), "account_terms_required", true);
+    let (terms_type, passive) =
+        db::ensure_terms_of_service(pool, root.id, !(global_req && acct_req), chrono::Utc::now().naive_utc())
+            .await
+            .map_err(|_| Fallback("db error"))?;
     let terms_required = !(terms_type == "no_terms" || passive);
     let require_aup = terms_type != "no_terms";
 
@@ -1094,10 +1147,10 @@ async fn render_new_login_html(
     })
     .to_string();
 
+    // `new_login_data_attributes` drops nil values only: `x? && "true"` is "false"
+    let flag = |b: bool| if b { "true" } else { "false" }.to_string();
     let mut attrs: Vec<(&str, String)> = Vec::new();
-    if enable_course_catalog {
-        attrs.push(("data-enable-course-catalog", "true".into()));
-    }
+    attrs.push(("data-enable-course-catalog", flag(enable_course_catalog)));
     if !aacs_with_buttons.is_empty() {
         let arr: Vec<Value> = aacs_with_buttons
             .iter()
@@ -1118,22 +1171,18 @@ async fn render_new_login_html(
     if !login_handle_name.is_empty() {
         attrs.push(("data-login-handle-name", login_handle_name.to_string()));
     }
-    // Default brand config -> `body_bg_color` is `#394B58` (`ic-brand-Login-body-bgd-color`)
-    attrs.push(("data-body-bg-color", "#394B58".into()));
+    // Default brand config -> `ic-brand-Login-body-bgd-color` (brandable_variables.json)
+    attrs.push(("data-body-bg-color", "#334451".into()));
     if previewing {
         attrs.push(("data-is-preview-mode", "true".into()));
     }
     if let Some(sr) = self_reg_type {
         attrs.push(("data-self-registration-type", sr.to_string()));
     }
-    if terms_required {
-        attrs.push(("data-terms-required", "true".into()));
-    }
+    attrs.push(("data-terms-required", flag(terms_required)));
     attrs.push(("data-terms-of-use-url", tou_url));
     attrs.push(("data-privacy-policy-url", pp_url));
-    if require_email {
-        attrs.push(("data-require-email", "true".into()));
-    }
+    attrs.push(("data-require-email", flag(require_email)));
     if let Value::Object(ref m) = password_policy
         && !m.is_empty()
     {
@@ -1159,20 +1208,12 @@ async fn render_new_login_html(
         attrs.push(("data-free-for-teacher-registration-url", u));
     }
 
-    let mut out = render_head_html(
-        a,
-        "Log in to Canvas",
-        None,
-        allow_robot_indexing,
-        &[],
-        &[],
-        &env_val,
-    )?;
-    out.push_str("<body class=\"bare-layout\">\n<div id=\"new_login_data\"");
+    // `login/canvas/new_login.html.erb`, rendered in the bare layout
+    let mut out = String::from("<div id=\"new_login_data\"");
     for (k, v) in attrs {
         out.push_str(&format!(" {k}=\"{}\"", html_escape(&v)));
     }
-    out.push_str("></div>\n\n<div id=\"new_login_safe_to_mount\"></div>\n<div id=\"react-router-portals\"></div>\n</body>\n</html>\n");
+    out.push_str("></div>\n\n<div id=\"new_login_safe_to_mount\"></div>\n");
     Ok(out)
 }
 

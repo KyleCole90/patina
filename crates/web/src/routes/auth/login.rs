@@ -1192,7 +1192,7 @@ async fn logout_landing_action(
 /// `rescue_action_in_public` for a `RecordNotFound` in an HTML request:
 /// `render_rescue_action` writes `session[:last_error_id]` (nil, as no
 /// `ErrorReport` is kept for a 404) and renders `shared/errors/404_message`.
-async fn not_found_page(ctx: Ctx, parts: &axum::http::request::Parts) -> Outcome {
+pub(super) async fn not_found_page(ctx: Ctx, parts: &axum::http::request::Parts) -> Outcome {
     // `send_broken_content!` notifies a context's admins when the referer is
     // one of its assets linking here; other referers find no record
     if let Some(referer) = header_str(&parts.headers, "referer") {

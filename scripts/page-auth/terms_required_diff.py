@@ -77,7 +77,7 @@ paths = ["/", "/grades", f"/courses/{setup['c']}", "/profile/settings", "/course
 diffs = 0
 for p in paths:
     r, u = fetch(RAILS, p, jar), fetch(RUST, p, jar)
-    ok = r[0] == u[0] and r[1] == u[1] and norm(r[3]) == norm(u[3]) and env(r[3]) == env(u[3])
+    ok = r[0] == u[0] and r[1] == u[1] and norm(r[3]) == norm(u[3]) and list((env(r[3]) or {}).items()) == list((env(u[3]) or {}).items())
     diffs += not ok
     print(f"{'OK  ' if ok else 'DIFF'} {p:30s} rails={r[0]} rust={u[0]}")
     if not ok:

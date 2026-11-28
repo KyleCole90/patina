@@ -86,7 +86,7 @@ for name, path in [("unknown provider", "/login/bad"), ("asset-looking id", "/lo
     results.append((name, r, u, session_keys(RAILS, path), session_keys(RUST, path)))
 diffs = 0
 for name, r, u, ar, au in results:
-    ok = r[:2] == u[:2] and (r[2] == u[2] or (ar is None and au is None)) and norm(r[3]) == norm(u[3]) and env(r[3]) == env(u[3]) and ar == au
+    ok = r[:2] == u[:2] and (r[2] == u[2] or (ar is None and au is None)) and norm(r[3]) == norm(u[3]) and list((env(r[3]) or {}).items()) == list((env(u[3]) or {}).items()) and ar == au
     diffs += not ok
     print(f"{'OK  ' if ok else 'DIFF'} {name:28s} rails={r[:3]} rust={u[:3]} next={ar} / {au}")
     if not ok:

@@ -143,6 +143,7 @@ pub fn routes() -> Router<AppState> {
             "/login/canvas",
             ported(get(login_pages::canvas_new).post(login::canvas_create)),
         )
+        .route("/login/ldap", ported(get(login_pages::ldap_new)))
         .route("/login/canvas/forgot-password", ported(get(login_pages::canvas_new)))
         .route("/login/canvas/register", ported(get(login_pages::canvas_new)))
         .route("/login/canvas/register/student", ported(get(login_pages::canvas_new)))
