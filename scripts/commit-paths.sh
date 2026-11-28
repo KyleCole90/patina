@@ -22,6 +22,10 @@ for p in "$@"; do
 done
 [[ -n ${COMMIT_BASE:-} ]] || { echo "commit-paths: set COMMIT_BASE to the commit your files are based on (git -C <worktree> rev-parse HEAD), or COMMIT_BASE=HEAD if you edited them in the shared checkout" >&2; exit 1; }
 cd "$(git rev-parse --show-toplevel)"
+# Land on the shared checkout's branch even when run from a linked worktree:
+# there HEAD is the worktree's own, and wave 12 lost 3 queued requests that a
+# worktree run stacked onto its detached HEAD before the worktree was removed.
+tgt=$(git -C "$(git rev-parse --path-format=absolute --git-common-dir)/.." symbolic-ref -q HEAD) || { echo "commit-paths: the shared checkout is not on a branch" >&2; exit 1; }
 base=$(git rev-parse --verify -q "$COMMIT_BASE^{commit}") || { echo "commit-paths: COMMIT_BASE $COMMIT_BASE is not a commit" >&2; exit 1; }
 queue=${COMMIT_QUEUE:-/scratch/wt/commit-queue}
 guard=${COMMIT_GUARD:-rust/scripts/commit-guard.sh}
@@ -30,9 +34,9 @@ idx=$(mktemp /tmp/commit-paths.XXXXXX); trap 'rm -f "$idx" "$idx".*' EXIT
 
 # snapshot: the paths' changes against HEAD, as `git diff --raw` lines
 req=$(mktemp -d "$queue/req.$(date +%s%N).XXXX")
-GIT_INDEX_FILE=$idx git read-tree HEAD || exit 1
+GIT_INDEX_FILE=$idx git read-tree "$tgt" || exit 1
 GIT_INDEX_FILE=$idx git add -A -- "$@" || exit 1
-GIT_INDEX_FILE=$idx git diff --cached --raw --no-abbrev --no-renames HEAD >"$req/changes" || exit 1
+GIT_INDEX_FILE=$idx git diff --cached --raw --no-abbrev --no-renames "$tgt" >"$req/changes" || exit 1
 cp "$msg" "$req/msg"
 echo "$base" >"$req/base"
 touch "$req/ready"
@@ -89,7 +93,7 @@ stack() {
 # land OLD NEW REQ...: move HEAD from OLD to NEW and mark REQs done
 land() {
   local old=$1 new=$2 r; shift 2
-  [[ $new == "$old" ]] || git update-ref -m "commit-paths: $(($#)) requests" HEAD "$new" "$old" || return 1
+  [[ $new == "$old" ]] || git update-ref -m "commit-paths: $(($#)) requests" "$tgt" "$new" "$old" || return 1
   for r in "$@"; do [[ -e $r/sha ]] && mv "$r/sha" "$r/ok"; done
   return 0
 }
@@ -100,7 +104,7 @@ flock 9
 if [[ ! -e $req/ok && ! -e $req/fail && ! -e $req/nothing ]]; then
   mapfile -t pending < <(for r in "$queue"/req.*; do
     [[ -e $r/ready && ! -e $r/ok && ! -e $r/fail && ! -e $r/nothing ]] && echo "$r"; done | sort)
-  head=$(git rev-parse HEAD)
+  head=$(git rev-parse "$tgt")
   top=$(stack "$head" "${pending[@]}") || exit 1
   mapfile -t pending < <(for r in "${pending[@]}"; do [[ -e $r/fail ]] || echo "$r"; done)
   if [[ $top == "$head" ]] || "$guard" --commit "$top" "$head" 2>"$idx.why"; then
@@ -111,7 +115,7 @@ if [[ ! -e $req/ok && ! -e $req/fail && ! -e $req/nothing ]]; then
     echo "commit-paths: the stack of ${#pending[@]} failed its guard; landing them one at a time" >&2
     for r in "${pending[@]}"; do
       [[ -e $r/nothing || -e $r/fail ]] && continue
-      head=$(git rev-parse HEAD)
+      head=$(git rev-parse "$tgt")
       one=$(stack "$head" "$r") || exit 1
       if [[ $one == "$head" ]] || "$guard" --commit "$one" "$head" 2>"$r/why"; then
         land "$head" "$one" "$r" || exit 1
