@@ -61,15 +61,26 @@ def facts(x):
 
 def cases(s):
     names = ["content+points", "points", "content", "unrestricted"]
-    return [(f"child edit {n}", f"/courses/{s['child']}/quizzes/{q}/edit") for n, q in zip(names, s["quizzes"])]
+    edits = [(f"child edit {n}", f"/courses/{s['child']}/quizzes/{q}/edit") for n, q in zip(names, s["quizzes"])]
+    shows = [(f"child show {n}", f"/courses/{s['child']}/quizzes/{q}") for n, q in zip(names, s["quizzes"])]
+    return edits + shows
+
+
+def show_facts(x):
+    """The show page's blueprint-lock surfaces: delete link, lock forms, edit button."""
+    return ["delete_quiz_link x%d" % x.count('class="delete_quiz_link"'),
+            "disabled delete x%d" % x.count('<a class="disabled" tabindex="-N" role="menuitem" aria-disabled=true>'),
+            "quiz_lock_form x%d" % x.count('id="quiz_lock_form"'), "quiz_unlock_form x%d" % x.count('id="quiz_unlock_form"'),
+            "edit button x%d" % x.count("quiz-edit-button")]
 
 
 ok = 0
 rc, sc = cases(seed["rails"]), cases(seed["rust"])
 for (n, rp), (_, sp) in zip(rc, sc):
     a, b = get(RAILS, rp, seed["rails"]["teacher"]), get(RUST, sp, seed["rust"]["teacher"])
-    an = facts(norm(re.sub(r"\b(R|S)\b", "X", a[1])))
-    bn = facts(norm(re.sub(r"\b(R|S)\b", "X", b[1])))
+    pick = show_facts if " show " in n else facts
+    an = pick(norm(re.sub(r"\b(R|S)\b", "X", a[1])))
+    bn = pick(norm(re.sub(r"\b(R|S)\b", "X", b[1])))
     if os.environ.get("DUMP"):
         open(f"/tmp/w12q-bpe-{n.split()[-1]}-rails.html", "w").write("\n".join(an))
         open(f"/tmp/w12q-bpe-{n.split()[-1]}-rust.html", "w").write("\n".join(bn))

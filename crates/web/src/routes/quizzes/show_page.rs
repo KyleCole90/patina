@@ -620,12 +620,10 @@ pub(super) async fn quizzes_show_inner(
     let master_course_data =
         super::common::quiz_master_course_data(pool, course_id, &quiz, ctx.can("read_as_admin")).await?;
     // Restricted child content hides the edit and delete links (`is_locked`, `editing_restricted?`).
-    if master_course_data.as_ref().is_some_and(|m| {
+    let master_locked = master_course_data.as_ref().is_some_and(|m| {
         m.get("is_master_course_child_content") == Some(&json!(true))
             && m.get("restricted_by_master_course") == Some(&json!(true))
-    }) {
-        return Err(Fallback("quizzes#show master course"));
-    }
+    });
     if fenv
         .feature_enabled(&course_target, "enhanced_rubrics_assignments")
         .await?
@@ -1325,6 +1323,7 @@ pub(super) async fn quizzes_show_inner(
     } else {
         render_show_content(ShowContentArgs {
         preview,
+        master_locked,
         regrade_warning: regrade_warning.as_deref(),
         csrf_protect: req.ctx.csrf.protect,
         base_url: &shell.base_url,
@@ -1511,6 +1510,8 @@ fn render_show_right_side(
 struct ShowContentArgs<'a> {
     /// `params[:preview]` (with the preview submission loaded)
     preview: bool,
+    /// Restricted blueprint child content (`is_locked`, `editing_restricted?`).
+    master_locked: bool,
     regrade_warning: Option<&'a str>,
     csrf_protect: bool,
     base_url: &'a str,
@@ -1695,8 +1696,9 @@ fn render_show_content(a: ShowContentArgs<'_>) -> String {
                          </a>\n</li>\n"
                     );
                 }
-                // Lock / Unlock form
-                if quiz_is_locked_now {
+                // Lock / Unlock form (`!editing_restricted?(@quiz)`)
+                if a.master_locked {
+                } else if quiz_is_locked_now {
                     let lock_val = q
                         .lock_at
                         .map(|dt| datetime_string_utc(dt, a.now))
@@ -1789,6 +1791,7 @@ fn render_show_content(a: ShowContentArgs<'_>) -> String {
                 );
             }
 
+            if !a.master_locked {
             out.push_str("<li role=\"presentation\">\n");
             if a.rights.delete {
                 let _ = write!(
@@ -1803,6 +1806,7 @@ fn render_show_content(a: ShowContentArgs<'_>) -> String {
                 );
             }
             out.push_str("</li>\n");
+            }
 
             if a.can_direct_share {
                 out.push_str(
