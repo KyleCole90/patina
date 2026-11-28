@@ -5262,3 +5262,32 @@ pub async fn group_active_assignment_ids(pool: &PgPool, course_id: i64, group_id
     .fetch_all(pool)
     .await
 }
+
+/// `Assignment.with_latest_due_date`: `GREATEST(a.due_at, MAX(ao.due_at))` over
+/// overrides with `due_at_overridden` (any workflow state).
+pub async fn latest_due_dates(pool: &PgPool, ids: &[i64]) -> Result<Vec<(i64, Option<NaiveDateTime>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT a.id, GREATEST(a.due_at, MAX(ao.due_at)) FROM public.assignments a \
+         LEFT JOIN public.assignment_overrides ao ON ao.assignment_id = a.id AND ao.due_at_overridden \
+         WHERE a.id = ANY($1) GROUP BY a.id",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// `Assignment.with_user_due_date(user)`: the user's non-deleted submissions' `cached_due_date`.
+pub async fn user_cached_due_dates(
+    pool: &PgPool,
+    ids: &[i64],
+    user_id: i64,
+) -> Result<Vec<(i64, Option<NaiveDateTime>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT assignment_id, cached_due_date FROM public.submissions \
+         WHERE assignment_id = ANY($1) AND user_id = $2 AND workflow_state <> 'deleted'",
+    )
+    .bind(ids)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}

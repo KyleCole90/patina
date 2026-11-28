@@ -1076,7 +1076,7 @@ async fn assignments_action(
         return Err(Fallback("assignments_api new_quizzes"));
     }
     let order_by = params.get("order_by").filter(|o| !o.is_empty());
-    if order_by.is_some_and(|o| o != "position" && o != "name") {
+    if order_by.is_some_and(|o| o != "position" && o != "name" && o != "due_at") {
         return Err(Fallback("assignments_api order_by"));
     }
     english(&call, lang.as_deref()).await?;
@@ -1200,7 +1200,40 @@ async fn assignments_action(
         true
     });
 
-    if order_by == Some("name") {
+    if order_by == Some("due_at") {
+        if list.iter().any(|a| !a.title.as_deref().unwrap_or("").is_ascii()) {
+            return Err(Fallback("assignments_api order_by=due_at non-ASCII"));
+        }
+        // admins: `with_latest_due_date` (assignment or any overridden override date);
+        // others: `with_user_due_date`, an inner join to their own submission
+        let ids: Vec<i64> = list.iter().map(|a| a.id).collect();
+        let due: std::collections::HashMap<i64, Option<NaiveDateTime>> = if read_as_admin {
+            canvas_db::assignments_store::latest_due_dates(pool, &ids).await?.into_iter().collect()
+        } else {
+            let Some(uid) = me else {
+                return Err(Fallback("assignments_api order_by=due_at without user"));
+            };
+            canvas_db::assignments_store::user_cached_due_dates(pool, &ids, uid).await?.into_iter().collect()
+        };
+        list.retain(|a| due.contains_key(&a.id));
+        list.sort_by(|a, b| {
+            let (da, db) = (due[&a.id], due[&b.id]);
+            // ORDER BY ... ASC puts NULLs last
+            da.is_none()
+                .cmp(&db.is_none())
+                .then_with(|| da.cmp(&db))
+                .then_with(|| {
+                    a.title
+                        .as_deref()
+                        .unwrap_or("")
+                        .to_ascii_lowercase()
+                        .cmp(&b.title.as_deref().unwrap_or("").to_ascii_lowercase())
+                })
+                .then_with(|| a.group_position.unwrap_or(i32::MAX).cmp(&b.group_position.unwrap_or(i32::MAX)))
+                .then_with(|| a.position.unwrap_or(i32::MAX).cmp(&b.position.unwrap_or(i32::MAX)))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+    } else if order_by == Some("name") {
         if list.iter().any(|a| !a.title.as_deref().unwrap_or("").is_ascii()) {
             return Err(Fallback("assignments_api order_by=name non-ASCII"));
         }

@@ -816,6 +816,29 @@ async fn student_group_filter_env(
     Ok((Value::Array(list), selected))
 }
 
+/// `AssignmentsController#set_default_tool_env!`: the root account's default
+/// assignment tool, when it has both a url and a name.
+pub(super) fn default_tool_env(root_settings: &Settings) -> Vec<(&'static str, Value)> {
+    let val = |k: &str| match root_settings.get(k) {
+        Some(Yaml::String(s)) => Value::String(s.clone()),
+        Some(Yaml::Boolean(b)) => Value::Bool(*b),
+        Some(Yaml::Integer(i)) => json!(i),
+        _ => Value::Null,
+    };
+    let (url, name) = (val("default_assignment_tool_url"), val("default_assignment_tool_name"));
+    // `root_account_settings[:url] && [:name]`: present and not false
+    let truthy = |v: &Value| !matches!(v, Value::Null | Value::Bool(false));
+    if !truthy(&url) || !truthy(&name) {
+        return vec![];
+    }
+    vec![
+        ("DEFAULT_ASSIGNMENT_TOOL_URL", url),
+        ("DEFAULT_ASSIGNMENT_TOOL_NAME", name),
+        ("DEFAULT_ASSIGNMENT_TOOL_BUTTON_TEXT", val("default_assignment_tool_button_text")),
+        ("DEFAULT_ASSIGNMENT_TOOL_INFO_MESSAGE", val("default_assignment_tool_info_message")),
+    ]
+}
+
 /// `ConditionalRelease::Service.assignment_attributes`, for callers that already
 /// ruled out a non-default grading standard.
 fn cr_assignment_attributes(id: i64, a: &adb::Assignment) -> Value {
@@ -4249,12 +4272,7 @@ async fn render_classic_edit_or_new(
     {
         return Err(Fallback("assignments#edit custom grading standard"));
     }
-    if root_settings
-        .get("default_assignment_tool_url")
-        .is_some_and(|v| !v.is_null())
-    {
-        return Err(Fallback("assignments#edit default_assignment_tool"));
-    }
+    let default_tool = default_tool_env(&root_settings);
     if store::course_has_active_lti2_tool_proxy(pool, course_id, &account_ids).await? {
         return Err(Fallback("assignments#edit similarity lti2 proxy"));
     }
@@ -4993,6 +5011,9 @@ async fn render_classic_edit_or_new(
             "ANNOTATED_DOCUMENT".into(),
             json!({ "display_name": display_name, "context_type": context_type, "context_id": context_id, "id": att_id }),
         );
+    }
+    for (k, v) in default_tool.clone() {
+        env.insert(k.into(), v);
     }
     env.insert("USAGE_RIGHTS_REQUIRED".into(), json!(usage_rights_required));
     env.insert("restrict_quantitative_data".into(), json!(rqd));

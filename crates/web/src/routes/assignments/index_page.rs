@@ -121,9 +121,7 @@ async fn assignments_index_inner(req: Req, raw_course: String, headers: axum::ht
         .first()
         .map(|a| Settings::parse(a.settings.as_deref()))
         .unwrap_or_else(|| Settings::parse(None));
-    if root_settings.get("default_assignment_tool_url").is_some_and(|v| !v.is_null()) {
-        return Err(Fallback("assignments#index default_assignment_tool"));
-    }
+    let default_tool = super::pages::default_tool_env(&root_settings);
 
     let fenv = FlagEnv {
         pool,
@@ -287,6 +285,10 @@ async fn assignments_index_inner(req: Req, raw_course: String, headers: axum::ht
     env.insert("POST_TO_SIS".into(), json!(post_to_sis));
     env.insert("PERMISSIONS".into(), Value::Object(permissions));
     env.insert("HAS_GRADING_PERIODS".into(), json!(!gp_rows.is_empty()));
+    // `set_default_tool_env!`
+    for (k, v) in default_tool {
+        env.insert(k.into(), v);
+    }
     env.insert("VALID_DATE_RANGE".into(), date_range);
     env.insert("assignment_menu_tools".into(), Value::Array(assignment_menu_tools));
     env.insert("assignment_index_menu_tools".into(), Value::Array(assignment_index_menu_tools));

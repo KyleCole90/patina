@@ -1242,17 +1242,22 @@ async fn create_action(call: Call, raw_course: String, raw_asg: String, lang: Op
         return Err(Fallback("override create due_at with graded submissions"));
     }
 
-    // Uniqueness checks -> fallback to Rails for exact ActiveModel error hash format.
+    // Uniqueness checks: the ActiveModel error hashes Rails renders.
     if matches!(parsed.set_type.as_str(), "CourseSection" | "Group" | "Course") {
         if let Some(sid) = parsed.set_id {
             if store::active_override_exists_for_set(pool, asg_id, &parsed.set_type, sid, None).await? {
-                return Err(Fallback("override create duplicate set validation"));
+                // `validates_uniqueness_of :set_id`
+                return Ok(call.enc.render(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "errors": { "set_id": [{ "attribute": "set_id", "message": "has already been taken", "type": "taken" }] } }),
+                ));
             }
         }
     }
     if let Some(ref sids) = parsed.student_ids {
         if store::active_override_student_conflict(pool, asg_id, sids, None).await? {
-            return Err(Fallback("override create duplicate adhoc student validation"));
+            // `AssignmentOverrideStudent` uniqueness, surfaced on the override
+            return Ok(call.enc.render(StatusCode::BAD_REQUEST, json!({ "errors": { "assignment_override_students": [{ "attribute": "assignment_override_students", "message": "already belongs to an assignment override", "type": "taken" }] } })));
         }
     }
 
@@ -1417,7 +1422,7 @@ async fn update_action(
 
     if let Some(ref sids) = parsed.student_ids {
         if store::active_override_student_conflict(pool, asg_id, sids, Some(ov_id)).await? {
-            return Err(Fallback("override update duplicate adhoc student validation"));
+            return Ok(call.enc.render(StatusCode::BAD_REQUEST, json!({ "errors": { "assignment_override_students": [{ "attribute": "assignment_override_students", "message": "already belongs to an assignment override", "type": "taken" }] } })));
         }
     }
 
