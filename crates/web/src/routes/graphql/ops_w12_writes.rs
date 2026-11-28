@@ -1106,3 +1106,216 @@ pub(super) async fn graded_topic_assignment_json(
     }
     Ok(out)
 }
+
+// ---- UpdateDiscussionTopic removing the assignment (`setAssignment: false`) ----
+
+/// `set_discussion_assignment_association` with `set_assignment: false`: the
+/// topic's early save syncs, `assignment.destroy`, then `UpdateAssignment`
+/// still applies the input to the deleted row (only an unchanged input here).
+pub(super) struct GradedRemovePlan {
+    asg_id: i64,
+    course_id: i64,
+    group_id: Option<i64>,
+    pre: canvas_db::assignment_versions::AssignmentAttrs,
+}
+
+pub(super) async fn plan_graded_remove(
+    req: &GqlRequest,
+    input: &Map<String, Value>,
+    assignment_id: i64,
+    topic_id: i64,
+) -> Result<GradedRemovePlan, Fallback> {
+    use canvas_core::yaml::Value as Y;
+    use canvas_db::assignment_versions as av;
+    let pool = req.call.ctx.app.db.default_pool();
+    let fb = |r: &'static str| Fallback(r);
+    let a = wdb::topic_assignment(pool, assignment_id)
+        .await
+        .map_err(db_err)?
+        .ok_or(fb("graphql: UpdateDiscussionTopic remove assignment type"))?;
+    if a.has_sub_assignments || a.workflow_state == "deleted" {
+        return Err(fb("graphql: UpdateDiscussionTopic remove assignment state"));
+    }
+    if wdb::assignment_remove_blockers(pool, assignment_id).await.map_err(db_err)?
+        || canvas_db::assignments_store::assignment_has_submittables_besides_topic(pool, assignment_id, topic_id)
+            .await
+            .map_err(db_err)?
+    {
+        return Err(fb("graphql: UpdateDiscussionTopic remove assignment cascade"));
+    }
+    if canvas_db::modules_rows::module_slm_blockers(pool, a.context_id, &[assignment_id]).await.map_err(db_err)? {
+        return Err(fb("graphql: UpdateDiscussionTopic remove assignment SLM edge case"));
+    }
+    let pre = av::load_attrs(pool, assignment_id)
+        .await
+        .map_err(|_| fb("graphql: UpdateDiscussionTopic assignment version"))?;
+    // the input `UpdateAssignment` applies must leave the deleted row as it is
+    let mut rest = input.clone();
+    rest.remove("setAssignment");
+    let ap = map_assignment_input(&rest, false, a.suppress_assignment)?;
+    let num = |y: Option<&Y>| match y {
+        Some(Y::Float(f)) => Some(*f),
+        Some(Y::Int(i)) => Some(*i as f64),
+        _ => None,
+    };
+    let same_time = |k: &str| match (ap.get(k), pre.get(k)) {
+        (None | Some(Value::Null), Some(Y::Nil) | None) => true,
+        (Some(Value::String(s)), Some(Y::Time(_))) => graded_dt(Some(&Value::String(s.clone())))
+            .ok()
+            .flatten()
+            .map(canvas_db::assignment_versions::yaml_time)
+            .as_ref()
+            == pre.get(k),
+        _ => false,
+    };
+    for (k, v) in &ap {
+        let ok = match k.as_str() {
+            "points_possible" => v.as_f64() == num(pre.get("points_possible")),
+            "grading_type" => pre.get("grading_type") == Some(&Y::Str(v.as_str().unwrap_or("").into())),
+            "assignment_group_id" => v.as_str().and_then(|s| s.parse::<i64>().ok()) == a.assignment_group_id,
+            "post_to_sis" | "only_visible_to_overrides" | "important_dates" => {
+                pre.get(k) == Some(&Y::Bool(v.as_bool().unwrap_or(false)))
+            }
+            "due_at" | "lock_at" | "unlock_at" => same_time(k),
+            "grading_standard_id" => v.is_null() && matches!(pre.get(k), Some(Y::Nil)),
+            "peer_reviews" => v.is_null() && !a.peer_reviews,
+            "asset_processors" | "assignment_overrides" => v.as_array().is_some_and(Vec::is_empty),
+            _ => false,
+        };
+        if !ok {
+            return Err(fb("graphql: UpdateDiscussionTopic remove assignment with changes"));
+        }
+    }
+    Ok(GradedRemovePlan { asg_id: assignment_id, course_id: a.context_id, group_id: a.assignment_group_id, pre })
+}
+
+/// The payload still carries the destroyed assignment (`discussion_topic.assignment
+/// = assignment_result[:assignment]`), which has no overrides here.
+pub(super) async fn removed_assignment_json(req: &GqlRequest, plan: &GradedRemovePlan, checkpoints_enabled: bool) -> Result<Value, Fallback> {
+    use canvas_core::yaml::Value as Y;
+    let pool = req.call.ctx.app.db.default_pool();
+    let a = wdb::topic_assignment(pool, plan.asg_id)
+        .await
+        .map_err(db_err)?
+        .ok_or(Fallback("graphql: UpdateDiscussionTopic assignment vanished"))?;
+    let due = match plan.pre.get("due_at") {
+        Some(Y::Time(t)) => Value::String(format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+            t.year, t.month, t.day, t.hour, t.min, t.sec
+        )),
+        _ => Value::Null,
+    };
+    let api = json!({
+        "due_at": due,
+        "can_duplicate": true,
+        "unpublishable": !a.has_submitted_submissions,
+        "restrict_quantitative_data": false,
+    });
+    graded_topic_assignment_json(req, plan.asg_id, &api, checkpoints_enabled, false).await
+}
+
+pub(super) async fn finish_graded_remove(
+    req: &GqlRequest,
+    plan: &GradedRemovePlan,
+    topic_id: i64,
+    root_account_id: i64,
+    title: &str,
+    message: Option<&str>,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    use canvas_core::yaml::Value as Y;
+    use canvas_db::assignment_versions as av;
+    let pool = req.call.ctx.app.db.default_pool();
+    wdb::unlink_topic_assignment(pool, topic_id).await.map_err(db_err)?;
+    wdb::sync_removed_topic_assignment(pool, plan.asg_id, title, message, now).await.map_err(db_err)?;
+    let mut synced = plan.pre.clone();
+    let mut changed = false;
+    for (k, v) in [("title", Y::Str(title.to_string())), ("description", message.map_or(Y::Nil, |m| Y::Str(m.to_string())))] {
+        if synced.get(k) != Some(&v) {
+            changed = true;
+            synced.set(k, v);
+        }
+    }
+    if changed {
+        synced.set("updated_at", av::yaml_time(now));
+        av::insert_version_now(pool, plan.asg_id, &synced.version_yaml(&[]), now).await.map_err(db_err)?;
+    }
+    crate::routes::assignments::destroy_assignment_saves(
+        &req.call,
+        plan.course_id,
+        root_account_id,
+        plan.asg_id,
+        plan.group_id,
+        &[],
+        now,
+    )
+    .await?;
+    // `UpdateAssignment`'s save of the deleted row
+    let post = av::load_attrs(pool, plan.asg_id)
+        .await
+        .map_err(|_| Fallback("graphql: UpdateDiscussionTopic assignment version"))?;
+    av::insert_version_now(pool, plan.asg_id, &post.version_yaml(&["only_visible_to_overrides", "due_at"]), now)
+        .await
+        .map_err(db_err)?;
+    Ok(())
+}
+
+// ---- UpdateDiscussionTopic ungraded overrides ----
+
+/// `update_ungraded_discussion(topic, overrides)` through the ported date
+/// details update; returns the overrides as they were, for their versions.
+pub(super) async fn apply_ungraded_overrides(
+    req: &GqlRequest,
+    course_id: i64,
+    topic_id: i64,
+    overrides: &[Value],
+) -> Result<Vec<(i64, Option<NaiveDateTime>)>, Fallback> {
+    let pool = req.call.ctx.app.db.default_pool();
+    let before = canvas_db::assignment_versions::topic_override_stamps(pool, topic_id).await.map_err(db_err)?;
+    let list = overrides.iter().map(graded_override).collect::<Result<Vec<_>, _>>()?;
+    let mut params = Map::new();
+    params.insert("assignment_overrides".into(), Value::Array(list));
+    let call = crate::api::Call {
+        ctx: req.call.ctx.clone(),
+        params: crate::api::Params::from_query("").with_json(params),
+        enc: crate::api::Encoding::default(),
+        origin: req.call.origin.clone(),
+    };
+    let resp = crate::routes::assignments::update_discussion_overrides(call, course_id, topic_id).await?;
+    if !resp.status().is_success() {
+        return Err(Fallback("graphql: UpdateDiscussionTopic ungraded overrides refused"));
+    }
+    Ok(before)
+}
+
+/// The versions of the topic overrides the update saved.
+pub(super) async fn version_ungraded_overrides(
+    req: &GqlRequest,
+    topic_id: i64,
+    before: &[(i64, Option<NaiveDateTime>)],
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    use canvas_db::assignment_versions as av;
+    let pool = req.call.ctx.app.db.default_pool();
+    for (id, stamp) in av::topic_override_stamps(pool, topic_id).await.map_err(db_err)? {
+        let prev = before.iter().find(|(pid, _)| *pid == id);
+        if prev.is_some_and(|(_, s)| *s == stamp) {
+            continue;
+        }
+        let attrs = av::load_override_attrs(pool, id)
+            .await
+            .map_err(|_| Fallback("graphql: UpdateDiscussionTopic override version"))?;
+        let body = if prev.is_none() {
+            attrs.new_record_version_yaml()
+        } else {
+            // `destroy`'s save of a topic's override
+            attrs.version_yaml(&["discussion_topic_id", "workflow_state"])
+        };
+        let mut tx = pool.begin().await.map_err(db_err)?;
+        av::insert_typed_version(&mut tx, "AssignmentOverride", id, &body, av::OVERRIDE_KEEP, now)
+            .await
+            .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+    }
+    Ok(())
+}

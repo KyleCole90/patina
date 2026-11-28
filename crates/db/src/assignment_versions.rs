@@ -334,3 +334,11 @@ pub async fn override_stamps(pool: &PgPool, assignment_id: i64) -> Result<Vec<(i
         .fetch_all(pool)
         .await
 }
+
+/// [`override_stamps`] for a discussion topic's own (ungraded) overrides.
+pub async fn topic_override_stamps(pool: &PgPool, topic_id: i64) -> Result<Vec<(i64, Option<NaiveDateTime>)>, sqlx::Error> {
+    sqlx::query_as("SELECT id, updated_at FROM public.assignment_overrides WHERE discussion_topic_id = $1 ORDER BY id")
+        .bind(topic_id)
+        .fetch_all(pool)
+        .await
+}

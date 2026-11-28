@@ -5571,3 +5571,24 @@ pub async fn create_default_post_policy(
     .await
     .map(drop)
 }
+
+/// `has_many :embeddings, dependent: :delete_all`-style cleanup on destroy.
+pub async fn delete_assignment_embeddings(pool: &PgPool, assignment_id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM public.assignment_embeddings WHERE assignment_id = $1")
+        .bind(assignment_id)
+        .execute(pool)
+        .await
+        .map(drop)
+}
+
+/// The students `Course#recompute_student_scores` covers.
+pub async fn course_score_student_ids(pool: &PgPool, course_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT user_id FROM public.enrollments WHERE course_id = $1 \
+           AND type IN ('StudentEnrollment', 'StudentViewEnrollment') \
+           AND workflow_state IN ('active', 'invited', 'creation_pending', 'completed', 'inactive') ORDER BY user_id",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}

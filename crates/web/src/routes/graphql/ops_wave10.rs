@@ -2549,9 +2549,11 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
     if nonempty("groupCategoryId") {
         return fb("graphql: UpdateDiscussionTopic groupCategoryId");
     }
-    if !matches!(vars.get("ungradedDiscussionOverrides"), None | Some(Value::Null)) {
-        return fb("graphql: UpdateDiscussionTopic overrides");
-    }
+    let ungraded_overrides = match vars.get("ungradedDiscussionOverrides") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(a)) => Some(a.clone()),
+        Some(_) => return fb("graphql: UpdateDiscussionTopic overrides"),
+    };
     if matches!(vars.get("notifyUsers"), Some(Value::Bool(true))) {
         return fb("graphql: UpdateDiscussionTopic notifyUsers");
     }
@@ -2774,9 +2776,12 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
     let delayed_post_at = dt_in("delayedPostAt", cur_delayed)?;
     let unlock_at = if vars.contains_key("delayedPostAt") { delayed_post_at } else { topic.unlock_at };
     let lock_at = dt_in("lockAt", topic.lock_at)?;
-    if delayed_post_at.is_some_and(|d| d > now) || lock_at.is_some_and(|d| d < now) {
+    // a past lock date changes who gets the stream item (`locked_for?`)
+    if lock_at.is_some_and(|d| d < now) {
         return fb("graphql: UpdateDiscussionTopic availability dates");
     }
+    // `process_future_date_inputs`: a published topic posting later is post_delayed
+    let post_delayed = delayed_post_at.is_some_and(|d| d > now);
     if topic.unlock_at.is_some_and(|d| d > now) {
         return fb("graphql: UpdateDiscussionTopic unlock date");
     }
@@ -2793,8 +2798,24 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
     }
 
     // Graded: check and run `update_api_assignment` before the topic's writes.
+    // `update_ungraded_discussion` (ungraded course topics; Rails runs it after the
+    // topic's save, the ported update validates before writing)
+    let ungraded_before = match &ungraded_overrides {
+        Some(list) if topic.assignment_id.is_none() && graded_input.is_none() => Some(
+            super::ops_w12_writes::apply_ungraded_overrides(req, course.id, topic.id, list).await?,
+        ),
+        Some(_) => return fb("graphql: UpdateDiscussionTopic overrides"),
+        None => None,
+    };
+    let removing = graded_input.is_some_and(|i| matches!(i.get("setAssignment"), Some(Value::Bool(false))));
+    let graded_remove = match (graded_input, topic.assignment_id) {
+        (Some(input), Some(asg_id)) if removing => {
+            Some(super::ops_w12_writes::plan_graded_remove(req, input, asg_id, topic.id).await?)
+        }
+        _ => None,
+    };
     let graded = match (graded_input, topic.assignment_id) {
-        (Some(input), Some(asg_id)) => {
+        (Some(input), Some(asg_id)) if !removing => {
             let plan = super::ops_w12_writes::plan_graded_topic(req, input, asg_id, &title, message.as_deref()).await?;
             // the topic takes the assignment's `lock_at` / `unlock_at`
             if plan.lock_at != lock_at || plan.unlock_at != unlock_at {
@@ -2834,7 +2855,7 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
             unlock_at,
             lock_at,
             locked: false,
-            workflow_state: "active",
+            workflow_state: if post_delayed { "post_delayed" } else { "active" },
             last_reply_at,
             edited_at,
             editor_id: req.user_id,
@@ -2862,7 +2883,8 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
         .await
         .map_err(db_err)?
         .ok_or(Fallback("graphql: UpdateDiscussionTopic topic vanished"))?;
-    if content_changed {
+    // a post_delayed topic isn't sent to streams
+    if content_changed && !post_delayed {
         let recips = gw7::active_course_participant_ids(pool, course.id, now).await.map_err(db_err)?;
         if !recips.is_empty() {
             if let Some(extra) = gw7::stream_topic_extra(pool, topic.id).await.map_err(db_err)? {
@@ -2922,11 +2944,25 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
     dt.insert("sortOrder".into(), Value::String(fresh.sort_order.clone()));
     dt.insert("sortOrderLocked".into(), Value::Bool(fresh.sort_order_locked));
     dt.insert("attachment".into(), Value::Null);
-    let assignment_json = match &graded {
-        Some((plan, api, checkpoints)) => {
+    if let Some(before) = &ungraded_before {
+        super::ops_w12_writes::version_ungraded_overrides(req, topic.id, before, now).await?;
+    }
+    if let Some(plan) = &graded_remove {
+        super::ops_w12_writes::finish_graded_remove(req, plan, topic.id, topic.root_account_id, &title, message.as_deref(), now)
+            .await?;
+    }
+    let assignment_json = match (&graded, &graded_remove) {
+        (Some((plan, api, checkpoints)), _) => {
             super::ops_w12_writes::graded_topic_assignment_json(req, plan.assignment.id, api, *checkpoints, false).await?
         }
-        None => Value::Null,
+        (None, Some(plan)) => {
+            let acct = Target::account(&env, course.account_id)
+                .await
+                .map_err(|_| Fallback("graphql: flag eval error"))?;
+            let checkpoints = env.feature_enabled(&acct, "discussion_checkpoints").await.unwrap_or(false);
+            super::ops_w12_writes::removed_assignment_json(req, plan, checkpoints).await?
+        }
+        (None, None) => Value::Null,
     };
     dt.insert("assignment".into(), assignment_json);
     dt.insert("__typename".into(), Value::String("Discussion".into()));

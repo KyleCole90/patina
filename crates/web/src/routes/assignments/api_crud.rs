@@ -2399,16 +2399,73 @@ async fn destroy_action(
     {
         return Err(Fallback("assignment destroy cascading submissions or linked items"));
     }
-    let has_students = store::course_has_student_enrollments(pool, course.id).await?;
-
-    store::soft_delete_assignment(pool, asg_id, existing.assignment_group_id, now).await?;
-    // the workflow change: `mark_module_progressions_outdated`
-    store::mark_course_progressions_outdated(pool, course.id).await?;
-    if has_students {
-        super::enqueue_course_score_recompute(pool, course.id, now).await?;
-    }
+    destroy_assignment_saves(
+        &call,
+        course.id,
+        course.root_account_id,
+        asg_id,
+        existing.assignment_group_id,
+        &[
+            "context_id",
+            "workflow_state",
+            "id",
+            "final_grader_id",
+            "grader_count",
+            "grader_names_visible_to_final_grader",
+            "grader_comments_visible_to_graders",
+            "graders_anonymous_to_graders",
+        ],
+        now,
+    )
+    .await?;
     let body = serialize_assignment(&call, course.id, asg_id, true, false).await?;
     Ok(call.json(body))
+}
+
+/// `AbstractAssignment#destroy` for an assignment with nothing linked to
+/// cascade: the deleted save and its version (`version_lead` first: what the
+/// caller's load touched), `mark_module_progressions_outdated`, the embeddings,
+/// `refresh_course_content_participation_counts`, and the score recompute.
+pub(crate) async fn destroy_assignment_saves(
+    call: &Call,
+    course_id: i64,
+    root_account_id: i64,
+    asg_id: i64,
+    group_id: Option<i64>,
+    version_lead: &[&str],
+    now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let has_students = store::course_has_student_enrollments(pool, course_id).await?;
+    // fail before writing if the row can't be versioned
+    av::load_attrs(pool, asg_id).await.map_err(|_| Fallback("assignment destroy version yaml"))?;
+
+    store::soft_delete_assignment(pool, asg_id, group_id, now).await?;
+    let post = av::load_attrs(pool, asg_id).await.map_err(|_| Fallback("assignment destroy version yaml"))?;
+    let mut tx = pool.begin().await?;
+    av::insert_version(&mut tx, asg_id, &post.version_yaml(version_lead), now).await?;
+    tx.commit().await?;
+    // the workflow change: `mark_module_progressions_outdated`
+    store::mark_course_progressions_outdated(pool, course_id).await?;
+    store::delete_assignment_embeddings(pool, asg_id).await?;
+    super::refresh_participation_counts(pool, course_id, 1, now).await?;
+    // submissions stay: the lifecycle job removes them later; the scores are
+    // recomputed (inline in test mode, like `delay_if_production`)
+    if has_students && call.ctx.app.test_mode {
+        let students = store::course_score_student_ids(pool, course_id).await?;
+        canvas_db::grade_calculator::recompute_final_score(
+            pool,
+            &students,
+            course_id,
+            now,
+            canvas_db::grade_calculator::RecomputeOptions::default(),
+        )
+        .await?;
+    } else if has_students {
+        super::enqueue_course_score_recompute(pool, course_id, now).await?;
+    }
+    let _ = root_account_id;
+    Ok(())
 }
 
 const ALLOWED_ATTEMPT_SUB_TYPES: &[&str] = &["online_upload", "online_url", "online_text_entry"];

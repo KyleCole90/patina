@@ -592,3 +592,54 @@ pub async fn topic_assignment(pool: &PgPool, assignment_id: i64) -> Result<Optio
 
 
 
+
+/// What `assignment.destroy` would cascade into that the remove path doesn't
+/// port: active overrides, module items, a grading rubric association,
+/// Mastery Paths rows, blueprint content.
+pub async fn assignment_remove_blockers(pool: &PgPool, assignment_id: i64) -> Result<bool, Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM assignment_overrides WHERE assignment_id = $1 AND workflow_state = 'active') \
+         OR EXISTS(SELECT 1 FROM content_tags WHERE content_type = 'Assignment' AND content_id = $1 AND workflow_state <> 'deleted') \
+         OR EXISTS(SELECT 1 FROM rubric_associations WHERE association_type = 'Assignment' AND association_id = $1 AND workflow_state = 'active') \
+         OR EXISTS(SELECT 1 FROM conditional_release_rules WHERE trigger_assignment_id = $1 AND deleted_at IS NULL) \
+         OR EXISTS(SELECT 1 FROM master_courses_child_content_tags WHERE content_type = 'Assignment' AND content_id = $1)",
+    )
+    .bind(assignment_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// `update_assignment`'s sync save on a topic losing its assignment: title and
+/// description, and the group's `touch`.
+pub async fn sync_removed_topic_assignment(
+    pool: &PgPool,
+    assignment_id: i64,
+    title: &str,
+    description: Option<&str>,
+    now: NaiveDateTime,
+) -> Result<(), Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("UPDATE assignments SET title = $2, description = $3, updated_at = $4 WHERE id = $1")
+        .bind(assignment_id)
+        .bind(title)
+        .bind(description)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE assignment_groups SET updated_at = $2 WHERE id = (SELECT assignment_group_id FROM assignments WHERE id = $1)")
+        .bind(assignment_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await
+}
+
+/// The topic's final save after `assignment.destroy`: `assignment_id` cleared
+/// (`old_assignment_id` keeps it).
+pub async fn unlink_topic_assignment(pool: &PgPool, topic_id: i64) -> Result<(), Error> {
+    sqlx::query("UPDATE discussion_topics SET assignment_id = NULL WHERE id = $1")
+        .bind(topic_id)
+        .execute(pool)
+        .await
+        .map(drop)
+}

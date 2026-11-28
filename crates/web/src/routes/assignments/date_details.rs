@@ -90,6 +90,12 @@ pub async fn update_discussion(
     api::serve_json(app, req, move |call| update_discussion_action(call, course, topic, lang)).await
 }
 
+/// `update_ungraded_discussion`: the date details update for a topic with only
+/// `assignment_overrides` in its params.
+pub(crate) async fn update_discussion_overrides(call: Call, course_id: i64, topic_id: i64) -> Outcome {
+    update_discussion_action(call, course_id.to_string(), topic_id.to_string(), None).await
+}
+
 pub async fn update_quiz(
     State(app): State<AppState>,
     Path((course, quiz)): Path<(String, String)>,
