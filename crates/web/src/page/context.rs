@@ -1136,8 +1136,15 @@ async fn control_deployments(pool: &canvas_db::PgPool, root_first: &[i64], cours
     Ok(canvas_db::nav_tabs::available_deployment_ids(pool, &paths).await?)
 }
 
-const LTI13_PLACEMENTS: &[&str] =
-    &["course_navigation", "account_navigation", "submission_type_selection", "assignment_selection"];
+const LTI13_PLACEMENTS: &[&str] = &[
+    "course_navigation",
+    "account_navigation",
+    "submission_type_selection",
+    "assignment_selection",
+    // read only by deep linking and the security API, never a page
+    "ActivityAssetProcessor",
+    "ActivityAssetProcessorContribution",
+];
 /// `ContextExternalTool::QUIZ_LTI`.
 const QUIZ_LTI: &str = "Quizzes 2";
 /// `ContextExternalTool::ADMIN_ANALYTICS`.
