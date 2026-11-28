@@ -1614,3 +1614,28 @@ pub async fn account_recent_logins(
     .fetch_all(pool)
     .await?)
 }
+
+#[derive(Debug, Clone, FromRow)]
+pub struct AccountUserRecord {
+    pub id: i64,
+    pub account_id: i64,
+    pub user_id: i64,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+    pub role_id: i64,
+    pub workflow_state: String,
+    pub sis_batch_id: Option<i64>,
+    pub root_account_id: i64,
+}
+
+/// An `account_users` row in column order, for `render json: account_user`.
+pub async fn account_user_record(pool: &PgPool, id: i64) -> Result<Option<AccountUserRecord>, DbError> {
+    Ok(sqlx::query_as(
+        "SELECT id, account_id, user_id, created_at, updated_at, role_id, workflow_state,
+                sis_batch_id, root_account_id
+         FROM public.account_users WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?)
+}

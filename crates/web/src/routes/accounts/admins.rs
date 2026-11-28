@@ -71,10 +71,18 @@ pub async fn remove_account_user(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
+    let json_fmt = wants_json(&req, &id);
     api::serve(app, req, move |call| {
-        remove_account_user_action(call, account_id, id, lang)
+        remove_account_user_action(call, account_id, id, lang, json_fmt)
     })
     .await
+}
+
+/// `respond_to` picks `format.json` for `.json`, a JSON or JavaScript
+/// Accept (jQuery's `ajaxJSON`), and `format.html` otherwise.
+fn wants_json(req: &Request, raw_id: &str) -> bool {
+    let accept = req.headers().get(axum::http::header::ACCEPT).and_then(|v| v.to_str().ok()).unwrap_or("");
+    raw_id.ends_with(".json") || accept.contains("application/json") || accept.contains("text/javascript")
 }
 
 pub async fn post_account_user(
@@ -83,10 +91,11 @@ pub async fn post_account_user(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
+    let json_fmt = wants_json(&req, &id);
     api::serve_json(app, req, move |call| async move {
         let method = call.params.get("_method").map(|m| m.to_ascii_lowercase());
         if method.as_deref() == Some("delete") {
-            remove_account_user_action(call, account_id, id, lang).await
+            remove_account_user_action(call, account_id, id, lang, json_fmt).await
         } else {
             Err(Fallback("unsupported _method on account_users member"))
         }
@@ -663,6 +672,7 @@ async fn remove_account_user_action(
     raw_account: String,
     raw_id: String,
     lang: Option<String>,
+    json_fmt: bool,
 ) -> Outcome {
     english(&call, lang.as_deref()).await?;
     if let Some(res) = require_user(&call)? {
@@ -686,7 +696,8 @@ async fn remove_account_user_action(
         return Err(Fallback("remove_account_user cross-shard id"));
     }
     let Some(admin) = rdb::find_account_user_by_id(pool, account.id, gid.0).await? else {
-        return Ok(call.error(ApiError::NotFound));
+        // the web (non-API) 404 body
+        return Err(Fallback("remove_account_user missing"));
     };
 
     let scope = GroupScope {
@@ -707,6 +718,7 @@ async fn remove_account_user_action(
     if !can_manage {
         return Ok(unauthorized(&call));
     }
+    canvas_policy::load::load_roles(pool, &mut perm.facts, &[RoleId(admin.role_id)]).await?;
     if !perm.facts.roles.contains_key(&RoleId(admin.role_id)) {
         return Err(Fallback("remove_account_user role not in policy facts"));
     }
@@ -726,8 +738,38 @@ async fn remove_account_user_action(
         return Ok(unauthorized(&call));
     }
 
-    // Let Rails handle HTML redirect vs full ActiveRecord `render json: admin` shape if not JSON
-    Err(Fallback("remove_account_user format dispatch"))
+    // `admin.destroy`, then `redirect_to account_settings_url(anchor: "tab-users")`
+    // or `render json: admin` (Canvas' `as_json` includes the root)
+    let now = call.ctx.clock.now_naive();
+    rdb::soft_delete_account_user(
+        pool,
+        admin.id,
+        admin.user_id,
+        admin.root_account_id,
+        me,
+        admin.workflow_state == "deleted",
+        &generate_uuid(),
+        now,
+    )
+    .await?;
+    if !json_fmt {
+        return Ok(crate::redirect::found(&format!("{}/accounts/{}/settings#tab-users", call.origin, account.id)));
+    }
+    let row = canvas_db::accounts_ext_rows::account_user_record(pool, admin.id)
+        .await?
+        .ok_or(Fallback("account_user vanished"))?;
+    let t = |d: chrono::NaiveDateTime| d.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    Ok(call.json(json!({ "account_user": {
+        "id": row.id,
+        "account_id": row.account_id,
+        "user_id": row.user_id,
+        "created_at": t(row.created_at),
+        "updated_at": t(row.updated_at),
+        "role_id": row.role_id,
+        "workflow_state": row.workflow_state,
+        "sis_batch_id": row.sis_batch_id,
+        "root_account_id": row.root_account_id,
+    } })))
 }
 
 async fn resolve_target_user(
