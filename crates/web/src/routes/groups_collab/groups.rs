@@ -250,10 +250,11 @@ pub async fn show(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
-    api::serve(app, req, move |call| show_action(call, group_id, lang)).await
+    let host = crate::routes::courses::test_host(&req);
+    api::serve(app, req, move |call| show_action(call, group_id, lang, host)).await
 }
 
-async fn show_action(call: Call, raw_id: String, lang: Option<String>) -> Outcome {
+async fn show_action(call: Call, raw_id: String, lang: Option<String>, host: Option<String>) -> Outcome {
     if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
         return Ok(res);
     }
@@ -280,10 +281,40 @@ async fn show_action(call: Call, raw_id: String, lang: Option<String>) -> Outcom
     if !can_read {
         return Ok(unauthorized(&call));
     }
-    let includes = params_array(&call, "include");
+    let mut includes = params_array(&call, "include");
+    let want_tabs = includes.iter().any(|i| i == "tabs");
+    includes.retain(|i| i != "tabs");
+    let tabs = if want_tabs {
+        Some(
+            crate::routes::courses::tabs::group_tabs_values(
+                &call,
+                group.id,
+                &group.context_type,
+                group.context_id,
+                group.account_id,
+                host.as_deref(),
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
     let course_ctx = (group.context_type == "Course").then_some(group.context_id);
     let mut rendered = render_groups_json(&call, &[group], &includes, false, course_ctx).await?;
-    Ok(call.json(Value::Object(rendered.pop().unwrap())))
+    let mut json = rendered.pop().unwrap();
+    if let Some(tabs) = tabs {
+        // `hash["tabs"]` follows `concluded`
+        let mut out = Map::new();
+        for (k, v) in json {
+            let after = k == "concluded";
+            out.insert(k, v);
+            if after {
+                out.insert("tabs".into(), Value::Array(tabs.clone()));
+            }
+        }
+        json = out;
+    }
+    Ok(call.json(Value::Object(json)))
 }
 
 pub async fn users(

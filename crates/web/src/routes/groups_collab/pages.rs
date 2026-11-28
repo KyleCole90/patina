@@ -868,10 +868,6 @@ fn group_as_json_for_show(g: &gdb::GroupShowRow) -> Value {
 }
 
 /// `GET /groups/:group_id/users` (`ContextController#roster` for `Group`).
-pub(crate) async fn group_roster_page_inner(req: Req, raw_group: String) -> Result<Response, Fallback> {
-    group_roster_page_with_headers(req, raw_group, None).await
-}
-
 /// With the request headers, a refused viewer gets the 401 page.
 pub(crate) async fn group_roster_page_with_headers(
     req: Req,

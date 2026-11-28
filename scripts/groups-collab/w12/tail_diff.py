@@ -97,6 +97,8 @@ CASES = [
     ("GET", f"/api/v1/groups/{g('comm')}/users", "member", None, False),
     ("GET", f"/api/v1/groups/{g('comm')}/users.json", "admin", None, False),
     ("GET", "/api/v1/conferences.json?per_page=2", "s1", None, False),
+    ("GET", f"/api/v1/groups/{g('comm')}.json?include[]=tabs", "member", None, False),
+    ("GET", f"/api/v1/groups/{g('upc_group')}?include[]=tabs&include[]=users", "s1", None, False),
     # HTML
     ("GET", f"/groups/{g('other_group')}", "s1", None, True),
     ("GET", f"/groups/{g('other_group')}/users", "s1", None, True),
