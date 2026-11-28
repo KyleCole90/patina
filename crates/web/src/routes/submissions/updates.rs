@@ -1532,7 +1532,7 @@ async fn enqueue_submission_save_jobs(
 
 /// Mirror `Submission#find_or_create_provisional_grade!` & `ModeratedGrading::ProvisionalGrade` callbacks.
 #[allow(clippy::too_many_arguments)]
-async fn ensure_provisional_grade(
+pub(crate) async fn ensure_provisional_grade(
     pool: &canvas_db::PgPool,
     sga: &canvas_db::speedgrader_rows::SgAssignment,
     course_id: i64,
