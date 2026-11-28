@@ -270,14 +270,9 @@ async fn update_action(call: Call, raw_id: String) -> Outcome {
 
     let mut sanitized_desc: Option<String> = None;
     if let Some(desc) = call.params.get("description") {
-        if desc.contains("/files/")
-            || desc.contains("instructure_file_link")
-            || outcome
-                .description
-                .as_deref()
-                .is_some_and(|old| old.contains("/files/") || old.contains("instructure_file_link"))
-        {
-            return Err(Fallback("outcome description attachment associations"));
+        let links = |h: &str| h.contains("/files/") || h.contains("instructure_file_link");
+        if outcome.context_type.is_none() && (links(desc) || outcome.description.as_deref().is_some_and(links)) {
+            return Err(Fallback("global outcome description attachment associations"));
         }
         let cleaned = if desc.contains('<') || desc.contains('&') {
             canvas_a11y::sanitize::clean_canvas(desc)
@@ -473,6 +468,27 @@ async fn update_action(call: Call, raw_id: String) -> Outcome {
         )));
     }
 
+    // `LinkedAttachmentHandler`: only when `description` changes
+    let assoc = if new_description != outcome.description {
+        let context = outcome.context_type.as_deref().zip(outcome.context_id);
+        Some(
+            crate::user_content::plan_associations(
+                &crate::user_content::Req::from(&call),
+                new_description.as_deref(),
+                &crate::user_content::Owner {
+                    class: "LearningOutcome",
+                    id: Some(outcome.id),
+                    context,
+                    root_account_id: outcome.root_account_ids.as_ref().and_then(|r| r.first().copied()),
+                    concern: None,
+                },
+                call.ctx.login.as_ref().map(|l| l.user.id),
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
     let updated = writes::update_outcome(
         pool,
         &UpdateOutcome {
@@ -488,6 +504,9 @@ async fn update_action(call: Call, raw_id: String) -> Outcome {
         },
     )
     .await?;
+    if let Some(a) = assoc {
+        a.apply(&crate::user_content::Req::from(&call), updated.id).await?;
+    }
 
     render_single_outcome(&call, &mut perm, &updated, me).await
 }

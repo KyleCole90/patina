@@ -653,9 +653,6 @@ async fn create(
         return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!("error"))));
     }
     let description_owned: Option<String> = match call.params.get("description") {
-        Some(d) if d.contains("/files/") || d.contains("instructure_file_link") => {
-            return Err(Fallback("outcome group description attachment associations"));
-        }
         Some(d) if d.contains('<') || d.contains('&') => Some(
             canvas_a11y::sanitize::clean_canvas(d)
                 .map_err(|_| Fallback("CanvasSanitize outcome group description"))?,
@@ -676,6 +673,20 @@ async fn create(
         other => other.root_account_id(call.ctx.domain_root_account.id),
     };
     let root_gid = parent.root_learning_outcome_group_id.or(Some(parent.id));
+    // `LinkedAttachmentHandler` after_save on `description`
+    let assoc = crate::user_content::plan_associations(
+        &crate::user_content::Req::from(&call),
+        description,
+        &crate::user_content::Owner {
+            class: "LearningOutcomeGroup",
+            id: None,
+            context: ctx.context_pair(),
+            root_account_id: Some(root_acct),
+            concern: None,
+        },
+        me.map(|u| u.0),
+    )
+    .await?;
     let child = writes::create_outcome_group(
         pool,
         ctx.context_pair(),
@@ -688,6 +699,7 @@ async fn create(
         call.ctx.clock.now_naive(),
     )
     .await?;
+    assoc.apply(&crate::user_content::Req::from(&call), child.id).await?;
     Ok(call.json(outcome_group_json(&child, Some(&parent), true, false)))
 }
 
@@ -737,16 +749,6 @@ async fn update(
         return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!("error"))));
     }
     let sanitized_desc: Option<String> = match call.params.get("description") {
-        Some(d)
-            if d.contains("/files/")
-                || d.contains("instructure_file_link")
-                || group
-                    .description
-                    .as_deref()
-                    .is_some_and(|old| old.contains("/files/") || old.contains("instructure_file_link")) =>
-        {
-            return Err(Fallback("outcome group description attachment associations"));
-        }
         Some(d) if d.contains('<') || d.contains('&') => Some(
             canvas_a11y::sanitize::clean_canvas(d)
                 .map_err(|_| Fallback("CanvasSanitize outcome group description"))?,
@@ -826,6 +828,26 @@ async fn update(
         )));
     }
 
+    // `LinkedAttachmentHandler`: only when `description` changes
+    let assoc = if new_desc.as_deref() != group.description.as_deref() {
+        Some(
+            crate::user_content::plan_associations(
+                &crate::user_content::Req::from(&call),
+                new_desc.as_deref(),
+                &crate::user_content::Owner {
+                    class: "LearningOutcomeGroup",
+                    id: Some(group.id),
+                    context: ctx.context_pair(),
+                    root_account_id: Some(group_root_account(&ctx, &call)),
+                    concern: None,
+                },
+                call.ctx.login.as_ref().map(|l| l.user.id),
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
     let updated = writes::update_outcome_group(
         pool,
         group.id,
@@ -836,6 +858,9 @@ async fn update(
         call.ctx.clock.now_naive(),
     )
     .await?;
+    if let Some(a) = assoc {
+        a.apply(&crate::user_content::Req::from(&call), updated.id).await?;
+    }
     let parents = load_parent_map(pool, std::slice::from_ref(&updated)).await?;
     let parent = updated
         .learning_outcome_group_id
@@ -1045,8 +1070,8 @@ async fn link(
 
     // Create new outcome & link into group
     let description_owned: Option<String> = match call.params.get("description") {
-        Some(d) if d.contains("/files/") || d.contains("instructure_file_link") => {
-            return Err(Fallback("new outcome description attachment associations"));
+        Some(d) if ctx.context_pair().is_none() && (d.contains("/files/") || d.contains("instructure_file_link")) => {
+            return Err(Fallback("new global outcome description attachment associations"));
         }
         Some(d) if d.contains('<') || d.contains('&') => Some(
             canvas_a11y::sanitize::clean_canvas(d)
@@ -1180,6 +1205,19 @@ async fn link(
         ),
         None => (None, None, None, vec![]),
     };
+    let assoc = crate::user_content::plan_associations(
+        &crate::user_content::Req::from(&call),
+        description,
+        &crate::user_content::Owner {
+            class: "LearningOutcome",
+            id: None,
+            context: ctx.context_pair(),
+            root_account_id: root_ids.first().copied(),
+            concern: None,
+        },
+        call.ctx.login.as_ref().map(|l| l.user.id),
+    )
+    .await?;
     let outcome = writes::create_outcome(
         pool,
         &NewOutcome {
@@ -1198,6 +1236,7 @@ async fn link(
         },
     )
     .await?;
+    assoc.apply(&crate::user_content::Req::from(&call), outcome.id).await?;
 
     writes::touch_outcome_group_chain(pool, group.id, now).await?;
     let (lct, lcid, lcode, lroot) = match ctx.context_pair() {
@@ -1468,4 +1507,9 @@ async fn import_group(
         .await?;
     writes::touch_outcome_group_chain(pool, target_group.id, now).await?;
     Ok(call.json(outcome_group_json(&copy, Some(&target_group), true, false)))
+}
+
+/// `LearningOutcomeGroup#root_account_id` for its association rows.
+fn group_root_account(ctx: &ContextObj, call: &Call) -> i64 {
+    ctx.root_account_id(call.ctx.domain_root_account.id)
 }
