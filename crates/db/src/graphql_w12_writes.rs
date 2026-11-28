@@ -153,3 +153,247 @@ pub async fn insert_override_grade_change(
     .await?;
     Ok(())
 }
+
+// ---- PostAssignmentGrades / CreateAllocationRule ----
+
+#[derive(Clone, Debug, FromRow)]
+pub struct AssignmentBrief {
+    pub id: i64,
+    pub assignment_type: String,
+    pub context_id: i64,
+    pub context_type: String,
+    pub workflow_state: String,
+    pub moderated_grading: Option<bool>,
+    pub grades_published_at: Option<NaiveDateTime>,
+    pub anonymous_grading: Option<bool>,
+    pub only_visible_to_overrides: Option<bool>,
+    pub root_account_id: Option<i64>,
+}
+
+pub async fn assignment_brief(pool: &PgPool, id: i64) -> Result<Option<AssignmentBrief>, Error> {
+    sqlx::query_as(
+        "SELECT id, type AS assignment_type, context_id, context_type, workflow_state, moderated_grading, \
+         grades_published_at, anonymous_grading, only_visible_to_overrides, root_account_id \
+         FROM assignments WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// The user has an active, not section-limited teacher or TA enrollment
+/// (`enrollment_visibility_level_for` is `:full`).
+pub async fn full_visibility_instructor(pool: &PgPool, course_id: i64, user_id: i64) -> Result<bool, Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM enrollments WHERE course_id = $1 AND user_id = $2 \
+         AND type IN ('TeacherEnrollment', 'TaEnrollment') AND workflow_state = 'active' \
+         AND NOT limit_privileges_to_course_section)",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// `assignment.submissions.joins(user: :enrollments).merge(course.student_enrollments).pluck(:id)`,
+/// the query Rails runs (no ORDER BY, duplicates kept).
+pub async fn postable_submission_ids(pool: &PgPool, assignment_id: i64, course_id: i64) -> Result<Vec<i64>, Error> {
+    sqlx::query_scalar(
+        "SELECT submissions.id FROM submissions \
+         INNER JOIN users ON users.id = submissions.user_id \
+         INNER JOIN enrollments ON enrollments.user_id = users.id \
+         WHERE submissions.assignment_id = $1 AND submissions.workflow_state <> 'deleted' \
+         AND enrollments.course_id = $2 \
+         AND enrollments.workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive') \
+         AND enrollments.type IN ('StudentEnrollment', 'StudentViewEnrollment')",
+    )
+    .bind(assignment_id)
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Active StudentEnrollment whose enrollment state is `active`.
+pub async fn participating_student(pool: &PgPool, course_id: i64, user_id: i64) -> Result<bool, Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM enrollments e JOIN enrollment_states es ON es.enrollment_id = e.id \
+         WHERE e.course_id = $1 AND e.user_id = $2 AND e.type = 'StudentEnrollment' \
+         AND e.workflow_state = 'active' AND es.state = 'active')",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// Any rule (active) for the pair, or completed reviews by the assessor.
+pub async fn allocation_conflict(pool: &PgPool, assignment_id: i64, assessor_id: i64, assessee_id: i64) -> Result<bool, Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM allocation_rules WHERE assignment_id = $1 \
+           AND workflow_state <> 'deleted' AND assessor_id = $2 AND assessee_id = $3)",
+    )
+    .bind(assignment_id)
+    .bind(assessor_id)
+    .bind(assessee_id)
+    .fetch_one(pool)
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn insert_allocation_rule(
+    pool: &PgPool,
+    root_account_id: i64,
+    course_id: i64,
+    assignment_id: i64,
+    assessor_id: i64,
+    assessee_id: i64,
+    must_review: bool,
+    review_permitted: bool,
+    applies_to_assessor: bool,
+    now: NaiveDateTime,
+) -> Result<i64, Error> {
+    sqlx::query_scalar(
+        "INSERT INTO allocation_rules (root_account_id, course_id, assignment_id, assessor_id, assessee_id, \
+         must_review, review_permitted, applies_to_assessor, workflow_state, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'active', $9, $9) RETURNING id",
+    )
+    .bind(root_account_id)
+    .bind(course_id)
+    .bind(assignment_id)
+    .bind(assessor_id)
+    .bind(assessee_id)
+    .bind(must_review)
+    .bind(review_permitted)
+    .bind(applies_to_assessor)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn user_name(pool: &PgPool, id: i64) -> Result<Option<String>, Error> {
+    let r: Option<(Option<String>,)> = sqlx::query_as("SELECT name FROM users WHERE id = $1").bind(id).fetch_optional(pool).await?;
+    Ok(r.and_then(|(n,)| n))
+}
+
+/// `content_participations.workflow_state` rows of a submission for a user.
+pub async fn submission_participation_states(pool: &PgPool, submission_id: i64, user_id: i64) -> Result<Vec<String>, Error> {
+    sqlx::query_scalar(
+        "SELECT workflow_state FROM content_participations WHERE content_type = 'Submission' \
+         AND content_id = $1 AND user_id = $2",
+    )
+    .bind(submission_id)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+// ---- UpdateDiscussionTopic ----
+
+/// Topic facts the plain update path refuses: an (old) assignment, module or
+/// other content tags, blueprint sync, threaded replies.
+#[derive(Clone, Debug, FromRow)]
+pub struct TopicUpdateGuards {
+    pub old_assignment_id: Option<i64>,
+    pub has_content_tags: bool,
+    pub blueprint: bool,
+    pub has_threaded_entries: bool,
+    pub has_child_topics: bool,
+}
+
+pub async fn topic_update_guards(pool: &PgPool, topic_id: i64) -> Result<TopicUpdateGuards, Error> {
+    sqlx::query_as(
+        "SELECT t.old_assignment_id, \
+           EXISTS(SELECT 1 FROM content_tags WHERE content_type = 'DiscussionTopic' AND content_id = t.id \
+             AND workflow_state <> 'deleted') AS has_content_tags, \
+           (EXISTS(SELECT 1 FROM master_courses_child_content_tags WHERE content_type = 'DiscussionTopic' AND content_id = t.id) \
+            OR EXISTS(SELECT 1 FROM master_courses_master_content_tags WHERE content_type = 'DiscussionTopic' AND content_id = t.id)) AS blueprint, \
+           EXISTS(SELECT 1 FROM discussion_entries WHERE discussion_topic_id = t.id AND parent_id IS NOT NULL \
+             AND workflow_state <> 'deleted') AS has_threaded_entries, \
+           EXISTS(SELECT 1 FROM discussion_topics WHERE root_topic_id = t.id) AS has_child_topics \
+         FROM discussion_topics t WHERE t.id = $1",
+    )
+    .bind(topic_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub struct TopicUpdate<'a> {
+    pub id: i64,
+    pub title: &'a str,
+    pub message: Option<&'a str>,
+    pub discussion_type: &'a str,
+    pub require_initial_post: bool,
+    pub allow_rating: bool,
+    pub only_graders_can_rate: bool,
+    pub podcast_enabled: bool,
+    pub podcast_has_student_posts: bool,
+    pub expanded: bool,
+    pub expanded_locked: bool,
+    pub sort_order: &'a str,
+    pub sort_order_locked: bool,
+    pub todo_date: Option<NaiveDateTime>,
+    pub delayed_post_at: Option<NaiveDateTime>,
+    pub unlock_at: Option<NaiveDateTime>,
+    pub lock_at: Option<NaiveDateTime>,
+    pub locked: bool,
+    pub workflow_state: &'a str,
+    pub last_reply_at: Option<NaiveDateTime>,
+    pub edited_at: Option<NaiveDateTime>,
+    pub editor_id: i64,
+    pub now: NaiveDateTime,
+}
+
+/// The `discussion_topic.save!` row write of `Mutations::UpdateDiscussionTopic`,
+/// plus `touch_context`.
+pub async fn update_topic(pool: &PgPool, u: &TopicUpdate<'_>, course_id: i64) -> Result<(), Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "UPDATE discussion_topics SET title = $2, message = $3, discussion_type = $4, \
+           require_initial_post = $5, allow_rating = $6, only_graders_can_rate = $7, \
+           podcast_enabled = $8, podcast_has_student_posts = $9, expanded = $10, expanded_locked = $11, \
+           sort_order = $12, sort_order_locked = $13, todo_date = $14, delayed_post_at = $15, \
+           lock_at = $16, locked = $17, workflow_state = $18, last_reply_at = $19, edited_at = $20, \
+           editor_id = $21, updated_at = $22, unlock_at = $23 \
+         WHERE id = $1",
+    )
+    .bind(u.id)
+    .bind(u.title)
+    .bind(u.message)
+    .bind(u.discussion_type)
+    .bind(u.require_initial_post)
+    .bind(u.allow_rating)
+    .bind(u.only_graders_can_rate)
+    .bind(u.podcast_enabled)
+    .bind(u.podcast_has_student_posts)
+    .bind(u.expanded)
+    .bind(u.expanded_locked)
+    .bind(u.sort_order)
+    .bind(u.sort_order_locked)
+    .bind(u.todo_date)
+    .bind(u.delayed_post_at)
+    .bind(u.lock_at)
+    .bind(u.locked)
+    .bind(u.workflow_state)
+    .bind(u.last_reply_at)
+    .bind(u.edited_at)
+    .bind(u.editor_id)
+    .bind(u.now)
+    .bind(u.unlock_at)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("UPDATE courses SET updated_at = $2 WHERE id = $1")
+        .bind(course_id)
+        .bind(u.now)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await
+}
+
+/// `Course#short_name` (`course_code`).
+pub async fn course_short_name(pool: &PgPool, course_id: i64) -> Result<Option<String>, Error> {
+    let r: Option<(Option<String>,)> = sqlx::query_as("SELECT course_code FROM courses WHERE id = $1")
+        .bind(course_id)
+        .fetch_optional(pool)
+        .await?;
+    Ok(r.and_then(|(c,)| c))
+}

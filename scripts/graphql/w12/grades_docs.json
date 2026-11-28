@@ -1,0 +1,4 @@
+{
+ "PostAssignmentGrades": "mutation PostAssignmentGrades($assignmentId: ID!, $gradedOnly: Boolean) {\n  postAssignmentGrades(\n    input: {assignmentId: $assignmentId, gradedOnly: $gradedOnly}\n  ) {\n    progress {\n      _id\n      state\n      __typename\n    }\n    __typename\n  }\n}",
+ "CreateAllocationRule": "mutation CreateAllocationRule($input: CreateAllocationRuleInput!) {\n  createAllocationRule(input: $input) {\n    allocationRules {\n      _id\n      assessor {\n        _id\n        name\n      }\n      assessee {\n        _id\n        name\n      }\n      mustReview\n      reviewPermitted\n      appliesToAssessor\n    }\n    allocationErrors {\n      message\n      attribute\n      attributeId\n    }\n  }\n}"
+}

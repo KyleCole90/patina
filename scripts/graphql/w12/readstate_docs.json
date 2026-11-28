@@ -1,0 +1,3 @@
+{
+ "InboxUpdateSubmissionsReadState": "mutation InboxUpdateSubmissionsReadState($submissionIds: [ID!]!, $read: Boolean!) {\n  updateSubmissionsReadState(input: {submissionIds: $submissionIds, read: $read}) {\n    submissions {\n      _id\n      readState\n      __typename\n    }\n    errors {\n      ...Error\n      __typename\n    }\n    __typename\n  }\n}\n\nfragment Error on ValidationError {\n  attribute\n  message\n  __typename\n}"
+}

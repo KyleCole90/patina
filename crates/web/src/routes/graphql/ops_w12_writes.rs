@@ -7,7 +7,10 @@
 use std::sync::OnceLock;
 
 use canvas_db::grading_config_rows as gcr;
+use canvas_jobs::progress as jprogress;
+use canvas_jobs::ruby::{self, RubyValue};
 use canvas_db::graphql_w12_writes as wdb;
+use canvas_db::submissions_grading as sgrading;
 use canvas_core::yaml::{self, Value as Yaml};
 use canvas_db::outcomes_rubrics_rows as ordb;
 use canvas_db::outcomes_rubrics_writes as owrites;
@@ -61,7 +64,73 @@ mutation DeleteUserInboxLabel($names: [String!]!) {
 }
 "#;
 
+const DOC_POST_GRADES: &str = r#"
+mutation PostAssignmentGrades($assignmentId: ID!, $gradedOnly: Boolean) {
+  postAssignmentGrades(
+    input: {assignmentId: $assignmentId, gradedOnly: $gradedOnly}
+  ) {
+    progress {
+      _id
+      state
+      __typename
+    }
+    __typename
+  }
+}
+"#;
+
+const DOC_CREATE_ALLOCATION_RULE: &str = r#"
+mutation CreateAllocationRule($input: CreateAllocationRuleInput!) {
+  createAllocationRule(input: $input) {
+    allocationRules {
+      _id
+      assessor {
+        _id
+        name
+      }
+      assessee {
+        _id
+        name
+      }
+      mustReview
+      reviewPermitted
+      appliesToAssessor
+    }
+    allocationErrors {
+      message
+      attribute
+      attributeId
+    }
+  }
+}
+"#;
+
+const DOC_SUBMISSIONS_READ_STATE: &str = r#"
+mutation InboxUpdateSubmissionsReadState($submissionIds: [ID!]!, $read: Boolean!) {
+  updateSubmissionsReadState(input: {submissionIds: $submissionIds, read: $read}) {
+    submissions {
+      _id
+      readState
+      __typename
+    }
+    errors {
+      ...Error
+      __typename
+    }
+    __typename
+  }
+}
+
+fragment Error on ValidationError {
+  attribute
+  message
+  __typename
+}"#;
+
 struct Hashes {
+    read_state: String,
+    post_grades: String,
+    allocation: String,
     override_score: String,
     create_label: String,
     delete_label: String,
@@ -70,6 +139,9 @@ struct Hashes {
 fn hashes() -> &'static Hashes {
     static H: OnceLock<Hashes> = OnceLock::new();
     H.get_or_init(|| Hashes {
+        read_state: doc_hash(DOC_SUBMISSIONS_READ_STATE),
+        post_grades: doc_hash(DOC_POST_GRADES),
+        allocation: doc_hash(DOC_CREATE_ALLOCATION_RULE),
         override_score: doc_hash(DOC_SET_OVERRIDE_SCORE),
         create_label: doc_hash(DOC_CREATE_INBOX_LABEL),
         delete_label: doc_hash(DOC_DELETE_INBOX_LABEL),
@@ -80,6 +152,9 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
     let h = hashes();
     let dh = req.doc_hash.as_str();
     match req.op_name.as_str() {
+        "InboxUpdateSubmissionsReadState" if dh == h.read_state => Some(submissions_read_state(req).await),
+        "PostAssignmentGrades" if dh == h.post_grades => Some(post_assignment_grades(req).await),
+        "CreateAllocationRule" if dh == h.allocation => Some(create_allocation_rule(req).await),
         "SetOverrideScore" if dh == h.override_score => Some(set_override_score(req).await),
         "CreateUserInboxLabel" if dh == h.create_label => Some(inbox_label(req, true).await),
         "DeleteUserInboxLabel" if dh == h.delete_label => Some(inbox_label(req, false).await),
@@ -287,5 +362,258 @@ async fn set_override_score(req: &GqlRequest) -> Outcome {
     body.insert("__typename".into(), Value::String("SetOverrideScorePayload".into()));
     let mut data = Map::new();
     data.insert("setOverrideScore".into(), Value::Object(body));
+    Ok(req.call.json(data_response(data)))
+}
+
+// ---- PostAssignmentGrades ----
+
+/// `Mutations::PostAssignmentGrades` for a whole-assignment post by a teacher
+/// or TA who sees every section: a `Progress` and its `Progress::Work` job
+/// (`assignment.post_submissions`), which Rails' job worker runs.
+async fn post_assignment_grades(req: &GqlRequest) -> Outcome {
+    let v = &req.variables;
+    let pool = req.call.ctx.app.db.default_pool();
+    let now = req.call.ctx.clock.now_naive();
+    if matches!(v.get("gradedOnly"), Some(Value::Bool(true))) {
+        return Err(Fallback("graphql: PostAssignmentGrades graded only"));
+    }
+    let aid = parse_id(v.get("assignmentId"), "Assignment")?
+        .ok_or(Fallback("graphql: PostAssignmentGrades bad id"))?;
+    let asg = wdb::assignment_brief(pool, aid)
+        .await
+        .map_err(db_err)?
+        .ok_or(Fallback("graphql: PostAssignmentGrades not found"))?;
+    if asg.assignment_type != "Assignment" || asg.context_type != "Course" {
+        return Err(Fallback("graphql: PostAssignmentGrades assignment type"));
+    }
+    if asg.moderated_grading == Some(true) && asg.grades_published_at.is_none() {
+        return Err(Fallback("graphql: PostAssignmentGrades grades not published"));
+    }
+    let course = ordb::find_course(pool, asg.context_id)
+        .await
+        .map_err(db_err)?
+        .ok_or(Fallback("graphql: PostAssignmentGrades not found"))?;
+    if !wdb::full_visibility_instructor(pool, course.id, req.user_id).await.map_err(db_err)? {
+        return Err(Fallback("graphql: PostAssignmentGrades visibility"));
+    }
+    let ctx = ContextObj::Course(course);
+    let me = Some(UserId(req.user_id));
+    let mut perm =
+        Perm::load(&req.call, scope_for_context(&ctx, me), &OutcomesRubricsScope::default()).await?;
+    if !perm.context_grants(&ctx, me, "manage_grades").await? {
+        return Err(Fallback("graphql: PostAssignmentGrades not found"));
+    }
+    let ContextObj::Course(course) = ctx else { unreachable!() };
+    let ids = wdb::postable_submission_ids(pool, asg.id, course.id).await.map_err(db_err)?;
+
+    let shard = canvas_db::default_shard_id(pool).await.map_err(db_err)?;
+    let mut conn = pool.acquire().await.map_err(db_err)?;
+    let progress = jprogress::create(&mut conn, "post_assignment_grades", "Course", course.id, None, now)
+        .await
+        .map_err(db_err)?;
+    let mut opts = ruby::progress_job_options(ruby::shard_id_from_default(shard));
+    opts.priority = canvas_jobs::queue::priority::HIGH;
+    let sym = |s: &str| RubyValue::Symbol(s.into());
+    let kwargs = vec![
+        ("progress".to_string(), RubyValue::ActiveRecord { class: "Progress".into(), id: progress.id }),
+        ("submission_ids".to_string(), RubyValue::Array(ids.into_iter().map(RubyValue::Int).collect())),
+        (
+            "posting_params".to_string(),
+            RubyValue::Hash(vec![
+                (sym("graded_only"), RubyValue::Bool(false)),
+                (sym("section_names"), RubyValue::Nil),
+            ]),
+        ),
+        ("skip_content_participation_refresh".to_string(), RubyValue::Bool(false)),
+    ];
+    ruby::progress_process_job(
+        &mut conn,
+        &progress,
+        ruby::Target::ActiveRecord { class: "Assignment".into(), id: asg.id },
+        "post_submissions",
+        vec![],
+        kwargs,
+        opts,
+        true,
+        now,
+    )
+    .await
+    .map_err(|_| Fallback("graphql: PostAssignmentGrades enqueue"))?;
+    let mut body = Map::new();
+    body.insert(
+        "progress".into(),
+        json!({"_id": progress.id.to_string(), "state": "queued", "__typename": "Progress"}),
+    );
+    body.insert("__typename".into(), Value::String("PostAssignmentGradesPayload".into()));
+    let mut data = Map::new();
+    data.insert("postAssignmentGrades".into(), Value::Object(body));
+    Ok(req.call.json(data_response(data)))
+}
+
+// ---- CreateAllocationRule ----
+
+/// `Mutations::CreateAllocationRule`, non-reciprocal rules between active
+/// students on an assignment everyone sees, with no existing rule for the pair.
+async fn create_allocation_rule(req: &GqlRequest) -> Outcome {
+    let input = req
+        .variables
+        .get("input")
+        .and_then(Value::as_object)
+        .ok_or(Fallback("graphql: CreateAllocationRule missing input"))?;
+    let pool = req.call.ctx.app.db.default_pool();
+    let now = req.call.ctx.clock.now_naive();
+    let flag = |k: &str, d: bool| match input.get(k) {
+        None | Some(Value::Null) => Ok(d),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(Fallback("graphql: CreateAllocationRule bool arg")),
+    };
+    let must_review = flag("mustReview", true)?;
+    let review_permitted = flag("reviewPermitted", true)?;
+    let applies_to_assessor = flag("appliesToAssessor", true)?;
+    if flag("reciprocal", false)? || !review_permitted {
+        return Err(Fallback("graphql: CreateAllocationRule reciprocal or prohibited"));
+    }
+    let ids = |k: &str| -> Result<Vec<i64>, Fallback> {
+        match input.get(k) {
+            Some(Value::Array(items)) => items.iter().map(|i| parse_id(Some(i), "User")?.ok_or(Fallback("graphql: CreateAllocationRule ids"))).collect(),
+            _ => Err(Fallback("graphql: CreateAllocationRule ids")),
+        }
+    };
+    let assessors = ids("assessorIds")?;
+    let assessees = ids("assesseeIds")?;
+    let (target, subjects) = if applies_to_assessor { (&assessors, &assessees) } else { (&assessees, &assessors) };
+    if target.len() != 1 || subjects.is_empty() || subjects.len() > 50 {
+        return Err(Fallback("graphql: CreateAllocationRule id validation"));
+    }
+    let aid = parse_id(input.get("assignmentId"), "Assignment")?
+        .ok_or(Fallback("graphql: CreateAllocationRule bad id"))?;
+    let asg = wdb::assignment_brief(pool, aid)
+        .await
+        .map_err(db_err)?
+        .filter(|a| a.assignment_type == "Assignment" && a.workflow_state != "deleted" && a.context_type == "Course")
+        .ok_or(Fallback("graphql: CreateAllocationRule not found"))?;
+    if asg.only_visible_to_overrides == Some(true) {
+        return Err(Fallback("graphql: CreateAllocationRule differentiated assignment"));
+    }
+    let course = ordb::find_course(pool, asg.context_id)
+        .await
+        .map_err(db_err)?
+        .ok_or(Fallback("graphql: CreateAllocationRule not found"))?;
+    let ctx = ContextObj::Course(course);
+    let me = Some(UserId(req.user_id));
+    let mut perm =
+        Perm::load(&req.call, scope_for_context(&ctx, me), &OutcomesRubricsScope::default()).await?;
+    if !perm.course_feature_enabled(asg.context_id, "peer_review_allocation_and_grading").await? {
+        return Err(Fallback("graphql: CreateAllocationRule feature flag"));
+    }
+    if !perm.context_grants(&ctx, me, "manage_assignments_add").await? {
+        return Err(Fallback("graphql: CreateAllocationRule not found"));
+    }
+    let ContextObj::Course(course) = ctx else { unreachable!() };
+    let mut pairs = Vec::new();
+    for &s in subjects.iter() {
+        let (assessor, assessee) = if applies_to_assessor { (target[0], s) } else { (s, target[0]) };
+        if assessor == assessee
+            || !wdb::participating_student(pool, course.id, assessor).await.map_err(db_err)?
+            || !wdb::participating_student(pool, course.id, assessee).await.map_err(db_err)?
+            || wdb::allocation_conflict(pool, asg.id, assessor, assessee).await.map_err(db_err)?
+        {
+            return Err(Fallback("graphql: CreateAllocationRule validation error"));
+        }
+        pairs.push((assessor, assessee));
+    }
+    let root = asg.root_account_id.unwrap_or(course.root_account_id);
+    let mut rules = Vec::with_capacity(pairs.len());
+    for (assessor, assessee) in pairs {
+        let id = wdb::insert_allocation_rule(
+            pool, root, course.id, asg.id, assessor, assessee, must_review, review_permitted, applies_to_assessor, now,
+        )
+        .await
+        .map_err(db_err)?;
+        let name = |u: i64| async move { wdb::user_name(pool, u).await.map_err(db_err) };
+        rules.push(json!({
+            "_id": id.to_string(),
+            "assessor": {"_id": assessor.to_string(), "name": name(assessor).await?},
+            "assessee": {"_id": assessee.to_string(), "name": name(assessee).await?},
+            "mustReview": must_review,
+            "reviewPermitted": review_permitted,
+            "appliesToAssessor": applies_to_assessor,
+        }));
+    }
+    let mut body = Map::new();
+    body.insert("allocationRules".into(), Value::Array(rules));
+    body.insert("allocationErrors".into(), Value::Null);
+    let mut data = Map::new();
+    data.insert("createAllocationRule".into(), Value::Object(body));
+    Ok(req.call.json(data_response(data)))
+}
+
+// ---- InboxUpdateSubmissionsReadState ----
+
+/// `Mutations::UpdateSubmissionsReadState` for one submission the current
+/// user owns (`grants_right?(:read)`), through the ported `change_read_state`.
+async fn submissions_read_state(req: &GqlRequest) -> Outcome {
+    let v = &req.variables;
+    let pool = req.call.ctx.app.db.default_pool();
+    let read = match v.get("read") {
+        Some(Value::Bool(b)) => *b,
+        _ => return Err(Fallback("graphql: UpdateSubmissionsReadState read arg")),
+    };
+    let ids = match v.get("submissionIds") {
+        Some(Value::Array(items)) if items.len() == 1 => parse_id(items.first(), "Submission")?
+            .ok_or(Fallback("graphql: UpdateSubmissionsReadState bad id"))?,
+        _ => return Err(Fallback("graphql: UpdateSubmissionsReadState not one submission")),
+    };
+    let sub = sgrading::load_submission_by_id(pool, ids)
+        .await
+        .map_err(db_err)?
+        .ok_or(Fallback("graphql: UpdateSubmissionsReadState not found"))?;
+    let asg = wdb::assignment_brief(pool, sub.assignment_id)
+        .await
+        .map_err(db_err)?
+        .filter(|a| a.workflow_state == "published" && a.context_type == "Course")
+        .ok_or(Fallback("graphql: UpdateSubmissionsReadState assignment state"))?;
+    // `grants_right?(:read)`: the owner, or a teacher/TA who sees every section.
+    // A non-owner marking unread changes their ContentParticipationCount
+    // differently in the ported helper; Rails handles that.
+    if sub.user_id != req.user_id && !read {
+        return Err(Fallback("graphql: UpdateSubmissionsReadState instructor unread"));
+    }
+    if sub.user_id != req.user_id
+        && !wdb::full_visibility_instructor(pool, asg.context_id, req.user_id).await.map_err(db_err)?
+    {
+        return Err(Fallback("graphql: UpdateSubmissionsReadState other user's submission"));
+    }
+    let state = if read { "read" } else { "unread" };
+    crate::routes::submissions::read_state::apply_change_read_state(
+        &req.call,
+        asg.context_id,
+        asg.id,
+        sub.id,
+        req.user_id,
+        req.call.ctx.domain_root_account.id,
+        state,
+    )
+    .await?;
+    // `Submission#read_state(user)`: any unread content item keeps it unread.
+    let states = wdb::submission_participation_states(pool, sub.id, req.user_id)
+        .await
+        .map_err(db_err)?;
+    let read_state = if states.is_empty() {
+        state
+    } else if states.iter().any(|s| s == "unread") {
+        "unread"
+    } else {
+        "read"
+    };
+    let mut body = Map::new();
+    body.insert(
+        "submissions".into(),
+        json!([{"_id": sub.id.to_string(), "readState": read_state, "__typename": "Submission"}]),
+    );
+    body.insert("errors".into(), Value::Null);
+    body.insert("__typename".into(), Value::String("UpdateSubmissionsReadStatePayload".into()));
+    let mut data = Map::new();
+    data.insert("updateSubmissionsReadState".into(), Value::Object(body));
     Ok(req.call.json(data_response(data)))
 }
