@@ -1486,7 +1486,7 @@ async fn bank_show_html_inner(
     render_display_question_for_bank(&mut body, &prefix, bank.id, None);
     render_display_answer(&mut body, None, None, "", "", false);
     render_form_answer_template(&mut body);
-    render_form_question_template(&mut body);
+    render_form_question_template(&mut body, super::edit_page::Locks::default());
     let _ = write!(
         body,
         "<span class=\"question_bank_id\" style=\"display: none;\">{bank_id}</span>\n\

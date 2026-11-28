@@ -193,11 +193,14 @@ async fn quizzes_edit_inner(
     let master_course_data =
         super::common::quiz_master_course_data(pool, course_id, &quiz, ctx.can("read_as_admin")).await?;
     // Restricted child content renders locked fields in the edit form.
-    if master_course_data.as_ref().is_some_and(|m| {
-        m.get("is_master_course_child_content") == Some(&json!(true))
-            && m.get("restricted_by_master_course") == Some(&json!(true))
-    }) {
-        return Err(Fallback("quizzes#edit master course"));
+    let locks = master_course_data.as_ref().map_or(Locks::default(), |m| {
+        let object = m.get("is_master_course_child_content") == Some(&json!(true))
+            && m.get("restricted_by_master_course") == Some(&json!(true));
+        let r = |k: &str| m.pointer(&format!("/master_course_restrictions/{k}")).is_some_and(|v| v.as_bool() == Some(true));
+        Locks { object, content: object && r("content"), points: object && r("points") }
+    });
+    if locks.content && quiz.description.is_none() {
+        return Err(Fallback("quizzes#edit locked content without description"));
     }
     if has_gp {
         return Err(Fallback("quizzes#edit grading periods"));
@@ -670,6 +673,7 @@ async fn quizzes_edit_inner(
         cancel_url: &cancel_url,
         has_student_submissions,
         post_to_sis,
+        locks,
     });
 
     let page_title = if !display_title.is_empty() {
@@ -714,6 +718,15 @@ async fn quizzes_edit_inner(
     page::render(&req, &shell, page).await
 }
 
+/// Blueprint child content locks (`MASTER_COURSE_DATA` restrictions):
+/// `object` (restricted at all), `content`, and `points`.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Locks {
+    pub object: bool,
+    pub content: bool,
+    pub points: bool,
+}
+
 struct EditContentArgs<'a> {
     course_id: i64,
     quiz: &'a QuizRow,
@@ -737,6 +750,7 @@ struct EditContentArgs<'a> {
     has_student_submissions: bool,
     /// The "Sync to SIS" option: whether it's checked, and the SIS name.
     post_to_sis: Option<(bool, String)>,
+    locks: Locks,
 }
 
 fn render_edit_content(a: EditContentArgs<'_>) -> String {
@@ -922,6 +936,7 @@ fn render_edit_header(out: &mut String, a: &EditContentArgs<'_>) {
             "        <a href=\"/courses/{cid}/rubrics\" class=\"icon-rubric\" id=\"add_rubric_url\" style=\"display:none\">&nbsp;</a>\n"
         );
     }
+    if !a.locks.object {
     out.push_str("        <li role=\"presentation\">\n");
     if a.can_delete {
         let _ = write!(
@@ -939,9 +954,10 @@ fn render_edit_header(out: &mut String, a: &EditContentArgs<'_>) {
                        </a>\n",
         );
     }
+    out.push_str("        </li>\n");
+    }
     out.push_str(
-        "        </li>\n\
-               </ul>\n\
+        "</ul>\n\
              </div>\n\
            </div>\n\
          </div>\n\
@@ -963,6 +979,35 @@ fn render_edit_details(out: &mut String, a: &EditContentArgs<'_>) {
     let q = a.quiz;
     let title_val = q.title.as_deref().unwrap_or("");
     let desc_val = q.description.as_deref().unwrap_or("");
+    let (title_block, desc_block) = if a.locks.content {
+        (
+            format!(
+                "<h1 id=\"quiz_title\" class=\"title\">{t}</h1>\n<input type=\"hidden\" name=\"quiz[title]\" value=\"{t}\"/>\n",
+                t = html_escape(title_val)
+            ),
+            format!(
+                "<div id=\"quiz_description\" class=\"quiz_description\">\n{desc_val}\n</div>\n<input type=\"hidden\" name=\"description\" value=\"{}\"/>\n",
+                html_escape(desc_val)
+            ),
+        )
+    } else {
+        (
+            format!(
+                "<label for=\"quiz_title\" class=\"bold form-control__label\">Quiz Title<span aria-hidden=\"true\" class=\"asterisk\"> *</span></label>\n\
+                 <input maxlength=\"254\" autofocus=\"autofocus\" required=\"required\" class=\"form-control__input\" aria-describedby=\"quiz_title_message\" size=\"254\" type=\"text\" value=\"{}\" name=\"quiz[title]\" id=\"quiz_title\" />\n\
+                 <div class=\"form-control__message input-message__container hidden\">\n\
+                   <i class=\"input-message__icon icon-warning icon-Solid\" aria-hidden=\"true\"></i>\n\
+                   <span id=\"quiz_title_message\" class=\"input-message__text\"></span>\n\
+                 </div>\n",
+                html_escape(title_val)
+            ),
+            format!(
+                "<label for=\"quiz_description\" class=\"bold\">Quiz Instructions</label>\n\
+                 <textarea id=\"quiz_description\" style=\"display: none;width: 100%;margin: 0px auto;height: 125px\">{}</textarea>\n",
+                html_escape(desc_val)
+            ),
+        )
+    };
     let qtype = q.quiz_type.as_deref().unwrap_or("assignment");
     let pts_display = if qtype == "survey" {
         String::new()
@@ -981,16 +1026,10 @@ fn render_edit_details(out: &mut String, a: &EditContentArgs<'_>) {
          <input type=\"hidden\" name=\"authenticity_token\" value=\"{}\" autocomplete=\"off\" />\n\
          <div style=\"position: relative;\">\n\
            <div class=\"form-control title\" id=\"quiz-title-container\">\n\
-             <label for=\"quiz_title\" class=\"bold form-control__label\">Quiz Title<span aria-hidden=\"true\" class=\"asterisk\"> *</span></label>\n\
-             <input maxlength=\"254\" autofocus=\"autofocus\" required=\"required\" class=\"form-control__input\" aria-describedby=\"quiz_title_message\" size=\"254\" type=\"text\" value=\"{}\" name=\"quiz[title]\" id=\"quiz_title\" />\n\
-             <div class=\"form-control__message input-message__container hidden\">\n\
-               <i class=\"input-message__icon icon-warning icon-Solid\" aria-hidden=\"true\"></i>\n\
-               <span id=\"quiz_title_message\" class=\"input-message__text\"></span>\n\
-             </div>\n\
+             {title_block}\
            </div>\n\
            <div style=\"margin: 15px 0 25px;\">\n\
-             <label for=\"quiz_description\" class=\"bold\">Quiz Instructions</label>\n\
-             <textarea id=\"quiz_description\" style=\"display: none;width: 100%;margin: 0px auto;height: 125px\">{}</textarea>\n\
+             {desc_block}\
            </div>\n\
            <fieldset>\n\
              <div class=\"control-group\">\n\
@@ -999,8 +1038,6 @@ fn render_edit_details(out: &mut String, a: &EditContentArgs<'_>) {
                  <select name=\"quiz[quiz_type]\" id=\"quiz_assignment_id\">\n",
         q.id,
         html_escape(a.csrf),
-        html_escape(title_val),
-        html_escape(desc_val),
     );
     for t in ["practice_quiz", "assignment", "graded_survey", "survey"] {
         let sel = if qtype == t { " selected" } else { "" };
@@ -1442,10 +1479,10 @@ fn render_edit_questions(out: &mut String, a: &EditContentArgs<'_>) {
     for entry in &entries {
         match entry {
             RootEntry::Group(g, gqs) => {
-                render_question_group(out, cid, qid, Some(g), gqs, a.can_read_question_banks, a.csrf);
+                render_question_group(out, cid, qid, Some(g), gqs, a.can_read_question_banks, a.csrf, a.locks);
             }
             RootEntry::Question(q, qd) => {
-                render_display_question(out, cid, qid, Some((q, qd)), false, None);
+                render_display_question(out, cid, qid, Some((q, qd)), false, None, a.locks);
             }
         }
     }
@@ -1454,14 +1491,18 @@ fn render_edit_questions(out: &mut String, a: &EditContentArgs<'_>) {
 
     // Blank / template partials required by `quizzes.js`
     render_question_teaser_blank(out, cid, qid);
-    render_display_question(out, cid, qid, None, false, None);
+    render_display_question(out, cid, qid, None, false, None, a.locks);
     render_display_answer(out, None, None, "select_answer", "radio", false);
     render_form_answer_template(out);
-    render_form_question_template(out);
-    render_question_group(out, cid, qid, None, &[], a.can_read_question_banks, a.csrf);
+    render_form_question_template(out, a.locks);
+    render_question_group(out, cid, qid, None, &[], a.can_read_question_banks, a.csrf, a.locks);
     render_find_question_from_bank(out, cid, qid);
     render_move_question(out);
 
+    if a.locks.content || a.locks.points {
+        out.push_str("</div>\n");
+        return;
+    }
     out.push_str(
         "<div style=\"text-align: center; margin: -1px 1px 1px\" class=\"add_question question_editing\">\n\
            <a href=\"#\" class=\"add_question_link btn\">\n\
@@ -1566,6 +1607,7 @@ fn render_display_question(
     question: Option<(&QuizQuestionRow, &Value)>,
     in_group: bool,
     group_id: Option<i64>,
+    locks: Locks,
 ) {
     let is_some = question.is_some();
     let q_id_str = question
@@ -1615,6 +1657,21 @@ fn render_display_question(
            <div class=\"display_question question {qtype}\" id=\"question_{q_id_str}\">\n"
     );
     render_move_handle(out);
+    // `unless content_is_locked` / `unless points_are_locked`
+    let links = if locks.content {
+        String::new()
+    } else {
+        let delete = if locks.points {
+            ""
+        } else {
+            "<a href=\"#\" class=\"delete_question_link no-hover\" title=\"Delete this Question\"><i class=\"icon-end standalone-icon\"><span class=\"screenreader-only\">Delete this Question</span></i></a>\n"
+        };
+        format!(
+            "<div class=\"links\">\n\
+             <a href=\"#\" class=\"edit_question_link no-hover\" title=\"Edit this Question\"><i class=\"icon-edit standalone-icon\"><span class=\"screenreader-only\">Edit this Question</span></i></a>\n\
+             {delete}</div>\n"
+        )
+    };
     let _ = write!(
         out,
         "    <div class=\"header\">\n\
@@ -1623,10 +1680,7 @@ fn render_display_question(
                  <span class=\"points question_points\">{pts_str}</span> pts\n\
                </span>\n\
              </div>\n\
-             <div class=\"links\">\n\
-               <a href=\"#\" class=\"edit_question_link no-hover\" title=\"Edit this Question\"><i class=\"icon-edit standalone-icon\"><span class=\"screenreader-only\">Edit this Question</span></i></a>\n\
-               <a href=\"#\" class=\"delete_question_link no-hover\" title=\"Delete this Question\"><i class=\"icon-end standalone-icon\"><span class=\"screenreader-only\">Delete this Question</span></i></a>\n\
-             </div>\n\
+             {links}\
              <div style=\"display: none;\">\n\
                <span class=\"regrade_option\"></span>\n\
                <span class=\"regrade_disabled\">0</span>\n\
@@ -2120,7 +2174,29 @@ fn render_question_group(
     gqs: &[(&QuizQuestionRow, &Value)],
     can_read_banks: bool,
     csrf: &str,
+    locks: Locks,
 ) {
+    // the edit inputs' `value='\1'` is Ruby's octal escape (U+0001), not a backreference
+    let ro = if locks.points { "readonly" } else { "" };
+    let group_links = if locks.content {
+        String::new()
+    } else {
+        let delete = if locks.points {
+            ""
+        } else {
+            "<a href=\"#\" class=\"delete_group_link group_display no-hover\" title=\"Delete Group\"><i class=\"icon-trash standalone-icon\"><span class=\"screenreader-only\">Delete Group</span></i></a>\n"
+        };
+        format!(
+            "<div style=\"float: right;\" class=\"links\">\n\
+             <span class=\"local_group_links\">\n\
+             <a href=\"#\" class=\"collapse_link group_display no-hover\" title=\"Collapse Group\"><i class=\"icon-arrow-up standalone-icon\"><span class=\"screenreader-only\">Collapse Group</span></i></a>\n\
+             <a href=\"#\" class=\"expand_link group_display hidden no-hover\" title=\"Expand Group\"><i class=\"icon-arrow-down standalone-icon\"><span class=\"screenreader-only\">Expand Group</span></i></a>\n\
+             <a href=\"#\" class=\"add_question_link group_display no-hover\" title=\"Add Question to this Group\"><i class=\"icon-add standalone-icon\"><span class=\"screenreader-only\">Add Question to this Group</span></i></a>\n\
+             </span>\n\
+             <a href=\"#\" class=\"edit_group_link group_display no-hover\" title=\"Edit Group Details\"><i class=\"icon-edit standalone-icon\"><span class=\"screenreader-only\">Edit Group Details</span></i></a>\n\
+             {delete}</div>\n"
+        )
+    };
     let is_some = group.is_some();
     let gid_attr = group
         .map(|g| g.id.to_string())
@@ -2161,7 +2237,7 @@ fn render_question_group(
              Pick <span class=\"pick_count\">{pick_count}</span> questions, <span class=\"question_points\">{qpts}</span> pts per question\n\
            </span>\n\
            <span class=\"group_edit form-control\">\n\
-             Pick <span class='form-control questions_number_container'><input name='quiz_group[pick_count]' class='form-control__input questions_number' aria-describedby='questions_number_message_{gid_new}' aria-label='Number of Questions' type='text' style='width: 20px;' value='{pick_count}' /></span> questions, <span class='form-control question_points_container'><input name='quiz_group[question_points]' class='form-control__input question_points float_value' aria-describedby='question_points_message_{gid_new}' aria-label='Points per Question' type='text' style='width: 20px;' value='{qpts}' /></span> pts per question\n\
+             Pick <span class='form-control questions_number_container'><input name='quiz_group[pick_count]' class='form-control__input questions_number' aria-describedby='questions_number_message_{gid_new}' aria-label='Number of Questions' type='text' style='width: 20px;' value='\u{1}' {ro}/></span> questions, <span class='form-control question_points_container'><input name='quiz_group[question_points]' class='form-control__input question_points float_value' aria-describedby='question_points_message_{gid_new}' aria-label='Points per Question' type='text' style='width: 20px;' value='\u{1}' {ro}/></span> pts per question\n\
              <span style=\"margin-bottom: 10px\" class=\"form-control__message input-message__container questions_number_message_container hidden\">\n\
                <i class=\"input-message__icon icon-warning icon-Solid\" aria-hidden=\"true\"></i>\n\
                <span id=\"questions_number_message_{gid_new}\" class=\"input-message__text\"></span>\n\
@@ -2184,15 +2260,7 @@ fn render_question_group(
     let _ = write!(
         out,
         "</div>\n\
-         <div style=\"float: right;\" class=\"links\">\n\
-           <span class=\"local_group_links\">\n\
-             <a href=\"#\" class=\"collapse_link group_display no-hover\" title=\"Collapse Group\"><i class=\"icon-arrow-up standalone-icon\"><span class=\"screenreader-only\">Collapse Group</span></i></a>\n\
-             <a href=\"#\" class=\"expand_link group_display hidden no-hover\" title=\"Expand Group\"><i class=\"icon-arrow-down standalone-icon\"><span class=\"screenreader-only\">Expand Group</span></i></a>\n\
-             <a href=\"#\" class=\"add_question_link group_display no-hover\" title=\"Add Question to this Group\"><i class=\"icon-add standalone-icon\"><span class=\"screenreader-only\">Add Question to this Group</span></i></a>\n\
-           </span>\n\
-           <a href=\"#\" class=\"edit_group_link group_display no-hover\" title=\"Edit Group Details\"><i class=\"icon-edit standalone-icon\"><span class=\"screenreader-only\">Edit Group Details</span></i></a>\n\
-           <a href=\"#\" class=\"delete_group_link group_display no-hover\" title=\"Delete Group\"><i class=\"icon-trash standalone-icon\"><span class=\"screenreader-only\">Delete Group</span></i></a>\n\
-         </div>\n\
+         {group_links}\
          <div class=\"clear\"></div>\n\
          <div class=\"button-container\">\n\
            <button type=\"button\" class=\"group_edit cancel_button btn btn-small\">Cancel</button>\n\
@@ -2222,7 +2290,7 @@ fn render_question_group(
     );
     if let Some(g) = group {
         for (q, qd) in gqs {
-            render_display_question(out, cid, qid, Some((q, qd)), true, Some(g.id));
+            render_display_question(out, cid, qid, Some((q, qd)), true, Some(g.id), locks);
         }
     }
     let bot_id = if is_some { "" } else { "group_bottom_template" };
@@ -2329,8 +2397,8 @@ r##"<div class="answer" id="form_answer_template" style="display: none; _width: 
     );
 }
 
-pub(super) fn render_form_question_template(out: &mut String) {
-    out.push_str(
+pub(super) fn render_form_question_template(out: &mut String, locks: Locks) {
+    out.push_str(&
 r##"<form id="question_form_template" class="question_form" style="display: none;">
 <div class="question">
   <div class="header" style="background-color: transparent;">
@@ -2354,7 +2422,7 @@ r##"<form id="question_form_template" class="question_form" style="display: none
     <div class="question_points_holder form-control form-control--right-aligned">
       <div class="form-control__wrapper">
         <label for="question_points" class="form-control__label" style="padding-left: 20px;">pts:</label>
-        <input aria-describedby="question_points_message" class="float_value form-control__input" id="question_points" type="text" style="width: 25px; min-width: 0;" name="question_points" aria-label="Question point value" />
+        <input aria-describedby="question_points_message" class="float_value form-control__input" id="question_points" type="text" style="width: 25px; min-width: 0;" name="question_points" aria-label="Question point value" READONLY_MARK/>
       </div>
       <div class="form-control__message input-message__container hidden" style="padding-left: 20px;">
         <i class="input-message__icon icon-warning icon-Solid" aria-hidden="true"></i>
@@ -2527,7 +2595,7 @@ Students will see the question followed by a small text box to type their answer
   </div>
 </div>
 </form>
-"##,
+"##.replace("READONLY_MARK", if locks.points { "readonly" } else { "" }),
     );
 }
 
