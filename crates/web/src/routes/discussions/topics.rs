@@ -1722,11 +1722,13 @@ pub(crate) async fn update(
         None
     };
     // `clear_non_applicable_stream_items`: everything goes when the topic is unpublished,
-    // or an announcement is pushed back. Otherwise only a section change or a module lock
-    // clears some instances (`partially_clear_stream_items`, not ported); else nothing.
+    // or an announcement is pushed back. Otherwise a section change drops the instances
+    // of users who are no longer `participants` (a module lock's clear isn't ported);
+    // else nothing.
     let clear_all_streams = (new_ws == "unpublished" && topic.workflow_state != "unpublished")
         || (is_ann && should_not_post_yet && delayed_changed);
     let has_stream_items = ddb::topic_has_stream_items(pool, topic.id).await?;
+    let mut partial_clear_keep: Option<Vec<i64>> = None;
     if has_stream_items && !clear_all_streams {
         let sections_changed = if new_is_section_specific {
             let mut old = ddb::topic_section_visibility_ids(pool, topic.id).await?;
@@ -1737,8 +1739,20 @@ pub(crate) async fn update(
         } else {
             topic.is_section_specific
         };
-        if sections_changed || ddb::has_context_module_tag(pool, topic.id, topic.assignment_id).await? {
-            return Err(Fallback("discussion_topic#update partial clear stream items"));
+        if ddb::has_context_module_tag(pool, topic.id, topic.assignment_id).await? {
+            return Err(Fallback("discussion_topic#update module lock stream clear"));
+        }
+        if sections_changed {
+            // `participants`: course participants by date with section visibility, plus
+            // the author, as `topic_stream_recipients` works them out
+            let kept = if new_is_section_specific && !replace_sections {
+                ddb::topic_section_visibility_ids(pool, topic.id).await?
+            } else {
+                new_section_ids.clone()
+            };
+            let sids = new_is_section_specific.then_some(&kept[..]);
+            let author = topic.user_id.ok_or(Fallback("discussion_topic#update stream clear without author"))?;
+            partial_clear_keep = Some(super::topic_stream::topic_stream_recipients(pool, &ctx, author, sids, now).await?);
         }
     }
     let clear_streams = has_stream_items && clear_all_streams;
@@ -1867,6 +1881,9 @@ pub(crate) async fn update(
     if can_moderate {
         apply_positioning_params(&call, pool, &ctx, topic.id, now).await?;
     }
+    if let Some(keep) = &partial_clear_keep {
+        ddb::delete_topic_stream_instances_except(pool, topic.id, keep).await?;
+    }
     if clear_streams {
         clear_topic_stream_items(&call, pool, topic.id, now).await?;
     }
@@ -1934,7 +1951,8 @@ async fn render_saved_topic(
         override_dates: true,
         include_sections: is_course,
         include_sections_user_count: is_course,
-        batch_mode: true,
+        // `discussion_topic_api_json` for one topic: `user_count` counts enrollments
+        batch_mode: false,
         plain_messages: rewritten_message.is_some(),
         ..TopicArgs::default()
     };
@@ -1954,7 +1972,8 @@ async fn render_saved_topic(
             include_assignment: true,
             include_sections: is_course,
             include_sections_user_count: is_course,
-            batch_mode: true,
+            // `discussion_topic_api_json` for one topic: `user_count` counts enrollments
+        batch_mode: false,
             include_context_enrollment_feed_code: true,
             ..DiscussionNeed::default()
         },

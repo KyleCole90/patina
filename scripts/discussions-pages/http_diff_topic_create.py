@@ -49,7 +49,7 @@ def norm(d, tid):
     # announcements list by type, so Rust's row sits one position after Rails'
     if isinstance(d, dict) and d.get("is_announcement"):
         d = {**d, "position": "<pos>"}
-    t = json.dumps(d).replace(f"/discussion_topics/{tid}", "/discussion_topics/<id>").replace(f"_{tid}", "_<id>")
+    t = json.dumps(d).replace(f"/discussion_topics/{tid}", "/discussion_topics/<id>").replace(f"_{tid}", "_<id>").replace(f'"discussion_topic_id": {tid}', '"discussion_topic_id": "<id>"')
     d = json.loads(t)
     if isinstance(d, dict):
         d["id"] = "<id>"
@@ -103,7 +103,7 @@ for name, who, payload in CASES:
             if va != vb and isinstance(va, dict) and isinstance(vb, dict):
                 print("   ", k, [(x, va.get(x), vb.get(x)) for x in sorted(set(va) | set(vb)) if va.get(x) != vb.get(x)][:8])
             elif va != vb:
-                print("   ", k, str(va)[:150], "|", str(vb)[:150])
+                print("   ", k, "\n      rails:", json.dumps(va)[:900], "\n      rust: ", json.dumps(vb)[:900])
     if ta and tb:
         ids.append(f"{ta}:{tb}")
 # unpublishing the first pair clears its stream items (`clear_non_applicable_stream_items`)
@@ -124,6 +124,15 @@ if len(ids) > 1:
     ok += same
     total += 1
     print("SAME" if same else "DIFF", "edit_published_regenerates_stream", sa, sb)
+# moving a section-specific topic to another section drops the student's stream item
+if s.get("section_id") and ids:
+    ta, tb = ids[-1].split(":")
+    sa, ba = put(rails, f"/api/v1/courses/{c}/discussion_topics/{ta}", "teacher", {"specific_sections": str(s["other_section_id"])})
+    sb, bb = put(rust, f"/api/v1/courses/{c}/discussion_topics/{tb}", "teacher", {"specific_sections": str(s["other_section_id"])})
+    same = sa == sb and norm(ba, int(ta)) == norm(bb, int(tb))
+    ok += same
+    total += 1
+    print("SAME" if same else "DIFF", "move_sections_clears_stream", sa, sb)
 # delaying a published topic keeps its stream items; delaying an announcement clears them
 import datetime
 later = (datetime.datetime.fromisoformat(s["now"].replace("Z", "+00:00")) + datetime.timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")

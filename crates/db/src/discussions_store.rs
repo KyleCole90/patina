@@ -4853,6 +4853,21 @@ pub async fn delete_topic_stream_items(pool: &PgPool, topic_id: i64) -> Result<(
     tx.commit().await
 }
 
+/// `partially_clear_stream_items(section_specific: true)`: drop the topic's stream
+/// item instances for users outside its remaining `participants`.
+pub async fn delete_topic_stream_instances_except(pool: &PgPool, topic_id: i64, keep: &[i64]) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "DELETE FROM public.stream_item_instances WHERE stream_item_id IN ( \
+           SELECT id FROM public.stream_items WHERE asset_type = 'DiscussionTopic' AND asset_id = $1) \
+         AND NOT (user_id = ANY($2))",
+    )
+    .bind(topic_id)
+    .bind(keep)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// What `DiscussionTopic#refresh_subtopics` would do, worked out before any write.
 pub enum SubtopicsPlan {
     /// No group category: only lingering children get deleted.

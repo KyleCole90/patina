@@ -57,6 +57,8 @@ Timecop.freeze(now) do
   @graded = [ga, gb]
   # differentiated: only visible to a section override the student is in
   section = course.course_sections.create!(name: "DA")
+  @section_id = section.id
+  @other_section_id = course.course_sections.create!(name: "Other").id
   course.enroll_student(student, section: section, enrollment_state: "active", allow_multiple_enrollments: true)
   @da = %w[A B].map do |x|
     t = course.discussion_topics.build(title: "DA#{x}", message: "<p>d</p>", user: teacher, discussion_type: "threaded")
@@ -71,6 +73,8 @@ end
 puts JSON.generate(
   g_a: @graded[0].id,
   g_b: @graded[1].id,
+  section_id: @section_id,
+  other_section_id: @other_section_id,
   da_a: @da[0].id,
   da_b: @da[1].id,
   daa_asg: @da[0].assignment_id,
