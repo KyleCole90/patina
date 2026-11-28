@@ -276,8 +276,10 @@ impl AssignmentView<'_> {
         }
         let td = canvas_db::submissions_rows::parse_legacy_turnitin_data(cur.turnitin_data.as_deref())
             .map_err(|_| Unported(WHY))?;
-        if td.provider_vericite
-            || a.vericite_enabled
+        if td.provider_vericite {
+            return self.vericite_data(s, a, &td).map(|_| None);
+        }
+        if a.vericite_enabled
             || self.rows.submissions_with_originality_reports.contains(&s.id)
             || self.rows.assignments_with_tool_lookups.contains(&a.id)
         {
@@ -327,6 +329,34 @@ impl AssignmentView<'_> {
             );
         }
         Ok(Some(Value::Object(out)))
+    }
+
+    /// `vericite_data` for a VeriCite submission: present when the assignment has VeriCite on.
+    /// The viewer check (`can_view_plagiarism_report("vericite")`) is ported for course graders.
+    fn vericite_data(
+        &self,
+        s: &adb::Submission,
+        a: &adb::Assignment,
+        td: &canvas_db::submissions_rows::LegacyTurnitinData,
+    ) -> Result<Option<Value>, Unported> {
+        // the turnitin side is refused without a non-vericite tool lookup
+        if self.rows.assignments_with_tool_lookups.contains(&a.id)
+            || self.rows.submissions_with_originality_reports.contains(&s.id)
+        {
+            return Err(Unported("submission vericite_data"));
+        }
+        if !a.vericite_enabled || td.vericite.is_empty() {
+            return Ok(None);
+        }
+        if !(self.view.course_can(a.context_id, "manage_grades") || self.view.course_can(a.context_id, "view_all_grades")) {
+            return Err(Unported("submission vericite_data"));
+        }
+        let m: Map<String, Value> = td
+            .vericite
+            .iter()
+            .map(|(k, v)| (k.clone(), crate::assignment::simple_val_to_json(v.clone())))
+            .collect();
+        Ok(Some(Value::Object(m)))
     }
 
     pub fn submission_attempt_json(
@@ -486,6 +516,16 @@ impl AssignmentView<'_> {
 
         if let Some(td) = self.legacy_originality_data(s, a, has_i("webhook_info"))? {
             hash.insert("turnitin_data".into(), td);
+        }
+        // `hash["vericite_data"]` (VeriCite keeps its data in `turnitin_data` with a provider)
+        if let Some(cur) = self.rows.submissions.get(&s.id).filter(|c| c.turnitin_data.as_deref().is_some_and(|t| !t.trim().is_empty())) {
+            let td = canvas_db::submissions_rows::parse_legacy_turnitin_data(cur.turnitin_data.as_deref())
+                .map_err(|_| Unported("submission vericite_data"))?;
+            if td.provider_vericite {
+                if let Some(v) = self.vericite_data(s, a, &td)? {
+                    hash.insert("vericite_data".into(), v);
+                }
+            }
         }
 
         if other_fields.contains(&"attachments") {

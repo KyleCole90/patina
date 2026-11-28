@@ -31,6 +31,12 @@ sub3.update_attribute :turnitin_data, { "submission_#{sub3.id}" => { similarity_
 sub4 = a2.submit_homework(s2, submission_type: "online_text_entry", body: "yy")
 sub4.update_attribute :turnitin_data, { "submission_#{sub4.id}" => { similarity_score: 7, state: "acceptable" } }
 a2.grade_student(s2, grade: 5, grader: teacher)
+# VeriCite: data in turnitin_data with a provider, on a vericite-enabled assignment
+a3 = course.assignments.create!(name: "VC", points_possible: 10, submission_types: "online_text_entry", vericite_enabled: true)
+v1 = a3.submit_homework(s1, submission_type: "online_text_entry", body: "vc")
+v1.update_column(:turnitin_data, { :last_processed_attempt => 1, "attachment_504177" => { web_overlap: 73, state: "failure", similarity_score: 100, object_id: "123345" }, :provider => "vericite" })
+v2 = a3.submit_homework(s2, submission_type: "online_text_entry", body: "vc2")
+v2.update_column(:turnitin_data, { "submission_#{v2.id}" => { similarity_score: 3 }, "provider" => "vericite" })
 # quiz: two attempts, then a third started but unfinished
 q = course.quizzes.create!(title: "Q", quiz_type: "assignment", allowed_attempts: 3)
 q.quiz_questions.create!(question_data: { name: "q1", points_possible: 2, question_type: "essay_question", question_text: "why" })
@@ -40,5 +46,5 @@ q.save!
 2.times { Quizzes::SubmissionGrader.new(q.generate_submission(s1)).grade_submission }
 q.generate_submission(s1)
 Quizzes::SubmissionGrader.new(q.generate_submission(s2)).grade_submission
-puts({ course: course.id, a1: a1.id, a2: a2.id, quiz: q.id, qa: q.assignment_id, s1: s1.id, s2: s2.id,
+puts({ course: course.id, a1: a1.id, a2: a2.id, a3: a3.id, quiz: q.id, qa: q.assignment_id, s1: s1.id, s2: s2.id,
        qs1: q.quiz_submissions.find_by(user: s1).id, teacher: tt, t1:, t2: }.to_json)

@@ -47,6 +47,10 @@ for tok in ["teacher", "t1"]:
         for who in ["s1", "s2"]:
             cases.append((tok, f"{A}/{s[k]}/submissions/{s[who]}.json?include[]=webhook_info"))
 cases.append(("teacher", f"{A}/{s['qa']}/submissions/{s['s1']}.json?include[]=webhook_info"))
+for tok in ["teacher", "t1", "t2"]:
+    for who in ["s1", "s2"]:
+        cases.append((tok, f"{A}/{s['a3']}/submissions/{s[who]}.json"))
+cases.append(("teacher", f"{A}/{s['a3']}/submissions.json?include[]=submission_history"))
 Q = f"/api/v1/courses/{c}/quizzes/{s['quiz']}/submissions"
 cases += [("teacher", f"{A}/{s['a1']}/submissions.json"),
           ("teacher", f"{Q}.json?include[]=submission"), ("teacher", f"{Q}.json?include[]=submission&include[]=grading_status"),

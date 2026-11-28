@@ -3585,6 +3585,9 @@ pub struct LegacyTurnitinData {
     pub entries: Vec<(String, SimpleVal, bool)>,
     /// `turnitin_data[:webhook_info]`
     pub webhook_info: Option<SimpleVal>,
+    /// `vericite_data(lookup_data: false).except(:last_processed_attempt, :webhook_info)`:
+    /// every other pair, `provider` forced to `"vericite"`.
+    pub vericite: Vec<(String, SimpleVal)>,
 }
 
 pub fn parse_legacy_turnitin_data(raw: Option<&str>) -> Result<LegacyTurnitinData, String> {
@@ -3616,6 +3619,20 @@ pub fn parse_legacy_turnitin_data(raw: Option<&str>) -> Result<LegacyTurnitinDat
             }
             out.webhook_info = Some(yaml_to_simple(v)?);
         }
+        if !["webhook_info", "last_processed_attempt"].iter().any(|n| is_sym(k, n)) {
+            let vk = match k {
+                Yaml::Str(s) | Yaml::Symbol(s) => s.clone(),
+                Yaml::Int(n) => n.to_string(),
+                _ => return Err("unexpected turnitin_data key".into()),
+            };
+            if !no_bigdecimal(v) {
+                return Err("BigDecimal in turnitin_data".into());
+            }
+            let vv = if vk == "provider" { SimpleVal::Str("vericite".into()) } else { yaml_to_simple(v)? };
+            if !out.vericite.iter().any(|(k2, _)| *k2 == vk) {
+                out.vericite.push((vk, vv));
+            }
+        }
         if ["webhook_info", "provider", "last_processed_attempt"].iter().any(|n| is_sym(k, n)) {
             continue;
         }
@@ -3643,6 +3660,9 @@ pub fn parse_legacy_turnitin_data(raw: Option<&str>) -> Result<LegacyTurnitinDat
             return Err("BigDecimal in turnitin_data".into());
         }
         out.entries.push((key, yaml_to_simple(v)?, needs_url));
+    }
+    if !out.vericite.is_empty() && !out.vericite.iter().any(|(k, _)| k == "provider") {
+        out.vericite.push(("provider".into(), SimpleVal::Str("vericite".into())));
     }
     Ok(out)
 }
