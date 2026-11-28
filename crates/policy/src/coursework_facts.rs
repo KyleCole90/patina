@@ -1726,6 +1726,24 @@ impl<'a> Policy<'a> {
         (unlock_at, lock_at, due_at)
     }
 
+    /// `AssignmentOverrideApplicator.overrides_for_assignment_and_user(assignment, user)`
+    /// as override ids, in the applicator's priority order.
+    pub fn assignment_overrides_for_user(&self, a: &Assignment, user: Option<UserId>) -> Vec<i64> {
+        let Some(u) = user else {
+            return vec![];
+        };
+        let target = OverrideTarget::Assignment(a.id);
+        let all = self.all_active_overrides_for(target);
+        if all.is_empty() {
+            return vec![];
+        }
+        let c = self.course(a.course_id);
+        self.overrides_for_user(target, c, u, &all, a.group_category_id)
+            .iter()
+            .map(|o| o.id)
+            .collect()
+    }
+
     pub(crate) fn all_active_overrides_for(&self, target: OverrideTarget) -> Vec<&'a AssignmentOverride> {
         let mod_ids: &[i64] = match target {
             OverrideTarget::Assignment(id) => self
@@ -1970,7 +1988,7 @@ impl<'a> Policy<'a> {
     }
 
     /// `perm("select_final_grade")` convenience for `permits_moderation?`.
-    pub(crate) fn permits_moderation(&self, a: &Assignment, user: Option<UserId>) -> bool {
+    pub fn permits_moderation(&self, a: &Assignment, user: Option<UserId>) -> bool {
         let Some(u) = user else {
             return false;
         };

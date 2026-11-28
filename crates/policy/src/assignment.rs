@@ -179,7 +179,7 @@ impl<'a> Policy<'a> {
     }
 
     /// `AbstractAssignment#in_closed_grading_period?`
-    fn assignment_in_closed_grading_period(&self, a: &Assignment) -> bool {
+    pub fn assignment_in_closed_grading_period(&self, a: &Assignment) -> bool {
         if !self
             .facts
             .coursework
