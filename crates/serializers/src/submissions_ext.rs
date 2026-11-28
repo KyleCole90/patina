@@ -1138,11 +1138,6 @@ pub fn full_submission_json(
     args: &SubmissionArgs<'_>,
 ) -> Result<(Map<String, Value>, bool), Unported> {
     // Still unported includes:
-    for (inc, why) in [("webhook_info", "submission_json webhook_info")] {
-        if has(args.includes, inc) {
-            return Err(Unported(why));
-        }
-    }
 
     let s = av.submission_row(args.submission);
     let a = av.assignment_row(args.assignment);

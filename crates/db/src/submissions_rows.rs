@@ -3583,6 +3583,8 @@ pub struct LegacyTurnitinData {
     pub provider_vericite: bool,
     /// `(asset_key, value, needs view_report_url)` in stored order.
     pub entries: Vec<(String, SimpleVal, bool)>,
+    /// `turnitin_data[:webhook_info]`
+    pub webhook_info: Option<SimpleVal>,
 }
 
 pub fn parse_legacy_turnitin_data(raw: Option<&str>) -> Result<LegacyTurnitinData, String> {
@@ -3607,6 +3609,12 @@ pub fn parse_legacy_turnitin_data(raw: Option<&str>) -> Result<LegacyTurnitinDat
     for (k, v) in pairs {
         if is_sym(k, "provider") {
             out.provider_vericite = matches!(v, Yaml::Str(s) | Yaml::Symbol(s) if s == "vericite");
+        }
+        if is_sym(k, "webhook_info") {
+            if !no_bigdecimal(v) {
+                return Err("BigDecimal in webhook_info".into());
+            }
+            out.webhook_info = Some(yaml_to_simple(v)?);
         }
         if ["webhook_info", "provider", "last_processed_attempt"].iter().any(|n| is_sym(k, n)) {
             continue;

@@ -261,12 +261,17 @@ impl AssignmentView<'_> {
     /// `Api::V1::Submission#submission_attempt_json`.
     /// `hash["turnitin_data"] = attempt.originality_data` when it is present and the viewer
     /// has `:view_turnitin_report`, for a submission without originality reports.
-    fn legacy_originality_data(&self, s: &adb::Submission, a: &adb::Assignment) -> Result<Option<Value>, Unported> {
+    fn legacy_originality_data(
+        &self,
+        s: &adb::Submission,
+        a: &adb::Assignment,
+        include_webhook_info: bool,
+    ) -> Result<Option<Value>, Unported> {
         const WHY: &str = "submission turnitin_data";
         // `Submission#submission_history` copies the current `originality_data` onto each
         // version model, so a version renders the current row's data and attempt.
         let cur = self.rows.submissions.get(&s.id).unwrap_or(s);
-        if !cur.turnitin_data.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+        if !include_webhook_info && !cur.turnitin_data.as_deref().is_some_and(|t| !t.trim().is_empty()) {
             return Ok(None);
         }
         let td = canvas_db::submissions_rows::parse_legacy_turnitin_data(cur.turnitin_data.as_deref())
@@ -278,7 +283,8 @@ impl AssignmentView<'_> {
         {
             return Err(Unported(WHY));
         }
-        if td.entries.is_empty() {
+        // `(includes.include?("webhook_info") || attempt.originality_data.present?)`
+        if td.entries.is_empty() && !include_webhook_info {
             return Ok(None);
         }
         if !std::ptr::eq(cur, s)
@@ -312,6 +318,13 @@ impl AssignmentView<'_> {
                 );
             }
             out.insert(key, v);
+        }
+        if include_webhook_info {
+            // `hash["turnitin_data"]["webhook_info"] = attempt.turnitin_data[:webhook_info]`
+            out.insert(
+                "webhook_info".into(),
+                td.webhook_info.map_or(Value::Null, crate::assignment::simple_val_to_json),
+            );
         }
         Ok(Some(Value::Object(out)))
     }
@@ -471,7 +484,7 @@ impl AssignmentView<'_> {
             hash.insert("has_originality_report".into(), true.into());
         }
 
-        if let Some(td) = self.legacy_originality_data(s, a)? {
+        if let Some(td) = self.legacy_originality_data(s, a, has_i("webhook_info"))? {
             hash.insert("turnitin_data".into(), td);
         }
 
