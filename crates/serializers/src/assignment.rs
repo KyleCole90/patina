@@ -43,6 +43,13 @@ pub struct AssignmentNeed {
 /// The `Unported` reason `assignment_lock_info` gives until `module_tag_locks` is filled.
 pub const GATED_MODULE_LOCK: &str = "locked_for module prerequisites or sequential progress";
 
+/// What `AssignmentsHelper#due_at` prints for an assignment.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DueAtLabel {
+    Multiple,
+    Single(Option<NaiveDateTime>),
+}
+
 /// Preloaded rows for assignment, submission, assignment_group, locked_for, and avatar serializers.
 #[derive(Default)]
 pub struct AssignmentRows {
@@ -2572,6 +2579,57 @@ impl AssignmentView<'_> {
             }
         }
         (unlock_at, lock_at, due_at)
+    }
+
+    /// `AssignmentsHelper#due_at(assignment, user)` for the viewer: "Multiple Due Dates"
+    /// when `multiple_due_dates_apply_to?` and `dates_hash_visible_to` has more than one
+    /// date, else `single_due_at`'s date (`None`: "No Due Date"). Observers and users
+    /// with no enrollment are unported.
+    pub fn due_at_label_date(&self, a: &adb::Assignment) -> Result<DueAtLabel, Unported> {
+        let Some(uid) = self.view.viewer else {
+            return Err(Unported("due_at without a user"));
+        };
+        if self.user_has_been_student(a.context_id, uid) {
+            let due = self.overridden_dates_for(a, Some(uid)).2;
+            if due.is_none() && !self.all_active_overrides_for(a).is_empty() {
+                return Err(Unported("single_due_at from applied override dates"));
+            }
+            return Ok(DueAtLabel::Single(due));
+        }
+        let observer = self.view.p.facts.coursework.cw_enrollments.iter().any(|e| {
+            e.course_id == CourseId(a.context_id)
+                && e.user_id == UserId(uid)
+                && e.kind == canvas_policy::facts::EnrollmentType::Observer
+                && !matches!(e.workflow_state.as_str(), "deleted" | "rejected" | "inactive")
+        });
+        if observer {
+            return Err(Unported("due_at for an observer"));
+        }
+        if !self.user_has_been_admin(a.context_id, uid) {
+            return Err(Unported("due_at for a user without enrollments"));
+        }
+        // `all_dates_visible_to(user, include_module_overrides: false)`
+        let mut distinct = self.visible_due_dates(a)?;
+        distinct.sort();
+        distinct.dedup();
+        if distinct.len() > 1 {
+            return Ok(DueAtLabel::Multiple);
+        }
+        // every visible date is the same, so the overridden due date is that date
+        Ok(DueAtLabel::Single(distinct.pop().flatten()))
+    }
+
+    /// The `due_at`s of `dates_hash_visible_to(viewer)`, in its order.
+    pub fn visible_due_dates(&self, a: &adb::Assignment) -> Result<Vec<Option<NaiveDateTime>>, Unported> {
+        self.dates_hash_visible_to(a)?
+            .iter()
+            .map(|d| match d.get("due_at").and_then(Value::as_str) {
+                None => Ok(None),
+                Some(s) => NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%SZ")
+                    .map(Some)
+                    .map_err(|_| Unported("due_at date format")),
+            })
+            .collect()
     }
 
     fn user_has_been_admin(&self, course_id: i64, uid: i64) -> bool {
