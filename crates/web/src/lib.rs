@@ -12,6 +12,7 @@ mod policy_flags;
 pub mod user_content;
 pub mod proxy;
 pub mod redirect;
+pub mod remote_ip;
 mod routes;
 pub mod session;
 

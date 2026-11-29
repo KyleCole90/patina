@@ -87,7 +87,8 @@ async fn run() -> Result<(), String> {
         .await
         .map_err(|e| format!("bind {port}: {e}"))?;
     tracing::info!("listening on {port}, test mode {}", app.test_mode);
-    axum::serve(listener, canvas_web::app(app))
+    // the peer address `request.remote_ip` starts from
+    axum::serve(listener, canvas_web::app(app).into_make_service_with_connect_info::<std::net::SocketAddr>())
         .with_graceful_shutdown(async {
             // docker stop sends SIGTERM
             let mut term =
