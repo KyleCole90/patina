@@ -2635,6 +2635,30 @@ pub async fn list_course_new_quiz_assignments_full(
     q.fetch_all(pool).await
 }
 
+/// One assignment as a `NewQuizFullRow`, whatever its submission types
+/// (`ContentExport`'s `migrated_quiz`, before the assignment has its tool).
+pub async fn new_quiz_assignment_full_by_id(
+    pool: &PgPool,
+    course_id: i64,
+    assignment_id: i64,
+) -> Result<Option<NewQuizFullRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT a.id, a.context_id, a.title, a.description, a.due_at, a.lock_at, a.unlock_at, \
+                a.workflow_state, a.points_possible, a.assignment_group_id, a.migration_id, \
+                a.only_visible_to_overrides, a.post_to_sis, a.allowed_attempts, \
+                a.duplicate_of_id, orig.context_id AS duplicate_of_context_id, \
+                orig.title AS duplicate_of_title, a.migrate_from_id, \
+                a.settings::text AS settings, a.moderated_grading, a.final_grader_id \
+         FROM public.assignments a \
+         LEFT JOIN public.assignments orig ON orig.id = a.duplicate_of_id \
+         WHERE a.id = $2 AND a.context_id = $1 AND a.context_type = 'Course'",
+    )
+    .bind(course_id)
+    .bind(assignment_id)
+    .fetch_optional(pool)
+    .await
+}
+
 /// All `versions` rows for a `Quizzes::QuizSubmission` ordered by `number ASC`.
 pub async fn list_quiz_submission_versions(
     pool: &PgPool,
@@ -5113,4 +5137,31 @@ pub async fn quiz_statistics_progress_ids(pool: &PgPool, stats_id: i64) -> Resul
 pub async fn delete_progress_row(pool: &PgPool, id: i64) -> Result<(), sqlx::Error> {
     sqlx::query("DELETE FROM public.progresses WHERE id = $1").bind(id).execute(pool).await?;
     Ok(())
+}
+
+/// What `Exporters::Quizzes2Exporter` reads from the quiz and its course.
+#[derive(Debug, Clone, FromRow)]
+pub struct Quizzes2Source {
+    pub title: Option<String>,
+    pub points_possible: Option<f64>,
+    pub due_at: Option<NaiveDateTime>,
+    pub unlock_at: Option<NaiveDateTime>,
+    pub lock_at: Option<NaiveDateTime>,
+    pub quiz_type: Option<String>,
+    pub anonymous_submissions: Option<bool>,
+    pub course_name: Option<String>,
+    pub course_uuid: Option<String>,
+}
+
+pub async fn quizzes2_source(pool: &PgPool, course_id: i64, quiz_id: i64) -> Result<Option<Quizzes2Source>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT q.title, q.points_possible, q.due_at, q.unlock_at, q.lock_at, q.quiz_type, q.anonymous_submissions, \
+                c.name AS course_name, c.uuid AS course_uuid \
+         FROM public.quizzes q JOIN public.courses c ON c.id = q.context_id \
+         WHERE q.id = $2 AND q.context_id = $1 AND q.context_type = 'Course'",
+    )
+    .bind(course_id)
+    .bind(quiz_id)
+    .fetch_optional(pool)
+    .await
 }

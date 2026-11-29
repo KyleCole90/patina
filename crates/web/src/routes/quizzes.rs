@@ -13,6 +13,7 @@ mod history_page;
 mod index_page;
 mod module_action;
 mod overrides_api;
+pub(crate) use overrides_api::new_quiz_json_by_id;
 mod question_banks;
 mod questions_crud;
 mod score_updates;

@@ -173,9 +173,8 @@ pub(super) async fn serialize_content_exports(
     exports: &[ContentExportRow],
     includes: &[&str],
 ) -> Result<Vec<Value>, Fallback> {
-    if includes.contains(&"migrated_quiz") || includes.contains(&"migrated_assignment") {
-        return Err(Fallback("content_export migrated_quiz/migrated_assignment include"));
-    }
+    let migrated_quiz = includes.contains(&"migrated_quiz");
+    let migrated_assignment = !migrated_quiz && includes.contains(&"migrated_assignment");
 
     let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
@@ -287,6 +286,10 @@ pub(super) async fn serialize_content_exports(
             );
         }
 
+        if migrated_quiz || migrated_assignment {
+            export_quizzes_next(call, e, migrated_quiz, &mut obj).await?;
+        }
+
         if include_nq_settings {
             let parsed = parse_yaml_doc(e.settings.as_deref());
             let nq_url = parsed
@@ -312,9 +315,22 @@ async fn enqueue_content_export_job(
     opts_entries: Option<Vec<(RubyValue, RubyValue)>>,
     now: chrono::NaiveDateTime,
 ) -> Result<(), Fallback> {
+    enqueue_content_export_job_from(pool, export_id, opts_entries, canvas_jobs::ruby::Sender::default(), now).await
+}
+
+/// [`enqueue_content_export_job`] with the `sender` flags the caller records
+/// (after `quizzes2_build_assignment` they read as a self-call).
+async fn enqueue_content_export_job_from(
+    pool: &canvas_db::PgPool,
+    export_id: i64,
+    opts_entries: Option<Vec<(RubyValue, RubyValue)>>,
+    sender: canvas_jobs::ruby::Sender,
+    now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
     let default_shard = canvas_db::default_shard_id(pool).await?;
     let shard_id = shard_id_from_default(default_shard);
     let pm = PerformableMethod::on_record("ContentExport", export_id, "export")
+        .sender(sender)
         .arg(RubyValue::HashWithIndifferentAccess(
             opts_entries.unwrap_or_default(),
         ))
@@ -447,6 +463,7 @@ pub(super) async fn create_export(
     }
 
     // Check `quizzes2` params & newquizzes_on_quiz_page
+    let mut quizzes2_build = None;
     if export_type == "quizzes2" {
         let Some(qid_raw) = call.params.get("quiz_id") else {
             return Ok(Err(bad_request_msg(call, "quiz_id required and must be a valid ID")));
@@ -467,8 +484,11 @@ pub(super) async fn create_export(
                 .feature_enabled(ContextRef::Account(c.root_account_id), "newquizzes_on_quiz_page")
                 .await?;
             if qn && nqp {
-                // `export.quizzes2_build_assignment(opts)` builds an LTI assignment synchronously
-                return Err(Fallback("quizzes2_build_assignment synchronous flow"));
+                if call.params.get("failed_assignment_id").is_some() {
+                    return Err(Fallback("quizzes2_build_assignment failed_assignment_id"));
+                }
+                let prep = crate::routes::assignments::api_crud::prepare_quizzes2_assignment(&call, c.id, c.account_id).await?;
+                quizzes2_build = Some((qid, prep));
             }
         }
     }
@@ -587,6 +607,7 @@ pub(super) async fn create_export(
         hash_set_str(&mut settings_entries, "user_time_zone", RubyValue::Str(tz));
     }
 
+    let settings_yaml_entries = settings_entries.clone();
     let settings_yaml = encode_hwia(settings_entries);
     let export = db::insert_content_export(
         pool,
@@ -613,6 +634,14 @@ pub(super) async fn create_export(
     )
     .await?;
 
+    let built_quizzes2 = quizzes2_build.is_some();
+    let export = match (quizzes2_build, &ctx) {
+        (Some((qid, prep)), MigContext::Course(c)) => {
+            quizzes2_build_assignment(&call, export, settings_yaml_entries, c.id, c.root_account_id, qid, &prep).await?
+        }
+        _ => export,
+    };
+
     if workflow_state != "waiting_for_external_tool" {
         let mut opts_entries = Vec::new();
         if let Some(v) = call.params.get("version") {
@@ -624,10 +653,154 @@ pub(super) async fn create_export(
                 RubyValue::Str(fid.into()),
             ));
         }
-        enqueue_content_export_job(pool, export.id, Some(opts_entries), now).await?;
+        let sender = if built_quizzes2 { canvas_jobs::ruby::Sender::SelfObject } else { canvas_jobs::ruby::Sender::default() };
+        enqueue_content_export_job_from(pool, export.id, Some(opts_entries), sender, now).await?;
     }
 
     Ok(Ok(export))
+}
+
+/// `Api::V1::ContentExport#export_quizzes_next`: the migrated assignment of a
+/// quizzes2 export, as a new quiz or as an assignment with its group's positions.
+async fn export_quizzes_next(
+    call: &Call,
+    e: &ContentExportRow,
+    as_quiz: bool,
+    obj: &mut Map<String, Value>,
+) -> Result<(), Fallback> {
+    let (Some("Course"), Some(course_id)) = (e.context_type.as_deref(), e.context_id) else {
+        return Ok(());
+    };
+    let parsed = parse_yaml_doc(e.settings.as_deref());
+    let q2 = parsed.as_ref().and_then(|v| v.get("quizzes2")).filter(|v| !matches!(v, canvas_core::yaml::Value::Nil));
+    // `quizzes_next?`
+    if e.export_type.as_deref() != Some("quizzes2") && q2.is_none() {
+        return Ok(());
+    }
+    let pool = call.ctx.app.db.default_pool();
+    let Some(root_account_id) = db::course_root_account_id(pool, course_id).await? else {
+        return Ok(());
+    };
+    let mut perm = Perm::load(call, &GroupScope::default()).await?;
+    if !perm.feature_enabled(ContextRef::Account(root_account_id), "newquizzes_on_quiz_page").await? {
+        return Ok(());
+    }
+    let Some(global_id) = q2.and_then(|v| v.get("assignment")).and_then(|v| v.get("assignment_id")).and_then(|v| v.as_i64()) else {
+        return Ok(());
+    };
+    let shard_base = canvas_db::default_shard_id(pool).await? * canvas_core::id::IDS_PER_SHARD;
+    let asg_id = if global_id > canvas_core::id::IDS_PER_SHARD { global_id - shard_base } else { global_id };
+    let Some(row) = canvas_db::quizzes_store::new_quiz_assignment_full_by_id(pool, course_id, asg_id).await? else {
+        return Ok(());
+    };
+    if as_quiz {
+        let Some(v) = crate::routes::quizzes::new_quiz_json_by_id(call, course_id, asg_id).await? else {
+            return Ok(());
+        };
+        obj.insert("migrated_quiz".into(), Value::Array(vec![v]));
+    } else {
+        let mut v = crate::routes::assignments::api_crud::assignment_api_json(call, course_id, asg_id).await?;
+        let mut positions = Map::new();
+        if let Some(gid) = row.assignment_group_id {
+            for (id, pos) in canvas_db::assignments_store::active_assignment_positions_in_group(pool, gid).await? {
+                positions.insert(id.to_string(), json!(pos));
+            }
+        }
+        if let Value::Object(m) = &mut v {
+            m.insert("new_positions".into(), Value::Object(positions));
+        }
+        obj.insert("migrated_assignment".into(), Value::Array(vec![v]));
+    }
+    Ok(())
+}
+
+/// `ContentExport#quizzes2_build_assignment` with `Quizzes2Exporter#export`:
+/// mark exporting, restart the job progress, create the migrating assignment,
+/// then point `selected_content` at the quiz and record the assignment payload.
+async fn quizzes2_build_assignment(
+    call: &Call,
+    export: ContentExportRow,
+    mut settings: Vec<(RubyValue, RubyValue)>,
+    course_id: i64,
+    root_account_id: i64,
+    quiz_id: i64,
+    prep: &crate::routes::assignments::api_crud::Quizzes2Prep,
+) -> Result<ContentExportRow, Fallback> {
+    use crate::routes::assignments::api_crud::{Quizzes2Assignment, create_quizzes2_assignment};
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+    let me_id = call.ctx.login.as_ref().map(|l| l.user.id);
+    let Some(src) = canvas_db::quizzes_store::quizzes2_source(pool, course_id, quiz_id).await? else {
+        return Err(Fallback("quizzes2_build_assignment quiz missing"));
+    };
+    db::update_content_export(pool, export.id, "exporting", export.settings.as_deref(), now).await?;
+    db::reset_or_create_progress(pool, "ContentExport", export.id, "content_export", me_id, "running", now).await?;
+
+    let group_id = canvas_db::assignments_store::find_or_create_available_assignment_group(
+        pool,
+        course_id,
+        Some(root_account_id),
+        "Migrated Quizzes",
+        "Migrated Quiz",
+        now,
+    )
+    .await?;
+    let quiz_type = match src.quiz_type.as_deref() {
+        Some("survey") => "ungraded_survey",
+        Some("graded_survey") => "graded_survey",
+        _ => "graded_quiz",
+    };
+    let settings_json = json!({
+        "new_quizzes": { "type": quiz_type, "anonymous_participants": src.anonymous_submissions }
+    })
+    .to_string();
+    let title = src.title.clone().unwrap_or_default();
+    let asg_id = create_quizzes2_assignment(
+        call,
+        prep,
+        &Quizzes2Assignment {
+            course_id,
+            root_account_id,
+            quiz_id,
+            title: &title,
+            points_possible: src.points_possible,
+            due_at: src.due_at,
+            unlock_at: src.unlock_at,
+            lock_at: src.lock_at,
+            assignment_group_id: group_id,
+            workflow_state: "migrating",
+            settings_json: &settings_json,
+        },
+    )
+    .await?;
+
+    let default_shard = canvas_db::default_shard_id(pool).await?;
+    let str_ = |s: &str| RubyValue::Str(s.into());
+    let opt_str = |s: Option<&str>| s.map_or(RubyValue::Nil, |s| RubyValue::Str(s.into()));
+    let key = super::cc_create_key(&format!("quizzes:quiz_{quiz_id}"), "", true);
+    hash_set_str(
+        &mut settings,
+        "selected_content",
+        RubyValue::HashWithIndifferentAccess(vec![(
+            str_("quizzes"),
+            RubyValue::HashWithIndifferentAccess(vec![(RubyValue::Str(key), RubyValue::Bool(true))]),
+        )]),
+    );
+    let payload = vec![
+        (str_("resource_link_id"), RubyValue::Nil),
+        (str_("assignment_id"), RubyValue::Int(default_shard * canvas_core::id::IDS_PER_SHARD + asg_id)),
+        (str_("title"), opt_str(src.title.as_deref())),
+        (str_("context_title"), opt_str(src.course_name.as_deref())),
+        (str_("course_uuid"), opt_str(src.course_uuid.as_deref())),
+        (str_("points_possible"), src.points_possible.map_or(RubyValue::Nil, RubyValue::Float)),
+    ];
+    hash_set_str(
+        &mut settings,
+        "quizzes2",
+        RubyValue::HashWithIndifferentAccess(vec![(str_("assignment"), RubyValue::HashWithIndifferentAccess(payload))]),
+    );
+    let yaml = encode_hwia(settings);
+    Ok(db::update_content_export(pool, export.id, "exporting", Some(&yaml), now).await?)
 }
 
 async fn collect_selected_assignments(

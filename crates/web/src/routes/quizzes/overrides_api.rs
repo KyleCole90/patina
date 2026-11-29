@@ -738,3 +738,66 @@ pub(super) async fn serialize_new_quiz_json(
     m.insert("question_count".into(), Value::Number(0.into()));
     Ok(Value::Object(m))
 }
+
+/// `quizzes_next_json([assignment], context, user, session)` for one assignment
+/// (`ContentExport`'s `migrated_quiz` include). `None` when it isn't the course's.
+pub(crate) async fn new_quiz_json_by_id(call: &Call, course_id: i64, asg_id: i64) -> Result<Option<Value>, Fallback> {
+    let course = match find_course(call, &course_id.to_string()).await? {
+        Ok(c) => c,
+        Err(_) => return Ok(None),
+    };
+    let pool = call.ctx.app.db.default_pool();
+    let Some(nq) = qdb::new_quiz_assignment_full_by_id(pool, course.id, asg_id).await? else {
+        return Ok(None);
+    };
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let mut perm = load_course_perm(call, course.id, &[]).await?;
+    let mut cp = eval_course_perms(&mut perm, &course, me).await?;
+    load_observer_context(pool, course.id, me, &mut cp).await?;
+    let ovs = qdb::active_overrides_for_quizzes(pool, &[], &[nq.id]).await?;
+    let ov_ids: Vec<i64> = ovs.iter().map(|o| o.id).collect();
+    let ov_students = qdb::override_student_ids(pool, &ov_ids).await?;
+    let nq_ovs: Vec<&QuizOverrideRow> = ovs.iter().filter(|o| o.assignment_id == Some(nq.id)).collect();
+    let student_secs = match me {
+        Some(uid) => qdb::user_student_section_ids(pool, course.id, uid).await?,
+        None => Vec::new(),
+    };
+    let active_sections_count = qdb::course_active_section_count(pool, course.id).await?;
+    let in_paced = qdb::course_enable_paces(pool, course.id).await?;
+    let periods = if qdb::course_has_grading_periods(pool, course.id).await? {
+        qdb::course_grading_periods(pool, course.id).await?
+    } else {
+        Vec::new()
+    };
+    let u = me.map(canvas_policy::ids::UserId);
+    let cid = canvas_policy::ids::CourseId(course.id);
+    let perms = perm
+        .ask(|p| {
+            let c = &p.facts.courses[&cid];
+            NewQuizPerms {
+                set_grading_scheme: p.grants(c, u, "set_grading_scheme"),
+                view_unpublished_items: p.grants(c, u, "view_unpublished_items"),
+                read_course_content: p.grants(c, u, "read_course_content"),
+                select_final_grade: p.grants(c, u, "select_final_grade"),
+            }
+        })
+        .await?;
+    let v = serialize_new_quiz_json(
+        &call.origin,
+        me,
+        pool,
+        &perms,
+        &course,
+        &nq,
+        &cp,
+        &nq_ovs,
+        &ov_students,
+        &student_secs,
+        active_sections_count,
+        in_paced,
+        &periods,
+        call.ctx.clock.now_naive(),
+    )
+    .await?;
+    Ok(Some(v))
+}

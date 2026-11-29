@@ -4815,3 +4815,10 @@ pub async fn existing_user_ids(pool: &PgPool, ids: &[i64]) -> Result<Vec<i64>, s
         .fetch_all(pool)
         .await
 }
+
+pub async fn course_root_account_id(pool: &PgPool, course_id: i64) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar("SELECT root_account_id FROM courses WHERE id = $1")
+        .bind(course_id)
+        .fetch_optional(pool)
+        .await
+}
