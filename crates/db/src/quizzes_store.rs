@@ -4952,3 +4952,121 @@ pub async fn logged_out_quiz_submission_ids(pool: &PgPool, quiz_id: i64) -> Resu
     .fetch_all(pool)
     .await
 }
+
+/// `row_to_json` text for rows of `table` (`as_json`'s attribute dump, in column order).
+pub async fn rows_as_json(
+    pool: &PgPool,
+    table: &str,
+    where_sql: &str,
+    order_sql: &str,
+    ids: &[i64],
+) -> Result<Vec<String>, sqlx::Error> {
+    // `order_sql` empty: an association read without an ORDER BY, which comes back in index order
+    let sql = format!("SELECT row_to_json(t)::text FROM public.{table} t WHERE {where_sql} {order_sql}");
+    sqlx::query_scalar(&sql).bind(ids).fetch_all(pool).await
+}
+
+/// `context.linked_learning_outcomes.where(id: ids)`: the ids linked into the context.
+pub async fn linked_outcome_ids(
+    pool: &PgPool,
+    ctx_type: &str,
+    ctx_id: i64,
+    ids: &[i64],
+) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT o.id FROM public.content_tags ct JOIN public.learning_outcomes o ON o.id = ct.content_id \
+         WHERE ct.context_type = $1 AND ct.context_id = $2 AND ct.tag_type = 'learning_outcome_association' \
+           AND ct.content_type = 'LearningOutcome' AND ct.workflow_state <> 'deleted' AND o.workflow_state <> 'deleted' \
+           AND o.id = ANY($3)",
+    )
+    .bind(ctx_type)
+    .bind(ctx_id)
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// `AssessmentQuestionBank#alignments=`'s delete: `update_all(workflow_state: "deleted")`
+/// on the bank's alignments outside `keep` (all of them when `keep` is empty).
+pub async fn delete_bank_alignments_except(pool: &PgPool, bank_id: i64, keep: &[i64]) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.content_tags SET workflow_state = 'deleted' \
+         WHERE content_type = 'AssessmentQuestionBank' AND content_id = $1 AND tag_type = 'learning_outcome' \
+           AND workflow_state <> 'deleted' AND (cardinality($2::bigint[]) = 0 OR learning_outcome_id IS NULL \
+             OR NOT (learning_outcome_id = ANY($2)))",
+    )
+    .bind(bank_id)
+    .bind(keep)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// `LearningOutcome#align(bank, context, mastery_score:)`: `find_or_create_tag`, then
+/// `tag = "explicit_mastery"` and the score (when given) saved, then the
+/// `touch_context_if_learning_outcome` touch of the context.
+#[allow(clippy::too_many_arguments)]
+pub async fn align_outcome_to_bank(
+    pool: &PgPool,
+    bank_id: i64,
+    bank_title: &str,
+    ctx_type: &str,
+    ctx_id: i64,
+    root_account_id: Option<i64>,
+    outcome_id: i64,
+    mastery_score: Option<Option<f64>>,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let existing: Option<(i64, Option<String>, Option<f64>)> = sqlx::query_as(
+        "SELECT id, tag, mastery_score FROM public.content_tags \
+         WHERE learning_outcome_id = $1 AND tag_type = 'learning_outcome' AND workflow_state <> 'deleted' \
+           AND content_type = 'AssessmentQuestionBank' AND content_id = $2 AND context_type = $3 AND context_id = $4 \
+         ORDER BY id LIMIT 1",
+    )
+    .bind(outcome_id)
+    .bind(bank_id)
+    .bind(ctx_type)
+    .bind(ctx_id)
+    .fetch_optional(pool)
+    .await?;
+    let code = format!("{}_{ctx_id}", if ctx_type == "Course" { "course" } else { "account" });
+    match existing {
+        None => {
+            sqlx::query(
+                "INSERT INTO public.content_tags (content_id, content_type, context_id, context_type, title, tag, comments, \
+                   tag_type, learning_outcome_id, context_code, mastery_score, workflow_state, root_account_id, created_at, updated_at) \
+                 VALUES ($1, 'AssessmentQuestionBank', $2, $3, $4, 'explicit_mastery', '', 'learning_outcome', $5, $6, $7, \
+                   'active', $8, $9, $9)",
+            )
+            .bind(bank_id)
+            .bind(ctx_id)
+            .bind(ctx_type)
+            .bind(bank_title)
+            .bind(outcome_id)
+            .bind(&code)
+            .bind(mastery_score.flatten())
+            .bind(root_account_id)
+            .bind(now)
+            .execute(pool)
+            .await?;
+        }
+        Some((id, tag, score)) => {
+            let new_score = mastery_score.unwrap_or(score);
+            if tag.as_deref() != Some("explicit_mastery") || new_score != score {
+                sqlx::query("UPDATE public.content_tags SET tag = 'explicit_mastery', mastery_score = $2, updated_at = $3 WHERE id = $1")
+                    .bind(id)
+                    .bind(new_score)
+                    .bind(now)
+                    .execute(pool)
+                    .await?;
+            }
+        }
+    }
+    let touch = if ctx_type == "Course" {
+        "UPDATE public.courses SET updated_at = $2 WHERE id = $1"
+    } else {
+        "UPDATE public.accounts SET updated_at = $2 WHERE id = $1"
+    };
+    sqlx::query(touch).bind(ctx_id).bind(now).execute(pool).await?;
+    Ok(())
+}

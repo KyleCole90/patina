@@ -1945,12 +1945,6 @@ async fn bank_update_action(
     let Some(Param::Hash(h)) = call.params.value("assessment_question_bank") else {
         return Err(Fallback("question_banks#update missing bank hash"));
     };
-    if h.contains_key("alignments") {
-        return Err(Fallback("question_banks#update with alignments"));
-    }
-    if qdb::bank_has_learning_outcome_alignments(pool, bank.id).await? {
-        return Err(Fallback("question_banks#update existing alignments json"));
-    }
     let raw_title = h.get("title").and_then(|p| match p {
         Param::Str(s) | Param::Num(s) => Some(s.clone()),
         _ => None,
@@ -1963,14 +1957,130 @@ async fn bank_update_action(
     if new_title.chars().count() > 255 {
         return Err(Fallback("question_banks#update title too long"));
     }
+    // `alignments`: { outcome_id => mastery_score } ("" or {} for none)
+    let alignments: Option<Vec<(i64, Option<Option<f64>>)>> = match h.get("alignments") {
+        None => None,
+        Some(Param::Str(s)) if s.is_empty() => Some(Vec::new()),
+        Some(Param::Hash(m)) => {
+            let mut out = Vec::with_capacity(m.len());
+            for (k, v) in m {
+                let Ok(oid) = k.trim().parse::<i64>() else {
+                    return Err(Fallback("question_banks#update non-numeric outcome id"));
+                };
+                // `mastery_score: mastery_score` assigned only when given (any string is)
+                let score = match v {
+                    Param::Str(s) | Param::Num(s) if s.trim().is_empty() => Some(None),
+                    Param::Str(s) | Param::Num(s) => match s.trim().parse::<f64>() {
+                        Ok(f) => Some(Some(f)),
+                        Err(_) => return Err(Fallback("question_banks#update non-numeric mastery score")),
+                    },
+                    Param::Null => None,
+                    _ => return Err(Fallback("question_banks#update complex mastery score")),
+                };
+                out.push((oid, score));
+            }
+            Some(out)
+        }
+        Some(_) => return Err(Fallback("question_banks#update alignments shape")),
+    };
 
     let now = call.ctx.clock.now_naive();
-    let updated = qdb::update_assessment_question_bank_title(pool, bank.id, &new_title, now).await?;
-    let mut inner = serialize_bank_inner(&updated, None, None);
-    inner.insert("learning_outcome_alignments".into(), Value::Array(Vec::new()));
-    Ok(add_web_no_store(
-        call.json(json!({ "assessment_question_bank": Value::Object(inner) })),
-    ))
+    if let Some(aligns) = &alignments {
+        // `alignments=` runs when `update` assigns it, before the save
+        let keys: Vec<i64> = aligns.iter().map(|(o, _)| *o).collect();
+        let linked = qdb::linked_outcome_ids(pool, ctx.ctx_type, ctx.ctx_id, &keys).await?;
+        qdb::delete_bank_alignments_except(pool, bank.id, &linked).await?;
+        for (oid, score) in aligns {
+            if linked.contains(oid) {
+                qdb::align_outcome_to_bank(
+                    pool, bank.id, &new_title, ctx.ctx_type, ctx.ctx_id, bank.root_account_id, *oid, *score, now,
+                )
+                .await?;
+            }
+        }
+    }
+    if Some(new_title.as_str()) != bank.title.as_deref() {
+        qdb::update_assessment_question_bank_title(pool, bank.id, &new_title, now).await?;
+    }
+    // `@bank.reload` and `as_json(include: { learning_outcome_alignments: { include: :learning_outcome } })`
+    let body = bank_json_with_alignments(pool, bank.id).await?;
+    Ok(add_web_no_store(call.json(body)))
+}
+
+/// `as_json` timestamps: whole seconds, UTC `Z`.
+fn rails_json_times(v: &mut Value) {
+    match v {
+        Value::String(s) => {
+            let b = s.as_bytes();
+            if s.len() >= 19 && b[4] == b'-' && b[10] == b'T' && b[13] == b':' && b[16] == b':'
+                && s[..19].bytes().enumerate().all(|(i, c)| matches!(i, 4 | 7 | 10 | 13 | 16) || c.is_ascii_digit())
+                && (s.len() == 19 || b[19] == b'.')
+            {
+                *s = format!("{}Z", &s[..19]);
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(rails_json_times),
+        Value::Object(m) => m.values_mut().for_each(rails_json_times),
+        _ => {}
+    }
+}
+
+/// `AssessmentQuestionBank#as_json(include: { learning_outcome_alignments: { include: { learning_outcome: { include_root: false } } } })`.
+async fn bank_json_with_alignments(pool: &canvas_db::PgPool, bank_id: i64) -> Result<Value, Fallback> {
+    async fn rows(pool: &canvas_db::PgPool, table: &str, w: &str, order: &str, ids: &[i64]) -> Result<Vec<Value>, Fallback> {
+        qdb::rows_as_json(pool, table, w, order, ids)
+            .await?
+            .iter()
+            .map(|r| serde_json::from_str(r).map_err(|_| Fallback("question_banks#update row json")))
+            .collect()
+    }
+    let mut bank = rows(pool, "assessment_question_banks", "t.id = ANY($1)", "", &[bank_id])
+        .await?
+        .into_iter()
+        .next()
+        .ok_or(Fallback("question_banks#update bank row"))?;
+    let tags = rows(
+        pool,
+        "content_tags",
+        "t.content_id = ($1)[1] AND t.content_type = 'AssessmentQuestionBank' \
+         AND (t.tag_type = 'learning_outcome' AND t.workflow_state <> 'deleted')",
+        // (the `has_many` scope has no order: rows come back in whatever order the
+        // plan reads them, as in Rails)
+        "",
+        &[bank_id],
+    )
+    .await?;
+    let outcome_ids: Vec<i64> = tags.iter().filter_map(|t| t.get("learning_outcome_id").and_then(Value::as_i64)).collect();
+    let outcomes = rows(pool, "learning_outcomes", "t.id = ANY($1)", "", &outcome_ids).await?;
+    let mut alignments = Vec::with_capacity(tags.len());
+    for mut tag in tags {
+        let lo = tag
+            .get("learning_outcome_id")
+            .and_then(Value::as_i64)
+            .and_then(|id| outcomes.iter().find(|o| o.get("id").and_then(Value::as_i64) == Some(id)))
+            .cloned();
+        let lo = match lo {
+            Some(mut o) => {
+                if let Some(d) = o.get_mut("data") {
+                    // the serialized `data` column renders as its hash
+                    let decoded = super::common::decode_yaml_json(d.as_str())?.unwrap_or(Value::Null);
+                    *d = decoded;
+                }
+                o
+            }
+            None => Value::Null,
+        };
+        if let Value::Object(m) = &mut tag {
+            m.insert("learning_outcome".into(), lo);
+        }
+        alignments.push(json!({ "content_tag": tag }));
+    }
+    if let Value::Object(m) = &mut bank {
+        m.insert("learning_outcome_alignments".into(), Value::Array(alignments));
+    }
+    let mut out = json!({ "assessment_question_bank": bank });
+    rails_json_times(&mut out);
+    Ok(out)
 }
 
 async fn bank_destroy_action(
