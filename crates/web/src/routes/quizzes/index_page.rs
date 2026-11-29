@@ -4,6 +4,7 @@
 //! - `DELETE /courses/{course_id}/quizzes/{id}` (`quizzes#destroy`)
 
 
+use crate::routes::auth::login_redirect;
 use axum::extract::{Path, Request, State};
 use chrono::NaiveDateTime;
 use axum::response::{IntoResponse, Response};
@@ -73,17 +74,25 @@ pub async fn quizzes_index(
     Path(course): Path<String>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| quizzes_index_inner(req, course)).await
+    let cookie = req.headers().get(axum::http::header::COOKIE).and_then(|v| v.to_str().ok()).map(str::to_string);
+    page::serve(app, req, move |req| quizzes_index_inner(req, course, cookie)).await
 }
 
-async fn quizzes_index_inner(req: Req, raw_course: String) -> Result<Response, Fallback> {
+async fn quizzes_index_inner(req: Req, raw_course: String, cookie: Option<String>) -> Result<Response, Fallback> {
     if raw_course.contains('.') {
         return Err(Fallback("quizzes#index format suffix"));
     }
     let Some(course_id) = parse_id(&raw_course)? else {
         return Err(Fallback("quizzes#index non-numeric course_id"));
     };
-    let shell = Shell::load(&req).await?;
+    let shell = if req.ctx.login.is_some() {
+        Shell::load(&req).await?
+    } else if login_redirect::anon_can_read_course(&req, course_id).await? {
+        Shell::load_anonymous(&req).await?
+    } else {
+        // `authorized_action(@context, nil, :read)`
+        return login_redirect::unauthorized_to_login(&req, cookie.as_deref()).map(login_redirect::no_cache);
+    };
     let ctx = CourseShell::load_any_root(&req, &shell, course_id, EXTRA_RIGHTS).await?;
     if !ctx.can("read") {
         return Err(Fallback("quizzes#index unauthorized HTML"));
@@ -154,6 +163,7 @@ async fn quizzes_index_inner(req: Req, raw_course: String) -> Result<Response, F
         && quiz_lti_url.as_deref() != Some("http://void.url.inseng.net");
 
     let me = shell.user.id;
+    let viewer = (!shell.anonymous).then_some(me);
     let can_manage = ctx.can("manage_assignments_edit");
     let read_as_admin = ctx.can("read_as_admin");
 
@@ -191,7 +201,7 @@ async fn quizzes_index_inner(req: Req, raw_course: String) -> Result<Response, F
         visible_section_ids: Vec::new(),
         ..CoursePerms::default()
     };
-    super::common::load_observer_context(pool, course_id, Some(me), &mut cp).await?;
+    super::common::load_observer_context(pool, course_id, viewer, &mut cp).await?;
 
     // Filter visible quizzes and sort by (due_date || Last, lowercase title).
     let mut visible: Vec<&QuizRow> = Vec::new();
@@ -200,7 +210,7 @@ async fn quizzes_index_inner(req: Req, raw_course: String) -> Result<Response, F
             .get(&q.id)
             .map(|idxs| idxs.iter().map(|&i| &all_ovs[i]).collect())
             .unwrap_or_default();
-        if quiz_visible_to_user(q, &cp, Some(me), &q_ovs, &ov_students, &student_secs)? {
+        if quiz_visible_to_user(q, &cp, viewer, &q_ovs, &ov_students, &student_secs)? {
             visible.push(q);
         }
     }
@@ -260,11 +270,11 @@ async fn quizzes_index_inner(req: Req, raw_course: String) -> Result<Response, F
             .map(|idxs| idxs.iter().map(|&i| &all_ovs[i]).collect())
             .unwrap_or_default();
         let am = q.assignment_id.and_then(|aid| asg_meta_map.get(&aid));
-        let rights = eval_quiz_rights(pool, &course_row, q, &cp, Some(me), true, has_gp, req.ctx.clock.now_naive()).await?;
+        let rights = eval_quiz_rights(pool, &course_row, q, &cp, viewer, true, has_gp, req.ctx.clock.now_naive()).await?;
         let ver = ver_map.get(&q.id).copied().unwrap_or(0);
         let obj = serialize_quiz_json_parts(
             &shell.base_url,
-            Some(me),
+            viewer,
             now,
             timer_autosubmit_flag,
             pool,
@@ -357,7 +367,7 @@ async fn quizzes_index_inner(req: Req, raw_course: String) -> Result<Response, F
             let mut surveys: Vec<((bool, Option<NaiveDateTime>, String), Value)> = Vec::new();
             for nq in &nqs {
                 let ovs: Vec<&QuizOverrideRow> = nq_ovs_all.iter().filter(|o| o.assignment_id == Some(nq.id)).collect();
-                if !super::common::new_quiz_visible_to_user(nq, &cp, Some(me), &ovs, &nq_ov_students, &student_secs)? {
+                if !super::common::new_quiz_visible_to_user(nq, &cp, viewer, &ovs, &nq_ov_students, &student_secs)? {
                     continue;
                 }
                 quiz_options.insert(
@@ -368,7 +378,7 @@ async fn quizzes_index_inner(req: Req, raw_course: String) -> Result<Response, F
                     continue;
                 }
                 let v = super::overrides_api::serialize_new_quiz_json(
-                    &shell.base_url, Some(me), pool, &perms, &course_row, nq, &cp, &ovs, &nq_ov_students,
+                    &shell.base_url, viewer, pool, &perms, &course_row, nq, &cp, &ovs, &nq_ov_students,
                     &student_secs, active_sections_count, in_paced, &has_gp_periods, now,
                 )
                 .await?;
@@ -479,7 +489,7 @@ async fn quizzes_index_inner(req: Req, raw_course: String) -> Result<Response, F
             pool,
             test_mode: req.ctx.app.test_mode,
             domain: &shell.host,
-            has_user: true,
+            has_user: !shell.anonymous,
             context: RceContext::Course {
                 account_id: course_env.account_id,
                 can_upload_files: ctx.can("manage_files_add"),

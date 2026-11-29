@@ -530,7 +530,8 @@ async fn anon_quizzes_show(req: &Req, cookie: Option<&str>, raw_course: &str, ra
     if quiz.is_deleted() {
         return Err(Fallback("quizzes#show deleted quiz redirect"));
     }
-    crate::routes::auth::login_redirect::anon_course_page(req, cookie, course_id).await
+    // `authorized_action` refuses through `render_unauthorized_action`
+    crate::routes::auth::login_redirect::anon_course_page(req, cookie, course_id).await.map(crate::routes::auth::login_redirect::no_cache)
 }
 
 /// What `quizzes#show` renders: the quiz page, or (`take` with a missing or

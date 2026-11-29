@@ -5,6 +5,7 @@
 //! - `GET /courses/:course_id/modules/bulk_items_html` (`bulk_items_html`)
 //! - `GET /courses/:course_id/modules/:module_id/module_html` (`module_html`)
 
+use crate::routes::auth::login_redirect;
 use std::collections::{HashMap, HashSet};
 
 use axum::extract::{Path, Request, State};
@@ -759,7 +760,14 @@ async fn index_page(
         return Err(Fallback("context_modules#index format suffix"));
     }
     let cid = parse_id(&raw_course, "non-numeric course_id")?;
-    let shell = Shell::load(&req).await?;
+    let shell = if req.ctx.login.is_some() {
+        Shell::load(&req).await?
+    } else if login_redirect::anon_can_read_course(&req, cid).await? {
+        Shell::load_anonymous(&req).await?
+    } else {
+        // `authorized_action(@context, nil, :read)`
+        return login_redirect::unauthorized_to_login(&req, cookie_header.as_deref()).map(login_redirect::no_cache);
+    };
     let pool = req.ctx.app.db.default_pool();
     if unported::account_notifications(pool).await? {
         return Err(Fallback("context_modules#index global announcements"));
@@ -901,6 +909,7 @@ async fn index_build(
     }
 
     let me = shell.user.id;
+    let viewer = (!shell.anonymous).then_some(me);
     let now = req.ctx.clock.now_naive();
     let base_url = shell.base_url.clone();
     let course_name = ctx.course.name.clone().unwrap_or_default();
@@ -954,7 +963,7 @@ async fn index_build(
     let rqd_for_user = rqd && !can_read_as_admin;
 
     let mut perm = load_mod_perm_from_req(&req, &shell, cid).await?;
-    let mut modules = modules_visible_to(pool, &mut perm, &course_row, Some(me)).await?;
+    let mut modules = modules_visible_to(pool, &mut perm, &course_row, viewer).await?;
     modules.truncate(1000);
     let mod_ids: Vec<i64> = modules.iter().map(|m| m.id).collect();
     let mod_id_set: HashSet<i64> = mod_ids.iter().copied().collect();
@@ -973,7 +982,7 @@ async fn index_build(
     }
 
     let visible_tags =
-        visible_tags_for_course(pool, &mut perm, &course_row, Some(me), &mod_id_set).await?;
+        visible_tags_for_course(pool, &mut perm, &course_row, viewer, &mod_id_set).await?;
 
     let can_add = ctx.can("manage_course_content_add");
     let can_edit = ctx.can("manage_course_content_edit");
@@ -1445,7 +1454,7 @@ async fn index_build(
         let prefers_no_kb = shell.flag(Owner::User, "disable_keyboard_shortcuts");
 
         let mod_show_setting =
-            resolve_module_show_setting(pool, &mut perm, &course_row, Some(me), can_read_as_admin)
+            resolve_module_show_setting(pool, &mut perm, &course_row, viewer, can_read_as_admin)
                 .await?;
         let modules_to_show: Vec<mdb::ContextModuleRow> = match mod_show_setting {
             Some(only_id) => modules.iter().filter(|m| m.id == only_id).cloned().collect(),
@@ -1457,7 +1466,7 @@ async fn index_build(
             &mut perm,
             &course_row,
             &show_mod_ids,
-            Some(me),
+            viewer,
             can_read_as_admin,
         )
         .await?;
@@ -1466,7 +1475,7 @@ async fn index_build(
             pool,
             &mut perm,
             &course_row,
-            Some(me),
+            viewer,
             is_student,
             can_view,
             hide_blueprint_lock_for_children,
@@ -1490,7 +1499,7 @@ async fn index_build(
             course: &course_row,
             abs_ctx_url: &abs_ctx_url,
             now,
-            me: Some(me),
+            me: viewer,
             is_student,
             can_view,
             can_add,
@@ -1626,6 +1635,8 @@ async fn index_build(
         )
         .await?;
     }
+    // `log_asset_access` needs a user
+    if !shell.anonymous {
     let mtype = mdb::user_course_membership_type(pool, cid, me).await?;
     let asset_code = format!("modules:course_{cid}");
     let _ = mdb::log_asset_access(
@@ -1642,6 +1653,7 @@ async fn index_build(
         now,
     )
     .await;
+    }
 
     let student_view_button = (ctx.can("use_student_view") && !ctx.tab_hidden(TAB_MODULES))
         .then(|| format!("/courses/{cid}/student_view/1"));

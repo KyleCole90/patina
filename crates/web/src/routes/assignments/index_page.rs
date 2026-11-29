@@ -1,5 +1,6 @@
 //! `GET /courses/:course_id/assignments` (`AssignmentsController#index` HTML).
 
+use crate::routes::auth::login_redirect;
 use axum::extract::{Path, Request, State};
 use axum::response::Response;
 use canvas_db::assignments_store as store;
@@ -72,7 +73,15 @@ async fn assignments_index_inner(req: Req, raw_course: String, headers: axum::ht
         return Err(Fallback("assignments#index format suffix"));
     }
     let course_id = parse_id(&raw_course, "course_id")?;
-    let shell = Shell::load_k5(&req).await?;
+    let shell = if req.ctx.login.is_some() {
+        Shell::load_k5(&req).await?
+    } else if login_redirect::anon_can_read_course(&req, course_id).await? {
+        Shell::load_anonymous(&req).await?
+    } else {
+        // `authorized_action(@context, nil, :read)`
+        let cookie = headers.get(axum::http::header::COOKIE).and_then(|v| v.to_str().ok());
+        return login_redirect::unauthorized_to_login(&req, cookie).map(login_redirect::no_cache);
+    };
     let ctx = CourseShell::load_k5(&req, &shell, course_id, EXTRA_RIGHTS).await?;
     if !ctx.can("read") {
         return crate::routes::discussions::pages::render_course_unauthorized(
@@ -175,6 +184,7 @@ async fn assignments_index_inner(req: Req, raw_course: String, headers: axum::ht
 
     let now = req.ctx.clock.now_naive();
     let me = shell.user.id;
+    let viewer = (!shell.anonymous).then_some(UserId(me));
 
     // `PERMISSIONS.by_assignment_id` via `canvas_policy::coursework_facts`.
     let all_assignment_ids = store::course_all_assignment_ids(pool, course_id).await?;
@@ -204,11 +214,11 @@ async fn assignments_index_inner(req: Req, raw_course: String, headers: axum::ht
                 for &aid in &all_assignment_ids {
                     if let Some(a) = facts.coursework.assignments.get(&aid) {
                         let mut m = Map::new();
-                        m.insert("update".into(), json!(p.grants(a, Some(UserId(me)), "update")));
-                        m.insert("delete".into(), json!(p.grants(a, Some(UserId(me)), "delete")));
+                        m.insert("update".into(), json!(p.grants(a, viewer, "update")));
+                        m.insert("delete".into(), json!(p.grants(a, viewer, "delete")));
                         m.insert(
                             "manage_assign_to".into(),
-                            json!(p.grants(a, Some(UserId(me)), "manage_assign_to")),
+                            json!(p.grants(a, viewer, "manage_assign_to")),
                         );
                         map.insert(aid.to_string(), Value::Object(m));
                     }
