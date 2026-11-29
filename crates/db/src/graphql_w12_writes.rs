@@ -847,3 +847,29 @@ pub async fn topic_has_entries(pool: &PgPool, topic_id: i64) -> Result<bool, Err
         .fetch_one(pool)
         .await
 }
+
+/// `module_slm_blockers` without the checkpoint flag (the deleter clears it
+/// before the destroy): anonymous or moderated grading, or a late policy.
+pub async fn slm_blockers_besides_checkpoints(pool: &PgPool, course_id: i64, assignment_id: i64) -> Result<bool, Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM assignments WHERE id = $2 \
+             AND (COALESCE(anonymous_grading, FALSE) OR COALESCE(moderated_grading, FALSE))) \
+           OR EXISTS(SELECT 1 FROM late_policies WHERE course_id = $1 \
+             AND (COALESCE(late_submission_deduction_enabled, FALSE) OR COALESCE(missing_submission_deduction_enabled, FALSE)))",
+    )
+    .bind(course_id)
+    .bind(assignment_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// `discussion_topic.assignment = ...` saved: the topic links to its new
+/// assignment (`old_assignment_id` follows it).
+pub async fn link_topic_assignment(pool: &PgPool, topic_id: i64, assignment_id: i64) -> Result<(), Error> {
+    sqlx::query("UPDATE discussion_topics SET assignment_id = $2, old_assignment_id = $2 WHERE id = $1")
+        .bind(topic_id)
+        .bind(assignment_id)
+        .execute(pool)
+        .await
+        .map(drop)
+}

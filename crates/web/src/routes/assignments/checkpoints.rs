@@ -552,6 +552,7 @@ pub(crate) async fn delete_discussion_checkpoints(
     root_account_id: i64,
     parent_id: i64,
     topic_id: i64,
+    parent_lead: &[&str],
     now: NaiveDateTime,
 ) -> Result<(), Fallback> {
     let pool = call.ctx.app.db.default_pool();
@@ -574,7 +575,7 @@ pub(crate) async fn delete_discussion_checkpoints(
     }
     // the last destroy's `sync_parent_has_sub_flag` (the deleter's own
     // `update!` then finds the shared parent already unset)
-    parent_has_sub_false(pool, parent_id, now).await?;
+    parent_has_sub_false(pool, parent_id, parent_lead, now).await?;
     cdb::set_reply_to_entry_required_count(pool, topic_id, 0, now).await?;
     Ok(())
 }
@@ -590,11 +591,11 @@ const CHECKPOINT_DESTROY_LEAD: &[&str] = &[
     "graders_anonymous_to_graders",
 ];
 
-async fn parent_has_sub_false(pool: &canvas_db::PgPool, parent_id: i64, now: NaiveDateTime) -> Result<(), Fallback> {
+async fn parent_has_sub_false(pool: &canvas_db::PgPool, parent_id: i64, lead: &[&str], now: NaiveDateTime) -> Result<(), Fallback> {
     cdb::clear_has_sub_assignments(pool, parent_id, now).await?;
     let attrs = av::load_attrs(pool, parent_id).await.map_err(|_| Fallback("checkpoint parent version yaml"))?;
     let mut tx = pool.begin().await?;
-    av::insert_version(&mut tx, parent_id, &attrs.version_yaml(&["only_visible_to_overrides", "due_at"]), now).await?;
+    av::insert_version(&mut tx, parent_id, &attrs.version_yaml(lead), now).await?;
     tx.commit().await?;
     store::touch_assignment_group_of(pool, parent_id, now).await?;
     Ok(())

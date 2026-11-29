@@ -1173,6 +1173,8 @@ pub(super) struct GradedRemovePlan {
     course_id: i64,
     group_id: Option<i64>,
     pre: canvas_db::assignment_versions::AssignmentAttrs,
+    /// `DiscussionCheckpointDeleterService` runs before the destroy
+    pub checkpointed: bool,
 }
 
 pub(super) async fn plan_graded_remove(
@@ -1189,17 +1191,27 @@ pub(super) async fn plan_graded_remove(
         .await
         .map_err(db_err)?
         .ok_or(fb("graphql: UpdateDiscussionTopic remove assignment type"))?;
-    if a.has_sub_assignments || a.workflow_state == "deleted" {
+    if a.workflow_state == "deleted" {
         return Err(fb("graphql: UpdateDiscussionTopic remove assignment state"));
     }
+    let checkpointed = a.has_sub_assignments;
     if wdb::assignment_remove_blockers(pool, assignment_id).await.map_err(db_err)?
-        || canvas_db::assignments_store::assignment_has_submittables_besides_topic(pool, assignment_id, topic_id)
+        || canvas_db::assignments_store::assignment_has_submittables_besides(pool, assignment_id, topic_id, checkpointed)
             .await
             .map_err(db_err)?
     {
         return Err(fb("graphql: UpdateDiscussionTopic remove assignment cascade"));
     }
-    if canvas_db::modules_rows::module_slm_blockers(pool, a.context_id, &[assignment_id]).await.map_err(db_err)? {
+    let slm_blocked = if checkpointed {
+        if wdb::topic_has_entries(pool, topic_id).await.map_err(db_err)? {
+            return Err(fb("graphql: UpdateDiscussionTopic remove checkpoints with replies"));
+        }
+        crate::routes::assignments::checkpoints::check_checkpoints_supported(pool, a.context_id).await?;
+        wdb::slm_blockers_besides_checkpoints(pool, a.context_id, assignment_id).await.map_err(db_err)?
+    } else {
+        canvas_db::modules_rows::module_slm_blockers(pool, a.context_id, &[assignment_id]).await.map_err(db_err)?
+    };
+    if slm_blocked {
         return Err(fb("graphql: UpdateDiscussionTopic remove assignment SLM edge case"));
     }
     let pre = av::load_attrs(pool, assignment_id)
@@ -1242,7 +1254,7 @@ pub(super) async fn plan_graded_remove(
             return Err(fb("graphql: UpdateDiscussionTopic remove assignment with changes"));
         }
     }
-    Ok(GradedRemovePlan { asg_id: assignment_id, course_id: a.context_id, group_id: a.assignment_group_id, pre })
+    Ok(GradedRemovePlan { asg_id: assignment_id, course_id: a.context_id, group_id: a.assignment_group_id, pre, checkpointed })
 }
 
 /// The payload still carries the destroyed assignment (`discussion_topic.assignment
@@ -1295,6 +1307,19 @@ pub(super) async fn finish_graded_remove(
     if changed {
         synced.set("updated_at", av::yaml_time(now));
         av::insert_version_now(pool, plan.asg_id, &synced.version_yaml(&[]), now).await.map_err(db_err)?;
+    }
+    // the deleter runs after the topic's sync save
+    if plan.checkpointed {
+        crate::routes::assignments::checkpoints::delete_discussion_checkpoints(
+            &req.call,
+            plan.course_id,
+            root_account_id,
+            plan.asg_id,
+            topic_id,
+            &[],
+            now,
+        )
+        .await?;
     }
     crate::routes::assignments::destroy_assignment_saves(
         &req.call,

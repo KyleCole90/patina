@@ -22,7 +22,11 @@ def twin(root, tag, side)
   a7 = course.assignments.create!(title: "K7", submission_types: "discussion_topic", points_possible: 10, assignment_group: g1, due_at: Time.utc(2027, 2, 1, 12))
   a7.discussion_topic.update!(message: "<p>K7 body</p>", discussion_type: "threaded", user: teacher)
   out["t7_id"] = a7.discussion_topic.id
-  [1, 2, 3, 4, 5, 6, 8, 9].each do |i|
+  [10, 11].each do |i|
+    t = course.discussion_topics.create!(title: "K#{i}", message: "<p>K#{i} body</p>", user: teacher, discussion_type: "threaded")
+    out["t#{i}_id"] = t.id
+  end
+  [1, 2, 3, 4, 5, 6, 8, 9, 12].each do |i|
     adhoc = [4, 6, 9].include?(i)
     a = course.assignments.create!(title: "K#{i}", submission_types: "discussion_topic", points_possible: 0, assignment_group: g1, has_sub_assignments: true, only_visible_to_overrides: adhoc)
     t = a.discussion_topic

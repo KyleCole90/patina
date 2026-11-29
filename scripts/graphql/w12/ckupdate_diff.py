@@ -118,6 +118,9 @@ cases = [
     ("KU:convert", "teacher_pid", UT, lambda e: ck(e, 7, "K7", "2027-04-01T12:00:00Z", "2027-04-05T12:00:00Z", 6, 3, 3)),
     ("KU:delete", "teacher_pid", UT, lambda e: plain(e, 8, "K8")),
     ("KU:delete_with_overrides", "teacher_pid", UT, lambda e: plain(e, 9, "K9")),
+    ("KU:ungraded_to_checkpointed", "teacher_pid", UT, lambda e: ck(e, 10, "K10", "2027-04-01T12:00:00Z", "2027-04-05T12:00:00Z", 6, 3, 3)),
+    ("KU:ungraded_to_graded", "teacher_pid", UT, lambda e: {k: v for k, v in plain(e, 11, "K11").items() if k != "setCheckpoints"}),
+    ("KU:remove_checkpointed", "teacher_pid", UT, lambda e: {**{k: v for k, v in plain(e, 12, "K12").items() if k != "setCheckpoints"}, "assignment": {**plain(e, 12, "K12")["assignment"], "setAssignment": False}}),
     ("KU:drop_overrides", "teacher_pid", UT, lambda e: ckd(e, 6, "K6", [EV(D1)], [EV(D2)], False)),
 ]
 
