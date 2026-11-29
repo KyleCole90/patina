@@ -974,10 +974,19 @@ impl<'a> DiscussionView<'a> {
                         return Ok(None);
                     }
                 }
-                // Delegate date resolution to policy's exact override logic when overrides exist
-                return Err(Unported("discussion_topic lock_info with assignment overrides"));
-            }
-            if let Some(a) = self.view.p.facts.coursework.assignments.get(&aid) {
+                // `assignment.overridden_for(user)` dates
+                let facts = self.view.p.facts;
+                let dt = facts.coursework.discussion_topics.get(&t.id);
+                let loaded = facts
+                    .coursework
+                    .assignments
+                    .get(&aid)
+                    .is_some_and(|a| facts.courses.contains_key(&a.course_id));
+                match dt {
+                    Some(dt) if loaded => self.view.p.topic_overridden_dates(dt, self.me()),
+                    _ => return Err(Unported("discussion_topic lock_info with assignment overrides")),
+                }
+            } else if let Some(a) = self.view.p.facts.coursework.assignments.get(&aid) {
                 (a.unlock_at, a.lock_at)
             } else {
                 (t.effective_delayed_post_at(), t.lock_at)
