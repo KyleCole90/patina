@@ -260,7 +260,7 @@ fn score_out_of_html(
     }
 }
 
-fn answer_title_attr(
+pub(super) fn answer_title_attr(
     answer_text: &str,
     selected: bool,
     correct: bool,

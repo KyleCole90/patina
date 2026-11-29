@@ -252,10 +252,8 @@ async fn quizzes_edit_inner(
             .unwrap_or("");
         if matches!(
             qtype,
-            "calculated_question"
-                | "fill_in_multiple_blanks_question"
-                | "multiple_dropdowns_question"
-                | "missing_word_question"
+            // (fill in multiple blanks renders as plain text with `blank_id` answers when editing)
+            "calculated_question" | "multiple_dropdowns_question" | "missing_word_question"
         ) && !(teasers && q.quiz_group_id.is_none())
         {
             return Err(Fallback("quizzes#edit complex question type"));
@@ -1745,8 +1743,8 @@ fn render_display_question(
              </div>\n\
              {links}\
              <div style=\"display: none;\">\n\
-               <span class=\"regrade_option\"></span>\n\
-               <span class=\"regrade_disabled\">0</span>\n\
+               <span class=\"regrade_option\">{regrade_opt}</span>\n\
+               <span class=\"regrade_disabled\">{regrade_dis}</span>\n\
                <span class=\"question_type\">{qtype}</span>\n\
                <span class=\"answer_selection_type\"></span>\n\
                <a href=\"/courses/{cid}/quizzes/{qid}/questions/{url_id}\" class=\"update_question_url\">&nbsp;</a>\n\
@@ -1774,13 +1772,46 @@ fn render_display_question(
                  <div class=\"calculated_question_answers_header\">Possible Solutions</div>\n\
                  <div class=\"calculated_question_answers_content equation_combinations_holder\"><table class=\"equation_combinations\"></table></div>\n\
                </div>\n\
-               <div class=\"multiple_answer_sets_holder\" style=\"display: none;\">\n\
-                 Show Answers for <select class=\"blank_id_select\"></select>\n\
+               <div class=\"multiple_answer_sets_holder\" style=\"{answer_sets_style}\">\n\
+                 Show Answers for <select class=\"blank_id_select\">{blank_options}</select>\n\
                </div>\n\
                <div class=\"answers\">\n",
         html_escape(qname),
         html_escape(text_after),
         html_escape(qtext),
+        // `hash_get(question, :regrade_option)` (`false` prints as such)
+        regrade_opt = question
+            .and_then(|(_, qd)| qd.get("regrade_option"))
+            .map(|v| match v {
+                Value::String(s) => html_escape(s),
+                Value::Null => String::new(),
+                other => other.to_string(),
+            })
+            .unwrap_or_default(),
+        regrade_dis = u8::from(
+            question.and_then(|(_, qd)| qd.get("regrade_option")).and_then(Value::as_str) == Some("disabled"),
+        ),
+        // the answers' `blank_id`s, uniq
+        blank_options = {
+            let mut seen: Vec<&str> = Vec::new();
+            for a in question
+                .and_then(|(_, qd)| qd.get("answers").and_then(Value::as_array))
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
+            {
+                if let Some(b) = a.get("blank_id").and_then(Value::as_str) {
+                    if !seen.contains(&b) {
+                        seen.push(b);
+                    }
+                }
+            }
+            seen.iter().map(|b| format!("<option value=\"{0}\">{0}</option>", html_escape(b))).collect::<String>()
+        },
+        answer_sets_style = if matches!(qtype, "multiple_dropdowns_question" | "fill_in_multiple_blanks_question") {
+            ""
+        } else {
+            "display: none;"
+        },
     );
 
     if let Some((q, qd)) = question {
@@ -2104,6 +2135,9 @@ pub(super) fn render_display_answer(
     };
 
     let style_hide = if answer.is_some() { "" } else { "display: none;" };
+    // `answer_title(text, selected, correct, show_correct_answers)`: editing shows
+    // the correct answers (matching answers use `matching_answer_title`)
+    let answer_title = if is_matching { String::new() } else { super::history_page::answer_title_attr(text, false, correct, true) };
     let sel_hide = if answer_type == "select_answer" {
         ""
     } else {
@@ -2149,7 +2183,13 @@ pub(super) fn render_display_answer(
     } else {
         ""
     };
-    let has_comment = !comments.is_empty() || !comments_html.is_empty();
+    // `comment_get(answer, :comments)`: the `comments_html` when the key is there
+    // (even blank, which Ruby treats as present), else the escaped `comments`
+    let comment_text = match answer.and_then(|a| a.get("comments_html")) {
+        Some(Value::String(h)) => h.clone(),
+        _ => html_escape(comments),
+    };
+    let has_comment = !comments_html.is_empty() || !comment_text.is_empty();
     let comment_empty = if has_comment { "" } else { "empty" };
     let comment_txt_hide = if !comments_html.is_empty() {
         " style=\"display: none;\""
@@ -2159,7 +2199,7 @@ pub(super) fn render_display_answer(
 
     let _ = write!(
         out,
-        "<div class=\"answer answer_for_{blank_id} {correct_cls}\" id=\"answer_{ans_id_attr}\" style=\"{style_hide}\">\n\
+        "<div class=\"answer answer_for_{blank_id} {correct_cls}\" id=\"answer_{ans_id_attr}\" style=\"{style_hide}\"{answer_title}>\n\
            <span class='hidden id'>{ans_id_span}</span>\n\
            <div class=\"select_answer answer_type\"{sel_hide}>\n"
     );
@@ -2225,7 +2265,7 @@ pub(super) fn render_display_answer(
         json_num_str(answer.and_then(|a| a.get("start")), "0"),
         json_num_str(answer.and_then(|a| a.get("end")), "0"),
         render_score(Some(weight)),
-        html_escape(comments),
+        comment_text,
     );
 }
 
