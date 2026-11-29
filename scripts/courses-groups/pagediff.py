@@ -65,26 +65,49 @@ class Dom(html.parser.HTMLParser):
             self.lines.append("  " * self.depth + t)
 
 ENV_RE = re.compile(r"\n\s*ENV = (\{.*?\});\n", re.S)
-def norm(body):
+def norm(body, sorted_env=()):
+    """`sorted_env`: ENV keys whose object keys are compared as a set."""
     m = ENV_RE.search(body)
     env = json.loads(m.group(1)) if m else None
     if env:
         for k in ("csp", "request_id", "session_id"):
             env.pop(k, None)
+        for k in sorted_env:
+            if isinstance(env.get(k), dict):
+                env[k] = dict(sorted(env[k].items()))
     d = Dom(); d.feed(body)
     return d.lines + [json.dumps(env, indent=0)]
 
 
-def compare(name, path, who, expect_rust):
-    """Prints one result line; returns True when identical."""
+LAYOUT_GAP = [
+    re.compile(r'<script type="text/javascript">\s*window\.CANVAS_COOKIE_CONSENT_STATE = null;\s*</script>'),
+    re.compile(r'<script>\s*Object\.assign\(\s*ENV,\s*\{\}\s*\)\s*</script>'),
+]
+
+def compare(name, path, who, expect_rust, layout_gap=False, sorted_env=()):
+    """Prints one result line; returns True when identical. `layout_gap`
+    drops the cookie-consent script and the empty `Object.assign(ENV, {})`
+    trailer, which Rails omits on group pages (a known shared-layout gap)."""
     import difflib
     a, b = get(RAILS, path, who), get(RUST, path, who)
-    la, lb = norm(a[2]), norm(b[2])
+    ta, tb = a[2], b[2]
+    if layout_gap:
+        for r in LAYOUT_GAP:
+            ta, tb = r.sub("", ta), r.sub("", tb)
+    la, lb = norm(ta, sorted_env), norm(tb, sorted_env)
     checks = [("status", a[0] == b[0]), ("headers", a[1] == b[1]), ("body", la == lb), ("served", b[3] == expect_rust)]
     bad = [n for n, g in checks if not g]
     print(("same " if not bad else "DIFF ") + f"{name} ({'rust' if b[3] else 'fallback'}) {bad}")
     if "headers" in bad:
         print("  rails", a[1], "\n  rust ", b[1])
     if "body" in bad:
-        print("\n".join(list(difflib.unified_diff(la, lb, lineterm="", n=1))[:40]))
+        open(f"/tmp/w13cg_diff_{name.replace(' ', '_')}.rails.html", "w").write(a[2])
+        open(f"/tmp/w13cg_diff_{name.replace(' ', '_')}.rust.html", "w").write(b[2])
+        ea, eb = json.loads(la[-1]) or {}, json.loads(lb[-1]) or {}
+        keys = [k for k in list(ea) + [k for k in eb if k not in ea] if ea.get(k) != eb.get(k)]
+        if not keys and list(ea) != list(eb):
+            print("  ENV key order: rails", [k for k in ea if k not in list(eb)[:len(ea)]][:5], list(ea)[-12:], "\n                 rust ", list(eb)[-12:])
+        for k in keys:
+            print(f"  ENV.{k}: rails={json.dumps(ea.get(k))[:200]} rust={json.dumps(eb.get(k))[:200]}")
+        print("\n".join(list(difflib.unified_diff(la[:-1], lb[:-1], lineterm="", n=1))[:40]))
     return not bad

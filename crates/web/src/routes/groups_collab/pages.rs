@@ -649,9 +649,7 @@ async fn group_show_page(req: Req, raw_id: String, headers: axum::http::HeaderMa
     if gdb::group_has_active_or_scheduled_conferences(pool, gid, me).await? {
         return Err(Fallback("groups#show active/scheduled conferences"));
     }
-    if gdb::group_has_stream_items(pool, gid, me).await? {
-        return Err(Fallback("groups#show stream items"));
-    }
+    let has_stream_items = gdb::group_has_stream_items(pool, gid, me).await?;
     // `@current_user.upcoming_events(contexts: @context)`: a group has no assignments
     let upcoming = gdb::group_upcoming_calendar_events(pool, gid, now).await?;
     if !upcoming.is_empty() {
@@ -708,6 +706,25 @@ async fn group_show_page(req: Req, raw_id: String, headers: axum::http::HeaderMa
     let instui_nav = shell.flag(Owner::Root, "instui_nav");
     let esc_name = esc(&gname);
 
+    // `shared/_recent_activity` over `cached_recent_stream_items(contexts: @context)`
+    let stream_html = if has_stream_items {
+        if instui_nav {
+            return Err(Fallback("groups#show stream items under instui_nav"));
+        }
+        let call = crate::api::Call {
+            ctx: req.ctx.clone(),
+            params: crate::api::Params::from_query(""),
+            enc: crate::api::Encoding::default(),
+            origin: req.base_url(),
+        };
+        let heading = format!("Recent Activity in {esc_name}");
+        let (html, count) =
+            crate::routes::dashboard::page_views::recent_activity_html(&call, me, me, None, Some(("Group", gid)), &heading).await?;
+        (count > 0).then_some(html)
+    } else {
+        None
+    };
+
     let mut content = String::with_capacity(2048);
     content.push_str("<div id=\"group_messages\">\n<div id='announcementWrapper'>\n</div>\n");
     if show_welcome {
@@ -725,7 +742,9 @@ async fn group_show_page(req: Req, raw_id: String, headers: axum::http::HeaderMa
             "<div class=\"ic-notification\">\n  <div class=\"ic-notification__icon\" role=\"presentation\">\n    <i class=\"icon-info\"></i>\n    <span class=\"screenreader-only\">\n      information\n    </span>\n  </div>\n  <div class=\"ic-notification__content\">\n    <div class=\"ic-notification__message\">\n      <h4 class=\"ic-notification__title\">\n        Notifications.\n      </h4>\n      <span class=\"notification_message\">\n        Tell us how and when you would like to be notified of events in Canvas.\n      </span>\n    </div>\n    <div class=\"ic-notification__actions\">\n      <a class=\"Button Button--small Button--primary element_toggler_inst_focus_ring\" role=\"button\" href=\"/profile/communication\">Notification Preferences</a>\n    </div>\n  </div>\n</div>\n",
         );
     }
-    if instui_nav {
+    if let Some(h) = &stream_html {
+        content.push_str(h);
+    } else if instui_nav {
         content.push_str(&format!(
             "<div class=\"page_header_container\">\n  <h1 class=\"page_header\">\n    Recent Activity in {esc_name}\n  </h1>\n  <div class=\"actions_buttons-container\">\n"
         ));
@@ -750,8 +769,10 @@ async fn group_show_page(req: Req, raw_id: String, headers: axum::http::HeaderMa
             "<div class=\"page_header_container\">\n    <h2 class=\"recent-activity-header\">\n        Recent Activity in {esc_name}\n    </h2>\n</div>\n"
         ));
     }
-    content.push_str("<ul class=\"recent_activity unstyled_list\">\n</ul>\n");
-    if !show_welcome {
+    if stream_html.is_none() {
+        content.push_str("<ul class=\"recent_activity unstyled_list\">\n</ul>\n");
+    }
+    if stream_html.is_none() && !show_welcome {
         content.push_str(
             "<div class=\"ic-notification\">\n  <div class=\"ic-notification__icon\" role=\"presentation\">\n    <i class=\"icon-info\"></i>\n    <span class=\"screenreader-only\">\n      information\n    </span>\n  </div>\n  <div class=\"ic-notification__content\">\n    <div class=\"ic-notification__message\">\n      <div class=\"ic-notification__title no_recent_messages\">\n        No Recent Messages\n      </div>\n      <span class=\"notification_message\">\n      You don&#39;t have any messages to show in your stream yet.  Once you\nbegin participating in your courses you&#39;ll see this stream fill up\nwith messages from discussions, grading updates, private messages between\nyou and other users, etc.\n      </span>\n    </div>\n  </div>\n</div>\n",
         );
