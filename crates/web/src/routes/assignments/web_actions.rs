@@ -643,19 +643,10 @@ async fn web_create_assignment_action(
     // `settings["new_quizzes"]` in this order
     let mut new_quizzes = serde_json::Map::new();
     if quiz_tool.is_some() {
-        let present = |k: &str| ap.get(k).and_then(crate::api::Param::text).filter(|s| !s.trim().is_empty());
-        if let Some(t) = present("new_quizzes_quiz_type") {
-            if !matches!(t, "graded_quiz" | "graded_survey" | "ungraded_survey") {
-                return Err(Fallback("assignments#create web invalid new_quizzes_quiz_type"));
-            }
-            new_quizzes.insert("type".into(), json!(t));
+        new_quizzes = new_quizzes_settings(ap)?;
+        if let Some(t) = new_quizzes.get("type").and_then(Value::as_str) {
             hide_in_gradebook = t == "ungraded_survey";
             omit_from_final_grade = t == "ungraded_survey";
-        }
-        if let Some(v) = present("new_quizzes_anonymous_submission") {
-            // `ActiveModel::Type::Boolean.new.cast`
-            let on = !matches!(v.to_ascii_lowercase().as_str(), "0" | "f" | "false" | "off");
-            new_quizzes.insert("anonymous_participants".into(), json!(on));
         }
     } else if ap.get("new_quizzes_quiz_type").is_some() || ap.get("new_quizzes_anonymous_submission").is_some() {
         // without a quiz tool `quiz_lti?` is false and Rails ignores them, but the
@@ -1271,3 +1262,30 @@ async fn selection_test_action(call: Call, wants_json: bool) -> Outcome {
 
 #[allow(dead_code)]
 fn _keep_value(_: Value) {}
+
+/// `update_new_quizzes_params` for a `quiz_lti?` new record: `settings["new_quizzes"]`
+/// gets `type` then `anonymous_participants`, each only when its param is present.
+pub(super) fn new_quizzes_settings(
+    ap: &indexmap::IndexMap<String, crate::api::Param>,
+) -> Result<serde_json::Map<String, Value>, Fallback> {
+    let mut nq = serde_json::Map::new();
+    // `.present?`: a JSON `false` is blank too
+    let present = |k: &str| {
+        ap.get(k)
+            .filter(|p| !matches!(p, crate::api::Param::Bool(false)))
+            .and_then(crate::api::Param::text)
+            .filter(|s| !s.trim().is_empty())
+    };
+    if let Some(t) = present("new_quizzes_quiz_type") {
+        if !matches!(t, "graded_quiz" | "graded_survey" | "ungraded_survey") {
+            return Err(Fallback("assignment create invalid new_quizzes_quiz_type"));
+        }
+        nq.insert("type".into(), json!(t));
+    }
+    if let Some(v) = present("new_quizzes_anonymous_submission") {
+        // `ActiveModel::Type::Boolean.new.cast`
+        let on = !matches!(v.to_ascii_lowercase().as_str(), "0" | "f" | "false" | "off");
+        nq.insert("anonymous_participants".into(), json!(on));
+    }
+    Ok(nq)
+}

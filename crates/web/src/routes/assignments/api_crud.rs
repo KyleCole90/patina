@@ -573,6 +573,10 @@ fn check_complex_assignment_params(
         "cc_imported_successfully",
     ];
     for key in ALWAYS_COMPLEX_NON_NULL {
+        // `update_new_quizzes_params` on a quiz_lti create
+        if quiz_lti_ok && *key == "new_quizzes_quiz_type" {
+            continue;
+        }
         if let Some(v) = ap.get(*key) {
             if !matches!(v, Param::Null) {
                 return Err(Fallback("assignment complex param always_complex"));
@@ -592,6 +596,9 @@ fn check_complex_assignment_params(
         "new_quizzes_anonymous_submission",
     ];
     for key in FALSE_OR_BLANK_KEYS {
+        if quiz_lti_ok && *key == "new_quizzes_anonymous_submission" {
+            continue;
+        }
         if let Some(v) = ap.get(*key) {
             if !is_false_or_blank(v) {
                 return Err(Fallback(match *key { "moderated_grading" => "assignment complex param moderated_grading", "anonymous_grading" => "assignment complex param anonymous_grading", _ => "assignment complex param false_or_blank" }));
@@ -934,8 +941,18 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
         }
     };
 
-    let hide_in_gradebook = ap.get("hide_in_gradebook").is_some_and(param_to_bool);
-    let omit_from_final_grade = ap.get("omit_from_final_grade").is_some_and(param_to_bool);
+    let mut hide_in_gradebook = ap.get("hide_in_gradebook").is_some_and(param_to_bool);
+    let mut omit_from_final_grade = ap.get("omit_from_final_grade").is_some_and(param_to_bool);
+    let new_quizzes_settings = if quiz_tool.is_some() {
+        let nq = super::web_actions::new_quizzes_settings(ap)?;
+        if let Some(t) = nq.get("type").and_then(Value::as_str) {
+            hide_in_gradebook = t == "ungraded_survey";
+            omit_from_final_grade = t == "ungraded_survey";
+        }
+        (!nq.is_empty()).then(|| json!({ "new_quizzes": nq }))
+    } else {
+        None
+    };
     if hide_in_gradebook && (!omit_from_final_grade || points_possible.is_some_and(|p| p > 0.0)) {
         return Err(Fallback("assignment create hide_in_gradebook validation"));
     }
@@ -1271,6 +1288,9 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
             now,
         )
         .await?;
+    }
+    if let Some(ref v) = new_quizzes_settings {
+        store::set_assignment_settings(pool, new_id, &v.to_string()).await?;
     }
 
     store::update_assignment_peer_review_flags(pool, new_id, pr_sub_req, pr_across_sec).await?;
