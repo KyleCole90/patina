@@ -4665,22 +4665,6 @@ pub async fn quiz_module_tags_positioned(
     .await
 }
 
-/// Modules that are unpublished or deleted, or locked until a future `unlock_at`.
-pub async fn modules_unpublished_or_pending(
-    pool: &PgPool,
-    module_ids: &[i64],
-    now: NaiveDateTime,
-) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.context_modules cm WHERE cm.id = ANY($1) AND ( \
-           cm.workflow_state <> 'active' OR (cm.unlock_at IS NOT NULL AND cm.unlock_at > $2)))",
-    )
-    .bind(module_ids)
-    .bind(now)
-    .fetch_one(pool)
-    .await
-}
-
 /// Quiz submissions for `Quizzes::QuizStatistics` reports: `quiz.quiz_submissions.for_students(quiz)`
 /// (not previews, by `course.all_real_student_ids`), or `.logged_out` when `logged_out`, narrowed
 /// to `Enrollment.active.where(course_section_id: section_ids)` users when sections are given

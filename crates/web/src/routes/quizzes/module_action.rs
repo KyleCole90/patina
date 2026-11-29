@@ -218,22 +218,29 @@ pub(super) async fn load_with_lock(
         return Ok((out, None));
     }
     let module_ids: Vec<i64> = mdb::uniq_i64(tags.iter().map(|t| t.1).collect::<Vec<i64>>());
-    if canvas_db::quizzes_store::modules_unpublished_or_pending(pool, &module_ids, now).await? {
+    let modules = mdb::context_modules_by_ids(pool, &module_ids).await?;
+    // a module waiting on `unlock_at` locks through the user's progression,
+    // which `find_or_create_progression` writes
+    if modules.iter().any(|m| m.workflow_state == "active" && m.unlock_at.is_some_and(|u| u > now)) {
         return Err(Fallback("quiz module item with module locks"));
     }
-    if !canvas_db::quizzes_store::modules_can_lock(pool, &module_ids, now).await? {
+    // `available_for?` is false for an unpublished module before any progression
+    let unpublished: Vec<i64> = modules.iter().filter(|m| m.workflow_state != "active").map(|m| m.id).collect();
+    if unpublished.is_empty() && !canvas_db::quizzes_store::modules_can_lock(pool, &module_ids, now).await? {
         return Ok((out, None));
     }
     let items: Vec<progression::ItemTag> = tags
         .iter()
         .map(|t| progression::ItemTag { tag_id: t.0, context_module_id: t.1, position: t.2 })
         .collect();
+    // (`gated_tag_locks` skips the unpublished modules' tags, as `all?` does by finding them locked)
     let locks = progression::gated_tag_locks(ctx, course_id, user_id, &items).await?;
-    let all_locked = items.iter().all(|t| locks.get(&t.tag_id) == Some(&true));
+    let all_locked = items
+        .iter()
+        .all(|t| unpublished.contains(&t.context_module_id) || locks.get(&t.tag_id) == Some(&true));
     if !all_locked {
         return Ok((out, None));
     }
-    let modules = mdb::context_modules_by_ids(pool, &module_ids).await?;
     let Some(cm) = modules.iter().find(|m| m.id == items[0].context_module_id) else {
         return Err(Fallback("quiz module lock module row"));
     };
