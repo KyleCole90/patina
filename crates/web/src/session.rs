@@ -51,14 +51,28 @@ pub struct Session {
 /// The `Set-Cookie` value for `raw_cookie`'s session without its `flash`
 /// (`FlashHash` sweeping it), sealed the way `SessionHash::to_set_cookie` does.
 pub fn without_flash(key: &CookieKey, raw_cookie: &str, now: i64) -> Option<String> {
+    rewritten(key, raw_cookie, now, |entries| {
+        let before = entries.len();
+        entries.retain(|(k, _)| !matches!(k, Value::Str(s) if s.bytes == b"flash"));
+        entries.len() != before
+    })
+}
+
+/// The `Set-Cookie` value for `raw_cookie`'s session after `edit` changes its
+/// entries, sealed the way `SessionHash::to_set_cookie` does. `None` when the
+/// cookie doesn't open or `edit` returns false (nothing to write).
+pub fn rewritten(
+    key: &CookieKey,
+    raw_cookie: &str,
+    now: i64,
+    edit: impl FnOnce(&mut Vec<(Value, Value)>) -> bool,
+) -> Option<String> {
     let opened = key.open(&rack_unescape(raw_cookie)?).ok()?;
     let Value::Hash(hash) = marshal::decode(&opened.plain).ok()? else {
         return None;
     };
     let mut hash = (*hash).clone();
-    let before = hash.entries.len();
-    hash.entries.retain(|(k, _)| !matches!(k, Value::Str(s) if s.bytes == b"flash"));
-    if hash.entries.len() == before {
+    if !edit(&mut hash.entries) {
         return None;
     }
     let plain = marshal::encode(&Value::Hash(std::rc::Rc::new(hash)));
