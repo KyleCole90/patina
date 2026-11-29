@@ -809,7 +809,9 @@ async fn course_edit_inner(
                 _ => {
                     let t = titleize_for_url(&raw_id)
                         .ok_or(Fallback("wiki_pages#edit complex titleize"))?;
-                    (t, raw_id.clone())
+                    // `opts[:url] = WikiPage.url_for(opts[:title])`
+                    let u = url_for_title(&t).ok_or(Fallback("wiki_pages#edit complex titleize"))?;
+                    (t, u)
                 }
             };
             let mut facts = load_course_wiki_facts(
@@ -1408,6 +1410,58 @@ async fn handle_missing_page_redirect(
     let fenv = flag_env(req, &shell);
     let me = UserId(shell.user.id);
 
+    let facts = load_course_wiki_facts(
+        pool,
+        Some(me),
+        shell.site_admin,
+        shell.root.id,
+        course,
+        wid,
+        &[],
+    )
+    .await?;
+    let editing_roles = course
+        .default_wiki_editing_roles
+        .clone()
+        .unwrap_or_else(|| "teachers".to_string());
+    let missing = MissingPage {
+        shell: &shell,
+        fenv: &fenv,
+        wiki,
+        raw_id,
+        context_path: format!("courses/{cid}"),
+        page_context: canvas_policy::wiki_page::WikiContext::Course(CourseId(cid)),
+        editing_roles,
+    };
+    missing_page_redirect(req, headers, &missing, facts, now).await
+}
+
+/// The context of a page `handle_missing_page_redirect` builds.
+pub(super) struct MissingPage<'a> {
+    pub shell: &'a Shell,
+    pub fenv: &'a Env<'a>,
+    pub wiki: &'a WikiRow,
+    pub raw_id: &'a str,
+    /// `courses/1` or `groups/2`.
+    pub context_path: String,
+    pub page_context: canvas_policy::wiki_page::WikiContext,
+    /// `context.default_wiki_editing_roles || default_roles`.
+    pub editing_roles: String,
+}
+
+/// `@page.new_record?` in `WikiPagesController#show`: the built page's
+/// rights pick the edit redirect or the index redirect.
+pub(super) async fn missing_page_redirect(
+    req: &Req,
+    headers: &header::HeaderMap,
+    m: &MissingPage<'_>,
+    mut facts: canvas_policy::facts::Facts,
+    now: chrono::NaiveDateTime,
+) -> Result<Response, Fallback> {
+    let (shell, fenv, wiki, raw_id) = (m.shell, m.fenv, m.wiki, m.raw_id);
+    let wid = wiki.id;
+    let pool = req.ctx.app.db.default_pool();
+    let me = UserId(shell.user.id);
     let (title, url) = match req.params.get("titleize") {
         Some(t) if !t.is_empty() && !value_to_bool(t) => {
             let decoded = percent_decode_str(raw_id);
@@ -1418,22 +1472,13 @@ async fn handle_missing_page_redirect(
         _ => {
             let t = titleize_for_url(raw_id)
                 .ok_or(Fallback("wiki_pages#show complex titleize"))?;
-            (t, raw_id.to_string())
+            let u = url_for_title(&t).unwrap_or_else(|| raw_id.to_string());
+            (t, u)
         }
     };
 
-    let mut facts = load_course_wiki_facts(
-        pool,
-        Some(me),
-        shell.site_admin,
-        shell.root.id,
-        course,
-        wid,
-        &[],
-    )
-    .await?;
     let can_publish = PolicyFlags::new(&req.ctx.app.flags)
-        .settle(&fenv, |fl| {
+        .settle(fenv, |fl| {
             let p = Policy::new(&facts, fl, now);
             p.grants(p.wiki(wid), Some(me), "publish_page")
         })
@@ -1445,18 +1490,14 @@ async fn handle_missing_page_redirect(
         "unpublished"
     }
     .to_string();
-    let editing_roles = course
-        .default_wiki_editing_roles
-        .clone()
-        .unwrap_or_else(|| "teachers".to_string());
     facts.wiki.wiki_pages.insert(
         0,
         canvas_policy::wiki_page::WikiPage {
             id: 0,
             wiki_id: wid,
-            context: canvas_policy::wiki_page::WikiContext::Course(CourseId(cid)),
+            context: m.page_context,
             workflow_state,
-            editing_roles: Some(editing_roles),
+            editing_roles: Some(m.editing_roles.clone()),
             unlock_at: None,
             lock_at: None,
             assignment_id: None,
@@ -1465,7 +1506,7 @@ async fn handle_missing_page_redirect(
         },
     );
     let (_, page_rights, _) =
-        eval_wiki_and_page_rights(req, &fenv, &facts, wid, Some(0), me, now).await?;
+        eval_wiki_and_page_rights(req, fenv, &facts, wid, Some(0), me, now).await?;
     let page_rights = page_rights.expect("page rights");
     let can_edit = page_rights
         .iter()
@@ -1481,7 +1522,7 @@ async fn handle_missing_page_redirect(
         let msg = format!(
             "The page \"{title}\" does not exist, but you can create it below"
         );
-        let mut loc = format!("{}/courses/{cid}/pages/{raw_id}/edit", shell.base_url);
+        let mut loc = format!("{}/{}/pages/{raw_id}/edit", shell.base_url, m.context_path);
         if let Some(t) = req.params.get("titleize") {
             loc.push_str(&format!("?titleize={}", api::params::cgi_escape(t)));
         }
@@ -1492,7 +1533,7 @@ async fn handle_missing_page_redirect(
         } else {
             format!("The page \"{title}\" does not exist.")
         };
-        let loc = format!("{}/courses/{cid}/pages", shell.base_url);
+        let loc = format!("{}/{}/pages", shell.base_url, m.context_path);
         redirect_with_flash(req, headers, &loc, "warning", &msg)
     }
 }
@@ -1552,7 +1593,7 @@ async fn check_page_da_visible(
 }
 
 /// ActiveSupport `String#titleize` for simple ASCII URL slugs (including `"Page1"`).
-fn titleize_for_url(s: &str) -> Option<String> {
+pub(super) fn titleize_for_url(s: &str) -> Option<String> {
     if let Some(t) = titleize_ascii(s) {
         return Some(t);
     }

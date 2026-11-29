@@ -210,7 +210,8 @@ pub(crate) async fn group_show(
     Path((group, id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| group_page_inner(req, group, id, false)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| group_page_inner(req, group, id, false, headers)).await
 }
 
 pub(crate) async fn group_edit(
@@ -218,7 +219,8 @@ pub(crate) async fn group_edit(
     Path((group, id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| group_page_inner(req, group, id, true)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| group_page_inner(req, group, id, true, headers)).await
 }
 
 /// `WikiPagesController#show` and `#edit` for an existing, canonical-URL group page.
@@ -227,6 +229,7 @@ async fn group_page_inner(
     raw_group: String,
     raw_id: String,
     edit: bool,
+    headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
     if raw_group.contains('.') || raw_id == "new" {
         return Err(Fallback("wiki_pages#show group format or new"));
@@ -257,34 +260,60 @@ async fn group_page_inner(
     .await?;
     let fenv = flag_env(&req, &shell);
     let perm_links = shell.flag(Owner::SiteAdmin, "permanent_page_links");
-    let Some(pg) = super::find_wiki_page(pool, wiki.id, &raw_id, perm_links).await? else {
+    let scope = |pages: Vec<i64>| WikiScope {
+        users: vec![me],
+        accounts: vec![
+            AccountId(shell.site_admin),
+            AccountId(shell.root.id),
+            AccountId(ctx.account_id),
+            AccountId(ctx.group.root_account_id),
+        ],
+        courses: vec![CourseId(course_id)],
+        groups: vec![gid],
+        wikis: vec![wiki.id],
+        wiki_pages: pages,
+    };
+    let found = super::find_wiki_page(pool, wiki.id, &raw_id, perm_links).await?;
+    if found.is_none()
+        && (raw_id.is_empty()
+            || !raw_id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')))
+    {
         return Err(Fallback("wiki_pages#show group missing page"));
+    }
+    if found.is_none() && !edit {
+        let facts = load_wiki(pool, &scope(vec![])).await?;
+        let missing = super::html::MissingPage {
+            shell: &shell,
+            fenv: &fenv,
+            wiki: &wiki,
+            raw_id: &raw_id,
+            context_path: format!("groups/{gid}"),
+            page_context: canvas_policy::wiki_page::WikiContext::Group(gid),
+            // groups have no `default_wiki_editing_roles`
+            editing_roles: "members".into(),
+        };
+        return super::html::missing_page_redirect(&req, &headers, &missing, facts, now).await;
+    }
+    let (pg, facts) = match found {
+        Some(pg) => {
+            let facts = load_wiki(pool, &scope(vec![pg.id])).await?;
+            (pg, facts)
+        }
+        // `get_wiki_page` builds the page `edit` renders
+        None => {
+            let mut facts = load_wiki(pool, &scope(vec![])).await?;
+            let pg = new_group_page(&req, &fenv, &mut facts, &wiki, &ctx, &raw_id, now).await?;
+            (pg, facts)
+        }
     };
     let effective_url = resolve_effective_url(pool, &pg, perm_links).await?.unwrap_or_default();
-    if effective_url != raw_id {
+    if pg.id != 0 && effective_url != raw_id {
         return Err(Fallback("wiki_pages#show non-canonical fallback"));
     }
     if pg.assignment_id.is_some() || pg.only_visible_to_overrides || pg.could_be_locked == Some(true) {
         return Err(Fallback("wiki_pages#show group page visibility"));
     }
 
-    let facts = load_wiki(
-        pool,
-        &WikiScope {
-            users: vec![me],
-            accounts: vec![
-                AccountId(shell.site_admin),
-                AccountId(shell.root.id),
-                AccountId(ctx.account_id),
-                AccountId(ctx.group.root_account_id),
-            ],
-            courses: vec![CourseId(course_id)],
-            groups: vec![gid],
-            wikis: vec![wiki.id],
-            wiki_pages: vec![pg.id],
-        },
-    )
-    .await?;
     let (wiki_rights, page_rights, _) =
         eval_wiki_and_page_rights(&req, &fenv, &facts, wiki.id, Some(pg.id), me, now).await?;
     let page_rights = page_rights.expect("page rights");
@@ -301,7 +330,7 @@ async fn group_page_inner(
     if fenv.feature_enabled(&acct, "block_editor").await? {
         return Err(Fallback("block_editor feature flag"));
     }
-    if eval_page_locked_deep(&req, &fenv, &facts, pg.id, me, now).await? {
+    if pg.id != 0 && eval_page_locked_deep(&req, &fenv, &facts, pg.id, me, now).await? {
         return Err(Fallback("wiki_pages#show group locked page"));
     }
 
@@ -374,7 +403,8 @@ async fn group_page_inner(
             )
         })
         .await??;
-    let latest_revision = pedb::wiki_page_max_version(pool, pg.id).await?;
+    let latest_revision =
+        if pg.id == 0 { None } else { pedb::wiki_page_max_version(pool, pg.id).await? };
 
     let course_env = pedb::course_env(pool, course_id).await?.ok_or(Fallback("course env row"))?;
     let course_chain = pedb::account_chain_settings(pool, course_env.account_id).await?;
@@ -495,4 +525,74 @@ async fn group_page_inner(
         ..Page::default()
     });
     page::render(&req, &shell, page).await
+}
+
+/// `Wiki#build_wiki_page(user, url:)` with `initialize_wiki_page` for a group.
+async fn new_group_page(
+    req: &Req,
+    fenv: &canvas_flags::Env<'_>,
+    facts: &mut canvas_policy::facts::Facts,
+    wiki: &canvas_db::pages_store::WikiRow,
+    ctx: &GroupShell,
+    raw_id: &str,
+    now: chrono::NaiveDateTime,
+) -> Result<canvas_db::pages_store::WikiPageRow, Fallback> {
+    let me = req.ctx.login.as_ref().map(|l| UserId(l.user.id));
+    let title = super::html::titleize_for_url(raw_id).ok_or(Fallback("wiki_pages#edit complex titleize"))?;
+    // `opts[:url] = WikiPage.url_for(opts[:title])`
+    let url = super::url_for_title(&title).ok_or(Fallback("wiki_pages#edit complex titleize"))?;
+    let wid = wiki.id;
+    let can_publish = crate::policy_flags::PolicyFlags::new(&req.ctx.app.flags)
+        .settle(fenv, |fl| {
+            let p = canvas_policy::Policy::new(facts, fl, now);
+            p.grants(p.wiki(wid), me, "publish_page")
+        })
+        .await?;
+    let is_front_page = wiki.get_front_page_url().is_some_and(|fu| fu == url);
+    let workflow_state = if is_front_page || !can_publish { "active" } else { "unpublished" }.to_string();
+    // groups have no `default_wiki_editing_roles`: `default_roles`
+    let editing_roles = "members".to_string();
+    facts.wiki.wiki_pages.insert(
+        0,
+        canvas_policy::wiki_page::WikiPage {
+            id: 0,
+            wiki_id: wid,
+            context: canvas_policy::wiki_page::WikiContext::Group(ctx.group.id),
+            workflow_state: workflow_state.clone(),
+            editing_roles: Some(editing_roles.clone()),
+            unlock_at: None,
+            lock_at: None,
+            assignment_id: None,
+            could_be_locked: false,
+            only_visible_to_overrides: false,
+        },
+    );
+    Ok(canvas_db::pages_store::WikiPageRow {
+        id: 0,
+        wiki_id: wid,
+        title: Some(title),
+        body: is_front_page.then(|| "Welcome to your new group wiki!".to_string()),
+        workflow_state,
+        user_id: None,
+        created_at: now,
+        updated_at: now,
+        url: Some(url),
+        protected_editing: Some(false),
+        editing_roles: Some(editing_roles),
+        revised_at: None,
+        could_be_locked: Some(false),
+        cloned_item_id: None,
+        migration_id: None,
+        assignment_id: None,
+        old_assignment_id: None,
+        todo_date: None,
+        context_id: ctx.group.id,
+        context_type: "Group".to_string(),
+        root_account_id: Some(ctx.group.root_account_id),
+        publish_at: None,
+        current_lookup_id: None,
+        unlock_at: None,
+        lock_at: None,
+        only_visible_to_overrides: false,
+    })
 }
