@@ -3146,3 +3146,35 @@ pub async fn category_has_active_groups(pool: &PgPool, group_category_id: i64) -
     .fetch_one(pool)
     .await
 }
+
+/// `assignment.assigned_students`: users with an active submission row.
+pub async fn assigned_student_ids(pool: &PgPool, assignment_id: i64) -> Result<std::collections::HashSet<i64>, sqlx::Error> {
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT user_id FROM public.submissions WHERE assignment_id = $1 AND workflow_state <> 'deleted'",
+    )
+    .bind(assignment_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(ids.into_iter().collect())
+}
+
+/// `active_course_sections.joins(:student_enrollments).where(enrollments:
+/// { user_id:, type: "StudentEnrollment" }).distinct.reorder("name")`.
+pub async fn sections_with_student_enrollments(
+    pool: &PgPool,
+    course_id: i64,
+    user_ids: &[i64],
+) -> Result<Vec<SgSectionRow>, sqlx::Error> {
+    sqlx::query_as::<_, SgSectionRow>(
+        "SELECT DISTINCT cs.id, cs.name, cs.course_id
+         FROM public.course_sections cs
+         JOIN public.enrollments e ON e.course_section_id = cs.id AND e.type = 'StudentEnrollment'
+           AND e.workflow_state NOT IN ('deleted', 'completed', 'rejected', 'inactive')
+         WHERE cs.course_id = $1 AND cs.workflow_state = 'active' AND e.user_id = ANY($2)
+         ORDER BY cs.name",
+    )
+    .bind(course_id)
+    .bind(user_ids)
+    .fetch_all(pool)
+    .await
+}

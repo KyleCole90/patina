@@ -95,10 +95,8 @@ pub(crate) async fn speed_grader_json_action(call: Call, course_raw: String) -> 
     }
     let quiz = db::quiz_for_assignment(pool, assignment.id).await?;
     // Overrides only change speed_grader.json through differentiated visibility
-    // (`sections_with_visibility`); due dates come from `cached_due_date`.
-    if assignment.only_visible_to_overrides.unwrap_or(false) {
-        return Err(Fallback("speed_grader.json assignment overrides"));
-    }
+    // (the student list and `sections_with_visibility`); due dates come from `cached_due_date`.
+    let differentiated = assignment.only_visible_to_overrides.unwrap_or(false);
     let filter_sg_flag = perm
         .account_flag(course.root_account_id, "filter_speed_grader_by_student_group")
         .await?;
@@ -239,6 +237,12 @@ pub(crate) async fn speed_grader_json_action(call: Call, course_raw: String) -> 
         out
     };
 
+    // `ignore_student_visibility: true`: `student_scope.where(id: assigned_students)`
+    let assigned = if differentiated { Some(db::assigned_student_ids(pool, assignment.id).await?) } else { None };
+    let student_ids_raw: Vec<i64> = match &assigned {
+        Some(a) => student_ids_raw.into_iter().filter(|u| a.contains(u)).collect(),
+        None => student_ids_raw,
+    };
     let mut students = db::users_by_ids(pool, &student_ids_raw).await?;
     // Order by sortable_name ASC NULLS LAST, id ASC (matching Postgres `User.order_by_sortable_name`)
     students.sort_by(|a, b| {
@@ -267,6 +271,9 @@ pub(crate) async fn speed_grader_json_action(call: Call, course_raw: String) -> 
         None => false,
     };
     let mut rep_for_student = Map::new();
+    if group_mode && differentiated {
+        return Err(Fallback("speed_grader.json differentiated group grading"));
+    }
     if group_mode {
         const WHY: Fallback = Fallback("speed_grader.json group grading");
         let gc = assignment.group_category_id.ok_or(WHY)?;
@@ -605,7 +612,36 @@ pub(crate) async fn speed_grader_json_action(call: Call, course_raw: String) -> 
     }
 
     // Active course sections visible to viewer
-    let all_sections = db::active_course_sections(pool, course.id).await?;
+    let all_sections = if differentiated {
+        // `sections_with_visibility`: sections of `visible_students_for_speed_grader(user:)`.
+        // Its memo key ([user, [:inactive], nil]) matches the student list's
+        // when the gradebook includes are exactly [:inactive], and that list
+        // (assigned students, section filter applied) is reused.
+        let ids: Vec<i64> = if show_inactive && !show_concluded {
+            students.iter().map(|u| u.id).collect()
+        } else {
+            let mut seen = HashSet::new();
+            let candidates: Vec<i64> = visible_student_enrollments(pool, is_account_admin, course.id, me, true, false)
+                .await?
+                .into_iter()
+                .filter(|e| seen.insert(e.user_id))
+                .map(|e| e.user_id)
+                .collect();
+            let mut ids = Vec::new();
+            for uid in candidates {
+                if canvas_db::modules_rows::visible_assignment_ids_for_students(pool, course.id, &[uid])
+                    .await?
+                    .contains(&assignment.id)
+                {
+                    ids.push(uid);
+                }
+            }
+            ids
+        };
+        db::sections_with_student_enrollments(pool, course.id, &ids).await?
+    } else {
+        db::active_course_sections(pool, course.id).await?
+    };
     let visible_sections = filter_visible_sections(
         pool,
         is_account_admin,
