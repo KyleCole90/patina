@@ -5,12 +5,13 @@ setup = JSON.parse(File.read(ARGV[0]))
 def state(e)
   since = Time.zone.parse(e["since"])
   course = Course.find(e["course_id"])
-  asgs = course.assignments.where("created_at >= ?", since).order(:title).to_a
+  asgs = AbstractAssignment.where(context: course).where("created_at >= ?", since).order(:title, :sub_assignment_tag).to_a
   roots = course.discussion_topics.where("created_at >= ?", since).order(:title).to_a
   topics = roots + DiscussionTopic.where(root_topic_id: roots.map(&:id)).order(:title).to_a
   names = { e["teacher_id"] => "teacher", e["s1_id"] => "s1", e["s2_id"] => "s2", e["course_id"] => "course", e["g1_id"] => "g1",
             e["gc_id"] => "gc", e["gr1_id"] => "gr1", e["gr2_id"] => "gr2" }
-  asgs.each { |a| names[a.id] = "a_#{a.title}" }
+  asgs.each { |a| names[a.id] = "a_#{a.title}_#{a.sub_assignment_tag}" }
+  names[e["att_id"]] = "att"
   topics.each { |t| names[t.id] = "t_#{t.title}" }
   ovs = AssignmentOverride.where(assignment_id: asgs.map(&:id)).or(AssignmentOverride.where(discussion_topic_id: topics.map(&:id))).order(:assignment_id, :discussion_topic_id, :id).to_a
   ovs.each_with_index { |o, i| names[o.id] = "ov#{i}" }
@@ -31,11 +32,11 @@ def state(e)
     end
   end
   tsx = ->(h) { h.transform_values { |x| x.is_a?(Time) ? x.utc.iso8601 : x } }
-  askip = %w[id created_at updated_at lti_context_id context_id assignment_group_id root_account_id]
-  tskip = %w[id created_at updated_at context_id assignment_id old_assignment_id user_id editor_id root_account_id last_reply_at edited_at posted_at context_code group_category_id root_topic_id subtopics_refreshed_at]
+  askip = %w[id created_at updated_at lti_context_id context_id assignment_group_id root_account_id parent_assignment_id]
+  tskip = %w[id created_at updated_at attachment_id context_id assignment_id old_assignment_id user_id editor_id root_account_id last_reply_at edited_at posted_at context_code group_category_id root_topic_id subtopics_refreshed_at]
   {
     asgs: asgs.map { |a| [names[a.id], tsx.call(a.attributes.except(*askip)), names[a.assignment_group_id], a.updated_at >= a.created_at] },
-    topics: topics.map { |t| [names[t.id], names[t.assignment_id], names[t.old_assignment_id], tsx.call(t.attributes.except(*tskip)), names[t.user_id], names[t.context_id], names[t.group_category_id], names[t.root_topic_id], t.subtopics_refreshed_at&.utc&.iso8601] },
+    topics: topics.map { |t| [names[t.id], names[t.assignment_id], names[t.old_assignment_id], tsx.call(t.attributes.except(*tskip)), names[t.user_id], names[t.attachment_id], names[t.context_id], names[t.group_category_id], names[t.root_topic_id], t.subtopics_refreshed_at&.utc&.iso8601] },
     mvs: DiscussionTopic::MaterializedView.where(discussion_topic_id: topics.map(&:id)).order(:discussion_topic_id).map { |m| [names[m.discussion_topic_id], m.json_structure] },
     versions: Version.where(versionable_type: "Assignment", versionable_id: asgs.map(&:id)).order(:versionable_id, :number)
                      .map { |v| [names[v.versionable_id], v.number, norm.call(v.yaml)] }.sort_by(&:inspect),
@@ -49,6 +50,7 @@ def state(e)
     sis: StreamItem.where(asset_type: "DiscussionTopic", asset_id: topics.map(&:id)).order(:asset_id).map { |si| [names[si.asset_id], canon.call(YAML.unsafe_load(si.read_attribute_before_type_cast("data"))), si.stream_item_instances.order(:user_id).map { |i| [names[i.user_id], i.workflow_state] }] },
     scores: Score.joins(:enrollment).where(enrollments: { course_id: e["course_id"] }).order("enrollments.user_id", :assignment_group_id, :course_score)
                  .map { |sc| [names[sc.enrollment.user_id], sc.course_score, names[sc.assignment_group_id], sc.current_score, sc.final_score, sc.workflow_state] },
+    assocs: AttachmentAssociation.where(context_type: "DiscussionTopic", context_id: topics.map(&:id)).order(:context_id, :attachment_id).map { |x| [names[x.context_id], names[x.attachment_id], names[x.user_id]] },
     groups: AssignmentGroup.where(id: e["g1_id"]).map { |g| g.updated_at > since },
     jobs: Delayed::Job.where("created_at >= ?", since).order(:id).map { |j| [j.tag, j.strand && norm.call(j.strand)] }
                       .select { |j| j.inspect.match?(/course|a_|t_|s1|s2|gr\d|teacher/) }.sort_by(&:inspect)

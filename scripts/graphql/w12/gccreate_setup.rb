@@ -21,7 +21,8 @@ def twin(root, tag, side)
   gc = course.group_categories.create!(name: "GC #{side}")
   gr1 = course.groups.create!(name: "Team A", group_category: gc); gr1.add_user(s1, "accepted")
   gr2 = course.groups.create!(name: "Team B", group_category: gc); gr2.add_user(s2, "accepted")
-  { "gc_id" => gc.id, "gr1_id" => gr1.id, "gr2_id" => gr2.id, "s2_id" => s2.id,
+  att = Attachment.create!(context: teacher, filename: "f #{side}.txt", display_name: "f.txt", uploaded_data: StringIO.new("hi"), user: teacher)
+  { "att_id" => att.id, "gc_id" => gc.id, "gr1_id" => gr1.id, "gr2_id" => gr2.id, "s2_id" => s2.id,
     "teacher_pid" => tp.id, "s1_pid" => s1p.id, "teacher_id" => teacher.id, "s1_id" => s1.id,
     "course_id" => course.id, "g1_id" => g1.id }
 end

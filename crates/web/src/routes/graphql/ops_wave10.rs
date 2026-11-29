@@ -917,8 +917,9 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
     // a group discussion: `refresh_subtopics` makes one child topic per group
     let group_category_id: Option<i64> = match vars.get("groupCategoryId") {
         Some(Value::String(s)) if !s.trim().is_empty() => {
-            if graded_input.is_some() {
-                return Err(Fallback("graphql: CreateDiscussionTopic graded groupCategoryId"));
+            // `validate_and_remove_group_category_id`'s mismatch error
+            if graded_input.is_some_and(|g| g.get("groupCategoryId").is_some_and(|v| !v.is_null())) {
+                return Err(Fallback("graphql: CreateDiscussionTopic assignment groupCategoryId"));
             }
             Some(s.trim().parse().map_err(|_| Fallback("graphql: CreateDiscussionTopic groupCategoryId"))?)
         }
@@ -1521,7 +1522,7 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
 
     let sub_groups = match group_category_id {
         Some(gc) => {
-            if context_type != "Course" || is_announcement || file_id.is_some() {
+            if context_type != "Course" || is_announcement {
                 return Err(Fallback("graphql: CreateDiscussionTopic groupCategoryId context"));
             }
             Some(
@@ -1599,53 +1600,8 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
         enqueue_delayed_post_job(pool, topic_id, run_at, now).await?;
     }
     // `refresh_subtopics`: each group's child topic copies a few of the root's attributes
-    if let (Some(groups), Some(gc)) = (&sub_groups, group_category_id) {
-        for (gid, gname) in groups {
-            let child_title = truncate_text(&format!("{stored_title} - {gname}"), 250);
-            gw10::insert_gql_discussion_topic(
-                pool,
-                &gw10::CreateGqlTopicInput {
-                    context_type: "Group",
-                    context_id: *gid,
-                    root_account_id,
-                    user_id: req.user_id,
-                    is_announcement: false,
-                    title: &child_title,
-                    message: stored_message,
-                    workflow_state: final_ws,
-                    discussion_type,
-                    delayed_post_at: None,
-                    lock_at: None,
-                    todo_date: None,
-                    attachment_id: None,
-                    sync_attachment_locked: false,
-                    podcast_enabled: false,
-                    podcast_has_student_posts: false,
-                    require_initial_post: false,
-                    locked: false,
-                    allow_rating,
-                    only_graders_can_rate,
-                    only_visible_to_overrides: false,
-                    sort_order,
-                    sort_order_locked,
-                    expanded,
-                    expanded_locked,
-                    anonymous_state: None,
-                    is_anonymous_author: false,
-                    is_section_specific: false,
-                    section_ids: &[],
-                    author_subscribed: false,
-                    announcement_participant_ids: &[],
-                    assignment_id: None,
-                    group_category_id: Some(gc),
-                    root_topic_id: Some(topic_id),
-                    subtopics_refreshed: true,
-                    now,
-                },
-            )
-            .await
-            .map_err(db_err)?;
-        }
+    if let Some(groups) = &sub_groups {
+        refresh_subtopics(pool, topic_id, group_category_id, groups, now).await?;
     }
     if let Some(list) = &create_overrides {
         super::ops_w12_writes::apply_ungraded_overrides(req, context_id, topic_id, list).await?;
@@ -1668,12 +1624,14 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
                         .unwrap_or(""),
                     _ => "",
                 };
-                let yaml = build_topic_stream_item_yaml(
+                let yaml = build_topic_stream_item_yaml_ext(
                     &fresh_topic,
                     &extra,
                     0,
                     &[],
                     ctx_short_name,
+                    None,
+                    att_row.as_ref().map(|a| (a.id, a.display_name.as_deref())),
                 );
                 let read_states = gw7::topic_participant_read_states(pool, topic_id, &stream_recips)
                     .await
@@ -1707,6 +1665,10 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
             if c.tag == crate::routes::assignments::checkpoints::REPLY_TO_ENTRY {
                 required = c.replies_required;
             }
+        }
+        // the required-replies `update!` saves the topic, refreshing its children
+        if let Some(groups) = &sub_groups {
+            refresh_subtopics(pool, topic_id, group_category_id, groups, now).await?;
         }
     }
     let mut dt_obj = Map::new();
@@ -2718,8 +2680,8 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
         .ok_or(Fallback("graphql: UpdateDiscussionTopic course"))?;
     // `refresh_subtopics`: the groups whose child topics the save keeps in sync
     let sub_groups = if grouped {
-        if graded_input.is_some() || nonempty("fileId") || topic.attachment_id.is_some() {
-            return fb("graphql: UpdateDiscussionTopic graded or file group discussion");
+        if graded_input.is_some_and(|g| g.get("groupCategoryId").is_some_and(|v| !v.is_null())) {
+            return fb("graphql: UpdateDiscussionTopic assignment groupCategoryId");
         }
         if final_group_category != topic.group_category_id && gw12::topic_has_entries(pool, topic.id).await.map_err(db_err)? {
             return fb("graphql: UpdateDiscussionTopic group category with replies");
@@ -2975,6 +2937,7 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
                 message.as_deref(),
                 update_checkpoints.is_some(),
                 delete_checkpoints,
+                final_group_category.is_some(),
             )
             .await?;
             if delete_checkpoints {
@@ -3113,13 +3076,13 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
             enqueue_delayed_post_job(pool, topic.id, run_at, now).await?;
         }
     }
-    if let Some(groups) = &sub_groups {
-        gw12::set_topic_group_category(pool, topic.id, final_group_category).await.map_err(db_err)?;
-        refresh_subtopics(pool, topic.id, final_group_category, groups, now).await?;
-    }
     if let Some(att) = &new_file {
         // `sync_attachment_with_publish_state`: locked while the topic isn't available
         gw12::attach_topic_file(pool, topic.id, att.id, post_delayed || admins_only, now).await.map_err(db_err)?;
+    }
+    if let Some(groups) = &sub_groups {
+        gw12::set_topic_group_category(pool, topic.id, final_group_category).await.map_err(db_err)?;
+        refresh_subtopics(pool, topic.id, final_group_category, groups, now).await?;
     }
     // `update_associated_content_tags`: module items follow the title
     if guards.has_content_tags && Some(&title) != topic.title.as_ref() {
@@ -3288,6 +3251,10 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
         .await?;
         dt.insert("replyToEntryRequiredCount".into(), json!(0));
     }
+    // the checkpoint services' topic saves refresh the children again
+    if let (Some(groups), true) = (&sub_groups, update_checkpoints.is_some() || delete_checkpoints || graded_remove.as_ref().is_some_and(|p| p.checkpointed)) {
+        refresh_subtopics(pool, topic.id, final_group_category, groups, now).await?;
+    }
     let assignment_json = match (&graded, &graded_remove) {
         _ if graded_create.is_some() => {
             let (asg_id, api, checkpoints) = graded_create.as_ref().unwrap();
@@ -3434,6 +3401,8 @@ async fn refresh_subtopics(
         let root = gdisc::find_topic(pool, topic_id).await.map_err(db_err)?.ok_or(Fallback("graphql: refresh_subtopics root"))?;
         let title = root.title.clone().unwrap_or_default();
         let discussion_type = root.discussion_type.clone().unwrap_or_else(|| "threaded".into());
+        // a topic without an author (made from its assignment) saves with its editor's
+        let author = root.user_id.or(root.editor_id);
         for (gid, gname) in groups {
             let child_title = truncate_text(&format!("{title} - {gname}"), 250);
             let sync = gw12::ChildTopicSync {
@@ -3443,7 +3412,7 @@ async fn refresh_subtopics(
                 assignment_id: root.assignment_id,
                 attachment_id: root.attachment_id,
                 group_category_id: gc,
-                user_id: root.user_id,
+                user_id: author,
                 discussion_type: &discussion_type,
                 workflow_state: &root.workflow_state,
                 allow_rating: root.allow_rating,
@@ -3457,7 +3426,7 @@ async fn refresh_subtopics(
             let child = match gw12::child_topic_id(pool, topic_id, *gid).await.map_err(db_err)? {
                 Some(id) => {
                     gw12::sync_child_topic(pool, id, &sync, now).await.map_err(db_err)?;
-                    id
+                    (id, false)
                 }
                 None => gw10::insert_gql_discussion_topic(
                     pool,
@@ -3465,7 +3434,7 @@ async fn refresh_subtopics(
                         context_type: "Group",
                         context_id: *gid,
                         root_account_id: root.root_account_id,
-                        user_id: root.user_id.unwrap_or(0),
+                        user_id: author.unwrap_or(0),
                         is_announcement: false,
                         title: &child_title,
                         message: root.message.as_deref(),
@@ -3474,7 +3443,7 @@ async fn refresh_subtopics(
                         delayed_post_at: None,
                         lock_at: None,
                         todo_date: None,
-                        attachment_id: None,
+                        attachment_id: root.attachment_id,
                         sync_attachment_locked: false,
                         podcast_enabled: false,
                         podcast_has_student_posts: false,
@@ -3501,11 +3470,18 @@ async fn refresh_subtopics(
                     },
                 )
                 .await
-                .map_err(db_err)?,
+                .map_err(db_err)
+                .map(|id| (id, true))?,
             };
-            kept.push(child);
+            if child.1 && root.reply_to_entry_required_count > 0 {
+                canvas_db::checkpoint_writes::set_reply_to_entry_required_count(pool, child.0, root.reply_to_entry_required_count, now)
+                    .await
+                    .map_err(db_err)?;
+            }
+            kept.push(child.0);
         }
     }
+    gw12::copy_topic_attachment_associations(pool, topic_id, &kept, now).await.map_err(db_err)?;
     gw12::delete_other_child_topics(pool, topic_id, &kept).await.map_err(db_err)?;
     Ok(())
 }

@@ -982,6 +982,7 @@ pub(super) async fn plan_graded_topic(
     message: Option<&str>,
     checkpointed: bool,
     deleting_checkpoints: bool,
+    grouped: bool,
 ) -> Result<GradedTopicPlan, Fallback> {
     let pool = req.call.ctx.app.db.default_pool();
     let fb = |r: &'static str| Fallback(r);
@@ -1004,7 +1005,7 @@ pub(super) async fn plan_graded_topic(
     // `set_discussion_assignment_association`
     ap.insert("published".into(), Value::Bool(true));
     ap.insert("name".into(), Value::String(title.to_string()));
-    if !assignment.has_submitted_submissions {
+    if !grouped && !assignment.has_submitted_submissions {
         ap.insert("group_category_id".into(), Value::Null);
     }
     let lock_at = graded_dt(input.get("lockAt"))?;

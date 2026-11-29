@@ -26,6 +26,11 @@ def twin(root, tag, side)
     topic = course.discussion_topics.create!(title: t.upcase, message: "<p>#{t} body</p>", user: teacher, discussion_type: "threaded", group_category: cat)
     ids["#{t}_id"] = topic.id
   end
+  a3 = course.assignments.create!(title: "GT3", submission_types: "discussion_topic", points_possible: 10, assignment_group: g1)
+  a3.discussion_topic.update!(message: "<p>gt3 body</p>", discussion_type: "threaded", user: teacher, group_category: gc)
+  ids["gt3_id"] = a3.discussion_topic.id
+  att = Attachment.create!(context: teacher, filename: "f #{side}.txt", display_name: "f.txt", uploaded_data: StringIO.new("hi"), user: teacher)
+  ids["att_id"] = att.id
   ids.merge("gc_id" => gc.id, "gr1_id" => gr1.id, "gr2_id" => gr2.id, "s2_id" => s2.id,
     "teacher_pid" => tp.id, "s1_pid" => s1p.id, "teacher_id" => teacher.id, "s1_id" => s1.id,
     "course_id" => course.id, "g1_id" => g1.id)

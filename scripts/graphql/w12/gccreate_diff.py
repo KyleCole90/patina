@@ -90,7 +90,24 @@ def plain(e, title, **top):
     return out
 
 
+def ckg(e, title):
+    out = v(e, title)
+    out["groupCategoryId"] = s(e["gc_id"])
+    a = out["assignment"]
+    for k in ["pointsPossible", "dueAt", "lockAt", "unlockAt", "assignmentOverrides"]:
+        a.pop(k, None)
+    a["forCheckpoints"] = True
+    out["checkpoints"] = [
+        {"checkpointLabel": "reply_to_topic", "pointsPossible": 5, "dates": [{"type": "everyone", "dueAt": FUTURE, "unlockAt": None, "lockAt": None}], "repliesRequired": 2},
+        {"checkpointLabel": "reply_to_entry", "pointsPossible": 4, "dates": [{"type": "everyone", "dueAt": FUTURE, "unlockAt": None, "lockAt": None}], "repliesRequired": 2},
+    ]
+    return out
+
+
 cases = [
+    ("GD:graded_group", "teacher_pid", CT, lambda e: {**v(e, "D4"), "groupCategoryId": s(e["gc_id"])}),
+    ("GD:graded_checkpointed_group", "teacher_pid", CT, lambda e: ckg(e, "D5")),
+    ("GD:file_group", "teacher_pid", CT, lambda e: plain(e, "D6", groupCategoryId=s(e["gc_id"]), fileId=s(e["att_id"]))),
     ("GD:group_topic", "teacher_pid", CT, lambda e: plain(e, "D1", groupCategoryId=s(e["gc_id"]))),
     ("GD:group_unpublished", "teacher_pid", CT, lambda e: plain(e, "D2", groupCategoryId=s(e["gc_id"]), published=False)),
     ("GD:group_post_delayed", "teacher_pid", CT, lambda e: plain(e, "D3", groupCategoryId=s(e["gc_id"]), delayedPostAt=FUTURE)),

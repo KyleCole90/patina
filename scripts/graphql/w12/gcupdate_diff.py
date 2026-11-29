@@ -83,6 +83,15 @@ def remove(e):
     return out
 
 
+def graded(e, key, title):
+    out = base(e, key, title)
+    a = out["assignment"]
+    a.pop("secureParams", None)
+    a.update({"assignmentGroupId": s(e["g1_id"]), "pointsPossible": 10})
+    out["groupCategoryId"] = s(e["gc_id"])
+    return out
+
+
 def ungraded(e, key, title, ovs):
     out = base(e, key, title)
     out["assignment"] = None
@@ -97,6 +106,8 @@ cases = [
     ("GU:set_category", "teacher_pid", UT, lambda e: {**ungraded(e, "u1_id", "U1 x", None), "groupCategoryId": s(e["gc_id"])}),
     ("GU:retitle_group_topic", "teacher_pid", UT, lambda e: {**ungraded(e, "gt1_id", "G1 x", None), "groupCategoryId": s(e["gc_id"])}),
     ("GU:keep_category_absent", "teacher_pid", UT, lambda e: ungraded(e, "gt1_id", "G1 y", None)),
+    ("GU:graded_group_edit", "teacher_pid", UT, lambda e: graded(e, "gt3_id", "GT3 x")),
+    ("GU:file_group", "teacher_pid", UT, lambda e: {**ungraded(e, "gt1_id", "G1 z", None), "groupCategoryId": s(e["gc_id"]), "fileId": s(e["att_id"])}),
     ("GU:clear_category", "teacher_pid", UT, lambda e: {**ungraded(e, "gt2_id", "G2 x", None), "groupCategoryId": None}),
 ]
 

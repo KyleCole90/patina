@@ -873,3 +873,28 @@ pub async fn link_topic_assignment(pool: &PgPool, topic_id: i64, assignment_id: 
         .await
         .map(drop)
 }
+
+/// `AttachmentAssociation.copy_associations(root, sub_topics)`: the children's
+/// associations are replaced by copies of the root's.
+pub async fn copy_topic_attachment_associations(pool: &PgPool, root_id: i64, child_ids: &[i64], now: NaiveDateTime) -> Result<(), Error> {
+    if child_ids.is_empty() {
+        return Ok(());
+    }
+    sqlx::query("DELETE FROM attachment_associations WHERE context_type = 'DiscussionTopic' AND context_id = ANY($1) AND context_concern IS NULL")
+        .bind(child_ids)
+        .execute(pool)
+        .await?;
+    sqlx::query(
+        "INSERT INTO attachment_associations (context_type, context_id, attachment_id, user_id, context_concern, root_account_id, created_at, updated_at) \
+         SELECT 'DiscussionTopic', c.id, a.attachment_id, a.user_id, NULL, c.root_account_id, $3, $3 \
+         FROM attachment_associations a CROSS JOIN discussion_topics c \
+         WHERE a.context_type = 'DiscussionTopic' AND a.context_id = $1 AND a.context_concern IS NULL AND c.id = ANY($2) \
+         ORDER BY a.id, array_position($2, c.id)",
+    )
+    .bind(root_id)
+    .bind(child_ids)
+    .bind(now)
+    .execute(pool)
+    .await
+    .map(drop)
+}
