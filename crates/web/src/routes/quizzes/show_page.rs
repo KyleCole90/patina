@@ -539,6 +539,8 @@ async fn anon_quizzes_show(req: &Req, cookie: Option<&str>, raw_course: &str, ra
 pub(super) enum ShowMode {
     Show,
     AccessCode,
+    /// `render :invalid_ip` from the take POST
+    InvalidIp,
 }
 
 pub(super) async fn quizzes_show_inner(
@@ -1394,6 +1396,19 @@ pub(super) async fn quizzes_show_inner(
     if access_code_page.is_some() {
         js_bundles = vec!["quiz_show", "quizzes_access_code"];
     }
+    // `invalid_ip.html.erb`
+    let access_code_page = access_code_page.or_else(|| {
+        (mode == ShowMode::InvalidIp).then(|| {
+            let kind = if quiz.is_survey() { "survey" } else { "quiz" };
+            format!(
+                "<div style=\"width: 600px; margin: 10px auto;\">\n\
+                 <h2>{}</h2>\n\
+                 <p>\nThis {kind} is protected and is only available from certain locations. The computer you are currently using does not appear to be at a valid location for taking this {kind}.\n</p>\n\
+                 </div>\n",
+                html_escape(&display_title),
+            )
+        })
+    });
     // Main content HTML (`show.html.erb`)
     let content = if let Some(body) = access_code_page {
         body
@@ -1438,7 +1453,7 @@ pub(super) async fn quizzes_show_inner(
         csrf: &csrf,
     })
     };
-    let right_side = if mode == ShowMode::AccessCode { None } else { right_side };
+    let right_side = if mode == ShowMode::Show { right_side } else { None };
 
     let course_name = course_env.name.as_deref().unwrap_or("");
     let title = if course_name.is_empty() {
@@ -1465,8 +1480,8 @@ pub(super) async fn quizzes_show_inner(
         Crumb::link("Quizzes", format!("{}/courses/{course_id}/quizzes", shell.base_url)),
         Crumb::link(quiz.title.as_deref().unwrap_or(&display_title).to_string(), quiz_url.clone()),
     ];
-    if mode == ShowMode::AccessCode {
-        // `access_code.html.erb` adds `add_crumb(@quiz.quiz_title, ...)` again
+    if mode != ShowMode::Show {
+        // `access_code.html.erb` / `invalid_ip.html.erb` add `add_crumb(@quiz.quiz_title, ...)` again
         crumbs.push(Crumb::link(display_title.clone(), quiz_url));
     }
     const NOT_COUNTING: &str = "This quiz will no longer count towards your grade.";

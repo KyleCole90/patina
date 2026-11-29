@@ -103,6 +103,7 @@ pub async fn quizzes_take_post(
     let headers = req.headers().clone();
     let uri = req.uri().clone();
     let app2 = app.clone();
+    let remote = crate::remote_ip::remote_ip(&headers, crate::remote_ip::peer(&req));
     api::serve_json(app, req, move |call| async move {
         let given = call.params.get("access_code").map(str::to_string);
         let key = app2.cookie_key.as_ref();
@@ -120,6 +121,7 @@ pub async fn quizzes_take_post(
                 id.clone(),
                 lang,
                 given.clone().or(session_code),
+                remote,
             )
             .await?;
         // `QuizEligibility#store_session_access_code`
@@ -495,6 +497,7 @@ async fn quizzes_take_post_action(
     raw_quiz_id: String,
     lang: Option<String>,
     access_code: Option<String>,
+    remote_ip: Option<std::net::IpAddr>,
 ) -> Outcome {
     if let Some(resp) = require_user(&call)? {
         return Ok(resp);
@@ -522,9 +525,7 @@ async fn quizzes_take_post_action(
     if quiz.workflow_state != "available" {
         return Err(Fallback("quizzes#take POST quiz not available"));
     }
-    if quiz.require_lockdown_browser
-        || quiz.ip_filter.as_deref().is_some_and(|s| !s.trim().is_empty())
-    {
+    if quiz.require_lockdown_browser {
         return Err(Fallback("quizzes#take POST restricted quiz"));
     }
     if let Some(code) = quiz.access_code.as_deref().filter(|s| !s.is_empty()) {
@@ -544,6 +545,42 @@ async fn quizzes_take_post_action(
             req.params = params;
             return super::show_page::quizzes_show_inner(
                 req, headers, raw_course_id, raw_quiz_id, super::show_page::ShowMode::AccessCode,
+            )
+            .await;
+        }
+    }
+
+    // `QuizEligibility#invalid_ip?`: `quiz.ip_filter && !quiz.valid_ip?(request.remote_ip)`
+    if let Some(filter) = quiz.ip_filter.as_deref().filter(|s| !s.trim().is_empty()) {
+        let Some(ip) = remote_ip else {
+            return Err(Fallback("quizzes#take POST ip_filter without a peer address"));
+        };
+        let mut valid = false;
+        for f in filter.split(',') {
+            match crate::remote_ip::ip_filter_includes(f, ip) {
+                Some(true) => valid = true,
+                Some(false) => {}
+                // (`rescue IPAddr::InvalidAddressError` only covers what Ruby rejects)
+                None => return Err(Fallback("quizzes#take POST unparsed ip_filter")),
+            }
+        }
+        if !valid && preview_param.is_some() {
+            return Err(Fallback("quizzes#take POST preview with invalid ip"));
+        }
+        if !valid {
+            if call.ctx.session.as_ref().is_some_and(|s| s.flash.is_some() || s.require_terms) {
+                return Err(Fallback("quizzes#take POST invalid ip with session state"));
+            }
+            let (mut parts, ()) = axum::http::Request::post(uri)
+                .body(())
+                .map_err(|_| Fallback("quizzes#take POST request parts"))?
+                .into_parts();
+            parts.headers = headers.clone();
+            let params = call.params;
+            let mut req = Req::from_parts(call.ctx, &parts);
+            req.params = params;
+            return super::show_page::quizzes_show_inner(
+                req, headers, raw_course_id, raw_quiz_id, super::show_page::ShowMode::InvalidIp,
             )
             .await;
         }
