@@ -101,6 +101,10 @@ pub struct Rows {
     pub observed: HashMap<i64, Vec<i64>>,
     pub section_counts: HashMap<i64, (i64, i64)>,
     pub admin_analytics_tool: bool,
+    /// `roster_user_custom_links`' course placements (`student_context_card`
+    /// display hashes) and the users who have been students there, when the
+    /// caller computed them; `None` keeps the admin analytics fallback.
+    pub roster_custom_links: Option<(Vec<Value>, std::collections::HashSet<i64>)>,
     /// `Need::course_json` rows: the course columns `course_json` reads.
     pub course_details: HashMap<i64, cdb::Course>,
     pub terms: HashMap<i64, cdb::Term>,

@@ -136,10 +136,26 @@ impl View<'_> {
             json.insert("terms_of_use".into(), prefs.truthy("accepted_terms").into());
         }
         if has(a.includes, "custom_links") {
-            if self.rows.admin_analytics_tool {
-                return Err(Unported("roster custom links from an admin analytics tool"));
-            }
-            json.insert("custom_links".into(), json!([]));
+            let links = match &self.rows.roster_custom_links {
+                Some((placements, students)) if a.course.is_some() && students.contains(&u.id) => placements
+                    .iter()
+                    .map(|p| {
+                        let url = p["base_url"].as_str().unwrap_or_default();
+                        json!({
+                            "text": p["title"],
+                            "url": format!("{url}&student_id={}", u.id),
+                            "icon_class": if p["canvas_icon_class"].is_null() { json!("icon-lti") } else { p["canvas_icon_class"].clone() },
+                            "tool_id": p.get("tool_id").cloned().unwrap_or(Value::Null),
+                        })
+                    })
+                    .collect(),
+                Some(_) => vec![],
+                None if self.rows.admin_analytics_tool => {
+                    return Err(Unported("roster custom links from an admin analytics tool"));
+                }
+                None => vec![],
+            };
+            json.insert("custom_links".into(), Value::Array(links));
         }
         Ok(json)
     }
