@@ -5727,3 +5727,26 @@ pub async fn touch_assignment_group_of(pool: &PgPool, assignment_id: i64, now: N
         .await
         .map(drop)
 }
+
+/// `AssignmentOverride#default_values` on saved overrides: the quiz's and the
+/// assignment's current version numbers.
+pub async fn stamp_override_versions(
+    pool: &PgPool,
+    override_ids: &[i64],
+    quiz_version: i32,
+    assignment_version: Option<i32>,
+) -> Result<(), sqlx::Error> {
+    if override_ids.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE assignment_overrides SET quiz_version = $2, assignment_version = COALESCE($3, assignment_version) \
+         WHERE id = ANY($1)",
+    )
+    .bind(override_ids)
+    .bind(quiz_version)
+    .bind(assignment_version)
+    .execute(pool)
+    .await?;
+    Ok(())
+}

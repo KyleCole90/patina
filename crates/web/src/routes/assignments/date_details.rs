@@ -131,6 +131,83 @@ pub(crate) async fn check_new_topic_overrides(
     Ok(())
 }
 
+/// `quiz[assignment_overrides]` for `Quizzes::QuizzesController#update`: planned
+/// before the quiz saves (`prepare_assignment_overrides_for_batch_update`) and
+/// applied after it (`perform_batch_update_assignment_overrides`).
+pub(crate) struct QuizOverrideBatch(super::overrides::PreparedOverrideSync);
+
+impl QuizOverrideBatch {
+    /// `@overrides_affected`
+    pub(crate) fn affected_count(&self) -> usize {
+        self.0.affected_count()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn prepare_quiz_override_batch(
+    call: &Call,
+    course_id: i64,
+    quiz_id: i64,
+    group_category_id: Option<i64>,
+    raw: Option<&Param>,
+    due_at: Option<NaiveDateTime>,
+    unlock_at: Option<NaiveDateTime>,
+    lock_at: Option<NaiveDateTime>,
+) -> Result<QuizOverrideBatch, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let me = call.ctx.login.as_ref().map(|l| l.user.id).ok_or(Fallback("date_details overrides no user"))?;
+    let sec_ids = store::active_course_section_ids(pool, course_id).await?;
+    let scope = GroupScope {
+        users: vec![UserId(me)],
+        courses: vec![CourseId(course_id)],
+        course_sections: sec_ids,
+        ..Default::default()
+    };
+    let mut perm = CwPerm::load(call, &scope, &CourseworkScope::default()).await?;
+    let module_ids = store::context_module_ids_for_content(pool, "Quizzes::Quiz", quiz_id).await?;
+    let existing = store::active_overrides_for_object_with_modules(pool, "quiz_id", quiz_id, &module_ids).await?;
+    let plan = super::overrides::prepare_sync_object_overrides(
+        pool, course_id, existing, group_category_id, true, raw, &mut perm, me, due_at, unlock_at, lock_at,
+    )
+    .await?;
+    Ok(QuizOverrideBatch(plan))
+}
+
+/// `update_quiz_and_assignment_versions` then the batch: the overrides carry
+/// the saved quiz's and assignment's version numbers.
+pub(crate) async fn apply_quiz_override_batch(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    root_account_id: i64,
+    quiz_id: i64,
+    batch: &QuizOverrideBatch,
+    now: NaiveDateTime,
+) -> Result<usize, Fallback> {
+    let quiz = store::find_course_quiz(pool, course_id, quiz_id).await?.ok_or(Fallback("quiz override batch quiz"))?;
+    let asg = match quiz.assignment_id {
+        Some(aid) => store::find_active_assignment_meta(pool, course_id, aid).await?,
+        None => None,
+    };
+    let target = store::OverrideObjectTarget::Quiz {
+        id: quiz.id,
+        version: quiz.version_number.unwrap_or(0),
+        assignment_id: quiz.assignment_id,
+        assignment_version: asg.as_ref().map(|a| a.version_number.unwrap_or(0)),
+    };
+    let applied = super::overrides::apply_sync_object_overrides(pool, Some(root_account_id), target, &batch.0, now).await?;
+    // `default_values` restamps both versions on every save, updates and
+    // destroys included
+    let saved: Vec<i64> = batch.0.to_update.iter().map(|(id, _, _)| *id).chain(batch.0.to_delete.iter().copied()).collect();
+    store::stamp_override_versions(
+        pool,
+        &saved,
+        quiz.version_number.unwrap_or(0),
+        asg.as_ref().map(|a| a.version_number.unwrap_or(0)),
+    )
+    .await?;
+    Ok(applied)
+}
+
 pub async fn update_quiz(
     State(app): State<AppState>,
     Path((course, quiz)): Path<(String, String)>,

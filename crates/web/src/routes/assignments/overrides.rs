@@ -1049,7 +1049,10 @@ async fn interpret_override_input(
             None | Some(Param::Null) => (true, None),
             Some(p) => match p.text() {
                 None | Some("") => (true, None),
-                Some(s) => match parse_iso8601_utc(s) {
+                // `Time.zone.parse` also reads the quiz form's `toUTCString()` dates
+                Some(s) => match parse_iso8601_utc(s).or_else(|| {
+                    chrono::DateTime::parse_from_rfc2822(s).ok().map(|d| d.naive_utc())
+                }) {
                     Some(dt) => (true, Some(dt)),
                     None => {
                         errs.push(format!("invalid {field} \"{s}\""));

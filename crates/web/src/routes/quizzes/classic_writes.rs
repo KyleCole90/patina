@@ -1404,20 +1404,51 @@ async fn classic_quizzes_update_action(
         }
         _ => return Err(Fallback("classic quizzes#update non-hash quiz param")),
     };
-    if !is_empty_overrides_param(qhash.get("assignment_overrides"))
-        || qhash.contains_key("all_dates")
-        || param_bool_opt(qhash, "notify_of_update") == Some(true)
-    {
-        return Err(Fallback("classic quizzes#update overrides or notify"));
+    if qhash.contains_key("all_dates") {
+        return Err(Fallback("classic quizzes#update all_dates"));
     }
-    if qhash.contains_key("assignment_overrides") {
-        let aids: Vec<i64> = quiz.assignment_id.into_iter().collect();
-        if !qdb::active_overrides_for_quizzes(pool, &[quiz.id], &aids)
-            .await?
-            .is_empty()
-        {
-            return Err(Fallback("classic quizzes#update clearing existing overrides"));
+    // `notify_of_update` runs `assignment.do_notifications!`, which only matters
+    // when notifications exist
+    if param_bool_opt(qhash, "notify_of_update") == Some(true)
+        && canvas_db::assignments_store::any_notifications_exist(pool).await?
+    {
+        return Err(Fallback("classic quizzes#update notify_of_update"));
+    }
+    // `delete_override_params` + `prepare_assignment_overrides_for_batch_update`,
+    // against the quiz as loaded
+    let ov_batch = if qhash.contains_key("assignment_overrides") {
+        let linked = match quiz.assignment_id {
+            Some(aid) => canvas_db::assignments_store::find_active_assignment_meta(pool, course.id, aid).await?,
+            None => None,
+        };
+        if linked.as_ref().is_some_and(|a| a.post_to_sis) {
+            return Err(Fallback("classic quizzes#update post_to_sis overrides"));
         }
+        // "false" (no overrides through form params) is an empty batch
+        let raw = qhash.get("assignment_overrides").filter(|p| !is_empty_overrides_param(Some(p)));
+        static EMPTY_LIST: Param = Param::List(Vec::new());
+        Some(
+            crate::routes::assignments::prepare_quiz_override_batch(
+                &call,
+                course.id,
+                quiz.id,
+                linked.as_ref().and_then(|a| a.group_category_id),
+                Some(raw.unwrap_or(&EMPTY_LIST)),
+                quiz.due_at,
+                quiz.unlock_at,
+                quiz.lock_at,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+    let overrides_affected = ov_batch.as_ref().map_or(0, |b| b.affected_count());
+    if overrides_affected > 0
+        && quiz.assignment_id.is_some()
+        && canvas_db::assignments_store::course_has_graded_submissions(pool, course.id).await?
+    {
+        return Err(Fallback("classic quizzes#update overrides with graded submissions"));
     }
 
     // If student submissions already exist, updating a published quiz or time_limit can trigger
@@ -1672,8 +1703,9 @@ async fn classic_quizzes_update_action(
     // and a published quiz stays available): the assignment save runs
     // `update_due_date_smart_alerts` and the controller then runs
     // `SubmissionLifecycleManager.recompute(..., update_grades: true)`
+    // (`@overrides_affected > 0` recomputes too)
     let cached_due_dates_changed = quiz.assignment_id.is_some()
-        && (due_changed || new_only_overrides != quiz.only_visible_to_overrides);
+        && (due_changed || new_only_overrides != quiz.only_visible_to_overrides || overrides_affected > 0);
     let deprioritize_nonactive = if cached_due_dates_changed && call.ctx.app.test_mode {
         let aid = quiz.assignment_id.unwrap_or_default();
         if canvas_db::modules_rows::module_slm_blockers(pool, course.id, &[aid]).await? {
@@ -1767,6 +1799,15 @@ async fn classic_quizzes_update_action(
             )
             .await?;
         }
+    }
+    if let Some(batch) = &ov_batch {
+        crate::routes::assignments::apply_quiz_override_batch(
+            pool, course.id, course.root_account_id, quiz.id, batch, now,
+        )
+        .await?;
+    }
+    if let Some(aid) = quiz.assignment_id {
+        let asg_ws = if new_ws == "available" { "published" } else { "unpublished" };
         if cached_due_dates_changed {
             if asg_ws == "published" && qdb::course_active_now(pool, course.id, now).await? {
                 qdb::sync_due_date_smart_alert(pool, aid, new_due_at, now).await?;
