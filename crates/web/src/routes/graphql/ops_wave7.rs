@@ -2272,6 +2272,8 @@ async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
     // who already have an active `discussion_topic` submission only sync `attachment_ids`.
     let mut existing_graded_sub: Option<(i64, Option<String>)> = None;
     let mut first_submission_assignment: Option<i64> = None;
+    // the submitter's entry attachments, all theirs (`update_attachment_associations`)
+    let mut graded_attachment_ids: Vec<i64> = Vec::new();
     if let Some(aid) = effective_assignment_id {
         if gdisc::assignment_has_lti_asset_processors(pool, aid)
             .await
@@ -2297,9 +2299,25 @@ async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
             return Err(Fallback("graphql: CreateDiscussionEntry graded topic"));
         }
         if is_student_participant {
-            if asgn.group_category_id.is_some() || topic.root_topic_id.is_some() {
-                return Err(Fallback("graphql: CreateDiscussionEntry graded topic"));
+            // a group's child topic submits for the group; a root topic
+            // submits through the student's child topic
+            let group_child = topic.root_topic_id.is_some() && topic.context_type == "Group";
+            if (asgn.group_category_id.is_some() || topic.root_topic_id.is_some()) && !group_child {
+                return Err(Fallback("graphql: CreateDiscussionEntry graded topic group"));
             }
+            let mut att_ids = gw7::user_entry_attachment_ids(pool, topic.id, req.user_id).await.map_err(db_err)?;
+            att_ids.extend(file_id);
+            att_ids.sort_unstable();
+            if !att_ids.is_empty() {
+                let rows = gdisc::attachments_by_ids(pool, &att_ids).await.map_err(db_err)?;
+                if att_ids
+                    .iter()
+                    .any(|a| rows.get(a).is_none_or(|r| r.context_type != "User" || r.context_id != req.user_id))
+                {
+                    return Err(Fallback("graphql: CreateDiscussionEntry graded topic attachments"));
+                }
+            }
+            graded_attachment_ids = att_ids;
             let sub = gw7::find_active_submission_for_user(pool, aid, req.user_id)
                 .await
                 .map_err(db_err)?;
@@ -2311,17 +2329,15 @@ async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
                 }
                 // `ensure_particular_submission`: the first entry submits.
                 _ => {
-                    if file_id.is_some()
-                        || gw12::user_entry_stats(pool, topic.id, req.user_id).await.map_err(db_err)?.1
-                    {
-                        return Err(Fallback("graphql: CreateDiscussionEntry graded topic attachments"));
-                    }
                     let meta = sg::load_assignment_submit_meta(pool, aid)
                         .await
                         .map_err(db_err)?
                         .ok_or(Fallback("graphql: CreateDiscussionEntry graded topic"))?;
                     if meta.turnitin_enabled || meta.has_tool_lookup || meta.has_asset_processors {
                         return Err(Fallback("graphql: CreateDiscussionEntry graded topic plagiarism"));
+                    }
+                    if ctx.course.is_none() {
+                        return Err(Fallback("graphql: CreateDiscussionEntry graded topic"));
                     }
                     first_submission_assignment = Some(aid);
                 }
@@ -2504,6 +2520,21 @@ async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
     .await
     .map_err(db_err)?;
 
+    if let Some(aid) = first_submission_assignment {
+        // a group topic's course; checked before the entry was written
+        let course = ctx.course.as_ref().ok_or(Fallback("graphql: CreateDiscussionEntry graded topic"))?;
+        submit_first_discussion_entry(req, &topic, course, aid, now).await?;
+        // `ensure_submission` then sets the new submission's `attachment_ids`
+        if !graded_attachment_ids.is_empty() {
+            let Some((sub_id, _, _, att_ids)) = gw7::find_active_submission_for_user(pool, aid, req.user_id)
+                .await
+                .map_err(db_err)?
+            else {
+                return Err(Fallback("graphql: CreateDiscussionEntry graded topic submission"));
+            };
+            existing_graded_sub = Some((sub_id, att_ids));
+        }
+    }
     if let Some((sub_id, current_att_ids)) = existing_graded_sub {
         gw7::sync_discussion_submission_attachments(
             pool,
@@ -2515,10 +2546,9 @@ async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
         )
         .await
         .map_err(db_err)?;
-    }
-
-    if let Some(aid) = first_submission_assignment {
-        submit_first_discussion_entry(req, &topic, aid, now).await?;
+        gw7::ensure_submission_attachment_associations(pool, sub_id, topic.root_account_id, &graded_attachment_ids, now)
+            .await
+            .map_err(db_err)?;
     }
 
     if root_entry_id.is_some() && (topic.assignment_id.is_some() || topic.todo_date.is_some()) {
@@ -2642,16 +2672,13 @@ async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
 async fn submit_first_discussion_entry(
     req: &GqlRequest,
     topic: &gdisc::DiscussionTopicFullRow,
+    course: &gdisc::CourseMetaRow,
     assignment_id: i64,
     now: NaiveDateTime,
 ) -> Result<(), Fallback> {
     let pool = req.call.ctx.app.db.default_pool();
     let (submitted_at, _) = gw12::user_entry_stats(pool, topic.id, req.user_id).await.map_err(db_err)?;
     let (due_at, post_manually) = gw12::assignment_due_and_post_manually(pool, assignment_id)
-        .await
-        .map_err(db_err)?
-        .ok_or(Fallback("graphql: CreateDiscussionEntry graded topic"))?;
-    let course = gdisc::find_course_meta(pool, topic.context_id)
         .await
         .map_err(db_err)?
         .ok_or(Fallback("graphql: CreateDiscussionEntry graded topic"))?;

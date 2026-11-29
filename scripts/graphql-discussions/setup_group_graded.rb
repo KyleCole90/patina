@@ -52,26 +52,32 @@ group2.add_user(other, "accepted")
 g_root = g_child = u_root = u_child = p_root = p_child = nil
 Timecop.freeze(now) do
   g_root = course.discussion_topics.build(title: "Graded Group", message: "<p>gg</p>", user: teacher, group_category: cat)
-  g_root.assignment = course.assignments.build(title: "Graded Group", points_possible: 10, submission_types: "discussion_topic", group_category: cat)
+  a = course.assignments.build(title: "Graded Group", points_possible: 10, submission_types: "discussion_topic")
+  a.saved_by = :discussion_topic
+  g_root.assignment = a
   g_root.save!
   g_root.publish! unless g_root.published?
   g_root.refresh_subtopics
   g_child = g_root.child_topics.find_by(context: group)
   # a graded group topic whose assignment is unpublished (no SpeedGrader link)
   u_root = course.discussion_topics.build(title: "Unpub Graded", message: "<p>ug</p>", user: teacher, group_category: cat)
-  u_root.assignment = course.assignments.build(title: "Unpub Graded", points_possible: 5, submission_types: "discussion_topic", group_category: cat)
+  a = course.assignments.build(title: "Unpub Graded", points_possible: 5, submission_types: "discussion_topic")
+  a.saved_by = :discussion_topic
+  u_root.assignment = a
   u_root.save!
   u_root.refresh_subtopics
   u_child = u_root.child_topics.find_by(context: group)
   # graded with peer reviews and a rubric
   p_root = course.discussion_topics.build(title: "Peer Graded", message: "<p>pg</p>", user: teacher, group_category: cat)
-  p_root.assignment = course.assignments.build(title: "Peer Graded", points_possible: 5, submission_types: "discussion_topic", group_category: cat, peer_reviews: true)
+  a = course.assignments.build(title: "Peer Graded", points_possible: 5, submission_types: "discussion_topic", peer_reviews: true)
+  a.saved_by = :discussion_topic
+  p_root.assignment = a
   p_root.save!
   p_root.publish! unless p_root.published?
   p_root.refresh_subtopics
   p_child = p_root.child_topics.find_by(context: group)
   rubric = Rubric.create!(context: course, title: "R", data: [{ points: 5, description: "c", id: "c1", ratings: [{ points: 5, description: "full", id: "r1" }] }])
-  rubric.associate_with(p_root.assignment, course, purpose: "grading")
+  rubric.associate_with(p_root.reload.assignment, course, purpose: "grading")
 end
 
 puts JSON.generate(

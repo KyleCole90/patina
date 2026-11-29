@@ -927,6 +927,50 @@ pub async fn find_active_submission_for_user(
     .await
 }
 
+/// The attachments of a user's active entries in a topic, ascending, as
+/// `all_entries_for_user.where.not(attachment_id: nil).pluck(:attachment_id).sort`.
+pub async fn user_entry_attachment_ids(pool: &PgPool, topic_id: i64, user_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT attachment_id FROM public.discussion_entries \
+         WHERE discussion_topic_id = $1 AND user_id = $2 \
+           AND workflow_state <> 'deleted' AND attachment_id IS NOT NULL \
+         ORDER BY attachment_id ASC",
+    )
+    .bind(topic_id)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `Submission#update_attachment_associations` for attachments the caller
+/// checked are the submitter's own (`context_type == "User"`).
+pub async fn ensure_submission_attachment_associations(
+    pool: &PgPool,
+    submission_id: i64,
+    root_account_id: i64,
+    attachment_ids: &[i64],
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    for aid in attachment_ids {
+        sqlx::query(
+            "INSERT INTO public.attachment_associations \
+                (context_type, context_id, attachment_id, user_id, context_concern, root_account_id, created_at, updated_at) \
+             SELECT 'Submission', $1, $2, NULL, NULL, $3, $4, $4 \
+             WHERE NOT EXISTS ( \
+               SELECT 1 FROM public.attachment_associations \
+               WHERE context_type = 'Submission' AND context_id = $1 AND attachment_id = $2 \
+             )",
+        )
+        .bind(submission_id)
+        .bind(aid)
+        .bind(root_account_id)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}
+
 pub async fn sync_discussion_submission_attachments(
     pool: &PgPool,
     topic_id: i64,
