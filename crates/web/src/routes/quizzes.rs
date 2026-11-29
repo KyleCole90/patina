@@ -313,6 +313,10 @@ pub fn routes() -> Router<AppState> {
         )
         // Quiz Submission Users
         .route(
+            "/api/v1/courses/{course_id}/quizzes/{quiz_id}/submission_users/message",
+            ported(post(stats_reports_api::submission_users_message)),
+        )
+        .route(
             "/api/v1/courses/{course_id}/quizzes/{quiz_id}/submission_users",
             ported(get(stats_reports_api::submission_users_index)),
         )

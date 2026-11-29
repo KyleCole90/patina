@@ -1376,3 +1376,116 @@ async fn managed_quiz_data_action(
     out.push_str(&format!("window.ENV.QUIZ_SUBMISSION_LIST = {};\n</script>\n", list.to_string().replace('&', "\\u0026").replace('<', "\\u003c").replace('>', "\\u003e").replace('\u{2028}', "\\u2028").replace('\u{2029}', "\\u2029")));
     Ok((StatusCode::OK, [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")], out).into_response())
 }
+
+// ============================================================================
+// POST /api/v1/courses/{course_id}/quizzes/{quiz_id}/submission_users/message
+// ============================================================================
+
+pub async fn submission_users_message(
+    State(app): State<AppState>,
+    Path((course_id, quiz_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| submission_users_message_action(call, course_id, quiz_id, lang)).await
+}
+
+/// `QuizSubmissionUsersController#message`: `Quizzes::QuizUserMessager` with
+/// `async: true`, i.e. `ConversationBatch.generate` and a queued `deliver`.
+async fn submission_users_message_action(
+    call: Call,
+    raw_course_id: String,
+    raw_quiz_id: String,
+    lang: Option<String>,
+) -> Outcome {
+    if let Some(resp) = require_user(&call)? {
+        return Ok(resp);
+    }
+    english(&call, lang.as_deref()).await?;
+    let course = match find_course(&call, &raw_course_id).await? {
+        Ok(c) => c,
+        Err(resp) => return Ok(resp),
+    };
+    english_context(&call, &course).await?;
+    let Some(quiz_id) = parse_id(&raw_quiz_id)? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let pool = call.ctx.app.db.default_pool();
+    let Some(quiz) = qdb::find_course_quiz(pool, course.id, quiz_id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let mut perm = load_course_perm(&call, course.id, &[]).await?;
+    let cp = eval_course_perms(&mut perm, &course, me).await?;
+    let has_gp = qdb::course_has_grading_periods(pool, course.id).await?;
+    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, true, has_gp, call.ctx.clock.now_naive()).await?;
+    // `authorized_action(@quiz, @current_user, [:grade, :read_statistics])`
+    if !rights.grade && !rights.read_statistics {
+        return Ok(unauthorized(&call));
+    }
+    // `Array(params[:conversations]).first`
+    let conv = match call.params.value("conversations") {
+        Some(Param::List(items)) => items.first(),
+        Some(p @ Param::Hash(_)) => Some(p),
+        _ => None,
+    };
+    let Some(Param::Hash(conv)) = conv else {
+        return Err(Fallback("submission_users message without a conversation"));
+    };
+    let text = |k: &str| conv.get(k).and_then(Param::text).map(str::to_string);
+    let Some(body) = text("body").filter(|b| !b.trim().is_empty()) else {
+        return Err(Fallback("submission_users message without a body"));
+    };
+    let subject = text("subject");
+    if cp.has_limited_section_visibility || quiz.only_visible_to_overrides {
+        return Err(Fallback("submission_users message scoped recipients"));
+    }
+    // `QuizUserFinder`: `students_visible_to(include: :inactive).order_by_sortable_name`,
+    // split on a non-preview, non-settings-only quiz submission
+    let students = qdb::course_students_ordered_with_inactive(pool, course.id, None).await?;
+    let taken: std::collections::HashSet<i64> = qdb::list_quiz_submissions_for_users(pool, quiz.id, &students)
+        .await?
+        .into_iter()
+        .filter(|s| !s.is_settings_only())
+        .filter_map(|s| s.user_id)
+        .collect();
+    let recipients: Vec<i64> = match text("recipients").as_deref() {
+        Some("unsubmitted") => students.iter().copied().filter(|u| !taken.contains(u)).collect(),
+        Some("submitted") => students.iter().copied().filter(|u| taken.contains(u)).collect(),
+        _ => students,
+    };
+    let Some(uid) = me else {
+        return Ok(unauthorized(&call));
+    };
+    // `sender.address_book.known_users(recipients)` (strict checks)
+    let mut book = crate::routes::inbox::address_book::AddressBook::load(&call, uid, &[], &[]).await?;
+    let known = book.load_messageable_users(pool, &recipients, None, None, true).await?;
+    let now = call.ctx.clock.now_naive();
+    let root = call.ctx.domain_root_account.id;
+    // `Conversation.build_message(sender, body, root_account_id:)`, saved by
+    // `generate` (no `root_account_ids` yet: there's no conversation)
+    let msg = canvas_db::inbox_store::insert_conversation_message(
+        pool, None, uid, &body, false, false, Some("Account"), Some(root), None, None, None, None, false, false, None, now,
+    )
+    .await?;
+    let ids_csv = known.iter().map(|k| k.user.id.to_string()).collect::<Vec<_>>().join(",");
+    let batch = canvas_db::inbox_store::create_conversation_batch(
+        pool, uid, msg.id, &ids_csv, "", None, Some(course.id), subject.as_deref(), false, "created", now,
+    )
+    .await?;
+    // `queue_delivery`: `delay.deliver(update_progress: true)`
+    let default_shard = canvas_db::default_shard_id(pool).await?;
+    let job = canvas_jobs::ruby::RubyJob::PerformableMethod(
+        canvas_jobs::ruby::PerformableMethod::on_record("ConversationBatch", batch.id, "deliver")
+            .kwarg("update_progress", canvas_jobs::ruby::RubyValue::Bool(true)),
+    );
+    let opts = canvas_jobs::ruby::RubyOptions {
+        shard_id: canvas_jobs::ruby::shard_id_from_default(default_shard),
+        ..canvas_jobs::ruby::RubyOptions::default()
+    };
+    let mut conn = pool.acquire().await?;
+    canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
+        .await
+        .map_err(|_| Fallback("enqueue conversation_batch deliver"))?;
+    Ok(call.enc.render(StatusCode::CREATED, json!({ "status": "created" })))
+}
