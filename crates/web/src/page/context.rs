@@ -1147,7 +1147,9 @@ pub(super) fn tools_supported(tools: &[NavTool]) -> bool {
             && (t.tool_id.is_none() || matches!(t.tool_id.as_deref(), Some(QUIZ_LTI | ADMIN_ANALYTICS)))
             && t.placements.iter().all(|p| {
                 // the header renders these (`Shell::global_nav_tools`)
-                p == "global_navigation" || super::rce::SUPPORTED_TOOL_PLACEMENTS.contains(&p.as_str())
+                // and course home its sub-navigation links (`courses::home_html`)
+                matches!(p.as_str(), "global_navigation" | "course_home_sub_navigation")
+                    || super::rce::SUPPORTED_TOOL_PLACEMENTS.contains(&p.as_str())
             })
     })
 }

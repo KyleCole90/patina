@@ -576,9 +576,31 @@ async fn course_show_page(
         // `@contexts += groups`, or a concluded course the stream skips
         return Err(Fallback("courses#show stream items with groups or concluded"));
     }
-    if facts.has_sub_nav_tools {
-        return Err(Fallback("courses#show course_home_sub_navigation tools"));
-    }
+    // `@course_home_sub_navigation_tools`: the course's and its accounts'
+    // tools, admin-only ones only for a user who may manage course content
+    let sub_nav_links = if facts.has_sub_nav_tools {
+        let can_see_admin_tools = ctx.can("manage_course_content_add")
+            || ctx.can("manage_course_content_edit")
+            || ctx.can("manage_course_content_delete");
+        let chain_ids: Vec<i64> = acct_chain_top.iter().map(|a| a.id).collect();
+        let tools = crate::page::rce::external_tools_display_hashes(
+            pool,
+            &req.base_url(),
+            "course_home_sub_navigation",
+            crate::page::rce::ToolContext::Course(cid),
+            &chain_ids,
+            &[],
+            |right| match right {
+                "participate_as_student" => Some(true),
+                "read_as_admin" => Some(can_see_admin_tools),
+                _ => None,
+            },
+        )
+        .await?;
+        course_home_sub_nav_links(&tools)?
+    } else {
+        String::new()
+    };
     // `courses/_to_do_list` (`show_legacy_todo_list`) and Coming Up for a
     // non-student, through the dashboard's renderer with `contexts: [@context]`
     let shows_coming_up = !enrollment_is_student && !is_syllabus_home && !is_assignments_home;
@@ -1902,8 +1924,9 @@ async fn course_show_page(
             "  <a id=\"import_existing_content_btn\" class=\"btn button-sidebar-wide\" href=\"/courses/{cid}/content_migrations\">\n    <i class=\"icon-import\"></i>\n    Import Existing Content\n  </a>\n"
         ));
     }
-    if can_manage || can_create_ann || is_non_feed {
+    if can_manage || can_create_ann || is_non_feed || !sub_nav_links.is_empty() {
         right.push_str("  <div class=\"course-options\">\n");
+        right.push_str(&sub_nav_links);
         if can_content_any {
             right.push_str("    <div id=\"choose_home_page\"></div>\n    <div id=\"choose_home_page_not_modules\"></div>\n");
         }
@@ -3345,4 +3368,35 @@ pub(super) fn content_license(license: &str) -> Option<(&'static str, &'static s
         "cc_by_nc_nd" => ("CC Attribution Non-Commercial No Derivatives", "http://creativecommons.org/licenses/by-nc-nd/4.0/"),
         _ => return None,
     })
+}
+
+/// `external_tools_menu_items(@course_home_sub_navigation_tools, link_id:
+/// "import_from_commons_btn", ...)`: one `<a>` per tool, with the
+/// `external_tools/helpers/_icon` partial before its title.
+fn course_home_sub_nav_links(tools: &[Value]) -> Result<String, Fallback> {
+    use crate::page::nav::esc;
+    let mut out = String::new();
+    for t in tools {
+        let s = |k: &str| t.get(k).and_then(Value::as_str);
+        let id = t.get("id").and_then(Value::as_i64).ok_or(Fallback("sub_navigation tool id"))?;
+        let launch_method = match t.get("launch_method") {
+            None => String::new(),
+            Some(Value::String(m)) => esc(m),
+            Some(_) => return Err(Fallback("sub_navigation tool launch_method")),
+        };
+        let icon = match (t.get("canvas_icon_class"), t.get("icon_url")) {
+            (Some(Value::String(c)), _) => format!("\n\n\n  <i class=\"{}\"></i>\n", esc(c)),
+            (Some(Value::Null) | None, Some(Value::String(u))) => {
+                format!("\n\n\n  <img class=\"icon lti_tool_icon\" alt=\"\" src=\"{}\" />\n", esc(u))
+            }
+            (Some(Value::Null) | None, Some(Value::Null) | None) => "\n\n\n".to_string(),
+            _ => return Err(Fallback("sub_navigation tool icon")),
+        };
+        out.push_str(&format!(
+            "<a href=\"{}\" data-tool-id=\"{id}\" data-tool-launch-type=\"course_home_sub_navigation\" data-tool-launch-method=\"{launch_method}\" id=\"import_from_commons_btn\" class=\"btn button-sidebar-wide course-home-sub-navigation-lti\">{icon}{}</a>",
+            esc(s("base_url").unwrap_or_default()),
+            esc(s("title").unwrap_or_default()),
+        ));
+    }
+    Ok(out)
 }
