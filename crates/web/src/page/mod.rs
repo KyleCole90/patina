@@ -356,3 +356,4 @@ fn renders_html_for_any_format(path: &str) -> bool {
 
 pub use layout::render;
 pub(crate) use layout::uuid_v4;
+pub(crate) use layout::json_env;

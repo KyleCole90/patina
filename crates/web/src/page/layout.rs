@@ -750,6 +750,45 @@ fn random_pad() -> [u8; canvas_core::csrf::TOKEN_LEN] {
     b
 }
 
+/// `js_env` as a JSON action reads it (`@include_js_env = true`, as
+/// `services_api#rce_config` does): the global keys plus the context's,
+/// before any action adds its own and before ids are stringified.
+pub(crate) async fn json_env(req: &Req, shell: &Shell, context: Option<&env::ContextEnv>) -> Result<serde_json::Map<String, Value>, Fallback> {
+    let a = assets::get().map_err(Fallback)?;
+    if !req.ctx.app.test_mode {
+        return Err(Fallback("js_env outside test mode"));
+    }
+    if UNPORTED_ROOT_FLAGS.iter().any(|f| shell.flag(Owner::Root, f)) {
+        return Err(Fallback("layout feature flag"));
+    }
+    if shell.brand_flags.is_some() && context.is_some() {
+        return Err(Fallback("brand account below the root"));
+    }
+    let pool = req.ctx.app.db.default_pool();
+    let rce_age = match canvas_db::settings::get(pool, "rce_auto_save_max_age_ms").await? {
+        Some(v) => v.trim().parse().map_err(|_| Fallback("rce_auto_save_max_age_ms"))?,
+        None => 86_400_000,
+    };
+    let key = req.ctx.app.encryption_keys.first().ok_or(Fallback("no encryption key"))?;
+    let mut js_env = env::base(&Inputs {
+        shell,
+        assets: a,
+        encryption_key: key,
+        rails_env: "test",
+        rce_auto_save_max_age_ms: rce_age,
+        context,
+        page_view_update_url: None,
+    })
+    .map_err(Fallback)?;
+    if let Some(c) = context {
+        js_env.insert("context_asset_string".into(), json!(c.asset_string));
+    }
+    for (k, v) in context.and_then(|c| c.course.as_ref()).iter().flat_map(|c| c.features.iter()) {
+        js_env["FEATURES"][*k] = v.clone();
+    }
+    Ok(js_env)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
