@@ -976,8 +976,9 @@ async fn handle_update_submission(
             .collect();
         obj.insert("submission_comments".into(), Value::Array(wrapped_comments));
 
-        let (late, missing) = submission_late_missing(sub, sga, now);
-        let status = submission_grading_status(sub);
+        // `methods: %i[late missing grading_status]` run on the filtered submission
+        let (late, missing) = submission_late_missing(shown, sga, now);
+        let status = submission_grading_status(shown);
         obj.insert("late".into(), json!(late));
         obj.insert("missing".into(), json!(missing));
         obj.insert("grading_status".into(), json!(status));
