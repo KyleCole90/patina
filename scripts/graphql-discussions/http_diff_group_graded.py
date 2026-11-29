@@ -73,10 +73,14 @@ def extract_env(html):
 
 
 CASES = [
-    (f"{t}_{who}", f"/groups/{gid}/discussion_topics/{s[t + '_id']}{q}", who)
+    (f"{t}{q}_{who}", f"/groups/{gid}/discussion_topics/{s[t + '_id']}{q}", who)
     for t, gid, q in [
         ("g_child", g, ""),
         ("g_child", g, "?entry_id=1"),
+        ("g_child", g, "?embed=true"),
+        ("g_child", g, "?embed=false"),
+        ("g_child", g, "?embed=true&entry_id=1&persist=1&student_id=1"),
+        ("g_child2", s["group2_id"], "?embed=true"),
         ("u_child", g, ""),
         ("p_child", g, ""),
         ("g_child2", s["group2_id"], ""),

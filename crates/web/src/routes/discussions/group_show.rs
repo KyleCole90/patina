@@ -103,17 +103,19 @@ pub(crate) async fn group_topic_show_inner(
     if raw_group.contains('.') || raw_id.contains('.') {
         return Err(Fallback("discussion_topics#show format suffix"));
     }
-    if req.params.has("embed") {
-        return Err(Fallback("discussion_topics#show group mobile_embed"));
-    }
+    // `layout: (params[:embed] == "true") ? "mobile_embed" : true`
+    let is_mobile_embed = req.params.get("embed") == Some("true");
     let group_id = parse_local_id(&raw_group, "group_id")?;
     let topic_id = parse_local_id(&raw_id, "topic_id")?;
-    let shell = Shell::load(&req).await?;
+    let shell = if is_mobile_embed { Shell::load_allow_embed(&req).await? } else { Shell::load(&req).await? };
     if !matches!(shell.time_zone.as_str(), "UTC" | "Etc/UTC") {
         return Err(Fallback("non-UTC user time zone"));
     }
     let ctx = GroupShell::load(&req, &shell, group_id, RIGHTS).await?;
     if !ctx.can("read") {
+        if is_mobile_embed {
+            return Err(Fallback("discussion_topics#show group mobile_embed unauthorized"));
+        }
         return super::pages::render_group_unauthorized(
             &req,
             &shell,
@@ -237,6 +239,9 @@ pub(crate) async fn group_topic_show_inner(
         && !ctx.can("read_as_admin")
         && (topic.lock_at.is_some_and(|t| now > t) || topic.unlock_at.is_some_and(|t| t > now));
     if !can_read || ann_hidden_by_date {
+        if is_mobile_embed {
+            return Err(Fallback("discussion_topics#show group mobile_embed unauthorized"));
+        }
         return unreadable_redirect(&req, &headers, &shell.base_url, group_id, topic.is_announcement());
     }
 
@@ -425,10 +430,11 @@ pub(crate) async fn group_topic_show_inner(
     env.insert("course_id".into(), json!(course_id));
     env.insert("context_type".into(), json!(topic.context_type));
     env.insert("context_id".into(), json!(group_id));
-    env.insert(
-        "EDIT_URL".into(),
-        json!(format!("/groups/{group_id}/discussion_topics/{}/edit", topic.id)),
-    );
+    let mut edit_url = format!("/groups/{group_id}/discussion_topics/{}/edit", topic.id);
+    if is_mobile_embed {
+        edit_url.push_str("?embed=true");
+    }
+    env.insert("EDIT_URL".into(), json!(edit_url));
     env.insert(
         "INSIGHTS_URL".into(),
         json!(format!("/groups/{group_id}/discussion_topics/{}/insights", topic.id)),
@@ -563,6 +569,8 @@ pub(crate) async fn group_topic_show_inner(
         title: Some(format!("Topic: {title}")),
         js_bundles: vec!["discussion_topics_post"],
         css_bundles: vec!["discussions_index", "learning_outcomes", "enhanced_rubrics"],
+        body_classes: if is_mobile_embed { vec!["mobile-embed"] } else { vec![] },
+        mobile_embed: is_mobile_embed,
         env,
         crumbs: vec![section_crumb, topic_crumb],
         active_tab: Some(active_tab),
