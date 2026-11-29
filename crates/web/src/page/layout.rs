@@ -212,6 +212,12 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
         page_view_update_url: pv_record.as_ref().map(|(_, u)| u.as_str()),
     })
     .map_err(Fallback)?;
+    if let Some(cc) = page.user_current_context.take() {
+        for k in ["canvas_k6_theme", "lti_asset_processor_course"] {
+            js_env["FEATURES"][k] = json!(false);
+        }
+        js_env.insert("current_context".into(), cc);
+    }
     let instui_topnav = page.instui_topnav && shell.flag(Owner::Root, "instui_nav");
     if instui_topnav {
         let crumbs: Vec<Value> = page.crumbs.iter().map(|c| json!({ "name": c.name, "url": c.url })).collect();
@@ -244,7 +250,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     for (k, v) in page.extra_features {
         js_env["FEATURES"][k] = v;
     }
-    js_env["FEATURES"]["new_math_equation_handling"] = math;
+    js_env["FEATURES"]["new_math_equation_handling"] = if page.legacy_math { json!(false) } else { math };
     let course = page.context.as_ref().and_then(|c| c.course.as_ref());
     let group = page.context.as_ref().and_then(|c| c.group.as_ref());
     for (k, v) in course.iter().flat_map(|c| c.features.iter()) {

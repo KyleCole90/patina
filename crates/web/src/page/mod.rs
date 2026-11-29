@@ -104,6 +104,12 @@ pub struct Page {
     pub env: Map<String, Value>,
     /// Extra entries merged into `ENV.FEATURES` before `new_math_equation_handling`.
     pub extra_features: Vec<(&'static str, Value)>,
+    /// `use_new_math_equation_handling?` is false (`quizzes#edit`, the
+    /// `question_banks` and `eportfolio_entries` controllers).
+    pub legacy_math: bool,
+    /// A user as `@context` (no [`ContextEnv`]): its `current_context`, and
+    /// `@context.feature_enabled?` false for the context flags.
+    pub user_current_context: Option<Value>,
     /// Extra classes added via `add_body_class` in the view (before layout classes).
     pub body_classes: Vec<&'static str>,
     /// `provide :keyboard_navigation, ...`.
