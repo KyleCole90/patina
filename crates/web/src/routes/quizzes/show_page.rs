@@ -676,6 +676,7 @@ pub(super) async fn quizzes_show_inner(
             quiz.assignment_id,
             me,
             now,
+            true,
         )
         .await?;
         (Some(tags), lock)

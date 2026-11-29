@@ -35,16 +35,18 @@ def api_lock(base, path, ps):
     rows = j if isinstance(j, list) else [j]
     keep = ("id", "locked_for_user", "lock_info", "lock_explanation")
     out = json.dumps(sorted(({k: x.get(k) for k in keep} for x in rows), key=lambda x: str(x["id"])), sort_keys=True)
-    out = re.sub(r"\b(Hidden|Open|UM only|UM both) [RS]\b", r"\1 X", out)
+    out = re.sub(r"\b(Hidden|Open|Later|UM only|UM both|UM pending) [RS]\b", r"\1 X", out)
     return r.status, re.sub(r"\d{3,}", "N", out)
 
 
 def progressions(s):
-    return psql(f"select count(*) from context_module_progressions p join context_modules m on m.id=p.context_module_id where m.context_id={s['course']}")
+    return psql(f"select m.name like 'Later%', p.workflow_state, p.current from context_module_progressions p join context_modules m "
+                f"on m.id=p.context_module_id where m.context_id={s['course']} order by p.id").replace("\n", "; ")
 
 
 ok = n = 0
 for name, tpl in (("api show only", "/api/v1/courses/{course}/quizzes/{only}"), ("api show both", "/api/v1/courses/{course}/quizzes/{both}"),
+                  ("api show pending", "/api/v1/courses/{course}/quizzes/{pending}"),
                   ("api index", "/api/v1/courses/{course}/quizzes")):
     rs, us = seed["rails"], seed["rust"]
     a = api_lock(RAILS, tpl.format(**rs), rs["student"])

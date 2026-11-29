@@ -1978,6 +1978,7 @@ async fn submissions_create_action(
             quiz.assignment_id,
             me,
             call.ctx.clock.now_naive(),
+            true,
         )
         .await?
         .1

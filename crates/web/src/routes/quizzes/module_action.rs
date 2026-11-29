@@ -210,6 +210,8 @@ pub(super) async fn load_with_lock(
     assignment_id: Option<i64>,
     user_id: i64,
     now: NaiveDateTime,
+    // `locked_for?(deep_check_if_needed: true)`, as show and the submissions API ask
+    deep: bool,
 ) -> Result<(QuizModuleTags, Option<canvas_serializers::locked_for::LockInfo>), Fallback> {
     let pool = ctx.app.db.default_pool();
     let tags = canvas_db::quizzes_store::quiz_module_tags_positioned(pool, quiz_id, assignment_id).await?;
@@ -219,14 +221,10 @@ pub(super) async fn load_with_lock(
     }
     let module_ids: Vec<i64> = mdb::uniq_i64(tags.iter().map(|t| t.1).collect::<Vec<i64>>());
     let modules = mdb::context_modules_by_ids(pool, &module_ids).await?;
-    // a module waiting on `unlock_at` locks through the user's progression,
-    // which `find_or_create_progression` writes
-    if modules.iter().any(|m| m.workflow_state == "active" && m.unlock_at.is_some_and(|u| u > now)) {
-        return Err(Fallback("quiz module item with module locks"));
-    }
     // `available_for?` is false for an unpublished module before any progression
     let unpublished: Vec<i64> = modules.iter().filter(|m| m.workflow_state != "active").map(|m| m.id).collect();
-    if unpublished.is_empty() && !canvas_db::quizzes_store::modules_can_lock(pool, &module_ids, now).await? {
+    let pending = modules.iter().any(|m| m.workflow_state == "active" && m.unlock_at.is_some_and(|u| u > now));
+    if unpublished.is_empty() && !pending && !canvas_db::quizzes_store::modules_can_lock(pool, &module_ids, now).await? {
         return Ok((out, None));
     }
     let items: Vec<progression::ItemTag> = tags
@@ -234,7 +232,8 @@ pub(super) async fn load_with_lock(
         .map(|t| progression::ItemTag { tag_id: t.0, context_module_id: t.1, position: t.2 })
         .collect();
     // (`gated_tag_locks` skips the unpublished modules' tags, as `all?` does by finding them locked)
-    let locks = progression::gated_tag_locks(ctx, course_id, user_id, &items).await?;
+    // (a module waiting on `unlock_at` locks through the user's progression)
+    let locks = progression::gated_tag_locks_including_pending(ctx, course_id, user_id, &items, deep).await?;
     let all_locked = items
         .iter()
         .all(|t| unpublished.contains(&t.context_module_id) || locks.get(&t.tag_id) == Some(&true));

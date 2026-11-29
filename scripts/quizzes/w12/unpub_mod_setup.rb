@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
-# Twin quizzes in an unpublished module (one also in a published module), for a
+# Twin quizzes in an unpublished module (one also in a published module) and in a
+# module that unlocks later, for a
 # student's quiz show, API show and API index lock info.
 account = Account.default
 def twin(account, l)
@@ -18,6 +19,11 @@ def twin(account, l)
   hidden.unpublish!
   open = c.context_modules.create!(name: "Open #{l}")
   open.add_item(type: "quiz", id: both.id)
-  { course: c.id, student: sp.id, user: s.id, only: only.id, both: both.id }
+  # a module that unlocks later
+  pending = c.quizzes.create!(title: "UM pending #{l}")
+  pending.publish!
+  later = c.context_modules.create!(name: "Later #{l}", unlock_at: Time.zone.parse("2030-01-01 12:00"))
+  later.add_item(type: "quiz", id: pending.id)
+  { course: c.id, student: sp.id, user: s.id, only: only.id, both: both.id, pending: pending.id }
 end
 puts "SEED" + JSON.generate({ rails: twin(account, "R"), rust: twin(account, "S") })

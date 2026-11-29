@@ -1206,7 +1206,7 @@ pub async fn serialize_quiz_json(
     let opts = match me {
         Some(uid) if opts.module_lock.is_none() && in_module && !cp.read_as_admin => {
             let (_, lock) =
-                super::module_action::load_with_lock(&call.ctx, course.id, quiz.id, quiz.assignment_id, uid, now).await?;
+                super::module_action::load_with_lock(&call.ctx, course.id, quiz.id, quiz.assignment_id, uid, now, false).await?;
             with_lock = QuizJsonOpts { module_lock: Some(lock), ..opts.clone() };
             &with_lock
         }
