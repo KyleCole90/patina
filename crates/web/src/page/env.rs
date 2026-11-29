@@ -55,8 +55,8 @@ pub struct CourseEnv {
     pub ping_url: String,
     /// The course's `FEATURES`, after `new_math_equation_handling`.
     pub features: Vec<(&'static str, Value)>,
-    /// `badge_counts.submissions`.
-    pub badge: i32,
+    /// `badge_counts.submissions`; nobody logged in has none.
+    pub badge: Option<i32>,
     /// `@context_enrollment&.observer?`: renders `#observer-picker-mountpoint`.
     pub observer_picker: bool,
     /// `show_blueprint_button?`: `MasterTemplate.is_master_course?`.

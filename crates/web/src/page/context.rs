@@ -367,10 +367,13 @@ impl CourseShell {
             .collect();
         let is_observer = !user_course_enrollments.is_empty()
             && user_course_enrollments.iter().all(|e| e.kind == EnrollmentType::Observer);
-        // set_badge_counts_for: Rails creates the row on a first visit and
+        // set_badge_counts_for, for a user: Rails creates the row on a first visit and
         // refreshes stale non-zero rows after the 30-minute TTL.
         let now = req.ctx.clock.now_naive();
-        let badge = match db::badge_count(pool, id, me).await? {
+        let badge = if shell.anonymous {
+            None
+        } else {
+            Some(match db::badge_count(pool, id, me).await? {
             Some(b) if b.unread_count == 0 || (now - b.updated_at).num_seconds() < 1800 => b.unread_count,
             Some(b) => {
                 let count = if is_student {
@@ -392,6 +395,7 @@ impl CourseShell {
                 db::upsert_badge_count(pool, id, me, count, shell.root.id, now).await?;
                 count
             }
+        })
         };
         let account_chain = chain(&facts, course.account_id);
         let is_admin = facts.account_users.iter().any(|au| {
@@ -1273,7 +1277,8 @@ impl<'a> Flags<'a> {
         self.known[&(ctx, flag.to_string())].0
     }
 
-    /// `obj.grants_right?(user, right)` for each of `names`.
+    /// `obj.grants_right?(user, right)` for each of `names`; `me` 0 is
+    /// [`Shell::load_anonymous`]'s placeholder, a nil user.
     async fn rights<M: Model>(
         &mut self,
         facts: &Facts,
@@ -1286,7 +1291,7 @@ impl<'a> Flags<'a> {
             .policy
             .settle(self.env, |flags| {
                 let p = Policy::new(facts, flags, now);
-                names.iter().map(|&r| (r, M::right(r).is_some() && p.grants(obj, Some(UserId(me)), r))).collect()
+                names.iter().map(|&r| (r, M::right(r).is_some() && p.grants(obj, (me != 0).then_some(UserId(me)), r))).collect()
             })
             .await?;
         Ok(answers)

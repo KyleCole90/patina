@@ -46,6 +46,15 @@ pub(crate) fn unauthorized_to_login(req: &Req, cookie: Option<&str>) -> Result<R
 /// redirects to the login page unless the course is readable anonymously,
 /// and that public page isn't ported.
 pub(crate) async fn anon_course_page(req: &Req, cookie: Option<&str>, course_id: i64) -> Result<Response, Fallback> {
+    if anon_can_read_course(req, course_id).await? {
+        return Err(Fallback("page without a login"));
+    }
+    unauthorized_to_login(req, cookie)
+}
+
+/// `@context.grants_right?(nil, :read)` for a course of the domain root
+/// account (`is_public`, or `public_syllabus` rights that need it).
+pub(crate) async fn anon_can_read_course(req: &Req, course_id: i64) -> Result<bool, Fallback> {
     use canvas_policy::Policy;
     use canvas_policy::ids::{AccountId, CourseId};
     use canvas_policy::load::{Scope, load};
@@ -67,13 +76,18 @@ pub(crate) async fn anon_course_page(req: &Req, cookie: Option<&str>, course_id:
         local: req.ctx.app.test_mode,
     };
     let now = req.ctx.clock.now_naive();
-    let readable = crate::policy_flags::PolicyFlags::new(&req.ctx.app.flags)
+    crate::policy_flags::PolicyFlags::new(&req.ctx.app.flags)
         .settle(&env, |flags| Policy::new(&facts, flags, now).grants(course, None, "read"))
-        .await?;
-    if readable {
-        return Err(Fallback("page without a login"));
-    }
-    unauthorized_to_login(req, cookie)
+        .await
+        .map_err(Into::into)
+}
+
+/// `render_unauthorized_action`'s `set_no_cache_headers`.
+pub(crate) fn no_cache(mut res: Response) -> Response {
+    let h = res.headers_mut();
+    h.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    res
 }
 
 fn login_redirect(req: &Req, cookie: Option<&str>, warning: bool) -> Result<Response, Fallback> {

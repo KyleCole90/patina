@@ -355,9 +355,17 @@ pub async fn insert_tutorial_js_env(
     if env.contains_key("NEW_USER_TUTORIALS") {
         return Ok(());
     }
-    let user_tutorial = user_show_new_user_tutorial(pool, fenv, shell.user.id).await?;
-    let tutorials_enabled = shell.flag(Owner::Root, "new_user_tutorial") && user_tutorial;
-    let is_enabled = is_course && tutorials_enabled && course_can_manage;
+    // `@current_user&.show_new_user_tutorial?` is nil with nobody logged in
+    let user_tutorial = if shell.anonymous {
+        None
+    } else {
+        Some(user_show_new_user_tutorial(pool, fenv, shell.user.id).await?)
+    };
+    let is_enabled = match (is_course && shell.flag(Owner::Root, "new_user_tutorial"), user_tutorial) {
+        (false, _) => json!(false),
+        (true, None) => Value::Null,
+        (true, Some(u)) => json!(u && course_can_manage),
+    };
     env.insert("NEW_USER_TUTORIALS".into(), json!({ "is_enabled": is_enabled }));
     env.insert(
         "NEW_USER_TUTORIALS_ENABLED_AT_ACCOUNT".into(),

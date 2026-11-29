@@ -286,8 +286,8 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     }
     if !page.borderless_lti {
         if !page.mobile_embed {
-            if let Some(c) = course {
-                js_env.insert("badge_counts".into(), json!({ "submissions": c.badge }));
+            if let Some(badge) = course.and_then(|c| c.badge) {
+                js_env.insert("badge_counts".into(), json!({ "submissions": badge }));
             }
         }
         js_env.insert("notices".into(), flash_notices(req, &page.flash_now, &page.flash_cleared));
