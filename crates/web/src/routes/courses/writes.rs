@@ -3730,7 +3730,154 @@ async fn api_reset_content_action(call: Call, raw_course: String, lang: Option<S
         ));
     }
 
-    Err(Fallback("Course#reset_content cloning and enrollment migration"))
+    match reset_course(&call, &course, me, "api").await? {
+        Ok(new_id) => render_course_json(&call, new_id, me, &[]).await,
+        Err(res) => Ok(res),
+    }
+}
+
+/// `POST /courses/:course_id/reset`: [`reset_course`], then
+/// `redirect_to course_settings_path(@new_course.id)`.
+pub async fn web_reset_content(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| async move {
+        english(&call, lang.as_deref()).await?;
+        if call.ctx.login.is_none() {
+            return Err(Fallback("courses#reset_content unauthenticated html"));
+        }
+        let course = match find_course_full(&call, &course_id, true).await? {
+            Ok(c) => c,
+            Err(_) => return Err(Fallback("courses#reset_content html course lookup")),
+        };
+        english_context_full(&call, &course).await?;
+        let me = call.ctx.login.as_ref().unwrap().user.id;
+        let pool = call.ctx.app.db.default_pool();
+        let scope = GroupScope {
+            users: vec![UserId(me)],
+            courses: vec![CourseId(course.id)],
+            accounts: vec![AccountId(course.account_id), AccountId(course.root_account_id)],
+            ..Default::default()
+        };
+        let mut perm = Perm::load(&call, &scope).await?;
+        let allowed = perm
+            .ask(|p| p.grants(&p.facts.courses[&CourseId(course.id)], Some(UserId(me)), "reset_content"))
+            .await?;
+        if !allowed {
+            return Err(Fallback("courses#reset_content html unauthorized"));
+        }
+        if course.template || !cdb::master_course_ids(pool, &[course.id]).await?.is_empty() {
+            return Ok(bad_request_msg(&call, "cannot reset_content on a blueprint or template course"));
+        }
+        match reset_course(&call, &course, me, "manual").await? {
+            Ok(new_id) => Ok(crate::redirect::found(&format!("{}/courses/{new_id}/settings", call.origin))),
+            Err(res) => Ok(res),
+        }
+    })
+    .await
+}
+
+/// `Course#reset_content` plus `Auditors::Course.record_reset`. The create
+/// callbacks that would change the copied columns fall back.
+async fn reset_course(
+    call: &Call,
+    course: &cdb::CourseFull,
+    me: i64,
+    source: &str,
+) -> Result<Result<i64, Response>, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let chain: Vec<i64> = cdb::account_chain(pool, course.account_id).await?.iter().map(|a| a.id).collect();
+    let src = cdb::reset_source(pool, course.id, &chain)
+        .await?
+        .ok_or(Fallback("reset_content course row"))?;
+    let name = src.name.as_deref().unwrap_or("");
+    if src.course_template {
+        return Err(Fallback("reset_content copy_from_course_template"));
+    }
+    // `validate_not_on_siteadmin` fails the new course's save
+    let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
+    if site_admin == Some(course.root_account_id) {
+        return Err(Fallback("reset_content course on site_admin"));
+    }
+    if src.has_profile {
+        return Err(Fallback("reset_content course profile"));
+    }
+    if src.self_enrollment.unwrap_or(false) {
+        return Err(Fallback("reset_content set_self_enrollment_code"));
+    }
+    if src.group_weighting_scheme.as_deref() == Some("percent") {
+        return Err(Fallback("reset_content show_total_grade_as_points"));
+    }
+    if course.horizon_course || course.career_learning_library_only {
+        return Err(Fallback("reset_content horizon course"));
+    }
+    // `assert_defaults` and `validate_license` would rewrite these
+    if name.trim().is_empty() || name.contains('\r') || src.course_code.as_deref().is_none_or(str::is_empty) {
+        return Err(Fallback("reset_content assert_defaults name or course_code"));
+    }
+    if src.license.as_deref().is_some_and(|l| l != "private" && super::home_html::content_license(l).is_none()) {
+        return Err(Fallback("reset_content validate_license"));
+    }
+    if src.settings.as_deref().is_some_and(|y| y.contains("course_format")) {
+        return Err(Fallback("reset_content course_format"));
+    }
+    // the deleted save outside `process_as_sis` sticks `workflow_state`
+    if !src.stuck_sis_fields.as_deref().unwrap_or("").split(',').any(|f| f == "workflow_state") {
+        return Err(Fallback("reset_content stuck_sis_fields"));
+    }
+    let root = ContextRef::Account(course.root_account_id);
+    for f in ["restrict_quantitative_data", "default_discussion_options", "horizon_course_setting", "horizon_learning_library_ms2"] {
+        if flag_enabled(call, root.clone(), f).await? {
+            return Err(Fallback("reset_content create callback flag"));
+        }
+    }
+    let reset_uuid = flag_enabled(call, root, "reset_uuid_on_course_reset").await?;
+    let now = call.ctx.clock.now_naive();
+    let fresh_uuid = crate::file_store::generate_uuid();
+    let workflow_state = if src.has_admins { "claimed" } else { "created" };
+
+    let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+    let (new_id, user_ids) = cdb::reset_course_content(
+        &mut tx, course.id, course.root_account_id, &chain, workflow_state, reset_uuid, &fresh_uuid, now,
+    )
+    .await
+    .map_err(|_| Fallback("reset_course_content"))?;
+    let req_id = crate::routes::courses::settings::random_uuid();
+    for (cid, event, data) in [
+        (new_id, "reset_from", json!({ "reset_from": course.id })),
+        (course.id, "reset_to", json!({ "reset_to": new_id })),
+    ] {
+        let audit_uuid = crate::routes::courses::settings::random_uuid();
+        let data_json = data.to_string();
+        let inserted = cdb::insert_course_audit_record(
+            &mut tx,
+            &CourseAuditRecord {
+                uuid: &audit_uuid,
+                account_id: course.account_id,
+                course_id: cid,
+                data_json: &data_json,
+                event_source: source,
+                event_type: event,
+                request_id: &req_id,
+                user_id: Some(me),
+                created_at: now,
+            },
+        )
+        .await
+        .map_err(|_| Fallback("reset_content audit insert"))?;
+        if !inserted {
+            let _ = tx.rollback().await;
+            return Err(Fallback("auditor_course_records partition missing"));
+        }
+    }
+    tx.commit().await.map_err(|_| Fallback("db commit"))?;
+    // after commit: `User.touch_and_clear_cache_keys(user_ids, :enrollments)`
+    let mut conn = pool.acquire().await.map_err(|_| Fallback("db conn"))?;
+    cdb::touch_users(&mut conn, &user_ids, now).await?;
+    Ok(Ok(new_id))
 }
 
 // ============================================================================

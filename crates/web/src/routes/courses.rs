@@ -307,6 +307,7 @@ pub fn routes() -> Router<AppState> {
             "/courses/{course_id}/student_view/{redirect_to_referer}",
             ported(post(extra_actions::student_view_with_redirect)),
         )
+        .route("/courses/{course_id}/reset", ported(post(writes::web_reset_content)))
         .route(
             "/courses/{course_id}/test_student",
             ported(

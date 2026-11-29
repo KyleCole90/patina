@@ -2102,8 +2102,16 @@ async fn course_show_page(
     if !license_html.is_empty() {
         content = content.replacen("<div id=\"wizard_box\">", &format!("{license_html}<div id=\"wizard_box\">"), 1);
     }
+    // `csp_enabled?` reads the course's own root account
+    let csp_flag = course.root_account_id != shell.root.id
+        && flag_enabled_on(&req, &shell, ContextRef::Account(course.root_account_id), "javascript_csp").await?;
+    let csp = crate::page::csp::other_root_course_env(
+        pool, &shell, cid, course.account_id, course.root_account_id, csp_flag,
+    )
+    .await?;
     let mut page = ctx.page(Page {
         title: Some(display_name.to_string()),
+        csp,
         js_bundles,
         css_bundles,
         env,
@@ -3326,7 +3334,7 @@ async fn check_invitation(req: &Req, course: &cdb::CourseFull, cookie_header: Op
 }
 
 /// `ContentLicenses::LICENSES`: readable name and URL.
-fn content_license(license: &str) -> Option<(&'static str, &'static str)> {
+pub(super) fn content_license(license: &str) -> Option<(&'static str, &'static str)> {
     Some(match license {
         "public_domain" => ("Public Domain", "http://en.wikipedia.org/wiki/Public_domain"),
         "cc_by" => ("CC Attribution", "http://creativecommons.org/licenses/by/4.0"),

@@ -5549,3 +5549,164 @@ pub async fn course_section_visibilities(
     .fetch_all(pool)
     .await
 }
+
+// ---------------------------------------------------------------------------
+// `Course#reset_content`
+// ---------------------------------------------------------------------------
+
+/// What `reset_content` reads off the old course before it changes it.
+#[derive(Debug, FromRow)]
+pub struct ResetSource {
+    pub name: Option<String>,
+    pub course_code: Option<String>,
+    pub self_enrollment: Option<bool>,
+    pub group_weighting_scheme: Option<String>,
+    pub license: Option<String>,
+    pub settings: Option<String>,
+    pub stuck_sis_fields: Option<String>,
+    pub default_wiki_editing_roles: Option<String>,
+    /// an admin (TA, teacher, designer) enrollment that isn't deleted
+    pub has_admins: bool,
+    /// a `profiles` row for the course
+    pub has_profile: bool,
+    /// `account.effective_course_template`: the first `course_template_id`
+    /// up the account chain, unless it is 0
+    pub course_template: bool,
+}
+
+pub async fn reset_source(pool: &PgPool, course_id: i64, chain_ids: &[i64]) -> Result<Option<ResetSource>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT c.name, c.course_code, c.self_enrollment, c.group_weighting_scheme, c.license,
+                c.settings, c.stuck_sis_fields, c.default_wiki_editing_roles,
+                EXISTS (SELECT 1 FROM public.enrollments e WHERE e.course_id = c.id
+                          AND e.workflow_state <> 'deleted'
+                          AND e.type IN ('TaEnrollment', 'TeacherEnrollment', 'DesignerEnrollment')) AS has_admins,
+                EXISTS (SELECT 1 FROM public.profiles p WHERE p.context_type = 'Course' AND p.context_id = c.id) AS has_profile,
+                COALESCE((SELECT a.course_template_id <> 0 FROM unnest($2::bigint[]) WITH ORDINALITY ch(id, n)
+                          JOIN public.accounts a ON a.id = ch.id
+                          WHERE a.course_template_id IS NOT NULL ORDER BY ch.n LIMIT 1), false) AS course_template
+         FROM public.courses c WHERE c.id = $1",
+    )
+    .bind(course_id)
+    .bind(chain_ids)
+    .fetch_optional(pool)
+    .await
+}
+
+/// The column work of `Course#reset_content` inside its transaction: the
+/// old course saved without its unique ids, a new course from every other
+/// column (`keys_to_copy`), sections, enrollments and favorites moved, and
+/// the old course deleted. `reset_uuid` is `reset_uuid_on_course_reset`:
+/// with it the new course gets `fresh_uuid`; without it the new course keeps
+/// the old uuid and the old course gets `fresh_uuid` (`assign_uuid`).
+/// Returns the new course id and the moved enrollments' user ids.
+#[allow(clippy::too_many_arguments)]
+pub async fn reset_course_content(
+    conn: &mut PgConnection,
+    old_id: i64,
+    root_account_id: i64,
+    chain_ids: &[i64],
+    workflow_state: &str,
+    reset_uuid: bool,
+    fresh_uuid: &str,
+    now: NaiveDateTime,
+) -> Result<(i64, Vec<i64>), sqlx::Error> {
+    const EXEMPT: &[&str] = &[
+        "id", "created_at", "updated_at", "syllabus_body", "wiki_id", "default_view",
+        "tab_configuration", "lti_context_id", "workflow_state", "latest_outcome_import_id",
+        "grading_standard_id", "uuid", "allow_student_wiki_edits",
+        // read before the old course's first save clears them
+        "sis_source_id", "sis_batch_id", "integration_id", "self_enrollment_code", "self_enrollment",
+    ];
+    let cols: Vec<String> = sqlx::query_scalar(
+        "SELECT column_name::text FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name = 'courses' ORDER BY ordinal_position",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    let copied: Vec<String> = cols
+        .into_iter()
+        .filter(|c| !EXEMPT.contains(&c.as_str()))
+        .map(|c| format!("\"{c}\""))
+        .collect();
+    let (sis, batch, integ, code, self_enr, old_uuid): (
+        Option<String>, Option<i64>, Option<String>, Option<String>, Option<bool>, Option<String>,
+    ) = sqlx::query_as(
+        "SELECT sis_source_id, sis_batch_id, integration_id, self_enrollment_code, self_enrollment, uuid
+         FROM public.courses WHERE id = $1 FOR UPDATE",
+    )
+    .bind(old_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    // first `save!`: frees the unique columns for the new course
+    sqlx::query(
+        "UPDATE public.courses SET self_enrollment_code = NULL, self_enrollment = false,
+           sis_source_id = NULL, sis_batch_id = NULL, integration_id = NULL,
+           uuid = CASE WHEN $2 THEN uuid ELSE $3 END, updated_at = $4
+         WHERE id = $1",
+    )
+    .bind(old_id)
+    .bind(reset_uuid)
+    .bind(fresh_uuid)
+    .bind(now)
+    .execute(&mut *conn)
+    .await?;
+    let new_uuid = if reset_uuid { Some(fresh_uuid.to_string()) } else { old_uuid };
+    let list = copied.join(", ");
+    let new_id: i64 = sqlx::query_scalar(&format!(
+        "INSERT INTO public.courses ({list}, sis_source_id, sis_batch_id, integration_id,
+            self_enrollment_code, self_enrollment, uuid, workflow_state, default_view,
+            allow_student_wiki_edits, created_at, updated_at)
+         SELECT {list}, $2, $3, $4, $5, $6, $7, $8, 'modules',
+            COALESCE('students' = ANY(string_to_array(default_wiki_editing_roles, ',')), false), $9, $9
+         FROM public.courses WHERE id = $1
+         RETURNING id"
+    ))
+    .bind(old_id)
+    .bind(sis)
+    .bind(batch)
+    .bind(integ)
+    .bind(code)
+    .bind(self_enr)
+    .bind(new_uuid)
+    .bind(workflow_state)
+    .bind(now)
+    .fetch_one(&mut *conn)
+    .await?;
+    // after_create `set_default_post_policy`, then `update_account_associations`
+    upsert_course_post_policy_with_root(conn, new_id, root_account_id, false, now).await?;
+    insert_course_account_associations(conn, new_id, None, root_account_id, chain_ids, now).await?;
+    sqlx::query("UPDATE public.course_sections SET course_id = $2 WHERE course_id = $1")
+        .bind(old_id)
+        .bind(new_id)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query("UPDATE public.enrollments SET course_id = $2, updated_at = $3 WHERE course_id = $1")
+        .bind(old_id)
+        .bind(new_id)
+        .bind(now)
+        .execute(&mut *conn)
+        .await?;
+    let user_ids: Vec<i64> = sqlx::query_scalar("SELECT DISTINCT user_id FROM public.enrollments WHERE course_id = $1 ORDER BY user_id")
+        .bind(new_id)
+        .fetch_all(&mut *conn)
+        .await?;
+    sqlx::query(
+        "UPDATE public.favorites SET context_id = $2, updated_at = $3
+         WHERE context_type = 'Course' AND context_id = $1 AND user_id = ANY($4)",
+    )
+    .bind(old_id)
+    .bind(new_id)
+    .bind(now)
+    .bind(&user_ids)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query("UPDATE public.courses SET replacement_course_id = $2, workflow_state = 'deleted', updated_at = $3 WHERE id = $1")
+        .bind(old_id)
+        .bind(new_id)
+        .bind(now)
+        .execute(&mut *conn)
+        .await?;
+    Ok((new_id, user_ids))
+}
+
