@@ -70,6 +70,12 @@ pub struct AccountShell {
 }
 
 impl CourseShell {
+    /// `badge_counts.submissions` the layout adds (`set_badge_counts_for`),
+    /// for actions that call it before other `js_env` keys.
+    pub fn badge(&self) -> Option<i32> {
+        self.env.course.as_ref().and_then(|c| c.badge)
+    }
+
     /// `course.grants_right?(user, right)`, for a right in
     /// `nav::rights::course()` or `extra` of [`CourseShell::load`].
     pub fn can(&self, right: &str) -> bool {
