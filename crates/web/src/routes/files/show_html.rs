@@ -35,13 +35,30 @@ struct View {
 async fn show_page(req: Req, raw_cid: String, raw_id: String) -> Result<Response, Fallback> {
     let Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host, html_format } = req;
     let call = Call { origin: format!("{scheme}://{host}"), ctx, params, enc: Encoding::default() };
-    let view = load(&call, &raw_cid, &raw_id).await;
+    let view = load(&call, &raw_cid, &raw_id, &fullpath).await;
+    if let Ok(Loaded::Redirect(url)) = &view {
+        let mut res = crate::redirect::found(url);
+        let h = res.headers_mut();
+        h.insert("x-robots-tag", HeaderValue::from_static("noindex, nofollow"));
+        h.insert("cache-control", HeaderValue::from_static("no-store"));
+        h.insert("pragma", HeaderValue::from_static("no-cache"));
+        return Ok(res);
+    }
     let Call { ctx, params, .. } = call;
     let req = Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host, html_format };
-    render(&req, view?).await
+    match view? {
+        Loaded::Page(v) => render(&req, v).await,
+        Loaded::Redirect(_) => unreachable!(),
+    }
 }
 
-async fn load(call: &Call, raw_cid: &str, raw_id: &str) -> Result<View, Fallback> {
+enum Loaded {
+    Page(View),
+    /// Inline content off to the safe files domain, which sends the browser back with `fd_cookie_set`.
+    Redirect(String),
+}
+
+async fn load(call: &Call, raw_cid: &str, raw_id: &str, fullpath: &str) -> Result<Loaded, Fallback> {
     for p in ["sf_verifier", "module_item_id", "download", "preview", "inline", "verifier", "access_token", "location", "instfs_id"] {
         if call.params.has(p) {
             return Err(Fallback("files#show HTML special param"));
@@ -60,7 +77,7 @@ async fn load(call: &Call, raw_cid: &str, raw_id: &str) -> Result<View, Fallback
     let fname = att.filename.as_deref().unwrap_or("");
     let inline_content =
         ct.starts_with("text") || fname.ends_with(".html") || fname.ends_with(".htm") || fname.ends_with(".swf");
-    if inline_content || ct == "application/x-shockwave-flash" {
+    if ct == "application/x-shockwave-flash" {
         return Err(Fallback("files#show HTML inline content"));
     }
     if ct.starts_with("video/") || ct.starts_with("audio/") || att.media_entry_id.is_some() {
@@ -95,7 +112,33 @@ async fn load(call: &Call, raw_cid: &str, raw_id: &str) -> Result<View, Fallback
     if perm.env.feature_enabled(&course, "study_assist").await.map_err(|_| Fallback("files#show HTML flag"))? {
         return Err(Fallback("files#show HTML study_assist"));
     }
-    Ok(View { att, cid })
+    if inline_content {
+        let files_domain = perm.facts.accounts.get(&domain_root).and_then(|a| a.settings.str("files_domain"));
+        let host = match super::safe_domain::safer_domain(call, files_domain)? {
+            Some(h) if !call.params.has("fd_cookie_set") => h,
+            _ => return Err(Fallback("files#show HTML inline content")),
+        };
+        if att.context_type.as_deref() != Some("Course") || att.context_id != Some(cid) {
+            return Err(Fallback("files#show HTML inline content"));
+        }
+        let query = fullpath.split_once('?').map(|(_, q)| q).unwrap_or("");
+        let return_url = format!("{}{fullpath}{}fd_cookie_set=1", call.origin, if query.is_empty() { "?" } else { "&" });
+        let url = super::safe_domain::safe_domain_file_url(
+            call,
+            super::safe_domain::SafeUrl {
+                att: &att,
+                permission: &["read"],
+                download: false,
+                return_url: Some(return_url),
+                relative: Some(("courses", cid)),
+                fullpath,
+                host: &host,
+            },
+        )
+        .await?;
+        return Ok(Loaded::Redirect(url));
+    }
+    Ok(Loaded::Page(View { att, cid }))
 }
 
 async fn render(req: &Req, v: View) -> Result<Response, Fallback> {

@@ -72,6 +72,11 @@ pub struct AttachmentRows {
     pub user_rows: Rows,
     /// Blueprint status per course ID (for `master_course_status`).
     pub blueprint_courses: HashMap<i64, fdb::BlueprintStatus>,
+    /// `master_course_api_restriction_data` per attachment in a blueprint course
+    /// (`None`: restrictions the port can't read).
+    pub blueprint_data: HashMap<i64, Option<Map<String, Value>>>,
+    /// `master_course_restricted_folder_ids`, when the folder list sets it.
+    pub locked_folder_ids: Option<HashSet<i64>>,
 }
 
 fn uniq(ids: impl IntoIterator<Item = i64>) -> Vec<i64> {
@@ -114,6 +119,7 @@ impl AttachmentRows {
                 out.blueprint_courses.insert(*cid, status);
             }
         }
+        out.blueprint_data = blueprint_data(pool, &attachments, &out.blueprint_courses).await?;
         for a in attachments {
             out.attachments.insert(a.id, a);
         }
@@ -262,9 +268,20 @@ pub fn attachment_json(
     if arows.has_estimated_duration.contains(&a.id) {
         return Err(Unported("attachment estimated_duration"));
     }
+    let mut blueprint = None;
     if let Some(cid) = opts.blueprint_course_id {
         if arows.blueprint_courses.contains_key(&cid) {
-            return Err(Unported("attachment blueprint course restrictions"));
+            if a.context_type.as_deref() != Some("Course") || a.context_id != Some(cid) {
+                return Err(Unported("attachment blueprint course restrictions"));
+            }
+            blueprint = Some(
+                arows
+                    .blueprint_data
+                    .get(&a.id)
+                    .cloned()
+                    .flatten()
+                    .ok_or(Unported("attachment blueprint course restrictions"))?,
+            );
         }
     }
 
@@ -289,6 +306,9 @@ pub fn attachment_json(
         "success"
     };
     m.insert("upload_status".into(), upload_status.into());
+    for (k, v) in blueprint.into_iter().flatten() {
+        m.insert(k, v);
+    }
 
     // 4. view
     if let Some(view) = opts.view {
@@ -534,6 +554,120 @@ pub fn license_name(license: &str) -> &'static str {
         .map_or("Private (Copyrighted)", |(_, name, _)| *name)
 }
 
+/// `MasterCourses::Restrictor` data (`setup_master_course_restrictions` +
+/// `master_course_api_restriction_data`) for attachments in blueprint courses.
+async fn blueprint_data(
+    pool: &canvas_db::PgPool,
+    attachments: &[fdb::AttachmentRow],
+    courses: &HashMap<i64, fdb::BlueprintStatus>,
+) -> Result<HashMap<i64, Option<Map<String, Value>>>, canvas_db::Error> {
+    let mut out = HashMap::new();
+    for (&cid, status) in courses {
+        let atts: Vec<&fdb::AttachmentRow> = attachments
+            .iter()
+            .filter(|a| a.context_type.as_deref() == Some("Course") && a.context_id == Some(cid))
+            .collect();
+        match status {
+            fdb::BlueprintStatus::Master => {
+                let Some(tid) = fdb::full_master_template_id(pool, cid).await? else {
+                    atts.iter().for_each(|a| {
+                        out.insert(a.id, Some(Map::new()));
+                    });
+                    continue;
+                };
+                // `template.migration_id_for(obj)` on the default shard
+                let mid = |id: i64| format!("mastercourse_default_{tid}_{}", crate::avatar::md5_hex(format!("attachment_{id}").as_bytes()));
+                let mids: Vec<String> = atts.iter().map(|a| mid(a.id)).collect();
+                let tags = fdb::master_content_tag_restrictions(pool, Some(tid), &mids).await?;
+                for a in &atts {
+                    let rows: Vec<_> = tags.iter().filter(|(m, _)| *m == mid(a.id)).collect();
+                    let restrictions = match rows.as_slice() {
+                        [] => Some(Vec::new()),
+                        [(_, r)] => parse_restrictions(r.as_deref()),
+                        _ => None,
+                    };
+                    out.insert(a.id, restrictions.map(|r| {
+                        let mut m = Map::new();
+                        m.insert("is_master_course_master_content".into(), Value::Bool(true));
+                        let restricted = r.iter().any(|(_, v)| *v);
+                        m.insert("restricted_by_master_course".into(), Value::Bool(restricted));
+                        if restricted {
+                            m.insert("master_course_restrictions".into(), restrictions_json(&r));
+                        }
+                        m
+                    }));
+                }
+            }
+            fdb::BlueprintStatus::Child => {
+                let child: Vec<&&fdb::AttachmentRow> = atts
+                    .iter()
+                    .filter(|a| a.migration_id.as_deref().is_some_and(|m| m.starts_with("mastercourse_")))
+                    .collect();
+                let mids: Vec<String> = child.iter().filter_map(|a| a.migration_id.clone()).collect();
+                let tags = fdb::master_content_tag_restrictions(pool, None, &mids).await?;
+                for a in &atts {
+                    let Some(mid) = a.migration_id.as_deref().filter(|m| m.starts_with("mastercourse_")) else {
+                        out.insert(a.id, Some(Map::new()));
+                        continue;
+                    };
+                    let rows: Vec<_> = tags.iter().filter(|(m, _)| m == mid).collect();
+                    let restrictions = match rows.as_slice() {
+                        [] => Some(Vec::new()),
+                        [(_, r)] => parse_restrictions(r.as_deref()),
+                        _ => None,
+                    };
+                    out.insert(a.id, restrictions.map(|r| {
+                        let mut m = Map::new();
+                        m.insert("is_master_course_child_content".into(), Value::Bool(true));
+                        // `editing_restricted?(:any)` over Attachment's restricted columns
+                        let restricted = r.iter().any(|(k, v)| *v && matches!(k.as_str(), "all" | "content" | "settings" | "state"));
+                        m.insert("restricted_by_master_course".into(), Value::Bool(restricted));
+                        if restricted {
+                            m.insert("master_course_restrictions".into(), restrictions_json(&r));
+                        }
+                        m
+                    }));
+                }
+            }
+            fdb::BlueprintStatus::None => {}
+        }
+    }
+    Ok(out)
+}
+
+/// A serialized `restrictions` Hash of symbol keys to booleans
+/// (`---\n:content: true\n`); `None` for any other YAML.
+pub fn parse_restrictions(yaml: Option<&str>) -> Option<Vec<(String, bool)>> {
+    let Some(y) = yaml.map(str::trim).filter(|y| !y.is_empty()) else {
+        return Some(Vec::new());
+    };
+    if y == "--- {}" {
+        return Some(Vec::new());
+    }
+    let mut out = Vec::new();
+    for line in y.lines() {
+        let line = line.trim_end();
+        if line == "---" {
+            continue;
+        }
+        let (k, v) = line.strip_prefix(':')?.split_once(": ")?;
+        if !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return None;
+        }
+        let v = match v {
+            "true" => true,
+            "false" => false,
+            _ => return None,
+        };
+        out.push((k.to_string(), v));
+    }
+    Some(out)
+}
+
+fn restrictions_json(r: &[(String, bool)]) -> Value {
+    Value::Object(r.iter().map(|(k, v)| (k.clone(), Value::Bool(*v))).collect())
+}
+
 /// `Api::V1::Folders#folder_json(folder, user, session, opts)`.
 pub fn folder_json(
     p: &Policy<'_>,
@@ -586,6 +720,10 @@ pub fn folder_json(
     m.insert("lock_at".into(), time(f.lock_at));
     m.insert("created_at".into(), time(f.created_at));
     m.insert("updated_at".into(), time(f.updated_at));
+    if arows.locked_folder_ids.as_ref().is_some_and(|ids| ids.contains(&f.id)) {
+        m.insert("is_master_course_child_content".into(), Value::Bool(true));
+        m.insert("restricted_by_master_course".into(), Value::Bool(true));
+    }
 
     m.insert("locked".into(), Value::Bool(f.locked.unwrap_or(false)));
     if p.feature_enabled(p.site_admin(), "files_a11y_rewrite") {

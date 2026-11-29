@@ -27,6 +27,8 @@ use serde_json::{Map, Value, json};
 use super::ported;
 
 mod rce_linked;
+mod safe_domain;
+mod services_api;
 mod show_html;
 mod user_files_html;
 use crate::api::{self, ApiError, Call, Fallback, Page, Param, Params};
@@ -269,9 +271,18 @@ pub fn routes() -> Router<AppState> {
             ported(get(group_files_html)),
         )
         // ---- Local Upload & Downloads ----
+        // ---- Services API (RCE config, Kaltura session refusal) ----
+        .route("/api/v1/services/rce_config", ported(get(services_api::rce_config)))
+        .route(
+            "/api/v1/services/kaltura_session",
+            ported(post(services_api::start_kaltura_session)),
+        )
         .route("/files_api", ported(post(files_api_upload)))
         .route("/files/pending", ported(post(files_create_pending)))
         .route("/files", ported(get(user_files_html::user_files_html)))
+        .route("/files/folder", ported(get(user_files_html::user_files_html)))
+        .route("/files/folder/{*full_path}", ported(get(user_files_html::user_files_html)))
+        .route("/files/search", ported(get(user_files_html::user_files_html)))
         .route(
             "/courses/{course_id}/files/{file_id}",
             ported(get(show_html::course_file_show_html)),
@@ -290,8 +301,16 @@ pub fn routes() -> Router<AppState> {
             ported(get(user_file_download)),
         )
         .route(
+            "/courses/{course_id}/files/{file_id}/{*file_path}",
+            ported(get(course_file_show_relative)),
+        )
+        .route(
             "/courses/{course_id}/files/{file_id}/file_preview",
             ported(get(course_file_preview)),
+        )
+        .route(
+            "/users/{user_id}/files/{file_id}/{*file_path}",
+            ported(get(user_file_show_relative)),
         )
         .route(
             "/users/{user_id}/files/{file_id}/file_preview",
@@ -614,6 +633,31 @@ async fn render_folder_list(
     folders: &[FolderRow],
     can_view_hidden: Option<bool>,
 ) -> Result<Value, Fallback> {
+    render_folder_list_locked(call, folders, can_view_hidden, None).await
+}
+
+/// `MasterCourses::FolderHelper.locked_folder_ids_for_course` (the test cache
+/// is a null store, so it is computed every time).
+async fn locked_folder_ids_for_course(pool: &canvas_db::PgPool, course_id: i64) -> Result<std::collections::HashSet<i64>, Fallback> {
+    let mut locked = vec![];
+    for (folder_id, restrictions) in fdb::child_course_folder_restrictions(pool, course_id).await? {
+        let r = canvas_serializers::attachment::parse_restrictions(restrictions.as_deref())
+            .ok_or(Fallback("blueprint child course folder lock"))?;
+        if let (Some(f), false) = (folder_id, r.is_empty()) {
+            locked.push(f);
+        }
+    }
+    locked.sort_unstable();
+    locked.dedup();
+    Ok(fdb::folders_with_ancestors(pool, &locked).await?.into_iter().collect())
+}
+
+async fn render_folder_list_locked(
+    call: &Call,
+    folders: &[FolderRow],
+    can_view_hidden: Option<bool>,
+    locked: Option<std::collections::HashSet<i64>>,
+) -> Result<Value, Fallback> {
     if folders.is_empty() {
         return Ok(Value::Array(vec![]));
     }
@@ -628,7 +672,8 @@ async fn render_folder_list(
         now: Some(now),
         ..AttachmentNeed::default()
     };
-    let arows = AttachmentRows::load(pool, &need, domain_root).await?;
+    let mut arows = AttachmentRows::load(pool, &need, domain_root).await?;
+    arows.locked_folder_ids = locked;
     let mut perm = FilePerm::load(call, arows.policy_scope(viewer, domain_root)).await?;
     let mut out = Vec::with_capacity(ids.len());
     for fid in ids {
@@ -941,13 +986,15 @@ async fn folder_api_index(
         let can_view_hidden = perm
             .ask(|p| p.can_view_hidden_files(ctx, viewer.map(UserId)))
             .await?;
-        if can_view_hidden && folder.context_type == "Course" {
-            if fdb::course_blueprint_status(pool, folder.context_id).await?
-                == fdb::BlueprintStatus::Child
-            {
-                return Err(Fallback("blueprint child course folder lock"));
-            }
-        }
+        // `lock_options`: a blueprint child course marks its locked folders
+        let locked = if can_view_hidden
+            && folder.context_type == "Course"
+            && fdb::course_blueprint_status(pool, folder.context_id).await? == fdb::BlueprintStatus::Child
+        {
+            Some(locked_folder_ids_for_course(pool, folder.context_id).await?)
+        } else {
+            None
+        };
         let sort = if call.params.get("sort_by") == Some("position") {
             "position"
         } else {
@@ -970,7 +1017,7 @@ async fn folder_api_index(
             return Ok(call.error(ApiError::NotFound));
         };
         let slice = page.slice(&all);
-        let json = render_folder_list(&call, slice, Some(can_view_hidden)).await?;
+        let json = render_folder_list_locked(&call, slice, Some(can_view_hidden), locked).await?;
         let base_url = format!("{}/api/v1/folders/{}/folders", call.origin, folder.id);
         let link = page.link_header(&base_url, &call.params);
         Ok(api::with_link(call.json(json), &link))
@@ -4518,7 +4565,8 @@ async fn file_download(
     Path(raw_id): Path<String>,
     req: Request,
 ) -> Response {
-    api::serve(app, req, |call| file_download_action(call, None, raw_id)).await
+    let fullpath = full_path_of(&req);
+    api::serve(app, req, |call| file_download_action(call, None, raw_id, fullpath, None)).await
 }
 
 async fn course_file_download(
@@ -4526,7 +4574,8 @@ async fn course_file_download(
     Path((cid, fid)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    api::serve(app, req, |call| file_download_action(call, Some(("Course", cid)), fid)).await
+    let fullpath = full_path_of(&req);
+    api::serve(app, req, |call| file_download_action(call, Some(("Course", cid)), fid, fullpath, None)).await
 }
 
 async fn user_file_download(
@@ -4534,27 +4583,64 @@ async fn user_file_download(
     Path((uid, fid)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    api::serve(app, req, |call| file_download_action(call, Some(("User", uid)), fid)).await
+    let fullpath = full_path_of(&req);
+    api::serve(app, req, |call| file_download_action(call, Some(("User", uid)), fid, fullpath, None)).await
+}
+
+/// `request.fullpath`.
+fn full_path_of(req: &Request) -> String {
+    req.uri().path_and_query().map(|p| p.as_str().to_string()).unwrap_or_default()
+}
+
+/// `GET /courses/:course_id/files/:file_id/*file_path` (`files#show_relative`).
+async fn course_file_show_relative(
+    State(app): State<AppState>,
+    Path((cid, fid, file_path)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let fullpath = full_path_of(&req);
+    api::serve(app, req, |call| file_download_action(call, Some(("Course", cid)), fid, fullpath, Some(file_path))).await
+}
+
+/// `GET /users/:user_id/files/:file_id/*file_path` (`files#show_relative`).
+async fn user_file_show_relative(
+    State(app): State<AppState>,
+    Path((uid, fid, file_path)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let fullpath = full_path_of(&req);
+    api::serve(app, req, |call| file_download_action(call, Some(("User", uid)), fid, fullpath, Some(file_path))).await
 }
 
 async fn file_download_action(
     call: Call,
     ctx_spec: Option<(&'static str, String)>,
     raw_id: String,
+    fullpath: String,
+    file_path: Option<String>,
 ) -> Outcome {
-    if call.params.has("sf_verifier") {
-        return Err(Fallback("safe files verifier"));
-    }
+    safe_domain::check_sf_verifier(&call)?;
     let store = LocalStore::from_env(call.ctx.app.test_mode)?;
     let pool = call.ctx.app.db.default_pool();
     let id = parse_numeric_id(&raw_id)?;
 
+    let ctx_kind = ctx_spec.as_ref().map(|(k, _)| *k);
     let att = match ctx_spec {
         Some((kind, cid)) => {
             let rctx = match resolve_context(&call, kind, &cid).await? {
                 Ok(c) => c,
                 Err(_) => return Err(Fallback("download context not found HTML")),
             };
+            // `show_relative`: the file id names the file only when its path matches
+            if let Some(path) = &file_path {
+                let named = fdb::attachment_by_id(pool, id).await?.filter(|a| {
+                    a.context_type.as_deref() == Some(rctx.context_type) && a.context_id == Some(rctx.context_id)
+                });
+                let Some(named) = named else { return Err(Fallback("show_relative path lookup")) };
+                if !safe_domain::matches_path(pool, &named, path).await? {
+                    return Err(Fallback("show_relative path lookup"));
+                }
+            }
             match fdb::attachment_or_replacement(pool, rctx.context_type, rctx.context_id, id)
                 .await?
             {
@@ -4583,21 +4669,12 @@ async fn file_download_action(
         },
     )
     .await?;
-    // Check `safer_domain_available?` — if `files_domain` or `HostUrl.file_host` differs from
-    // the request host, Rails issues a 302 redirect with an `sf_verifier` JWT.
-    let fhost = default_file_host(
-        perm.facts
-            .accounts
-            .get(&domain_root)
-            .and_then(|a| a.settings.str("files_domain")),
-    );
-    let req_host = call.origin
-        .strip_prefix("https://")
-        .or_else(|| call.origin.strip_prefix("http://"))
-        .unwrap_or(&call.origin);
-    if !req_host.eq_ignore_ascii_case(&fhost) {
-        return Err(Fallback("safer files domain redirect"));
-    }
+    let files_domain = perm
+        .facts
+        .accounts
+        .get(&domain_root)
+        .and_then(|a| a.settings.str("files_domain"))
+        .map(str::to_string);
 
     let can_read = check_attachment_access(
         pool,
@@ -4648,7 +4725,7 @@ async fn file_download_action(
     {
         true
     } else if inline_content && !download_frd {
-        if call.params.has("wrap") {
+        if file_path.is_none() && call.params.has("wrap") {
             return Err(Fallback("inline wrap redirect"));
         }
         true
@@ -4656,6 +4733,39 @@ async fn file_download_action(
         false
     };
 
+    // `render_or_redirect_to_stored_file`: off to the safe files domain
+    if let Some(host) = safe_domain::safer_domain(&call, files_domain.as_deref())? {
+        if att.instfs_uuid.is_some() || att.media_entry_id.is_some() {
+            return Err(Fallback("safer files domain redirect"));
+        }
+        let relative = match (att.context_type.as_deref(), att.context_id, ctx_kind) {
+            (Some("Course"), Some(id), Some("Course")) => Some(("courses", id)),
+            (Some("User"), Some(id), Some("User")) => Some(("users", id)),
+            (Some("User"), Some(id), None) if viewer == Some(id) => Some(("users", id)),
+            (_, _, Some(_)) => return Err(Fallback("safer files domain redirect")),
+            _ => None,
+        };
+        let url = safe_domain::safe_domain_file_url(
+            &call,
+            safe_domain::SafeUrl {
+                att: &att,
+                permission: &["read", "download"],
+                download: !inline,
+                return_url: None,
+                relative,
+                fullpath: &fullpath,
+                host: &host,
+            },
+        )
+        .await?;
+        let mut res = crate::redirect::found(&url);
+        res.headers_mut().insert(
+            axum::http::header::HeaderName::from_static("x-robots-tag"),
+            HeaderValue::from_static("noindex, nofollow"),
+        );
+        file_store::set_cache_header(res.headers_mut(), &att, att.filename.as_deref().unwrap_or(""), now);
+        return Ok(res);
+    }
     file_store::send_local_file(pool, &store, &att, inline, now).await
 }
 
@@ -5354,13 +5464,6 @@ fn default_canvas_host() -> String {
         }
     }
     "localhost".to_string()
-}
-
-fn default_file_host(account_files_domain: Option<&str>) -> String {
-    if let Some(d) = account_files_domain.filter(|s| !s.is_empty()) {
-        return d.to_string();
-    }
-    default_canvas_host()
 }
 
 trait EmptyResp {

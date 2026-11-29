@@ -448,6 +448,71 @@ pub async fn attachment_master_restrictions(
     .map(|o| o.flatten())
 }
 
+/// `MasterTemplate.full_template_for(course)`: `active.for_full_course.first`.
+pub async fn full_master_template_id(pool: &PgPool, course_id: i64) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM public.master_courses_master_templates
+         WHERE course_id = $1 AND workflow_state = 'active' AND full_course IS TRUE
+         ORDER BY id LIMIT 1",
+    )
+    .bind(course_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `(migration_id, restrictions)` of master content tags, in one template or any.
+pub async fn master_content_tag_restrictions(
+    pool: &PgPool,
+    template_id: Option<i64>,
+    migration_ids: &[String],
+) -> Result<Vec<(String, Option<String>)>, sqlx::Error> {
+    if migration_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT migration_id, restrictions FROM public.master_courses_master_content_tags
+         WHERE migration_id = ANY($1) AND ($2::bigint IS NULL OR master_template_id = $2)",
+    )
+    .bind(migration_ids)
+    .bind(template_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `MasterCourses::FolderHelper.locked_folder_ids_for_course`'s pairs:
+/// distinct `(folder_id, restrictions)` of the course's live blueprint-synced files.
+pub async fn child_course_folder_restrictions(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<Vec<(Option<i64>, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT DISTINCT a.folder_id, t.restrictions FROM public.attachments a
+         INNER JOIN public.master_courses_master_content_tags t ON a.migration_id = t.migration_id
+         WHERE a.context_type = 'Course' AND a.context_id = $1 AND a.file_state <> 'deleted'
+           AND a.migration_id IS NOT NULL AND a.migration_id LIKE 'mastercourse_%'",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// The folders and all their ancestors.
+pub async fn folders_with_ancestors(pool: &PgPool, ids: &[i64]) -> Result<Vec<i64>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_scalar(
+        "WITH RECURSIVE t AS (
+           SELECT id, parent_folder_id FROM public.folders WHERE id = ANY($1)
+           UNION
+           SELECT f.id, f.parent_folder_id FROM public.folders f INNER JOIN t ON f.id = t.parent_folder_id
+         ) SELECT DISTINCT id FROM t",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
 // ---------------------------------------------------------------------------
 // Folder queries
 // ---------------------------------------------------------------------------

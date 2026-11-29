@@ -1346,7 +1346,12 @@ pub async fn send_local_file(
         headers.insert(header::CONTENT_DISPOSITION, v);
     }
 
-    // `AttachmentHelper#set_cache_header(attachment, direct = true)`
+    set_cache_header(headers, att, &fname, now);
+    Ok(resp)
+}
+
+/// `AttachmentHelper#set_cache_header(attachment, direct = true)`.
+pub fn set_cache_header(headers: &mut axum::http::HeaderMap, att: &AttachmentRow, fname: &str, now: NaiveDateTime) {
     let is_text_or_html = att
         .content_type
         .as_deref()
@@ -1356,7 +1361,7 @@ pub async fn send_local_file(
     if !is_text_or_html {
         headers.insert(
             header::CACHE_CONTROL,
-            HeaderValue::from_static("private, max-age=86400"),
+            HeaderValue::from_static("max-age=86400, private"),
         );
         let expires = (now + TimeDelta::days(1))
             .and_utc()
@@ -1369,7 +1374,6 @@ pub async fn send_local_file(
         headers.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
-    Ok(resp)
 }
 
 /// `Attachment#disposition_filename` (`app/models/attachment.rb:1272-1284`).

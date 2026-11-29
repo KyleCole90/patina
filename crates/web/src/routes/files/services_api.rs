@@ -1,0 +1,163 @@
+//! `services_api#rce_config` (`GET /api/v1/services/rce_config`) and the
+//! logged-out refusal of `services_api#start_kaltura_session`.
+//!
+//! `rce_config` is a projection of the page `js_env` for `@context` (none, or
+//! a course from `course_id`). A Kaltura session needs the Kaltura client,
+//! which the test setup doesn't have, so a logged-in request goes to Rails.
+
+use axum::extract::{Request, State};
+use axum::response::Response;
+use serde_json::{Map, Value, json};
+
+use crate::AppState;
+use crate::api::{self, ApiError, Call, Fallback};
+use crate::page::rce::{RceContext, RceInputs, apply_rcs_test_host, insert_rce_js_env};
+use crate::page::{self, CourseShell, Page, Req, Shell};
+
+/// Rights `rce_js_env` reads on a course.
+const COURSE_RIGHTS: &[&str] = &["manage_files_add", "manage_files_edit", "read_as_admin"];
+
+pub(super) async fn start_kaltura_session(State(app): State<AppState>, req: Request) -> Response {
+    api::serve(app, req, |call| async move {
+        if call.ctx.login.is_none() {
+            return Ok(call.error(ApiError::Unauthenticated));
+        }
+        Err(Fallback("kaltura startSession"))
+    })
+    .await
+}
+
+pub(super) async fn rce_config(State(app): State<AppState>, req: Request) -> Response {
+    let (host, scheme, accept_language, user_agent, cdn, path, fullpath) = {
+        let h = |name: &str| req.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_string);
+        (
+            h("host").unwrap_or_else(|| "localhost".into()),
+            h("x-forwarded-proto").unwrap_or_else(|| "http".into()),
+            h("accept-language"),
+            h("user-agent"),
+            h("x-canvas-test-cdn-host"),
+            req.uri().path().to_string(),
+            req.uri().path_and_query().map(|p| p.as_str().to_string()).unwrap_or_default(),
+        )
+    };
+    api::serve(app, req, move |call| async move {
+        if cdn.is_some() {
+            return Err(Fallback("rce_config CDN host"));
+        }
+        if call.ctx.login.is_none() {
+            return Ok(call.error(ApiError::Unauthenticated));
+        }
+        let Call { mut ctx, params, enc, .. } = call;
+        // an access token (checked by `api::serve`) reads the same `js_env`; the
+        // shell only refuses tokens because a page needs the session
+        if let Some(login) = ctx.login.as_mut() {
+            login.source = crate::Source::Session;
+        }
+        let test_host = ctx.test_host.clone();
+        let req = Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host: None, html_format: true };
+        match build(&req).await? {
+            Ok(v) => Ok(enc.render(axum::http::StatusCode::OK, v)),
+            Err(e) => Ok(e.render(enc)),
+        }
+    })
+    .await
+}
+
+async fn build(req: &Req) -> Result<Result<Value, ApiError>, Fallback> {
+    for p in ["account_id", "group_id", "user_id", "context_type"] {
+        if req.params.has(p) {
+            return Err(Fallback("rce_config non-course context"));
+        }
+    }
+    let pool = req.ctx.app.db.default_pool();
+    if canvas_db::gradebook_rows::plugin_setting_enabled(pool, "kaltura").await? {
+        return Err(Fallback("rce_config kaltura settings"));
+    }
+    let shell = Shell::load(req).await?;
+    let course = match req.params.get("course_id") {
+        None => None,
+        Some(raw) => {
+            let Ok(id) = raw.parse::<i64>() else {
+                return Err(Fallback("rce_config non-numeric course_id"));
+            };
+            if canvas_db::page_env_store::course_env(pool, id).await?.is_none() {
+                return Ok(Err(ApiError::NotFound));
+            }
+            Some(CourseShell::load(req, &shell, id, COURSE_RIGHTS).await?)
+        }
+    };
+    let rce_context = match &course {
+        Some(c) => RceContext::Course {
+            account_id: c.course.account_id,
+            can_upload_files: c.can("manage_files_add"),
+            can_edit_files: c.can("manage_files_edit"),
+            read_as_admin: c.can("read_as_admin"),
+            files_tab_enabled: c.tab_enabled(page::nav::TAB_FILES),
+        },
+        None => RceContext::None,
+    };
+    let page = match course {
+        Some(c) => c.page(Page::default()),
+        None => Page::default(),
+    };
+    let mut env: Map<String, Value> = page::json_env(req, &shell, page.context.as_ref()).await?;
+    insert_rce_js_env(
+        &mut env,
+        &RceInputs {
+            pool,
+            test_mode: req.ctx.app.test_mode,
+            domain: &req.host,
+            has_user: true,
+            context: rce_context,
+            account_chain: None,
+        },
+    )
+    .await?;
+    apply_rcs_test_host(req, &shell, page.context.as_ref(), &mut env).await?;
+
+    let base_url = format!("{}://{}", req.scheme, shell.default_host);
+    let with_base = |v: &Value| -> Value {
+        match v.as_str() {
+            Some(s) => json!(format!("{base_url}{s}")),
+            None => Value::Null,
+        }
+    };
+    let urls = |k: &str| -> Value {
+        Value::Array(env.get(k).and_then(Value::as_array).map(|a| a.iter().map(with_base).collect()).unwrap_or_default())
+    };
+    let get = |k: &str| env.get(k).cloned().unwrap_or(Value::Null);
+    let locales = env.get("LOCALES").and_then(Value::as_array).cloned().unwrap_or_else(|| vec![json!("en")]);
+    let features: Map<String, Value> = env
+        .get("FEATURES")
+        .and_then(Value::as_object)
+        .map(|f| f.iter().map(|(k, v)| (k.clone(), json!(truthy(v)))).collect())
+        .unwrap_or_default();
+    Ok(Ok(json!({
+        "RICH_CONTENT_APP_HOST": get("RICH_CONTENT_APP_HOST"),
+        "RICH_CONTENT_CAN_UPLOAD_FILES": get("RICH_CONTENT_CAN_UPLOAD_FILES"),
+        "RICH_CONTENT_INST_RECORD_TAB_DISABLED": get("RICH_CONTENT_INST_RECORD_TAB_DISABLED"),
+        "RICH_CONTENT_FILES_TAB_DISABLED": get("RICH_CONTENT_FILES_TAB_DISABLED"),
+        "RICH_CONTENT_CAN_EDIT_FILES": get("RICH_CONTENT_CAN_EDIT_FILES"),
+        "K5_SUBJECT_COURSE": get("K5_SUBJECT_COURSE"),
+        "K5_HOMEROOM_COURSE": get("K5_HOMEROOM_COURSE"),
+        "context_asset_string": get("context_asset_string"),
+        "DEEP_LINKING_POST_MESSAGE_ORIGIN": get("DEEP_LINKING_POST_MESSAGE_ORIGIN"),
+        "current_user_id": get("current_user_id"),
+        "disable_keyboard_shortcuts": get("disable_keyboard_shortcuts"),
+        "rce_auto_save_max_age_ms": get("rce_auto_save_max_age_ms"),
+        "editorButtons": page.editor_buttons,
+        "kalturaSettings": { "hide_rte_button": false },
+        "LOCALES": locales,
+        "LOCALE": locales[0],
+        "active_brand_config_json_url": with_base(&get("active_brand_config_json_url")),
+        "url_for_high_contrast_tinymce_editor_css": urls("url_for_high_contrast_tinymce_editor_css"),
+        "url_to_what_gets_loaded_inside_the_tinymce_editor_css": urls("url_to_what_gets_loaded_inside_the_tinymce_editor_css"),
+        "FEATURES": features,
+        "LTI_LAUNCH_FRAME_ALLOWANCES": get("LTI_LAUNCH_FRAME_ALLOWANCES"),
+    })))
+}
+
+/// Ruby's `!!v`.
+fn truthy(v: &Value) -> bool {
+    !matches!(v, Value::Null | Value::Bool(false))
+}
