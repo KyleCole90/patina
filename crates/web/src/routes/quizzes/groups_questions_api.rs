@@ -848,14 +848,13 @@ async fn questions_index_action(
             let bank_id = q
                 .assessment_question_id
                 .and_then(|aid| bank_map.get(&aid).copied());
-            out.push(serialize_question_json(
-                q,
-                qdata_by_id.get(&q.id),
-                censored,
-                include_bank_id,
-                bank_id,
-                plain_html,
-            )?);
+            // `questions_json`: each question's HTML through `api_user_content`
+            // at `quiz_question_#{id}` unless `plain_html`
+            let mut v = serialize_question_json(q, qdata_by_id.get(&q.id), censored, include_bank_id, bank_id, true)?;
+            if !plain_html {
+                rewrite_question_html(&call, &mut v, course.id, &format!("quiz_question_{}", q.id)).await?;
+            }
+            out.push(v);
         }
 
         let base_url = format!(
@@ -891,14 +890,11 @@ async fn questions_index_action(
         let bank_id = q
             .assessment_question_id
             .and_then(|aid| bank_map.get(&aid).copied());
-        out.push(serialize_question_json(
-            q,
-            None,
-            false,
-            include_bank_id,
-            bank_id,
-            plain_html,
-        )?);
+        let mut v = serialize_question_json(q, None, false, include_bank_id, bank_id, true)?;
+        if !plain_html {
+            rewrite_question_html(&call, &mut v, course.id, &format!("quiz_question_{}", q.id)).await?;
+        }
+        out.push(v);
     }
 
     let base_url = format!(
