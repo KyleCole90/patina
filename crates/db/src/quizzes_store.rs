@@ -5066,3 +5066,51 @@ pub async fn user_differentiation_tag_ids(pool: &PgPool, user_id: i64) -> Result
     .fetch_all(pool)
     .await
 }
+
+/// What `Attachment#destroy_permanently_plus` reads for a quiz report CSV:
+/// `(root_attachment_id, filename, instfs_uuid, children, lti_assets)`.
+pub async fn report_attachment_for_destroy(
+    pool: &PgPool,
+    id: i64,
+) -> Result<Option<(Option<i64>, Option<String>, Option<String>, i64, i64)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT a.root_attachment_id, a.filename, a.instfs_uuid, \
+           (SELECT count(*) FROM public.attachments c WHERE c.root_attachment_id = a.id), \
+           (SELECT count(*) FROM public.lti_assets l WHERE l.attachment_id = a.id) \
+         FROM public.attachments a WHERE a.id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `destroy_permanently!` (ActiveRecord `destroy`) of an attachment with no
+/// children: its `dependent: :destroy` media tracks and estimated duration,
+/// then the row.
+pub async fn destroy_attachment_row(pool: &PgPool, id: i64) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    for sql in [
+        "DELETE FROM public.media_tracks WHERE attachment_id = $1",
+        "DELETE FROM public.estimated_durations WHERE attachment_id = $1",
+        "DELETE FROM public.attachments WHERE id = $1",
+    ] {
+        sqlx::query(sql).bind(id).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// `statistics.progress&.destroy`: the stats' progresses (`has_one`: at most one is expected).
+pub async fn quiz_statistics_progress_ids(pool: &PgPool, stats_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM public.progresses WHERE context_type = 'Quizzes::QuizStatistics' AND context_id = $1 ORDER BY id",
+    )
+    .bind(stats_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn delete_progress_row(pool: &PgPool, id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM public.progresses WHERE id = $1").bind(id).execute(pool).await?;
+    Ok(())
+}

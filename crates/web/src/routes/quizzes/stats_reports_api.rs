@@ -613,12 +613,28 @@ async fn reports_abort_action(
         return Ok(call.error(ApiError::NotFound));
     };
 
-    // Case 1: already generated CSV attachment -> fallback to Rails `destroy_permanently_plus`
-    if qdb::find_quiz_statistics_attachment_id(pool, stat.id)
-        .await?
-        .is_some()
-    {
-        return Err(Fallback("quiz_report abort destroys csv attachment"));
+    // Case 1: a generated CSV: `csv_attachment.destroy_permanently_plus`, then
+    // `statistics.progress&.destroy`
+    if let Some(att_id) = qdb::find_quiz_statistics_attachment_id(pool, stat.id).await? {
+        let Some((root, filename, instfs, children, lti_assets)) =
+            qdb::report_attachment_for_destroy(pool, att_id).await?
+        else {
+            return Err(Fallback("quiz_report abort attachment row"));
+        };
+        let progresses = qdb::quiz_statistics_progress_ids(pool, stat.id).await?;
+        if root.is_some() || instfs.is_some() || children > 0 || lti_assets > 0 || progresses.len() > 1 {
+            return Err(Fallback("quiz_report abort destroys csv attachment"));
+        }
+        // `destroy_content`: `FileUtils.rm_f(full_filename)` on local storage
+        if let Some(name) = filename.as_deref() {
+            let store = crate::file_store::LocalStore::from_env(call.ctx.app.test_mode)?;
+            let _ = std::fs::remove_file(store.full_filename(att_id, name));
+        }
+        qdb::destroy_attachment_row(pool, att_id).await?;
+        if let Some(pid) = progresses.first() {
+            qdb::delete_progress_row(pool, *pid).await?;
+        }
+        return Ok(StatusCode::NO_CONTENT.into_response());
     }
 
     let mut conn = pool.acquire().await?;
