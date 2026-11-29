@@ -309,10 +309,6 @@ async fn profile_show_own(req: Req, shell: Shell) -> Result<Response, Fallback> 
     if !db::list_user_services(pool, me, None, false).await?.is_empty() {
         return Err(Fallback("profile#show user_services"));
     }
-    if service_enabled(shell.root.allowed_services.as_deref(), "avatars") {
-        return Err(Fallback("profile#show avatar block"));
-    }
-
     let need = Need { users: vec![me], viewer: Some(me), ..Need::default() };
     let rows = Rows::load(pool, &need, root_id).await?;
     let mut pscope = rows.policy_scope(Some(me), root_id);
@@ -444,8 +440,7 @@ struct ProfileHtml<'a> {
     can_manage_root: bool,
 }
 
-/// `profile/show.html.erb` for the owner, legacy (non-`instui_nav`) layout,
-/// avatars off.
+/// `profile/show.html.erb` for the owner, legacy (non-`instui_nav`) layout.
 fn profile_page_html(h: &ProfileHtml<'_>) -> Result<String, Fallback> {
     let root_settings = &h.shell.root_settings;
     let name = html_esc(h.short_name);
@@ -453,6 +448,23 @@ fn profile_page_html(h: &ProfileHtml<'_>) -> Result<String, Fallback> {
     let mut o = String::with_capacity(4096);
     o.push_str("<div class=\"ic-Profile-layout\">\n  <h1>User Profile</h1>\n\n  <div class=\"ic-Profile-layout__Primary\">\n    \n");
     o.push_str("  <div class=\"header-block legacy\">\n    <div  class=\"account-info-block\">\n");
+    if service_enabled(h.shell.root.allowed_services.as_deref(), "avatars") {
+        // `avatar(@user_data[:id], size: 128, url: nil, ...)`: a span, sized
+        let av = html_esc(&h.shell.avatar_url);
+        o.push_str("        <div class=\"image-block-image profile-avatar-wrapper\">\n");
+        if h.ed.avatar {
+            let _ = write!(
+                o,
+                "            <span class=\"fs-exclude avatar profile_pic_link\" style=\"background-image: url({av});width: 128px;height: 128px\"><span class=\"screenreader-only\">{name}</span><i class=\"icon-edit\"></i></span>\n                <button id=\"profile-edit-link\" class=\"btn btn-small profile-edit-link\" aria-label=\"Click to change profile picture for {name}\">\n                    Edit Profile Picture\n                </button>\n                <div id=\"avatar-modal-mount\"></div>\n"
+            );
+        } else {
+            let _ = writeln!(
+                o,
+                "            <span class=\"fs-exclude avatar \" style=\"background-image: url({av});width: 128px;height: 128px\"><span class=\"screenreader-only\">{name}</span></span>"
+            );
+        }
+        o.push_str("        </div>\n");
+    }
     o.push_str("<form id=\"edit_profile_form\" class=\"ic-Form-control\" novalidate=\"novalidate\" action=\"/profile/update_profile\" accept-charset=\"UTF-8\" method=\"post\"><input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" /><input type=\"hidden\" name=\"_method\" value=\"put\" autocomplete=\"off\" />\n");
     o.push_str("  <div class=\"content-block\">\n    <div class=\"profileContent__Block\">\n");
     let _ = write!(o, "      <h2 class=\"hide-if-editing\">{name} {pron}</h2>\n");

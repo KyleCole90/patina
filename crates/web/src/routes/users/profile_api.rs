@@ -38,6 +38,7 @@ use super::{
     parse_user_param, pref_hash_set, require_user, ruby_array, unauthorized,
 };
 use crate::api::{self, ApiError, Call, Fallback, Page, Param};
+use crate::routes::auth::session_cookie::SessionHash;
 use crate::{AppState, Source};
 
 const MAX_UUIDS_IN_FILTER: usize = 100;
@@ -73,7 +74,8 @@ pub async fn api_update(
     Path(id): Path<String>,
     req: Request,
 ) -> Response {
-    api::serve_json(app, req, move |call| api_update_action(call, id)).await
+    let headers = req.headers().clone();
+    api::serve_json(app, req, move |call| api_update_action(call, id, headers)).await
 }
 
 pub async fn post_api_update(
@@ -82,11 +84,12 @@ pub async fn post_api_update(
     req: Request,
 ) -> Response {
     let header = super::method_override_header(&req);
+    let headers = req.headers().clone();
     api::serve_json(app, req, move |call| async move {
         if !super::post_is_put(&call, header.as_deref()) {
             return Err(Fallback("POST /api/v1/users/:id without _method=put"));
         }
-        api_update_action(call, id).await
+        api_update_action(call, id, headers).await
     })
     .await
 }
@@ -766,19 +769,35 @@ pub(super) async fn user_json_value_by_id(
 // PUT /api/v1/users/:id (`users#update`)
 // ============================================================================
 
-async fn api_update_action(call: Call, id_raw: String) -> Outcome {
+async fn api_update_action(call: Call, id_raw: String, headers: axum::http::HeaderMap) -> Outcome {
     let me = match require_user(&call).await? {
         Ok(u) => u,
         Err(res) => return Ok(res),
     };
-    if call.params.get("override_sis_stickiness").is_some()
-        || call.params.get("redirect_to_previous").is_some()
-    {
+    if call.params.get("override_sis_stickiness").is_some() {
         return Err(Fallback("users#update special params"));
     }
-    if call.ctx.session.as_ref().is_some_and(|s| s.unported_page_state) {
+    // `redirect_to_previous` (the terms re-accept form) answers with a
+    // redirect that rewrites the session, so it can carry `require_terms`
+    // and a flash; any other page state stays in Rails
+    let redirect_back = call.params.get("redirect_to_previous").is_some_and(|s| !s.trim().is_empty());
+    if call.ctx.session.as_ref().is_some_and(|s| {
+        if redirect_back { s.page_state_besides_flash || s.used_remember_me_token } else { s.unported_page_state }
+    }) {
         return Err(Fallback("users#update session state"));
     }
+    // `session.delete(:require_terms)` and `flash[:notice]`, settled before any write
+    let redirect_sess = if redirect_back {
+        let key = call.ctx.app.cookie_key.as_ref().ok_or(Fallback("users#update redirect_to_previous without a cookie key"))?;
+        let mut sess = SessionHash::from_headers_with_expiry(key, &headers, call.ctx.clock.now().timestamp(), call.ctx.session_expire_after);
+        sess.delete("require_terms");
+        if !sess.flash_keep_set("notice", "User was successfully updated.") {
+            return Err(Fallback("users#update unexpected flash shape"));
+        }
+        Some(sess)
+    } else {
+        None
+    };
     let target_id = parse_user_param(&id_raw, me)?;
     let pool = call.ctx.app.db.default_pool();
     let Some(user) = db::find_user(pool, target_id).await? else {
@@ -1090,6 +1109,26 @@ async fn api_update_action(call: Call, id_raw: String) -> Outcome {
     if user_hash.contains_key("terms_of_use") {
         includes.push("terms_of_use".into());
     }
+    // `require_acceptance_of_terms`: from the session, or an API request
+    // accepting terms the account requires. It validates the box and records
+    // `preferences[:accepted_terms]`.
+    let session_terms = call.ctx.session.as_ref().is_some_and(|s| s.require_terms);
+    if session_terms && !accept_terms {
+        return Err(Fallback("users#update terms_of_use acceptance validation"));
+    }
+    let record_terms = accept_terms
+        && (session_terms || {
+            let root_row = canvas_db::auth_rows::find_account(pool, root_id).await?;
+            let auth_user = canvas_db::auth_rows::find_user(pool, target_id).await?.ok_or(Fallback("users#update auth user"))?;
+            crate::routes::auth::check_require_acceptance_of_terms(pool, root_id, root_row.as_ref(), &auth_user).await?
+        });
+    let preferences = if record_terms {
+        let mut entries = decode_prefs_hash(user.preferences.as_deref())?;
+        pref_hash_set(&mut entries, "accepted_terms", Yaml::Time(super::create::yaml_time(call.ctx.clock.now_naive())));
+        Some(yaml::encode(&Yaml::Hash(entries)))
+    } else {
+        user.preferences.clone()
+    };
     let now = call.ctx.clock.now_naive();
     if new_email.is_some() {
         // the new channel's validations: `banned_email_domains`, `under_user_cc_limit`
@@ -1149,7 +1188,7 @@ async fn api_update_action(call: Call, id_raw: String) -> Outcome {
         new_time_zone.as_deref(),
         new_locale.as_deref(),
         new_pronouns.as_deref(),
-        user.preferences.as_deref(),
+        preferences.as_deref(),
         now,
     )
     .await?;
@@ -1178,6 +1217,19 @@ async fn api_update_action(call: Call, id_raw: String) -> Outcome {
     let rows2 = Rows::load(pool, &need, root_id).await?;
     let mut extra = load_extra_user_data(&call, &mut perm, &rows2, me, &updated_user, root_id, &includes).await?;
     extra.avatar_location_plain = location_plain;
+    if let (Some(mut sess), Some(key)) = (redirect_sess, call.ctx.app.cookie_key.as_ref()) {
+        // `redirect_back_or_to(user_url(@user))`, other hosts allowed
+        let now_ts = call.ctx.clock.now().timestamp();
+        let target = headers
+            .get(header::REFERER)
+            .and_then(|v| v.to_str().ok())
+            .filter(|r| !r.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("{}/users/{target_id}", call.origin));
+        let mut res = crate::redirect::found(&target);
+        res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, now_ts));
+        return Ok(res);
+    }
     let origin = call.origin.as_str();
     let json = perm
         .ask(|p| {

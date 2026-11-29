@@ -67,7 +67,7 @@ fn email_valid(s: &str) -> Result<bool, Fallback> {
     }
 }
 
-fn yaml_time(t: NaiveDateTime) -> YamlTime {
+pub(super) fn yaml_time(t: NaiveDateTime) -> YamlTime {
     YamlTime {
         year: t.year(),
         month: t.month() as u8,
