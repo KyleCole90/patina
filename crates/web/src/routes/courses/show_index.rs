@@ -175,6 +175,13 @@ async fn api_show_action(
     if includes.iter().any(|i| i == "syllabus_body") {
         crate::user_content::prerender_syllabi(&call, &mut rows, me).await;
     }
+    if includes.iter().any(|i| i == "tabs") {
+        if let Some(full) = cdb::course_by_id(pool, course.id).await? {
+            if let Some(tabs) = super::tabs::course_tabs_values(&call, &full).await? {
+                rows.course_tabs.insert(course.id, Value::Array(tabs));
+            }
+        }
+    }
     let mut perm = Perm::load(
         &call,
         &rows.policy_scope(me, call.ctx.domain_root_account.id),
@@ -286,7 +293,6 @@ async fn courses_for_user_response(call: &Call, subject_user_id: i64, paginate_p
     for unported_inc in [
         "passback_status",
         "favorites",
-        "tabs",
         "post_manually",
         "needs_grading_count",
         "html_url",
@@ -600,6 +606,14 @@ async fn courses_for_user_response(call: &Call, subject_user_id: i64, paginate_p
     if includes.iter().any(|i| i == "course_progress") {
         for &cid in &page_course_ids {
             progress.insert(cid, super::misc::course_progress_evaluated(call, cid, subject_user_id).await?);
+        }
+    }
+    if includes.iter().any(|i| i == "tabs") {
+        for &cid in &page_course_ids {
+            let Some(course) = cdb::course_by_id(pool, cid).await? else { continue };
+            if let Some(tabs) = super::tabs::course_tabs_values(call, &course).await? {
+                rows.course_tabs.insert(cid, Value::Array(tabs));
+            }
         }
     }
     let mut perm = Perm::load(

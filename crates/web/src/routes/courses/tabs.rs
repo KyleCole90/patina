@@ -263,6 +263,21 @@ async fn course_tabs_action(
     Ok(call.json(Value::Array(out)))
 }
 
+/// `tabs_available_json(course, user, session, ["external"])`, as
+/// `course_json`'s `tabs`; `None` when the user can't read the course.
+pub(super) async fn course_tabs_values(call: &Call, course: &cdb::CourseFull) -> Result<Option<Vec<Value>>, Fallback> {
+    let Some((true, tabs)) = compute_course_tabs(call, course, true, false).await? else {
+        return Ok(None);
+    };
+    let ctx_origin = context_origin(call.ctx.test_host.as_deref());
+    Ok(Some(
+        tabs.iter()
+            .enumerate()
+            .map(|(i, t)| tab_to_json(t, i + 1, &ctx_origin, &call.origin, "courses", course.id))
+            .collect(),
+    ))
+}
+
 async fn update_course_tab_action(
     call: Call,
     raw_course: String,
