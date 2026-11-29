@@ -2725,3 +2725,83 @@ pub async fn assessment_question_context(
     .fetch_optional(pool)
     .await
 }
+
+/// `Attachment#clone_for(context)` into a context with no folders (an
+/// `AssessmentQuestion`), on one shard and without `overwrite`: record the
+/// source's `ClonedItem`, then copy the row as a new root-linked attachment.
+/// Returns `(id, uuid)` of the copy, or the existing active copy in that
+/// context (`find_existing_attachment_for_clone`). `None` if the source is gone.
+pub async fn clone_attachment_into(
+    pool: &PgPool,
+    source_id: i64,
+    context_type: &str,
+    context_id: i64,
+    root_account_id: Option<i64>,
+    migration_key: &str,
+    uuid: &str,
+    now: NaiveDateTime,
+) -> Result<Option<(i64, String)>, sqlx::Error> {
+    let src: Option<(Option<i64>,)> = sqlx::query_as("SELECT cloned_item_id FROM public.attachments WHERE id = $1")
+        .bind(source_id)
+        .fetch_optional(pool)
+        .await?;
+    let Some((cloned,)) = src else {
+        return Ok(None);
+    };
+    let cloned_item_id = match cloned {
+        Some(c) => c,
+        None => {
+            let c = ensure_cloned_item(pool, "Attachment", source_id, now).await?;
+            sqlx::query("UPDATE public.attachments SET cloned_item_id = $1 WHERE id = $2")
+                .bind(c)
+                .bind(source_id)
+                .execute(pool)
+                .await?;
+            c
+        }
+    };
+    let existing: Option<(i64, String)> = sqlx::query_as(
+        "SELECT id, uuid FROM public.attachments \
+         WHERE context_type = $1 AND context_id = $2 AND file_state <> 'deleted' \
+           AND (id = $3 OR (cloned_item_id = $4 AND (migration_id IS NULL OR migration_id = $5))) \
+         ORDER BY id = $3 DESC LIMIT 1",
+    )
+    .bind(context_type)
+    .bind(context_id)
+    .bind(source_id)
+    .bind(cloned_item_id)
+    .bind(migration_key)
+    .fetch_optional(pool)
+    .await?;
+    if existing.is_some() {
+        return Ok(existing);
+    }
+    let row: (i64, String) = sqlx::query_as(
+        "INSERT INTO public.attachments \
+           (context_id, context_type, size, folder_id, content_type, filename, uuid, display_name, \
+            created_at, updated_at, workflow_state, user_id, locked, file_state, deleted_at, position, \
+            lock_at, unlock_at, could_be_locked, root_attachment_id, cloned_item_id, migration_id, \
+            namespace, media_entry_id, md5, encoding, need_notify, upload_error_message, \
+            replacement_attachment_id, usage_rights_id, modified_at, viewed_at, instfs_uuid, \
+            root_account_id, category, word_count, visibility_level, only_visible_to_overrides) \
+         SELECT $2, $3, s.size, NULL, s.content_type, s.filename, $4, s.display_name, \
+            $5, $5, 'processed', NULL, s.locked, s.file_state, s.deleted_at, s.position, \
+            s.lock_at, s.unlock_at, s.could_be_locked, COALESCE(s.root_attachment_id, s.id), $6, $7, \
+            s.namespace, s.media_entry_id, s.md5, s.encoding, s.need_notify, s.upload_error_message, \
+            s.replacement_attachment_id, s.usage_rights_id, s.modified_at, s.viewed_at, s.instfs_uuid, \
+            $8, s.category, s.word_count, s.visibility_level, s.only_visible_to_overrides \
+         FROM public.attachments s WHERE s.id = $1 \
+         RETURNING id, uuid",
+    )
+    .bind(source_id)
+    .bind(context_id)
+    .bind(context_type)
+    .bind(uuid)
+    .bind(now)
+    .bind(cloned_item_id)
+    .bind(migration_key)
+    .bind(root_account_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(Some(row))
+}
