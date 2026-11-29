@@ -5850,3 +5850,13 @@ pub async fn active_assignment_positions_in_group(
     .fetch_all(pool)
     .await
 }
+
+/// `assignment.settings = ...` on a just-created row (the jsonb `settings` column).
+pub async fn set_assignment_settings(pool: &PgPool, assignment_id: i64, settings_json: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.assignments SET settings = $2::jsonb WHERE id = $1")
+        .bind(assignment_id)
+        .bind(settings_json)
+        .execute(pool)
+        .await?;
+    Ok(())
+}

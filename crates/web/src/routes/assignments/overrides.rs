@@ -1050,9 +1050,13 @@ async fn interpret_override_input(
             Some(p) => match p.text() {
                 None | Some("") => (true, None),
                 // `Time.zone.parse` also reads the quiz form's `toUTCString()` dates
-                Some(s) => match parse_iso8601_utc(s).or_else(|| {
-                    chrono::DateTime::parse_from_rfc2822(s).ok().map(|d| d.naive_utc())
-                }) {
+                // and Ruby's `Time#to_s` ("2031-06-07 17:00:00 UTC" / "... +0000")
+                Some(s) => match parse_iso8601_utc(s)
+                    .or_else(|| chrono::DateTime::parse_from_rfc2822(s).ok().map(|d| d.naive_utc()))
+                    .or_else(|| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S UTC").ok())
+                    .or_else(|| {
+                        chrono::DateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S %z").ok().map(|d| d.naive_utc())
+                    }) {
                     Some(dt) => (true, Some(dt)),
                     None => {
                         errs.push(format!("invalid {field} \"{s}\""));
@@ -1703,13 +1707,233 @@ async fn batch_edit_action(
         return Ok(call.enc.render(StatusCode::BAD_REQUEST, json!({ "errors": err_vals })));
     }
 
-    // Valid multi-assignment transactional batch write -> delegate to Rails so
-    // `SubmissionLifecycleManager` and multi-override validations stay atomic.
-    Err(Fallback(if is_update {
-        "assignment_overrides batch_update write"
+    if !is_update {
+        return Err(Fallback("assignment_overrides batch_create write"));
+    }
+    batch_update_write(&call, course.id, course.root_account_id, me, &items).await
+}
+
+/// `batch_edit(true)` past the envelope checks: `interpret_batch_assignment_overrides_data`
+/// (per-item "assignment not found" / "override not found" / data errors), the first
+/// invalid override's `Api::Errors::Reporter` errors, else every save and each
+/// assignment's `run_if_overrides_changed_later!`, then the overrides in request order.
+async fn batch_update_write(
+    call: &Call,
+    course_id: i64,
+    course_root_account_id: i64,
+    me: i64,
+    items: &[&Param],
+) -> Outcome {
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+    let cmeta = store::course_write_meta(pool, course_id).await?;
+    if cmeta.time_zone.as_deref().is_some_and(|tz| tz != "UTC") {
+        return Err(Fallback("override batch_update non-UTC course time zone"));
+    }
+    let text = |item: &Param, k: &str| match item {
+        Param::Hash(h) => h.get(k).and_then(Param::text).map(str::to_string),
+        _ => None,
+    };
+    // `a.id.to_s == assignment_id.to_s`: only a canonical integer string matches
+    let canon = |s: Option<String>| s.and_then(|s| s.parse::<i64>().ok().filter(|n| n.to_string() == s));
+    let mut asgs: HashMap<i64, store::AssignmentWriteMeta> = HashMap::new();
+    for item in items {
+        if let Some(aid) = canon(text(item, "assignment_id")) {
+            if !asgs.contains_key(&aid) {
+                if let Some(m) = store::find_active_assignment_meta(pool, course_id, aid).await? {
+                    asgs.insert(aid, m);
+                }
+            }
+        }
+    }
+    let asg_ids: Vec<i64> = asgs.keys().copied().collect();
+    let need = AssignmentNeed {
+        course: Some(course_id),
+        assignments: asg_ids.clone(),
+        viewer: Some(me),
+        ..AssignmentNeed::default()
+    };
+    let rows = AssignmentRows::load(pool, &need, call.ctx.domain_root_account.id, now).await?;
+    let (gscope, cw_scope) = rows.policy_scopes(Some(me), call.ctx.domain_root_account.id);
+    let mut perm = CwPerm::load(call, &gscope, &cw_scope).await?;
+    let enc_key = encryption_key(call)?.to_string();
+    let jwt_key = jwt_encryption_key()?;
+    let visible: HashMap<i64, Vec<adb::AssignmentOverride>> = perm
+        .ask(|p| {
+            let v = view(call, p, &rows.base);
+            let av = AssignmentView {
+                view: &v,
+                rows: &rows,
+                encryption_key: &enc_key,
+                jwt_key,
+            };
+            let mut out = HashMap::new();
+            for &aid in &asg_ids {
+                let ovs = visible_overrides_for_user(&av, course_id, aid, me)?;
+                out.insert(aid, ovs.into_iter().cloned().collect::<Vec<_>>());
+            }
+            Ok::<_, Unported>(out)
+        })
+        .await??;
+
+    let mut errors: Vec<Value> = vec![Value::Null; items.len()];
+    let mut planned: Vec<(i64, adb::AssignmentOverride, ParsedOverrideInput)> = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        let Some(aid) = canon(text(item, "assignment_id")).filter(|a| asgs.contains_key(a)) else {
+            errors[i] = json!(["assignment not found"]);
+            continue;
+        };
+        let ov_id = canon(text(item, "id"));
+        let Some(ov) = ov_id.and_then(|id| visible[&aid].iter().find(|o| o.id == id)) else {
+            errors[i] = json!(["override not found"]);
+            continue;
+        };
+        let st = ov.set_type.as_deref().unwrap_or("ADHOC");
+        match interpret_override_input(
+            pool,
+            course_id,
+            asgs[&aid].group_category_id,
+            Some(st),
+            Some(&ov.title),
+            Some(item),
+            &mut perm,
+            me,
+        )
+        .await?
+        {
+            Ok(parsed) => planned.push((aid, ov.clone(), parsed)),
+            Err(errs) => errors[i] = json!(errs),
+        }
+    }
+    if errors.iter().any(|e| !e.is_null()) {
+        return Ok(call.enc.render(StatusCode::BAD_REQUEST, json!({ "errors": errors })));
+    }
+
+    // `overrides.find(&:invalid?)`: only the first invalid override carries errors
+    if let Some(i) = planned.iter().position(|(_, _, p)| p.title.chars().count() > 255) {
+        let mut errors = vec![Value::Null; items.len()];
+        errors[i] = json!({ "errors": { "title": [{
+            "attribute": "title",
+            "message": "is too long (maximum is 255 characters)",
+            "type": "too_long",
+        }] } });
+        return Ok(call.enc.render(StatusCode::BAD_REQUEST, json!({ "errors": errors })));
+    }
+
+    let mut touched: Vec<i64> = Vec::new();
+    for (aid, _, parsed) in &planned {
+        if !touched.contains(aid) {
+            touched.push(*aid);
+        }
+        if parsed.student_ids.is_some() {
+            return Err(Fallback("override batch_update student_ids"));
+        }
+    }
+    if store::course_has_grading_periods(pool, course_id, cmeta.enrollment_term_id).await?
+        || store::any_notifications_exist(pool).await?
+    {
+        return Err(Fallback("override update sub-assignments/grading_periods/notifications"));
+    }
+    let mut slm: Vec<i64> = Vec::new();
+    for &aid in &touched {
+        if asgs[&aid].has_sub_assignments {
+            return Err(Fallback("override update sub-assignments/grading_periods/notifications"));
+        }
+        // `relock_modules!`
+        if store::assignment_in_any_context_module(pool, aid).await? {
+            return Err(Fallback("override update module progression relock"));
+        }
+        if store::assignment_has_any_submissions(pool, aid).await? {
+            slm.push(aid);
+        }
+    }
+    if !slm.is_empty() && store::course_has_graded_submissions(pool, course_id).await? {
+        return Err(Fallback("override update graded submissions score recomputation"));
+    }
+
+    for (aid, existing_ov, parsed) in &planned {
+        let asg = &asgs[aid];
+        let due_at = parsed.due_at.map(fancy_midnight);
+        let lock_at = parsed.lock_at.map(fancy_midnight);
+        let (all_day, all_day_date) = if parsed.due_at_overridden {
+            let (ad, add) = all_day_interpretation(
+                due_at,
+                existing_ov.due_at,
+                existing_ov.all_day.unwrap_or(false),
+                existing_ov.all_day_date,
+            );
+            (Some(ad), add)
+        } else {
+            (Some(false), None)
+        };
+        store::update_assignment_override(
+            pool,
+            existing_ov.id,
+            &store::OverrideWrite {
+                assignment_id: *aid,
+                assignment_version: asg.version_number.unwrap_or(0),
+                quiz_id: existing_ov.quiz_id,
+                quiz_version: None,
+                root_account_id: asg.root_account_id.or(Some(course_root_account_id)),
+                set_type: existing_ov.set_type.as_deref().unwrap_or("ADHOC"),
+                set_id: existing_ov.set_id,
+                title: &parsed.title,
+                due_at_overridden: parsed.due_at_overridden,
+                due_at,
+                all_day,
+                all_day_date,
+                unlock_at_overridden: parsed.unlock_at_overridden,
+                unlock_at: parsed.unlock_at,
+                lock_at_overridden: parsed.lock_at_overridden,
+                lock_at,
+                unassign_item: parsed.unassign_item,
+                student_ids: None,
+                now,
+            },
+        )
+        .await?;
+    }
+    // `run_if_overrides_changed!` (`delay_if_production`): inline in test mode
+    let deprioritize = if call.ctx.app.test_mode && !slm.is_empty() {
+        if canvas_db::modules_rows::module_slm_blockers(pool, course_id, &slm).await? {
+            return Err(Fallback("override batch_update test_mode sync SLM edge case"));
+        }
+        perm.ask(|p| p.feature_enabled(p.site_admin(), "deprioritize_section_overrides_for_nonactive_enrollments"))
+            .await?
     } else {
-        "assignment_overrides batch_create write"
-    }))
+        false
+    };
+
+    for &aid in &slm {
+        if call.ctx.app.test_mode {
+            canvas_db::modules_rows::recompute_slm_for_module_assignments(
+                pool,
+                course_id,
+                course_root_account_id,
+                &[aid],
+                deprioritize,
+                now,
+            )
+            .await?;
+        } else {
+            super::enqueue_slm_recompute(
+                pool,
+                course_id,
+                vec![aid],
+                asgs[&aid].only_visible_to_overrides,
+                Some(me),
+                "rust:assignment_overrides#batch_update",
+                now,
+            )
+            .await?;
+        }
+    }
+
+    let mut out = Vec::with_capacity(planned.len());
+    for (aid, ov, _) in &planned {
+        out.push(serialize_one_override(call, course_id, *aid, ov.id).await?);
+    }
+    Ok(call.json(Value::Array(out)))
 }
 
 // ---------------------------------------------------------------------------

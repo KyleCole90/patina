@@ -467,6 +467,8 @@ async fn web_create_assignment_action(
         "grade_group_students_individually",
         "time_zone_edited",
         "quiz_lti",
+        "new_quizzes_quiz_type",
+        "new_quizzes_anonymous_submission",
     ];
     for (k, v) in ap {
         if !ALLOWED_WEB_KEYS.contains(&k.as_str()) {
@@ -635,8 +637,34 @@ async fn web_create_assignment_action(
         },
     };
 
-    let hide_in_gradebook = ap.get("hide_in_gradebook").is_some_and(super::param_to_bool);
-    let omit_from_final_grade = ap.get("omit_from_final_grade").is_some_and(super::param_to_bool);
+    let mut hide_in_gradebook = ap.get("hide_in_gradebook").is_some_and(super::param_to_bool);
+    let mut omit_from_final_grade = ap.get("omit_from_final_grade").is_some_and(super::param_to_bool);
+    // `update_new_quizzes_params`: only for a `quiz_lti?` assignment, merged into
+    // `settings["new_quizzes"]` in this order
+    let mut new_quizzes = serde_json::Map::new();
+    if quiz_tool.is_some() {
+        let present = |k: &str| ap.get(k).and_then(crate::api::Param::text).filter(|s| !s.trim().is_empty());
+        if let Some(t) = present("new_quizzes_quiz_type") {
+            if !matches!(t, "graded_quiz" | "graded_survey" | "ungraded_survey") {
+                return Err(Fallback("assignments#create web invalid new_quizzes_quiz_type"));
+            }
+            new_quizzes.insert("type".into(), json!(t));
+            hide_in_gradebook = t == "ungraded_survey";
+            omit_from_final_grade = t == "ungraded_survey";
+        }
+        if let Some(v) = present("new_quizzes_anonymous_submission") {
+            // `ActiveModel::Type::Boolean.new.cast`
+            let on = !matches!(v.to_ascii_lowercase().as_str(), "0" | "f" | "false" | "off");
+            new_quizzes.insert("anonymous_participants".into(), json!(on));
+        }
+    } else if ap.get("new_quizzes_quiz_type").is_some() || ap.get("new_quizzes_anonymous_submission").is_some() {
+        // without a quiz tool `quiz_lti?` is false and Rails ignores them, but the
+        // tag-less external_tool create isn't modeled either way
+        if quiz_lti {
+            return Err(Fallback("assignments#create web complex param"));
+        }
+    }
+    let settings = (!new_quizzes.is_empty()).then(|| json!({ "new_quizzes": new_quizzes }));
     if hide_in_gradebook && (!omit_from_final_grade || points_possible.is_some_and(|p| p > 0.0)) {
         return Err(Fallback("assignments#create web hide_in_gradebook validation"));
     }
@@ -729,6 +757,9 @@ async fn web_create_assignment_action(
     // `setup_valid_quiz_lti_settings!` runs before `quiz_lti!` looks for the tool
     if quiz_lti {
         store::update_assignment_peer_review_flags(pool, new_id, Some(false), Some(false)).await?;
+    }
+    if let Some(ref v) = settings {
+        store::set_assignment_settings(pool, new_id, &v.to_string()).await?;
     }
     if let Some(ref tool) = quiz_tool {
         store::insert_assignment_external_tool_tag(
@@ -877,7 +908,7 @@ async fn web_create_assignment_action(
     a.insert("root_account_id".into(), json!(course.root_account_id));
     a.insert("sis_source_id".into(), Value::Null);
     a.insert("migrate_from_id".into(), Value::Null);
-    a.insert("settings".into(), Value::Null);
+    a.insert("settings".into(), settings.clone().unwrap_or(Value::Null));
     a.insert("annotatable_attachment_id".into(), Value::Null);
     a.insert("important_dates".into(), json!(important_dates));
     a.insert("hide_in_gradebook".into(), json!(hide_in_gradebook));

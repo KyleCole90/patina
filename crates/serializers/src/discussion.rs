@@ -432,6 +432,18 @@ impl DiscussionRows {
         let mut gscope = self.base.policy_scope(viewer, domain_root);
         let (asg_g, asg_cw) = self.assignments.policy_scopes(viewer, domain_root);
         let mut fscope = self.attachments.policy_scope(viewer, domain_root);
+        if let Some(nested) = self.assignments.discussion_files_scope(viewer, domain_root) {
+            fscope.users.extend(nested.users);
+            fscope.accounts.extend(nested.accounts);
+            fscope.courses.extend(nested.courses);
+            fscope.groups.extend(nested.groups);
+            fscope.folders.extend(nested.folders);
+            for a in nested.attachments {
+                if !fscope.attachments.contains(&a) {
+                    fscope.attachments.push(a);
+                }
+            }
+        }
         for att in self.rewrite_attachments.values() {
             if !fscope.attachments.contains(&att.id) {
                 fscope.attachments.push(att.id);

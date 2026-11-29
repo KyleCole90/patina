@@ -10,6 +10,7 @@ use canvas_db::serializer_assignment_rows::{self as adb, SimpleVal};
 use canvas_db::serializer_rows as db;
 use canvas_policy::coursework_facts::CourseworkScope;
 use canvas_policy::enrollment_facts::GroupScope;
+use canvas_policy::files_facts::FilesScope;
 use canvas_policy::facts::Settings;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
 use chrono::NaiveDateTime;
@@ -824,6 +825,12 @@ impl AssignmentRows {
         Ok(r)
     }
 
+    /// The files scope of the graded topics loaded for `include_discussion_topic`
+    /// (their attachments), for callers that load files facts.
+    pub fn discussion_files_scope(&self, viewer: Option<i64>, domain_root: i64) -> Option<FilesScope> {
+        self.discussion_rows.as_ref().map(|d| d.policy_scopes(viewer, domain_root).2)
+    }
+
     /// What `load_groups` + `coursework_facts::load` must load for these rows and `viewer`.
     pub fn policy_scopes(&self, viewer: Option<i64>, domain_root: i64) -> (GroupScope, CourseworkScope) {
         let mut gscope = self.base.policy_scope(viewer, domain_root);
@@ -1579,7 +1586,12 @@ impl AssignmentView<'_> {
                 .topics
                 .get(&dt.id)
                 .ok_or(Unported("assignment_json discussion_topic row missing"))?;
-            if topic_row.attachment_id.is_some() {
+            // the topic's file needs files facts, which only some callers load
+            // (`discussion_files_scope`)
+            if topic_row
+                .attachment_id
+                .is_some_and(|att| !self.view.p.facts.files.attachments.contains_key(&att))
+            {
                 return Err(Unported("assignment_json discussion_topic with attachment"));
             }
             let dview = View {
@@ -1608,17 +1620,39 @@ impl AssignmentView<'_> {
 
         // `all_dates`
         if args.include_all_dates {
-            if a.has_sub_assignments {
-                return Err(Unported("assignment_json all_dates with sub_assignments"));
-            }
+            // checkpoints: `sub_assignment_overrides` counted, then each
+            // `sub_assignments` entry's dates concatenated (Rails has no ORDER BY
+            // there; rows come back in id order)
+            let sub_ids: Vec<i64> = if a.has_sub_assignments {
+                self.rows.sub_assignments.get(&a.id).cloned().unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             let active_count = self
                 .rows
                 .overrides
                 .iter()
-                .filter(|o| o.assignment_id == Some(a.id) && o.workflow_state == "active")
+                .filter(|o| {
+                    o.workflow_state == "active"
+                        && o.assignment_id.is_some_and(|id| {
+                            if a.has_sub_assignments { sub_ids.contains(&id) } else { id == a.id }
+                        })
+                })
                 .count();
             if active_count < ALL_DATES_LIMIT {
-                let mut dates = self.dates_hash_visible_to(a)?;
+                let mut dates = if a.has_sub_assignments {
+                    let mut all = Vec::new();
+                    for &sid in &sub_ids {
+                        let sub = self.assignment_row(sid);
+                        if sub.workflow_state == "deleted" {
+                            continue;
+                        }
+                        all.extend(self.dates_hash_visible_to(sub)?);
+                    }
+                    all
+                } else {
+                    self.dates_hash_visible_to(a)?
+                };
                 if args.include_can_edit {
                     let can_edit = self.assignment_can_edit(a);
                     let constrained = self.rows.course_extras.get(&course_id).is_some_and(|c| c.has_closed_grading_periods);
@@ -2553,7 +2587,10 @@ impl AssignmentView<'_> {
         };
         let mut due_at = pick_date(due_ovs, a.due_at, |o| o.due_at, true, false);
 
+        // `learning_object.is_a?(Assignment) || ... PeerReviewSubAssignment`: a checkpoint's
+        // `SubAssignment` keeps the overridden date for teachers too
         if is_admin
+            && a.kind != "SubAssignment"
             && ["manage_assignments_add", "manage_assignments_edit", "manage_assignments_delete"]
                 .iter()
                 .any(|r| self.view.course_can(a.context_id, r))
@@ -3051,11 +3088,15 @@ impl AssignmentView<'_> {
             }
             Some("CourseSection") => {
                 let sid = o.set_id.ok_or(Unported("CourseSection override without set_id"))?;
+                // a caller's view may carry another serializer's base rows (the
+                // discussion edit page), so the override sections this crate loaded
+                // are the fallback
                 let s = self
                     .view
                     .rows
                     .sections
                     .get(&sid)
+                    .or_else(|| self.rows.base.sections.get(&sid))
                     .ok_or(Unported("CourseSection override section not loaded"))?;
                 m.insert("course_section_id".into(), sid.into());
                 m.insert("title".into(), s.name.clone().into());
@@ -3077,20 +3118,72 @@ impl AssignmentView<'_> {
         if all_ovs.iter().any(|o| o.context_module_id.is_some()) {
             return Err(Unported("all_dates with context_module overrides"));
         }
-        let (user_ovs, filter_group_titles): (Vec<&adb::AssignmentOverride>, bool) = match self.view.viewer {
-            None => (all_ovs.clone(), false),
-            Some(uid) => {
-                // Check observer with observed students.
-                let is_observer = self.view.p.facts.coursework.cw_enrollments.iter().any(|e| {
-                    e.course_id == CourseId(a.context_id)
+        // `ObserverEnrollment.observed_students(context, user)`: the associated users of
+        // the viewer's observer enrollments (not rejected or deleted) who have a
+        // `student_enrollments` row (not rejected, completed, deleted or inactive).
+        let observed: Vec<i64> = match self.view.viewer {
+            Some(uid) if !self.user_has_been_admin(a.context_id, uid) => {
+                let cw = &self.view.p.facts.coursework;
+                let mut ids: Vec<i64> = Vec::new();
+                for e in &cw.cw_enrollments {
+                    if e.course_id == CourseId(a.context_id)
                         && e.user_id == UserId(uid)
                         && e.kind == canvas_policy::facts::EnrollmentType::Observer
-                        && e.associated_user_id.is_some()
-                        && e.workflow_state == "active"
-                });
-                if is_observer && !self.user_has_been_admin(a.context_id, uid) {
-                    return Err(Unported("all_dates for observer with observed students"));
+                        && !matches!(e.workflow_state.as_str(), "rejected" | "deleted")
+                    {
+                        if let Some(stu) = e.associated_user_id {
+                            let is_student = cw.cw_enrollments.iter().any(|se| {
+                                se.course_id == CourseId(a.context_id)
+                                    && se.user_id == stu
+                                    && matches!(
+                                        se.kind,
+                                        canvas_policy::facts::EnrollmentType::Student
+                                            | canvas_policy::facts::EnrollmentType::StudentView
+                                    )
+                                    && !matches!(
+                                        se.workflow_state.as_str(),
+                                        "rejected" | "completed" | "deleted" | "inactive"
+                                    )
+                            });
+                            if is_student && !ids.contains(&stu.0) {
+                                ids.push(stu.0);
+                            }
+                        }
+                    }
                 }
+                ids
+            }
+            _ => Vec::new(),
+        };
+        // `observed_student_due_dates`: each observed student's `all_dates_visible_to`
+        // (their overrides, plus the base dates when they have none), flattened and uniq'd.
+        let mut observer_base: Option<bool> = None;
+        let (user_ovs, filter_group_titles): (Vec<&adb::AssignmentOverride>, bool) = match self.view.viewer {
+            None => (all_ovs.clone(), false),
+            Some(_) if !observed.is_empty() => {
+                let mut seen = HashSet::new();
+                let mut ovs = Vec::new();
+                let mut base = false;
+                for &stu in &observed {
+                    let so = self.overrides_for_user(a, stu, &all_ovs);
+                    // `as_hash_for(student)` drops a Group title the student can't read
+                    if so.iter().any(|o| o.set_type.as_deref() == Some("Group")) {
+                        return Err(Unported("all_dates for observer with group override"));
+                    }
+                    if !a.only_visible_to_overrides && (so.is_empty() || self.user_has_been_admin(a.context_id, stu)) {
+                        base = true;
+                    }
+                    for o in so {
+                        if seen.insert(o.id) {
+                            ovs.push(o);
+                        }
+                    }
+                }
+                observer_base = Some(base);
+                (ovs, false)
+            }
+            Some(uid) => {
+                // Check observer with observed students.
                 let has_observer = self.view.p.facts.coursework.cw_enrollments.iter().any(|e| {
                     e.course_id == CourseId(a.context_id)
                         && e.user_id == UserId(uid)
@@ -3112,7 +3205,8 @@ impl AssignmentView<'_> {
             .view
             .viewer
             .is_none_or(|uid| self.user_has_been_admin(a.context_id, uid) || self.user_has_no_enrollments(a.context_id, uid));
-        let include_base = !a.only_visible_to_overrides && (user_ovs.is_empty() || is_admin);
+        let include_base =
+            observer_base.unwrap_or_else(|| !a.only_visible_to_overrides && (user_ovs.is_empty() || is_admin));
 
         let mut everyone_overrides: Vec<Map<String, Value>> = Vec::new();
         let mut section_override_ids: Vec<i64> = Vec::new();

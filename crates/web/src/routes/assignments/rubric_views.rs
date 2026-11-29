@@ -352,12 +352,15 @@ pub(super) async fn render_active_rubric_html(
         let long_desc = c
             .get("long_description")
             .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
+            .unwrap_or("");
         let lo_id = c.get("learning_outcome_id").and_then(Value::as_i64);
-        if lo_id.is_some() && (long_desc.contains('<') || long_desc.contains('&')) {
-            return Err(Fallback("legacy rubric outcome long_description sanitize"));
-        }
+        // `long_description_text = Sanitize.clean(long_description_text) if learning_outcome_criterion`
+        let long_desc = if lo_id.is_some() {
+            canvas_a11y::sanitize::clean_default(long_desc)
+                .map_err(|_| Fallback("legacy rubric outcome long_description sanitize"))?
+        } else {
+            long_desc.to_string()
+        };
         let ignore_for_scoring = c
             .get("ignore_for_scoring")
             .and_then(Value::as_bool)
@@ -411,7 +414,11 @@ pub(super) async fn render_active_rubric_html(
                 "description": r.get("description").and_then(Value::as_str).unwrap_or(""),
                 "long_description": r.get("long_description").and_then(Value::as_str).unwrap_or(""),
                 "points_rounded": format_rubric_num(r_pts),
-                "min_points": format_rubric_num(next_pts),
+                // `n(next_rating&.points || 0)`: a Float point value prints as Ruby's `0.0`
+                "min_points": match raw_ratings.get(idx + 1).and_then(|nr| nr.get("points")) {
+                    Some(Value::Number(n)) if n.is_f64() => format_rubric_num_raw(next_pts),
+                    _ => format_rubric_num(next_pts),
+                },
                 "edge": edge,
                 "last": last,
                 "infinitesimal": infinitesimal,
@@ -440,7 +447,11 @@ pub(super) async fn render_active_rubric_html(
             "learning_outcome_id": lo_id.is_some(),
             "learning_outcome_id_str": lo_id.map(|v| v.to_string()).unwrap_or_default(),
             "ignore_for_scoring": ignore_for_scoring,
-            "mastery_points_str": mastery_points.map(format_rubric_num).unwrap_or_default(),
+            // `n(criterion.mastery_points)`: a Float prints as Ruby's `3.0`
+            "mastery_points_str": match c.get("mastery_points") {
+                Some(Value::Number(n)) if n.is_f64() => mastery_points.map(format_rubric_num_raw).unwrap_or_default(),
+                _ => mastery_points.map(format_rubric_num).unwrap_or_default(),
+            },
             "range_visible": opts.range_rating_enabled && lo_id.is_none(),
             "use_range_checked": crit_use_range && opts.range_rating_enabled,
             "should_show_delete": should_show_delete,
