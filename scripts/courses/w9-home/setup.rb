@@ -79,4 +79,16 @@ c5 = Course.create!(name: "Other Root Feed", account: other, root_account: other
 c5.enroll_teacher(User.find(teacher[:id]), enrollment_state: "active")
 c5.enroll_student(User.find(student[:id]), enrollment_state: "active")
 
-puts({ users: { admin:, teacher:, ta:, student:, observer:, outsider: }, c1: c1.id, c2: c2.id, c3: c3.id, c4: c4.id, c5: c5.id }.to_json)
+# another root with CSP on: `csp_enabled?` reads the course's own root
+csp_root = Account.create!(name: "CSP Root")
+csp_root.enable_feature!(:javascript_csp)
+csp_root.enable_csp!
+csp_root.add_domain!("csp.example.com")
+c6 = Course.create!(name: "CSP Root Course", account: csp_root, root_account: csp_root, workflow_state: "available", default_view: "modules")
+c6.enroll_teacher(User.find(teacher[:id]), enrollment_state: "active")
+c6.enroll_student(User.find(student[:id]), enrollment_state: "active")
+c6.context_modules.create!(name: "Guarded")
+c7 = Course.create!(name: "CSP Root Feed", account: csp_root, root_account: csp_root, workflow_state: "available", default_view: "feed")
+c7.enroll_teacher(User.find(teacher[:id]), enrollment_state: "active")
+
+puts({ users: { admin:, teacher:, ta:, student:, observer:, outsider: }, c1: c1.id, c2: c2.id, c3: c3.id, c4: c4.id, c5: c5.id, c6: c6.id, c7: c7.id }.to_json)

@@ -83,6 +83,9 @@ def env_diff(a, b, p="ENV"):
 c1, c2, c3 = setup["c1"], setup["c2"], setup["c3"]
 CASES = [(w, f"/courses/{c1}") for w in ("teacher", "admin", "ta", "student", "observer", "outsider", None)]
 CASES += [(w, f"/courses/{c}") for c in (setup["c4"], setup["c5"]) for w in ("teacher", "student", "admin")]
+# modules index and course homes under another root, with and without its CSP
+CASES += [(w, f"/courses/{setup['c4']}/modules") for w in ("teacher", "student")]
+CASES += [(w, p) for p in (f"/courses/{setup['c6']}", f"/courses/{setup['c6']}/modules", f"/courses/{setup['c7']}") for w in ("teacher", "student")]
 CASES += [("teacher", f"/courses/{c2}"), ("admin", f"/courses/{c2}"), ("teacher", f"/courses/{c3}"), ("student", f"/courses/{c3}")]
 same = diff = 0
 for who, path in CASES:
