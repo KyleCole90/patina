@@ -1389,6 +1389,9 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
                     4 => ("course_quizzes_path", None),
                     10 => ("course_context_modules_path", None),
                     25 => ("course_ai_experiences_path", None),
+                    12 => ("course_conferences_path", None),
+                    16 => ("course_collaborations_path", None),
+                    17 => ("course_lti_collaborations_path", None),
                     _ => return Err(Fallback("courses#settings unmapped nav tab")),
                 };
                 let mut obj = Map::new();
