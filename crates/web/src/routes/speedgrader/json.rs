@@ -1204,7 +1204,7 @@ fn default_turnitin_settings() -> Value {
     })
 }
 
-fn assignment_base_as_json(a: &db::SgAssignment) -> Map<String, Value> {
+pub(crate) fn assignment_base_as_json(a: &db::SgAssignment) -> Map<String, Value> {
     let mut m = Map::new();
     m.insert("id".into(), json!(a.id));
     m.insert("title".into(), json!(a.title));
