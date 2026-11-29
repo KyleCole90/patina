@@ -250,13 +250,12 @@ async fn quizzes_edit_inner(
             .get("question_type")
             .and_then(Value::as_str)
             .unwrap_or("");
-        if matches!(
-            qtype,
-            // (fill in multiple blanks renders as plain text with `blank_id` answers when editing)
-            "calculated_question" | "multiple_dropdowns_question" | "missing_word_question"
-        ) && !(teasers && q.quiz_group_id.is_none())
-        {
-            return Err(Fallback("quizzes#edit complex question type"));
+        if qtype == "missing_word_question" && text_needs_user_content_rewrite(qd.get("text_after_answers").and_then(Value::as_str)) {
+            return Err(Fallback("quizzes#edit text_after_answers user_content"));
+        }
+        // a calculated question renders its variables and solutions when editing
+        if qtype == "calculated_question" && !(teasers && q.quiz_group_id.is_none()) && calculated_holders(Some(&qd)).is_none() {
+            return Err(Fallback("quizzes#edit calculated question values"));
         }
         if text_needs_user_content_rewrite(qd.get("question_text").and_then(Value::as_str))
             || text_needs_user_content_rewrite(
@@ -1757,23 +1756,8 @@ fn render_display_question(
                  <textarea disabled style=\"display: none;\" name=\"text_after_answers\" class=\"textarea_text_after_answers\">{}</textarea>\n\
                  <textarea disabled style=\"display: none;\" name=\"question_text\" class=\"textarea_question_text\">{}</textarea>\n\
                </div>\n\
-               <div id=\"question_{q_id_str}_question_text\" class=\"question_text user_content\">{qtext}</div>\n\
-               <div class=\"variable_definitions_holder calculated_question_answers\" style=\"display: none;\">\n\
-                 <div class=\"calculated_question_answers_header\">Variables</div>\n\
-                 <div class=\"calculated_question_answers_content\">\n\
-                   <table class=\"variable_definitions\"><thead><tr><th>Variable</th><th>Min</th><th>Max</th><th>Decimal Places</th></tr></thead><tbody></tbody></table>\n\
-                 </div>\n\
-               </div>\n\
-               <div class=\"formulas_holder calculated_question_answers\" style=\"display: none;\">\n\
-                 <div class=\"calculated_question_answers_header\">Formulas</div>\n\
-                 <div class=\"calculated_question_answers_content\"><div class=\"formulas_list\"></div></div>\n\
-               </div>\n\
-               <div class=\"equation_combinations_holder_holder calculated_question_answers\" style=\"display: none;\">\n\
-                 <div style=\"display: none;\" class=\"answer_tolerance\">0</div>\n\
-                 <div style=\"display: none;\" class=\"formula_decimal_places\">0</div>\n\
-                 <div class=\"calculated_question_answers_header\">Possible Solutions</div>\n\
-                 <div class=\"calculated_question_answers_content equation_combinations_holder\"><table class=\"equation_combinations\"></table></div>\n\
-               </div>\n\
+               <div id=\"question_{q_id_str}_question_text\" class=\"question_text user_content\">{qtext_html}</div>\n\
+               {calc_holders}\
                <div class=\"multiple_answer_sets_holder\" style=\"{answer_sets_style}\">\n\
                  Show Answers for <select class=\"blank_id_select\">{blank_options}</select>\n\
                </div>\n\
@@ -1809,6 +1793,34 @@ fn render_display_question(
             }
             seen.iter().map(|b| format!("<option value=\"{0}\">{0}</option>", html_escape(b))).collect::<String>()
         },
+        // a missing word question's answers render as a select between its texts
+        qtext_html = match question {
+            Some((q, qd)) if qtype == "missing_word_question" => {
+                let options: String = qd
+                    .get("answers")
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|a| {
+                        format!(
+                            "<option value=\"{}\" >{}</option>",
+                            ruby_to_s(a.get("id")).unwrap_or_default(),
+                            ruby_to_s(a.get("text")).unwrap_or_default()
+                        )
+                    })
+                    .collect();
+                format!(
+                    "<span class=\"text_before_answers\">{qtext}</span>\n\
+                     <select class=\"answer_select question_input\" name=\"question_{}\">\n\
+                     <option value=\"\">[ Choose ]</option>\n{options}</select>\n\
+                     <span class=\"text_after_answers\">{text_after}</span>",
+                    q.id
+                )
+            }
+            _ => qtext.to_string(),
+        },
+        calc_holders = calculated_holders(question.map(|(_, qd)| qd).filter(|_| qtype == "calculated_question")).unwrap_or_default(),
         answer_sets_style = if matches!(qtype, "multiple_dropdowns_question" | "fill_in_multiple_blanks_question") {
             ""
         } else {
@@ -1818,7 +1830,8 @@ fn render_display_question(
 
     if let Some((q, qd)) = question {
         out.push_str("        <div class=\"answers_wrapper\">\n");
-        if let Some(arr) = qd.get("answers").and_then(Value::as_array) {
+        // `question[:answers] = [] if editing && calculated_question`
+        if let Some(arr) = qd.get("answers").and_then(Value::as_array).filter(|_| qtype != "calculated_question") {
             let is_matching = qtype == "matching_question";
             for ans in arr {
                 render_display_answer(
@@ -1959,6 +1972,120 @@ fn render_display_question(
         nc_html,
     );
     out.push_str("    </div>\n    <div class=\"clear\"></div>\n  </div>\n</div>\n");
+}
+
+/// `<%= value %>`: Ruby's `to_s` of a question data value, escaped. `None`
+/// where a Float would print in scientific notation.
+fn ruby_to_s(v: Option<&Value>) -> Option<String> {
+    Some(match v {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::Bool(b)) => b.to_string(),
+        Some(Value::String(s)) => html_escape(s),
+        Some(Value::Number(n)) if n.is_i64() || n.is_u64() => n.to_string(),
+        Some(Value::Number(n)) => {
+            let f = n.as_f64()?;
+            if f != 0.0 && !(1e-4..1e16).contains(&f.abs()) {
+                return None;
+            }
+            let s = format!("{f:?}");
+            if s.contains('e') { return None; }
+            s
+        }
+        Some(_) => return None,
+    })
+}
+
+/// `render_number(num)` (`I18n.n(round_if_whole(num))`) for a small number.
+fn render_number_value(v: Option<&Value>) -> Option<String> {
+    let f = v?.as_f64()?;
+    if f.abs() >= 1000.0 || (f != 0.0 && f.abs() < 1e-4) {
+        return None;
+    }
+    Some(if f.fract() == 0.0 { format!("{}", f as i64) } else { format!("{f:?}") })
+}
+
+/// The calculated question's variables, formulas and possible solutions
+/// (`_display_question` when editing). `None` for what isn't reproduced.
+fn calculated_holders(qd: Option<&Value>) -> Option<String> {
+    let Some(qd) = qd else {
+        return Some(
+            "<div class=\"variable_definitions_holder calculated_question_answers\" style=\"display: none;\">\n\
+               <div class=\"calculated_question_answers_header\">Variables</div>\n\
+               <div class=\"calculated_question_answers_content\">\n\
+                 <table class=\"variable_definitions\"><thead><tr><th>Variable</th><th>Min</th><th>Max</th><th>Decimal Places</th></tr></thead><tbody></tbody></table>\n\
+               </div>\n\
+             </div>\n\
+             <div class=\"formulas_holder calculated_question_answers\" style=\"display: none;\">\n\
+               <div class=\"calculated_question_answers_header\">Formulas</div>\n\
+               <div class=\"calculated_question_answers_content\"><div class=\"formulas_list\"></div></div>\n\
+             </div>\n\
+             <div class=\"equation_combinations_holder_holder calculated_question_answers\" style=\"display: none;\">\n\
+               <div style=\"display: none;\" class=\"answer_tolerance\">0</div>\n\
+               <div style=\"display: none;\" class=\"formula_decimal_places\">0</div>\n\
+               <div class=\"calculated_question_answers_header\">Possible Solutions</div>\n\
+               <div class=\"calculated_question_answers_content equation_combinations_holder\"><table class=\"equation_combinations\"></table></div>\n\
+             </div>\n"
+                .to_string(),
+        );
+    };
+    let list = |k: &str| -> Option<Vec<Value>> {
+        match qd.get(k) {
+            None | Some(Value::Null) => Some(Vec::new()),
+            Some(Value::Array(a)) => Some(a.clone()),
+            _ => None,
+        }
+    };
+    let get = |v: &Value, k: &str| v.get(k).filter(|x| !x.is_null()).cloned();
+    let variables = list("variables")?;
+    let mut var_rows = String::new();
+    let mut var_heads = String::new();
+    for v in &variables {
+        let _ = write!(
+            var_rows,
+            "<tr><td class='name'>{}</td><td class='min'>{}</td><td class='max'>{}</td><td class='scale'>{}</td></tr>",
+            ruby_to_s(get(v, "name").as_ref())?,
+            ruby_to_s(get(v, "min").as_ref())?,
+            ruby_to_s(get(v, "max").as_ref())?,
+            ruby_to_s(get(v, "scale").as_ref())?,
+        );
+        let _ = write!(var_heads, "<th>{}</th>", ruby_to_s(get(v, "name").as_ref())?);
+    }
+    let mut formulas = String::new();
+    for f in list("formulas")? {
+        let _ = write!(formulas, "<div>{}</div>", ruby_to_s(get(&f, "formula").as_ref())?);
+    }
+    let mut solutions = String::new();
+    for a in list("answers")? {
+        let Some(Value::Array(vars)) = a.get("variables") else {
+            return None;
+        };
+        solutions.push_str("<tr>");
+        for v in vars {
+            let _ = write!(solutions, "<td>{}</td>", ruby_to_s(get(v, "value").as_ref())?);
+        }
+        let ans = get(&a, "answer").or_else(|| get(&a, "exact"));
+        let _ = write!(solutions, "<td class='final_answer'>{}</td></tr>", render_number_value(ans.as_ref())?);
+    }
+    let tolerance = render_number_value(Some(&get(qd, "answer_tolerance").unwrap_or(Value::from(0))))?;
+    let places = ruby_to_s(Some(&get(qd, "formula_decimal_places").unwrap_or(Value::from(0))))?;
+    Some(format!(
+        "<div class=\"variable_definitions_holder calculated_question_answers\" style=\"\">\n\
+           <div class=\"calculated_question_answers_header\">Variables</div>\n\
+           <div class=\"calculated_question_answers_content\">\n\
+             <table class=\"variable_definitions\"><thead><tr><th>Variable</th><th>Min</th><th>Max</th><th>Decimal Places</th></tr></thead><tbody>{var_rows}</tbody></table>\n\
+           </div>\n\
+         </div>\n\
+         <div class=\"formulas_holder calculated_question_answers\" style=\"\">\n\
+           <div class=\"calculated_question_answers_header\">Formulas</div>\n\
+           <div class=\"calculated_question_answers_content\"><div class=\"formulas_list\">{formulas}</div></div>\n\
+         </div>\n\
+         <div class=\"equation_combinations_holder_holder calculated_question_answers\" style=\"\">\n\
+           <div style=\"display: none;\" class=\"answer_tolerance\">{tolerance}</div>\n\
+           <div style=\"display: none;\" class=\"formula_decimal_places\">{places}</div>\n\
+           <div class=\"calculated_question_answers_header\">Possible Solutions</div>\n\
+           <div class=\"calculated_question_answers_content equation_combinations_holder\"><table class=\"equation_combinations\"><thead><tr>{var_heads}<th>Answer</th></tr></thead><tbody>{solutions}</tbody></table></div>\n\
+         </div>\n"
+    ))
 }
 
 fn json_num_str(v: Option<&Value>, default: &str) -> String {
