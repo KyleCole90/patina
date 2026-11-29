@@ -7,6 +7,8 @@
 require "json"
 
 Account.ensure_dummy_root_account
+# the truncate keeps `versions`; ids restart, so stale rows would attach
+Version.where(versionable_type: "AssignmentOverride").delete_all
 Rails.cache.clear
 Account.clear_special_account_cache!(force: true)
 root = Account.default
@@ -67,6 +69,34 @@ old.submit_homework(student, body: "done")
 gm.add_item(type: "assignment", id: old.id)
 gm.add_item(type: "assignment", id: cur.id)
 
+root.settings[:allow_assign_to_differentiation_tags] = { value: true }
+root.save!
+tagc = Course.create!(name: "Tag Course", account: root, root_account: root, workflow_state: "available")
+tagc.enroll_teacher(teacher, enrollment_state: "active")
+studs = (1..3).map do |i|
+  u, = make_user("Tag Stud #{i}", "tag_stud#{i}@example.com", root)
+  tagc.enroll_student(u, enrollment_state: "active")
+  u
+end
+cat = tagc.group_categories.create!(name: "Tags", non_collaborative: true)
+t1 = tagc.groups.create!(name: "Tag 1", group_category: cat, non_collaborative: true)
+t2 = tagc.groups.create!(name: "Tag 2", group_category: cat, non_collaborative: true)
+t1.add_user(studs[0])
+t1.add_user(studs[1])
+t2.add_user(studs[2])
+collab = tagc.groups.create!(name: "Collab")
+tag_mods = %w[a b].map do |k|
+  m = tagc.context_modules.create!(name: "Tag #{k}")
+  m.assignment_overrides.create!(set: t1)
+  m.assignment_overrides.create!(set: t2)
+  m.assignment_overrides.create!(set: collab)
+  adhoc = m.assignment_overrides.create!(set_type: "ADHOC")
+  adhoc.assignment_override_students.create!(user: studs[2])
+  m.id
+end
+empty_mods = %w[a b].map { |k| tagc.context_modules.create!(name: "Plain #{k}").id }
+tag_student_pid = studs[0].pseudonyms.first.id
+
 paced = %w[a b].map do |k|
   c = Course.create!(name: "Paced #{k}", account: root, root_account: root, workflow_state: "available")
   c.enroll_teacher(teacher, enrollment_state: "active")
@@ -88,4 +118,4 @@ end
 Progress.delete_all
 Delayed::Job.delete_all rescue nil
 
-puts({ teacher_pid:, outsider_pid:, student_pid:, gp: gp.id, mig: mig.id, plain: plain.id, warned: warned.id, paced: }.to_json)
+puts({ tagc: tagc.id, tag_mods:, empty_mods:, tag_student_pid:, teacher_pid:, outsider_pid:, student_pid:, gp: gp.id, mig: mig.id, plain: plain.id, warned: warned.id, paced: }.to_json)

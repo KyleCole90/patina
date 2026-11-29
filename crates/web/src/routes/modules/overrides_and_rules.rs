@@ -45,13 +45,112 @@ pub(crate) async fn overrides_bulk_update(
 
 pub(crate) async fn convert_tag_overrides(
     State(app): State<AppState>,
-    Path((_course, _module_id)): Path<(String, String)>,
+    Path((course, module_id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    api::serve_json(app, req, |_call| async {
-        Err(Fallback("OverrideConverterService"))
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        convert_tag_overrides_action(call, course, module_id, lang)
     })
     .await
+}
+
+/// `module_assignment_overrides#convert_tag_overrides_to_adhoc_overrides`
+/// (`DifferentiationTag::Converters::ContextModuleOverrideConverter`).
+async fn convert_tag_overrides_action(
+    call: Call,
+    raw_course: String,
+    raw_module: String,
+    lang: Option<String>,
+) -> Outcome {
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let course = match find_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    check_english(&call, lang.as_deref(), Some(&course)).await?;
+    let module_id = parse_id(&raw_module, "non-numeric context_module_id")?;
+    let pool = call.ctx.app.db.default_pool();
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let scope = GroupScope {
+        users: me.into_iter().map(UserId).collect(),
+        courses: vec![CourseId(course.id)],
+        ..Default::default()
+    };
+    let mut perm = ModPerm::load(&call, scope, None, &[module_id], &[]).await?;
+    // `check_authorized_action` runs before `require_context_module`
+    let allowed = perm
+        .ask(|p| {
+            p.grants(
+                &p.facts.courses[&CourseId(course.id)],
+                me.map(UserId),
+                "manage_course_content_edit",
+            )
+        })
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+    let mods = mdb::context_modules_by_ids(pool, &[module_id]).await?;
+    if !mods
+        .iter()
+        .any(|m| m.context_id == course.id && m.context_type == "Course" && !m.deleted())
+    {
+        return Ok(call.error(ApiError::NotFound));
+    }
+
+    let tag_overrides = mdb::module_tag_overrides(pool, module_id).await?;
+    if tag_overrides.is_empty() {
+        return Ok(no_content());
+    }
+    let group_ids: Vec<i64> = tag_overrides.iter().map(|(_, g)| *g).collect();
+    let overridden: HashSet<i64> = mdb::module_adhoc_override_user_ids(pool, module_id).await?.into_iter().collect();
+    let students: Vec<i64> = mdb::groups_user_ids(pool, &group_ids)
+        .await?
+        .into_iter()
+        .filter(|u| !overridden.contains(u))
+        .collect();
+
+    use canvas_db::assignment_versions as av;
+    let now = call.ctx.clock.now_naive();
+    let version_err = |_| Fallback("convert_tag_overrides override version yaml");
+    if !students.is_empty() {
+        // `create!(set_type: "ADHOC")`: `set_title_if_needed` runs before any
+        // student is attached
+        let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+        let oid = mdb::insert_module_override_row(
+            &mut tx,
+            module_id,
+            course.root_account_id,
+            "ADHOC",
+            None,
+            "No Title",
+            now,
+        )
+        .await?;
+        tx.commit().await?;
+        let attrs = av::load_override_attrs(pool, oid).await.map_err(version_err)?;
+        let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+        av::insert_typed_version(&mut tx, "AssignmentOverride", oid, &attrs.new_record_version_yaml(), av::OVERRIDE_KEEP, now)
+            .await?;
+        tx.commit().await?;
+        mdb::upsert_module_override_students(pool, module_id, oid, &students, now).await?;
+    }
+    // `tag_overrides.destroy_all`: each `destroy` saves `workflow_state` and
+    // the title `default_values` sets, after the scope's `context_module_id`
+    for (oid, _) in &tag_overrides {
+        let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+        mdb::delete_module_overrides(&mut tx, module_id, &[*oid], now).await?;
+        tx.commit().await?;
+        let attrs = av::load_override_attrs(pool, *oid).await.map_err(version_err)?;
+        let yaml = attrs.version_yaml(&["context_module_id", "workflow_state", "title"]);
+        let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+        av::insert_typed_version(&mut tx, "AssignmentOverride", *oid, &yaml, av::OVERRIDE_KEEP, now).await?;
+        tx.commit().await?;
+    }
+    Ok(no_content())
 }
 
 pub(crate) async fn rules_index(

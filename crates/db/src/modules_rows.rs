@@ -6163,3 +6163,68 @@ pub async fn cr_pending_target_assignment_ids(
     .fetch_all(pool)
     .await
 }
+
+/// `DifferentiationTag::Converters::TagOverrideConverter#differentiation_tag_overrides_for`
+/// on a module: active `Group` overrides whose group is non-collaborative,
+/// as (override id, group id).
+pub async fn module_tag_overrides(pool: &PgPool, module_id: i64) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT o.id, o.set_id FROM public.assignment_overrides o
+         JOIN public.groups g ON g.id = o.set_id
+         WHERE o.context_module_id = $1 AND o.workflow_state = 'active'
+           AND o.set_type = 'Group' AND g.non_collaborative = true
+         ORDER BY o.id",
+    )
+    .bind(module_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `group.users` for each group: memberships and users not deleted.
+pub async fn groups_user_ids(pool: &PgPool, group_ids: &[i64]) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT u.id FROM public.group_memberships m
+         JOIN public.users u ON u.id = m.user_id
+         WHERE m.group_id = ANY($1) AND m.workflow_state <> 'deleted' AND u.workflow_state <> 'deleted'
+         ORDER BY u.id",
+    )
+    .bind(group_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// Users on any of a module's `ADHOC` overrides (`assignment_overrides.adhoc`,
+/// any workflow state).
+pub async fn module_adhoc_override_user_ids(pool: &PgPool, module_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT s.user_id FROM public.assignment_override_students s
+         JOIN public.assignment_overrides o ON o.id = s.assignment_override_id
+         WHERE o.context_module_id = $1 AND o.set_type = 'ADHOC'",
+    )
+    .bind(module_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `AssignmentOverrideStudent.upsert_all` for a module override: no
+/// callbacks, so `root_account_id` stays NULL.
+pub async fn upsert_module_override_students(
+    pool: &PgPool,
+    module_id: i64,
+    override_id: i64,
+    student_ids: &[i64],
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO public.assignment_override_students
+           (assignment_override_id, context_module_id, user_id, workflow_state, created_at, updated_at)
+         SELECT $1, $2, u, 'active', $4, $4 FROM unnest($3::bigint[]) AS u",
+    )
+    .bind(override_id)
+    .bind(module_id)
+    .bind(student_ids)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}

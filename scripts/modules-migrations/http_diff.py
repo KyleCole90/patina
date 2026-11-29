@@ -119,6 +119,32 @@ for who in ("teacher", "student"):
     report(f"modules index grading periods {who}", [ra[0], parse_page(ra[1]), d], [rb[0], parse_page(rb[1]), []])
 
 
+def override_rows(m):
+    return sql(f"""
+      SELECT o.set_type, o.title, o.workflow_state, (SELECT name FROM groups g WHERE g.id = o.set_id AND o.set_type = 'Group'),
+        (SELECT string_agg(u.name || ':' || s.workflow_state || ':' || (s.root_account_id IS NOT NULL)::text, ',' ORDER BY u.name)
+         FROM assignment_override_students s JOIN users u ON u.id = s.user_id WHERE s.assignment_override_id = o.id),
+        (SELECT count(*) FROM versions v WHERE v.versionable_type = 'AssignmentOverride' AND v.versionable_id = o.id),
+        (SELECT md5(string_agg(v.number || regexp_replace(v.yaml, '[0-9]', '', 'g'), '|' ORDER BY v.number))
+         FROM versions v WHERE v.versionable_type = 'AssignmentOverride' AND v.versionable_id = o.id)
+      FROM assignment_overrides o WHERE o.context_module_id = {m} ORDER BY o.set_type, o.title, o.id""")
+
+
+def convert(base, m, who="teacher"):
+    p = f"/api/v1/courses/{s['tagc']}/modules/{m}/assignment_overrides/convert_tag_overrides"
+    return send(base, "PUT", p, who, {})
+
+
+for who in ("tag_student", "outsider"):
+    report(f"convert_tag_overrides {who}", convert(rails, s["tag_mods"][0], who)[0], convert(rust, s["tag_mods"][1], who)[0])
+report("convert_tag_overrides missing module", convert(rails, 999999)[0], convert(rust, 999999)[0])
+for name, ms in (("tags", s["tag_mods"]), ("no tags", s["empty_mods"])):
+    ra = convert(rails, ms[0])
+    rb = convert(rust, ms[1])
+    report(f"convert_tag_overrides {name}", [ra, override_rows(ms[0])], [rb, override_rows(ms[1])])
+print(override_rows(s["tag_mods"][0]))
+
+
 def pace_rows(c):
     return sql(f"""
       SELECT p.workflow_state, t.position, t.title, i.duration
