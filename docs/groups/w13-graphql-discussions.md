@@ -1,0 +1,35 @@
+# Wave 13: graphql-discussions (slot 6)
+
+Area: `routes/graphql/*`, `routes/discussions*`, `routes/pages*` (and `serializers/src/discussion.rs`). Parity scripts are in `rust/scripts/graphql-discussions/`.
+
+## Commits (cp12 requests moved)
+- `85a15a0e3be` group wiki pages that don't exist (2): `#edit` renders the new-page form and `#show` redirects. The course and group builders share `missing_page_redirect`. A built page's url is now `url_for(title)`, so `test_page` becomes `test-page` as in Rails (this fixes the course edit too).
+- `9591c4015ac`, `3fe47b3d009` (mod line), `ae610c624dc` `subscribeToDiscussionTopic` (2): the payload reuses `GetDiscussionQuery`'s node builder (refactored into `discussion_node`), and the write is `change_subscribed_state`'s participant upsert. The unported-operation fallback now logs the op name and doc hash.
+- `e1b65408da7` graded group topic show (3), and `417627fa111` its `embed=true` (SpeedGrader) case (1).
+- `755742b70c1` `discussion_topic lock_info with assignment overrides` (4): the lock dates now come from the policy's override dates, which handle observers.
+- `36add653f06` `graphql: db error` (3): `points_deducted` is NUMERIC and was decoded as an f64. These requests now reach the reads code's named fallbacks (`several assigned assessments` is a no-ORDER-BY blocker), so 0 requests moved.
+- `64c0271391d` CreateDiscussionEntry graded topic (3): a first graded entry with an attachment, and entries in a group's graded child topic. This adds `ensure_submission`'s `attachment_ids` sync with attachment associations, which the existing-submission path lacked. It also fixes a fallback that came after the entry was written (the course lookup used the group id).
+
+## Gates
+- Gate 1: group_pages 20/20; subscribe_topic 11/11 with equal DB rows; group_graded 36/36 (graded fields checked present); lockinfo 10/10 (locks checked present); entry_graded 10/10 with equal DB rows (submissions, attachment associations, versions); graphql-reads `reviewer` 4/4 still passes.
+- Gate 2 (check-suite ids, both modes, all passing in both): groups_pages student 60 and teacher 43, wiki_and_tiny_teacher 6, discussions_show_page_specific_user 5, discussion_topic_show 35, split_screen 7, reply_attachment 9, threaded 50, speedgrader_discussion_submissions 37, context_modules_progressions 21, da_index_student_observer 5, assignments_student 35, discussion_topics_api 245, assignment_groups_api 53, index_peer_review 9.
+- Gate 3: the target fallbacks are gone from the gate 2 logs. Subscribe example: 11 of 11 GraphQL POSTs served by Rust. CreateDiscussionEntry: 42 served by Rust, 2 proxied (checkpoints, module tag).
+- Gate 4: inverting subscribe's write fails `discussions_show_page_specific_user_spec.rb:116` (1 of 5). Reverted.
+- Not in the check suite: the two file-tray examples behind the 2 group-page requests fail in both modes. They now stop at page-shell's `rcs services jwt group context` fallback.
+
+## Left
+- Blockers (no ORDER BY or not portable): `GetAccountNotificationPreferences` (9) and `UpdateAccountNotificationPreferences` (1, uses its serializer); `GetProgressOverview` multi-course (7); `GetMentionableUsers` (1); `getCoursePeopleQuery` ties (4); `UpdateDiscussionTopic notifyUsers` (4, needs a BroadcastPolicy port; the specs create Notification rows); `IntrospectionQuery` (1, whole-schema dump); LLM summary and insight (4); `entry participant report` (notification).
+- Other areas: CreateConversation bulk, context and concludable variants (4) need an `automated` override in inbox REST (slot 7). `rcs services jwt group context` and `layout param` (`embed=false`) belong to page-shell.
+- Portable, not done: CreateDiscussionEntry checkpoints (3) and module tag (1); UpdateDiscussionTopic announcement (2), attachment, overrides, fileId owner and unpublished (1 each); account-group topic show (2); REST `discussion_topic#update` group, assignment and section variants (6); GetStudentAssignment `assignment kind` and `unreadable submission`; duplicate, reply max depth, AcceptEnrollmentInvitation and CreateInboxSubmissionComment (1 each).
+
+## Incidents
+- Early on, `pkill -f 'target x86_64-unknown-linux-musl -p canvas-server'` matched release builds in general. It killed my build and may have killed other slots' builds running at about 17:20Z. Afterwards, the files-media, users-accounts and grading builds were still running.
+- My first graded-group parity setup built topics with no assignment. The setup was fixed and the parity rerun before the entry commit, and `e1b65408da7` held.
+
+| Cost | |
+|---|---|
+| Wall time | 2026-11-29 17:00 to 23:40 UTC |
+| Ruby lines covered | graphql 30,855, discussions 9,980, pages 2,473 (route-groups.md) |
+| Rust lines (crates) | +879 / -102 over the commits above |
+| Shared-layer changes | none outside my area; within it: `missing_page_redirect` (pages), `discussion_node` (graphql), new db fns in `discussions_store`, `graphql_wave7` |
+| Builds | about 16 release builds, 10 to 20 min each |
