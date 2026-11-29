@@ -855,9 +855,18 @@ async fn index_build(
     let ctx = if k5_subject_home {
         CourseShell::load_k5(req, shell, cid, INDEX_RIGHTS).await?
     } else {
-        let opts = LoadOpts { horizon: !course_home, ..LoadOpts::default() };
+        // `get_context` finds courses under any root account
+        let opts = LoadOpts { horizon: !course_home, any_root: true, ..LoadOpts::default() };
         CourseShell::load_opts(req, shell, cid, INDEX_RIGHTS, opts).await?
     };
+    // `csp_enabled?` reads the course's own root account
+    let other_root = course_row.root_account_id != shell.root.id;
+    let csp_flag = other_root
+        && flag_enabled_on(&req, &shell, ContextRef::Account(course_row.root_account_id), "javascript_csp").await?;
+    let csp = crate::page::csp::other_root_course_env(
+        pool, shell, cid, course_row.account_id, course_row.root_account_id, csp_flag,
+    )
+    .await?;
     let horizon_course = ctx.horizon_course();
     if !ctx.can("read") {
         return Err(Fallback("context_modules#index unauthorized"));
@@ -1603,7 +1612,7 @@ async fn index_build(
     };
 
     if course_home {
-        return Ok(Page { js_bundles, env, content, keyboard_navigation, ..Page::default() });
+        return Ok(Page { js_bundles, env, content, keyboard_navigation, csp, ..Page::default() });
     }
     // Side effects (ONLY after all fallbacks!)
     if is_student && !modules.is_empty() {
@@ -1649,6 +1658,7 @@ async fn index_build(
         context_in_env: true,
         content,
         student_view_button,
+        csp,
         ..Page::default()
     });
     Ok(page)
