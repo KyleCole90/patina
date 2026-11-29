@@ -263,6 +263,7 @@ pub fn routes() -> Router<AppState> {
             ported(post(extra_actions::web_account_users_create)),
         )
         .route("/users/{id}", ported(get(show_page::show).patch(profile_api::api_update)))
+        .route("/accounts/{account_id}/users/{id}", ported(get(show_page::show_in_account)))
         .route(
             "/users/{user_id}/masquerade",
             ported(

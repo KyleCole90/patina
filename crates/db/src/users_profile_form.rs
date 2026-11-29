@@ -206,3 +206,29 @@ pub async fn active_login_account_settings(pool: &PgPool, user_id: i64) -> Resul
     .fetch_all(pool)
     .await
 }
+
+#[derive(Debug, Clone, FromRow)]
+pub struct SettingsToken {
+    pub id: i64,
+    pub workflow_state: String,
+    pub purpose: Option<String>,
+    pub permanent_expires_at: Option<NaiveDateTime>,
+    pub last_used_at: Option<NaiveDateTime>,
+    pub token_hint: Option<String>,
+    pub app_name: Option<String>,
+}
+
+/// `AccessToken.visible_tokens(user.access_tokens)` for the settings page.
+pub async fn settings_tokens(pool: &PgPool, user_id: i64) -> Result<Vec<SettingsToken>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT t.id, t.workflow_state, t.purpose, t.permanent_expires_at, t.last_used_at, t.token_hint, dk.name AS app_name
+         FROM public.access_tokens t
+         LEFT JOIN public.developer_keys dk ON dk.id = t.developer_key_id
+         WHERE t.user_id = $1 AND t.workflow_state IN ('active', 'pending')
+           AND COALESCE(dk.internal_service, false) = false
+         ORDER BY t.id",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}

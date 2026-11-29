@@ -26,7 +26,16 @@ use crate::policy_flags::PolicyFlags;
 use crate::routes::accounts::pages::course_roles_json;
 
 pub async fn show(State(app): State<AppState>, Path(id): Path<String>, req: Request) -> Response {
-    page::serve(app, req, move |r| show_page(r, id)).await
+    page::serve(app, req, move |r| show_page(r, id, None)).await
+}
+
+/// `GET /accounts/:account_id/users/:id`: the same page inside the account's shell.
+pub async fn show_in_account(
+    State(app): State<AppState>,
+    Path((account_id, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    page::serve(app, req, move |r| show_page(r, id, Some(account_id))).await
 }
 
 /// `I18nTimeZone.all` as `{ name, name_with_hour_offset }` (en).
@@ -125,7 +134,7 @@ fn readable_type(t: &str) -> &'static str {
     }
 }
 
-async fn show_page(req: Req, raw_id: String) -> Result<Response, Fallback> {
+async fn show_page(req: Req, raw_id: String, account_raw: Option<String>) -> Result<Response, Fallback> {
     if ["account_id", "course_id", "group_id", "include_deleted_users"].iter().any(|k| req.params.has(k)) {
         return Err(Fallback("users#show with context params"));
     }
@@ -135,6 +144,20 @@ async fn show_page(req: Req, raw_id: String) -> Result<Response, Fallback> {
     let me = shell.user.id;
     let root_id = shell.root.id;
     let now = req.ctx.clock.now_naive();
+    // `get_context`: the user must be one of the account's `all_users`
+    let account_id = match account_raw.as_deref() {
+        None => None,
+        Some(raw) => {
+            let id: i64 = raw.parse().map_err(|_| Fallback("users#show non-numeric account_id"))?;
+            if id != root_id {
+                return Err(Fallback("users#show non-root account context"));
+            }
+            if !canvas_db::accounts_ext_rows::user_associated_with_account(pool, id, target_id).await? {
+                return Err(Fallback("users#show user outside the account"));
+            }
+            Some(id)
+        }
+    };
     let Some(user) = sdb::show_user(pool, target_id).await? else {
         return Err(Fallback("users#show unknown user"));
     };
@@ -448,10 +471,13 @@ async fn show_page(req: Req, raw_id: String) -> Result<Response, Fallback> {
     perms.insert("can_manage_sis_pseudonyms".into(), json!(acct.can("manage_sis")));
     perms.insert("can_manage_user_details".into(), json!(ur("manage_user_details")));
     perms.insert("can_manage_dsr_requests".into(), json!(acct.can("manage_dsr_requests")));
-    env.insert(
-        "current_context".into(),
-        json!({ "id": target_id.to_string(), "name": name, "type": "User", "url": format!("{base}/users/{target_id}") }),
-    );
+    // in an account context the layout's `current_context` is the account
+    if account_id.is_none() {
+        env.insert(
+            "current_context".into(),
+            json!({ "id": target_id.to_string(), "name": name, "type": "User", "url": format!("{base}/users/{target_id}") }),
+        );
+    }
     env.insert("CONTEXT_USER_DISPLAY_NAME".into(), json!(short));
     env.insert("USER_ID".into(), json!(target_id));
     env.insert("COURSE_ROLES".into(), Value::Array(course_roles_json(pool, root_id, root_id, &acct).await?));
@@ -486,10 +512,18 @@ async fn show_page(req: Req, raw_id: String) -> Result<Response, Fallback> {
         crumbs: vec![Crumb::link(format!("{short}'s profile"), crumb_url)],
         context_asset: Some(format!("user_{target_id}")),
         context_in_env: true,
-        extra_features: vec![("canvas_k6_theme", json!(false)), ("lti_asset_processor_course", json!(false))],
+        extra_features: if account_id.is_none() {
+            vec![("canvas_k6_theme", json!(false)), ("lti_asset_processor_course", json!(false))]
+        } else {
+            vec![]
+        },
         content: o,
         right_side: Some(right),
         ..Page::default()
+    };
+    let page = match account_id {
+        Some(id) => AccountShell::load_tz(&req, &shell, id, &[]).await?.page(page),
+        None => page,
     };
     page::render(&req, &shell, page).await
 }

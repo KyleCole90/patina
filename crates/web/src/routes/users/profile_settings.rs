@@ -898,11 +898,26 @@ async fn settings_page_with_shell(req: Req, shell: Shell) -> Result<Response, Fa
         return Err(Fallback("profile#settings non-empty user_services"));
     }
 
-    let visible_tokens = db::list_visible_access_tokens(pool, me).await?;
-    if !visible_tokens.is_empty() {
-        // Access tokens format `datetime_string` + policy checks per token
-        return Err(Fallback("profile#settings non-empty access_tokens"));
+    // `_access_token` rows; `user.access_tokens` has no ORDER BY, so only one
+    let tokens = canvas_db::users_profile_form::settings_tokens(pool, me).await?;
+    if tokens.len() > 1 {
+        return Err(Fallback("profile#settings several access_tokens"));
     }
+    if !tokens.is_empty() {
+        // a pending token's activate link stays in Rails
+        if tokens.iter().any(|t| t.workflow_state == "pending") {
+            return Err(Fallback("profile#settings pending access_token"));
+        }
+        if req.ctx.login.as_ref().is_some_and(|l| l.real.is_some()) {
+            return Err(Fallback("profile#settings access_tokens while masquerading"));
+        }
+        let utc = |tz: Option<&str>| tz.is_none_or(|t| t == "UTC" || t == "Etc/UTC");
+        if !utc(shell.user.time_zone.as_deref()) || !utc(shell.root.default_time_zone.as_deref()) {
+            return Err(Fallback("profile#settings access_tokens in a non-UTC zone"));
+        }
+    }
+    let now_naive = req.ctx.clock.now_naive();
+    let token_rows: String = tokens.iter().map(|t| access_token_row(t, &req.base_url(), now_naive)).collect();
 
     let is_registered = user.workflow_state == "registered";
     let real_user_id = req
@@ -2144,14 +2159,17 @@ you already use.  Click any of the services in &quot;Other Services&quot; to see
 
         // Approved Integrations
         let disable_attr = if allow_token_creation { "" } else { "disabled" };
+        let no_approved = if tokens.is_empty() {
+            "    <div id=\"no_approved_integrations\">Third-party applications can request permission to access\nthe Canvas site on your behalf.  As you begin authorizing\napplications you will see them listed here.</div>\n"
+        } else {
+            ""
+        };
+        let holder_style = if tokens.is_empty() { "display: none;" } else { "" };
         let _ = write!(
             out,
             r##"<h2>Approved Integrations:</h2>
 <div style="margin-left: 20px;">
-    <div id="no_approved_integrations">Third-party applications can request permission to access
-the Canvas site on your behalf.  As you begin authorizing
-applications you will see them listed here.</div>
-  <div id="access_tokens_holder" style="display: none;">
+{no_approved}  <div id="access_tokens_holder" style="{holder_style}">
     These are the third-party applications you have authorized
 to access the Canvas site on your behalf:
 
@@ -2167,7 +2185,7 @@ to access the Canvas site on your behalf:
         </tr>
       </thead>
       <tbody>
-        <tr class="access_token blank" style="display: none;">
+        {token_rows}<tr class="access_token blank" style="display: none;">
   <td class="app_name">No App</td>
   <td class="workflow_state">
     
@@ -2587,4 +2605,35 @@ pub(crate) async fn profile_core_json(c: ProfileCore<'_>) -> Result<Map<String, 
     profile_json.insert("k5_user".into(), Value::Bool(false));
     profile_json.insert("use_classic_font_in_k5".into(), Value::Bool(false));
     Ok(profile_json)
+}
+
+/// One `profile/_access_token` row (not masquerading, so the owner may delete it).
+fn access_token_row(t: &canvas_db::users_profile_form::SettingsToken, origin: &str, now: chrono::NaiveDateTime) -> String {
+    use canvas_serializers::locked_for::datetime_string_event as dt_s;
+    let app = html_esc(t.app_name.as_deref().unwrap_or("No App"));
+    let expired = t.permanent_expires_at.is_some_and(|e| e < now);
+    let state = if expired {
+        "expired"
+    } else {
+        match t.workflow_state.as_str() {
+            "pending" => "pending",
+            "active" => "active",
+            other => other,
+        }
+    };
+    let hint = html_esc(t.token_hint.as_deref().unwrap_or(""));
+    let mut row = format!(
+        "<tr class=\"access_token \" style=\"\">\n  <td class=\"app_name\">{app}</td>\n  <td class=\"workflow_state\">\n    {}\n",
+        html_esc(state)
+    );
+    let purpose = t.purpose.as_deref().map_or("&nbsp;".to_string(), html_esc);
+    let expires = t.permanent_expires_at.map_or("never".to_string(), |d| dt_s(d, now));
+    let used = t.last_used_at.map_or("--".to_string(), |d| dt_s(d, now));
+    row.push_str(&format!(
+        "  </td>\n  <td class=\"purpose\">{purpose}</td>\n  <td class=\"dates\">\n    <table class=\"subtable\" role=\"presentation\">\n      <tr>\n        <td>Expires:</td>\n        <td class=\"expires nobr\">{}</td>\n      </tr><tr>\n        <td class=\"nobr\">Last Used:</td>\n        <td class=\"used nobr\">{}</td>\n      </tr>\n    </table>\n  </td>\n  <td>\n    <a href=\"#\" aria-label=\"{app} Details\" rel=\"{origin}/api/v1/users/self/tokens/{id}\" class=\"show_token_link\">details</a>\n  </td>\n  <td class=\"links\">\n      <a href=\"#\" aria-label=\"Delete {app} Token\" class=\"delete_key_link\" rel=\"{origin}/api/v1/users/self/tokens/{hint}\" title=\"Delete this Token\"><i class=\"icon-trash\" role=\"presentation\"></i></a>\n  </td>\n</tr>\n        ",
+        html_esc(&expires),
+        html_esc(&used),
+        id = t.id,
+    ));
+    row
 }
