@@ -1035,6 +1035,30 @@ async fn users_action(call: Call, raw: String, lang: Option<String>) -> Outcome 
     let mut rows = Rows::load(pool, &need, call.ctx.domain_root_account.id).await?;
     load_final_grades_override(&call, &mut rows).await?;
     let mut perm = Perm::load(&call, &rows.policy_scope(me, call.ctx.domain_root_account.id)).await?;
+    // `roster_user_custom_links`: the course's `student_context_card` tools
+    if has("custom_links") && rows.admin_analytics_tool {
+        let rights: Vec<(&str, bool)> = perm
+            .ask(|p| {
+                let c = &p.facts.courses[&CourseId(course.id)];
+                ["participate_as_student", "read_as_admin"].map(|r| (r, p.grants(c, me.map(UserId), r))).to_vec()
+            })
+            .await?;
+        let chain: Vec<i64> = cdb::account_chain(pool, course.account_id).await?.iter().map(|a| a.id).collect();
+        let analytics_2 = self::settings::flag_enabled(&call, canvas_db::feature_flags::ContextRef::Course(course.id), "analytics_2").await?;
+        let placements = crate::page::rce::display_hashes(
+            pool,
+            &call.origin,
+            "student_context_card",
+            crate::page::rce::ToolContext::Course(course.id),
+            &chain,
+            &[],
+            |r| rights.iter().find(|(n, _)| *n == r).map(|(_, g)| *g),
+            Some(analytics_2),
+        )
+        .await?;
+        let students = canvas_db::courses_self_enroll::users_who_have_been_students(pool, course.id, &ids).await?;
+        rows.roster_custom_links = Some((placements, students.into_iter().collect()));
+    }
     let no_avatar_fallback = call.params.boolean("no_avatar_fallback");
     let fallback_avatar_url = format!("{}/images/messages/avatar-50.png", call.origin);
     let body = perm
