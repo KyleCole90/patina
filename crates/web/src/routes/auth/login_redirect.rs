@@ -55,6 +55,11 @@ pub(crate) async fn anon_course_page(req: &Req, cookie: Option<&str>, course_id:
 /// `@context.grants_right?(nil, :read)` for a course of the domain root
 /// account (`is_public`, or `public_syllabus` rights that need it).
 pub(crate) async fn anon_can_read_course(req: &Req, course_id: i64) -> Result<bool, Fallback> {
+    anon_course_grants(req, course_id, "read").await
+}
+
+/// `@context.grants_right?(nil, right)` for a course of the domain root account.
+pub(crate) async fn anon_course_grants(req: &Req, course_id: i64, right: &str) -> Result<bool, Fallback> {
     use canvas_policy::Policy;
     use canvas_policy::ids::{AccountId, CourseId};
     use canvas_policy::load::{Scope, load};
@@ -77,7 +82,7 @@ pub(crate) async fn anon_can_read_course(req: &Req, course_id: i64) -> Result<bo
     };
     let now = req.ctx.clock.now_naive();
     crate::policy_flags::PolicyFlags::new(&req.ctx.app.flags)
-        .settle(&env, |flags| Policy::new(&facts, flags, now).grants(course, None, "read"))
+        .settle(&env, |flags| Policy::new(&facts, flags, now).grants(course, None, right))
         .await
         .map_err(Into::into)
 }

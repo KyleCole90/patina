@@ -5504,7 +5504,19 @@ async fn syllabus_inner(req: Req, raw_course: String, headers: axum::http::Heade
         return Err(Fallback("assignments#syllabus format suffix"));
     }
     let course_id = parse_id(&raw_course, "course_id")?;
-    let shell = Shell::load_k5(&req).await?;
+    let shell = if req.ctx.login.is_some() {
+        Shell::load_k5(&req).await?
+    } else if crate::routes::auth::login_redirect::anon_can_read_course(&req, course_id).await? {
+        Shell::load_anonymous(&req).await?
+    } else if crate::routes::auth::login_redirect::anon_course_grants(&req, course_id, "read_syllabus").await? {
+        // `public_syllabus` grants a nil user `read_syllabus` without `read`
+        return Err(Fallback("page without a login"));
+    } else {
+        // `authorized_action(@context, nil, [:read, :read_syllabus])`
+        let cookie = headers.get(axum::http::header::COOKIE).and_then(|v| v.to_str().ok());
+        return crate::routes::auth::login_redirect::unauthorized_to_login(&req, cookie)
+            .map(crate::routes::auth::login_redirect::no_cache);
+    };
     let opts = LoadOpts { k5: true, horizon: true, ..LoadOpts::default() };
     let ctx = CourseShell::load_opts(&req, &shell, course_id, SYLLABUS_RIGHTS, opts).await?;
     if !ctx.can("read") && !ctx.can("read_syllabus") {
@@ -5571,7 +5583,7 @@ async fn syllabus_inner(req: Req, raw_course: String, headers: axum::http::Heade
             pool,
             test_mode: req.ctx.app.test_mode,
             domain: &req.host,
-            has_user: true,
+            has_user: !shell.anonymous,
             context: RceContext::Course {
                 account_id: course.account_id,
                 can_upload_files: ctx.can("manage_files_add"),
@@ -5592,7 +5604,9 @@ async fn syllabus_inner(req: Req, raw_course: String, headers: axum::http::Heade
     env.insert("SYLLABUS_BODY".into(), json!(body.unwrap_or("")));
 
     // `log_asset_access(["syllabus", @context], "syllabus", "other")`
+    // `log_asset_access` needs a user
     let me = shell.user.id;
+    if !shell.anonymous {
     let membership_type = canvas_db::courses_rows::first_course_enrollment_type(pool, course_id, me).await?;
     let _ = canvas_db::courses_rows::log_course_asset_access(
         pool,
@@ -5607,6 +5621,7 @@ async fn syllabus_inner(req: Req, raw_course: String, headers: axum::http::Heade
         req.ctx.clock.now_naive(),
     )
     .await;
+    }
 
     let today = req.ctx.clock.now_naive().date();
     let weeks = mini_calendar_weeks(today);
@@ -5711,16 +5726,14 @@ async fn syllabus_inner(req: Req, raw_course: String, headers: axum::http::Heade
             }),
             css_bundles,
             env,
-            crumbs: vec![Crumb::link(
-                if k5 {
-                    "Important Info"
-                } else if horizon {
-                    "Overview"
-                } else {
-                    "Syllabus"
-                },
-                format!("/courses/{course_id}/assignments/syllabus"),
-            )],
+            // `add_crumb(t("#crumbs.syllabus", "Syllabus"))`: no url
+            crumbs: vec![Crumb::text(if k5 {
+                "Important Info"
+            } else if horizon {
+                "Overview"
+            } else {
+                "Syllabus"
+            })],
             active_tab: Some("syllabus"),
             context_in_env: true,
             content,
