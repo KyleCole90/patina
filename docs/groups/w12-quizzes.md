@@ -2,7 +2,7 @@
 
 | Start UTC | End UTC | Commits | Rankings |
 |---|---|---|---|
-| `2026-11-27T15:20Z` | `2026-11-29T07:11Z` | 46 (44 `quizzes:`, 1 `submissions:`, 1 `page:`) | `rust/oracle/checkpoints/cp11-ids/` |
+| `2026-11-27T15:20Z` | `2026-11-29T07:11Z` | 54 (pass 2 adds 8, 4 shared) | `rust/oracle/checkpoints/cp11-ids/` |
 
 Scope: every fallback reason and unregistered route in `routes/quizzes*` from the cp11
 rankings, largest first, then the tail. Each commit passed its gates before landing.
@@ -57,6 +57,14 @@ rankings, largest first, then the tail. Each commit passed its gates before land
 | `2415b8ad48f` | edit fill-in-multiple-blanks questions | 1 |
 | `eb812e2a3b0` | `submission_users/message` (unregistered) | 2 |
 | `77dbf40782d` | edit page `prefetch_assignment_external_tools` | 0 (fidelity gap) |
+| `911a4b042b6` | web: `remote_ip` like Rails `request.remote_ip` (shared) | (with next) |
+| `e3870d7cad4` | take POST with `ip_filter` | 1 |
+| `9da2e193c5a` | modules: `gated_tag_locks_including_pending` (shared) | (with next) |
+| `b9baceb25eb` | quizzes in modules waiting on `unlock_at` | 1 |
+| `141fe97cab5` | serializers: `online_quiz` submission status (shared) | 1 |
+| `151a8c77245` | user-content: youtube overlay only for native apps (shared) | 2 |
+| `e547f50a567` | abort a generated quiz report (`destroy_permanently_plus`) | 1 |
+| `4b9aeadc5df` | file links on question update | 1 |
 
 ## Gates
 
@@ -96,22 +104,17 @@ four gates. In short:
 
 ## Blockers left
 
-- **Take POST with `ip_filter`** (1). Rust has no client peer address, so it needs
-  `ConnectInfo` plumbing in the server.
-- **Lockdown browser** (create, complete, and answer checks; 3). The plugin isn't in the test
-  setup.
-- **Report abort with a generated CSV** (1). Needs `Attachment#destroy_permanently_plus`, which
-  the files area hasn't ported.
-- **File links in question HTML** (2, `quiz_questions_api_spec`). `AssessmentQuestion#translate_links`
-  clones files with `Attachment#clone_for`, which the files area hasn't ported.
-- **`api_user_content` youtube overlay** (2). Owned by the user_content port. It falls back
-  before any write.
-- **A module waiting on `unlock_at`** (1). Rails locks through `find_or_create_progression`,
-  and `modules::progression::gated_tag_locks` (modules area) skips such modules.
-- **`quizzes2_build_assignment synchronous flow`** (2). Lives in `migrations/content_exports.rs`
-  (migrations area).
+Pass 2 ported take `ip_filter`, the `unlock_at` module, `online_quiz` status, the youtube
+overlay, report abort, and file links on question update. Left:
+
+- **Lockdown browser** (3). The plugin isn't in the test setup.
+- **File links on question create** (1). Needs `AssessmentQuestion#translate_links` and
+  `Attachment#clone_for` (a copied attachment, `ClonedItem`, verifier link rewrite, an AQ
+  version). Falls back before any write.
+- **`quizzes2_build_assignment synchronous flow`** (2) in `migrations/content_exports.rs`.
+  Not started.
 - **Alignment order in `question_banks#update`**: the `has_many` read has no ORDER BY, so in
-  Rails too the order depends on heap order and HOT updates. Rust uses the same query shape.
+  Rails too the order depends on heap order. Rust uses the same query shape.
 
 ## Known gaps, not cp11 traffic
 
