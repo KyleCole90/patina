@@ -85,10 +85,40 @@ def ck(e, i, title, rtt, rte, rtt_pts=5, rte_pts=4, replies=2):
 
 
 D1, D2 = "2027-02-01T12:00:00Z", "2027-02-08T12:00:00Z"
+
+
+def adhoc(e, due):
+    return {"type": "override", "dueAt": due, "setType": "ADHOC", "studentIds": [int(e["s1_id"])], "unlockAt": None, "lockAt": None}
+
+
+def ckd(e, i, title, rtt_dates, rte_dates, only_visible):
+    out = ck(e, i, title, None, None)
+    out["assignment"]["onlyVisibleToOverrides"] = only_visible
+    out["checkpoints"][0]["dates"] = rtt_dates
+    out["checkpoints"][1]["dates"] = rte_dates
+    return out
+
+
+def plain(e, i, title):
+    out = ck(e, i, title, None, None)
+    out["assignment"].update({"forCheckpoints": False, "pointsPossible": 9, "dueAt": None, "lockAt": None, "unlockAt": None, "assignmentOverrides": [], "onlyVisibleToOverrides": False})
+    out["checkpoints"] = []
+    out["setCheckpoints"] = False
+    return out
+
+
+EV = lambda due: {"type": "everyone", "dueAt": due, "unlockAt": None, "lockAt": None}
 cases = [
     ("KU:new_dates_points", "teacher_pid", UT, lambda e: ck(e, 1, "K1", "2027-04-01T12:00:00Z", "2027-04-05T12:00:00Z", 6, 3, 3)),
     ("KU:title_only", "teacher_pid", UT, lambda e: ck(e, 2, "K2 renamed", D1, D2)),
     ("KU:no_change", "teacher_pid", UT, lambda e: ck(e, 3, "K3", D1, D2)),
+    ("KU:adhoc_replace", "teacher_pid", UT, lambda e: ckd(e, 4, "K4", [adhoc(e, "2027-04-01T12:00:00Z")], [adhoc(e, D2)], True)),
+    ("KU:add_adhoc", "teacher_pid", UT, lambda e: ckd(e, 5, "K5", [EV(D1), adhoc(e, "2027-04-01T12:00:00Z")], [EV(D2), adhoc(e, D2)], False)),
+    ("KU:set_checkpoints_true", "teacher_pid", UT, lambda e: {**ck(e, 2, "K2 again", D1, D2), "setCheckpoints": True}),
+    ("KU:convert", "teacher_pid", UT, lambda e: ck(e, 7, "K7", "2027-04-01T12:00:00Z", "2027-04-05T12:00:00Z", 6, 3, 3)),
+    ("KU:delete", "teacher_pid", UT, lambda e: plain(e, 8, "K8")),
+    ("KU:delete_with_overrides", "teacher_pid", UT, lambda e: plain(e, 9, "K9")),
+    ("KU:drop_overrides", "teacher_pid", UT, lambda e: ckd(e, 6, "K6", [EV(D1)], [EV(D2)], False)),
 ]
 
 ok = bad = 0

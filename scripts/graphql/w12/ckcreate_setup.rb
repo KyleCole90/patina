@@ -17,7 +17,10 @@ def twin(root, tag, side)
   course.enroll_teacher(teacher, enrollment_state: "active")
   course.enroll_student(s1, enrollment_state: "active")
   g1 = course.assignment_groups.create!(name: "G1")
-  { "teacher_pid" => tp.id, "s1_pid" => s1p.id, "teacher_id" => teacher.id, "s1_id" => s1.id,
+  sec1 = course.course_sections.create!(name: "Sec One")
+  s2 = User.create!(name: "s2 #{side}", short_name: "s2", sortable_name: "s2")
+  course.enroll_student(s2, enrollment_state: "active", section: sec1)
+  { "sec1_id" => sec1.id, "s2_id" => s2.id, "teacher_pid" => tp.id, "s1_pid" => s1p.id, "teacher_id" => teacher.id, "s1_id" => s1.id,
     "course_id" => course.id, "g1_id" => g1.id }
 end
 

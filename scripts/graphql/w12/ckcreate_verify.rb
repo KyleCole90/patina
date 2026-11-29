@@ -7,7 +7,7 @@ def state(e)
   course = Course.find(e["course_id"])
   asgs = AbstractAssignment.where(context: course).where("created_at >= ?", since).order(:title, :sub_assignment_tag).to_a
   topics = course.discussion_topics.where("created_at >= ?", since).order(:title).to_a
-  names = { e["teacher_id"] => "teacher", e["s1_id"] => "s1", e["course_id"] => "course", e["g1_id"] => "g1" }
+  names = { e["teacher_id"] => "teacher", e["s1_id"] => "s1", e["course_id"] => "course", e["g1_id"] => "g1", e["sec1_id"] => "sec1", e["s2_id"] => "s2" }
   asgs.each { |a| names[a.id] = "a_#{a.title}_#{a.sub_assignment_tag}" }
   topics.each { |t| names[t.id] = "t_#{t.title}" }
   ovs = AssignmentOverride.where(assignment_id: asgs.map(&:id)).or(AssignmentOverride.where(discussion_topic_id: topics.map(&:id))).order(:assignment_id, :discussion_topic_id, :id).to_a
@@ -36,7 +36,7 @@ def state(e)
     topics: topics.map { |t| [names[t.id], names[t.assignment_id], names[t.old_assignment_id], tsx.call(t.attributes.except(*tskip)), names[t.user_id]] },
     versions: Version.where(versionable_type: "Assignment", versionable_id: asgs.map(&:id)).order(:versionable_id, :number)
                      .map { |v| [names[v.versionable_id], v.number, norm.call(v.yaml)] }.sort_by(&:inspect),
-    ovs: ovs.map { |o| [names[o.id], names[o.assignment_id], names[o.discussion_topic_id], o.set_type, o.workflow_state, o.due_at&.utc&.iso8601, o.due_at_overridden, o.title&.gsub(/ [ru]\b/, " X"), o.assignment_version, o.assignment_override_students.map { |x| names[x.user_id] }] },
+    ovs: ovs.map { |o| [names[o.id], names[o.assignment_id], names[o.discussion_topic_id], o.set_type, o.workflow_state, o.due_at&.utc&.iso8601, o.due_at_overridden, o.title&.gsub(/ [ru]\b/, " X"), o.assignment_version, o.assignment_override_students.map { |x| names[x.user_id] }, names[o.parent_override_id], names[o.set_id], o.unlock_at&.utc&.iso8601, o.lock_at&.utc&.iso8601, o.unlock_at_overridden, o.lock_at_overridden, o.all_day, o.unassign_item, o.updated_at >= o.created_at] },
     ovv: Version.where(versionable_type: "AssignmentOverride", versionable_id: ovs.map(&:id)).order(:versionable_id, :number).map { |v| [names[v.versionable_id], v.number, norm.call(v.yaml)] },
     subs: Submission.where(assignment_id: asgs.map(&:id)).order(:assignment_id, :user_id)
                     .map { |x| [names[x.assignment_id], names[x.user_id], x.workflow_state, x.cached_due_date&.utc&.iso8601, x.anonymous_id.present?, x.lti_id.present?] },
@@ -46,7 +46,7 @@ def state(e)
     sis: StreamItem.where(asset_type: "DiscussionTopic", asset_id: topics.map(&:id)).order(:asset_id).map { |si| [names[si.asset_id], canon.call(YAML.unsafe_load(si.read_attribute_before_type_cast("data"))), si.stream_item_instances.order(:user_id).map { |i| [names[i.user_id], i.workflow_state] }] },
     scores: Score.joins(:enrollment).where(enrollments: { course_id: e["course_id"] }).order("enrollments.user_id", :assignment_group_id, :course_score)
                  .map { |sc| [names[sc.enrollment.user_id], sc.course_score, names[sc.assignment_group_id], sc.current_score, sc.final_score, sc.workflow_state] },
-    alerts: ScheduledSmartAlert.where(context_id: asgs.map(&:id)).order(:context_type, :context_id).map { |x| [x.context_type, names[x.context_id], x.alert_type, x.due_at&.utc&.iso8601] },
+    alerts: ScheduledSmartAlert.where(context_type: %w[Assignment SubAssignment], context_id: asgs.map(&:id)).or(ScheduledSmartAlert.where(context_type: "AssignmentOverride", context_id: ovs.map(&:id))).order(:context_type, :context_id).map { |x| [x.context_type, names[x.context_id], x.alert_type, x.due_at&.utc&.iso8601] },
     reply_counts: topics.map { |t| [names[t.id], t.reply_to_entry_required_count] },
     groups: AssignmentGroup.where(id: e["g1_id"]).map { |g| g.updated_at > since },
     jobs: Delayed::Job.where("created_at >= ?", since).order(:id).map { |j| [j.tag, j.strand && norm.call(j.strand)] }

@@ -19,12 +19,18 @@ def twin(root, tag, side)
   g1 = course.assignment_groups.create!(name: "G1")
   out = { "teacher_pid" => tp.id, "s1_pid" => s1p.id, "teacher_id" => teacher.id, "s1_id" => s1.id,
           "course_id" => course.id, "g1_id" => g1.id }
-  (1..3).each do |i|
-    a = course.assignments.create!(title: "K#{i}", submission_types: "discussion_topic", points_possible: 0, assignment_group: g1, has_sub_assignments: true)
+  a7 = course.assignments.create!(title: "K7", submission_types: "discussion_topic", points_possible: 10, assignment_group: g1, due_at: Time.utc(2027, 2, 1, 12))
+  a7.discussion_topic.update!(message: "<p>K7 body</p>", discussion_type: "threaded", user: teacher)
+  out["t7_id"] = a7.discussion_topic.id
+  [1, 2, 3, 4, 5, 6, 8, 9].each do |i|
+    adhoc = [4, 6, 9].include?(i)
+    a = course.assignments.create!(title: "K#{i}", submission_types: "discussion_topic", points_possible: 0, assignment_group: g1, has_sub_assignments: true, only_visible_to_overrides: adhoc)
     t = a.discussion_topic
     t.update!(message: "<p>K#{i} body</p>", discussion_type: "threaded", user: teacher)
-    Checkpoints::DiscussionCheckpointCreatorService.call(discussion_topic: t, checkpoint_label: "reply_to_topic", points_possible: 5, dates: [{ type: "everyone", due_at: Time.utc(2027, 2, 1, 12) }])
-    Checkpoints::DiscussionCheckpointCreatorService.call(discussion_topic: t, checkpoint_label: "reply_to_entry", points_possible: 4, dates: [{ type: "everyone", due_at: Time.utc(2027, 2, 8, 12) }], replies_required: 2)
+    d1 = adhoc ? [{ type: "override", set_type: "ADHOC", student_ids: [s1.id], due_at: Time.utc(2027, 2, 1, 12) }] : [{ type: "everyone", due_at: Time.utc(2027, 2, 1, 12) }]
+    d2 = adhoc ? [{ type: "override", set_type: "ADHOC", student_ids: [s1.id], due_at: Time.utc(2027, 2, 8, 12) }] : [{ type: "everyone", due_at: Time.utc(2027, 2, 8, 12) }]
+    Checkpoints::DiscussionCheckpointCreatorService.call(discussion_topic: t, checkpoint_label: "reply_to_topic", points_possible: 5, dates: d1)
+    Checkpoints::DiscussionCheckpointCreatorService.call(discussion_topic: t, checkpoint_label: "reply_to_entry", points_possible: 4, dates: d2, replies_required: 2)
     out["t#{i}_id"] = t.id
     out["a#{i}_id"] = a.id
   end

@@ -1,5 +1,5 @@
-//! `Checkpoints::DiscussionCheckpointCreatorService` for a checkpoint whose
-//! dates are one "everyone" date (override dates aren't ported).
+//! `Checkpoints::DiscussionCheckpointCreatorService` and `UpdaterService`,
+//! with the `DateOverride*Service`s for ADHOC, section and course dates.
 
 use canvas_db::assignment_versions as av;
 use canvas_db::assignments_store as store;
@@ -24,6 +24,21 @@ pub(crate) struct CheckpointInput {
     pub unlock_at: Option<NaiveDateTime>,
     pub lock_at: Option<NaiveDateTime>,
     pub replies_required: i32,
+    /// `only_visible_to_overrides?`: no "everyone" date and some override
+    pub only_visible: bool,
+    pub overrides: Vec<CheckpointOverride>,
+}
+
+/// An "override" date of a checkpoint (`Mutations::DiscussionCheckpointDate`).
+pub(crate) struct CheckpointOverride {
+    pub id: Option<i64>,
+    /// "ADHOC", "CourseSection" or "Course"
+    pub set_type: &'static str,
+    pub set_id: Option<i64>,
+    pub student_ids: Vec<i64>,
+    pub due_at: Option<NaiveDateTime>,
+    pub unlock_at: Option<NaiveDateTime>,
+    pub lock_at: Option<NaiveDateTime>,
 }
 
 /// What would make the creator service do something the port doesn't:
@@ -73,6 +88,7 @@ pub(crate) async fn create_discussion_checkpoint(
             all_day,
             all_day_date,
             lti_context_id: &lti,
+            only_visible_to_overrides: input.only_visible,
             now,
         },
     )
@@ -84,6 +100,36 @@ pub(crate) async fn create_discussion_checkpoint(
     store::touch_assignment_group_of(pool, id, now).await?;
     store::create_default_post_policy(pool, course_id, id, root_account_id, now).await?;
     let published = cdb::assignment_workflow_state(pool, id).await?.as_deref() == Some("published");
+    for o in &input.overrides {
+        create_checkpoint_override(pool, course_id, root_account_id, id, parent_id, published, o, now).await?;
+    }
+    // `update_assignment`: the parent saves when this changes it (a conversion)
+    let (ov_was, sub_was, due_was, all_day_was, all_day_date_was) = cdb::parent_checkpoint_fields(pool, parent_id).await?;
+    let mut lead: Vec<&str> = Vec::new();
+    // a conversion compares with the topic's assignment as loaded before the
+    // update, whose `only_visible_to_overrides` is still unset
+    if ov_was != Some(input.only_visible) || !sub_was {
+        lead.push("only_visible_to_overrides");
+    }
+    // `UpdateAssignment`'s `for_checkpoints` already set `has_sub_assignments`
+    if !sub_was && lead.is_empty() && due_was.is_none() {
+        store::set_has_sub_assignments(pool, parent_id).await?;
+    }
+    let (all_day, all_day_date) = super::all_day_interpretation(None, due_was, all_day_was, all_day_date_was);
+    if due_was.is_some() {
+        lead.push("due_at");
+    }
+    if !lead.is_empty() {
+        cdb::update_checkpoint_parent(pool, parent_id, input.only_visible, all_day, all_day_date, now).await?;
+        let attrs = av::load_attrs(pool, parent_id).await.map_err(|_| Fallback("checkpoint parent version yaml"))?;
+        let mut tx = pool.begin().await?;
+        av::insert_version(&mut tx, parent_id, &attrs.version_yaml(&lead), now).await?;
+        tx.commit().await?;
+        store::touch_assignment_group_of(pool, parent_id, now).await?;
+        if due_was.is_some() {
+            cdb::delete_assignment_smart_alert(pool, parent_id).await?;
+        }
+    }
     // `update_due_date_smart_alerts`: published and due later
     if let Some(d) = due_at.filter(|d| published && *d > now) {
         cdb::insert_due_date_smart_alert(pool, "SubAssignment", id, d, root_account_id, now).await?;
@@ -202,11 +248,18 @@ pub(crate) async fn update_discussion_checkpoint(
         ch.due_at = Some((due_at, all_day, all_day_date));
         lead.push("due_at");
     }
-    if c.only_visible_to_overrides {
-        ch.only_visible_to_overrides = Some(false);
+    if c.only_visible_to_overrides != input.only_visible {
+        ch.only_visible_to_overrides = Some(input.only_visible);
         lead.push("only_visible_to_overrides");
     }
+    // the override services run before the checkpoint's own save
+    let published = c.c_workflow_state == "published";
+    let touched = replace_checkpoint_overrides(pool, course_id, root_account_id, c.id, parent_id, published, &input.overrides, now).await?;
     let changed = lead.len() > 1;
+    // the destroys' `touch_assignment` dirties the checkpoint's `updated_at`
+    if touched {
+        lead.push("updated_at");
+    }
     if changed {
         cdb::update_checkpoint(pool, c.id, &ch, now).await?;
         let attrs = av::load_attrs(pool, c.id).await.map_err(|_| Fallback("checkpoint version yaml"))?;
@@ -283,16 +336,266 @@ pub(crate) async fn check_checkpoint_update_supported(
     test_mode: bool,
 ) -> Result<(), Fallback> {
     check_checkpoints_supported(pool, course_id).await?;
+    check_new_overrides(pool, course_id, inputs).await?;
     for i in inputs {
         let c = cdb::checkpoint_pair(pool, parent_id, i.tag)
             .await?
             .ok_or(Fallback("checkpoint update creates a checkpoint"))?;
-        if c.has_active_overrides {
-            return Err(Fallback("checkpoint update with overrides"));
+        if i.overrides.iter().any(|o| o.id.is_some()) {
+            return Err(Fallback("checkpoint update of an existing override"));
         }
         if !test_mode && i.points_possible.is_some() && i.points_possible != c.points_possible {
             return Err(Fallback("checkpoint points re-save job"));
         }
     }
+    Ok(())
+}
+
+/// `DateOverrideCreatorService` for one date: the parent's shell override
+/// (found or created), then the checkpoint's own pointing at it.
+#[allow(clippy::too_many_arguments)]
+async fn create_checkpoint_override(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    root_account_id: i64,
+    checkpoint_id: i64,
+    parent_id: i64,
+    published: bool,
+    o: &CheckpointOverride,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    let (set_id, title, students) = match o.set_type {
+        "ADHOC" => {
+            let ids = cdb::course_student_ids(pool, course_id, &o.student_ids).await?;
+            if ids.is_empty() {
+                return Err(Fallback("checkpoint override without students"));
+            }
+            let title = if ids.len() == 1 { "1 student".to_string() } else { format!("{} students", ids.len()) };
+            (None, title, Some(ids))
+        }
+        "CourseSection" => {
+            let sid = o.set_id.ok_or(Fallback("checkpoint override set id"))?;
+            let name = cdb::active_section_name(pool, course_id, sid).await?.ok_or(Fallback("checkpoint override section"))?;
+            (Some(sid), name, None)
+        }
+        "Course" => {
+            let name: String = canvas_db::checkpoint_writes::course_name(pool, course_id).await?;
+            (Some(course_id), name, None)
+        }
+        _ => return Err(Fallback("checkpoint override set type")),
+    };
+    let existing = match (&students, set_id) {
+        (Some(ids), _) => cdb::parent_adhoc_override(pool, parent_id, ids).await?,
+        (None, Some(sid)) => cdb::parent_set_override(pool, parent_id, o.set_type, sid).await?,
+        _ => None,
+    };
+    let parent_override = match existing {
+        Some(id) => id,
+        None => {
+            insert_override(pool, root_account_id, parent_id, None, o, set_id, &title, students.as_deref(), true, published, now)
+                .await?
+        }
+    };
+    insert_override(pool, root_account_id, checkpoint_id, Some(parent_override), o, set_id, &title, students.as_deref(), false, published, now)
+        .await?;
+    Ok(())
+}
+
+/// One override's `save!`: the row, its students, its new-record version and
+/// `update_due_date_smart_alerts`.
+#[allow(clippy::too_many_arguments)]
+async fn insert_override(
+    pool: &canvas_db::PgPool,
+    root_account_id: i64,
+    assignment_id: i64,
+    parent_override_id: Option<i64>,
+    o: &CheckpointOverride,
+    set_id: Option<i64>,
+    title: &str,
+    students: Option<&[i64]>,
+    shell: bool,
+    published: bool,
+    now: NaiveDateTime,
+) -> Result<i64, Fallback> {
+    let due_at = if shell { None } else { o.due_at.map(super::fancy_midnight) };
+    let (all_day, all_day_date) = super::all_day_interpretation(due_at, None, false, None);
+    let version = av::max_version_number(pool, "Assignment", assignment_id).await?;
+    let id = cdb::insert_checkpoint_override(
+        pool,
+        &cdb::CheckpointOverrideRow {
+            assignment_id,
+            assignment_version: version,
+            root_account_id,
+            parent_override_id,
+            set_type: o.set_type,
+            set_id,
+            title,
+            due_at,
+            all_day: Some(all_day),
+            all_day_date,
+            unlock_at: o.unlock_at,
+            lock_at: o.lock_at.map(super::fancy_midnight),
+            unassign_item: false,
+            now,
+        },
+    )
+    .await?;
+    if let Some(ids) = students {
+        cdb::insert_override_students(pool, assignment_id, id, ids, root_account_id, now).await?;
+    }
+    let attrs = av::load_override_attrs(pool, id).await.map_err(|_| Fallback("checkpoint override version yaml"))?;
+    let mut tx = pool.begin().await?;
+    av::insert_typed_version(&mut tx, "AssignmentOverride", id, &attrs.new_record_version_yaml(), av::OVERRIDE_KEEP, now).await?;
+    tx.commit().await?;
+    if let Some(d) = due_at.filter(|d| published && *d > now) {
+        cdb::upsert_override_smart_alert(pool, id, d, root_account_id, now).await?;
+    }
+    Ok(id)
+}
+
+/// Pre-write checks for the override dates: the services raise on a date
+/// with no valid students or a section the course doesn't have.
+pub(crate) async fn check_checkpoint_overrides(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    inputs: &[CheckpointInput],
+) -> Result<(), Fallback> {
+    if inputs.iter().flat_map(|i| &i.overrides).any(|o| o.id.is_some()) {
+        return Err(Fallback("checkpoint override id on create"));
+    }
+    check_new_overrides(pool, course_id, inputs).await
+}
+
+async fn check_new_overrides(pool: &canvas_db::PgPool, course_id: i64, inputs: &[CheckpointInput]) -> Result<(), Fallback> {
+    for o in inputs.iter().flat_map(|i| &i.overrides).filter(|o| o.id.is_none()) {
+        match o.set_type {
+            "ADHOC" if cdb::course_student_ids(pool, course_id, &o.student_ids).await?.is_empty() => {
+                return Err(Fallback("checkpoint override without students"));
+            }
+            "CourseSection" => {
+                let sid = o.set_id.ok_or(Fallback("checkpoint override set id"))?;
+                if cdb::active_section_name(pool, course_id, sid).await?.is_none() {
+                    return Err(Fallback("checkpoint override section"));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// `AssignmentOverride#destroy`, which runs on deleted overrides too: the
+/// students and children, then a save that versions only when the state or
+/// `assignment_version` changes. `via` is the association it was loaded
+/// through, whose key leads the version (`assignment_id` from the
+/// checkpoint, `parent_override_id` from a parent, none when found by id).
+async fn destroy_override(pool: &canvas_db::PgPool, override_id: i64, via: Option<&'static str>, now: NaiveDateTime) -> Result<(), Fallback> {
+    let Some((assignment_id, active, version_was)) = cdb::override_state(pool, override_id).await? else {
+        return Ok(());
+    };
+    for child in cdb::child_override_ids(pool, override_id).await? {
+        Box::pin(destroy_override(pool, child, Some("parent_override_id"), now)).await?;
+    }
+    let version = av::max_version_number(pool, "Assignment", assignment_id).await?;
+    if !active && version_was == Some(version) {
+        cdb::touch_assignment(pool, assignment_id, now).await?;
+        return Ok(());
+    }
+    cdb::soft_delete_override(pool, override_id, assignment_id, version, now).await?;
+    let attrs = av::load_override_attrs(pool, override_id).await.map_err(|_| Fallback("checkpoint override version yaml"))?;
+    let mut lead: Vec<&str> = via.into_iter().collect();
+    lead.extend(["workflow_state", "assignment_version", "quiz_id"]);
+    let mut tx = pool.begin().await?;
+    av::insert_typed_version(&mut tx, "AssignmentOverride", override_id, &attrs.version_yaml(&lead), av::OVERRIDE_KEEP, now).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// The updater's override pass: dates without an id replace the
+/// checkpoint's overrides (each removed one takes its parent shell with it),
+/// then each is created as on create.
+#[allow(clippy::too_many_arguments)]
+async fn replace_checkpoint_overrides(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    root_account_id: i64,
+    checkpoint_id: i64,
+    parent_id: i64,
+    published: bool,
+    overrides: &[CheckpointOverride],
+    now: NaiveDateTime,
+) -> Result<bool, Fallback> {
+    // `checkpoint.assignment_overrides`: deleted ones included
+    let existing = cdb::checkpoint_overrides(pool, checkpoint_id).await?;
+    for (id, _, _) in &existing {
+        destroy_override(pool, *id, Some("assignment_id"), now).await?;
+    }
+    let mut parents: Vec<i64> = existing.iter().filter_map(|e| e.2).collect();
+    parents.sort_unstable();
+    parents.dedup();
+    for p in parents {
+        destroy_override(pool, p, None, now).await?;
+    }
+    for o in overrides {
+        create_checkpoint_override(pool, course_id, root_account_id, checkpoint_id, parent_id, published, o, now).await?;
+    }
+    Ok(!existing.is_empty())
+}
+
+/// `DiscussionCheckpointDeleterService#call`: the checkpoints' and parent's
+/// overrides, then each checkpoint's `destroy` (the last one's after-commit
+/// `sync_parent_has_sub_flag` clears the parent's flag) and the topic's
+/// required replies.
+pub(crate) async fn delete_discussion_checkpoints(
+    call: &Call,
+    course_id: i64,
+    root_account_id: i64,
+    parent_id: i64,
+    topic_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let checkpoints = cdb::active_checkpoints(pool, parent_id).await?;
+    if checkpoints.is_empty() {
+        return Err(Fallback("checkpoints not found"));
+    }
+    for (id, _) in &checkpoints {
+        for o in cdb::active_override_ids(pool, *id).await? {
+            destroy_override(pool, o, Some("assignment_id"), now).await?;
+        }
+    }
+    for o in cdb::active_override_ids(pool, parent_id).await? {
+        destroy_override(pool, o, Some("assignment_id"), now).await?;
+    }
+    for (id, group) in &checkpoints {
+        // the checkpoint loaded through `sub_assignments`: its parent and
+        // grader defaults read first
+        super::destroy_assignment_saves(call, course_id, root_account_id, *id, *group, CHECKPOINT_DESTROY_LEAD, now).await?;
+    }
+    // the last destroy's `sync_parent_has_sub_flag` (the deleter's own
+    // `update!` then finds the shared parent already unset)
+    parent_has_sub_false(pool, parent_id, now).await?;
+    cdb::set_reply_to_entry_required_count(pool, topic_id, 0, now).await?;
+    Ok(())
+}
+
+const CHECKPOINT_DESTROY_LEAD: &[&str] = &[
+    "parent_assignment_id",
+    "workflow_state",
+    "id",
+    "final_grader_id",
+    "grader_count",
+    "grader_names_visible_to_final_grader",
+    "grader_comments_visible_to_graders",
+    "graders_anonymous_to_graders",
+];
+
+async fn parent_has_sub_false(pool: &canvas_db::PgPool, parent_id: i64, now: NaiveDateTime) -> Result<(), Fallback> {
+    cdb::clear_has_sub_assignments(pool, parent_id, now).await?;
+    let attrs = av::load_attrs(pool, parent_id).await.map_err(|_| Fallback("checkpoint parent version yaml"))?;
+    let mut tx = pool.begin().await?;
+    av::insert_version(&mut tx, parent_id, &attrs.version_yaml(&["only_visible_to_overrides", "due_at"]), now).await?;
+    tx.commit().await?;
+    store::touch_assignment_group_of(pool, parent_id, now).await?;
     Ok(())
 }

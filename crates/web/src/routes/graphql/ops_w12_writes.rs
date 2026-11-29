@@ -763,6 +763,8 @@ pub(super) struct GradedTopicPlan {
     /// the topic's message, which its early save makes the description
     description: Option<String>,
     checkpointed: bool,
+    /// checkpoints given for a topic without them: the creator service runs
+    pub converting: bool,
 }
 
 fn graded_dt(v: Option<&Value>) -> Result<Option<NaiveDateTime>, Fallback> {
@@ -979,6 +981,7 @@ pub(super) async fn plan_graded_topic(
     title: &str,
     message: Option<&str>,
     checkpointed: bool,
+    deleting_checkpoints: bool,
 ) -> Result<GradedTopicPlan, Fallback> {
     let pool = req.call.ctx.app.db.default_pool();
     let fb = |r: &'static str| Fallback(r);
@@ -989,7 +992,12 @@ pub(super) async fn plan_graded_topic(
     if assignment.sis_source_id.is_some() {
         return Err(fb("graphql: UpdateDiscussionTopic sis id"));
     }
-    if assignment.has_sub_assignments != checkpointed || assignment.workflow_state == "deleted" {
+    // checkpoints on an unchecked assignment convert it (`DiscussionCheckpointCreatorService`)
+    let converting = checkpointed && !assignment.has_sub_assignments;
+    if (assignment.has_sub_assignments && !checkpointed && !deleting_checkpoints)
+        || (deleting_checkpoints && (checkpointed || !assignment.has_sub_assignments))
+        || assignment.workflow_state == "deleted"
+    {
         return Err(fb("graphql: UpdateDiscussionTopic assignment state"));
     }
     let mut ap = map_assignment_input_with(input, false, assignment.suppress_assignment, checkpointed)?;
@@ -1003,7 +1011,8 @@ pub(super) async fn plan_graded_topic(
     let unlock_at = graded_dt(input.get("unlockAt"))?;
     let mut params = Map::new();
     params.insert("assignment".into(), Value::Object(ap));
-    Ok(GradedTopicPlan { assignment, params, lock_at, unlock_at, description: message.map(str::to_string), checkpointed })
+    let checkpointed = assignment.has_sub_assignments;
+    Ok(GradedTopicPlan { assignment, params, lock_at, unlock_at, description: message.map(str::to_string), checkpointed, converting })
 }
 
 /// `CreateAssignment(input: assignment, submittable: topic)`: API params for
@@ -1123,11 +1132,17 @@ pub(super) async fn graded_topic_assignment_json(
         },
         "checkpoints": if checkpoints_enabled {
             let list = wdb::ordered_checkpoints(pool, asg_id).await.map_err(db_err)?;
+            let mut due = Vec::new();
+            for c in &list {
+                let ovs = wdb::checkpoint_due_overrides(pool, c.id).await.map_err(db_err)?;
+                due.push(admin_overridden_due_at(c.due_at, &ovs));
+            }
             Value::Array(
                 list.into_iter()
-                    .map(|c| {
+                    .zip(due)
+                    .map(|(c, due_at)| {
                         json!({
-                            "dueAt": iso(c.due_at),
+                            "dueAt": iso(due_at),
                             "name": c.title,
                             "onlyVisibleToOverrides": c.only_visible_to_overrides,
                             "pointsPossible": c.points_possible,
@@ -1410,16 +1425,61 @@ pub(super) fn parse_checkpoints(v: &Value) -> Result<Vec<crate::routes::assignme
             None | Some(Value::Null) => None,
             _ => return Err(fb("graphql: checkpoints points")),
         };
-        let dates = match m.get("dates") {
-            Some(Value::Array(d)) if d.len() == 1 => &d[0],
-            _ => return Err(fb("graphql: checkpoints override dates")),
-        };
-        let Value::Object(d) = dates else { return Err(fb("graphql: checkpoints dates")) };
-        if d.get("type").and_then(Value::as_str) != Some("everyone")
-            || d.keys().any(|k| !matches!(k.as_str(), "type" | "dueAt" | "unlockAt" | "lockAt"))
-        {
-            return Err(fb("graphql: checkpoints override dates"));
+        let Some(Value::Array(dates)) = m.get("dates") else { return Err(fb("graphql: checkpoints dates")) };
+        let mut everyone = None;
+        let mut course_date = None;
+        let mut overrides = Vec::new();
+        for d in dates {
+            let Value::Object(d) = d else { return Err(fb("graphql: checkpoints dates")) };
+            if d.keys().any(|k| !matches!(k.as_str(), "type" | "dueAt" | "unlockAt" | "lockAt" | "id" | "setId" | "setType" | "studentIds")) {
+                return Err(fb("graphql: checkpoints dates"));
+            }
+            let due_at = graded_dt(d.get("dueAt"))?;
+            let unlock_at = graded_dt(d.get("unlockAt"))?;
+            let lock_at = graded_dt(d.get("lockAt"))?;
+            match d.get("type").and_then(Value::as_str) {
+                Some("everyone") => {
+                    everyone.get_or_insert((due_at, unlock_at, lock_at));
+                }
+                Some("override") => {
+                    let set_type = match d.get("setType").and_then(Value::as_str) {
+                        Some("ADHOC") => "ADHOC",
+                        Some("CourseSection") => "CourseSection",
+                        Some("Course") => "Course",
+                        _ => return Err(fb("graphql: checkpoints override set type")),
+                    };
+                    if set_type == "Course" {
+                        course_date.get_or_insert((due_at, unlock_at, lock_at));
+                    }
+                    let int = |v: Option<&Value>| -> Result<Option<i64>, Fallback> {
+                        match v {
+                            None | Some(Value::Null) => Ok(None),
+                            Some(Value::Number(n)) => n.as_i64().map(Some).ok_or(fb("graphql: checkpoints dates")),
+                            Some(Value::String(x)) => x.parse().map(Some).map_err(|_| fb("graphql: checkpoints dates")),
+                            _ => Err(fb("graphql: checkpoints dates")),
+                        }
+                    };
+                    let student_ids = match d.get("studentIds") {
+                        None | Some(Value::Null) => vec![],
+                        Some(Value::Array(a)) => a.iter().map(|x| int(Some(x))?.ok_or(fb("graphql: checkpoints dates"))).collect::<Result<_, _>>()?,
+                        _ => return Err(fb("graphql: checkpoints dates")),
+                    };
+                    overrides.push(crate::routes::assignments::checkpoints::CheckpointOverride {
+                        id: int(d.get("id"))?,
+                        set_type,
+                        set_id: int(d.get("setId"))?,
+                        student_ids,
+                        due_at,
+                        unlock_at,
+                        lock_at,
+                    });
+                }
+                _ => return Err(fb("graphql: checkpoints dates")),
+            }
         }
+        // `everyone_date`: a course override's date, else the "everyone" one
+        let only_visible = everyone.is_none() && !overrides.is_empty();
+        let (due_at, unlock_at, lock_at) = course_date.or(everyone).unwrap_or((None, None, None));
         let replies_required = match m.get("repliesRequired") {
             None | Some(Value::Null) => 1,
             Some(Value::Number(n)) => n.as_i64().filter(|r| *r >= 1).ok_or(fb("graphql: checkpoints replies"))? as i32,
@@ -1428,10 +1488,12 @@ pub(super) fn parse_checkpoints(v: &Value) -> Result<Vec<crate::routes::assignme
         out.push(CheckpointInput {
             tag,
             points_possible,
-            due_at: graded_dt(d.get("dueAt"))?,
-            unlock_at: graded_dt(d.get("unlockAt"))?,
-            lock_at: graded_dt(d.get("lockAt"))?,
+            due_at,
+            unlock_at,
+            lock_at,
             replies_required,
+            only_visible,
+            overrides,
         });
     }
     let tags: Vec<&str> = out.iter().map(|c| c.tag).collect();
@@ -1439,4 +1501,19 @@ pub(super) fn parse_checkpoints(v: &Value) -> Result<Vec<crate::routes::assignme
         return Err(fb("graphql: checkpoints count"));
     }
     Ok(out)
+}
+
+/// `AssignmentOverrideApplicator.overridden_due_at` for a teacher, who sees
+/// every override: an ADHOC one wins, then one without a due date, then the
+/// latest; the checkpoint's own date when none applies or it unassigns.
+fn admin_overridden_due_at(own: Option<NaiveDateTime>, overrides: &[(bool, Option<NaiveDateTime>, bool)]) -> Option<NaiveDateTime> {
+    let selected = overrides
+        .iter()
+        .find(|o| o.0)
+        .or_else(|| overrides.iter().find(|o| o.1.is_none()))
+        .or_else(|| overrides.iter().max_by_key(|o| o.1));
+    match selected {
+        Some((_, due, false)) => *due,
+        _ => own,
+    }
 }

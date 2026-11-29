@@ -16,6 +16,7 @@ pub struct NewCheckpoint<'a> {
     pub all_day: bool,
     pub all_day_date: Option<NaiveDate>,
     pub lti_context_id: &'a str,
+    pub only_visible_to_overrides: bool,
     pub now: NaiveDateTime,
 }
 
@@ -28,7 +29,7 @@ pub async fn insert_checkpoint(pool: &PgPool, c: &NewCheckpoint<'_>) -> Result<i
            muted, lti_context_id, root_account_id, parent_assignment_id, type, sub_assignment_tag, only_visible_to_overrides) \
          SELECT p.title, p.description, $2, $3, $4, $5, p.grading_type, p.submission_types, p.context_id, p.context_type, \
            p.assignment_group_id, p.grading_standard_id, p.group_category_id, p.grade_group_students_individually, \
-           p.position, p.workflow_state, $6, $6, $7, $8, TRUE, $9, p.root_account_id, p.id, 'SubAssignment', $10, FALSE \
+           p.position, p.workflow_state, $6, $6, $7, $8, TRUE, $9, p.root_account_id, p.id, 'SubAssignment', $10, $11 \
          FROM assignments p WHERE p.id = $1 RETURNING id",
     )
     .bind(c.parent_id)
@@ -41,6 +42,7 @@ pub async fn insert_checkpoint(pool: &PgPool, c: &NewCheckpoint<'_>) -> Result<i
     .bind(c.all_day_date)
     .bind(c.lti_context_id)
     .bind(c.tag)
+    .bind(c.only_visible_to_overrides)
     .fetch_one(pool)
     .await
 }
@@ -241,4 +243,320 @@ pub async fn update_smart_alert(pool: &PgPool, alert_id: i64, due_at: Option<Nai
             .map(drop),
         None => sqlx::query("DELETE FROM scheduled_smart_alerts WHERE id = $1").bind(alert_id).execute(pool).await.map(drop),
     }
+}
+
+/// One `assignment_overrides` row a checkpoint date writes: the checkpoint's
+/// own (with `parent_override_id`) or the parent's "shell" (no due date).
+/// Both are saved with `dont_touch_assignment`.
+pub struct CheckpointOverrideRow<'a> {
+    pub assignment_id: i64,
+    pub assignment_version: i32,
+    pub root_account_id: i64,
+    pub parent_override_id: Option<i64>,
+    pub set_type: &'a str,
+    pub set_id: Option<i64>,
+    pub title: &'a str,
+    pub due_at: Option<NaiveDateTime>,
+    pub all_day: Option<bool>,
+    pub all_day_date: Option<NaiveDate>,
+    pub unlock_at: Option<NaiveDateTime>,
+    pub lock_at: Option<NaiveDateTime>,
+    pub unassign_item: bool,
+    pub now: NaiveDateTime,
+}
+
+/// `apply_overridden_dates` then `save!` on a new override: every date is
+/// overridden (`override_due_at(nil)` for a shell).
+pub async fn insert_checkpoint_override(pool: &PgPool, o: &CheckpointOverrideRow<'_>) -> Result<i64, Error> {
+    sqlx::query_scalar(
+        "INSERT INTO assignment_overrides (assignment_id, assignment_version, root_account_id, parent_override_id, \
+           set_type, set_id, title, workflow_state, due_at_overridden, due_at, all_day, all_day_date, \
+           unlock_at_overridden, unlock_at, lock_at_overridden, lock_at, unassign_item, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'active', TRUE, $8, $9, $10, TRUE, $11, TRUE, $12, $13, $14, $14) RETURNING id",
+    )
+    .bind(o.assignment_id)
+    .bind(o.assignment_version)
+    .bind(o.root_account_id)
+    .bind(o.parent_override_id)
+    .bind(o.set_type)
+    .bind(o.set_id)
+    .bind(o.title)
+    .bind(o.due_at)
+    .bind(o.all_day)
+    .bind(o.all_day_date)
+    .bind(o.unlock_at)
+    .bind(o.lock_at)
+    .bind(o.unassign_item)
+    .bind(o.now)
+    .fetch_one(pool)
+    .await
+}
+
+/// `override.assignment_override_students.build(user_id:)` saved with the override.
+pub async fn insert_override_students(
+    pool: &PgPool,
+    assignment_id: i64,
+    override_id: i64,
+    user_ids: &[i64],
+    root_account_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), Error> {
+    for uid in user_ids {
+        sqlx::query(
+            "INSERT INTO assignment_override_students (assignment_id, assignment_override_id, user_id, workflow_state, \
+               root_account_id, created_at, updated_at) VALUES ($1, $2, $3, 'active', $4, $5, $5)",
+        )
+        .bind(assignment_id)
+        .bind(override_id)
+        .bind(uid)
+        .bind(root_account_id)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}
+
+/// `course.all_students.where(id:).pluck(:id).uniq`.
+pub async fn course_student_ids(pool: &PgPool, course_id: i64, ids: &[i64]) -> Result<Vec<i64>, Error> {
+    let rows: Vec<i64> = sqlx::query_scalar(
+        "SELECT u.id FROM users u JOIN enrollments e ON e.user_id = u.id \
+         WHERE e.course_id = $1 AND e.workflow_state <> 'deleted' \
+           AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment') AND u.id = ANY($2)",
+    )
+    .bind(course_id)
+    .bind(ids)
+    .fetch_all(pool)
+    .await?;
+    let mut out = Vec::new();
+    for r in rows {
+        if !out.contains(&r) {
+            out.push(r);
+        }
+    }
+    Ok(out)
+}
+
+/// `existing_parent_override`: the parent's first active ADHOC override
+/// holding every one of `student_ids`.
+pub async fn parent_adhoc_override(pool: &PgPool, parent_id: i64, student_ids: &[i64]) -> Result<Option<i64>, Error> {
+    sqlx::query_scalar(
+        "SELECT o.id FROM assignment_overrides o WHERE o.assignment_id = $1 AND o.workflow_state = 'active' \
+           AND o.set_type = 'ADHOC' AND o.id IN (SELECT assignment_override_id FROM assignment_override_students \
+             WHERE user_id = ANY($2) AND assignment_id = $1 GROUP BY assignment_override_id \
+             HAVING COUNT(DISTINCT user_id) = $3) ORDER BY o.id LIMIT 1",
+    )
+    .bind(parent_id)
+    .bind(student_ids)
+    .bind(student_ids.len() as i64)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `parent_assignment.active_assignment_overrides.find_by(set:)`.
+pub async fn parent_set_override(pool: &PgPool, parent_id: i64, set_type: &str, set_id: i64) -> Result<Option<i64>, Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM assignment_overrides WHERE assignment_id = $1 AND workflow_state = 'active' \
+           AND set_type = $2 AND set_id = $3 ORDER BY id LIMIT 1",
+    )
+    .bind(parent_id)
+    .bind(set_type)
+    .bind(set_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `active_course_sections.find(id)`: the section's name.
+pub async fn active_section_name(pool: &PgPool, course_id: i64, section_id: i64) -> Result<Option<String>, Error> {
+    sqlx::query_scalar("SELECT name FROM course_sections WHERE id = $1 AND course_id = $2 AND workflow_state <> 'deleted'")
+        .bind(section_id)
+        .bind(course_id)
+        .fetch_optional(pool)
+        .await
+}
+
+/// `ScheduledSmartAlert.upsert` for an override (`update_due_date_smart_alerts`).
+pub async fn upsert_override_smart_alert(
+    pool: &PgPool,
+    override_id: i64,
+    due_at: NaiveDateTime,
+    root_account_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), Error> {
+    let n = sqlx::query(
+        "UPDATE scheduled_smart_alerts SET due_at = $2, updated_at = $3 \
+         WHERE context_type = 'AssignmentOverride' AND context_id = $1 AND alert_type = 'due_date_reminder'",
+    )
+    .bind(override_id)
+    .bind(due_at)
+    .bind(now)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    if n == 0 {
+        insert_due_date_smart_alert(pool, "AssignmentOverride", override_id, due_at, root_account_id, now).await?;
+    }
+    Ok(())
+}
+
+/// The parent's `only_visible_to_overrides` (`update_assignment` compares it).
+pub async fn only_visible_to_overrides(pool: &PgPool, assignment_id: i64) -> Result<bool, Error> {
+    let v: Option<bool> = sqlx::query_scalar("SELECT only_visible_to_overrides FROM assignments WHERE id = $1")
+        .bind(assignment_id)
+        .fetch_one(pool)
+        .await?;
+    Ok(v.unwrap_or(false))
+}
+
+/// All the checkpoint's overrides, deleted ones too: (id, set_type, parent_override_id).
+pub async fn checkpoint_overrides(pool: &PgPool, checkpoint_id: i64) -> Result<Vec<(i64, String, Option<i64>)>, Error> {
+    sqlx::query_as(
+        "SELECT id, set_type, parent_override_id FROM assignment_overrides \
+         WHERE assignment_id = $1 ORDER BY id",
+    )
+    .bind(checkpoint_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// The course's name (a "Course" override's title).
+pub async fn course_name(pool: &PgPool, course_id: i64) -> Result<String, Error> {
+    let n: Option<String> = sqlx::query_scalar("SELECT name FROM courses WHERE id = $1").bind(course_id).fetch_one(pool).await?;
+    Ok(n.unwrap_or_default())
+}
+
+/// An override's assignment, state and `assignment_version`.
+pub async fn override_state(pool: &PgPool, override_id: i64) -> Result<Option<(i64, bool, Option<i32>)>, Error> {
+    let row: Option<(Option<i64>, String, Option<i32>)> =
+        sqlx::query_as("SELECT assignment_id, workflow_state, assignment_version FROM assignment_overrides WHERE id = $1")
+            .bind(override_id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(row.and_then(|(a, w, v)| a.map(|a| (a, w == "active", v))))
+}
+
+/// `touch_assignment` without a change to the override itself.
+pub async fn touch_assignment(pool: &PgPool, assignment_id: i64, now: NaiveDateTime) -> Result<(), Error> {
+    sqlx::query("UPDATE assignments SET updated_at = $2 WHERE id = $1").bind(assignment_id).bind(now).execute(pool).await.map(drop)
+}
+
+/// `child_overrides`: every override pointing at this one.
+pub async fn child_override_ids(pool: &PgPool, override_id: i64) -> Result<Vec<i64>, Error> {
+    sqlx::query_scalar("SELECT id FROM assignment_overrides WHERE parent_override_id = $1 ORDER BY id")
+        .bind(override_id)
+        .fetch_all(pool)
+        .await
+}
+
+/// `AssignmentOverride#destroy`'s writes for one active override: its
+/// students and the row soft-deleted, its smart alerts removed, and the
+/// assignment touched (`touch_assignment`).
+pub async fn soft_delete_override(
+    pool: &PgPool,
+    override_id: i64,
+    assignment_id: i64,
+    assignment_version: i32,
+    now: NaiveDateTime,
+) -> Result<(), Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "UPDATE assignment_override_students SET workflow_state = 'deleted', updated_at = $2 \
+         WHERE assignment_override_id = $1 AND workflow_state = 'active'",
+    )
+    .bind(override_id)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("UPDATE assignment_overrides SET workflow_state = 'deleted', assignment_version = $2, updated_at = $3 WHERE id = $1")
+        .bind(override_id)
+        .bind(assignment_version)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM scheduled_smart_alerts WHERE context_type = 'AssignmentOverride' AND context_id = $1")
+        .bind(override_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE assignments SET updated_at = $2 WHERE id = $1")
+        .bind(assignment_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await
+}
+
+/// The parent's fields `update_assignment` sets: (only_visible_to_overrides,
+/// has_sub_assignments, due_at, all_day, all_day_date).
+pub async fn parent_checkpoint_fields(
+    pool: &PgPool,
+    parent_id: i64,
+) -> Result<(Option<bool>, bool, Option<NaiveDateTime>, bool, Option<NaiveDate>), Error> {
+    let r: (Option<bool>, Option<bool>, Option<NaiveDateTime>, Option<bool>, Option<NaiveDate>) = sqlx::query_as(
+        "SELECT only_visible_to_overrides, has_sub_assignments, due_at, all_day, all_day_date FROM assignments WHERE id = $1",
+    )
+    .bind(parent_id)
+    .fetch_one(pool)
+    .await?;
+    Ok((r.0, r.1.unwrap_or(false), r.2, r.3.unwrap_or(false), r.4))
+}
+
+/// `@assignment.save!` after `update_assignment`'s attributes.
+pub async fn update_checkpoint_parent(
+    pool: &PgPool,
+    parent_id: i64,
+    only_visible: bool,
+    all_day: bool,
+    all_day_date: Option<NaiveDate>,
+    now: NaiveDateTime,
+) -> Result<(), Error> {
+    sqlx::query(
+        "UPDATE assignments SET only_visible_to_overrides = $2, has_sub_assignments = TRUE, due_at = NULL, \
+           all_day = $3, all_day_date = $4, updated_at = $5 WHERE id = $1",
+    )
+    .bind(parent_id)
+    .bind(only_visible)
+    .bind(all_day)
+    .bind(all_day_date)
+    .bind(now)
+    .execute(pool)
+    .await
+    .map(drop)
+}
+
+/// `update_due_date_smart_alerts` for an assignment that lost its due date.
+pub async fn delete_assignment_smart_alert(pool: &PgPool, assignment_id: i64) -> Result<(), Error> {
+    sqlx::query("DELETE FROM scheduled_smart_alerts WHERE context_type = 'Assignment' AND context_id = $1 AND alert_type = 'due_date_reminder'")
+        .bind(assignment_id)
+        .execute(pool)
+        .await
+        .map(drop)
+}
+
+/// `assignment.sub_assignments` (active) with their groups, by id.
+pub async fn active_checkpoints(pool: &PgPool, parent_id: i64) -> Result<Vec<(i64, Option<i64>)>, Error> {
+    sqlx::query_as(
+        "SELECT id, assignment_group_id FROM assignments WHERE parent_assignment_id = $1 AND type = 'SubAssignment' \
+           AND workflow_state <> 'deleted' ORDER BY id",
+    )
+    .bind(parent_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `active_assignment_overrides` ids.
+pub async fn active_override_ids(pool: &PgPool, assignment_id: i64) -> Result<Vec<i64>, Error> {
+    sqlx::query_scalar("SELECT id FROM assignment_overrides WHERE assignment_id = $1 AND workflow_state = 'active' ORDER BY id")
+        .bind(assignment_id)
+        .fetch_all(pool)
+        .await
+}
+
+/// `update!(has_sub_assignments: false)`.
+pub async fn clear_has_sub_assignments(pool: &PgPool, parent_id: i64, now: NaiveDateTime) -> Result<(), Error> {
+    sqlx::query("UPDATE assignments SET has_sub_assignments = FALSE, updated_at = $2 WHERE id = $1")
+        .bind(parent_id)
+        .bind(now)
+        .execute(pool)
+        .await
+        .map(drop)
 }

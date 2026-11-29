@@ -97,9 +97,37 @@ def ck(e, title, rtt_due, rte_due, replies=2, **extra):
     return out
 
 
+def ckov(e, title, rtt_dates, rte_dates, only_visible):
+    out = ck(e, title, None, None)
+    out["assignment"]["onlyVisibleToOverrides"] = only_visible
+    out["checkpoints"][0]["dates"] = rtt_dates
+    out["checkpoints"][1]["dates"] = rte_dates
+    return out
+
+
+def adhoc(e, due):
+    return {"type": "override", "dueAt": due, "setType": "ADHOC", "studentIds": [int(e["s1_id"])], "unlockAt": None, "lockAt": None}
+
+
+def sec(e, due):
+    return {"type": "override", "setType": "CourseSection", "setId": int(e["sec1_id"]), "dueAt": due, "unlockAt": None, "lockAt": FUTURE2}
+
+
+def course(e, due):
+    return {"type": "override", "setType": "Course", "setId": int(e["course_id"]), "dueAt": due, "unlockAt": None, "lockAt": None}
+
+
+EV = lambda due: {"type": "everyone", "dueAt": due, "unlockAt": None, "lockAt": None}
+
+
 cases = [
     ("CK:due_dates", "teacher_pid", CT, lambda e: ck(e, "K1", FUTURE, FUTURE2)),
     ("CK:no_dates", "teacher_pid", CT, lambda e: ck(e, "K2", None, None, replies=1)),
+    ("CK:adhoc_only", "teacher_pid", CT, lambda e: ckov(e, "K4", [adhoc(e, FUTURE)], [adhoc(e, FUTURE2)], True)),
+    ("CK:everyone_and_section", "teacher_pid", CT, lambda e: ckov(e, "K5", [EV(FUTURE), sec(e, FUTURE2)], [EV(FUTURE2), sec(e, FUTURE2)], False)),
+    ("CK:course_override", "teacher_pid", CT, lambda e: ckov(e, "K6", [course(e, FUTURE)], [course(e, FUTURE2)], True)),
+    ("CK:section_and_adhoc", "teacher_pid", CT, lambda e: ckov(e, "K7", [sec(e, FUTURE), adhoc(e, FUTURE)], [sec(e, None), adhoc(e, FUTURE2)], True)),
+    ("CK:section_window", "teacher_pid", CT, lambda e: ckov(e, "K8", [{**sec(e, FUTURE), "unlockAt": "2027-02-20T12:00:00Z"}], [{**sec(e, FUTURE2), "unlockAt": "2027-02-20T12:00:00Z"}], True)),
     ("CK:unpublished", "teacher_pid", CT, lambda e: ck(e, "K3", FUTURE, None, replies=3, published=False)),
 ]
 

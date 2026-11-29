@@ -686,6 +686,7 @@ pub async fn attach_topic_file(pool: &PgPool, topic_id: i64, attachment_id: i64,
 /// reply_to_topic first.
 #[derive(Clone, Debug, FromRow)]
 pub struct CheckpointBrief {
+    pub id: i64,
     pub title: Option<String>,
     pub sub_assignment_tag: Option<String>,
     pub due_at: Option<NaiveDateTime>,
@@ -695,11 +696,26 @@ pub struct CheckpointBrief {
 
 pub async fn ordered_checkpoints(pool: &PgPool, parent_id: i64) -> Result<Vec<CheckpointBrief>, Error> {
     sqlx::query_as(
-        "SELECT title, sub_assignment_tag, due_at, points_possible, COALESCE(only_visible_to_overrides, FALSE) AS only_visible_to_overrides \
+        "SELECT id, title, sub_assignment_tag, due_at, points_possible, COALESCE(only_visible_to_overrides, FALSE) AS only_visible_to_overrides \
          FROM assignments WHERE parent_assignment_id = $1 AND workflow_state <> 'deleted' AND type = 'SubAssignment' \
          ORDER BY sub_assignment_tag DESC",
     )
     .bind(parent_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// A checkpoint's active overrides with an overridden due date, as an admin
+/// sees them (ADHOC ones only with students): (adhoc, due_at, unassign_item).
+pub async fn checkpoint_due_overrides(pool: &PgPool, checkpoint_id: i64) -> Result<Vec<(bool, Option<NaiveDateTime>, bool)>, Error> {
+    sqlx::query_as(
+        "SELECT o.set_type = 'ADHOC', o.due_at, COALESCE(o.unassign_item, FALSE) FROM assignment_overrides o \
+         WHERE o.assignment_id = $1 AND o.workflow_state = 'active' AND o.due_at_overridden \
+           AND (o.set_type <> 'ADHOC' OR EXISTS(SELECT 1 FROM assignment_override_students s \
+             WHERE s.assignment_override_id = o.id AND s.workflow_state = 'active')) \
+         ORDER BY o.id",
+    )
+    .bind(checkpoint_id)
     .fetch_all(pool)
     .await
 }
