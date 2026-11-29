@@ -854,6 +854,31 @@ pub(crate) async fn gated_tag_locks(
     user_id: i64,
     tags: &[ItemTag],
 ) -> Result<HashMap<i64, bool>, Fallback> {
+    tag_locks(ctx, course_id, user_id, tags, false, true).await
+}
+
+/// [`gated_tag_locks`] that also decides tags in active modules waiting on
+/// `unlock_at`: `available_for?` skips its shortcut for them (`to_be_unlocked`)
+/// and the user's progression, which stays locked, answers. `deep` is
+/// `deep_check_if_needed` (evaluate the progression and look again).
+pub(crate) async fn gated_tag_locks_including_pending(
+    ctx: &crate::ctx::Ctx,
+    course_id: i64,
+    user_id: i64,
+    tags: &[ItemTag],
+    deep: bool,
+) -> Result<HashMap<i64, bool>, Fallback> {
+    tag_locks(ctx, course_id, user_id, tags, true, deep).await
+}
+
+async fn tag_locks(
+    ctx: &crate::ctx::Ctx,
+    course_id: i64,
+    user_id: i64,
+    tags: &[ItemTag],
+    include_pending: bool,
+    deep: bool,
+) -> Result<HashMap<i64, bool>, Fallback> {
     let pool = ctx.app.db.default_pool();
     let now = ctx.clock.now_naive();
     let mut out = HashMap::new();
@@ -879,14 +904,15 @@ pub(crate) async fn gated_tag_locks(
     // Rails' `context_module_tags.all? { locked_for? }` stops at the first open tag.
     for t in tags {
         let Some(cm) = modules.get(&t.context_module_id) else { break };
-        if !cm.active() || cm.unlock_at.is_some_and(|u| u > now) {
+        let pending = cm.unlock_at.is_some_and(|u| u > now);
+        if !cm.active() || (pending && !include_pending) {
             continue;
         }
         let prereqs = mdb::parse_prerequisites(cm.prerequisites.as_deref())
             .map_err(|_| Fallback("prerequisites yaml"))?;
         let reqs = mdb::parse_completion_requirements(cm.completion_requirements.as_deref())
             .map_err(|_| Fallback("completion_requirements yaml"))?;
-        if prereqs.is_empty() && (reqs.is_empty() || cm.require_sequential_progress != Some(true)) {
+        if !pending && prereqs.is_empty() && (reqs.is_empty() || cm.require_sequential_progress != Some(true)) {
             out.insert(t.tag_id, false);
             break;
         }
@@ -913,7 +939,7 @@ pub(crate) async fn gated_tag_locks(
         let (course, perm) = loaded.as_mut().expect("loaded above");
         let prog = find_or_create_progression(pool, perm, course, cm, user_id, now).await?;
         let mut avail = open(&prog, t, cm);
-        if !avail {
+        if !avail && deep {
             // `deep_check_if_needed`: evaluate the progression and look again.
             let prog = evaluate_for(pool, perm, course, cm, user_id, now).await?;
             avail = open(&prog, t, cm);
