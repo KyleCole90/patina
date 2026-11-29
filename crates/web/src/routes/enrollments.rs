@@ -66,7 +66,7 @@ pub fn routes() -> Router<AppState> {
         .route("/accounts/{account_id}/terms", ported(get(terms_web_index).post(terms_web_create)))
         .route(
             "/accounts/{account_id}/terms/{id}",
-            ported(put(terms_web_update).delete(terms_web_destroy)),
+            ported(put(terms_web_update).delete(terms_web_destroy).post(terms_web_method_override)),
         )
         // Enrollments API
         .route("/api/v1/courses/{course_id}/enrollments", ported(get(enrollments_course_index).post(enrollments_course_create)))
@@ -340,6 +340,23 @@ async fn terms_web_destroy(
 ) -> Response {
     let lang = accept_language(&req);
     web_api::serve_json(app, req, move |call| terms::destroy(call, account, id, false, lang)).await
+}
+
+// jQuery forms send PUT/DELETE as POST with `_method`; Rack rewrites it.
+async fn terms_web_method_override(
+    State(app): State<AppState>,
+    Path((account, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    web_api::serve_json(app, req, move |call| async move {
+        match call.params.get("_method").map(str::to_ascii_lowercase).as_deref() {
+            Some("put") | Some("patch") => terms::update(call, account, id, false, lang).await,
+            Some("delete") => terms::destroy(call, account, id, false, lang).await,
+            _ => Err(Fallback("POST terms without _method override")),
+        }
+    })
+    .await
 }
 
 async fn enrollments_course_index(State(app): State<AppState>, Path(course): Path<String>, req: Request) -> Response {

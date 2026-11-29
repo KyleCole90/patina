@@ -122,7 +122,7 @@ fn term_web_json(t: &TermRow, overrides: Option<&[TermOverrideRow]>, with_extras
     m.insert("created_at".into(), format_iso8601_opt(Some(t.created_at)));
     m.insert("updated_at".into(), format_iso8601_opt(Some(t.updated_at)));
     m.insert("workflow_state".into(), t.workflow_state.clone().into());
-    m.insert("stuck_sis_fields".into(), t.stuck_sis_fields.clone().map_or(Value::Null, Into::into));
+    m.insert("stuck_sis_fields".into(), stuck_fields_json(t.stuck_sis_fields.as_deref()));
     m.insert("integration_id".into(), t.integration_id.clone().map_or(Value::Null, Into::into));
     m.insert(
         "grading_period_group_id".into(),
@@ -139,6 +139,11 @@ fn term_web_json(t: &TermRow, overrides: Option<&[TermOverrideRow]>, with_extras
     json!({"enrollment_term": Value::Object(m)})
 }
 
+/// `StickySisFields#stuck_sis_fields`: the column split into a set.
+fn stuck_fields_json(raw: Option<&str>) -> Value {
+    raw.unwrap_or("").split(',').filter(|f| !f.is_empty()).map(|f| Value::from(f)).collect::<Vec<_>>().into()
+}
+
 fn override_web_json(o: &TermOverrideRow) -> Value {
     let mut m = Map::new();
     m.insert("id".into(), o.id.into());
@@ -151,7 +156,7 @@ fn override_web_json(o: &TermOverrideRow) -> Value {
     m.insert("created_at".into(), format_iso8601_opt(Some(o.created_at)));
     m.insert("updated_at".into(), format_iso8601_opt(Some(o.updated_at)));
     m.insert("root_account_id".into(), o.root_account_id.map_or(Value::Null, Into::into));
-    m.insert("stuck_sis_fields".into(), o.stuck_sis_fields.clone().map_or(Value::Null, Into::into));
+    m.insert("stuck_sis_fields".into(), stuck_fields_json(o.stuck_sis_fields.as_deref()));
     json!({"enrollment_dates_override": Value::Object(m)})
 }
 
@@ -364,9 +369,43 @@ fn parse_optional_datetime(param: Option<&Param>) -> Result<Option<NaiveDateTime
         Some(p) => match p.text() {
             None => Err(Fallback("non-scalar datetime")),
             Some(s) if s.trim().is_empty() => Ok(None),
-            Some(s) => parse_iso8601(s).map(Some).ok_or(Fallback("non-ISO8601 datetime")),
+            Some(s) => parse_iso8601(s).or_else(|| parse_zoneless(s)).map(Some).ok_or(Fallback("non-ISO8601 datetime")),
         },
     }
+}
+
+/// A date or datetime with no zone (`2011-07-01`, the terms page's date
+/// fields). `Time.zone.parse` reads it in the request's zone, so callers run
+/// `check_zoneless_dates` first and this reads it as UTC.
+fn parse_zoneless(s: &str) -> Option<NaiveDateTime> {
+    let s = s.trim();
+    if let Ok(d) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+        return d.and_hms_opt(0, 0, 0);
+    }
+    ["%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M"]
+        .iter()
+        .find_map(|f| NaiveDateTime::parse_from_str(s, f).ok())
+}
+
+/// Falls back unless every zoneless date param would parse in UTC (root
+/// account and user both UTC), since Rails reads them in `Time.zone`.
+async fn check_zoneless_dates(call: &Call) -> Result<(), Fallback> {
+    fn any_zoneless(p: &Param) -> bool {
+        match p {
+            Param::Hash(h) => h.iter().any(|(k, v)| {
+                if k == "start_at" || k == "end_at" {
+                    v.text().is_some_and(|s| !s.trim().is_empty() && parse_iso8601(s).is_none())
+                } else {
+                    any_zoneless(v)
+                }
+            }),
+            _ => false,
+        }
+    }
+    if call.params.value("enrollment_term").is_some_and(any_zoneless) {
+        crate::routes::discussions::check_utc_user_and_root_with(call, false).await?;
+    }
+    Ok(())
 }
 
 struct ParsedOverride {
@@ -426,6 +465,7 @@ fn check_sis_id_param(call: &Call) -> Result<Result<Option<Option<String>>, Resp
 }
 
 pub async fn create(call: Call, raw_account: String, is_api: bool, lang: Option<String>) -> Outcome {
+    check_zoneless_dates(&call).await?;
     let (account, read_sis, manage_sis) =
         match load_account_for_terms_write(&call, &raw_account, is_api, lang.as_deref()).await? {
             Ok(v) => v,
@@ -517,6 +557,7 @@ pub async fn create(call: Call, raw_account: String, is_api: bool, lang: Option<
 }
 
 pub async fn update(call: Call, raw_account: String, raw_id: String, is_api: bool, lang: Option<String>) -> Outcome {
+    check_zoneless_dates(&call).await?;
     let (account, read_sis, manage_sis) =
         match load_account_for_terms_write(&call, &raw_account, is_api, lang.as_deref()).await? {
             Ok(v) => v,

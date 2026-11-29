@@ -986,8 +986,8 @@ pub async fn upsert_term_override(
     end_at: Option<NaiveDateTime>,
     now: NaiveDateTime,
 ) -> Result<TermOverrideRow, sqlx::Error> {
-    let existing: Option<i64> = sqlx::query_scalar(
-        "SELECT id FROM public.enrollment_dates_overrides
+    let existing: Option<(i64, Option<NaiveDateTime>, Option<NaiveDateTime>, Option<String>)> = sqlx::query_as(
+        "SELECT id, start_at, end_at, stuck_sis_fields FROM public.enrollment_dates_overrides
          WHERE enrollment_term_id = $1 AND enrollment_type = $2
          ORDER BY id LIMIT 1",
     )
@@ -995,12 +995,23 @@ pub async fn upsert_term_override(
     .bind(enrollment_type)
     .fetch_optional(&mut *conn)
     .await?;
+    // StickySisFields: a non-SIS save sticks each changed date field,
+    // appended after the already-stuck ones.
+    let (old_start, old_end, old_stuck) = existing.as_ref().map_or((None, None, None), |e| (e.1, e.2, e.3.clone()));
+    let mut stuck: Vec<String> =
+        old_stuck.unwrap_or_default().split(',').filter(|f| !f.is_empty()).map(str::to_string).collect();
+    for (field, changed) in [("start_at", start_at != old_start), ("end_at", end_at != old_end)] {
+        if changed && !stuck.iter().any(|f| f == field) {
+            stuck.push(field.to_string());
+        }
+    }
+    let stuck = (!stuck.is_empty()).then(|| stuck.join(","));
 
-    if let Some(oid) = existing {
+    if let Some((oid, ..)) = existing {
         sqlx::query_as(&format!(
             "UPDATE public.enrollment_dates_overrides
              SET start_at = $2, end_at = $3, context_id = $4, context_type = 'Account',
-                 root_account_id = $5, updated_at = $6
+                 root_account_id = $5, updated_at = $6, stuck_sis_fields = $7
              WHERE id = $1
              RETURNING {OVERRIDE_COLS}"
         ))
@@ -1010,14 +1021,15 @@ pub async fn upsert_term_override(
         .bind(context_id)
         .bind(root_account_id)
         .bind(now)
+        .bind(stuck)
         .fetch_one(conn)
         .await
     } else {
         sqlx::query_as(&format!(
             "INSERT INTO public.enrollment_dates_overrides
                (enrollment_term_id, enrollment_type, context_id, context_type,
-                root_account_id, start_at, end_at, created_at, updated_at)
-             VALUES ($1, $2, $3, 'Account', $4, $5, $6, $7, $7)
+                root_account_id, start_at, end_at, created_at, updated_at, stuck_sis_fields)
+             VALUES ($1, $2, $3, 'Account', $4, $5, $6, $7, $7, $8)
              RETURNING {OVERRIDE_COLS}"
         ))
         .bind(term_id)
@@ -1027,6 +1039,7 @@ pub async fn upsert_term_override(
         .bind(start_at)
         .bind(end_at)
         .bind(now)
+        .bind(stuck)
         .fetch_one(conn)
         .await
     }
