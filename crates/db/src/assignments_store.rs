@@ -5860,3 +5860,78 @@ pub async fn set_assignment_settings(pool: &PgPool, assignment_id: i64, settings
         .await?;
     Ok(())
 }
+
+/// `update_attribute(:muted, value)`: the column and `updated_at`.
+pub async fn set_assignment_muted(pool: &PgPool, assignment_id: i64, muted: bool, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.assignments SET muted = $2, updated_at = $3 WHERE id = $1")
+        .bind(assignment_id)
+        .bind(muted)
+        .bind(now)
+        .execute(pool)
+        .await
+        .map(drop)
+}
+
+/// `AbstractAssignment#ensure_post_policy(post_manually:)`: build the policy when
+/// missing, then `update!` (a write only when the value changes).
+pub async fn ensure_assignment_post_policy(
+    pool: &PgPool,
+    course_id: i64,
+    assignment_id: i64,
+    post_manually: bool,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO public.post_policies (course_id, assignment_id, post_manually, root_account_id, created_at, updated_at) \
+         SELECT $1, $2, $3, c.root_account_id, $4, $4 FROM public.courses c \
+         WHERE c.id = $1 AND NOT EXISTS (SELECT 1 FROM public.post_policies WHERE assignment_id = $2)",
+    )
+    .bind(course_id)
+    .bind(assignment_id)
+    .bind(post_manually)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    sqlx::query("UPDATE public.post_policies SET post_manually = $2, updated_at = $3 WHERE assignment_id = $1 AND post_manually IS DISTINCT FROM $2")
+        .bind(assignment_id)
+        .bind(post_manually)
+        .bind(now)
+        .execute(pool)
+        .await
+        .map(drop)
+}
+
+/// The graded topic `each_submission_type` destroys with its assignment, when it is
+/// the only linked item: one active, non-announcement root topic without a file,
+/// and no quiz, page, content tag or checkpoint on the assignment.
+pub async fn assignment_sole_graded_topic(pool: &PgPool, assignment_id: i64) -> Result<Option<i64>, sqlx::Error> {
+    let topics: Vec<(i64, Option<String>, Option<i64>, Option<i64>)> = sqlx::query_as(
+        "SELECT id, type, root_topic_id, attachment_id FROM public.discussion_topics \
+         WHERE assignment_id = $1 AND workflow_state <> 'deleted'",
+    )
+    .bind(assignment_id)
+    .fetch_all(pool)
+    .await?;
+    let [(id, kind, root, att)] = topics.as_slice() else {
+        return Ok(None);
+    };
+    if kind.as_deref().is_some_and(|k| k != "DiscussionTopic") || root.is_some() || att.is_some() {
+        return Ok(None);
+    }
+    let (others,): (bool,) = sqlx::query_as(
+        "SELECT ( \
+           EXISTS(SELECT 1 FROM quizzes WHERE assignment_id = $1 AND workflow_state <> 'deleted') \
+           OR EXISTS(SELECT 1 FROM wiki_pages WHERE assignment_id = $1 AND workflow_state <> 'deleted') \
+           OR EXISTS(SELECT 1 FROM content_tags WHERE content_type = 'Assignment' AND content_id = $1 AND workflow_state <> 'deleted') \
+           OR EXISTS(SELECT 1 FROM content_tags WHERE context_type = 'Assignment' AND context_id = $1 AND workflow_state <> 'deleted') \
+           OR EXISTS(SELECT 1 FROM content_tags WHERE content_type = 'DiscussionTopic' AND content_id = $2 AND workflow_state <> 'deleted') \
+           OR EXISTS(SELECT 1 FROM assignments WHERE parent_assignment_id = $1 AND workflow_state <> 'deleted') \
+           OR EXISTS(SELECT 1 FROM discussion_topics WHERE root_topic_id = $2 AND workflow_state <> 'deleted') \
+         )",
+    )
+    .bind(assignment_id)
+    .bind(id)
+    .fetch_one(pool)
+    .await?;
+    Ok((!others).then_some(*id))
+}

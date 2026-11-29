@@ -539,7 +539,7 @@ async fn show_moderate_inner(
             crumbs: vec![
                 Crumb::link(
                     "Assignments",
-                    format!("{}/courses/{course_id}/assignments", shell.base_url),
+                    format!("/courses/{course_id}/assignments"),
                 ),
                 Crumb::link(
                     title,
@@ -2146,7 +2146,7 @@ async fn show_assignment_inner(
                 crumbs: vec![
                     Crumb::link(
                         "Assignments",
-                        format!("{}/courses/{course_id}/assignments", shell.base_url),
+                        format!("/courses/{course_id}/assignments"),
                     ),
                     Crumb::link(
                         title,
@@ -2396,7 +2396,7 @@ async fn show_assignment_inner(
                 crumbs: vec![
                     Crumb::link(
                         "Assignments",
-                        format!("{}/courses/{course_id}/assignments", shell.base_url),
+                        format!("/courses/{course_id}/assignments"),
                     ),
                     Crumb::link(
                         title,
@@ -2424,7 +2424,7 @@ async fn show_assignment_inner(
                 crumbs: vec![
                     Crumb::link(
                         "Assignments",
-                        format!("{}/courses/{course_id}/assignments", shell.base_url),
+                        format!("/courses/{course_id}/assignments"),
                     ),
                     Crumb::link(
                         title,
@@ -3058,7 +3058,7 @@ async fn show_assignment_inner(
             crumbs: vec![
                 Crumb::link(
                     "Assignments",
-                    format!("{}/courses/{course_id}/assignments", shell.base_url),
+                    format!("/courses/{course_id}/assignments"),
                 ),
                 Crumb::link(
                     title,
@@ -4151,7 +4151,7 @@ async fn show_classic_student_view(
             crumbs: vec![
                 Crumb::link(
                     "Assignments",
-                    format!("{}/courses/{course_id}/assignments", shell.base_url),
+                    format!("/courses/{course_id}/assignments"),
                 ),
                 Crumb::link(
                     title,
@@ -5299,7 +5299,7 @@ async fn render_classic_edit_or_new(
     };
     let mut crumbs = vec![Crumb::link(
         "Assignments",
-        format!("{}/courses/{course_id}/assignments", shell.base_url),
+        format!("/courses/{course_id}/assignments"),
     )];
     match asg_id {
         None => {

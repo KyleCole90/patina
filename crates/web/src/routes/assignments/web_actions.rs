@@ -246,10 +246,70 @@ async fn toggle_mute_action(
         return Ok(unauthorized(&call));
     }
 
-    // `mute!` / `unmute!` triggers `recompute_student_scores`, notifications, and
-    // ActiveModel `as_json(methods: :anonymize_students)` full column serialization.
-    // Auth, 404, and moderated grades_published guards are enforced in Rust above.
-    Err(Fallback("assignments#toggle_mute active_record as_json and notifications"))
+    if toggle_value {
+        // `mute!`: `hide_submissions` and `clear_broadcast_messages` aren't ported
+        return Err(Fallback("assignments#toggle_mute mute"));
+    }
+    unmute(&call, course.id, asg_id, grades_published).await
+}
+
+/// `unmute!` (`Mutable#unmute!` behind `AbstractAssignment#unmute!`):
+/// `update_attribute(:muted, false)` with its save callbacks, `post_submissions`,
+/// `ensure_post_policy(post_manually: false)`, then
+/// `as_json(methods: :anonymize_students)`.
+async fn unmute(call: &Call, course_id: i64, asg_id: i64, grades_published: bool) -> Outcome {
+    use canvas_db::assignment_versions as av;
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+    let Some(meta) = store::find_active_assignment_meta(pool, course_id, asg_id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    if !meta.muted || (!grades_published && meta.anonymous_grading) {
+        // `unmute!` returns nil/false: `render json: @assignment, status: :bad_request`
+        return Err(Fallback("assignments#toggle_mute unmute refused"));
+    }
+    // save callbacks and post_submissions steps the port doesn't model
+    let sub_types = meta.submission_types.as_deref().unwrap_or("");
+    if sub_types.split(',').any(|t| matches!(t.trim(), "online_quiz" | "discussion_topic" | "external_tool" | "wiki_page"))
+        || meta.automatic_peer_reviews
+        || meta.has_sub_assignments
+        || store::assignment_in_any_context_module(pool, asg_id).await?
+        || store::assignment_has_conditional_release_rows(pool, asg_id).await?
+    {
+        return Err(Fallback("assignments#toggle_mute unmute callbacks"));
+    }
+
+    let pre = av::load_attrs(pool, asg_id).await.map_err(|_| Fallback("toggle_mute version yaml"))?;
+    store::set_assignment_muted(pool, asg_id, false, now).await?;
+    let post = av::load_attrs(pool, asg_id).await.map_err(|_| Fallback("toggle_mute version yaml"))?;
+    if !post.same_except_updated_at(&pre) {
+        let mut tx = pool.begin().await?;
+        av::insert_version(&mut tx, asg_id, &post.version_yaml(&["context_id", "muted", "context_type", "title", "points_possible", "workflow_state"]), now).await?;
+        tx.commit().await?;
+    }
+    // after_save `touch_assignment_group`, `touch_context`
+    store::touch_assignment_group_of(pool, asg_id, now).await?;
+    canvas_db::calendar_rows::touch_context(pool, "Course", course_id, now).await?;
+
+    canvas_db::submissions_grading::post_submissions(pool, asg_id, course_id, None, false, false, true, now)
+        .await
+        .map_err(|e| match e {
+            canvas_db::submissions_grading::GradeError::Fallback(r) => Fallback(r),
+            _ => Fallback("assignments#toggle_mute post_submissions"),
+        })?;
+    // `ensure_post_policy(post_manually: false)`: anonymous assignments stay manual
+    if !meta.anonymous_grading {
+        store::ensure_assignment_post_policy(pool, course_id, asg_id, false, now).await?;
+    }
+
+    let row = canvas_db::speedgrader_rows::assignment_by_id(pool, asg_id)
+        .await?
+        .ok_or(Fallback("toggle_mute reload"))?;
+    let mut json = crate::routes::speedgrader::json::assignment_base_as_json(&row);
+    // `anonymize_students?` after every submission is posted: only an unpublished
+    // moderated anonymous assignment, which `unmute!` refused above
+    json.insert("anonymize_students".into(), json!(false));
+    Ok(call.json(json!({ "assignment": Value::Object(json) })))
 }
 
 // ---------------------------------------------------------------------------
@@ -972,11 +1032,14 @@ async fn web_destroy_assignment_action(
     }
     // submissions stay (the lifecycle job removes them later); linked items,
     // the grading rubric association and Mastery Paths rows need their own destroys
-    if store::assignment_has_submittables_or_tags(pool, asg_id).await?
-        || store::assignment_grading_rubric_association_active(pool, asg_id).await?
-        || store::assignment_has_conditional_release_rows(pool, asg_id).await?
-    {
+    if store::assignment_has_submittables_or_tags(pool, asg_id).await? {
         return Err(Fallback("assignment destroy cascading submissions or linked items"));
+    }
+    if store::assignment_grading_rubric_association_active(pool, asg_id).await? {
+        return Err(Fallback("assignment destroy cascading rubric association"));
+    }
+    if store::assignment_has_conditional_release_rows(pool, asg_id).await? {
+        return Err(Fallback("assignment destroy cascading mastery paths"));
     }
     let has_students = store::course_has_student_enrollments(pool, course.id).await?;
 

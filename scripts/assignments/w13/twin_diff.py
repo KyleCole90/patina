@@ -45,10 +45,17 @@ def send(base, side, method, path, body, who):
         return e.code, e.read().decode()
 
 def norm(side, text):
+    ids = {v: f"<{k}>" for k, v in fx[side].items() if isinstance(v, int)}
     text = text.removeprefix("while(1);")
     try:
         body = json.loads(text)
     except ValueError:
+        if cfg.get("crumbs"):
+            m = re.search(r'<nav id="breadcrumbs".*?</nav>', text, re.S)
+            text = re.sub(r"\s+", " ", m.group(0)) if m else "NO CRUMBS"
+            for n, name in sorted(ids.items(), key=lambda kv: -len(str(kv[0]))):
+                text = re.sub(rf"(?<![0-9]){n}(?![0-9])", name, text)
+            return text
         m = re.search(r'ENV = (\{.*?\});\n', text, re.S)
         if not m:
             return text

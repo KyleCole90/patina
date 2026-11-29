@@ -2498,11 +2498,20 @@ async fn destroy_action(
     }
     // submissions stay (the lifecycle job removes them later); linked items,
     // the grading rubric association and Mastery Paths rows need their own destroys
-    if store::assignment_has_submittables_or_tags(pool, asg_id).await?
-        || store::assignment_grading_rubric_association_active(pool, asg_id).await?
-        || store::assignment_has_conditional_release_rows(pool, asg_id).await?
-    {
+    // `each_submission_type { |s| s.destroy }`: a lone plain graded topic is ported
+    let graded_topic = store::assignment_sole_graded_topic(pool, asg_id).await?;
+    if graded_topic.is_some() && !call.ctx.app.test_mode {
+        // the topic's `clear_stream_items` would be a job outside test mode
+        return Err(Fallback("assignment destroy graded topic stream items job"));
+    }
+    if graded_topic.is_none() && store::assignment_has_submittables_or_tags(pool, asg_id).await? {
         return Err(Fallback("assignment destroy cascading submissions or linked items"));
+    }
+    if store::assignment_grading_rubric_association_active(pool, asg_id).await? {
+        return Err(Fallback("assignment destroy cascading rubric association"));
+    }
+    if store::assignment_has_conditional_release_rows(pool, asg_id).await? {
+        return Err(Fallback("assignment destroy cascading mastery paths"));
     }
     destroy_assignment_saves(
         &call,
@@ -2523,6 +2532,11 @@ async fn destroy_action(
         now,
     )
     .await?;
+    if let Some(topic_id) = graded_topic {
+        // `DiscussionTopic#destroy` after the assignment's save; its own
+        // `assignment.destroy` is skipped since the assignment is already deleted
+        canvas_db::discussions_store::soft_delete_topic(pool, topic_id, "Course", course.id, "DiscussionTopic", true, now).await?;
+    }
     let body = serialize_assignment(&call, course.id, asg_id, true, false).await?;
     Ok(call.json(body))
 }
