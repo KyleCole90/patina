@@ -557,6 +557,7 @@ async fn create_action(
         Param::Null => None,
         _ => processed_description.clone(),
     });
+    let desc_assoc = description_associations(&call, &course, None, description.as_deref(), None).await?;
 
     // Verify assignment_group_id belongs to course
     let mut assignment_group_id = if let Some(p) = obj.get("assignment_group_id") {
@@ -866,6 +867,9 @@ async fn create_action(
         now,
     )
     .await?;
+    if let Some(plan) = &desc_assoc {
+        plan.apply(&crate::user_content::Req::from(&call), quiz.id).await?;
+    }
 
     if created_asg_id.is_some()
         || publish_requested == Some(true)
@@ -1267,12 +1271,15 @@ async fn update_action(
             }
         }
     }
+    let old_description = quiz.description.clone();
     if let Some(p) = obj.get("description") {
         quiz.description = match p {
             Param::Null => None,
             _ => processed_description.clone(),
         };
     }
+    let desc_assoc =
+        description_associations(&call, &course, Some(quiz.id), quiz.description.as_deref(), old_description.as_deref()).await?;
     if obj.contains_key("due_at") {
         quiz.due_at = proposed_due_at;
     }
@@ -1596,6 +1603,9 @@ async fn update_action(
             now,
         )
         .await?;
+        if let Some(plan) = &desc_assoc {
+            plan.apply(&crate::user_content::Req::from(&call), quiz.id).await?;
+        }
         quiz.updated_at = now;
         if let Some(qcount) = published_question_count {
             qdb::update_quiz_counts_and_last_edited(pool, quiz.id, qcount, qcount, None, None).await?;
@@ -2004,6 +2014,30 @@ async fn ip_filters_action(
     ))
 }
 
+/// `Quizzes::Quiz`'s `LinkedAttachmentHandler` (`html_fields: description`),
+/// planned before the save: `None` for a description the save doesn't change.
+async fn description_associations(
+    call: &Call,
+    course: &canvas_db::serializer_rows::Course,
+    quiz_id: Option<i64>,
+    new: Option<&str>,
+    old: Option<&str>,
+) -> Result<Option<crate::user_content::Associations>, Fallback> {
+    if quiz_id.is_some() && new == old {
+        return Ok(None);
+    }
+    let owner = crate::user_content::Owner {
+        class: "Quizzes::Quiz",
+        id: quiz_id,
+        context: Some(("Course", course.id)),
+        root_account_id: Some(course.root_account_id),
+        concern: None,
+    };
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let plan = crate::user_content::plan_associations(&crate::user_content::Req::from(call), new, &owner, me).await?;
+    Ok((!plan.is_empty()).then_some(plan))
+}
+
 /// `update_api_quiz`'s `process_incoming_html_content(description)`, then the
 /// model's `sanitize_field :description`. File and `$CANVAS_` links (which
 /// also need attachment associations on the versioned quiz) go to Rails.
@@ -2011,7 +2045,9 @@ async fn incoming_description(call: &Call, course_id: i64, raw: &str, reason: &'
     if !raw.contains('<') {
         return Ok(raw.to_string());
     }
-    if raw.contains("/files/") || raw.contains("$CANVAS_") || raw.contains("/media_attachments") {
+    // (file links are kept: the save's `LinkedAttachmentHandler` associations
+    // come from `description_associations`)
+    if raw.contains("$CANVAS_") || raw.contains("/media_attachments") {
         return Err(Fallback(reason));
     }
     let processed = crate::user_content::process_incoming(&crate::user_content::Req::from(call), raw).await?;

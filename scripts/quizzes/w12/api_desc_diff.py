@@ -18,6 +18,8 @@ DESCS = [
     '<p>Read <b>this</b> &amp; <i>that</i></p><script>alert(1)</script>',
     '<p><a href="http://www.example.com/courses/1/pages/x">here</a> and <img src="http://other.example/a.png" onerror="x()"></p>',
     '<div style="color: red; position: fixed">styled</div><iframe src="https://www.youtube.com/embed/x"></iframe>',
+    # a same-host file link: domain removed, and the attachment associated
+    '<p><a href="http://www.example.com/courses/{course}/files/{file}/download">Link</a></p>',
 ]
 
 
@@ -48,11 +50,15 @@ for i, d in enumerate(DESCS):
         res = []
         for base, side in ((RAILS, "rails"), (RUST, "rust")):
             s = seed[side]
-            st, desc, qid = send(base, method, path.format(**s), s["teacher"], {"quiz": {"title": f"D{i}", "description": d}})
+            st, desc, qid = send(base, method, path.format(**s), s["teacher"], {"quiz": {"title": f"D{i}", "description": d.format(**s)}})
             db = psql(f"select description from quizzes where id={qid or s['quiz']}")
+            assoc = psql(f"select attachment_id = {s['file']}, context_concern, user_id is not null from attachment_associations "
+                         f"where context_type='Quizzes::Quiz' and context_id={qid or s['quiz']} order by id")
+            desc = re.sub(r"\d{3,}", "N", re.sub(r"verifier=[^&\"]+", "verifier=V", str(desc)))
+            db = re.sub(r"\d{3,}", "N", db)
             # a fallback after the write would make Rails create a second quiz
             n = psql(f"select count(*) from quizzes where context_id={s['course']}")
-            res.append((st, desc, db, n))
+            res.append((st, desc, db, n, assoc))
         if res[0] == res[1]:
             ok += 1
             print("OK  ", name, i, res[0])

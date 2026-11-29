@@ -1147,6 +1147,9 @@ pub struct QuizJsonOpts {
     pub module_lock: Option<Option<LockInfo>>,
     /// Module overrides reach the quiz: the date lists the caller built.
     pub module_dates: Option<std::sync::Arc<ModuleDates>>,
+    /// `serialize_quiz_json` runs the description through `api_user_content`
+    /// afterwards, so file links needn't go to Rails.
+    pub description_rewritten: bool,
 }
 
 impl Default for QuizJsonOpts {
@@ -1159,6 +1162,7 @@ impl Default for QuizJsonOpts {
             skip_description: false,
             module_lock: None,
             module_dates: None,
+            description_rewritten: false,
             skip_permissions: false,
         }
     }
@@ -1208,6 +1212,8 @@ pub async fn serialize_quiz_json(
         }
         _ => opts,
     };
+    let rewritten = QuizJsonOpts { description_rewritten: true, ..opts.clone() };
+    let opts = &rewritten;
     let mut v = serialize_quiz_json_parts(
         origin,
         me,
@@ -1273,7 +1279,8 @@ pub async fn serialize_quiz_json_parts(
     // need verifiers (`api_user_content`), fall back to Rails.
     if !opts.skip_description {
         if let Some(desc) = &quiz.description {
-            if desc.contains("/files/") || desc.contains("$CANVAS_") || desc.contains("instructure_file_link") {
+            let file_link = desc.contains("/files/") || desc.contains("instructure_file_link");
+            if (file_link && !opts.description_rewritten) || desc.contains("$CANVAS_") {
                 return Err(Fallback("quiz description user_content rewrite"));
             }
         }
