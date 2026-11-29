@@ -27,6 +27,7 @@ mod ops_inbox_outcomes;
 mod ops_w12_outcomes;
 mod ops_w12_writes;
 mod ops_w12_inbox;
+mod ops_w13;
 pub(crate) use ops_discussions::compute_subscription_hold;
 pub(crate) use ops_wave7::build_topic_stream_item_yaml_ext;
 
