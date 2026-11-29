@@ -383,17 +383,29 @@ fn fetch_str_enforced(
     Ok(s)
 }
 
+/// Links whose saves also write attachment associations (`LinkedAttachmentHandler`).
+fn has_file_links(s: &str) -> bool {
+    s.contains("/files/")
+        || s.contains("$CANVAS_")
+        || s.contains("/media_attachments_iframe/")
+        || s.contains("/media_attachments/")
+        || s.contains("instructure_file_link")
+}
+
+/// `links_processed`: the controller already ran `process_incoming_html_content`
+/// on this value, so only file links still need Rails.
 fn fetch_sanitized_enforced(
     map: &Map<String, Value>,
     keys: &[&str],
     default: &str,
     max_len: usize,
+    links_processed: bool,
 ) -> Result<String, Fallback> {
     let s = fetch_str_enforced(map, keys, default, max_len)?;
     if is_safe_question_html(&s) {
         return Ok(s);
     }
-    if needs_rails_link_processing(&s) {
+    if if links_processed { has_file_links(&s) } else { needs_rails_link_processing(&s) } {
         return Err(Fallback("quiz_questions html link processing"));
     }
     canvas_a11y::sanitize::clean_canvas(&s)
@@ -459,7 +471,40 @@ pub(super) fn build_question_data_pub(
     if regrade_option(incoming).is_some() {
         return Err(Fallback("question bank regrade_option"));
     }
-    build_question_data(incoming, previous, assessment_question_id)
+    build_question_data(incoming, previous, assessment_question_id, false)
+}
+
+/// `QuizQuestionsController`'s `process_incoming_html_content` on `question_text`
+/// and each answer's `answer_html` and `answer_comment_html`. Links to files
+/// (whose saves also associate attachments) go to Rails.
+async fn process_incoming_question_html(call: &Call, incoming: &mut Map<String, Value>) -> Result<(), Fallback> {
+    async fn one(call: &Call, v: Option<&mut Value>) -> Result<(), Fallback> {
+        let Some(Value::String(s)) = v else {
+            return Ok(());
+        };
+        if s.trim().is_empty() {
+            return Ok(());
+        }
+        if has_file_links(s) {
+            return Err(Fallback("quiz_questions html link processing"));
+        }
+        *s = crate::user_content::process_incoming(&crate::user_content::Req::from(call), s).await?;
+        Ok(())
+    }
+    one(call, incoming.get_mut("question_text")).await?;
+    let answers: Vec<&mut Value> = match incoming.get_mut("answers") {
+        Some(Value::Array(a)) => a.iter_mut().collect(),
+        Some(Value::Object(m)) => m.values_mut().collect(),
+        _ => Vec::new(),
+    };
+    for a in answers {
+        if let Value::Object(am) = a {
+            for key in ["answer_html", "answer_comment_html"] {
+                one(call, am.get_mut(key)).await?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `valid_regrade_option?(data[:regrade_option])`: the option a question
@@ -476,6 +521,7 @@ fn build_question_data(
     incoming: &Map<String, Value>,
     previous: Option<&Map<String, Value>>,
     assessment_question_id: Option<i64>,
+    processed: bool,
 ) -> Result<Map<String, Value>, Fallback> {
     // Merge previous + incoming.compact, sliced to AssessmentQuestion.parse_question allowlist
     const ALLOWED_KEYS: &[&str] = &[
@@ -612,8 +658,7 @@ fn build_question_data(
             &merged,
             &["correct_comments_html"],
             "",
-            MAX_COMMENT_BYTES,
-        )?),
+            MAX_COMMENT_BYTES, false)?),
     );
     q.insert(
         "incorrect_comments_html".into(),
@@ -621,8 +666,7 @@ fn build_question_data(
             &merged,
             &["incorrect_comments_html"],
             "",
-            MAX_COMMENT_BYTES,
-        )?),
+            MAX_COMMENT_BYTES, false)?),
     );
     q.insert(
         "neutral_comments_html".into(),
@@ -630,8 +674,7 @@ fn build_question_data(
             &merged,
             &["neutral_comments_html"],
             "",
-            MAX_COMMENT_BYTES,
-        )?),
+            MAX_COMMENT_BYTES, false)?),
     );
 
     q.insert("question_type".into(), Value::String(qtype.clone()));
@@ -647,13 +690,12 @@ fn build_question_data(
             &merged,
             &["question_text"],
             "Question text",
-            MAX_TEXT_BYTES,
-        )?),
+            MAX_TEXT_BYTES, processed && incoming.contains_key("question_text"))?),
     );
     // `question[:answers] = fields.fetch_any(:answers, [])` holds the key's place
     // ahead of `text_after_answers`; the parsed answers replace it below
     q.insert("answers".into(), Value::Array(Vec::new()));
-    let text_after = fetch_sanitized_enforced(&merged, &["text_after_answers"], "", MAX_TEXT_BYTES)?;
+    let text_after = fetch_sanitized_enforced(&merged, &["text_after_answers"], "", MAX_TEXT_BYTES, false)?;
     q.insert("text_after_answers".into(), Value::String(text_after));
 
     let raw_answers = extract_answers_list(merged.get("answers"))?;
@@ -666,15 +708,14 @@ fn build_question_data(
                 let suggested = fetch_any(ans, &["id", "answer_id"]).map(|v| ruby_to_i64(Some(v)));
                 let id = assign_unique_id(suggested, &mut taken_ids);
                 let text = fetch_str_enforced(ans, &["answer_text", "text"], "", MAX_TEXT_BYTES)?;
-                let html = fetch_sanitized_enforced(ans, &["answer_html", "html"], "", MAX_TEXT_BYTES)?;
+                let html = fetch_sanitized_enforced(ans, &["answer_html", "html"], "", MAX_TEXT_BYTES, processed && ans.contains_key("answer_html"))?;
                 let comments =
                     fetch_str_enforced(ans, &["answer_comment", "comments"], "", MAX_TEXT_BYTES)?;
                 let comments_html = fetch_sanitized_enforced(
                     ans,
                     &["answer_comment_html", "comments_html"],
                     "",
-                    MAX_TEXT_BYTES,
-                )?;
+                    MAX_TEXT_BYTES, processed && ans.contains_key("answer_comment_html"))?;
                 let weight = ruby_to_f64(fetch_any(ans, &["answer_weight", "weight"]));
 
                 let mut m = Map::new();
@@ -699,8 +740,7 @@ fn build_question_data(
                     ans,
                     &["answer_comment_html", "comments_html"],
                     "",
-                    MAX_TEXT_BYTES,
-                )?;
+                    MAX_TEXT_BYTES, processed && ans.contains_key("answer_comment_html"))?;
                 let weight = ruby_to_i64(fetch_any(ans, &["answer_weight", "weight"]));
 
                 let mut m = Map::new();
@@ -723,8 +763,7 @@ fn build_question_data(
                     ans,
                     &["answer_comment_html", "comments_html"],
                     "",
-                    MAX_TEXT_BYTES,
-                )?;
+                    MAX_TEXT_BYTES, processed && ans.contains_key("answer_comment_html"))?;
                 let weight = ruby_to_f64(fetch_any(ans, &["answer_weight", "weight"]));
 
                 let mut m = Map::new();
@@ -737,7 +776,11 @@ fn build_question_data(
                 if !raw_html.trim().is_empty() {
                     let clean_html = if is_safe_question_html(&raw_html) {
                         raw_html
-                    } else if needs_rails_link_processing(&raw_html) {
+                    } else if if processed && ans.contains_key("answer_html") {
+                        has_file_links(&raw_html)
+                    } else {
+                        needs_rails_link_processing(&raw_html)
+                    } {
                         return Err(Fallback("quiz_questions html link processing"));
                     } else {
                         canvas_a11y::sanitize::clean_canvas(&raw_html)
@@ -764,8 +807,7 @@ fn build_question_data(
                     ans,
                     &["answer_comment_html", "comments_html"],
                     "",
-                    MAX_TEXT_BYTES,
-                )?;
+                    MAX_TEXT_BYTES, processed && ans.contains_key("answer_comment_html"))?;
                 let mut m = Map::new();
                 m.insert("id".into(), Value::Number(id.into()));
                 m.insert("text".into(), Value::String(text));
@@ -790,8 +832,7 @@ fn build_question_data(
                     ans,
                     &["answer_comment_html", "comments_html"],
                     "",
-                    MAX_TEXT_BYTES,
-                )?;
+                    MAX_TEXT_BYTES, processed && ans.contains_key("answer_comment_html"))?;
                 let weight = ruby_to_f64(fetch_any(ans, &["answer_weight", "weight"]));
                 let blank_id = fetch_str_enforced(ans, &["blank_id"], "", MAX_TEXT_BYTES)?;
 
@@ -817,8 +858,7 @@ fn build_question_data(
                     ans,
                     &["answer_comment_html", "comments_html"],
                     "",
-                    MAX_TEXT_BYTES,
-                )?;
+                    MAX_TEXT_BYTES, processed && ans.contains_key("answer_comment_html"))?;
                 let weight = ruby_to_f64(fetch_any(ans, &["answer_weight", "weight"]));
                 let blank_id = fetch_str_enforced(ans, &["blank_id"], "", MAX_TEXT_BYTES)?;
 
@@ -862,8 +902,7 @@ fn build_question_data(
                     ans,
                     &["answer_comment_html", "comments_html"],
                     "",
-                    MAX_TEXT_BYTES,
-                )?;
+                    MAX_TEXT_BYTES, processed && ans.contains_key("answer_comment_html"))?;
                 let num_type = fetch_str(ans, &["numerical_answer_type"], "");
 
                 let mut m = Map::new();
@@ -956,8 +995,7 @@ fn build_question_data(
                     ans,
                     &["answer_comment_html", "comments_html"],
                     "",
-                    MAX_TEXT_BYTES,
-                )?;
+                    MAX_TEXT_BYTES, processed && ans.contains_key("answer_comment_html"))?;
                 let suggested_mid = fetch_any(ans, &["match_id"]).map(|v| ruby_to_i64(Some(v)));
                 let mid = if let Some(&existing_mid) = match_ids.get(&right) {
                     existing_mid
@@ -1005,8 +1043,7 @@ fn build_question_data(
                         first,
                         &["answer_comment_html", "comments_html"],
                         "",
-                        MAX_COMMENT_BYTES,
-                    )?,
+                        MAX_COMMENT_BYTES, processed && first.contains_key("answer_comment_html"))?,
                 )
             } else {
                 (String::new(), String::new())
@@ -1272,7 +1309,7 @@ async fn questions_create_action(
         return add_existing_questions_action(&call, &course, &quiz, me.unwrap_or(0)).await;
     }
 
-    let incoming: Map<String, Value> = match call.params.value("question") {
+    let mut incoming: Map<String, Value> = match call.params.value("question") {
         None | Some(Param::Null) => Map::new(),
         Some(Param::Hash(h)) => {
             let mut m = Map::new();
@@ -1305,7 +1342,8 @@ async fn questions_create_action(
     if regrade_option(&incoming).is_some() {
         return Err(Fallback("quiz_questions create regrade_option"));
     }
-    let mut qdata = build_question_data(&incoming, None, None)?;
+    process_incoming_question_html(&call, &mut incoming).await?;
+    let qdata = build_question_data(&incoming, None, None, true)?;
     let now = call.ctx.clock.now_naive();
     let root_account_id = quiz.root_account_id.unwrap_or(course.root_account_id);
 
@@ -1347,7 +1385,8 @@ async fn questions_create_action(
             now,
         )
         .await?;
-        qdata.insert("assessment_question_id".into(), Value::Number(aq.id.into()));
+        // (`create_assessment_question` links the row; the question data keeps
+        // the `assessment_question_id` it was built with)
         Some(aq)
     };
 
@@ -1473,10 +1512,12 @@ async fn questions_update_action(
     };
     let prev_qdata_map = prev_qdata_val.as_ref().and_then(Value::as_object);
 
-    let mut qdata = build_question_data(
+    process_incoming_question_html(&call, &mut incoming).await?;
+    let qdata = build_question_data(
         &incoming,
         prev_qdata_map,
         existing_aq.as_ref().map(|a| a.id),
+        true,
     )?;
     let now = call.ctx.clock.now_naive();
     let root_account_id = quiz.root_account_id.unwrap_or(course.root_account_id);
@@ -1539,7 +1580,8 @@ async fn questions_update_action(
             now,
         )
         .await?;
-        qdata.insert("assessment_question_id".into(), Value::Number(aq.id.into()));
+        // (`create_assessment_question` links the row; the question data keeps
+        // the `assessment_question_id` it was built with)
         Some(aq)
     };
 
