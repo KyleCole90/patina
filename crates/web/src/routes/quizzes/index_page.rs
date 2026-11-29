@@ -5,6 +5,7 @@
 
 
 use axum::extract::{Path, Request, State};
+use chrono::NaiveDateTime;
 use axum::response::{IntoResponse, Response};
 use canvas_db::feature_flags::ContextRef;
 use canvas_db::page_env_store as penv;
@@ -57,6 +58,10 @@ const EXTRA_RIGHTS: &[&'static str] = &[
     "manage_tags_manage",
     "manage_tags_delete",
     "use_student_view",
+    "set_grading_scheme",
+    "view_unpublished_items",
+    "read_course_content",
+    "select_final_grade",
 ];
 
 // ============================================================================
@@ -148,21 +153,6 @@ async fn quizzes_index_inner(req: Req, raw_course: String) -> Result<Response, F
         && quiz_lti_enabled
         && quiz_lti_url.as_deref() != Some("http://void.url.inseng.net");
 
-    // If New Quizzes assignments exist and quiz_lti_enabled, fall back so `quizzes_next_json` matches byte-for-byte.
-    if quiz_lti_enabled {
-        let nqs = qdb::list_course_new_quiz_assignments(
-            pool,
-            course_id,
-            !ctx.can("read_as_admin"),
-            None,
-            None,
-        )
-        .await?;
-        if !nqs.is_empty() {
-            return Err(Fallback("quizzes#index new quizzes present"));
-        }
-    }
-
     let me = shell.user.id;
     let can_manage = ctx.can("manage_assignments_edit");
     let read_as_admin = ctx.can("read_as_admin");
@@ -243,6 +233,9 @@ async fn quizzes_index_inner(req: Req, raw_course: String) -> Result<Response, F
     let mut assignment_quizzes = Vec::new();
     let mut open_quizzes = Vec::new();
     let mut survey_quizzes = Vec::new();
+    // (sort key, json) for merging New Quizzes in
+    let mut assignment_keyed: Vec<((bool, Option<NaiveDateTime>, String), Value)> = Vec::new();
+    let mut survey_keyed: Vec<((bool, Option<NaiveDateTime>, String), Value)> = Vec::new();
 
     let ser_opts = QuizJsonOpts {
         skip_date_overrides: true,
@@ -316,11 +309,88 @@ async fn quizzes_index_inner(req: Req, raw_course: String) -> Result<Response, F
             }
         }
 
+        let k = {
+            let d = q.due_at.or(q.lock_at);
+            (d.is_none(), d, q.title.as_deref().unwrap_or("").to_lowercase())
+        };
         match qtype {
-            "assignment" => assignment_quizzes.push(obj),
+            "assignment" => {
+                assignment_keyed.push((k, obj.clone()));
+                assignment_quizzes.push(obj);
+            }
             "practice_quiz" => open_quizzes.push(obj),
-            "survey" | "graded_survey" => survey_quizzes.push(obj),
+            "survey" | "graded_survey" => {
+                survey_keyed.push((k, obj.clone()));
+                survey_quizzes.push(obj);
+            }
             _ => {}
+        }
+    }
+
+    // `scoped_new_quizzes_index` when `quiz_lti_enabled?`: their options, and with
+    // `newquizzes_on_quiz_page` the graded ones join the assignment list and
+    // the survey ones the surveys, re-sorted (`quizzes_next_json`)
+    if quiz_lti_enabled {
+        let only_pub = !(cp.read_as_admin || cp.may_manage_assignments());
+        let nqs = qdb::list_course_new_quiz_assignments_full(pool, course_id, only_pub, None).await?;
+        if !nqs.is_empty() {
+            if blueprint_course && can_manage {
+                return Err(Fallback("quizzes#index new quizzes in a master course"));
+            }
+            let nq_ids: Vec<i64> = nqs.iter().map(|n| n.id).collect();
+            let nq_ovs_all = qdb::active_overrides_for_quizzes(pool, &[], &nq_ids).await?;
+            let nq_ov_ids: Vec<i64> = nq_ovs_all.iter().map(|o| o.id).collect();
+            let nq_ov_students = qdb::override_student_ids(pool, &nq_ov_ids).await?;
+            let nq_subs = qdb::assignment_ids_with_submissions(pool, &nq_ids).await?;
+            let has_gp_periods = if has_gp { qdb::course_grading_periods(pool, course_id).await? } else { Vec::new() };
+            let perms = super::overrides_api::NewQuizPerms {
+                set_grading_scheme: ctx.can("set_grading_scheme"),
+                view_unpublished_items: ctx.can("view_unpublished_items"),
+                read_course_content: ctx.can("read_course_content"),
+                select_final_grade: ctx.can("select_final_grade"),
+            };
+            let key = |due: Option<NaiveDateTime>, lock: Option<NaiveDateTime>, title: Option<&str>| {
+                let d = due.or(lock);
+                (d.is_none(), d, title.unwrap_or("").to_lowercase())
+            };
+            let mut graded: Vec<((bool, Option<NaiveDateTime>, String), Value)> = Vec::new();
+            let mut surveys: Vec<((bool, Option<NaiveDateTime>, String), Value)> = Vec::new();
+            for nq in &nqs {
+                let ovs: Vec<&QuizOverrideRow> = nq_ovs_all.iter().filter(|o| o.assignment_id == Some(nq.id)).collect();
+                if !super::common::new_quiz_visible_to_user(nq, &cp, Some(me), &ovs, &nq_ov_students, &student_secs)? {
+                    continue;
+                }
+                quiz_options.insert(
+                    nq.id.to_string(),
+                    json!({ "can_update": can_manage, "can_unpublish": can_manage && !nq_subs.contains(&nq.id) }),
+                );
+                if !newquizzes_on_quiz_page {
+                    continue;
+                }
+                let v = super::overrides_api::serialize_new_quiz_json(
+                    &shell.base_url, Some(me), pool, &perms, &course_row, nq, &cp, &ovs, &nq_ov_students,
+                    &student_secs, active_sections_count, in_paced, &has_gp_periods, now,
+                )
+                .await?;
+                let survey_type = nq
+                    .settings
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                    .and_then(|v| v.pointer("/new_quizzes/type").and_then(Value::as_str).map(str::to_string))
+                    .is_some_and(|t| t == "graded_survey" || t == "ungraded_survey");
+                let k = key(nq.due_at, nq.lock_at, nq.title.as_deref());
+                if survey_type { surveys.push((k, v)) } else { graded.push((k, v)) }
+            }
+            type Keyed = Vec<((bool, Option<NaiveDateTime>, String), Value)>;
+            let merge = |classic: Keyed, extra: Keyed| -> Vec<Value> {
+                let mut all: Vec<_> = classic.into_iter().chain(extra).collect();
+                all.sort_by(|a, b| a.0.cmp(&b.0));
+                all.into_iter().map(|(_, v)| v).collect()
+            };
+            if newquizzes_on_quiz_page {
+                assignment_quizzes = merge(std::mem::take(&mut assignment_keyed), graded);
+                survey_quizzes = merge(std::mem::take(&mut survey_keyed), surveys);
+            }
         }
     }
 

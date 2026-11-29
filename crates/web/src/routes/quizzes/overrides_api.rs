@@ -470,10 +470,25 @@ async fn all_quizzes_action(call: Call, raw_course_id: String, lang: Option<Stri
                 out.push(v);
             }
             AllQuizItem::NewQuiz(nq, nq_ovs) => {
+                let me = call.ctx.login.as_ref().map(|l| l.user.id);
+                let u = me.map(canvas_policy::ids::UserId);
+                let cid = canvas_policy::ids::CourseId(course.id);
+                let perms = perm
+                    .ask(|p| {
+                        let c = &p.facts.courses[&cid];
+                        NewQuizPerms {
+                            set_grading_scheme: p.grants(c, u, "set_grading_scheme"),
+                            view_unpublished_items: p.grants(c, u, "view_unpublished_items"),
+                            read_course_content: p.grants(c, u, "read_course_content"),
+                            select_final_grade: p.grants(c, u, "select_final_grade"),
+                        }
+                    })
+                    .await?;
                 let v = serialize_new_quiz_json(
-                    &call,
+                    &call.origin,
+                    me,
                     pool,
-                    &mut perm,
+                    &perms,
                     &course,
                     nq,
                     &cp,
@@ -496,11 +511,20 @@ async fn all_quizzes_action(call: Call, raw_course_id: String, lang: Option<Stri
     Ok(api::with_link(call.json(Value::Array(out)), &link))
 }
 
+/// The course rights `QuizzesNext::QuizSerializer#permissions` reads.
+pub(super) struct NewQuizPerms {
+    pub set_grading_scheme: bool,
+    pub view_unpublished_items: bool,
+    pub read_course_content: bool,
+    pub select_final_grade: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn serialize_new_quiz_json(
-    call: &Call,
+pub(super) async fn serialize_new_quiz_json(
+    origin: &str,
+    me: Option<i64>,
     pool: &canvas_db::PgPool,
-    perm: &mut super::super::courses::Perm<'_>,
+    perms: &NewQuizPerms,
     course: &canvas_db::serializer_rows::Course,
     nq: &NewQuizFullRow,
     cp: &super::common::CoursePerms,
@@ -532,7 +556,7 @@ async fn serialize_new_quiz_json(
         nq_ovs,
         ov_students,
         cp,
-        call.ctx.login.as_ref().map(|l| l.user.id),
+        me,
         student_secs,
         active_sections_count,
         false,
@@ -543,25 +567,12 @@ async fn serialize_new_quiz_json(
         (nq.due_at, nq.lock_at, nq.unlock_at)
     };
 
-    let me = call.ctx.login.as_ref().map(|l| l.user.id);
-    let u = me.map(canvas_policy::ids::UserId);
-    let cid = canvas_policy::ids::CourseId(course.id);
-    let (
-        can_set_gs,
-        can_view_unpub,
-        can_read_content,
-        can_select_final,
-    ) = perm
-        .ask(|p| {
-            let c = &p.facts.courses[&cid];
-            (
-                p.grants(c, u, "set_grading_scheme"),
-                p.grants(c, u, "view_unpublished_items"),
-                p.grants(c, u, "read_course_content"),
-                p.grants(c, u, "select_final_grade"),
-            )
-        })
-        .await?;
+    let (can_set_gs, can_view_unpub, can_read_content, can_select_final) = (
+        perms.set_grading_scheme,
+        perms.view_unpublished_items,
+        perms.read_course_content,
+        perms.select_final_grade,
+    );
 
     let published = nq.workflow_state == "published";
     let read_asg = (published && cp.read)
@@ -638,10 +649,10 @@ async fn serialize_new_quiz_json(
         .cloned()
         .unwrap_or(Value::Null);
 
-    let html_url = format!("{}/courses/{}/assignments/{}", call.origin, course.id, nq.id);
+    let html_url = format!("{}/courses/{}/assignments/{}", origin, course.id, nq.id);
     let mobile_url = format!(
         "{}/courses/{}/assignments/{}?force_user=1&persist_headless=1",
-        call.origin, course.id, nq.id
+        origin, course.id, nq.id
     );
 
     let mut m = Map::new();
