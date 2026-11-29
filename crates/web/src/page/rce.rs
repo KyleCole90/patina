@@ -802,7 +802,7 @@ fn yaml_to_json(y: &Yaml) -> Value {
     }
 }
 
-fn label_for(tool: &ExternalToolRow, s: &Settings, placement: &str) -> String {
+pub(crate) fn label_for(tool: &ExternalToolRow, s: &Settings, placement: &str) -> String {
     if let Some(p) = placement_hash(s, placement) {
         if let Some(Yaml::Hash(labels)) = hash_lookup(p, "labels") {
             if let Some(Yaml::String(en)) = hash_lookup(labels, "en") {
