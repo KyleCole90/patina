@@ -15,7 +15,7 @@ Shared-layer change (backwards-compatible): `ba00aaa5eef` re-export `auth::check
 Allowed diffs, normalized in the scripts: setup ids, uuids and timestamps; layout whitespace collapsed, as the w12 page diffs do; Rails' extra `log_session_id` cookie for a cookie-less client (w12); `known_user.updated_at`, because every settings GET touches the user on both servers.
 
 Left, with reasons:
-- Theme preview and brand_configs (16+7+5+4+1): POST compiles SASS through Node, and every page with a brand config falls back in the shared shell (`page/shell.rs`, page-shell's area).
+- Theme preview and brand_configs (16+7+5+4+1): POST compiles SASS through Node, and every page with a brand config falls back in the shared shell (`page/shell.rs`). Handed over from page-shell after this report: the shell refuses every custom brand config ("login/canvas custom brand_config" 5, brand-config "session state" 4). Porting brand configs must include making `page/layout.rs` emit Rails' brand CSS/JS links for a non-default config, in its own backwards-compatible commit.
 - Auth provider debugging (4 GET/PUT/DELETE): `routes/auth*` belongs to page-shell (slot 2), so I left it to them.
 - Term date change with courses (4): Rails touches courses and invalidates, then recalculates, the term's enrollment states (lock_version counts per pass need measuring) and republishes paced courses. Portable, not done.
 - api_show of a merged-away user (2): Rails' `check_accounts` follows `active_merged_into_user` for every right. The Rust policy facts don't model the merge chain; that is shared policy work.
