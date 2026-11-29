@@ -373,6 +373,10 @@ pub fn routes() -> Router<AppState> {
             ported(get(extra_pages::quizzes_statistics_page)),
         )
         .route(
+            "/courses/{course_id}/quizzes/{id}/managed_quiz_data",
+            ported(get(stats_reports_api::managed_quiz_data)),
+        )
+        .route(
             "/courses/{course_id}/quizzes/{id}/moderate",
             ported(get(extra_pages::quizzes_moderate)),
         )

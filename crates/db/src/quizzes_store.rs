@@ -4941,3 +4941,14 @@ pub async fn set_assignment_all_day(
         .await?;
     Ok(())
 }
+
+/// `quiz.quiz_submissions.logged_out.not_settings_only`: (id) in id order.
+pub async fn logged_out_quiz_submission_ids(pool: &PgPool, quiz_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM public.quiz_submissions WHERE quiz_id = $1 AND temporary_user_code IS NOT NULL \
+           AND NOT was_preview AND workflow_state <> 'settings_only' ORDER BY id",
+    )
+    .bind(quiz_id)
+    .fetch_all(pool)
+    .await
+}

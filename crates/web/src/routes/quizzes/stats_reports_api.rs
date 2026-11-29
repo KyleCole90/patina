@@ -1212,3 +1212,166 @@ async fn submission_users_index_action(
     let res = call.json(Value::Object(root));
     Ok(api::with_link(res, &link_parts.join(",")))
 }
+
+// ============================================================================
+// GET /courses/{course_id}/quizzes/{id}/managed_quiz_data
+// ============================================================================
+
+pub async fn managed_quiz_data(
+    State(app): State<AppState>,
+    Path((course_id, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| managed_quiz_data_action(call, course_id, id, lang)).await
+}
+
+/// `QuizzesController#managed_quiz_data`: who has and hasn't taken the quiz,
+/// rendered without a layout for the message-students dialog.
+async fn managed_quiz_data_action(
+    call: Call,
+    raw_course_id: String,
+    raw_quiz_id: String,
+    lang: Option<String>,
+) -> Outcome {
+    if call.ctx.login.is_none() {
+        return Err(Fallback("managed_quiz_data logged out"));
+    }
+    english(&call, lang.as_deref()).await?;
+    let course = match find_course(&call, &raw_course_id).await? {
+        Ok(c) => c,
+        Err(resp) => return Ok(resp),
+    };
+    english_context(&call, &course).await?;
+    let Some(quiz_id) = parse_id(&raw_quiz_id)? else {
+        return Err(Fallback("managed_quiz_data non-numeric quiz_id"));
+    };
+    let pool = call.ctx.app.db.default_pool();
+    let Some(quiz) = qdb::find_course_quiz(pool, course.id, quiz_id).await? else {
+        return Err(Fallback("managed_quiz_data quiz not found"));
+    };
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let mut perm = load_course_perm(&call, course.id, &[]).await?;
+    let cp = eval_course_perms(&mut perm, &course, me).await?;
+    let has_gp = qdb::course_has_grading_periods(pool, course.id).await?;
+    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, true, has_gp, call.ctx.clock.now_naive()).await?;
+    if !rights.grade && !rights.read_statistics {
+        return Err(Fallback("managed_quiz_data unauthorized"));
+    }
+    // `students_visible_to(include: :inactive)` for a section-limited caller,
+    // and the differentiated scope, stay in Rails
+    if cp.has_limited_section_visibility {
+        return Err(Fallback("managed_quiz_data section-limited caller"));
+    }
+    if quiz.only_visible_to_overrides {
+        return Err(Fallback("managed_quiz_data differentiated quiz"));
+    }
+
+    let students = qdb::course_students_ordered_with_inactive(pool, course.id, None).await?;
+    let subs = qdb::list_quiz_submissions_for_users(pool, quiz.id, &students).await?;
+    let sub_by_user: HashMap<i64, &qdb::QuizSubmissionRow> = subs
+        .iter()
+        .filter(|s| !s.is_settings_only())
+        .filter_map(|s| s.user_id.map(|u| (u, s)))
+        .collect();
+    let logged_out = qdb::logged_out_quiz_submission_ids(pool, quiz.id).await?;
+    let (mut submitted, unsubmitted): (Vec<i64>, Vec<i64>) =
+        students.iter().copied().partition(|u| sub_by_user.contains_key(u));
+    let survey = matches!(quiz.quiz_type.as_deref(), Some("survey" | "graded_survey"));
+    let anonymous_survey = survey && quiz.anonymous_submissions;
+
+    let (submitted_json, unsubmitted_json) = if anonymous_survey {
+        submitted.sort_by_key(|u| sub_by_user[u].id);
+        (json!(submitted), json!(unsubmitted))
+    } else {
+        let mut all: Vec<i64> = submitted.iter().chain(unsubmitted.iter()).copied().collect();
+        all.dedup();
+        let names_json: HashMap<i64, Value> = if all.is_empty() {
+            HashMap::new()
+        } else {
+            let domain_root = call.ctx.domain_root_account.id;
+            let need = Need { users: all.clone(), course_json: vec![course.id], ..Need::default() };
+            let rows = Rows::load(pool, &need, domain_root).await?;
+            let mut uperm = Perm::load(&call, &rows.policy_scope(me, domain_root)).await?;
+            uperm
+                .ask(|p| {
+                    let v = view(&call, p, &rows);
+                    let mut out = HashMap::new();
+                    for &uid in &all {
+                        let obj = v.user_json(&UserArgs {
+                            user: uid,
+                            includes: &[],
+                            course: Some(course.id),
+                            enrollments: None,
+                            excludes: &[],
+                        })?;
+                        out.insert(uid, Value::Object(obj));
+                    }
+                    Ok::<_, Unported>(out)
+                })
+                .await?
+                .map_err(|Unported(why)| Fallback(why))?
+        };
+        let pick = |ids: &[i64]| Value::Array(ids.iter().map(|u| names_json[u].clone()).collect());
+        (pick(&submitted), pick(&unsubmitted))
+    };
+    let names = qdb::user_names(pool, &students).await?;
+    let name_of: HashMap<i64, String> = names.into_iter().map(|(id, n)| (id, n.unwrap_or_default())).collect();
+
+    let word = if survey { "survey" } else { "quiz" };
+    let titled = |zero: &str, base: &str, n: usize| if n == 0 { zero.to_string() } else { format!("{base} ({n})") };
+    let sub_title = titled(
+        &format!("Students who have taken the {word}"),
+        &format!("Students who have taken the {word}"),
+        submitted.len() + logged_out.len(),
+    );
+    let unsub_title = titled(
+        &format!("Student who haven&#39;t taken the {word}"),
+        &format!("Students who haven&#39;t taken the {word}"),
+        unsubmitted.len(),
+    );
+    let esc = |s: &str| super::show_page::html_escape(s);
+    let (cid, qid) = (course.id, quiz.id);
+    let mut out = String::new();
+    out.push_str("\n<div id=\"quiz_details\">\n  <table class=\"table\">\n    <thead>\n      <th>\n");
+    out.push_str(&format!("        {sub_title}\n      </th>\n      <th>\n        {unsub_title}\n      </th>\n    </thead>\n    <tbody>\n"));
+    let rows_n = (submitted.len() + logged_out.len()).max(unsubmitted.len()).max(1);
+    for index in 0..rows_n {
+        out.push_str("      <tr>\n        <td>\n");
+        let student = submitted.get(index);
+        if submitted.is_empty() && logged_out.is_empty() && index == 0 {
+            out.push_str(&format!("            No Students have taken the {word} yet\n"));
+        } else if let Some(u) = student {
+            let sub = sub_by_user[u];
+            if sub.workflow_state == "pending_review" {
+                out.push_str("              <i class=\"icon-warning\"><span class=\"screenreader-only\">This submission needs review</span></i>\n");
+            }
+            let label = if anonymous_survey {
+                format!("Student {}", index + 1)
+            } else {
+                esc(name_of.get(u).map(String::as_str).unwrap_or(""))
+            };
+            out.push_str(&format!(
+                "          <a href=\"/courses/{cid}/quizzes/{qid}/history?quiz_submission_id={}\" class=\"name\">\n              {label}\n          </a>\n",
+                sub.id
+            ));
+        } else if let Some(lo) = index.checked_sub(submitted.len()).and_then(|i| logged_out.get(i)) {
+            // (`course_quiz_history_path(@context, @quiz, :history, ...)`: `:history` lands as the format)
+            let n = index - submitted.len() + 1;
+            out.push_str(&format!(
+                "            <a href=\"/courses/{cid}/quizzes/{qid}/history.history?quiz_submission_id={lo}&u_index={n}\" class=\"name\">\n              Logged Out User {n}\n            </a>\n"
+            ));
+        }
+        out.push_str("        </td>\n        <td>\n          <span>\n");
+        if unsubmitted.is_empty() && !submitted.is_empty() && index == 0 {
+            out.push_str(&format!("              All Students have taken the {word}\n"));
+        } else if let Some(u) = unsubmitted.get(index).filter(|_| !anonymous_survey) {
+            out.push_str(&format!("              {}\n", esc(name_of.get(u).map(String::as_str).unwrap_or(""))));
+        }
+        out.push_str("          </span>\n        </td>\n      </tr>\n");
+    }
+    out.push_str("    </tbody>\n  </table>\n</div>\n\n<script>\nwindow.ENV = window.ENV || {};\n");
+    let list = json!({ "UNSUBMITTED_STUDENTS": unsubmitted_json, "SUBMITTED_STUDENTS": submitted_json });
+    out.push_str(&format!("window.ENV.QUIZ_SUBMISSION_LIST = {};\n</script>\n", list.to_string().replace('&', "\\u0026").replace('<', "\\u003c").replace('>', "\\u003e").replace('\u{2028}', "\\u2028").replace('\u{2029}', "\\u2029")));
+    Ok((StatusCode::OK, [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")], out).into_response())
+}
