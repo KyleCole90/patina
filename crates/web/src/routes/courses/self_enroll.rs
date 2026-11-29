@@ -19,13 +19,19 @@ pub async fn new(State(app): State<AppState>, Path(code): Path<String>, req: Req
 /// `Course#self_enrollment_enabled?`: the course flag and the nearest
 /// account `self_enrollment` setting.
 fn self_enrollment_enabled(c: &db::EnrollCourse) -> bool {
-    if c.self_enrollment != Some(true) {
+    enabled(c.self_enrollment, c.sis_source_id.as_deref(), &c.account_settings)
+}
+
+/// `Course#self_enrollment_enabled?` from the course's flag, SIS id and
+/// account settings chain (child first).
+pub(super) fn enabled(self_enrollment: Option<bool>, sis_source_id: Option<&str>, account_settings: &[Option<String>]) -> bool {
+    if self_enrollment != Some(true) {
         return false;
     }
-    for raw in &c.account_settings {
+    for raw in account_settings {
         let s = Settings::parse(raw.as_deref());
         if let Some(v) = s.str("self_enrollment").filter(|v| !v.is_empty()) {
-            return v == "any" || (c.sis_source_id.is_none() && v == "manually_created");
+            return v == "any" || (sis_source_id.is_none() && v == "manually_created");
         }
     }
     false

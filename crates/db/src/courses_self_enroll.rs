@@ -93,3 +93,26 @@ pub async fn users_who_have_been_students(pool: &PgPool, course_id: i64, user_id
     .fetch_all(pool)
     .await
 }
+
+/// `self_enrollment` settings YAML from the course's account up to the root.
+pub async fn course_account_settings_chain(pool: &PgPool, course_id: i64) -> Result<Vec<Option<String>>, sqlx::Error> {
+    sqlx::query_scalar(
+        "WITH RECURSIVE chain(id, settings, parent, depth) AS (
+           SELECT a.id, a.settings, a.parent_account_id, 0 FROM public.accounts a
+             JOIN public.courses c ON c.account_id = a.id WHERE c.id = $1
+           UNION ALL
+           SELECT a.id, a.settings, a.parent_account_id, chain.depth + 1 FROM public.accounts a JOIN chain ON a.id = chain.parent)
+         SELECT settings FROM chain ORDER BY depth",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `Enrollment#self_enrolled`.
+pub async fn enrollment_self_enrolled(pool: &PgPool, enrollment_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT COALESCE(self_enrolled, false) FROM public.enrollments WHERE id = $1")
+        .bind(enrollment_id)
+        .fetch_one(pool)
+        .await
+}

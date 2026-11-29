@@ -410,9 +410,6 @@ async fn course_show_page(
             )
         }
     };
-    if course.self_enrollment.unwrap_or(false) {
-        return Err(Fallback("courses#show self enrollment option"));
-    }
 
     let invite = check_invitation(&req, &course, cookie_header.as_deref()).await?;
     if invite.is_some() && for_reload {
@@ -1994,6 +1991,27 @@ async fn course_show_page(
             ));
         }
         right.push_str("    </div>\n");
+    }
+    // `visible_self_enrollment_option`
+    let chain = canvas_db::courses_self_enroll::course_account_settings_chain(pool, cid).await?;
+    let active_enrollment = enrollment.as_ref().filter(|e| e.workflow_state == "active");
+    if course.workflow_state == "available"
+        && super::self_enroll::enabled(course.self_enrollment, course.sis_source_id.as_deref(), &chain)
+        && course.open_enrollment.unwrap_or(false)
+        && active_enrollment.is_none()
+    {
+        let code = course.self_enrollment_code.as_deref().ok_or(Fallback("courses#show self enrollment without a code"))?;
+        right.push_str(&format!(
+            "    <a href=\"{base_url}/enroll/{}\" class=\"btn button-sidebar-wide self_enrollment_link\">\n      <i class=\"icon-user-add\"></i>\n      Join this Course\n    </a>\n",
+            html_escape(code)
+        ));
+    } else if let Some(e) = active_enrollment
+        && canvas_db::courses_self_enroll::enrollment_self_enrolled(pool, e.id).await?
+    {
+        right.push_str(&format!(
+            "    <a href=\"#\" class=\"btn button-sidebar-wide self_unenrollment_link\">\n      <i class=\"icon-end\"></i>\n      Drop this Course\n    </a>\n    <div id=\"self_unenrollment_modal_mount_point\" data-api-url=\"/courses/{cid}/self_unenrollment/{}\"></div>\n",
+            html_escape(&e.uuid)
+        ));
     }
     if enrollment_is_student {
         right.push_str(&format!(
