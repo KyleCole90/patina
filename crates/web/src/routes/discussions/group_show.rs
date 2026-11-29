@@ -141,9 +141,25 @@ pub(crate) async fn group_topic_show_inner(
     if topic.workflow_state == "deleted" {
         return Err(Fallback("discussion_topics#show deleted topic redirect"));
     }
-    if topic.assignment_id.is_some() {
-        return Err(Fallback("discussion_topics#show group graded topic"));
-    }
+    // a graded child topic shares its root's assignment
+    let asg = match topic.assignment_id {
+        Some(aid) => {
+            let a = ddb::group_topic_assignment(pool, aid)
+                .await?
+                .ok_or(Fallback("discussion_topics#show group graded topic"))?;
+            if a.has_sub_assignments
+                || a.only_visible_to_overrides
+                || a.unlock_at.is_some()
+                || a.lock_at.is_some()
+                || a.course_may_be_concluded
+                || a.context_id != course_id
+            {
+                return Err(Fallback("discussion_topics#show group graded topic"));
+            }
+            Some((aid, a))
+        }
+        None => None,
+    };
     if topic.is_section_specific || topic.only_visible_to_overrides {
         return Err(Fallback("discussion_topics#show section/override visibility"));
     }
@@ -155,7 +171,7 @@ pub(crate) async fn group_topic_show_inner(
             let r = ddb::find_topic(pool, "Course", course_id, rt, false)
                 .await?
                 .ok_or(Fallback("discussion_topics#show root topic row"))?;
-            if r.assignment_id.is_some() || r.is_section_specific || r.only_visible_to_overrides {
+            if r.assignment_id != topic.assignment_id || r.is_section_specific || r.only_visible_to_overrides {
                 return Err(Fallback("discussion_topics#show group graded topic"));
             }
             Some(r)
@@ -188,20 +204,29 @@ pub(crate) async fn group_topic_show_inner(
     load_coursework(
         pool,
         &mut facts,
-        &CourseworkScope { discussion_topics: topic_ids.clone(), ..Default::default() },
+        &CourseworkScope {
+            discussion_topics: topic_ids.clone(),
+            assignments: topic.assignment_id.into_iter().collect(),
+            ..Default::default()
+        },
     )
     .await?;
-    let (can_read, can_attach_topic, topic_admin, course_admin) = PolicyFlags::new(&req.ctx.app.flags)
+    let (can_read, can_attach_topic, topic_admin, course_admin, can_reply, can_update_asg, course_grader) =
+        PolicyFlags::new(&req.ctx.app.flags)
         .settle(&fenv, |features| {
             let p = Policy::new(&facts, features, now);
             let u = Some(UserId(me));
             let dt = &facts.coursework.discussion_topics[&topic.id];
             let c = &facts.courses[&CourseId(course_id)];
+            let a = topic.assignment_id.and_then(|aid| facts.coursework.assignments.get(&aid));
             (
                 p.grants(dt, u, "read"),
                 p.grants(dt, u, "attach"),
                 p.grants(dt, u, "read_as_admin"),
                 p.grants(c, u, "read_as_admin"),
+                p.grants(dt, u, "reply"),
+                a.is_some_and(|a| p.grants(a, u, "update")),
+                p.grants(c, u, "manage_grades") || p.grants(c, u, "view_all_grades"),
             )
         })
         .await?;
@@ -240,6 +265,9 @@ pub(crate) async fn group_topic_show_inner(
         (own || root_no_view, future_unlock(&topic) || past_lock(&topic))
     };
 
+    let root_target = Target::load(&fenv, ContextRef::Account(ctx.group.root_account_id))
+        .await?
+        .ok_or(Fallback("discussion_topics#show root target"))?;
     let course_target = Target::load(&fenv, ContextRef::Course(course_id))
         .await?
         .ok_or(Fallback("discussion_topics#show course target"))?;
@@ -361,6 +389,15 @@ pub(crate) async fn group_topic_show_inner(
     if let Some(dl) = deep_link_val {
         env.insert("discussions_deep_link".into(), dl);
     }
+    // `allows_speed_grader?` and `can_view_speed_grader_link?` (course not concluded)
+    if let Some((aid, a)) = &asg {
+        if a.workflow_state == "published" && course_grader && ddb::course_allows_speed_grader(pool, course_id).await? {
+            env.insert(
+                "SPEEDGRADER_URL_TEMPLATE".into(),
+                json!(format!("/courses/{course_id}/gradebook/speed_grader?assignment_id={aid}&student_id=%3Astudent_id")),
+            );
+        }
+    }
 
     let allow_student_att = course_settings.not_false("allow_student_forum_attachments");
     let available_for = topic.published() && !topic.locked && !date_locked;
@@ -396,7 +433,10 @@ pub(crate) async fn group_topic_show_inner(
         "INSIGHTS_URL".into(),
         json!(format!("/groups/{group_id}/discussion_topics/{}/insights", topic.id)),
     );
-    env.insert("PEER_REVIEWS_URL".into(), Value::Null);
+    env.insert(
+        "PEER_REVIEWS_URL".into(),
+        asg.as_ref().map_or(Value::Null, |(aid, _)| json!(format!("/courses/{course_id}/assignments/{aid}/peer_reviews"))),
+    );
     env.insert(
         "ALLOW_ASSIGN_TO_DIFFERENTIATION_TAGS".into(),
         json!(account_inherited_bool(&account_chain, "allow_assign_to_differentiation_tags", false)),
@@ -435,10 +475,10 @@ pub(crate) async fn group_topic_show_inner(
     env.insert(
         "DISCUSSION".into(),
         json!({
-            "GRADED_RUBRICS_URL": null,
-            "CONTEXT_RUBRICS_URL": "",
+            "GRADED_RUBRICS_URL": asg.as_ref().map(|(aid, _)| format!("/courses/{course_id}/assignments/{aid}/rubric")),
+            "CONTEXT_RUBRICS_URL": if can_update_asg { format!("/courses/{course_id}/rubrics") } else { String::new() },
             "ATTACHMENTS_FOLDER_ID": unfiled_folder_id,
-            "ASSIGNMENT": null,
+            "ASSIGNMENT": asg.as_ref().map(|(aid, _)| format!("assignment_{aid}")),
             "preferences": {
                 "discussions_splitscreen_view": shell.prefs.truthy("discussions_splitscreen_view"),
             },
@@ -449,7 +489,11 @@ pub(crate) async fn group_topic_show_inner(
         json!(fenv.feature_enabled(&site_admin_target, "apollo_caching").await?),
     );
     env.insert("discussion_cache_key".into(), json!(cache_key));
-    env.insert("checkpointed_discussion_without_feature_flag".into(), Value::Null);
+    // `has_sub_assignments?` topics fell back above
+    env.insert(
+        "checkpointed_discussion_without_feature_flag".into(),
+        if asg.is_some() { json!(false) } else { Value::Null },
+    );
     env.insert("DISCUSSION_CHECKPOINTS_ENABLED".into(), json!(disc_checkpoints));
     env.insert("DISCUSSION_DEFAULT_EXPAND_ENABLED".into(), json!(true));
     env.insert("DISCUSSION_DEFAULT_SORT_ENABLED".into(), json!(true));
@@ -458,7 +502,18 @@ pub(crate) async fn group_topic_show_inner(
         json!(fenv.feature_enabled(&course_target, "restore_discussion_entry").await?),
     );
     env.insert("enhanced_rubrics_enabled".into(), json!(false));
-    env.insert("PERMISSIONS".into(), json!({ "manage_rubrics": false }));
+    env.insert("PERMISSIONS".into(), json!({ "manage_rubrics": can_update_asg }));
+    if let Some((aid, _)) = &asg {
+        // `asset_processor_eula_js_env_for_discussion` for a group member who can reply
+        if ctx.has_membership_row && can_reply && fenv.feature_enabled(&root_target, "lti_asset_processor_discussions").await? {
+            if fenv.feature_enabled(&root_target, "lti_asset_processor").await?
+                && ddb::assignment_has_lti_asset_processors(pool, *aid).await?
+            {
+                return Err(Fallback("discussion_topics#show lti_asset_processor_discussions"));
+            }
+            env.insert("ASSET_PROCESSOR_EULA_LAUNCH_URLS".into(), json!([]));
+        }
+    }
     insert_conditional_release_js_env(
         &mut env,
         pool,

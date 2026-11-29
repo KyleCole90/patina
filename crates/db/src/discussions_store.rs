@@ -3177,6 +3177,36 @@ pub async fn course_allows_speed_grader(pool: &PgPool, course_id: i64) -> Result
     Ok(ws.as_deref() != Some("deleted"))
 }
 
+/// The assignment fields a graded group topic's show page checks.
+#[derive(Debug, sqlx::FromRow)]
+pub struct GroupTopicAssignmentRow {
+    pub context_id: i64,
+    pub workflow_state: String,
+    pub has_sub_assignments: bool,
+    pub only_visible_to_overrides: bool,
+    pub unlock_at: Option<NaiveDateTime>,
+    pub lock_at: Option<NaiveDateTime>,
+    /// Completed, or with an end date (course or term) that could soft conclude it.
+    pub course_may_be_concluded: bool,
+}
+
+pub async fn group_topic_assignment(
+    pool: &PgPool,
+    assignment_id: i64,
+) -> Result<Option<GroupTopicAssignmentRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT a.context_id, a.workflow_state, COALESCE(a.has_sub_assignments, false) AS has_sub_assignments, \
+                COALESCE(a.only_visible_to_overrides, false) AS only_visible_to_overrides, a.unlock_at, a.lock_at, \
+                (c.workflow_state = 'completed' OR c.conclude_at IS NOT NULL OR t.end_at IS NOT NULL) AS course_may_be_concluded \
+         FROM public.assignments a JOIN public.courses c ON c.id = a.context_id AND a.context_type = 'Course' \
+         LEFT JOIN public.enrollment_terms t ON t.id = c.enrollment_term_id \
+         WHERE a.id = $1 AND a.workflow_state <> 'deleted'",
+    )
+    .bind(assignment_id)
+    .fetch_optional(pool)
+    .await
+}
+
 pub async fn topic_assignment_meta(
     pool: &PgPool,
     assignment_id: i64,
