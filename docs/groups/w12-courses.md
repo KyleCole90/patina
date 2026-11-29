@@ -107,6 +107,26 @@ Commits: `548fea46894` (shared `page/nav.rs`, additive), `d79dea1e830` (courses,
   - `Course#reset_content`: a new Course saved through every create callback, sections, enrollments and favorites moved, and an Auditors record. That is its own port.
   - The modules home under another root: it goes through `modules::html_views::index_build`, which still loads with `CourseShell::load` (modules area).
 
+## Pass 6
+Commits: `c1175a39e96` (shared `page/csp.rs`, additive), `5215df2455c` (shared `modules/html_views.rs`), `562aef96a8b` (courses), `cada726c19c` (gate scripts).
+- Modules home under another root: `index_build` (context_modules#index and the classic course-home modules) loads with `any_root`. The only read Rails makes off the course's own root is CSP (`csp_enabled?` reads `csp_context.root_account`). The new `page::csp::other_root_course_env` builds `ENV.csp` from that root's `javascript_csp`, on top of `course_policy_with_flag`. courses#show uses it too: before this pass it was missing `ENV.csp` for a CSP root outside the domain. Same-root output is unchanged.
+- `reset_content`, API and HTML (`POST /courses/:id/reset`, which redirects to the new course's settings):
+  - The old course's first save clears its SIS ids, self-enrollment and (without `reset_uuid_on_course_reset`) uuid.
+  - The new course is built with one `INSERT ... SELECT` of every non-exempt column, plus `default_view` modules, a recomputed `allow_student_wiki_edits`, and claimed or created depending on admins.
+  - Then the default post policy and course account associations are written, and sections (with no touch), enrollments and favorites move.
+  - The old course is deleted with `replacement_course_id`, the enrollment users are touched, and the `reset_from` and `reset_to` audit records are written.
+  - These fall back, because a create callback would rewrite copied columns or run more code: a course template in the account chain, a course profile, self-enrollment on, percent weighting, horizon courses, names or course codes that `assert_defaults` would change, unknown licenses, `course_format`, `stuck_sis_fields` without `workflow_state`, a root account that is site admin, and the RQD, default-discussion and horizon flags.
+- G1:
+  - New `w12-reset` 7/7: API admin, teacher, 401, blueprint 400, `reset_uuid` off, no admins, and HTML. It compares the response and every row written, and reset jobs match.
+  - w9-home 25/25, adding the modules index under another root and a CSP root's course home and modules (both servers return the same `ENV.csp`).
+  - w12-p5 56/56, enroll 180/180, invite 96/96, comingup 20/20, tail 72/72, roster 8/8, roster_user 16/16, w11-home 11/11, copy 8/8, settings 12/12.
+  - layout-dashboard's full diff 56/56.
+  - Modules scripts: `modules/html_diff` 95/108, `modules/http_diff` reads 232/240 and writes 51/51, and `modules-html` 18/22 and 0/1. These are the same failing examples as the pass 5 binary (cs-p5i), which has none of this pass's changes: progressions, `assignment_info` and `estimated_duration_info` ordering. modules-tail 24/24.
+- G2, Rust mode: courses 11, courses_original 27, course_settings 58 (2 failures passed on rerun in both modes), people 75, context_modules 50, teacher 69, teacher_homepage 13, observer 4, progressions 21, dashboard 36, admin_tools 40. courses_api's 16 failures are the same examples as external mode, including the Auditors mock in its reset_content example. The one context_modules_teacher failure (checkpoint due-date hover) fails in external mode too.
+- G3: every `w12-reset` case and every other-root w9-home case was served by Rust. The only courses#show fallbacks in the w9-home run were the observer-cookie case and the logged-out page.
+- G4: a build whose reset stamped moved favorites an hour early failed `w12-reset` 3 of 7, on `favorites` alone.
+- Gate scripts: the modules scripts leave the slot DB with `Account.default` equal to site admin, which makes Rails' `validate_not_on_siteadmin` refuse the reset. `w12-reset` now truncates, restarts Rails and reseeds before it runs.
+
 ## Gates
 - G1, all identical: alerts 7/7, recalc 12/12, reload 9/9, modprog 6/6, feedback 10/10, details 7/7, w11-home 11/11, roster_user 32/32 (with and without avatars, including bundle lists and asset access), blueprint 18/18, syllabus 14/14 (version YAML bytes), webjson 8/8, w10-update 11/11, w10-create 13/13, progress 9/9, conclude 4/4 (lock_versions match), selrel 6/6, restore 6/6.
 - G2: 0 failures in Rust mode on alerts (22), account_admin_settings (28), course_settings (54), sub_accounts settings (8), courses_api (427, run 4 times), courses, courses_original, context_modules teacher homepage, student and menu_tools (166 together), people, people_settings and profile (146), blueprint_setting and blueprint_course_settings (13), syllabus_features (5), and da_calendar_dashboard (16). `fixDialogButtons` JS flakes hit different examples on each run under load; each one passed when rerun. `course_settings:451` and `blueprint_course_settings:94` also fail in external mode.
@@ -121,8 +141,7 @@ Commits: `548fea46894` (shared `page/nav.rs`, additive), `d79dea1e830` (courses,
 
 ## Not ported yet
 None of these is a real blocker.
-- `Course#reset_content` (1).
-- Modules course homes under a non-default root account (modules' `index_build`).
+- `reset_content` cases listed in Pass 6 as fallbacks (course templates, profiles, self-enrollment, percent weighting, horizon, the create-callback flags).
 - Course homes with LTI tools, and indexed-course `:description`.
 
 ## Cost
