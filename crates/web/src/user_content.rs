@@ -100,7 +100,9 @@ pub async fn rewrite_in(req: &Req<'_>, html: &str, c: &Content<'_>) -> Result<St
         local: app.test_mode,
     };
     let root_target = Target::account(&fenv, domain_root_id).await?;
-    if (lower.contains("youtube") || lower.contains("youtu.be"))
+    // `add_youtube_banner_if_needed` only runs for `native_app?`
+    if call.ctx.native_app
+        && (lower.contains("youtube") || lower.contains("youtu.be"))
         && fenv.feature_enabled(&root_target, "youtube_overlay").await?
     {
         return Err(Fallback("api_user_content youtube_overlay"));

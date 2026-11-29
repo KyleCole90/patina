@@ -38,6 +38,8 @@ pub struct Ctx {
     /// A non-XHR GET (or HEAD): the only requests `set_page_view` writes a
     /// page view for when no asset access is logged.
     pub page_view_request: bool,
+    /// `native_app?`: a Canvas mobile app's user agent.
+    pub native_app: bool,
 }
 
 /// The request's clock. Real outside test mode.
@@ -313,6 +315,16 @@ impl Ctx {
             rcs_host: test.rcs_host.map(str::to_string),
             test_host: test.test_host.map(str::to_string),
             page_view_request: matches!(parts.method, Method::GET | Method::HEAD) && !is_xhr,
+            native_app: parts
+                .headers
+                .get(axum::http::header::USER_AGENT)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|ua| {
+                    let ua = ua.to_ascii_lowercase();
+                    ["iosteacher", "iosparent", "icanvas", "candroid", "androidparent", "androidteacher"]
+                        .iter()
+                        .any(|a| ua.contains(a))
+                }),
         })
     }
 }
