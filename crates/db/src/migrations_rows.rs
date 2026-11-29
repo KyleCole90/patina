@@ -4822,3 +4822,41 @@ pub async fn course_root_account_id(pool: &PgPool, course_id: i64) -> Result<Opt
         .fetch_optional(pool)
         .await
 }
+
+/// Whether a course has any `content_exports` row.
+pub async fn course_has_content_exports(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.content_exports WHERE context_type = 'Course' AND context_id = $1)",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// `Courses::ExportWarnings#export_warnings` inputs: the course's grading
+/// standard is inactive; an active assignment's grading standard is inactive.
+pub async fn course_export_warning_flags(pool: &PgPool, course_id: i64) -> Result<(bool, bool), sqlx::Error> {
+    sqlx::query_as(
+        "SELECT
+           EXISTS (SELECT 1 FROM public.courses c JOIN public.grading_standards g ON g.id = c.grading_standard_id
+                   WHERE c.id = $1 AND g.workflow_state <> 'active'),
+           EXISTS (SELECT 1 FROM public.assignments a JOIN public.grading_standards g ON g.id = a.grading_standard_id
+                   WHERE a.context_type = 'Course' AND a.context_id = $1 AND a.workflow_state <> 'deleted'
+                     AND g.workflow_state <> 'active')",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// `course.quizzes.active` (`order(:lock_at, :title, :id)`): (id, title).
+pub async fn course_active_quiz_titles(pool: &PgPool, course_id: i64) -> Result<Vec<(i64, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, title FROM public.quizzes
+         WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted'
+         ORDER BY lock_at, title, id",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}

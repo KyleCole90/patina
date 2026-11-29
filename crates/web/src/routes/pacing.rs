@@ -13,6 +13,8 @@ mod index_page;
 mod presenter;
 mod writes;
 
+pub(crate) use writes::update_course_pace_module_items;
+
 use std::collections::HashMap;
 
 use axum::Router;

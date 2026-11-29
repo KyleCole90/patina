@@ -867,3 +867,46 @@ async fn republish_affected_enrollments(
     }
     Ok(())
 }
+
+/// `ContentTag#update_course_pace_module_items` for a saved, not deleted
+/// module item in a course with `enable_course_paces`.
+pub(crate) async fn update_course_pace_module_items(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    tag_id: i64,
+    saved_change_to_position: bool,
+    now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+    let mut run_at = None;
+    for (pace_id, root_account_id) in canvas_db::pacing_rows::published_pace_ids(pool, course_id).await? {
+        let republish = match canvas_db::pacing_rows::pace_module_item_id(pool, pace_id, tag_id).await? {
+            // `create(duration: 0)`; an invalid one isn't saved and
+            // `destroy` on it leaves it `destroyed?`
+            None => {
+                if canvas_db::pacing_rows::tag_has_assignment(pool, tag_id).await? {
+                    canvas_db::pacing_rows::insert_pace_module_item(pool, pace_id, tag_id, root_account_id, now).await?;
+                }
+                true
+            }
+            Some(id) if !canvas_db::pacing_rows::tag_has_assignment(pool, tag_id).await? => {
+                canvas_db::pacing_rows::delete_pace_module_item(pool, id).await?;
+                true
+            }
+            Some(_) => saved_change_to_position,
+        };
+        if republish {
+            let at = match run_at {
+                Some(at) => at,
+                None => {
+                    let secs: i64 = canvas_db::settings::get(pool, "course_pace_publish_interval")
+                        .await?
+                        .and_then(|s| s.trim().parse().ok())
+                        .unwrap_or(300);
+                    *run_at.insert(now + chrono::TimeDelta::seconds(secs))
+                }
+            };
+            enqueue_course_pace_publish(pool, pace_id, None, at, now).await?;
+        }
+    }
+    Ok(())
+}

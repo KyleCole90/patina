@@ -393,11 +393,7 @@ pub(crate) async fn reorder_items_action(
         return web_unauthorized(&call, wants_json(accept.as_deref()));
     }
     // Saved tags run `update_course_pace_module_items`, which only acts on published paces.
-    if course_has_course_paces_setting(&course)
-        && mdb::course_has_published_paces(call.ctx.app.db.default_pool(), course.id).await?
-    {
-        return Err(Fallback("context_modules#reorder_items with course_paces"));
-    }
+    let paces = course_has_course_paces_setting(&course);
 
     // Rails: `params[:order].split(",").map(&:to_i)` (raises on a missing order).
     let Some(raw_order) = call.params.get("order") else {
@@ -449,6 +445,11 @@ pub(crate) async fn reorder_items_action(
         let pos = (idx + 1) as i32;
         if item.position != Some(pos) || item.context_module_id != Some(cm.id) {
             mdb::update_tag_position_and_module(pool, item.id, pos, cm.id, now).await?;
+            if paces {
+                let moved = item.position != Some(pos);
+                crate::routes::pacing::update_course_pace_module_items(pool, course.id, item.id, moved, now)
+                    .await?;
+            }
             changed.push(item);
         }
     }

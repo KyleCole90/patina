@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+"""Parity diff for migrators (migration_selection tools), the modules index
+401 page, and reorder_items in a paced course (rows compared).
+Usage: http_diff.py RAILS_URL RUST_URL SETUP_JSON PSQL_CMD"""
+
+import json
+import re
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+rails, rust, s, psql = sys.argv[1], sys.argv[2], json.load(open(sys.argv[3])), sys.argv[4]
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a):
+        return None
+
+
+opener = urllib.request.build_opener(NoRedirect())
+
+
+def send(base, method, path, who, form=None, accept="application/json"):
+    h = {"Host": "www.example.com", "X-Canvas-Test-Reset": "1",
+         "X-Canvas-Test-Pseudonym": str(s[f"{who}_pid"]), "Accept": accept}
+    data = None
+    if form is not None:
+        h["Content-Type"] = "application/x-www-form-urlencoded"
+        data = urllib.parse.urlencode(form).encode()
+    req = urllib.request.Request(base + path, data=data, headers=h, method=method)
+    try:
+        r = opener.open(req)
+        return r.status, r.read().decode()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode()
+
+
+def sql(q):
+    out = ""
+    for stmt in filter(str.strip, q.split(";")):
+        r = subprocess.run(psql.split() + ["-At", "-c", stmt], capture_output=True, text=True)
+        out += r.stdout + r.stderr
+    return out
+
+
+def html_main(body):
+    # the page minus per-request tokens and asset fingerprints
+    m = re.search(r'<div id="unauthorized_message".*?</div>', body, re.S)
+    env = re.search(r"ENV = (\{.*?\});", body, re.S)
+    title = re.search(r"<title>(.*?)</title>", body, re.S)
+    e = json.loads(env.group(1)) if env else None
+    if e:
+        for k in ("csp", "DOMAIN_ROOT_ACCOUNT_UUID", "page_view_update_url", "ping_url", "RAILS_ENVIRONMENT"):
+            e.pop(k, None)
+    return {"msg": m and m.group(0), "title": title and title.group(1), "env": e,
+            "crumbs": re.findall(r'<a href="([^"]*)"[^>]*><span class="ellipsible">', body)}
+
+
+same = diffs = 0
+
+
+def report(name, a, b):
+    global same, diffs
+    if a == b:
+        same += 1
+        print(f"SAME {name}")
+    else:
+        diffs += 1
+        import difflib
+        fa = json.dumps(a, indent=1).replace("\\n", "\n").splitlines()
+        fb = json.dumps(b, indent=1).replace("\\n", "\n").splitlines()
+        print(f"DIFF {name}")
+        print("\n".join(list(difflib.unified_diff(fa, fb, "rails", "rust", n=1, lineterm=""))[:60]))
+
+
+for cid in (s["mig"], s["plain"]):
+    p = f"/api/v1/courses/{cid}/content_migrations/migrators"
+    ra = send(rails, "GET", p, "teacher")
+    rb = send(rust, "GET", p, "teacher")
+    report(f"migrators {cid}", [ra[0], json.loads(ra[1])], [rb[0], json.loads(rb[1])])
+p = f"/api/v1/courses/{s['mig']}/content_migrations/migrators"
+report("migrators outsider", send(rails, "GET", p, "outsider")[0], send(rust, "GET", p, "outsider")[0])
+
+for cid in (s["plain"],):
+    p = f"/courses/{cid}/modules"
+    ra = send(rails, "GET", p, "outsider", accept="text/html")
+    rb = send(rust, "GET", p, "outsider", accept="text/html")
+    report(f"modules index outsider {cid}", [ra[0], html_main(ra[1])], [rb[0], html_main(rb[1])])
+
+
+def export_page(body):
+    m = re.search(r"<div>\n  <h1>Content Exports</h1>.*?\n</div>\n", body, re.S)
+    t = m.group(0) if m else None
+    if t:
+        t = re.sub(r'name="authenticity_token" value="[^"]*"', 'name="authenticity_token" value="<T>"', t)
+    h = html_main(body)
+    h.pop("msg")
+    return {"main": t, **h, "active": re.findall(r'<a [^>]*class="[^"]*active[^"]*"[^>]*>', body)}
+
+
+for cid in (s["plain"], s["warned"]):
+    p = f"/courses/{cid}/content_exports"
+    ra = send(rails, "GET", p, "teacher", accept="text/html")
+    rb = send(rust, "GET", p, "teacher", accept="text/html")
+    report(f"content_exports index {cid}", [ra[0], export_page(ra[1])], [rb[0], export_page(rb[1])])
+
+
+sys.path.insert(0, __file__.rsplit("/", 1)[0])
+from dom_norm import env_diff, env_of, parse_page  # noqa: E402
+
+for who in ("teacher", "student"):
+    p = f"/courses/{s['gp']}/modules"
+    ra = send(rails, "GET", p, who, accept="text/html")
+    rb = send(rust, "GET", p, who, accept="text/html")
+    d = env_diff(env_of(ra[1]), env_of(rb[1]))
+    d = [x for x in d if not re.match(r"ENV\.(csp|DOMAIN_ROOT_ACCOUNT_UUID|page_view_update_url|ping_url)", x)]
+    report(f"modules index grading periods {who}", [ra[0], parse_page(ra[1]), d], [rb[0], parse_page(rb[1]), []])
+
+
+def pace_rows(c):
+    return sql(f"""
+      SELECT p.workflow_state, t.position, t.title, i.duration
+      FROM course_pace_module_items i JOIN course_paces p ON p.id = i.course_pace_id
+      JOIN content_tags t ON t.id = i.module_item_id WHERE p.course_id = {c} ORDER BY t.position, t.title;
+      SELECT 'progress', workflow_state, tag, (SELECT count(*) FROM course_paces cp WHERE cp.id = context_id AND cp.workflow_state='active')
+      FROM progresses WHERE context_type = 'CoursePace' AND context_id IN (SELECT id FROM course_paces WHERE course_id = {c});
+      SELECT 'job', tag, strand IS NULL, singleton LIKE 'course_pace_publish:%', round(extract(epoch FROM run_at - created_at))
+      FROM delayed_jobs WHERE singleton LIKE 'course_pace_publish:%' AND (split_part(singleton, ':', 2)::bigint % 10000000000000) IN (SELECT id FROM course_paces WHERE course_id = {c});
+      SELECT 'tag', title, position, (SELECT name FROM context_modules m WHERE m.id = context_module_id) FROM content_tags WHERE context_id = {c} AND tag_type = 'context_module' ORDER BY title""")
+
+
+def norm_ids(t):
+    t = re.sub(r'"context_code":"course_\d+"', '"context_code":"course_<N>"', t)
+    return re.sub(r'"(id|context_module_id|content_id|created_at|updated_at|context_id)":("[^"]*"|\d+|null)', r'"\1":"<N>"', t)
+
+
+for side, base, k in (("rails", rails, 0), ("rust", rust, 1)):
+    pc = s["paced"][k]
+    st, body = send(base, "POST", f"/courses/{pc['course']}/modules/{pc['mod']}/reorder", "teacher", {"order": pc["order"]})
+    s["paced"][k]["res"] = [st, norm_ids(body), pace_rows(pc["course"])]
+a, b = s["paced"][0]["res"], s["paced"][1]["res"]
+report("reorder_items paced status+body", a[:2], b[:2])
+report("reorder_items paced rows", a[2], b[2])
+print(a[2])
+
+print(f"{same} of {same + diffs} identical")

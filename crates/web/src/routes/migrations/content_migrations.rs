@@ -682,14 +682,54 @@ async fn migrators_action(call: Call, kind: &str, ctx_raw: String) -> Outcome {
             MigContext::Account(a) => vec![a.id],
             _ => Vec::new(),
         };
-        let tools = db::migration_selection_external_tools(pool, ct, ctx.id(), &chain).await?;
-        if !tools.is_empty() {
-            // Fall back to Rails when migration_selection LTI tools exist so exact LTI visibility/labels match.
-            return Err(Fallback("migration_selection external tools"));
-        }
+        let mut list = list;
+        list.extend(migration_selection_tools(pool, ct, ctx.id(), &chain).await?);
+        return Ok(call.json(Value::Array(list)));
     }
 
     Ok(call.json(Value::Array(list)))
+}
+
+/// `fetch_external_tools` (`Lti::ContextToolFinder.all_tools_for(placements:
+/// :migration_selection)`) as migrator entries, in its order:
+/// `best_unicode_collation_key(name), id`.
+async fn migration_selection_tools(
+    pool: &canvas_db::PgPool,
+    ct: &str,
+    context_id: i64,
+    chain: &[i64],
+) -> Result<Vec<Value>, Fallback> {
+    let mut tools = canvas_db::page_env_store::active_tools_with_placement(
+        pool,
+        ct,
+        context_id,
+        chain,
+        "migration_selection",
+    )
+    .await?;
+    if tools.iter().any(|t| {
+        // context controls (1.3) and localized labels (`I18n.locale`) aren't modeled
+        t.lti_version != "1.1" || t.settings.as_deref().is_some_and(|s| s.contains("labels"))
+    }) {
+        return Err(Fallback("migration_selection external tools"));
+    }
+    // lowercase only stands in for the ICU collation key on ASCII names
+    if tools.iter().any(|t| !t.name.is_ascii()) {
+        return Err(Fallback("migration_selection external tools"));
+    }
+    tools.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.id.cmp(&b.id)));
+    Ok(tools
+        .iter()
+        .map(|t| {
+            let s = canvas_policy::facts::Settings::parse(t.settings.as_deref());
+            json!({
+                "type": format!("context_external_tool_{}", t.id),
+                "requires_file_upload": false,
+                "name": crate::page::rce::label_for(t, &s, "migration_selection"),
+                "required_settings": [],
+            })
+        })
+        .collect())
 }
 
 // ---------------------------------------------------------------------------

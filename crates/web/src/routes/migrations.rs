@@ -11,6 +11,7 @@ mod content_imports;
 mod content_migrations;
 mod content_shares;
 mod epub_exports;
+mod exports_page;
 mod import_page;
 mod master_courses;
 mod migration_issues;

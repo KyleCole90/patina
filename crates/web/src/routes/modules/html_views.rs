@@ -12,7 +12,6 @@ use axum::extract::{Path, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use canvas_db::accounts_ext_rows as aedb;
-use canvas_db::assignments_store as astore;
 use canvas_db::feature_flags::ContextRef;
 use canvas_db::modules_html_rows as mhdb;
 use canvas_db::modules_rows as mdb;
@@ -96,7 +95,8 @@ pub(super) async fn index(
         .get(axum::http::header::COOKIE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    page::serve(app, req, move |r| index_page(r, course, cookie_header)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |r| index_page(r, course, cookie_header, headers)).await
 }
 
 pub(super) async fn progressions_html(
@@ -755,6 +755,7 @@ async fn index_page(
     req: Req,
     raw_course: String,
     cookie_header: Option<String>,
+    headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
     if raw_course.contains('.') {
         return Err(Fallback("context_modules#index format suffix"));
@@ -785,9 +786,30 @@ async fn index_page(
     {
         return Err(Fallback("context_modules#index k5 subject course"));
     }
-    let page = index_build(&req, &shell, cid, course_row, cookie_header.as_deref(), false, false).await?;
+    let page = match index_build(&req, &shell, cid, course_row, cookie_header.as_deref(), false, false).await {
+        Err(Fallback(UNAUTHORIZED)) => {
+            // `authorized_action(@context, @current_user, :read)`
+            let opts = LoadOpts { horizon: true, any_root: true, ..LoadOpts::default() };
+            let ctx = CourseShell::load_opts(&req, &shell, cid, INDEX_RIGHTS, opts).await?;
+            let env = pedb::course_env(pool, cid).await?.ok_or(Fallback("context_modules#index course_env"))?;
+            let public = env.is_public.unwrap_or(false).then(|| env.name.clone().unwrap_or_default());
+            return crate::routes::groups_collab::pages::render_unauthorized_page(
+                &req,
+                &shell,
+                &headers,
+                Box::new(move |p| ctx.page(p)),
+                public.as_deref(),
+                Some("modules"),
+                false,
+            )
+            .await;
+        }
+        r => r?,
+    };
     page::render(&req, &shell, page).await
 }
+
+const UNAUTHORIZED: &str = "context_modules#index unauthorized";
 
 /// The classic modules content `courses#show` renders when the course
 /// home view is modules (`_content_next` with `course_home: true`).
@@ -877,7 +899,7 @@ async fn index_build(
     .await?;
     let horizon_course = ctx.horizon_course();
     if !ctx.can("read") {
-        return Err(Fallback("context_modules#index unauthorized"));
+        return Err(Fallback(UNAUTHORIZED));
     }
     let is_student = ctx.can("participate_as_student");
     if is_student && !course_home && !ctx.tab_enabled(TAB_MODULES) {
@@ -920,10 +942,8 @@ async fn index_build(
     let account_chain = pedb::account_chain_settings(pool, course_row.account_id).await?;
     let account_ids: Vec<i64> = account_chain.iter().map(|a| a.id).collect();
     let term_id = mhdb::course_enrollment_term_id(pool, cid).await?;
-
-    if astore::course_has_grading_periods(pool, cid, term_id).await? {
-        return Err(Fallback("context_modules#index grading_periods"));
-    }
+    let (gp_group, gp_rows) =
+        canvas_db::gradebook_rows::course_grading_periods(pool, cid, term_id.unwrap_or(0)).await?;
 
     let allow_web_export = account_inherited_bool(&account_chain, "enable_offline_web_export", false)
         && course_inherited_bool(
@@ -1222,7 +1242,22 @@ async fn index_build(
     }
 
     let sections = pedb::active_course_sections(pool, cid).await?;
-    env.insert("HAS_GRADING_PERIODS".into(), json!(false));
+    env.insert("HAS_GRADING_PERIODS".into(), json!(!gp_rows.is_empty()));
+    // `GradingPeriod.json_for(@context, @current_user)` (`set_js_module_data`)
+    if !gp_rows.is_empty() {
+        let fenv = FlagEnv {
+            pool,
+            registry: &req.ctx.app.flags,
+            site_admin_id: Some(shell.site_admin),
+            domain_root_account_id: Some(shell.root.id),
+            local: req.ctx.app.test_mode,
+        };
+        let (periods, _) = crate::routes::gradebook::build_grading_periods_json(
+            pool, &fenv, shell, &ctx, gp_group.as_ref(), &gp_rows, now,
+        )
+        .await?;
+        env.insert("active_grading_periods".into(), Value::Array(periods));
+    }
     env.insert("VALID_DATE_RANGE".into(), course_date_range_json(&course_env));
     env.insert("POST_TO_SIS".into(), json!(post_to_sis));
     env.insert("SECTION_LIST".into(), section_list_json(&sections, false));

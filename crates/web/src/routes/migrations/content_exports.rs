@@ -98,7 +98,7 @@ pub fn routes() -> Router<AppState> {
         // Web JSON endpoints on ContentExportsController (`POST /courses/:course_id/content_exports`, `GET/DELETE .../content_exports/:id`)
         .route(
             "/courses/{course_id}/content_exports",
-            ported(post(web_course_create)),
+            ported(post(web_course_create).get(super::exports_page::index_html)),
         )
         .route(
             "/courses/{course_id}/content_exports/{id}",

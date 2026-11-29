@@ -1297,3 +1297,75 @@ pub async fn has_assignment_menu_or_post_grades_tools(
     .fetch_one(pool)
     .await
 }
+
+/// `course.course_paces.published.find_each`: (id, root_account_id).
+pub async fn published_pace_ids(pool: &PgPool, course_id: i64) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, root_account_id FROM public.course_paces
+         WHERE course_id = $1 AND workflow_state = 'active' AND published_at IS NOT NULL
+         ORDER BY id",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `course_pace.course_pace_module_items.find_by(module_item_id:)`.
+pub async fn pace_module_item_id(pool: &PgPool, pace_id: i64, tag_id: i64) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM public.course_pace_module_items
+         WHERE course_pace_id = $1 AND module_item_id = $2 LIMIT 1",
+    )
+    .bind(pace_id)
+    .bind(tag_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `CoursePaceModuleItem#assignable_module_item`: the tag is a module item
+/// and `ContentTag#assignment` finds a row.
+pub async fn tag_has_assignment(pool: &PgPool, tag_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+           SELECT 1 FROM public.content_tags t
+           JOIN public.assignments a ON a.id = CASE t.content_type
+               WHEN 'Assignment' THEN t.content_id
+               WHEN 'DiscussionTopic' THEN (SELECT assignment_id FROM public.discussion_topics WHERE id = t.content_id)
+               WHEN 'Quizzes::Quiz' THEN (SELECT assignment_id FROM public.quizzes WHERE id = t.content_id)
+               WHEN 'WikiPage' THEN (SELECT assignment_id FROM public.wiki_pages WHERE id = t.content_id)
+             END
+           WHERE t.id = $1 AND t.tag_type = 'context_module')",
+    )
+    .bind(tag_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn insert_pace_module_item(
+    pool: &PgPool,
+    pace_id: i64,
+    tag_id: i64,
+    root_account_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO public.course_pace_module_items
+           (course_pace_id, duration, module_item_id, root_account_id, created_at, updated_at)
+         VALUES ($1, 0, $2, $3, $4, $4)",
+    )
+    .bind(pace_id)
+    .bind(tag_id)
+    .bind(root_account_id)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn delete_pace_module_item(pool: &PgPool, id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM public.course_pace_module_items WHERE id = $1")
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
