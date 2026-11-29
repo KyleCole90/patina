@@ -1,0 +1,525 @@
+//! `PUT /profile` (`profile#update`) from the profile settings form: the
+//! user's names, time zone, locale, pronouns and email subscription, the
+//! default email (`default_email_id`) and a password change (`pseudonym`).
+//! jQuery's formSubmit sends it as an XHR POST with `_method=PUT`.
+
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use canvas_core::yaml::{self, Value as Yaml};
+use canvas_db::users_profile_form as form_db;
+use canvas_db::users_rows as db;
+use canvas_policy::facts::Settings;
+use indexmap::IndexMap;
+use serde_json::{Map, Value, json};
+
+use super::{Outcome, Perm, decode_prefs_hash, model_json, pref_hash_set};
+use canvas_policy::enrollment_facts::GroupScope;
+use canvas_policy::ids::{AccountId, UserId};
+use crate::AppState;
+use crate::api::{self, Call, Fallback, Param};
+use crate::routes::auth::crypto::{authlogic_hex_token, friendly_token, scrypt_encrypt, scrypt_matches};
+use crate::routes::auth::session_cookie::SessionHash;
+
+/// `params[:user].permit(...)` in profile#update.
+const PERMITTED: &[&str] = &[
+    "name",
+    "short_name",
+    "sortable_name",
+    "time_zone",
+    "show_user_services",
+    "gender",
+    "avatar_image",
+    "subscribe_to_emails",
+    "locale",
+    "bio",
+    "birthdate",
+    "pronouns",
+    "pronunciation",
+];
+const PORTED: &[&str] = &["name", "short_name", "sortable_name", "time_zone", "subscribe_to_emails", "locale", "pronouns"];
+
+pub async fn profile_update(State(app): State<AppState>, req: Request) -> Response {
+    profile_update_with(app, req, false).await
+}
+
+/// `POST /profile`: Rack's `_method` override of the PUT.
+pub async fn profile_method_override(State(app): State<AppState>, req: Request) -> Response {
+    profile_update_with(app, req, true).await
+}
+
+async fn profile_update_with(app: AppState, req: Request, overridden: bool) -> Response {
+    let json_format = crate::routes::inbox::wants_json(&req);
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    let headers = req.headers().clone();
+    api::serve_json(app, req, move |call| async move {
+        if overridden
+            && !call.params.get("_method").is_some_and(|m| m.eq_ignore_ascii_case("put") || m.eq_ignore_ascii_case("patch"))
+        {
+            return Err(Fallback("POST /profile without _method=put"));
+        }
+        update(call, headers, json_format, xhr).await
+    })
+    .await
+}
+
+fn text<'a>(h: &'a IndexMap<String, Param>, k: &str) -> Option<&'a str> {
+    h.get(k).and_then(Param::text)
+}
+
+async fn update(call: Call, headers: HeaderMap, json_format: bool, xhr: bool) -> Outcome {
+    let me = super::require_session_user(&call).await?;
+    let login = call.ctx.login.as_ref().ok_or(Fallback("profile#update without a login"))?;
+    if login.real.is_some() {
+        return Err(Fallback("profile#update masquerading"));
+    }
+    let pool = call.ctx.app.db.default_pool();
+    let Some(user) = db::find_user(pool, me).await? else {
+        return Err(Fallback("profile#update user missing"));
+    };
+    // `require_registered_user`
+    if user.workflow_state != "registered" {
+        if !json_format {
+            return Err(Fallback("profile#update registration_incomplete HTML"));
+        }
+        return Ok(call.error(api::ApiError::Json(
+            StatusCode::UNAUTHORIZED,
+            json!({ "status": "unauthorized", "message": "You need to confirm your email address before you can view this page" }),
+        )));
+    }
+    // `reject_student_view_student`, `require_password_session`
+    if Settings::parse(user.preferences.as_deref()).truthy("fake_student") {
+        return Err(Fallback("profile#update student view user"));
+    }
+    if call.ctx.session.as_ref().is_some_and(|s| s.used_remember_me_token) {
+        return Err(Fallback("profile#update remember-me session"));
+    }
+    let now = call.ctx.clock.now_naive();
+
+    if call.params.get("privacy_notice").is_some_and(|s| !s.is_empty()) {
+        let mut entries = decode_prefs_hash(user.preferences.as_deref())?;
+        let ts = now.format("%Y-%m-%d %H:%M:%S UTC").to_string();
+        pref_hash_set(&mut entries, "read_notification_privacy_info", Yaml::Str(ts));
+        let encoded = yaml::encode(&Yaml::Hash(entries));
+        db::update_user_preferences(pool, me, &encoded, now).await?;
+        return Ok(StatusCode::ALREADY_REPORTED.into_response());
+    }
+    if !json_format || !xhr {
+        return Err(Fallback("profile#update form submission"));
+    }
+
+    // user_params
+    let mut up: IndexMap<String, Param> = match call.params.value("user") {
+        None => IndexMap::new(),
+        Some(Param::Hash(h)) => h.iter().filter(|(k, _)| PERMITTED.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect(),
+        Some(_) => return Err(Fallback("profile#update non-hash user")),
+    };
+    if !user_can_edit_name(pool, me).await? {
+        for k in ["name", "short_name", "sortable_name"] {
+            up.shift_remove(k);
+        }
+    }
+    let root_settings = Settings::parse(
+        canvas_db::accounts::layout(pool, call.ctx.domain_root_account.id).await?.and_then(|a| a.settings).as_deref(),
+    );
+    if let Some(p) = up.get("pronouns") {
+        let s = p.text().ok_or(Fallback("profile#update non-text pronouns"))?;
+        let allowed = if root_settings.not_false("can_change_pronouns") {
+            true
+        } else if root_settings.truthy("can_add_pronouns") {
+            // `admin?`: manage_courses_admin on the domain root account
+            let root = AccountId(call.ctx.domain_root_account.id);
+            let scope = GroupScope { users: vec![UserId(me)], accounts: vec![root], ..GroupScope::default() };
+            let mut perm = Perm::load(&call, &scope).await?;
+            perm.ask(|p| p.grants(p.account(root), Some(UserId(me)), "manage_courses_admin")).await?
+        } else {
+            false
+        };
+        let valid = s.trim().is_empty() || account_pronouns(&root_settings).iter().any(|a| a == s.trim());
+        if !allowed || !valid {
+            up.shift_remove("pronouns");
+        }
+    }
+    if let Some(k) = up.keys().find(|k| !PORTED.contains(&k.as_str())) {
+        let _ = k;
+        return Err(Fallback("profile#update unported user field"));
+    }
+    for p in up.values() {
+        if p.text().is_none() {
+            return Err(Fallback("profile#update non-text user field"));
+        }
+    }
+
+    // `@user.update(user_params)`, attribute by attribute
+    let mut name = user.name.clone();
+    let mut short_name = user.short_name.clone();
+    let mut sortable = user.sortable_name.clone();
+    let mut time_zone = user.time_zone.clone();
+    let mut locale = user.locale.clone();
+    let mut pronouns = user.pronouns.clone();
+    let old_subscribe = form_db::subscribe_to_emails(pool, me).await?;
+    let mut subscribe = old_subscribe;
+    if let Some(s) = text(&up, "name") {
+        if s.trim().is_empty() || s == "User" {
+            return Err(Fallback("profile#update blank name"));
+        }
+        name = Some(s.to_string());
+    }
+    if let Some(s) = text(&up, "short_name") {
+        short_name = Some(s.to_string());
+    }
+    if let Some(s) = text(&up, "sortable_name") {
+        sortable = Some(s.to_string());
+    }
+    if let Some(s) = text(&up, "time_zone") {
+        time_zone = if s.is_empty() { None } else { Some(super::profile_api::tz_to_rails_name(s)?.to_string()) };
+    }
+    if let Some(s) = text(&up, "locale") {
+        locale = match s {
+            "" => None,
+            "en" => Some("en".into()),
+            _ => return Err(Fallback("profile#update non-en locale")),
+        };
+    }
+    if let Some(s) = text(&up, "pronouns") {
+        // `clean_pronouns`: blank is nil
+        pronouns = (!s.trim().is_empty()).then(|| untranslate_pronoun(s.trim()));
+    }
+    if let Some(s) = text(&up, "subscribe_to_emails") {
+        // ActiveModel boolean cast
+        subscribe = match s {
+            "" => None,
+            "0" | "f" | "F" | "false" | "FALSE" | "off" | "OFF" => Some(false),
+            _ => Some(true),
+        };
+    }
+    if [&name, &short_name, &sortable].iter().any(|v| v.as_deref().is_some_and(|s| s.chars().count() > 255)) {
+        return Err(Fallback("profile#update name length validation"));
+    }
+    // `infer_defaults`
+    if short_name.as_deref() == Some("") {
+        short_name = None;
+    }
+    if short_name.is_none() {
+        short_name = name.clone();
+    }
+    if sortable.as_deref() == Some("") {
+        sortable = None;
+    }
+    let name_changed = name != user.name;
+    if sortable == user.sortable_name && name_changed {
+        let (g, s, x) = canvas_serializers::user::name_parts(sortable.as_deref(), true);
+        if [g, s, x].into_iter().flatten().collect::<Vec<_>>().join(" ") == user.name.clone().unwrap_or_default() {
+            sortable = None;
+        }
+    }
+    if sortable.is_none() {
+        // `last_name_first(name, sortable_name_was)`: a multi-word prior
+        // surname steers `name_parts`, which this port doesn't model
+        let prior = user.sortable_name.as_deref().and_then(|sn| canvas_serializers::user::name_parts(Some(sn), true).1);
+        if prior.is_some_and(|p| p.split_whitespace().count() > 1) {
+            return Err(Fallback("profile#update name with multi-word prior surname"));
+        }
+        sortable = Some(super::profile_api::sortable_name_of(name.as_deref()));
+    }
+    let now_vals: [(&str, bool); 7] = [
+        ("name", name != user.name),
+        ("short_name", short_name != user.short_name),
+        ("sortable_name", sortable != user.sortable_name),
+        ("time_zone", time_zone != user.time_zone),
+        ("locale", locale != user.locale),
+        ("pronouns", pronouns != user.pronouns),
+        ("subscribe_to_emails", subscribe != old_subscribe),
+    ];
+    // `changed` order: the params as assigned, then `infer_defaults`' writes
+    let mut changed: Vec<&str> = Vec::new();
+    for f in up.keys().map(String::as_str).chain(["short_name", "sortable_name"]) {
+        if let Some((k, _)) = now_vals.iter().find(|(k, c)| *k == f && *c) {
+            if !changed.contains(k) {
+                changed.push(k);
+            }
+        }
+    }
+    // StickySisFields: the in-memory set is the stuck fields then the newly
+    // changed sticky ones; the column is written sorted
+    let mut stuck: Vec<String> =
+        user.stuck_sis_fields.as_deref().unwrap_or("").split(',').filter(|f| !f.is_empty()).map(str::to_string).collect();
+    for f in &changed {
+        if ["name", "short_name", "sortable_name", "pronouns"].contains(f) && !stuck.iter().any(|s| s == f) {
+            stuck.push(f.to_string());
+        }
+    }
+    let stuck_json = stuck.clone();
+    stuck.sort();
+
+    // Settle the password change before any write, so a fallback can't make
+    // Rails repeat them.
+    let pw = match password_change(&call, me).await? {
+        Ok(p) => p,
+        Err(()) => return Err(Fallback("profile#update unported pseudonym params")),
+    };
+    let default_email = match call.params.get("default_email_id").filter(|s| !s.is_empty()) {
+        None => None,
+        Some(raw) => match raw.parse::<i64>() {
+            Ok(id) => form_db::active_email_channel(pool, me, id).await?,
+            Err(_) => return Err(Fallback("profile#update non-numeric default_email_id")),
+        },
+    };
+
+    // the action reads `user.preferences` (`||= {}`), so a user without
+    // them saves even with nothing else changed
+    if !changed.is_empty() || user.preferences.is_none() {
+        let stuck_col = stuck.join(",");
+        form_db::update_user(
+            pool,
+            me,
+            name.as_deref(),
+            short_name.as_deref(),
+            sortable.as_deref(),
+            time_zone.as_deref(),
+            locale.as_deref(),
+            pronouns.as_deref(),
+            subscribe,
+            user.preferences.as_deref().unwrap_or("--- {}\n"),
+            (!stuck_col.is_empty()).then_some(stuck_col.as_str()).or(user.stuck_sis_fields.as_deref()),
+            now,
+        )
+        .await?;
+    }
+    if let Some((cc_id, position)) = default_email {
+        form_db::move_channel_to_top(pool, me, cc_id, position, now).await?;
+    }
+
+    let mut new_persistence = None;
+    if let Some(change) = &pw {
+        // `strip_inferred_authentication_provider` drops the inferred id from
+        // the write unless the account persists it
+        if change.inferred_provider.is_some() && form_db::feature_flag_rows(pool, "persist_inferred_authentication_providers").await? > 0 {
+            return Err(Fallback("profile#update persist_inferred_authentication_providers"));
+        }
+        match &change.outcome {
+            PwOutcome::OldPasswordInvalid(unique_id) => {
+                let msg = format!("Invalid old password for the login {unique_id}");
+                return Ok(call.error(api::ApiError::Json(StatusCode::BAD_REQUEST, json!({ "errors": { "old_password": msg } }))));
+            }
+            PwOutcome::Invalid(errors) => {
+                return Ok(call.error(api::ApiError::Json(StatusCode::BAD_REQUEST, json!({ "errors": errors }))));
+            }
+            PwOutcome::Unchanged => {}
+            PwOutcome::NotFound => {
+                // `ActiveRecord::RecordNotFound` rescued for an XHR
+                let body = json!({ "errors": { "base": "Unexpected error, ID: unknown" }, "status": "404 Not Found" });
+                let mut res = (StatusCode::NOT_FOUND, body.to_string()).into_response();
+                let h = res.headers_mut();
+                h.insert(header::CONTENT_TYPE, header::HeaderValue::from_static("application/json; charset=utf-8"));
+                h.insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-cache"));
+                return Ok(res);
+            }
+            PwOutcome::Change(plain) => {
+                let salt = friendly_token(20);
+                let crypted = scrypt_encrypt(plain, &salt);
+                let persistence = authlogic_hex_token();
+                form_db::set_pseudonym_password(pool, change.pseudonym_id, &crypted, &salt, &persistence, now).await?;
+                new_persistence = Some((change.pseudonym_id, persistence));
+            }
+        }
+    }
+
+    let body = profile_json(&call, me, &stuck_json).await?;
+    let mut res = call.json(body);
+    // Authlogic `maintain_sessions`: the session logged in with the changed
+    // login is re-saved with its new persistence token.
+    if let Some((ps_id, persistence)) = new_persistence {
+        if let Some(key) = call.ctx.app.cookie_key.as_ref() {
+            let now_ts = call.ctx.clock.now().timestamp();
+            let mut sess = SessionHash::from_headers_with_expiry(key, &headers, now_ts, call.ctx.session_expire_after);
+            if sess.get_i64("pseudonym_credentials_id") == Some(ps_id) {
+                sess.set_str("pseudonym_credentials", &persistence);
+                res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, now_ts));
+            }
+        }
+    }
+    Ok(res)
+}
+
+/// `@user.as_json(methods: :avatar_url, include: {communication_channel:
+/// {only: [:id, :path]}, pseudonym: {only: [:id, :unique_id]}})`.
+async fn profile_json(call: &Call, me: i64, stuck_json: &[String]) -> Result<Value, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let user = db::find_user(pool, me).await?.ok_or(Fallback("profile#update user vanished"))?;
+    let stuck: Vec<&str> = stuck_json.iter().map(String::as_str).collect();
+    let Value::Object(mut wrapped) = model_json::user(pool, me, &stuck, false).await? else {
+        return Err(Fallback("profile#update user json"));
+    };
+    let Some(Value::Object(mut m)) = wrapped.remove("user") else {
+        return Err(Fallback("profile#update user json"));
+    };
+    // `avatar_url` with no request: a set image, else the fallback on HostUrl
+    let avatar = match (user.avatar_image_url.as_deref(), user.avatar_image_source.as_deref()) {
+        (_, Some("gravatar")) => return Err(Fallback("profile#update gravatar avatar_url")),
+        (Some(_), Some("attachment" | "external")) => return Err(Fallback("profile#update avatar_location")),
+        (Some(url), _) => url.to_string(),
+        (None, _) => {
+            let host = crate::routes::modules::default_host(&call.ctx).unwrap_or_else(|| "localhost".into());
+            format!("http://{host}/images/messages/avatar-50.png")
+        }
+    };
+    m.insert("avatar_url".into(), json!(avatar));
+    // `time_zone_attribute` serializes the zone as its tzinfo name
+    if let Some(tz) = user.time_zone.as_deref() {
+        m.insert("time_zone".into(), json!(super::profile_api::tz_to_iana(tz)?));
+    }
+    // `User#pronouns` reads nil unless the root account allows pronouns
+    let root_settings = Settings::parse(
+        canvas_db::accounts::layout(pool, call.ctx.domain_root_account.id).await?.and_then(|a| a.settings).as_deref(),
+    );
+    let shown = user.pronouns.as_deref().filter(|_| root_settings.truthy("can_add_pronouns")).map(translate_pronoun);
+    m.insert("pronouns".into(), json!(shown));
+    // a nil has_one include is left out
+    if let Some((id, path)) = form_db::primary_channel(pool, me).await? {
+        m.insert("communication_channel".into(), json!({ "id": id, "path": path }));
+    }
+    if let Some((id, uid)) = form_db::primary_pseudonym(pool, me).await? {
+        m.insert("pseudonym".into(), json!({ "id": id, "unique_id": uid }));
+    }
+    let mut out = Map::new();
+    out.insert("user".into(), Value::Object(m));
+    Ok(Value::Object(out))
+}
+
+/// `user_can_edit_name?`: any active login's account allows it (or none).
+async fn user_can_edit_name(pool: &canvas_db::PgPool, me: i64) -> Result<bool, Fallback> {
+    let settings = form_db::active_login_account_settings(pool, me).await?;
+    Ok(settings.is_empty() || settings.iter().any(|s| Settings::parse(s.as_deref()).not_false("users_can_edit_name")))
+}
+
+/// `Account#pronouns` for a root that allows them.
+fn account_pronouns(s: &Settings) -> Vec<String> {
+    match s.get("pronouns") {
+        Some(yaml_rust2::Yaml::Array(arr)) => arr.iter().filter_map(|v| v.as_str().map(translate_pronoun)).collect(),
+        _ => ["She/Her", "He/Him", "They/Them"].map(str::to_string).to_vec(),
+    }
+}
+
+fn translate_pronoun(s: &str) -> String {
+    match s {
+        "she_her" => "She/Her",
+        "he_him" => "He/Him",
+        "they_them" => "They/Them",
+        other => other,
+    }
+    .to_string()
+}
+
+fn untranslate_pronoun(s: &str) -> String {
+    match s {
+        "She/Her" => "she_her",
+        "He/Him" => "he_him",
+        "They/Them" => "they_them",
+        other => other,
+    }
+    .to_string()
+}
+
+struct PwChange {
+    pseudonym_id: i64,
+    /// `infer_auth_provider`'s immediate save after a good old password.
+    inferred_provider: Option<i64>,
+    outcome: PwOutcome,
+}
+
+enum PwOutcome {
+    NotFound,
+    OldPasswordInvalid(String),
+    Invalid(Map<String, Value>),
+    Unchanged,
+    Change(String),
+}
+
+fn err(attr: &str, ty: &str, message: &str) -> Value {
+    json!({ "attribute": attr, "message": message, "type": ty })
+}
+
+/// The `params[:pseudonym]` half of `handle_profile_update`. `Err(())` is a
+/// shape this port leaves to Rails.
+async fn password_change(call: &Call, me: i64) -> Result<Result<Option<PwChange>, ()>, Fallback> {
+    let Some(p) = call.params.value("pseudonym") else {
+        return Ok(Ok(None));
+    };
+    let Param::Hash(h) = p else { return Ok(Err(())) };
+    if h.contains_key("unique_id") || h.values().any(|v| v.text().is_none()) {
+        return Ok(Err(()));
+    }
+    let change_password = text(h, "change_password");
+    let old_password = text(h, "old_password").unwrap_or("");
+    let Some(pid_raw) = text(h, "password_id").filter(|_| change_password.is_some()) else {
+        // no pseudonym_to_update: password params are dropped, nothing saves
+        return Ok(Ok(None));
+    };
+    let pool = call.ctx.app.db.default_pool();
+    let pid: i64 = pid_raw.parse().map_err(|_| Fallback("profile#update non-numeric password_id"))?;
+    let Some(ps) = form_db::user_pseudonym(pool, me, pid).await? else {
+        // `@user.pseudonyms.find` raises after the user update saved
+        return Ok(Ok(Some(PwChange { pseudonym_id: pid, inferred_provider: None, outcome: PwOutcome::NotFound })));
+    };
+    // `valid_arbitrary_credentials?(old_password)`
+    let mut inferred_provider = None;
+    let valid_old = if change_password != Some("1") || ps.workflow_state != "active" || old_password.trim().is_empty() {
+        false
+    } else {
+        if ps.auth_type.as_deref() == Some("ldap")
+            || (ps.authentication_provider_id.is_none() && !form_db::active_provider_ids(pool, ps.account_id, "ldap").await?.is_empty())
+        {
+            return Err(Fallback("profile#update LDAP credentials"));
+        }
+        let canvas_ids = form_db::active_provider_ids(pool, ps.account_id, "canvas").await?;
+        let passwordable = match ps.auth_type.as_deref() {
+            Some("canvas") => true,
+            Some(_) => false,
+            None => !canvas_ids.is_empty(),
+        };
+        if !passwordable {
+            false
+        } else {
+            if ps.password_auto_generated == Some(true) && ps.sis_ssha.as_deref().is_some_and(|s| !s.is_empty()) {
+                return Err(Fallback("profile#update SIS ssha password"));
+            }
+            let (Some(hash), Some(salt)) = (ps.crypted_password.as_deref(), ps.password_salt.as_deref()) else {
+                return Err(Fallback("profile#update missing password hash"));
+            };
+            if hash.split('$').count() != 5 {
+                return Err(Fallback("profile#update non-scrypt password hash"));
+            }
+            let ok = scrypt_matches(hash, old_password, salt);
+            if ok && ps.authentication_provider_id.is_none() {
+                inferred_provider = canvas_ids.first().copied();
+            }
+            ok
+        }
+    };
+    let outcome = if change_password == Some("1") && !valid_old {
+        PwOutcome::OldPasswordInvalid(ps.unique_id.clone())
+    } else if change_password != Some("1") || !valid_old {
+        PwOutcome::Unchanged
+    } else {
+        // `update(password:, password_confirmation:)` with require_password
+        let pw = text(h, "password");
+        let conf = text(h, "password_confirmation");
+        let Some(pw) = pw else { return Err(Fallback("profile#update missing password")) };
+        let mut errors = Map::new();
+        if conf.is_some_and(|c| c != pw) {
+            errors.insert("password_confirmation".into(), json!([err("password_confirmation", "confirmation", "doesn't match Password")]));
+        }
+        let account = canvas_db::auth_rows::find_account(pool, ps.account_id)
+            .await?
+            .ok_or(Fallback("profile#update pseudonym account"))?;
+        if let Some(codes) = crate::routes::auth::validate_password_policy(&call.ctx, &account, pw).await? {
+            errors.insert("password".into(), Value::Array(codes.iter().map(|c| err("password", c, c)).collect()));
+        }
+        if conf.is_none_or(str::is_empty) {
+            return Err(Fallback("profile#update blank password confirmation"));
+        }
+        if errors.is_empty() { PwOutcome::Change(pw.to_string()) } else { PwOutcome::Invalid(errors) }
+    };
+    Ok(Ok(Some(PwChange { pseudonym_id: ps.id, inferred_provider, outcome })))
+}

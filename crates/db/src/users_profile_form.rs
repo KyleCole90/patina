@@ -1,0 +1,208 @@
+//! Rows `profile#update` (the profile settings form) reads and writes.
+
+use chrono::NaiveDateTime;
+use sqlx::{FromRow, PgPool};
+
+/// The columns the form edits that `users_rows::UserRow` doesn't carry.
+pub async fn subscribe_to_emails(pool: &PgPool, user_id: i64) -> Result<Option<bool>, sqlx::Error> {
+    sqlx::query_scalar("SELECT subscribe_to_emails FROM public.users WHERE id = $1")
+        .bind(user_id)
+        .fetch_one(pool)
+        .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn update_user(
+    pool: &PgPool,
+    user_id: i64,
+    name: Option<&str>,
+    short_name: Option<&str>,
+    sortable_name: Option<&str>,
+    time_zone: Option<&str>,
+    locale: Option<&str>,
+    pronouns: Option<&str>,
+    subscribe_to_emails: Option<bool>,
+    preferences: &str,
+    stuck_sis_fields: Option<&str>,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.users
+         SET name = $2, short_name = $3, sortable_name = $4, time_zone = $5, locale = $6,
+             pronouns = $7, subscribe_to_emails = $8, stuck_sis_fields = $9, updated_at = $10,
+             preferences = $11
+         WHERE id = $1",
+    )
+    .bind(user_id)
+    .bind(name)
+    .bind(short_name)
+    .bind(sortable_name)
+    .bind(time_zone)
+    .bind(locale)
+    .bind(pronouns)
+    .bind(subscribe_to_emails)
+    .bind(stuck_sis_fields)
+    .bind(now)
+    .bind(preferences)
+    .execute(pool)
+    .await
+    .map(drop)
+}
+
+/// `@user.communication_channels.email.active.where(id:).first`.
+pub async fn active_email_channel(pool: &PgPool, user_id: i64, cc_id: i64) -> Result<Option<(i64, i32)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, position FROM public.communication_channels
+         WHERE user_id = $1 AND id = $2 AND path_type = 'email' AND workflow_state = 'active'
+         ORDER BY position, id LIMIT 1",
+    )
+    .bind(user_id)
+    .bind(cc_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// acts_as_list `move_to_top`: `insert_at(top_position)` shifts the rows
+/// between the top and the channel's old position down by one.
+pub async fn move_channel_to_top(
+    pool: &PgPool,
+    user_id: i64,
+    cc_id: i64,
+    position: i32,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let top: Option<i32> = sqlx::query_scalar("SELECT MIN(position) FROM public.communication_channels WHERE user_id = $1")
+        .bind(user_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if let Some(top) = top.filter(|t| *t < position) {
+        sqlx::query(
+            "UPDATE public.communication_channels SET position = position + 1
+             WHERE user_id = $1 AND position BETWEEN $2 AND $3",
+        )
+        .bind(user_id)
+        .bind(top)
+        .bind(position - 1)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("UPDATE public.communication_channels SET position = $1, updated_at = $2 WHERE id = $3")
+            .bind(top)
+            .bind(now)
+            .bind(cc_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct PasswordPseudonym {
+    pub id: i64,
+    pub account_id: i64,
+    pub unique_id: String,
+    pub workflow_state: String,
+    pub crypted_password: Option<String>,
+    pub password_salt: Option<String>,
+    pub password_auto_generated: Option<bool>,
+    pub sis_ssha: Option<String>,
+    pub authentication_provider_id: Option<i64>,
+    pub auth_type: Option<String>,
+}
+
+/// `@user.pseudonyms.find(id)`, with its provider's type.
+pub async fn user_pseudonym(pool: &PgPool, user_id: i64, id: i64) -> Result<Option<PasswordPseudonym>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT p.id, p.account_id, p.unique_id, p.workflow_state, p.crypted_password, p.password_salt,
+                p.password_auto_generated, p.sis_ssha, p.authentication_provider_id, ap.auth_type
+         FROM public.pseudonyms p
+         LEFT JOIN public.authentication_providers ap ON ap.id = p.authentication_provider_id
+         WHERE p.user_id = $1 AND p.id = $2",
+    )
+    .bind(user_id)
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `account.authentication_providers.active.where(auth_type:)`, in list order.
+pub async fn active_provider_ids(pool: &PgPool, account_id: i64, auth_type: &str) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM public.authentication_providers
+         WHERE account_id = $1 AND auth_type = $2 AND workflow_state = 'active'
+         ORDER BY position, id",
+    )
+    .bind(account_id)
+    .bind(auth_type)
+    .fetch_all(pool)
+    .await
+}
+
+/// Feature flag rows for a feature, on any account.
+pub async fn feature_flag_rows(pool: &PgPool, feature: &str) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar("SELECT COUNT(*) FROM public.feature_flags WHERE feature = $1")
+        .bind(feature)
+        .fetch_one(pool)
+        .await
+}
+
+/// Authlogic's `password=` (new hash and salt, reset persistence token).
+pub async fn set_pseudonym_password(
+    pool: &PgPool,
+    id: i64,
+    crypted: &str,
+    salt: &str,
+    persistence_token: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.pseudonyms
+         SET crypted_password = $2, password_salt = $3, persistence_token = $4,
+             password_auto_generated = false, updated_at = $5
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(crypted)
+    .bind(salt)
+    .bind(persistence_token)
+    .bind(now)
+    .execute(pool)
+    .await
+    .map(drop)
+}
+
+/// `user.communication_channel`: the first unretired channel.
+pub async fn primary_channel(pool: &PgPool, user_id: i64) -> Result<Option<(i64, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, path FROM public.communication_channels
+         WHERE user_id = $1 AND workflow_state <> 'retired'
+         ORDER BY position, id LIMIT 1",
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `user.pseudonym`: the first login not deleted.
+pub async fn primary_pseudonym(pool: &PgPool, user_id: i64) -> Result<Option<(i64, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, unique_id FROM public.pseudonyms
+         WHERE user_id = $1 AND workflow_state <> 'deleted'
+         ORDER BY position, id LIMIT 1",
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// The settings of each active login's account (`pseudonyms.active.map(&:account)`).
+pub async fn active_login_account_settings(pool: &PgPool, user_id: i64) -> Result<Vec<Option<String>>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT a.settings FROM public.pseudonyms p JOIN public.accounts a ON a.id = p.account_id
+         WHERE p.user_id = $1 AND p.workflow_state = 'active'
+         ORDER BY p.position, p.id",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}

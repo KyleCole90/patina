@@ -505,7 +505,7 @@ pub(super) fn tz_to_iana(tz: &str) -> Result<&str, Fallback> {
     }
 }
 
-fn tz_to_rails_name(tz: &str) -> Result<&str, Fallback> {
+pub(super) fn tz_to_rails_name(tz: &str) -> Result<&str, Fallback> {
     match tz {
         "UTC" | "Etc/UTC" => Ok("UTC"),
         "Mountain Time (US & Canada)" | "America/Denver" => Ok("Mountain Time (US & Canada)"),
