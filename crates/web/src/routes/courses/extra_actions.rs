@@ -1931,12 +1931,23 @@ async fn group_user_services_page(req: Req, raw_group: String) -> Result<Respons
     let gid: i64 = raw_group
         .parse()
         .map_err(|_| Fallback("non-numeric group_id"))?;
-    let _shell = Shell::load(&req).await?;
+    let shell = Shell::load(&req).await?;
     let pool = req.ctx.app.db.default_pool();
     if cdb::group_by_id(pool, gid).await?.is_none() {
         return Err(Fallback("group not found"));
     }
-    Err(Fallback("context#roster_user_services group HTML view"))
+    if shell.fake_student() {
+        return Err(Fallback("student view user"));
+    }
+    let ctx = crate::page::GroupShell::load(&req, &shell, gid, &["read_roster"]).await?;
+    if !ctx.can("read_roster") {
+        return Err(Fallback("roster_user_services not authorized"));
+    }
+    if canvas_db::groups_collab_store::group_has_user_services(pool, gid, shell.user.id).await? {
+        return Err(Fallback("roster_user_services non-empty"));
+    }
+    let page = ctx.page(super::home_html::user_services_page(&format!("/groups/{gid}")));
+    page::render(&req, &shell, page).await
 }
 
 fn escape_html(s: &str) -> String {

@@ -87,7 +87,8 @@ LAYOUT_GAP = [
 def compare(name, path, who, expect_rust, layout_gap=False, sorted_env=()):
     """Prints one result line; returns True when identical. `layout_gap`
     drops the cookie-consent script and the empty `Object.assign(ENV, {})`
-    trailer, which Rails omits on group pages (a known shared-layout gap)."""
+    trailer, which Rails omits on pages it renders with `render stream:`
+    (groups#show, context#roster_user_services; a shared-layout gap)."""
     import difflib
     a, b = get(RAILS, path, who), get(RUST, path, who)
     ta, tb = a[2], b[2]

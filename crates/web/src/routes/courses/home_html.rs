@@ -28,7 +28,7 @@ use canvas_policy::ids::{AccountId, CourseId, UserId};
 use canvas_policy::wiki_page::{WikiScope, load_wiki};
 use canvas_policy::Policy;
 use canvas_serializers::{Need, Rows, Unported, View};
-use chrono::{Datelike, NaiveDate, NaiveDateTime};
+use chrono::{Datelike, NaiveDate, NaiveDateTime, Timelike};
 use minijinja::{Environment as JinjaEnv, context as jinja_ctx};
 use serde_json::{Map, Value, json};
 
@@ -57,6 +57,7 @@ const SHOW_RIGHTS: &[&str] = &[
     "manage_course_content_add",
     "manage_course_content_edit",
     "manage_course_content_delete",
+    "create_conferences",
     "manage_assignments_add",
     "manage_assignments_edit",
     "manage_assignments_delete",
@@ -517,9 +518,12 @@ async fn course_show_page(
     {
         return Err(Fallback("courses#show intelligent_insights_modernisation"));
     }
-    if !is_non_feed && cdb::course_has_web_conferences(pool, cid).await? {
-        return Err(Fallback("courses#show web conferences"));
-    }
+    // `@current_conferences` (`shared/_dashboard_messages`), feed homes only
+    let conference_html = if !is_non_feed && cdb::course_has_web_conferences(pool, cid).await? {
+        current_conferences_html(&req, &shell, &ctx, cid).await?
+    } else {
+        String::new()
+    };
     let acct_chain_top = pedb::account_chain_settings(pool, course.account_id).await?;
     let allow_diff_tags_top =
         account_inherited_bool(&acct_chain_top, "allow_assign_to_differentiation_tags", false);
@@ -726,6 +730,11 @@ async fn course_show_page(
     };
     env.insert("INCOMPLETE_REGISTRATION".into(), incomplete_reg);
     env.insert("USER_EMAIL".into(), json!(email));
+    // `set_badge_counts_for` runs before `set_tutorial_js_env`; the layout
+    // writes the same value again, keeping this position
+    if let Some(badge) = ctx.badge() {
+        env.insert("badge_counts".into(), json!({ "submissions": badge }));
+    }
     let fenv = FlagEnv {
         pool,
         registry: &req.ctx.app.flags,
@@ -1861,6 +1870,7 @@ async fn course_show_page(
         content.push_str("<div id=\"wizard_box\"></div>\n");
     } else {
         content.push_str(&format!("<div id=\"course_home_content\">\n{tag_conv_div}<div id='announcementWrapper'>\n</div>\n"));
+        content.push_str(&conference_html);
         if show_welcome {
             let msg = if facts.has_user_future_enrollment {
                 "You've enrolled in one or more courses that have not started yet. Once\nthose courses are available, you will see information about them here\nand in the navigation on the left side. In the meantime, feel free to sign up for\nmore courses or set up your profile."
@@ -2853,42 +2863,7 @@ async fn course_user_services_page(req: Req, raw_course: String) -> Result<Respo
         return Err(Fallback("roster_user_services non-empty"));
     }
 
-    let right = format!(
-        "<div class=\"rs-margin-bottom\">\n  <a class=\"btn button-sidebar-wide\" href=\"/courses/{cid}/users\"><i class=\"icon-arrow-left\"></i> Back to Roster</a>\n</div>\n<h2>Service Types</h2>\n<div>\n  <ul class=\"service_types\">\n  </ul>\n</div>"
-    );
-    let content = concat!(
-        "<style>\n",
-        ".service_types { font-size: 1.2em; font-weight: bold; }\n",
-        ".service_types li { line-height: 2.2em; }\n",
-        ".service_types li img { vertical-align: middle; }\n",
-        ".user_list { padding-left: 30px; margin-top: 10px; margin-bottom: 20px; }\n",
-        ".user_list li { font-size: 1.1em; line-height: 1.5em; }\n",
-        ".service_count { font-size: 0.8em; color: #888; }\n",
-        ".user_list .current_user { font-weight: bold; }\n",
-        ".service_type { margin-bottom: 0; }\n",
-        ".short_description { padding-left: 30px; font-size: 0.8em; max-width: 500px; }\n",
-        ".service_type img { vertical-align: middle; padding-right: 5px; }\n",
-        "</style>\n",
-        "<h1>Registered Services</h1>\n",
-        "<a href=\"/profile/settings\" class=\"profile_url\" style=\"display: none;\">&nbsp;</a>\n",
-        "<p>If other members choose, they can let you see which outside services they've linked to their Canvas account.  This can make it easier to coordinate group projects and also link up outside of class.</p>\n",
-        "<p>You haven't linked your user profile to any external services.  You can link your Canvas account to services like X.com.</p>\n",
-        "<p><a href=\"/profile/settings#registered_web_services\" class=\"btn btn-primary\"><i class=\"icon-link\"></i> Link web services to my account</a></p>",
-    )
-    .to_string();
-    let _ = (Settings::default(), TAB_PEOPLE);
-    let page = ctx.page(Page {
-        title: Some("Registered Services".into()),
-        crumbs: vec![
-            Crumb::link("People", format!("/courses/{cid}/users")),
-            Crumb::link("Registered Services", format!("/courses/{cid}/user_services")),
-        ],
-        active_tab: Some("people"),
-        instui_topnav: true,
-        content,
-        right_side: Some(right),
-        ..Page::default()
-    });
+    let page = ctx.page(user_services_page(&format!("/courses/{cid}")));
     page::render(&req, &shell, page).await
 }
 
@@ -3399,4 +3374,110 @@ fn course_home_sub_nav_links(tools: &[Value]) -> Result<String, Fallback> {
         ));
     }
     Ok(out)
+}
+
+/// `users/_current_conference` for each of the course's conferences that is
+/// active without an API check and lists the viewer; `users/_scheduled_conference`
+/// (BigBlueButton `scheduled_date`) stays on Rails.
+async fn current_conferences_html(req: &Req, shell: &Shell, ctx: &CourseShell, cid: i64) -> Result<String, Fallback> {
+    let pool = req.ctx.app.db.default_pool();
+    let me = shell.user.id;
+    let now = req.ctx.clock.now_naive();
+    // `WebConference.active`: every registered web conferencing plugin
+    let types: Vec<String> = ["Wimba", "BigBlueButton", "AdobeConnect", "Dimdim"].map(String::from).to_vec();
+    let mine = canvas_db::groups_collab_store::list_context_conferences(pool, "Course", cid, &types, Some(me)).await?;
+    if mine.iter().any(|c| c.started_at.is_none() && c.settings.as_deref().is_some_and(|s| s.contains("scheduled_date"))) {
+        return Err(Fallback("courses#show scheduled conference"));
+    }
+    // `active?(allow_check: false)`
+    let active = |c: &canvas_db::groups_collab_store::WebConferenceRow| {
+        if c.ended_at.is_some_and(|e| now > e) {
+            return false;
+        }
+        c.start_at.is_some_and(|st| c.end_at.is_none() || c.end_at.is_some_and(|en| now > st && now < en))
+            || c.ended_at.is_some_and(|e| now < e)
+    };
+    let current: Vec<_> = mine.iter().filter(|c| active(c)).collect();
+    if current.is_empty() {
+        return Ok(String::new());
+    }
+    if !matches!(shell.time_zone.as_str(), "Etc/UTC" | "UTC") {
+        return Err(Fallback("courses#show web conferences time zone"));
+    }
+    let ids: Vec<i64> = current.iter().map(|c| c.id).collect();
+    let parts = canvas_db::groups_collab_store::list_conference_participants(pool, &ids).await?;
+    let can = |r: &str| ctx.try_can(r).ok_or(Fallback("courses#show conference right"));
+    let (read, create, delete) = (can("read")?, can("create_conferences")?, can("manage_course_content_delete")?);
+    let mut out = String::new();
+    for c in current {
+        let title = c.title.clone().unwrap_or_default();
+        if title.chars().any(|ch| matches!(ch, '*' | '_' | '`' | '[' | ']' | '\\' | '<' | '>' | '&')) {
+            return Err(Fallback("courses#show conference markdown title"));
+        }
+        // `can :join`: a listed user who can read the course
+        if !read {
+            continue;
+        }
+        let Some(started) = c.started_at else {
+            return Err(Fallback("courses#show active conference without started_at"));
+        };
+        let attendees = parts.iter().filter(|p| p.web_conference_id == c.id && p.participation_type.as_deref() == Some("attendee")).count();
+        let count = if attendees == 1 { "1 participant".to_string() } else { format!("{attendees} participants") };
+        let time = if started.minute() == 0 { started.format("%-l%P") } else { started.format("%-l:%M%P") }.to_string();
+        let url = format!("/courses/{cid}/conferences/{}", c.id);
+        let close = if (c.user_id == me && create) || (delete && create) {
+            format!(
+                "        <a href=\"{url}/close\" class=\"btn btn-small close_conference_link\">\n          End it now\n        </a>\n"
+            )
+        } else {
+            String::new()
+        };
+        out.push_str(&format!(
+            "<div class=\"ic-notification conference\">\n  <div class=\"ic-notification__icon\" role=\"presentation\">\n    <i class=\"icon-invitation\"></i>\n    <span class=\"screenreader-only\">\n      invitation\n    </span>\n  </div>\n  <div class=\"ic-notification__content\">\n    <div class=\"ic-notification__message notification_message\">\n      You have been invited to join <strong><a href=\"{url}\">{title}</a></strong>. It started at {} and has {count}.\n    </div>\n    <div class=\"ic-notification__actions\">\n{close}      <a target=\"_blank\" href=\"{url}/join\" class=\"Button Button--small Button--primary join_conference_link\">\n        Join it now\n      </a>\n    </div>\n  </div>\n</div>\n",
+            time.trim()
+        ));
+    }
+    Ok(out)
+}
+
+/// `context/roster_user_services.html.erb` with no services listed, for the
+/// course or group at `prefix` (`/courses/1`, `/groups/2`).
+pub(super) fn user_services_page(prefix: &str) -> Page {
+    let right = format!(
+        "<div class=\"rs-margin-bottom\">\n  <a class=\"btn button-sidebar-wide\" href=\"{prefix}/users\"><i class=\"icon-arrow-left\"></i> Back to Roster</a>\n</div>\n<h2>Service Types</h2>\n<div>\n  <ul class=\"service_types\">\n  </ul>\n</div>"
+    );
+    let content = concat!(
+        "<style>\n",
+        ".service_types { font-size: 1.2em; font-weight: bold; }\n",
+        ".service_types li { line-height: 2.2em; }\n",
+        ".service_types li img { vertical-align: middle; }\n",
+        ".user_list { padding-left: 30px; margin-top: 10px; margin-bottom: 20px; }\n",
+        ".user_list li { font-size: 1.1em; line-height: 1.5em; }\n",
+        ".service_count { font-size: 0.8em; color: #888; }\n",
+        ".user_list .current_user { font-weight: bold; }\n",
+        ".service_type { margin-bottom: 0; }\n",
+        ".short_description { padding-left: 30px; font-size: 0.8em; max-width: 500px; }\n",
+        ".service_type img { vertical-align: middle; padding-right: 5px; }\n",
+        "</style>\n",
+        "<h1>Registered Services</h1>\n",
+        "<a href=\"/profile/settings\" class=\"profile_url\" style=\"display: none;\">&nbsp;</a>\n",
+        "<p>If other members choose, they can let you see which outside services they've linked to their Canvas account.  This can make it easier to coordinate group projects and also link up outside of class.</p>\n",
+        "<p>You haven't linked your user profile to any external services.  You can link your Canvas account to services like X.com.</p>\n",
+        "<p><a href=\"/profile/settings#registered_web_services\" class=\"btn btn-primary\"><i class=\"icon-link\"></i> Link web services to my account</a></p>",
+    )
+    .to_string();
+    let _ = (Settings::default(), TAB_PEOPLE);
+    Page {
+        title: Some("Registered Services".into()),
+        js_bundles: vec!["context_roster_user_services"],
+        crumbs: vec![
+            Crumb::link("People", format!("{prefix}/users")),
+            Crumb::link("Registered Services", format!("{prefix}/user_services")),
+        ],
+        active_tab: Some("people"),
+        instui_topnav: true,
+        content,
+        right_side: Some(right),
+        ..Page::default()
+    }
 }
