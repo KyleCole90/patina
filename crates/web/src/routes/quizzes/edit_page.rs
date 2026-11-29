@@ -239,9 +239,8 @@ async fn quizzes_edit_inner(
     let bank_ids: Vec<i64> = groups.iter().filter_map(|g| g.assessment_question_bank_id).collect();
     let banks = if bank_ids.is_empty() { Vec::new() } else { qdb::quiz_group_banks(pool, &bank_ids).await? };
     let questions = qdb::list_active_quiz_questions(pool, quiz.id).await?;
-    if questions.len() > QUIZ_QUESTIONS_DETAIL_LIMIT {
-        return Err(Fallback("quizzes#edit over detail limit"));
-    }
+    // past the limit the root questions render as `_question_teaser`
+    let teasers = questions.len() > QUIZ_QUESTIONS_DETAIL_LIMIT;
 
     // Decode questions and validate they are supported by our direct renderer.
     let mut decoded_questions: Vec<(QuizQuestionRow, Value)> = Vec::with_capacity(questions.len());
@@ -257,7 +256,8 @@ async fn quizzes_edit_inner(
                 | "fill_in_multiple_blanks_question"
                 | "multiple_dropdowns_question"
                 | "missing_word_question"
-        ) {
+        ) && !(teasers && q.quiz_group_id.is_none())
+        {
             return Err(Fallback("quizzes#edit complex question type"));
         }
         if text_needs_user_content_rewrite(qd.get("question_text").and_then(Value::as_str))
@@ -679,6 +679,7 @@ async fn quizzes_edit_inner(
         current_group_id,
         groups: &groups,
         decoded_questions: &decoded_questions,
+        teasers,
         can_delete: rights.delete,
         can_read_question_banks: ctx.can("read_question_banks"),
         question_banks_enabled,
@@ -757,6 +758,8 @@ struct EditContentArgs<'a> {
     current_group_id: Option<i64>,
     groups: &'a [QuizGroupRow],
     decoded_questions: &'a [(QuizQuestionRow, Value)],
+    /// `quiz_questions.active.size > QUIZ_QUESTIONS_DETAIL_LIMIT`
+    teasers: bool,
     can_delete: bool,
     can_read_question_banks: bool,
     question_banks_enabled: bool,
@@ -1392,7 +1395,7 @@ fn render_edit_details(out: &mut String, a: &EditContentArgs<'_>) {
                      <label for=\"quiz_ip_filter\" class=\"bold form-control__label\">Filter by IP address<span aria-hidden=\"true\" class=\"asterisk\"> *</span></label>\n\
                      <div class=\"form-control__wrapper\">\n\
                        <input type=\"text\" class=\"form-control__input\" tabindex=\"-1\" name=\"quiz[ip_filter]\" id=\"quiz_ip_filter\" value=\"{}\" maxlength=\"255\" aria-describedby=\"filter_ip_message\" />\n\
-                       <a class=\"ip_filtering_link\" title=\"Find IP Address Filter\" aria-label=\"Find IP Address Filter\" tabindex=\"-1\" href=\"#\"><img alt=\"Find IP Address Filter\" src=\"/images/find.png\" /></a>\n\
+                       <a class=\"ip_filtering_link\" title=\"Find IP Address Filter\" aria-label=\"Find IP Address Filter\" tabindex=\"-1\" href=\"#\"><img alt=\"Find IP Address Filter\" src=\"{img_find}\" /></a>\n\
                      </div>\n\
                      <div class=\"form-control__message input-message__container\" data-original-text=\"ex: 192.168.217.1\">\n\
                        <i class=\"input-message__icon icon-warning icon-Solid\" aria-hidden=\"true\"></i>\n\
@@ -1402,6 +1405,7 @@ fn render_edit_details(out: &mut String, a: &EditContentArgs<'_>) {
                  </div>\n",
         html_escape(ac),
         html_escape(ipf),
+        img_find = super::show_page::image_url("find.png"),
     );
 
     if a.lockdown_browser {
@@ -1490,12 +1494,23 @@ fn render_edit_questions(out: &mut String, a: &EditContentArgs<'_>) {
     }
     entries.sort_by_key(RootEntry::sort_key);
 
-    out.push_str(
+    let (disabled, hint) = if a.teasers {
+        (
+            // (`<%= "disabled='disabled'" %>`: an escaped string)
+            "\n           disabled=&#39;disabled&#39;\n    ",
+            "    <span id='question-detail-disabled' class='hint'>\n      NOTE: Question details not available when more than 25.\n    </span>\n",
+        )
+    } else {
+        (" ", "")
+    };
+    let _ = write!(
+        out,
         "<div id=\"questions_tab\">\n\
            <div id=\"show_question_details_wrap\">\n\
-             <input type=\"checkbox\" id=\"show_question_details\" />\n\
+             <input type=\"checkbox\" id=\"show_question_details\"{disabled}/>\n\
              <label for=\"show_question_details\"> Show Question Details</label>\n\
              <br/>\n\
+         {hint}\
            </div>\n\
            <div id=\"questions\" class=\"question_editing brief show_correct_answers\" style=\"border-width:0\">\n",
     );
@@ -1506,6 +1521,7 @@ fn render_edit_questions(out: &mut String, a: &EditContentArgs<'_>) {
                 let bank = g.assessment_question_bank_id.and_then(|b| a.banks.iter().find(|x| x.0 == b));
                 render_question_group(out, cid, qid, Some(g), gqs, a.can_read_question_banks, a.csrf, a.locks, bank);
             }
+            RootEntry::Question(q, qd) if a.teasers => render_question_teaser(out, cid, qid, Some((q, qd))),
             RootEntry::Question(q, qd) => {
                 render_display_question(out, cid, qid, Some((q, qd)), false, None, a.locks);
             }
@@ -1581,29 +1597,51 @@ pub(super) fn render_move_handle(out: &mut String) {
 }
 
 fn render_question_teaser_blank(out: &mut String, cid: i64, qid: i64) {
-    out.push_str(
-        "<div class=\"quiz_sortable question_holder question_teaser\" id=\"question_teaser_blank\" style=\"display: none;\">\n\
-         <div class=\"display_question question\" id=\"question_blank\">\n",
+    render_question_teaser(out, cid, qid, None);
+}
+
+/// `_question_teaser` (past `QUIZ_QUESTIONS_DETAIL_LIMIT`, and the blank template).
+fn render_question_teaser(out: &mut String, cid: i64, qid: i64, question: Option<(&QuizQuestionRow, &Value)>) {
+    let (dom_id, style) = match question {
+        Some((q, _)) => (q.id.to_string(), ""),
+        None => ("blank".to_string(), "display: none;"),
+    };
+    let _ = write!(
+        out,
+        "<div class=\"quiz_sortable question_holder question_teaser\" id=\"question_teaser_{dom_id}\" style=\"{style}\">\n\
+         <div class=\"display_question question\" id=\"question_{dom_id}\">\n",
     );
     render_move_handle(out);
+    let field = |k: &str| question.and_then(|(_, qd)| qd.get(k).and_then(Value::as_str)).unwrap_or("");
+    let name = super::show_page::html_escape(field("question_name"));
+    // `user_content(question_text)`: no links to rewrite (checked when decoding)
+    let text = field("question_text");
+    let url_id = question.map_or_else(|| "%7B%7B%20id%20%7D%7D".to_string(), |(q, _)| q.id.to_string());
+    let id_span = question.map(|(q, _)| q.id.to_string()).unwrap_or_default();
+    let pts = match question {
+        Some((_, qd)) => render_score(Some(qd.get("points_possible").and_then(Value::as_f64).unwrap_or(0.0))),
+        None => "0".to_string(),
+    };
     let _ = write!(
         out,
         "<div class=\"header\">\n\
-           <a href=\"#\" class=\"question_name name question_teaser_link\" title=\"Click to show full question details\"></a>\n\
+           <a href=\"#\" class=\"question_name name question_teaser_link\" title=\"Click to show full question details\">{name}</a>\n\
          </div>\n\
          <div class=\"links\">\n\
-           <a href=\"#\" class=\"edit_teaser_link no-hover\" title=\"Edit this Question\"><img alt=\"Edit this Question\" src=\"/images/edit.png\" /></a>\n\
-           <a href=\"#\" class=\"delete_question_link no-hover\" title=\"Delete this Question\"><img alt=\"Delete this Question\" src=\"/images/delete.png\" /></a>\n\
-           <a href=\"/courses/{cid}/quizzes/{qid}/questions/{{{{ id }}}}\" class=\"update_question_url\" tabindex=\"-1\" aria-hidden=\"true\">&nbsp;</a>\n\
+           <a href=\"#\" class=\"edit_teaser_link no-hover\" title=\"Edit this Question\"><img alt=\"Edit this Question\" src=\"{img_edit}\" /></a>\n\
+           <a href=\"#\" class=\"delete_question_link no-hover\" title=\"Delete this Question\"><img alt=\"Delete this Question\" src=\"{img_delete}\" /></a>\n\
+           <a href=\"/courses/{cid}/quizzes/{qid}/questions/{url_id}\" class=\"update_question_url\" tabindex=\"-1\" aria-hidden=\"true\">&nbsp;</a>\n\
          </div>\n\
-         <div class=\"text\"><div class=\"teaser question_text user_content\"></div></div>\n\
+         <div class=\"text\"><div class=\"teaser question_text user_content\">{text}</div></div>\n\
          <div class=\"bottom_links\">\n\
-           <span class=\"id\" style=\"display: none;\"></span>\n\
-           <div class=\"question_points hidden\" style=\"display: none;\">0</div>\n\
+           <span class=\"id\" style=\"display: none;\">{id_span}</span>\n\
+           <div class=\"question_points hidden\" style=\"display: none;\">{pts}</div>\n\
          </div>\n\
          <div class=\"clear\"></div>\n\
          </div>\n\
-         </div>\n"
+         </div>\n",
+        img_edit = super::show_page::image_url("edit.png"),
+        img_delete = super::show_page::image_url("delete.png"),
     );
 }
 
@@ -1643,7 +1681,7 @@ fn render_display_question(
         .unwrap_or_else(|| "blank".to_string());
     let url_id = question
         .map(|(q, _)| q.id.to_string())
-        .unwrap_or_else(|| "{{ id }}".to_string());
+        .unwrap_or_else(|| "%7B%7B%20id%20%7D%7D".to_string());
     let qtype = question
         .and_then(|(_, qd)| qd.get("question_type").and_then(Value::as_str))
         .unwrap_or("");
@@ -2345,8 +2383,7 @@ fn render_question_group(
 }
 
 pub(super) fn render_form_answer_template(out: &mut String) {
-    out.push_str(
-r##"<div class="answer" id="form_answer_template" style="display: none; _width: 100%;">
+    out.push_str(&r##"<div class="answer" id="form_answer_template" style="display: none; _width: 100%;">
   <table style="width: 100%; position: relative; _height: 10px; min-height: 10px;">
     <tr>
       <td class="answer_select" style="width: 30px;">
@@ -2437,7 +2474,8 @@ r##"<div class="answer" id="form_answer_template" style="display: none; _width: 
     </tr>
   </table>
 </div>
-"##,
+"##
+        .replace("/images/blank_answer.png", &super::show_page::image_url("blank_answer.png")),
     );
 }
 

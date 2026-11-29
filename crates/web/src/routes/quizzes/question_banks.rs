@@ -1127,8 +1127,8 @@ fn render_bank_question_teaser_html(
                <a href=\"#\" class=\"question_name question_teaser_link\" title=\"Click to show full question details\">{}</a>\n\
              </div>\n\
              <div class=\"links\">\n\
-               <a href=\"#\" class=\"edit_teaser_link no-hover\" title=\"Edit this Question\"><img alt=\"Edit this Question\" src=\"/images/edit.png\" /></a>\n\
-               <a href=\"#\" class=\"delete_question_link no-hover\" title=\"Delete this Question\"><img alt=\"Delete this Question\" src=\"/images/delete.png\" /></a>\n\
+               <a href=\"#\" class=\"edit_teaser_link no-hover\" title=\"Edit this Question\"><img alt=\"Edit this Question\" src=\"{img_edit}\" /></a>\n\
+               <a href=\"#\" class=\"delete_question_link no-hover\" title=\"Delete this Question\"><img alt=\"Delete this Question\" src=\"{img_delete}\" /></a>\n\
                <a href=\"{origin}{prefix}/question_banks/{bank_id}/assessment_questions/{url_id}\" class=\"update_question_url\" tabindex=\"-1\" aria-hidden=\"true\">&nbsp;</a>\n\
              </div>\n\
              <div class=\"text\">\n\
@@ -1141,7 +1141,9 @@ fn render_bank_question_teaser_html(
              <div class=\"clear\"></div>\n\
            </div>\n\
          </div>\n",
-        html_escape(qname)
+        html_escape(qname),
+        img_edit = super::show_page::image_url("edit.png"),
+        img_delete = super::show_page::image_url("delete.png"),
     );
 }
 

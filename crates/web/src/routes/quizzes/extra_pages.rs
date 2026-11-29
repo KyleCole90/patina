@@ -459,10 +459,11 @@ async fn quizzes_moderate_html_inner(
                <th scope=\"col\" style=\"{att_left_hide}\">Attempts Left</th>\n\
                <th scope='col'>Score</th>\n\
                <th scope=\"col\" class=\"unlocked_col\"><span class=\"screenreader-only\">Manually Unlocked</span>&nbsp;</th>\n\
-               <th scope=\"col\" class=\"edit\"><a href=\"#\" class=\"reload_link\" role=\"button\"><img alt=\"Reload student table\" src=\"/images/ajax-reload.gif\" /></a></th>\n\
+               <th scope=\"col\" class=\"edit\"><a href=\"#\" class=\"reload_link\" role=\"button\"><img alt=\"Reload student table\" src=\"{img_ajax_reload}\" /></a></th>\n\
              </tr>\n\
            </thead>\n\
-           <tbody>\n"
+           <tbody>\n",
+        img_ajax_reload = super::show_page::image_url("ajax-reload.gif"),
     );
 
     let anon = quiz.is_survey() && quiz.anonymous_submissions;
@@ -562,7 +563,7 @@ async fn quizzes_moderate_html_inner(
                <td class=\"check\"><input type=\"checkbox\" class=\"student_check\" data-id=\"{}\" title=\"Select {stu_esc}\"/></td>\n\
                <td class=\"name\">{name_html} <div class='extra_time_allowed' style=\"{extra_time_hide}\">{extra_time_txt}</div></td>\n\
                <td class=\"attempt number\">{attempt_txt}</td>\n\
-               <td class=\"time_holder\"><span class=\"time\">{time_txt}</span> <a href=\"#\" class=\"extend_time_link no-hover\"><img alt=\"Add Time\" src=\"/images/history.png\" /></a></td>\n\
+               <td class=\"time_holder\"><span class=\"time\">{time_txt}</span> <a href=\"#\" class=\"extend_time_link no-hover\"><img alt=\"Add Time\" src=\"{img_history}\" /></a></td>\n\
                <td class=\"attempts_left number\" style=\"{att_left_hide}\">{att_left_txt}</td>\n\
                <td class=\"score_holder\"><span class=\"score\">{score_txt}</span></td>\n\
                <td class=\"unlocked_col\"><span class=\"unlocked\" title=\"Manually Unlocked\" style=\"{unl_hide}\"><i class=\"icon-unlock standalone-icon\" alt=\"Manually Unlocked\"><span class=\"screenreader-only\">Manually Unlocked</span></i></span></td>\n\
@@ -574,7 +575,8 @@ async fn quizzes_moderate_html_inner(
             stu_id,
             stu_id,
             stu_id,
-        );
+        img_history = super::show_page::image_url("history.png"),
+    );
     }
 
     body.push_str(

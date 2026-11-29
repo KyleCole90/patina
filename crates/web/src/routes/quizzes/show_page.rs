@@ -63,6 +63,15 @@ const SHOW_RIGHTS: &[&'static str] = &[
 // Shared HTML & formatting helpers
 // ============================================================================
 
+/// `image_tag(name)`'s src: the fingerprinted `/dist/images/...` path.
+pub fn image_url(name: &str) -> String {
+    let logical = format!("images/{name}");
+    crate::page::assets::get()
+        .ok()
+        .and_then(|a| a.url_for(&logical))
+        .unwrap_or_else(|| format!("/{logical}"))
+}
+
 pub fn html_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
