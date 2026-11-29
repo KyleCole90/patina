@@ -961,7 +961,7 @@ async fn mfa_required_at_login(
 }
 
 /// Exact port of `Account#terms_required?` + `Account#require_acceptance_of_terms?(user)`.
-async fn check_require_acceptance_of_terms(
+pub(crate) async fn check_require_acceptance_of_terms(
     pool: &canvas_db::PgPool,
     root_account_id: i64,
     root_row: Option<&AuthAccountRow>,
