@@ -24,6 +24,16 @@ fn templates() -> &'static Environment<'static> {
     static ENV: OnceLock<Environment<'static>> = OnceLock::new();
     ENV.get_or_init(|| {
         let mut e = Environment::new();
+        // ERB escaping: `& < > " '`, never `/` (minijinja writes `&#x2f;`).
+        e.set_formatter(|out, state, value| {
+            match value.as_str() {
+                Some(s) if matches!(state.auto_escape(), minijinja::AutoEscape::Html) && !value.is_safe() => {
+                    out.write_str(&crate::redirect::html_escape(s))?;
+                    Ok(())
+                }
+                _ => minijinja::escape_formatter(out, state, value),
+            }
+        });
         e.add_template("layout.html", include_str!("templates/layout.html")).expect("layout template");
         e.add_template("borderless_lti.html", include_str!("templates/borderless_lti.html"))
             .expect("borderless_lti template");

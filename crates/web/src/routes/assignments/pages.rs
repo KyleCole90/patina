@@ -636,7 +636,7 @@ async fn peer_reviews_inner(
         let title = asg.title.clone().unwrap_or_default();
         let mut crumbs = vec![Crumb::link(
             "Assignments",
-            format!("{}/courses/{course_id}/assignments", shell.base_url),
+            format!("/courses/{course_id}/assignments"),
         )];
         if instui_nav {
             crumbs.push(Crumb::link(

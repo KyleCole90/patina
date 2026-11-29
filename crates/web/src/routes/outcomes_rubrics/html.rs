@@ -1015,7 +1015,7 @@ fn render_legacy_rubric_criterion(
                          <span role=\"text\" class=\"rating-content-wrapper\">\n\
                            <span class=\"nobr toggle_for_hide_points \">\n\
                              <span class=\"points\">{}</span>\n\
-                             <span class=\"range_rating\" style=\"{range_style}\">to &gt;<span class=\"min_points\">{}</span></span> pts\n\
+                             <span class=\"range_rating\" style=\"{range_style}\">to ><span class=\"min_points\">{}</span></span> pts\n\
                            </span>\n\
                            <span class=\"description rating_description_value\">{}</span>\n\
                            <span class=\"rating_long_description small_description\">{}</span>\n\
@@ -2016,7 +2016,7 @@ const RUBRIC_CRITERION_DIALOG_HTML: &str = r#"<div id="rubric_long_description_d
         <div><label id="rating_form_score_label" class="rating_form_label">Rating Score</label></div>
         <span id="rating_form_max_score_label" hidden>Rating max score</span>
         <input id="points" aria-labelledby="rating_form_score_label" type="text" size="2" name="points" class="no-margin-bottom span1" />
-        <span class="range_rating">to &gt; <input aria-label="Rating min score" type="text" size="2" name="min_points" class="no-margin-bottom span1 min_points" placeholder="min"/></span>pts
+        <span class="range_rating">to > <input aria-label="Rating min score" type="text" size="2" name="min_points" class="no-margin-bottom span1 min_points" placeholder="min"/></span>pts
       </div>
       <div>
         <label for="rating_form_title" class="rating_form_label">Rating Title</label>
