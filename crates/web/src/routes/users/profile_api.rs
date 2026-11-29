@@ -833,12 +833,23 @@ async fn api_update_action(call: Call, id_raw: String, headers: axum::http::Head
     };
 
     // `update_email = manage_user_details && user_params[:email]`
+    // an address `EmailAddressValidator` plainly rejects fails `@user.email=`
+    // inside the update's transaction: 400, nothing saved
+    let mut email_errors: Option<Value> = None;
     let new_email = match user_hash.get("email") {
         Some(p) if can_manage_details => {
             let e = p.text().ok_or(Fallback("users#update non-text email"))?;
             if !plainly_valid_email(e) {
-                // `EmailAddressValidator` decides these
-                return Err(Fallback("users#update email validation"));
+                if !plainly_invalid_email(e) {
+                    // `EmailAddressValidator` decides these
+                    return Err(Fallback("users#update email validation"));
+                }
+                let invalid = json!([{ "attribute": "email", "message": "is invalid", "type": "invalid" }]);
+                email_errors = Some(if e.is_empty() {
+                    json!({ "path": [{ "attribute": "path", "message": "can't be blank", "type": "blank" }], "email": invalid })
+                } else {
+                    json!({ "email": invalid })
+                });
             }
             Some(e.to_string())
         }
@@ -924,6 +935,9 @@ async fn api_update_action(call: Call, id_raw: String, headers: axum::http::Head
             .any(|k| k != "birthdate" && !managed.contains(k.as_str()))
     {
         return Ok(unauthorized(&call));
+    }
+    if let Some(errors) = email_errors {
+        return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!({ "errors": errors }))));
     }
 
     // Validate time_zone / locale / pronouns / terms_of_use if provided
@@ -3522,6 +3536,15 @@ async fn file_association_access_any(call: &Call, user_id: i64) -> Result<bool, 
 
 /// An address any `EmailAddressValidator` accepts: `local@label.label`
 /// with plain characters (anything else goes to Rails).
+/// Addresses no email validator accepts: no `@`, nothing on one side of
+/// it, or whitespace.
+fn plainly_invalid_email(e: &str) -> bool {
+    match e.rsplit_once('@') {
+        None => true,
+        Some((local, domain)) => local.is_empty() || domain.is_empty() || e.chars().any(char::is_whitespace),
+    }
+}
+
 fn plainly_valid_email(e: &str) -> bool {
     let Some((local, domain)) = e.split_once('@') else { return false };
     let local_ok = !local.is_empty()
