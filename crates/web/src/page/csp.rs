@@ -26,6 +26,24 @@ pub async fn course_policy(
     course_policy_with_flag(pool, shell, course_id, chain, shell.flag(Owner::Root, "javascript_csp")).await
 }
 
+/// `ENV.csp` for a course under another root account than the domain's
+/// (the shell already falls back when the domain root has the flag).
+/// `root_flag` is `javascript_csp` on the course's own root account.
+pub async fn other_root_course_env(
+    pool: &PgPool,
+    shell: &Shell,
+    course_id: i64,
+    account_id: i64,
+    root_account_id: i64,
+    root_flag: bool,
+) -> Result<Option<String>, Fallback> {
+    if root_account_id == shell.root.id || !root_flag {
+        return Ok(None);
+    }
+    let chain = chain_ids(pool, account_id).await?;
+    Ok(course_policy_with_flag(pool, shell, course_id, &chain, true).await?.map(|p| p.env))
+}
+
 /// [`course_policy`] with `javascript_csp` read off the course's own root
 /// account (`csp_context.root_account`), for a course outside the domain root.
 pub async fn course_policy_with_flag(
