@@ -2301,22 +2301,40 @@ async fn get_discussion_query(
     with_typename: bool,
     include_pinned_entries: bool,
 ) -> Outcome {
-    let Some(raw_id) = var_id(&req.variables, "discussionID") else {
+    match discussion_node(req, &req.variables, with_typename, include_pinned_entries).await? {
+        Some(dm) => {
+            let mut data = Map::new();
+            data.insert("legacyNode".into(), Value::Object(dm));
+            Ok(req.call.json(data_response(data)))
+        }
+        None => null_legacy_node(req),
+    }
+}
+
+/// `GetDiscussionQuery`'s `legacyNode(type: Discussion)` for `vars`, or
+/// `None` where Rails returns a null node (unreadable or deleted).
+pub(super) async fn discussion_node(
+    req: &GqlRequest,
+    vars: &Map<String, Value>,
+    with_typename: bool,
+    include_pinned_entries: bool,
+) -> Result<Option<Map<String, Value>>, Fallback> {
+    let Some(raw_id) = var_id(vars, "discussionID") else {
         return Err(Fallback("graphql: missing discussionID variable"));
     };
-    let Some(per_page) = var_i64(&req.variables, "perPage") else {
+    let Some(per_page) = var_i64(vars, "perPage") else {
         return Err(Fallback("graphql: missing perPage variable"));
     };
     if per_page <= 0 {
         return Err(Fallback("graphql: non-positive perPage"));
     }
 
-    let page_cursor = var_str(&req.variables, "page");
-    let search_term = var_str(&req.variables, "searchTerm").filter(|s| !s.is_empty());
-    let root_entries_only = var_bool(&req.variables, "rootEntries").unwrap_or(false);
-    let filter = var_str(&req.variables, "filter");
-    let unread_before = var_str(&req.variables, "unreadBefore").filter(|s| !s.is_empty());
-    let user_search_id = match var_str(&req.variables, "userSearchId") {
+    let page_cursor = var_str(vars, "page");
+    let search_term = var_str(vars, "searchTerm").filter(|s| !s.is_empty());
+    let root_entries_only = var_bool(vars, "rootEntries").unwrap_or(false);
+    let filter = var_str(vars, "filter");
+    let unread_before = var_str(vars, "unreadBefore").filter(|s| !s.is_empty());
+    let user_search_id = match var_str(vars, "userSearchId") {
         Some(s) if !s.is_empty() => match s.parse::<i64>() {
             Ok(id) => Some(id),
             Err(_) => return Err(Fallback("graphql: non-integer userSearchId")),
@@ -2329,7 +2347,7 @@ async fn get_discussion_query(
     }
 
     let Some(topic_id) = parse_legacy_id(&raw_id) else {
-        return null_legacy_node(req);
+        return Ok(None);
     };
 
     let pool = req.call.ctx.app.db.default_pool();
@@ -2340,7 +2358,7 @@ async fn get_discussion_query(
         return Err(Fallback("graphql: discussion not found"));
     };
     if topic.workflow_state == "deleted" {
-        return null_legacy_node(req);
+        return Ok(None);
     }
 
     let ctx = resolve_topic_context(pool, &topic).await?;
@@ -2455,7 +2473,7 @@ async fn get_discussion_query(
         .map_err(|_| Fallback("graphql: policy eval error"))?;
 
     if !can_read {
-        return null_legacy_node(req);
+        return Ok(None);
     }
 
     // Evaluate `DiscussionTopic#locked_for?(current_user, check_policies: true)`.
@@ -3748,9 +3766,7 @@ async fn get_discussion_query(
         dm.insert("pinnedEntries".into(), Value::Array(pinned_nodes));
     }
 
-    let mut data = Map::new();
-    data.insert("legacyNode".into(), Value::Object(dm));
-    Ok(req.call.json(data_response(data)))
+    Ok(Some(dm))
 }
 
 // ============================================================================
