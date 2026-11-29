@@ -704,6 +704,7 @@ async fn quizzes_edit_inner(
     };
 
     let page = ctx.page(Page {
+        legacy_math: true,
         flash_now: if has_student_submissions {
             vec![(
                 "notice",

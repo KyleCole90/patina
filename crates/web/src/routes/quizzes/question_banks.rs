@@ -447,8 +447,9 @@ pub async fn course_banks_index(
         })
         .await
     } else {
+        let headers = req.headers().clone();
         page::serve(app, req, move |req| {
-            banks_index_html_inner(req, BankCtxKind::Course, course_id)
+            banks_index_html_inner(req, headers, BankCtxKind::Course, course_id)
         })
         .await
     }
@@ -466,8 +467,9 @@ pub async fn account_banks_index(
         })
         .await
     } else {
+        let headers = req.headers().clone();
         page::serve(app, req, move |req| {
-            banks_index_html_inner(req, BankCtxKind::Account, account_id)
+            banks_index_html_inner(req, headers, BankCtxKind::Account, account_id)
         })
         .await
     }
@@ -485,8 +487,9 @@ pub async fn user_banks_index(
         })
         .await
     } else {
+        let headers = req.headers().clone();
         page::serve(app, req, move |req| {
-            banks_index_html_inner(req, BankCtxKind::User, user_id)
+            banks_index_html_inner(req, headers, BankCtxKind::User, user_id)
         })
         .await
     }
@@ -702,8 +705,95 @@ fn render_bank_item_html(
     s
 }
 
+/// `question_banks#index` with the user as `@context`: their bookmarked banks,
+/// each linking into its own context, with no add-bank form and an empty
+/// right side.
+async fn user_banks_index_html(req: Req, raw_id: &str) -> Result<Response, Fallback> {
+    let shell = Shell::load(&req).await?;
+    let me = shell.user.id;
+    if parse_id(raw_id)? != Some(me) {
+        return Err(Fallback("question_banks#index another user's html"));
+    }
+    if req.params.get("include_bookmarked").is_some()
+        || req.params.get("inherited").is_some()
+        || req.params.get("managed").is_some()
+    {
+        return Err(Fallback("question_banks#index filtered html"));
+    }
+    if !is_utc_tz(shell.user.time_zone.as_deref()) {
+        return Err(Fallback("question_banks#index non-utc timezone"));
+    }
+    let pool = req.ctx.app.db.default_pool();
+    let mut banks = qdb::list_bookmarked_banks_for_user(pool, me).await?;
+    let mut seen = HashSet::new();
+    banks.retain(|b| seen.insert(b.id));
+    banks.sort_by(|a, b| {
+        let ta = a.title.as_deref().unwrap_or("\u{ffff}").to_lowercase();
+        let tb = b.title.as_deref().unwrap_or("\u{ffff}").to_lowercase();
+        ta.cmp(&tb).then_with(|| a.id.cmp(&b.id))
+    });
+    let bank_ids: Vec<i64> = banks.iter().map(|b| b.id).collect();
+    let counts = qdb::count_active_questions_by_bank_ids(pool, &bank_ids).await?;
+    let origin = &shell.base_url;
+    let now = req.ctx.clock.now_naive();
+
+    let mut body = String::new();
+    body.push_str(
+        r#"<style>
+  .question_bank { padding-bottom: 10px; }
+  .question_bank .header { padding: 3px 5px; font-size: 1.2em; font-weight: bold; }
+  .question_bank .header .question_name { display: inline-block; }
+  .question_bank .header_content { float: left; }
+  .question_bank #edit_bank_form { float: left; }
+  .question_bank .header .links { float: right; }
+  .question_bank:hover .header .links { opacity: 1.0; }
+  .question_bank .content { padding-left: 20px; font-size: 0.8em; }
+</style>
+"#,
+    );
+    body.push_str(r#"<div class="quiz-header"><h1>User Question Banks</h1></div>"#);
+    body.push_str("<div id=\"questions\" class=\"question_editing brief\">\n");
+    for b in &banks {
+        let prefix = match (b.context_type.as_deref(), b.context_id) {
+            (Some("Course"), Some(id)) => format!("/courses/{id}"),
+            (Some("Account"), Some(id)) => format!("/accounts/{id}"),
+            _ => return Err(Fallback("question_banks#index bookmarked bank context")),
+        };
+        let cnt = counts.get(&b.id).copied().unwrap_or(0);
+        // (`context == @context` never holds: no edit or delete links)
+        // (`context_url` paths: no host)
+        body.push_str(&render_bank_item_html(Some(b), &prefix, false, true, false, false, false, cnt, "", now));
+    }
+    body.push_str("</div>");
+
+    let page = Page {
+        legacy_math: true,
+        title: Some("Question Banks".into()),
+        js_bundles: vec!["question_banks"],
+        css_bundles: vec!["quizzes"],
+        crumbs: vec![
+            Crumb::link(shell.user.short_name().to_string(), format!("{origin}/about/{me}")),
+            Crumb::link("Question Banks", format!("/users/{me}/question_banks")),
+        ],
+        active_tab: Some("question_banks"),
+        context_asset: Some(format!("user_{me}")),
+        context_in_env: true,
+        content: body,
+        right_side: Some(" ".into()),
+        user_current_context: Some(json!({
+            "id": me.to_string(),
+            "name": shell.user.short_name(),
+            "type": "User",
+            "url": format!("{origin}/about/{me}"),
+        })),
+        ..Page::default()
+    };
+    page::render(&req, &shell, page).await
+}
+
 async fn banks_index_html_inner(
     req: Req,
+    headers: axum::http::HeaderMap,
     kind: BankCtxKind,
     raw_id: String,
 ) -> Result<Response, Fallback> {
@@ -711,7 +801,7 @@ async fn banks_index_html_inner(
         return Err(Fallback("question_banks#index format suffix"));
     }
     if kind == BankCtxKind::User {
-        return Err(Fallback("question_banks#index user html shell"));
+        return user_banks_index_html(req, &raw_id).await;
     }
     let Some(ctx_id) = parse_id(&raw_id)? else {
         return Err(Fallback("question_banks#index non-numeric id"));
@@ -749,7 +839,23 @@ async fn banks_index_html_inner(
         };
 
     if !can_read {
-        return Err(Fallback("question_banks#index unauthorized html"));
+        // `authorized_action(@context, @current_user, :read_question_banks)`
+        let wrap: Box<dyn FnOnce(Page) -> Page + Send> = match (course_ctx, acct_ctx) {
+            (Some(c), _) => Box::new(move |p| c.page(Page { legacy_math: true, ..p })),
+            (None, Some(a)) => Box::new(move |p| a.page(Page { legacy_math: true, ..p })),
+            (None, None) => return Err(Fallback("question_banks#index unauthorized html")),
+        };
+        let public = match kind {
+            BankCtxKind::Course => {
+                let env = canvas_db::page_env_store::course_env(pool, ctx_id).await?;
+                env.filter(|e| e.is_public.unwrap_or(false)).map(|e| e.name.unwrap_or_default())
+            }
+            _ => None,
+        };
+        return crate::routes::groups_collab::pages::render_unauthorized_page(
+            &req, &shell, &headers, wrap, public.as_deref(), None, false,
+        )
+        .await;
     }
     let ctx_tz = if kind == BankCtxKind::Course {
         qdb::course_time_zone(pool, ctx_id).await?
@@ -847,6 +953,7 @@ async fn banks_index_html_inner(
     body.push_str("</div>");
 
     let raw_page = Page {
+        legacy_math: true,
         title: Some("Question Banks".into()),
         js_bundles: vec!["question_banks"],
         css_bundles: vec!["quizzes"],
@@ -880,8 +987,9 @@ pub async fn course_bank_show(
     Path((course_id, bank_id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
+    let headers = req.headers().clone();
     page::serve(app, req, move |req| {
-        bank_show_html_inner(req, BankCtxKind::Course, course_id, bank_id)
+        bank_show_html_inner(req, headers, BankCtxKind::Course, course_id, bank_id)
     })
     .await
 }
@@ -891,8 +999,9 @@ pub async fn account_bank_show(
     Path((account_id, bank_id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
+    let headers = req.headers().clone();
     page::serve(app, req, move |req| {
-        bank_show_html_inner(req, BankCtxKind::Account, account_id, bank_id)
+        bank_show_html_inner(req, headers, BankCtxKind::Account, account_id, bank_id)
     })
     .await
 }
@@ -1091,6 +1200,7 @@ fn qb_text_needs_rewrite(s: Option<&str>) -> bool {
 
 async fn bank_show_html_inner(
     req: Req,
+    headers: axum::http::HeaderMap,
     kind: BankCtxKind,
     raw_ctx_id: String,
     raw_bank_id: String,
@@ -1176,45 +1286,7 @@ async fn bank_show_html_inner(
         return Err(Fallback("question_banks#show bank not in context"));
     }
 
-    let bookmarked = qdb::user_has_bookmarked_bank(pool, bank.id, me).await?;
-    if !can_read_ctx && !bookmarked {
-        return Err(Fallback("question_banks#show unauthorized html"));
-    }
-
-    let all_aqs = qdb::list_active_assessment_questions(pool, bank.id).await?;
-    let total_pages = if all_aqs.is_empty() {
-        1
-    } else {
-        all_aqs.len().div_ceil(50)
-    };
-    let page_aqs: Vec<&AssessmentQuestionRow> = all_aqs.iter().take(50).collect();
-
-    let mut decoded_aqs: Vec<(&AssessmentQuestionRow, Value)> = Vec::with_capacity(page_aqs.len());
-    for aq in page_aqs {
-        let qd = decode_yaml_json(aq.question_data.as_deref())?.unwrap_or_else(|| json!({}));
-        if qb_text_needs_rewrite(qd.get("question_text").and_then(Value::as_str)) {
-            return Err(Fallback("question_banks#show question_text user_content"));
-        }
-        if let Some(arr) = qd.get("answers").and_then(Value::as_array) {
-            for a in arr {
-                if qb_text_needs_rewrite(a.get("html").and_then(Value::as_str))
-                    || qb_text_needs_rewrite(a.get("comments_html").and_then(Value::as_str))
-                {
-                    return Err(Fallback("question_banks#show answer user_content"));
-                }
-            }
-        }
-        decoded_aqs.push((aq, qd));
-    }
-
-    let mut alignments = qdb::list_bank_outcome_alignments(pool, bank.id).await?;
-    alignments.sort_by(|a, b| {
-        a.short_description
-            .to_lowercase()
-            .cmp(&b.short_description.to_lowercase())
-            .then_with(|| a.learning_outcome_id.cmp(&b.learning_outcome_id))
-    });
-
+    // the `js_env` calls (and `rce_js_env`) run before `authorized_action`
     let now = req.ctx.clock.now_naive();
     let root_group =
         match ordb::find_root_outcome_group(pool, Some((kind.db_type(), ctx_id))).await? {
@@ -1348,6 +1420,61 @@ async fn bank_show_html_inner(
         },
     )
     .await?;
+
+    let bookmarked = qdb::user_has_bookmarked_bank(pool, bank.id, me).await?;
+    if !can_read_ctx && !bookmarked {
+        let wrap: Box<dyn FnOnce(Page) -> Page + Send> = match (course_ctx, acct_ctx) {
+            (Some(c), _) => Box::new(move |p| c.page(Page { legacy_math: true, env, ..p })),
+            (None, Some(a)) => Box::new(move |p| a.page(Page { legacy_math: true, env, ..p })),
+            (None, None) => return Err(Fallback("question_banks#show unauthorized html")),
+        };
+        let public = match kind {
+            BankCtxKind::Course => {
+                let env = canvas_db::page_env_store::course_env(pool, ctx_id).await?;
+                env.filter(|e| e.is_public.unwrap_or(false)).map(|e| e.name.unwrap_or_default())
+            }
+            _ => None,
+        };
+        return crate::routes::groups_collab::pages::render_unauthorized_page(
+            &req, &shell, &headers, wrap, public.as_deref(), None, false,
+        )
+        .await;
+    }
+
+    let all_aqs = qdb::list_active_assessment_questions(pool, bank.id).await?;
+    let total_pages = if all_aqs.is_empty() {
+        1
+    } else {
+        all_aqs.len().div_ceil(50)
+    };
+    let page_aqs: Vec<&AssessmentQuestionRow> = all_aqs.iter().take(50).collect();
+
+    let mut decoded_aqs: Vec<(&AssessmentQuestionRow, Value)> = Vec::with_capacity(page_aqs.len());
+    for aq in page_aqs {
+        let qd = decode_yaml_json(aq.question_data.as_deref())?.unwrap_or_else(|| json!({}));
+        if qb_text_needs_rewrite(qd.get("question_text").and_then(Value::as_str)) {
+            return Err(Fallback("question_banks#show question_text user_content"));
+        }
+        if let Some(arr) = qd.get("answers").and_then(Value::as_array) {
+            for a in arr {
+                if qb_text_needs_rewrite(a.get("html").and_then(Value::as_str))
+                    || qb_text_needs_rewrite(a.get("comments_html").and_then(Value::as_str))
+                {
+                    return Err(Fallback("question_banks#show answer user_content"));
+                }
+            }
+        }
+        decoded_aqs.push((aq, qd));
+    }
+
+    let mut alignments = qdb::list_bank_outcome_alignments(pool, bank.id).await?;
+    alignments.sort_by(|a, b| {
+        a.short_description
+            .to_lowercase()
+            .cmp(&b.short_description.to_lowercase())
+            .then_with(|| a.learning_outcome_id.cmp(&b.learning_outcome_id))
+    });
+
 
     // Right sidebar HTML (`provide :right_side`)
     let mut right = String::with_capacity(2048);
@@ -1533,6 +1660,7 @@ async fn bank_show_html_inner(
     render_equations_help(&mut body);
 
     let raw_page = Page {
+        legacy_math: true,
         title: Some(bank_title.to_string()),
         js_bundles: vec!["quizzes", "question_bank"],
         css_bundles: vec![
