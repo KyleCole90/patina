@@ -2,7 +2,7 @@
 
 | Start UTC | End UTC | Commits | Rankings |
 |---|---|---|---|
-| `2026-11-27T15:20Z` | `2026-11-29T07:11Z` | 54 (pass 2 adds 8, 4 shared) | `rust/oracle/checkpoints/cp11-ids/` |
+| `2026-11-27T15:20Z` | `2026-11-29T07:11Z` | 59 (pass 2 adds 8, pass 3 adds 5; 7 shared) | `rust/oracle/checkpoints/cp11-ids/` |
 
 Scope: every fallback reason and unregistered route in `routes/quizzes*` from the cp11
 rankings, largest first, then the tail. Each commit passed its gates before landing.
@@ -65,6 +65,11 @@ rankings, largest first, then the tail. Each commit passed its gates before land
 | `151a8c77245` | user-content: youtube overlay only for native apps (shared) | 2 |
 | `e547f50a567` | abort a generated quiz report (`destroy_permanently_plus`) | 1 |
 | `4b9aeadc5df` | file links on question update | 1 |
+| `ab44579b3e4` | assignments: `create_quizzes2_assignment`, jsonb `settings` in version yaml (shared) | (with next) |
+| `192cdbf8ac4` | migrations: `quizzes2_build_assignment`, `migrated_quiz`/`migrated_assignment` includes (shared) | 2 |
+| `b184081f528` | files: `clone_attachment_into` (`Attachment#clone_for`, shared) | (with next) |
+| `4be44a3d6ce` | file links on question create (`translate_links`) | 1 |
+| `9a09e0621ac` | edit calculated, multiple dropdowns, missing word questions | 1 |
 
 ## Gates
 
@@ -92,6 +97,12 @@ four gates. In short:
 
 ## Shared code changed
 
+- Pass 3: `db/assignment_versions.rs` (jsonb `settings` now versioned instead of falling
+  back), `db/assignments_store.rs` and `assignments/api_crud.rs` (new
+  `prepare/create_quizzes2_assignment`, `assignment_api_json`, group lookup),
+  `migrations/content_exports.rs` (the quizzes2 path and includes; other export types
+  unchanged), `db/files_store.rs` (new `clone_attachment_into`).
+
 - `page/mod.rs`, `page/layout.rs` (`fdbcf5834a2`): `Page.legacy_math` and
   `Page.user_current_context`, both off by default.
 - `assignments/date_details.rs`, `assignments/overrides.rs`, `assignments.rs`,
@@ -105,16 +116,18 @@ four gates. In short:
 ## Blockers left
 
 Pass 2 ported take `ip_filter`, the `unlock_at` module, `online_quiz` status, the youtube
-overlay, report abort, and file links on question update. Left:
+overlay, report abort, and file links on question update. Pass 3 ported
+`quizzes2_build_assignment`, file links on question create, and the edit page's calculated,
+dropdown and missing word questions. Left:
 
 - **Lockdown browser** (3). The plugin isn't in the test setup.
-- **File links on question create** (1). Needs `AssessmentQuestion#translate_links` and
-  `Attachment#clone_for` (a copied attachment, `ClonedItem`, verifier link rewrite, an AQ
-  version). Falls back before any write.
-- **`quizzes2_build_assignment synchronous flow`** (2) in `migrations/content_exports.rs`.
-  Not started.
 - **Alignment order in `question_banks#update`**: the `has_many` read has no ORDER BY, so in
   Rails too the order depends on heap order. Rust uses the same query shape.
+
+Still falling back by design, outside cp11 traffic: `quizzes2_build_assignment` with a quiz
+LTI tool, SIS grade export, `failed_assignment_id`, grading periods or a non-UTC course;
+`translate_links` for user files, media attachments, course file paths, inst-fs files, and a
+non-text-only update that would create a new assessment question.
 
 ## Known gaps, not cp11 traffic
 
@@ -122,8 +135,7 @@ overlay, report abort, and file links on question update. Left:
   `value=""` on the show/hide correct-answer date inputs.
 - display_question/display_answer attribute style: `style='display:none;'` quoting, blank
   interpolation spaces, and `&#39;` in titles. Cosmetic.
-- Edit still falls back for calculated, dropdown and missing-word questions, and for complex
-  types inside groups. Matching answers lack `matching_answer_title`.
+- Matching answers lack `matching_answer_title` on the edit page.
 - The shared layout template HTML-escapes `/` in crumb hrefs (`&#x2f;`) on every Rust page.
   Owned by layout.
 - `GET /courses/:id/quizzes/:id/fonts/KaTeX_Main-Regular.woff2` (1, unregistered) is a
