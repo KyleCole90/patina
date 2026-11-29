@@ -571,6 +571,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 }),
                 collapse_global_nav,
                 page_views_enabled,
+                global_nav_tools => &shell.global_nav_tools,
                 page_view_id => pv_record.as_ref().map(|(id, _)| id.as_str()),
                 active => context! {
                     profile => path.starts_with("/profile"),

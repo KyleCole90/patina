@@ -1145,9 +1145,10 @@ pub(super) fn tools_supported(tools: &[NavTool]) -> bool {
         t.lti_version == "1.1"
             && t.developer_key_id.is_none()
             && (t.tool_id.is_none() || matches!(t.tool_id.as_deref(), Some(QUIZ_LTI | ADMIN_ANALYTICS)))
-            && t.placements
-                .iter()
-                .all(|p| super::rce::SUPPORTED_TOOL_PLACEMENTS.contains(&p.as_str()))
+            && t.placements.iter().all(|p| {
+                // the header renders these (`Shell::global_nav_tools`)
+                p == "global_navigation" || super::rce::SUPPORTED_TOOL_PLACEMENTS.contains(&p.as_str())
+            })
     })
 }
 
@@ -1433,7 +1434,8 @@ mod tests {
         assert!(tools_supported(&[mk(None, &["post_grades"])]));
         assert!(tools_supported(&[mk(None, &["quiz_index_menu", "discussion_topic_index_menu"])]));
         assert!(!tools_supported(&[mk(Some("chat"), &[])]));
-        assert!(!tools_supported(&[mk(None, &["global_navigation"])]));
+        assert!(tools_supported(&[mk(None, &["global_navigation"])]));
+        assert!(!tools_supported(&[mk(None, &["user_navigation"])]));
         assert!(tools_supported(&[mk(None, &["module_menu", "module_menu_modal", "module_index_menu_modal", "submission_type_selection"])]));
         assert!(tools_supported(&[mk(None, &["file_menu", "file_index_menu"])]));
     }

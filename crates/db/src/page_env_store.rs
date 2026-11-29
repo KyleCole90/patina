@@ -487,3 +487,41 @@ pub async fn group_context_wiki(
         .fetch_optional(pool)
         .await
 }
+
+/// `Course.manageable_by_user(user_id, false).not_deleted.where(root_account_id:).exists?`.
+pub async fn has_manageable_course(
+    pool: &PgPool,
+    user_id: i64,
+    root_account_id: i64,
+    now: NaiveDateTime,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+           SELECT 1 FROM public.courses
+           INNER JOIN (
+             SELECT caa.course_id FROM public.course_account_associations AS caa
+             INNER JOIN public.accounts AS a ON a.id = caa.account_id AND a.workflow_state = 'active'
+             INNER JOIN public.account_users AS au ON au.account_id = a.id AND au.user_id = $1 AND au.workflow_state = 'active'
+             INNER JOIN public.courses AS courses ON courses.id = caa.course_id
+             INNER JOIN public.enrollment_terms AS et ON et.id = courses.enrollment_term_id
+             WHERE courses.workflow_state <> 'completed' AND
+               ((et.end_at IS NULL OR et.end_at >= $3) OR
+               (courses.restrict_enrollments_to_course_dates = true AND courses.conclude_at >= $3))
+             UNION SELECT courses.id AS course_id FROM public.courses
+             INNER JOIN public.enrollments AS e ON e.course_id = courses.id AND e.user_id = $1
+               AND e.workflow_state IN ('active') AND e.type IN ('TeacherEnrollment', 'TaEnrollment', 'DesignerEnrollment')
+             INNER JOIN public.enrollment_states AS es ON es.enrollment_id = e.id AND es.state IN ('active')
+             INNER JOIN public.enrollment_terms AS et ON et.id = courses.enrollment_term_id
+             WHERE courses.workflow_state <> 'completed' AND
+               ((et.end_at IS NULL OR et.end_at >= $3) OR
+               (courses.restrict_enrollments_to_course_dates = true AND courses.conclude_at >= $3))
+           ) AS course_users ON course_users.course_id = courses.id
+           WHERE courses.workflow_state <> 'deleted' AND courses.root_account_id = $2
+         )",
+    )
+    .bind(user_id)
+    .bind(root_account_id)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}

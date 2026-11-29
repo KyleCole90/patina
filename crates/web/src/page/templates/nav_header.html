@@ -159,6 +159,22 @@
         </a>
       </li>
 {%- endif %}
+{%- for t in global_nav_tools %}
+      <li id="context_external_tool_{{ t.id }}_menu_item" data-tool-id="{{ t.tool_id | safe }}" class="globalNavExternalTool menu-item ic-app-header__menu-list-item">
+        <a class='ic-app-header__menu-list-link' href="{{ t.path | safe }}" target="{% if t.new_tab %}_blank{% endif %}">
+{%- if t.svg_path is not none %}
+          <svg version="1.1" class="ic-icon-svg ic-icon-svg--lti menu-item__icon" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 64 64">
+            <path d="{{ t.svg_path | safe }}"/>
+          </svg>
+{%- else %}
+          <img src="{{ t.icon_url | safe }}" alt="{{ t.name | safe }}" class="lti_tool_icon_large"/>
+{%- endif %}
+          <div class="menu-item__text">
+            {{ t.label | safe }}
+          </div>
+        </a>
+      </li>
+{%- endfor %}
 
       <li class="ic-app-header__menu-list-item">
         <a id="global_nav_help_link" role="button" class="ic-app-header__menu-list-link" data-track-category="help system" data-track-label="help button" href="#">

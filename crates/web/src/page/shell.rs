@@ -78,6 +78,23 @@ pub struct Shell {
     /// Nobody is logged in ([`Shell::load_anonymous`]): `user` is a
     /// placeholder, and the layout and `ENV` leave out the user.
     pub anonymous: bool,
+    /// `external_tools/_global_nav_menu_items`: the root account's
+    /// `global_navigation` tools this user sees.
+    pub global_nav_tools: Vec<GlobalNavTool>,
+}
+
+/// One entry of `external_tools/_global_nav_menu_items`, its strings
+/// already HTML-escaped the way ERB escapes them.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct GlobalNavTool {
+    pub id: i64,
+    pub tool_id: String,
+    pub path: String,
+    pub label: String,
+    pub name: String,
+    pub svg_path: Option<String>,
+    pub icon_url: String,
+    pub new_tab: bool,
 }
 
 /// What the layout shows while `@real_current_user` acts as `@current_user`.
@@ -608,7 +625,9 @@ impl Shell {
             time_zone,
             masquerade,
             anonymous: false,
+            global_nav_tools: vec![],
         };
+        shell.global_nav_tools = global_nav_tools(req, &shell).await?;
         let roles = shell.roles();
         let selected_observed_id = if allow_observer_links && roles.contains(&"observer") {
             shell
@@ -780,6 +799,7 @@ impl Shell {
             time_zone: "Etc/UTC".into(),
             masquerade: None,
             anonymous: true,
+            global_nav_tools: vec![],
         })
     }
 
@@ -1053,6 +1073,125 @@ impl Shell {
 
 /// `Account.site_admin`, which outside production creates the account the
 /// first time anything asks for it.
+/// `ContextExternalTool.filtered_global_navigation_tools` for the domain root
+/// account, rendered as `external_tools/_global_nav_menu_items` renders them.
+async fn global_nav_tools(req: &Req, shell: &Shell) -> Result<Vec<GlobalNavTool>, Fallback> {
+    use super::nav::esc;
+    use yaml_rust2::Yaml;
+    let root = shell.root.id;
+    // `Lti::ContextToolFinder.new(root_account, type: :global_navigation)`: the
+    // root's own tools, as an unsorted array
+    let tools: Vec<_> = shell
+        .tools
+        .iter()
+        .filter(|t| {
+            t.context_type == "Account" && t.context_id == root && t.placements.iter().any(|p| p == "global_navigation")
+        })
+        .collect();
+    if tools.is_empty() {
+        return Ok(vec![]);
+    }
+    if tools.len() > 1 {
+        return Err(Fallback("global_navigation tools without ORDER BY"));
+    }
+    let mut parsed = vec![];
+    for t in &tools {
+        if t.lti_version != "1.1" || t.developer_key_id.is_some() || t.tool_id.is_some() {
+            return Err(Fallback("global_navigation LTI 1.3 tool"));
+        }
+        let s = Settings::parse(t.settings.as_deref());
+        let Some(Yaml::Hash(p)) = s.get("global_navigation") else {
+            return Err(Fallback("tool placement settings"));
+        };
+        let p = p.clone();
+        let get = |k: &str| p.get(&Yaml::String(k.into())).filter(|v| !v.is_null()).cloned();
+        if get("labels").is_some()
+            || s.get("labels").is_some()
+            || get("required_permissions").is_some()
+            || s.get("required_permissions").is_some()
+            || s.get("environments").is_some()
+        {
+            return Err(Fallback("global_navigation tool labels, permissions or environments"));
+        }
+        parsed.push((t, s.clone(), get("visibility"), get("text"), get("windowTarget"), get("icon_svg_path_64"), get("icon_url")));
+    }
+    // `global_navigation_granted_permissions`: admin-only tools need a granular
+    // manage-course-content right on the root or a course the user manages
+    let needs_admin = parsed.iter().any(|x| x.2.as_ref().and_then(Yaml::as_str) == Some("admins"));
+    let admin = if needs_admin {
+        let pool = req.ctx.app.db.default_pool();
+        let env = Env {
+            pool,
+            registry: &req.ctx.app.flags,
+            site_admin_id: Some(shell.site_admin),
+            domain_root_account_id: Some(root),
+            local: req.ctx.app.test_mode,
+        };
+        let now = req.ctx.clock.now_naive();
+        let me = shell.me();
+        let facts = &shell.facts;
+        let granted = crate::policy_flags::PolicyFlags::new(&req.ctx.app.flags)
+            .settle(&env, |flags| {
+                let pol = canvas_policy::Policy::new(facts, flags, now);
+                facts.accounts.get(&AccountId(root)).is_some_and(|a| {
+                    ["manage_course_content_add", "manage_course_content_edit", "manage_course_content_delete"]
+                        .iter()
+                        .any(|r| pol.grants(a, Some(me), r))
+                })
+            })
+            .await?;
+        granted || canvas_db::page_env_store::has_manageable_course(pool, me.0, root, now).await?
+    } else {
+        false
+    };
+    let mut out = vec![];
+    for (t, s, visibility, text, window_target, svg, icon) in parsed {
+        if !admin && visibility.as_ref().and_then(Yaml::as_str) == Some("admins") {
+            continue;
+        }
+        let str_of = |v: Option<&Yaml>| v.and_then(Yaml::as_str).map(str::to_string);
+        // `label_for(:global_navigation)`: placement text, then the tool's text, then its name
+        let label = str_of(text.as_ref())
+            .filter(|x| !x.is_empty())
+            .or_else(|| str_of(s.get("text")).filter(|x| !x.is_empty()))
+            .unwrap_or_else(|| if t.name.is_empty() { "External Tool".into() } else { t.name.clone() });
+        // `extension_setting` falls back to the tool's top-level setting
+        let new_tab = str_of(window_target.as_ref()).or_else(|| str_of(s.get("windowTarget"))).as_deref() == Some("_blank");
+        let svg_path = match svg.or_else(|| s.get("icon_svg_path_64").cloned()) {
+            None => None,
+            Some(v) => Some(v.as_str().ok_or(Fallback("global_navigation icon"))?.to_string()),
+        };
+        let icon_url = match icon.or_else(|| s.get("icon_url").cloned()) {
+            None => String::new(),
+            Some(v) => v.as_str().ok_or(Fallback("global_navigation icon"))?.to_string(),
+        };
+        let tool_id = format!("{}-{}", label.replace(' ', "-").to_lowercase(), t.id);
+        let base = format!("/accounts/{root}/external_tools/{}", t.id);
+        // `current_page?(tool_path)` would mark the item active
+        if req.path == base {
+            return Err(Fallback("global_navigation current page"));
+        }
+        let mut query = vec![];
+        if new_tab {
+            query.push("display=borderless".to_string());
+        }
+        query.push("launch_type=global_navigation".to_string());
+        query.push(format!("toolId={}", crate::api::params::cgi_escape(&tool_id)));
+        let path = format!("{base}?{}", query.join("&"));
+        out.push(GlobalNavTool {
+            id: t.id,
+            tool_id: esc(&tool_id),
+            path: esc(&path),
+            label: esc(&label),
+            name: esc(&t.name),
+            svg_path: svg_path.map(|x| esc(&x)),
+            icon_url: esc(&icon_url),
+            new_tab,
+        });
+    }
+    Ok(out)
+}
+
 async fn site_admin_id(req: &Req) -> Result<i64, Fallback> {
     let ctx = &req.ctx;
     let pool = ctx.app.db.default_pool();
