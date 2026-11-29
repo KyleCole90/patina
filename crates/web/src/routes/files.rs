@@ -3703,7 +3703,15 @@ async fn course_files_html_inner(
     use crate::page::{CourseShell, Owner, Page, Shell};
 
     let cid = parse_numeric_id(&raw_cid)?;
-    let shell = Shell::load(&req).await?;
+    // logged out: a public course renders with the anonymous shell
+    let shell = if req.ctx.login.is_some() {
+        Shell::load(&req).await?
+    } else if crate::routes::auth::login_redirect::anon_can_read_course(&req, cid).await? {
+        Shell::load_anonymous(&req).await?
+    } else {
+        return Err(Fallback("page without a login"));
+    };
+    let viewer = (!shell.anonymous).then_some(UserId(shell.user.id));
     let pool = req.ctx.app.db.default_pool();
     let extra = &[
         "read_files",
@@ -3751,7 +3759,7 @@ async fn course_files_html_inner(
             usage_rights_required: false,
         };
         let mut scope = scope_for_ctx(&rctx);
-        scope.users.push(UserId(shell.user.id));
+        scope.users.extend(viewer);
         scope.folders.push(folder.id);
         let facts = load_files(pool, &scope).await?;
         let fenv = Env {
@@ -3763,11 +3771,10 @@ async fn course_files_html_inner(
         };
         let mut pf = PolicyFlags::new(&req.ctx.app.flags);
         let fid = folder.id;
-        let me = UserId(shell.user.id);
         let can_read = pf
             .settle(&fenv, |f| {
                 let p = Policy::new(&facts, f, now);
-                p.grants(&p.facts.files.folders[&fid], Some(me), "read_contents")
+                p.grants(&p.facts.files.folders[&fid], viewer, "read_contents")
             })
             .await?;
         (json!(folder.id), json!(can_read))
@@ -3838,26 +3845,29 @@ async fn course_files_html_inner(
         .await?;
 
     // log_asset_access(["files", @context], "files", "other")
-    let mem_type = canvas_db::groups_collab_store::user_course_membership_type(
-        pool,
-        cid,
-        shell.user.id,
-    )
-    .await?;
-    canvas_db::groups_collab_store::log_asset_access(
-        pool,
-        shell.user.id,
-        "Course",
-        cid,
-        ctx.course.root_account_id,
-        &format!("files:course_{cid}"),
-        "files",
-        "other",
-        None,
-        mem_type.as_deref(),
-        now,
-    )
-    .await?;
+    // `log_asset_access` needs a user
+    if !shell.anonymous {
+        let mem_type = canvas_db::groups_collab_store::user_course_membership_type(
+            pool,
+            cid,
+            shell.user.id,
+        )
+        .await?;
+        canvas_db::groups_collab_store::log_asset_access(
+            pool,
+            shell.user.id,
+            "Course",
+            cid,
+            ctx.course.root_account_id,
+            &format!("files:course_{cid}"),
+            "files",
+            "other",
+            None,
+            mem_type.as_deref(),
+            now,
+        )
+        .await?;
+    }
 
     let student_view_button = (ctx.can("use_student_view")
         && !ctx.tab_hidden(crate::page::nav::TAB_FILES))
