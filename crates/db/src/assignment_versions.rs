@@ -177,6 +177,21 @@ fn serialized(raw: Option<&str>, want_hash: bool) -> Result<Yaml, VersionError> 
     }
 }
 
+/// A jsonb `settings` value as ActiveRecord reads it back: a plain
+/// string-keyed Hash. jsonb text is YAML flow syntax, so the decoder reads it;
+/// anything but plain JSON shapes falls back.
+fn json_yaml(text: &str) -> Option<Yaml> {
+    fn plain(v: &Yaml) -> bool {
+        match v {
+            Yaml::Nil | Yaml::Bool(_) | Yaml::Int(_) | Yaml::Float(_) | Yaml::Str(_) => true,
+            Yaml::Array(a) => a.iter().all(plain),
+            Yaml::Hash(h) => h.iter().all(|(k, v)| matches!(k, Yaml::Str(_)) && plain(v)),
+            _ => false,
+        }
+    }
+    yaml::decode(text).ok().filter(|v| matches!(v, Yaml::Hash(_)) && plain(v))
+}
+
 /// Load an assignment's attributes for its version yaml. Falls back on what
 /// the yaml can't be built for here: attachment associations (they are
 /// versioned too) and `settings` values.
@@ -236,6 +251,9 @@ where
             ("allowed_extensions", _, v) if is_assignment => serialized(v, false)?,
             ("turnitin_settings" | "integration_data", _, v) if is_assignment => serialized(v, true)?,
             (_, _, None) => Yaml::Nil,
+            ("settings", "jsonb", Some(s)) if is_assignment => {
+                json_yaml(s).ok_or(bad("assignment version settings"))?
+            }
             ("settings", _, _) if is_assignment => return Err(bad("assignment version settings")),
             (_, "timestamp", Some(s)) => NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f")
                 .map(yaml_time)

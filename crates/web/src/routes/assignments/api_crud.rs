@@ -2725,3 +2725,150 @@ async fn check_description_renders(call: &Call, description: Option<&str>, cours
     };
     crate::user_content::rewrite(call, d, &c).await.map(|_| ())
 }
+
+/// What `Exporters::Quizzes2Exporter#assignment_params` copies from the quiz.
+pub(crate) struct Quizzes2Assignment<'a> {
+    pub course_id: i64,
+    pub root_account_id: i64,
+    pub quiz_id: i64,
+    pub title: &'a str,
+    pub points_possible: Option<f64>,
+    pub due_at: Option<chrono::NaiveDateTime>,
+    pub unlock_at: Option<chrono::NaiveDateTime>,
+    pub lock_at: Option<chrono::NaiveDateTime>,
+    pub assignment_group_id: i64,
+    pub workflow_state: &'a str,
+    /// The `settings` jsonb (`new_quizzes` type and anonymity).
+    pub settings_json: &'a str,
+}
+
+/// The checks `create_quizzes2_assignment` needs, run before the export writes anything.
+pub(crate) struct Quizzes2Prep {
+    has_students: bool,
+    deprioritize: bool,
+}
+
+/// Falls back on anything `create_quizzes2_assignment` doesn't port: a quiz LTI
+/// tool (`quiz_lti!` would add its tag), SIS grade export, enforced account
+/// settings, grading periods, a non-UTC course.
+pub(crate) async fn prepare_quizzes2_assignment(call: &Call, course_id: i64, account_id: i64) -> Result<Quizzes2Prep, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let cmeta = store::course_write_meta(pool, course_id).await?;
+    if cmeta.time_zone.as_deref().is_some_and(|tz| tz != "UTC") {
+        return Err(Fallback("quizzes2 assignment non-UTC course time zone"));
+    }
+    if store::course_has_grading_periods(pool, course_id, cmeta.enrollment_term_id).await? {
+        return Err(Fallback("quizzes2 assignment grading periods"));
+    }
+    let chain = canvas_db::page_env_store::account_chain_settings(pool, account_id).await?;
+    let chain_ids: Vec<i64> = chain.iter().map(|c| c.id).collect();
+    let nearest_first: Vec<i64> = chain_ids.iter().rev().copied().collect();
+    if store::course_quiz_lti_tool(pool, course_id, &nearest_first).await?.is_some() {
+        return Err(Fallback("quizzes2 assignment quiz_lti tool"));
+    }
+    if crate::page::env_helpers::account_inherited_bool(&chain, "sis_default_grade_export", false)
+        || course_feature_enabled(call, course_id, "post_grades").await?
+        || store::has_post_grades_lti_tool(pool, course_id, &chain_ids).await?
+    {
+        return Err(Fallback("quizzes2 assignment SIS grade export"));
+    }
+    let acct_chain = canvas_db::serializer_rows::accounts_with_chain(pool, &[account_id]).await?;
+    if acct_chain.iter().filter_map(|c| c.settings.as_deref()).any(|s| {
+        s.contains("require_due_date") || s.contains("max_assignment_name_length") || s.contains("post_grades_to_sis")
+    }) {
+        return Err(Fallback("quizzes2 assignment account SIS/name/due_date setting"));
+    }
+    let has_students = store::course_has_student_enrollments(pool, course_id).await?;
+    if has_students && !call.ctx.app.test_mode {
+        return Err(Fallback("quizzes2 assignment SLM job outside test mode"));
+    }
+    let deprioritize = if has_students {
+        if canvas_db::modules_rows::module_slm_blockers(pool, course_id, &[-1]).await? {
+            return Err(Fallback("quizzes2 assignment SLM edge case"));
+        }
+        let gscope = GroupScope { courses: vec![CourseId(course_id)], ..GroupScope::default() };
+        let mut perm = CwPerm::load(call, &gscope, &CourseworkScope::default()).await?;
+        perm.ask(|p| p.feature_enabled(p.site_admin(), "deprioritize_section_overrides_for_nonactive_enrollments"))
+            .await?
+    } else {
+        false
+    };
+    Ok(Quizzes2Prep { has_students, deprioritize })
+}
+
+/// `course.assignments.create(params)` from `Quizzes2Exporter#create_assignment`
+/// once `prepare_quizzes2_assignment` passed. The model callbacks match a REST
+/// create of an unpublished assignment.
+pub(crate) async fn create_quizzes2_assignment(call: &Call, prep: &Quizzes2Prep, a: &Quizzes2Assignment<'_>) -> Result<i64, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+    let position = store::next_assignment_position(pool, a.assignment_group_id).await?;
+    let (all_day, all_day_date) = all_day_interpretation(a.due_at, None, false, None);
+    let lti_context_id = super::random_uuid_v4()?;
+    let new_id = store::create_assignment(
+        pool,
+        &store::NewAssignmentRow {
+            course_id: a.course_id,
+            root_account_id: Some(a.root_account_id),
+            assignment_group_id: a.assignment_group_id,
+            title: a.title,
+            description: None,
+            position,
+            points_possible: a.points_possible,
+            grading_type: "points",
+            grading_standard_id: None,
+            submission_types: "none",
+            workflow_state: a.workflow_state,
+            due_at: a.due_at,
+            unlock_at: a.unlock_at,
+            lock_at: a.lock_at,
+            all_day,
+            all_day_date,
+            only_visible_to_overrides: false,
+            omit_from_final_grade: false,
+            hide_in_gradebook: false,
+            post_to_sis: false,
+            peer_reviews: false,
+            automatic_peer_reviews: false,
+            peer_review_count: 0,
+            peer_reviews_due_at: None,
+            intra_group_peer_reviews: false,
+            anonymous_peer_reviews: false,
+            group_category_id: None,
+            grade_group_students_individually: false,
+            allowed_attempts: None,
+            allowed_extensions: None,
+            important_dates: false,
+            sis_source_id: None,
+            integration_id: None,
+            integration_data: None,
+            lti_context_id: &lti_context_id,
+            time_zone_edited: a.due_at.map(|_| "UTC"),
+            muted: true,
+            now,
+        },
+    )
+    .await?;
+    store::set_quizzes2_migration_fields(pool, new_id, a.settings_json, a.quiz_id, now).await?;
+    store::mark_course_progressions_outdated(pool, a.course_id).await?;
+    write_create_versions(pool, CreateCaller::Rest, new_id, now).await?;
+    store::create_default_post_policy(pool, a.course_id, new_id, a.root_account_id, now).await?;
+    // `workflow_change_refresh_content_partication_counts` skips "migrating"
+    if prep.has_students {
+        canvas_db::modules_rows::recompute_slm_for_module_assignments(
+            pool,
+            a.course_id,
+            a.root_account_id,
+            &[new_id],
+            prep.deprioritize,
+            now,
+        )
+        .await?;
+    }
+    Ok(new_id)
+}
+
+/// `assignment_json(assignment, user, session)` with the API's defaults.
+pub(crate) async fn assignment_api_json(call: &Call, course_id: i64, asg_id: i64) -> Result<Value, Fallback> {
+    serialize_assignment(call, course_id, asg_id, true, false).await
+}

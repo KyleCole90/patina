@@ -5767,3 +5767,84 @@ pub async fn assignment_has_blank_due_override(
     .fetch_one(pool)
     .await
 }
+
+/// `course.assignment_groups.find_or_create_by(name:, workflow_state: "available")`:
+/// a new group goes to the end of the course's available groups (`acts_as_list`).
+pub async fn find_or_create_available_assignment_group(
+    pool: &PgPool,
+    course_id: i64,
+    root_account_id: Option<i64>,
+    name: &str,
+    default_assignment_name: &str,
+    now: NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    let found: Option<(i64,)> = sqlx::query_as(
+        "SELECT id FROM assignment_groups \
+         WHERE context_id = $1 AND context_type = 'Course' AND name = $2 AND workflow_state = 'available' LIMIT 1",
+    )
+    .bind(course_id)
+    .bind(name)
+    .fetch_optional(pool)
+    .await?;
+    if let Some((id,)) = found {
+        return Ok(id);
+    }
+    let (max_pos,): (Option<i32>,) = sqlx::query_as(
+        "SELECT MAX(position) FROM assignment_groups \
+         WHERE context_id = $1 AND context_type = 'Course' AND workflow_state = 'available'",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await?;
+    let group = create_assignment_group(
+        pool,
+        &NewAssignmentGroup {
+            course_id,
+            root_account_id,
+            name,
+            default_assignment_name,
+            position: max_pos.unwrap_or(0) + 1,
+            group_weight: 0.0,
+            rules: None,
+            sis_source_id: None,
+            integration_data: None,
+            now,
+        },
+    )
+    .await?;
+    Ok(group.id)
+}
+
+/// The columns `Exporters::Quizzes2Exporter#assignment_params` sets beyond
+/// what `create_assignment` writes.
+pub async fn set_quizzes2_migration_fields(
+    pool: &PgPool,
+    assignment_id: i64,
+    settings_json: &str,
+    migrate_from_id: i64,
+    duplication_started_at: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE assignments SET settings = $2::jsonb, migrate_from_id = $3, duplication_started_at = $4 WHERE id = $1",
+    )
+    .bind(assignment_id)
+    .bind(settings_json)
+    .bind(migrate_from_id)
+    .bind(duplication_started_at)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// `Assignment.active.where(assignment_group_id:).pluck(:id, :position)`.
+pub async fn active_assignment_positions_in_group(
+    pool: &PgPool,
+    assignment_group_id: i64,
+) -> Result<Vec<(i64, Option<i32>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, position FROM assignments WHERE assignment_group_id = $1 AND workflow_state <> 'deleted'",
+    )
+    .bind(assignment_group_id)
+    .fetch_all(pool)
+    .await
+}
