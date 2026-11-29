@@ -84,6 +84,29 @@ Pass 1 landed ten commits (about 62 cp11 requests), pass 2 three more (7), pass 
     - 3 `course_progress` lists, the ping, and the sis/self user lookups.
   - G4: with the course scope keeping its context names, w12-comingup failed 8 of 20.
 
+## Pass 5
+Commits: `548fea46894` (shared `page/nav.rs`, additive), `d79dea1e830` (courses, plus the dashboard fixes: they change a signature `home_html` calls, so they land together), `e6be26b89b0` (gate scripts).
+- Dashboard invitation banner now has `authenticity_token` when forgery protection is on. layout-dashboard's `dash_invite_diff` is 4/4.
+- Needs-grading count: the badge stays section-filtered, and the screen-reader label uses the all-sections count, like Rails. The course-home fallback for section-limited TAs is gone. w12-comingup is 20/20, with that TA now served by Rust.
+- Modules home with no modules is a minijinja template (`templates/courses/modules_home.html`, generated from a Rails capture by `rust/scripts/courses/w12-p5/gen_modules_home.py`), byte-identical for teacher, student, observer and admin.
+- Ported from the not-ported list:
+  - `enroll_users` re-adds that change or reactivate an enrollment.
+  - Custom course roles on the settings page.
+  - K-5 subject tabs and the settings tool tab.
+  - Offer with invited enrollments (`invite_uninvited_students`).
+  - The courses#index create button.
+  - Roster pages: role counts use `current_users`, CONTEXTS follows `load_all_contexts`, and the 401 page is ported.
+  - `copy_course` `date_shift_options`.
+  - The license banner.
+  - courses#show under a non-default root account. Its other reads use the domain root, as in Rails.
+- G1: w12-p5 56/56, enroll 180/180, invite 96/96, comingup 20/20, tail 72/72, w10-roster 8/8, roster_user 16/16, w9-home 17/17 (including two courses under another root), w11-home 11/11, w10-copy 8/8, w8-settings 12/12.
+- G2, Rust mode: courses 11, courses_original 27, course_index 23, course_settings 58, people 75, people_settings 20, add_people 7, k5 course dashboard teacher 31 and student 24, dashboard 36, dashboard_todo 9, dashboard_teacher 16: 0 failures after two `fixDialogButtons` flake reruns. courses_api (16 failures) and tabs_api (2 failures) fail on exactly the same examples in external mode: Auditors mocks and s3 uploads.
+- G3: every w12-p5 check was served by Rust. In the w9-home run, the only courses#show fallbacks were the observer-cookie case and the modules home under another root.
+- G4: the build before the roster fix (cs-p5g) failed w10-roster 2 of 8. The build before the wrapper fix (cs-p5h) failed w9-home 8 of 17 on the `#wizard_box` depth.
+- Still not ported:
+  - `Course#reset_content`: a new Course saved through every create callback, sections, enrollments and favorites moved, and an Auditors record. That is its own port.
+  - The modules home under another root: it goes through `modules::html_views::index_build`, which still loads with `CourseShell::load` (modules area).
+
 ## Gates
 - G1, all identical: alerts 7/7, recalc 12/12, reload 9/9, modprog 6/6, feedback 10/10, details 7/7, w11-home 11/11, roster_user 32/32 (with and without avatars, including bundle lists and asset access), blueprint 18/18, syllabus 14/14 (version YAML bytes), webjson 8/8, w10-update 11/11, w10-create 13/13, progress 9/9, conclude 4/4 (lock_versions match), selrel 6/6, restore 6/6.
 - G2: 0 failures in Rust mode on alerts (22), account_admin_settings (28), course_settings (54), sub_accounts settings (8), courses_api (427, run 4 times), courses, courses_original, context_modules teacher homepage, student and menu_tools (166 together), people, people_settings and profile (146), blueprint_setting and blueprint_course_settings (13), syllabus_features (5), and da_calendar_dashboard (16). `fixDialogButtons` JS flakes hit different examples on each run under load; each one passed when rerun. `course_settings:451` and `blueprint_course_settings:94` also fail in external mode.
@@ -98,12 +121,9 @@ Pass 1 landed ten commits (about 62 cp11 requests), pass 2 three more (7), pass 
 
 ## Not ported yet
 None of these is a real blocker.
-- `enroll_users` re-adds that change or reactivate an enrollment (the reuse branch of `Course#enroll_user` with a save), and course homes with LTI tools.
-- Offer with invited enrollments (1): `invite_uninvited_students` runs `invite!` on each `creation_pending` enrollment.
-- courses#settings custom course roles (1): `Role.custom_roles_and_counts_for_course` and their summary rows.
-- K-5: `course_subject_tabs` (1) and the settings external tool nav tab (1).
-- `Course#reset_content` (1), the courses#index create course button (1), section-restricted, concluded and non-admin roster pages, `copy_course` `date_shift_options`, and the courses#show license banner and indexed-course `:description`.
-- Courses under a non-default root account: `CourseShell::load_any_root` exists. courses#show still reads `shell.root` for settings in several places.
+- `Course#reset_content` (1).
+- Modules course homes under a non-default root account (modules' `index_build`).
+- Course homes with LTI tools, and indexed-course `:description`.
 
 ## Cost
 | Start-end (UTC) | Rust lines (crates) | Shared-layer commits | Slowdowns |
