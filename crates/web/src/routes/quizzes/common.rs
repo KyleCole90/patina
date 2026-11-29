@@ -1873,11 +1873,10 @@ pub fn serialize_question_json(
         "quiz_id".into(),
         q.quiz_id.map(|v| Value::Number(v.into())).unwrap_or(Value::Null),
     );
+    // `api_json(question, ..., only: API_ALLOWED_QUESTION_OUTPUT_FIELDS)`: the `only` order
     m.insert(
-        "quiz_group_id".into(),
-        q.quiz_group_id
-            .map(|v| Value::Number(v.into()))
-            .unwrap_or(Value::Null),
+        "position".into(),
+        q.position.map(|v| Value::Number(v.into())).unwrap_or(Value::Null),
     );
     m.insert(
         "assessment_question_id".into(),
@@ -1886,8 +1885,10 @@ pub fn serialize_question_json(
             .unwrap_or(Value::Null),
     );
     m.insert(
-        "position".into(),
-        q.position.map(|v| Value::Number(v.into())).unwrap_or(Value::Null),
+        "quiz_group_id".into(),
+        q.quiz_group_id
+            .map(|v| Value::Number(v.into()))
+            .unwrap_or(Value::Null),
     );
     m.insert("created_at".into(), fmt_time(q.created_at));
 

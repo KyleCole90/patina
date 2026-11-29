@@ -456,7 +456,18 @@ pub(super) fn build_question_data_pub(
     previous: Option<&Map<String, Value>>,
     assessment_question_id: Option<i64>,
 ) -> Result<Map<String, Value>, Fallback> {
+    if regrade_option(incoming).is_some() {
+        return Err(Fallback("question bank regrade_option"));
+    }
     build_question_data(incoming, previous, assessment_question_id)
+}
+
+/// `valid_regrade_option?(data[:regrade_option])`: the option a question
+/// update records for the quiz's next regrade.
+fn regrade_option(incoming: &Map<String, Value>) -> Option<&str> {
+    const REGRADE_OPTIONS: &[&str] =
+        &["full_credit", "current_and_previous_correct", "current_correct_only", "no_regrade", "disabled"];
+    incoming.get("regrade_option").and_then(Value::as_str).filter(|o| REGRADE_OPTIONS.contains(o))
 }
 
 /// Port of `AssessmentQuestion.parse_question` + `Quizzes::QuizQuestion::QuestionData.generate`
@@ -466,18 +477,6 @@ fn build_question_data(
     previous: Option<&Map<String, Value>>,
     assessment_question_id: Option<i64>,
 ) -> Result<Map<String, Value>, Fallback> {
-    // Reject regrade_option (triggers Quizzes::QuizRegrader)
-    if let Some(ro) = incoming.get("regrade_option") {
-        let is_regrade = match ro {
-            Value::Null | Value::Bool(false) => false,
-            Value::String(s) => !s.trim().is_empty() && s != "false",
-            _ => true,
-        };
-        if is_regrade {
-            return Err(Fallback("quiz_questions regrade_option"));
-        }
-    }
-
     // Merge previous + incoming.compact, sliced to AssessmentQuestion.parse_question allowlist
     const ALLOWED_KEYS: &[&str] = &[
         "id",
@@ -651,6 +650,9 @@ fn build_question_data(
             MAX_TEXT_BYTES,
         )?),
     );
+    // `question[:answers] = fields.fetch_any(:answers, [])` holds the key's place
+    // ahead of `text_after_answers`; the parsed answers replace it below
+    q.insert("answers".into(), Value::Array(Vec::new()));
     let text_after = fetch_sanitized_enforced(&merged, &["text_after_answers"], "", MAX_TEXT_BYTES)?;
     q.insert("text_after_answers".into(), Value::String(text_after));
 
@@ -1042,20 +1044,21 @@ fn serialize_assessment_question_json(
     ctx_type: &str,
     ctx_id: i64,
 ) -> Value {
+    // `api_json(question.assessment_question)`: the columns in table order
     json!({
-        "assessment_question_bank_id": aq.assessment_question_bank_id,
+        "id": aq.id,
+        "name": aq.name,
+        "question_data": Value::Object(qdata.clone()),
         "context_id": aq.context_id.unwrap_or(ctx_id),
         "context_type": aq.context_type.as_deref().unwrap_or(ctx_type),
-        "created_at": fmt_time(aq.created_at),
-        "deleted_at": fmt_time(aq.deleted_at),
-        "id": aq.id,
-        "migration_id": aq.migration_id,
-        "name": aq.name,
-        "position": aq.position,
-        "question_data": Value::Object(qdata.clone()),
-        "root_account_id": aq.root_account_id,
-        "updated_at": fmt_time(aq.updated_at),
         "workflow_state": aq.workflow_state,
+        "created_at": fmt_time(aq.created_at),
+        "updated_at": fmt_time(aq.updated_at),
+        "assessment_question_bank_id": aq.assessment_question_bank_id,
+        "deleted_at": fmt_time(aq.deleted_at),
+        "migration_id": aq.migration_id,
+        "position": aq.position,
+        "root_account_id": aq.root_account_id,
     })
 }
 
@@ -1298,6 +1301,10 @@ async fn questions_create_action(
         .filter(|v| !v.is_null() && !matches!(v, Value::String(s) if s.trim().is_empty()))
         .map(|v| ruby_to_i64(Some(v)) as i32);
 
+    // a new question's regrade row has no question id to save (`save!` raises)
+    if regrade_option(&incoming).is_some() {
+        return Err(Fallback("quiz_questions create regrade_option"));
+    }
     let mut qdata = build_question_data(&incoming, None, None)?;
     let now = call.ctx.clock.now_naive();
     let root_account_id = quiz.root_account_id.unwrap_or(course.root_account_id);
@@ -1497,9 +1504,13 @@ async fn questions_update_action(
             && bank_title.as_deref().is_none_or(|t| t == "Unfiled Questions")
             && qq_count <= 1;
         if editable {
-            let aq_name = aq.name.as_deref().unwrap_or("Question");
-            let aq_yaml = yaml::encode(&json_to_yaml(&Value::Object(qdata.clone())));
-            Some(qdb::update_assessment_question(pool, aq.id, aq_name, &aq_yaml, now).await?)
+            // `create_assessment_question`: `aq.question_data = question_data`, but
+            // only a new record is saved; the reply shows the unsaved data
+            // (the shared hash gains the question's id once `QuizQuestion#data` runs)
+            let mut shown = qdata.clone();
+            shown.insert("id".into(), Value::Number(existing.id.into()));
+            let aq_yaml = yaml::encode(&json_to_yaml(&Value::Object(shown)));
+            Some(AssessmentQuestionRow { question_data: Some(aq_yaml), ..aq })
         } else {
             Some(aq)
         }
@@ -1545,6 +1556,12 @@ async fn questions_update_action(
     )
     .await?;
 
+    if let Some(option) = regrade_option(&incoming) {
+        // `update_question_regrade`: the quiz version's regrade, then this question's option
+        let uid = me.ok_or(Fallback("quiz_questions regrade without a user"))?;
+        let ver = qdb::version_number(pool, "Quizzes::Quiz", quiz.id).await?;
+        qdb::record_question_regrade(pool, quiz.id, ver as i32, uid, existing.id, option, now).await?;
+    }
     qdb::mark_quiz_edited(pool, quiz.id, now).await?;
     if quiz.workflow_state == "created" {
         qdb::mark_quiz_did_edit(pool, quiz.id, now).await?;

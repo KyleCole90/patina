@@ -3316,37 +3316,6 @@ pub async fn count_quiz_questions_for_aq(
     .await
 }
 
-pub async fn update_assessment_question(
-    pool: &PgPool,
-    id: i64,
-    name: &str,
-    question_data: &str,
-    now: NaiveDateTime,
-) -> Result<AssessmentQuestionRow, sqlx::Error> {
-    let sql = format!(
-        "UPDATE public.assessment_questions \
-         SET name = $2, question_data = $3, updated_at = $4 \
-         WHERE id = $1 RETURNING {AQ_COLS}"
-    );
-    let row: AssessmentQuestionRow = sqlx::query_as(&sql)
-        .bind(id)
-        .bind(name)
-        .bind(question_data)
-        .bind(now)
-        .fetch_one(pool)
-        .await?;
-    if let Some(bid) = row.assessment_question_bank_id {
-        let _ = sqlx::query(
-            "UPDATE public.assessment_question_banks SET updated_at = $2 WHERE id = $1",
-        )
-        .bind(bid)
-        .bind(now)
-        .execute(pool)
-        .await;
-    }
-    Ok(row)
-}
-
 #[allow(clippy::too_many_arguments)]
 pub async fn update_quiz_question(
     pool: &PgPool,
@@ -4887,4 +4856,72 @@ pub async fn quiz_group_banks(
     .bind(bank_ids)
     .fetch_all(pool)
     .await
+}
+
+/// `QuizQuestion#update_question_regrade`: the regrade for `quiz_version`
+/// (created by `user_id` when new), then the question's option on it.
+pub async fn record_question_regrade(
+    pool: &PgPool,
+    quiz_id: i64,
+    quiz_version: i32,
+    user_id: i64,
+    quiz_question_id: i64,
+    option: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let existing: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM public.quiz_regrades WHERE quiz_id = $1 AND quiz_version = $2 ORDER BY id LIMIT 1",
+    )
+    .bind(quiz_id)
+    .bind(quiz_version)
+    .fetch_optional(pool)
+    .await?;
+    let regrade_id = match existing {
+        Some(id) => id,
+        None => {
+            sqlx::query_scalar(
+                "INSERT INTO public.quiz_regrades (user_id, quiz_id, quiz_version, created_at, updated_at) \
+                 VALUES ($1, $2, $3, $4, $4) RETURNING id",
+            )
+            .bind(user_id)
+            .bind(quiz_id)
+            .bind(quiz_version)
+            .bind(now)
+            .fetch_one(pool)
+            .await?
+        }
+    };
+    let qr: Option<(i64, String)> = sqlx::query_as(
+        "SELECT id, regrade_option FROM public.quiz_question_regrades \
+         WHERE quiz_question_id = $1 AND quiz_regrade_id = $2 ORDER BY id LIMIT 1",
+    )
+    .bind(quiz_question_id)
+    .bind(regrade_id)
+    .fetch_optional(pool)
+    .await?;
+    match qr {
+        // `save!` on an unchanged record writes nothing
+        Some((_, old)) if old == option => {}
+        Some((id, _)) => {
+            sqlx::query("UPDATE public.quiz_question_regrades SET regrade_option = $2, updated_at = $3 WHERE id = $1")
+                .bind(id)
+                .bind(option)
+                .bind(now)
+                .execute(pool)
+                .await?;
+        }
+        None => {
+            sqlx::query(
+                "INSERT INTO public.quiz_question_regrades (quiz_regrade_id, quiz_question_id, regrade_option, created_at, updated_at) \
+                 VALUES ($1, $2, $3, $4, $4)",
+            )
+            .bind(regrade_id)
+            .bind(quiz_question_id)
+            .bind(option)
+            .bind(now)
+            .execute(pool)
+            .await?;
+        }
+    }
+    Ok(())
 }
