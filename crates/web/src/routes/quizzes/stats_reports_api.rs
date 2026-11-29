@@ -53,7 +53,8 @@ fn status_symbol(status: StatusCode) -> &'static str {
         StatusCode::FORBIDDEN => "forbidden",
         StatusCode::NOT_FOUND => "not_found",
         StatusCode::CONFLICT => "conflict",
-        StatusCode::UNPROCESSABLE_ENTITY => "unprocessable_entity",
+        // (Rack 3.1 names 422 `unprocessable_content`)
+        StatusCode::UNPROCESSABLE_ENTITY => "unprocessable_content",
         _ => "error",
     }
 }

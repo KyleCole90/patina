@@ -48,7 +48,8 @@ fn status_symbol(status: StatusCode) -> &'static str {
         StatusCode::FORBIDDEN => "forbidden",
         StatusCode::NOT_FOUND => "not_found",
         StatusCode::CONFLICT => "conflict",
-        StatusCode::UNPROCESSABLE_ENTITY => "unprocessable_entity",
+        // (Rack 3.1 names 422 `unprocessable_content`)
+        StatusCode::UNPROCESSABLE_ENTITY => "unprocessable_content",
         _ => "error",
     }
 }
@@ -1603,6 +1604,13 @@ async fn formatted_answer_action(
             });
         match format_number_with_precision(raw_ans, has_prec) {
             Some(s) => s,
+            // `number_with_precision` hands back what `Float()` can't read; with
+            // no digit (and no Infinity/NaN spelling) nothing can be read
+            None if !raw_ans.bytes().any(|b| b.is_ascii_digit())
+                && !["inf", "nan"].iter().any(|w| raw_ans.to_ascii_lowercase().contains(w)) =>
+            {
+                raw_ans.to_string()
+            }
             None => return Err(Fallback("formatted_answer non-standard numerical format")),
         }
     } else {
