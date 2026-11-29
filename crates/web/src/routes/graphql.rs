@@ -198,6 +198,7 @@ async fn execute_action(call: Call, accept_json: bool, raw: LoginRedirectHeaders
     if let Some(res) = ops_w12_outcomes::dispatch(&gql).await { return res; }
     if let Some(res) = ops_w12_writes::dispatch(&gql).await { return res; }
     if let Some(res) = ops_w12_inbox::dispatch(&gql).await { return res; }
+    if let Some(res) = ops_w13::dispatch(&gql).await { return res; }
     if let Some(res) = ops_reads::dispatch(&gql).await { return res; }
     if let Some(res) = ops_modules::dispatch(&gql).await {
         return res;
@@ -237,6 +238,7 @@ async fn execute_action(call: Call, accept_json: bool, raw: LoginRedirectHeaders
         return res;
     }
 
+    tracing::info!(op = %gql.op_name, hash = %gql.doc_hash, "graphql unported operation");
     Err(Fallback("graphql: unported operation"))
 }
 
