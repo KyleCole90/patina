@@ -3864,3 +3864,16 @@ pub async fn grading_period_assignment_ids(
     .await
     .map(Some)
 }
+
+/// The ids among `ids` whose quiz submission is `completed?`.
+pub async fn completed_quiz_submission_ids(pool: &PgPool, ids: &[i64]) -> Result<Vec<i64>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_scalar(
+        "SELECT id FROM public.quiz_submissions WHERE id = ANY($1) AND workflow_state IN ('complete', 'pending_review')",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}

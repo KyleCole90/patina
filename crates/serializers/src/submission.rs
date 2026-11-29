@@ -797,8 +797,14 @@ impl AssignmentView<'_> {
         {
             return Ok("submitted");
         }
+        // `submission_type == "online_quiz" && quiz_submission.completed?` (nil raises)
         if s.submission_type.as_deref() == Some("online_quiz") {
-            return Err(Unported("submission_status online_quiz completion"));
+            let Some(qs) = s.quiz_submission_id else {
+                return Err(Unported("submission_status online_quiz completion"));
+            };
+            if self.rows.quiz_submissions_completed.contains(&qs) {
+                return Ok("submitted");
+            }
         }
         Ok("unsubmitted")
     }

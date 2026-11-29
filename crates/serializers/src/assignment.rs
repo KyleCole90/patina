@@ -62,6 +62,8 @@ pub struct AssignmentRows {
     pub submissions_with_originality_reports: HashSet<i64>,
     /// `quiz_submission_id` -> `Submission#quiz_submission_version` (missing: no such row).
     pub quiz_submission_version: HashMap<i64, Result<Option<i32>, String>>,
+    /// `quiz_submission_id`s whose quiz submission is `completed?` (complete or pending_review).
+    pub quiz_submissions_completed: HashSet<i64>,
     /// Assignments with an `assignment_configuration_tool_lookups` row, loaded when a
     /// submission has `turnitin_data`.
     pub assignments_with_tool_lookups: HashSet<i64>,
@@ -515,6 +517,8 @@ impl AssignmentRows {
         let qs_ids = uniq(subs.iter().filter_map(|s| s.quiz_submission_id));
         r.quiz_submission_version =
             canvas_db::submissions_rows::quiz_submission_finished_versions(pool, &qs_ids).await?;
+        r.quiz_submissions_completed =
+            canvas_db::submissions_rows::completed_quiz_submission_ids(pool, &qs_ids).await?.into_iter().collect();
         let tii_asg_ids = uniq(
             subs.iter()
                 .filter(|s| s.turnitin_data.as_deref().is_some_and(|t| !t.trim().is_empty()))
