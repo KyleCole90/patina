@@ -650,7 +650,7 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
         return Err(Fallback("courses#settings course_visibility_overrides"));
     }
     let course_settings = Settings::parse(course.settings.as_deref());
-    if course_settings.truthy("self_enrollment") || course.self_enrollment.unwrap_or(false) {
+    if course_settings.truthy("self_enrollment") {
         return Err(Fallback("courses#settings self_enrollment"));
     }
 
@@ -2169,12 +2169,17 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
     if sdb::root_self_registration(pool, course.root_account_id).await? {
         return Err(Fallback("courses#settings root self registration"));
     }
-    if sdb::has_self_enrollment_code(pool, cid).await? {
-        return Err(Fallback("courses#settings self_enrollment_code"));
-    }
+    // `enroll_url(@context.self_enrollment_code || '{{ self_enrollment_code }}')`
+    let self_enrolling = course.self_enrollment.unwrap_or(false);
+    let enroll_code = match course.self_enrollment_code.as_deref() {
+        Some(code) if code.bytes().all(|b| b.is_ascii_alphanumeric()) => code.to_string(),
+        Some(_) => return Err(Fallback("courses#settings self_enrollment_code")),
+        None => "%7B%7B%20self_enrollment_code%20%7D%7D".to_string(),
+    };
+    let message_style = if self_enrolling && self_enrollment_allowed && !is_master_course { "" } else { "display: none;" };
     let _ = write!(
         content,
-        "      <div class=\"form-row\">\n        <div></div>\n        <div colspan=\"3\">\n          <span class=\"self_enrollment_message\" style=\"display: none;\">This course has enabled open enrollment. Students can\nself-enroll in the course once you share with them this URL:\n<b>{base_url}/enroll/%7B%7B%20self_enrollment_code%20%7D%7D</b>\n</span>\n"
+        "      <div class=\"form-row\">\n        <div></div>\n        <div colspan=\"3\">\n          <span class=\"self_enrollment_message\" style=\"{message_style}\">This course has enabled open enrollment. Students can\nself-enroll in the course once you share with them this URL:\n<b>{base_url}/enroll/{enroll_code}</b>\n</span>\n"
     );
     if !elementary_homeroom {
         content.push_str("          <div class=\"course_form_more_options\" style=\"padding-left: 20px;\">\n");
@@ -2188,7 +2193,7 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
             let _ = write!(
                 content,
                 "            <div class=\"checkbox-flex-container\">{}<label for=\"course_self_enrollment\">{se_lbl}</label></div><br/>\n            <div class=\"open_enrollment_holder checkbox-flex-container\" style=\"display: none;\">{}<label for=\"course_open_enrollment\">Add a &quot;Join this Course&quot; link to the course home page</label><br/></div>\n",
-                render_checkbox("course_self_enrollment", "course[self_enrollment]", false, !can_manage, Some("self_enrollment_checkbox")),
+                render_checkbox("course_self_enrollment", "course[self_enrollment]", self_enrolling, !can_manage, Some("self_enrollment_checkbox")),
                 render_checkbox("course_open_enrollment", "course[open_enrollment]", open_enr, !can_manage, None),
             );
         }
