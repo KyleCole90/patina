@@ -70,6 +70,7 @@ pub mod submissions_rows;
 mod shards;
 pub mod unported;
 pub mod users;
+pub mod users_profile_form;
 pub mod users_rows;
 pub mod gradebook_rows;
 pub mod gradebook_rubrics_rows;
