@@ -1819,7 +1819,7 @@ const CENSOR_QUESTION_TYPE_ANSWERS_ALLOWLIST: &[&str] = &[
 
 const CENSOR_ANSWER_ATTRS_ALLOWLIST: &[&str] = &["id", "text", "html", "blank_id", "variables"];
 
-const QUESTION_HTML_FIELDS: &[&str] = &[
+pub(super) const QUESTION_HTML_FIELDS: &[&str] = &[
     "question_text",
     "comments_html",
     "correct_comments_html",
