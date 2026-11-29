@@ -2166,12 +2166,19 @@ fn yaml_opt_str(v: Option<&YamlValue>) -> Option<String> {
 
 fn yaml_opt_dt(v: Option<&YamlValue>) -> Option<NaiveDateTime> {
     match v? {
+        // (to UTC, keeping the fraction: `created_at > started_at` compares microseconds)
         YamlValue::Time(t) | YamlValue::DateTime(t) => chrono::NaiveDate::from_ymd_opt(
-            t.year as i32,
+            t.year,
             t.month as u32,
             t.day as u32,
         )
-        .and_then(|d| d.and_hms_opt(t.hour as u32, t.min as u32, t.sec as u32)),
+        .and_then(|d| d.and_hms_nano_opt(t.hour as u32, t.min as u32, t.sec as u32, t.nsec))
+        .map(|dt| if t.utc { dt } else { dt - chrono::TimeDelta::seconds(i64::from(t.utc_offset)) }),
+        // a `TimeWithZone` dumps its UTC time as `utc`
+        YamlValue::Object { class, ivars } if class == "ActiveSupport::TimeWithZone" => ivars
+            .iter()
+            .find(|(k, _)| matches!(k, YamlValue::Str(s) if s == "utc"))
+            .and_then(|(_, t)| yaml_opt_dt(Some(t))),
         YamlValue::Str(s) => parse_iso8601_utc(s),
         _ => None,
     }

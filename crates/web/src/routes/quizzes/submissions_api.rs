@@ -306,15 +306,11 @@ async fn events_index_action(
         ));
     }
 
-    let mut historical = false;
     let qs = if let Some(raw_att) = call.params.get("attempt").filter(|s| !s.trim().is_empty()) {
         let req_att = raw_att.trim().parse::<i32>().unwrap_or(-1);
         if qs.attempt != Some(req_att) {
             match load_quiz_submission_for_attempt(pool, &qs, req_att).await? {
-                Some((_, hist_qs)) => {
-                    historical = true;
-                    hist_qs
-                }
+                Some((_, hist_qs)) => hist_qs,
                 None => return Ok(call.error(ApiError::NotFound)),
             }
         } else {
@@ -325,12 +321,10 @@ async fn events_index_action(
     };
 
     let attempt = qs.attempt.unwrap_or(1);
-    // `created_at > :started_at` matches nothing while the live submission's
-    // `started_at` is nil (an older attempt's comes from its version, which
-    // must have one)
+    // `created_at > :started_at` matches nothing while `started_at` is nil
+    // (an older attempt's comes from its version)
     let events = match qs.started_at {
         Some(started_at) => qdb::list_quiz_submission_events(pool, qs.id, attempt, started_at).await?,
-        None if historical => return Err(Fallback("quiz_submission_events nil started_at")),
         None => Vec::new(),
     };
 
