@@ -40,9 +40,9 @@ def send(base, side, method, path, body, who):
         data = json.dumps(body).encode()
     try:
         r = opener.open(urllib.request.Request(base + path, data=data, headers=h, method=method), timeout=90)
-        return r.status, r.read().decode()
+        return r.status, r.read().decode(), r.headers.get("Location")
     except urllib.error.HTTPError as e:
-        return e.code, e.read().decode()
+        return e.code, e.read().decode(), e.headers.get("Location")
 
 def norm(side, text):
     ids = {v: f"<{k}>" for k, v in fx[side].items() if isinstance(v, int)}
@@ -54,7 +54,7 @@ def norm(side, text):
             m = re.search(r'<nav id="breadcrumbs".*?</nav>', text, re.S)
             text = re.sub(r"\s+", " ", m.group(0)) if m else "NO CRUMBS"
             for n, name in sorted(ids.items(), key=lambda kv: -len(str(kv[0]))):
-                text = re.sub(rf"(?<![0-9]){n}(?![0-9])", name, text)
+                text = re.sub(rf"(?<![0-9A-Za-z]){n}(?![0-9A-Za-z])", name, text)
             return text
         m = re.search(r'ENV = (\{.*?\});\n', text, re.S)
         if not m:
@@ -64,6 +64,11 @@ def norm(side, text):
             body.pop(k, None)
         if cfg.get("env_keys"):
             body = {k: body.get(k) for k in cfg["env_keys"]}
+        if cfg.get("main"):
+            mm = re.search(r'<div id="content" class="ic-Layout-contentMain" role="main">(.*?)<div id="right-side-wrapper"', text, re.S)
+            sidem = re.search(r'<aside id="right-side">(.*?)</aside>', text, re.S)
+            body = {"env": body, "main": re.sub(r"\s+", " ", mm.group(1) if mm else "").replace("> <", "><"),
+                    "side": re.sub(r"\s+", " ", sidem.group(1) if sidem else "").replace("> <", "><")}
     ids = {v: f"<{k}>" for k, v in fx[side].items() if isinstance(v, int)}
     # a created record's own id (`new_id_paths = [("assignment", "id")]`)
     for path in cfg.get("new_id_paths", []):
@@ -87,11 +92,14 @@ def norm(side, text):
             return ids[v]
         if isinstance(v, str):
             for n, name in sorted(ids.items(), key=lambda kv: -len(str(kv[0]))):
-                v = re.sub(rf"(?<![0-9]){n}(?![0-9])", name, v)
+                v = re.sub(rf"(?<![0-9A-Za-z]){n}(?![0-9A-Za-z])", name, v)
         return v
     return walk(body)
 
 def field_diff(a, b, path=""):
+    if isinstance(a, str) and isinstance(b, str) and a != b and len(a) > 200:
+        i = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
+        return [f"{path} @{i}: rails=...{a[max(0, i - 120):i + 160]} rust=...{b[max(0, i - 120):i + 160]}"]
     if isinstance(a, dict) and isinstance(b, dict):
         return [d for k in sorted(set(a) | set(b)) for d in field_diff(a.get(k), b.get(k), f"{path}.{k}")]
     if isinstance(a, list) and isinstance(b, list) and len(a) == len(b):
@@ -104,6 +112,9 @@ for name, method, path, body, who in steps:
     a = send(rails, "rails", method, path.format(**fx["rails"]), body, who)
     b = send(rust, "rust", method, path.format(**fx["rust"]), body, who)
     na, nb = norm("rails", a[1]), norm("rust", b[1])
+    loc = lambda side, l: norm(side, json.dumps(l)) if l else None
+    if loc("rails", a[2]) != loc("rust", b[2]):
+        na, nb = {"location": loc("rails", a[2])}, {"location": loc("rust", b[2])}
     if a[0] == b[0] and na == nb:
         ok += 1
         print(f"ok   {name} ({a[0]})")

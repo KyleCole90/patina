@@ -210,7 +210,7 @@ fn calc_method_as_json(m: &OutcomeCalculationMethodRow) -> Value {
     Value::Object(obj)
 }
 
-async fn insert_mastery_scales_js_env(
+pub(crate) async fn insert_mastery_scales_js_env(
     env: &mut Map<String, Value>,
     req: &Req,
     mastery_scales: bool,

@@ -94,7 +94,8 @@ async fn assignments_index_inner(req: Req, raw_course: String, headers: axum::ht
         .await;
     }
     if !ctx.tab_enabled(page::nav::TAB_ASSIGNMENTS) {
-        return Err(Fallback("assignments#index tab disabled"));
+        // `render_tab_disabled`: flash notice and a redirect to the course
+        return crate::routes::discussions::pages::redirect_course_tab_disabled(&req, &headers, &shell.base_url, course_id);
     }
 
     let pool = req.ctx.app.db.default_pool();

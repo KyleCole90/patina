@@ -5935,3 +5935,16 @@ pub async fn assignment_sole_graded_topic(pool: &PgPool, assignment_id: i64) -> 
     .await?;
     Ok((!others).then_some(*id))
 }
+
+/// The `type`s of a user's active (not deleted, rejected, completed or inactive)
+/// enrollments in a course.
+pub async fn user_course_enrollment_types(pool: &PgPool, course_id: i64, user_id: i64) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT type FROM public.enrollments WHERE course_id = $1 AND user_id = $2 \
+         AND workflow_state NOT IN ('deleted', 'rejected', 'completed', 'inactive') ORDER BY type",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}

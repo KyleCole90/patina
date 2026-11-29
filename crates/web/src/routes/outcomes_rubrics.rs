@@ -13,7 +13,7 @@
 
 mod academic_benchmark;
 pub(crate) mod common;
-mod html;
+pub(crate) mod html;
 mod live_assessments;
 mod lmgb;
 mod outcome_groups;

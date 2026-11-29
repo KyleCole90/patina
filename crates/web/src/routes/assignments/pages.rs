@@ -2452,12 +2452,17 @@ async fn show_assignment_inner(
         .feature_enabled(&course_target, "enhanced_rubrics")
         .await?;
     let enhanced_rubrics = enh_rubrics_site && enh_rubrics_course;
-    if fenv
-        .feature_enabled(&root_target, "account_level_mastery_scales")
-        .await?
-    {
-        return Err(Fallback("assignments#show account_level_mastery_scales"));
-    }
+    // `mastery_scales_js_env`
+    let mastery_scales = fenv.feature_enabled(&root_target, "account_level_mastery_scales").await?;
+    crate::routes::outcomes_rubrics::html::insert_mastery_scales_js_env(
+        &mut env,
+        &req,
+        mastery_scales,
+        "Course",
+        course_id,
+        course_env.account_id,
+    )
+    .await?;
     // `_submit_assignment` renders for a teacher who can also submit
     let submit = if can_submit {
         Some(submit_form(&req, &fenv, &course_target, &root_target, &course_env, &account_chain, a_row, me).await?)
@@ -3378,12 +3383,6 @@ async fn show_classic_student_view(
     let active_rubric =
         super::rubric_views::load_active_rubric(req, shell, pool, &ctx, course_id, asg_id).await?;
     let has_active_rubric = active_rubric.is_some();
-    if fenv
-        .feature_enabled(root_target, "account_level_mastery_scales")
-        .await?
-    {
-        return Err(Fallback("assignments#show account_level_mastery_scales"));
-    }
 
     let desc_raw = a_row.description.as_deref().unwrap_or("");
     if desc_raw.contains("data-api-endpoint")
@@ -4037,12 +4036,29 @@ async fn show_classic_student_view(
             let catt_by_id: HashMap<i64, &store::SubmissionAttachmentPageRow> =
                 catt_rows.iter().map(|a| (a.id, a)).collect();
             for c in &comments_raw {
+                // `SubmissionComment#can_read_author?`
                 let is_anon = c.anonymous == Some(true);
-                let can_read_author = c.author_id == Some(me)
-                    || (!is_anon && !a_row.anonymous_peer_reviews);
-                if !can_read_author && is_anon {
-                    // Check if author has view_all_grades? For student's own submission, fallback if uncertain.
+                if c.author_id != Some(me) && c.author_id == Some(sub.user_id) {
+                    // the `anonymize_students?` clause for another viewer of the owner's comment
                     return Err(Fallback("assignments#show anonymous comment author"));
+                }
+                let mut can_read_author = c.author_id == Some(me)
+                    || (!is_anon && !a_row.anonymous_peer_reviews)
+                    || ctx.can("view_all_grades");
+                if !can_read_author {
+                    // `context.grants_right?(author, :view_all_grades)`: a teacher or TA
+                    // enrollment grants it, a student or observer one doesn't
+                    let kinds = match c.author_id {
+                        Some(aid) => store::user_course_enrollment_types(pool, course_id, aid).await?,
+                        None => Vec::new(),
+                    };
+                    if kinds.iter().any(|k| matches!(k.as_str(), "TeacherEnrollment" | "TaEnrollment")) {
+                        can_read_author = true;
+                    } else if kinds.is_empty()
+                        || kinds.iter().any(|k| !matches!(k.as_str(), "StudentEnrollment" | "StudentViewEnrollment" | "ObserverEnrollment"))
+                    {
+                        return Err(Fallback("assignments#show anonymous comment author"));
+                    }
                 }
                 let author = if can_read_author {
                     c.author_name.clone().unwrap_or_default()
@@ -4140,6 +4156,17 @@ async fn show_classic_student_view(
         css_bundles.push("side_tabs_table");
     }
 
+    // `mastery_scales_js_env` (classic page, locked or not)
+    let mastery_scales = fenv.feature_enabled(root_target, "account_level_mastery_scales").await?;
+    crate::routes::outcomes_rubrics::html::insert_mastery_scales_js_env(
+        &mut env,
+        req,
+        mastery_scales,
+        "Course",
+        course_id,
+        course_env.account_id,
+    )
+    .await?;
     let page = ctx.page_k5_mode(
         shell,
         Page {
