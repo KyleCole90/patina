@@ -314,6 +314,10 @@ pub struct CoursePerms {
     pub observed_student_ids: Vec<i64>,
     pub observed_active_student_ids: Vec<i64>,
     pub observed_student_sections: HashMap<i64, Vec<i64>>,
+    /// `user.differentiation_tags` group ids when the account lets quizzes be
+    /// assigned to them (`Some([])` when it doesn't); `None`: not loaded, so a
+    /// student's Group overrides go to Rails.
+    pub diff_tag_group_ids: Option<Vec<i64>>,
 }
 
 impl CoursePerms {
@@ -396,6 +400,7 @@ pub async fn eval_course_perms(
                 observed_student_ids: Vec::new(),
                 observed_active_student_ids: Vec::new(),
                 observed_student_sections: HashMap::new(),
+                diff_tag_group_ids: None,
             };
 
             if let Some(uid) = u {
@@ -847,6 +852,8 @@ pub struct ResolvedDate {
     pub base: bool,
     pub set_type: Option<String>,
     pub set_id: Option<i64>,
+    /// `as_hash_for(user)` drops the title of a Group the user can't read.
+    pub hide_title: bool,
 }
 
 impl ResolvedDate {
@@ -858,7 +865,9 @@ impl ResolvedDate {
         m.insert("due_at".into(), fmt_time(self.due_at));
         m.insert("unlock_at".into(), fmt_time(self.unlock_at));
         m.insert("lock_at".into(), fmt_time(self.lock_at));
-        m.insert("title".into(), Value::String(self.title.clone()));
+        if !self.hide_title {
+            m.insert("title".into(), Value::String(self.title.clone()));
+        }
         if self.base {
             m.insert("base".into(), Value::Bool(true));
         }
@@ -894,10 +903,13 @@ pub fn resolve_dates_visible_to(
         return Err(Fallback("dates_hash_visible_to with module overrides"));
     }
 
+    // (a student's Group overrides are differentiation tags: quizzes have no group category)
     if !is_admin
-        && all_ovs
-            .iter()
-            .any(|o| !matches!(o.set_type.as_str(), "CourseSection" | "ADHOC" | "Course" | "Noop"))
+        && all_ovs.iter().any(|o| match o.set_type.as_str() {
+            "CourseSection" | "ADHOC" | "Course" | "Noop" => false,
+            "Group" => cp.diff_tag_group_ids.is_none(),
+            _ => true,
+        })
     {
         return Err(Fallback("dates_hash_visible_to with group/noop overrides"));
     }
@@ -965,6 +977,11 @@ pub fn resolve_dates_visible_to(
                 "ADHOC" => override_students
                     .get(&o.id)
                     .is_some_and(|uids| uids.contains(&uid)),
+                // `differentiation_tag_overrides`
+                "Group" => cp
+                    .diff_tag_group_ids
+                    .as_ref()
+                    .is_some_and(|g| o.set_id.is_some_and(|sid| g.contains(&sid))),
                 _ => false,
             };
             if applies {
@@ -1018,6 +1035,7 @@ pub fn resolve_dates_visible_to(
             base: true,
             set_type: None,
             set_id: None,
+            hide_title: false,
         });
     }
 
@@ -1054,6 +1072,8 @@ pub fn resolve_dates_visible_to(
             base: false,
             set_type: Some(o.set_type.clone()),
             set_id: o.set_id,
+            // a student can't read a differentiation tag
+            hide_title: !is_admin && o.set_type == "Group",
         };
         if o.set_type == "CourseSection" {
             if let Some(sid) = o.set_id {

@@ -5070,3 +5070,15 @@ pub async fn align_outcome_to_bank(
     sqlx::query(touch).bind(ctx_id).bind(now).execute(pool).await?;
     Ok(())
 }
+
+/// `user.differentiation_tags`: non-collaborative groups the user has a
+/// membership (not deleted) in.
+pub async fn user_differentiation_tag_ids(pool: &PgPool, user_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT g.id FROM public.group_memberships gm JOIN public.groups g ON g.id = gm.group_id \
+         WHERE gm.user_id = $1 AND gm.workflow_state <> 'deleted' AND g.non_collaborative ORDER BY g.id",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
