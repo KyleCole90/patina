@@ -440,6 +440,8 @@ struct ParsedCatParams {
     non_collaborative: bool,
     /// `create_group_count=` (`auto_create_groups` after save).
     create_group_count: Option<i64>,
+    /// `assign_unassigned_members` runs after `create_groups` (synchronously).
+    assign_unassigned: bool,
     needs_fallback: Option<&'static str>,
 }
 
@@ -540,8 +542,6 @@ fn parse_cat_params(call: &Call, is_course: bool, deadline_enabled: bool) -> Res
 
     let needs_fallback = if create_member_count.is_some() {
         Some("group_category create_group_member_count")
-    } else if assign_unassigned {
-        Some("group_category auto_create_groups with assign_unassigned_members")
     } else if create_group_count.is_some_and(|c| c > 200) {
         Some("group_category create_group_count over max_groups_in_new_category")
     } else if p.boolean("group_by_section") {
@@ -558,8 +558,24 @@ fn parse_cat_params(call: &Call, is_course: bool, deadline_enabled: bool) -> Res
         group_limit,
         non_collaborative,
         create_group_count,
+        assign_unassigned,
         needs_fallback,
     })
+}
+
+/// `assign_unassigned_members` shuffles `unassigned_users` into the groups,
+/// so only the case with nobody to place is deterministic: it then just
+/// returns (`distribute_members_among_groups` with no members).
+async fn require_no_unassigned(call: &Call, parsed: &ParsedCatParams, ctx: &ContextObj, category: Option<i64>) -> Result<(), Fallback> {
+    if !parsed.assign_unassigned {
+        return Ok(());
+    }
+    let Some(course) = ctx.as_course() else { return Ok(()) };
+    let pool = call.ctx.app.db.default_pool();
+    if gdb::course_students_not_in_category_groups(pool, course.id, category).await? > 0 {
+        return Err(Fallback("group_category assign_unassigned_members shuffles members"));
+    }
+    Ok(())
 }
 
 /// `GroupCategory#create_groups(num)` from the `auto_create_groups` after_save hook:
@@ -656,6 +672,7 @@ async fn create_action(call: Call, input: ContextInput, lang: Option<String>) ->
     if let Some(why) = parsed.needs_fallback {
         return Err(Fallback(why));
     }
+    require_no_unassigned(&call, &parsed, &ctx, None).await?;
 
     // Validations matching `app/models/group_category.rb`
     let name = parsed.name.as_deref().unwrap_or("");
@@ -788,6 +805,7 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
     if let Some(why) = parsed.needs_fallback {
         return Err(Fallback(why));
     }
+    require_no_unassigned(&call, &parsed, &ctx, Some(cat.id)).await?;
 
     // If changing self_signup to "restricted", check has_heterogenous_group?
     if parsed.self_signup.as_deref() == Some("restricted")

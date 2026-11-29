@@ -4023,3 +4023,21 @@ pub async fn group_has_user_services(pool: &PgPool, group_id: i64, user_id: i64)
     .fetch_one(pool)
     .await
 }
+
+/// `Course#users_not_in_groups(category.groups.active).count`: users with a
+/// not-ended StudentEnrollment in the course and no accepted-or-invited
+/// membership in the category's active groups (`None`: a new category).
+pub async fn course_students_not_in_category_groups(pool: &PgPool, course_id: i64, category_id: Option<i64>) -> Result<i64, Error> {
+    sqlx::query_scalar(
+        "SELECT COUNT(DISTINCT e.user_id) FROM public.enrollments e
+         WHERE e.course_id = $1 AND e.type = 'StudentEnrollment'
+           AND e.workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive')
+           AND NOT EXISTS (SELECT 1 FROM public.group_memberships gm JOIN public.groups g ON g.id = gm.group_id
+                           WHERE gm.user_id = e.user_id AND g.group_category_id = $2 AND g.workflow_state <> 'deleted'
+                             AND gm.workflow_state <> 'deleted')",
+    )
+    .bind(course_id)
+    .bind(category_id)
+    .fetch_one(pool)
+    .await
+}
