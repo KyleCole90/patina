@@ -38,6 +38,7 @@ mod quizzes;
 mod migrations;
 mod lti;
 mod gradebook;
+mod microfrontends;
 
 use axum::Router;
 use axum::routing::{MethodRouter, get};
@@ -93,6 +94,7 @@ pub fn table() -> Router<AppState> {
         .merge(migrations::routes())
         .merge(lti::routes())
         .merge(gradebook::routes())
+        .merge(microfrontends::routes())
 }
 
 pub(crate) fn ported(route: MethodRouter<AppState>) -> MethodRouter<AppState> {
