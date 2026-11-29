@@ -180,7 +180,7 @@ pub struct Page {
     /// an HTML request.
     pub context_crumbs: usize,
     /// `ENV.csp` when CSP is enforced (see [`csp::course_policy`]).
-    pub csp: Option<String>,
+    pub csp: Option<csp::Policy>,
     /// `@headers = false`: omits global nav (`nav_header.html`), `navigation_header`
     /// JS bundle, and `.ic-Layout-watermark`, and adds `no-headers` to `<body>`.
     pub no_headers: bool,

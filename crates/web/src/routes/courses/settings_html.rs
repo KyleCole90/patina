@@ -2631,7 +2631,7 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
             content,
             right_side: Some(right),
             raw_env_keys: vec!["ALERTS"],
-            csp: csp_policy.map(|p| p.env),
+            csp: csp_policy,
             ..Page::default()
         },
     );

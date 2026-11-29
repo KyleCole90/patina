@@ -295,9 +295,10 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     if page.active_tab.is_some() || !js_env.contains_key("active_context_tab") {
         js_env.insert("active_context_tab".into(), json!(page.active_tab));
     }
-    if let Some(csp) = page.csp.take() {
-        js_env.insert("csp".into(), json!(csp));
-    }
+    let csp_header = page.csp.take().map(|csp| {
+        js_env.insert("csp".into(), json!(csp.env));
+        csp.header
+    });
     let mut js_env = Value::Object(js_env);
     // a dotted key names a nested value (`DISCUSSION_TOPIC.ATTRIBUTES.x`)
     let raw: Vec<(&str, Value)> = page
@@ -642,7 +643,8 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
         set(h, "x-canvas-real-user-id", &shell.global_id(m.real_user_id).to_string());
     }
     // set_response_headers: `HostUrl.context_hosts` is the default host
-    set(h, "content-security-policy", &format!("frame-ancestors 'self' {};", shell.default_host));
+    let csp_header = csp_header.unwrap_or_default();
+    set(h, "content-security-policy", &format!("{csp_header}frame-ancestors 'self' {};", shell.default_host));
     let masked = canvas_core::csrf::mask(&req.ctx.csrf.token, random_pad());
     let cookie: String = form_urlencoded::byte_serialize(masked.as_bytes()).collect();
     h.append(header::SET_COOKIE, HeaderValue::from_str(&format!("_csrf_token={cookie}; path=/")).expect("cookie"));

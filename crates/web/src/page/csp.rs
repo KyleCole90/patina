@@ -9,10 +9,12 @@ use super::Shell;
 use super::shell::Owner;
 use crate::api::Fallback;
 
-/// `ENV.csp` (`csp_iframe_attribute`). `add_csp_for_root`'s header never
-/// applies: `set_response_headers` already set a `Content-Security-Policy`.
+/// `ENV.csp` (`csp_iframe_attribute`) and the `Content-Security-Policy`
+/// prefix `add_csp_for_root` sets at render, before `set_response_headers`
+/// appends `frame-ancestors`.
 pub struct Policy {
     pub env: String,
+    pub header: String,
 }
 
 /// For the course whose account chain (root first, as [`chain_ids`]
@@ -36,12 +38,12 @@ pub async fn other_root_course_env(
     account_id: i64,
     root_account_id: i64,
     root_flag: bool,
-) -> Result<Option<String>, Fallback> {
+) -> Result<Option<Policy>, Fallback> {
     if root_account_id == shell.root.id || !root_flag {
         return Ok(None);
     }
     let chain = chain_ids(pool, account_id).await?;
-    Ok(course_policy_with_flag(pool, shell, course_id, &chain, true).await?.map(|p| p.env))
+    course_policy_with_flag(pool, shell, course_id, &chain, true).await
 }
 
 /// [`course_policy`] with `javascript_csp` read off the course's own root
@@ -98,6 +100,7 @@ pub async fn course_policy_with_flag(
         env: format!(
             "frame-src 'self' {framed} blob: rldb:; script-src 'self' 'unsafe-eval' 'unsafe-inline' {plain}; object-src 'self' {plain}; "
         ),
+        header: format!("frame-src 'self' blob: rldb: {framed}; "),
     }))
 }
 

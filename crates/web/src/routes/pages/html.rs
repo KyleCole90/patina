@@ -1602,7 +1602,7 @@ async fn course_root_csp(
     fenv: &Env<'_>,
     shell: &Shell,
     course: &CourseRow,
-) -> Result<Option<String>, Fallback> {
+) -> Result<Option<crate::page::csp::Policy>, Fallback> {
     if course.root_account_id == shell.root.id
         || !flag_on(fenv, ContextRef::Account(course.root_account_id), "javascript_csp").await?
     {
@@ -1610,7 +1610,7 @@ async fn course_root_csp(
     }
     let pool = fenv.pool;
     let chain = crate::page::csp::chain_ids(pool, course.account_id).await?;
-    Ok(crate::page::csp::course_policy_with_flag(pool, shell, course.id, &chain, true).await?.map(|p| p.env))
+    crate::page::csp::course_policy_with_flag(pool, shell, course.id, &chain, true).await
 }
 
 async fn guard_show_flags(
@@ -1618,7 +1618,7 @@ async fn guard_show_flags(
     shell: &Shell,
     course: &CourseRow,
     is_student: bool,
-) -> Result<Option<String>, Fallback> {
+) -> Result<Option<crate::page::csp::Policy>, Fallback> {
     let csp = course_root_csp(fenv, shell, course).await?;
     if flag_on(fenv, ContextRef::Account(course.root_account_id), "outcome_alignment_non_scoring_content").await? {
         return Err(Fallback("outcome_alignment_non_scoring_content"));
