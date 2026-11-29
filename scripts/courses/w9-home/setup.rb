@@ -69,4 +69,14 @@ c3.enroll_teacher(User.find(teacher[:id]), enrollment_state: "active")
 c3.enroll_student(User.find(student[:id]), enrollment_state: "active")
 c3.context_modules.create!(name: "M")
 
-puts({ users: { admin:, teacher:, ta:, student:, observer:, outsider: }, c1: c1.id, c2: c2.id, c3: c3.id }.to_json)
+# a course under another root account, reached from the default domain
+other = Account.create!(name: "Other Root")
+c4 = Course.create!(name: "Other Root Course", account: other, root_account: other, workflow_state: "available", default_view: "modules")
+c4.enroll_teacher(User.find(teacher[:id]), enrollment_state: "active")
+c4.enroll_student(User.find(student[:id]), enrollment_state: "active")
+c4.context_modules.create!(name: "Elsewhere")
+c5 = Course.create!(name: "Other Root Feed", account: other, root_account: other, workflow_state: "available", default_view: "feed")
+c5.enroll_teacher(User.find(teacher[:id]), enrollment_state: "active")
+c5.enroll_student(User.find(student[:id]), enrollment_state: "active")
+
+puts({ users: { admin:, teacher:, ta:, student:, observer:, outsider: }, c1: c1.id, c2: c2.id, c3: c3.id, c4: c4.id, c5: c5.id }.to_json)

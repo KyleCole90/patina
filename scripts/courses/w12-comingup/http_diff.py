@@ -109,7 +109,7 @@ for kind, cid in s["courses"].items():
         (sa, ba, _), (sb, bb, rust) = get(RAILS, who, cid), get(RUST, who, cid)
         la, lb = right(ba), right(bb)
         # a section-limited grader's to-do counts go to Rails (the shared count limits to its sections)
-        expect_rust = not (who == "ta" and kind in ("todo", "many"))
+        expect_rust = True
         good = sa == sb and la == lb and rust == expect_rust
         total += 1; ok += good
         print(("same " if good else "DIFF ") + f"{kind} {who} ({'rust' if rust else 'fallback'}) {sa} items={sum(1 for l in la if l.strip().startswith('<li'))}")

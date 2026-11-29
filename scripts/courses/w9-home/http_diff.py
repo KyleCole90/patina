@@ -82,6 +82,7 @@ def env_diff(a, b, p="ENV"):
 
 c1, c2, c3 = setup["c1"], setup["c2"], setup["c3"]
 CASES = [(w, f"/courses/{c1}") for w in ("teacher", "admin", "ta", "student", "observer", "outsider", None)]
+CASES += [(w, f"/courses/{c}") for c in (setup["c4"], setup["c5"]) for w in ("teacher", "student", "admin")]
 CASES += [("teacher", f"/courses/{c2}"), ("admin", f"/courses/{c2}"), ("teacher", f"/courses/{c3}"), ("student", f"/courses/{c3}")]
 same = diff = 0
 for who, path in CASES:

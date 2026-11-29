@@ -36,6 +36,15 @@ if %w[assignment da].include?(kind)
   end
 end
 c.enroll_student(n, enrollment_state: "active") if %w[existing existing_asg].include?(kind)
+if %w[was_completed was_rejected was_deleted was_dated].include?(kind)
+  ex = c.enroll_student(n, enrollment_state: "active")
+  case kind
+  when "was_completed" then ex.complete!
+  when "was_rejected" then ex.update!(workflow_state: "invited"); ex.reject!
+  when "was_deleted" then ex.destroy
+  when "was_dated" then ex.update!(start_at: 1.day.ago, end_at: 30.days.from_now)
+  end
+end
 c.assignments.create!(title: "hw", points_possible: 10, workflow_state: "published") if kind == "existing_asg"
 [n, n2].each {{ |u| u.update_column(:updated_at, 1.hour.ago) }}
 puts JSON.generate(course: c.id, teacher_p: t.pseudonyms.first.id, user: n.id, user2: n2.id, token: n.token, token2: n2.token,
@@ -45,7 +54,7 @@ puts JSON.generate(course: c.id, teacher_p: t.pseudonyms.first.id, user: n.id, u
 def rows(ids):
     return runner(f'''
 es = Enrollment.where(course_id: {ids["course"]}, user_id: [{ids["user"]}, {ids["user2"]}]).order(:id)
-puts JSON.generate(es.map {{ |e| [e.type, e.role.name, e.workflow_state, e.course_section.name, e.limit_privileges_to_course_section, e.enrollment_state.state, e.uuid.length] }} +
+puts JSON.generate(es.map {{ |e| [e.type, e.role.name, e.workflow_state, e.course_section.name, e.limit_privileges_to_course_section, e.enrollment_state.state, e.uuid.length, e.start_at.nil?, e.sis_batch_id, e.updated_at > 1.minute.ago] }} +
   [User.where(id: [{ids["user"]}, {ids["user2"]}]).order(:id).map {{ |u| u.updated_at > 10.minutes.ago }},
    UserAccountAssociation.where(user_id: {ids["user"]}).count,
    Submission.where(user_id: [{ids["user"]}, {ids["user2"]}], assignment: Assignment.where(context_id: {ids["course"]})).order(:user_id).joins(:assignment).order("assignments.title")
@@ -92,7 +101,11 @@ CASES = [
     ("two users", "plain", [("user_tokens[]", "<token2>"), ("user_tokens[]", "<token>"), ("role_id", "<role>")], True),
     ("existing other role", "existing", [("user_tokens[]", "<token>"), ("role_id", "<role>")], True),
     ("existing same role", "existing", [("user_tokens[]", "<token>")], True),
-    ("existing limit change", "existing", [("user_tokens[]", "<token>"), ("limit_privileges_to_course_section", "true")], False),
+    ("existing limit change", "existing", [("user_tokens[]", "<token>"), ("limit_privileges_to_course_section", "true")], True),
+    ("re-add completed", "was_completed", [("user_tokens[]", "<token>")], True),
+    ("re-add rejected", "was_rejected", [("user_tokens[]", "<token>")], True),
+    ("re-add deleted", "was_deleted", [("user_tokens[]", "<token>")], True),
+    ("re-add dated", "was_dated", [("user_tokens[]", "<token>")], True),
     ("assignment", "assignment", [("user_tokens[]", "<token>"), ("role_id", "<role>")], True),
     ("assignment two", "assignment", [("user_tokens[]", "<token2>"), ("user_tokens[]", "<token>")], True),
     ("da section B", "da", [("user_tokens[]", "<token>"), ("course_section_id", "<section>")], True),
