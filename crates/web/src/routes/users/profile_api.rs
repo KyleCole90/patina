@@ -2634,36 +2634,6 @@ async fn expire_mobile_sessions_action(call: Call) -> Outcome {
 }
 
 // ============================================================================
-// PUT /profile (`profile#update`, 8 reqs) & PATCH /users/:id (`users#update` web, 1 req)
-// ============================================================================
-
-pub async fn profile_update(State(app): State<AppState>, req: Request) -> Response {
-    api::serve_json(app, req, profile_update_action).await
-}
-
-async fn profile_update_action(call: Call) -> Outcome {
-    let me = super::require_session_user(&call).await?;
-    let pool = call.ctx.app.db.default_pool();
-    let Some(user) = db::find_user(pool, me).await? else {
-        return Err(Fallback("profile#update user missing"));
-    };
-    let now = call.ctx.clock.now_naive();
-
-    if call.params.get("privacy_notice").is_some_and(|s| !s.is_empty()) {
-        let mut entries = decode_prefs_hash(user.preferences.as_deref())?;
-        let ts = now.format("%Y-%m-%d %H:%M:%S UTC").to_string();
-        pref_hash_set(&mut entries, "read_notification_privacy_info", Yaml::Str(ts));
-        let encoded = yaml::encode(&Yaml::Hash(entries));
-        db::update_user_preferences(pool, me, &encoded, now).await?;
-        return Ok(StatusCode::ALREADY_REPORTED.into_response());
-    }
-
-    // Complex profile form submissions (default_email_id, password changes, redirects with flash)
-    // hand off to Rails to keep flash & pseudonym updates exact.
-    Err(Fallback("profile#update form submission"))
-}
-
-// ============================================================================
 // POST /courses/:course_id/user_lists & POST /accounts/:account_id/user_lists (`user_lists#create`, 18 reqs)
 // ============================================================================
 

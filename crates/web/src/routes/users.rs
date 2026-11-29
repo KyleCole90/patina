@@ -249,7 +249,11 @@ pub fn routes() -> Router<AppState> {
         .route("/register_from_website", ported(get(pages::register_from_website)))
         .route(
             "/profile",
-            ported(get(profile_settings::profile_show_self).put(profile_api::profile_update)),
+            ported(
+                get(profile_settings::profile_show_self)
+                    .put(profile_update::profile_update)
+                    .post(profile_update::profile_method_override),
+            ),
         )
         .route("/profile/settings", ported(get(profile_settings::settings)))
         .route("/about/{id}", ported(get(profile_settings::profile_show_about)))

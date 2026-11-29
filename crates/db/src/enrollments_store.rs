@@ -995,8 +995,8 @@ pub async fn upsert_term_override(
     .bind(enrollment_type)
     .fetch_optional(&mut *conn)
     .await?;
-    // StickySisFields: a non-SIS save sticks each changed date field,
-    // appended after the already-stuck ones.
+    // StickySisFields: a non-SIS save sticks each changed date field;
+    // the column is written sorted.
     let (old_start, old_end, old_stuck) = existing.as_ref().map_or((None, None, None), |e| (e.1, e.2, e.3.clone()));
     let mut stuck: Vec<String> =
         old_stuck.unwrap_or_default().split(',').filter(|f| !f.is_empty()).map(str::to_string).collect();
@@ -1005,6 +1005,7 @@ pub async fn upsert_term_override(
             stuck.push(field.to_string());
         }
     }
+    stuck.sort();
     let stuck = (!stuck.is_empty()).then(|| stuck.join(","));
 
     if let Some((oid, ..)) = existing {
