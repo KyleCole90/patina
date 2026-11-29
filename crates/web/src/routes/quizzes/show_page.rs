@@ -72,6 +72,16 @@ pub fn image_url(name: &str) -> String {
         .unwrap_or_else(|| format!("/{logical}"))
 }
 
+/// `prefetch_assignment_external_tools`: the `assignment_view` launch definitions XHR.
+pub fn prefetch_assignment_external_tools(cid: i64) -> String {
+    let url = json!(format!("/api/v1/courses/{cid}/lti_apps/launch_definitions?placements%5B%5D=assignment_view"));
+    format!(
+        "<div id=\"assignment_external_tools\"><script>\n//<![CDATA[\n\
+         (window.prefetched_xhrs = (window.prefetched_xhrs || {{}}))[{url}] = fetch({url}, {{\"credentials\":\"same-origin\",\"headers\":{{\"Accept\":\"application/json+canvas-string-ids, application/json\",\"X-Requested-With\":\"XMLHttpRequest\"}}}})\n\
+         //]]>\n</script></div>\n"
+    )
+}
+
 pub fn html_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -2072,15 +2082,7 @@ fn render_show_content(a: ShowContentArgs<'_>) -> String {
         );
     }
 
-    // `prefetch_assignment_external_tools`
-    let prefetch_url = format!("/api/v1/courses/{cid}/lti_apps/launch_definitions?placements%5B%5D=assignment_view");
-    let _ = write!(
-        out,
-        "<div id=\"assignment_external_tools\"><script>\n//<![CDATA[\n\
-         (window.prefetched_xhrs = (window.prefetched_xhrs || {{}}))[{url_json}] = fetch({url_json}, {{\"credentials\":\"same-origin\",\"headers\":{{\"Accept\":\"application/json+canvas-string-ids, application/json\",\"X-Requested-With\":\"XMLHttpRequest\"}}}})\n\
-         //]]>\n</script></div>\n",
-        url_json = json!(prefetch_url)
-    );
+    out.push_str(&prefetch_assignment_external_tools(cid));
 
     out.push_str("<div id=\"module_sequence_footer\"></div>\n</div>\n");
     out

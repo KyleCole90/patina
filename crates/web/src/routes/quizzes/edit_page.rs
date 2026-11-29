@@ -1454,7 +1454,9 @@ fn render_edit_details(out: &mut String, a: &EditContentArgs<'_>) {
                    </div>\n",
         );
     }
-    out.push_str("</div>\n</form>\n</div>\n");
+    out.push_str("</div>\n</form>\n");
+    out.push_str(&super::show_page::prefetch_assignment_external_tools(a.course_id));
+    out.push_str("</div>\n");
 }
 
 enum RootEntry<'a> {
