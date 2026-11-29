@@ -3178,3 +3178,32 @@ pub async fn sections_with_student_enrollments(
     .fetch_all(pool)
     .await
 }
+
+/// `PeerReview::SubmissionCommonService`: the assessor's completed requests on
+/// the parent assignment, and their rubric assessments' `created_at`, ascending
+/// (`peer_reviews_submitted_at` for an assignment with a rubric).
+pub async fn completed_review_rubric_times(
+    pool: &PgPool,
+    parent_id: i64,
+    assessor_id: i64,
+) -> Result<(i64, Vec<NaiveDateTime>), sqlx::Error> {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM public.assessment_requests ar JOIN public.submissions s ON s.id = ar.asset_id
+         WHERE ar.workflow_state = 'completed' AND ar.assessor_id = $1 AND s.assignment_id = $2",
+    )
+    .bind(assessor_id)
+    .bind(parent_id)
+    .fetch_one(pool)
+    .await?;
+    let times: Vec<NaiveDateTime> = sqlx::query_scalar(
+        "SELECT ra.created_at FROM public.assessment_requests ar JOIN public.submissions s ON s.id = ar.asset_id
+         JOIN public.rubric_assessments ra ON ra.id = ar.rubric_assessment_id
+         WHERE ar.workflow_state = 'completed' AND ar.assessor_id = $1 AND s.assignment_id = $2
+         ORDER BY ra.created_at ASC",
+    )
+    .bind(assessor_id)
+    .bind(parent_id)
+    .fetch_all(pool)
+    .await?;
+    Ok((count, times))
+}

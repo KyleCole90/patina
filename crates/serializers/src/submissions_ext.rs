@@ -477,10 +477,6 @@ pub fn submission_comment_json(
     asg: &adb::Assignment,
     use_html_comment: bool,
 ) -> Json {
-    if comment.media_comment_id.is_some() && comment.media_comment_type.is_some() {
-        return Err(Unported("submission_comment media_comment"));
-    }
-
     let can_read = av.view.viewer.is_some() && can_read_comment_author(av, comment, sub, asg);
 
     // `SubmissionComment#serialization_methods` includes `avatar_path` when `root_account.service_enabled?(:avatars)`.
@@ -530,6 +526,11 @@ pub fn submission_comment_json(
     if !use_html_comment {
         let plain = html_to_text(comment.comment.as_deref().unwrap_or(""));
         hash.insert("comment".into(), Value::String(plain));
+    }
+
+    if let (Some(mid), Some(_)) = (&comment.media_comment_id, &comment.media_comment_type) {
+        let loc = format!("submission_comment_{}", comment.id);
+        hash.insert("media_comment".into(), av.media_comment_json(&loc, mid, comment.media_comment_type.as_deref())?);
     }
 
     // Attachments on submission comment (`submission.assignment.attachments.where(id: ids)`).

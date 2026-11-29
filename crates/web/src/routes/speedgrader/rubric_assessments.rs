@@ -251,11 +251,19 @@ async fn create_action(
     } else {
         vec![]
     };
-    if pending_ars
-        .iter()
-        .any(|ar| ar.peer_review_sub_assignment_id.is_some())
-    {
-        return Err(Fallback("rubric_assessments#create peer_review_sub_assignment"));
+    // `PeerReview::SubmissionCreatorService` facts, read before any write.
+    let mut peer_review_subs = Vec::new();
+    for pr_sub_id in pending_ars.iter().filter_map(|ar| ar.peer_review_sub_assignment_id) {
+        if peer_review_subs.iter().any(|(id, _)| *id == pr_sub_id) {
+            continue;
+        }
+        let facts = canvas_db::graphql_w12_writes::peer_review_service_facts(pool, assignment.id, pr_sub_id, me)
+            .await?
+            .ok_or(Fallback("rubric_assessments#create peer_review_sub_assignment"))?;
+        if !facts.parent_has_rubric {
+            return Err(Fallback("rubric_assessments#create peer_review_sub_assignment"));
+        }
+        peer_review_subs.push((pr_sub_id, facts));
     }
 
     // Pre-check learning_outcome_results side effects (only for non-provisional grading assessments)
@@ -496,6 +504,11 @@ async fn create_action(
             now,
         )
         .await?;
+    }
+
+    // `PeerReview::SubmissionCreatorService#call` per completed peer review request.
+    for (pr_sub_id, facts) in &peer_review_subs {
+        submit_peer_review(&call, assignment.id, course.id, *pr_sub_id, facts, me, now).await?;
     }
 
     // `after_save :update_artifact`
@@ -797,6 +810,57 @@ struct Criterion {
     mastery_points: Option<f64>,
     criterion_use_range: bool,
     ratings: Vec<CriterionRating>,
+}
+
+/// Once the assessor has completed the required reviews, submit the peer review
+/// sub assignment at the `required`-th earliest rubric assessment time.
+async fn submit_peer_review(
+    call: &Call,
+    parent_id: i64,
+    course_id: i64,
+    pr_sub_id: i64,
+    facts: &canvas_db::graphql_w12_writes::PeerReviewServiceFacts,
+    assessor_id: i64,
+    now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+    use canvas_db::submissions_grading as sg;
+    if !(facts.parent_active && facts.parent_peer_reviews && facts.pr_active && facts.assessor_active && facts.pr_unsubmitted) {
+        return Ok(());
+    }
+    let pool = call.ctx.app.db.default_pool();
+    let (count, times) = db::completed_review_rubric_times(pool, parent_id, assessor_id).await?;
+    let required = i64::from(facts.peer_review_count);
+    if count < required {
+        return Ok(());
+    }
+    let submitted_at = times.iter().take(required.max(0) as usize).max().copied();
+    let (_, post_manually) = canvas_db::graphql_w12_writes::assignment_due_and_post_manually(pool, pr_sub_id)
+        .await?
+        .ok_or(Fallback("rubric_assessments#create peer_review_sub_assignment"))?;
+    let ek = crate::routes::submissions::sub_encryption_key(call)?.to_string();
+    let opts = sg::SubmitHomeworkOpts {
+        submission_type: Some("peer_review"),
+        body: None,
+        url: None,
+        attachment_ids: vec![],
+        media_comment_id: None,
+        media_comment_type: None,
+        submitted_at,
+        comment: None,
+        group_comment: false,
+        eula_agreement_timestamp: None,
+        resource_link_lookup_uuid: None,
+        annotatable_attachment_id: None,
+        effective_due_date: facts.pr_due_at,
+        post_manually,
+        discussion_checkpoints_enabled: false,
+        encryption_key: &ek,
+        request_id: "MISSING",
+    };
+    let res = sg::submit_homework(pool, pr_sub_id, assessor_id, &opts, now)
+        .await
+        .map_err(|_| Fallback("rubric_assessments#create peer review submit_homework"))?;
+    crate::routes::submissions::enqueue_submission_save_jobs(pool, course_id, &res.all_sub_ids, now).await
 }
 
 fn json_truthy_bool(v: &Value) -> bool {

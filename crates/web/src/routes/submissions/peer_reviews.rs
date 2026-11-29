@@ -653,7 +653,7 @@ async fn allocate_action(
             };
             let a = &arows.assignments[&asg.id];
             let vis = av.assignment_visible_to_user(a, Some(viewer));
-            let lock = av.assignment_lock_info(a)?.is_some();
+            let lock = av.assignment_lock_info(a)?.map(|l| (l.unlock_at, l.lock_at));
             Ok::<_, canvas_serializers::Unported>((vis, lock))
         })
         .await??;
@@ -706,8 +706,24 @@ async fn allocate_action(
         )));
     }
 
-    if is_locked {
-        return Err(Fallback("peer_reviews#allocate assignment locked date formatting"));
+    // `low_level_locked_for?`: a module lock has neither date and passes.
+    let lock_message = match is_locked {
+        Some((Some(t), _)) => Some(("The assignment is locked until", t)),
+        Some((None, Some(t))) => Some(("This assignment is no longer available as of", t)),
+        _ => None,
+    };
+    if let Some((prefix, t)) = lock_message {
+        // The TimeWithZone interpolates as `to_s` in `Time.zone`.
+        let (user_tz, root_tz) =
+            canvas_db::gradebook_rows::user_and_root_time_zones(pool, viewer, ctx.course.root_account_id).await?;
+        let utc = |z: &Option<String>| z.as_deref().is_none_or(|z| z.is_empty() || z == "UTC" || z == "Etc/UTC");
+        if !utc(&user_tz) || !utc(&root_tz) {
+            return Err(Fallback("peer_reviews#allocate assignment locked date formatting"));
+        }
+        return Ok(call.error(ApiError::Json(
+            StatusCode::FORBIDDEN,
+            json!({ "errors": { "base": format!("{prefix} {} UTC", t.format("%Y-%m-%d %H:%M:%S")) } }),
+        )));
     }
 
     // If a PeerReviewSubAssignment exists, validate its unlock/lock dates (falling back only

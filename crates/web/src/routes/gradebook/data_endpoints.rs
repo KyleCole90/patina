@@ -440,11 +440,30 @@ async fn gradebook_csv_enqueue(
     if !utc(&user_tz) || !utc(&root_tz) {
         return Err(Fallback("gradebook_csvs#create non-UTC Time.zone"));
     }
+    // The UI posts JSON: `current_view` is a boolean and `student_order` an
+    // array of id strings; Rails passes them through as-is.
+    fn scalar(p: &api::Param) -> Option<RubyValue> {
+        match p {
+            api::Param::Null => Some(RubyValue::Nil),
+            api::Param::Str(t) => Some(RubyValue::Str(t.clone())),
+            api::Param::Bool(b) => Some(RubyValue::Bool(*b)),
+            api::Param::Num(n) => n.parse().ok().map(RubyValue::Int),
+            _ => None,
+        }
+    }
     let text = |k: &str| -> Result<RubyValue, Fallback> {
         match call.params.value(k) {
-            None | Some(api::Param::Null) => Ok(RubyValue::Nil),
-            Some(api::Param::Str(t)) => Ok(RubyValue::Str(t.clone())),
-            Some(_) => Err(Fallback("gradebook_csvs#create non-string param")),
+            None => Ok(RubyValue::Nil),
+            Some(api::Param::List(items)) => items
+                .iter()
+                .map(|p| match p {
+                    api::Param::Null => None,
+                    p => scalar(p),
+                })
+                .collect::<Option<Vec<_>>>()
+                .map(RubyValue::Array)
+                .ok_or(Fallback("gradebook_csvs#create non-string param")),
+            Some(p) => scalar(p).ok_or(Fallback("gradebook_csvs#create non-string param")),
         }
     };
     let include_sis_id = perms.grants_course_any(course.id, Some(me), &["read_sis", "manage_sis"]).await?;
@@ -471,7 +490,7 @@ async fn gradebook_csv_enqueue(
     }
     // `allow_gradebook_show_first_last_names? && gradebook_show_first_last_names && params[...]`
     match call.params.value("show_student_first_last_name") {
-        None | Some(api::Param::Null) => {}
+        None | Some(api::Param::Null | api::Param::Bool(false)) => {}
         Some(p) => {
             let chain = canvas_db::page_env_store::account_chain_settings(pool, course.account_id).await?;
             let allowed = crate::page::env_helpers::account_inherited_bool(&chain, "allow_gradebook_show_first_last_names", false)

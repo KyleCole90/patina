@@ -403,6 +403,12 @@ impl<'a> Env<'a> {
         if call.ctx.login.as_ref().is_some_and(|l| l.real.is_some()) {
             return Err(Fallback("masquerading"));
         }
+        Self::acting_as(call).await
+    }
+
+    /// For actions that only read as `@current_user` (the masqueraded user)
+    /// and never look at the real user.
+    pub async fn acting_as(call: &'a Call) -> Result<Env<'a>, Fallback> {
         let pool = call.ctx.app.db.default_pool();
         let site_admin = canvas_db::accounts::special(pool, "site_admin")
             .await?

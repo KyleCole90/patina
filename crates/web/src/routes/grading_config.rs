@@ -235,8 +235,13 @@ async fn run(call: Call, meta: Meta, which: Which, action: Action, params: Vec<(
     if !call.ctx.api && !meta.wants_json {
         return Err(Fallback("grading page as HTML"));
     }
-    // an anonymous request answers from filters the port doesn't run
+    // an anonymous request answers from filters the port doesn't run, except
+    // the period reads, which `ApplicationController`'s `require_user`
+    // refuses before `get_context` (`redirect_to_login` as JSON)
     if call.ctx.login.is_none() {
+        if matches!(action, Action::CoursePeriods | Action::CoursePeriod) {
+            return Ok(context::render_json_unauthorized(&call));
+        }
         return Err(Fallback("anonymous request"));
     }
     let raw = params.first().map(|(_, v)| v.as_str()).unwrap_or_default();

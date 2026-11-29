@@ -2187,3 +2187,31 @@ pub async fn tools_in_contexts_any_state(
     .fetch_all(pool)
     .await
 }
+
+/// The columns `Lti::LtiAssignmentCreator#convert` reads, for
+/// `@context.assignments.active.find(id)`.
+#[derive(Debug, Clone, FromRow)]
+pub struct HomeworkAssignmentRow {
+    pub id: i64,
+    pub title: Option<String>,
+    pub points_possible: Option<f64>,
+    pub submission_types: Option<String>,
+    pub allowed_extensions: Option<String>,
+}
+
+pub async fn find_active_course_assignment(
+    pool: &PgPool,
+    course_id: i64,
+    id: i64,
+) -> Result<Option<HomeworkAssignmentRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, title, points_possible, submission_types, allowed_extensions
+         FROM public.assignments
+         WHERE id = $1 AND context_type = 'Course' AND context_id = $2
+           AND type = 'Assignment' AND workflow_state <> 'deleted'",
+    )
+    .bind(id)
+    .bind(course_id)
+    .fetch_optional(pool)
+    .await
+}

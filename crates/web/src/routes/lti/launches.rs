@@ -148,7 +148,8 @@ async fn generate_sessionless_launch_action(e: &Env<'_>, ctx: ContextKind) -> Ou
                 module_item_row = Some(tag);
             }
             Some("assessment") => {
-                let Some(raw_aid) = params.get("assignment_id").filter(|s| !s.is_empty()) else {
+                // `unless params[:assignment_id]`: only a missing param; "" goes on to `api_find`
+                let Some(raw_aid) = params.get("assignment_id") else {
                     return Ok(e.call.error(ApiError::Json(
                         StatusCode::BAD_REQUEST,
                         json!({
@@ -165,6 +166,10 @@ async fn generate_sessionless_launch_action(e: &Env<'_>, ctx: ContextKind) -> Ou
                 let ContextKind::Course(ref course) = ctx else {
                     return e.render(ApiError::NotFound);
                 };
+                // `api_find`: an id that is neither numeric nor a `sis_*:` lookup finds nothing
+                if !raw_aid.contains(':') && canvas_core::id::GlobalId::parse(raw_aid).is_none() {
+                    return e.render(ApiError::NotFound);
+                }
                 let aid = e.local_id(raw_aid)?;
                 let Some(asgn) = db::find_assignment_by_id(e.pool, aid).await? else {
                     return e.render(ApiError::NotFound);
@@ -448,7 +453,6 @@ async fn external_tool_show_html_action(
     let tid = parse_local_id(&raw_tool_id, shard)?;
 
     for complex in [
-        "assignment_id",
         "student_id",
         "secure_params",
         "resource_link_lookup_id",
@@ -773,7 +777,6 @@ async fn resource_selection_action(
     let cid = parse_local_id(&raw_course_id, shard)?;
     let tid = parse_local_id(&raw_tool_id, shard)?;
     for complex in [
-        "assignment_id",
         "student_id",
         "secure_params",
         "resource_link_lookup_id",
@@ -807,6 +810,12 @@ async fn resource_selection_action(
     ) {
         return Err(Fallback("resource_selection placement"));
     }
+    // `assignment_from_assignment_id` only feeds the 1.1 payload for
+    // `generate_post_payload_for_homework_submission`.
+    let assignment_param = req.params.get("assignment_id").filter(|s| !s.is_empty()).map(str::to_string);
+    if assignment_param.is_some() && selection_type != "homework_submission" {
+        return Err(Fallback("resource_selection complex param"));
+    }
 
     let shell = Shell::load(&req).await?;
     let cshell = CourseShell::load_any_root(&req, &shell, cid, &["read"]).await?;
@@ -828,6 +837,11 @@ async fn resource_selection_action(
     };
     if tool.lti_version == "1.3" {
         return Err(Fallback("lti 1.3 html launch"));
+    }
+    // `lis_person_contact_email_primary` is `user.email`, plus `user_image` and
+    // the `HostUrl.context_host` api domain: not modeled here.
+    if matches!(tool.workflow_state.as_str(), "public" | "email_only") {
+        return Err(Fallback("resource_selection public tool"));
     }
     let placement_rows = db::placements_for_tools(pool, &[tool.id]).await?;
     let tp: Vec<String> = placement_rows.into_iter().map(|(_, p)| p).collect();
@@ -881,6 +895,35 @@ async fn resource_selection_action(
         }
     };
 
+    // `assignment_from_assignment_id`: `api_find(@context.assignments.active, ...)`,
+    // then `UnauthorizedError` unless the user can read it.
+    let assignment = match assignment_param {
+        None => None,
+        Some(raw) => {
+            let aid = parse_local_id(&raw, shard)?;
+            let Some(a) = db::find_active_course_assignment(pool, course.id, aid).await? else {
+                return Err(Fallback("resource_selection assignment not found"));
+            };
+            let me = req.ctx.login.as_ref().map(|l| l.user.id).ok_or(Fallback("resource_selection no user"))?;
+            if !assignment_readable(&req, &shell, course.id, a.id, me).await? {
+                return Err(Fallback("resource_selection assignment unauthorized"));
+            }
+            // `quiz_lti?` and this flag swap in the assignment's link code and title.
+            if a.submission_types.as_deref().is_some_and(|t| t.contains("external_tool"))
+                || page_flag_enabled(
+                    &req,
+                    &shell,
+                    canvas_db::feature_flags::ContextRef::Account(course.root_account_id),
+                    "lti_resource_link_id_speedgrader_launches_reference_assignment",
+                )
+                .await?
+            {
+                return Err(Fallback("resource_selection assignment link_code"));
+            }
+            Some(a)
+        }
+    };
+
     let mut lti_params = build_lti1_html_params(
         &req,
         &shell,
@@ -915,6 +958,37 @@ async fn resource_selection_action(
     };
     for (k, v) in rt {
         lti_params.insert((*k).into(), (*v).into());
+    }
+    if let Some(a) = &assignment {
+        // `LtiOutbound::ToolLaunch#for_homework_submission!` and
+        // `add_assignment_substitutions!`, expanded.
+        const TYPES: &[(&str, &[&str])] = &[
+            ("online_upload", &["file"]),
+            ("online_url", &["url"]),
+            ("external_tool", &["url", "text"]),
+            ("basic_lti_launch", &["url"]),
+        ];
+        let types: Vec<&str> = a
+            .submission_types
+            .as_deref()
+            .unwrap_or("")
+            .split(',')
+            .flat_map(|t| TYPES.iter().find(|(k, _)| *k == t).map(|(_, v)| *v).unwrap_or(&[]))
+            .copied()
+            .collect();
+        let exts = canvas_db::serializer_assignment_rows::yaml_string_array(a.allowed_extensions.as_deref())
+            .map_err(|_| Fallback("resource_selection allowed_extensions yaml"))?
+            .unwrap_or_default();
+        // `expand_variables!` keeps the variable when the value is nil
+        let points = match a.points_possible {
+            None => "$Canvas.assignment.pointsPossible".to_string(),
+            Some(p) if p.fract() == 0.0 && p.abs() < 1e15 => format!("{}", p as i64),
+            Some(p) => format!("{p}"),
+        };
+        lti_params.insert("ext_content_return_types".into(), types.join(","));
+        lti_params.insert("ext_content_file_extensions".into(), exts.join(","));
+        lti_params.insert("custom_canvas_assignment_title".into(), a.title.clone().unwrap_or_else(|| "$Canvas.assignment.title".into()));
+        lti_params.insert("custom_canvas_assignment_points_possible".into(), points);
     }
     lti_params.insert("ext_content_return_url".into(), return_url.clone());
 
@@ -1715,6 +1789,37 @@ fn path_of_url(raw: &str) -> String {
 }
 
 /// `ApplicationController#tool_dimensions` (`app/controllers/application_controller.rb`).
+/// `assignment.grants_right?(@current_user, :read)`.
+async fn assignment_readable(req: &page::Req, shell: &Shell, course_id: i64, assignment_id: i64, me: i64) -> Result<bool, Fallback> {
+    use canvas_policy::coursework_facts::{CourseworkScope, load as load_coursework};
+    use canvas_policy::enrollment_facts::{GroupScope, load_groups};
+    use canvas_policy::ids::{AccountId, CourseId, UserId};
+    let pool = req.ctx.app.db.default_pool();
+    let now = req.ctx.clock.now_naive();
+    let fenv = canvas_flags::Env {
+        pool,
+        registry: &req.ctx.app.flags,
+        site_admin_id: Some(shell.site_admin),
+        domain_root_account_id: Some(shell.root.id),
+        local: req.ctx.app.test_mode,
+    };
+    let gscope = GroupScope {
+        users: vec![UserId(me)],
+        accounts: vec![AccountId(shell.site_admin), AccountId(shell.root.id)],
+        courses: vec![CourseId(course_id)],
+        ..Default::default()
+    };
+    let mut facts = load_groups(pool, &gscope).await?;
+    load_coursework(pool, &mut facts, &CourseworkScope { assignments: vec![assignment_id], ..Default::default() }).await?;
+    let mut pflags = crate::policy_flags::PolicyFlags::new(&req.ctx.app.flags);
+    Ok(pflags
+        .settle(&fenv, |features| {
+            let p = canvas_policy::Policy::new(&facts, features, now);
+            facts.coursework.assignments.get(&assignment_id).is_some_and(|a| p.grants(a, Some(UserId(me)), "read"))
+        })
+        .await?)
+}
+
 async fn page_flag_enabled(
     req: &page::Req,
     shell: &Shell,

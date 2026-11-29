@@ -44,7 +44,7 @@ pub async fn course_launch_definitions(
     req: Request,
 ) -> Response {
     api::serve(app, req, move |call| async move {
-        let e = Env::new(&call).await?;
+        let e = Env::acting_as(&call).await?;
         let cid = e.local_id(path_id(&course_id)?)?;
         let Some(course) = db::find_course(e.pool, cid).await? else {
             return e.render(ApiError::NotFound);
@@ -63,7 +63,7 @@ pub async fn account_launch_definitions(
     req: Request,
 ) -> Response {
     api::serve(app, req, move |call| async move {
-        let e = Env::new(&call).await?;
+        let e = Env::acting_as(&call).await?;
         let Some(acc) = e.find_account(path_id(&account_id)?).await? else {
             return e.render(ApiError::NotFound);
         };
