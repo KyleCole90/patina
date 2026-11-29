@@ -548,7 +548,7 @@ pub struct StudentSubRow {
 pub async fn student_submission(pool: &PgPool, id: i64) -> Result<Option<StudentSubRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT s.id, s.assignment_id, s.user_id, s.attempt, s.body, s.grade, s.score,
-                s.points_deducted, s.graded_anonymously, s.extra_attempts, s.workflow_state,
+                s.points_deducted::float8 AS points_deducted, s.graded_anonymously, s.extra_attempts, s.workflow_state,
                 s.custom_grade_status_id, cgs.name AS custom_status_name, s.late_policy_status,
                 s.media_comment_id, s.attachment_id, s.attachment_ids, s.proxy_submitter_id,
                 s.resource_link_lookup_uuid, s.sticker, s.submission_type, s.submitted_at,

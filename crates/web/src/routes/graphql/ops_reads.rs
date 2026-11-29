@@ -122,7 +122,8 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
     None
 }
 
-fn db_err<E>(_: E) -> Fallback {
+fn db_err<E: std::fmt::Debug>(e: E) -> Fallback {
+    tracing::info!(error = ?e, "graphql db error");
     Fallback("graphql: db error")
 }
 

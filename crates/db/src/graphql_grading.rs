@@ -2109,7 +2109,7 @@ pub async fn sub_assignment_submissions_for_parents(
                 s.published_score,
                 s.grade_matches_current_submission,
                 COALESCE(s.excused, FALSE) AS excused,
-                s.points_deducted,
+                s.points_deducted::float8 AS points_deducted,
                 s.posted_at,
                 s.workflow_state,
                 s.submission_type,
