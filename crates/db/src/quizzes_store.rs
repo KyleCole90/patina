@@ -4925,3 +4925,19 @@ pub async fn record_question_regrade(
     }
     Ok(())
 }
+
+/// `Assignment#due_at=`'s `all_day` and `all_day_date`.
+pub async fn set_assignment_all_day(
+    pool: &PgPool,
+    assignment_id: i64,
+    all_day: bool,
+    all_day_date: Option<chrono::NaiveDate>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.assignments SET all_day = $2, all_day_date = $3 WHERE id = $1")
+        .bind(assignment_id)
+        .bind(all_day)
+        .bind(all_day_date)
+        .execute(pool)
+        .await?;
+    Ok(())
+}

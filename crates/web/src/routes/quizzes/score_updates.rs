@@ -19,7 +19,7 @@ use chrono::NaiveDateTime;
 use serde_json::json;
 
 use super::super::courses::{
-    Outcome, accept_language, english, english_context, find_course, require_user, unauthorized,
+    Outcome, accept_language, english, english_context, find_course, require_user,
 };
 use super::common::{
     eval_course_perms, eval_quiz_rights, load_course_perm, parse_id, quiz_visible_to_user,

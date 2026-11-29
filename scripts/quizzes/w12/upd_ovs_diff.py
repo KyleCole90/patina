@@ -26,10 +26,16 @@ def existing_override(q):
 
 
 def form(s, kind):
-    q = s["quizzes"][kind]
+    q = s["quizzes"].get(kind)
     f = [("quiz[title]", f"UO {kind} X"), ("quiz[due_at]", "2026-12-20T12:00:00.000Z"), ("quiz[unlock_at]", ""), ("quiz[lock_at]", ""),
          ("quiz[only_visible_to_overrides]", "false"), ("quiz[notify_of_update]", "0")]
-    if kind == "create":
+    if kind == "sis_nodue":
+        f = [(k, "" if k == "quiz[due_at]" else v) for k, v in f]
+    if kind in ("req_blank", "req_ok"):
+        f += [("post_to_sis", "1"), ("quiz[assignment_overrides][0][student_ids][]", str(s["students"][0])),
+              ("quiz[assignment_overrides][0][due_at]", "" if kind == "req_blank" else "Thu, 24 Dec 2026 05:59:59 GMT"),
+              ("quiz[assignment_overrides][0][unlock_at]", ""), ("quiz[assignment_overrides][0][lock_at]", "")]
+    elif kind in ("create", "sis"):
         f += [("quiz[assignment_overrides][0][student_ids][]", str(s["students"][1])), ("quiz[assignment_overrides][0][title]", "1 student"),
               ("quiz[assignment_overrides][0][due_at]", "Thu, 24 Dec 2026 05:59:59 GMT"), ("quiz[assignment_overrides][0][unlock_at]", ""),
               ("quiz[assignment_overrides][0][lock_at]", "")]
@@ -39,7 +45,7 @@ def form(s, kind):
               ("quiz[assignment_overrides][0][lock_at]", ""), ("quiz[assignment_overrides][1][course_section_id]", str(s["section"])),
               ("quiz[assignment_overrides][1][due_at]", "Sat, 26 Dec 2026 05:59:59 GMT"), ("quiz[assignment_overrides][1][unlock_at]", ""),
               ("quiz[assignment_overrides][1][lock_at]", "")]
-    else:
+    elif kind == "clear":
         f += [("quiz[assignment_overrides]", "false")]
     return f
 
@@ -48,24 +54,26 @@ def put(base, s, kind):
     h = {"Host": "www.example.com", "Accept": "application/json", "X-Requested-With": "XMLHttpRequest", "X-Canvas-Test-Reset": "1",
          "X-Canvas-Test-Now": NOW, "X-Canvas-Test-Time-Frozen": "1", "X-Canvas-Test-Pseudonym": str(s["teacher"]),
          "Content-Type": "application/x-www-form-urlencoded"}
-    req = urllib.request.Request(f"{base}/courses/{s['course']}/quizzes/{s['quizzes'][kind]}", data=urllib.parse.urlencode(form(s, kind)).encode(),
+    course, quiz = (s["req_course"], s["req_quiz"]) if kind.startswith("req") else (s["course"], s["quizzes"][kind])
+    req = urllib.request.Request(f"{base}/courses/{course}/quizzes/{quiz}", data=urllib.parse.urlencode(form(s, kind)).encode(),
                                  method="PUT", headers=h)
     try:
         r = urllib.request.urlopen(req)
     except urllib.error.HTTPError as e:
         r = e
+    flash = any("_normandy_session" in c for c in (r.headers.get_all("Set-Cookie") or []))
     return r.status, norm(r.read().decode(errors="replace"))
 
 
 def norm(x):
     x = re.sub(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", "UUID", x)
-    x = re.sub(r"\b(UO \w+|UT|US\d|Sec|W12 UO) [RSX]\b", r"\1 X", x)
+    x = re.sub(r"\b(UO \w+|UT|US\d|Sec|W12 UO( SIS| REQ)?) [RSX]\b", r"\1 X", x)
     x = re.sub(r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(\.\d+)?Z?(?=\D)", lambda m: m.group(0) if m.group(0).startswith("2026-12-2") else "T", x)
     return re.sub(r"\d{3,}", "N", x)
 
 
 def state(s, kind):
-    q = s["quizzes"][kind]
+    q = s["req_quiz"] if kind.startswith("req") else s["quizzes"][kind]
     return norm(" | ".join(r.replace("\n", "; ") for r in [
         psql(f"SELECT set_type, title, due_at, due_at_overridden, unlock_at_overridden, lock_at_overridden, all_day, workflow_state, "
              f"quiz_version, assignment_version, assignment_id IS NOT NULL, (SELECT count(*) FROM assignment_override_students aos "
@@ -77,7 +85,7 @@ def state(s, kind):
 
 
 ok = n = 0
-for kind in ("create", "update", "clear"):
+for kind in ("create", "update", "clear", "sis", "sis_nodue", "req_blank", "req_ok"):
     a, b = put(RAILS, seed["rails"], kind), put(RUST, seed["rust"], kind)
     for name, x, y in (("reply", a, b), ("state", state(seed["rails"], kind), state(seed["rust"], kind))):
         n += 1

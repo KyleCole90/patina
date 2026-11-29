@@ -112,6 +112,17 @@ pub async fn load_course_perm<'a>(
 }
 
 /// Evaluate a feature flag on a course or account via `canvas_flags`.
+/// `AssignmentUtil.due_date_required_for_account?(course)`: SIS syncing that
+/// requires due dates, under `new_sis_integrations`.
+pub async fn due_date_required_for_account(call: &Call, account_id: i64) -> Result<bool, Fallback> {
+    if !feature_enabled(call, ContextRef::Account(account_id), "new_sis_integrations").await? {
+        return Ok(false);
+    }
+    let chain = canvas_db::page_env_store::account_chain_settings(call.ctx.app.db.default_pool(), account_id).await?;
+    Ok(crate::page::env_helpers::account_inherited_bool(&chain, "sis_syncing", false)
+        && crate::page::env_helpers::account_inherited_bool(&chain, "sis_require_assignment_due_date", false))
+}
+
 pub async fn feature_enabled(
     call: &Call,
     ctx: ContextRef,

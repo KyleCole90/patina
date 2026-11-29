@@ -445,7 +445,7 @@ pub(super) fn fancy_midnight(dt: NaiveDateTime) -> NaiveDateTime {
 }
 
 /// `AbstractAssignment.all_day_interpretation` in UTC.
-pub(super) fn all_day_interpretation(
+pub(crate) fn all_day_interpretation(
     due_at: Option<NaiveDateTime>,
     due_at_was: Option<NaiveDateTime>,
     all_day_was: bool,

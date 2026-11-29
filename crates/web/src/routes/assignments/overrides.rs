@@ -1732,6 +1732,22 @@ pub(super) struct PlannedParentOverride {
 }
 
 impl PreparedOverrideSync {
+    /// What `gather_override_data` reads from the batch: creates and updates
+    /// as assigned, deletes as stored. Returns the batch's ids and each row's
+    /// `(due_at_overridden, due_at)`.
+    pub(super) fn sis_due_rows(&self) -> (Vec<i64>, Vec<(bool, Option<NaiveDateTime>)>) {
+        let mut ids: Vec<i64> = self.to_delete.clone();
+        let mut rows: Vec<(bool, Option<NaiveDateTime>)> = Vec::new();
+        for (id, ex, p) in &self.to_update {
+            ids.push(*id);
+            rows.push(if p.due_at_overridden { (true, p.due_at) } else { (ex.due_at_overridden, ex.due_at) });
+        }
+        for p in &self.to_create {
+            rows.push((p.due_at_overridden, p.due_at));
+        }
+        (ids, rows)
+    }
+
     pub(super) fn affected_count(&self) -> usize {
         self.to_delete.len() + self.to_update.len() + self.to_create.len()
     }

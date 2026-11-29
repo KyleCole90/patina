@@ -5750,3 +5750,20 @@ pub async fn stamp_override_versions(
     .await?;
     Ok(())
 }
+
+/// An override of the assignment, outside `except_ids` and not deleted, that
+/// overrides the due date to blank (`assignment_overrides_due_date_ok?`).
+pub async fn assignment_has_blank_due_override(
+    pool: &PgPool,
+    assignment_id: i64,
+    except_ids: &[i64],
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM assignment_overrides WHERE assignment_id = $1 AND NOT (id = ANY($2)) \
+           AND due_at_overridden AND due_at IS NULL AND workflow_state <> 'deleted')",
+    )
+    .bind(assignment_id)
+    .bind(except_ids)
+    .fetch_one(pool)
+    .await
+}

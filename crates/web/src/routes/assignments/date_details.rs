@@ -141,6 +141,17 @@ impl QuizOverrideBatch {
     pub(crate) fn affected_count(&self) -> usize {
         self.0.affected_count()
     }
+
+    /// `assignment_overrides_due_date_ok?(prepared_batch)` once a due date is
+    /// required: no batch row, and no other override of the assignment that is
+    /// not deleted, overrides the due date to blank.
+    pub(crate) async fn sis_due_dates_ok(&self, pool: &canvas_db::PgPool, assignment_id: i64) -> Result<bool, Fallback> {
+        let (ids, rows) = self.0.sis_due_rows();
+        if rows.iter().any(|(overridden, due)| *overridden && due.is_none()) {
+            return Ok(false);
+        }
+        Ok(!store::assignment_has_blank_due_override(pool, assignment_id, &ids).await?)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

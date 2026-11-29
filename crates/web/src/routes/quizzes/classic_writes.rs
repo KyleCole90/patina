@@ -1304,6 +1304,7 @@ pub async fn classic_quizzes_post_item(
             ct.starts_with("application/x-www-form-urlencoded")
                 || ct.starts_with("multipart/form-data")
         });
+    let headers = req.headers().clone();
     api::serve(app, req, move |call| async move {
         if !form {
             return Err(Fallback("classic quizzes POST item without form body"));
@@ -1319,7 +1320,7 @@ pub async fn classic_quizzes_post_item(
                 index_page::quizzes_web_destroy_action(call, course_id, id, lang, json_resp).await
             }
             "put" | "patch" => {
-                classic_quizzes_update_action(call, course_id, id, lang, accept, is_xhr).await
+                classic_quizzes_update_action(call, course_id, id, lang, accept, is_xhr, headers).await
             }
             _ => Err(Fallback("classic quizzes POST item unknown _method")),
         }
@@ -1343,10 +1344,31 @@ pub async fn classic_quizzes_put_item(
         .get("x-requested-with")
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
+    let headers = req.headers().clone();
     api::serve(app, req, move |call| {
-        classic_quizzes_update_action(call, course_id, id, lang, accept, is_xhr)
+        classic_quizzes_update_action(call, course_id, id, lang, accept, is_xhr, headers)
     })
     .await
+}
+
+/// The `rescue` in `QuizzesController#update`: `flash[:error] = "Quiz failed to
+/// update"` (this request's own flash is swept), then `render json: @quiz.errors`.
+fn update_failed_json(call: &Call, headers: &axum::http::HeaderMap, body: Value, is_xhr: bool) -> Response {
+    use crate::routes::auth::session_cookie::{SessionHash, SessionVal, marshal_hash};
+    let mut res = add_web_no_store(call.enc.render(StatusCode::BAD_REQUEST, body), is_xhr);
+    if let Some(key) = call.ctx.app.cookie_key.as_ref() {
+        let now = call.ctx.clock.now().timestamp();
+        let mut sess = SessionHash::from_headers(key, headers, now);
+        sess.set(
+            "flash",
+            marshal_hash(vec![
+                ("discard", SessionVal::Array(Vec::new())),
+                ("flashes", marshal_hash(vec![("error", SessionVal::str_utf8("Quiz failed to update"))])),
+            ]),
+        );
+        res.headers_mut().append(axum::http::header::SET_COOKIE, sess.to_set_cookie(key, now));
+    }
+    res
 }
 
 async fn classic_quizzes_update_action(
@@ -1356,6 +1378,7 @@ async fn classic_quizzes_update_action(
     lang: Option<String>,
     accept: Option<String>,
     is_xhr: bool,
+    headers: axum::http::HeaderMap,
 ) -> Outcome {
     if let Some(resp) = require_user(&call)? {
         return Ok(resp);
@@ -1414,6 +1437,7 @@ async fn classic_quizzes_update_action(
     {
         return Err(Fallback("classic quizzes#update notify_of_update"));
     }
+    let new_post_to_sis = call.params.get("post_to_sis") == Some("1");
     // `delete_override_params` + `prepare_assignment_overrides_for_batch_update`,
     // against the quiz as loaded
     let ov_batch = if qhash.contains_key("assignment_overrides") {
@@ -1421,9 +1445,8 @@ async fn classic_quizzes_update_action(
             Some(aid) => canvas_db::assignments_store::find_active_assignment_meta(pool, course.id, aid).await?,
             None => None,
         };
-        if linked.as_ref().is_some_and(|a| a.post_to_sis) {
-            return Err(Fallback("classic quizzes#update post_to_sis overrides"));
-        }
+        let sis_due_required =
+            new_post_to_sis && super::common::due_date_required_for_account(&call, course.account_id).await?;
         // "false" (no overrides through form params) is an empty batch
         let raw = qhash.get("assignment_overrides").filter(|p| !is_empty_overrides_param(Some(p)));
         static EMPTY_LIST: Param = Param::List(Vec::new());
@@ -1440,9 +1463,21 @@ async fn classic_quizzes_update_action(
             )
             .await?,
         )
+        .map(|b| (b, sis_due_required))
     } else {
         None
     };
+    // `validate_overrides_for_sis` raises `RecordInvalid` inside the update's
+    // transaction; the rescue renders the quiz's (empty) errors
+    if let (Some((batch, true)), Some(aid)) = (&ov_batch, quiz.assignment_id) {
+        if !batch.sis_due_dates_ok(pool, aid).await? {
+            if wants_json(accept.as_deref(), is_xhr) {
+                return Ok(update_failed_json(&call, &headers, json!({ "errors": {} }), is_xhr));
+            }
+            return Err(Fallback("classic quizzes#update SIS override without due date html"));
+        }
+    }
+    let ov_batch = ov_batch.map(|(b, _)| b);
     let overrides_affected = ov_batch.as_ref().map_or(0, |b| b.affected_count());
     if overrides_affected > 0
         && quiz.assignment_id.is_some()
@@ -1545,13 +1580,14 @@ async fn classic_quizzes_update_action(
             && !(start.is_none_or(|s| due >= Some(s)) && end.is_none_or(|e| due <= Some(e)));
         if out_of_range && !qdb::assignment_has_any_overrides(pool, aid).await? {
             if wants_json(accept.as_deref(), is_xhr) {
-                return Ok(add_web_no_store(call.enc.render(StatusCode::BAD_REQUEST, json!({ "errors": {} })), is_xhr));
+                return Ok(update_failed_json(&call, &headers, json!({ "errors": {} }), is_xhr));
             }
             return Err(Fallback("classic quizzes#update due date outside availability html"));
         }
         // `AssignmentUtil.due_date_ok?` wants a due date for SIS-synced assignments
         if new_due_at.is_none()
-            && qdb::quiz_assignments_meta(pool, &[aid]).await?.get(&aid).and_then(|m| m.post_to_sis) == Some(true)
+            && new_post_to_sis
+            && super::common::due_date_required_for_account(&call, course.account_id).await?
         {
             return Err(Fallback("classic quizzes#update SIS assignment without due date"));
         }
@@ -1597,7 +1633,7 @@ async fn classic_quizzes_update_action(
                         "message": "IP filter is not valid",
                         "type": "IP filter is not valid",
                     }] } });
-                    return Ok(add_web_no_store(call.enc.render(StatusCode::BAD_REQUEST, err), is_xhr));
+                    return Ok(update_failed_json(&call, &headers, err, is_xhr));
                 }
                 // HTML sets `flash[:error]` and redirects to the quiz
                 return Err(Fallback("classic quizzes#update invalid ip_filter html"));
@@ -1706,6 +1742,10 @@ async fn classic_quizzes_update_action(
     // (`@overrides_affected > 0` recomputes too)
     let cached_due_dates_changed = quiz.assignment_id.is_some()
         && (due_changed || new_only_overrides != quiz.only_visible_to_overrides || overrides_affected > 0);
+    let asg_before = match quiz.assignment_id {
+        Some(aid) => canvas_db::assignments_store::find_active_assignment_meta(pool, course.id, aid).await?,
+        None => None,
+    };
     let deprioritize_nonactive = if cached_due_dates_changed && call.ctx.app.test_mode {
         let aid = quiz.assignment_id.unwrap_or_default();
         if canvas_db::modules_rows::module_slm_blockers(pool, course.id, &[aid]).await? {
@@ -1784,21 +1824,32 @@ async fn classic_quizzes_update_action(
             now,
         )
         .await?;
-        let post_to_sis = call.params.get("post_to_sis").map(|s| s == "1");
-        let important_dates = call
-            .params
-            .value("important_dates")
-            .map(|p| param_truthy(Some(p)));
-        if post_to_sis.is_some() || important_dates.is_some() {
-            qdb::update_assignment_post_sis_and_important_dates(
-                pool,
-                aid,
-                post_to_sis,
-                important_dates,
-                now,
-            )
-            .await?;
+        // `Assignment#due_at=`: `all_day_interpretation` against the dates it had
+        if due_changed {
+            let tz = canvas_db::assignments_store::course_write_meta(pool, course.id).await?.time_zone;
+            if tz.as_deref().is_some_and(|z| z != "UTC") {
+                return Err(Fallback("classic quizzes#update all_day in a non-UTC course"));
+            }
+            if let Some(a) = &asg_before {
+                let (all_day, all_day_date) = crate::routes::assignments::all_day_interpretation(
+                    new_due_at,
+                    a.due_at,
+                    a.all_day,
+                    a.all_day_date,
+                );
+                qdb::set_assignment_all_day(pool, aid, all_day, all_day_date).await?;
+            }
         }
+        // `@quiz.assignment.post_to_sis = params[:post_to_sis] == "1"` and
+        // `important_dates = value_to_boolean(params[:important_dates])`: absent is false
+        qdb::update_assignment_post_sis_and_important_dates(
+            pool,
+            aid,
+            Some(new_post_to_sis),
+            Some(param_truthy(call.params.value("important_dates"))),
+            now,
+        )
+        .await?;
     }
     if let Some(batch) = &ov_batch {
         crate::routes::assignments::apply_quiz_override_batch(
