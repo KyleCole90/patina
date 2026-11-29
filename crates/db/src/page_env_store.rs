@@ -476,3 +476,14 @@ pub async fn has_dynamic_settings_override(
         .fetch_one(pool)
         .await
 }
+
+/// `(context_type, context_id, wiki_id)` of a group, for the RCS JWT workflow state.
+pub async fn group_context_wiki(
+    pool: &PgPool,
+    group_id: i64,
+) -> Result<Option<(Option<String>, Option<i64>, Option<i64>)>, sqlx::Error> {
+    sqlx::query_as("SELECT context_type, context_id, wiki_id FROM public.groups WHERE id = $1")
+        .bind(group_id)
+        .fetch_optional(pool)
+        .await
+}

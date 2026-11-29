@@ -255,7 +255,64 @@ pub async fn apply_rcs_test_host(
             (Some("Account"), Some(aid.to_string()), usage_rights, false)
         }
         Some(s) if s.starts_with("group_") => {
-            return Err(Fallback("rcs services jwt group context"));
+            let gid: i64 = s["group_".len()..].parse().map_err(|_| Fallback("rcs group_id"))?;
+            let (group_ctx_type, group_ctx_id, wiki_id): (Option<String>, Option<i64>, Option<i64>) =
+                db::group_context_wiki(pool, gid)
+                    .await?
+                    .ok_or(Fallback("rcs group row"))?;
+            // `tool_context = context.is_a?(Group) ? context.context : context`
+            let mut accounts = vec![AccountId(shell.root.id), AccountId(shell.site_admin)];
+            let mut courses = vec![];
+            let usage_rights = match (group_ctx_type.as_deref(), group_ctx_id) {
+                (Some("Course"), Some(cid)) => {
+                    let course = db::course_env(pool, cid)
+                        .await?
+                        .ok_or(Fallback("rcs course row"))?;
+                    let chain = db::account_chain_settings(pool, course.account_id).await?;
+                    accounts.push(AccountId(course.account_id));
+                    courses.push(CourseId(cid));
+                    course_inherited_bool(course.settings.as_deref(), &chain, "usage_rights_required", false)
+                }
+                (Some("Account"), Some(aid)) => {
+                    let chain = db::account_chain_settings(pool, aid).await?;
+                    accounts.push(AccountId(aid));
+                    account_inherited_bool(&chain, "usage_rights_required", false)
+                }
+                _ => return Err(Fallback("rcs group context type")),
+            };
+            // `context.wiki_id && context.wiki.grants_right?(user, :create_page)`
+            let can_create_pages = match wiki_id {
+                Some(wid) => {
+                    let facts = canvas_policy::wiki_page::load_wiki(
+                        pool,
+                        &canvas_policy::wiki_page::WikiScope {
+                            users: vec![UserId(me)],
+                            accounts,
+                            courses,
+                            groups: vec![gid],
+                            wikis: vec![wid],
+                            wiki_pages: vec![],
+                        },
+                    )
+                    .await?;
+                    let flag_env = FlagEnv {
+                        pool,
+                        registry: &req.ctx.app.flags,
+                        site_admin_id: Some(shell.site_admin),
+                        domain_root_account_id: Some(shell.root.id),
+                        local: req.ctx.app.test_mode,
+                    };
+                    let now = req.ctx.clock.now_naive();
+                    PolicyFlags::new(&req.ctx.app.flags)
+                        .settle(&flag_env, |flags| {
+                            let p = Policy::new(&facts, flags, now);
+                            p.grants(p.wiki(wid), Some(UserId(me)), "create_page")
+                        })
+                        .await?
+                }
+                None => false,
+            };
+            (Some("Group"), Some(gid.to_string()), usage_rights, can_create_pages)
         }
         _ => (None, None, false, false),
     };
