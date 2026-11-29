@@ -5165,3 +5165,34 @@ pub async fn quizzes2_source(pool: &PgPool, course_id: i64, quiz_id: i64) -> Res
     .fetch_optional(pool)
     .await
 }
+
+/// Whether `translate_links` can copy this attachment as ported: an
+/// available file of the course, not replaced, not in inst-fs.
+pub async fn attachment_clonable_from_course(pool: &PgPool, attachment_id: i64, course_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.attachments \
+           WHERE id = $1 AND context_type = 'Course' AND context_id = $2 \
+             AND file_state <> 'deleted' AND replacement_attachment_id IS NULL AND instfs_uuid IS NULL)",
+    )
+    .bind(attachment_id)
+    .bind(course_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// `translate_links`' `save!` of the rewritten question data (no version:
+/// `simply_versioned automatic: false`).
+pub async fn update_assessment_question_data(
+    pool: &PgPool,
+    id: i64,
+    question_data: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.assessment_questions SET question_data = $2, updated_at = $3 WHERE id = $1")
+        .bind(id)
+        .bind(question_data)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    Ok(())
+}

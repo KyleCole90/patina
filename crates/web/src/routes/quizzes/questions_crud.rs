@@ -1367,10 +1367,64 @@ async fn questions_create_action(
     if regrade_option(&incoming).is_some() {
         return Err(Fallback("quiz_questions create regrade_option"));
     }
-    process_incoming_question_html(&call, &mut incoming, false).await?;
-    let qdata = build_question_data(&incoming, None, None, true, false)?;
+    process_incoming_question_html(&call, &mut incoming, true).await?;
+    let qdata = build_question_data(&incoming, None, None, true, true)?;
     let now = call.ctx.clock.now_naive();
     let root_account_id = quiz.root_account_id.unwrap_or(course.root_account_id);
+
+    // `translate_links` (after the new assessment question saves) copies each
+    // linked course file into it; plan the copies before any write
+    let mut linked_files: Vec<i64> = Vec::new();
+    for_each_string(&Value::Object(qdata.clone()), &mut |s| {
+        for l in aq_file_links(s, course.id)? {
+            if !linked_files.contains(&l.file_id) {
+                linked_files.push(l.file_id);
+            }
+        }
+        Ok(())
+    })?;
+    let has_html_files = !linked_files.is_empty() || has_file_links(&question_html_for_associations(&qdata));
+    // a text-only question has no assessment question to translate
+    if qdata.get("question_type").and_then(Value::as_str) == Some("text_only_question") {
+        linked_files.clear();
+    }
+    if !linked_files.is_empty() {
+        let u = me.map(canvas_policy::ids::UserId);
+        let cid = canvas_policy::ids::CourseId(course.id);
+        let can_add = perm.ask(|p| p.grants(&p.facts.courses[&cid], u, "manage_files_add")).await?;
+        if !can_add {
+            return Err(Fallback("quiz_questions translate_links without manage_files_add"));
+        }
+        if super::common::feature_enabled(
+            &call,
+            canvas_db::feature_flags::ContextRef::Account(course.root_account_id),
+            "disable_file_verifier_access",
+        )
+        .await?
+        {
+            return Err(Fallback("quiz_questions translate_links disable_file_verifier_access"));
+        }
+        for fid in &linked_files {
+            if !qdb::attachment_clonable_from_course(pool, *fid, course.id).await? {
+                return Err(Fallback("quiz_questions translate_links file"));
+            }
+        }
+    }
+    // `update_attachment_associations` after the save
+    let assoc = if has_html_files {
+        let html = question_html_for_associations(&qdata);
+        let owner = crate::user_content::Owner {
+            class: "Quizzes::QuizQuestion",
+            id: None,
+            context: Some(("Course", course.id)),
+            root_account_id: quiz.root_account_id.or(Some(course.root_account_id)),
+            concern: None,
+        };
+        let plan = crate::user_content::plan_associations(&crate::user_content::Req::from(&call), Some(&html), &owner, me).await?;
+        (!plan.is_empty()).then_some(plan)
+    } else {
+        None
+    };
 
     let position = match explicit_pos {
         Some(p) => p,
@@ -1383,6 +1437,7 @@ async fn questions_create_action(
     let is_text_only = qdata.get("question_type").and_then(Value::as_str)
         == Some("text_only_question");
 
+    let mut aq_qdata = qdata.clone();
     let aq_row = if is_text_only {
         None
     } else {
@@ -1412,7 +1467,30 @@ async fn questions_create_action(
         .await?;
         // (`create_assessment_question` links the row; the question data keeps
         // the `assessment_question_id` it was built with)
-        Some(aq)
+        if linked_files.is_empty() {
+            Some(aq)
+        } else {
+            let mut subs = HashMap::new();
+            for fid in &linked_files {
+                let key = crate::routes::migrations::cc_create_key(&format!("attachment_{fid}"), "", false);
+                let uuid = crate::file_store::generate_uuid();
+                if let Some(copy) = canvas_db::files_store::clone_attachment_into(
+                    pool, *fid, "AssessmentQuestion", aq.id, Some(root_account_id), &key, &uuid, now,
+                )
+                .await?
+                {
+                    subs.insert(*fid, copy);
+                }
+            }
+            let mut translated = Value::Object(qdata.clone());
+            aq_translate(&mut translated, course.id, aq.id, &subs)?;
+            let aq_yaml = yaml::encode(&json_to_yaml(&translated));
+            qdb::update_assessment_question_data(pool, aq.id, &aq_yaml, now).await?;
+            if let Value::Object(m) = translated {
+                aq_qdata = m;
+            }
+            qdb::find_assessment_question(pool, aq.id).await?
+        }
     };
 
     let qq_yaml = yaml::encode(&json_to_yaml(&Value::Object(qdata.clone())));
@@ -1429,6 +1507,10 @@ async fn questions_create_action(
     )
     .await?;
 
+    if let Some(plan) = assoc {
+        plan.apply(&crate::user_content::Req::from(&call), qq.id).await?;
+    }
+
     qdb::mark_quiz_edited(pool, quiz.id, now).await?;
     if quiz.workflow_state == "created" {
         qdb::mark_quiz_did_edit(pool, quiz.id, now).await?;
@@ -1438,7 +1520,7 @@ async fn questions_create_action(
         &call,
         &qq,
         aq_row.as_ref(),
-        Some(&qdata),
+        Some(&aq_qdata),
         "Course",
         course.id,
     )
@@ -1539,15 +1621,22 @@ async fn questions_update_action(
 
     // an existing assessment question isn't saved here, so `translate_links`
     // (which clones linked files) doesn't run: file links can stay
-    let files_ok = existing_aq.is_some();
-    process_incoming_question_html(&call, &mut incoming, files_ok).await?;
+    process_incoming_question_html(&call, &mut incoming, true).await?;
     let qdata = build_question_data(
         &incoming,
         prev_qdata_map,
         existing_aq.as_ref().map(|a| a.id),
         true,
-        files_ok,
+        true,
     )?;
+    // a text-only question has no assessment question to save either
+    let files_ok = existing_aq.is_some()
+        || qdata.get("question_type").and_then(Value::as_str) == Some("text_only_question");
+    if !files_ok {
+        for_each_string(&Value::Object(qdata.clone()), &mut |s| {
+            if has_file_links(s) { Err(Fallback("quiz_questions html link processing")) } else { Ok(()) }
+        })?;
+    }
     // `update_attachment_associations` after the save (question_data changed)
     let assoc = if files_ok {
         let html = question_html_for_associations(&qdata);
@@ -1678,4 +1767,102 @@ async fn questions_update_action(
         course.id,
     )
     .await
+}
+
+/// One `AssessmentQuestion#translate_link_regex` match: the byte range it
+/// replaces and the course file it names.
+struct AqFileLink {
+    start: usize,
+    end: usize,
+    file_id: i64,
+    /// `match_data[:rest]`: everything after the id up to a quote.
+    rest_start: usize,
+}
+
+/// The `translate_link_regex` matches in `s`. Only `/courses/:id/files/:id`
+/// links are ported; user files, media attachments, course file paths and
+/// sharded `~` ids fall back.
+fn aq_file_links(s: &str, course_id: i64) -> Result<Vec<AqFileLink>, Fallback> {
+    let b = s.as_bytes();
+    let digits = |from: usize| b[from..].iter().take_while(|c| c.is_ascii_digit()).count();
+    let course_files = format!("courses/{course_id}/files/");
+    let course_paths = format!("courses/{course_id}/file_contents/course%20files/");
+    let mut out = Vec::new();
+    let mut i = 0;
+    while let Some(off) = s[i..].find('/') {
+        let at = i + off;
+        let tail = &s[at + 1..];
+        let unported = |why| Err(Fallback(why));
+        if let Some(t) = tail.strip_prefix("users/") {
+            let n = digits(at + 7);
+            if n > 0 && t[n..].starts_with("/files/") || n > 0 && t[n..].starts_with('~') {
+                return unported("quiz_questions translate_links user file");
+            }
+        } else if tail.starts_with("media_attachments_iframe/") && digits(at + 26) > 0 {
+            return unported("quiz_questions translate_links media attachment");
+        } else if tail.starts_with(&course_paths) {
+            return unported("quiz_questions translate_links course file path");
+        } else if tail.starts_with(&course_files) {
+            let id_at = at + 1 + course_files.len();
+            let n = digits(id_at);
+            if n > 0 {
+                if b.get(id_at + n) == Some(&b'~') {
+                    return unported("quiz_questions translate_links sharded id");
+                }
+                let file_id = s[id_at..id_at + n].parse().map_err(|_| Fallback("quiz_questions translate_links id"))?;
+                let rest_start = id_at + n;
+                let rest_len = b[rest_start..].iter().take_while(|c| **c != b'"' && **c != b'\'').count();
+                let end = rest_start + rest_len;
+                out.push(AqFileLink { start: at, end, file_id, rest_start });
+                i = end.max(at + 1);
+                continue;
+            }
+        }
+        i = at + 1;
+    }
+    Ok(out)
+}
+
+/// Every string in the question data, for `translate_links`' `deep_translate`.
+fn for_each_string(v: &Value, f: &mut impl FnMut(&str) -> Result<(), Fallback>) -> Result<(), Fallback> {
+    match v {
+        Value::String(s) => f(s),
+        Value::Array(a) => a.iter().try_for_each(|x| for_each_string(x, f)),
+        Value::Object(m) => m.values().try_for_each(|x| for_each_string(x, f)),
+        _ => Ok(()),
+    }
+}
+
+/// `translate_file_link`'s replacement of each course file link with its copy
+/// in the assessment question (`/assessment_questions/:aq/files/:copy/download`).
+fn aq_translate(v: &mut Value, course_id: i64, aq_id: i64, subs: &HashMap<i64, (i64, String)>) -> Result<(), Fallback> {
+    match v {
+        Value::String(s) => {
+            let links = aq_file_links(s, course_id)?;
+            if links.is_empty() {
+                return Ok(());
+            }
+            let mut out = String::with_capacity(s.len());
+            let mut last = 0;
+            for l in &links {
+                out.push_str(&s[last..l.start]);
+                let Some((copy_id, uuid)) = subs.get(&l.file_id) else {
+                    out.push_str(&s[l.start..l.end]);
+                    last = l.end;
+                    continue;
+                };
+                let rest = &s[l.rest_start..l.end];
+                let query = rest.split_once('?').map_or("", |(_, q)| q);
+                let query = if query.trim().is_empty() { format!("?verifier={uuid}") } else { format!("?verifier={uuid}&{query}") };
+                out.push_str(&format!("/assessment_questions/{aq_id}/files/{copy_id}/download{query}"));
+                last = l.end;
+            }
+            out.push_str(&s[last..]);
+            *s = out;
+            Ok(())
+        }
+        Value::Array(a) => a.iter_mut().try_for_each(|x| aq_translate(x, course_id, aq_id, subs)),
+        Value::Object(m) => m.values_mut().try_for_each(|x| aq_translate(x, course_id, aq_id, subs)),
+        _ => Ok(()),
+    }
 }

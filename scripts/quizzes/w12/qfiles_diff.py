@@ -48,9 +48,14 @@ def state(s):
         psql(f"SELECT context_type, attachment_id = {s['file']}, user_id IS NOT NULL FROM attachment_associations aa JOIN quiz_questions qq "
              f"ON aa.context_type='Quizzes::QuizQuestion' AND aa.context_id=qq.id WHERE qq.quiz_id={s['quiz']} ORDER BY aa.id"),
         psql(f"SELECT context_type, root_attachment_id = {s['file']}, filename, display_name, workflow_state, file_state, content_type, size, "
-             f"md5 IS NOT NULL, cloned_item_id IS NOT NULL, migration_id IS NOT NULL, folder_id IS NULL, user_id IS NULL, root_account_id IS NOT NULL "
+             f"md5 IS NOT NULL, cloned_item_id = (SELECT cloned_item_id FROM attachments WHERE id={s['file']}), "
+             f"migration_id = 'i' || md5('attachment_{s['file']}'), folder_id IS NULL, user_id IS NULL, root_account_id IS NOT NULL, "
+             f"length(uuid), namespace, need_notify, locked, category, visibility_level, could_be_locked, encoding, position, usage_rights_id, "
+             f"deleted_at, lock_at, unlock_at, media_entry_id, instfs_uuid, modified_at IS NULL, viewed_at, word_count, only_visible_to_overrides, created_at = updated_at "
              f"FROM attachments WHERE context_type='AssessmentQuestion' AND context_id IN (SELECT assessment_question_id FROM quiz_questions "
              f"WHERE quiz_id={s['quiz']}) ORDER BY id"),
+        psql(f"SELECT ci.original_item_type, ci.original_item_id = {s['file']} FROM cloned_items ci JOIN attachments a ON a.cloned_item_id = ci.id WHERE a.id={s['file']}"),
+        psql(f"SELECT aq.updated_at >= aq.created_at, aq.workflow_state FROM assessment_questions aq JOIN quiz_questions qq ON qq.assessment_question_id=aq.id WHERE qq.quiz_id={s['quiz']} ORDER BY qq.id"),
         psql(f"SELECT cloned_item_id IS NOT NULL FROM attachments WHERE id={s['file']}"),
     ]), s)
 
@@ -60,13 +65,18 @@ def link(s):
 
 
 ok = n = 0
-for name in ("update", "create"):
+for name in ("update", "create", "text_update", "text_create"):
     res = []
     for base, side in ((RAILS, "rails"), (RUST, "rust")):
         s = seed[side]
         q = {"question_text": link(s), "answers": [{"answer_text": "A", "answer_weight": 100, "answer_html": link(s)}, {"answer_text": "B"}]}
         if name == "update":
             r = send(base, s, "PUT", f"/api/v1/courses/{s['course']}/quizzes/{s['quiz']}/questions/{s['qq']}", {"question": q})
+        elif name == "text_update":
+            r = send(base, s, "PUT", f"/api/v1/courses/{s['course']}/quizzes/{s['quiz']}/questions/{s['tq']}", {"question": {"question_text": link(s)}})
+        elif name == "text_create":
+            r = send(base, s, "POST", f"/api/v1/courses/{s['course']}/quizzes/{s['quiz']}/questions",
+                     {"question": {"question_text": link(s), "question_type": "text_only_question", "question_name": "T"}})
         else:
             q.update({"question_name": "New", "question_type": "multiple_choice_question", "points_possible": 1})
             r = send(base, s, "POST", f"/api/v1/courses/{s['course']}/quizzes/{s['quiz']}/questions", {"question": q})
@@ -75,7 +85,7 @@ for name in ("update", "create"):
         n += 1
         if x == y:
             ok += 1
-            print("OK  ", name, what, str(x)[:150])
+            print("OK  ", name, what, str(x)[:int(os.environ.get("OKW", "150"))])
         else:
             print("DIFF", name, what, "\n  rails", str(x)[:int(os.environ.get("W", "3000"))], "\n  rust ", str(y)[:int(os.environ.get("W", "3000"))])
 print(f"\n{ok}/{n} identical")

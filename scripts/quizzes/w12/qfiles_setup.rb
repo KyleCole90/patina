@@ -11,6 +11,7 @@ def twin(account, l)
   q = c.quizzes.create!(title: "QF #{l}")
   qq = q.quiz_questions.create!(question_data: { question_name: "MC", question_type: "multiple_choice_question", points_possible: 1,
                                                  question_text: "some text", answers: [{ id: 11, text: "A", weight: 100 }, { id: 12, text: "B", weight: 0 }] })
-  { course: c.id, teacher: t.pseudonyms.first.id, quiz: q.id, qq: qq.id, file: f.id, uuid: f.uuid }
+  tq = Quizzes::QuizQuestion.create!(quiz: q, question_data: { question_text: "some text" })
+  { course: c.id, teacher: t.pseudonyms.first.id, quiz: q.id, qq: qq.id, tq: tq.id, file: f.id, uuid: f.uuid }
 end
 puts "SEED" + JSON.generate({ rails: twin(account, "R"), rust: twin(account, "S") })
