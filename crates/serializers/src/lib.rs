@@ -107,7 +107,13 @@ pub struct Rows {
     pub roster_custom_links: Option<(Vec<Value>, std::collections::HashSet<i64>)>,
     /// `Need::course_json` rows: the course columns `course_json` reads.
     pub course_details: HashMap<i64, cdb::Course>,
+    /// `course_json`'s `tabs` (`tabs_available_json`) per course, when the
+    /// caller computed them; a missing course stays Unported.
+    pub course_tabs: HashMap<i64, Value>,
     pub terms: HashMap<i64, cdb::Term>,
+    /// Each term-with-overrides' `enrollment_dates_overrides`:
+    /// `(enrollment_type, start_at, end_at)` in id order.
+    pub term_overrides: HashMap<i64, Vec<(String, Option<chrono::NaiveDateTime>, Option<chrono::NaiveDateTime>)>>,
     /// Every loaded account's `account_json` columns, when any course or
     /// account json is needed.
     pub account_details: HashMap<i64, cdb::Account>,
@@ -130,6 +136,9 @@ pub struct Rows {
     /// `(enrollment, grading period)` -> the active grading period score.
     pub period_scores: HashMap<(i64, i64), db::Score>,
     pub viewer_nicknames: bool,
+    /// The viewer's `course_nickname` per `course_json` course, when
+    /// `viewer_nicknames`; `None` for a legacy inline preference hash.
+    pub viewer_course_nicknames: Option<HashMap<i64, String>>,
     /// Grading standards referenced by loaded courses or accounts.
     pub grading_standards: HashMap<i64, canvas_db::grading_config_rows::Standard>,
     /// Course -> `final_grades_override` flag state, filled by callers that
@@ -192,6 +201,10 @@ impl Rows {
             }
             if let Some(viewer) = need.viewer {
                 rows.viewer_nicknames = cdb::has_course_nicknames(pool, viewer).await?;
+                if rows.viewer_nicknames && !course_json.is_empty() {
+                    rows.viewer_course_nicknames =
+                        cdb::course_nicknames(pool, viewer, &course_json).await?.map(|v| v.into_iter().collect());
+                }
             }
             rows.has_brand_overrides = canvas_db::discussions_store::has_brand_overrides(pool).await?;
             rows.default_shard_id = canvas_db::default_shard_id(pool).await?;
@@ -216,6 +229,12 @@ impl Rows {
             rows.course_details = cdb::courses(pool, &course_json).await?.into_iter().map(|c| (c.id, c)).collect();
             let terms = uniq(rows.course_details.values().map(|c| c.enrollment_term_id));
             rows.terms = cdb::terms(pool, &terms).await?.into_iter().map(|t| (t.id, t)).collect();
+            let with_overrides: Vec<i64> = rows.terms.values().filter(|t| t.has_overrides).map(|t| t.id).collect();
+            if !with_overrides.is_empty() {
+                for (term, kind, start, end) in cdb::term_date_overrides(pool, &with_overrides).await? {
+                    rows.term_overrides.entry(term).or_default().push((kind, start, end));
+                }
+            }
             rows.student_counts = cdb::student_counts(pool, &course_json).await?.into_iter().collect();
             for (course, id, name) in cdb::templated_accounts(pool, &course_json).await? {
                 rows.templated_accounts.entry(course).or_default().push((id, name));

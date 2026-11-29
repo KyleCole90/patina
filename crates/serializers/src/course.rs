@@ -14,7 +14,6 @@ const UNPORTED_INCLUDES: &[(&str, &str)] = &[
     ("course_progress", "course_json course_progress"),
     ("passback_status", "course_json passback_status"),
     ("favorites", "course_json favorites"),
-    ("tabs", "course_json tabs"),
     ("post_manually", "course_json post_manually"),
     ("needs_grading_count", "course_json needs_grading_count"),
 ];
@@ -388,6 +387,11 @@ impl View<'_> {
         if has_i("active_teachers") {
             json.insert("teachers".into(), teachers(true)?);
         }
+        // `tabs_available_json`, computed by the caller
+        if has_i("tabs") {
+            let tabs = self.rows.course_tabs.get(&a.course).ok_or(Unported("course_json tabs"))?;
+            json.insert("tabs".into(), tabs.clone());
+        }
         if let Some(locale) = &c.locale {
             json.insert("locale".into(), locale.clone().into());
         }
@@ -430,7 +434,8 @@ impl View<'_> {
 
         let mut nickname = friendly_name.filter(|_| a.prefer_friendly_name).map(str::to_string);
         if nickname.is_none() && self.viewer.is_some() && self.rows.viewer_nicknames {
-            return Err(Unported("course nicknames"));
+            let map = self.rows.viewer_course_nicknames.as_ref().ok_or(Unported("course nicknames"))?;
+            nickname = map.get(&c.id).cloned();
         }
         if let Some(n) = nickname.take() {
             let name = json["name"].clone();
@@ -876,17 +881,32 @@ impl View<'_> {
             m.insert("sis_import_id".into(), opt(t.sis_batch_id));
         }
         if let Some(ids) = enrollments.filter(|e| !e.is_empty()) {
-            if t.has_overrides {
-                return Err(Unported("term enrollment date overrides"));
+            // `overridden_term_dates`: `enrollment_dates_for` each enrollment
+            // type (an override's dates, else the term's, with no start for
+            // admins); a nil start or end wins, else the min start / max end
+            let none = Vec::new();
+            let overrides = if t.has_overrides { self.rows.term_overrides.get(&t.id).unwrap_or(&none) } else { &none };
+            let mut types: Vec<&str> = Vec::new();
+            for e in ids {
+                let kind = self.rows.enrollments[e].kind.as_str();
+                if !types.contains(&kind) {
+                    types.push(kind);
+                }
             }
-            // `enrollment_dates_for` ignores the start date for admins
-            let admin = ids.iter().any(|e| {
-                matches!(
-                    self.rows.enrollments[e].kind.as_str(),
-                    "TeacherEnrollment" | "TaEnrollment" | "DesignerEnrollment"
-                )
-            });
-            m.insert("start_at".into(), if admin { Value::Null } else { time(t.start_at) });
+            let dates: Vec<_> = types
+                .iter()
+                .map(|kind| {
+                    let ov = overrides.iter().find(|(k, _, _)| k == kind);
+                    let admin = matches!(*kind, "TeacherEnrollment" | "TaEnrollment" | "DesignerEnrollment");
+                    let start = ov.and_then(|o| o.1).or(if admin { None } else { t.start_at });
+                    let end = ov.and_then(|o| o.2).or(t.end_at);
+                    (start, end)
+                })
+                .collect();
+            let start = if dates.iter().any(|d| d.0.is_none()) { None } else { dates.iter().filter_map(|d| d.0).min() };
+            let end = if dates.iter().any(|d| d.1.is_none()) { None } else { dates.iter().filter_map(|d| d.1).max() };
+            m.insert("start_at".into(), time(start));
+            m.insert("end_at".into(), time(end));
         }
         Ok(m)
     }

@@ -460,3 +460,48 @@ pub async fn user_names(pool: &PgPool, user_ids: &[i64]) -> Result<Vec<(i64, Opt
         .fetch_all(pool)
         .await
 }
+
+/// `user.course_nickname(course)` for each of `course_ids`, from
+/// `user_preference_values` (`sub_key` is JSON, so a course id is its digits).
+/// `None` when the user's preferences hold an inline (legacy) nickname hash.
+pub async fn course_nicknames(pool: &PgPool, user_id: i64, course_ids: &[i64]) -> Result<Option<Vec<(i64, String)>>, sqlx::Error> {
+    let prefs: Option<String> = sqlx::query_scalar("SELECT preferences FROM public.users WHERE id = $1").bind(user_id).fetch_optional(pool).await?.flatten();
+    if prefs.as_deref().is_some_and(|p| p.contains("course_nicknames") && !p.contains(":course_nicknames: :external")) {
+        return Ok(None);
+    }
+    let keys: Vec<String> = course_ids.iter().map(i64::to_string).collect();
+    let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT sub_key, value FROM public.user_preference_values
+         WHERE user_id = $1 AND key = 'course_nicknames' AND sub_key = ANY($2)",
+    )
+    .bind(user_id)
+    .bind(&keys)
+    .fetch_all(pool)
+    .await?;
+    let mut out = Vec::new();
+    for (k, v) in rows {
+        let Ok(id) = k.parse::<i64>() else { continue };
+        // `value` is YAML (`--- nickname`)
+        let Some(v) = v else { continue };
+        let name = canvas_core::yaml::decode(&v).ok().and_then(|y| y.as_str().map(str::to_string)).unwrap_or(v);
+        if !name.is_empty() {
+            out.push((id, name));
+        }
+    }
+    Ok(Some(out))
+}
+
+/// `EnrollmentTerm#enrollment_dates_overrides` of `term_ids`:
+/// `(term, enrollment_type, start_at, end_at)` in id order.
+pub async fn term_date_overrides(
+    pool: &PgPool,
+    term_ids: &[i64],
+) -> Result<Vec<(i64, String, Option<chrono::NaiveDateTime>, Option<chrono::NaiveDateTime>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT enrollment_term_id, enrollment_type, start_at, end_at FROM public.enrollment_dates_overrides
+         WHERE enrollment_term_id = ANY($1) ORDER BY id",
+    )
+    .bind(term_ids)
+    .fetch_all(pool)
+    .await
+}
