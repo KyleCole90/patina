@@ -10,6 +10,7 @@ mod html;
 mod invitation;
 mod misc;
 mod roster_user;
+mod self_enroll;
 mod settings;
 mod settings_html;
 pub(crate) use settings::new_quizzes_selection_update;
@@ -42,6 +43,8 @@ use crate::{AppState, Source};
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/courses/{id}/settings", ported(get(settings_html::course_settings)))
+        // `get "enroll/:self_enrollment_code" => "self_enrollments#new"`
+        .route("/enroll/{code}", ported(get(self_enroll::new)))
         // `get "details" => "courses#settings"`
         .route("/courses/{id}/details", ported(get(settings_html::course_settings)))
         // Settings & New Quizzes selection
