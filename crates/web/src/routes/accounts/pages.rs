@@ -72,6 +72,18 @@ pub async fn statistics(
     page::serve(app, req, move |req| statistics_page(req, account_id)).await
 }
 
+pub async fn sis_import(
+    State(app): State<AppState>,
+    Path(account_id): Path<String>,
+    req: Request,
+) -> Response {
+    // `respond_to`: the import page polls `format.json` for the current batch
+    if rails_wants_json(&req) {
+        return crate::api::serve(app, req, move |call| sis_import_json(call, account_id)).await;
+    }
+    page::serve(app, req, move |req| sis_import_page(req, account_id)).await
+}
+
 pub async fn theme_editor(
     State(app): State<AppState>,
     Path(account_id): Path<String>,
@@ -1281,4 +1293,191 @@ async fn reports_tab_page(req: Req, account_raw: String) -> Result<Response, Fal
         .replace("%%ACCOUNT%%", &account_id.to_string())
         .replace("%%TERM%%", &term_id.to_string());
     Ok(axum::response::IntoResponse::into_response(axum::response::Html(html)))
+}
+
+/// `accounts#sis_import` (HTML) for an account with no SIS batches yet.
+async fn sis_import_page(req: Req, account_raw: String) -> Result<Response, Fallback> {
+    use canvas_db::accounts_ext_rows as xdb;
+    let shell = Shell::load(&req).await?;
+    let account_id = parse_account_id(&account_raw, &shell)?;
+    if account_id == shell.site_admin {
+        return Err(Fallback("sis_import on site_admin"));
+    }
+    let ctx = AccountShell::load(&req, &shell, account_id, &["import_sis", "manage_sis"]).await?;
+    if !ctx.can("import_sis") && !ctx.can("manage_sis") {
+        return Err(Fallback("not authorized for sis_import"));
+    }
+    if !ctx.account.allow_sis_import || ctx.account.root_account_id.is_some_and(|r| r != 0) {
+        return Err(Fallback("sis_import redirect to settings"));
+    }
+    let pool = req.ctx.app.db.default_pool();
+    let (current_batch, batches, is_account_user) = xdb::sis_import_state(pool, account_id, shell.user.id).await?;
+    if current_batch.is_some() || batches > 0 {
+        return Err(Fallback("sis_import with SIS batches"));
+    }
+    // `SHOW_SITE_ADMIN_CONFIRMATION` needs site admin `:read` for a non-member
+    if !is_account_user {
+        return Err(Fallback("sis_import site admin confirmation"));
+    }
+    let env_flags = Env {
+        pool,
+        registry: &req.ctx.app.flags,
+        site_admin_id: Some(shell.site_admin),
+        domain_root_account_id: Some(shell.root.id),
+        local: req.ctx.app.test_mode,
+    };
+    let root_target = Target::account(&env_flags, account_id).await.map_err(|_| Fallback("flag target"))?;
+    let inst_tags = env_flags.feature_enabled(&root_target, "institutional_tags").await.map_err(|e| match e {
+        EvalError::Unported(w) => Fallback(w),
+        EvalError::Db(_) => Fallback("database error"),
+    })?;
+    let mut env = serde_json::Map::new();
+    env.insert("SHOW_SITE_ADMIN_CONFIRMATION".into(), json!(false));
+    env.insert("INSTITUTIONAL_TAGS_ENABLED".into(), json!(inst_tags));
+
+    let mut c = String::from("\n\n<div>\n  <h1>SIS Import</h1>\n");
+    if ctx.can("import_sis") {
+        c.push_str(&format!(
+            "    <div class=\"sis_messages\" style=\"display: none;\">\n      <div class=\"ui-state-error sis_error_message\" style=\"padding: 0.5em 1em\"></div>\n      <a href=\"/accounts/{account_id}/sis_import\">Try import again</a>\n    </div>\n\n    <div class=\"form\" style=\"\">\n      <p class=\"instruction\">Select the CSV or zip file that you want imported.<br/>\nFor a description of how to generate these files, <a href=\"/doc/api/file.sis_csv.html\">please see this documentation</a>.</p>\n      <div id=\"attachment_mount\"></div>\n    </div>\n"
+        ));
+    }
+    c.push_str("\n  <div id=\"sis_importer\"></div>\n  <div class=\"progress_bar_holder\" style=\"display: none; margin-top: 10px;\">\n    <div class=\"copy_progress\"></div>\n    <div class=\"progress_message\">The import process has started! This can take a while if there is a lot to import. You can leave the page and come back.</div>\n  </div>\n\n  <div id=\"import_log_holder\" style=\"display: none;\">\n    <h2>Import Progress Log</h2>\n    <div id=\"import_log\"></div>\n  </div>\n\n\n</div>\n\n");
+    let page = ctx.page(Page {
+        // the erb `provide` block keeps its newline
+        title: Some("SIS Import\n".into()),
+        crumbs: vec![Crumb::text("SIS Import")],
+        active_tab: Some("sis_import"),
+        js_bundles: vec!["sis_import"],
+        env,
+        content: c,
+        ..Page::default()
+    });
+    page::render(&req, &shell, page).await
+}
+
+/// `accounts#sis_import` as JSON: `render json: @account.current_sis_batch`.
+async fn sis_import_json(call: crate::api::Call, account_raw: String) -> Result<Response, Fallback> {
+    use canvas_db::sis_jobs_rows as sdb;
+    let Some(login) = call.ctx.login.as_ref() else {
+        return Err(Fallback("sis_import json without a login"));
+    };
+    let me = login.user.id;
+    let account_id: i64 = account_raw.parse().map_err(|_| Fallback("sis_import json non-numeric account_id"))?;
+    let pool = call.ctx.app.db.default_pool();
+    let Some(account) = canvas_db::accounts_rows::find_account(pool, account_id).await? else {
+        return Err(Fallback("sis_import json missing account"));
+    };
+    let scope = GroupScope { users: vec![UserId(me)], accounts: vec![AccountId(account_id)], ..GroupScope::default() };
+    let mut perm = crate::routes::accounts::Perm::load(&call, &scope).await?;
+    let allowed = perm
+        .ask(|p| {
+            let a = p.account(AccountId(account_id));
+            p.grants(a, Some(UserId(me)), "import_sis") || p.grants(a, Some(UserId(me)), "manage_sis")
+        })
+        .await?;
+    if !allowed {
+        return Err(Fallback("sis_import json unauthorized"));
+    }
+    if account.allow_sis_import != Some(true) || account.root_account_id != 0 {
+        return Err(Fallback("sis_import json redirect to settings"));
+    }
+    let (current, _, _) = canvas_db::accounts_ext_rows::sis_import_state(pool, account_id, me).await?;
+    let batch = match current {
+        Some(id) => sdb::find_sis_batch(pool, account_id, id).await?,
+        None => None,
+    };
+    let Some(b) = batch else {
+        return Ok(call.json(Value::Null));
+    };
+    let t = |d: Option<chrono::NaiveDateTime>| d.map_or(Value::Null, |d| json!(d.format("%Y-%m-%dT%H:%M:%SZ").to_string()));
+    let ser = |raw: Option<&str>| -> Result<Value, Fallback> {
+        match raw.filter(|r| !r.trim().is_empty()) {
+            None => Ok(Value::Null),
+            Some(r) => sis_yaml_json(&canvas_core::yaml::decode(r).map_err(|_| Fallback("sis_import json yaml"))?),
+        }
+    };
+    let options = match ser(b.options.as_deref())? {
+        Value::Null => Map::new(),
+        Value::Object(m) => m,
+        _ => return Err(Fallback("sis_import json options shape")),
+    };
+    let opt = |k: &str| options.get(k).cloned().unwrap_or(Value::Null);
+    let mut m = Map::new();
+    m.insert("id".into(), json!(b.id));
+    m.insert("created_at".into(), t(Some(b.created_at)));
+    m.insert("started_at".into(), t(b.started_at));
+    m.insert("ended_at".into(), t(b.ended_at));
+    m.insert("updated_at".into(), t(Some(b.updated_at)));
+    m.insert("progress".into(), json!(b.progress));
+    m.insert("workflow_state".into(), json!(b.workflow_state));
+    m.insert("data".into(), ser(b.data.as_deref())?);
+    m.insert("batch_mode".into(), json!(b.batch_mode));
+    if b.batch_mode_term_id.is_some() {
+        return Err(Fallback("sis_import json batch_mode_term"));
+    }
+    m.insert("batch_mode_term_id".into(), Value::Null);
+    for k in ["multi_term_batch_mode", "override_sis_stickiness", "add_sis_stickiness", "update_sis_id_if_login_claimed", "clear_sis_stickiness"] {
+        m.insert(k.into(), opt(k));
+    }
+    m.insert("diffing_data_set_identifier".into(), json!(b.diffing_data_set_identifier));
+    m.insert("diffing_remaster".into(), json!(b.diffing_remaster));
+    m.insert("diffed_against_import_id".into(), opt("diffed_against_sis_batch_id"));
+    for k in ["diffing_drop_status", "diffing_user_remove_status", "skip_deletes"] {
+        m.insert(k.into(), opt(k));
+    }
+    m.insert("change_threshold".into(), json!(b.change_threshold));
+    m.insert("diff_row_count_threshold".into(), opt("diff_row_count_threshold"));
+    for (k, raw) in [("processing_errors", &b.processing_errors), ("processing_warnings", &b.processing_warnings)] {
+        if let Value::Array(a) = ser(raw.as_deref())? {
+            if !a.is_empty() {
+                m.insert(k.into(), Value::Array(a));
+            }
+        }
+    }
+    if b.diffing_data_set_identifier.is_some() {
+        m.insert("diffing_threshold_exceeded".into(), json!(b.diffing_threshold_exceeded));
+    }
+    Ok(call.json(Value::Object(m)))
+}
+
+/// A serialized SIS batch column's Ruby value as JSON.
+fn sis_yaml_json(v: &canvas_core::yaml::Value) -> Result<Value, Fallback> {
+    use canvas_core::yaml::Value as Y;
+    Ok(match v {
+        Y::Nil => Value::Null,
+        Y::Bool(b) => json!(b),
+        Y::Int(i) => json!(i),
+        Y::Str(s) | Y::Symbol(s) => json!(s),
+        Y::Array(a) => Value::Array(a.iter().map(sis_yaml_json).collect::<Result<_, _>>()?),
+        Y::Hash(h) | Y::HashWithIndifferentAccess(h) => {
+            let mut m = Map::new();
+            for (k, v) in h {
+                let (Y::Str(key) | Y::Symbol(key)) = k else {
+                    return Err(Fallback("sis_import json non-string key"));
+                };
+                m.insert(key.clone(), sis_yaml_json(v)?);
+            }
+            Value::Object(m)
+        }
+        _ => return Err(Fallback("sis_import json serialized value")),
+    })
+}
+
+/// `request.format == :json` as Rails negotiates it: the Accept header counts
+/// for an XHR, or when it isn't browser-like (`*/*` in a list).
+fn rails_wants_json(req: &Request) -> bool {
+    let accept = req.headers().get(axum::http::header::ACCEPT).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let browser_like = regex_lite_browser_like(accept);
+    let xhr = crate::routes::inbox::is_xhr(req);
+    if accept.is_empty() || (!xhr && browser_like) {
+        return false;
+    }
+    crate::routes::inbox::wants_json(req)
+}
+
+/// `BROWSER_LIKE_ACCEPTS = /,\s*\*\/\*|\*\/\*\s*,/`
+fn regex_lite_browser_like(accept: &str) -> bool {
+    accept.match_indices("*/*").any(|(i, _)| {
+        accept[..i].trim_end().ends_with(',') || accept[i + 3..].trim_start().starts_with(',')
+    })
 }

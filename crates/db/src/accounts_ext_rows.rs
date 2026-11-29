@@ -1663,3 +1663,20 @@ pub async fn has_account_reports(pool: &PgPool, account_id: i64) -> Result<bool,
         .fetch_one(pool)
         .await
 }
+
+/// What `accounts#sis_import` reads besides the account: its
+/// `current_sis_batch_id`, its SIS batch count, and whether `user_id` is an
+/// active admin of it.
+pub async fn sis_import_state(pool: &PgPool, account_id: i64, user_id: i64) -> Result<(Option<i64>, i64, bool), sqlx::Error> {
+    sqlx::query_as(
+        "SELECT a.current_sis_batch_id,
+                (SELECT COUNT(*) FROM public.sis_batches b WHERE b.account_id = a.id),
+                EXISTS (SELECT 1 FROM public.account_users au
+                        WHERE au.account_id = a.id AND au.user_id = $2 AND au.workflow_state = 'active')
+         FROM public.accounts a WHERE a.id = $1",
+    )
+    .bind(account_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}

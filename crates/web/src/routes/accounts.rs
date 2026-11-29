@@ -332,6 +332,7 @@ pub fn routes() -> Router<AppState> {
         .route("/accounts/{account_id}/permissions", ported(get(pages::permissions)))
         .route("/accounts/{account_id}/avatars", ported(get(pages::avatars)))
         .route("/accounts/{account_id}/statistics", ported(get(pages::statistics)))
+        .route("/accounts/{account_id}/sis_import", ported(get(pages::sis_import)))
         .route("/accounts/{account_id}/theme_editor", ported(get(pages::theme_editor)))
         .route("/accounts/{account_id}/reports_tab", ported(get(pages::reports_tab)))
         .route(
