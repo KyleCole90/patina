@@ -218,6 +218,8 @@ pub fn routes() -> Router<AppState> {
         // --- HTML / Web routes ---
         .route("/courses/{course_id}/groups", ported(get(pages::course_groups_html).post(groups::web_course_create)))
         .route("/accounts/{account_id}/groups", ported(get(pages::account_groups_html)))
+        // Rails routes a trailing slash the same (groups_admin_spec sends one)
+        .route("/accounts/{account_id}/groups/", ported(get(pages::account_groups_html)))
         .route("/groups", ported(get(pages::groups_index_html)))
         .route("/groups/{id}", ported(get(pages::group_show_html)))
         .route(
