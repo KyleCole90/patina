@@ -116,3 +116,69 @@ pub async fn enrollment_self_enrolled(pool: &PgPool, enrollment_id: i64) -> Resu
         .fetch_one(pool)
         .await
 }
+
+/// `/courses` (`load_enrollments_for_index`) per enrollment: its
+/// `enrollment_states` row `(state, restricted_access, current)`, where
+/// current means no recalculation is due, and its section's dates.
+#[derive(Clone, Debug, sqlx::FromRow)]
+pub struct IndexEnrollmentState {
+    pub enrollment_id: i64,
+    pub state: Option<String>,
+    pub restricted_access: Option<bool>,
+    pub current: Option<bool>,
+    pub section_start_at: Option<chrono::NaiveDateTime>,
+    pub section_end_at: Option<chrono::NaiveDateTime>,
+}
+
+pub async fn index_enrollment_states(
+    pool: &PgPool,
+    enrollment_ids: &[i64],
+    now: chrono::NaiveDateTime,
+) -> Result<Vec<IndexEnrollmentState>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT e.id AS enrollment_id, s.state, s.restricted_access,
+                (s.state_is_current AND s.access_is_current AND (s.state_valid_until IS NULL OR s.state_valid_until > $2)) AS current,
+                cs.start_at AS section_start_at, cs.end_at AS section_end_at
+         FROM public.enrollments e
+         LEFT JOIN public.enrollment_states s ON s.enrollment_id = e.id
+         LEFT JOIN public.course_sections cs ON cs.id = e.course_section_id
+         WHERE e.id = ANY($1)",
+    )
+    .bind(enrollment_ids)
+    .bind(now)
+    .fetch_all(pool)
+    .await
+}
+
+/// `NavMenuLinkTabs.course_tabs`: the course's own active links (no ORDER
+/// BY), then the account chain's active `course_nav` links by
+/// `(account_id, id)`, as `(id, label, url, from_course)`.
+pub async fn course_nav_menu_links(
+    pool: &PgPool,
+    course_id: i64,
+    account_ids: &[i64],
+) -> Result<Vec<(i64, String, String, bool)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, label, url, true FROM public.nav_menu_links WHERE course_id = $1 AND workflow_state = 'active'
+         UNION ALL
+         (SELECT id, label, url, false FROM public.nav_menu_links
+          WHERE account_id = ANY($2) AND course_nav AND workflow_state = 'active' ORDER BY account_id, id)",
+    )
+    .bind(course_id)
+    .bind(account_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// A course's active assignments for `course_json`'s needs_grading_count:
+/// `(id, moderated and unpublished, has checkpoints)`.
+pub async fn course_grading_assignments(pool: &PgPool, course_id: i64) -> Result<Vec<(i64, bool, bool)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, (COALESCE(moderated_grading, false) AND grades_published_at IS NULL),
+                COALESCE(has_sub_assignments, false)
+         FROM public.assignments WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted'",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}

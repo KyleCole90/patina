@@ -8,6 +8,8 @@ RC = f"canvas-test-server-{SLOT}"
 def ip(n):
     return subprocess.check_output(["docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", n], text=True).strip()
 RAILS, RUST = f"http://{ip(RC)}:3000", f"http://{ip(f'canvas-rust-test-server-{SLOT}')}:3000"
+# `X-Canvas-Test-Host`, as spec/support/external_server.rb sends it
+TEST_HOST = None
 HEADERS = ["content-type", "cache-control", "pragma", "x-frame-options", "location"]
 
 def setup(script, *args):
@@ -25,6 +27,8 @@ def get(base, path, pseudonym):
     h = {"Host": "www.example.com", "Accept": "text/html", "X-Canvas-Test-Reset": "1"}
     if pseudonym:
         h["X-Canvas-Test-Pseudonym"] = str(pseudonym)
+    if TEST_HOST:
+        h["X-Canvas-Test-Host"] = TEST_HOST
     try:
         r = opener.open(urllib.request.Request(base + path, headers=h), timeout=60)
     except urllib.error.HTTPError as e:

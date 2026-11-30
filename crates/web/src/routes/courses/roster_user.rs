@@ -36,6 +36,7 @@ pub(super) const RIGHTS: &[&str] = &[
     "manage_account_settings",
     "manage_sis",
     "read_email_addresses",
+    "use_student_view",
 ];
 
 /// `I18nTimeZone.all.map { |tz| { name:, name_with_hour_offset: tz.to_s } }`,
@@ -180,9 +181,8 @@ pub(super) async fn page(
     let me = shell.user.id;
     let base = req.base_url();
     let root_settings = Settings::parse(shell.root.settings.as_deref());
-    if root_settings.truthy("enable_profiles") {
-        return Err(Fallback("roster_user profiles page"));
-    }
+    // `@domain_root_account.enable_profiles?`: `context/new_roster_user`
+    let profiles = root_settings.truthy("enable_profiles");
     if !shell.time_zone.is_empty() && !matches!(shell.time_zone.as_str(), "Etc/UTC" | "UTC") {
         return Err(Fallback("roster_user viewer time zone"));
     }
@@ -267,100 +267,32 @@ pub(super) async fn page(
         None
     };
     let short_name = user.short_name.clone().or(user.name.clone()).unwrap_or_default();
-    let name = user.name.clone().unwrap_or_default();
     let pairing =
         rights.generate_observer_pairing_code && facts.target_has_student_enrollment && facts.root_self_registration;
 
-    // ---- right side -------------------------------------------------------
-    let mut right = String::from(
-        "<h2>More About This User</h2>\n<div class=\"page-action-list rs-margin-bottom\" id=\"right_nav\">\n",
-    );
-    let read_grades = me == target
-        || ((ctx.can("manage_grades") || ctx.can("view_all_grades")) && has_admin)
-        || facts.viewer_observes_target;
-    if read_grades && membership.kind == "StudentEnrollment" {
-        right.push_str(&format!(
-            "<a href=\"/courses/{cid}/grades/{target}\">\n<i class=\"icon-check-plus\" aria-hidden=\"true\"></i>\nGrades\n</a>\n"
-        ));
-    }
-    if ctx.can("send_messages") {
-        // `message_user_path`: Canvas leaves `user_name` unescaped in the query
-        right.push_str(&format!(
-            "<a href=\"/conversations?context_id=course_{cid}&amp;user_id={target}&amp;user_name={}\">\n<i class=\"icon-email\" aria-hidden=\"true\"></i>\nSend Message\n</a>\n",
-            esc(&name)
-        ));
-    }
-    let reports = ctx.can("read_reports") && ctx.can("view_all_grades");
-    if facts.target_is_instructor && rights.read_reports && reports {
-        right.push_str(&format!(
-            "<a href=\"{base}/users/{target}/teacher_activity/course/{cid}\">\n<i class=\"icon-chat\" aria-hidden=\"true\"></i>\nStudent Interactions Report\n</a>\n"
-        ));
-    } else if facts.target_has_been_student && facts.viewer_is_instructor && reports {
-        right.push_str(&format!(
-            "<a href=\"{base}/users/{me}/teacher_activity/student/{target}\">\n<i class=\"icon-chat\" aria-hidden=\"true\"></i>\nInteractions Report\n</a>"
-        ));
-    }
-    if ctx.can("read_reports") {
-        right.push_str(&format!(
-            "<a href=\"/courses/{cid}/users/{target}/usage\">\n<i class=\"icon-clock\" aria-hidden=\"true\"></i>\nAccess Report\n</a>\n"
-        ));
-    }
-    if facts.course_has_outcomes {
-        return Err(Fallback("roster_user outcomes report link"));
-    }
-    if pairing {
-        right.push_str("<div id=\"pairing-code\"></div>\n");
-    }
-    right.push_str(&format!(
-        "</div>\n<a href=\"/about/{me}\" class=\"profile_url\" style=\"display: none;\">&nbsp;</a>\n<h2>Registered Web Services</h2>\n<div>\n"
-    ));
-    right.push_str(&format!(
-        "<p>\n{} hasn&#39;t linked any external services to their account yet.\n</p>\n",
-        esc(&short_name)
-    ));
-    if me == target {
-        right.push_str(&format!(
-            "<p>\nYou haven&#39;t linked your user profile to any external services. You can link your Canvas account to services like X.com. This will make it easier for fellow course and group members to link up with you outside of class.\n</p>\n<p>\n<a href=\"/about/{me}#registered_web_services\" class=\"btn btn-primary\"><i class=\"icon-link\"></i> Link web services to my account</a>\n</p>\n"
-        ));
-    }
-    right.push_str("</div>\n");
-
-    // ---- content ----------------------------------------------------------
-    let mut content = format!("<h1>{} ", esc(&name));
-    if let Some(p) = user.pronouns.as_deref().filter(|p| !p.is_empty()) {
-        content.push_str(&format!("<i>({})</i>", esc(p)));
-    }
-    content.push_str("</h1>\n");
-    let avatars = shell.avatars_enabled;
-    if show_name {
-        content.push_str(&name_partial(&req, &shell, &ctx, &user, &rights, avatars, pool, target).await?);
-        content.push_str("<a href=\"#\" class=\"more_user_information_link\">more user details...</a>\n<div class=\"more_user_information\" style=\"display: none;\">\n");
-        content.push_str(&memberships(&ctx, &enrollments, can_manage_students, can_manage_admins, me, req.ctx.clock.now_naive(), root_settings.truthy("can_add_pronouns"), pool).await?);
-        if let Some(l) = &logins {
-            content.push_str(l);
-        }
-        content.push_str("</div>\n<div style=\"margin-bottom: 10px;\">&nbsp;</div>\n");
-    } else if avatars {
-        content.push_str(&format!(
-            "<div style=\"margin-bottom: 20px;\">\n<span class=\"fs-exclude avatar \" style=\"background-image: url({})\"><span class=\"screenreader-only\">{}</span></span>\n",
-            esc(&avatar_url(&req, &shell, &user)?),
-            esc(&short_name)
-        ));
-        if rights.remove_avatar {
-            content.push_str("<a href=\"#\" class=\"remove_avatar_picture_link\">Remove avatar picture</a>\n");
+    let (right, content) = if profiles {
+        // `avatar(@user_data[:id], size: 128, url: nil)` in `shared/_profile_main`
+        let avatar = if shell.avatars_enabled {
+            // `avatar_image_attrs`: a picture this session reported shows the
+            // default, unnamed (account admins fall back above)
+            let reported = req.ctx.session.as_ref().is_some_and(|s| s.reported_avatars.contains(&target));
+            let (url, alt) = if reported {
+                ("/images/messages/avatar-50.png".to_string(), String::new())
+            } else {
+                (avatar_url(&req, &shell, &user)?, short_name.clone())
+            };
+            Some(format!(
+                "<div class=\"image-block-image profile-avatar-wrapper\">\n<span class=\"fs-exclude avatar \" style=\"background-image: url({});width: 128px;height: 128px\"><span class=\"screenreader-only\">{}</span></span>\n</div>\n",
+                esc(&url),
+                esc(&alt)
+            ))
         } else {
-            content.push_str(&format!(
-                "<a href=\"{base}/images/users/{target}/report\" class=\"report_avatar_picture_link\">Report inappropriate picture</a>\n"
-            ));
-        }
-        content.push_str("</div>\n");
-    }
-    if rights.view_user_generated_access_tokens {
-        content.push_str("<fieldset id=\"access_tokens\">\n<legend>Access Tokens</legend>\n<div id=\"user_access_tokens_react_mount_point\"></div>\n</fieldset>\n");
-    }
-    if rights.read_profile {
-        content.push_str("<h2>Recent Messages</h2>\nNo Messages\n");
-    }
+            None
+        };
+        profiles_view(&req, &shell, &ctx, &facts, &rights, &enrollments, &membership, target, logins.as_deref(), pairing, pool, &root_settings, avatar.as_deref()).await?
+    } else {
+        classic_view(&req, &shell, &ctx, &facts, &rights, &enrollments, &membership, &user, target, logins.as_deref(), pairing, pool, &root_settings).await?
+    };
 
     // ---- ENV, asset access, page -----------------------------------------
     let hide_sections = facts.active_section_count > 1
@@ -422,10 +354,17 @@ pub(super) async fn page(
     let course_name = ctx.course.name.clone().unwrap_or_default();
     let mut js_bundles = vec!["user_name", "context_roster_user"];
     let mut css_bundles = vec!["roster_user", "pairing_code"];
+    if profiles {
+        // `shared/_profile_main`
+        js_bundles.push("profile_show");
+        css_bundles.extend(["profile_show", "tinymce"]);
+    }
     if logins.is_some() {
         js_bundles.push("user_logins");
         css_bundles.push("user_logins");
     }
+    // `STUDENT_VIEW_PAGES["context#roster_user"]`
+    let student_view_button = ctx.can("use_student_view").then(|| format!("/courses/{cid}/student_view/1"));
     let page = ctx.page(Page {
         title: Some(format!("{title_name}: {course_name}")),
         js_bundles,
@@ -439,6 +378,7 @@ pub(super) async fn page(
         ],
         active_tab: Some("people"),
         body_classes: vec!["not-editing"],
+        student_view_button,
         ..Page::default()
     });
     let _ = ContextRef::Course(cid);
@@ -707,4 +647,304 @@ async fn enrollment_user(pool: &canvas_db::PgPool, enrollment_id: i64) -> Result
     cdb::enrollment_user_id(pool, enrollment_id)
         .await?
         .ok_or(Fallback("roster_user enrollment row"))
+}
+
+/// `context/roster_user.html.erb`: the right side and content.
+#[allow(clippy::too_many_arguments)]
+async fn classic_view(
+    req: &Req,
+    shell: &Shell,
+    ctx: &CourseShell,
+    facts: &cdb::RosterUserFacts,
+    rights: &UserRights,
+    enrollments: &[RosterUserEnrollment],
+    membership: &RosterUserEnrollment,
+    user: &cdb::RosterUserRow,
+    target: i64,
+    logins: Option<&str>,
+    pairing: bool,
+    pool: &canvas_db::PgPool,
+    root_settings: &Settings,
+) -> Result<(String, String), Fallback> {
+    let cid = ctx.course.id;
+    let me = shell.user.id;
+    let base = req.base_url();
+    let has_admin = ctx.can("read_as_admin")
+        || ctx.can("view_all_grades")
+        || ctx.can("manage_grades")
+        || ctx.can("manage_students")
+        || ctx.can("allow_course_admin_actions");
+    let can_manage_students = ctx.can("manage_students");
+    let can_manage_admins = ctx.can("allow_course_admin_actions");
+    let show_name = can_manage_students || can_manage_admins;
+    let short_name = user.short_name.clone().or(user.name.clone()).unwrap_or_default();
+    let name = user.name.clone().unwrap_or_default();
+    // ---- right side -------------------------------------------------------
+    let mut right = String::from(
+        "<h2>More About This User</h2>\n<div class=\"page-action-list rs-margin-bottom\" id=\"right_nav\">\n",
+    );
+    let read_grades = me == target
+        || ((ctx.can("manage_grades") || ctx.can("view_all_grades")) && has_admin)
+        || facts.viewer_observes_target;
+    if read_grades && membership.kind == "StudentEnrollment" {
+        right.push_str(&format!(
+            "<a href=\"/courses/{cid}/grades/{target}\">\n<i class=\"icon-check-plus\" aria-hidden=\"true\"></i>\nGrades\n</a>\n"
+        ));
+    }
+    if ctx.can("send_messages") {
+        // `message_user_path`: Canvas leaves `user_name` unescaped in the query
+        right.push_str(&format!(
+            "<a href=\"/conversations?context_id=course_{cid}&amp;user_id={target}&amp;user_name={}\">\n<i class=\"icon-email\" aria-hidden=\"true\"></i>\nSend Message\n</a>\n",
+            esc(&name)
+        ));
+    }
+    let reports = ctx.can("read_reports") && ctx.can("view_all_grades");
+    if facts.target_is_instructor && rights.read_reports && reports {
+        right.push_str(&format!(
+            "<a href=\"{base}/users/{target}/teacher_activity/course/{cid}\">\n<i class=\"icon-chat\" aria-hidden=\"true\"></i>\nStudent Interactions Report\n</a>\n"
+        ));
+    } else if facts.target_has_been_student && facts.viewer_is_instructor && reports {
+        right.push_str(&format!(
+            "<a href=\"{base}/users/{me}/teacher_activity/student/{target}\">\n<i class=\"icon-chat\" aria-hidden=\"true\"></i>\nInteractions Report\n</a>"
+        ));
+    }
+    if ctx.can("read_reports") {
+        right.push_str(&format!(
+            "<a href=\"/courses/{cid}/users/{target}/usage\">\n<i class=\"icon-clock\" aria-hidden=\"true\"></i>\nAccess Report\n</a>\n"
+        ));
+    }
+    if facts.course_has_outcomes {
+        return Err(Fallback("roster_user outcomes report link"));
+    }
+    if pairing {
+        right.push_str("<div id=\"pairing-code\"></div>\n");
+    }
+    right.push_str(&format!(
+        "</div>\n<a href=\"/about/{me}\" class=\"profile_url\" style=\"display: none;\">&nbsp;</a>\n<h2>Registered Web Services</h2>\n<div>\n"
+    ));
+    right.push_str(&format!(
+        "<p>\n{} hasn&#39;t linked any external services to their account yet.\n</p>\n",
+        esc(&short_name)
+    ));
+    if me == target {
+        right.push_str(&format!(
+            "<p>\nYou haven&#39;t linked your user profile to any external services. You can link your Canvas account to services like X.com. This will make it easier for fellow course and group members to link up with you outside of class.\n</p>\n<p>\n<a href=\"/about/{me}#registered_web_services\" class=\"btn btn-primary\"><i class=\"icon-link\"></i> Link web services to my account</a>\n</p>\n"
+        ));
+    }
+    right.push_str("</div>\n");
+
+    // ---- content ----------------------------------------------------------
+    let mut content = format!("<h1>{} ", esc(&name));
+    if let Some(p) = user.pronouns.as_deref().filter(|p| !p.is_empty()) {
+        content.push_str(&format!("<i>({})</i>", esc(p)));
+    }
+    content.push_str("</h1>\n");
+    let avatars = shell.avatars_enabled;
+    if show_name {
+        content.push_str(&name_partial(req, shell, ctx, user, rights, avatars, pool, target).await?);
+        content.push_str("<a href=\"#\" class=\"more_user_information_link\">more user details...</a>\n<div class=\"more_user_information\" style=\"display: none;\">\n");
+        content.push_str(&memberships(ctx, enrollments, can_manage_students, can_manage_admins, me, req.ctx.clock.now_naive(), root_settings.truthy("can_add_pronouns"), pool).await?);
+        if let Some(l) = logins {
+            content.push_str(l);
+        }
+        content.push_str("</div>\n<div style=\"margin-bottom: 10px;\">&nbsp;</div>\n");
+    } else if avatars {
+        content.push_str(&format!(
+            "<div style=\"margin-bottom: 20px;\">\n<span class=\"fs-exclude avatar \" style=\"background-image: url({})\"><span class=\"screenreader-only\">{}</span></span>\n",
+            esc(&avatar_url(req, shell, &user)?),
+            esc(&short_name)
+        ));
+        if rights.remove_avatar {
+            content.push_str("<a href=\"#\" class=\"remove_avatar_picture_link\">Remove avatar picture</a>\n");
+        } else {
+            content.push_str(&format!(
+                "<a href=\"{base}/images/users/{target}/report\" class=\"report_avatar_picture_link\">Report inappropriate picture</a>\n"
+            ));
+        }
+        content.push_str("</div>\n");
+    }
+    if rights.view_user_generated_access_tokens {
+        content.push_str("<fieldset id=\"access_tokens\">\n<legend>Access Tokens</legend>\n<div id=\"user_access_tokens_react_mount_point\"></div>\n</fieldset>\n");
+    }
+    if rights.read_profile {
+        content.push_str("<h2>Recent Messages</h2>\nNo Messages\n");
+    }
+
+    Ok((right, content))
+}
+
+/// `context/new_roster_user.html.erb` (profiles on): the right nav, the
+/// other-user `shared/_profile_main` (legacy header block), the memberships
+/// with `users/_logins`, and Recent Messages when Rails loads them.
+#[allow(clippy::too_many_arguments)]
+async fn profiles_view(
+    req: &Req,
+    shell: &Shell,
+    ctx: &CourseShell,
+    facts: &cdb::RosterUserFacts,
+    rights: &UserRights,
+    enrollments: &[RosterUserEnrollment],
+    membership: &RosterUserEnrollment,
+    target: i64,
+    logins: Option<&str>,
+    pairing: bool,
+    pool: &canvas_db::PgPool,
+    root_settings: &Settings,
+    avatar: Option<&str>,
+) -> Result<(String, String), Fallback> {
+    let cid = ctx.course.id;
+    let me = shell.user.id;
+    if me == target {
+        // the owner's `profile_data` is editable (`ENV.PROFILE`, the edit form)
+        return Err(Fallback("roster_user profiles page own profile"));
+    }
+    let base = req.base_url();
+    let now = req.ctx.clock.now_naive();
+    let has_admin = ctx.can("read_as_admin")
+        || ctx.can("view_all_grades")
+        || ctx.can("manage_grades")
+        || ctx.can("manage_students")
+        || ctx.can("allow_course_admin_actions");
+
+    // ---- right side
+    let mut right = String::from("<div id=\"right_nav\">\n");
+    let read_grades = me == target
+        || ((ctx.can("manage_grades") || ctx.can("view_all_grades")) && has_admin)
+        || facts.viewer_observes_target;
+    if read_grades && membership.kind == "StudentEnrollment" {
+        right.push_str(&format!(
+            "<a class=\"btn button-sidebar-wide\" href=\"/courses/{cid}/grades/{target}\">\n<i class=\"icon-check-plus\" aria-hidden=\"true\"></i>\nStudent Grades\n</a>\n"
+        ));
+    }
+    let reports = ctx.can("read_reports") && ctx.can("view_all_grades");
+    if facts.target_is_instructor && rights.read_reports && reports {
+        right.push_str(&format!(
+            "<a href=\"{base}/users/{target}/teacher_activity/course/{cid}\" class=\"btn button-sidebar-wide\">\n<i class=\"icon-chat\" aria-hidden=\"true\"></i>\nStudent Interactions Report\n</a>\n"
+        ));
+    } else if facts.target_has_been_student && facts.viewer_is_instructor && reports {
+        right.push_str(&format!(
+            "<a href=\"{base}/users/{me}/teacher_activity/student/{target}\" class=\"btn button-sidebar-wide\">\n<i class=\"icon-chat\" aria-hidden=\"true\"></i>\nInteractions Report\n</a>\n"
+        ));
+    }
+    if ctx.can("read_reports") {
+        right.push_str(&format!(
+            "<a href=\"/courses/{cid}/users/{target}/usage\" class=\"btn button-sidebar-wide\">\n<i class=\"icon-clock\" aria-hidden=\"true\"></i>\nAccess Report\n</a>\n"
+        ));
+    }
+    if facts.course_has_outcomes {
+        return Err(Fallback("roster_user outcomes report link"));
+    }
+    if pairing {
+        right.push_str("<div id=\"pairing-code\"></div>\n");
+    }
+    right.push_str(&format!("</div>\n<a href=\"/about/{me}\" class=\"profile_url\" style=\"display: none;\">&nbsp;</a>\n"));
+
+    // ---- `shared/_profile_main` for another user (legacy header block)
+    let profile_target = canvas_db::users_rows::find_user_for_profile_settings(pool, target)
+        .await?
+        .ok_or(Fallback("roster_user profile user row"))?;
+    let form = crate::routes::users::other_profile_form(req, shell, &profile_target, true).await?;
+    let mut content = String::from("<div class=\"header-block legacy\">\n<div  class=\"account-info-block\">\n");
+    content.push_str(avatar.unwrap_or(""));
+    content.push_str(&form);
+    content.push_str("</div>\n<div  class=\"button-area-block\">\n</div>\n</div>\n");
+
+    // ---- memberships
+    let can_manage_students = ctx.can("manage_students");
+    let can_manage_admins = ctx.can("allow_course_admin_actions");
+    if can_manage_students || can_manage_admins {
+        content.push_str("<div class=\"more_user_information\">\n<fieldset>\n<legend>\n<h4 class=\"profileHeader\">\nMembership(s)\n</h4>\n</legend>\n<table class=\"ic-Table--condensed\">\n");
+        let course_completed = ctx.course.workflow_state == "completed";
+        let sis_admin = ctx.can("manage_account_settings") || ctx.can("manage_sis");
+        let mut sorted: Vec<&RosterUserEnrollment> = enrollments.iter().collect();
+        sorted.sort_by_key(|e| e.id);
+        for e in sorted {
+            let role = if e.role_workflow_state == "built_in" { readable_type(&e.kind).to_string() } else { e.role_name.clone() };
+            let section = e.section_name.clone().unwrap_or_default();
+            content.push_str(&format!(
+                "<tr class=\"enrollment\">\n<td scope=\"row\" style=\"width: 30%;\">\n<a href=\"/courses/{cid}/sections/{}\">{}</a>\n</td>\n<td style=\"width: 50%;\">\nEnrolled as: {}\n",
+                e.course_section_id,
+                esc(&section),
+                esc(&role)
+            ));
+            if e.workflow_state == "rejected" {
+                content.push_str("(Invitation Declined)\n");
+            }
+            content.push_str(&format!(
+                "<br />\nCreated {}\n",
+                esc(&canvas_serializers::locked_for::datetime_string_event(e.created_at, now))
+            ));
+            if e.kind == "ObserverEnrollment" {
+                if e.associated_pronouns.as_deref().is_some_and(|p| !p.is_empty()) && root_settings.truthy("can_add_pronouns") {
+                    return Err(Fallback("roster_user observer pronouns"));
+                }
+                content.push_str(&format!(
+                    "<br />\nLinked to <span class=\"associated_user_name\">{}</span>\n",
+                    esc(e.associated_short_name.as_deref().unwrap_or(""))
+                ));
+            }
+            let completed = e.workflow_state == "completed";
+            let completed_at = e.completed_at.map(|c| canvas_serializers::locked_for::datetime_string_event(c, now)).unwrap_or_default();
+            content.push_str(&format!(
+                "<div class=\"completed_at_holder\" style=\"{}\">\nCompleted <span class=\"completed_at\">{}</span>\n</div>\n</td>\n<td style=\"width: 70px;\">\n",
+                if completed { "" } else { "display: none;" },
+                esc(&completed_at)
+            ));
+            let admin = matches!(e.kind.as_str(), "TeacherEnrollment" | "TaEnrollment" | "DesignerEnrollment");
+            let user_id = enrollment_user(pool, e.id).await?;
+            let can_edit = if admin { can_manage_admins && user_id != me } else { can_manage_students };
+            if can_edit {
+                if !course_completed {
+                    content.push_str(&format!(
+                        "<div class=\"conclude_enrollment_link_holder\" style=\"{}\">\n<a class=\"conclude_enrollment_link\" href=\"/courses/{cid}/conclude_user/{}\">Conclude</a>\n</div>\n<div class=\"unconclude_enrollment_link_holder\" style=\"{}\">\n<a class=\"unconclude_enrollment_link\" href=\"/courses/{cid}/unconclude_user/{}\">Restore</a>\n</div>\n",
+                        if completed { "display: none;" } else { "" },
+                        e.id,
+                        if completed || e.workflow_state == "inactive" { "" } else { "display: none;" },
+                        e.id,
+                    ));
+                }
+                content.push_str("</td>\n<td style=\"width: 70px;\">\n<div>\n");
+                if e.sis_batch_id.is_some() && !sis_admin {
+                    content.push_str("<a href=\"#\" title=\"This enrollment was defined by the university, and can&#39;t be deleted\">Can&#39;t Delete</a>\n");
+                } else {
+                    content.push_str(&format!("<a class=\"delete_enrollment_link\" href=\"/courses/{cid}/unenroll/{}\">Delete</a>\n", e.id));
+                }
+                content.push_str("</div>\n</td>\n");
+            }
+            content.push_str("</tr>\n");
+        }
+        if can_manage_admins {
+            let all_limited = !enrollments.iter().any(|e| !e.limit_privileges_to_course_section);
+            content.push_str(&format!(
+                "<tr id=\"priveleges\">\n<td scope=\"row\">\nPrivileges:\n</td>\n<td colspan=\"2\">\n<div class=\"elevate_enrollment_link_holder\" style=\"{}\">\nthis user can only view students in their assigned course section(s)<br/>\n<a href=\"/courses/{cid}/limit_user_grading/{target}\" class=\"elevate_enrollment_link\">let this user see all course users</a>\n</div>\n<div class=\"restrict_enrollment_link_holder\" style=\"{}\">\nthis user can view students in any course section<br/>\n<a href=\"/courses/{cid}/limit_user_grading/{target}\" class=\"restrict_enrollment_link\">limit this user to only see fellow section users</a>\n</div>\n</td>\n</tr>\n",
+                if all_limited { "" } else { "display: none;" },
+                if all_limited { "display: none;" } else { "" },
+            ));
+        }
+        content.push_str("</table>\n");
+        if can_manage_admins {
+            content.push_str("<div id=\"student_last_attended__component\"></div>\n");
+        }
+        content.push_str("</fieldset>\n");
+        if let Some(l) = logins {
+            content.push_str(l);
+        }
+        content.push_str("</div>\n");
+    }
+
+    // ---- `@messages`: with profiles, only under the site admin flag
+    if rights.read_profile {
+        let fenv = FlagEnv {
+            pool,
+            registry: &req.ctx.app.flags,
+            site_admin_id: Some(shell.site_admin),
+            domain_root_account_id: Some(shell.root.id),
+            local: req.ctx.app.test_mode,
+        };
+        let sa = canvas_flags::Target::account(&fenv, shell.site_admin).await?;
+        if fenv.feature_enabled(&sa, "show_recent_messages_on_new_roster_user_page").await? {
+            content.push_str("<div class=\"more_user_information\">\n<fieldset>\n<legend>\n<h4 class=\"profileHeader\">\nRecent Messages\n</h4>\n</legend>\nNo Messages\n</fieldset>\n</div>\n");
+        }
+    }
+    Ok((right, content))
 }
