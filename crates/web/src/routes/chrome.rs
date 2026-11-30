@@ -981,6 +981,47 @@ pub async fn horizon_validate_course(
 /// XHR and explicit JSON requests get the rescue JSON body; browser HTML
 /// requests (including `fetch` with `Accept: */*`) get the 404 layout page.
 pub async fn api_session_not_found(State(app): State<AppState>, req: Request) -> Response {
+    routing_not_found(app, req).await
+}
+
+/// A route Rails doesn't have: its `ExceptionsApp` renders the 404 page,
+/// for `Accept: application/json` too. An XHR or a request with a token is
+/// left to Rails.
+pub(crate) async fn routing_not_found_route(State(app): State<AppState>, req: Request) -> Response {
+    let xhr = req
+        .headers()
+        .get("x-requested-with")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
+    // a token is checked (401) before the page renders here, but Rails'
+    // router 404s first
+    if xhr || req.headers().contains_key(header::AUTHORIZATION) {
+        return crate::proxy::forward(State(app), req).await;
+    }
+    // The router raises before any controller runs and renders the HTML
+    // page for any Accept, so render it as a GET for HTML. A non-GET moves
+    // to a sub-path no route has, so a fallback proxies a 404 too (the GET
+    // of the same path can be a real route).
+    let (mut parts, _) = req.into_parts();
+    let accept = parts.headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()).unwrap_or("*/*");
+    let sentry_boot = accept.contains("text/html") || accept.contains("*/*");
+    if parts.method != axum::http::Method::GET {
+        let path = format!("{}/__no_route", parts.uri.path().trim_end_matches('/'));
+        let Ok(uri) = path.parse() else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        parts.uri = uri;
+        parts.method = axum::http::Method::GET;
+    }
+    parts.headers.remove(header::CONTENT_TYPE);
+    parts.headers.remove(header::CONTENT_LENGTH);
+    parts.headers.insert(header::ACCEPT, HeaderValue::from_static("text/html"));
+    not_found_page(app, Request::from_parts(parts, axum::body::Body::empty()), sentry_boot).await
+}
+
+/// Rails' answer for a path no route matches (`ActionController::RoutingError`
+/// through `ExceptionsApp`), as for `GET /api/session`.
+async fn routing_not_found(app: AppState, req: Request) -> Response {
     let is_xhr = req
         .headers()
         .get("x-requested-with")
@@ -1013,6 +1054,11 @@ pub async fn api_session_not_found(State(app): State<AppState>, req: Request) ->
         h.insert(header::VARY, HeaderValue::from_static("Accept"));
         return res;
     }
+    not_found_page(app, req, true).await
+}
+
+/// `shared/errors/404_message` in the layout, status 404.
+async fn not_found_page(app: AppState, req: Request, sentry_boot: bool) -> Response {
     page::serve(app, req, |r| async move {
         let shell = page::Shell::load(&r).await?;
         let mut p = page::Page {
@@ -1024,10 +1070,14 @@ pub async fn api_session_not_found(State(app): State<AppState>, req: Request) ->
         };
         // ApplicationController#render_rescue_action checks `if ActionController::InvalidAuthenticityToken`
         // (the class constant is always truthy), so every HTML rescue sets this key.
-        p.env.insert(
-            "SENTRY_BOOT_MESSAGE".into(),
-            json!("Invalid authenticity token on post"),
-        );
+        // (not when the request asked for JSON: Rails renders the page from
+        // another format branch, without it)
+        if sentry_boot {
+            p.env.insert(
+                "SENTRY_BOOT_MESSAGE".into(),
+                json!("Invalid authenticity token on post"),
+            );
+        }
         let mut res = page::render(&r, &shell, p).await?;
         *res.status_mut() = StatusCode::NOT_FOUND;
         Ok(res)
