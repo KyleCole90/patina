@@ -342,6 +342,16 @@ impl<'a> CwPerm<'a> {
         scope: &GroupScope,
         cw: &CourseworkScope,
     ) -> Result<CwPerm<'a>, Fallback> {
+        Self::load_with_files(call, scope, cw, None).await
+    }
+
+    /// `load`, plus files facts for `files` (a graded topic's attachment).
+    pub(super) async fn load_with_files(
+        call: &'a Call,
+        scope: &GroupScope,
+        cw: &CourseworkScope,
+        files: Option<canvas_policy::files_facts::FilesScope>,
+    ) -> Result<CwPerm<'a>, Fallback> {
         let app = &call.ctx.app;
         let pool = app.db.default_pool();
         let site_admin = canvas_db::accounts::special(pool, "site_admin")
@@ -352,7 +362,16 @@ impl<'a> CwPerm<'a> {
         scope
             .accounts
             .extend([AccountId(site_admin), AccountId(call.ctx.domain_root_account.id)]);
-        let mut facts = load_groups(pool, &scope).await?;
+        let mut facts = match files.filter(|f| !f.attachments.is_empty()) {
+            Some(mut f) => {
+                f.users.extend(scope.users.iter().copied());
+                f.accounts.extend(scope.accounts.iter().copied());
+                f.courses.extend(scope.courses.iter().copied());
+                f.groups.extend(scope.groups.iter().copied());
+                canvas_policy::files_facts::load_files(pool, &f).await?
+            }
+            None => load_groups(pool, &scope).await?,
+        };
         coursework_facts::load(pool, &mut facts, cw).await?;
         Ok(CwPerm {
             facts,

@@ -1112,10 +1112,6 @@ async fn interpret_override_input(
             .or_else(|| existing_title.map(str::to_string))
             .unwrap_or_else(|| "No Title".into())
     };
-    if title.chars().count() > 255 {
-        return Err(Fallback("override title length validation"));
-    }
-
     let unassign_item = data.get("unassign_item").is_some_and(param_to_bool);
     if st == "Course" && unassign_item {
         return Err(Fallback("override Course unassign_item validation"));
@@ -1248,6 +1244,7 @@ async fn create_action(call: Call, raw_course: String, raw_asg: String, lang: Op
     )
     .await?
     {
+        Ok(p) if p.title.chars().count() > 255 => return Err(Fallback("override title length validation")),
         Ok(p) => p,
         Err(errs) => return Ok(call.enc.render(StatusCode::BAD_REQUEST, json!({ "errors": errs }))),
     };
@@ -1435,6 +1432,7 @@ async fn update_action(
     )
     .await?
     {
+        Ok(p) if p.title.chars().count() > 255 => return Err(Fallback("override title length validation")),
         Ok(p) => p,
         Err(errs) => return Ok(call.enc.render(StatusCode::BAD_REQUEST, json!({ "errors": errs }))),
     };
@@ -1861,16 +1859,29 @@ async fn batch_update_write(
     }
 
     // `overrides.find(&:invalid?)`: only the first invalid override carries errors
-    if let Some(i) = planned.iter().position(|(_, _, p)| p.title.chars().count() > 255) {
+    // items naming one override share one record: the last title wins, and its
+    // errors show at each of those items
+    let final_title = |id: i64| planned.iter().rev().find(|(_, o, _)| o.id == id).map(|(_, _, p)| p.title.chars().count());
+    if let Some(bad) = planned.iter().map(|(_, o, _)| o.id).find(|&id| final_title(id).is_some_and(|n| n > 255)) {
         let mut errors = vec![Value::Null; items.len()];
-        errors[i] = json!({ "errors": { "title": [{
-            "attribute": "title",
-            "message": "is too long (maximum is 255 characters)",
-            "type": "too_long",
-        }] } });
+        for (i, (_, o, _)) in planned.iter().enumerate() {
+            if o.id == bad {
+                errors[i] = json!({ "errors": { "title": [{
+                    "attribute": "title",
+                    "message": "is too long (maximum is 255 characters)",
+                    "type": "too_long",
+                }] } });
+            }
+        }
         return Ok(call.enc.render(StatusCode::BAD_REQUEST, json!({ "errors": errors })));
     }
 
+    // a repeated id is one record taking each item's attributes in turn
+    let mut ov_ids: Vec<i64> = planned.iter().map(|(_, o, _)| o.id).collect();
+    ov_ids.sort_unstable();
+    if ov_ids.windows(2).any(|w| w[0] == w[1]) {
+        return Err(Fallback("override batch_update repeated override id"));
+    }
     let mut touched: Vec<i64> = Vec::new();
     for (aid, _, parsed) in &planned {
         if !touched.contains(aid) {
@@ -2238,6 +2249,7 @@ async fn prepare_sync_object_overrides_inner(
         )
         .await?
         {
+            Ok(p) if p.title.chars().count() > 255 => return Err(Fallback("override title length validation")),
             Ok(p) => p,
             Err(_) => return Err(Fallback("sync_overrides validation error")),
         };

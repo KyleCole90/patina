@@ -196,8 +196,12 @@ async fn show_action(
     };
     let mut rows = AssignmentRows::load(pool, &need, call.ctx.domain_root_account.id, now).await?;
     crate::user_content::prerender_assignments(&call, &mut rows, me).await;
+    if let Some(d) = rows.discussion_rows.as_deref_mut() {
+        crate::user_content::prerender_discussions(&call, d, me).await;
+    }
     let (gscope, cw_scope) = rows.policy_scopes(me, call.ctx.domain_root_account.id);
-    let mut perm = CwPerm::load(&call, &gscope, &cw_scope).await?;
+    let files = rows.discussion_files_scope(me, call.ctx.domain_root_account.id);
+    let mut perm = CwPerm::load_with_files(&call, &gscope, &cw_scope, files).await?;
     let enc_key = encryption_key(&call)?.to_string();
     let jwt_key = jwt_encryption_key()?;
 
@@ -339,8 +343,12 @@ async fn serialize_assignment(
     };
     let mut rows = AssignmentRows::load(pool, &need, call.ctx.domain_root_account.id, now).await?;
     crate::user_content::prerender_assignments(call, &mut rows, me).await;
+    if let Some(d) = rows.discussion_rows.as_deref_mut() {
+        crate::user_content::prerender_discussions(call, d, me).await;
+    }
     let (gscope, cw_scope) = rows.policy_scopes(me, call.ctx.domain_root_account.id);
-    let mut perm = CwPerm::load(call, &gscope, &cw_scope).await?;
+    let files = rows.discussion_files_scope(me, call.ctx.domain_root_account.id);
+    let mut perm = CwPerm::load_with_files(call, &gscope, &cw_scope, files).await?;
     let enc_key = encryption_key(call)?.to_string();
     let jwt_key = jwt_encryption_key()?;
     let val = perm
