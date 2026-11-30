@@ -388,6 +388,40 @@ pub async fn create(call: Call, lang: Option<String>) -> Outcome {
     create_with(call, lang, false).await
 }
 
+/// `normalize_recipients` as `create` runs it, for the `CreateConversation`
+/// mutation's `validate_context`: the recipient user ids, or `None` where
+/// `create` would answer with an error.
+pub(crate) async fn create_recipient_ids(
+    call: &Call,
+    me: i64,
+    raw_recipients: &[String],
+    context_code: Option<&str>,
+    from_conversation_id: Option<&str>,
+    group_conversation: bool,
+    bulk_message: bool,
+) -> Result<Option<Vec<i64>>, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let site_admin = canvas_db::accounts::special(pool, "site_admin")
+        .await?
+        .ok_or(Fallback("no site admin"))?
+        .id;
+    let mut ab = AddressBook::load(call, me, &[], &[]).await?;
+    let recipients = normalize_recipients(
+        call,
+        pool,
+        &mut ab,
+        me,
+        raw_recipients,
+        context_code,
+        from_conversation_id,
+        group_conversation,
+        bulk_message,
+        site_admin,
+    )
+    .await?;
+    Ok(recipients.ok().map(|r| r.iter().map(|u| u.id).collect()))
+}
+
 /// `conversations#create`; `graphql` is the `CreateConversation` mutation,
 /// which doesn't mark bulk messages `automated` and goes async whenever
 /// the batch has more recipients than `max_group_conversation_size`.
@@ -2178,9 +2212,21 @@ pub(crate) async fn normalize_recipients(
             if parsed.kind == "group" || parsed.kind == "differentiation_tag" {
                 if let Some(g) = inbox_store::find_group(pool, parsed.id).await? {
                     if g.non_collaborative {
-                        return Err(Fallback("differentiation_tag group recipient"));
+                        // `grants_any_right?(*GRANULAR_MANAGE_TAGS_PERMISSIONS)`; the
+                        // two error cases stay with Rails.
+                        let mut may_tag = false;
+                        if g.context_type == "Course" {
+                            for right in ["manage_tags_add", "manage_tags_manage", "manage_tags_delete"] {
+                                if course_grants_right(call, pool, me, g.context_id, right, site_admin).await? {
+                                    may_tag = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if !may_tag || (group_conversation && !bulk_message) {
+                            return Err(Fallback("differentiation_tag group recipient"));
+                        }
                     }
-                    let _ = (group_conversation, bulk_message);
                 }
             }
             let entries = ab
