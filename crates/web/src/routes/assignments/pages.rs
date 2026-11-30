@@ -211,6 +211,65 @@ fn templates() -> &'static Environment<'static> {
     })
 }
 
+/// `rescue_action_in_public` for a `RecordNotFound` after `get_context`: `render_rescue_action`
+/// clears the crumbs, writes `session[:last_error_id]` (nil: no `ErrorReport` for a 404) and
+/// renders `shared/errors/404_message` in the course layout.
+async fn record_not_found_page(
+    req: &Req,
+    shell: &Shell,
+    ctx: CourseShell,
+    headers: &axum::http::HeaderMap,
+) -> Result<Response, Fallback> {
+    use axum::http::header;
+    let hv = |n: header::HeaderName| headers.get(n).and_then(|v| v.to_str().ok());
+    // `send_broken_content!` reads the referer
+    if hv(header::REFERER).is_some() {
+        return Err(Fallback("assignments HTML 404 error page referer"));
+    }
+    if req.ctx.session.as_ref().is_some_and(|s| s.page_state_besides_flash || s.require_terms) {
+        return Err(Fallback("assignments HTML 404 error page session state"));
+    }
+    let accept = hv(header::ACCEPT).unwrap_or("*/*");
+    if headers.contains_key("x-requested-with") || !(accept.contains("text/html") || accept.starts_with("*/*")) {
+        return Err(Fallback("assignments HTML 404 error page format"));
+    }
+    let key = req.ctx.app.cookie_key.as_ref().ok_or(Fallback("404 page without a cookie key"))?;
+    let now_ts = req.ctx.clock.now().timestamp();
+    let mut sess = match req.ctx.session {
+        Some(_) => crate::routes::auth::session_cookie::SessionHash::from_headers_with_expiry(
+            key,
+            headers,
+            now_ts,
+            req.ctx.session_expire_after,
+        ),
+        None => crate::routes::auth::session_cookie::SessionHash::default(),
+    };
+    let mut env = Map::new();
+    env.insert("SENTRY_BOOT_MESSAGE".into(), json!("Invalid authenticity token on post"));
+    let mut p = ctx.page(Page {
+        title: Some("Page Not Found".into()),
+        js_bundles: vec!["not_found_index"],
+        css_bundles: vec!["not_found_index"],
+        env,
+        active_tab: Some("assignments"),
+        content: "<div>\n  <div id=\"not_found_root\"></div>\n\n<div class=\"ic-Error-page\">\n  <h1>Page Not Found</h1>\n</div>\n</div>\n".into(),
+        ..Page::default()
+    });
+    // `clear_crumbs`
+    p.crumbs.clear();
+    p.crumb_ids.clear();
+    p.context_crumbs = 0;
+    let mut res = page::render(req, shell, p).await?;
+    *res.status_mut() = axum::http::StatusCode::NOT_FOUND;
+    sess.delete("flash");
+    let h = res.headers_mut();
+    // the rescue renders outside the action's caching headers
+    h.insert(header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-cache"));
+    h.remove(header::PRAGMA);
+    h.append(header::SET_COOKIE, sess.to_set_cookie(key, now_ts));
+    Ok(res)
+}
+
 // ---------------------------------------------------------------------------
 // Entry points
 // ---------------------------------------------------------------------------
@@ -402,7 +461,8 @@ async fn show_moderate_inner(
         return Err(Fallback("assignments HTML 404 error page"));
     };
     if !asg.moderated_grading || asg.workflow_state != "published" {
-        return Err(Fallback("assignments HTML 404 error page"));
+        // `raise ActiveRecord::RecordNotFound`
+        return record_not_found_page(&req, &shell, ctx, &headers).await;
     }
 
     let me = shell.user.id;
@@ -5544,9 +5604,6 @@ async fn syllabus_inner(req: Req, raw_course: String, headers: axum::http::Heade
     let pool = req.ctx.app.db.default_pool();
     let course = store::syllabus_course(pool, course_id).await?;
     let body = course.syllabus_body.as_deref();
-    if body.is_some_and(|b| !syllabus_body_is_plain(b)) {
-        return Err(Fallback("assignments#syllabus html view"));
-    }
     let summary = Settings::parse(course.settings.as_deref())
         .get("syllabus_course_summary")
         .map_or(true, |v| !matches!(v, Yaml::Boolean(false)) && !matches!(v, Yaml::String(s) if s == "false" || s == "0"));
@@ -5569,6 +5626,25 @@ async fn syllabus_inner(req: Req, raw_course: String, headers: axum::http::Heade
         .await?
         .ok_or(Fallback("syllabus account flag target"))?;
     let versioning = fenv.feature_enabled(&acct_target, "syllabus_versioning").await?;
+    // `syllabus_user_content`: `user_content(body, user:, is_public: false, location:)`
+    let rendered_body: Option<String> = match body {
+        Some(b) if !syllabus_body_is_plain(b) => {
+            let root = Target::account(&fenv, course.root_account_id).await?;
+            let location = format!("course_syllabus_{course_id}");
+            let tagged = fenv.feature_enabled(&root, "disable_file_verifiers_in_public_syllabus").await?;
+            let c = crate::user_content::Content {
+                ctx_type: "Course",
+                ctx_id: course_id,
+                media_ctx: None,
+                location: tagged.then_some(location.as_str()),
+                viewer: Some(shell.user.id),
+                is_public: false,
+            };
+            let ureq = crate::user_content::Req { ctx: &req.ctx, origin: &shell.base_url, no_verifiers: false };
+            Some(crate::user_content::rewrite_html(&ureq, b, &c).await?)
+        }
+        other => other.map(str::to_string),
+    };
     let can_edit = ctx.can("manage_course_content_edit");
     let can_manage_content = ctx.can("manage_course_content_add")
         || ctx.can("manage_course_content_edit")
@@ -5601,7 +5677,7 @@ async fn syllabus_inner(req: Req, raw_course: String, headers: axum::http::Heade
         env.insert("SYLLABUS_PER_PAGE".into(), json!(100));
     }
     env.insert("CAN_READ".into(), json!(true));
-    env.insert("SYLLABUS_BODY".into(), json!(body.unwrap_or("")));
+    env.insert("SYLLABUS_BODY".into(), json!(rendered_body.as_deref().unwrap_or("")));
 
     // `log_asset_access(["syllabus", @context], "syllabus", "other")`
     // `log_asset_access` needs a user
@@ -5657,7 +5733,7 @@ async fn syllabus_inner(req: Req, raw_course: String, headers: axum::http::Heade
                 can_edit,
                 syllabus_versioning => versioning,
                 course_id,
-                syllabus_body_html => body.unwrap_or(""),
+                syllabus_body_html => rendered_body.as_deref().unwrap_or(""),
                 show_help_text => can_manage_content && body.is_none_or(|b| b.trim().is_empty()),
                 help_text_html,
                 csrf_input => syllabus_csrf_input(&req),
@@ -6029,8 +6105,9 @@ async fn mark_done_state(
         None => {
             let ids = store::assignment_visible_module_item_ids(pool, asg_id).await?;
             if ids.len() > 1 {
-                // `module_items_visible_to` also filters by differentiated visibility
-                return Err(Fallback("assignments#show module mark done"));
+                // `module_items_visible_to` filters an assignment's tags all together (by
+                // assignment visibility), so more than one active tag never infers an item.
+                return Ok(None);
             }
             ids.first().copied()
         }
