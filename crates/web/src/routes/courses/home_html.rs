@@ -384,9 +384,18 @@ async fn course_show_page(
     if unported::account_notifications(pool).await? {
         return Err(Fallback("courses#show global announcements"));
     }
-    if course.workflow_state == "created" {
-        return Err(Fallback("courses#show claim created course"));
-    }
+    // `@context.claim if @context.created?` (before any rights check):
+    // the save's `update_enrolled_users` touches enrollments and users
+    let course = if course.workflow_state == "created" {
+        let now = req.ctx.clock.now_naive();
+        let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+        cdb::set_course_workflow_state(&mut tx, cid, "claimed", now).await?;
+        tx.commit().await.map_err(|_| Fallback("db commit"))?;
+        cdb::touch_course_enrollments_and_users(pool, cid, now).await?;
+        cdb::course_by_id(pool, cid).await?.ok_or(Fallback("course row"))?
+    } else {
+        course
+    };
     if course.horizon_course || course.homeroom_course {
         return Err(Fallback("horizon or homeroom course"));
     }
@@ -436,6 +445,23 @@ async fn course_show_page(
         }
         if invite.is_some() {
             return Err(Fallback("courses#show not authorized after an invitation"));
+        }
+        // `render_unauthorized_action` shows "Not Yet Available" (with the
+        // observer options set earlier) to someone enrolled in a claimed course
+        if course.workflow_state == "claimed"
+            && shell.facts.enrollments.iter().any(|e| {
+                e.user == shell.me() && e.course == CourseId(cid) && !matches!(e.workflow_state.as_str(), "deleted" | "rejected")
+            })
+        {
+            return Err(Fallback("courses#show unpublished course 401"));
+        }
+        // a pending enrollment's "has not started yet" message isn't modeled
+        if shell.facts.enrollments.iter().any(|e| {
+            e.user == shell.me()
+                && e.course == CourseId(cid)
+                && matches!(e.date_state, canvas_policy::facts::DateState::PendingInvited | canvas_policy::facts::DateState::PendingActive)
+        }) {
+            return Err(Fallback("courses#show unauthorized pending enrollment start date"));
         }
         // `flash[:notice] = nil`, then `authorized_action(@context, @current_user, :read)`
         let public = course.is_public.unwrap_or(false).then(|| course.name.clone().unwrap_or_default());
