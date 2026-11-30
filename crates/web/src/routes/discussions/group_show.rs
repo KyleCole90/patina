@@ -128,11 +128,8 @@ pub(crate) async fn group_topic_show_inner(
         )
         .await;
     }
-    let course_id = ctx
-        .parent_course
-        .as_ref()
-        .map(|c| c.id)
-        .ok_or(Fallback("discussion_topics#show account group"))?;
+    // `None` for a group in an account
+    let course_id = ctx.parent_course.as_ref().map(|c| c.id);
 
     let pool = req.ctx.app.db.default_pool();
     let me = shell.user.id;
@@ -154,7 +151,7 @@ pub(crate) async fn group_topic_show_inner(
                 || a.unlock_at.is_some()
                 || a.lock_at.is_some()
                 || a.course_may_be_concluded
-                || a.context_id != course_id
+                || Some(a.context_id) != course_id
             {
                 return Err(Fallback("discussion_topics#show group graded topic"));
             }
@@ -170,7 +167,8 @@ pub(crate) async fn group_topic_show_inner(
     }
     let root = match topic.root_topic_id {
         Some(rt) => {
-            let r = ddb::find_topic(pool, "Course", course_id, rt, false)
+            let cid = course_id.ok_or(Fallback("discussion_topics#show account group"))?;
+            let r = ddb::find_topic(pool, "Course", cid, rt, false)
                 .await?
                 .ok_or(Fallback("discussion_topics#show root topic row"))?;
             if r.assignment_id != topic.assignment_id || r.is_section_specific || r.only_visible_to_overrides {
@@ -198,7 +196,7 @@ pub(crate) async fn group_topic_show_inner(
     let gscope = GroupScope {
         users: vec![UserId(me)],
         accounts: vec![AccountId(shell.site_admin), AccountId(shell.root.id), AccountId(ctx.account_id)],
-        courses: vec![CourseId(course_id)],
+        courses: course_id.into_iter().map(CourseId).collect(),
         groups: vec![group_id],
         ..Default::default()
     };
@@ -219,16 +217,16 @@ pub(crate) async fn group_topic_show_inner(
             let p = Policy::new(&facts, features, now);
             let u = Some(UserId(me));
             let dt = &facts.coursework.discussion_topics[&topic.id];
-            let c = &facts.courses[&CourseId(course_id)];
+            let c = course_id.map(|cid| &facts.courses[&CourseId(cid)]);
             let a = topic.assignment_id.and_then(|aid| facts.coursework.assignments.get(&aid));
             (
                 p.grants(dt, u, "read"),
                 p.grants(dt, u, "attach"),
                 p.grants(dt, u, "read_as_admin"),
-                p.grants(c, u, "read_as_admin"),
+                c.is_some_and(|c| p.grants(c, u, "read_as_admin")),
                 p.grants(dt, u, "reply"),
                 a.is_some_and(|a| p.grants(a, u, "update")),
-                p.grants(c, u, "manage_grades") || p.grants(c, u, "view_all_grades"),
+                c.is_some_and(|c| p.grants(c, u, "manage_grades") || p.grants(c, u, "view_all_grades")),
             )
         })
         .await?;
@@ -245,11 +243,15 @@ pub(crate) async fn group_topic_show_inner(
         return unreadable_redirect(&req, &headers, &shell.base_url, group_id, topic.is_announcement());
     }
 
-    let course_env = penv::course_env(pool, course_id)
-        .await?
-        .ok_or(Fallback("discussion_topics#show course row"))?;
-    let course_chain = penv::account_chain_settings(pool, course_env.account_id).await?;
-    let course_settings = Settings::parse(course_env.settings.as_deref());
+    let course_env = match course_id {
+        Some(cid) => Some(penv::course_env(pool, cid).await?.ok_or(Fallback("discussion_topics#show course row"))?),
+        None => None,
+    };
+    let course_chain = match &course_env {
+        Some(ce) => Some(penv::account_chain_settings(pool, ce.account_id).await?),
+        None => None,
+    };
+    let course_settings = Settings::parse(course_env.as_ref().and_then(|c| c.settings.as_deref()));
     let account_chain = penv::account_chain_settings(pool, ctx.account_id).await?;
     let account_ids: Vec<i64> = account_chain.iter().map(|a| a.id).collect();
     if course_settings.truthy("enable_course_paces") && root.is_some() {
@@ -273,12 +275,20 @@ pub(crate) async fn group_topic_show_inner(
     let root_target = Target::load(&fenv, ContextRef::Account(ctx.group.root_account_id))
         .await?
         .ok_or(Fallback("discussion_topics#show root target"))?;
-    let course_target = Target::load(&fenv, ContextRef::Course(course_id))
-        .await?
-        .ok_or(Fallback("discussion_topics#show course target"))?;
-    let course_account_target = Target::load(&fenv, ContextRef::Account(course_env.account_id))
-        .await?
-        .ok_or(Fallback("discussion_topics#show account target"))?;
+    // `Group#feature_enabled?` and `discussion_checkpoints_enabled?` defer to the context
+    let course_target = Target::load(
+        &fenv,
+        match course_id {
+            Some(cid) => ContextRef::Course(cid),
+            None => ContextRef::Account(ctx.account_id),
+        },
+    )
+    .await?
+    .ok_or(Fallback("discussion_topics#show course target"))?;
+    let course_account_target =
+        Target::load(&fenv, ContextRef::Account(course_env.as_ref().map_or(ctx.account_id, |c| c.account_id)))
+            .await?
+            .ok_or(Fallback("discussion_topics#show account target"))?;
     let site_admin_target = Target::load(&fenv, ContextRef::Account(shell.site_admin))
         .await?
         .ok_or(Fallback("discussion_topics#show site_admin target"))?;
@@ -396,20 +406,26 @@ pub(crate) async fn group_topic_show_inner(
     }
     // `allows_speed_grader?` and `can_view_speed_grader_link?` (course not concluded)
     if let Some((aid, a)) = &asg {
-        if a.workflow_state == "published" && course_grader && ddb::course_allows_speed_grader(pool, course_id).await? {
+        let cid = course_id.ok_or(Fallback("discussion_topics#show account group"))?;
+        if a.workflow_state == "published" && course_grader && ddb::course_allows_speed_grader(pool, cid).await? {
             env.insert(
                 "SPEEDGRADER_URL_TEMPLATE".into(),
-                json!(format!("/courses/{course_id}/gradebook/speed_grader?assignment_id={aid}&student_id=%3Astudent_id")),
+                json!(format!("/courses/{cid}/gradebook/speed_grader?assignment_id={aid}&student_id=%3Astudent_id")),
             );
         }
     }
 
-    let allow_student_att = course_settings.not_false("allow_student_forum_attachments");
+    // an account doesn't respond to `allow_student_forum_attachments`
+    let allow_student_att = course_id.is_some() && course_settings.not_false("allow_student_forum_attachments");
     let available_for = topic.published() && !topic.locked && !date_locked;
     let can_attach_entries =
         can_attach_topic || (allow_student_att && ctx.can("post_to_forum") && available_for);
     let disc_checkpoints = fenv.feature_enabled(&course_account_target, "discussion_checkpoints").await?;
-    let is_instructor = course_admin || ddb::user_is_course_instructor(pool, course_id, me).await?;
+    // `user_can_summarize?` and insights need a course
+    let is_instructor = match course_id {
+        Some(cid) => course_admin || ddb::user_is_course_instructor(pool, cid, me).await?,
+        None => false,
+    };
     let user_can_summarize = !topic.is_announcement()
         && is_instructor
         && fenv.feature_enabled(&course_target, "discussion_summary").await?;
@@ -439,9 +455,11 @@ pub(crate) async fn group_topic_show_inner(
         "INSIGHTS_URL".into(),
         json!(format!("/groups/{group_id}/discussion_topics/{}/insights", topic.id)),
     );
+    // graded topics only exist in course groups
+    let asg_course = course_id.unwrap_or_default();
     env.insert(
         "PEER_REVIEWS_URL".into(),
-        asg.as_ref().map_or(Value::Null, |(aid, _)| json!(format!("/courses/{course_id}/assignments/{aid}/peer_reviews"))),
+        asg.as_ref().map_or(Value::Null, |(aid, _)| json!(format!("/courses/{asg_course}/assignments/{aid}/peer_reviews"))),
     );
     env.insert(
         "ALLOW_ASSIGN_TO_DIFFERENTIATION_TAGS".into(),
@@ -481,8 +499,8 @@ pub(crate) async fn group_topic_show_inner(
     env.insert(
         "DISCUSSION".into(),
         json!({
-            "GRADED_RUBRICS_URL": asg.as_ref().map(|(aid, _)| format!("/courses/{course_id}/assignments/{aid}/rubric")),
-            "CONTEXT_RUBRICS_URL": if can_update_asg { format!("/courses/{course_id}/rubrics") } else { String::new() },
+            "GRADED_RUBRICS_URL": asg.as_ref().map(|(aid, _)| format!("/courses/{asg_course}/assignments/{aid}/rubric")),
+            "CONTEXT_RUBRICS_URL": if can_update_asg { format!("/courses/{asg_course}/rubrics") } else { String::new() },
             "ATTACHMENTS_FOLDER_ID": unfiled_folder_id,
             "ASSIGNMENT": asg.as_ref().map(|(aid, _)| format!("assignment_{aid}")),
             "preferences": {
@@ -520,15 +538,18 @@ pub(crate) async fn group_topic_show_inner(
             env.insert("ASSET_PROCESSOR_EULA_LAUNCH_URLS".into(), json!([]));
         }
     }
-    insert_conditional_release_js_env(
-        &mut env,
-        pool,
-        &course_env,
-        &course_chain,
-        true,
-        &ConditionalReleaseOpts { include_active_rules: false, can_read_or_manage_assignments: false },
-    )
-    .await?;
+    // `ConditionalRelease::Service.enabled_in_context?` is false for an account
+    if let (Some(ce), Some(cc)) = (&course_env, &course_chain) {
+        insert_conditional_release_js_env(
+            &mut env,
+            pool,
+            ce,
+            cc,
+            true,
+            &ConditionalReleaseOpts { include_active_rules: false, can_read_or_manage_assignments: false },
+        )
+        .await?;
+    }
 
     let mut head_extra = String::new();
     let feed = if ctx.has_membership_row {
