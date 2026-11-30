@@ -34,3 +34,32 @@
 | Rust lines | +566/-24 over 3 commits; gate scripts in `rust/scripts/modules-migrations/` |
 | Shared-layer changes | `page/rce.rs` (`label_for` visibility) |
 | What slowed me | Release builds took 20 to 40 minutes at load ~40. A `pkill -f` pattern matched its own shell. The truncate keeps `versions`, so stale rows broke rerun parity until setup cleared them. |
+
+## Pass 2 (2026-11-29 ~22:40 to 2026-11-30 ~01:30 UTC)
+Three commits moved about 16 cp12 requests to Rust (estimate; the next checkpoint measures it): `add_item` discussion topics 5, item duplicate of plain assignments about 4, module duplicate of assignment, header and URL modules about 7. I needed no change to slot 6's files.
+
+### Commits
+1. `7a3acdb63de` modules: `add_item` serves discussion topics. Porting found that Rails never sends stream items here. `content_tags.workflow_state` defaults to `active`, so a new active tag has no saved workflow change, and `send_items_to_stream` does not fire. The only side effect is the clear: the topic's stream items are deleted when the module or the new tag is unpublished. That clear runs in test mode only; outside it, the request falls back.
+2. `5586d9ac978` modules: the items API `duplicate` for plain assignments.
+   - It uses `assignments::duplicate_assignment`, a `get_copy_title` port (`CopyTitle`), `insert_at(position + 1)` and `new_positions`.
+   - `added_tag_json` is extracted from `add_item`'s renderer; `Map::retain` keeps key order.
+   - Pages, topics, quizzes, peer-review sub-assignments and estimated durations fall back.
+3. `30032df5b9d` modules: `ContextModule#duplicate` for modules of assignments, text headers and URLs that have no completion requirements and no outcome tags. `module_as_json_with_tags` is shared with `reorder_items`, and `move_module_position` is now `pub(super)`.
+
+### Gates (slot 3; final build on HEAD `de6a0f78864` plus my changes; table_tests ok)
+1. **HTTP parity**: `http_diff.sh` gives 31/31 identical, on the final binary and twice before it.
+   - New cases: 7 `add_item` topic cases (published, draft and section-specific topics; published, unpublished and locked modules; graded topics). They compare stream items and instances, and `data`'s `could_be_locked` and `workflow_state`.
+   - 5 item duplicate cases (title collisions, copy of a copy, attachment 400, student refused) and 4 module duplicate cases (twice, quiz module 400, student refused). They compare the tag, assignment, version, post policy, submission and module rows.
+   - Allowed difference: the stream item `data` YAML format comes from slot 6's `build_topic_stream_item_yaml_ext`, which Rails can still load. The diff compares its fields, not its formatting.
+   - Setup now runs `Version.delete_all`: the truncate keeps `versions`, and the restarted ids pick up stale rows.
+2. **Check suite** (check-suite ids), 0 failures in both modes:
+   - `add_item`: `context_modules_teacher` 66, `course_modules2_add_module_items` 21, `performance_update/context_modules_teacher` 132.
+   - Item duplicate: `context_module_items_api` 121, `course_modules2_items_teacher` 43, `context_modules_estimated_duration` 4, perf teacher 132.
+   - Module duplicate: `context_modules_api` 98, `context_modules_teacher` 66, `context_modules_spec` 49, perf teacher 132.
+   - On the final binary I re-ran the two API specs in rust mode: 98/98 and 121/121.
+3. **Served by Rust**: `add_item` POST 49 rust / 0 proxied. Item duplicate 14 rust / 7 proxied (sub-assignments 4, estimated duration 1, page or topic 2). Module duplicate 13 rust / 3 proxied (non-assignment items).
+4. **Negative control**: I forced copy titles to skip the collision check. Gate 1 went to 22/31, and all 9 duplicate cases diverged. I reverted the patch.
+
+### Left
+- Page and topic duplicates (items 2, modules 3) need slot 6's duplicate handlers split into callable functions, plus attachment associations and estimated durations.
+- Peer-review sub-assignment duplicates (4) need the sub-assignment copy in `assignments/duplicate.rs`.
