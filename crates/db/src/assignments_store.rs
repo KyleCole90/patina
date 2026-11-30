@@ -5904,6 +5904,33 @@ pub async fn ensure_assignment_post_policy(
 /// The graded topic `each_submission_type` destroys with its assignment, when it is
 /// the only linked item: one active, non-announcement root topic without a file,
 /// and no quiz, page, content tag or checkpoint on the assignment.
+/// The one active quiz of an assignment linked to nothing else (no module
+/// tag on the assignment or the quiz, no other submittable).
+pub async fn assignment_sole_quiz(pool: &PgPool, course_id: i64, assignment_id: i64) -> Result<Option<i64>, sqlx::Error> {
+    let quizzes: Vec<(i64,)> = sqlx::query_as(
+        "SELECT id FROM public.quizzes WHERE assignment_id = $1 AND workflow_state <> 'deleted'",
+    )
+    .bind(assignment_id)
+    .fetch_all(pool)
+    .await?;
+    let [(quiz_id,)] = quizzes.as_slice() else {
+        return Ok(None);
+    };
+    let (linked,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS(SELECT 1 FROM public.content_tags \
+           WHERE content_type IN ('Quizzes::Quiz', 'Quiz') AND content_id = $1 AND context_type = 'Course' \
+             AND context_id = $2 AND workflow_state <> 'deleted')",
+    )
+    .bind(quiz_id)
+    .bind(course_id)
+    .fetch_one(pool)
+    .await?;
+    if linked || assignment_has_links_besides_quiz(pool, assignment_id, *quiz_id).await? {
+        return Ok(None);
+    }
+    Ok(Some(*quiz_id))
+}
+
 pub async fn assignment_sole_graded_topic(pool: &PgPool, assignment_id: i64) -> Result<Option<i64>, sqlx::Error> {
     let topics: Vec<(i64, Option<String>, Option<i64>, Option<i64>)> = sqlx::query_as(
         "SELECT id, type, root_topic_id, attachment_id FROM public.discussion_topics \

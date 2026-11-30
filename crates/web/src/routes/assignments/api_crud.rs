@@ -2504,7 +2504,12 @@ async fn destroy_action(
         // the topic's `clear_stream_items` would be a job outside test mode
         return Err(Fallback("assignment destroy graded topic stream items job"));
     }
-    if graded_topic.is_none() && store::assignment_has_submittables_or_tags(pool, asg_id).await? {
+    // a lone quiz: `Quizzes::Quiz#destroy` after the assignment's save
+    let sole_quiz = match graded_topic {
+        None => store::assignment_sole_quiz(pool, course.id, asg_id).await?,
+        Some(_) => None,
+    };
+    if graded_topic.is_none() && sole_quiz.is_none() && store::assignment_has_submittables_or_tags(pool, asg_id).await? {
         return Err(Fallback("assignment destroy cascading submissions or linked items"));
     }
     if store::assignment_grading_rubric_association_active(pool, asg_id).await? {
@@ -2536,6 +2541,10 @@ async fn destroy_action(
         // `DiscussionTopic#destroy` after the assignment's save; its own
         // `assignment.destroy` is skipped since the assignment is already deleted
         canvas_db::discussions_store::soft_delete_topic(pool, topic_id, "Course", course.id, "DiscussionTopic", true, now).await?;
+    }
+    if let Some(quiz_id) = sole_quiz {
+        // its own `assignment.destroy` is skipped: the assignment is already deleted
+        canvas_db::quizzes_store::soft_delete_quiz(pool, quiz_id, now).await?;
     }
     let body = serialize_assignment(&call, course.id, asg_id, true, false).await?;
     Ok(call.json(body))
