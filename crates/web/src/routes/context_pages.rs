@@ -58,11 +58,16 @@ const ASSET_PROCESSOR_SCOPES: &[&str] = &[
 async fn developer_keys_page(req: Req, account: String) -> Result<Response, Fallback> {
     let account = page::account_id_param(&req, &account).await?;
     let shell = Shell::load(&req).await?;
-    // account_context is the domain root here; another account checks site admin
-    if account != shell.root.id {
+    // account_context: the domain root, or site admin with its own tabs
+    let site_admin = account == shell.site_admin && account != shell.root.id;
+    if account != shell.root.id && !site_admin {
         return Err(Fallback("developer keys of another account"));
     }
-    let ctx = AccountShell::load(&req, &shell, account, &[]).await?;
+    let ctx = if site_admin {
+        AccountShell::load_site_admin(&req, &shell, &["modify_site_admin_developer_keys"]).await?
+    } else {
+        AccountShell::load(&req, &shell, account, &[]).await?
+    };
     // require_manage_developer_keys
     if !ctx.can("manage_developer_keys") {
         return Err(Fallback("not authorized"));
@@ -75,15 +80,31 @@ async fn developer_keys_page(req: Req, account: String) -> Result<Response, Fall
         .map(|(s, d)| (s.to_string(), json!(d)))
         .collect();
     let mut env = Map::new();
-    env.insert("accountEndpoint".into(), json!(format!("/api/v1/accounts/{account}/developer_keys")));
+    // `Account#to_param` is "site_admin" for the site admin account
+    let param = if site_admin { "site_admin".to_string() } else { account.to_string() };
+    env.insert("accountEndpoint".into(), json!(format!("/api/v1/accounts/{param}/developer_keys")));
     env.insert(
         "enableTestClusterChecks".into(),
         json!(canvas_db::settings::get(pool, "dev_key_test_cluster_checks_enabled").await?.is_some_and(|v| !v.trim().is_empty())),
     );
     env.insert("showApiGetWithBodyNotice".into(), json!(shell.root_settings.truthy("show_api_get_with_body_notice")));
     env.insert("validLtiScopes".into(), Value::Object(scopes));
-    // read_only_mode? holds only for site admin keys
-    env.insert("devKeysReadOnly".into(), json!(false));
+    // `read_only_mode?`: site admin keys, the permission flag on, the right missing
+    let read_only = site_admin && {
+        let fenv = canvas_flags::Env {
+            pool,
+            registry: &req.ctx.app.flags,
+            site_admin_id: Some(shell.site_admin),
+            domain_root_account_id: Some(shell.root.id),
+            local: req.ctx.app.test_mode,
+        };
+        let target = canvas_flags::Target::account(&fenv, shell.site_admin).await.map_err(|_| Fallback("flag target"))?;
+        fenv.feature_enabled(&target, "modify_site_admin_developer_keys_permission").await.map_err(|e| match e {
+            canvas_flags::EvalError::Unported(w) => Fallback(w),
+            canvas_flags::EvalError::Db(_) => Fallback("database error"),
+        })? && !ctx.can("modify_site_admin_developer_keys")
+    };
+    env.insert("devKeysReadOnly".into(), json!(read_only));
     let page = ctx.page(Page {
         title: Some("Developer Keys".into()),
         js_bundles: vec!["developer_keys_v2"],
