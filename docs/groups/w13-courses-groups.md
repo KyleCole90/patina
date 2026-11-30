@@ -35,3 +35,20 @@ About 75 cp12 requests moved in 15 commits (6 shared-layer). Gate scripts are in
 | Start-end (UTC) | Ruby lines (route-groups.md) | Rust lines (crates) | Shared-layer commits | Slowed by |
 |---|---|---|---|---|
 | 11-29 17:00Z to 30 01:15Z | courses 14,775 + groups-collab 7,567 + calendar 6,755 + dashboard 3,781 + enrollments 3,136 | +807 / -79 (scripts +755) | `7bad5ed58d0`, `a292e97ad61`, `f3f32a406cb`, `6d63c0e5f6e` (serializers, page, k5), plus db files `63b5baf6e9d` | release builds of 15 to 30 minutes under the 6-slot limiter; a stash pop that skipped untracked files on rebase; one edit made in the shared checkout by mistake (moved to the worktree, and the shared files restored to HEAD) |
+
+## Pass 2 (about 17 cp12 requests)
+- `31a2ccd55ca` (shared `session.rs`: `reported_avatars`), `c13133abcf7` (users-accounts' `profile_settings.rs`: `other_profile_form`, shared by profile#show and the roster; report link or "has been reported" for viewers who can't remove the avatar; enrollment links drop the test host's port), `b030f807b80`: `roster_user` with profiles (7), avatars on or off, the reported avatar shown as the unnamed default; View as Student on both roster pages. G1 `w13-roster-profiles` 15/15. G2 in both modes: people 75, profile 51, profile teacher/student/admin 4/4/5.
+- `d39051b50b6`, `5fc4267546f`: `/courses` buckets by effective enrollment state, as `load_enrollments_for_index` does (future listing restriction, section dates, link by `state_based_on_date`), plus invitation rows (`shared/_invitation`) (2). The future table loses an overflow wrapper Rails doesn't have. G1 `w13-course-index` 6/6. G2 course_index 18, dashboard 36, courses 11, both modes.
+- `532952d7a83` (with shared `page/nav.rs`: `TabId::NavMenuLink`, `course_tabs_api_with_links`): nav menu links in the course tabs API (2). G1 `w13-nav-links` 12/12. G2 tabs_api 30/30, both modes.
+- `aa9b6447d88` (shared serializers), `cb7853d0adb`: `include[]=needs_grading_count` (1), and a deleted course fetched with a token is a 404 on courses#show (1). G1 `w13-needs-grading` 10/10. G2 courses_api 427/427, both modes.
+- `d161187245d`: copy_course nested `day_substitutions` (1). G1 `w13-copy` 2/2 (`id_prepender` follows each twin's migration id). G2 course_copy 9/9, both modes.
+- `c2d7f885634`: course home for an observer with no observee (1). G1 `w13-home-observer` 4/4. G2 context_modules_menu_tools 23, courses_original 26, context_modules_observer 4, both modes.
+- `c93d0849d13` (page-k5's `k5_subject.rs`), `fd9988401ce`: the logged-out public K-5 subject home (1). G1 `w13-sv-k5` 9/9. G2 k5 course dashboard student 24 and teacher 30 in Rust mode (external mode fails 1 teacher example).
+- G3: no fallbacks left for these reasons in the gate 2 runs, except a viewer's own roster page, which stays on Rails.
+- G4: a build with the report link's id broken failed exactly `profile_spec:674` and `:687`.
+- `course_settings_spec:812` fails in both modes on a freshly cloned slot DB too. Rails 8 loads routes lazily, and `CourseLinkValidator#valid_route?` reads `Rails.application.routes.set`. In the external modes the `run_jobs` validation runs in the spec process, which never generates a URL, so every internal link reads `:unreachable` (4 found instead of 3) unless an earlier example in the process loaded the routes. This is a harness ordering issue, not Rust: once a URL helper has loaded the routes, the validator reports the 3 expected links.
+
+Still not ported, not blocked:
+- `courses#show claim created course` (1): show calls `@context.claim` (a full course save through its callbacks) and `store_location`.
+- `reset_test_student` (1): `User#destroy` and its whole cascade.
+- `csp_settings with external tools` (1 + 1) is in `routes/accounts/csp.rs`, users-accounts' file.
