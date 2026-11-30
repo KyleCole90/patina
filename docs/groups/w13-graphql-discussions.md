@@ -51,3 +51,10 @@ Area: `routes/graphql/*`, `routes/discussions*`, `routes/pages*` (and `serialize
 - Incident: my account-group setup wiped the slot DB while the Rails server cached the default developer key, so later API requests got 500s until I restarted slot 6's Rails server. No other slot was involved.
 
 - Earlier pass 2 note, not reached at that point: CreateDiscussionEntry checkpoints (3) and module tag (1). The tag needs `context_module_action` to run after the entry insert, and it can fall back after that write. Also UpdateDiscussionTopic announcement (2: the specs create Notification rows, so broadcast-blocked), attachment, overrides, fileId owner and unpublished (1 each); account-group show (2); the GetStudentAssignment kinds; duplicate; reply max depth; AcceptEnrollmentInvitation; CreateInboxSubmissionComment. `layout param` (`embed=false`) is raised in `page/shell.rs`, not in my handlers.
+
+## Pass 2, final
+- `0aea2c2f8dd` CreateDiscussionEntry on checkpointed topics (3). A student's first top-level entry submits the reply_to_topic checkpoint, and enough replies submit reply_to_entry, each at its first entry's time; the parent aggregates. Every check runs before the entry is written.
+  - Accepted difference (coordinator's decision): Rails builds `mySubAssignmentSubmissions` with no ORDER BY. Postgres seq-scans `submissions`, so Rails returns heap order, which moves as rows are updated; in the parity run Rails listed reply_to_entry first. Rust orders by id, as GetDiscussionQuery does. `entry_graded_diff.py` normalizes just that list (sorted by tag, submission ids masked).
+  - Gate 1: `entry_graded.sh` 13/13 identical, with DB rows equal (parent, both checkpoints, versions, jobs), all 13 served by Rust.
+  - Gate 2: split_screen 7, topic_show 35, threaded 50, reply_attachment 9 and speedgrader_discussion_submissions 37, both modes. CreateDiscussionEntry: 35 of 35 served by Rust in that run.
+- CreateDiscussionEntry module tag (1): left. The progression helper (`context_module_action`) writes progression rows before some of its own fallbacks, so it can't be run as a check before the entry write.
