@@ -993,8 +993,10 @@ async fn duplicate_module_rows(
                 let me = me.ok_or_else(fb)?;
                 let id = t.content_id.ok_or_else(fb)?;
                 if t.content_type_str() == "Assignment" {
-                    if let Some(why) = canvas_db::assignments_store::duplicate_unsupported(pool, id).await? {
-                        return Err(Fallback(why));
+                    match canvas_db::assignments_store::duplicate_unsupported(pool, id).await? {
+                        // `plan` decides the estimated duration copy
+                        None | Some("assignment duplicate estimated duration") => {}
+                        Some(why) => return Err(Fallback(why)),
                     }
                 }
                 sources.push(Some(super::duplicate_content::plan(call, course, perm, t.content_type_str(), id, me, lang).await?));

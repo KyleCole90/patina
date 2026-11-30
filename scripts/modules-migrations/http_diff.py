@@ -157,7 +157,7 @@ def stream_rows(tid):
         (SELECT string_agg(u.name || ':' || sii.hidden::text || ':' || sii.workflow_state, ',' ORDER BY u.name)
          FROM stream_item_instances sii JOIN users u ON u.id = sii.user_id WHERE sii.stream_item_id = i.id)
       FROM stream_items i WHERE i.asset_type = 'DiscussionTopic' AND i.asset_id = {tid};
-      SELECT 'tag', workflow_state, title, position FROM content_tags WHERE content_type = 'DiscussionTopic' AND content_id = {tid}""")
+      SELECT 'tag', workflow_state, title, position FROM content_tags WHERE content_type = 'DiscussionTopic' AND content_id = {tid} ORDER BY position, id""")
 
 
 for mod, top in (("pub", "plain"), ("pub", "draft"), ("pub", "sect"), ("unpub", "plain"), ("later", "draft"), ("later", "sect"), ("pub", "graded")):
@@ -185,7 +185,7 @@ def dup_rows(c):
         a.peer_review_count, a.grading_type, a.due_at - a.created_at > interval '4 days', a.parent_assignment_id IS NOT NULL,
         (SELECT p.title FROM assignments p WHERE p.id = a.parent_assignment_id), a.lti_context_id IS NOT NULL,
         (SELECT count(*) FROM versions v WHERE v.versionable_type = 'Assignment' AND v.versionable_id = a.id),
-        (SELECT md5(string_agg(v.number || regexp_replace(regexp_replace(v.yaml, '[0-9a-f]{{8}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{12}}', 'U', 'g'), '[0-9]', '', 'g'), '|' ORDER BY v.number))
+        (SELECT md5(string_agg(v.number || regexp_replace(regexp_replace(v.yaml, '''?[0-9a-f]{{8}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{12}}''?', 'U', 'g'), '[0-9]', '', 'g'), '|' ORDER BY v.number))
          FROM versions v WHERE v.versionable_type = 'Assignment' AND v.versionable_id = a.id),
         (SELECT count(*) FROM post_policies p WHERE p.assignment_id = a.id),
         (SELECT count(*) FROM submissions s WHERE s.assignment_id = a.id)
@@ -223,6 +223,23 @@ for name, key, who in (("page", "pg", "teacher"), ("topic", "tp", "teacher"), ("
         for i, side in enumerate(("rails", "rust")):
             open(f"/tmp/w13mm2-dup-{key}-{side}.txt", "w").write(json.dumps(res[i], indent=1))
     report(f"duplicate item {name}", res[0], res[1])
+
+
+for key in ("ha", "hp"):
+    res = []
+    for base, k in ((rails, 0), (rust, 1)):
+        dc = s["dup_cases"][k]
+        st, body = send(base, "POST", f"/api/v1/courses/{dc['hz']}/modules/items/{dc['hz_tags'][key]}/duplicate", "teacher", {})
+        rows = dup_rows(dc["hz"]) + sql(f"""
+          SELECT 'dur', d.duration, coalesce(a.title, w.title, t.title), d.root_account_id IS NOT NULL
+          FROM estimated_durations d LEFT JOIN assignments a ON a.id = d.assignment_id
+          LEFT JOIN wiki_pages w ON w.id = d.wiki_page_id LEFT JOIN discussion_topics t ON t.id = d.discussion_topic_id
+          WHERE coalesce(a.context_id, w.context_id, t.context_id) = {dc['hz']} ORDER BY 3""")
+        res.append([st, dup_norm(body), rows])
+    if res[0] != res[1]:
+        for i, side in enumerate(("rails", "rust")):
+            open(f"/tmp/w13mm3-hz-{key}-{side}.txt", "w").write(json.dumps(res[i], indent=1))
+    report(f"duplicate horizon item {key}", res[0], res[1])
 
 
 def mod_rows(c):

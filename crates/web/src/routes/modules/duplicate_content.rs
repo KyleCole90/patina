@@ -14,8 +14,8 @@ use crate::routes::discussions::ResolvedContext;
 use crate::routes::pages::{ContextKind, PageContext};
 
 pub(super) enum DupPlan {
-    Assignment { src_id: i64, src_title: String },
-    Page { ctx: PageContext, wiki: canvas_db::pages_store::WikiRow, page: canvas_db::pages_store::WikiPageRow, links: Vec<i64> },
+    Assignment { src_id: i64, src_title: String, horizon: bool },
+    Page { horizon: bool, ctx: PageContext, wiki: canvas_db::pages_store::WikiRow, page: canvas_db::pages_store::WikiPageRow, links: Vec<i64> },
     Topic { ctx: ResolvedContext, topic: canvas_db::discussions_store::TopicRow, initial_pos: Option<i32>, links: Vec<i64> },
 }
 
@@ -39,10 +39,9 @@ pub(super) async fn plan(
     lang: Option<&str>,
 ) -> Result<DupPlan, Fallback> {
     let pool = call.ctx.app.db.default_pool();
-    if mdb::content_has_estimated_duration(pool, content_type, content_id).await? && mdb::course_horizon_column(pool, course.id).await? {
-        // `horizon_course?` copies the estimated duration
-        return Err(FB);
-    }
+    // `horizon_course?` copies an assignment's or page's estimated duration
+    // (a topic's `duplicate` doesn't)
+    let horizon = super::is_horizon_course(perm, course).await?;
     match content_type {
         "Assignment" => {
             let Some((src_title, st, has_page, has_quiz)) = mdb::assignment_duplicate_source(pool, course.id, content_id).await? else {
@@ -53,7 +52,7 @@ pub(super) async fn plan(
             if has_page || has_quiz || st.contains("online_quiz") || st.contains("wiki_page") || st.contains("discussion_topic") {
                 return Err(FB);
             }
-            Ok(DupPlan::Assignment { src_id: content_id, src_title })
+            Ok(DupPlan::Assignment { src_id: content_id, src_title, horizon })
         }
         "WikiPage" => {
             let ctx = match crate::routes::pages::load_context(call, ContextKind::Course, &course.id.to_string(), lang).await? {
@@ -75,7 +74,7 @@ pub(super) async fn plan(
                 }
             }
             let links = plan_links(call, course, perm, page.body.as_deref(), me).await?;
-            Ok(DupPlan::Page { ctx, wiki, page, links })
+            Ok(DupPlan::Page { horizon, ctx, wiki, page, links })
         }
         "DiscussionTopic" => {
             let topic = canvas_db::discussions_store::find_topic(pool, "Course", course.id, content_id, true)
@@ -110,14 +109,19 @@ impl DupPlan {
     ) -> Result<Duplicated, Fallback> {
         let pool = call.ctx.app.db.default_pool();
         match self {
-            DupPlan::Assignment { src_id, src_title } => {
+            DupPlan::Assignment { src_id, src_title, horizon } => {
                 let title = super::api_items::assignment_copy_title(pool, course.id, &src_title).await?;
-                let id = crate::routes::assignments::duplicate_assignment(call, course.id, course.root_account_id, src_id, &title, now)
-                    .await?;
+                let id = crate::routes::assignments::duplicate_assignment_in(
+                    call, course.id, course.root_account_id, src_id, &title, Some(horizon), now,
+                )
+                .await?;
                 Ok(Duplicated { id, title, content_type: "Assignment", table: "assignments" })
             }
-            DupPlan::Page { ctx, wiki, page, links } => {
+            DupPlan::Page { horizon, ctx, wiki, page, links } => {
                 let dup = crate::routes::pages::duplicate_page_rows(call, &ctx, &wiki, &page, now).await?;
+                if horizon {
+                    mdb::copy_estimated_duration(pool, "wiki_page_id", page.id, dup.id, course.root_account_id, now).await?;
+                }
                 // `update_attachment_associations` on the copy's save (`saving_user`)
                 mdb::insert_attachment_associations(pool, "WikiPage", dup.id, &links, me, course.root_account_id, now).await?;
                 if !links.is_empty() {

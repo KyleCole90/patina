@@ -19,6 +19,21 @@ pub(crate) async fn duplicate_assignment(
     copy_title: &str,
     now: NaiveDateTime,
 ) -> Result<i64, Fallback> {
+    duplicate_assignment_in(call, course_id, root_account_id, src_id, copy_title, None, now).await
+}
+
+/// [`duplicate_assignment`] for a caller that knows `context.horizon_course?`:
+/// a horizon course's copy gets the original's estimated duration; elsewhere
+/// it has none. With `None`, an estimated duration falls back.
+pub(crate) async fn duplicate_assignment_in(
+    call: &Call,
+    course_id: i64,
+    root_account_id: i64,
+    src_id: i64,
+    copy_title: &str,
+    horizon: Option<bool>,
+    now: NaiveDateTime,
+) -> Result<i64, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     // `should_duplicate_peer_review_sub`: the copy gets its own
     // `PeerReviewSubAssignment` when the course has the feature; without it the
@@ -36,6 +51,7 @@ pub(crate) async fn duplicate_assignment(
                 pr_sub = Some(sub);
             }
         }
+        Some("assignment duplicate estimated duration") if horizon.is_some() => {}
         Some(why) => return Err(Fallback(why)),
         None => {}
     }
@@ -55,6 +71,9 @@ pub(crate) async fn duplicate_assignment(
     };
 
     let new_id = canvas_db::assignments_store::insert_duplicate_assignment(pool, src_id, copy_title, now).await?;
+    if horizon == Some(true) {
+        canvas_db::modules_rows::copy_estimated_duration(pool, "assignment_id", src_id, new_id, root_account_id, now).await?;
+    }
     if pr_sub.is_some() {
         let count = canvas_db::modules_rows::pr_parent_fields(pool, src_id)
             .await?

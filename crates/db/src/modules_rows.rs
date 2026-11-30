@@ -6497,3 +6497,29 @@ pub async fn attachment_associations_for(
     .fetch_all(pool)
     .await
 }
+
+/// `result.estimated_duration = EstimatedDuration.new(duration: original.duration.iso8601)`.
+pub async fn copy_estimated_duration(
+    pool: &PgPool,
+    column: &str,
+    src_id: i64,
+    new_id: i64,
+    root_account_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let col = match column {
+        "assignment_id" | "wiki_page_id" => column,
+        _ => return Ok(()),
+    };
+    sqlx::query(&format!(
+        "INSERT INTO public.estimated_durations ({col}, duration, root_account_id, created_at, updated_at)
+         SELECT $2, duration, $3, $4, $4 FROM public.estimated_durations WHERE {col} = $1 LIMIT 1"
+    ))
+    .bind(src_id)
+    .bind(new_id)
+    .bind(root_account_id)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}

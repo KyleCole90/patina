@@ -117,6 +117,7 @@ topic_cases = {}
 end
 
 dup_student, dup_student_pid = make_user("Dup Stud", "dup_stud@example.com", root)
+root.enable_feature!(:horizon_course_setting)
 root.enable_feature!(:allow_attachment_association_creation)
 dup_cases = %w[a b].map do |k|
   c = Course.create!(name: "Dup #{k}", account: root, root_account: root, workflow_state: "available")
@@ -152,11 +153,20 @@ dup_cases = %w[a b].map do |k|
   t_tp = m.add_item(type: "discussion_topic", id: tp.id)
   pin = c.discussion_topics.create!(title: "Pinned", message: "x", user: teacher, pinned: true)
   t_pin = m.add_item(type: "discussion_topic", id: pin.id)
+  hz = Course.create!(name: "Horizon #{k}", account: root, root_account: root, workflow_state: "available")
+  hz.enroll_teacher(teacher, enrollment_state: "active")
+  hz.update!(horizon_course: true)
+  hm = hz.context_modules.create!(name: "HZ")
+  ha = hz.assignments.create!(title: "Timed", workflow_state: "published", submission_types: "online_text_entry")
+  EstimatedDuration.create!(assignment: ha, duration: "PT10M")
+  hp = hz.wiki_pages.create!(title: "Timed Page", body: "b")
+  EstimatedDuration.create!(wiki_page: hp, duration: "PT1H5M")
+  hz_tags = { ha: hm.add_item(type: "assignment", id: ha.id).id, hp: hm.add_item(type: "wiki_page", id: hp.id).id }
   mm = c.context_modules.create!(name: "Mixed")
   mm.add_item(type: "wiki_page", id: c.wiki_pages.create!(title: "Mixed Page", body: "plain").id)
   mm.add_item(type: "discussion_topic", id: c.discussion_topics.create!(title: "Mixed Topic", message: "m", user: teacher).id)
   mm.add_item(type: "assignment", id: c.assignments.create!(title: "Mixed HW", workflow_state: "published").id)
-  { course: c.id, hw: t_hw.id, essay: t_essay.id, att: t_att.id, dup_mod: dm.id, quiz_mod: qm.id, pr: t_pr.id, pg: t_pg.id, tp: t_tp.id, pin: t_pin.id, mixed: mm.id }
+  { course: c.id, hw: t_hw.id, essay: t_essay.id, att: t_att.id, dup_mod: dm.id, quiz_mod: qm.id, pr: t_pr.id, pg: t_pg.id, tp: t_tp.id, pin: t_pin.id, mixed: mm.id, hz: hz.id, hz_tags: }
 end
 
 paced = %w[a b].map do |k|
