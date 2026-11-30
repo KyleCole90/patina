@@ -1,0 +1,206 @@
+     15 graphql: unported operation
+     14 assignments#show external_tool
+     10 assignment complex param external_tool_tag_attributes
+     10 assignment_json discussion_topic with attachment
+     10 login/canvas custom brand_config
+      8 group_category assign_unassigned_members shuffles members
+      8 user locale, time zone or pronouns
+      7 graphql: GetProgressOverview course id count
+      7 context_modules#index V2 student reload 500ms debounce
+      6 assignments#show complex override table
+      6 external/specialized login provider
+      6 LTI tools
+      5 batch_update_context_modules content item sync
+      5 appointment group groups without ORDER BY
+      5 calendar broadcast notifications
+      5 non-form request body
+      5 learning_object_dates update assignment checkpoints
+      5 assignments#show module overrides
+      4 course state or root
+      4 assignments#show V2 modules reload 500ms debounce
+      4 non-HTML format
+      4 BigBlueButton external API call
+      4 graphql: UpdateDiscussionTopic notifyUsers
+      4 user preferences
+      4 page method
+      4 page without a login
+      4 editor_button markdown description
+      4 graphql: getCoursePeopleQuery non-deterministic asc tie
+      4 migration_selection external tools
+      3 SNS push notification endpoint creation
+      3 no site admin
+      3 assignment update linked submittable or module tag
+      3 UserList email invite and notifications
+      3 non-numeric as_user_id
+      3 batch_update sis or cross-shard course_id
+      3 conference recording_ready plugin JWT
+      3 course locale
+      3 session state
+      3 item_redirect html/external content type
+      3 collaborations web write HTML redirect
+      3 content_tag locked_for progression check
+      3 pandata_events_token credential signing
+      3 learning_object_dates update page mastery paths noop
+      3 discussion_topic#find_or_create_summary LLM call
+      3 theme editor preview notice in a context
+      3 root account locale
+      3 report_avatar_image save infers name
+      2 submissions/show_preview HTML template
+      2 theme_editor active brand config
+      2 submissions_zip_upload not multipart
+      2 User#remove_from_root_account full cascade
+      2 deleted merged user api_show
+      2 kaltura startSession
+      2 external_content#success html view
+      2 turnitin_outcomes_placement sourcedid + processor
+      2 assignments#show homework_submission external tools
+      2 submissions/previews#show canvadocs
+      2 course update syllabus version with other fields
+      2 web_conference long_running active? check
+      2 due_at for an observer
+      2 assignment create non-simple submission_types
+      2 update_avatar_image save infers name
+      2 assignment complex param annotatable_attachment_id
+      2 web_conference invitation notification
+      2 update_api parent_account_id reparenting
+      2 grading periods
+      2 grades restrict_quantitative_data
+      2 assignments#show plagiarism or annotation or asset_processor
+      2 custom column data BadRequest error report
+      2 course update complex field homeroom
+      2 observees create via access_token
+      2 observees destroy linked enrollments
+      2 file_preview rendered template
+      2 user merge data beyond logins and channels
+      2 course time zone
+      2 graphql: UpdateDiscussionTopic topic state: announcement
+      2 graphql: GetStudentAssignment several assigned assessments
+      2 users#show admin, group, observer, merge or outcome rows
+      2 unsupported yaml object
+      2 graphql: CreateConversation bulk message
+      2 not authorized
+      2 assignment destroy cascading submissions or linked items
+      2 masquerading
+      1 sis or special id lookup
+      1 non-standard timezone name
+      1 users#create sis reactivation
+      1 observees create linked enrollments
+      1 files#show HTML 404 page
+      1 activity_stream checkpoint or non-course submission
+      1 accounts#remove_user non-numeric user id
+      1 account users include_deleted_users
+      1 LTI 1.3 display tool without an available context control
+      1 graphql: gradebook unpublished moderated submission
+      1 graphql: gradebook student moderated submission
+      1 login/canvas non-en locale
+      1 LTI developer key
+      1 users#media_download Kaltura client
+      1 discussion_topic#update graded dates or sections
+      1 reports_tab report history
+      1 accounts#update slack_api_key encryption
+      1 accounts#settings encrypted_slack_key
+      1 profile#show name pronunciation
+      1 assignment update dates with overrides
+      1 discussion_topic#update group params
+      1 profile#settings several access_tokens
+      1 assignment complex param always_complex
+      1 api_user_content
+      1 csp_settings with external tools
+      1 root locale, time zone or services
+      1 course csp_settings with external tools
+      1 convert_tag_overrides checkpointed discussion
+      1 available_reports html partials
+      1 graphql: CreateConversation concludable course
+      1 user_json uuid
+      1 assignment complex param moderated_grading
+      1 lti_collaborations unauthorized or tab disabled
+      1 bulk diff tag create with active assignment_overrides
+      1 discussion_topic#duplicate model duplication
+      1 assignments HTML 404 error page
+      1 assignment create non-UTC user time zone
+      1 assignment update complex existing assignment
+      1 graphql: CreateConversation context recipients
+      1 notify_of_update broadcast
+      1 update_settings complex param
+      1 attachment association new context
+      1 courses#destroy conclude snapshot assignment grading standard
+      1 users#show site admin login options
+      1 users invalid page
+      1 unrecognized account_notification datetime
+      1 global announcements to render
+      1 users#show root feature flag
+      1 remember_me SessionPersistenceToken
+      1 graphql: CreateDiscussionTopic broadcast notification
+      1 module_items_api create discussion
+      1 graphql: GetExternalToolsQuery course has tools
+      1 roster_user profiles page own profile
+      1 prior_users non-empty list
+      1 teacher_activity message link escaping
+      1 gradebooks#grade_summary admin view without score_statistics
+      1 become_user_id masquerade confirmation
+      1 content_details wiki_page locked_for non-admin
+      1 verifier writes session
+      1 session eportfolio_ids
+      1 submission_json serializer
+      1 eportfolio page section HTML
+      1 assignments#syllabus html view
+      1 eportfolio category without a page
+      1 resource_selection complex param
+      1 attachment locked by module prerequisites
+      1 grades observer enrollments
+      1 graphql: entry participant report
+      1 graphql: UpdateDiscussionTopic overrides
+      1 graphql: UpdateDiscussionTopic topic state: initial post
+      1 assignment update test_mode sync SLM edge case
+      1 assign_unassigned_members sync distribution notifications
+      1 quiz answer lockdown browser check
+      1 module_redirect empty module flash
+      1 graphql: CreateDiscussionEntry module tag
+      1 files#show HTML special param
+      1 courses#reset_test_student cascade destroy
+      1 lti_apps multi-page bookmarked Link
+      1 lti_apps bookmarked pagination page
+      1 lti_apps index multi-page bookmarked Link
+      1 lti_apps index bookmarked pagination page
+      1 role not found (BadRequest)
+      1 quiz_submissions create lockdown browser
+      1 quiz complete lockdown browser check
+      1 graphql: GetStudentAssignment assignment kind
+      1 graphql: GetStudentAssignment unreadable submission
+      1 provisional_grades#publish rubric outcome tracking
+      1 conversations#unread_count (owned by chrome)
+      1 ContentZipper delayed job
+      1 eportfolio HTML form
+      1 assignments#show module mark done
+      1 graphql: AcceptEnrollmentInvitation student score recompute
+      1 insufficient scopes on access token
+      1 restrict_quantitative_data on
+      1 item_sequence mastery_paths active rule
+      1 CSRF token
+      1 graphql: commentBankItemsCount other user
+      1 override update preloaded student_ids order
+      1 override update module progression relock
+      1 override title length validation
+      1 accounts#settings >10 announcements
+      1 accounts#settings paginated announcements
+      1 conferences HTML page / BBB plugin
+      1 non-numeric student_id
+      1 web_conference create calendar_event
+      1 calendars#show web conference plugin
+      1 discussion_topic#insight PromptPresenter
+      1 graphql: UpdateDiscussionTopic topic state: unpublished
+      1 sync_overrides validation error
+      1 accounts#settings provisioned services
+      1 accounts#settings external_integration_keys
+      1 site_admin read_messages on admin_tools
+      1 unmapped IANA time zone
+      1 update_api account[services]
+      1 user_profile include user_services
+      1 user_profile non-default locale
+      1 session_token oauth2 confirmation
+      1 users#invite_users user creation
+      1 masquerade merged user
+      1 assignments#assign_peer_reviews creates assessment requests and reminders
+      1 submissions#show plagiarism
+      1 empty string integration_data
+      1 files#show HTML iframe sandbox off
