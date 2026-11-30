@@ -2,22 +2,22 @@
 //! session's `microfrontend_overrides` (`MicrofrontendsReleaseTagOverrideService`).
 //! The error answers (422 for a bad app or host) stay with Rails.
 
-use std::rc::Rc;
-
 use axum::Router;
 use axum::extract::{Request, State};
-use axum::http::{HeaderValue, header};
+use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::Response;
 use axum::routing::get;
-use canvas_core::marshal::{Encoding, RHash, Value};
+use canvas_core::id::IDS_PER_SHARD;
 
+use super::auth::crypto::random_bytes;
+use super::auth::session_cookie::{SessionHash, SessionVal, hash_get};
 use super::ported;
 use crate::AppState;
 use crate::api::{self, Call, Fallback, Param};
 
 type Outcome = Result<Response, Fallback>;
 
-const SESSION_KEY: &[u8] = b"microfrontend_overrides";
+const SESSION_KEY: &str = "microfrontend_overrides";
 const SUPPORTED_APPS: &[&str] = &["canvas_career_learner", "canvas_career_learning_provider"];
 const ALLOWED_HOSTS: &[&str] = &["assets.instructure.com"];
 
@@ -29,25 +29,14 @@ pub fn routes() -> Router<AppState> {
 }
 
 async fn create(State(app): State<AppState>, req: Request) -> Response {
-    let raw = session_cookie(&req);
-    api::serve(app, req, move |call| async move { create_action(call, raw).await }).await
+    let headers = req.headers().clone();
+    api::serve(app, req, move |call| async move { create_action(call, headers).await }).await
 }
 
 async fn destroy(State(app): State<AppState>, req: Request) -> Response {
-    let raw = session_cookie(&req);
-    let referer = req.headers().get(header::REFERER).and_then(|v| v.to_str().ok()).map(str::to_string);
+    let headers = req.headers().clone();
     let delete = req.method() == axum::http::Method::DELETE;
-    api::serve(app, req, move |call| async move { destroy_action(call, raw, referer, delete).await }).await
-}
-
-fn session_cookie(req: &Request) -> Option<String> {
-    let prefix = format!("{}=", crate::session::COOKIE);
-    req.headers()
-        .get_all(header::COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(';'))
-        .find_map(|pair| pair.trim().strip_prefix(prefix.as_str()).map(str::to_string))
+    api::serve(app, req, move |call| async move { destroy_action(call, headers, delete).await }).await
 }
 
 /// `validate_environment`: `not_found` unless the Setting is "true".
@@ -73,7 +62,11 @@ fn host_of(url: &str) -> Option<&str> {
     ok.then_some(host)
 }
 
-async fn create_action(call: Call, raw: Option<String>) -> Outcome {
+async fn create_action(call: Call, headers: HeaderMap) -> Outcome {
+    // `ApplicationController`'s `require_user` refuses anyone else first
+    if call.ctx.login.as_ref().is_none_or(|l| l.pseudonym.is_none()) {
+        return Err(Fallback("microfrontends override require_user"));
+    }
     enabled(&call).await?;
     // `validate_params!`: a hash of supported apps to allowed-host URLs
     let Some(Param::Hash(over)) = call.params.value("override") else {
@@ -92,71 +85,80 @@ async fn create_action(call: Call, raw: Option<String>) -> Outcome {
         }
         sets.push((app.clone(), url.clone()));
     }
-    let cookie = rewrite(&call, raw, |entries| {
-        let at = match entries.iter().position(|(k, _)| is_key(k)) {
-            Some(i) => i,
-            None => {
-                entries.push((Value::str("microfrontend_overrides", Encoding::UsAscii), hash(vec![])));
-                entries.len() - 1
-            }
-        };
-        let Value::Hash(h) = &entries[at].1 else { return false };
-        let mut h = (**h).clone();
-        for (app, url) in &sets {
-            let v = Value::str(url, Encoding::Utf8);
-            match h.entries.iter_mut().find(|(k, _)| matches!(k, Value::Str(s) if s.bytes == app.as_bytes())) {
-                Some(e) => e.1 = v,
-                None => h.entries.push((Value::str(app, Encoding::Utf8), v)),
-            }
+    let (mut session, before) = load(&call, &headers).await?;
+    // `@session[SESSION_KEY] ||= {}` then `[app] = assets_url`
+    let mut entries = match hash_get(&SessionVal::Hash(session.entries.clone(), None), SESSION_KEY) {
+        Some(SessionVal::Hash(e, None)) => e.clone(),
+        Some(_) => return Err(Fallback("microfrontends override session shape")),
+        None => vec![],
+    };
+    for (app, url) in &sets {
+        let v = SessionVal::str_utf8(url);
+        match entries.iter_mut().find(|(k, _)| matches!(k, SessionVal::Str(s, _) if s == app.as_bytes())) {
+            Some(e) => e.1 = v,
+            None => entries.push((SessionVal::str_utf8(app), v)),
         }
-        entries[at].1 = Value::Hash(Rc::new(h));
-        true
-    })?;
-    redirect(&format!("{}/", call.origin), cookie)
+    }
+    session.set(SESSION_KEY, SessionVal::Hash(entries, None));
+    respond(&call, session, before, &format!("{}/", call.origin))
 }
 
-async fn destroy_action(call: Call, raw: Option<String>, referer: Option<String>, delete: bool) -> Outcome {
+async fn destroy_action(call: Call, headers: HeaderMap, delete: bool) -> Outcome {
     // `button_to ..., method: :delete` posts `_method=delete` (Rack::MethodOverride)
     if !delete && !call.params.get("_method").is_some_and(|m| m.eq_ignore_ascii_case("delete")) {
         return Err(Fallback("microfrontends override POST"));
     }
-    enabled(&call).await?;
-    let cookie = rewrite(&call, raw, |entries| {
-        let before = entries.len();
-        entries.retain(|(k, _)| !is_key(k));
-        entries.len() != before
-    })?;
-    let to = referer.filter(|r| !r.is_empty()).unwrap_or_else(|| format!("{}/", call.origin));
-    redirect(&to, cookie)
-}
-
-fn is_key(k: &Value) -> bool {
-    matches!(k, Value::Str(s) if s.bytes == SESSION_KEY)
-}
-
-fn hash(entries: Vec<(Value, Value)>) -> Value {
-    Value::Hash(Rc::new(RHash { entries, default: None }))
-}
-
-/// The session must already exist (a logged-in browser). A redirect keeps
-/// the rest of it as is, but rewrites a flash (`flash.keep`).
-fn rewrite(
-    call: &Call,
-    raw: Option<String>,
-    edit: impl FnOnce(&mut Vec<(Value, Value)>) -> bool,
-) -> Result<String, Fallback> {
-    let key = call.ctx.app.cookie_key.as_ref().ok_or(Fallback("session without a cookie key"))?;
-    let raw = raw.ok_or(Fallback("microfrontends override without a session"))?;
-    if call.ctx.session.as_ref().is_none_or(|s| s.session_id.is_none() || s.flash.is_some()) {
-        return Err(Fallback("microfrontends override session state"));
+    if call.ctx.login.as_ref().is_none_or(|l| l.pseudonym.is_none()) {
+        return Err(Fallback("microfrontends override require_user"));
     }
-    let now = call.ctx.clock.now().timestamp();
-    crate::session::rewritten(key, &raw, now, edit).ok_or(Fallback("microfrontends override session unchanged"))
+    enabled(&call).await?;
+    let (mut session, before) = load(&call, &headers).await?;
+    session.delete(SESSION_KEY);
+    let referer = headers.get(header::REFERER).and_then(|v| v.to_str().ok()).filter(|r| !r.is_empty());
+    let to = referer.map(str::to_string).unwrap_or_else(|| format!("{}/", call.origin));
+    respond(&call, session, before, &to)
 }
 
-fn redirect(to: &str, cookie: String) -> Outcome {
+/// The request's session, or the one `CookieStore#load_session` starts
+/// (`session_id`), with `load_user`'s `session[:user_id] = @current_user.global_id`.
+/// A flash would be rewritten by `redirect_to`'s `flash.keep`, so it stays with Rails.
+/// Also returns the entries as the request sent them (`None` for a new session).
+async fn load(call: &Call, headers: &HeaderMap) -> Result<(SessionHash, Option<Vec<(SessionVal, SessionVal)>>), Fallback> {
+    let key = call.ctx.app.cookie_key.as_ref().ok_or(Fallback("session without a cookie key"))?;
+    let now = call.ctx.clock.now().timestamp();
+    let mut session = SessionHash::from_headers_with_expiry(key, headers, now, call.ctx.session_expire_after);
+    if session.get("flash").is_some() {
+        return Err(Fallback("microfrontends override session flash"));
+    }
+    if session.entries.is_empty() && headers.get_all(header::COOKIE).iter().any(|v| v.to_str().is_ok_and(|v| v.contains(crate::session::COOKIE))) {
+        // a cookie the store rejected (expired or unreadable): Rails resets it
+        return Err(Fallback("microfrontends override unreadable session"));
+    }
+    let before = (!session.entries.is_empty()).then(|| session.entries.clone());
+    session.ensure_session_id();
+    if let Some(login) = &call.ctx.login {
+        let shard = canvas_db::default_shard_id(call.ctx.app.db.default_pool()).await?;
+        session.set_i64("user_id", shard * IDS_PER_SHARD + login.user.id);
+    }
+    Ok((session, before))
+}
+
+/// `redirect_to`, with the session cookie, `RequestContext::Session`'s
+/// `log_session_id` and the `_csrf_token` every response carries. The store
+/// writes no session cookie when the hash is unchanged (`session_changed?`).
+fn respond(call: &Call, mut session: SessionHash, before: Option<Vec<(SessionVal, SessionVal)>>, to: &str) -> Outcome {
+    let key = call.ctx.app.cookie_key.as_ref().ok_or(Fallback("session without a cookie key"))?;
+    let now = call.ctx.clock.now().timestamp();
+    let sid = session.ensure_session_id();
     let mut res = crate::redirect::found(to);
-    res.headers_mut()
-        .append(header::SET_COOKIE, HeaderValue::from_str(&cookie).map_err(|_| Fallback("session cookie"))?);
+    let h = res.headers_mut();
+    if before.as_ref() != Some(&session.entries) {
+        h.append(header::SET_COOKIE, session.to_set_cookie(key, now));
+    }
+    let log = HeaderValue::from_str(&format!("log_session_id={sid}; path=/; httponly")).map_err(|_| Fallback("session cookie"))?;
+    h.append(header::SET_COOKIE, log);
+    let masked = canvas_core::csrf::mask(&call.ctx.csrf.token, random_bytes::<{ canvas_core::csrf::TOKEN_LEN }>());
+    let cookie: String = form_urlencoded::byte_serialize(masked.as_bytes()).collect();
+    h.append(header::SET_COOKIE, HeaderValue::from_str(&format!("_csrf_token={cookie}; path=/")).map_err(|_| Fallback("csrf cookie"))?);
     Ok(res)
 }

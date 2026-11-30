@@ -825,7 +825,11 @@ async fn missing_submissions_action(call: Call, raw_uid: String) -> Outcome {
     let raw_cids = ruby_array(&call.params, "course_ids");
     let mut included_cids: Vec<i64> = Vec::new();
     for raw in &raw_cids {
-        included_cids.push(parse_local_id(raw)?);
+        // `api_find_all` drops an id that matches no lookup (`course_ids[]=`)
+        if !raw.contains(':') && canvas_core::id::GlobalId::parse(raw.trim()).is_none() {
+            continue;
+        }
+        included_cids.push(parse_local_id(raw.trim())?);
     }
     if !included_cids.is_empty() {
         let existing: HashSet<i64> = db::course_basic_info(pool, &included_cids)

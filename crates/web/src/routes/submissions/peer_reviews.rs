@@ -716,13 +716,24 @@ async fn allocate_action(
         // The TimeWithZone interpolates as `to_s` in `Time.zone`.
         let (user_tz, root_tz) =
             canvas_db::gradebook_rows::user_and_root_time_zones(pool, viewer, ctx.course.root_account_id).await?;
-        let utc = |z: &Option<String>| z.as_deref().is_none_or(|z| z.is_empty() || z == "UTC" || z == "Etc/UTC");
-        if !utc(&user_tz) || !utc(&root_tz) {
+        // `TimeWithZone#to_s`: local time, then `formatted_offset(false, "UTC")`
+        let chosen = user_tz.as_deref().filter(|z| !z.trim().is_empty()).or(root_tz.as_deref());
+        if chosen.is_some_and(|z| z.contains("GMT")) {
+            // `utc?` is false for a GMT zone, which `CalTz` treats as UTC
             return Err(Fallback("peer_reviews#allocate assignment locked date formatting"));
         }
+        let tz = crate::routes::calendar::tz::CalTz::for_request(user_tz.as_deref(), root_tz.as_deref())?;
+        let shown = if tz.is_utc() {
+            format!("{} UTC", t.format("%Y-%m-%d %H:%M:%S"))
+        } else {
+            let off = tz.offset_at_utc(t);
+            let local = t + chrono::Duration::seconds(i64::from(off));
+            let (sign, a) = if off < 0 { ('-', -off) } else { ('+', off) };
+            format!("{} {sign}{:02}{:02}", local.format("%Y-%m-%d %H:%M:%S"), a / 3600, (a % 3600) / 60)
+        };
         return Ok(call.error(ApiError::Json(
             StatusCode::FORBIDDEN,
-            json!({ "errors": { "base": format!("{prefix} {} UTC", t.format("%Y-%m-%d %H:%M:%S")) } }),
+            json!({ "errors": { "base": format!("{prefix} {shown}") } }),
         )));
     }
 

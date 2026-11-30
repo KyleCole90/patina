@@ -16,9 +16,32 @@ def send(base, who, method, path, accept):
     except urllib.error.HTTPError as e: r = e
     b = r.read().decode("utf-8", "replace")
     hd = {k: r.headers.get(k) for k in ("Location", "WWW-Authenticate", "Cache-Control", "Link")}
-    try: b = json.loads(b[9:] if b.startswith("while(1);") else b)
-    except ValueError: pass
+    try:
+        b = mask_activity(json.loads(b[9:] if b.startswith("while(1);") else b))
+    except ValueError:
+        if "<html" in b: b = html_view(b)
     return r.status, hd, b
+def mask_activity(v):
+    """`last_activity_at` is written after each server renders (Rails'
+    `update_enrollment_last_activity_at`), so the second twin sees the first's write."""
+    if isinstance(v, dict):
+        return {k: ("<A>" if k in ("last_activity_at", "total_activity_time") else mask_activity(x)) for k, x in v.items()}
+    if isinstance(v, list):
+        return [mask_activity(x) for x in v]
+    return v
+VOLATILE = {"AUTHENTICITY_TOKEN", "REQUEST_ID", "timeZoneOffset", "ASSET_HOST", "page_view_update_url",
+            "SENTRY_FRONTEND", "DATA_COLLECTION_ENDPOINT", "csp", "RAILS_ENVIRONMENT"}
+def html_view(b):
+    """Title, ENV minus per-request values, and the #content markup with tokens masked."""
+    t = re.search(r"<title>(.*?)</title>", b, re.S)
+    m = re.search(r"ENV = (\{.*?\});\n", b, re.S)
+    try: env = {k: v for k, v in json.loads(m.group(1)).items() if k not in VOLATILE} if m else None
+    except ValueError: env = "unparsed"
+    c = re.search(r'<div id="content"[^>]*>(.*?)(?:<footer|<div id="right-side|</body>)', b, re.S)
+    body = re.sub(r"\s+", " ", c.group(1) if c else "")
+    body = re.sub(r'value="[A-Za-z0-9+/=_%-]{40,}"', 'value="<T>"', body)
+    body = re.sub(r'nonce="[^"]*"', 'nonce=""', body)
+    return {"title": t.group(1).strip() if t else None, "env": env, "content": body}
 same = 0
 for c in cases:
     who, method, path = c[:3]

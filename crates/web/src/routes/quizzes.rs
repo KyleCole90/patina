@@ -34,6 +34,16 @@ use crate::AppState;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
+        // KaTeX's relative font URLs, resolved against a quiz or page path
+        // the math renders on: no route, so Rails' routing 404
+        .route(
+            "/courses/{course_id}/quizzes/{quiz_id}/fonts/{font}",
+            ported(get(super::chrome::routing_not_found_route)),
+        )
+        .route(
+            "/courses/{course_id}/pages/{id}/fonts/{font}",
+            ported(get(super::chrome::routing_not_found_route)),
+        )
         // Quiz Assignment Overrides (Classic + New Quizzes)
         .route(
             "/api/v1/courses/{course_id}/quizzes/assignment_overrides",

@@ -62,6 +62,20 @@ for name, method, path, kind in steps:
     print("SAME" if ok else "DIFF", out["rails"][0], out["rust"][0], name, "| indicator:", (out["rails"][3] or "none")[:120].replace("\n", " "))
     if not ok:
         print("  rails", out["rails"]); print("  rust ", out["rust"])
+# logged in by X-Canvas-Test-Pseudonym with no cookie, as selenium specs are:
+# the store starts a new session (session_id, user_id, overrides)
+hdr = {"X-Canvas-Test-Pseudonym": str(S["p"])}
+fresh = {}
+for who in ("rails", "rust"):
+    jar = {}
+    st, loc, _ = send(srv[who], "GET", base + q1, jar, None, hdr)
+    names = sorted(jar)
+    _, _, body = send(RAILS, "GET", "/", dict(jar), None, hdr)
+    m = re.search(r'(<div[^>]*microfrontend[^>]*>.*?</form>)', body, re.S | re.I)
+    ind = re.sub(r'name="authenticity_token" value="[^"]+"', 'TOKEN', m.group(1)) if m else None
+    fresh[who] = (st, loc, names, ind)
+total += 1; same += fresh["rails"] == fresh["rust"]
+print("SAME" if fresh["rails"] == fresh["rust"] else "DIFF", "new session", fresh["rails"][:3], "" if fresh["rails"] == fresh["rust"] else fresh["rust"])
 anon = [send(b, "GET", base + q1, {}) for b in (RAILS, RUST)]
 total += 1; same += anon[0][:2] == anon[1][:2]
 print("SAME" if anon[0][:2] == anon[1][:2] else "DIFF", anon[0][0], anon[1][0], "anonymous", anon[0][1], anon[1][1])

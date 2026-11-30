@@ -192,6 +192,10 @@ pub fn routes() -> Router<AppState> {
             ported(post(originality_reports::create_by_submission)),
         )
         .route(
+            "/api/lti/assignments/{assignment_id}/submissions/{submission_id}/{action}",
+            ported(get(unrouted_submission_action)),
+        )
+        .route(
             "/api/lti/assignments/{assignment_id}/submissions/{submission_id}/originality_report/{id}",
             ported(
                 get(originality_reports::show_by_submission)
@@ -201,7 +205,10 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/api/lti/assignments/{assignment_id}/files/{file_id}/originality_report",
             ported(
-                get(originality_reports::show_by_file).put(originality_reports::update_by_file),
+                get(originality_reports::show_by_file)
+                    .put(originality_reports::update_by_file)
+                    // no POST route: Rails' routing 404
+                    .post(super::chrome::routing_not_found_route),
             ),
         )
         // IMS / LTI 2 Services (`lti/ims/*`, `lti/plagiarism_assignments_api`, `lti/users_api`, `lti/tool_proxy`)
@@ -383,6 +390,19 @@ pub(crate) fn require_user(call: &Call) -> Option<Response> {
     }
 }
 
+/// `GET .../submissions/:submission_id/:x`: only `history` and
+/// `originality_report` (POST) are routes; anything else is Rails' routing 404.
+async fn unrouted_submission_action(
+    axum::extract::State(app): axum::extract::State<AppState>,
+    axum::extract::Path((_, _, action)): axum::extract::Path<(String, String, String)>,
+    req: axum::extract::Request,
+) -> Response {
+    if matches!(action.as_str(), "history" | "originality_report") {
+        return crate::proxy::forward(axum::extract::State(app), req).await;
+    }
+    super::chrome::routing_not_found_route(axum::extract::State(app), req).await
+}
+
 pub(crate) fn path_id(raw: &str) -> Result<&str, Fallback> {
     let id = raw.strip_suffix(".json").unwrap_or(raw);
     if id.contains('.') {
@@ -410,10 +430,18 @@ impl<'a> Env<'a> {
     /// and never look at the real user.
     pub async fn acting_as(call: &'a Call) -> Result<Env<'a>, Fallback> {
         let pool = call.ctx.app.db.default_pool();
-        let site_admin = canvas_db::accounts::special(pool, "site_admin")
-            .await?
-            .ok_or(Fallback("Account.site_admin creation"))?
-            .id;
+        // `Account.site_admin` creates the account when it is missing
+        // (`get_special_account`; not in production)
+        let site_admin = match canvas_db::accounts::special(pool, "site_admin").await? {
+            Some(a) => a.id,
+            None if call.ctx.app.test_mode => {
+                let (uuid, dummy) = (crate::ctx::random_alnum(40), crate::ctx::random_alnum(40));
+                canvas_db::accounts::ensure_special(pool, "site_admin", "Site Admin", &uuid, &dummy, call.ctx.clock.now_naive())
+                    .await?
+                    .id
+            }
+            None => return Err(Fallback("Account.site_admin creation")),
+        };
         let shard = canvas_db::default_shard_id(pool).await?;
         Ok(Env { call, pool, site_admin, shard })
     }
