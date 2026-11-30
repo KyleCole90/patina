@@ -457,7 +457,8 @@ pub(super) fn parse_iso8601_utc(raw: &str) -> Option<NaiveDateTime> {
 /// `CanvasTime.fancy_midnight` in UTC: `00:00:00` becomes `23:59:59`.
 pub(super) fn fancy_midnight(dt: NaiveDateTime) -> NaiveDateTime {
     if dt.hour() == 0 && dt.minute() == 0 && dt.second() == 0 && dt.nanosecond() == 0 {
-        dt.date().and_hms_opt(23, 59, 59).unwrap_or(dt)
+        // `end_of_day`, stored to the microsecond
+        dt.date().and_hms_micro_opt(23, 59, 59, 999_999).unwrap_or(dt)
     } else {
         dt
     }

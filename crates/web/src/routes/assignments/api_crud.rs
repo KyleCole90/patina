@@ -1925,16 +1925,6 @@ async fn update_action_as(
     };
     let overrides_affected = ov_plan.as_ref().map_or(0, |p| p.affected_count());
 
-    // If overrides were NOT sent in params, check if active overrides exist when dates change.
-    if ov_plan.is_none() {
-        let existing_ovs = store::all_active_overrides_for_assignment(pool, asg_id).await?;
-        if !existing_ovs.is_empty()
-            && (new_due != existing.due_at || new_unlock != existing.unlock_at || new_lock != existing.lock_at)
-        {
-            return Err(Fallback("assignment update dates with overrides"));
-        }
-    }
-
     let mut new_only_visible = if let Some(p) = ap.get("only_visible_to_overrides") {
         param_to_bool(p)
     } else {
