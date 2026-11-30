@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Wave 14 users fresh-setup-per-side parity gate (slot 8 by default).
+# Usage: CANVAS_RUST_BIN=rust/target/w14-users/canvas-server side.sh <name>
+# Uses <name>_setup.rb, <name>_diff.py and, if present, <name>_dump.rb.
+set -euo pipefail
+cd "$(dirname "$0")/../../../.."
+name=$1; slot=${SLOT:-8}; d=rust/scripts/users/w14
+slot_env="-e PARALLEL_INDEX=$((slot + 1)) -e CANVAS_DATABASE_TEST=canvas_test_$slot"
+export CANVAS_TEST_SERVER_NAME="canvas-test-server-$slot"
+export CANVAS_TEST_SERVER_ARGS="$slot_env -e USE_OPTIMIZED_JS=true -v $PWD/rust/config/file_store.yml:/usr/src/app/config/file_store.yml:ro -v /usr/src/app/log"
+export CANVAS_RUST_SERVER_NAME="canvas-rust-test-server-$slot"
+export CANVAS_RUST_UPSTREAM="http://canvas-test-server-$slot:3000"
+export CANVAS_RUST_SERVER_ARGS="$slot_env -e USE_OPTIMIZED_JS=true"
+rails_url=$(rust/scripts/rails-test-server.sh | tail -1); rails_url=${rails_url#CANVAS_EXTERNAL_SERVER=}
+rust_url=$(rust/scripts/rust-test-server.sh | tail -1); rust_url=${rust_url#CANVAS_EXTERNAL_SERVER=}
+runner() { docker exec -e RAILS_ENV=test -e DISABLE_SPRING=1 -e PARALLEL_INDEX=$((slot + 1)) -e CANVAS_DATABASE_TEST="canvas_test_$slot" \
+  canvas-lms-web-1 bash -c "cd /usr/src/app && bin/rails runner $1" 2>&1 | grep -E '^[[{]' | tail -1; }
+tmp=/tmp/w14u-$name-$slot; mkdir -p $tmp
+for side in rails rust; do
+  url=$rails_url; [[ $side == rust ]] && url=$rust_url
+  runner $d/${name}_setup.rb >$tmp/setup.json
+  docker cp $tmp/setup.json canvas-lms-web-1:/tmp/w14u-$name-setup.json
+  docker exec canvas-lms-web-1 python3 /usr/src/app/$d/${name}_diff.py "$url" /tmp/w14u-$name-setup.json >$tmp/$side.json
+  if [[ -f $d/${name}_dump.rb ]]; then runner "$d/${name}_dump.rb" >$tmp/$side.db.json; else echo null >$tmp/$side.db.json; fi
+done
+python3 - "$tmp" <<'PY'
+import json, sys
+t = sys.argv[1]
+a = json.load(open(f"{t}/rails.json")) + [["db", json.load(open(f"{t}/rails.db.json"))]]
+b = json.load(open(f"{t}/rust.json")) + [["db", json.load(open(f"{t}/rust.db.json"))]]
+ok = 0
+for (n, x), (_, y) in zip(a, b):
+    if x == y: ok += 1; print("SAME", n)
+    else: print("DIFF", n, "\n rails:", json.dumps(x)[:3000], "\n rust: ", json.dumps(y)[:3000])
+print(f"{ok}/{len(a)} identical")
+PY

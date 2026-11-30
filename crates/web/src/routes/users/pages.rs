@@ -36,7 +36,8 @@ pub async fn admin_merge(
 }
 
 pub async fn grades(State(app): State<AppState>, req: Request) -> Response {
-    crate::routes::auth::login_redirect::serve_user(app, req, grades_page).await
+    let cookie = req.headers().get(axum::http::header::COOKIE).and_then(|v| v.to_str().ok()).map(str::to_string);
+    crate::routes::auth::login_redirect::serve_user(app, req, move |r| grades_page(r, cookie)).await
 }
 
 pub async fn user_messages(
@@ -274,8 +275,60 @@ struct CourseGradingPeriods {
     display_all: bool,
 }
 
+/// `course.account.grants_right?(user, :manage)`, the admin exemption in
+/// `Course#restrict_quantitative_data?`.
+async fn account_manages(
+    pool: &canvas_db::PgPool,
+    fenv: &canvas_flags::Env<'_>,
+    registry: &canvas_flags::Registry,
+    account_id: i64,
+    user_id: i64,
+    now: NaiveDateTime,
+) -> Result<bool, Fallback> {
+    use canvas_policy::load::{Scope, load};
+    let facts = load(pool, &Scope { users: vec![UserId(user_id)], accounts: vec![AccountId(account_id)], courses: vec![] })
+        .await?;
+    if !facts.accounts.contains_key(&AccountId(account_id)) {
+        return Ok(false);
+    }
+    PolicyFlags::new(registry)
+        .settle(fenv, |f| {
+            let p = Policy::new(&facts, f, now);
+            p.grants(&p.facts.accounts[&AccountId(account_id)], Some(UserId(user_id)), "manage")
+        })
+        .await
+        .map_err(|_| Fallback("account manage policy eval"))
+}
+
+/// `shared/_grading_periods_selector`.
+fn gp_dropdown(gp: &CourseGradingPeriods, enrollment_gid: i64) -> String {
+    let mut dropdown_html = String::new();
+    let _ = write!(
+        dropdown_html,
+        "\n          <select class=\"grading_periods_selector content-box\"\n  data-enrollment-id=\"{enrollment_gid}\">\n  <option\n    value=\"0\"\n    {}\n    {} >\n    {}\n  </option>\n",
+        if gp.selected_period_id == 0 { "selected=selected" } else { "" },
+        if gp.display_all { "" } else { "disabled=true" },
+        if gp.display_all { "All Grading Periods" } else { "Select a Grading Period..." },
+    );
+    for period in &gp.periods {
+        let sel = if gp.selected_period_id == period.id {
+            "selected=selected"
+        } else {
+            ""
+        };
+        let title = html_escape(period.title.as_deref().unwrap_or(""));
+        let _ = write!(
+            dropdown_html,
+            "    <option\n      value=\"{}\"\n      {sel} >\n      {title}\n    </option>\n",
+            period.id
+        );
+    }
+    dropdown_html.push_str("</select>\n");
+    dropdown_html
+}
+
 /// `GET /grades` (`users#grades`, 38 check-suite reqs).
-async fn grades_page(req: Req) -> Result<Response, Fallback> {
+async fn grades_page(req: Req, cookie: Option<String>) -> Result<Response, Fallback> {
     if req.params.get("user_id").is_some_and(|s| !s.is_empty()) {
         return Err(Fallback("grades query user_id"));
     }
@@ -290,7 +343,8 @@ async fn grades_page(req: Req) -> Result<Response, Fallback> {
         .filter(|s| !s.is_empty())
         .map(crate::api::paginate::ruby_to_i);
 
-    let shell = Shell::load(&req).await?;
+    // the layout handles an observer's linked students
+    let shell = Shell::load_k5_observed(&req, None, cookie.as_deref()).await?;
     let pool = req.ctx.app.db.default_pool();
     let me = shell.user.id;
     let now = req.ctx.clock.now_naive();
@@ -332,15 +386,31 @@ async fn grades_page(req: Req) -> Result<Response, Fallback> {
             _ => {}
         }
     }
+    // `GradesPresenter#observed_enrollments`: each observer enrollment's
+    // `StudentEnrollment.active.where(user_id:, course_id:).first`, uniq
+    let mut observed: Vec<db::GlobalGradeEnrollmentRow> = Vec::new();
     if has_observer {
-        return Err(Fallback("grades observer enrollments"));
+        for e in active_enrolls.iter().filter(|e| e.r#type == "ObserverEnrollment") {
+            let Some(student) = e.associated_user_id else { continue };
+            let rows = db::active_student_enrollments_in_course(pool, student, e.course_id).await?;
+            if rows.len() > 1 {
+                return Err(Fallback("grades observed student with several enrollments"));
+            }
+            if let Some(r) = rows.into_iter().next() {
+                if !observed.iter().any(|o| o.id == r.id) {
+                    observed.push(r);
+                }
+            }
+        }
     }
 
-    let total_entries = student_by_course.len() + teacher_by_course.len();
+    let total_entries = student_by_course.len() + teacher_by_course.len() + observed.len();
     if total_entries == 1 {
         let single_cid = student_by_course
             .first()
-            .or_else(|| teacher_by_course.first())
+            .copied()
+            .or_else(|| teacher_by_course.first().copied())
+            .or(observed.first())
             .unwrap()
             .course_id;
         return Ok(crate::redirect::found(&format!(
@@ -351,7 +421,10 @@ async fn grades_page(req: Req) -> Result<Response, Fallback> {
 
     // Collect grading periods for student courses (`collected_grading_periods_for_presenter`)
     let mut course_gps: HashMap<i64, CourseGradingPeriods> = HashMap::new();
-    for e in &student_by_course {
+    for e in student_by_course.iter().copied().chain(observed.iter()) {
+        if course_gps.contains_key(&e.course_id) {
+            continue;
+        }
         let mut periods = gdb::active_periods(pool, gdb::PeriodsOf::Course(e.course_id), false).await?;
         let display_all = if !periods.is_empty() {
             gdb::group(pool, periods[0].grading_period_group_id)
@@ -391,13 +464,28 @@ async fn grades_page(req: Req) -> Result<Response, Fallback> {
         local: req.ctx.app.test_mode,
     };
     let root_target = canvas_flags::Target::account(&fenv, shell.root.id).await?;
-    let rqd_flag = fenv
-        .feature_enabled(&root_target, "restrict_quantitative_data")
-        .await?;
-    for e in student_by_course.iter().chain(teacher_by_course.iter()) {
+    let rqd_flag = fenv.feature_enabled(&root_target, "restrict_quantitative_data").await?;
+    // `Course#restrict_quantitative_data?(@current_user)` and, where it holds,
+    // `Course#score_to_grade` with `grading_standard_or_default`.
+    let mut rqd_standard: HashMap<i64, canvas_db::submissions_grading::GradingStandardData> = HashMap::new();
+    for e in student_by_course.iter().copied().chain(teacher_by_course.iter().copied()).chain(observed.iter()) {
+        if rqd_standard.contains_key(&e.course_id) {
+            continue;
+        }
         let cset = Settings::parse(e.course_settings.as_deref());
-        if rqd_flag && cset.truthy("restrict_quantitative_data") {
-            return Err(Fallback("grades restrict_quantitative_data"));
+        // the flag on the course's root, which is the domain root here
+        let rqd = rqd_flag
+            && e.course_root_account_id == shell.root.id
+            && cset.truthy("restrict_quantitative_data")
+            && !account_manages(pool, &fenv, &req.ctx.app.flags, e.course_account_id, me, now).await?;
+        if rqd_flag && e.course_root_account_id != shell.root.id && cset.truthy("restrict_quantitative_data") {
+            return Err(Fallback("grades restrict_quantitative_data other root"));
+        }
+        if rqd {
+            let gs = db::course_grading_standard_or_default(pool, e, now)
+                .await?
+                .ok_or(Fallback("grades restrict_quantitative_data unparsable grading standard"))?;
+            rqd_standard.insert(e.course_id, gs);
         }
     }
 
@@ -405,7 +493,7 @@ async fn grades_page(req: Req) -> Result<Response, Fallback> {
     let scope = GroupScope {
         users: vec![UserId(me)],
         accounts: vec![AccountId(shell.root.id), AccountId(shell.site_admin)],
-        courses: student_by_course.iter().map(|e| CourseId(e.course_id)).collect(),
+        courses: student_by_course.iter().copied().chain(observed.iter()).map(|e| CourseId(e.course_id)).collect(),
         ..GroupScope::default()
     };
     let facts = load_groups(pool, &scope).await?;
@@ -416,6 +504,8 @@ async fn grades_page(req: Req) -> Result<Response, Fallback> {
             let vs = p.grants(&p.facts.users[&UserId(me)], Some(UserId(me)), "view_statistics");
             let gc: HashMap<i64, bool> = student_by_course
                 .iter()
+                .copied()
+                .chain(observed.iter())
                 .map(|e| {
                     let c = &p.facts.courses[&CourseId(e.course_id)];
                     let is_g = p.grants(c, Some(UserId(me)), "manage_grades")
@@ -459,40 +549,63 @@ async fn grades_page(req: Req) -> Result<Response, Fallback> {
             };
             let grade_str = if hide_final || hide_all_gp {
                 "--".to_string()
+            } else if let (Some(s), Some(gs)) = (score, rqd_standard.get(&e.course_id)) {
+                // `replace_dash_with_minus(course.score_to_grade(...))`
+                let g = gs.score_to_grade(s);
+                let g = match g.strip_suffix('-') {
+                    Some(head) if !head.is_empty() => format!("{head}\u{2212}"),
+                    _ => g,
+                };
+                html_escape(&g)
             } else if let Some(s) = score {
                 format_grade_percent(s)
             } else {
                 "no grade".to_string()
             };
             let cname = html_escape(e.course_name.as_deref().unwrap_or(""));
-            let mut dropdown_html = String::new();
-            if let Some(gp) = gp_opt {
-                let enrollment_gid = shell.shard * 10_000_000_000_000 + e.id;
-                let _ = write!(
-                    dropdown_html,
-                    "\n          <select class=\"grading_periods_selector content-box\"\n  data-enrollment-id=\"{enrollment_gid}\">\n  <option\n    value=\"0\"\n    {}\n    {} >\n    {}\n  </option>\n",
-                    if gp.selected_period_id == 0 { "selected=selected" } else { "" },
-                    if gp.display_all { "" } else { "disabled=true" },
-                    if gp.display_all { "All Grading Periods" } else { "Select a Grading Period..." },
-                );
-                for period in &gp.periods {
-                    let sel = if gp.selected_period_id == period.id {
-                        "selected=selected"
-                    } else {
-                        ""
-                    };
-                    let title = html_escape(period.title.as_deref().unwrap_or(""));
-                    let _ = write!(
-                        dropdown_html,
-                        "    <option\n      value=\"{}\"\n      {sel} >\n      {title}\n    </option>\n",
-                        period.id
-                    );
-                }
-                dropdown_html.push_str("</select>\n");
-            }
+            let dropdown_html = gp_opt.map(|gp| gp_dropdown(gp, shell.shard * 10_000_000_000_000 + e.id)).unwrap_or_default();
             content.push_str(&format!(
                 "  <tr>\n    <td class=\"course\"><a href=\"/courses/{}/grades/{}\">{cname}</a></td>\n    <td class=\"percent\">\n      {grade_str}\n    </td>\n    <td style=\"display: none;\"><a href=\"#\" title=\"Send a Message to the Teacher\" class=\"no-hover\"><img alt=\"Send a Message to the Teacher\" src=\"{email_img}\" /></a></td>\n    <td class=\"grading_period_dropdown\">{dropdown_html}    </td>\n  </tr>\n",
                 e.course_id, e.user_id
+            ));
+        }
+        content.push_str("</table>\n");
+    }
+
+    if !observed.is_empty() {
+        content.push_str("<h2 style=\"margin-top: 20px;\">Linked Student Accounts</h2>\n<table class=\"course_details observer_grades\">\n");
+        for e in &observed {
+            let cset = Settings::parse(e.course_settings.as_deref());
+            let gp_opt = course_gps.get(&e.course_id);
+            let hidden = cset.truthy("hide_final_grade") || gp_opt.is_some_and(|gp| gp.selected_period_id == 0 && !gp.display_all);
+            let is_grader = grader_courses.get(&e.course_id).copied().unwrap_or(false);
+            let score = if let Some(gp) = gp_opt.filter(|gp| gp.selected_period_id != 0) {
+                db::find_score_for_enrollment(pool, e.id, Some(gp.selected_period_id))
+                    .await?
+                    .and_then(|s| if is_grader { s.current_score } else { s.override_score.or(s.current_score) })
+            } else if is_grader {
+                e.current_score
+            } else {
+                e.override_score.or(e.current_score)
+            };
+            let grade_str = match (hidden, score, rqd_standard.get(&e.course_id)) {
+                (true, _, _) => "--".to_string(),
+                (false, Some(s), Some(gs)) => html_escape(&gs.score_to_grade(s)),
+                (false, Some(s), None) => format!("{}%", ruby_float(s)),
+                (false, None, _) => "no grade".to_string(),
+            };
+            // `User#pronouns` is nil unless the domain root `can_add_pronouns?`
+            let (who, pronouns) = db::context_user_name(pool, e.user_id).await?.unwrap_or_default();
+            if pronouns.is_some() && shell.root_settings.truthy("can_add_pronouns") {
+                return Err(Fallback("grades observed student pronouns"));
+            }
+            let dropdown_html = gp_opt.map(|gp| gp_dropdown(gp, shell.shard * 10_000_000_000_000 + e.id)).unwrap_or_default();
+            content.push_str(&format!(
+                "  <tr>\n    <td class=\"course\"><a href=\"/courses/{}/grades/{}\">{}, {}</a></td>\n    <td class=\"percent\">\n      {grade_str}\n    </td>\n    <td style=\"display: none;\"><a href=\"#\" title=\"Send a Message to the Teacher\" class=\"no-hover\"><img alt=\"Send a Message to the Teacher\" src=\"{email_img}\" /></a></td>\n    <td class=\"grading_period_dropdown\">{dropdown_html}    </td>\n  </tr>\n",
+                e.course_id,
+                e.user_id,
+                html_escape(&who),
+                html_escape(e.course_name.as_deref().unwrap_or(""))
             ));
         }
         content.push_str("</table>\n");
@@ -515,10 +628,11 @@ async fn grades_page(req: Req) -> Result<Response, Fallback> {
                 } else {
                     format!("average for {cnt} students")
                 };
-                format!(
-                    "{:.2}%\n        <div style=\"font-size: 0.6em; font-weight: normal;\">{label}</div>",
-                    a
-                )
+                let shown = match rqd_standard.get(&e.course_id) {
+                    Some(gs) => html_escape(&gs.score_to_grade(a)),
+                    None => format!("{a:.2}%"),
+                };
+                format!("{shown}\n        <div style=\"font-size: 0.6em; font-weight: normal;\">{label}</div>")
             } else {
                 "<span style=\"font-weight: normal; font-size: 0.9em;\">no grades</span>".to_string()
             };
@@ -952,11 +1066,13 @@ async fn teacher_activity_page(req: Req, raw_user: String, raw_course: String) -
     if ids.len() != ids.iter().collect::<std::collections::HashSet<_>>().len() {
         return Err(Fallback("teacher_activity several enrollments per student"));
     }
-    if students.iter().any(|s| !s.sortable_name.as_deref().unwrap_or("").is_ascii()) {
-        return Err(Fallback("teacher_activity non-ASCII ICU collation"));
-    }
-    students.sort_by_key(|s| s.sortable_name.as_deref().unwrap_or("").to_ascii_lowercase());
-    if students.windows(2).any(|w| w[0].sortable_name.as_deref().map(str::to_ascii_lowercase) == w[1].sortable_name.as_deref().map(str::to_ascii_lowercase)) {
+    // `Canvas::ICU.collate_by(...) { sortable_name }`: the `en` collator is
+    // the root ICU collation with numeric ordering, Postgres' "und-u-kn-true"
+    let names: Vec<String> = students.iter().map(|s| s.sortable_name.clone().unwrap_or_default()).collect();
+    let rank: HashMap<String, usize> =
+        db::icu_order(pool, &names).await?.into_iter().enumerate().map(|(i, v)| (v, i)).collect();
+    students.sort_by_key(|s| rank[s.sortable_name.as_deref().unwrap_or("")]);
+    if students.windows(2).any(|w| w[0].sortable_name.as_deref().unwrap_or("") == w[1].sortable_name.as_deref().unwrap_or("")) {
         return Err(Fallback("teacher_activity sortable_name ties"));
     }
     let last: HashMap<i64, NaiveDateTime> = db::teacher_last_interactions(pool, course_id, teacher_id, &ids).await?.into_iter().collect();
@@ -1013,10 +1129,6 @@ async fn teacher_activity_page(req: Req, raw_user: String, raw_course: String) -
             }
             o.push_str("          </td>\n");
             if me_instructor {
-                // `message_user_path(user, course)` left letters, digits and spaces as-is
-                if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == ' ') {
-                    return Err(Fallback("teacher_activity message link escaping"));
-                }
                 let _ = write!(
                     o,
                     "          <td>\n            <a href=\"{}\" class=\"message_student_link\" title=\"Message this student\"><i class=\"icon-email\"></i></a>\n          </td>\n",
@@ -1037,4 +1149,13 @@ async fn teacher_activity_page(req: Req, raw_user: String, raw_course: String) -
         ..Page::default()
     };
     page::render(&req, &shell, page).await
+}
+
+/// Ruby `Float#to_s` for scores: a whole number keeps its `.0`.
+fn ruby_float(v: f64) -> String {
+    if v.fract() == 0.0 && v.abs() < 1e16 {
+        format!("{v:.1}")
+    } else {
+        format!("{v}")
+    }
 }

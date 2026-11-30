@@ -478,20 +478,46 @@ async fn observees_create_action(call: Call, user_id_raw: String) -> Outcome {
     };
 
     // `access_token` and SAML parent registration go to Rails.
-    let Some(code_str) = call.params.get("pairing_code") else {
-        if call.params.get("access_token").is_some() {
-            return Err(Fallback("observees create via access_token"));
+    let now = call.ctx.clock.now_naive();
+    let mut pairing_code_id = None;
+    let student_id = if let Some(tok) = call.params.get("access_token") {
+        // `AccessToken.authenticate(params[:access_token])&.user`
+        let hashes: Vec<String> =
+            call.ctx.app.encryption_keys.iter().map(|k| canvas_core::token::hashed(tok, k)).collect();
+        let found = db::authenticate_token(pool, &hashes).await?;
+        if found.as_ref().is_some_and(|t| t.crypted_token.as_deref() != hashes.first().map(String::as_str)) {
+            return Err(Fallback("observees create access_token old-key rehash"));
         }
+        if found.as_ref().is_some_and(|t| t.dk_test_cluster_only == Some(true)) {
+            return Err(Fallback("observees create access_token test cluster key"));
+        }
+        let usable = found.filter(|t| {
+            !t.permanent_expires_at.is_some_and(|x| x < now)
+                && t.workflow_state != "pending"
+                && t.dk_workflow_state.as_deref() == Some("active")
+                && !(t.dk_auto_expire_tokens == Some(true) && t.expires_at.is_some_and(|x| x < now))
+        });
+        match usable.and_then(|t| t.user_id) {
+            Some(uid) => uid,
+            None => {
+                return Ok(call.error(ApiError::Json(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    json!({ "errors": [{ "message": "Unknown observee." }] }),
+                )));
+            }
+        }
+    } else if let Some(code_str) = call.params.get("pairing_code") {
+        let Some(code_row) = db::find_active_pairing_code(pool, code_str, now).await? else {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                json!({ "errors": [{ "message": "Invalid pairing code." }] }),
+            )));
+        };
+        pairing_code_id = Some(code_row.id);
+        code_row.user_id
+    } else {
         return observees_create_by_credentials(call, me, observer_id, admin_ras).await;
     };
-    let now = call.ctx.clock.now_naive();
-    let Some(code_row) = db::find_active_pairing_code(pool, code_str, now).await? else {
-        return Ok(call.error(ApiError::Json(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            json!({ "errors": [{ "message": "Invalid pairing code." }] }),
-        )));
-    };
-    let student_id = code_row.user_id;
     if student_id == observer_id {
         return Err(Fallback("self-observation validation"));
     }
@@ -506,7 +532,10 @@ async fn observees_create_action(call: Call, user_id_raw: String) -> Outcome {
         common_ras.retain(|ra| allowed_set.contains(ra));
         if common_ras.is_empty() {
             // Note: Rails destroys pairing code before checking admin perms on common_root_accounts!
-            return Err(Fallback("observees create pairing_code admin unauthorized"));
+            if pairing_code_id.is_some() {
+                return Err(Fallback("observees create pairing_code admin unauthorized"));
+            }
+            return Ok(unauthorized(&call));
         }
     }
     // If student has active/pending enrollments in those root accounts, linked ObserverEnrollments
@@ -514,7 +543,9 @@ async fn observees_create_action(call: Call, user_id_raw: String) -> Outcome {
     if db::student_has_active_or_pending_enrollments(pool, student_id, &common_ras).await? {
         return Err(Fallback("observees create linked enrollments"));
     }
-    db::soft_delete_pairing_code(pool, code_row.id, now).await?;
+    if let Some(id) = pairing_code_id {
+        db::soft_delete_pairing_code(pool, id, now).await?;
+    }
     let mut updated = false;
     for &ra in &common_ras {
         if !db::has_observation_link(pool, observer_id, student_id, Some(ra)).await? {
@@ -737,10 +768,34 @@ async fn observees_destroy_action(call: Call, user_id_raw: String, observee_id_r
     if db::find_active_user(pool, student_id).await?.is_none() {
         return Ok(call.error(ApiError::NotFound));
     }
-    if db::observer_has_linked_enrollments(pool, observer_id, student_id, admin_ras.as_deref()).await? {
-        return Err(Fallback("observees destroy linked enrollments"));
-    }
     let now = call.ctx.clock.now_naive();
+    if db::observer_has_linked_enrollments(pool, observer_id, student_id, admin_ras.as_deref()).await? {
+        // `UserObservationLink#remove_linked_enrollments`: per link, the
+        // observer's enrollments for the student in the link's root account
+        // (and its trusted site admin) are saved as deleted, then the
+        // observer's account associations are recomputed
+        use canvas_db::enrollments_store as store;
+        let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
+        let mut roots: Vec<i64> = Vec::new();
+        for r in db::observation_link_roots(pool, observer_id, student_id, admin_ras.as_deref()).await? {
+            let Some(r) = r else { return Err(Fallback("observees destroy link without root account")) };
+            roots.push(r);
+            if let Some(sa) = site_admin.filter(|&sa| sa != r) {
+                roots.push(sa);
+            }
+        }
+        let enrollments = db::linked_observer_enrollments(pool, observer_id, student_id, &roots).await?;
+        let mut tx = pool.begin().await?;
+        for &(id, root) in &enrollments {
+            store::update_enrollment_workflow_state(&mut *tx, id, "deleted", None, now).await?;
+            store::upsert_enrollment_state(&mut *tx, id, root, "deleted", None, None, false, now).await?;
+        }
+        if !canvas_db::courses_rows::update_account_associations(&mut *tx, &[observer_id]).await? {
+            tx.rollback().await?;
+            return Err(Fallback("observees destroy linked enrollments account associations"));
+        }
+        tx.commit().await?;
+    }
     let deleted = db::soft_delete_observation_links(
         pool,
         observer_id,

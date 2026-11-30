@@ -148,14 +148,14 @@ pub async fn apply_user_save_defaults(
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "UPDATE public.users SET
-                short_name = COALESCE(NULLIF(short_name, ''), name),
+                short_name = NULLIF(short_name, ''),
                 sortable_name = COALESCE(NULLIF(sortable_name, ''), $2),
                 reminder_time_for_due_dates = COALESCE(reminder_time_for_due_dates, 172800),
                 reminder_time_for_grading = COALESCE(reminder_time_for_grading, 0),
                 initial_enrollment_type = CASE WHEN initial_enrollment_type IN
                     ('student','teacher','ta','observer') THEN initial_enrollment_type END,
                 lti_id = COALESCE(lti_id, $3), uuid = COALESCE(uuid, $4), updated_at = $5
-         WHERE id = $1 AND (short_name IS NULL OR short_name = ''
+         WHERE id = $1 AND (short_name = ''
                 OR sortable_name IS NULL OR sortable_name = ''
                 OR reminder_time_for_due_dates IS NULL OR reminder_time_for_grading IS NULL
                 OR (initial_enrollment_type IS NOT NULL
@@ -4491,4 +4491,234 @@ pub async fn perform_split(pool: &PgPool, w: &SplitWrite<'_>) -> Result<i64, sql
         .await?;
     tx.commit().await?;
     Ok(gained)
+}
+
+/// `Course#grading_standard_or_default` for the global grades page: the
+/// course's standard when `grading_standard_id` is set (id 0 or a missing
+/// row is the default), else the first account in the chain with one,
+/// unless the course is concluded. `None` when a stored scheme won't parse.
+pub async fn course_grading_standard_or_default(
+    pool: &PgPool,
+    e: &GlobalGradeEnrollmentRow,
+    now: NaiveDateTime,
+) -> Result<Option<crate::submissions_grading::GradingStandardData>, sqlx::Error> {
+    use crate::submissions_grading::GradingStandardData;
+    let concluded = e.course_workflow_state == "completed"
+        || if e.restrict_enrollments_to_course_dates.unwrap_or(false) {
+            e.course_conclude_at.is_some_and(|c| c <= now)
+        } else {
+            e.term_end_at.is_some_and(|t| t <= now)
+        };
+    let course_gs: Option<Option<i64>> =
+        sqlx::query_scalar("SELECT grading_standard_id FROM public.courses WHERE id = $1")
+            .bind(e.course_id)
+            .fetch_optional(pool)
+            .await?;
+    let gs_id = match course_gs.flatten() {
+        Some(id) => Some(id),
+        None if concluded => None,
+        None => {
+            sqlx::query_scalar(
+                "WITH RECURSIVE chain(id, parent, gs, depth) AS (
+                   SELECT id, parent_account_id, grading_standard_id, 0 FROM public.accounts WHERE id = $1
+                   UNION ALL
+                   SELECT a.id, a.parent_account_id, a.grading_standard_id, c.depth + 1
+                   FROM public.accounts a JOIN chain c ON a.id = c.parent WHERE c.depth < 50
+                 )
+                 SELECT gs FROM chain WHERE gs IS NOT NULL ORDER BY depth LIMIT 1",
+            )
+            .bind(e.course_account_id)
+            .fetch_optional(pool)
+            .await?
+        }
+    };
+    let row: Option<(Option<String>, Option<i32>, bool, f64)> = match gs_id {
+        Some(id) => {
+            sqlx::query_as(
+                "SELECT data, version, COALESCE(points_based, FALSE),
+                        COALESCE(scaling_factor::float8, 1.0)
+                 FROM public.grading_standards WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await?
+        }
+        None => None,
+    };
+    Ok(match row {
+        Some((data, version, points_based, sf)) => {
+            GradingStandardData::from_yaml(data.as_deref(), version, points_based, sf)
+        }
+        None => Some(GradingStandardData::default_scheme()),
+    })
+}
+
+/// Whether a `plugin_settings` row exists for `name` (a configured plugin).
+pub async fn plugin_setting_exists(pool: &PgPool, name: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM public.plugin_settings WHERE name = $1)")
+        .bind(name)
+        .fetch_one(pool)
+        .await
+}
+
+/// Whether `User#email_channel` would find one: an unretired email channel.
+pub async fn has_unretired_email_channel(pool: &PgPool, user_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.communication_channels
+                        WHERE user_id = $1 AND path_type = 'email' AND workflow_state <> 'retired')",
+    )
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// `values` in `Canvas::ICU` order for English (ICU root, numeric), via the
+/// `public."und-u-kn-true"` collation Canvas installs.
+pub async fn icu_order(pool: &PgPool, values: &[String]) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(r#"SELECT v FROM unnest($1::text[]) AS v ORDER BY v COLLATE public."und-u-kn-true""#)
+        .bind(values)
+        .fetch_all(pool)
+        .await
+}
+
+/// The `access_tokens` columns `AccessToken.authenticate(token)` reads.
+#[derive(Clone, Debug, FromRow)]
+pub struct AuthenticatedToken {
+    pub user_id: Option<i64>,
+    pub workflow_state: String,
+    pub crypted_token: Option<String>,
+    pub expires_at: Option<NaiveDateTime>,
+    pub permanent_expires_at: Option<NaiveDateTime>,
+    pub dk_workflow_state: Option<String>,
+    pub dk_auto_expire_tokens: Option<bool>,
+    pub dk_test_cluster_only: Option<bool>,
+}
+
+/// `not_deleted.where(crypted_token: hashes).order(active first).first`,
+/// with its developer key.
+pub async fn authenticate_token(pool: &PgPool, hashes: &[String]) -> Result<Option<AuthenticatedToken>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT t.user_id, t.workflow_state, t.crypted_token, t.expires_at, t.permanent_expires_at,
+                dk.workflow_state AS dk_workflow_state, dk.auto_expire_tokens AS dk_auto_expire_tokens,
+                dk.test_cluster_only AS dk_test_cluster_only
+         FROM public.access_tokens t
+         LEFT JOIN public.developer_keys dk ON dk.id = t.developer_key_id
+         WHERE t.crypted_token = ANY($1) AND t.workflow_state <> 'deleted'
+         ORDER BY t.workflow_state = 'active' DESC, t.workflow_state LIMIT 1",
+    )
+    .bind(hashes)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Root accounts of the active observation links `destroy` will delete
+/// (`for_root_accounts` also matches a NULL root account).
+pub async fn observation_link_roots(
+    pool: &PgPool,
+    observer_id: i64,
+    student_id: i64,
+    root_account_ids: Option<&[i64]>,
+) -> Result<Vec<Option<i64>>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT root_account_id FROM public.user_observers
+         WHERE observer_id = $1 AND user_id = $2 AND workflow_state <> 'deleted'
+           AND ($3::bigint[] IS NULL OR root_account_id = ANY($3) OR root_account_id IS NULL)
+         ORDER BY id",
+    )
+    .bind(observer_id)
+    .bind(student_id)
+    .bind(root_account_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// `observer.observer_enrollments.where(associated_user_id: student)` in the
+/// given root accounts, not yet deleted: (id, root_account_id).
+pub async fn linked_observer_enrollments(
+    pool: &PgPool,
+    observer_id: i64,
+    student_id: i64,
+    root_account_ids: &[i64],
+) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, root_account_id FROM public.enrollments
+         WHERE user_id = $1 AND type = 'ObserverEnrollment' AND associated_user_id = $2
+           AND workflow_state <> 'deleted' AND root_account_id = ANY($3)
+         ORDER BY id",
+    )
+    .bind(observer_id)
+    .bind(student_id)
+    .bind(root_account_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// `User#adminable_accounts`: active accounts with an active account_user
+/// for the user, by id.
+pub async fn adminable_accounts(pool: &PgPool, user_id: i64) -> Result<Vec<(i64, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT a.id, a.name FROM public.accounts a
+         WHERE a.workflow_state = 'active'
+           AND a.id IN (SELECT account_id FROM public.account_users WHERE user_id = $1 AND workflow_state = 'active')
+         ORDER BY a.id",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `Account.root_accounts.active.non_shadow`: (id, name, settings YAML).
+pub async fn active_root_accounts(pool: &PgPool) -> Result<Vec<(i64, Option<String>, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, name, settings FROM public.accounts
+         WHERE root_account_id = 0 AND id <> 0 AND workflow_state <> 'deleted'
+           AND id >= 0 AND id < 10000000000000
+         ORDER BY id",
+    )
+    .fetch_all(pool)
+    .await
+}
+
+/// `StudentEnrollment.active.where(user_id:, course_id:)` rows, in the shape
+/// of the grades page's enrollments (`GradesPresenter#observed_enrollments`).
+pub async fn active_student_enrollments_in_course(
+    pool: &PgPool,
+    user_id: i64,
+    course_id: i64,
+) -> Result<Vec<GlobalGradeEnrollmentRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT e.id, e.course_id, e.user_id, e.type, e.associated_user_id, e.workflow_state,
+                e.start_at, e.end_at,
+                c.name AS course_name, c.workflow_state AS course_workflow_state,
+                c.settings AS course_settings, c.account_id AS course_account_id,
+                c.root_account_id AS course_root_account_id,
+                c.start_at AS course_start_at, c.conclude_at AS course_conclude_at,
+                c.restrict_enrollments_to_course_dates,
+                c.enrollment_term_id AS term_id,
+                et.start_at AS term_start_at, et.end_at AS term_end_at,
+                s.current_score, s.override_score
+         FROM public.enrollments e
+         INNER JOIN public.courses c ON c.id = e.course_id
+         LEFT JOIN public.enrollment_terms et ON et.id = c.enrollment_term_id
+         LEFT JOIN public.scores s
+           ON s.enrollment_id = e.id AND s.course_score = true AND s.workflow_state = 'active'
+         WHERE e.user_id = $1 AND e.course_id = $2
+           AND e.type = 'StudentEnrollment' AND e.workflow_state = 'active'
+         ORDER BY e.id",
+    )
+    .bind(user_id)
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `context_user_name_display` inputs: the short name (or name) and the
+/// stored pronouns.
+pub async fn context_user_name(pool: &PgPool, user_id: i64) -> Result<Option<(String, Option<String>)>, sqlx::Error> {
+    let row: Option<(Option<String>, Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT short_name, name, pronouns FROM public.users WHERE id = $1")
+            .bind(user_id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(row.map(|(short, name, pronouns)| (short.or(name).unwrap_or_default(), pronouns)))
 }

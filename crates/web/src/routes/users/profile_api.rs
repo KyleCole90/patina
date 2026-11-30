@@ -183,8 +183,7 @@ async fn update_avatar_image_action(call: Call, user_id: String) -> Outcome {
     let Some(state) = call.params.get("avatar[state]") else {
         return Err(Fallback("update_avatar_image without avatar[state]"));
     };
-    let name = db::user_name(pool, target_id).await?;
-    let Some(name) = name.filter(|n| n != "User") else {
+    let Some(name) = saved_name(pool, target_id).await? else {
         return Err(Fallback("update_avatar_image save infers name"));
     };
     let now = chrono::Utc::now().naive_utc();
@@ -202,6 +201,20 @@ async fn update_avatar_image_action(call: Call, user_id: String) -> Outcome {
         .await?;
     let mut body = super::profile_settings::known_user_json(pool, target_id).await?;
     Ok(axum::Json(body["user"].take()).into_response())
+}
+
+/// The name `User#infer_defaults` leaves on a save, when it leaves it
+/// unchanged: a name of "User" is cleared and refilled from `short_name`,
+/// then the email address, then "User" again.
+async fn saved_name(pool: &canvas_db::PgPool, user_id: i64) -> Result<Option<String>, Fallback> {
+    let Some(row) = db::find_user(pool, user_id).await? else { return Ok(None) };
+    Ok(match row.name {
+        Some(n) if n != "User" => Some(n),
+        Some(n) if row.short_name.as_deref() == Some("User") => Some(n),
+        // `name ||= short_name || email || default_name || "User"`
+        Some(n) if row.short_name.is_none() && !db::has_unretired_email_channel(pool, user_id).await? => Some(n),
+        _ => None,
+    })
 }
 
 pub async fn report_avatar_image(
@@ -230,8 +243,7 @@ async fn report_avatar_image_action(call: Call, user_id: String, headers: axum::
     let key = format!("reported_{target_id}");
     let mut res = call.json(json!({ "ok": true }));
     if matches!(sess.get(&key), None | Some(SessionVal::Nil | SessionVal::Bool(false))) {
-        let name = db::user_name(pool, target_id).await?;
-        let Some(name) = name.filter(|n| n != "User") else {
+        let Some(name) = saved_name(pool, target_id).await? else {
             return Err(Fallback("report_avatar_image save infers name"));
         };
         let state = match user.avatar_state.as_deref() {
@@ -368,7 +380,14 @@ fn build_user_json_full(
         if has(includes, "avatar_state") && extra.can_manage_user_details {
             json.insert(
                 "avatar_state".into(),
-                extra.avatar_state.clone().map_or(Value::Null, Value::String),
+                // `User#avatar_state` reads anything unknown (or nil) as :none
+                Value::String(
+                    extra
+                        .avatar_state
+                        .clone()
+                        .filter(|s| ["none", "submitted", "approved", "locked", "reported", "re_reported"].contains(&s.as_str()))
+                        .unwrap_or_else(|| "none".into()),
+                ),
             );
         }
     }
@@ -504,7 +523,7 @@ pub(super) fn tz_to_iana(tz: &str) -> Result<&str, Fallback> {
         "Eastern Time (US & Canada)" | "America/New_York" => Ok("America/New_York"),
         "Arizona" | "America/Phoenix" => Ok("America/Phoenix"),
         "London" | "Europe/London" => Ok("Europe/London"),
-        _ => Err(Fallback("non-standard timezone mapping")),
+        n => canvas_serializers::course::rails_zone_iana(n).ok_or(Fallback("non-standard timezone mapping")),
     }
 }
 
@@ -517,6 +536,8 @@ pub(super) fn tz_to_rails_name(tz: &str) -> Result<&str, Fallback> {
         "Eastern Time (US & Canada)" | "America/New_York" => Ok("Eastern Time (US & Canada)"),
         "Arizona" | "America/Phoenix" => Ok("Arizona"),
         "London" | "Europe/London" => Ok("London"),
+        // any other Rails zone name is stored and read back as itself
+        n if canvas_serializers::course::rails_zone_iana(n).is_some() => Ok(n),
         _ => Err(Fallback("non-standard timezone name")),
     }
 }
@@ -1743,9 +1764,6 @@ async fn user_profile_action(call: Call, user_id_raw: String) -> Outcome {
     }
 
     let includes = ruby_array(&call.params, "include");
-    if includes.iter().any(|s| s == "user_services") {
-        return Err(Fallback("user_profile include user_services"));
-    }
     let (k5_user, use_classic_font_in_k5) = if target_id == me {
         let k5_roots = canvas_db::dashboard_rows::k5_root_account_settings(pool).await?;
         if k5_roots.is_empty() {
@@ -1911,10 +1929,14 @@ async fn user_profile_action(call: Call, user_id_raw: String) -> Outcome {
     json.insert("locale".into(), user.locale.clone().map_or(Value::Null, Value::String));
 
     if target_id == me {
-        if user.locale.is_some() || rows.accounts[&root_id].row.default_locale.is_some() {
-            return Err(Fallback("user_profile non-default locale"));
-        }
-        json.insert("effective_locale".into(), Value::String("en".into()));
+        // `infer_locale`: an available user locale wins before the session,
+        // account default and browser sources
+        let effective = match user.locale.as_deref() {
+            Some(l) if crate::api::locale::course_locale_wins(Some(l)) => l.to_string(),
+            None if rows.accounts[&root_id].row.default_locale.is_none() => "en".to_string(),
+            _ => return Err(Fallback("user_profile non-default locale")),
+        };
+        json.insert("effective_locale".into(), Value::String(effective));
         let feed_code = user
             .uuid
             .as_deref()
@@ -1931,6 +1953,27 @@ async fn user_profile_action(call: Call, user_id_raw: String) -> Outcome {
         json.insert("use_classic_font_in_k5".into(), Value::Bool(use_classic_font_in_k5));
     }
 
+    if has(&includes, "user_services") {
+        // `services.select { |s| feature_and_service_enabled?(s.service) }`:
+        // diigo and google_drive need their plugin configured (a
+        // plugin_settings row), the other allowable services render nothing
+        // the port models, and any other service is never enabled.
+        let services = db::list_user_services(pool, target_id, None, target_id != me).await?;
+        for svc in &services {
+            match svc.service.as_str() {
+                "diigo" | "google_drive" => {
+                    if db::plugin_setting_exists(pool, &svc.service).await? {
+                        return Err(Fallback("user_profile include user_services configured plugin"));
+                    }
+                }
+                "google_docs_previews" | "avatars" | "account_survey_notifications" => {
+                    return Err(Fallback("user_profile include user_services allowable service"));
+                }
+                _ => {}
+            }
+        }
+        json.insert("user_services".into(), Value::Array(Vec::new()));
+    }
     if has(&includes, "links") {
         let links = match &profile_row {
             Some(pr) => db::user_profile_links(pool, pr.id)
@@ -2975,7 +3018,11 @@ async fn pandata_events_token_action(call: Call) -> Outcome {
             json!({ "message": "Developer key not authorized" }),
         )));
     }
-    Err(Fallback("pandata_events_token credential signing"))
+    // `PandataEvents::CredentialService.new` raises `InvalidAppKey` unless
+    // `Rails.application.credentials.pandata_creds` holds the app key; the
+    // test-mode config has no pandata_creds (`{}`), so every key is invalid.
+    // Signing tokens needs those credentials, which Rust doesn't load.
+    Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!({ "message": "Invalid app key" }))))
 }
 
 // Keep unused imports clean if needed

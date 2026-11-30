@@ -502,8 +502,14 @@ fn profile_page_html(h: &ProfileHtml<'_>) -> Result<String, Fallback> {
     } else {
         let _ = write!(o, "        <h2 class=\"show-if-editing\">{name} {pron}</h2>\n");
     }
-    if root_settings.truthy("enable_name_pronunciation") {
-        return Err(Fallback("profile#show name pronunciation"));
+    let show_pronunciation = root_settings.truthy("enable_name_pronunciation");
+    // `can_change_pronunciation?` is false while every edit setting is off
+    if show_pronunciation
+        && ["students", "teachers", "admins"]
+            .iter()
+            .any(|r| root_settings.truthy(&format!("allow_name_pronunciation_edit_for_{r}")))
+    {
+        return Err(Fallback("profile#show name pronunciation edit rights"));
     }
     if h.user.pronouns.is_some() || root_settings.truthy("can_add_pronouns") {
         return Err(Fallback("profile#show pronouns select"));
@@ -520,6 +526,16 @@ fn profile_page_html(h: &ProfileHtml<'_>) -> Result<String, Fallback> {
         let _ = write!(o, "          <span class=\"show-if-editing\">{title}</span>\n");
     }
     o.push_str("      </div>\n");
+    if show_pronunciation {
+        o.push_str("        <div class=\"hide-if-editing\">\n          <h3 class=\"profileHeader\">Name Pronunciation</h3>\n");
+        match h.pronunciation.filter(|p| !p.trim().is_empty()) {
+            Some(p) => {
+                let _ = write!(o, "            <p id=\"name_pronunciation\">{}</p>\n", html_esc(p));
+            }
+            None => o.push_str("            <p id=\"name_pronunciation_empty_message\">No name pronunciation provided</p>\n"),
+        }
+        o.push_str("        </div>\n");
+    }
     let no_services = "<p>No registered services, you can add some on the <a href=\"/profile/settings\">settings</a> page.</p>";
     let _ = write!(
         o,

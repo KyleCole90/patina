@@ -239,13 +239,31 @@ async fn show_page(req: Req, raw_id: String, account_raw: Option<String>) -> Res
     if !ur("read_full_profile") {
         return Err(Fallback("users#show unauthorized"));
     }
-    if rights.site_admin_logins {
-        return Err(Fallback("users#show site admin login options"));
-    }
+    // `users/_logins` for a site admin login manager: every root account's
+    // password policy and an account picker
+    let site_admin_login_env = if rights.site_admin_logins {
+        let roots = sdb::active_root_accounts(pool).await?;
+        if roots.iter().any(|(_, _, st)| st.as_deref().is_some_and(|s| s.contains("password_policy"))) {
+            return Err(Fallback("users#show site admin login options password policy"));
+        }
+        let policies: Map<String, Value> = roots
+            .iter()
+            .map(|(id, _, _)| (id.to_string(), json!({ "minimum_character_length": "8", "maximum_login_attempts": "10" })))
+            .collect();
+        let mut options: Vec<(String, i64)> = roots
+            .iter()
+            .map(|(id, name, _)| (name.clone().unwrap_or_else(|| format!("Unnamed Account ({id})")), *id))
+            .collect();
+        options.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+        if options.windows(2).any(|w| w[0].0 == w[1].0) {
+            return Err(Fallback("users#show site admin login options name ties"));
+        }
+        let options: Vec<Value> = options.into_iter().map(|(label, value)| json!({ "label": label, "value": value })).collect();
+        Some((Value::Object(policies), Value::Array(options)))
+    } else {
+        None
+    };
     let acct = AccountShell::load(&req, &shell, root_id, ACCOUNT_RIGHTS).await?;
-    if acct.can("manage_site_settings") {
-        return Err(Fallback("users#show site settings links"));
-    }
 
     // what the port leaves to Rails
     if shell.avatars_enabled {
@@ -264,7 +282,8 @@ async fn show_page(req: Req, raw_id: String, account_raw: Option<String>) -> Res
         return Err(Fallback("users#show computed sortable_name"));
     }
     let extras = sdb::show_extras(pool, target_id, root_id).await?;
-    if extras.account_users || extras.group_memberships || extras.observers || extras.splittable || extras.root_outcomes {
+    // account_users render nothing on the page; their rights are in the facts
+    if extras.group_memberships || extras.observers || extras.splittable || extras.root_outcomes {
         return Err(Fallback("users#show admin, group, observer, merge or outcome rows"));
     }
     if canvas_db::serializer_course_rows::has_course_nicknames(pool, me).await? {
@@ -416,6 +435,11 @@ async fn show_page(req: Req, raw_id: String, account_raw: Option<String>) -> Res
             ));
         }
     }
+    if acct.can("manage_site_settings") {
+        links.push(format!("<a class=\"destroy_user_link\" href=\"{base}/api/v1/users/{target_id}\">Delete from ALL accounts</a>"));
+        // "Clear User Cache" needs `Canvas::CacheRegister.enabled?`, false
+        // under the test config's null cache store
+    }
     o.push_str(&links.join("\n|\n"));
     o.push_str("\n</td>\n</table>\n</td>\n<td>\n");
     o.push_str(LAST_LOGIN_NEVER);
@@ -429,7 +453,10 @@ async fn show_page(req: Req, raw_id: String, account_raw: Option<String>) -> Res
     if can_manage {
         css_bundles.push("user_logins");
         js_bundles.push("user_logins");
-        o.push_str(&logins_fieldset(&base, target_id, &logins, ps_update, ps_manage_sis, can_add_login, shell.root.name.as_deref().unwrap_or("")));
+        // `:change_password` on the user's own Canvas login (`passwordable?`;
+        // non-Canvas auth and `admins_can_change_passwords` fell back above)
+        let passwordable = target_id == me;
+        o.push_str(&logins_fieldset(&base, target_id, &logins, ps_update, ps_manage_sis, can_add_login, shell.root.name.as_deref().unwrap_or(""), passwordable));
     }
     js_bundles.push("user");
 
@@ -444,7 +471,21 @@ async fn show_page(req: Req, raw_id: String, account_raw: Option<String>) -> Res
         o.push_str(&enrollment_li(&base, v, ur("read_reports")));
     }
     o.push_str("</ul>\n</div>\n</div>\n");
-    if views.is_empty() {
+    let adminable = if extras.account_users { sdb::adminable_accounts(pool, target_id).await? } else { Vec::new() };
+    if !adminable.is_empty() {
+        o.push_str(&format!(
+            "<h3>Accounts ({})</h3>\n<div class=\"accounts\" style=\"font-size: 1.2em\">\n<ul class=\"unstyled_list context_list\" style=\"margin-left: 5px; font-size: 0.9em; margin-bottom: 10px; max-height: 200px; overflow: auto; position: relative;\">\n",
+            adminable.len()
+        ));
+        for (id, name) in &adminable {
+            o.push_str(&format!(
+                "<li>\n<a href=\"/accounts/{id}\">\n<span\nclass=\"name\"\nstyle=\"word-break: break-word\">\n{}\n</span>\n<span\nclass=\"subtitle\"\nstyle=\"word-break: break-word\">\n</span>\n</a>\n</li>\n",
+                esc(name.as_deref().unwrap_or(""))
+            ));
+        }
+        o.push_str("</ul>\n</div>\n");
+    }
+    if views.is_empty() && adminable.is_empty() {
         o.push_str("<div style=\"font-size: 1.2em;\">None yet.</div>\n");
     }
     o.push_str("</div>\n</fieldset>\n");
@@ -475,7 +516,9 @@ async fn show_page(req: Req, raw_id: String, account_raw: Option<String>) -> Res
     if account_id.is_none() {
         env.insert(
             "current_context".into(),
-            json!({ "id": target_id.to_string(), "name": name, "type": "User", "url": format!("{base}/users/{target_id}") }),
+            // `ApplicationController#user_url` is the profile URL for the current user
+            json!({ "id": target_id.to_string(), "name": name, "type": "User",
+                    "url": if target_id == me { format!("{base}/about/{target_id}") } else { format!("{base}/users/{target_id}") } }),
         );
     }
     env.insert("CONTEXT_USER_DISPLAY_NAME".into(), json!(short));
@@ -500,6 +543,10 @@ async fn show_page(req: Req, raw_id: String, account_raw: Option<String>) -> Res
     // `users/_logins`' js_env runs after the page's own keys
     if can_manage {
         env.insert("PASSWORD_POLICY".into(), json!({ "minimum_character_length": "8", "maximum_login_attempts": "10" }));
+        if let Some((policies, options)) = site_admin_login_env {
+            env.insert("PASSWORD_POLICIES".into(), policies);
+            env.insert("ACCOUNT_SELECT_OPTIONS".into(), options);
+        }
     }
 
     let crumb_url = if target_id == me { format!("/about/{me}") } else { format!("/users/{target_id}") };
@@ -578,6 +625,7 @@ fn logins_fieldset(
     manage_sis: bool,
     can_add: bool,
     root_name: &str,
+    passwordable: bool,
 ) -> String {
     let mut o = String::from(
         "<fieldset\nid=\"login_information\"\nclass=\"responsive\"\n>\n<legend>\n<h4 class=\"profileHeader\">\nLogin Information\n</h4>\n</legend>\n<table class=\"ic-Table\">\n",
@@ -612,10 +660,11 @@ fn logins_fieldset(
         if update {
             let delete = if p.sis_user_id.is_some() { manage_sis } else { update };
             o.push_str(&format!(
-                "<td class='links  '>\n<a href=\"#\" rel=\"{base}/users/{target}/pseudonyms/{id}\" class=\"edit_pseudonym_link\" data-account-id=\"{aid}\"><i class=\"icon-edit standalone-icon\"></i></a>\n<a href=\"#\" rel=\"{base}/users/{target}/pseudonyms/{id}\" class=\"delete_pseudonym_link\" style=\"{hide}\"><i class=\"icon-end standalone-icon\"></i></a>\n<div id=\"edit_pseudonym_mount_point\"></div>\n</td>\n",
+                "<td class='links {pw} '>\n<a href=\"#\" rel=\"{base}/users/{target}/pseudonyms/{id}\" class=\"edit_pseudonym_link\" data-account-id=\"{aid}\"><i class=\"icon-edit standalone-icon\"></i></a>\n<a href=\"#\" rel=\"{base}/users/{target}/pseudonyms/{id}\" class=\"delete_pseudonym_link\" style=\"{hide}\"><i class=\"icon-end standalone-icon\"></i></a>\n<div id=\"edit_pseudonym_mount_point\"></div>\n</td>\n",
                 id = p.id,
                 aid = p.account_id,
                 hide = if rows <= 2 || !delete { "display: none;" } else { "" },
+                pw = if passwordable { "passwordable" } else { "" },
             ));
         } else {
             o.push_str("<td>&nbsp;</td>\n");
