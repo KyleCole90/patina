@@ -10,6 +10,7 @@ pub mod file_store;
 pub mod page;
 mod policy_flags;
 pub mod user_content;
+mod notifications;
 pub mod proxy;
 pub mod redirect;
 pub mod remote_ip;

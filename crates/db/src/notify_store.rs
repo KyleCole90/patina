@@ -1,0 +1,395 @@
+//! The rows `BroadcastPolicy` and `NotificationMessageCreator#create_message`
+//! write for an immediate email notification: default notification policies,
+//! staged `Message`s in their weekly partition, and each message's
+//! `MessageDispatcher::DeliverWorker` job.
+//!
+//! [`plan`] works out every recipient channel before any write. Anything the
+//! writer doesn't model (summaries, overrides, bouncing or push channels,
+//! locales, nicknames, the dashboard feed) comes back as `Err(reason)`, so the
+//! caller can hand the request to Rails before it writes.
+
+use chrono::{Datelike, Duration, NaiveDateTime};
+use sqlx::{FromRow, PgPool};
+
+#[derive(Clone, Debug, FromRow)]
+pub struct Notification {
+    pub id: i64,
+    pub name: String,
+    pub category: Option<String>,
+    pub delay_for: Option<i32>,
+}
+
+/// `BroadcastPolicy.notification_finder.by_name(name)`.
+pub async fn notification_by_name(pool: &PgPool, name: &str) -> Result<Option<Notification>, sqlx::Error> {
+    sqlx::query_as("SELECT id, name, category, delay_for FROM public.notifications WHERE name = $1 ORDER BY id LIMIT 1")
+        .bind(name)
+        .fetch_optional(pool)
+        .await
+}
+
+/// One message to send: `user` on email channel `channel_id` at `to`.
+#[derive(Clone, Debug)]
+pub struct Delivery {
+    pub user_id: i64,
+    pub channel_id: i64,
+    pub to: String,
+}
+
+/// What `create_message` will write for one broadcast.
+#[derive(Clone, Debug, Default)]
+pub struct Plan {
+    /// `(channel_id, frequency)` default policies to create, in order.
+    pub policies: Vec<(i64, &'static str)>,
+    pub deliveries: Vec<Delivery>,
+}
+
+/// `Notification.types_to_show_in_feed`: these build dashboard stream items.
+const FEED_TYPES: &[&str] = &[
+    "Assignment Created",
+    "Checkpoints Created",
+    "Assignment Changed",
+    "Assignment Due Date Changed",
+    "Assignment Due Date Override Changed",
+    "Assignment Graded",
+    "Assignment Submitted Late",
+    "Grade Weight Changed",
+    "Group Assignment Submitted Late",
+    "Discussion Mention",
+    "Show In Feed",
+];
+
+/// `Notification#default_frequency` for a user without `default_notifications_disabled`.
+fn default_frequency(category: &str) -> &'static str {
+    match category {
+        "All Submissions" | "Announcement Created By You" | "Announcement Reply" | "Calendar" | "Course Content"
+        | "Conversation Created" | "Discussion" | "Files" | "Student Appointment Signups" | "TestNever" => "never",
+        "Account Notification" | "Added To Conversation" | "Announcement" | "Appointment Availability"
+        | "Appointment Signups" | "Appointment Cancelations" | "Conversation Message" | "Grading" | "Invitation"
+        | "DiscussionMention" | "Migration" | "Recording Ready" | "Registration" | "ReportedReply"
+        | "TestImmediately" => "immediately",
+        "Due Date" | "Grading Policies" | "TestWeekly" => "weekly",
+        _ => "daily",
+    }
+}
+
+#[derive(FromRow)]
+struct UserRow {
+    workflow_state: String,
+    locale: Option<String>,
+    root_account_ids: Option<Vec<i64>>,
+    preferences: Option<String>,
+}
+
+#[derive(FromRow)]
+struct ChannelRow {
+    id: i64,
+    path: String,
+    path_type: String,
+    workflow_state: String,
+    bounce_count: i32,
+    root_account_ids: Option<Vec<i64>>,
+}
+
+/// `NotificationMessageCreator.new(notification, asset, to_list: users).create_message`
+/// for the cases this module writes. `users` is the broadcast's `to` list in order.
+/// The ids `User.where(id: ids)` loads, in the order Postgres returns them.
+async fn heap_order(pool: &PgPool, ids: &[i64]) -> Result<Vec<i64>, sqlx::Error> {
+    let list = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(", ");
+    sqlx::query_scalar(&format!("SELECT \"users\".\"id\" FROM \"public\".\"users\" WHERE \"users\".\"id\" IN ({list})"))
+        .fetch_all(pool)
+        .await
+}
+
+pub async fn plan(pool: &PgPool, n: &Notification, users: &[i64]) -> Result<Result<Plan, &'static str>, sqlx::Error> {
+    let category = n.category.as_deref().unwrap_or("");
+    if matches!(category, "Registration" | "Migration") {
+        return Ok(Err("notification: registration or migration"));
+    }
+    // `build_dashboard_message_for` writes stream items only for feed types
+    if FEED_TYPES.contains(&n.name.as_str()) && !matches!(category, "Summaries" | "Alert") {
+        return Ok(Err("notification: dashboard feed type"));
+    }
+    // `DelayedNotification#iterate_to_list`: `User.where(id: slice)` per 100 keys,
+    // in whatever order Postgres returns them (no ORDER BY), so ask the same way
+    let mut keys: Vec<i64> = Vec::new();
+    for &u in users {
+        if !keys.contains(&u) {
+            keys.push(u);
+        }
+    }
+    let mut ordered: Vec<i64> = Vec::with_capacity(keys.len());
+    for slice in keys.chunks(100) {
+        ordered.extend(heap_order(pool, slice).await?);
+    }
+    let mut out = Plan::default();
+    for &uid in &ordered {
+        let Some(u) = sqlx::query_as::<_, UserRow>(
+            "SELECT workflow_state, locale, root_account_ids, preferences FROM public.users WHERE id = $1",
+        )
+        .bind(uid)
+        .fetch_optional(pool)
+        .await?
+        else {
+            continue;
+        };
+        let suspended: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM public.pseudonyms WHERE user_id = $1 AND workflow_state = 'suspended')",
+        )
+        .bind(uid)
+        .fetch_one(pool)
+        .await?;
+        if suspended {
+            return Ok(Err("notification: suspended recipient"));
+        }
+        let channels: Vec<ChannelRow> = sqlx::query_as(
+            "SELECT id, path, path_type, workflow_state, bounce_count, root_account_ids \
+             FROM public.communication_channels WHERE user_id = $1 AND workflow_state <> 'retired' \
+             ORDER BY position, id",
+        )
+        .bind(uid)
+        .fetch_all(pool)
+        .await?;
+        // `add_channel?`: active, not sms
+        let active: Vec<&ChannelRow> =
+            channels.iter().filter(|c| c.path_type != "sms" && c.workflow_state == "active").collect();
+        if active.is_empty() {
+            continue;
+        }
+        if u.locale.is_some() {
+            return Ok(Err("notification: recipient locale"));
+        }
+        if u.preferences.as_deref().is_some_and(|p| p.contains("default_notifications_disabled")) {
+            return Ok(Err("notification: default notifications disabled"));
+        }
+        let nick: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM public.user_preference_values WHERE user_id = $1 AND key = 'course_nicknames')",
+        )
+        .bind(uid)
+        .fetch_one(pool)
+        .await?;
+        if nick {
+            return Ok(Err("notification: course nickname"));
+        }
+        let overrides: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM public.notification_policy_overrides o \
+             JOIN public.communication_channels c ON c.id = o.communication_channel_id WHERE c.user_id = $1)",
+        )
+        .bind(uid)
+        .fetch_one(pool)
+        .await?;
+        if overrides {
+            return Ok(Err("notification: policy overrides"));
+        }
+        // `user.email_channel`: the first unretired email channel
+        let email_channel = channels.iter().find(|c| c.path_type == "email").map(|c| c.id);
+        let user_has_policy: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM public.notification_policies p \
+             JOIN public.communication_channels c ON c.id = p.communication_channel_id \
+             WHERE c.user_id = $1 AND p.notification_id = $2)",
+        )
+        .bind(uid)
+        .bind(n.id)
+        .fetch_one(pool)
+        .await?;
+        let recent: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM public.messages WHERE user_id = $1 AND to_email \
+             AND created_at > now() - interval '24 hours'",
+        )
+        .bind(uid)
+        .fetch_one(pool)
+        .await?;
+        if recent >= 500 {
+            return Ok(Err("notification: too many messages"));
+        }
+        for c in active {
+            if c.path_type != "email" {
+                return Ok(Err("notification: non-email channel"));
+            }
+            // `channel.set_root_account_ids(persist_changes: true)`
+            if c.root_account_ids != u.root_account_ids {
+                return Ok(Err("notification: channel root_account_ids"));
+            }
+            if c.bounce_count > 0 {
+                return Ok(Err("notification: bouncing channel"));
+            }
+            // `effective_policy_for`
+            let existing: Option<String> = sqlx::query_scalar(
+                "SELECT frequency FROM public.notification_policies \
+                 WHERE communication_channel_id = $1 AND notification_id = $2 ORDER BY id LIMIT 1",
+            )
+            .bind(c.id)
+            .bind(n.id)
+            .fetch_optional(pool)
+            .await?;
+            let freq: Option<&str> = match existing.as_deref() {
+                Some("immediately") => Some("immediately"),
+                Some("daily") => Some("daily"),
+                Some("weekly") => Some("weekly"),
+                Some(_) => Some("never"),
+                None if Some(c.id) == email_channel && !user_has_policy => {
+                    let f = default_frequency(category);
+                    out.policies.push((c.id, f));
+                    Some(f)
+                }
+                None => None,
+            };
+            if u.workflow_state == "pre_registered" {
+                // not immediate: `build_delayed_message_for` summarizes daily/weekly
+                if matches!(freq, Some("daily" | "weekly")) {
+                    return Ok(Err("notification: summary message"));
+                }
+                continue;
+            }
+            match freq {
+                Some("immediately") => out.deliveries.push(Delivery { user_id: uid, channel_id: c.id, to: c.path.clone() }),
+                Some("daily" | "weekly") => return Ok(Err("notification: summary message")),
+                _ => {}
+            }
+        }
+    }
+    Ok(Ok(out))
+}
+
+/// The rendered parts of one message (`Message#parse!` and `infer_defaults`).
+#[derive(Clone, Debug)]
+pub struct Rendered {
+    pub subject: String,
+    pub body: String,
+    pub html_body: String,
+    pub url: Option<String>,
+    pub from_name: Option<String>,
+}
+
+/// Writes `plan`: the default policies, then each delivery's staged message
+/// (`messages_<cwyear>_<cweek>`) and its `DeliverWorker` job. `render` gives each
+/// delivery's message. Returns the message ids.
+#[allow(clippy::too_many_arguments)]
+pub async fn write(
+    pool: &PgPool,
+    n: &Notification,
+    plan: &Plan,
+    context_type: &str,
+    context_id: i64,
+    root_account_id: Option<i64>,
+    rendered: &[Rendered],
+    now: NaiveDateTime,
+) -> Result<Vec<i64>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    for (cc, freq) in &plan.policies {
+        sqlx::query(
+            "INSERT INTO public.notification_policies (notification_id, communication_channel_id, frequency, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $4)",
+        )
+        .bind(n.id)
+        .bind(cc)
+        .bind(freq)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    }
+    let iso = now.date().iso_week();
+    let table = format!("messages_{}_{:02}", iso.year(), iso.week());
+    let dispatch_at = n.delay_for.map(|d| now + Duration::seconds(d as i64)).unwrap_or(now);
+    let mut ids = Vec::new();
+    for (d, r) in plan.deliveries.iter().zip(rendered) {
+        let id: i64 = sqlx::query_scalar(&format!(
+            "INSERT INTO public.{table} (id, \"to\", subject, delay_for, dispatch_at, workflow_state, notification_id, \
+               communication_channel_id, context_id, context_type, user_id, created_at, updated_at, notification_name, \
+               url, path_type, from_name, to_email, root_account_id, body, html_body) \
+             VALUES (nextval('public.messages_id_seq'), $1, $2, $3, $4, 'staged', $5, $6, $7, $8, $9, $10, $10, $11, \
+               $12, 'email', $13, true, $14, $15, $16) RETURNING id"
+        ))
+        .bind(&d.to)
+        .bind(&r.subject)
+        .bind(n.delay_for.unwrap_or(120))
+        .bind(dispatch_at)
+        .bind(n.id)
+        .bind(d.channel_id)
+        .bind(context_id)
+        .bind(context_type)
+        .bind(d.user_id)
+        .bind(now)
+        .bind(&n.name)
+        .bind(&r.url)
+        .bind(&r.from_name)
+        .bind(root_account_id)
+        .bind(&r.body)
+        .bind(&r.html_body)
+        .fetch_one(&mut *tx)
+        .await?;
+        ids.push(id);
+    }
+    // `MessageDispatcher.batch_dispatch`: one DeliverWorker, or one deliver_batch job
+    let (tag, handler) = match ids.as_slice() {
+        [] => ("", String::new()),
+        [id] => (
+            "MessageDispatcher::DeliverWorker#perform",
+            format!("--- !ruby/struct:MessageDispatcher::DeliverWorker\nmessage: !ruby/ActiveRecord:Message {id}\n"),
+        ),
+        many => {
+            let t = now.format("%Y-%m-%d %H:%M:%S.%9f Z");
+            let mut h = String::from("--- !ruby/struct:MessageDispatcher\nobject: !ruby/class 'MessageDispatcher'\nmethod: :deliver_batch\nargs:\n");
+            for (i, id) in many.iter().enumerate() {
+                let zone = if i == 0 { "&1 !ruby/object:ActiveSupport::TimeZone\n        name: Etc/UTC" } else { "*1" };
+                h.push_str(&format!(
+                    "{lead} !ruby/object:Message::Queued\n    id: {id}\n    created_at: !ruby/object:ActiveSupport::TimeWithZone\n      utc: {t}\n      zone: {zone}\n      time: {t}\n",
+                    lead = if i == 0 { "- -" } else { "  -" }
+                ));
+            }
+            h.push_str("kwargs: {}\nfail_cb: \npermanent_fail_cb: \nsender: \nsender_is_object: true\nsender_is_class: false\n");
+            ("MessageDispatcher.deliver_batch", h)
+        }
+    };
+    if !ids.is_empty() {
+        sqlx::query(
+            "INSERT INTO public.delayed_jobs (priority, attempts, handler, queue, run_at, created_at, updated_at, tag, max_attempts) \
+             VALUES (25, 0, $1, 'canvas_queue', $2, $3, $3, $4, 15)",
+        )
+        .bind(handler)
+        .bind(dispatch_at)
+        .bind(now)
+        .bind(tag)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(ids)
+}
+
+/// `Course#participants(by_date: true)`: `participating_admins_by_date` then
+/// `participating_students_by_date`, each user once. Rails lists them without
+/// ORDER BY; enrollment id order is the heap order of a fresh table.
+pub async fn course_participants_by_date(pool: &PgPool, course_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    let rows: Vec<(i64, bool)> = sqlx::query_as(
+        "SELECT e.user_id, e.type IN ('TaEnrollment', 'TeacherEnrollment', 'DesignerEnrollment') \
+         FROM public.enrollments e JOIN public.enrollment_states es ON es.enrollment_id = e.id \
+         WHERE e.course_id = $1 AND e.workflow_state = 'active' AND es.state = 'active' \
+           AND e.type IN ('TaEnrollment', 'TeacherEnrollment', 'DesignerEnrollment', 'StudentEnrollment', 'StudentViewEnrollment') \
+         ORDER BY e.id",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await?;
+    let mut out: Vec<i64> = Vec::new();
+    for admins in [true, false] {
+        for (u, a) in &rows {
+            if *a == admins && !out.contains(u) {
+                out.push(*u);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Whether `content` is an active item of any module (its locks then depend on
+/// module progress).
+pub async fn in_any_module(pool: &PgPool, content_type: &str, content_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.content_tags WHERE content_type = $1 AND content_id = $2 \
+         AND tag_type = 'context_module' AND workflow_state <> 'deleted')",
+    )
+    .bind(content_type)
+    .bind(content_id)
+    .fetch_one(pool)
+    .await
+}

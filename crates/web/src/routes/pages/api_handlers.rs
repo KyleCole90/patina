@@ -742,12 +742,7 @@ async fn perform_save(
     let params = &call.params;
     // Broadcast notifications on notify_of_update
     // only `:updated_wiki_page`'s broadcast reads it, which needs the notification row
-    if params.has("wiki_page[notify_of_update]")
-        && params.boolean("wiki_page[notify_of_update]")
-        && canvas_db::graphql_wave7::has_any_notification(call.ctx.app.db.default_pool(), &["Updated Wiki Page"]).await?
-    {
-        return Err(Fallback("notify_of_update broadcast"));
-    }
+    let notify_of_update = params.has("wiki_page[notify_of_update]") && params.boolean("wiki_page[notify_of_update]");
 
     // Check scheduled publication feature & publish_at param
     let scheduled_pub_enabled = perm
@@ -1060,6 +1055,11 @@ async fn perform_save(
     } else {
         None
     };
+    let broadcast = if notify_of_update {
+        plan_updated_wiki_page(call, ctx, existing, Some(final_title.as_str()), new_body.as_deref(), &new_ws, now).await?
+    } else {
+        None
+    };
     let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
 
     // `ensure_unique_title` (when permanent_page_links is OFF)
@@ -1273,8 +1273,84 @@ async fn perform_save(
         .await?;
     }
 
+    // `broadcast_notifications` after the commit
+    if let Some((n, plan, rendered, root_account_id)) = &broadcast {
+        canvas_db::notify_store::write(pool, n, plan, "WikiPage", saved.id, Some(*root_account_id), rendered, now).await?;
+    }
+
     let mut perm = WikiPerm::load(call, ctx, wiki.id, &[saved.id]).await?;
     render_single_page(call, ctx, &updated_wiki, &saved, &mut perm, true).await
+}
+
+type WikiBroadcast = (
+    canvas_db::notify_store::Notification,
+    canvas_db::notify_store::Plan,
+    Vec<canvas_db::notify_store::Rendered>,
+    i64,
+);
+
+/// `:updated_wiki_page`'s broadcast policy for a save with `notify_of_update`,
+/// worked out before the write: `WikiPagePolicy#should_dispatch_updated_wiki_page?`,
+/// `participants`, then each recipient's message.
+async fn plan_updated_wiki_page(
+    call: &Call,
+    ctx: &PageContext,
+    existing: Option<&WikiPageRow>,
+    new_title: Option<&str>,
+    new_body: Option<&str>,
+    new_ws: &str,
+    now: chrono::NaiveDateTime,
+) -> Result<Option<WikiBroadcast>, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    // a new page or one created within the minute, or not published after the save
+    let Some(page) = existing else { return Ok(None) };
+    if new_ws != "active" || page.created_at >= now - chrono::Duration::minutes(1) {
+        return Ok(None);
+    }
+    let PageContext::Course(course) = ctx else {
+        return Err(Fallback("notify_of_update group page"));
+    };
+    if canvas_db::notify_store::notification_by_name(pool, "Updated Wiki Page").await?.is_none() {
+        return Ok(None);
+    }
+    // `concluded?` and `unpublished?` stop the broadcast; `available?` gates participants
+    if canvas_db::assignments_store::course_may_be_concluded(pool, course.id).await? {
+        return Err(Fallback("notify_of_update concluded course"));
+    }
+    if course.workflow_state != "available" {
+        return Ok(None);
+    }
+    if page.only_visible_to_overrides || page.assignment_id.is_some() {
+        return Err(Fallback("notify_of_update selective release"));
+    }
+    if new_title.is_some_and(|t| Some(t) != page.title.as_deref()) {
+        return Err(Fallback("notify_of_update title change"));
+    }
+    let users = canvas_db::notify_store::course_participants_by_date(pool, course.id).await?;
+    let Some((n, plan)) = crate::notifications::plan(pool, "Updated Wiki Page", &users).await? else {
+        return Ok(None);
+    };
+    if plan.deliveries.is_empty() {
+        return Ok(Some((n, plan, Vec::new(), course.root_account_id)));
+    }
+    // `available_for?(user)`: a page without locks, modules or an assignment
+    if page.lock_at.is_some() || page.unlock_at.is_some() || page.publish_at.is_some_and(|p| p > now) {
+        return Err(Fallback("notify_of_update locked page"));
+    }
+    if canvas_db::notify_store::in_any_module(pool, "WikiPage", page.id).await? {
+        return Err(Fallback("notify_of_update page in a module"));
+    }
+    let base = crate::notifications::base_url(&call.ctx);
+    let msg = crate::notifications::WikiPageMsg {
+        course_id: course.id,
+        course_name: course.name.as_deref().unwrap_or(""),
+        url: page.url.as_deref().unwrap_or(""),
+        title: page.title.as_deref().unwrap_or(""),
+        body: new_body,
+    };
+    let r = crate::notifications::updated_wiki_page(&base, &msg).map_err(Fallback)?;
+    let rendered = vec![r; plan.deliveries.len()];
+    Ok(Some((n, plan, rendered, course.root_account_id)))
 }
 
 // ============================================================================
