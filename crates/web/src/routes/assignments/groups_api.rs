@@ -496,13 +496,16 @@ async fn update_action(call: Call, raw_course: String, raw_group: String, lang: 
     // published assignment of the group is in a closed grading period
     if (weight_changed || rules_changed) && store::course_has_grading_periods(pool, course.id, cmeta.enrollment_term_id).await? {
         let chain = canvas_db::page_env_store::account_chain_settings(pool, course.account_id).await?;
-        let chain_ids: Vec<i64> = chain.iter().map(|a| a.id).collect();
+        let mut chain_ids: Vec<i64> = chain.iter().map(|a| a.id).collect();
+        // `account_users_for`: the root chain includes Site Admin
+        if let Some(sa) = canvas_db::accounts::special(pool, "site_admin").await? {
+            chain_ids.push(sa.id);
+        }
         let Some(uid) = me else {
             return Err(Fallback("assignment_group update closed grading period check"));
         };
-        if store::user_has_account_membership(pool, uid, &chain_ids).await? {
-            return Err(Fallback("assignment_group update closed grading period account member"));
-        }
+        // `return true if @context.account_membership_allows(@current_user)`
+        let member = store::user_has_account_membership(pool, uid, &chain_ids).await?;
         let published: Vec<i64> = adb::course_active_assignments(pool, course.id)
             .await?
             .into_iter()
@@ -517,7 +520,7 @@ async fn update_action(call: Call, raw_course: String, raw_group: String, lang: 
             now,
         )
         .await?;
-        if !closed.is_empty() {
+        if !member && !closed.is_empty() {
             return Ok(unauthorized(&call));
         }
     }

@@ -1028,13 +1028,25 @@ async fn interpret_override_input(
     }
 
     if set_type.is_none() && data.contains_key("noop_id") {
-        let nid = data
-            .get("noop_id")
-            .and_then(Param::text)
-            .and_then(|s| s.parse::<i64>().ok())
-            .ok_or(Fallback("override Noop non-int noop_id"))?;
+        // `override.set_id = noop_id`: an integer string casts to its value; nil and
+        // a string with no leading digit are nil; a mixed string like "12x" is
+        // left to Rails
+        let nid = match data.get("noop_id") {
+            None | Some(Param::Null) => None,
+            Some(p) => {
+                let raw = p.text().ok_or(Fallback("override Noop non-int noop_id"))?.trim();
+                let body = raw.strip_prefix(['-', '+']).unwrap_or(raw);
+                if !body.is_empty() && body.bytes().all(|b| b.is_ascii_digit()) {
+                    Some(raw.parse::<i64>().map_err(|_| Fallback("override Noop non-int noop_id"))?)
+                } else if !body.starts_with(|c: char| c.is_ascii_digit()) {
+                    None
+                } else {
+                    return Err(Fallback("override Noop non-int noop_id"));
+                }
+            }
+        };
         set_type = Some("Noop".into());
-        set_id = Some(nid);
+        set_id = nid;
     }
 
     if set_type.is_none() && errors.is_empty() {
@@ -1433,6 +1445,17 @@ async fn update_action(
         }
     }
 
+    // `assignment_override_json` reads `preloaded_student_ids`: the students before
+    // this update (several come back in unordered SQL)
+    let preloaded_students: Option<Vec<i64>> = if existing_st == "ADHOC" {
+        let pre = rows.override_students.get(&ov_id).cloned().unwrap_or_default();
+        if parsed.student_ids.is_some() && pre.len() > 1 {
+            return Err(Fallback("override update preloaded student_ids order"));
+        }
+        Some(pre)
+    } else {
+        None
+    };
     let due_at = parsed.due_at.map(fancy_midnight);
     let lock_at = parsed.lock_at.map(fancy_midnight);
     let due_changed = parsed.due_at_overridden != existing_ov.due_at_overridden
@@ -1442,9 +1465,22 @@ async fn update_action(
     }
     let needs_slm = (due_changed || parsed.student_ids.is_some())
         && store::assignment_has_any_submissions(pool, asg_id).await?;
-    if needs_slm && store::course_has_graded_submissions(pool, course.id).await? {
-        return Err(Fallback("override update graded submissions score recomputation"));
-    }
+    // with graded work the recompute changes scores: port it only where Rails'
+    // `update_grades` (only_visible_to_overrides) holds and runs inline (test mode)
+    let inline_grades = if needs_slm && store::course_has_graded_submissions(pool, course.id).await? {
+        if !(call.ctx.app.test_mode && asg.only_visible_to_overrides) {
+            return Err(Fallback("override update graded submissions score recomputation"));
+        }
+        if canvas_db::modules_rows::module_slm_blockers(pool, course.id, &[asg_id]).await? {
+            return Err(Fallback("override update test_mode sync SLM edge case"));
+        }
+        Some(
+            perm.ask(|p| p.feature_enabled(p.site_admin(), "deprioritize_section_overrides_for_nonactive_enrollments"))
+                .await?,
+        )
+    } else {
+        None
+    };
 
     let (all_day, all_day_date) = if parsed.due_at_overridden {
         let (ad, add) = all_day_interpretation(
@@ -1485,7 +1521,17 @@ async fn update_action(
     )
     .await?;
 
-    if needs_slm {
+    if let Some(deprioritize) = inline_grades {
+        canvas_db::modules_rows::recompute_slm_for_module_assignments(
+            pool,
+            course.id,
+            course.root_account_id,
+            &[asg_id],
+            deprioritize,
+            now,
+        )
+        .await?;
+    } else if needs_slm {
         super::enqueue_slm_recompute(
             pool,
             course.id,
@@ -1498,7 +1544,12 @@ async fn update_action(
         .await?;
     }
 
-    let body = serialize_one_override(&call, course.id, asg_id, ov_id).await?;
+    let mut body = serialize_one_override(&call, course.id, asg_id, ov_id).await?;
+    if let (Some(pre), Some(obj)) = (preloaded_students, body.as_object_mut()) {
+        if obj.contains_key("student_ids") {
+            obj.insert("student_ids".into(), json!(pre));
+        }
+    }
     Ok(call.json(body))
 }
 

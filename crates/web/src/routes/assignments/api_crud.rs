@@ -558,7 +558,8 @@ fn check_complex_assignment_params(
 ) -> Result<(), Fallback> {
     // `quiz_lti` triggers `assignment.quiz_lti!` whenever the key is present in Rails;
     // a create with the course's quiz tool handles it (`quiz_lti_ok`)
-    if ap.contains_key("quiz_lti") && !quiz_lti_ok {
+    // (an update's strong params drop it: only `create_api_assignment` reads the key)
+    if ap.contains_key("quiz_lti") && !quiz_lti_ok && existing.is_none() {
         return Err(Fallback("assignment complex param quiz_lti"));
     }
     const ALWAYS_COMPLEX_NON_NULL: &[&str] = &[
@@ -861,9 +862,6 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
 
     let peer_reviews = ap.get("peer_reviews").is_some_and(param_to_bool);
     let automatic_peer_reviews = ap.get("automatic_peer_reviews").is_some_and(param_to_bool);
-    if peer_reviews && automatic_peer_reviews {
-        return Err(Fallback("assignment create peer review auto job"));
-    }
     let parsed_pr_params = if peer_reviews && peer_review_flag {
         Some(super::peer_review_crud::parse_peer_review_params(
             ap.get("peer_review"),
@@ -1380,6 +1378,7 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
         .await?;
     }
 
+    schedule_auto_peer_review(&call, course.id, new_id, now).await?;
     let body = serialize_assignment(&call, course.id, new_id, true, peer_review_flag).await?;
     Ok(call.enc.render(StatusCode::CREATED, body))
 }
@@ -1906,14 +1905,6 @@ async fn update_action_as(
     let eff_pr_sub_req = pr_sub_req.unwrap_or(existing.peer_review_submission_required);
     let eff_pr_across_sec = pr_across_sec.unwrap_or(existing.peer_review_across_sections);
 
-    if new_peer_reviews
-        && new_automatic_peer_reviews
-        && (!existing.peer_reviews
-            || !existing.automatic_peer_reviews
-            || new_peer_reviews_due_at != existing.peer_reviews_due_at)
-    {
-        return Err(Fallback("assignment update peer review auto job"));
-    }
 
     let existing_pr_sub = store::find_peer_review_sub_full(pool, asg_id).await?;
     let mut pr_has_completed_cached: Option<bool> = None;
@@ -2321,6 +2312,7 @@ async fn update_action_as(
     }
 
     let override_dates = ap.get("override_dates").map(param_to_bool).unwrap_or(true);
+    schedule_auto_peer_review(&call, course.id, asg_id, now).await?;
     let body = serialize_assignment(&call, course.id, asg_id, override_dates, peer_review_flag).await?;
     Ok(call.json(body))
 }
@@ -2905,4 +2897,52 @@ pub(crate) async fn create_quizzes2_assignment(call: &Call, prep: &Quizzes2Prep,
 /// `assignment_json(assignment, user, session)` with the API's defaults.
 pub(crate) async fn assignment_api_json(call: &Call, course_id: i64, asg_id: i64) -> Result<Value, Fallback> {
     serialize_assignment(call, course_id, asg_id, true, false).await
+}
+
+/// `schedule_do_auto_peer_review_job_if_automatic_peer_review` (an `after_commit`):
+/// `delay(run_at: next_auto_peer_review_date, singleton: "assignment:auto_peer_review:<id>")
+/// .do_auto_peer_review` while `needs_auto_peer_reviews_scheduled?`.
+pub(crate) async fn schedule_auto_peer_review(call: &Call, course_id: i64, asg_id: i64, now: chrono::NaiveDateTime) -> Result<(), Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let Some(a) = store::find_active_assignment_meta(pool, course_id, asg_id).await? else {
+        return Ok(());
+    };
+    if !(a.peer_reviews && a.automatic_peer_reviews && !a.peer_reviews_assigned) {
+        return Ok(());
+    }
+    // `auto_peer_review_dates.first`: the assign-at date alone, else the base and
+    // override due dates in order
+    let run_at = match a.peer_reviews_due_at {
+        Some(d) => Some(d),
+        None => {
+            let mut dates = store::active_overridden_due_dates(pool, asg_id).await?;
+            if let Some(d) = a.due_at.filter(|_| !a.only_visible_to_overrides) {
+                dates.push(d);
+            }
+            dates.into_iter().min()
+        }
+    };
+    let Some(run_at) = run_at else {
+        return Ok(());
+    };
+    let sender = if call.ctx.app.test_mode {
+        canvas_jobs::ruby::Sender::SelfObject
+    } else {
+        canvas_jobs::ruby::Sender::Bypass
+    };
+    let job = canvas_jobs::ruby::RubyJob::PerformableMethod(
+        canvas_jobs::ruby::PerformableMethod::on_record("Assignment", asg_id, "do_auto_peer_review").sender(sender),
+    );
+    let default_shard = canvas_db::default_shard_id(pool).await?;
+    let opts = canvas_jobs::ruby::RubyOptions {
+        run_at: Some(run_at),
+        singleton: Some(format!("assignment:auto_peer_review:{asg_id}")),
+        shard_id: canvas_jobs::ruby::shard_id_from_default(default_shard),
+        ..canvas_jobs::ruby::RubyOptions::default()
+    };
+    let mut conn = pool.acquire().await?;
+    canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
+        .await
+        .map_err(|_| Fallback("enqueue auto peer review job"))?;
+    Ok(())
 }

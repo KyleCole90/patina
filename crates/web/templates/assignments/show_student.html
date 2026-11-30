@@ -89,6 +89,17 @@
         </h1>
       </div>
       <div class='assignment-buttons'>
+        {% if mark_done %}<span id="mark-as-done-container">
+    <button id="mark-as-done-checkbox" class="btn {% if mark_done_checked %}btn-success{% endif %}"
+         data-url="{{ mark_done_url }}" data-is-checked="{% if mark_done_checked %}true{% else %}false{% endif %}">
+      <i class="{% if mark_done_checked %}icon-complete{% else %}icon-empty{% endif %}"> </i>
+      <span class="mark-done-labels">
+        <span class="{% if mark_done_checked %}visible{% endif %}">Done</span>
+        <span class="{% if not mark_done_checked %}visible{% endif %}">Mark as done</span>
+      </span>
+    </button>
+  </span>
+{% endif %}
         {% if show_submit_button %}<button type="button" class="Button Button--primary submit_assignment_link {{ submit_late_class }}"{% if submit_disabled %} disabled="disabled"{% endif %}{% if first_annotation_submission %} style="display: none;"{% endif %}>{{ submit_button_text }}</button>{% endif %}
       </div>
     </div>

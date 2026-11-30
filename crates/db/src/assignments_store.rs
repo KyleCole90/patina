@@ -5948,3 +5948,28 @@ pub async fn user_course_enrollment_types(pool: &PgPool, course_id: i64, user_id
     .fetch_all(pool)
     .await
 }
+
+/// `assignment_overrides.active.where(due_at_overridden: true).where.not(due_at: nil).distinct.pluck(:due_at)`.
+pub async fn active_overridden_due_dates(pool: &PgPool, assignment_id: i64) -> Result<Vec<NaiveDateTime>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT due_at FROM public.assignment_overrides WHERE assignment_id = $1 \
+         AND workflow_state = 'active' AND due_at_overridden = TRUE AND due_at IS NOT NULL",
+    )
+    .bind(assignment_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// A student's `module_items_visible_to` rows for an assignment, before the
+/// differentiated-visibility filter: active tags in active modules.
+pub async fn assignment_visible_module_item_ids(pool: &PgPool, assignment_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT ct.id FROM public.content_tags ct \
+         INNER JOIN public.context_modules cm ON cm.id = ct.context_module_id \
+         WHERE ct.tag_type = 'context_module' AND ct.content_type = 'Assignment' AND ct.content_id = $1 \
+           AND ct.workflow_state = 'active' AND cm.workflow_state = 'active' ORDER BY ct.id",
+    )
+    .bind(assignment_id)
+    .fetch_all(pool)
+    .await
+}

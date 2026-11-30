@@ -1835,17 +1835,12 @@ async fn show_assignment_inner(
 
     let is_admin = ctx.can("read_as_admin");
     let in_module = store::assignment_in_any_context_module(pool, asg_id).await?;
-    // `MarkDonePresenter` infers the module item when `module_item_id` is absent, and the
-    // classic view has no mark-done rendering: keep `must_mark_done` pages in Rails.
-    if in_module && !is_admin {
-        for t in crate::routes::modules::progression::assignment_all_tags(&rows, asg_id) {
-            if let Some((_, Some(cr))) = store::module_item_completion_info(pool, course_id, t.tag_id).await? {
-                if yaml_list_has_item_type(&cr, t.tag_id, "must_mark_done") {
-                    return Err(Fallback("assignments#show module mark done"));
-                }
-            }
-        }
-    }
+    // `MarkDonePresenter.new(self, @context, params["module_item_id"], @current_user, @assignment)`
+    let mark_done = if in_module && !is_admin {
+        mark_done_state(&req, pool, course_id, asg_id, me, ctx.can("participate_as_student")).await?
+    } else {
+        None
+    };
 
     // `context_module_action(:read)` unless locked without `can_view`.
     if !lock.as_ref().is_some_and(|l| l.can_view != Some(true)) {
@@ -1922,35 +1917,8 @@ async fn show_assignment_inner(
             && current_a2_sub.as_ref().is_some_and(is_submitted);
         let peer_review_mode_enabled = target_a2_sub.is_some() && peer_review_mode_param;
 
-        let mod_item_ctx: Option<Value> = if let Some(mid_s) = req.params.get("module_item_id").filter(|s| !s.is_empty()) {
-            let mid = mid_s
-                .parse::<i64>()
-                .map_err(|_| Fallback("assignments#show a2 non-numeric module_item_id"))?;
-            if mid != 0 {
-                if let Some((cm_id, cr_yaml)) = store::module_item_completion_info(pool, course_id, mid).await? {
-                    let has_must_mark_done = cr_yaml
-                        .as_deref()
-                        .map(|raw| yaml_list_has_item_type(raw, mid, "must_mark_done"))
-                        .unwrap_or(false);
-                    if has_must_mark_done && ctx.can("participate_as_student") {
-                        let met_yaml = store::module_progression_requirements_met(pool, cm_id, me).await?;
-                        let done = met_yaml
-                            .as_deref()
-                            .map(|raw| yaml_list_has_item_type(raw, mid, "must_mark_done"))
-                            .unwrap_or(false);
-                        Some(json!({ "done": done, "id": mid, "module_id": cm_id }))
-                    } else {
-                        None
-                    }
-                } else {
-                    return Err(Fallback("assignments#show a2 missing module_item"));
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        let mod_item_ctx: Option<Value> =
+            mark_done.map(|(id, module_id, done)| json!({ "done": done, "id": id, "module_id": module_id }));
 
         // Log asset access just like Rails `log_asset_access(@assignment, "assignments", @assignment.assignment_group)`
         let ag_code = a_row
@@ -2196,6 +2164,7 @@ async fn show_assignment_inner(
             a2_student,
             has_pr_sub,
             in_module,
+            mark_done,
             now,
         )
         .await;
@@ -3363,6 +3332,7 @@ async fn show_classic_student_view(
     a2_student: bool,
     has_pr_sub: bool,
     in_module: bool,
+    mark_done: Option<(i64, i64, bool)>,
     now: NaiveDateTime,
 ) -> Result<Response, Fallback> {
     let pool = req.ctx.app.db.default_pool();
@@ -3939,6 +3909,9 @@ async fn show_classic_student_view(
             annotated_document => annotated_document,
             first_annotation_submission => first_annotation_submission,
             annotatable_attachment_id => a_row.annotatable_attachment_id,
+            mark_done => mark_done.is_some(),
+            mark_done_checked => mark_done.is_some_and(|m| m.2),
+            mark_done_url => mark_done.map(|(id, module_id, _)| format!("/api/v1/courses/{course_id}/modules/{module_id}/items/{id}/done")).unwrap_or_default(),
             show_locked_page => show_locked_page,
             omit_from_final_grade => a_row.omit_from_final_grade,
             title => &title,
@@ -6030,4 +6003,57 @@ async fn rubric_inner(
             root_outcome_group_json: root_og.to_string(),
         },
     )
+}
+
+/// `MarkDonePresenter`: the module item (`module_item_id`, else the one item of
+/// this assignment in `module_items_visible_to`), and when it `has_requirement?`
+/// (a `must_mark_done` requirement for a `participate_as_student` user),
+/// `(item id, module id, checked?)`.
+async fn mark_done_state(
+    req: &Req,
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    asg_id: i64,
+    me: i64,
+    participate_as_student: bool,
+) -> Result<Option<(i64, i64, bool)>, Fallback> {
+    // `item_id.present? && item_id.respond_to?(:to_i)`, then `to_i != 0`
+    let item_id = match req.params.get("module_item_id").filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let digits: String = raw.trim_start().chars().take_while(|c| c.is_ascii_digit()).collect();
+            if raw.trim_start().starts_with(['-', '+']) {
+                return Err(Fallback("assignments#show signed module_item_id"));
+            }
+            digits.parse::<i64>().ok().filter(|&n| n != 0)
+        }
+        None => {
+            let ids = store::assignment_visible_module_item_ids(pool, asg_id).await?;
+            if ids.len() > 1 {
+                // `module_items_visible_to` also filters by differentiated visibility
+                return Err(Fallback("assignments#show module mark done"));
+            }
+            ids.first().copied()
+        }
+    };
+    let Some(item_id) = item_id else {
+        return Ok(None);
+    };
+    let Some((module_id, cr_yaml)) = store::module_item_completion_info(pool, course_id, item_id).await? else {
+        // `ContentTag.find` raises outside the course too
+        return Err(Fallback("assignments#show missing module_item"));
+    };
+    if !participate_as_student {
+        return Ok(None);
+    }
+    let required = cr_yaml
+        .as_deref()
+        .is_some_and(|raw| yaml_list_has_item_type(raw, item_id, "must_mark_done"));
+    if !required {
+        return Ok(None);
+    }
+    let checked = store::module_progression_requirements_met(pool, module_id, me)
+        .await?
+        .as_deref()
+        .is_some_and(|raw| yaml_list_has_item_type(raw, item_id, "must_mark_done"));
+    Ok(Some((item_id, module_id, checked)))
 }
