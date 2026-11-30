@@ -5201,6 +5201,22 @@ pub async fn assignment_has_submittables_or_tool_tag(pool: &PgPool, assignment_i
     .await
 }
 
+/// [`assignment_has_submittables_or_tool_tag`] without the tool tag, for a
+/// caller that checks the tag itself.
+pub async fn assignment_has_submittables(pool: &PgPool, assignment_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT ( \
+           EXISTS(SELECT 1 FROM quizzes WHERE assignment_id = $1 AND workflow_state <> 'deleted') \
+           OR EXISTS(SELECT 1 FROM discussion_topics WHERE assignment_id = $1 AND workflow_state <> 'deleted') \
+           OR EXISTS(SELECT 1 FROM wiki_pages WHERE assignment_id = $1 AND workflow_state <> 'deleted') \
+           OR EXISTS(SELECT 1 FROM assignments WHERE parent_assignment_id = $1 AND type <> 'PeerReviewSubAssignment' AND workflow_state <> 'deleted') \
+         )",
+    )
+    .bind(assignment_id)
+    .fetch_one(pool)
+    .await
+}
+
 /// [`assignment_has_submittables_or_tool_tag`] when `topic_id` is the
 /// assignment's own discussion topic, which the caller saves itself.
 pub async fn assignment_has_submittables_besides_topic(pool: &PgPool, assignment_id: i64, topic_id: i64) -> Result<bool, sqlx::Error> {
@@ -5302,6 +5318,79 @@ pub async fn insert_assignment_external_tool_tag(
     .bind(now)
     .fetch_one(pool)
     .await
+}
+
+/// An assignment's `external_tool_tag` (`has_one`: the lowest id), as
+/// `(id, content_type, content_id, url, new_tab, workflow_state)`.
+pub async fn assignment_tool_tag(
+    pool: &PgPool,
+    assignment_id: i64,
+) -> Result<Option<(i64, Option<String>, Option<i64>, Option<String>, Option<bool>, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, content_type, content_id, url, new_tab, workflow_state FROM public.content_tags \
+         WHERE context_type = 'Assignment' AND context_id = $1 ORDER BY id LIMIT 1",
+    )
+    .bind(assignment_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// A new `external_tool_tag` built from `external_tool_tag_attributes`.
+#[allow(clippy::too_many_arguments)]
+pub async fn insert_assignment_tool_tag(
+    pool: &PgPool,
+    assignment_id: i64,
+    content_id: Option<i64>,
+    title: &str,
+    url: &str,
+    new_tab: Option<bool>,
+    root_account_id: Option<i64>,
+    now: NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO public.content_tags \
+           (content_id, content_type, context_id, context_type, title, url, new_tab, comments, tag_type, \
+            context_code, workflow_state, root_account_id, created_at, updated_at) \
+         VALUES ($1, 'ContextExternalTool', $2, 'Assignment', $3, $4, $5, '', 'default', \
+                 'assignment_' || $2::text, 'active', $6, $7, $7) RETURNING id",
+    )
+    .bind(content_id)
+    .bind(assignment_id)
+    .bind(title)
+    .bind(url)
+    .bind(new_tab)
+    .bind(root_account_id)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
+
+/// `update_only` nested attributes on an existing `external_tool_tag`.
+pub async fn update_assignment_tool_tag(
+    pool: &PgPool,
+    tag_id: i64,
+    content_id: Option<i64>,
+    url: &str,
+    new_tab: Option<bool>,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.content_tags SET content_id = $2, url = $3, new_tab = $4, updated_at = $5 WHERE id = $1")
+        .bind(tag_id)
+        .bind(content_id)
+        .bind(url)
+        .bind(new_tab)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Whether an assignment has any `Lti::LineItem` (`update_line_items` keeps them in sync).
+pub async fn assignment_has_line_items(pool: &PgPool, assignment_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM public.lti_line_items WHERE assignment_id = $1)")
+        .bind(assignment_id)
+        .fetch_one(pool)
+        .await
 }
 
 /// `(name, deleted_at IS NOT NULL)` of a group category.

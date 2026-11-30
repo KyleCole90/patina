@@ -496,6 +496,101 @@ fn is_blank_external_tool_attrs(p: &Param) -> bool {
     }
 }
 
+/// `external_tool_tag_attributes` this port writes for an LTI 1.1 tool: `url`,
+/// `new_tab` and a `ContextExternalTool` `content_id`. Blank 1.3-only keys are
+/// ignored; anything else falls back.
+struct ToolTagInput {
+    url: String,
+    /// `Some` when the key is sent: AR's boolean cast (blank is nil)
+    new_tab: Option<Option<bool>>,
+    content_id: Option<i64>,
+}
+
+fn ar_boolean(p: &Param) -> Option<bool> {
+    match p {
+        Param::Bool(b) => Some(*b),
+        Param::Null => None,
+        Param::Str(s) if s.is_empty() => None,
+        _ => Some(!matches!(p.text(), Some("0" | "f" | "F" | "false" | "FALSE" | "off" | "OFF"))),
+    }
+}
+
+/// `CanvasHttp.validate_url` leaves the value as is: http(s), a host, nothing
+/// `URI.parse` rejects or strips.
+fn plain_tool_url(u: &str) -> bool {
+    let lower = u.to_ascii_lowercase();
+    let rest = lower.strip_prefix("http://").or_else(|| lower.strip_prefix("https://"));
+    u.is_ascii()
+        && !u.chars().any(|c| c.is_ascii_whitespace() || c.is_ascii_control() || "<>\"{}|\\^`%".contains(c))
+        && rest.is_some_and(|r| r.split(['/', '?', '#']).next().is_some_and(|h| !h.is_empty() && !h.contains('@')))
+}
+
+fn parse_tool_tag(v: &Param) -> Result<Option<ToolTagInput>, Fallback> {
+    const FB: Fallback = Fallback("assignment complex param external_tool_tag_attributes");
+    let map = match v {
+        Param::Null => return Ok(None),
+        Param::Str(s) if s.trim().is_empty() => return Ok(None),
+        Param::Hash(m) => m,
+        _ => return Err(FB),
+    };
+    let mut url = None;
+    let mut new_tab = None;
+    let mut cet = false;
+    let mut content_id = None;
+    for (k, v) in map {
+        match k.as_str() {
+            "url" => url = v.text().map(str::to_string),
+            "new_tab" => new_tab = Some(ar_boolean(v)),
+            "content_type" => match v.text() {
+                None | Some("") => {}
+                Some("ContextExternalTool" | "context_external_tool") => cet = true,
+                _ => return Err(FB),
+            },
+            "content_id" => match v.text() {
+                None | Some("") => {}
+                Some(t) => content_id = Some(t.parse::<i64>().map_err(|_| FB)?),
+            },
+            // only the 1.3 resource link reads these
+            "title" | "iframe_width" | "iframe_height" => {}
+            _ => {
+                let mut one = indexmap::IndexMap::new();
+                one.insert(k.clone(), v.clone());
+                if !is_blank_external_tool_attrs(&Param::Hash(one)) {
+                    return Err(FB);
+                }
+            }
+        }
+    }
+    let url = url.filter(|u| plain_tool_url(u)).ok_or(FB)?;
+    // the `reject_if` sets `content` only for a tool content_type
+    Ok(Some(ToolTagInput { url, new_tab, content_id: content_id.filter(|_| cet) }))
+}
+
+/// The tool a new or changed tag points at: its `content_id` tool, else
+/// `associate_external_tool`'s `Lti::ToolFinder.from_url`. Returns `(content_id, name)`;
+/// a 1.3 tool (resource links, line items) falls back.
+async fn resolve_tool_tag_content(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    url: &str,
+    content_id: Option<i64>,
+) -> Result<Option<(i64, String)>, Fallback> {
+    if let Some(id) = content_id {
+        let tool = canvas_db::lti_rows::find_external_tool(pool, id)
+            .await?
+            .ok_or(Fallback("assignment external tool tag missing tool"))?;
+        if tool.lti_version != "1.1" {
+            return Err(Fallback("assignment external tool tag LTI 1.3"));
+        }
+        return Ok(Some((tool.id, tool.name)));
+    }
+    let course = canvas_db::modules_rows::find_course(pool, course_id)
+        .await?
+        .ok_or(Fallback("assignment external tool tag course"))?;
+    let tool = crate::routes::modules::tool_from_url_simple(pool, &course, Some(url), None).await?;
+    Ok(tool.map(|t| (t.id, t.name)))
+}
+
 fn decode_secure_params_lti_id(token: &str) -> Result<String, Fallback> {
     let mut parts = token.split('.');
     let (Some(h_b64), Some(p_b64), Some(s_b64), None) =
@@ -686,7 +781,9 @@ fn check_complex_assignment_params(
             if !is_quiz_lti_overridable_attrs(v) {
                 return Err(Fallback("assignment complex param external_tool_tag_attributes"));
             }
-        } else if sub_types_has_external_tool || !is_blank_external_tool_attrs(v) {
+        } else if sub_types_has_external_tool {
+            parse_tool_tag(v)?;
+        } else if !is_blank_external_tool_attrs(v) {
             return Err(Fallback("assignment complex param external_tool_tag_attributes"));
         }
     }
@@ -836,10 +933,27 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
             ));
         }
         let topic_types = matches!(caller, CreateCaller::Topic { .. }) && st.len() == 1 && st[0] == "discussion_topic";
-        if quiz_tool.is_none() && !topic_types && !st.iter().all(|s| SIMPLE_SUBMISSION_TYPES.contains(&s.as_str())) {
+        let tool_types = matches!(caller, CreateCaller::Rest) && st.len() == 1 && st[0] == "external_tool";
+        if quiz_tool.is_none() && !topic_types && !tool_types && !st.iter().all(|s| SIMPLE_SUBMISSION_TYPES.contains(&s.as_str())) {
             return Err(Fallback("assignment create non-simple submission_types"));
         }
     }
+    // an external tool assignment: `peer_reviews = false`, and its tag
+    let tool_tag = match (&quiz_tool, sub_types.as_deref()) {
+        (None, Some([only])) if only == "external_tool" => {
+            if ["peer_reviews", "automatic_peer_reviews", "peer_review"].iter().any(|k| ap.get(*k).is_some_and(|v| !is_false_or_blank(v))) {
+                return Err(Fallback("assignment create external tool peer reviews"));
+            }
+            match ap.get("external_tool_tag_attributes").map(parse_tool_tag).transpose()?.flatten() {
+                Some(t) => {
+                    let content = resolve_tool_tag_content(pool, course.id, &t.url, t.content_id).await?;
+                    Some((t, content))
+                }
+                None => None,
+            }
+        }
+        _ => None,
+    };
 
     let grading_type = ap
         .get("grading_type")
@@ -1295,6 +1409,19 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
         )
         .await?;
     }
+    if let Some((ref t, ref content)) = tool_tag {
+        store::insert_assignment_tool_tag(
+            pool,
+            new_id,
+            content.as_ref().map(|c| c.0),
+            content.as_ref().map_or("No title", |c| c.1.as_str()),
+            &t.url,
+            t.new_tab.flatten(),
+            Some(course.root_account_id),
+            now,
+        )
+        .await?;
+    }
     if let Some(ref v) = new_quizzes_settings {
         store::set_assignment_settings(pool, new_id, &v.to_string()).await?;
     }
@@ -1573,7 +1700,8 @@ async fn update_action_as(
     }
     // a linked quiz, topic or page saves itself from the assignment (`update_submittable`)
     let other_submittables = match caller {
-        UpdateCaller::Rest => store::assignment_has_submittables_or_tool_tag(pool, asg_id).await?,
+        // the tool tag is checked with the external tool attributes below
+        UpdateCaller::Rest => store::assignment_has_submittables(pool, asg_id).await?,
         UpdateCaller::Topic { topic_id, checkpointed, .. } => {
             store::assignment_has_submittables_besides(pool, asg_id, topic_id, checkpointed).await?
         }
@@ -1716,7 +1844,8 @@ async fn update_action_as(
         .unwrap_or(existing.grade_group_students_individually);
 
     let new_sub_types: String = if let Some(st) = parsed_sub_types {
-        if !st.iter().all(|s| SIMPLE_SUBMISSION_TYPES.contains(&s.as_str())) {
+        let tool_only = matches!(caller, UpdateCaller::Rest) && st.len() == 1 && st[0] == "external_tool";
+        if !tool_only && !st.iter().all(|s| SIMPLE_SUBMISSION_TYPES.contains(&s.as_str())) {
             return Err(Fallback("assignment update non-simple submission_types"));
         }
         st.join(",")
@@ -1880,6 +2009,47 @@ async fn update_action_as(
         .get("peer_reviews")
         .map(param_to_bool)
         .unwrap_or(existing.peer_reviews);
+    // an external tool assignment: `peer_reviews = false`, and its tag (`update_only`)
+    let mut tool_tag_write: Option<(Option<i64>, ToolTagInput, Option<(i64, String)>)> = None;
+    if new_sub_types == "external_tool" {
+        if new_peer_reviews || existing.peer_reviews {
+            return Err(Fallback("assignment update external tool peer reviews"));
+        }
+        if store::assignment_has_line_items(pool, asg_id).await? {
+            return Err(Fallback("assignment update external tool line items"));
+        }
+        let existing_tag = store::assignment_tool_tag(pool, asg_id).await?;
+        if let Some((_, ref ctype, cid, ref url, _, ref ws)) = existing_tag {
+            if ws != "active" || ctype.as_deref() != Some("ContextExternalTool") {
+                return Err(Fallback("assignment update external tool tag state"));
+            }
+            // `update_line_items` builds a 1.3 tool's resource link and line item
+            resolve_tool_tag_content(pool, course.id, url.as_deref().unwrap_or(""), cid).await?;
+        }
+        if let Some(t) = ap.get("external_tool_tag_attributes").map(parse_tool_tag).transpose()?.flatten() {
+            match existing_tag {
+                Some((id, _, cid, url, new_tab, _)) => {
+                    let new_tab_v = t.new_tab.unwrap_or(new_tab);
+                    let changed = url.as_deref() != Some(t.url.as_str())
+                        || new_tab_v != new_tab
+                        || t.content_id.is_some_and(|c| Some(c) != cid);
+                    if changed {
+                        // `associate_external_tool`: kept content, else the url's tool
+                        let content = match (t.content_id, cid) {
+                            (None, Some(c)) => Some((c, String::new())),
+                            (given, _) => resolve_tool_tag_content(pool, course.id, &t.url, given).await?,
+                        };
+                        let t = ToolTagInput { new_tab: Some(new_tab_v), ..t };
+                        tool_tag_write = Some((Some(id), t, content));
+                    }
+                }
+                None => {
+                    let content = resolve_tool_tag_content(pool, course.id, &t.url, t.content_id).await?;
+                    tool_tag_write = Some((None, t, content));
+                }
+            }
+        }
+    }
     let new_automatic_peer_reviews = ap
         .get("automatic_peer_reviews")
         .map(param_to_bool)
@@ -2158,6 +2328,25 @@ async fn update_action_as(
         },
     )
     .await?;
+    match tool_tag_write {
+        Some((Some(tag_id), ref t, ref content)) => {
+            store::update_assignment_tool_tag(pool, tag_id, content.as_ref().map(|c| c.0), &t.url, t.new_tab.flatten(), now).await?;
+        }
+        Some((None, ref t, ref content)) => {
+            store::insert_assignment_tool_tag(
+                pool,
+                asg_id,
+                content.as_ref().map(|c| c.0),
+                content.as_ref().map_or("No title", |c| c.1.as_str()),
+                &t.url,
+                t.new_tab.flatten(),
+                Some(course.root_account_id),
+                now,
+            )
+            .await?;
+        }
+        None => {}
+    }
     if let Some(a) = &associations {
         a.apply(&crate::user_content::Req::from(&call), asg_id).await?;
     }
