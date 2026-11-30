@@ -491,6 +491,11 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     } else {
         None
     };
+    // `shared/_static_notices`: `show_bouncing_channel_message?`
+    let bouncing_notice = shell.prefs.truthy("show_bouncing_channel_message");
+    if bouncing_notice && (bare || page.borderless_lti || page.mobile_embed) {
+        return Err(Fallback("bouncing channel notice outside the layout"));
+    }
     let template_name = if bare {
         "bare.html"
     } else if page.borderless_lti {
@@ -509,6 +514,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 fonts_css,
                 brand_css => shell.brand_url(a, "css", false),
                 theme_preview_account,
+                bouncing_notice,
                 theme_color => shell.brand.as_ref().and_then(|b| b.value("ic-brand-global-nav-bgd")).unwrap_or("#334451"),
                 head_js_env => !page.js_env_from_view && !js_env_off,
                 pre_cookie_consent => Tpl::from_safe_string(js_env["PRE_COOKIE_CONSENT"].as_str().unwrap_or("null").to_string()),

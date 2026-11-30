@@ -69,6 +69,15 @@
       You&#39;re editing your Canvas Theme! Apply or cancel changes from within the <a target="_top" href="/accounts/{{ theme_preview_account }}/theme_editor">Theme Editor</a>.
   </div>
 {%- endif %}
+{%- if bouncing_notice %}
+
+  <div role="alert" class="ic-flash-static ic-flash-warning">
+    <div class="ic-flash__icon" aria-hidden="true">
+      <i class="icon-warning"></i>
+    </div>
+    There appears to be a problem with one of your contact methods. Please check your <a href="/profile/settings">Settings Page</a>.
+  </div>
+{%- endif %}
 
 <div id="flash_message_holder"></div>
 <div id="flash_screenreader_holder"></div>

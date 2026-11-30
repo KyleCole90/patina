@@ -652,6 +652,7 @@ pub async fn editor_buttons(
         }
         let desc = match tool.description.as_deref() {
             None | Some("") => String::new(),
+            Some(d) if is_plain_paragraph(d) => format!("<p>{d}</p>\n"),
             Some(_) => return Err(Fallback("editor_button markdown description")),
         };
         let global_tool_id = shard * 10_000_000_000_000 + tool.id;
@@ -684,6 +685,14 @@ pub async fn editor_buttons(
         out.push(Value::Object(h));
     }
     Ok(out)
+}
+
+/// Text Redcarpet renders as one bare `<p>` that Sanitize leaves as is:
+/// starts with a letter, then only letters, digits, spaces, commas, periods.
+fn is_plain_paragraph(d: &str) -> bool {
+    d.starts_with(|c: char| c.is_ascii_alphabetic())
+        && !d.ends_with(' ')
+        && d.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | ',' | '.'))
 }
 
 /// `ContextExternalTool.visible?(visibility, user, context)`.

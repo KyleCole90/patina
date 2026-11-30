@@ -193,7 +193,7 @@ const KNOWN_PREFERENCES: &[&str] = &[
     "files_ui_version", "enable_speedgrader_grade_by_question",
     "discussions_splitscreen_view", "inbox_labels",
     "learning_mastery_gradebook_settings", "learner_dashboard_tab_selection",
-    "create_announcements_unlocked", "educator_dashboard_config",
+    "create_announcements_unlocked", "show_bouncing_channel_message", "educator_dashboard_config",
     "elementary_dashboard_disabled", "collapse_global_nav", "collapse_course_nav",
     "split_screen_view_deeply_nested_alert", "send_scores_in_emails_override",
     "unread_submission_annotations", "unread_rubric_comments", "manual_mark_as_read",
