@@ -49,6 +49,8 @@ struct View {
     verifier: Option<String>,
     /// Inline content: the files domain URL its iframe loads.
     iframe: Option<String>,
+    /// A Google Docs previewable file in a module: viewing it is a module read.
+    module_read: bool,
 }
 
 async fn show_page(req: Req, raw_cid: String, raw_id: String) -> Result<Response, Fallback> {
@@ -59,6 +61,11 @@ async fn show_page_in(req: Req, owner: Owner, raw_cid: String, raw_id: String) -
     let Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host, html_format } = req;
     let call = Call { origin: format!("{scheme}://{host}"), ctx, params, enc: Encoding::default() };
     let view = load(&call, owner, &raw_cid, &raw_id, &fullpath).await;
+    let module_item = call.params.has("module_item_id");
+    if module_item && matches!(view, Ok(Loaded::Redirect(_))) {
+        // the access log runs on the files domain redirect too
+        return Err(Fallback("files#show HTML module item inline redirect"));
+    }
     if let Ok(Loaded::Redirect(url)) = &view {
         let mut res = crate::redirect::found(url);
         let h = res.headers_mut();
@@ -70,10 +77,63 @@ async fn show_page_in(req: Req, owner: Owner, raw_cid: String, raw_id: String) -
     let Call { ctx, params, .. } = call;
     let req = Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host, html_format };
     match view? {
-        Loaded::Page(v) => render(&req, v).await,
+        Loaded::Page(v) => {
+            let (att, module_read) = (v.att.clone(), v.module_read);
+            let res = render(&req, v).await?;
+            // the page rendered: now its writes, so a fallback can't repeat them
+            if module_read && let Some(me) = req.ctx.login.as_ref().map(|l| l.user.id) {
+                // `attachment.context_module_action(@current_user, :read)` in `render_attachment`
+                let course = att.context_id.filter(|_| att.context_type.as_deref() == Some("Course"));
+                let course = course.ok_or(Fallback("files#show HTML module action non-course file"))?;
+                crate::routes::discussions::module_action::context_module_action(
+                    &req.ctx,
+                    course,
+                    me,
+                    &[("Attachment", att.id)],
+                    crate::routes::discussions::module_action::ModuleAction::Read,
+                )
+                .await?;
+            }
+            if module_item {
+                log_module_item_access(&req.ctx, &att).await?;
+            }
+            Ok(res)
+        }
         Loaded::NotFound(course) => not_found(&req, course).await,
         Loaded::Redirect(_) => unreachable!(),
     }
+}
+
+/// `log_attachment_access(@attachment) if params[:module_item_id]`: the
+/// after_action's `AssetUserAccess.log` in the file's own context.
+async fn log_module_item_access(ctx: &crate::ctx::Ctx, att: &fdb::AttachmentRow) -> Result<(), Fallback> {
+    let Some(login) = &ctx.login else { return Ok(()) };
+    if att.context_type.as_deref() != Some("Course") {
+        return Err(Fallback("files#show HTML module item non-course file"));
+    }
+    let pool = ctx.app.db.default_pool();
+    if canvas_db::settings::plugin_setting(pool, "asset_user_access_logs").await?.is_some() {
+        return Err(Fallback("asset_user_access_logs plugin"));
+    }
+    let cid = att.context_id.ok_or(Fallback("files#show HTML module item context"))?;
+    let course = canvas_db::page_env_store::course_env(pool, cid).await?.ok_or(Fallback("files#show HTML module item context"))?;
+    let me = login.user.id;
+    // `@context_membership`: the viewer's enrollment in the page's course
+    let membership = canvas_db::courses_rows::first_course_enrollment_type(pool, cid, me).await?;
+    canvas_db::courses_rows::log_course_asset_access(
+        pool,
+        me,
+        cid,
+        course.root_account_id,
+        &format!("attachment_{}", att.id),
+        "files",
+        "files",
+        membership.as_deref(),
+        att.display_name.as_deref(),
+        ctx.clock.now_naive(),
+    )
+    .await?;
+    Ok(())
 }
 
 /// `rescue_action_in_public` for RecordNotFound: `shared/errors/404_message`
@@ -125,8 +185,10 @@ enum Loaded {
 
 async fn load(call: &Call, owner: Owner, raw_cid: &str, raw_id: &str, fullpath: &str) -> Result<Loaded, Fallback> {
     for p in ["sf_verifier", "module_item_id", "download", "preview", "inline", "verifier", "access_token", "location", "instfs_id"] {
-        // the owner's own files keep a `verifier` in their links
-        if call.params.has(p) && !(owner == Owner::User && p == "verifier") {
+        // the owner's own files keep a `verifier` in their links; a course
+        // file opened from a module only logs the access too
+        let allowed = (owner == Owner::User && p == "verifier") || (owner == Owner::Course && p == "module_item_id");
+        if call.params.has(p) && !allowed {
             return Err(Fallback("files#show HTML special param"));
         }
     }
@@ -161,9 +223,7 @@ async fn load(call: &Call, owner: Owner, raw_cid: &str, raw_id: &str, fullpath: 
     let domain_root = AccountId(call.ctx.domain_root_account.id);
     let services = canvas_db::accounts::layout(pool, domain_root.0).await?.and_then(|a| a.allowed_services);
     // `context_module_action(@current_user, :read)` only matters for a file in a module
-    if google_docs_previewable(services.as_deref(), ct) && fdb::attachment_has_module_tags(pool, att.id).await? {
-        return Err(Fallback("files#show HTML google docs preview in a module"));
-    }
+    let module_read = google_docs_previewable(services.as_deref(), ct) && fdb::attachment_has_module_tags(pool, att.id).await?;
     if matches!(att.workflow_state.as_deref(), Some("pending_upload" | "processing")) {
         return Err(Fallback("files#show HTML preview processing"));
     }
@@ -178,7 +238,7 @@ async fn load(call: &Call, owner: Owner, raw_cid: &str, raw_id: &str, fullpath: 
         return Err(Fallback("files#show HTML locked"));
     }
     if owner == Owner::User && !inline_content {
-        return Ok(Loaded::Page(View { att, cid, owner, verifier, iframe: None }));
+        return Ok(Loaded::Page(View { att, cid, owner, verifier, iframe: None, module_read }));
     }
     let course = if owner == Owner::User { None } else { Some(canvas_flags::Target::load(&perm.env, canvas_db::feature_flags::ContextRef::Course(cid))
         .await
@@ -218,7 +278,7 @@ async fn load(call: &Call, owner: Owner, raw_cid: &str, raw_id: &str, fullpath: 
                     },
                 )
                 .await?;
-                return Ok(Loaded::Page(View { att, cid, owner, verifier, iframe: Some(src) }));
+                return Ok(Loaded::Page(View { att, cid, owner, verifier, iframe: Some(src), module_read }));
             }
         };
         let query = fullpath.split_once('?').map(|(_, q)| q).unwrap_or("");
@@ -237,9 +297,12 @@ async fn load(call: &Call, owner: Owner, raw_cid: &str, raw_id: &str, fullpath: 
             },
         )
         .await?;
+        if module_read {
+            return Err(Fallback("files#show HTML google docs preview in a module redirect"));
+        }
         return Ok(Loaded::Redirect(url));
     }
-    Ok(Loaded::Page(View { att, cid, owner, verifier, iframe: None }))
+    Ok(Loaded::Page(View { att, cid, owner, verifier, iframe: None, module_read }))
 }
 
 async fn render(req: &Req, v: View) -> Result<Response, Fallback> {

@@ -26,6 +26,7 @@ use serde_json::{Map, Value, json};
 
 use super::ported;
 
+mod file_session;
 mod rce_linked;
 mod safe_domain;
 mod services_api;
@@ -281,6 +282,7 @@ pub fn routes() -> Router<AppState> {
         .route("/files/pending", ported(post(files_create_pending)))
         .route("/files", ported(get(user_files_html::user_files_html)))
         .route("/files/", ported(get(user_files_html::user_files_html)))
+        .route("/file_session/clear", ported(get(file_session::clear_file_session)))
         .route("/files/folder", ported(get(user_files_html::user_files_html)))
         .route("/files/folder/{*full_path}", ported(get(user_files_html::user_files_html)))
         .route("/files/search", ported(get(user_files_html::user_files_html)))
