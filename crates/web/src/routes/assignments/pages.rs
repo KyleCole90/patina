@@ -37,6 +37,8 @@ use serde_json::{Map, Value, json};
 use sha2::Sha256;
 use yaml_rust2::Yaml;
 
+mod tool_page;
+
 use super::{jwt_encryption_key, parse_id, random_uuid_v4};
 use crate::AppState;
 use crate::api::Fallback;
@@ -1853,9 +1855,6 @@ async fn show_assignment_inner(
     let is_external_tool = a_row.submission_types.as_deref() == Some("external_tool");
     let is_wiki_page = a_row.submission_types.as_deref() == Some("wiki_page");
     let is_quiz_lti = is_external_tool && rows.external_tool_tags.get(&asg_id).is_some_and(|t| t.url.as_deref().is_some_and(|u| u.contains("quizzes")));
-    if is_external_tool {
-        return Err(Fallback("assignments#show external_tool"));
-    }
     if is_wiki_page {
         return Err(Fallback("assignments#show wiki_page"));
     }
@@ -1932,6 +1931,9 @@ async fn show_assignment_inner(
         && a2_param_ok
         && req.params.get("display") != Some("borderless")
     {
+        if is_external_tool {
+            return Err(Fallback("assignments#show a2 external_tool"));
+        }
         if store::user_is_active_observer(pool, course_id, me).await? {
             return Err(Fallback("assignments#show a2 observer"));
         }
@@ -2366,6 +2368,46 @@ async fn show_assignment_inner(
             )),
         );
     }
+    if is_external_tool {
+        // `content_tag_redirect` runs before the RCE env and the A2 teacher views
+        let desc = a_row.description.as_deref().unwrap_or("");
+        tool_page::guard(
+            &req,
+            &shell,
+            &ctx,
+            &fenv,
+            &course_target,
+            course_id,
+            asg_id,
+            is_quiz_lti,
+            in_module,
+            desc,
+            user_sub.as_ref().is_some_and(|s| s.submission_type.is_some() || s.grade.is_some() || s.score.is_some() || s.excused == Some(true)),
+        )
+        .await?;
+        if ctx.can("participate_as_student") {
+            return Err(Fallback("assignments#show external_tool teacher as student"));
+        }
+        let non_scoring_rubrics = fenv.feature_enabled(&root_target, "non_scoring_rubrics").await?;
+        let page = tool_page::ToolPage {
+            course_id,
+            assignment_id: asg_id,
+            title: &title,
+            points_possible: a_row.points_possible,
+            lti_context_id: a_row.lti_context_id.as_deref(),
+            submission_types: a_row.submission_types.as_deref().unwrap_or(""),
+            omit_from_final_grade: a_row.omit_from_final_grade,
+            description: desc,
+            overview: None,
+            can_update,
+            can_edit_assignments: ctx.can("manage_assignments_edit"),
+            can_view_sg_link,
+            non_scoring_rubrics,
+            show_external_tools_div: true,
+            env,
+        };
+        return tool_page::render(&req, &shell, ctx, page).await;
+    }
 
     let files_tab_enabled = ctx.tab_enabled(page::nav::TAB_FILES);
     insert_rce_js_env(
@@ -2494,7 +2536,7 @@ async fn show_assignment_inner(
     .await?;
     // `_submit_assignment` renders for a teacher who can also submit
     let submit = if can_submit {
-        Some(submit_form(&req, &fenv, &course_target, &root_target, &course_env, &account_chain, a_row, me).await?)
+        Some(submit_form(&req, &fenv, &course_target, &root_target, &course_env, &account_chain, a_row, me, &[]).await?)
     } else {
         None
     };
@@ -3301,6 +3343,7 @@ async fn submit_form(
     account_chain: &[penv::AccountSettingRow],
     a_row: &adb::Assignment,
     me: i64,
+    hw_tools: &[Value],
 ) -> Result<SubmitForm, Fallback> {
     let pool = req.ctx.app.db.default_pool();
     let st_raw = a_row.submission_types.as_deref().unwrap_or("");
@@ -3351,6 +3394,7 @@ async fn submit_form(
         show_comment_box => !limited_for_user,
         show_group_comment_hidden => can_make_group_comment && !a_row.grade_group_students_individually,
         show_group_comment_radios => can_make_group_comment && a_row.grade_group_students_individually,
+        external_tools => hw_tools,
     };
     Ok(SubmitForm {
         ctx,
@@ -3474,9 +3518,8 @@ async fn show_classic_student_view(
     } else {
         vec![]
     };
-    if !hw_tools.is_empty() {
-        return Err(Fallback("assignments#show homework_submission external tools"));
-    }
+    let (hw_tool_tabs, external_tools_json) =
+        tool_page::homework_tools(req, shell, course_env.account_id, course_env.root_account_id, &hw_tools).await?;
 
     // Load student submission & comments
     let raw_sub = store::find_student_submission_for_page(pool, asg_id, me).await?;
@@ -3652,6 +3695,66 @@ async fn show_classic_student_view(
         }
     }
 
+    if a_row.submission_types.as_deref() == Some("external_tool") {
+        // `content_tag_redirect` needs `@unlocked`; a locked one shows this page
+        if lock.is_some() {
+            return Err(Fallback("assignments#show external_tool locked"));
+        }
+        let is_quiz_lti = rows
+            .external_tool_tags
+            .get(&asg_id)
+            .is_some_and(|t| t.url.as_deref().is_some_and(|u| u.contains("quizzes")));
+        tool_page::guard(
+            req,
+            shell,
+            &ctx,
+            fenv,
+            course_target,
+            course_id,
+            asg_id,
+            is_quiz_lti,
+            in_module,
+            desc_raw,
+            current_user_sub.is_some(),
+        )
+        .await?;
+        if a_row.allowed_attempts.is_some_and(|n| n > 0) {
+            return Err(Fallback("assignments#show external_tool allowed attempts"));
+        }
+        let overview = if ctx.can("participate_as_student") {
+            let (available, duration) =
+                format_available_dates(eff_unlock_at, eff_lock_at, enable_course_paces, now);
+            Some(tool_page::Overview {
+                due: eff_due_at.map(|d| (present_date_utc(d, now, false), present_time_utc(d))),
+                points: (!rqd).then(|| format_points_display(a_row.points_possible)),
+                submitting: readable_submission_types(a_row.submission_types.as_deref()).unwrap_or_default(),
+                available: available.map(|a| (a, duration)),
+            })
+        } else {
+            None
+        };
+        let non_scoring_rubrics = fenv.feature_enabled(root_target, "non_scoring_rubrics").await?;
+        let title = a_row.title.clone().unwrap_or_default();
+        let page = tool_page::ToolPage {
+            course_id,
+            assignment_id: asg_id,
+            title: &title,
+            points_possible: a_row.points_possible,
+            lti_context_id: a_row.lti_context_id.as_deref(),
+            submission_types: "external_tool",
+            omit_from_final_grade: a_row.omit_from_final_grade,
+            description: desc_raw,
+            overview,
+            can_update,
+            can_edit_assignments: ctx.can("manage_assignments_edit"),
+            can_view_sg_link: false,
+            non_scoring_rubrics,
+            show_external_tools_div: true,
+            env,
+        };
+        return tool_page::render(req, shell, ctx, page).await;
+    }
+
     let files_tab_enabled = ctx.tab_enabled(page::nav::TAB_FILES);
     insert_rce_js_env(
         &mut env,
@@ -3714,7 +3817,7 @@ async fn show_classic_student_view(
     let enhanced_rubrics = enh_rubrics_site && enh_rubrics_course;
 
     env.insert("EULA_URL".into(), Value::Null);
-    env.insert("EXTERNAL_TOOLS".into(), json!([]));
+    env.insert("EXTERNAL_TOOLS".into(), external_tools_json);
     env.insert(
         "PERMISSIONS".into(),
         json!({
@@ -3868,7 +3971,7 @@ async fn show_classic_student_view(
     // Submit assignment form (`!@locked && can_do(@assignment, @current_user, :submit)`)
     let show_submit_form = lock.is_none() && can_submit;
     let submit = if show_submit_form {
-        Some(submit_form(req, fenv, course_target, root_target, course_env, account_chain, a_row, me).await?)
+        Some(submit_form(req, fenv, course_target, root_target, course_env, account_chain, a_row, me, &hw_tool_tabs).await?)
     } else {
         None
     };

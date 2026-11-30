@@ -1,0 +1,322 @@
+//! `assignments#show` for an `external_tool` assignment:
+//! `content_tag_redirect` renders `lti/framed_launch` with the
+//! `assignments/lti_header` prepended and `context_modules/tool_sequence_footer`
+//! appended.
+
+use axum::response::Response;
+use serde_json::{Map, Value, json};
+
+use super::{Fallback, Page, Req, Shell, templates};
+use crate::page::nav::esc;
+use crate::page::{self, CourseShell, Crumb};
+use crate::routes::lti::{AssignmentLaunchArgs, assignment_launch};
+
+/// The student overview (`assignments/_student_assignment_overview`), when
+/// the viewer participates as a student.
+pub(super) struct Overview {
+    pub due: Option<(String, String)>,
+    pub points: Option<String>,
+    pub submitting: String,
+    pub available: Option<(String, Option<String>)>,
+}
+
+pub(super) struct ToolPage<'a> {
+    pub course_id: i64,
+    pub assignment_id: i64,
+    pub title: &'a str,
+    pub points_possible: Option<f64>,
+    pub lti_context_id: Option<&'a str>,
+    pub submission_types: &'a str,
+    pub omit_from_final_grade: bool,
+    pub description: &'a str,
+    pub overview: Option<Overview>,
+    /// `can_do(@assignment, @current_user, :update)`
+    pub can_update: bool,
+    pub can_edit_assignments: bool,
+    pub can_view_sg_link: bool,
+    pub non_scoring_rubrics: bool,
+    pub show_external_tools_div: bool,
+    /// the show page's `js_env` so far
+    pub env: Map<String, Value>,
+}
+
+pub(super) async fn render(
+    req: &Req,
+    shell: &Shell,
+    ctx: CourseShell,
+    p: ToolPage<'_>,
+) -> Result<Response, Fallback> {
+    let launch = assignment_launch(
+        req,
+        shell,
+        &AssignmentLaunchArgs {
+            course_id: p.course_id,
+            assignment_id: p.assignment_id,
+            title: p.title,
+            points_possible: p.points_possible,
+            lti_context_id: p.lti_context_id,
+            submission_types: p.submission_types,
+        },
+    )
+    .await?;
+    let cid = p.course_id;
+    let base = &shell.base_url;
+
+    // `js_env` keys in the order Rails first sets them
+    let mut env = Map::new();
+    for (k, v) in p.env {
+        let after_media = k == "media_comment_asset_string";
+        let v = if k == "ASSIGNMENT_POINTS_POSSIBLE" { json!(p.points_possible) } else { v };
+        env.insert(k, v);
+        if after_media {
+            env.insert("LTI_TOOL".into(), json!("true"));
+            env.insert("LTI_TOOL_ID".into(), json!(launch.tool_id));
+            env.insert("LTI_TOOL_SELECTION_WIDTH".into(), launch.selection_width.clone());
+            env.insert("LTI_TOOL_SELECTION_HEIGHT".into(), launch.selection_height.clone());
+        }
+    }
+    env.insert("PERMISSIONS".into(), json!({ "manage_rubrics": p.can_update }));
+    if !launch.new_tab {
+        env.insert("redirect_return_success_url".into(), json!(launch.success_url));
+        env.insert("redirect_return_cancel_url".into(), json!(launch.success_url));
+    }
+    env.insert("LTI_TOOL_FORM_ID".into(), json!(launch.tool_form_id));
+    if let Some(delay) = &launch.form_submit_delay {
+        env.insert("LTI_FORM_SUBMIT_DELAY".into(), json!(delay));
+    }
+    if p.can_update {
+        // `shared/_rubric_dialog`
+        env.insert(
+            "context_rubric_associations_url".into(),
+            json!(format!("/courses/{cid}/rubric_associations")),
+        );
+    }
+
+    let mut html = String::with_capacity(16384);
+    // `assignments/_lti_header`
+    if p.omit_from_final_grade {
+        html.push_str(
+            "  <div class=\"alert alert-info omit-from-final-warning\">\n    This assignment does not count toward the final grade.\n  </div>\n",
+        );
+    }
+    html.push_str(&format!(
+        "<div id='assignment_show'>\n  <div class='assignment-title'>\n    <div class='title-content'>\n      <div style='margin-top: 2rem'>\n        <h1 class=\"title\">\n          {}\n        </h1>\n      </div>\n    </div>\n    <div class='assignment-buttons'>\n      <span style=\"display: inline-block\">\n        \n\n      </span>\n    </div>\n  </div>\n",
+        esc(p.title)
+    ));
+    if let Some(o) = &p.overview {
+        html.push_str(&overview_html(o));
+    }
+    html.push_str("</div>\n");
+    if !p.description.trim().is_empty() {
+        html.push_str(&format!(
+            "  <div class=\"description user_content\" style=\"margin: 20px\">\n    {}\n  </div>\n",
+            p.description
+        ));
+    }
+    html.push_str(&launch.html);
+    if p.can_update {
+        html.push_str(&format!(
+            "    <div class=\"content-box\" id=\"assignment-rubric-section\">\n      <a\n        href=\"/courses/{cid}/rubrics\"\n        class=\"add_rubric_link Button icon-plus\"\n        style=\"\"\n      >\n        <span aria-hidden=\"true\">Rubric</span>\n        <span class=\"screenreader-only\">Add Rubric</span>\n      </a>\n    </div>\n"
+        ));
+    }
+    html.push_str("<!--Show partial rubrics ERB if enhanced_rubrics_assignments is not enabled or in Student View-->\n");
+    let assets = page::assets::get().map_err(Fallback)?;
+    let find_png = assets.url_for("images/find.png").unwrap_or_else(|| "/images/find.png".into());
+    let rubric_comment_png = assets
+        .url_for("images/rubric_comment.png")
+        .unwrap_or_else(|| "/images/rubric_comment.png".into());
+    let rubrics = templates()
+        .get_template("rubrics_component.html")
+        .map_err(|_| Fallback("rubrics_component template"))?
+        .render(minijinja::context! {
+            course_id => cid,
+            assignment_id => p.assignment_id,
+            base_url => base,
+            find_png => &find_png,
+            rubric_comment_png => &rubric_comment_png,
+            has_module_tags => false,
+            can_update => p.can_update,
+            non_scoring_rubrics => p.non_scoring_rubrics,
+            show_grading => true,
+            show_external_tools_div => p.show_external_tools_div,
+            active_rubric_html => "",
+            has_active_rubric => false,
+        })
+        .map_err(|_| Fallback("rubrics_component render"))?;
+    html.push_str(&rubrics);
+    html.push_str("\n<div id=\"module_sequence_footer\"></div>\n");
+
+    // `context_modules/_tool_sequence_footer`'s right side
+    let mut right = String::new();
+    if p.can_edit_assignments {
+        let return_to = form_urlencoded::byte_serialize(req_url(req, base).as_bytes()).collect::<String>();
+        right.push_str(&format!(
+            "      <a href=\"/courses/{cid}/assignments/{}/edit?return_to={return_to}\" class=\"btn button-sidebar-wide\">\n        <i class=\"icon-edit\"></i>\n        Edit Assignment Settings\n      </a>\n",
+            p.assignment_id
+        ));
+    }
+    if p.can_view_sg_link {
+        right.push_str("      <div id=\"student_group_filter_container\"></div>\n      <div id=\"speed_grader_link_container\"></div>\n");
+    }
+
+    let student_view_button = ctx.can("use_student_view").then(|| format!("/courses/{cid}/student_view/1"));
+    let mut js_bundles = vec!["external_tools_show"];
+    if !launch.new_tab {
+        js_bundles.push("external_tool_redirect");
+    }
+    js_bundles.push("edit_rubric");
+    js_bundles.push("module_sequence_footer");
+    let page = ctx.page_k5_mode(
+        shell,
+        Page {
+            title: Some(p.title.to_string()),
+            js_bundles,
+            css_bundles: if p.can_update {
+                vec!["assignments", "learning_outcomes", "side_tabs_table"]
+            } else {
+                vec!["assignments", "learning_outcomes"]
+            },
+            body_classes: vec!["ic-framed-lti-tool"],
+            env,
+            crumbs: vec![
+                Crumb::link("Assignments", format!("/courses/{cid}/assignments")),
+                Crumb::link(p.title.to_string(), format!("{base}/courses/{cid}/assignments/{}", p.assignment_id)),
+                Crumb { name: p.title.to_string(), url: None },
+            ],
+            active_tab: Some("assignments"),
+            context_in_env: true,
+            content: html,
+            right_side: (!right.is_empty()).then_some(right),
+            student_view_button,
+            ..Page::default()
+        },
+    );
+    page::render(req, shell, page).await
+}
+
+/// `request.url`
+fn req_url(req: &Req, base: &str) -> String {
+    format!("{base}{}", req.fullpath)
+}
+
+fn overview_html(o: &Overview) -> String {
+    let mut out = String::from(
+        "<ul class='student-assignment-overview'>\n  <li>\n    <span class='title'>Due</span>\n    <span class='value'>\n          <span class=\"date_text\">\n",
+    );
+    match &o.due {
+        Some((date, time)) => out.push_str(&format!(
+            "            <span class=\"display_date\">{}</span> by <span class=\"display_time\">{}</span>\n",
+            esc(date),
+            esc(time)
+        )),
+        None => out.push_str("              No Due Date\n"),
+    }
+    out.push_str("          </span><!--\n        --></span>\n  </li>\n");
+    if let Some(points) = &o.points {
+        out.push_str(&format!(
+            "    <li>\n      <span class='title'>Points</span>\n      <span class='value'>{}</span>\n    </li>\n",
+            esc(points)
+        ));
+    }
+    out.push_str(&format!(
+        "    <li>\n      <span class='title'>Submitting</span>\n      <span class='value'>{}</span>\n    </li>\n",
+        esc(&o.submitting)
+    ));
+    if let Some((avail, duration)) = &o.available {
+        out.push_str(&format!(
+            "<li>\n    <span class=\"title\">Available</span>\n    <span class=\"value\"> {}{} </span>\n  </li>",
+            esc(avail),
+            duration
+                .as_ref()
+                .map(|d| format!(" <span style=\"font-size: 0.8em;\">{}</span>", esc(d)))
+                .unwrap_or_default()
+        ));
+    }
+    out.push_str("\n  <div class=\"clear\"></div>\n</ul>\n");
+    out
+}
+
+/// What the tool page doesn't model yet: hand those to Rails.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn guard(
+    req: &Req,
+    shell: &Shell,
+    ctx: &CourseShell,
+    fenv: &canvas_flags::Env<'_>,
+    course_target: &canvas_flags::Target,
+    course_id: i64,
+    asg_id: i64,
+    is_quiz_lti: bool,
+    in_module: bool,
+    description: &str,
+    has_current_submission: bool,
+) -> Result<(), Fallback> {
+    if is_quiz_lti {
+        return Err(Fallback("assignments#show external_tool quiz_lti"));
+    }
+    if req.params.get("display").is_some() || req.params.get("module_item_id").is_some() {
+        return Err(Fallback("assignments#show external_tool display or module item"));
+    }
+    if in_module {
+        // `@module_tag`: the sequence footer and mark-as-done
+        return Err(Fallback("assignments#show external_tool module item"));
+    }
+    if has_current_submission {
+        // `lti/_conditional_submission_sidebar`
+        return Err(Fallback("assignments#show external_tool submission sidebar"));
+    }
+    if fenv.feature_enabled(course_target, "enhanced_rubrics").await? {
+        return Err(Fallback("assignments#show external_tool enhanced rubrics"));
+    }
+    if ["data-api-endpoint", "/courses/", "/files/", "<iframe", "<script", "<object", "<embed", "equation_images", "media_comment"]
+        .iter()
+        .any(|m| description.contains(m))
+    {
+        return Err(Fallback("assignments#show complex description html"));
+    }
+    let pool = req.ctx.app.db.default_pool();
+    if super::super::rubric_views::load_active_rubric(req, shell, pool, ctx, course_id, asg_id).await?.is_some() {
+        return Err(Fallback("assignments#show external_tool active rubric"));
+    }
+    Ok(())
+}
+
+/// `@external_tools` (`homework_submission` placement) for the submit form:
+/// its tab and pane per tool, and `EXTERNAL_TOOLS`
+/// (`external_tools_json(@external_tools, @context, @current_user, session)`).
+pub(super) async fn homework_tools(
+    req: &Req,
+    shell: &Shell,
+    account_id: i64,
+    root_account_id: i64,
+    display: &[Value],
+) -> Result<(Vec<Value>, Value), Fallback> {
+    if display.is_empty() {
+        return Ok((vec![], json!([])));
+    }
+    let pool = req.ctx.app.db.default_pool();
+    let ids: Vec<i64> = display.iter().filter_map(|h| h.get("id").and_then(Value::as_i64)).collect();
+    let mut rows = canvas_db::lti_rows::find_external_tools_by_ids(pool, &ids).await?;
+    rows.sort_by_key(|r| ids.iter().position(|&i| i == r.id));
+    if rows.len() != ids.len() {
+        return Err(Fallback("assignments#show homework_submission tool rows"));
+    }
+    let tabs = rows
+        .iter()
+        .zip(display)
+        .map(|(t, h)| json!({ "id": t.id, "name": t.name, "label": h.get("title").cloned().unwrap_or(Value::Null) }))
+        .collect();
+    let call = crate::api::Call {
+        ctx: req.ctx.clone(),
+        params: req.params.clone(),
+        enc: crate::api::Encoding::default(),
+        origin: shell.base_url.clone(),
+    };
+    let e = crate::routes::lti::Env::new(&call).await?;
+    let mut placements: std::collections::HashMap<i64, Vec<String>> = std::collections::HashMap::new();
+    for (tid, p) in canvas_db::lti_rows::placements_for_tools(pool, &ids).await? {
+        placements.entry(tid).or_default().push(p);
+    }
+    let json = crate::routes::lti::serialize_tools(&e, &rows, &placements, account_id, root_account_id).await?;
+    Ok((tabs, Value::Array(json)))
+}

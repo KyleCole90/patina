@@ -7,6 +7,11 @@
       {% if has_online_text_entry %}<li><a href="#submit_online_text_entry_form" class="submit_online_text_entry_option">Text Entry</a></li>{% endif %}
       {% if has_online_url %}<li><a href="#submit_online_url_form" class="submit_online_url_option">Website URL</a></li>{% endif %}
       {% if has_media_recording %}<li><a href="#submit_media_recording_form" class="submit_media_recording_option">Media</a></li>{% endif %}
+      {% for t in external_tools %}<li><a href="#submit_from_external_tool_form_{{ t.id }}"
+          class="external-tool"
+          data-id="{{ t.id }}"
+          data-name="{{ t.name }}">{{ t.label }}</a></li>
+      {% endfor %}
     </ul>
     {% if has_online_upload %}<form id="submit_online_upload_form" class="submit_assignment_form" enctype="multipart/form-data" action="/courses/{{ course_id }}/assignments/{{ assignment_id }}/submissions" accept-charset="UTF-8" method="post"><input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" />{{ csrf_input|safe }}
     <input value="online_upload" autocomplete="off" type="hidden" name="submission[submission_type]" id="submission_submission_type" />
@@ -242,5 +247,7 @@
           <h3>Media recordings are not enabled for this Canvas site</h3>
           <p>Media recordings are not enabled for this Canvas site, and you will not be able to submit these types of assignments.  Please contact your instructor about changing the settings for this assignment, or your system administrator about enabling media recordings.</p>
         </div>{% endif %}
+    {% for t in external_tools %}<div id="submit_from_external_tool_form_{{ t.id }}" style="padding: 5px 5px 0 5px;"></div>
+    {% endfor %}
   </div>
 </div>{% endif %}
