@@ -2343,7 +2343,11 @@ pub(crate) async fn known_user_json(pool: &canvas_db::PgPool, user_id: i64) -> R
                 })
             }),
             "workflow_state": row.workflow_state,
-            "time_zone": row.time_zone,
+            // `time_zone_attribute` serializes the zone as its tzinfo name
+            "time_zone": match row.time_zone.as_deref() {
+                Some(tz) => Some(super::profile_api::tz_to_iana(tz)?),
+                None => None,
+            },
             "created_at": fmt_dt(Some(row.created_at)),
             "updated_at": fmt_dt(Some(row.updated_at)),
             "avatar_image_url": row.avatar_image_url,
@@ -2503,7 +2507,9 @@ pub(crate) async fn profile_core_json(c: ProfileCore<'_>) -> Result<Map<String, 
                 "sortable_name",
                 "sis_user_id",
                 "sis_login_id",
-                "login_id",
+                // `user_json` adds `login_id` only where the context grants
+                // `view_user_logins`; a profile never does, so it comes last
+                // from the `||=` below
                 "avatar_url",
                 "integration_id",
                 "pronouns",

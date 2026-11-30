@@ -296,14 +296,14 @@ async fn canvas_new_action(ctx: Ctx, parts: axum::http::request::Parts, auth_typ
         return super::login::not_found_page(ctx, &parts).await;
     };
 
-    // Custom brand config modifies login logo / bg color / bg image / CSS
-    if db::account_brand_config_md5(pool, root_id)
+    // A custom brand config (the root's, or a theme editor preview in the
+    // session) changes the logo, background and CSS; only the new login UI,
+    // which renders in the shared layout, reads it
+    let custom_brand = db::account_brand_config_md5(pool, root_id)
         .await
         .map_err(|_| Fallback("db error"))?
         .is_some()
-    {
-        return Err(Fallback("login/canvas custom brand_config"));
-    }
+        || ctx.session.as_ref().is_some_and(|s| s.brand_config.is_some());
 
     let Some(root_row) = db::find_account(pool, root_id)
         .await
@@ -440,10 +440,24 @@ async fn canvas_new_action(ctx: Ctx, parts: axum::http::request::Parts, auth_typ
     if auth_type != "canvas" && !new_login_ui {
         return Err(Fallback("login/ldap classic page"));
     }
+    // the classic page builds its own layout (not the shared shell), which
+    // stays with the default brand
+    if custom_brand && !new_login_ui {
+        return Err(Fallback("login/canvas custom brand_config"));
+    }
     if new_login_ui {
         if allow_robot_indexing {
             return Err(Fallback("new login page with robot indexing"));
         }
+        let mut req = Req::from_parts(ctx, &parts);
+        // the bare layout renders no flash; the handler's own session write sweeps it
+        if let Some(sess) = req.ctx.session.as_mut() {
+            sess.flash = None;
+            sess.page_state_besides_flash = false;
+            sess.page_state_besides_flash_and_brand = false;
+        }
+        let shell = if req.ctx.login.is_some() { Shell::load(&req).await? } else { Shell::load_anonymous(&req).await? };
+        let pool = req.ctx.app.db.default_pool();
         let content = render_new_login_html(
             pool,
             a,
@@ -461,15 +475,10 @@ async fn canvas_new_action(ctx: Ctx, parts: axum::http::request::Parts, auth_typ
             confetti_branding,
             discovery_allowed,
             &flash_notices,
+            shell.brand.as_ref(),
+            _custom_labels_flag,
         )
         .await?;
-        let mut req = Req::from_parts(ctx, &parts);
-        // the bare layout renders no flash; the handler's own session write sweeps it
-        if let Some(sess) = req.ctx.session.as_mut() {
-            sess.flash = None;
-            sess.page_state_besides_flash = false;
-        }
-        let shell = if req.ctx.login.is_some() { Shell::load(&req).await? } else { Shell::load_anonymous(&req).await? };
         let page = Page {
             title: Some("Log in to Canvas".into()),
             content,
@@ -814,6 +823,8 @@ pub(crate) async fn render_login_error(
             confetti_branding,
             discovery_allowed,
             &notices,
+            None,
+            false,
         )
         .await?
     } else {
@@ -1092,6 +1103,8 @@ async fn render_new_login_html(
     confetti_branding: bool,
     discovery_allowed: bool,
     notices: &[Value],
+    brand: Option<&crate::page::brand::ActiveBrand>,
+    custom_labels: bool,
 ) -> Result<String, Fallback> {
     let _ = (a, shard, base_url, default_host, allow_robot_indexing, confetti_branding, notices);
     // `TermsOfService.ensure_terms_for_account` creates the row when missing
@@ -1171,8 +1184,19 @@ async fn render_new_login_html(
     if !login_handle_name.is_empty() {
         attrs.push(("data-login-handle-name", login_handle_name.to_string()));
     }
-    // Default brand config -> `ic-brand-Login-body-bgd-color` (brandable_variables.json)
-    attrs.push(("data-body-bg-color", "#334451".into()));
+    // `login_logo_url` / `login_logo_text`: a logo other than the default
+    let value = |name: &str| brand.and_then(|b| b.value(name));
+    if let Some(logo) = value("ic-brand-Login-logo").filter(|l| *l != "login/canvas-logo.svg") {
+        attrs.push(("data-login-logo-url", logo.to_string()));
+        if let Some(short) = root.name.as_deref().filter(|n| !n.is_empty()) {
+            attrs.push(("data-login-logo-text", short.to_string()));
+        }
+    }
+    // `ic-brand-Login-body-bgd-color` (default from brandable_variables.json)
+    attrs.push(("data-body-bg-color", value("ic-brand-Login-body-bgd-color").unwrap_or("#334451").to_string()));
+    if let Some(img) = value("ic-brand-Login-body-bgd-image") {
+        attrs.push(("data-body-bg-image", img.to_string()));
+    }
     if previewing {
         attrs.push(("data-is-preview-mode", "true".into()));
     }
@@ -1203,6 +1227,22 @@ async fn render_new_login_html(
     }
     if discovery_enabled {
         attrs.push(("data-discovery-enabled", "true".into()));
+    }
+    // `custom_message_for`: explicit values only, newlines folded
+    if custom_labels {
+        for (var, attr) in [
+            ("ic-brand-Login-custom-message", "data-custom-message-login"),
+            ("ic-brand-Registration-custom-message", "data-custom-message-registration"),
+            ("ic-brand-Registration-parent-custom-message", "data-custom-message-registration-parent"),
+        ] {
+            if let Some(v) = value(var) {
+                let folded: String = v.split(['\r', '\n']).filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" ");
+                let folded = folded.trim();
+                if !folded.is_empty() {
+                    attrs.push((attr, folded.to_string()));
+                }
+            }
+        }
     }
     if let Some(u) = fft_url {
         attrs.push(("data-free-for-teacher-registration-url", u));
