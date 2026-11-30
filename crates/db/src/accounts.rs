@@ -29,7 +29,7 @@ pub async fn special(pool: &PgPool, kind: &str) -> Result<Option<Account>, sqlx:
 
 /// `Account.get_special_account(kind, name)` with creation when missing:
 /// creates the special root account, its default enrollment term, Canvas auth
-/// provider, default terms of service, 8 built-in roles, and `{kind}_account_id`
+/// provider, 8 built-in roles, and `{kind}_account_id`
 /// setting in a single serialized transaction.
 pub async fn ensure_special(
     pool: &PgPool,
@@ -128,15 +128,8 @@ pub async fn ensure_special(
     .execute(&mut *tx)
     .await?;
 
-    sqlx::query(
-        "INSERT INTO public.terms_of_services (
-            terms_type, passive, account_id, created_at, updated_at, workflow_state
-         ) VALUES ('default', true, $1, $2, $2, 'active')",
-    )
-    .bind(acc.id)
-    .bind(now)
-    .execute(&mut *tx)
-    .await?;
+    // no terms of service: the test-mode Rails server sets
+    // `TermsOfService.skip_automatic_terms_creation` (rust/harness/rails_test_mode.rb)
 
     for base_type in [
         "AccountAdmin",
