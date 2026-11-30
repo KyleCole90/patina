@@ -8,6 +8,7 @@
 //! exactly as Rails would is a [`Fallback`], and Rails answers instead.
 
 pub mod assets;
+pub mod brand;
 pub mod context;
 mod env;
 pub mod env_helpers;

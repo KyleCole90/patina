@@ -48,6 +48,11 @@ pub struct Shell {
     /// set when an account below the root overrides one of them. Pages with a
     /// course, account or group context read their own account instead.
     pub brand_flags: Option<HashMap<&'static str, bool>>,
+    /// `active_brand_config`: the root account's compiled brand config or a
+    /// theme editor preview; `None` for the default theme.
+    pub brand: Option<super::brand::ActiveBrand>,
+    /// `session.has_key?(:brand_config)`: the theme editor preview notice.
+    pub brand_preview: bool,
     /// `!service_enabled?(:google_docs_previews)`: `INST.disableGooglePreviews`.
     pub google_previews_disabled: bool,
     /// `JS_ENV_ROOT_ACCOUNT_SERVICES`: `service_enabled?(:account_survey_notifications)`.
@@ -199,7 +204,7 @@ const KNOWN_PREFERENCES: &[&str] = &[
 /// `params` that switch layout modes the port doesn't render.
 const UNPORTED_PARAMS: &[&str] = &[
     "content_only", "hide_global_nav", "session_timezone", "global_includes",
-    "no_avatar_fallback", "previewing_from_themeeditor", "editing_brand_config", "embed",
+    "no_avatar_fallback", "editing_brand_config", "embed",
 ];
 
 /// The icons `_new_nav_header` renders from `shared/svg` partials.
@@ -324,7 +329,7 @@ impl Shell {
             return Err(Fallback("page with token auth"));
         }
         // a flash is rendered by `layout::render` and swept by `serve`
-        if ctx.session.as_ref().is_some_and(|s| s.page_state_besides_flash || s.require_terms) {
+        if ctx.session.as_ref().is_some_and(|s| s.page_state_besides_flash_and_brand || s.require_terms) {
             return Err(Fallback("session state"));
         }
         if UNPORTED_PARAMS
@@ -434,9 +439,6 @@ impl Shell {
         };
         let open_registration = root_settings.truthy("open_registration")
             && canvas_db::nav_tabs::has_canvas_auth_provider(pool, root.id).await?;
-        if accounts::any_brand_config(pool).await? {
-            return Err(Fallback("brand_config"));
-        }
         let k5_association = unported::k5_user_association(pool, me).await?;
         if unported::user_preference_values_besides(pool, me, allow.course_nicknames).await? {
             return Err(Fallback("user_preference_values"));
@@ -486,6 +488,15 @@ impl Shell {
                 user_target = Some(target);
             }
         }
+        let session_brand = ctx.session.as_ref().and_then(|s| s.brand_config.clone());
+        let brand_preview = session_brand.is_some();
+        let brand = super::brand::resolve(
+            pool,
+            root.id,
+            session_brand.as_ref().map(|m| m.as_deref()),
+            flags[&(Owner::User, "high_contrast")],
+        )
+        .await?;
         // `csp_enforced?` adds `ENV.csp`; [`super::csp`] works it out for
         // the pages that opt in
         if flags[&(Owner::Root, "javascript_csp")] && !allow.csp {
@@ -611,6 +622,8 @@ impl Shell {
             root,
             flags,
             brand_flags,
+            brand,
+            brand_preview,
             google_previews_disabled,
             survey_notifications,
             can_see_dyslexic,
@@ -663,7 +676,7 @@ impl Shell {
         if ctx.login.is_some() {
             return Err(Fallback("anonymous layout with a login"));
         }
-        if ctx.session.as_ref().is_some_and(|s| s.page_state_besides_flash || s.require_terms) {
+        if ctx.session.as_ref().is_some_and(|s| s.page_state_besides_flash_and_brand || s.require_terms) {
             return Err(Fallback("session state"));
         }
         if UNPORTED_PARAMS.iter().any(|p| req.params.get(p).is_some()) {
@@ -707,9 +720,6 @@ impl Shell {
         };
         let open_registration = root_settings.truthy("open_registration")
             && canvas_db::nav_tabs::has_canvas_auth_provider(pool, root.id).await?;
-        if accounts::any_brand_config(pool).await? {
-            return Err(Fallback("brand_config"));
-        }
         let tools = canvas_db::nav_tabs::active_tools(pool).await?;
         if !super::context::tools_supported(&tools) {
             return Err(Fallback("LTI tools"));
@@ -767,6 +777,9 @@ impl Shell {
             features_used: None,
             created_at: chrono::DateTime::UNIX_EPOCH.naive_utc(),
         };
+        let session_brand = ctx.session.as_ref().and_then(|s| s.brand_config.clone());
+        let brand_preview = session_brand.is_some();
+        let brand = super::brand::resolve(pool, root.id, session_brand.as_ref().map(|m| m.as_deref()), false).await?;
         Ok(Shell {
             user,
             email: None,
@@ -787,6 +800,8 @@ impl Shell {
             root,
             flags,
             brand_flags: None,
+            brand,
+            brand_preview,
             can_see_dyslexic: false,
             has_groups: false,
             open_registration,
@@ -1038,6 +1053,14 @@ impl Shell {
     }
 
     /// `css_variant`.
+    /// `active_brand_config_url(kind, force_high_contrast:)`.
+    pub fn brand_url(&self, a: &super::assets::Assets, kind: &str, force_high_contrast: bool) -> String {
+        match &self.brand {
+            Some(b) if !force_high_contrast => b.url(kind, &a.default_brand_md5),
+            _ => a.default_brand_url(kind, force_high_contrast || self.flag(Owner::User, "high_contrast")),
+        }
+    }
+
     pub fn css_variant(&self, force_high_contrast: bool) -> String {
         let hc = self.flag(Owner::User, "high_contrast") || force_high_contrast;
         format!(

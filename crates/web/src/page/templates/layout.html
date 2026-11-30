@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#334451">
+  <meta name="theme-color" content="{{ theme_color }}">
   <meta name="robots" content="noindex,nofollow" />
   <title>{{ title }}</title>
 
@@ -63,6 +63,12 @@
     <h1>You need to have JavaScript enabled in order to access this site.</h1>
   </div>
 </noscript>
+{%- if theme_preview_account %}
+
+  <div role="alert" class="ic-flash-static ic-flash-info ic-flash--Theme-Editor">
+      You&#39;re editing your Canvas Theme! Apply or cancel changes from within the <a target="_top" href="/accounts/{{ theme_preview_account }}/theme_editor">Theme Editor</a>.
+  </div>
+{%- endif %}
 
 <div id="flash_message_holder"></div>
 <div id="flash_screenreader_holder"></div>

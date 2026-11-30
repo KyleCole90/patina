@@ -1680,3 +1680,31 @@ pub async fn sis_import_state(pool: &PgPool, account_id: i64, user_id: i64) -> R
     .fetch_one(pool)
     .await
 }
+
+/// A `brand_configs` row as `row_to_json` (column order, for `as_json`).
+pub async fn brand_config_json(pool: &PgPool, md5: &str) -> Result<Option<String>, DbError> {
+    Ok(sqlx::query_scalar("SELECT row_to_json(b)::text FROM public.brand_configs b WHERE md5 = $1")
+        .bind(md5)
+        .fetch_optional(pool)
+        .await?)
+}
+
+/// Brand configs outside `root_id` that `effective_brand_config` could pick:
+/// any other account's own, including the site admin's.
+pub async fn brand_configs_besides_root(pool: &PgPool, root_id: i64) -> Result<bool, DbError> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.accounts WHERE brand_config_md5 IS NOT NULL AND id <> $1)",
+    )
+    .bind(root_id)
+    .fetch_one(pool)
+    .await?)
+}
+
+/// `account.brand_config_md5`.
+pub async fn account_brand_md5(pool: &PgPool, account_id: i64) -> Result<Option<String>, DbError> {
+    Ok(sqlx::query_scalar("SELECT brand_config_md5 FROM public.accounts WHERE id = $1")
+        .bind(account_id)
+        .fetch_optional(pool)
+        .await?
+        .flatten())
+}

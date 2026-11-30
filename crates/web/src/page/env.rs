@@ -149,12 +149,12 @@ pub fn base(i: &Inputs) -> Result<Map<String, Value>, &'static str> {
         env.insert(k.to_string(), v);
     };
     put("ASSET_HOST", Value::Null);
-    put("active_brand_config_json_url", json!(a.default_brand_url("json", hc)));
-    put("active_brand_config", Value::Null);
+    put("active_brand_config_json_url", json!(s.brand_url(a, "json", false)));
+    put("active_brand_config", s.brand.as_ref().map_or(Value::Null, |b| b.json.clone()));
     put("confetti_branding_enabled", json!(s.flag(Owner::SiteAdmin, "confetti_branding")));
     put(
         "url_to_what_gets_loaded_inside_the_tinymce_editor_css",
-        json!([a.default_brand_url("css", hc), a.css_url("what_gets_loaded_inside_the_tinymce_editor", &variant)?, fonts]),
+        json!([s.brand_url(a, "css", false), a.css_url("what_gets_loaded_inside_the_tinymce_editor", &variant)?, fonts]),
     );
     put(
         "url_for_high_contrast_tinymce_editor_css",

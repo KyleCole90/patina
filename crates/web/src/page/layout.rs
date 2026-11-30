@@ -380,7 +380,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     let user_zone = a
         .url_for(&format!("timezone/{}.js", shell.time_zone))
         .ok_or(missing("timezone js"))?;
-    let mut head_scripts = vec![a.default_brand_url("js", hc)];
+    let mut head_scripts = vec![shell.brand_url(a, "js", false)];
     if !js_env_off {
         head_scripts.push(user_zone);
         if let Some(ctx_tz) = js_env.get("CONTEXT_TIMEZONE").and_then(Value::as_str) {
@@ -471,10 +471,26 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     let title = page.title.unwrap_or_else(|| "Canvas LMS".into());
     let fonts_css = a.css_url("fonts", &variant).map_err(Fallback)?;
     let common_css = a.css_url("common", &variant).map_err(Fallback)?;
+    if shell.brand.as_ref().is_some_and(|b| b.value("ic-brand-favicon").is_some() || b.value("ic-brand-apple-touch-icon").is_some()) {
+        return Err(Fallback("brand config favicon"));
+    }
     let apple_touch_icon = a.url_for("images/apple-touch-icon.png").ok_or(missing("apple touch icon"))?;
     let favicon = a
         .url_for(if req.ctx.app.test_mode { "images/favicon-yellow.ico" } else { "images/favicon.ico" })
         .ok_or(missing("favicon"))?;
+    // `shared/_static_notices`: the theme editor preview notice, naming
+    // `Context.get_account(@context) || @domain_root_account`
+    let theme_preview_account = if shell.brand_preview && req.params.get("previewing_from_themeeditor").is_none() {
+        if page.context.is_some() {
+            return Err(Fallback("theme editor preview notice in a context"));
+        }
+        if shell.root_settings.truthy("sub_account_includes") {
+            return Err(Fallback("theme editor preview sub-account note"));
+        }
+        Some(shell.root.id)
+    } else {
+        None
+    };
     let template_name = if bare {
         "bare.html"
     } else if page.borderless_lti {
@@ -491,7 +507,9 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 title,
                 font_preloads => fonts,
                 fonts_css,
-                brand_css => a.default_brand_url("css", hc),
+                brand_css => shell.brand_url(a, "css", false),
+                theme_preview_account,
+                theme_color => shell.brand.as_ref().and_then(|b| b.value("ic-brand-global-nav-bgd")).unwrap_or("#334451"),
                 head_js_env => !page.js_env_from_view && !js_env_off,
                 pre_cookie_consent => Tpl::from_safe_string(js_env["PRE_COOKIE_CONSENT"].as_str().unwrap_or("null").to_string()),
                 common_css,

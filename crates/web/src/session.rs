@@ -46,6 +46,12 @@ pub struct Session {
     /// `enrollment_uuid`: an invitation the session accepted the link to,
     /// which the dashboard lists with the user's own.
     pub enrollment_uuid: bool,
+    /// `session[:brand_config]` as `{md5:, type:}` (a theme editor preview):
+    /// `Some(md5)`, the md5 itself nil for the default theme.
+    pub brand_config: Option<Option<String>>,
+    /// [`Session::page_state_besides_flash`], not counting a `brand_config`
+    /// that [`Session::brand_config`] holds.
+    pub page_state_besides_flash_and_brand: bool,
 }
 
 /// The `Set-Cookie` value for `raw_cookie`'s session without its `flash`
@@ -234,6 +240,17 @@ pub fn read_with_expiry(
         .iter()
         .any(|k| get(k).is_some_and(|v| *v != Value::Nil))
         || (get("flash").is_some_and(|v| *v != Value::Nil) && flash.is_none());
+    let brand_config = match get("brand_config") {
+        Some(Value::Hash(h)) => h.entries.iter().find_map(|(k, v)| match (k, v) {
+            (Value::Symbol(k), Value::Nil) if k == "md5" => Some(None),
+            (Value::Symbol(k), v) if k == "md5" => text(v).map(Some),
+            _ => None,
+        }),
+        _ => None,
+    };
+    let page_state_besides_flash_and_brand = get("microfrontend_overrides").is_some_and(|v| *v != Value::Nil)
+        || (get("brand_config").is_some_and(|v| *v != Value::Nil) && brand_config.is_none())
+        || (get("flash").is_some_and(|v| *v != Value::Nil) && flash.is_none());
     Some(Session {
         refreshed_at: ts,
         session_id: get("session_id").and_then(text),
@@ -248,6 +265,8 @@ pub fn read_with_expiry(
             .any(|k| get(k).is_some_and(|v| *v != Value::Nil)),
         flash,
         page_state_besides_flash,
+        brand_config,
+        page_state_besides_flash_and_brand,
         require_terms: get("require_terms").is_some_and(|v| !matches!(v, Value::Nil | Value::Bool(false))),
         has_oauth2: get("oauth2").is_some_and(|v| *v != Value::Nil),
         used_remember_me_token: get("used_remember_me_token").is_some_and(|v| !matches!(v, Value::Nil | Value::Bool(false))),
