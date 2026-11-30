@@ -65,8 +65,10 @@ def normalize_html(body):
 
 
 
-def req(base, method, path, pid=None, data=None, accept="text/html,application/xhtml+xml"):
+def req(base, method, path, pid=None, data=None, accept="text/html,application/xhtml+xml", forgery=None):
     headers = {"Host": "127.0.0.1:3000", "Accept": accept, "X-Canvas-Test-Reset": "1"}
+    if forgery:
+        headers["X-Canvas-Test-Forgery"] = forgery
     if pid:
         headers["X-Canvas-Test-Pseudonym"] = str(pid)
     body = None
@@ -107,6 +109,7 @@ puts JSON.generate({{ cid: c.id, tp: tp.id, sp: sp.id, hint: hint, hint2: hint2 
 """)
 
 def norm(b):
+    b = re.sub(r'name="authenticity_token" value="[^"]+"', 'name="authenticity_token" value="CSRF"', b)
     b = re.sub(r'value="[^"]+" autocomplete', 'value="X" autocomplete', b) if 'redirect-form' in b else b
     return normalize_html(b)
 
@@ -134,6 +137,7 @@ for desc, bouncing in [("description", True), ("Plain text, two. Sentences", Fal
         check(f"bouncing={bouncing} {path}", req(RAILS, "GET", path, S["sp"]), req(RUST, "GET", path, S["sp"]))
     q = urllib.parse.urlencode({"login_hint": "lh", "lti_message_hint": S["hint"]})
     check("mock_lti login POST", req(RAILS, "POST", "/test/mock_lti/login", None, q), req(RUST, "POST", "/test/mock_lti/login", None, q))
+    check("mock_lti login POST forgery on", req(RAILS, "POST", "/test/mock_lti/login", None, q, forgery="1"), req(RUST, "POST", "/test/mock_lti/login", None, q, forgery="1"))
     check("mock_lti login POST as user", req(RAILS, "POST", "/test/mock_lti/login", S["sp"], q), req(RUST, "POST", "/test/mock_lti/login", S["sp"], q))
     for hint in ("hint", "hint2"):
         form = urllib.parse.urlencode({"scope": "openid", "response_type": "id_token", "client_id": "1", "redirect_uri": "http://x/ui", "login_hint": "lh", "lti_message_hint": S[hint], "state": "asdf", "response_mode": "form_post", "nonce": "jkl", "prompt": "none", "authenticity_token": "junk"})

@@ -687,6 +687,79 @@ pub async fn editor_buttons(
     Ok(out)
 }
 
+/// `external_tools_display_hashes(:top_navigation)` for a Course or Account
+/// context (`ENV.top_navigation_tools`): tools sorted by name, then id.
+pub async fn top_navigation_tools(
+    pool: &PgPool,
+    base_url: &str,
+    shard: i64,
+    context: ToolContext,
+    account_chain: &[AccountSettingRow],
+    can_right: impl Fn(&str) -> Option<bool>,
+) -> Result<Vec<Value>, Fallback> {
+    let account_ids: Vec<i64> = account_chain.iter().map(|a| a.id).collect();
+    let mut tools =
+        db::active_tools_with_placement(pool, context.db_type(), context.id(), &account_ids, "top_navigation").await?;
+    // `best_unicode_collation_key(name)`, then id: plain ASCII names compare
+    // case-insensitively; names equal but for case would need ICU's tie-break
+    if tools.iter().any(|t| !t.name.chars().all(|c| c.is_ascii_alphanumeric() || c == ' ')) {
+        return Err(Fallback("top_navigation tool name collation"));
+    }
+    tools.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()).then(a.id.cmp(&b.id)));
+    if tools.windows(2).any(|w| w[0].name != w[1].name && w[0].name.eq_ignore_ascii_case(&w[1].name)) {
+        return Err(Fallback("top_navigation tool name collation"));
+    }
+    let (path, ctx_id) = match context {
+        ToolContext::Course(id) => ("courses", id),
+        ToolContext::Account(id) => ("accounts", id),
+        ToolContext::Group(_) => return Ok(vec![]),
+    };
+    let favorites = account_inherited_i64_list(account_chain, "top_nav_favorite_tool_ids").unwrap_or_default();
+    let mut out = vec![];
+    for tool in &tools {
+        if tool.lti_version != "1.1" || tool.developer_key_id.is_some() || tool.tool_id.as_deref() == Some("admin-analytics") {
+            return Err(Fallback("top_navigation LTI 1.3 or analytics tool"));
+        }
+        let s = Settings::parse(tool.settings.as_deref());
+        if ext_setting_yaml(&s, "top_navigation", "required_permissions").is_some() {
+            return Err(Fallback("top_navigation required_permissions"));
+        }
+        if !tool_visible(ext_setting_str(&s, "top_navigation", "visibility").as_deref(), &can_right)? {
+            continue;
+        }
+        let mut h = Map::new();
+        h.insert("id".into(), json!(tool.id));
+        h.insert("title".into(), json!(label_for(tool, &s, "top_navigation")));
+        h.insert(
+            "base_url".into(),
+            json!(format!("{base_url}/{path}/{ctx_id}/external_tools/{}?launch_type=top_navigation", tool.id)),
+        );
+        if let Some(t) = tool.tool_id.as_deref().filter(|t| !t.trim().is_empty()) {
+            h.insert("tool_id".into(), json!(t));
+        }
+        for k in ["icon_url", "canvas_icon_class"] {
+            h.insert(k.into(), ext_setting_str(&s, "top_navigation", k).map_or(Value::Null, Value::String));
+        }
+        h.insert("pinned".into(), json!(favorites.contains(&(shard * 10_000_000_000_000 + tool.id))));
+        for k in ["allow_fullscreen", "launch_method"] {
+            match ext_setting_yaml(&s, "top_navigation", k) {
+                None => {}
+                Some(Yaml::String(v)) if v.trim().is_empty() => {}
+                Some(Yaml::String(v)) => {
+                    h.insert(k.into(), json!(v));
+                }
+                Some(Yaml::Boolean(true)) => {
+                    h.insert(k.into(), json!(true));
+                }
+                Some(Yaml::Boolean(false)) => {}
+                Some(_) => return Err(Fallback("top_navigation extension setting")),
+            }
+        }
+        out.push(Value::Object(h));
+    }
+    Ok(out)
+}
+
 /// Text Redcarpet renders as one bare `<p>` that Sanitize leaves as is:
 /// starts with a letter, then only letters, digits, spaces, commas, periods.
 fn is_plain_paragraph(d: &str) -> bool {

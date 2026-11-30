@@ -314,6 +314,16 @@ impl Shell {
         Self::load_inner(req, false, None, None, false, false, Allow { csp: true, ..Allow::default() }).await
     }
 
+    /// Like [`Shell::load`] for a `borderless_lti` page: LTI tools on any
+    /// placement are fine, since that layout renders none of them.
+    pub async fn load_borderless(req: &Req) -> Result<Shell, Fallback> {
+        let shell = Self::load_inner(req, false, None, None, false, false, Allow { any_tool_placements: true, ..Allow::default() }).await?;
+        if shell.k5_user {
+            return Err(Fallback("k5 user"));
+        }
+        Ok(shell)
+    }
+
     async fn load_inner(
         req: &Req,
         allow_observer_links: bool,
@@ -446,7 +456,7 @@ impl Shell {
         let has_groups = unported::has_current_active_groups(pool, me, ctx.clock.now_naive()).await?;
         // LTI tools: only course and account tabs read the ones allowed here
         let tools = canvas_db::nav_tabs::active_tools(pool).await?;
-        if !super::context::tools_supported(&tools) {
+        if !allow.any_tool_placements && !super::context::tools_supported(&tools) {
             return Err(Fallback("LTI tools"));
         }
         let site_admin = site_admin_id(req).await?;
@@ -1330,6 +1340,9 @@ struct Allow {
     /// `Time.zone` (the user's zone, else the root's). The page must format
     /// its own times in `time_zone`.
     root_time_zone: bool,
+    /// Tools on any placement: the page renders the `borderless_lti`
+    /// layout (`_head`, the content, `_foot`), which reads none of them.
+    any_tool_placements: bool,
 }
 
 /// `BrandAccountChainResolver#resolve`, or the root when it finds nothing.

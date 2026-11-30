@@ -35,6 +35,9 @@ pub struct CourseShell {
     term_subtitle: Option<String>,
     env: ContextEnv,
     editor_buttons: Vec<serde_json::Value>,
+    /// `ENV.top_navigation_tools`, when a tool has that placement (only
+    /// a `borderless_lti` page lets one through [`tools_supported`]).
+    top_nav_tools: Option<Vec<serde_json::Value>>,
     hidden_tabs: Vec<TabId>,
     k5_enabled: bool,
     k5_subject: bool,
@@ -56,6 +59,9 @@ pub struct LoadOpts {
     pub k5: bool,
     /// Horizon (`horizon_course?`) courses.
     pub horizon: bool,
+    /// The page renders the `borderless_lti` layout, which shows no section
+    /// tabs, so tab sources the port can't list don't matter.
+    pub borderless: bool,
 }
 
 /// An account page's `@context`.
@@ -67,6 +73,9 @@ pub struct AccountShell {
     crumb_ids: Vec<Option<String>>,
     env: ContextEnv,
     editor_buttons: Vec<serde_json::Value>,
+    /// `ENV.top_navigation_tools`, when a tool has that placement (only
+    /// a `borderless_lti` page lets one through [`tools_supported`]).
+    top_nav_tools: Option<Vec<serde_json::Value>>,
 }
 
 impl CourseShell {
@@ -167,6 +176,9 @@ impl CourseShell {
         if page.editor_buttons.is_empty() {
             page.editor_buttons = self.editor_buttons;
         }
+        if let Some(t) = self.top_nav_tools {
+            page.env.entry("top_navigation_tools").or_insert(serde_json::json!(t));
+        }
         page
     }
 
@@ -179,6 +191,9 @@ impl CourseShell {
         page.context = Some(self.env);
         if page.editor_buttons.is_empty() {
             page.editor_buttons = self.editor_buttons;
+        }
+        if let Some(t) = self.top_nav_tools {
+            page.env.entry("top_navigation_tools").or_insert(serde_json::json!(t));
         }
         page
     }
@@ -244,7 +259,7 @@ impl CourseShell {
         extra: &[&'static str],
         opts: LoadOpts,
     ) -> Result<CourseShell, Fallback> {
-        let LoadOpts { any_root, k5: allow_k5, horizon: allow_horizon } = opts;
+        let LoadOpts { any_root, k5: allow_k5, horizon: allow_horizon, borderless } = opts;
         let pool = req.ctx.app.db.default_pool();
         let me = shell.user.id;
         let course = db::course(pool, id).await?.ok_or(Fallback("course row"))?;
@@ -261,7 +276,7 @@ impl CourseShell {
         if course.time_zone.as_deref().is_some_and(|z| z != "UTC" && z != "Etc/UTC") {
             return Err(Fallback("course time zone"));
         }
-        if db::unported_tab_sources(pool).await? {
+        if !borderless && db::unported_tab_sources(pool).await? {
             return Err(Fallback("LTI 2 apps or plugin settings"));
         }
         let config_opt = tab_configuration_opt(course.tab_configuration.as_deref())?;
@@ -511,6 +526,24 @@ impl CourseShell {
         } else {
             vec![]
         };
+        let top_nav_tools = if shell.flag(super::Owner::Root, "top_navigation_placement")
+            && shell.tools.iter().any(|t| t.placements.iter().any(|p| p == "top_navigation"))
+        {
+            let chain_rows = canvas_db::page_env_store::account_chain_settings(pool, course.account_id).await?;
+            Some(
+                super::rce::top_navigation_tools(
+                    pool,
+                    &shell.base_url,
+                    shell.shard,
+                    super::rce::ToolContext::Course(id),
+                    &chain_rows,
+                    |r| rights.get(r).copied(),
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
         Ok(CourseShell {
             analytics_2,
             course,
@@ -520,6 +553,7 @@ impl CourseShell {
             term_subtitle,
             env,
             editor_buttons,
+            top_nav_tools,
             hidden_tabs,
             k5_enabled,
             k5_subject,
@@ -559,6 +593,9 @@ impl AccountShell {
         if page.editor_buttons.is_empty() {
             page.editor_buttons = self.editor_buttons;
         }
+        if let Some(t) = self.top_nav_tools {
+            page.env.entry("top_navigation_tools").or_insert(serde_json::json!(t));
+        }
         page
     }
 
@@ -593,7 +630,15 @@ impl AccountShell {
         any_root: bool,
         site_admin: bool,
     ) -> Result<AccountShell, Fallback> {
-        Self::load_with_tz(req, shell, id, extra, any_root, site_admin, false).await
+        Self::load_with_tz(req, shell, id, extra, any_root, site_admin, false, false).await
+    }
+
+    /// [`AccountShell::load`] for a `borderless_lti` page (see [`LoadOpts::borderless`]).
+    pub async fn load_borderless(req: &Req, shell: &Shell, id: i64, extra: &[&'static str]) -> Result<AccountShell, Fallback> {
+        if shell.fake_student() {
+            return Err(Fallback("student view user"));
+        }
+        Self::load_with_tz(req, shell, id, extra, false, false, false, true).await
     }
 
     /// [`AccountShell::load`] for a page that sets `ENV.CONTEXT_TIMEZONE` and
@@ -602,9 +647,10 @@ impl AccountShell {
         if shell.fake_student() {
             return Err(Fallback("student view user"));
         }
-        Self::load_with_tz(req, shell, id, extra, false, false, true).await
+        Self::load_with_tz(req, shell, id, extra, false, false, true, false).await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn load_with_tz(
         req: &Req,
         shell: &Shell,
@@ -613,6 +659,7 @@ impl AccountShell {
         any_root: bool,
         site_admin: bool,
         allow_tz: bool,
+        borderless: bool,
     ) -> Result<AccountShell, Fallback> {
         let pool = req.ctx.app.db.default_pool();
         let me = shell.user.id;
@@ -627,7 +674,7 @@ impl AccountShell {
         if !allow_tz && account.default_time_zone.as_deref().is_some_and(|z| z != "UTC" && z != "Etc/UTC") {
             return Err(Fallback("account time zone"));
         }
-        if db::unported_tab_sources(pool).await? {
+        if !borderless && db::unported_tab_sources(pool).await? {
             return Err(Fallback("LTI 2 apps or plugin settings"));
         }
         let is_root = root == id;
@@ -773,7 +820,25 @@ impl AccountShell {
         } else {
             vec![]
         };
-        Ok(AccountShell { account, rights, tabs, crumbs, crumb_ids, env, editor_buttons })
+        let top_nav_tools = if shell.flag(super::Owner::Root, "top_navigation_placement")
+            && shell.tools.iter().any(|t| t.placements.iter().any(|p| p == "top_navigation"))
+        {
+            let chain_rows = canvas_db::page_env_store::account_chain_settings(pool, id).await?;
+            Some(
+                super::rce::top_navigation_tools(
+                    pool,
+                    &shell.base_url,
+                    shell.shard,
+                    super::rce::ToolContext::Account(id),
+                    &chain_rows,
+                    |r| rights.get(r).copied(),
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+        Ok(AccountShell { account, rights, tabs, crumbs, crumb_ids, env, editor_buttons, top_nav_tools })
     }
 }
 

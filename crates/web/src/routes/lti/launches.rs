@@ -30,7 +30,7 @@ use crate::AppState;
 use crate::api::{self, ApiError, Fallback};
 use crate::auth::Source;
 use crate::page::nav::{Crumb, esc};
-use crate::page::{self, AccountShell, CourseShell, Page, Shell};
+use crate::page::{self, AccountShell, CourseShell, LoadOpts, Page, Shell};
 
 const SESSIONLESS_LAUNCH_PREFIX: &str = "external_tool:sessionless_launch:";
 const IFRAME_ALLOWANCES: &str = "geolocation *; microphone *; camera *; midi *; encrypted-media *; autoplay *; clipboard-write *; display-capture *; fullscreen *";
@@ -1125,7 +1125,17 @@ async fn mock_lti_login_action(req: page::Req) -> Result<Response, Fallback> {
     let mut body = format!(
         "<html>\n  <body>\n    <form id=\"redirect-form\" action=\"http://{host}/api/lti/authorize_redirect\" accept-charset=\"UTF-8\" method=\"post\"><input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" />"
     );
-    // test.rb sets `allow_forgery_protection = false`: `form_tag` emits no token
+    // `form_tag` adds a token only while forgery protection is on (the
+    // test env's default is off)
+    if req.ctx.csrf.protect {
+        let mut pad = [0u8; 32];
+        let _ = getrandom::fill(&mut pad);
+        let csrf = canvas_core::csrf::mask(&req.ctx.csrf.token, pad);
+        body.push_str(&format!(
+            "<input type=\"hidden\" name=\"authenticity_token\" value=\"{}\" autocomplete=\"off\" />",
+            esc(&csrf)
+        ));
+    }
     for f in fields {
         body.push_str("\n      ");
         body.push_str(&f);
@@ -2015,7 +2025,7 @@ async fn sessionless_launch_page(
     let shard = canvas_db::default_shard_id(pool).await?;
     let ctx_id = parse_local_id(&raw_context_id, shard)?;
 
-    let shell = Shell::load(&req).await?;
+    let shell = Shell::load_borderless(&req).await?;
     let mut redis = RedisClient::connect().ok_or(Fallback("redis unavailable"))?;
     let Some(raw_json) = redis.get(&redis_key) else {
         return Ok(sessionless_not_found());
@@ -2058,7 +2068,7 @@ async fn sessionless_launch_page(
 
     let (mut page, enhanced_rubrics_assignments, course_root_for_log) = match context_type {
         "Course" => {
-            let cshell = CourseShell::load(&req, &shell, ctx_id, &[]).await?;
+            let cshell = CourseShell::load_opts(&req, &shell, ctx_id, &[], LoadOpts { borderless: true, ..LoadOpts::default() }).await?;
             let Some(course) = db::find_course(pool, ctx_id).await? else {
                 return Err(Fallback("course not found"));
             };
@@ -2083,7 +2093,7 @@ async fn sessionless_launch_page(
             (cshell.page(Page::default()), enh, Some((course.id, course.root_account_id)))
         }
         "Account" => {
-            let ashell = AccountShell::load(&req, &shell, ctx_id, &[]).await?;
+            let ashell = AccountShell::load_borderless(&req, &shell, ctx_id, &[]).await?;
             let chain = db::account_chain(pool, ctx_id).await?;
             let account_ids: Vec<i64> = chain.iter().map(|a| a.id).collect();
             let tools = db::list_active_tools_for_contexts(pool, &[], &account_ids, &[]).await?;
