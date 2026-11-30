@@ -775,6 +775,16 @@ pub(crate) async fn create(
                     json!("Group discussions cannot be anonymous."),
                 );
             }
+            // `["false", false, "0"].include?(params.dig(:assignment, :set_assignment)) == false`
+            if let Some(crate::api::Param::Hash(ap)) = call.params.value("assignment") {
+                let ungraded = matches!(
+                    ap.get("set_assignment"),
+                    Some(crate::api::Param::Bool(false))
+                ) || matches!(ap.get("set_assignment"), Some(crate::api::Param::Str(s)) if s == "false" || s == "0");
+                if !ungraded {
+                    errors.insert("anonymous_state".into(), json!("Anonymous discussions cannot be graded"));
+                }
+            }
             if !is_group
                 && !course_settings
                     .as_ref()
