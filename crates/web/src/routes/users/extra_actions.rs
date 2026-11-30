@@ -663,16 +663,15 @@ async fn invite_users_action(call: Call, raw_course: String) -> Outcome {
             Some(crate::api::Param::Str(s)) => s.clone(),
             Some(_) => return Err(Fallback("users#invite_users non-string name")),
         };
-        // `User#infer_defaults`' sortable name for one or two plain words
-        let words: Vec<&str> = name.split(' ').collect();
-        if words.len() > 2
-            || words.iter().any(|w| w.is_empty() || !w.chars().all(|c| c.is_ascii_alphanumeric() || "@._-+".contains(c)))
-        {
+        // `User#infer_defaults`: `User.last_name_first(name, nil)`
+        if !name.is_ascii() || name.trim().is_empty() {
             return Err(Fallback("users#invite_users new user name parts"));
         }
-        let sortable = match words.as_slice() {
-            [first, last] => format!("{last}, {first}"),
-            _ => name.clone(),
+        let (given, surname, suffix) = canvas_serializers::user::name_parts(Some(&name), false);
+        let given = [given, suffix].into_iter().flatten().collect::<Vec<_>>().join(" ");
+        let sortable = match surname {
+            Some(s) => format!("{s}, {given}").trim().to_string(),
+            None => given,
         };
         plans.push(Plan::Create(email.to_string(), name, sortable));
     }
