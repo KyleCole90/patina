@@ -2423,42 +2423,11 @@ pub(crate) async fn duplicate(
     } else {
         None
     };
-    let subtopics = if topic.group_category_id.is_some() {
-        if super::topic_stream::topic_notifications_exist(pool).await? {
-            return Err(Fallback("discussion_topic#duplicate model duplication"));
-        }
-        // the copy's title decides its children's
-        Some(())
-    } else {
-        None
-    };
-    let copy_title = compute_copy_title(
-        pool,
-        ctx.context_type(),
-        ctx.id(),
-        topic.title.as_deref().unwrap_or(""),
-    )
-    .await?;
     let initial_pos = if topic.pinned {
         Some(ddb::max_any_topic_position(pool, ctx.context_type(), ctx.id()).await? + 1)
     } else {
         None
     };
-
-    if subtopics.is_some() && ddb::group_category_child_title_too_long(pool, topic.group_category_id, &copy_title).await? {
-        return Err(Fallback("refresh_subtopics long title"));
-    }
-    let new_id = ddb::duplicate_discussion_topic(
-        pool,
-        &topic,
-        &copy_title,
-        me,
-        workflow_state,
-        initial_pos,
-        last_reply_at,
-        now,
-    )
-    .await?;
     // `create_participant` runs before the children exist, so a group-set root holds the
     // author's subscription (`:not_in_group_set`), as does a group the author isn't in.
     let hold = topic.group_category_id.is_some()
@@ -2467,13 +2436,8 @@ pub(crate) async fn duplicate(
             ResolvedContext::Group(g) => !ddb::group_has_member(pool, g.id, me).await?,
             ResolvedContext::Course(_) => false,
         };
-    if hold {
-        ddb::set_author_participant_subscribed(pool, new_id, me, false).await?;
-    }
-    if subtopics.is_some() {
-        let plan = ddb::plan_subtopics(pool, new_id, None).await?;
-        ddb::refresh_subtopics(pool, new_id, &plan, now).await?;
-    }
+    let new_id =
+        duplicate_topic_rows(pool, &ctx, &topic, me, workflow_state, initial_pos, last_reply_at, hold, now).await?;
     if let Some(recips) = &stream_recips {
         super::topic_stream::upsert_topic_stream_item(pool, &ctx, new_id, recips, now).await?;
     }
@@ -2541,6 +2505,61 @@ pub(crate) async fn duplicate(
     }
 
     Ok(call.json(Value::Object(obj)))
+}
+
+
+/// `DiscussionTopic#duplicate` and its `save!` for a topic without an
+/// assignment: the copy (`copy_title` from `get_copy_title`), the author's
+/// participant (subscription held when `hold`), and a group set's children.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn duplicate_topic_rows(
+    pool: &canvas_db::PgPool,
+    ctx: &ResolvedContext,
+    topic: &TopicRow,
+    me: i64,
+    workflow_state: &str,
+    initial_pos: Option<i32>,
+    last_reply_at: Option<chrono::NaiveDateTime>,
+    hold: bool,
+    now: chrono::NaiveDateTime,
+) -> Result<i64, Fallback> {
+    let subtopics = if topic.group_category_id.is_some() {
+        if super::topic_stream::topic_notifications_exist(pool).await? {
+            return Err(Fallback("discussion_topic#duplicate model duplication"));
+        }
+        Some(())
+    } else {
+        None
+    };
+    let copy_title = compute_copy_title(
+        pool,
+        ctx.context_type(),
+        ctx.id(),
+        topic.title.as_deref().unwrap_or(""),
+    )
+    .await?;
+    if subtopics.is_some() && ddb::group_category_child_title_too_long(pool, topic.group_category_id, &copy_title).await? {
+        return Err(Fallback("refresh_subtopics long title"));
+    }
+    let new_id = ddb::duplicate_discussion_topic(
+        pool,
+        topic,
+        &copy_title,
+        me,
+        workflow_state,
+        initial_pos,
+        last_reply_at,
+        now,
+    )
+    .await?;
+    if hold {
+        ddb::set_author_participant_subscribed(pool, new_id, me, false).await?;
+    }
+    if subtopics.is_some() {
+        let plan = ddb::plan_subtopics(pool, new_id, None).await?;
+        ddb::refresh_subtopics(pool, new_id, &plan, now).await?;
+    }
+    Ok(new_id)
 }
 
 async fn parse_and_validate_specific_sections(
