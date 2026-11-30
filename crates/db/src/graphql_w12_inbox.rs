@@ -49,20 +49,94 @@ pub async fn context_name(pool: &PgPool, context_type: &str, context_id: i64) ->
     Ok(row.and_then(|(n,)| n))
 }
 
-/// An available course with no date that could soft conclude it (course,
-/// term or section end dates).
-pub async fn course_cannot_conclude(pool: &PgPool, course_id: i64) -> Result<bool, Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM courses c \
-           LEFT JOIN enrollment_terms t ON t.id = c.enrollment_term_id \
-         WHERE c.id = $1 AND c.workflow_state = 'available' AND c.conclude_at IS NULL \
-           AND t.end_at IS NULL \
-           AND NOT EXISTS(SELECT 1 FROM course_sections s WHERE s.course_id = c.id \
-             AND s.workflow_state <> 'deleted' AND s.end_at IS NOT NULL))",
+/// The dates `ConversationsHelper#soft_concluded_course_for_user?` reads.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct CourseConclusion {
+    pub workflow_state: String,
+    pub conclude_at: Option<chrono::NaiveDateTime>,
+    pub restrict_enrollments_to_course_dates: Option<bool>,
+    pub term_end_at: Option<chrono::NaiveDateTime>,
+    pub enrollment_term_id: Option<i64>,
+}
+
+pub async fn course_conclusion(pool: &PgPool, course_id: i64) -> Result<Option<CourseConclusion>, Error> {
+    sqlx::query_as(
+        "SELECT c.workflow_state, c.conclude_at, c.restrict_enrollments_to_course_dates, \
+           t.end_at AS term_end_at, c.enrollment_term_id \
+         FROM courses c LEFT JOIN enrollment_terms t ON t.id = c.enrollment_term_id WHERE c.id = $1",
     )
     .bind(course_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `enrollment_term.enrollment_dates_overrides.where(enrollment_type:).first`'s
+/// `end_at`, `None` without an override.
+pub async fn term_override_end_at(
+    pool: &PgPool,
+    term_id: i64,
+    enrollment_type: &str,
+) -> Result<Option<Option<chrono::NaiveDateTime>>, Error> {
+    let row: Option<(Option<chrono::NaiveDateTime>,)> = sqlx::query_as(
+        "SELECT end_at FROM enrollment_dates_overrides WHERE enrollment_term_id = $1 \
+         AND enrollment_type = $2 ORDER BY id LIMIT 1",
+    )
+    .bind(term_id)
+    .bind(enrollment_type)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|(e,)| e))
+}
+
+/// `course.enrollments.active.where(user_id:).map(&:type)`.
+pub async fn active_enrollment_types(pool: &PgPool, course_id: i64, user_id: i64) -> Result<Vec<String>, Error> {
+    sqlx::query_scalar(
+        "SELECT type FROM enrollments WHERE course_id = $1 AND user_id = $2 AND workflow_state <> 'deleted'",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Whether a section of the course has its own end date still ahead
+/// (`restrict_enrollments_to_section_dates` with `end_at >= now`).
+pub async fn course_has_open_dated_section(pool: &PgPool, course_id: i64, now: chrono::NaiveDateTime) -> Result<bool, Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM course_sections WHERE course_id = $1 AND workflow_state <> 'deleted' \
+         AND restrict_enrollments_to_section_dates AND end_at IS NOT NULL AND end_at >= $2)",
+    )
+    .bind(course_id)
+    .bind(now)
     .fetch_one(pool)
     .await
+}
+
+/// `missing_right_to_send_any_recipient`: a recipient who is neither an
+/// instructor of the course (`user_is_instructor?`) nor observed by `me`.
+pub async fn recipient_missing_right(pool: &PgPool, course_id: i64, me: i64, user_ids: &[i64]) -> Result<bool, Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM unnest($3::bigint[]) AS r(id) \
+         WHERE NOT EXISTS(SELECT 1 FROM enrollments e JOIN enrollment_states s ON s.enrollment_id = e.id \
+             WHERE e.course_id = $1 AND e.user_id = r.id AND s.state = 'active' \
+             AND e.type IN ('TeacherEnrollment', 'TaEnrollment')) \
+         AND NOT EXISTS(SELECT 1 FROM enrollments o WHERE o.user_id = $2 \
+             AND o.type = 'ObserverEnrollment' AND o.associated_user_id = r.id))",
+    )
+    .bind(course_id)
+    .bind(me)
+    .bind(user_ids)
+    .fetch_one(pool)
+    .await
+}
+
+/// `course.membership_for_user(user)` exists.
+pub async fn has_course_membership(pool: &PgPool, course_id: i64, user_id: i64) -> Result<bool, Error> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM enrollments WHERE course_id = $1 AND user_id = $2)")
+        .bind(course_id)
+        .bind(user_id)
+        .fetch_one(pool)
+        .await
 }
 
 /// `context.enrollments.active.where(user: recipients).select(:user_id).distinct.count`

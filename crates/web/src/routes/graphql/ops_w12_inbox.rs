@@ -9,9 +9,9 @@
 //! `create_with`, as the mutation doesn't mark bulk messages `automated`
 //! and goes async past `max_group_conversation_size`):
 //! - no `contextCode` (the mutation's `Context cannot be blank` check),
-//! - course contexts that could be soft concluded or recipients outside the
-//!   course (the mutation's `validate_context`),
-//! - group or differentiation tag recipients, attachments and media.
+//! - course contexts where `validate_context` would depend on visible
+//!   sections, or recipients outside the course,
+//! - context recipients outside course contexts, attachments and media.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -296,24 +296,95 @@ where
     serde_json::from_slice(&bytes).map_err(|_| Fallback("graphql: inbox mutation body"))
 }
 
-/// The mutation's `validate_context` for course contexts, conservatively: a
-/// course that nothing can conclude, and recipients all enrolled in it.
+/// The mutation's `validate_context` for a course context, over the
+/// normalized recipients: `Some(message)` for its validation error.
 async fn check_course_context(
     req: &GqlRequest,
     course_id: i64,
     user_ids: &[i64],
-) -> Result<(), Fallback> {
+) -> Result<Option<&'static str>, Fallback> {
     let pool = req.call.ctx.app.db.default_pool();
-    if !idb::course_cannot_conclude(pool, course_id).await.map_err(db_err)? {
-        return Err(Fallback("graphql: CreateConversation concludable course"));
-    }
-    if !user_ids.is_empty() {
-        let n = idb::enrolled_user_count(pool, course_id, user_ids).await.map_err(db_err)?;
-        if n as usize != user_ids.len() {
-            return Err(Fallback("graphql: CreateConversation recipients outside course"));
+    let (can_send, _) = super::ops_reads::course_rights_pair(req, course_id, "send_messages", "read").await?;
+    if !can_send {
+        // `InvalidContextPermissionsError`, then `valid_context?`.
+        if idb::recipient_missing_right(pool, course_id, req.user_id, user_ids).await.map_err(db_err)?
+            || !idb::has_course_membership(pool, course_id, req.user_id).await.map_err(db_err)?
+        {
+            return Err(Fallback("graphql: CreateConversation without send_messages"));
         }
     }
-    Ok(())
+    match course_concluded_for_user(req, course_id).await? {
+        Some(true) => return Ok(Some("Course concluded, unable to send messages")),
+        Some(false) => {}
+        None => return Err(Fallback("graphql: CreateConversation concludable course")),
+    }
+    let n = idb::enrolled_user_count(pool, course_id, user_ids).await.map_err(db_err)?;
+    if n as usize != user_ids.len() {
+        return Err(Fallback("graphql: CreateConversation recipients outside course"));
+    }
+    Ok(None)
+}
+
+/// `course.workflow_state == "completed" || soft_concluded_course_for_user?`;
+/// `None` where it depends on which sections the user can see.
+async fn course_concluded_for_user(req: &GqlRequest, course_id: i64) -> Result<Option<bool>, Fallback> {
+    let pool = req.call.ctx.app.db.default_pool();
+    let now = req.call.ctx.clock.now_naive();
+    let c = idb::course_conclusion(pool, course_id)
+        .await
+        .map_err(db_err)?
+        .ok_or(Fallback("graphql: CreateConversation missing course"))?;
+    if c.workflow_state == "completed" {
+        return Ok(Some(true));
+    }
+    let types = idb::active_enrollment_types(pool, course_id, req.user_id).await.map_err(db_err)?;
+    if types.is_empty() {
+        return Ok(Some(soft_concluded(pool, &c, None, now).await?));
+    }
+    for t in &types {
+        if !soft_concluded(pool, &c, Some(t), now).await? {
+            return Ok(Some(false));
+        }
+    }
+    // `user_has_active_section?`: a section without its own open end date
+    // is concluded exactly when the course is.
+    if soft_concluded(pool, &c, None, now).await? && !idb::course_has_open_dated_section(pool, course_id, now).await.map_err(db_err)? {
+        return Ok(Some(true));
+    }
+    Ok(None)
+}
+
+/// `Course#soft_concluded?(enrollment_type)`.
+async fn soft_concluded(
+    pool: &canvas_db::PgPool,
+    c: &idb::CourseConclusion,
+    enrollment_type: Option<&str>,
+    now: chrono::NaiveDateTime,
+) -> Result<bool, Fallback> {
+    if let (Some(end), Some(true)) = (c.conclude_at, c.restrict_enrollments_to_course_dates) {
+        return Ok(end < now);
+    }
+    let mut end = None;
+    if let (Some(t), Some(term)) = (enrollment_type, c.enrollment_term_id) {
+        if let Some(o) = idb::term_override_end_at(pool, term, t).await.map_err(db_err)? {
+            end = o;
+        }
+    }
+    Ok(end.or(c.term_end_at).is_some_and(|e| e < now))
+}
+
+fn validation_error(req: &GqlRequest, message: &str) -> Outcome {
+    let mut err = Map::new();
+    err.insert("attribute".into(), Value::String("message".into()));
+    err.insert("message".into(), Value::String(message.into()));
+    err.insert("__typename".into(), Value::String("ValidationError".into()));
+    let mut payload = Map::new();
+    payload.insert("conversations".into(), Value::Null);
+    payload.insert("errors".into(), Value::Array(vec![Value::Object(err)]));
+    payload.insert("__typename".into(), Value::String("CreateConversationPayload".into()));
+    let mut data = Map::new();
+    data.insert("createConversation".into(), Value::Object(payload));
+    Ok(req.call.json(data_response(data)))
 }
 
 struct Render {
@@ -437,34 +508,49 @@ async fn create_conversation(req: &GqlRequest) -> Outcome {
     if !(context_code.starts_with("account_") || context_code.starts_with("group_") || course_id.is_some()) {
         return Err(Fallback("graphql: CreateConversation context code"));
     }
+    let group = truthy(v.get("groupConversation"));
+    let bulk = truthy(v.get("bulkMessage"));
+    let conversation_id = match v.get("conversationId") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(
+            parse_relay_or_legacy_id(s, "Conversation")
+                .map_err(|_| Fallback("graphql: CreateConversation conversation id"))?
+                .to_string(),
+        ),
+        Some(_) => return Err(Fallback("graphql: CreateConversation conversation id")),
+    };
     let mut user_ids: Vec<i64> = Vec::new();
     for r in &recipients {
         if let Ok(id) = r.parse::<i64>() {
             if !user_ids.contains(&id) {
                 user_ids.push(id);
             }
-            continue;
-        }
-        // `course_N` / `course_N_<role>` of the context course only.
-        let same_course = course_id.is_some_and(|cid| {
-            let p = format!("course_{cid}");
-            r == &p || r.strip_prefix(&format!("{p}_")).is_some_and(|role| {
-                matches!(role, "students" | "teachers" | "tas" | "observers")
-            })
-        });
-        if !same_course {
+        } else if course_id.is_none() {
             return Err(Fallback("graphql: CreateConversation context recipients"));
         }
     }
     if let Some(cid) = course_id {
-        check_course_context(req, cid, &user_ids).await?;
+        // `get_recipients` runs before `validate_context`.
+        let ids = rest::create_recipient_ids(
+            &req.call,
+            req.user_id,
+            &recipients,
+            Some(&context_code),
+            conversation_id.as_deref(),
+            group,
+            bulk,
+        )
+        .await?
+        .filter(|ids| !ids.is_empty())
+        .ok_or(Fallback("graphql: CreateConversation invalid recipients"))?;
+        if let Some(msg) = check_course_context(req, cid, &ids).await? {
+            return validation_error(req, msg);
+        }
     }
-    let group = truthy(v.get("groupConversation"));
     let has_context_recipients = user_ids.len() != recipients.len();
     if !group && has_context_recipients {
         return Err(Fallback("graphql: CreateConversation private context recipients"));
     }
-    let bulk = truthy(v.get("bulkMessage"));
     // `batch_private_messages || batch_group_messages`
     let batch = (!group && user_ids.len() > 1) || (group && bulk);
     if !group && !batch {
@@ -493,14 +579,8 @@ async fn create_conversation(req: &GqlRequest) -> Outcome {
     if !tags.is_empty() {
         params.insert("tags".into(), json!(tags));
     }
-    match v.get("conversationId") {
-        None | Some(Value::Null) => {}
-        Some(Value::String(s)) => {
-            let id = parse_relay_or_legacy_id(s, "Conversation")
-                .map_err(|_| Fallback("graphql: CreateConversation conversation id"))?;
-            params.insert("from_conversation_id".into(), Value::String(id.to_string()));
-        }
-        Some(_) => return Err(Fallback("graphql: CreateConversation conversation id")),
+    if let Some(id) = conversation_id {
+        params.insert("from_conversation_id".into(), Value::String(id));
     }
 
     let out = rest_json(req, params, |call| rest::create_with(call, None, true)).await?;

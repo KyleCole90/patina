@@ -2101,7 +2101,7 @@ async fn get_course_alignment_stats(req: &GqlRequest) -> Outcome {
 }
 
 /// Two course rights of the current user.
-async fn course_rights_pair(req: &GqlRequest, course_id: i64, r1: &str, r2: &str) -> Result<(bool, bool), Fallback> {
+pub(super) async fn course_rights_pair(req: &GqlRequest, course_id: i64, r1: &str, r2: &str) -> Result<(bool, bool), Fallback> {
     let pool = req.call.ctx.app.db.default_pool();
     let me = UserId(req.user_id);
     let scope = GroupScope { users: vec![me], courses: vec![CourseId(course_id)], ..Default::default() };
