@@ -4,6 +4,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="{{ theme_color }}">
+{%- if meta_description %}
+  <meta name="description" content="{{ meta_description }}">
+{%- endif %}
   <meta name="robots" content="noindex,nofollow" />
   <title>{{ title }}</title>
 

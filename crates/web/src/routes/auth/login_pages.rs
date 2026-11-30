@@ -61,9 +61,6 @@ const SVG_ICON_LINKEDIN: &str =
 const SVG_ICON_MICROSOFT: &str =
     include_str!("../../../../../../app/views/shared/svg/_svg_icon_microsoft.svg");
 
-const DEFAULT_LOGIN_LOGO_URL: &str =
-    "https://du11hjcvx0uqb.cloudfront.net/dist/images/canvas_logomark_only@2x-e197434829.png";
-
 pub async fn canvas_new(State(app): State<AppState>, req: Request) -> Response {
     provider_new(app, req, "canvas").await
 }
@@ -296,15 +293,6 @@ async fn canvas_new_action(ctx: Ctx, parts: axum::http::request::Parts, auth_typ
         return super::login::not_found_page(ctx, &parts).await;
     };
 
-    // A custom brand config (the root's, or a theme editor preview in the
-    // session) changes the logo, background and CSS; only the new login UI,
-    // which renders in the shared layout, reads it
-    let custom_brand = db::account_brand_config_md5(pool, root_id)
-        .await
-        .map_err(|_| Fallback("db error"))?
-        .is_some()
-        || ctx.session.as_ref().is_some_and(|s| s.brand_config.is_some());
-
     let Some(root_row) = db::find_account(pool, root_id)
         .await
         .map_err(|_| Fallback("db error"))?
@@ -402,7 +390,7 @@ async fn canvas_new_action(ctx: Ctx, parts: axum::http::request::Parts, auth_typ
     let shard = canvas_db::default_shard_id(pool)
         .await
         .map_err(|_| Fallback("db error"))?;
-    let (masked_csrf, csrf_set_cookie) = ensure_csrf_token(&parts.headers);
+    let (_, csrf_set_cookie) = ensure_csrf_token(&parts.headers);
 
     let scheme = header_str(&parts.headers, "x-forwarded-proto").unwrap_or("http");
     let base_url = format!("{scheme}://{host}");
@@ -439,11 +427,6 @@ async fn canvas_new_action(ctx: Ctx, parts: axum::http::request::Parts, auth_typ
     // renders for Canvas only; the new UI reads it from `window.location`
     if auth_type != "canvas" && !new_login_ui {
         return Err(Fallback("login/ldap classic page"));
-    }
-    // the classic page builds its own layout (not the shared shell), which
-    // stays with the default brand
-    if custom_brand && !new_login_ui {
-        return Err(Fallback("login/canvas custom brand_config"));
     }
     if new_login_ui {
         if allow_robot_indexing {
@@ -511,52 +494,98 @@ async fn canvas_new_action(ctx: Ctx, parts: axum::http::request::Parts, auth_typ
         }
         return Ok(res);
     }
-    let html = {
-        // Classic login page (`login/canvas/new.html.erb`)
-        if self_reg_type == Some("observer") {
-            return Err(Fallback("classic login observer coenrollment banner"));
-        }
-        render_classic_login_html(
-            pool,
-            a,
-            shard,
-            &root_row,
-            &aacs_with_buttons,
-            &params,
-            &base_url,
-            default_host,
-            allow_robot_indexing,
-            &login_handle_name,
-            enable_course_catalog,
-            previewing,
-            self_reg_type,
-            used_remember_me,
-            logged_out_flash,
-            &masked_csrf,
-            confetti_branding,
-            &flash_notices,
-        )
-        .await?
-    };
-
-    let mut res = (StatusCode::OK, html).into_response();
-    let h = res.headers_mut();
-    h.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("text/html; charset=utf-8"),
-    );
-    h.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("no-cache, no-store, max-age=0, must-revalidate"),
-    );
-    h.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
-    h.insert(
-        header::X_FRAME_OPTIONS,
-        HeaderValue::from_static("SAMEORIGIN"),
-    );
-    if let Some(c) = csrf_set_cookie {
-        h.append(header::SET_COOKIE, c);
+    // Classic login page (`login/canvas/new.html.erb`) in the application
+    // layout with `@headers = false`
+    if self_reg_type == Some("observer") {
+        return Err(Fallback("classic login observer coenrollment banner"));
     }
+    if allow_robot_indexing {
+        return Err(Fallback("classic login page with robot indexing"));
+    }
+    let mut req = Req::from_parts(ctx, &parts);
+    // the handler's own session write sweeps the flash; the layout prints
+    // the notices built above
+    if let Some(sess) = req.ctx.session.as_mut() {
+        sess.flash = None;
+        sess.page_state_besides_flash = false;
+        sess.page_state_besides_flash_and_brand = false;
+    }
+    let shell = if req.ctx.login.is_some() { Shell::load(&req).await? } else { Shell::load_anonymous(&req).await? };
+    // `login/shared/_header_logo`: `brand_variable("ic-brand-Login-logo")`,
+    // its alt text the root's name when the brand changed the logo
+    let (logo_url, logo_alt) = match shell.brand.as_ref().and_then(|b| b.value("ic-brand-Login-logo")) {
+        None | Some("login/canvas-logo.svg") => (
+            a.url_for("images/login/canvas-logo.svg").ok_or(Fallback("login logo asset"))?,
+            "Canvas by Instructure".to_string(),
+        ),
+        Some(u) if u.starts_with("http://") || u.starts_with("https://") || u.starts_with('/') => {
+            (u.to_string(), root_row.name.clone().unwrap_or_default())
+        }
+        Some(_) => return Err(Fallback("login logo brand asset")),
+    };
+    let form_csrf = req.ctx.csrf.protect.then(|| {
+        let mut pad = [0u8; 32];
+        let _ = getrandom::fill(&mut pad);
+        canvas_core::csrf::mask(&req.ctx.csrf.token, pad)
+    });
+    let content = render_classic_login_content(
+        req.ctx.app.db.default_pool(),
+        &root_row,
+        &aacs_with_buttons,
+        &params,
+        default_host,
+        &login_handle_name,
+        enable_course_catalog,
+        previewing,
+        self_reg_type,
+        used_remember_me,
+        logged_out_flash,
+        &logo_url,
+        &logo_alt,
+        form_csrf.as_deref(),
+    )
+    .await?;
+    let mut flash_now = vec![];
+    for n in &flash_notices {
+        let key = match n.get("type").and_then(Value::as_str) {
+            Some("error") => "error",
+            Some("warning") => "warning",
+            Some("info") => "info",
+            Some("success") => "notice",
+            _ => return Err(Fallback("login notice type")),
+        };
+        let (key, text) = match n.get("content") {
+            Some(Value::String(t)) => (key, t.clone()),
+            Some(Value::Object(o)) if key == "notice" => match o.get("html").and_then(Value::as_str) {
+                Some(h) => ("html_notice", h.to_string()),
+                None => return Err(Fallback("login notice content")),
+            },
+            _ => return Err(Fallback("login notice content")),
+        };
+        if flash_now.iter().any(|(k, _): &(&str, String)| *k == key) {
+            return Err(Fallback("login notice repeated"));
+        }
+        flash_now.push((key, text));
+    }
+    let page = Page {
+        title: Some("Canvas Login | Instructure".into()),
+        meta_description: Some(
+            "Official Login page for Canvas student login, School Search Canvas, Canvas Network, Canvas Community, and Canvas Free For Teacher accounts.".into(),
+        ),
+        content,
+        no_headers: true,
+        body_classes: vec!["full-width", "ic-Login-Body"],
+        css_bundles: vec!["login"],
+        js_bundles: vec!["login"],
+        flash_now,
+        // `js_env` runs in the view, after `_head`
+        js_env_from_view: true,
+        ..Page::default()
+    };
+    let mut res = page::render(&req, &shell, page).await?;
+    let h = res.headers_mut();
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
     if let Some(c) = outgoing_session_cookie {
         h.append(header::SET_COOKIE, c);
     }
@@ -844,7 +873,7 @@ pub(crate) async fn render_login_error(
             self_reg_type,
             false,
             false,
-            &masked_csrf,
+            ctx.csrf.protect.then_some(masked_csrf.as_str()),
             confetti_branding,
             &notices,
         )
@@ -1258,6 +1287,9 @@ async fn render_new_login_html(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// The classic page with its own head and wrapper, for the HTML login
+/// error response, whose `{ html, timeout }` notice the layout can't print.
+#[allow(clippy::too_many_arguments)]
 async fn render_classic_login_html(
     pool: &canvas_db::PgPool,
     a: &assets::Assets,
@@ -1274,11 +1306,69 @@ async fn render_classic_login_html(
     self_reg_type: Option<&str>,
     used_remember_me: bool,
     logged_out_flash: bool,
-    masked_csrf: &str,
+    csrf: Option<&str>,
     confetti_branding: bool,
     notices: &[Value],
 ) -> Result<String, Fallback> {
     let env_val = build_anon_env(a, shard, root, base_url, default_host, confetti_branding, false, notices)?;
+    let mut out = render_head_html(
+        a,
+        "Canvas Login | Instructure",
+        Some(
+            "Official Login page for Canvas student login, School Search Canvas, Canvas Network, Canvas Community, and Canvas Free For Teacher accounts.",
+        ),
+        allow_robot_indexing,
+        &["login"],
+        &["login"],
+        &env_val,
+    )?;
+    out.push_str("<body class=\"full-width ic-Login-Body no-headers\">\n");
+    out.push_str("<div id=\"flash_message_holder\"></div>\n<div id=\"flash_screenreader_holder\"></div>\n");
+    out.push_str("<div id=\"application\" class=\"ic-app \">\n");
+    out.push_str("  <div id=\"wrapper\" class=\"ic-Layout-wrapper\">\n    <div id=\"main\" class=\"ic-Layout-columns\">\n");
+    out.push_str("      <div id=\"not_right_side\" class=\"ic-app-main-content\">\n        <div id=\"content-wrapper\" class=\"ic-Layout-contentWrapper\">\n          <div id=\"content\" class=\"ic-Layout-contentMain\" role=\"main\">\n");
+    out.push_str(
+        &render_classic_login_content(
+            pool,
+            root,
+            aacs_with_buttons,
+            params,
+            default_host,
+            login_handle_name,
+            enable_course_catalog,
+            previewing,
+            self_reg_type,
+            used_remember_me,
+            logged_out_flash,
+            &a.url_for("images/login/canvas-logo.svg").ok_or(Fallback("login logo asset"))?,
+            "Canvas by Instructure",
+            csrf,
+        )
+        .await?,
+    );
+    out.push_str("          </div>\n        </div>\n      </div>\n    </div>\n  </div>\n</div>\n");
+    out.push_str("<div id=\"aria_alerts\" class=\"hide-text affix\" role=\"alert\" aria-live=\"assertive\"></div>\n</body>\n</html>\n");
+    Ok(out)
+}
+
+/// `login/canvas/new.html.erb`: the content the application layout wraps.
+#[allow(clippy::too_many_arguments)]
+async fn render_classic_login_content(
+    pool: &canvas_db::PgPool,
+    root: &AuthAccountRow,
+    aacs_with_buttons: &[&AuthProviderRow],
+    params: &Params,
+    default_host: &str,
+    login_handle_name: &str,
+    enable_course_catalog: bool,
+    previewing: bool,
+    self_reg_type: Option<&str>,
+    used_remember_me: bool,
+    logged_out_flash: bool,
+    logo_url: &str,
+    logo_alt: &str,
+    csrf: Option<&str>,
+) -> Result<String, Fallback> {
     let btn_type = if previewing { "button" } else { "submit" };
     let unique_id = params
         .get("login_hint")
@@ -1303,36 +1393,24 @@ async fn render_classic_login_html(
     let help_link_name = account_setting_str(root.settings.as_deref(), "help_link_name")
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "Help".to_string());
-    let session_timeout_enabled = canvas_db::settings::get(pool, "session_timeout_in_seconds")
-        .await?
-        .and_then(|s| s.parse::<i64>().ok())
-        .is_some_and(|n| n > 0);
+    // `session_timeout_enabled?`: the `sessions` plugin setting
+    let session_timeout_enabled = canvas_db::modules_rows::plugin_setting_enabled(pool, "sessions").await?;
+    // `support_url`: the root's setting, else `default_support_url`
+    let support_url = match account_setting_str(root.settings.as_deref(), "support_url") {
+        Some(u) => Some(u),
+        None => canvas_db::settings::get(pool, "default_support_url").await?,
+    };
 
-    let mut out = render_head_html(
-        a,
-        "Canvas Login | Instructure",
-        Some(
-            "Official Login page for Canvas student login, School Search Canvas, Canvas Network, Canvas Community, and Canvas Free For Teacher accounts.",
-        ),
-        allow_robot_indexing,
-        &["login"],
-        &["login"],
-        &env_val,
-    )?;
-
-    out.push_str("<body class=\"full-width ic-Login-Body no-headers\">\n");
-    out.push_str("<div id=\"flash_message_holder\"></div>\n<div id=\"flash_screenreader_holder\"></div>\n");
-    out.push_str("<div id=\"application\" class=\"ic-app \">\n");
-    out.push_str("  <div id=\"wrapper\" class=\"ic-Layout-wrapper\">\n    <div id=\"main\" class=\"ic-Layout-columns\">\n");
-    out.push_str("      <div id=\"not_right_side\" class=\"ic-app-main-content\">\n        <div id=\"content-wrapper\" class=\"ic-Layout-contentWrapper\">\n          <div id=\"content\" class=\"ic-Layout-contentMain\" role=\"main\">\n");
-
+    let mut out = String::new();
     let preview_cls = if previewing { " ic-Login--previewing" } else { "" };
     out.push_str(&format!(
         "<div class=\"ic-Login{preview_cls}\">\n  <div class=\"ic-Login__container\">\n    <div class=\"ic-Login__content\">\n      <div class=\"ic-Login__innerContent\">\n"
     ));
     out.push_str("        <div class=\"ic-Login-header\">\n          <div class=\"ic-Login-header__logo\">\n");
     out.push_str(&format!(
-        "            <img alt=\"Canvas by Instructure\" src=\"{DEFAULT_LOGIN_LOGO_URL}\" />\n"
+        "            <img alt=\"{}\" src=\"{}\" />\n",
+        html_escape(logo_alt),
+        html_escape(logo_url)
     ));
     out.push_str("          </div>\n          <div class=\"ic-Login-header__links\">\n");
     if self_reg_type == Some("all") {
@@ -1347,17 +1425,22 @@ async fn render_classic_login_html(
 
     let handle_esc = html_escape(login_handle_name);
     let uid_esc = html_escape(unique_id);
-    let csrf_esc = html_escape(masked_csrf);
+    // `form_tag`: the utf8 input, then a token while forgery protection is on
+    let token_input = csrf.map_or(String::new(), |t| {
+        format!("<input type=\"hidden\" name=\"authenticity_token\" value=\"{}\" autocomplete=\"off\" />", html_escape(t))
+    });
     let autofocus = if previewing { "" } else { " autofocus=\"autofocus\"" };
+    // `text_field` drops a blank `value`
+    let uid_attr = if unique_id.is_empty() { String::new() } else { format!(" value=\"{uid_esc}\"") };
 
     out.push_str("        <div class=\"ic-Login__body\">\n");
     out.push_str(&format!(
-        "          <form id=\"login_form\" action=\"/login/canvas\" accept-charset=\"UTF-8\" method=\"post\"><input type=\"hidden\" name=\"authenticity_token\" value=\"{csrf_esc}\" autocomplete=\"off\" />\n"
+        "          <form id=\"login_form\" action=\"/login/canvas\" accept-charset=\"UTF-8\" method=\"post\"><input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" />{token_input}\n"
     ));
-    out.push_str("            <h1 class=\"ui-helper-hidden-accessible\">Log In</h1>\n");
+    out.push_str("            <h1 class=\"ui-helper-hidden-accessible\">\n              Log In\n            </h1>\n");
     out.push_str("            <input type=\"hidden\" name=\"redirect_to_ssl\" value=\"1\"/>\n");
     out.push_str(&format!(
-        "            <div class=\"ic-Form-control ic-Form-control--login\">\n              <label class=\"ic-Label\" for=\"pseudonym_session_unique_id\">{handle_esc}</label>\n              <input class=\"ic-Input text\" value=\"{uid_esc}\"{autofocus} type=\"text\" name=\"pseudonym_session[unique_id]\" id=\"pseudonym_session_unique_id\" />\n            </div>\n"
+        "            <div class=\"ic-Form-control ic-Form-control--login\">\n              <label class=\"ic-Label\" for=\"pseudonym_session_unique_id\">{handle_esc}</label>\n              <input class=\"ic-Input text\"{uid_attr}{autofocus} type=\"text\" name=\"pseudonym_session[unique_id]\" id=\"pseudonym_session_unique_id\" />\n            </div>\n"
     ));
     out.push_str(
         "            <div class=\"ic-Form-control ic-Form-control--login\">\n              <label class=\"ic-Label\" for=\"pseudonym_session_password\">Password</label>\n              <input class=\"ic-Input text\" role=\"textbox\" type=\"password\" name=\"pseudonym_session[password]\" id=\"pseudonym_session_password\" />\n            </div>\n",
@@ -1377,7 +1460,7 @@ async fn render_classic_login_html(
         "                <div class=\"ic-Login__forgot\">\n                  <a class=\"{fp_cls}\" id=\"login_forgot_password\" href=\"{fp_href}\">Forgot Password?</a>\n                </div>\n              </div>\n"
     ));
     out.push_str(&format!(
-        "              <div class=\"ic-Form-control ic-Form-control--login\">\n                <button type=\"{btn_type}\" class=\"Button Button--login\">Log In</button>\n              </div>\n            </div>\n"
+        "              <div class=\"ic-Form-control ic-Form-control--login\">\n                <input type=\"{btn_type}\" name=\"commit\" value=\"Log In\" class=\"Button Button--login\" data-disable-with=\"Log In\" />\n              </div>\n            </div> <!-- ic-Login__actions -->\n"
     ));
 
     // SSO buttons (`_sso_buttons.html.erb`)
@@ -1411,7 +1494,8 @@ async fn render_classic_login_html(
                 ));
             } else {
                 out.push_str(&format!(
-                    "                    <span class=\"screenreader-only\">{msg}</span>\n"
+                    // the partial's closing tag is `<span>` (sic)
+                    "                    <span class=\"screenreader-only\">{msg}<span>\n"
                 ));
             }
             out.push_str("                  </a>\n                </li>\n");
@@ -1421,37 +1505,37 @@ async fn render_classic_login_html(
 
     out.push_str("          </form>\n");
     out.push_str(&format!(
-        "          <form id=\"forgot_password_form\" style=\"display: none;\" action=\"/forgot_password\" accept-charset=\"UTF-8\" method=\"post\"><input type=\"hidden\" name=\"authenticity_token\" value=\"{csrf_esc}\" autocomplete=\"off\" />\n"
+        "          <form id=\"forgot_password_form\" style=\"display: none;\" action=\"/forgot_password\" accept-charset=\"UTF-8\" method=\"post\"><input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" />{token_input}\n"
     ));
     out.push_str("            <h1 class=\"ui-helper-hidden-accessible\">Forgot Password?</h1>\n");
     out.push_str(&format!(
-        "            <p id=\"forgot_password_instructions\" class=\"ic-Login__forgot-text\">Enter your {handle_esc} and we&#39;ll send you a link to change your password.</p>\n"
+        "            <p id=\"forgot_password_instructions\" class=\"ic-Login__forgot-text\">\n              Enter your {handle_esc} and we&#39;ll send you a link to change your password.\n            </p>\n"
     ));
     out.push_str(&format!(
-        "            <div class=\"ic-Form-control ic-Form-control--login\">\n              <label for=\"pseudonym_session_unique_id_forgot\" class=\"ic-Label\">{handle_esc}</label>\n              <input aria-describedby=\"forgot_password_instructions\" class=\"ic-Input email_address text\" type=\"text\" name=\"pseudonym_session[unique_id_forgot]\" value=\"\" id=\"pseudonym_session_unique_id_forgot\" />\n            </div>\n"
+        "            <div class=\"ic-Form-control ic-Form-control--login\">\n              <label for=\"pseudonym_session_unique_id_forgot\" class=\"ic-Label\">\n                {handle_esc}\n              </label>\n              <input aria-describedby=\"forgot_password_instructions\" class=\"ic-Input email_address text\" type=\"text\" name=\"pseudonym_session[unique_id_forgot]\" value=\"\" id=\"pseudonym_session_unique_id_forgot\" />\n            </div>\n"
     ));
     out.push_str(&format!(
-        "            <div class=\"ic-Form-control ic-Form-control--login\">\n              <div class=\"ic-Login__actions\">\n                <a class=\"ic-Login__actions--left ic-Login__link login_link\" href=\"/login\">Back to Login</a>\n                <button type=\"{btn_type}\" class=\"Button Button--login\">Request Password</button>\n              </div>\n            </div>\n          </form>\n"
+        "            <div class=\"ic-Form-control ic-Form-control--login\">\n              <div class=\"ic-Login__actions\">\n                <a class=\"ic-Login__actions--left ic-Login__link login_link\" href=\"/login\">Back to Login</a>\n                <button type=\"{btn_type}\" class=\"Button Button--login\">\n                  Request Password\n                </button>\n              </div> <!-- end ic-Login__actions -->\n            </div>\n          </form>\n"
     ));
-    out.push_str("        </div>\n      </div>\n      <footer role=\"contentinfo\" id=\"footer\" class=\"ic-Login-footer\">\n        <div id=\"footer-links\" class=\"ic-Login-footer__links\">\n");
+    out.push_str("        </div> <!-- end ic-Login__body -->\n      </div> <!-- end ic-Login__innerContent  -->\n      <footer role=\"contentinfo\" id=\"footer\" class=\"ic-Login-footer\">\n        <div id=\"footer-links\" class=\"ic-Login-footer__links\">\n");
     if show_opensource {
         out.push_str("          <a href=\"http://instructure.com\">Open Source LMS</a>\n");
     }
     out.push_str(&format!(
-        "          <a class=\"help_dialog_trigger\" data-track-category=\"help system\" data-track-label=\"help button\" href=\"#help\">{}</a>\n",
+        "          <a class=\"{}help_dialog_trigger\" data-track-category=\"help system\" data-track-label=\"help button\" href=\"{}\">{}</a>\n",
+        if support_url.is_some() { "support_url " } else { "" },
+        html_escape(support_url.as_deref().unwrap_or("#")),
         html_escape(&help_link_name)
     ));
     out.push_str("        </div>\n        <a href=\"http://www.instructure.com\" class=\"ic-Login-footer__logo-link\" aria-label=\"By Instructure\">\n");
     out.push_str(INSTRUCTURE_LOGO_SVG);
-    out.push_str("\n        </a>\n        <div id=\"footer-epilogue\" class=\"ic-Login-footer__links\"></div>\n      </footer>\n    </div>\n  </div>\n</div>\n");
+    out.push_str("\n        </a>\n        <div id=\"footer-epilogue\" class=\"ic-Login-footer__links\"></div>\n      </footer>\n    </div> <!-- end ic-Login__content -->\n  </div>\n</div> <!-- end ic-Login -->\n");
     if logged_out_flash && !default_host.is_empty() {
         out.push_str(&format!(
             "<img class=\"hidden-readable\" src=\"//{}/file_session/clear\"/>\n",
             html_escape(default_host)
         ));
     }
-    out.push_str("          </div>\n        </div>\n      </div>\n    </div>\n  </div>\n</div>\n");
-    out.push_str("<div id=\"aria_alerts\" class=\"hide-text affix\" role=\"alert\" aria-live=\"assertive\"></div>\n</body>\n</html>\n");
     Ok(out)
 }
 

@@ -550,6 +550,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 mfe_token => (!microfrontend_overrides.is_empty() && req.ctx.csrf.protect)
                     .then(|| canvas_core::csrf::mask(&req.ctx.csrf.token, random_pad())),
                 microfrontend_overrides,
+                meta_description => page.meta_description,
                 theme_color => shell.brand.as_ref().and_then(|b| b.value("ic-brand-global-nav-bgd")).unwrap_or("#334451"),
                 head_js_env => !page.js_env_from_view && !js_env_off,
                 pre_cookie_consent => Tpl::from_safe_string(js_env["PRE_COOKIE_CONSENT"].as_str().unwrap_or("null").to_string()),

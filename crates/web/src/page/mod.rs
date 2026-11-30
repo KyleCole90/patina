@@ -95,6 +95,8 @@ impl Req {
 pub struct Page {
     /// `@page_title` or `provide :page_title`; the layout defaults it.
     pub title: Option<String>,
+    /// `provide :meta_description` (`<meta name="description">` in `_head`).
+    pub meta_description: Option<String>,
     /// The action's `js_bundle` calls, in order.
     pub js_bundles: Vec<&'static str>,
     /// The action's `deferred_js_bundle` calls, in order (`window.deferredBundles`).
