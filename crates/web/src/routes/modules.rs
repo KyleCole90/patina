@@ -6,6 +6,7 @@
 //! - `conditional_release/rules` & `conditional_release/stats` (`/api/v1/courses/:course_id/mastery_paths/*`)
 
 mod add_item;
+pub(crate) use add_item::tool_from_url_simple;
 mod api_items;
 pub(crate) use api_items::sequence_items_by_asset_id;
 mod api_items_writes;

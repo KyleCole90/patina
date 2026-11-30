@@ -592,7 +592,7 @@ fn tool_matches_url(t: &canvas_db::lti_rows::ExternalToolRow, url: &str, exact: 
 /// which are the LTI area's). Tools sort as Rails' `potential_matching_tools` does:
 /// non-duplicate first, closer context, more specific domain, preferred id. Rails has no
 /// further tiebreak, so a tie between matching tools falls back.
-pub(super) async fn tool_from_url_simple(
+pub(crate) async fn tool_from_url_simple(
     pool: &canvas_db::PgPool,
     course: &mdb::CourseRow,
     url: Option<&str>,
