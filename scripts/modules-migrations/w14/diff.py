@@ -56,6 +56,11 @@ def report(name, a, b):
         print(f"SAME {name}")
     else:
         diffs += 1
+        fa0, fb0 = json.dumps(a), json.dumps(b)
+        i = next((k for k, (x, y) in enumerate(zip(fa0, fb0)) if x != y), None)
+        if i is not None:
+            print("FIRST DIFF rails:", fa0[max(0, i - 200):i + 200])
+            print("FIRST DIFF rust: ", fb0[max(0, i - 200):i + 200])
         fa = json.dumps(a, indent=1).replace("\\n", "\n").splitlines()
         fb = json.dumps(b, indent=1).replace("\\n", "\n").splitlines()
         print(f"DIFF {name}")
@@ -96,7 +101,10 @@ print(res[0][2])
 def strip(t):
     # setup builds course a then b, so timestamps can differ by a second
     t = re.sub(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ', '<T>', t)
-    t = re.sub(r'"folder_id":\d+', '"folder_id":"<N>"', re.sub(r'attachment_\d+', 'attachment_<N>', t))
+    t = re.sub(r'"(scoring_range_id|assignment_set_id|assignment_id|selected_set_id|assignment_group_id|context_id)":\d+', r'"\1":"<N>"', t)
+    t = re.sub(r'"lti_context_id":"[^"]*"', '"lti_context_id":"<U>"', t)
+    t = re.sub(r'"prerequisite_module_ids":\[[\d,]*\]', '"prerequisite_module_ids":"<N>"', t)
+    t = re.sub(r'"folder_id":\d+', '"folder_id":"<N>"', re.sub(r'(attachment|wiki_page)_\d+', r'\1_<N>', t))
     return re.sub(r'"(id|url|html_url|created_at|updated_at|context_id|content_id|module_id|page_url|external_url)":("[^"]*"|\d+|null)', r'"\1":"<N>"',
                   re.sub(r'(courses|modules|module|items|context_module)[/_]\d+', r'\1_<N>', t))
 
@@ -180,5 +188,29 @@ for cid in s["imp"]:
     keys = ("EXTERNAL_TOOLS", "SELECT_OPTIONS", "UPLOAD_LIMIT", "SHOW_SELECT")
     report(f"legacy import page {cid}", [ra[0], env_keys(ra[1], keys)], [rb[0], env_keys(rb[1], keys)])
 print(sql("SELECT id, lti_context_id IS NOT NULL FROM courses ORDER BY id DESC LIMIT 2"))
+
+
+for who in ("student", "teacher"):
+    res = []
+    for base, gp in ((rails, s["gpage"][0]), (rust, s["gpage"][1])):
+        out = []
+        st, body, _ = send(base, "GET", f"/api/v1/courses/{gp['course']}/modules?include[]=items&include[]=content_details", who)
+        out.append([st, strip(body)])
+        for m in gp["mods"]:
+            st, body, _ = send(base, "GET", f"/api/v1/courses/{gp['course']}/modules/{m}?include[]=items&include[]=content_details", who)
+            out.append([st, strip(body)])
+        out.append(prog_rows(gp["course"]))
+        res.append(out)
+    report(f"modules content_details wiki pages {who}", res[0], res[1])
+
+
+for who in ("student", "teacher"):
+    res = []
+    for base, cy in ((rails, s["cyoe"][0]), (rust, s["cyoe"][1])):
+        st, body, _ = send(base, "GET", f"/api/v1/courses/{cy['course']}/module_item_sequence?asset_type=Assignment&asset_id={cy['trigger']}", who)
+        res.append([st, strip(body)])
+        if base == rails and who == "student":
+            open("/tmp/w14mm-cyoe-rails.json", "w").write(body)
+    report(f"item_sequence mastery path {who}", res[0], res[1])
 
 print(f"{same} of {same + diffs} identical")

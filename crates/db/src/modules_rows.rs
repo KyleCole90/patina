@@ -475,6 +475,12 @@ pub struct WikiPageMeta {
     pub only_visible_to_overrides: bool,
     pub current_lookup_id: Option<i64>,
     pub lookup_slug: Option<String>,
+    /// Per live module tag, as on [`DiscussionMeta`].
+    pub tag_module_states: Vec<String>,
+    pub tag_module_unlocks: Vec<Option<NaiveDateTime>>,
+    pub tag_module_gated: Vec<bool>,
+    pub tag_module_ids: Vec<i64>,
+    pub tag_positions: Vec<Option<i32>>,
 }
 
 #[derive(Clone, Debug, FromRow)]
@@ -1715,7 +1721,24 @@ pub async fn wiki_pages_meta(
     let rows: Vec<WikiPageMeta> = sqlx::query_as(
         "SELECT wp.id, wp.url, wp.title, wp.workflow_state, wp.wiki_id, wp.publish_at, wp.todo_date,
                 wp.unlock_at, wp.lock_at, wp.assignment_id, wp.could_be_locked,
-                wp.only_visible_to_overrides, wp.current_lookup_id, wpl.slug AS lookup_slug
+                wp.only_visible_to_overrides, wp.current_lookup_id, wpl.slug AS lookup_slug,
+                ARRAY(SELECT COALESCE(cm.workflow_state, 'deleted') FROM public.content_tags t LEFT JOIN public.context_modules cm ON cm.id = t.context_module_id
+                       WHERE t.content_type = 'WikiPage' AND t.content_id = wp.id AND t.tag_type = 'context_module'
+                         AND t.workflow_state <> 'deleted' ORDER BY t.id) AS tag_module_states,
+                ARRAY(SELECT cm.unlock_at FROM public.content_tags t LEFT JOIN public.context_modules cm ON cm.id = t.context_module_id
+                       WHERE t.content_type = 'WikiPage' AND t.content_id = wp.id AND t.tag_type = 'context_module'
+                         AND t.workflow_state <> 'deleted' ORDER BY t.id) AS tag_module_unlocks,
+                ARRAY(SELECT COALESCE(btrim(cm.prerequisites), '') NOT IN ('', '--- []')
+                             OR (COALESCE(cm.require_sequential_progress, false)
+                                 AND COALESCE(btrim(cm.completion_requirements), '') NOT IN ('', '--- []')) FROM public.content_tags t LEFT JOIN public.context_modules cm ON cm.id = t.context_module_id
+                       WHERE t.content_type = 'WikiPage' AND t.content_id = wp.id AND t.tag_type = 'context_module'
+                         AND t.workflow_state <> 'deleted' ORDER BY t.id) AS tag_module_gated,
+                ARRAY(SELECT COALESCE(t.context_module_id, 0) FROM public.content_tags t LEFT JOIN public.context_modules cm ON cm.id = t.context_module_id
+                       WHERE t.content_type = 'WikiPage' AND t.content_id = wp.id AND t.tag_type = 'context_module'
+                         AND t.workflow_state <> 'deleted' ORDER BY t.id) AS tag_module_ids,
+                ARRAY(SELECT t.position FROM public.content_tags t LEFT JOIN public.context_modules cm ON cm.id = t.context_module_id
+                       WHERE t.content_type = 'WikiPage' AND t.content_id = wp.id AND t.tag_type = 'context_module'
+                         AND t.workflow_state <> 'deleted' ORDER BY t.id) AS tag_positions
          FROM public.wiki_pages wp
          LEFT JOIN public.wiki_page_lookups wpl ON wpl.id = wp.current_lookup_id
          WHERE wp.id = ANY($1)",
@@ -1995,13 +2018,7 @@ pub async fn assignment_ids_with_submissions(
          FROM public.submissions s
          WHERE s.assignment_id = ANY($1)
            AND s.workflow_state <> 'deleted'
-           AND (s.submitted_at IS NOT NULL OR s.grade IS NOT NULL OR s.excused IS TRUE
-                OR s.submission_type IS NOT NULL OR s.workflow_state NOT IN ('unsubmitted', 'deleted'))
-           AND NOT EXISTS (
-             SELECT 1 FROM public.enrollments e
-             WHERE e.course_id = s.course_id AND e.user_id = s.user_id
-               AND e.type = 'StudentViewEnrollment'
-           )",
+           AND s.submission_type IS NOT NULL",
     )
     .bind(ids)
     .fetch_all(pool)
@@ -5894,6 +5911,29 @@ pub async fn cr_stats_users(
     .fetch_all(pool)
     .await?;
     Ok(rows.into_iter().map(|r| (r.id, r)).collect())
+}
+
+/// Whether the course's serialized `settings` mention `key`.
+pub async fn course_settings_mention(pool: &PgPool, course_id: i64, key: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT COALESCE(position($2 IN settings) > 0, false) FROM public.courses WHERE id = $1")
+        .bind(course_id)
+        .bind(key)
+        .fetch_optional(pool)
+        .await
+        .map(|v| v.unwrap_or(false))
+}
+
+/// `ConditionalRelease::AssignmentSetAction.where(assignment_set_id:, student_id:).exists?`
+/// (the default scope; deleted rows count).
+pub async fn cr_assignment_set_action_exists(pool: &PgPool, set_id: i64, student_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.conditional_release_assignment_set_actions
+                        WHERE assignment_set_id = $1 AND student_id = $2)",
+    )
+    .bind(set_id)
+    .bind(student_id)
+    .fetch_one(pool)
+    .await
 }
 
 pub async fn cr_current_assignment_sets_for_students(

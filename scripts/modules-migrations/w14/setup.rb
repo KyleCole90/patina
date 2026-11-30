@@ -120,4 +120,42 @@ other.save!
 plain_imp = Course.create!(name: "Import Plain", account: root, root_account: root, workflow_state: "available")
 plain_imp.enroll_teacher(teacher, enrollment_state: "active")
 
-puts({ teacher_pid:, student_pid:, batch:, gated:, disc:, gfile:, imp: [imp.id, plain_imp.id] }.to_json)
+# module API content_details for wiki pages in gated modules
+gpage = (0..1).map do |k|
+  c = course_for(root, teacher, student, "GPage #{k}")
+  m1 = c.context_modules.create!(name: "Seq pages", require_sequential_progress: true)
+  p1 = c.wiki_pages.create!(title: "First Page")
+  p2 = c.wiki_pages.create!(title: "Second Page")
+  t1 = m1.add_item(id: p1.id, type: "wiki_page")
+  m1.add_item(id: p2.id, type: "wiki_page")
+  m1.completion_requirements = { t1.id => { type: "must_view" } }
+  m1.save!
+  m2 = c.context_modules.create!(name: "After")
+  p3 = c.wiki_pages.create!(title: "Third Page")
+  m2.add_item(id: p3.id, type: "wiki_page")
+  m2.prerequisites = "module_#{m1.id}"
+  m2.save!
+  { course: c.id, mods: [m1.id, m2.id] }
+end
+
+# module_item_sequence with an active mastery path rule on the item
+cyoe = (0..1).map do |k|
+  c = course_for(root, teacher, student, "Cyoe #{k}")
+  m = c.context_modules.create!(name: "cyoe")
+  target = c.assignments.create!(title: "Path target", submission_types: "online_text_entry", points_possible: 20, workflow_state: "published")
+  trigger = c.assignments.create!(title: "Trigger", submission_types: "online_text_entry", points_possible: 10, workflow_state: "published")
+  m.add_item(id: target.id, type: "assignment")
+  m.add_item(id: trigger.id, type: "assignment")
+  range = ConditionalRelease::ScoringRange.new(lower_bound: 0.0, upper_bound: 1.0, assignment_sets: [
+    ConditionalRelease::AssignmentSet.new(assignment_set_associations: [
+      ConditionalRelease::AssignmentSetAssociation.new(assignment_id: target.id)
+    ])
+  ])
+  c.conditional_release_rules.create!(trigger_assignment_id: trigger.id, scoring_ranges: [range])
+  c.conditional_release = true
+  c.save!
+  trigger.grade_student(student, score: 8, grader: teacher) if k.zero? || true
+  { course: c.id, trigger: trigger.id }
+end
+
+puts({ teacher_pid:, student_pid:, batch:, gated:, disc:, gfile:, imp: [imp.id, plain_imp.id], gpage:, cyoe: }.to_json)

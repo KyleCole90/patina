@@ -1033,9 +1033,15 @@ impl<'a> ModuleView<'a> {
                         None
                     } else if wp.unlock_at.is_some_and(|u| u > self.now)
                         || wp.lock_at.is_some_and(|l| l < self.now)
-                        || wp.could_be_locked == Some(true)
                     {
                         return Err(Unported("content_details wiki_page locked_for non-admin"));
+                    } else if wp.could_be_locked == Some(true) {
+                        // `locked_by_module_item?`
+                        match module_status(&wp.tag_module_states, &wp.tag_module_unlocks, &wp.tag_module_gated, &wp.tag_module_ids, &wp.tag_positions) {
+                            None => return Err(Unported("content_details wiki_page locked_for non-admin")),
+                            Some(true) => Some(module_lock(format!("wiki_page_{cid}"))),
+                            Some(false) => None,
+                        }
                     } else {
                         None
                     };

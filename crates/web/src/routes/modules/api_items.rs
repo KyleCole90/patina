@@ -379,13 +379,11 @@ pub(crate) async fn sequence_items_by_asset_id(
     // Check CYOE / mastery paths only when returning items; Rails leaves
     // `mastery_path` null unless an active rule matches a returned item's assignment.
     let cyoe_enabled = course_conditional_release_enabled(&mut perm, &course).await?;
-    if cyoe_enabled && me.is_some() {
+    let mut mastery: HashMap<i64, Value> = HashMap::new();
+    if let (true, Some(uid)) = (cyoe_enabled, me) {
         let rules = mdb::conditional_release_rules_for_course(pool, course.id, None).await?;
         if !rules.is_empty() {
-            let triggers: HashSet<i64> = rules
-                .iter()
-                .filter_map(|r| r.trigger_assignment_id)
-                .collect();
+            let mut items = Vec::with_capacity(tag_indices.len());
             for &ix in &tag_indices {
                 if let Some(tag) = mrows.tags.get(&tag_ids[ix]) {
                     let asg_id = match (tag.content_type_str(), tag.content_id) {
@@ -401,11 +399,13 @@ pub(crate) async fn sequence_items_by_asset_id(
                         }
                         _ => None,
                     };
-                    if asg_id.is_some_and(|id| triggers.contains(&id)) {
-                        return Err(Fallback("item_sequence mastery_paths active rule"));
-                    }
+                    items.push((tag.id, asg_id));
                 }
             }
+            let is_student = perm
+                .ask(|p| p.grants(&p.facts.courses[&CourseId(course.id)], Some(UserId(uid)), "participate_as_student"))
+                .await?;
+            mastery = super::mastery_paths::sequence_mastery_paths(ctx, origin, course.id, uid, is_student, &items).await?;
         }
     }
 
@@ -491,7 +491,8 @@ pub(crate) async fn sequence_items_by_asset_id(
                 node.insert("prev".into(), prev);
                 node.insert("next".into(), next);
                 if cyoe_enabled {
-                    node.insert("mastery_path".into(), Value::Null);
+                    let mp = mastery.get(&tag_ids[ix]).cloned().unwrap_or(Value::Null);
+                    node.insert("mastery_path".into(), mp);
                 }
                 items_out.push(Value::Object(node));
             }

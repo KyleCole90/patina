@@ -40,100 +40,9 @@ pub(crate) async fn mastery_paths_for_items(
     items: &[(i64, Option<i64>)],
 ) -> Result<HashMap<i64, Value>, Fallback> {
     let pool = call.ctx.app.db.default_pool();
-    let rules = mdb::conditional_release_rules_for_course(pool, course_id, None).await?;
-    let rule_ids: Vec<i64> = rules.iter().map(|r| r.id).collect();
-    let ranges = mdb::scoring_ranges_for_rules(pool, &rule_ids).await?;
-    let range_ids: Vec<i64> = ranges.iter().map(|r| r.id).collect();
-    let sets = mdb::assignment_sets_for_ranges(pool, &range_ids).await?;
-    let set_ids: Vec<i64> = sets.iter().map(|s| s.id).collect();
-    let assocs = mdb::assignment_set_assocs_for_sets(pool, &set_ids).await?;
-
-    // Ignore functionally empty rules.
-    let has_assoc = |set_id: i64| assocs.iter().any(|a| a.assignment_set_id == Some(set_id));
-    let live: Vec<&mdb::ConditionalReleaseRuleRow> = rules
-        .iter()
-        .filter(|r| {
-            !ranges
-                .iter()
-                .filter(|sr| sr.rule_id == r.id)
-                .all(|sr| sets.iter().filter(|s| s.scoring_range_id == sr.id).all(|s| !has_assoc(s.id)))
-        })
-        .collect();
-    if live.is_empty() {
+    let data = rules_data(pool, course_id, student).await?;
+    if data.is_empty() {
         return Ok(items.iter().map(|(tid, _)| (*tid, Value::Null)).collect());
-    }
-
-    let trigger_ids: Vec<i64> = live.iter().filter_map(|r| r.trigger_assignment_id).collect();
-    let triggers: HashMap<i64, Option<f64>> = mdb::cr_course_assignments(pool, course_id, &trigger_ids)
-        .await?
-        .into_iter()
-        .map(|(id, pp, _)| (id, pp))
-        .collect();
-    let scores = mdb::cr_graded_posted_scores(pool, student, &triggers.keys().copied().collect::<Vec<_>>()).await?;
-    let all_set_ids: Vec<i64> = live
-        .iter()
-        .flat_map(|r| ranges.iter().filter(move |sr| sr.rule_id == r.id))
-        .flat_map(|sr| sets.iter().filter(move |s| s.scoring_range_id == sr.id).map(|s| s.id))
-        .collect();
-    let assigned: HashSet<i64> = mdb::cr_current_assignment_sets_for_students(pool, &[student], &all_set_ids)
-        .await?
-        .into_iter()
-        .map(|(_, sid)| sid)
-        .collect();
-
-    let mut data = Vec::with_capacity(live.len());
-    for r in &live {
-        let tid = r.trigger_assignment_id.ok_or(Fallback("mastery_paths rule without trigger"))?;
-        let pp = *triggers.get(&tid).ok_or(Fallback("mastery_paths trigger assignment missing"))?;
-        let rule_ranges: Vec<mdb::ScoringRangeRow> =
-            ranges.iter().filter(|sr| sr.rule_id == r.id).cloned().collect();
-        let mut chosen: Vec<&mdb::AssignmentSetRow> = vec![];
-        let mut relative = None;
-        let mut selected = None;
-        if let Some(Some(score)) = scores.get(&tid) {
-            let rel = cr_percent_from_points(Some(*score), pp).ok_or(Fallback("mastery_paths score"))?;
-            relative = Some(rel);
-            for rid in cr_matching_range_ids(&rule_ranges, rel) {
-                chosen.extend(sets.iter().filter(|s| s.scoring_range_id == rid));
-            }
-            selected = if chosen.len() == 1 {
-                Some(chosen[0].id)
-            } else {
-                chosen.iter().map(|s| s.id).find(|id| assigned.contains(id))
-            };
-        }
-        let sets_json = chosen
-            .iter()
-            .map(|s| {
-                let mut sm = Map::new();
-                sm.insert("id".into(), s.id.into());
-                sm.insert("scoring_range_id".into(), s.scoring_range_id.into());
-                sm.insert("created_at".into(), t(s.created_at));
-                sm.insert("updated_at".into(), t(s.updated_at));
-                sm.insert("position".into(), s.position.map_or(Value::Null, Into::into));
-                let list = assocs
-                    .iter()
-                    .filter(|a| a.assignment_set_id == Some(s.id))
-                    .map(|a| {
-                        let mut am = Map::new();
-                        am.insert("id".into(), a.id.into());
-                        am.insert("assignment_set_id".into(), a.assignment_set_id.map_or(Value::Null, Into::into));
-                        am.insert("assignment_id".into(), a.assignment_id.map_or(Value::Null, Into::into));
-                        am.insert("created_at".into(), t(a.created_at));
-                        am.insert("updated_at".into(), t(a.updated_at));
-                        am.insert("position".into(), a.position.map_or(Value::Null, Into::into));
-                        (am, a.assignment_id)
-                    })
-                    .collect();
-                (sm, list)
-            })
-            .collect();
-        data.push(RuleData {
-            trigger_assignment_id: r.trigger_assignment_id,
-            locked: relative.is_none(),
-            selected_set_id: selected,
-            sets: sets_json,
-        });
     }
 
     // Which rules the items use, and the assignments their associations reference.
@@ -186,6 +95,243 @@ pub(crate) async fn mastery_paths_for_items(
         out.insert(*tid, v);
     }
     Ok(out)
+}
+
+/// `ConditionalRelease::Service.rules_data(course, student)`, minus the assignment
+/// models; empty when every rule is functionally empty.
+async fn rules_data(pool: &canvas_db::PgPool, course_id: i64, student: i64) -> Result<Vec<RuleData>, Fallback> {
+    let rules = mdb::conditional_release_rules_for_course(pool, course_id, None).await?;
+    let rule_ids: Vec<i64> = rules.iter().map(|r| r.id).collect();
+    let ranges = mdb::scoring_ranges_for_rules(pool, &rule_ids).await?;
+    let range_ids: Vec<i64> = ranges.iter().map(|r| r.id).collect();
+    let sets = mdb::assignment_sets_for_ranges(pool, &range_ids).await?;
+    let set_ids: Vec<i64> = sets.iter().map(|s| s.id).collect();
+    let assocs = mdb::assignment_set_assocs_for_sets(pool, &set_ids).await?;
+
+    // Ignore functionally empty rules.
+    let has_assoc = |set_id: i64| assocs.iter().any(|a| a.assignment_set_id == Some(set_id));
+    let live: Vec<&mdb::ConditionalReleaseRuleRow> = rules
+        .iter()
+        .filter(|r| {
+            !ranges
+                .iter()
+                .filter(|sr| sr.rule_id == r.id)
+                .all(|sr| sets.iter().filter(|s| s.scoring_range_id == sr.id).all(|s| !has_assoc(s.id)))
+        })
+        .collect();
+    if live.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let trigger_ids: Vec<i64> = live.iter().filter_map(|r| r.trigger_assignment_id).collect();
+    let triggers: HashMap<i64, Option<f64>> = mdb::cr_course_assignments(pool, course_id, &trigger_ids)
+        .await?
+        .into_iter()
+        .map(|(id, pp, _)| (id, pp))
+        .collect();
+    let scores = mdb::cr_graded_posted_scores(pool, student, &triggers.keys().copied().collect::<Vec<_>>()).await?;
+    let all_set_ids: Vec<i64> = live
+        .iter()
+        .flat_map(|r| ranges.iter().filter(move |sr| sr.rule_id == r.id))
+        .flat_map(|sr| sets.iter().filter(move |s| s.scoring_range_id == sr.id).map(|s| s.id))
+        .collect();
+    let assigned: HashSet<i64> = mdb::cr_current_assignment_sets_for_students(pool, &[student], &all_set_ids)
+        .await?
+        .into_iter()
+        .map(|(_, sid)| sid)
+        .collect();
+
+    let mut data = Vec::with_capacity(live.len());
+    for r in &live {
+        let tid = r.trigger_assignment_id.ok_or(Fallback("mastery_paths rule without trigger"))?;
+        let pp = *triggers.get(&tid).ok_or(Fallback("mastery_paths trigger assignment missing"))?;
+        let rule_ranges: Vec<mdb::ScoringRangeRow> =
+            ranges.iter().filter(|sr| sr.rule_id == r.id).cloned().collect();
+        let mut chosen: Vec<&mdb::AssignmentSetRow> = vec![];
+        let mut relative = None;
+        let mut selected = None;
+        if let Some(Some(score)) = scores.get(&tid) {
+            let rel = cr_percent_from_points(Some(*score), pp).ok_or(Fallback("mastery_paths score"))?;
+            relative = Some(rel);
+            for rid in cr_matching_range_ids(&rule_ranges, rel) {
+                chosen.extend(sets.iter().filter(|s| s.scoring_range_id == rid));
+            }
+            selected = if chosen.len() == 1 {
+                Some(chosen[0].id)
+            } else {
+                chosen.iter().map(|s| s.id).find(|id| assigned.contains(id))
+            };
+        }
+        let sets_json = chosen
+            .iter()
+            .map(|s| {
+                let mut sm = Map::new();
+                sm.insert("id".into(), s.id.into());
+                sm.insert("scoring_range_id".into(), s.scoring_range_id.into());
+                // `as_json` writes columns in table order
+                sm.insert("position".into(), s.position.map_or(Value::Null, Into::into));
+                sm.insert("created_at".into(), t(s.created_at));
+                sm.insert("updated_at".into(), t(s.updated_at));
+                let list = assocs
+                    .iter()
+                    .filter(|a| a.assignment_set_id == Some(s.id))
+                    .map(|a| {
+                        let mut am = Map::new();
+                        am.insert("id".into(), a.id.into());
+                        am.insert("assignment_set_id".into(), a.assignment_set_id.map_or(Value::Null, Into::into));
+                        am.insert("assignment_id".into(), a.assignment_id.map_or(Value::Null, Into::into));
+                        am.insert("position".into(), a.position.map_or(Value::Null, Into::into));
+                        am.insert("created_at".into(), t(a.created_at));
+                        am.insert("updated_at".into(), t(a.updated_at));
+                        (am, a.assignment_id)
+                    })
+                    .collect();
+                (sm, list)
+            })
+            .collect();
+        data.push(RuleData {
+            trigger_assignment_id: r.trigger_assignment_id,
+            locked: relative.is_none(),
+            selected_set_id: selected,
+            sets: sets_json,
+        });
+    }
+
+    Ok(data)
+}
+
+/// `mastery_path` on `module_item_sequence` items: `conditional_release_rule_for_module_item`
+/// with `rules_for(context, current_user)`, whose association models are the raw
+/// `Assignment#as_json`, plus `build_path_data` and `check_if_processing` for students.
+pub(crate) async fn sequence_mastery_paths(
+    ctx: &crate::ctx::Ctx,
+    origin: &str,
+    course_id: i64,
+    user: i64,
+    is_student: bool,
+    items: &[(i64, Option<i64>)],
+) -> Result<HashMap<i64, Value>, Fallback> {
+    let pool = ctx.app.db.default_pool();
+    let data = rules_data(pool, course_id, user).await?;
+    let mut out = HashMap::new();
+    let mut tabs_disabled: Option<bool> = None;
+    for (tid, aid) in items {
+        let Some(rd) = aid.and_then(|aid| data.iter().find(|d| d.trigger_assignment_id == Some(aid))) else {
+            out.insert(*tid, Value::Null);
+            continue;
+        };
+        let mut sets = Vec::with_capacity(rd.sets.len());
+        for (sm, list) in &rd.sets {
+            let mut sm = sm.clone();
+            let mut assoc = Vec::with_capacity(list.len());
+            for (am, a) in list {
+                let mut am = am.clone();
+                // `course.assignments.where(id:)`: any state, nil when missing
+                let model = match a {
+                    Some(id) if !mdb::cr_course_assignments(pool, course_id, &[*id]).await?.is_empty() => {
+                        let mut attrs = crate::routes::submissions::assignment_attributes_json(pool, *id).await?;
+                        attrs.shift_remove("type");
+                        if attrs.get("group_category_id").is_some_and(|v| !v.is_null()) {
+                            return Err(Fallback("item_sequence mastery_paths group category model"));
+                        }
+                        attrs.shift_remove("group_category");
+                        apply_assignment_getters(pool, course_id, &mut attrs).await?;
+                        json!({ "assignment": attrs })
+                    }
+                    _ => Value::Null,
+                };
+                am.insert("model".into(), model);
+                assoc.push(Value::Object(am));
+            }
+            sm.insert("assignment_set_associations".into(), Value::Array(assoc));
+            sets.push(Value::Object(sm));
+        }
+        let mut m = Map::new();
+        m.insert("locked".into(), rd.locked.into());
+        let n_sets = sets.len();
+        m.insert("assignment_sets".into(), Value::Array(sets));
+        m.insert("selected_set_id".into(), rd.selected_set_id.map_or(Value::Null, Into::into));
+        if is_student {
+            let awaiting = rd.selected_set_id.is_none() && n_sets > 0;
+            let disabled = match tabs_disabled {
+                Some(d) => d,
+                None => {
+                    let d = !modules_tab_available(ctx, origin, course_id).await?;
+                    tabs_disabled = Some(d);
+                    d
+                }
+            };
+            m.insert("is_student".into(), true.into());
+            m.insert("awaiting_choice".into(), awaiting.into());
+            m.insert("modules_url".into(), format!("/courses/{course_id}/modules").into());
+            m.insert("choose_url".into(), format!("/courses/{course_id}/modules/items/{tid}/choose").into());
+            m.insert("modules_tab_disabled".into(), disabled.into());
+            if !awaiting && n_sets == 1 {
+                let set_id = rd.sets[0].0.get("id").and_then(Value::as_i64).ok_or(Fallback("mastery_paths set id"))?;
+                let acted = mdb::cr_assignment_set_action_exists(pool, set_id, user).await?;
+                m.insert("still_processing".into(), (!acted).into());
+            }
+        }
+        out.insert(*tid, Value::Object(m));
+    }
+    Ok(out)
+}
+
+/// The `AbstractAssignment` readers `serializable_hash` goes through where they differ
+/// from the column: `time_zone_edited` (`CGI.unescapeHTML(super || "")`) and an empty
+/// `turnitin_settings` (Turnitin's defaults).
+async fn apply_assignment_getters(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    attrs: &mut Map<String, Value>,
+) -> Result<(), Fallback> {
+    match attrs.get("time_zone_edited") {
+        Some(Value::Null) | None => {
+            attrs.insert("time_zone_edited".into(), "".into());
+        }
+        Some(Value::String(t)) if t.contains('&') => {
+            return Err(Fallback("item_sequence mastery_paths escaped time_zone_edited"));
+        }
+        _ => {}
+    }
+    if attrs.get("turnitin_settings").is_none_or(|v| v.as_object().is_some_and(Map::is_empty) || v.is_null()) {
+        if mdb::course_settings_mention(pool, course_id, "turnitin_originality").await? {
+            return Err(Fallback("item_sequence mastery_paths course turnitin_originality"));
+        }
+        attrs.insert(
+            "turnitin_settings".into(),
+            json!({
+                "originality_report_visibility": "immediate",
+                "s_paper_check": "1",
+                "internet_check": "1",
+                "journal_check": "1",
+                "exclude_biblio": "1",
+                "exclude_quoted": "1",
+                "exclude_type": "0",
+                "exclude_value": "",
+                "submit_papers_to": "1",
+            }),
+        );
+    }
+    Ok(())
+}
+
+/// `context.tabs_available(user)` has a "Modules" tab.
+async fn modules_tab_available(ctx: &crate::ctx::Ctx, origin: &str, course_id: i64) -> Result<bool, Fallback> {
+    let call = Call {
+        ctx: ctx.clone(),
+        params: Default::default(),
+        enc: crate::api::Encoding::default(),
+        origin: origin.to_string(),
+    };
+    let course = match crate::routes::courses::find_course_full(&call, &course_id.to_string(), false).await? {
+        Ok(c) => c,
+        Err(_) => return Err(Fallback("item_sequence mastery_paths tabs course")),
+    };
+    let Some((_, tabs)) = crate::routes::courses::tabs::compute_course_tabs(&call, &course, false, false).await? else {
+        return Ok(false);
+    };
+    Ok(tabs.iter().any(|t| t.label == "Modules"))
 }
 
 /// `assignment_json(assignment, user, nil)` with its default options.
