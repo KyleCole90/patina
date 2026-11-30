@@ -1116,7 +1116,19 @@ pub(crate) fn validate_time_zone(tz: &str) -> Result<Option<&str>, Fallback> {
         return Ok(Some(tz));
     }
     if tz.contains('/') {
-        // Could be a valid lesser-known IANA zone or invalid; let Rails decide.
+        // `ActiveSupport::TimeZone[tz]` finds any TZInfo zone: one the zoneinfo
+        // database has under a plain area/location name
+        let plain = tz.split('/').all(|p| {
+            p.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                && p.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'+'))
+        });
+        let area_ok = matches!(
+            tz.split('/').next(),
+            Some("Africa" | "America" | "Antarctica" | "Arctic" | "Asia" | "Atlantic" | "Australia" | "Europe" | "Indian" | "Pacific")
+        );
+        if plain && area_ok && crate::routes::calendar::tz::CalTz::resolve(Some(tz)).is_ok() {
+            return Ok(Some(tz));
+        }
         return Err(Fallback("unmapped IANA time zone"));
     }
     Ok(None)

@@ -264,6 +264,20 @@ pub(crate) fn yaml_to_json(v: &YVal) -> Result<Value, Fallback> {
             let f = canvas_core::yaml::parse_bigdecimal(s).map_err(|_| Fallback("yaml bigdecimal"))?;
             Ok(serde_json::Number::from_f64(f).map_or(Value::Null, Value::Number))
         }
+        // `TimeWithZone#as_json` in UTC (`PostPolicy` progress `posted_at`)
+        YVal::Object { class, ivars } if class == "ActiveSupport::TimeWithZone" => {
+            let get = |ivars: &[(YVal, YVal)], k: &str| {
+                ivars.iter().find(|(n, _)| matches!(n, YVal::Str(s) if s == k)).map(|(_, v)| v.clone())
+            };
+            let zone = match get(ivars, "zone") {
+                Some(YVal::Object { ivars: z, .. }) => get(&z, "name"),
+                _ => None,
+            };
+            match (get(ivars, "utc"), zone) {
+                (Some(utc @ YVal::Time(_)), Some(YVal::Str(z))) if z == "Etc/UTC" || z == "UTC" => yaml_to_json(&utc),
+                _ => Err(Fallback("TimeWithZone outside UTC in yaml")),
+            }
+        }
         YVal::Binary(_) | YVal::Object { .. } => Err(Fallback("unsupported yaml object")),
     }
 }

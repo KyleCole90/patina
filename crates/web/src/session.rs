@@ -42,6 +42,8 @@ pub struct Session {
     pub require_terms: bool,
     /// `oauth2`: a pending OAuth2 authorization.
     pub has_oauth2: bool,
+    /// `oauth2[:redirect_uri]` is the out-of-band URI.
+    pub oauth2_oob: bool,
     /// `used_remember_me_token`: `require_password_session` actions send
     /// the user to log in again.
     pub used_remember_me_token: bool,
@@ -299,6 +301,7 @@ pub fn read_with_expiry(
         microfrontend_overrides: microfrontend_overrides.unwrap_or_default(),
         require_terms: get("require_terms").is_some_and(|v| !matches!(v, Value::Nil | Value::Bool(false))),
         has_oauth2: get("oauth2").is_some_and(|v| *v != Value::Nil),
+        oauth2_oob: get("oauth2").is_some_and(|v| oauth2_oob(&v)),
         used_remember_me_token: get("used_remember_me_token").is_some_and(|v| !matches!(v, Value::Nil | Value::Bool(false))),
         enrollment_uuid: get("enrollment_uuid").is_some_and(|v| *v != Value::Nil),
         reported_avatars: hash
@@ -515,15 +518,24 @@ pub(crate) async fn initiate_session_from_token(
             token_login_cookie(key, raw_cookie, now, req.ctx.session_expire_after, p, token.used_remember_me_token == Some(true), sid, iv)
                 .ok_or(Fallback("session_token session cookie"))?
         }
-        None => (None, raw_cookie.and_then(|c| read(key, c, now)).is_some_and(|s| s.has_oauth2), None),
+        None => (
+            None,
+            raw_cookie.and_then(|c| read(key, c, now)).filter(|s| s.has_oauth2).map(|s| s.oauth2_oob),
+            None,
+        ),
     };
     let location = if let Some(rt) = return_to {
         if !(rt.starts_with('/') || rt.starts_with(&req.base_url())) {
             return Err(Fallback("session_token return_to"));
         }
         rt
-    } else if has_oauth2 {
-        return Err(Fallback("session_token oauth2 confirmation"));
+    } else if let Some(oob) = has_oauth2 {
+        // `Canvas::OAuth::Provider.confirmation_redirect`: an out-of-band
+        // redirect is never authorized already, so it asks for confirmation
+        if !oob {
+            return Err(Fallback("session_token oauth2 confirmation"));
+        }
+        format!("{}/login/oauth2/confirm", req.base_url())
     } else {
         let query = req.fullpath.split_once('?').map_or("", |(_, q)| q);
         let rest = remove_query_param(query, "session_token").ok_or(Fallback("session_token query"))?;
@@ -541,6 +553,19 @@ pub(crate) async fn initiate_session_from_token(
     }
     res.extensions_mut().insert(crate::page::FlashSwept);
     Ok(Some(res))
+}
+
+/// Whether an `oauth2` session hash's `redirect_uri` is the out-of-band URI.
+fn oauth2_oob(v: &Value) -> bool {
+    let Value::Hash(h) = v else { return false };
+    h.entries.iter().any(|(k, v)| {
+        let key = match k {
+            Value::Str(s) => s.bytes.as_slice(),
+            Value::Symbol(s) => s.as_bytes(),
+            _ => return false,
+        };
+        key == b"redirect_uri" && matches!(v, Value::Str(s) if s.bytes == b"urn:ietf:wg:oauth:2.0:oob")
+    })
 }
 
 /// `remove_query_params(url, name)`: `Rack::Utils.parse_query` minus `name`,
@@ -575,7 +600,7 @@ fn token_login_cookie(
     remember: bool,
     sid: [u8; 16],
     iv: [u8; 16],
-) -> Option<(Option<String>, bool, Option<String>)> {
+) -> Option<(Option<String>, Option<bool>, Option<String>)> {
     let old: Vec<(Value, Value)> = match raw_cookie {
         Some(raw) => {
             let opened = key.open(&rack_unescape(raw)?).ok()?;
@@ -604,7 +629,7 @@ fn token_login_cookie(
     let sid_hex: String = sid.iter().map(|b| format!("{b:02x}")).collect();
     let mut entries = vec![];
     let oauth2 = get("oauth2").filter(|v| *v != Value::Nil);
-    let has_oauth2 = oauth2.is_some();
+    let has_oauth2 = oauth2.as_ref().map(oauth2_oob);
     if let Some(v) = oauth2 {
         entries.push((text("oauth2"), v));
     }
