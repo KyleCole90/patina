@@ -635,7 +635,7 @@ pub(crate) async fn group_tabs_values(
 // Shared course-tab computation (mirrors `Course#tabs_available(..., api: true)`)
 // ============================================================================
 
-async fn compute_course_tabs(
+pub(crate) async fn compute_course_tabs(
     call: &Call,
     course: &cdb::CourseFull,
     allow_k5: bool,

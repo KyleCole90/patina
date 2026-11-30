@@ -5,6 +5,7 @@
 
 #[path = "show.rs"]
 mod show;
+pub(crate) use show::assignment_attributes_json;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;

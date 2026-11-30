@@ -1982,7 +1982,7 @@ fn presenter_entered_grade(
 
 /// `Assignment#attributes` as `to_json` writes it: table columns in order, times at second
 /// precision in UTC, the YAML-serialized columns decoded, then the model's virtual attributes.
-async fn assignment_attributes_json(pool: &canvas_db::PgPool, id: i64) -> Result<Map<String, Value>, Fallback> {
+pub(crate) async fn assignment_attributes_json(pool: &canvas_db::PgPool, id: i64) -> Result<Map<String, Value>, Fallback> {
     const WHY: Fallback = Fallback("submissions#show checkpoint attributes");
     let (row, types) = sdb::assignment_row_json(pool, id).await?.ok_or(WHY)?;
     let Value::Object(row) = serde_json::from_str::<Value>(&row).map_err(|_| WHY)? else {
