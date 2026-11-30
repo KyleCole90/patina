@@ -405,6 +405,8 @@ async fn web_update_action(
         None | Some(Param::Null) => None,
         _ => return Err(Fallback("accounts#update non-hash settings")),
     };
+    // `Account#settings=` (which prunes nils) runs only for `account[settings]`
+    let settings_assigned = settings_params.is_some();
 
     // Bail out early on rare features we don't port here
     if acct_params.contains_key("parent_account") {
@@ -484,7 +486,18 @@ async fn web_update_action(
                     .and_then(Param::text)
                     .is_some_and(|s| !s.trim().is_empty())
                 {
-                    return Err(Fallback("accounts#update slack_api_key encryption"));
+                    let key = slack_map.get("slack_api_key").and_then(Param::text).unwrap_or_default();
+                    let mut iv = [0u8; 16];
+                    getrandom::fill(&mut iv).map_err(|_| Fallback("random iv"))?;
+                    let ek = call.ctx.app.encryption_keys.first().ok_or(Fallback("no encryption key"))?;
+                    let (secret, salt) = canvas_core::security::encrypt_password(
+                        key,
+                        "instructure_slack_encrypted_key",
+                        ek,
+                        iv,
+                    );
+                    set_setting(&mut settings_entries, "encrypted_slack_key", Yaml::Str(secret));
+                    set_setting(&mut settings_entries, "encrypted_slack_key_salt", Yaml::Str(salt));
                 }
             }
         }
@@ -609,7 +622,8 @@ async fn web_update_action(
         if emoji_allowed {
             match emoji_deny_list.and_then(|p| p.text().map(str::to_string)) {
                 Some(s) => set_setting(&mut settings_entries, "emoji_deny_list", Yaml::Str(s)),
-                None => remove_setting(&mut settings_entries, "emoji_deny_list"),
+                // `settings[:emoji_deny_list] = nil` keeps the key
+                None => set_setting(&mut settings_entries, "emoji_deny_list", Yaml::Nil),
             }
         }
     }
@@ -1329,7 +1343,9 @@ async fn web_update_action(
     }
 
     // Prune nil / {value: nil} / {value: nil, locked: false} entries like `Account#settings=`
-    prune_empty_settings(&mut settings_entries);
+    if settings_assigned {
+        prune_empty_settings(&mut settings_entries);
+    }
 
     // 27. Validations
     // 27a. SIS uniqueness
@@ -1880,7 +1896,7 @@ fn process_custom_help_links(
     Ok(out)
 }
 
-fn apply_service_availability(current: Option<&str>, service: &str, enable: bool) -> Option<String> {
+pub(super) fn apply_service_availability(current: Option<&str>, service: &str, enable: bool) -> Option<String> {
     let default_on = matches!(service, "google_drive" | "google_docs_previews" | "diigo");
     let mut names: Vec<String> = current
         .unwrap_or("")

@@ -238,11 +238,29 @@ async fn admin_tools_page(req: Req, account_raw: String) -> Result<Response, Fal
         .account_users
         .iter()
         .any(|au| au.active && au.user.0 == shell.user.id && au.account.0 == shell.site_admin);
-    // site_admin `read_messages` check: if user is a site admin with read_messages, fall back
-    // unless `admins_can_view_notifications && view_notifications` already holds.
-    let view_messages = admins_can_view_notif && ctx.can("view_notifications");
+    // `|| Account.site_admin.grants_right?(@current_user, :read_messages)`,
+    // which only a site admin membership can grant
+    let mut view_messages = admins_can_view_notif && ctx.can("view_notifications");
     if !view_messages && user_is_site_admin {
-        return Err(Fallback("site_admin read_messages on admin_tools"));
+        let scope = GroupScope {
+            users: vec![UserId(shell.user.id)],
+            accounts: vec![AccountId(shell.site_admin)],
+            ..Default::default()
+        };
+        let facts = load_groups(pool, &scope).await?;
+        let mut pf = PolicyFlags::new(&req.ctx.app.flags);
+        let now = req.ctx.clock.now_naive();
+        let me = UserId(shell.user.id);
+        view_messages = pf
+            .settle(&env_flags, |flags| {
+                let p = Policy::new(&facts, flags, now);
+                p.grants(p.account(AccountId(shell.site_admin)), Some(me), "read_messages")
+            })
+            .await
+            .map_err(|e| match e {
+                EvalError::Unported(what) => Fallback(what),
+                EvalError::Db(_) => Fallback("database error"),
+            })?;
     }
 
     let mut env = Map::new();
@@ -1278,9 +1296,11 @@ async fn reports_tab_page(req: Req, account_raw: String) -> Result<Response, Fal
     let Some(term_id) = canvas_db::accounts_ext_rows::only_default_term(pool, root_id).await? else {
         return Err(Fallback("reports_tab enrollment terms"));
     };
-    if canvas_db::accounts_ext_rows::has_account_reports(pool, account_id).await? {
-        return Err(Fallback("reports_tab report history"));
-    }
+    let history = if canvas_db::accounts_ext_rows::has_account_reports(pool, account_id).await? {
+        Some(report_history(&req, &shell, account_id).await?)
+    } else {
+        None
+    };
     let fenv = Env {
         pool,
         registry: &req.ctx.app.flags,
@@ -1308,11 +1328,153 @@ async fn reports_tab_page(req: Req, account_raw: String) -> Result<Response, Fal
     } else {
         String::new()
     };
-    let html = include_str!("reports_tab.html")
+    let mut html = include_str!("reports_tab.html").to_string();
+    if let Some(rows) = history {
+        html = apply_report_history(html, &rows);
+    }
+    let html = html
         .replace("%%ALERT%%", &alert)
         .replace("%%ACCOUNT%%", &account_id.to_string())
         .replace("%%TERM%%", &term_id.to_string());
     Ok(axum::response::IntoResponse::into_response(axum::response::Html(html)))
+}
+
+/// One report row's `@last_complete_reports` / `@last_reports` state.
+struct ReportHistory {
+    report: String,
+    /// The "Last Run" cell's inner lines, for a completed report.
+    last_run: Option<String>,
+    in_progress: bool,
+}
+
+const REPORT_ROW_NEVER: &str = "      <td class=\"last-run reports\">\n          Never\n      </td>";
+
+/// The report types `reports_tab.html` lists, in its order.
+fn report_tab_types() -> Vec<String> {
+    include_str!("reports_tab.html")
+        .match_indices("    <tr id=\"")
+        .filter_map(|(i, _)| {
+            let rest = &include_str!("reports_tab.html")[i + 12..];
+            rest.split_once('"').map(|(id, _)| id.to_string())
+        })
+        .collect()
+}
+
+/// The reports_tab "Last Run" cells and running state: `datetime_string`
+/// of the last complete report, its `extra_text`, and a download link.
+async fn report_history(req: &Req, shell: &Shell, account_id: i64) -> Result<Vec<ReportHistory>, Fallback> {
+    use canvas_db::accounts_ext_rows as xdb;
+    let pool = req.ctx.app.db.default_pool();
+    let types = report_tab_types();
+    let complete = xdb::last_complete_reports_for_account(pool, account_id, &types).await?;
+    let last = xdb::last_reports_for_account(pool, account_id, &types).await?;
+    let tz = crate::routes::calendar::tz::CalTz::resolve(Some(&shell.time_zone))?;
+    let now = tz.utc_to_local(req.ctx.clock.now_naive());
+    let mut out = Vec::new();
+    for t in &types {
+        let lc = complete.iter().find(|r| r.report_type.as_deref() == Some(t));
+        let lr = last.iter().find(|r| r.report_type.as_deref() == Some(t));
+        let in_progress = lr.is_some_and(|r| r.workflow_state == "created" || r.workflow_state == "running");
+        let last_run = match lc {
+            None => None,
+            Some(r) => {
+                let mut cell = format!("          {}\n", report_datetime_string(tz.utc_to_local(r.created_at), now));
+                if let Some(extra) = report_extra_text(r.parameters.as_deref())? {
+                    cell.push_str(&format!("            ({})\n", redirect::html_escape(&extra)));
+                }
+                if r.workflow_state == "complete" {
+                    let att = r.attachment_id.ok_or(Fallback("reports_tab complete report without attachment"))?;
+                    cell.push_str(&format!(
+                        "            <a aria-label=\"Download Report\" title=\"Download Report\" href=\"/accounts/{}/files/{att}/download?download_frd=1\"><i class='icon-download'></i></a>\n",
+                        r.account_id
+                    ));
+                }
+                Some(cell)
+            }
+        };
+        if last_run.is_some() || in_progress {
+            out.push(ReportHistory { report: t.clone(), last_run, in_progress });
+        }
+    }
+    Ok(out)
+}
+
+/// `datetime_string(t)`: `Nov 28 at 7:37am`, with the year when it isn't this one.
+fn report_datetime_string(t: chrono::NaiveDateTime, now: chrono::NaiveDateTime) -> String {
+    use chrono::{Datelike, Timelike};
+    let date = if t.year() == now.year() { t.format("%b %-d").to_string() } else { t.format("%b %-d, %Y").to_string() };
+    let time = if t.minute() == 0 { t.format("%-l%P").to_string() } else { t.format("%-l:%M%P").to_string() };
+    format!("{date} at {}", time.trim())
+}
+
+/// `parameters["extra_text"]` of a report's serialized parameters hash.
+fn report_extra_text(params: Option<&str>) -> Result<Option<String>, Fallback> {
+    use canvas_core::yaml::Value as Y;
+    let Some(text) = params else { return Ok(None) };
+    let v = canvas_core::yaml::decode(text).map_err(|_| Fallback("reports_tab report parameters"))?;
+    let entries = match v {
+        Y::Hash(e) | Y::HashWithIndifferentAccess(e) => e,
+        Y::Nil => return Ok(None),
+        _ => return Err(Fallback("reports_tab report parameters")),
+    };
+    for (k, val) in entries {
+        if matches!(&k, Y::Str(s) | Y::Symbol(s) if s == "extra_text") {
+            return match val {
+                Y::Str(s) => Ok(Some(s)),
+                Y::Nil => Ok(None),
+                _ => Err(Fallback("reports_tab non-string extra_text")),
+            };
+        }
+    }
+    Ok(None)
+}
+
+/// Where the report row starting at `start` ends: the next report row, or
+/// the table's end (partials hold their own `</tr>` lines).
+fn report_row_end(html: &str, start: usize) -> usize {
+    let from = start + 1;
+    html[from..]
+        .find("\n    <tr id=\"")
+        .or_else(|| html[from..].find("\n</table>\n<div id=\"report_desc_mount\">"))
+        .map_or(html.len(), |e| from + e)
+}
+
+fn apply_report_history(mut html: String, rows: &[ReportHistory]) -> String {
+    for h in rows {
+        let start_pat = format!("    <tr id=\"{}\" class=\"reports\">", h.report);
+        let Some(start) = html.find(&start_pat) else { continue };
+        let end = report_row_end(&html, start);
+        let mut row = html[start..end].to_string();
+        if let Some(cell) = &h.last_run {
+            row = row.replacen(REPORT_ROW_NEVER, &format!("      <td class=\"last-run reports\">\n{cell}      </td>"), 1);
+        }
+        if h.in_progress {
+            row = row
+                .replace("class=\"running_report_message\" style=\"display: none;\"", "class=\"running_report_message\" style=\"\"")
+                .replace(&format!("id=\"configure_{}\" style=\"\"", h.report), &format!("id=\"configure_{}\" style=\"display: none;\"", h.report))
+                .replace(&format!("id=\"run_{}\" style=\"\"", h.report), &format!("id=\"run_{}\" style=\"display: none;\"", h.report));
+        }
+        html.replace_range(start..end, &row);
+    }
+    html
+}
+
+/// A report's `description_partial` and `parameters_partial` output, cut
+/// from the captured reports tab (`%%ACCOUNT%%` and `%%TERM%%` left in).
+pub(super) fn report_partials(report: &str) -> (Option<&'static str>, Option<&'static str>) {
+    let html: &'static str = include_str!("reports_tab.html");
+    let start_pat = format!("    <tr id=\"{report}\" class=\"reports\">");
+    let Some(start) = html.find(&start_pat) else { return (None, None) };
+    let end = report_row_end(html, start);
+    let row = &html[start..end];
+    let cut = |open: &str, close: &str| -> Option<&'static str> {
+        let a = row.find(open)? + open.len();
+        let b = row.rfind(close)?;
+        (b >= a).then(|| &html[start + a..start + b])
+    };
+    let desc = cut("class=\"report_description\">\n            ", "\n          </div>\n      </th>");
+    let params = cut("<div class=\"report_parameters\">\n                  ", "\n                </div>\n              </form>");
+    (desc, params)
 }
 
 /// `accounts#sis_import` (HTML) for an account with no SIS batches yet.

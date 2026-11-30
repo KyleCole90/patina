@@ -4,6 +4,7 @@
 //! matching `app/controllers/accounts_controller.rb#settings` and
 //! `app/views/accounts/settings.html.erb`.
 
+use crate::redirect::html_escape;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
@@ -188,7 +189,7 @@ fn resolve_inheritable_str(
     (current_val, false, inherited)
 }
 
-fn service_enabled(allowed_services: Option<&str>, svc: &str) -> bool {
+pub(super) fn service_enabled(allowed_services: Option<&str>, svc: &str) -> bool {
     let default_on = matches!(svc, "google_drive" | "google_docs_previews" | "diigo");
     let Some(raw) = allowed_services.filter(|s| !s.trim().is_empty()) else {
         return default_on;
@@ -372,13 +373,94 @@ fn role_label(r: &rdb::RoleRow) -> String {
     }
 }
 
-async fn settings_page(req: Req, account_raw: String) -> Result<Response, Fallback> {
-    if let Some(p) = req.params.get("page")
-        && !p.is_empty()
-        && p != "1"
-    {
-        return Err(Fallback("accounts#settings paginated announcements"));
+/// `will_paginate(@announcements, params: {anchor: "tab-announcements"})`
+/// with `WillPaginateHelper::AccessibleLinkRenderer` (inner window 4,
+/// outer window 1); empty for a single page.
+fn announcements_will_paginate(account_raw: &str, current: i64, total: i64) -> String {
+    if total <= 1 {
+        return String::new();
     }
+    let (inner, outer) = (4i64, 1i64);
+    let (mut from, mut to) = (current - inner, current + inner);
+    if to > total {
+        from -= to - total;
+        to = total;
+    }
+    if from < 1 {
+        to += 1 - from;
+        from = 1;
+        to = to.min(total);
+    }
+    let mut pages: Vec<Option<i64>> = Vec::new();
+    if outer + 3 < from {
+        pages.extend((1..=outer + 1).map(Some));
+        pages.push(None);
+    } else {
+        pages.extend((1..from).map(Some));
+    }
+    pages.extend((from..=to).map(Some));
+    if total - outer - 2 > to {
+        pages.push(None);
+        pages.extend((total - outer..=total).map(Some));
+    } else {
+        pages.extend((to + 1..=total).map(Some));
+    }
+    // `url_for` keeps the route defaults `context_id` and `context_type`
+    let raw = html_escape(account_raw);
+    let href = |p: i64| {
+        format!("/accounts/{raw}/settings?context_id={raw}&amp;context_type=Account&amp;page={p}#tab-announcements")
+    };
+    let rel = |p: i64| match (p == current - 1, p == current + 1, p == 1) {
+        (true, _, true) => " rel=\"prev start\"",
+        (true, _, false) => " rel=\"prev\"",
+        (_, true, true) => " rel=\"next start\"",
+        (_, true, false) => " rel=\"next\"",
+        (_, _, true) => " rel=\"start\"",
+        _ => "",
+    };
+    let mut parts = Vec::new();
+    if current > 1 {
+        parts.push(format!(
+            "<a class=\"previous_page\" aria-label=\"Previous Page\"{} href=\"{}\">&#8592; Previous</a>",
+            rel(current - 1),
+            href(current - 1)
+        ));
+    } else {
+        parts.push("<span class=\"previous_page disabled\" aria-label=\"Previous Page\">&#8592; Previous</span>".into());
+    }
+    for p in pages {
+        parts.push(match p {
+            None => "<span class=\"gap\">&hellip;</span>".into(),
+            Some(p) if p == current => format!("<em class=\"current\" aria-label=\"Page {p}\">{p}</em>"),
+            Some(p) => format!("<a{} aria-label=\"Page {p}\" href=\"{}\">{p}</a>", rel(p), href(p)),
+        });
+    }
+    if current < total {
+        parts.push(format!(
+            "<a class=\"next_page\" aria-label=\"Next Page\" rel=\"next\" href=\"{}\">Next &#8594;</a>",
+            href(current + 1)
+        ));
+    } else {
+        parts.push("<span class=\"next_page disabled\" aria-label=\"Next Page\">Next &#8594;</span>".into());
+    }
+    format!("<div role=\"navigation\" aria-label=\"Pagination\" class=\"pagination\">{}</div>", parts.join(" "))
+}
+
+async fn settings_page(req: Req, account_raw: String) -> Result<Response, Fallback> {
+    // `paginate(page: params[:page], per_page: 10)` on the announcements;
+    // links carry only `page`, so another query param stays with Rails
+    let query = req.fullpath.split_once('?').map_or("", |(_, q)| q);
+    let page_no: i64 = match req.params.get("page").filter(|p| !p.is_empty()) {
+        None => 1,
+        Some(p) => match p.parse::<i64>() {
+            Ok(n) if n >= 1 && p.bytes().all(|b| b.is_ascii_digit()) => n,
+            _ => return Err(Fallback("accounts#settings paginated announcements")),
+        },
+    };
+    // the links' own `context_id`/`context_type` are route defaults, so a
+    // followed link gives the same links back
+    let only_page_query = query.is_empty()
+        || query.split('&').all(|kv| ["page=", "context_id=", "context_type="].iter().any(|k| kv.starts_with(k)));
     let shell = Shell::load_k5_any_services_root_tz(&req).await?;
     let account_id = parse_account_id(&account_raw, &shell)?;
     if account_id == shell.site_admin {
@@ -441,9 +523,6 @@ async fn settings_page(req: Req, account_raw: String) -> Result<Response, Fallba
     if ybool(yget(acct_settings, "enable_turnitin"), false) {
         return Err(Fallback("accounts#settings enable_turnitin"));
     }
-    if yget(root_settings, "provision").is_some_and(|v| !matches!(v, Yaml::Nil)) {
-        return Err(Fallback("accounts#settings provisioned services"));
-    }
 
     // Evaluate feature flags
     let env_flags = Env {
@@ -482,6 +561,13 @@ async fn settings_page(req: Req, account_raw: String) -> Result<Response, Fallba
         }
     };
 
+    // The New Quizzes separators fieldset reads `settings[:provision]` only
+    // behind this flag (and names `Account::SERVICE_IDS`, which Rails lacks)
+    if yget(root_settings, "provision").is_some_and(|v| !matches!(v, Yaml::Nil))
+        && fe(sa_target.clone(), "new_quizzes_separators").await?
+    {
+        return Err(Fallback("accounts#settings provisioned services"));
+    }
     let ms_sync_ff = is_root && fe(acct_target.clone(), "microsoft_group_enrollments_syncing").await?;
     let csp_ff = fe(root_target.clone(), "javascript_csp").await?;
     let horizon_ff = fe(acct_target.clone(), "horizon_course_setting").await?;
@@ -492,9 +578,32 @@ async fn settings_page(req: Req, account_raw: String) -> Result<Response, Fallba
     let obs_appt_ff = fe(sa_target.clone(), "observer_appointment_groups").await?;
     let gb_names_ff = fe(sa_target.clone(), "gradebook_show_first_last_names").await?;
     let slack_ff = primary_settings_root && fe(acct_target.clone(), "slack_notifications").await?;
-    if slack_ff && yget(root_settings, "encrypted_slack_key").is_some_and(|v| !matches!(v, Yaml::Nil)) {
-        return Err(Fallback("accounts#settings encrypted_slack_key"));
-    }
+    // `slack_api_key[0..3]` then a `*` per further character, else "****"
+    let slack_masked = match yget(root_settings, "encrypted_slack_key") {
+        Some(Yaml::Str(secret)) if slack_ff => {
+            let salt = match yget(root_settings, "encrypted_slack_key_salt") {
+                Some(Yaml::Str(s)) => s.as_str(),
+                _ => return Err(Fallback("accounts#settings encrypted_slack_key")),
+            };
+            let key = canvas_core::security::decrypt_password(
+                secret,
+                salt,
+                "instructure_slack_encrypted_key",
+                &req.ctx.app.encryption_keys,
+            )
+            .ok_or(Fallback("accounts#settings encrypted_slack_key"))?;
+            let chars: Vec<char> = key.chars().collect();
+            if chars.len() > 4 {
+                let shown: String = chars[..4].iter().collect();
+                html_escape(&format!("{shown}{}", "*".repeat(chars.len() - 4)))
+            } else {
+                "****".to_string()
+            }
+        }
+        None | Some(Yaml::Nil) => "****".to_string(),
+        Some(_) if !slack_ff => "****".to_string(),
+        Some(_) => return Err(Fallback("accounts#settings encrypted_slack_key")),
+    };
     let gdocs_ff = primary_settings_root
         && fe(acct_target.clone(), "google_docs_domain_restriction").await?;
     let limited_access_ff = fe(root_target.clone(), "allow_limited_access_for_students").await?;
@@ -536,10 +645,14 @@ async fn settings_page(req: Req, account_raw: String) -> Result<Response, Fallba
     // `sa_manage` controls the Impact settings fieldset rendered below.
 
     // Load announcements (if > 10, fall back for will_paginate)
-    let announcements = edb::account_settings_announcements_full(pool, account_id, 11).await?;
-    if announcements.len() > 10 {
-        return Err(Fallback("accounts#settings >10 announcements"));
+    let all_announcements = edb::account_settings_announcements_full(pool, account_id, i64::MAX).await?;
+    let total_pages = (all_announcements.len() as i64 + 9) / 10;
+    if (total_pages > 1 && !only_page_query) || (page_no > 1 && page_no > total_pages) {
+        return Err(Fallback("accounts#settings paginated announcements"));
     }
+    let pagination = announcements_will_paginate(&account_raw, page_no, total_pages);
+    let announcements: Vec<_> =
+        all_announcements.into_iter().skip(((page_no - 1) * 10) as usize).take(10).collect();
     let ann_ids: Vec<i64> = announcements.iter().map(|a| a.id).collect();
     let ann_role_rows = edb::load_notification_roles(pool, &ann_ids).await?;
     let mut ann_roles_by_id: HashMap<i64, Vec<edb::NotificationRoleRow>> = HashMap::new();
@@ -1419,17 +1532,17 @@ async fn settings_page(req: Req, account_raw: String) -> Result<Response, Fallba
         }
         out.push_str("        </table>\n      </fieldset>\n");
 
-        // Slack API Key (when enabled & currently blank)
+        // Slack API Key
         if slack_ff {
-            out.push_str(
+            out.push_str(&format!(
                 r#"      <fieldset>
         <legend>Slack Api Key</legend>
-        <div><span>Current Slack Api Key:</span> <span id="current_slack_api_key">****</span></div>
+        <div><span>Current Slack Api Key:</span> <span id="current_slack_api_key">{slack_masked}</span></div>
         <label for="account_slack_slack_api_key">New Slack Api Key</label>
         <input placeholder="New Slack Api Key" value="" type="text" name="account[slack][slack_api_key]" id="account_slack_slack_api_key" />
       </fieldset>
 "#,
-            );
+            ));
         }
 
         // Personal Profile Settings
@@ -2737,7 +2850,9 @@ acknowledge that you have read and agreed to the
         );
     }
     let announcement_tz = crate::routes::calendar::tz::CalTz::resolve(Some(&shell.time_zone))?;
-    out.push_str("    <ul class=\"announcements_list unstyled_list\">\n      \n");
+    out.push_str("    <ul class=\"announcements_list unstyled_list\">\n      ");
+    out.push_str(&pagination);
+    out.push('\n');
     for ann in &announcements {
         let ann_roles = ann_roles_by_id.get(&ann.id).map(Vec::as_slice).unwrap_or(&[]);
         render_announcement_item(

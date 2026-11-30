@@ -11,9 +11,11 @@
 mod accounts_api;
 mod admins;
 mod alerts;
+mod apps_page;
 mod brand_configs;
 mod courses_api;
 mod csp;
+mod learn_platform;
 mod notifications;
 pub(crate) use notifications::notifications_for_user_and_account;
 pub(crate) mod pages;
@@ -261,6 +263,13 @@ pub fn routes() -> Router<AppState> {
             ported(post(csp::add_multiple_domains)),
         )
         // ---- Account Reports API ----
+        .route(
+            "/api/v1/accounts/{account_id}/learn_platform/products_categories",
+            ported(get(learn_platform::products_categories)),
+        )
+        .route("/api/v1/accounts/{account_id}/learn_platform/filters", ported(get(learn_platform::filters)))
+        .route("/accounts/{account_id}/apps", ported(get(apps_page::index)))
+        .route("/accounts/{account_id}/apps/{*path}", ported(get(apps_page::index_path)))
         .route(
             "/api/v1/accounts/{account_id}/reports",
             ported(get(reports_misc::available_reports)),

@@ -11,6 +11,7 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
 use canvas_core::id::GlobalId;
 use canvas_core::yaml::{self, Value as Yaml};
+use canvas_db::accounts_ext_rows as xdb;
 use canvas_db::accounts_rows::{self as adb, AccountRow};
 use canvas_policy::Model;
 use canvas_policy::enrollment_facts::GroupScope;
@@ -888,10 +889,53 @@ async fn update_api_action(call: Call, raw_id: String, lang: Option<String>) -> 
 
     // Complex features in `update_api` that have dedicated Ruby services / jobs / cache invalidators:
     // hand off cleanly to Rails while handling the core 90% in Rust.
-    if let Some(m) = account_map {
-        if m.contains_key("services") {
+    // `account[services]`: `set_service_availability` for each key
+    // `services_exposed_to_ui_hash` lists (google_drive and diigo have no
+    // config under test), then the response includes "services".
+    let mut new_allowed_services = account.allowed_services.clone();
+    let mut services_json: Option<Map<String, Value>> = None;
+    if let Some(sp) = account_map.and_then(|m| m.get("services")) {
+        let Param::Hash(smap) = sp else {
             return Err(Fallback("update_api account[services]"));
+        };
+        if !can_manage_settings {
+            return Err(Fallback("update_api account[services] unauthorized"));
         }
+        let can_site = perm
+            .ask(|p| p.grants(p.account(AccountId(account.id)), Some(UserId(me)), "manage_site_settings"))
+            .await?;
+        let mut exposed = vec!["google_docs_previews", "avatars"];
+        if can_site {
+            exposed.push("account_survey_notifications");
+        }
+        for (k, v) in smap {
+            if !exposed.contains(&k.as_str()) {
+                if k == "account_survey_notifications" {
+                    continue; // sliced away for a user without manage_site_settings
+                }
+                return Err(Fallback("update_api account[services] unknown service"));
+            }
+            // Canvas `value_to_boolean`; anything else is nil, which disables
+            let enable = match v {
+                Param::Bool(b) => *b,
+                other => other
+                    .text()
+                    .is_some_and(|t| matches!(t.to_ascii_lowercase().as_str(), "yes" | "true" | "on" | "1")),
+            };
+            new_allowed_services =
+                super::web_update::apply_service_availability(new_allowed_services.as_deref(), k, enable);
+        }
+        services_json = Some(
+            exposed
+                .iter()
+                .map(|&k| {
+                    let on = super::settings_page::service_enabled(new_allowed_services.as_deref(), k);
+                    (k.to_string(), Value::Bool(on))
+                })
+                .collect(),
+        );
+    }
+    if let Some(m) = account_map {
         if let Some(Param::Hash(sm)) = m.get("settings") {
             if sm.contains_key("horizon_account") {
                 return Err(Fallback("update_api horizon_account delayed jobs"));
@@ -942,6 +986,7 @@ async fn update_api_action(call: Call, raw_id: String, lang: Option<String>) -> 
     let mut new_user_quota = account.default_user_storage_quota;
     let mut new_group_quota = account.default_group_storage_quota;
     let mut new_template_id = account.course_template_id;
+    let mut new_parent_id: Option<i64> = None;
     let mut settings_entries = parse_settings_entries(account.settings.as_deref())?;
     let mut settings_changed = false;
     let mut k5_changed: Option<(bool, bool)> = None;
@@ -990,8 +1035,8 @@ async fn update_api_action(call: Call, raw_id: String, lang: Option<String>) -> 
             }
         }
 
-        // 1b. `parent_account_id`: only the refusals; the move itself runs
-        // `update_account_associations`, which stays with Rails
+        // 1b. `parent_account_id`: the refusals, and a move whose
+        // `update_account_associations` has nothing to rebuild
         if let Some(pp) = m.get("parent_account_id") {
             let parent_ok = match account.parent_account_id {
                 Some(pid) if !account.is_root() => {
@@ -1012,7 +1057,10 @@ async fn update_api_action(call: Call, raw_id: String, lang: Option<String>) -> 
                 let acct_root = account.root_account_id;
                 let raw = param_to_opt_str(pp).unwrap_or_default();
                 let dest = if let Some(sis) = raw.strip_prefix("sis_account_id:") {
-                    adb::find_active_account_by_sis(pool, acct_root, sis).await?
+                    // `api_find` scopes SIS ids to `@domain_root_account`
+                    adb::find_active_account_by_sis(pool, call.ctx.domain_root_account.id, sis)
+                        .await?
+                        .filter(|a| a.root_account_id == acct_root)
                 } else {
                     let Some(gid) = GlobalId::parse(&raw).filter(|g| g.shard() == 0) else {
                         return Err(Fallback("update_api parent_account_id lookup"));
@@ -1034,15 +1082,25 @@ async fn update_api_action(call: Call, raw_id: String, lang: Option<String>) -> 
                     .ask(|p| p.grants(p.account(AccountId(dest.id)), Some(UserId(me)), "manage_account_settings"))
                     .await?
                 {
-                    return Err(Fallback("update_api parent_account_id reparenting"));
+                    // `@account.parent_account = new_parent_account`; its
+                    // after_save callbacks only matter with courses, user
+                    // associations or LTI context controls below it
+                    if xdb::reparent_has_side_effects(pool, account.id, dest.id).await? {
+                        return Err(Fallback("update_api parent_account_id reparenting"));
+                    }
+                    new_parent_id = Some(dest.id);
+                } else {
+                    add_err("unauthorized", "You are not authorized to manage the destination parent account.");
+                    unauthorized_flag = true;
                 }
-                add_err("unauthorized", "You are not authorized to manage the destination parent account.");
-            } else if account.is_root() {
-                add_err("unauthorized", "You cannot move a root account.");
             } else {
-                add_err("unauthorized", "You are not authorized to manage the source parent account.");
+                if account.is_root() {
+                    add_err("unauthorized", "You cannot move a root account.");
+                } else {
+                    add_err("unauthorized", "You are not authorized to manage the source parent account.");
+                }
+                unauthorized_flag = true;
             }
-            unauthorized_flag = true;
         }
 
         // 2. `course_template_id`
@@ -1632,6 +1690,9 @@ async fn update_api_action(call: Call, raw_id: String, lang: Option<String>) -> 
     } else {
         account.settings.clone()
     };
+    if new_parent_id.is_some() && k5_changed.is_some() {
+        return Err(Fallback("update_api reparenting with k5 changes"));
+    }
 
     adb::update_account_row(
         pool,
@@ -1642,16 +1703,33 @@ async fn update_api_action(call: Call, raw_id: String, lang: Option<String>) -> 
         new_default_quota,
         new_user_quota,
         new_group_quota,
-        account.allowed_services.as_deref(),
+        new_allowed_services.as_deref(),
         encoded_settings.as_deref(),
         new_template_id,
         now,
     )
     .await?;
 
+    if let Some(parent) = new_parent_id {
+        xdb::set_parent_account(pool, account.id, parent).await?;
+    }
+
     let includes = ruby_array(&call.params, "includes").unwrap_or_default();
     let mut list = render_accounts_list(&call, &[account.id], &includes, false).await?;
-    Ok(call.json(list.pop().unwrap_or(Value::Null)))
+    let mut body = list.pop().unwrap_or(Value::Null);
+    if let (Some(services), Value::Object(h)) = (services_json, &mut body) {
+        // account_json puts "services" right after "course_template_id"
+        let mut out = Map::new();
+        for (k, v) in std::mem::take(h) {
+            let after = k == "course_template_id";
+            out.insert(k, v);
+            if after {
+                out.insert("services".into(), Value::Object(services.clone()));
+            }
+        }
+        *h = out;
+    }
+    Ok(call.json(body))
 }
 
 // ============================================================================

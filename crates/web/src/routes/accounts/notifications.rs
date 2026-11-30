@@ -983,6 +983,16 @@ fn parse_datetime_opt(
     if let Ok(d) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
         return Ok(Some(d.and_hms_opt(0, 0, 0).unwrap()));
     }
+    // ActiveRecord's time cast gives nil when `Date._parse` finds nothing:
+    // no digit and no month or weekday name ("asdrsldkfj", "invalid_date").
+    let lower = s.to_ascii_lowercase();
+    let names = [
+        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+        "sun", "mon", "tue", "wed", "thu", "fri", "sat",
+    ];
+    if !lower.bytes().any(|b| b.is_ascii_digit()) && !names.iter().any(|n| lower.contains(n)) {
+        return Ok(None);
+    }
     Err(Fallback("unrecognized account_notification datetime"))
 }
 

@@ -1657,6 +1657,61 @@ pub async fn only_default_term(pool: &PgPool, root_id: i64) -> Result<Option<i64
 }
 
 /// Whether the account has any non-deleted `account_reports` row.
+/// `AccountReport.last_complete_reports(account:)`: per report type, the
+/// newest non-deleted report at progress 100.
+pub async fn last_complete_reports_for_account(
+    pool: &PgPool,
+    account_id: i64,
+    report_types: &[String],
+) -> Result<Vec<AccountReportRow>, DbError> {
+    Ok(sqlx::query_as::<_, AccountReportRow>(
+        "SELECT DISTINCT ON (report_type) \
+                id, user_id, message, account_id, attachment_id, workflow_state, \
+                report_type, progress, created_at, updated_at, parameters, \
+                current_line, total_lines, start_at, end_at \
+         FROM account_reports \
+         WHERE account_id = $1 AND report_type = ANY($2) AND workflow_state <> 'deleted' AND progress = 100 \
+         ORDER BY report_type, created_at DESC",
+    )
+    .bind(account_id)
+    .bind(report_types)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// Whether moving `account_id` to another parent touches more than its own
+/// row: `update_account_associations` has courses (in its subtree or
+/// associated) or user associations to rebuild, or LTI context control
+/// paths name it. `dest` inside the subtree is `account_chain_loop`.
+pub async fn reparent_has_side_effects(pool: &PgPool, account_id: i64, dest: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "WITH RECURSIVE sub(id) AS (
+             SELECT $1::bigint
+             UNION SELECT a.id FROM public.accounts a JOIN sub ON a.parent_account_id = sub.id
+         )
+         SELECT EXISTS (SELECT 1 FROM sub WHERE id = $2)
+             OR EXISTS (SELECT 1 FROM public.courses WHERE account_id IN (SELECT id FROM sub))
+             OR EXISTS (SELECT 1 FROM public.course_account_associations WHERE account_id IN (SELECT id FROM sub))
+             OR EXISTS (SELECT 1 FROM public.user_account_associations WHERE account_id IN (SELECT id FROM sub))
+             OR EXISTS (SELECT 1 FROM public.lti_context_controls WHERE path LIKE '%a' || $1::text || '.%')",
+    )
+    .bind(account_id)
+    .bind(dest)
+    .fetch_one(pool)
+    .await
+}
+
+/// `accounts.parent_account_id`, for a reparent `reparent_has_side_effects`
+/// found to need nothing else.
+pub async fn set_parent_account(pool: &PgPool, account_id: i64, parent: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.accounts SET parent_account_id = $2 WHERE id = $1")
+        .bind(account_id)
+        .bind(parent)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 pub async fn has_account_reports(pool: &PgPool, account_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM public.account_reports WHERE account_id = $1 AND workflow_state <> 'deleted')")
         .bind(account_id)

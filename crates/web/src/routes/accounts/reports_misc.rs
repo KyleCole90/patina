@@ -168,11 +168,26 @@ async fn available_reports_inner(
     }
 
     let includes = extract_includes(&call.params);
-    if includes
-        .iter()
-        .any(|i| i == "description_html" || i == "params_html" || i == "parameters_html")
-    {
-        return Err(Fallback("available_reports html partials"));
+    // `add_description_partials`: Rails reads only these two includes
+    let want_desc = includes.iter().any(|i| i == "description_html");
+    let want_params = includes.iter().any(|i| i == "parameters_html");
+    let mut term_id = None;
+    if want_desc || want_params {
+        // the partials as the captured reports tab renders them: the
+        // default term only, no plugin report settings or institutional tags
+        let pool = call.ctx.app.db.default_pool();
+        let root_id = account.resolved_root_account_id();
+        if canvas_db::outcomes_rubrics_rows::plugin_settings_by_name(pool, "account_reports").await?.is_some() {
+            return Err(Fallback("available_reports html partials plugin settings"));
+        }
+        term_id = Some(
+            edb::only_default_term(pool, root_id)
+                .await?
+                .ok_or(Fallback("available_reports html partials enrollment terms"))?,
+        );
+        if perm.feature_enabled_account(root_id, "institutional_tags").await? {
+            return Err(Fallback("available_reports html partials institutional tags"));
+        }
     }
 
     let meta = metadata();
@@ -214,6 +229,21 @@ async fn available_reports_inner(
         obj.insert("parameters".into(), params_val);
         obj.insert("report".into(), key.clone().into());
         obj.insert("last_run".into(), last_run);
+        if let Some(term) = term_id {
+            let (desc, params) = super::pages::report_partials(key);
+            let fill = |t: &str| t.replace("%%ACCOUNT%%", &account.id.to_string()).replace("%%TERM%%", &term.to_string());
+            if want_desc && let Some(d) = desc {
+                obj.insert("description_html".into(), fill(d).into());
+            }
+            if want_params && let Some(p) = params {
+                let form = format!(
+                    "<form id=\"{key}_form\" class=\"run_report_form\" action=\"/api/v1/accounts/{}/reports/{key}\">\n{}\n</form>\n",
+                    account.id,
+                    fill(p)
+                );
+                obj.insert("parameters_html".into(), form.into());
+            }
+        }
         results.push((rmeta.title.clone(), Value::Object(obj)));
     }
     results.sort_by(|a, b| a.0.cmp(&b.0));
