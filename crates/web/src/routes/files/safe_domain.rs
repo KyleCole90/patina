@@ -71,8 +71,10 @@ pub(super) fn check_sf_verifier(call: &Call) -> Result<(), Fallback> {
 /// What `safe_domain_file_url` needs beyond the request.
 pub(super) struct SafeUrl<'a> {
     pub att: &'a AttachmentRow,
-    /// `@access_allowed` when the verifier is made.
-    pub permission: &'a [&'a str],
+    /// `@access_allowed` when the verifier is made (`None`: no `authorization:`, so nil).
+    pub permission: Option<&'a [&'a str]>,
+    /// `fallback_url:`, else `request.url`.
+    pub fallback: Option<String>,
     pub download: bool,
     pub return_url: Option<String>,
     /// `@context` when it is the attachment's own relative context.
@@ -91,7 +93,7 @@ pub(super) async fn safe_domain_file_url(call: &Call, u: SafeUrl<'_>) -> Result<
     }
     let now = call.ctx.clock.now().timestamp();
     let scheme = call.origin.split("://").next().unwrap_or("http");
-    let mut fallback_url = format!("{}{}", call.origin, u.fullpath);
+    let mut fallback_url = u.fallback.clone().unwrap_or_else(|| format!("{}{}", call.origin, u.fullpath));
     let has_query = fallback_url.split_once('?').is_some_and(|(_, q)| !q.is_empty());
     fallback_url.push_str(if has_query { "&" } else { "?" });
     fallback_url.push_str(&format!("fallback_ts={now}"));

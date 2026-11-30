@@ -297,6 +297,10 @@ pub fn routes() -> Router<AppState> {
             ported(get(course_file_download)),
         )
         .route(
+            "/users/{user_id}/files/{file_id}",
+            ported(get(show_html::user_file_show_html)),
+        )
+        .route(
             "/users/{user_id}/files/{file_id}/download",
             ported(get(user_file_download)),
         )
@@ -3684,7 +3688,13 @@ async fn course_files_html(
     Path(raw_cid): Path<String>,
     req: Request,
 ) -> Response {
-    crate::page::serve(app, req, move |req| course_files_html_inner(req, raw_cid)).await
+    let cookie = cookie_of(&req);
+    crate::page::serve(app, req, move |req| course_files_html_inner(req, raw_cid, cookie)).await
+}
+
+/// The raw `Cookie` header, for the logged-out login redirect.
+fn cookie_of(req: &Request) -> Option<String> {
+    req.headers().get(header::COOKIE).and_then(|v| v.to_str().ok()).map(str::to_string)
 }
 
 async fn course_files_html_path(
@@ -3692,13 +3702,16 @@ async fn course_files_html_path(
     Path((raw_cid, _full_path)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    crate::page::serve(app, req, move |req| course_files_html_inner(req, raw_cid)).await
+    let cookie = cookie_of(&req);
+    crate::page::serve(app, req, move |req| course_files_html_inner(req, raw_cid, cookie)).await
 }
 
 async fn course_files_html_inner(
     req: crate::page::Req,
     raw_cid: String,
+    cookie: Option<String>,
 ) -> Result<Response, Fallback> {
+    use crate::routes::auth::login_redirect;
     use crate::page::env_helpers::{course_inherited_bool, insert_tutorial_js_env};
     use crate::page::{CourseShell, Owner, Page, Shell};
 
@@ -3706,10 +3719,11 @@ async fn course_files_html_inner(
     // logged out: a public course renders with the anonymous shell
     let shell = if req.ctx.login.is_some() {
         Shell::load(&req).await?
-    } else if crate::routes::auth::login_redirect::anon_can_read_course(&req, cid).await? {
+    } else if login_redirect::anon_can_read_course(&req, cid).await? {
         Shell::load_anonymous(&req).await?
     } else {
-        return Err(Fallback("page without a login"));
+        // `authorized_action(@context, nil, :read)`
+        return login_redirect::unauthorized_to_login(&req, cookie.as_deref()).map(login_redirect::no_cache);
     };
     let viewer = (!shell.anonymous).then_some(UserId(shell.user.id));
     let pool = req.ctx.app.db.default_pool();
@@ -3721,11 +3735,14 @@ async fn course_files_html_inner(
         "manage",
     ];
     let ctx = CourseShell::load(&req, &shell, cid, extra).await?;
-    let authorized = (ctx.can("read_files")
+    let can_files = ctx.can("read_files")
         || ctx.can("manage_files_add")
         || ctx.can("manage_files_edit")
-        || ctx.can("manage_files_delete"))
-        && ctx.tab_enabled(crate::page::nav::TAB_FILES);
+        || ctx.can("manage_files_delete");
+    let authorized = can_files && ctx.tab_enabled(crate::page::nav::TAB_FILES);
+    if !can_files && shell.anonymous {
+        return login_redirect::unauthorized_to_login(&req, cookie.as_deref()).map(login_redirect::no_cache);
+    }
     if !authorized {
         return Err(Fallback("files#react_files not authorized or tab disabled"));
     }
@@ -4759,7 +4776,8 @@ async fn file_download_action(
             &call,
             safe_domain::SafeUrl {
                 att: &att,
-                permission: &["read", "download"],
+                permission: Some(&["read", "download"]),
+                fallback: None,
                 download: !inline,
                 return_url: None,
                 relative,

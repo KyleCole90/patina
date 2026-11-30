@@ -40,9 +40,23 @@ def fetch(base, path, who=None, accept="text/html,application/xhtml+xml"):
     req = urllib.request.Request(base + path, headers=h)
     try:
         r = opener.open(req, timeout=20)
-        return r.status, {k.lower(): v for k, v in r.headers.items()}, r.read().decode("utf-8", "replace")
+        return r.status, {k.lower(): v for k, v in r.headers.items()}, sf_norm(r.read().decode("utf-8", "replace"))
     except urllib.error.HTTPError as e:
-        return e.code, {k.lower(): v for k, v in e.headers.items()}, e.read().decode("utf-8", "replace")
+        return e.code, {k.lower(): v for k, v in e.headers.items()}, sf_norm(e.read().decode("utf-8", "replace"))
+
+
+SF_RE = re.compile(r"sf_verifier=([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)")
+
+
+def sf_norm(page):
+    """A verifier's jti is random and its exp the clock: compare its other claims."""
+    import base64
+    def sub(m):
+        p = m.group(1).split(".")[1]
+        c = json.loads(base64.urlsafe_b64decode(p + "=" * (-len(p) % 4)))
+        c.pop("jti", None); c.pop("exp", None)
+        return "sf_verifier=" + json.dumps(c, sort_keys=True)
+    return SF_RE.sub(sub, page)
 
 
 def env_of(page):

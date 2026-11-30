@@ -26,16 +26,39 @@ pub(super) async fn course_file_show_html(
     page::serve(app, req, move |r| show_page(r, cid, fid)).await
 }
 
+/// `GET /users/:user_id/files/:id` as HTML, for the owner.
+pub(super) async fn user_file_show_html(
+    State(app): State<AppState>,
+    Path((uid, fid)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    page::serve(app, req, move |r| show_page_in(r, Owner::User, uid, fid)).await
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Owner {
+    Course,
+    User,
+}
+
 /// What the view needs, read while the request is borrowed as a [`Call`].
 struct View {
     att: fdb::AttachmentRow,
     cid: i64,
+    owner: Owner,
+    verifier: Option<String>,
+    /// Inline content: the files domain URL its iframe loads.
+    iframe: Option<String>,
 }
 
 async fn show_page(req: Req, raw_cid: String, raw_id: String) -> Result<Response, Fallback> {
+    show_page_in(req, Owner::Course, raw_cid, raw_id).await
+}
+
+async fn show_page_in(req: Req, owner: Owner, raw_cid: String, raw_id: String) -> Result<Response, Fallback> {
     let Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host, html_format } = req;
     let call = Call { origin: format!("{scheme}://{host}"), ctx, params, enc: Encoding::default() };
-    let view = load(&call, &raw_cid, &raw_id, &fullpath).await;
+    let view = load(&call, owner, &raw_cid, &raw_id, &fullpath).await;
     if let Ok(Loaded::Redirect(url)) = &view {
         let mut res = crate::redirect::found(url);
         let h = res.headers_mut();
@@ -58,16 +81,22 @@ enum Loaded {
     Redirect(String),
 }
 
-async fn load(call: &Call, raw_cid: &str, raw_id: &str, fullpath: &str) -> Result<Loaded, Fallback> {
+async fn load(call: &Call, owner: Owner, raw_cid: &str, raw_id: &str, fullpath: &str) -> Result<Loaded, Fallback> {
     for p in ["sf_verifier", "module_item_id", "download", "preview", "inline", "verifier", "access_token", "location", "instfs_id"] {
-        if call.params.has(p) {
+        // the owner's own files keep a `verifier` in their links
+        if call.params.has(p) && !(owner == Owner::User && p == "verifier") {
             return Err(Fallback("files#show HTML special param"));
         }
     }
     let cid = parse_numeric_id(raw_cid)?;
     let id = parse_numeric_id(raw_id)?;
+    if owner == Owner::User && viewer_id(call) != Some(cid) {
+        return Err(Fallback("files#show HTML another user's files"));
+    }
+    let verifier = call.params.get("verifier").filter(|v| !v.is_empty()).map(str::to_string);
     let pool = call.ctx.app.db.default_pool();
-    let att = fdb::attachment_or_replacement(pool, "Course", cid, id)
+    let kind = if owner == Owner::User { "User" } else { "Course" };
+    let att = fdb::attachment_or_replacement(pool, kind, cid, id)
         .await?
         .ok_or(Fallback("files#show HTML 404 page"))?;
     if att.file_state.as_deref() == Some("deleted") {
@@ -98,39 +127,68 @@ async fn load(call: &Call, raw_cid: &str, raw_id: &str, fullpath: &str) -> Resul
     let viewer = viewer_id(call);
     let now = call.ctx.clock.now_naive();
     let mut perm = FilePerm::load(call, FilesScope { attachments: vec![att.id], ..FilesScope::default() }).await?;
-    if !check_attachment_access(pool, &mut perm, &att, viewer, None, None, "read", domain_root, now).await? {
+    if !check_attachment_access(pool, &mut perm, &att, viewer, verifier.as_deref(), None, "read", domain_root, now).await? {
         return Err(Fallback("files#show HTML unauthorized"));
     }
     // `locked_for?` renders the lock explanation with a 403
-    if !check_attachment_access(pool, &mut perm, &att, viewer, None, None, "download", domain_root, now).await? {
+    if !check_attachment_access(pool, &mut perm, &att, viewer, verifier.as_deref(), None, "download", domain_root, now).await? {
         return Err(Fallback("files#show HTML locked"));
     }
-    let course = canvas_flags::Target::load(&perm.env, canvas_db::feature_flags::ContextRef::Course(cid))
+    if owner == Owner::User && !inline_content {
+        return Ok(Loaded::Page(View { att, cid, owner, verifier, iframe: None }));
+    }
+    let course = if owner == Owner::User { None } else { Some(canvas_flags::Target::load(&perm.env, canvas_db::feature_flags::ContextRef::Course(cid))
         .await
         .map_err(|_| Fallback("files#show HTML flag target"))?
-        .ok_or(Fallback("files#show HTML 404 page"))?;
-    if perm.env.feature_enabled(&course, "study_assist").await.map_err(|_| Fallback("files#show HTML flag"))? {
-        return Err(Fallback("files#show HTML study_assist"));
+        .ok_or(Fallback("files#show HTML 404 page"))?) };
+    if let Some(course) = &course {
+        if perm.env.feature_enabled(course, "study_assist").await.map_err(|_| Fallback("files#show HTML flag"))? {
+            return Err(Fallback("files#show HTML study_assist"));
+        }
     }
     if inline_content {
         let files_domain = perm.facts.accounts.get(&domain_root).and_then(|a| a.settings.str("files_domain"));
-        let host = match super::safe_domain::safer_domain(call, files_domain)? {
-            Some(h) if !call.params.has("fd_cookie_set") => h,
-            _ => return Err(Fallback("files#show HTML inline content")),
-        };
-        if att.context_type.as_deref() != Some("Course") || att.context_id != Some(cid) {
+        let safer = super::safe_domain::safer_domain(call, files_domain)?;
+        if att.context_type.as_deref() != Some(kind) || att.context_id != Some(cid) {
             return Err(Fallback("files#show HTML inline content"));
         }
+        let host = match safer {
+            Some(h) if !call.params.has("fd_cookie_set") => h,
+            // the files domain set its cookie: render the iframe onto it
+            _ => {
+                let prefix = if owner == Owner::User { "users" } else { "courses" };
+                let mut download = format!("/{prefix}/{cid}/files/{}/download?download_frd=1", att.id);
+                if let Some(v) = &verifier {
+                    download.push_str(&format!("&verifier={}", urlencode(v)));
+                }
+                let src = super::safe_domain::safe_domain_file_url(
+                    call,
+                    super::safe_domain::SafeUrl {
+                        att: &att,
+                        permission: None,
+                        fallback: Some(download),
+                        download: false,
+                        return_url: None,
+                        relative: Some((prefix, cid)),
+                        fullpath,
+                        host: &super::safe_domain::file_host(call),
+                    },
+                )
+                .await?;
+                return Ok(Loaded::Page(View { att, cid, owner, verifier, iframe: Some(src) }));
+            }
+        };
         let query = fullpath.split_once('?').map(|(_, q)| q).unwrap_or("");
         let return_url = format!("{}{fullpath}{}fd_cookie_set=1", call.origin, if query.is_empty() { "?" } else { "&" });
         let url = super::safe_domain::safe_domain_file_url(
             call,
             super::safe_domain::SafeUrl {
                 att: &att,
-                permission: &["read"],
+                permission: Some(&["read"]),
+                fallback: None,
                 download: false,
                 return_url: Some(return_url),
-                relative: Some(("courses", cid)),
+                relative: Some((if owner == Owner::User { "users" } else { "courses" }, cid)),
                 fullpath,
                 host: &host,
             },
@@ -138,19 +196,40 @@ async fn load(call: &Call, raw_cid: &str, raw_id: &str, fullpath: &str) -> Resul
         .await?;
         return Ok(Loaded::Redirect(url));
     }
-    Ok(Loaded::Page(View { att, cid }))
+    Ok(Loaded::Page(View { att, cid, owner, verifier, iframe: None }))
 }
 
 async fn render(req: &Req, v: View) -> Result<Response, Fallback> {
     let shell = Shell::load(req).await?;
-    let ctx = CourseShell::load(req, &shell, v.cid, &[]).await?;
+    let ctx = match v.owner {
+        Owner::Course => Some(CourseShell::load(req, &shell, v.cid, &[]).await?),
+        Owner::User => None,
+    };
     let att = &v.att;
     let name = att.display_name.clone().unwrap_or_default();
-    let base = format!("/courses/{}/files/{}", v.cid, att.id);
-    let download = format!("{base}/download?download_frd=1");
+    let prefix = if v.owner == Owner::User { "users" } else { "courses" };
+    let base = format!("/{prefix}/{}/files/{}", v.cid, att.id);
+    let vq = v.verifier.as_deref().map(|x| format!("verifier={}", urlencode(x)));
+    let download = match &vq {
+        Some(q) => format!("{base}/download?download_frd=1&amp;{q}"),
+        None => format!("{base}/download?download_frd=1"),
+    };
+    let ping_q = vq.as_ref().map(|q| format!("?{q}")).unwrap_or_default();
     let ct = att.content_type.as_deref().unwrap_or("");
     let size = crate::file_store::number_to_human_size(att.size.unwrap_or(0));
-    let (body, bundle) = if ct.starts_with("image/") {
+    let (body, bundle) = if let Some(src) = &v.iframe {
+        if shell.flag(crate::page::Owner::Root, "disable_iframe_sandbox_file_show") {
+            return Err(Fallback("files#show HTML iframe sandbox off"));
+        }
+        let sandbox = if ct == "text/html" { "allow-same-origin" } else { "allow-scripts allow-same-origin" };
+        (
+            format!(
+                "<iframe id=\"file_content\" sandbox=\"{sandbox}\" src=\"{}\" style=\"width: 100%; height: 400px;\" title=\"File Content\">\n    </iframe>",
+                h(src)
+            ),
+            Some("file"),
+        )
+    } else if ct.starts_with("image/") {
         (
             format!(
                 "<a href=\"{download}\"><img alt=\"{}\" src=\"{download}\" /></a>",
@@ -161,7 +240,7 @@ async fn render(req: &Req, v: View) -> Result<Response, Fallback> {
     } else {
         (
             format!(
-                "<div id=\"doc_preview\" data-attachment_name=\"{}\" data-attachment_id=\"{}\" data-mimetype=\"{}\" data-attachment_view_inline_ping_url=\"{}://{}{base}/inline_view\"></div>",
+                "<div id=\"doc_preview\" data-attachment_name=\"{}\" data-attachment_id=\"{}\" data-mimetype=\"{}\" data-attachment_view_inline_ping_url=\"{}://{}{base}/inline_view{ping_q}\"></div>",
                 h(&name),
                 att.id,
                 h(ct),
@@ -171,6 +250,13 @@ async fn render(req: &Req, v: View) -> Result<Response, Fallback> {
             Some("file_show"),
         )
     };
+    let footer = match v.owner {
+        Owner::Course => format!(
+            "<div id=\"sequence_footer\" data-course-id=\"{}\" data-asset-id=\"{}\" data-asset-type=\"File\"></div>\n",
+            v.cid, att.id
+        ),
+        Owner::User => String::new(),
+    };
     let content = format!(
         "<h2>{n}</h2>
 <div>
@@ -179,26 +265,61 @@ async fn render(req: &Req, v: View) -> Result<Response, Fallback> {
   </span> ({size})
 </div>
 {body}
-<div id=\"sequence_footer\" data-course-id=\"{}\" data-asset-id=\"{}\" data-asset-type=\"File\"></div>\n",
-        v.cid,
-        att.id,
+{footer}",
         n = h(&name),
     );
     let mut js_bundles = vec!["module_sequence_footer"];
     js_bundles.extend(bundle);
-    let title = format!("{name}: {}", ctx.course.name.clone().unwrap_or_default());
-    let page = ctx.page(Page {
-        title: Some(title),
-        js_bundles,
-        crumbs: vec![
-            Crumb::link("Files", format!("/courses/{}/files", v.cid)),
-            Crumb::link(name.clone(), base.clone()),
-        ],
-        active_tab: Some("files"),
-        content,
-        ..Page::default()
-    });
+    let mut crumbs = vec![
+        Crumb::link("Files", format!("/{prefix}/{}/files", v.cid)),
+        Crumb::link(name.clone(), base.clone()),
+    ];
+    let page = match ctx {
+        Some(ctx) => {
+            let title = format!("{name}: {}", ctx.course.name.clone().unwrap_or_default());
+            ctx.page(Page { title: Some(title), js_bundles, crumbs, active_tab: Some("files"), content, ..Page::default() })
+        }
+        None => {
+            let me = shell.user.id;
+            // the user context's crumb (`add_crumb(@context.short_name, user_url)`)
+            crumbs.insert(0, Crumb::link(shell.user.short_name().to_string(), format!("{}/about/{me}", shell.base_url)));
+            let mut env = serde_json::Map::new();
+            // `get_context` makes the owner the context
+            env.insert(
+                "current_context".into(),
+                serde_json::json!({
+                    "id": me.to_string(),
+                    "name": shell.user.name.clone(),
+                    "type": "User",
+                    "url": format!("{}/about/{me}", shell.base_url),
+                }),
+            );
+            Page {
+                title: Some(format!("{name}: {}", shell.user.name.clone().unwrap_or_default())),
+                js_bundles,
+                crumbs,
+                active_tab: Some("files"),
+                content,
+                env,
+                context_asset: Some(format!("user_{me}")),
+                context_in_env: true,
+                extra_features: vec![("canvas_k6_theme", serde_json::json!(false)), ("lti_asset_processor_course", serde_json::json!(false))],
+                ..Page::default()
+            }
+        }
+    };
     let mut res = page::render(req, &shell, page).await?;
     res.headers_mut().insert("x-robots-tag", HeaderValue::from_static("noindex, nofollow"));
     Ok(res)
+}
+
+/// `CGI.escape` for a query value.
+fn urlencode(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b' ' => "+".to_string(),
+            b if b.is_ascii_alphanumeric() || b"-._~".contains(&b) => (b as char).to_string(),
+            b => format!("%{b:02X}"),
+        })
+        .collect()
 }
