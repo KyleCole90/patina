@@ -63,3 +63,36 @@ Three commits moved about 16 cp12 requests to Rust (estimate; the next checkpoin
 ### Left
 - Page and topic duplicates (items 2, modules 3) need slot 6's duplicate handlers split into callable functions, plus attachment associations and estimated durations.
 - Peer-review sub-assignment duplicates (4) need the sub-assignment copy in `assignments/duplicate.rs`.
+
+## Pass 3 (2026-11-30 ~02:00 to ~06:30 UTC)
+Every module duplicate in the gate runs is now served by Rust: 60 rust / 0 proxied, against 7 item and 3 module fallbacks after pass 2. That covers the remaining cp12 duplicate requests: peer-review subs 4, pages and topics 5, the estimated duration 1, and the checkpointed module 1.
+
+### Commits
+1. `2c8303177ad` assignments (slot 1's `duplicate.rs`, `api_crud.rs`, `assignments_store.rs`; minimal): with `peer_review_allocation_and_grading` on, `duplicate_assignment` copies the `PeerReviewSubAssignment` through `apply_peer_review_sync`. It writes the versions Rails' save order writes, and the sub's post policy.
+   - The copy's position now counts only `type = 'Assignment'` rows (`Assignment.active`).
+   - `course_feature_enabled` is now `pub(super)`.
+   - `modules_rows` `has_sub_assignments` now counts only `SubAssignment` children.
+2. `f79aabb65f7` pages (slot 6, refactor only): `duplicate_page_rows` is extracted from the duplicate handler and re-exported.
+3. `88330bb1909` discussions (slot 6, refactor only): `duplicate_topic_rows` is extracted from the duplicate handler and re-exported.
+4. `bf684b808b9` modules: `duplicate_content.rs` gives item and module duplicates a read-only `plan` and a `run`.
+   - Wiki pages and ungraded topics are copied with their attachment links. This ports `associate_attachments_to_rce_object`: relative `/files/:id` links to course files the user can edit. The page version's `attachment_associations` list is rewritten to name the new links.
+   - Pinned topics get the active pinned max + 1.
+5. `407852c3304` modules + assignments: in horizon courses, assignment and page copies get the original's estimated duration; topic copies get none, as in Rails. The new `duplicate_assignment_in` takes the horizon state; `duplicate_assignment` is unchanged for slot 6's caller.
+6. `05a0a12ca96` modules: graded topics copy their assignment, which gets no version of its own. Checkpointed topics recreate each checkpoint through `checkpoints::create_discussion_checkpoint`, then write `duplicate_of` and version 2, as Rails does.
+
+### Gates (slot 3; final builds on HEAD `aefe416da02`, `c2d7f885634` and `ed276daed13` plus my changes; table_tests ok each time)
+1. **HTTP parity**: `http_diff.sh` gives 41/41 identical on the final binary, and 39/39 three times on the binary before the graded-topic change.
+   - New cases: peer review, page with a file link, plain topic, pinned topic, page again, graded topic, the horizon assignment and page, mixed module, checkpointed module.
+   - They compare the assignment, page, topic, estimated duration, attachment association and version rows. Version YAML is compared with digits and UUIDs stripped.
+   - Allowed difference: slot 6's page version encoder writes timezone objects without YAML anchors, so the diff normalizes anchor and zone lines.
+2. **Check suite**, 0 rust failures in:
+   - `context_module_items_api` 121, `context_modules_api` 98, `pages_api` 140, `wiki_pages_api` 55, `discussion_topics_api` 245, `discussions_index_page_teacher_v2` 29.
+   - `context_modules_estimated_duration` 4, `course_modules2_items_teacher` 43, `context_modules_teacher` 66, perf teacher 132.
+   - Flakes: `[1:1:1:7]` "deletes a module item" hit a selenium `URI::InvalidURIError` in rust mode twice. It passed alone in both modes and in a full 132/132 rust rerun. One external-only drag-and-drop failure was a known flake.
+3. **Served by Rust**: item and module duplicates 60 rust / 0 proxied over the final runs. API topic duplicate 12 rust / 1 proxied (its existing graded-topic fallback in slot 6's handler).
+4. **Negative control**: I dropped the attachment-link inserts. Gate 1 went to 22/37: the page rows diverged, and every later case in that course followed. I reverted the patch.
+
+### Still left in my area
+- `batch_update content item sync` (5): needs WikiPage and Assignment `publish!` from other areas.
+- `item_redirect` for external-tool items (3): the full LTI launch (slot 1's `assignments#show external_tool` path).
+- Legacy import page tool list (4, not in cp12): needs the LTI `serialize_tools` env from a page.
