@@ -39,6 +39,13 @@ use crate::{AppState, Source};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
+        // rce_next_spec's `<img src='some/image'/>`, resolved at the root or
+        // against a page path: no route, so Rails' routing 404
+        .route("/some/image", ported(get(super::chrome::routing_not_found_route)))
+        .route(
+            "/courses/{course_id}/pages/{id}/some/image",
+            ported(get(super::chrome::routing_not_found_route)),
+        )
         // ---- Folders ----
         .route(
             "/api/v1/courses/{course_id}/folders/by_path",
