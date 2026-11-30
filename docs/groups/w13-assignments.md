@@ -29,3 +29,40 @@
 
 ## Cost
 Rust +470/-50 (.rs over the 2 commits), parity scripts +510. Shared change: `discussion.rs` (above). A new store fn `set_assignment_settings`. No new dependencies. Slowed by 20-30 min release builds per iteration, and by a spec run sharing the slot DB with a parity run once, which wiped the fixtures.
+
+## Pass 2 (2026-11-29 21:10 to 2026-11-30 ~02:30 UTC): 17 more cp12 requests
+- `0562329fbda` (shared, speedgrader): `assignment_base_as_json` is `pub(crate)`, so toggle_mute can render the same AR `as_json`.
+- `671cfe3df3d`:
+  - Unmute (4). `unmute!` saves `muted` with its version (lead `context_id, muted, context_type, title, points_possible, workflow_state`), touches the group and the course, then runs `post_submissions` and `ensure_post_policy`, and renders `{"assignment": …, anonymize_students}`.
+  - API destroy of a lone graded topic's assignment destroys the topic too (2; reuses the discussions area's `soft_delete_topic`).
+  - The "Assignments" crumb is now a path on every assignments page, as Rails renders it: index, show, edit, new and moderate had full URLs. That was a correctness fix with no fallback count.
+- `611d3069ee7`: #index with the Assignments tab hidden redirects with Rails' flash, using the shared `redirect_course_tab_disabled` (1). #show adds `mastery_scales_js_env` on the classic teacher and student pages (1). The classic student page names comment authors by `can_read_author?` (1).
+- `4bc5779a5c9`:
+  - `do_auto_peer_review` singleton job on API create and update (2).
+  - MarkDonePresenter: `CONTEXT_MODULE_ITEM` plus the classic mark-as-done button, with the item inferred (1).
+  - `noop_id` cast (1).
+  - ADHOC override update answers with the preloaded `student_ids` and recomputes grades inline when `only_visible_to_overrides` (1).
+  - Account members may reweight groups that have closed grading periods (1).
+  - An API update ignores `assignment[quiz_lti]` (2).
+- Gate 1, final on HEAD plus mine (`cs-p15`), all identical with DB compares:
+  - toggle_mute 5/5, destroy_topic 4/4, crumbs 18/18, show_tail 4/4, auto_peer_review 4/4 (delayed_jobs rows compared), mark_done 5/5, noop_override 4/4, ov_regrade 1/1, ag_closed_gp 4/4, update_quiz_lti 2/2.
+  - Normalizations: twin ids only. In show_tail and mark_done, `current_user` and `user_cache_key` are dropped, because small comment ids collide with digits inside them.
+- Gate 2, rust vs external, same counts and failures in both modes:
+  - moderated_marking 30/0, calendar2_agenda 26/0, assignment_edit 44/0, assignments_rubrics 33/0, assignments_peer_reviews 30/0, student_view_toggle 7/0, assignments_student 35/0, discussions_new_page 59/0, discussions_edit_page 70/0.
+  - assignments_spec 122/3 (`:1318`, `:1326`, `:1415`), assignment_groups_api 57/4 (`:146`, `:653`, `:701`, `:1358`), assignment_overrides 103/1 (`:906`), context_modules_student (performance_update) 94/1, no_tray 31/2.
+  - Three examples failed once in rust mode and passed in both modes on rerun: calendar2_agenda `:291` and assignments_student `:305` (both a Selenium bad-element-URI driver error), and assignment_edit `:888` (a UI wait).
+- Gate 3: every request in these runs was `served="rust"`, apart from the blockers below.
+- Gate 4, from my own pre-fix builds:
+  - cs-p1 without the `assignment` root: toggle_mute 3/5.
+  - cs-p3 with the wrong version lead: a DB diff.
+  - cs-p9 casting "abc" to 0: noop 2/3.
+  - cs-p13 before the preloaded `student_ids`: ov_regrade 0/1.
+- Pass 2 blockers:
+  - Mastery Paths page noop (3): `apply_assignment_parameters` creates an assignment, saves the WikiPage (page versions, pages area) and then runs the override update.
+  - Linked-submittable updates (3): `update_submittable` saves the topic (`send_to_stream` regeneration, materialized view) or the quiz, from the discussions and quizzes areas.
+  - The checkpointed-topic web destroy (1; the discussions checkpoint cascade).
+  - `empty string integration_data` (1): Rack parses a valueless `key` as nil, but the shared `api/params.rs` (page-shell) gives "".
+  - annotatable creates (2; files `clone_for`).
+  - Quiz and external-tool creates (2; quizzes and LTI areas).
+  - A non-UTC create time zone (1; no chrono-tz dependency).
+  - Not investigated: `complex existing` (1) and `dates with overrides` (1).
