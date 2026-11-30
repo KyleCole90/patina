@@ -188,12 +188,14 @@ async fn status_action(
 
     // Matches Rails subclass `status`: `params.require(...)` -> 400, then `find_by!` -> 404 BEFORE `super`'s `authorized_action`.
     let submission = if anonymous {
-        let Some(anon_id) = call.params.get("anonymous_id") else {
+        // `fetch` raises only when the key is absent; `anonymous_id` with no `=` is nil -> `find_by!` 404.
+        if !call.params.has("anonymous_id") {
             return Ok(call.enc.render(
                 StatusCode::BAD_REQUEST,
                 json!({ "errors": [{ "message": "anonymous_id is missing" }] }),
             ));
-        };
+        }
+        let anon_id = call.params.get("anonymous_id").unwrap_or("");
         if anon_id.is_empty() {
             return Ok(not_found(&call));
         }
@@ -202,12 +204,14 @@ async fn status_action(
             None => return Ok(not_found(&call)),
         }
     } else {
-        let Some(student_raw) = call.params.get("student_id") else {
+        // `fetch` raises only when the key is absent; `student_id` with no `=` is nil -> `find_by!` 404.
+        if !call.params.has("student_id") {
             return Ok(call.enc.render(
                 StatusCode::BAD_REQUEST,
                 json!({ "errors": [{ "message": "student_id is missing" }] }),
             ));
-        };
+        }
+        let student_raw = call.params.get("student_id").unwrap_or("");
         let Some(student_id) = parse_id_or_404(student_raw) else {
             return Ok(not_found(&call));
         };
