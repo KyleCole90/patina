@@ -1,0 +1,115 @@
+?	7	context_modules#index V2 student reload 500ms debounce
+?	6	external/specialized login provider
+?	4	graphql: getCoursePeopleQuery non-deterministic asc tie
+?	3	conference recording_ready plugin JWT
+?	3	collaborations web write HTML redirect
+?	2	graphql: UpdateDiscussionTopic unlock date
+?	2	due_at for an observer
+?	2	submissions_zip_upload not multipart
+?	2	submissions/show_preview HTML template
+?	1	graphql: UpdateDiscussionTopic topic state: unpublished
+?	1	graphql: UpdateDiscussionTopic topic state: initial post
+?	1	graphql: UpdateDiscussionTopic overrides
+?	1	api_user_content
+?	1	conversations#unread_count (owned by chrome)
+?	1	assignment complex param moderated_grading
+?	1	conferences HTML page / BBB plugin
+?	1	insufficient scopes on access token
+api	5	non-form request body
+api	3	course locale
+page	8	user locale, time zone or pronouns
+page	6	course state or root
+page	4	page without a login
+page	4	non-HTML format
+page	2	course time zone
+page	1	root locale, time zone or services
+page	1	LTI 1.3 display tool without an available context control
+routes	14	graphql: unported operation
+routes	3	root account locale
+routes	1	global announcements to render
+routes	1	users invalid page
+routes	1	masquerading
+routes/accounts	1	course csp_settings with external tools
+routes/accounts	1	csp_settings with external tools
+routes/accounts	1	accounts#settings external_integration_keys
+routes/assignments	6	assignments#show complex override table
+routes/assignments	5	assignments#show module overrides
+routes/assignments	5	learning_object_dates update assignment checkpoints
+routes/assignments	4	assignments#show V2 modules reload 500ms debounce
+routes/assignments	3	learning_object_dates update page mastery paths noop
+routes/assignments	3	assignments#show plagiarism or annotation or asset_processor
+routes/assignments	3	assignment update linked submittable or module tag
+routes/assignments	2	assignment update external tool peer reviews
+routes/assignments	2	assignment complex param annotatable_attachment_id
+routes/assignments	2	assignment complex param external_tool_tag_attributes
+routes/assignments	1	sync_overrides validation error
+routes/assignments	1	assignment update test_mode sync SLM edge case
+routes/assignments	1	assignment complex param always_complex
+routes/assignments	1	assignments#assign_peer_reviews creates assessment requests and reminders
+routes/assignments	1	convert_tag_overrides checkpointed discussion
+routes/assignments	1	assignment destroy cascading submissions or linked items
+routes/assignments	1	assignment create non-simple submission_types
+routes/assignments	1	assignment update external tool line items
+routes/assignments	1	override update module progression relock
+routes/assignments	1	override update preloaded student_ids order
+routes/assignments	1	assignment update complex existing assignment
+routes/assignments	1	assignment create non-UTC user time zone
+routes/assignments/pages	2	assignments#show external_tool quiz_lti
+routes/auth	3	SNS push notification endpoint creation
+routes/auth	1	remember_me SessionPersistenceToken
+routes/auth	1	login/canvas non-en locale
+routes/calendar	5	appointment group groups without ORDER BY
+routes/courses	1	courses#reset_test_student cascade destroy
+routes/courses	1	roster_user profiles page own profile
+routes/dev_keys	1	LTI developer key
+routes/discussions	3	discussion_topic#find_or_create_summary LLM call
+routes/discussions	2	discussion_topic#update lock graded topic
+routes/discussions	1	discussion_topic#update graded dates or sections
+routes/discussions	1	discussion_topic#update assignment group_category_id
+routes/discussions	1	discussion_topic#insight PromptPresenter
+routes/discussions	1	discussion_topic#duplicate model duplication
+routes/enrollments	2	enrollment reject with side effects
+routes/enrollments	1	role not found (BadRequest)
+routes/files	2	kaltura startSession
+routes/files	2	file_session session near a logout
+routes/gradebook	2	custom column data BadRequest error report
+routes/graphql	7	graphql: GetProgressOverview course id count
+routes/graphql	2	graphql: GetStudentAssignment several assigned assessments
+routes/graphql	1	graphql: GetStudentAssignment assignment kind
+routes/graphql	1	graphql: GetStudentAssignment unreadable submission
+routes/graphql	1	graphql: gradebook unpublished moderated submission
+routes/graphql	1	graphql: gradebook student moderated submission
+routes/graphql	1	graphql: CreateDiscussionEntry module tag
+routes/graphql	1	graphql: GetExternalToolsQuery course has tools
+routes/graphql	1	graphql: AcceptEnrollmentInvitation student score recompute
+routes/groups_collab	8	group_category assign_unassigned_members shuffles members
+routes/groups_collab	4	BigBlueButton external API call
+routes/groups_collab	2	web_conference long_running active? check
+routes/groups_collab	1	assign_unassigned_members sync distribution notifications
+routes/groups_collab	1	web_conference invitation notification
+routes/groups_collab	1	web_conference create calendar_event
+routes/groups_collab	1	become_user_id masquerade confirmation
+routes/lti	2	turnitin_outcomes_placement sourcedid + processor
+routes/lti	1	lti_apps multi-page bookmarked Link
+routes/lti	1	lti_apps bookmarked pagination page
+routes/lti	1	lti_apps index multi-page bookmarked Link
+routes/lti	1	lti_apps index bookmarked pagination page
+routes/lti	1	lti 1.3 html launch
+routes/lti	1	assignments#show external_tool no matching tool
+routes/lti	1	resource_selection complex param
+routes/quizzes	1	quiz_submissions create lockdown browser
+routes/quizzes	1	quiz complete lockdown browser check
+routes/quizzes	1	quiz answer lockdown browser check
+routes/submissions	2	submissions/previews#show canvadocs
+routes/submissions	1	submissions#resubmit_to_turnitin external turnitin job
+routes/submissions	1	submissions#show plagiarism
+routes/users	2	user merge data beyond logins and channels
+routes/users	2	profile#settings dismiss bouncing channel message
+routes/users	2	deleted merged user api_show
+routes/users	1	users#show enrollment state or role
+routes/users	1	users#media_download Kaltura client
+routes/users	1	users#show enrollment order ties
+routes/users	1	users#create sis reactivation
+routes/users	1	account users include_deleted_users
+routes/users	1	profile#settings several access_tokens
+user_content.rs	3	no site admin
