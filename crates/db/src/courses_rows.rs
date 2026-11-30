@@ -3800,21 +3800,6 @@ pub async fn delete_course_in_tx(
     .map(drop)
 }
 
-pub async fn course_has_non_deleted_assignments(
-    pool: &PgPool,
-    course_id: i64,
-) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS (
-           SELECT 1 FROM public.assignments
-           WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted'
-         )",
-    )
-    .bind(course_id)
-    .fetch_one(pool)
-    .await
-}
-
 pub async fn conclude_course_in_tx(
     conn: &mut PgConnection,
     course_id: i64,
@@ -5731,3 +5716,56 @@ pub async fn reset_course_content(
     Ok((new_id, user_ids))
 }
 
+
+/// One row of `context#prior_users`: `@context.prior_users.by_top_enrollment`
+/// (rank `:student`, then sortable name), with the top prior enrollment per
+/// user (`top_enrollment_by(:user_id, :student)`) and its course score.
+#[derive(Debug, sqlx::FromRow)]
+pub struct PriorUserRow {
+    pub id: i64,
+    pub sortable_name: Option<String>,
+    pub enrollment_type: String,
+    pub final_score: Option<f64>,
+}
+
+const STUDENT_TYPE_RANK: &str = "CASE e.type WHEN 'StudentEnrollment' THEN 0 WHEN 'TeacherEnrollment' THEN 1 \
+     WHEN 'TaEnrollment' THEN 2 WHEN 'DesignerEnrollment' THEN 3 WHEN 'StudentViewEnrollment' THEN 4 \
+     WHEN 'ObserverEnrollment' THEN 5 ELSE 6 END";
+
+pub async fn course_prior_users(pool: &PgPool, course_id: i64, limit: i64) -> Result<Vec<PriorUserRow>, sqlx::Error> {
+    let sql = format!(
+        "WITH top AS (
+           SELECT DISTINCT ON (e.user_id) e.user_id, e.id, e.type, {STUDENT_TYPE_RANK} AS rank
+           FROM public.enrollments e
+           WHERE e.course_id = $1 AND e.workflow_state = 'completed' AND e.type <> 'StudentViewEnrollment'
+           ORDER BY e.user_id, {STUDENT_TYPE_RANK}
+         )
+         SELECT u.id, u.sortable_name, top.type AS enrollment_type,
+                (SELECT s.final_score FROM public.scores s
+                  WHERE s.enrollment_id = top.id AND s.course_score AND s.workflow_state <> 'deleted' LIMIT 1) AS final_score
+         FROM top JOIN public.users u ON u.id = top.user_id
+         ORDER BY top.rank, u.sortable_name COLLATE \"public\".\"und-u-kn-true\", u.id
+         LIMIT $2"
+    );
+    sqlx::query_as(&sql).bind(course_id).bind(limit).fetch_all(pool).await
+}
+
+/// `Course#set_concluded_assignments_grading_standard`: letter grade and GPA
+/// assignments without a scheme keep the default one (`update_all`, every
+/// workflow state).
+pub async fn set_concluded_assignments_grading_standard(
+    conn: &mut PgConnection,
+    course_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.assignments SET grading_standard_id = 0, updated_at = $2
+         WHERE context_id = $1 AND context_type = 'Course'
+           AND grading_type IN ('letter_grade', 'gpa_scale') AND grading_standard_id IS NULL",
+    )
+    .bind(course_id)
+    .bind(now)
+    .execute(conn)
+    .await
+    .map(drop)
+}

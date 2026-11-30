@@ -139,9 +139,6 @@ async fn update_settings_action(call: Call, raw: String, lang: Option<String>) -
     let params = &call.params;
     // Complex or side-effectful settings that trigger validations, jobs, or K5/Horizon logic -> fallback
     for p in [
-        "homeroom_course",
-        "sync_enrollments_from_homeroom",
-        "homeroom_course_id",
         "enable_course_paces",
         "horizon_course",
         "default_discussion_settings",
@@ -310,6 +307,36 @@ async fn update_settings_action(call: Call, raw: String, lang: Option<String>) -
         }
     }
 
+    // the homeroom columns are plain attributes here (`update_settings` runs no
+    // homeroom sync), assigned in the permit list's order
+    let mut homeroom_course = course.homeroom_course;
+    if params.has("homeroom_course") {
+        let b = param_to_bool(params.value("homeroom_course"))?;
+        if homeroom_course != b {
+            audit_changes.insert("homeroom_course".into(), json!([homeroom_course, b]));
+            homeroom_course = b;
+        }
+    }
+    let mut sync_enrollments_from_homeroom = course.sync_enrollments_from_homeroom;
+    if params.has("sync_enrollments_from_homeroom") {
+        let b = param_to_bool(params.value("sync_enrollments_from_homeroom"))?;
+        if sync_enrollments_from_homeroom != b {
+            audit_changes.insert("sync_enrollments_from_homeroom".into(), json!([sync_enrollments_from_homeroom, b]));
+            sync_enrollments_from_homeroom = b;
+        }
+    }
+    let mut homeroom_course_id = course.homeroom_course_id;
+    if params.has("homeroom_course_id") {
+        let next = match params.get("homeroom_course_id").map(str::trim) {
+            None | Some("") => None,
+            Some(v) => Some(v.parse::<i64>().map_err(|_| Fallback("update_settings complex param"))?),
+        };
+        if homeroom_course_id != next {
+            audit_changes.insert("homeroom_course_id".into(), json!([homeroom_course_id, next]));
+            homeroom_course_id = next;
+        }
+    }
+
     // Diff settings keys for Auditors::Course: `changed_settings` walks
     // `Course.settings_options` in definition order
     for key in COURSE_SETTINGS_ORDER {
@@ -329,9 +356,9 @@ async fn update_settings_action(call: Call, raw: String, lang: Option<String>) -
         allow_student_organized_groups,
         show_announcements_on_home_page,
         home_page_announcement_limit,
-        homeroom_course: course.homeroom_course,
-        sync_enrollments_from_homeroom: course.sync_enrollments_from_homeroom,
-        homeroom_course_id: course.homeroom_course_id,
+        homeroom_course,
+        sync_enrollments_from_homeroom,
+        homeroom_course_id,
         horizon_course: course.horizon_course,
         settings_yaml: new_yaml.clone(),
         updated_at: now,
@@ -402,6 +429,9 @@ async fn update_settings_action(call: Call, raw: String, lang: Option<String>) -
     updated_course.allow_student_organized_groups = allow_student_organized_groups;
     updated_course.show_announcements_on_home_page = show_announcements_on_home_page;
     updated_course.home_page_announcement_limit = home_page_announcement_limit;
+    updated_course.homeroom_course = homeroom_course;
+    updated_course.sync_enrollments_from_homeroom = sync_enrollments_from_homeroom;
+    updated_course.homeroom_course_id = homeroom_course_id;
     updated_course.settings = Some(new_yaml);
     updated_course.updated_at = now;
 

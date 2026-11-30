@@ -255,8 +255,6 @@ async fn run_course_update(
         ("image_url", "course update complex field image"),
         ("banner_image_id", "course update complex field banner image"),
         ("banner_image_url", "course update complex field banner image"),
-        ("homeroom_course_id", "course update complex field homeroom"),
-        ("sync_enrollments_from_homeroom", "course update complex field homeroom"),
     ] {
         if cm.contains_key(complex_key) {
             return Err(Fallback(reason));
@@ -275,6 +273,7 @@ async fn run_course_update(
     let mut new_syllabus: Option<String> = None;
     let mut syllabus_audit_value: Option<String> = None;
     let mut syllabus_versioning = false;
+    let mut version_leading = UPDATE_VERSION_LEADING;
     if cm.contains_key("syllabus_body") {
         let sb = get_str("syllabus_body").unwrap_or_default();
         if !sb.is_empty() && course.syllabus_body.as_deref() != Some(sb.as_str()) {
@@ -437,14 +436,17 @@ async fn run_course_update(
             "syllabus_versioning",
         )
         .await?;
-        // the version's attribute order is only known for a syllabus-only update
-        let summary_unchanged = |k: &str| {
-            k == "syllabus_course_summary"
-                && param_to_bool(cm.get(k)).ok()
-                    == Some(Settings::parse(course.settings.as_deref()).not_false("syllabus_course_summary"))
-        };
-        if syllabus_versioning && cm.keys().any(|k| k != "syllabus_body" && !summary_unchanged(k)) {
-            return Err(Fallback("course update syllabus version with other fields"));
+        // the version's attribute order is only known for the syllabus form
+        if syllabus_versioning {
+            if cm.keys().any(|k| k != "syllabus_body" && k != "syllabus_course_summary") {
+                return Err(Fallback("course update syllabus version with other fields"));
+            }
+            // the attribute order Rails' save reads depends on the state
+            version_leading = match course.workflow_state.as_str() {
+                "available" => UPDATE_VERSION_LEADING,
+                "claimed" => CLAIMED_VERSION_LEADING,
+                _ => return Err(Fallback("course update syllabus version yaml")),
+            };
         }
     }
     if cm.contains_key("friendly_name") {
@@ -1004,6 +1006,32 @@ async fn run_course_update(
             }
         }
     }
+    // `sync_enrollments_from_homeroom` and `homeroom_course_id` are plain
+    // attributes; only turning the sync on starts the homeroom sync job.
+    if cm.contains_key("sync_enrollments_from_homeroom") {
+        let b = param_to_bool(cm.get("sync_enrollments_from_homeroom"))?;
+        if fields.sync_enrollments_from_homeroom != b {
+            audit_changes.insert(
+                "sync_enrollments_from_homeroom".into(),
+                json!([fields.sync_enrollments_from_homeroom, b]),
+            );
+            fields.sync_enrollments_from_homeroom = b;
+        }
+    }
+    if cm.contains_key("homeroom_course_id") {
+        let next = match get_str("homeroom_course_id").as_deref().map(str::trim) {
+            None | Some("") => None,
+            Some(v) => Some(v.parse::<i64>().map_err(|_| Fallback("course update complex field homeroom"))?),
+        };
+        if fields.homeroom_course_id != next {
+            audit_changes.insert("homeroom_course_id".into(), json!([fields.homeroom_course_id, next]));
+            fields.homeroom_course_id = next;
+        }
+    }
+    // `can_sync_with_homeroom?` after the save starts the homeroom sync job
+    if fields.sync_enrollments_from_homeroom {
+        return Err(Fallback("course update complex field homeroom"));
+    }
     if cm.contains_key("indexed") && can_manage_visibility {
         let b = param_to_bool(cm.get("indexed"))?;
         if fields.indexed != Some(b) {
@@ -1342,7 +1370,7 @@ async fn run_course_update(
         .await
         .map_err(|_| Fallback("update_course_full"))?;
     if syllabus_changed && syllabus_versioning {
-        save_syllabus_versions(&mut tx, course.id, course.syllabus_body.as_deref(), me, UPDATE_VERSION_LEADING, now).await?;
+        save_syllabus_versions(&mut tx, course.id, course.syllabus_body.as_deref(), me, version_leading, now).await?;
     }
     if public_visibility_changed {
         cdb::touch_course_public_content(&mut tx, course.id, course.wiki_id, now)
@@ -1502,6 +1530,8 @@ fn course_version_yaml(
 
 /// Attributes courses#update touches before a syllabus version is written.
 const UPDATE_VERSION_LEADING: &[&str] = &["group_weighting_scheme", "syllabus_body", "conclude_at", "name", "start_at"];
+/// The same for a claimed (unpublished) course.
+const CLAIMED_VERSION_LEADING: &[&str] = &["group_weighting_scheme", "syllabus_body", "start_at", "conclude_at", "name"];
 /// Attributes `restore_version` touches first.
 pub(super) const RESTORE_VERSION_LEADING: &[&str] =
     &["syllabus_body", "group_weighting_scheme", "allow_student_wiki_edits", "default_view", "template", "locale"];
@@ -3531,17 +3561,23 @@ async fn api_destroy_action(call: Call, raw_id: String, lang: Option<String>) ->
         flag_enabled(&call, ContextRef::Account(site_admin), "default_account_grading_scheme")
             .await?;
     let mut set_gs: Option<i64> = None;
+    let mut snapshot_assignments = false;
     if course.grading_standard_id.is_none() {
         if default_acct_gs_flag && root_gs.is_some() {
             set_gs = root_gs;
-        } else if root_gs.is_none() && cdb::course_has_non_deleted_assignments(pool, course.id).await? {
-            return Err(Fallback("courses#destroy conclude snapshot assignment grading standard"));
+        } else if root_gs.is_none() {
+            snapshot_assignments = true;
         }
     }
     let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
     cdb::conclude_course_in_tx(&mut tx, course.id, set_gs, now)
         .await
         .map_err(|_| Fallback("conclude_course_in_tx"))?;
+    if snapshot_assignments {
+        cdb::set_concluded_assignments_grading_standard(&mut tx, course.id, now)
+            .await
+            .map_err(|_| Fallback("set_concluded_assignments_grading_standard"))?;
+    }
 
     let audit_uuid = random_uuid();
     let req_id = random_uuid();
@@ -3642,15 +3678,35 @@ async fn api_batch_update_action(call: Call, raw_account: String, lang: Option<S
 
     // Map numeric course_ids[] matching Api.map_ids (dedup preserving order);
     // fall back on SIS/UUID/cross-shard identifiers.
+    // `sis_course_id:X` resolves within the domain root account and is
+    // appended after the numeric ids, as `Api.map_ids` does.
     let mut mapped_ids: Vec<i64> = Vec::with_capacity(course_ids.len());
+    let mut sis_ids: Vec<String> = Vec::new();
     for raw_cid in &course_ids {
         let trimmed = raw_cid.trim();
+        if let Some(sis) = trimmed.strip_prefix("sis_course_id:").filter(|s| !s.is_empty()) {
+            if !sis_ids.iter().any(|s| s == sis) {
+                sis_ids.push(sis.to_string());
+            }
+            continue;
+        }
         if trimmed.contains(':') || trimmed.contains('~') {
             return Err(Fallback("batch_update sis or cross-shard course_id"));
         }
         if let Ok(n) = trimmed.parse::<i64>() {
             if n >= 0 && !mapped_ids.contains(&n) {
                 mapped_ids.push(n);
+            }
+        }
+    }
+    if !sis_ids.is_empty() {
+        // `pluck(:id)` without ORDER BY: the same unordered query
+        let found =
+            canvas_db::enrollments_store::course_ids_by_sis_course(pool, call.ctx.domain_root_account.id, &sis_ids)
+                .await?;
+        for id in found {
+            if !mapped_ids.contains(&id) {
+                mapped_ids.push(id);
             }
         }
     }
@@ -3677,7 +3733,9 @@ async fn api_batch_update_action(call: Call, raw_account: String, lang: Option<S
                 RubyValue::Str("event".into()),
                 RubyValue::Str(ev.to_string()),
             )]))
-            .arg(RubyValue::Symbol("api".into())),
+            .arg(RubyValue::Symbol("api".into()))
+            // `Course.batch_update` delays from the class itself
+            .sender(ruby_jobs::Sender::SelfObject),
     );
     let opts = RubyOptions {
         shard_id,
@@ -4265,25 +4323,14 @@ async fn update_nav_action(
     }
 }
 
+/// `valid_hexcode?` (`/^#?(\h{3}|\h{6})$/`), then `normalize_hexcode`, which
+/// only adds a missing `#` (no case change, no expansion).
 fn normalize_hex_color(raw: &str) -> Option<String> {
-    let hex = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
-    if !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+    let hex = raw.strip_prefix('#').unwrap_or(raw);
+    if !matches!(hex.len(), 3 | 6) || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
         return None;
     }
-    match hex.len() {
-        3 => {
-            let mut out = String::with_capacity(7);
-            out.push('#');
-            for c in hex.chars() {
-                let lc = c.to_ascii_lowercase();
-                out.push(lc);
-                out.push(lc);
-            }
-            Some(out)
-        }
-        6 => Some(format!("#{}", hex.to_ascii_lowercase())),
-        _ => None,
-    }
+    Some(if raw.starts_with('#') { raw.to_string() } else { format!("#{raw}") })
 }
 
 fn parse_strict_bool(p: Option<&Param>) -> Option<bool> {
