@@ -1,7 +1,8 @@
 //! `Api.sis_parse_id` for the `api_find` callers that take SIS-style ids.
 
 use canvas_core::id::GlobalId;
-use canvas_db::api_find::{CourseColumn, course_id_by};
+use canvas_db::api_find::{CourseColumn, UserColumn, course_id_by, user_id_by};
+use canvas_db::PgPool;
 
 use super::{Call, Fallback};
 
@@ -54,6 +55,101 @@ pub async fn course_id(call: &Call, raw: &str) -> Result<Option<i64>, Fallback> 
         [] => Ok(None),
         [id] => Ok(Some(*id)),
         _ => Err(Fallback("api_find with an ambiguous sis id")),
+    }
+}
+
+/// `api_find(User, raw)` to a local user id, `Ok(None)` being the
+/// `RecordNotFound`. `self` is `current_user` (none when logged out). Takes a
+/// pool and root account rather than a `Call` so authentication can use it.
+/// `Err` names the fallback reason.
+pub async fn user_id(
+    pool: &PgPool,
+    root_account_id: i64,
+    current_user: Option<i64>,
+    raw: &str,
+) -> Result<Option<i64>, UserFindError> {
+    let raw = raw.trim();
+    if raw == "self" {
+        if let Some(id) = current_user {
+            return Ok(Some(id));
+        }
+    }
+    if let Some(id) = GlobalId::parse(raw) {
+        if id.shard() != 0 {
+            return Err(UserFindError::Unported("cross-shard id"));
+        }
+        return Ok(Some(id.0));
+    }
+    let (column, value) = if let Some(v) = raw.strip_prefix("uuid:") {
+        if v.len() < 36 || !v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'|') {
+            return Ok(None);
+        }
+        (UserColumn::Uuid, v.to_string())
+    } else {
+        let (hex, rest) = match raw.strip_prefix("hex:") {
+            Some(r) => (true, r),
+            None => (false, raw),
+        };
+        let Some((name, v)) = rest.split_once(':') else {
+            return Ok(None);
+        };
+        if !(name.starts_with("sis_") || name.starts_with("lti_"))
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return Ok(None);
+        }
+        let column = match name {
+            "sis_user_id" => UserColumn::SisUserId,
+            "sis_login_id" => UserColumn::SisLoginId,
+            "sis_integration_id" => UserColumn::SisIntegrationId,
+            "lti_context_id" | "lti_1_1_id" => UserColumn::LtiContextId,
+            "lti_1_3_id" => UserColumn::LtiId,
+            "lti_user_id" => return Err(UserFindError::Unported("api_find user by lti_user_id")),
+            _ => return Ok(None),
+        };
+        let value = if hex {
+            match decode_hex(v) {
+                Some(v) => v,
+                // `hex:` that isn't hex is read as a plain column named `hex:...`
+                None => return Ok(None),
+            }
+        } else if v.is_empty() {
+            return Ok(None);
+        } else {
+            v.to_string()
+        };
+        (column, value)
+    };
+    let ids = user_id_by(pool, column, &value, root_account_id).await.map_err(UserFindError::Db)?;
+    match ids.as_slice() {
+        [] => Ok(None),
+        [id] => Ok(Some(*id)),
+        // Rails takes `.first` of an unordered relation
+        _ => Err(UserFindError::Unported("api_find with an ambiguous sis id")),
+    }
+}
+
+#[derive(Debug)]
+pub enum UserFindError {
+    Db(canvas_db::Error),
+    Unported(&'static str),
+}
+
+impl From<UserFindError> for Fallback {
+    fn from(e: UserFindError) -> Self {
+        match e {
+            UserFindError::Db(_) => Fallback("api_find database error"),
+            UserFindError::Unported(why) => Fallback(why),
+        }
+    }
+}
+
+impl From<UserFindError> for crate::ctx::CtxError {
+    fn from(e: UserFindError) -> Self {
+        match e {
+            UserFindError::Db(db) => crate::ctx::CtxError::Db(db),
+            UserFindError::Unported(why) => crate::ctx::CtxError::Unsupported(why),
+        }
     }
 }
 

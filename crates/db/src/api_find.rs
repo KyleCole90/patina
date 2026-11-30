@@ -40,3 +40,39 @@ pub async fn course_locale(pool: &PgPool, course_id: i64) -> Result<Option<Strin
     .await?
     .flatten())
 }
+
+/// The `SIS_MAPPINGS["users"]` columns `api_find(User, "<column>:<value>")`
+/// can look up without `user_past_lti_ids`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UserColumn {
+    SisUserId,
+    SisLoginId,
+    SisIntegrationId,
+    LtiContextId,
+    LtiId,
+    Uuid,
+}
+
+/// `api_find(User, "<column>:<value>")` within `root_account_id` (at most two
+/// ids). Pseudonym columns join the user's non-deleted logins in that root
+/// account; the user columns aren't scoped to an account, and the user's
+/// own `workflow_state` isn't checked, as in Rails.
+pub async fn user_id_by(pool: &PgPool, column: UserColumn, value: &str, root_account_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    let scoped = |cond: &str| {
+        format!(
+            "SELECT DISTINCT u.id FROM public.users u
+             JOIN public.pseudonyms p ON p.user_id = u.id AND p.workflow_state <> 'deleted'
+             WHERE p.account_id = $2 AND {cond} ORDER BY u.id LIMIT 2"
+        )
+    };
+    let unscoped = |col: &str| format!("SELECT id FROM public.users WHERE {col} = $1 AND $2::bigint IS NOT NULL ORDER BY id LIMIT 2");
+    let sql = match column {
+        UserColumn::SisUserId => scoped("p.sis_user_id = $1"),
+        UserColumn::SisLoginId => scoped("LOWER(p.unique_id) = LOWER($1)"),
+        UserColumn::SisIntegrationId => scoped("p.integration_id = $1"),
+        UserColumn::LtiContextId => unscoped("lti_context_id"),
+        UserColumn::LtiId => unscoped("lti_id"),
+        UserColumn::Uuid => unscoped("uuid"),
+    };
+    sqlx::query_scalar(&sql).bind(value).bind(root_account_id).fetch_all(pool).await
+}
