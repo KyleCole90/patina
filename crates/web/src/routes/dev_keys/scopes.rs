@@ -105,6 +105,6 @@ mod tests {
         let Value::Object(g) = named(true) else { panic!() };
         let total: usize = g.values().map(|v| v.as_array().unwrap().len()).sum();
         assert_eq!(total, DATA.named.len());
-        assert_eq!(g["oauth2"][0]["scope"], "/auth/userinfo");
+        assert_eq!(g["OAuth 2"][0]["scope"], "/auth/userinfo");
     }
 }
