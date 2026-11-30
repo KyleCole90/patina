@@ -67,6 +67,23 @@ pub async fn select_provisional_grade(
     .await
 }
 
+/// `POST` with `_method=PUT` (Rack::MethodOverride), as SpeedGrader's
+/// jQuery sends it; any other POST is Rails' routing 404.
+pub async fn select_provisional_grade_override(
+    State(app): State<AppState>,
+    Path((course_id, assignment_id, pg_id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let header = crate::routes::users::method_override_header(&req);
+    api::serve_json(app, req, move |call| async move {
+        if !crate::routes::users::post_is_put(&call, header.as_deref()) {
+            return Err(Fallback("POST without _method=put"));
+        }
+        select_action(call, course_id, assignment_id, pg_id).await
+    })
+    .await
+}
+
 pub async fn bulk_select_provisional_grades(
     State(app): State<AppState>,
     Path((course_id, assignment_id)): Path<(String, String)>,

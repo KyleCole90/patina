@@ -51,7 +51,10 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/api/v1/courses/{course_id}/assignments/{assignment_id}/provisional_grades/{provisional_grade_id}/select",
-            ported(put(moderation::select_provisional_grade)),
+            ported(
+                put(moderation::select_provisional_grade)
+                    .post(moderation::select_provisional_grade_override),
+            ),
         )
         .route(
             "/api/v1/courses/{course_id}/assignments/{assignment_id}/provisional_grades/bulk_select",
