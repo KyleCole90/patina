@@ -17,6 +17,7 @@ pub(crate) use settings::new_quizzes_selection_update;
 mod show_index;
 pub(crate) mod tabs;
 mod writes;
+pub(crate) use writes::recalculate_course_enrollment_states_of;
 
 use axum::extract::{Path, Request, State};
 use axum::response::Response;

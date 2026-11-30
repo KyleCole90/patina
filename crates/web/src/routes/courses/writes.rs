@@ -1719,6 +1719,17 @@ async fn recalculate_course_enrollment_states(
     course_id: i64,
     now: NaiveDateTime,
 ) -> Result<(), Fallback> {
+    recalculate_course_enrollment_states_of(pool, course_id, None, now).await
+}
+
+/// `EnrollmentState.invalidate_states` then `process_states_for` on a
+/// course's enrollments of one type (or all), as a term date change does.
+pub(crate) async fn recalculate_course_enrollment_states_of(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    kind: Option<&str>,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
     use canvas_db::enrollments_store as es;
     let course = es::course_by_id(pool, course_id)
         .await?
@@ -1729,11 +1740,11 @@ async fn recalculate_course_enrollment_states(
     let term = es::term_by_id(pool, course.root_account_id, course.enrollment_term_id).await?;
     let overrides = es::term_overrides(pool, &[course.enrollment_term_id]).await?;
     let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
-    if cdb::invalidate_course_enrollment_states(&mut tx, course_id).await? == 0 {
+    if cdb::invalidate_course_enrollment_states_of(&mut tx, course_id, kind).await? == 0 {
         tx.commit().await.map_err(|_| Fallback("db commit"))?;
         return Ok(());
     }
-    let rows = cdb::course_enrollments_needing_state_calc(&mut tx, course_id).await?;
+    let rows = cdb::course_enrollments_needing_state_calc_of(&mut tx, course_id, kind).await?;
     let mut sections: std::collections::HashMap<i64, es::SectionRow> = std::collections::HashMap::new();
     let mut touch: Vec<i64> = Vec::new();
     for e in &rows {

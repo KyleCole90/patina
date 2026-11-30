@@ -4422,13 +4422,23 @@ pub async fn update_course_homeroom_sync_dates(
 /// `EnrollmentState.invalidate_states(course.enrollments)`: bump the lock and
 /// mark invalidateable states stale. Returns the number of rows touched.
 pub async fn invalidate_course_enrollment_states(conn: &mut PgConnection, course_id: i64) -> Result<u64, sqlx::Error> {
+    invalidate_course_enrollment_states_of(conn, course_id, None).await
+}
+
+/// [`invalidate_course_enrollment_states`] for one enrollment type, or all.
+pub async fn invalidate_course_enrollment_states_of(
+    conn: &mut PgConnection,
+    course_id: i64,
+    kind: Option<&str>,
+) -> Result<u64, sqlx::Error> {
     sqlx::query(
         "UPDATE public.enrollment_states
          SET lock_version = COALESCE(lock_version, 0) + 1, state_is_current = FALSE
-         WHERE enrollment_id IN (SELECT id FROM public.enrollments WHERE course_id = $1)
+         WHERE enrollment_id IN (SELECT id FROM public.enrollments WHERE course_id = $1 AND ($2::text IS NULL OR type = $2))
            AND state IN ('pending_invited', 'pending_active', 'invited', 'active', 'completed', 'inactive')",
     )
     .bind(course_id)
+    .bind(kind)
     .execute(conn)
     .await
     .map(|r| r.rows_affected())
@@ -4456,6 +4466,15 @@ pub async fn course_enrollments_needing_state_calc(
     conn: &mut PgConnection,
     course_id: i64,
 ) -> Result<Vec<EnrollmentNeedingStateCalc>, sqlx::Error> {
+    course_enrollments_needing_state_calc_of(conn, course_id, None).await
+}
+
+/// [`course_enrollments_needing_state_calc`] for one enrollment type, or all.
+pub async fn course_enrollments_needing_state_calc_of(
+    conn: &mut PgConnection,
+    course_id: i64,
+    kind: Option<&str>,
+) -> Result<Vec<EnrollmentNeedingStateCalc>, sqlx::Error> {
     sqlx::query_as(
         "SELECT e.id, e.user_id, e.course_section_id, e.workflow_state, e.type, e.start_at, e.end_at,
                 e.temporary_enrollment_pairing_id, es.state,
@@ -4464,10 +4483,12 @@ pub async fn course_enrollments_needing_state_calc(
                 COALESCE(es.restricted_access, FALSE) AS restricted_access
          FROM public.enrollments e
          INNER JOIN public.enrollment_states es ON es.enrollment_id = e.id
-         WHERE e.course_id = $1 AND (es.state_is_current = FALSE OR es.access_is_current = FALSE)
+         WHERE e.course_id = $1 AND ($2::text IS NULL OR e.type = $2)
+           AND (es.state_is_current = FALSE OR es.access_is_current = FALSE)
          ORDER BY e.id",
     )
     .bind(course_id)
+    .bind(kind)
     .fetch_all(conn)
     .await
 }
