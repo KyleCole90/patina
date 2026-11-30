@@ -15,7 +15,6 @@ const UNPORTED_INCLUDES: &[(&str, &str)] = &[
     ("passback_status", "course_json passback_status"),
     ("favorites", "course_json favorites"),
     ("post_manually", "course_json post_manually"),
-    ("needs_grading_count", "course_json needs_grading_count"),
 ];
 
 /// `BASE_ATTRIBUTES`, the `only:` list before the includes.
@@ -604,6 +603,12 @@ impl View<'_> {
                 .map(|e| self.course_enrollment_hash(&self.rows.enrollments[e], &flags))
                 .collect::<Result<Vec<_>, _>>()?;
             json.insert("enrollments".into(), list.into());
+        }
+        if has_i("needs_grading_count") {
+            let counts = self.rows.course_needs_grading.as_ref().ok_or(Unported("course_json needs_grading_count"))?;
+            if let Some(n) = counts.get(&a.course).copied().flatten() {
+                json.insert("needs_grading_count".into(), n.into());
+            }
         }
         if has_i("public_description") {
             match &c.public_description {

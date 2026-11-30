@@ -110,6 +110,9 @@ pub struct Rows {
     /// `course_json`'s `tabs` (`tabs_available_json`) per course, when the
     /// caller computed them; a missing course stays Unported.
     pub course_tabs: HashMap<i64, Value>,
+    /// `course_json`'s `needs_grading_count` per course, when the caller
+    /// computed it (`None` in the map: not a participating instructor).
+    pub course_needs_grading: Option<HashMap<i64, Option<i64>>>,
     pub terms: HashMap<i64, cdb::Term>,
     /// Each term-with-overrides' `enrollment_dates_overrides`:
     /// `(enrollment_type, start_at, end_at)` in id order.
