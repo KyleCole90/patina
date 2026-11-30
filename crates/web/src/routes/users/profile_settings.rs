@@ -78,6 +78,43 @@ async fn about_page(req: Req, raw_id: String) -> Result<Response, Fallback> {
 /// `ProfileController#show` for another user: `profile_data` without the
 /// owner's edit permissions, so no `ENV.PROFILE` and a read-only form.
 async fn profile_show_other(req: Req, shell: Shell, target: db::ProfileSettingsUserRow) -> Result<Response, Fallback> {
+    let form = other_profile_form(&req, &shell, &target, false).await?;
+    let tid = target.id;
+    let short_name = target.short_name.clone().or_else(|| target.name.clone()).unwrap_or_default();
+    let mut o = String::with_capacity(form.len() + 512);
+    o.push_str("<div class=\"ic-Profile-layout\">\n  <h1>User Profile</h1>\n\n  <div class=\"ic-Profile-layout__Primary\">\n    \n");
+    o.push_str("  <div class=\"header-block legacy\">\n    <div  class=\"account-info-block\">\n");
+    o.push_str(&form);
+    o.push_str("    </div>\n    <div  class=\"button-area-block\">\n    </div>\n  </div>\n  </div>\n</div>\n");
+
+    let mut env = Map::new();
+    env.insert("enable_gravatar".into(), Value::Bool(shell.root_settings.not_false("enable_gravatar")));
+    let page = Page {
+        title: Some("User Profile".into()),
+        js_bundles: vec!["profile_show"],
+        css_bundles: vec!["profile_show", "tinymce"],
+        body_classes: vec!["not-editing"],
+        env,
+        crumbs: vec![Crumb::link(format!("{short_name}'s Profile"), format!("/about/{tid}"))],
+        // no `@context` for another user's profile, so no section tabs
+        active_tab: Some("profile"),
+        instui_topnav: true,
+        content: o,
+        ..Page::default()
+    };
+    page::render(&req, &shell, page).await
+}
+
+/// `shared/_profile_form` for another user (`profile_data` without edit
+/// rights), from `<form>` to `</form>`: profile#show and the course roster's
+/// profiles page (`context/new_roster_user`) both render it.
+/// `avatars_ok`: the caller renders the avatar block (`service_enabled?(:avatars)`).
+pub(crate) async fn other_profile_form(
+    req: &Req,
+    shell: &Shell,
+    target: &db::ProfileSettingsUserRow,
+    avatars_ok: bool,
+) -> Result<String, Fallback> {
     use crate::routes::inbox::address_book::AddressBook;
     if shell.fake_student() {
         return Err(Fallback("student view user"));
@@ -88,7 +125,7 @@ async fn profile_show_other(req: Req, shell: Shell, target: db::ProfileSettingsU
     if shell.flag(page::Owner::Root, "instui_nav") {
         return Err(Fallback("profile#show instui_nav"));
     }
-    if service_enabled(shell.root.allowed_services.as_deref(), "avatars") {
+    if !avatars_ok && service_enabled(shell.root.allowed_services.as_deref(), "avatars") {
         return Err(Fallback("profile#show avatar block"));
     }
     let root_settings = &shell.root_settings;
@@ -126,7 +163,8 @@ async fn profile_show_other(req: Req, shell: Shell, target: db::ProfileSettingsU
         return Err(Fallback("profile#show several common contexts"));
     }
     // `course_json`/`group_json` `html_url` use `HostUrl.context_host`
-    let context_origin = format!("http://{}", req.test_host.as_deref().unwrap_or("localhost:3000"));
+    // (Rails drops the port: `X-Canvas-Test-Host: h:1234` gives `http://h`)
+    let context_origin = format!("http://{}", req.test_host.as_deref().map_or("localhost", |h| h.split(':').next().unwrap_or(h)));
     let mut contexts: Vec<(String, String, String)> = Vec::new();
     for cid in &course_ids {
         if let Some(name) = db::active_course_name(pool, *cid).await? {
@@ -166,10 +204,6 @@ async fn profile_show_other(req: Req, shell: Shell, target: db::ProfileSettingsU
             EvalError::Unported(w) => Fallback(w),
             EvalError::Db(_) => Fallback("database error"),
         })?;
-    if !can_remove_avatar {
-        // `session["reported_<id>"]` isn't readable here
-        return Err(Fallback("profile#show report avatar session key"));
-    }
     let is_account_admin = facts.account_users.iter().any(|au| {
         au.user == UserId(me) && au.active && (au.account == AccountId(shell.root.id) || au.account == AccountId(shell.site_admin))
     });
@@ -185,8 +219,6 @@ async fn profile_show_other(req: Req, shell: Shell, target: db::ProfileSettingsU
     let bio = profile_row.as_ref().and_then(|p| p.bio.clone());
 
     let mut o = String::with_capacity(4096);
-    o.push_str("<div class=\"ic-Profile-layout\">\n  <h1>User Profile</h1>\n\n  <div class=\"ic-Profile-layout__Primary\">\n    \n");
-    o.push_str("  <div class=\"header-block legacy\">\n    <div  class=\"account-info-block\">\n");
     o.push_str("<form id=\"edit_profile_form\" class=\"ic-Form-control\" novalidate=\"novalidate\" action=\"/profile/update_profile\" accept-charset=\"UTF-8\" method=\"post\"><input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" /><input type=\"hidden\" name=\"_method\" value=\"put\" autocomplete=\"off\" />\n");
     o.push_str("  <div class=\"content-block\">\n    <div class=\"profileContent__Block\">\n");
     let _ = write!(o, "      <h2 class=\"hide-if-editing\">{name} </h2>\n        <h2 class=\"show-if-editing\">{name} </h2>\n");
@@ -194,11 +226,21 @@ async fn profile_show_other(req: Req, shell: Shell, target: db::ProfileSettingsU
         o,
         "      <div class=\"profileDetails\">\n        <span class=\"hide-if-editing\">{title}</span>\n          <span class=\"show-if-editing\">{title}</span>\n      </div>\n"
     );
-    let _ = write!(
-        o,
-        "          <a id=\"remove_avatar_link\" href=\"{}/images/users/{tid}\">Remove avatar picture</a>\n",
-        req.base_url()
-    );
+    if can_remove_avatar {
+        let _ = write!(
+            o,
+            "          <a id=\"remove_avatar_link\" href=\"{}/images/users/{tid}\">Remove avatar picture</a>\n",
+            req.base_url()
+        );
+    } else if !req.ctx.session.as_ref().is_some_and(|s| s.reported_avatars.contains(&tid)) {
+        let _ = write!(
+            o,
+            "          <a id=\"report_avatar_link\" href=\"{}/images/users/{tid}/report\">Report inappropriate picture</a>\n",
+            req.base_url()
+        );
+    } else {
+        o.push_str("          <div id=\"avatar_is_reported\">This image has been reported.</div>\n");
+    }
     o.push_str("      <div class=\"show-if-editing edit-contact-methods\">\n        <h3 class=\"profileHeader\">Contact</h3>\n          <p>No registered services, you can add some on the <a href=\"/profile/settings\">settings</a> page.</p>\n      </div>\n");
     o.push_str("      <div class=\"hide-if-editing\">\n        <h3 class=\"profileHeader\">Contact</h3>\n          <ul class=\"social-links\">\n");
     if is_account_admin {
@@ -254,24 +296,8 @@ async fn profile_show_other(req: Req, shell: Shell, target: db::ProfileSettingsU
         o,
         "      <div class=\"profile_links\">\n        <h3 class=\"profileHeader\">Links</h3>\n        <div class=\"hide-if-editing\">\n{link_list}        </div>\n          <div class=\"show-if-editing\">\n{link_list}          </div>\n      </div>\n"
     );
-    o.push_str("    </div>\n  </div>\n</form>\n    </div>\n    <div  class=\"button-area-block\">\n    </div>\n  </div>\n  </div>\n</div>\n");
-
-    let mut env = Map::new();
-    env.insert("enable_gravatar".into(), Value::Bool(shell.root_settings.not_false("enable_gravatar")));
-    let page = Page {
-        title: Some("User Profile".into()),
-        js_bundles: vec!["profile_show"],
-        css_bundles: vec!["profile_show", "tinymce"],
-        body_classes: vec!["not-editing"],
-        env,
-        crumbs: vec![Crumb::link(format!("{short_name}'s Profile"), format!("/about/{tid}"))],
-        // no `@context` for another user's profile, so no section tabs
-        active_tab: Some("profile"),
-        instui_topnav: true,
-        content: o,
-        ..Page::default()
-    };
-    page::render(&req, &shell, page).await
+    o.push_str("    </div>\n  </div>\n</form>\n");
+    Ok(o)
 }
 
 /// `Enrollment.readable_type`.
