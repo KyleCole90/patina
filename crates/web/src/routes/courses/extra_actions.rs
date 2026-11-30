@@ -851,10 +851,24 @@ async fn course_copy_post_action(
     // sets its operation to "1": `opts.slice(...)` (argument order) when it
     // shifts or removes dates
     let mut shift: Vec<(String, String)> = Vec::new();
+    // `day_substitutions` is a hash (`{ "1" => "2" }`), kept apart in key order
+    let mut day_subs: Option<Vec<(String, String)>> = None;
     for key in ["shift_dates", "remove_dates", "old_start_date", "old_end_date", "new_start_date", "new_end_date", "day_substitutions", "time_zone"] {
         if call.params.has(&format!("date_shift_options[{key}]")) {
             let Some(v) = call.params.get(&format!("date_shift_options[{key}]")) else {
-                return Err(Fallback("copy_course nested date_shift_options"));
+                let nested = match call.params.value(&format!("date_shift_options[{key}]")) {
+                    Some(crate::api::Param::Hash(h)) if key == "day_substitutions" => h
+                        .iter()
+                        .map(|(k, v)| v.text().map(|t| (k.to_string(), t.to_string())))
+                        .collect::<Option<Vec<_>>>(),
+                    _ => None,
+                };
+                let Some(pairs) = nested else {
+                    return Err(Fallback("copy_course nested date_shift_options"));
+                };
+                day_subs = Some(pairs);
+                shift.push((key.to_string(), String::new()));
+                continue;
             };
             shift.push((key.to_string(), v.to_string()));
         }
@@ -882,7 +896,18 @@ async fn course_copy_post_action(
     }
     let date_shift = (truthy("shift_dates") || truthy("remove_dates")).then(|| {
         RubyValue::HashWithIndifferentAccess(
-            shift.iter().map(|(k, v)| (RubyValue::Str(k.clone()), RubyValue::Str(v.clone()))).collect(),
+            shift
+                .iter()
+                .map(|(k, v)| {
+                    let val = match (k.as_str(), &day_subs) {
+                        ("day_substitutions", Some(pairs)) => RubyValue::HashWithIndifferentAccess(
+                            pairs.iter().map(|(a, b)| (RubyValue::Str(a.clone()), RubyValue::Str(b.clone()))).collect(),
+                        ),
+                        _ => RubyValue::Str(v.clone()),
+                    };
+                    (RubyValue::Str(k.clone()), val)
+                })
+                .collect(),
         )
     });
 
