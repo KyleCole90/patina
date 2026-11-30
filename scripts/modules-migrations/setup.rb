@@ -8,7 +8,7 @@ require "json"
 
 Account.ensure_dummy_root_account
 # the truncate keeps `versions`; ids restart, so stale rows would attach
-Version.where(versionable_type: "AssignmentOverride").delete_all
+Version.delete_all
 Rails.cache.clear
 Account.clear_special_account_cache!(force: true)
 root = Account.default
@@ -97,6 +97,50 @@ end
 empty_mods = %w[a b].map { |k| tagc.context_modules.create!(name: "Plain #{k}").id }
 tag_student_pid = studs[0].pseudonyms.first.id
 
+topc = Course.create!(name: "Topic Course", account: root, root_account: root, workflow_state: "available")
+topc.enroll_teacher(teacher, enrollment_state: "active")
+2.times do |i|
+  u, = make_user("Top Stud #{i}", "top_stud#{i}@example.com", root)
+  topc.enroll_student(u, enrollment_state: "active")
+end
+sec = topc.course_sections.create!(name: "Sec B")
+topic_cases = {}
+%w[a b].each do |k|
+  mods = { pub: topc.context_modules.create!(name: "Pub #{k}"),
+           unpub: topc.context_modules.create!(name: "Unpub #{k}", workflow_state: "unpublished"),
+           later: topc.context_modules.create!(name: "Later #{k}", unlock_at: 3.days.from_now) }
+  tops = { plain: topc.discussion_topics.create!(title: "Plain #{k}", message: "hi", user: teacher),
+           draft: topc.discussion_topics.create!(title: "Draft #{k}", message: "hi", user: teacher, workflow_state: "unpublished"),
+           sect: topc.discussion_topics.create!(title: "Sect #{k}", message: "hi", user: teacher, is_section_specific: true, course_sections: [sec]),
+           graded: topc.assignments.create!(title: "Graded #{k}", submission_types: "discussion_topic", workflow_state: "published").discussion_topic }
+  topic_cases[k] = { mods: mods.transform_values(&:id), tops: tops.transform_values(&:id) }
+end
+
+dup_student, dup_student_pid = make_user("Dup Stud", "dup_stud@example.com", root)
+dup_cases = %w[a b].map do |k|
+  c = Course.create!(name: "Dup #{k}", account: root, root_account: root, workflow_state: "available")
+  c.enroll_teacher(teacher, enrollment_state: "active")
+  c.enroll_student(dup_student, enrollment_state: "active")
+  m = c.context_modules.create!(name: "Dup Mod")
+  m.add_item(type: "context_module_sub_header", title: "Top")
+  hw = c.assignments.create!(title: "HW", points_possible: 5, workflow_state: "published", submission_types: "online_text_entry")
+  c.assignments.create!(title: "HW Copy", workflow_state: "published")
+  essay = c.assignments.create!(title: "Essay Copy", workflow_state: "published")
+  t_hw = m.add_item(type: "assignment", id: hw.id, indent: 1)
+  t_essay = m.add_item(type: "assignment", id: essay.id)
+  m.add_item(type: "context_module_sub_header", title: "Bottom")
+  att = Attachment.create!(context: c, filename: "d.txt", display_name: "d.txt", uploaded_data: StringIO.new("x"))
+  t_att = m.add_item(type: "attachment", id: att.id)
+  dm = c.context_modules.create!(name: "Week 1", workflow_state: "active", require_sequential_progress: true)
+  c.context_modules.create!(name: "Week 1 Copy")
+  dm.add_item(type: "assignment", id: c.assignments.create!(title: "Reading", workflow_state: "published", points_possible: 3).id, indent: 2)
+  dm.add_item(type: "context_module_sub_header", title: "Notes")
+  dm.add_item(type: "external_url", title: "Site", url: "https://example.com/x", new_tab: true)
+  qm = c.context_modules.create!(name: "Quizzy")
+  qm.add_item(type: "quiz", id: c.quizzes.create!(title: "Q").id)
+  { course: c.id, hw: t_hw.id, essay: t_essay.id, att: t_att.id, dup_mod: dm.id, quiz_mod: qm.id }
+end
+
 paced = %w[a b].map do |k|
   c = Course.create!(name: "Paced #{k}", account: root, root_account: root, workflow_state: "available")
   c.enroll_teacher(teacher, enrollment_state: "active")
@@ -118,4 +162,4 @@ end
 Progress.delete_all
 Delayed::Job.delete_all rescue nil
 
-puts({ tagc: tagc.id, tag_mods:, empty_mods:, tag_student_pid:, teacher_pid:, outsider_pid:, student_pid:, gp: gp.id, mig: mig.id, plain: plain.id, warned: warned.id, paced: }.to_json)
+puts({ dup_cases:, dup_student_pid:, topc: topc.id, topic_cases:, tagc: tagc.id, tag_mods:, empty_mods:, tag_student_pid:, teacher_pid:, outsider_pid:, student_pid:, gp: gp.id, mig: mig.id, plain: plain.id, warned: warned.id, paced: }.to_json)

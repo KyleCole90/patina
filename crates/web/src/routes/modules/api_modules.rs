@@ -960,7 +960,144 @@ async fn duplicate_action(
         }
     }
 
-    Err(Fallback("context_modules_api duplicate deep copy"))
+    duplicate_module_rows(&call, &course, module_id, me).await
+}
+
+/// `old_module.duplicate(user:)`, `save!`, `insert_at(old.position + 1)`, for
+/// modules whose items are assignments, text headers and URLs.
+async fn duplicate_module_rows(call: &Call, course: &mdb::CourseRow, module_id: i64, me: Option<i64>) -> Outcome {
+    let pool = call.ctx.app.db.default_pool();
+    let fb = || Fallback("context_modules_api duplicate deep copy");
+    let old = mdb::context_modules_by_ids(pool, &[module_id]).await?.into_iter().next().ok_or_else(fb)?;
+    // `confirm_valid_requirements` would rewrite requirements that name the old tags
+    if !mdb::parse_completion_requirements(old.completion_requirements.as_deref()).map_err(|_| fb())?.is_empty() {
+        return Err(fb());
+    }
+    let living: Vec<mdb::ContentTagRow> =
+        mdb::module_all_tags_ordered(pool, module_id).await?.into_iter().filter(|t| !t.deleted()).collect();
+    let mut sources = Vec::with_capacity(living.len());
+    for t in &living {
+        if t.learning_outcome_id.is_some() {
+            return Err(fb());
+        }
+        match t.content_type_str() {
+            "ContextModuleSubHeader" | "ExternalUrl" => sources.push(None),
+            "Assignment" => {
+                let aid = t.content_id.ok_or_else(fb)?;
+                let Some((title, st, has_page, has_quiz)) = mdb::assignment_duplicate_source(pool, course.id, aid).await?
+                else {
+                    return Err(fb());
+                };
+                let st = st.unwrap_or_default();
+                if has_page || has_quiz || st.contains("online_quiz") || st.contains("wiki_page") || st.contains("discussion_topic") {
+                    return Err(fb());
+                }
+                if let Some(why) = canvas_db::assignments_store::duplicate_unsupported(pool, aid).await? {
+                    return Err(Fallback(why));
+                }
+                sources.push(Some((aid, title)));
+            }
+            _ => return Err(fb()),
+        }
+    }
+    if super::course_has_course_paces_setting(course) && mdb::course_has_published_paces(pool, course.id).await? {
+        return Err(Fallback("context_modules_api duplicate with course_paces"));
+    }
+
+    let now = call.ctx.clock.now_naive();
+    // each copy is saved before the next title is picked
+    let mut contents = Vec::with_capacity(sources.len());
+    for src in &sources {
+        contents.push(match src {
+            Some((aid, title)) => {
+                let copy = super::api_items::assignment_copy_title(pool, course.id, title).await?;
+                let id = crate::routes::assignments::duplicate_assignment(call, course.id, course.root_account_id, *aid, &copy, now)
+                    .await?;
+                Some((id, copy))
+            }
+            None => None,
+        });
+    }
+
+    let ct = super::api_items::CopyTitle::new(old.name.as_deref().unwrap_or(""))?;
+    let names = mdb::module_names_starting_with(pool, course.id, &ct.search).await?;
+    let name = ct.pick(&names);
+    let max_pos = mdb::not_deleted_module_names_positions(pool, course.id)
+        .await?
+        .iter()
+        .filter_map(|(_, _, p)| *p)
+        .max()
+        .unwrap_or(0);
+    let events = old.completion_events.as_deref().filter(|e| !e.is_empty());
+    let created = mdb::insert_context_module(
+        pool,
+        course.id,
+        course.root_account_id,
+        &name,
+        max_pos + 1,
+        None,
+        old.require_sequential_progress,
+        Some(&mdb::dump_prerequisites(&[])),
+        Some(&mdb::dump_completion_requirements(&[])),
+        events,
+        old.requirement_count,
+        now,
+    )
+    .await?;
+    let mut new_asg_ids = Vec::new();
+    for (t, content) in living.iter().zip(&contents) {
+        let (content_id, title) = match content {
+            Some((id, title)) => {
+                new_asg_ids.push(*id);
+                (*id, title.as_str())
+            }
+            None => (t.content_id.unwrap_or(0), t.title.as_deref().unwrap_or("")),
+        };
+        mdb::insert_module_tag(
+            pool,
+            &mdb::NewModuleTag {
+                course_id: course.id,
+                root_account_id: course.root_account_id,
+                module_id: created.id,
+                content_id,
+                content_type: t.content_type_str(),
+                title,
+                url: t.url.as_deref(),
+                new_tab: t.new_tab,
+                position: t.position.unwrap_or(0),
+                indent: t.indent,
+                workflow_state: "unpublished",
+            },
+            now,
+        )
+        .await?;
+    }
+    if !new_asg_ids.is_empty() {
+        mdb::mark_could_be_locked(pool, "assignments", &new_asg_ids).await?;
+    }
+    super::api_modules_writes::move_module_position(
+        pool,
+        course.id,
+        created.id,
+        Some(max_pos + 1),
+        old.position.unwrap_or(0) + 1,
+        now,
+    )
+    .await?;
+
+    // Past this point the rows exist: a fallback would make Rails copy again.
+    match super::web_writes::module_as_json_with_tags(call, course, &created, me, false).await {
+        Ok(mut body) => {
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("ENV_UPDATE".into(), Value::Array(vec![]));
+            }
+            Ok(call.json(body))
+        }
+        Err(Fallback(reason)) => {
+            tracing::error!(reason, module = created.id, "module duplicate render failed after write");
+            Ok(call.error(ApiError::Status(axum::http::StatusCode::INTERNAL_SERVER_ERROR)))
+        }
+    }
 }
 
 pub(crate) async fn render_single_module_json(

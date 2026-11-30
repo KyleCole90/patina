@@ -827,7 +827,7 @@ async fn plan_module_tags_publish(
     Ok(ops)
 }
 
-async fn move_module_position(
+pub(super) async fn move_module_position(
     pool: &canvas_db::PgPool,
     course_id: i64,
     module_id: i64,

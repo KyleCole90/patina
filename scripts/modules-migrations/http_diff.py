@@ -45,6 +45,11 @@ def sql(q):
     return out
 
 
+def norm_ids(t):
+    t = re.sub(r'"context_code":"course_\d+"', '"context_code":"course_<N>"', t)
+    return re.sub(r'"(id|context_module_id|content_id|created_at|updated_at|context_id)":("[^"]*"|\d+|null)', r'"\1":"<N>"', t)
+
+
 def html_main(body):
     # the page minus per-request tokens and asset fingerprints
     m = re.search(r'<div id="unauthorized_message".*?</div>', body, re.S)
@@ -145,6 +150,87 @@ for name, ms in (("tags", s["tag_mods"]), ("no tags", s["empty_mods"])):
 print(override_rows(s["tag_mods"][0]))
 
 
+def stream_rows(tid):
+    return sql(f"""
+      SELECT i.asset_type, substring(i.data from 'could_be_locked: (\w+)'),
+        substring(i.data from 'workflow_state: "?(\w+)'),
+        (SELECT string_agg(u.name || ':' || sii.hidden::text || ':' || sii.workflow_state, ',' ORDER BY u.name)
+         FROM stream_item_instances sii JOIN users u ON u.id = sii.user_id WHERE sii.stream_item_id = i.id)
+      FROM stream_items i WHERE i.asset_type = 'DiscussionTopic' AND i.asset_id = {tid};
+      SELECT 'tag', workflow_state, title, position FROM content_tags WHERE content_type = 'DiscussionTopic' AND content_id = {tid}""")
+
+
+for mod, top in (("pub", "plain"), ("pub", "draft"), ("pub", "sect"), ("unpub", "plain"), ("later", "draft"), ("later", "sect"), ("pub", "graded")):
+    res = []
+    for base, k in ((rails, "a"), (rust, "b")):
+        tc = s["topic_cases"][k]
+        st, body = send(base, "POST", f"/courses/{s['topc']}/modules/{tc['mods'][mod]}/items", "teacher",
+                        {"item[type]": "discussion_topic", "item[id]": tc["tops"][top], "item[indent]": "0"})
+        body = re.sub(r'(Plain|Draft|Sect|Graded|Pub|Unpub|Later) [ab]\b', r'\1 <K>', norm_ids(body))
+        body = re.sub(r'"(publishable_id|assignment_id)":\d+', r'"\1":"<N>"', body)
+        body = re.sub(r'/(courses|discussion_topics|modules|items|assignments)/\d+', r'/\1/<N>', body)
+        rows = re.sub(r'(Plain|Draft|Sect|Graded) [ab]\b', r'\1 <K>', stream_rows(tc["tops"][top]))
+        res.append([st, body, rows])
+    if res[0] != res[1]:
+        for i, side in enumerate(("rails", "rust")):
+            open(f"/tmp/w13mm2-{top}-{mod}-{side}.json", "w").write(json.dumps(json.loads(res[i][1]), indent=1, sort_keys=True) + "\n" + res[i][2])
+    report(f"add_item topic {top} in {mod}", res[0], res[1])
+
+
+def dup_rows(c):
+    return sql(f"""
+      SELECT t.title, t.position, t.workflow_state, t.indent, t.content_type FROM content_tags t
+      WHERE t.context_id = {c} AND t.context_type = 'Course' AND t.tag_type = 'context_module' ORDER BY t.position, t.title;
+      SELECT a.title, a.workflow_state, a.position, a.points_possible, a.duplicate_of_id IS NOT NULL, a.could_be_locked,
+        (SELECT count(*) FROM versions v WHERE v.versionable_type = 'Assignment' AND v.versionable_id = a.id),
+        (SELECT count(*) FROM post_policies p WHERE p.assignment_id = a.id),
+        (SELECT count(*) FROM submissions s WHERE s.assignment_id = a.id)
+      FROM assignments a WHERE a.context_id = {c} AND a.context_type = 'Course' ORDER BY a.title""")
+
+
+def dup_norm(body):
+    body = norm_ids(body)
+    body = re.sub(r'"(publishable_id|assignment_id|context_code)":("[^"]*"|\d+)', r'"\1":"<N>"', body)
+    body = re.sub(r'/(courses|assignments|modules|items)/\d+', r'/\1/<N>', body)
+    return re.sub(r'"id":\d+', '"id":"<N>"', body)
+
+
+for name, key, who in (("hw", "hw", "teacher"), ("copy of copy", "essay", "teacher"), ("hw again", "hw", "teacher"),
+                       ("attachment", "att", "teacher"), ("student", "hw", "dup_student")):
+    res = []
+    for base, k in ((rails, 0), (rust, 1)):
+        dc = s["dup_cases"][k]
+        st, body = send(base, "POST", f"/api/v1/courses/{dc['course']}/modules/items/{dc[key]}/duplicate", who, {})
+        res.append([st, dup_norm(body), dup_rows(dc["course"])])
+    if res[0] != res[1]:
+        for i, side in enumerate(("rails", "rust")):
+            open(f"/tmp/w13mm2-dup-{key}-{side}.txt", "w").write(json.dumps(res[i], indent=1))
+    report(f"duplicate item {name}", res[0], res[1])
+
+
+def mod_rows(c):
+    return sql(f"""
+      SELECT m.name, m.position, m.workflow_state, m.require_sequential_progress, m.prerequisites, m.completion_requirements,
+        m.completion_events, m.requirement_count,
+        (SELECT string_agg(t.title || ':' || t.position || ':' || t.workflow_state || ':' || coalesce(t.indent, -1) || ':' ||
+                           coalesce(t.url, '') || ':' || coalesce(t.new_tab::text, ''), ',' ORDER BY t.position, t.title)
+         FROM content_tags t WHERE t.context_module_id = m.id)
+      FROM context_modules m WHERE m.context_id = {c} AND m.context_type = 'Course' ORDER BY m.position, m.name""") + dup_rows(c)
+
+
+for name, key, who in (("module", "dup_mod", "teacher"), ("module again", "dup_mod", "teacher"),
+                       ("quiz module", "quiz_mod", "teacher"), ("module student", "dup_mod", "dup_student")):
+    res = []
+    for base, k in ((rails, 0), (rust, 1)):
+        dc = s["dup_cases"][k]
+        st, body = send(base, "POST", f"/api/v1/courses/{dc['course']}/modules/{dc[key]}/duplicate", who, {})
+        res.append([st, dup_norm(body), mod_rows(dc["course"])])
+    if res[0] != res[1]:
+        for i, side in enumerate(("rails", "rust")):
+            open(f"/tmp/w13mm2-mdup-{key}-{side}.txt", "w").write(json.dumps(res[i], indent=1))
+    report(f"duplicate {name}", res[0], res[1])
+
+
 def pace_rows(c):
     return sql(f"""
       SELECT p.workflow_state, t.position, t.title, i.duration
@@ -155,11 +241,6 @@ def pace_rows(c):
       SELECT 'job', tag, strand IS NULL, singleton LIKE 'course_pace_publish:%', round(extract(epoch FROM run_at - created_at))
       FROM delayed_jobs WHERE singleton LIKE 'course_pace_publish:%' AND (split_part(singleton, ':', 2)::bigint % 10000000000000) IN (SELECT id FROM course_paces WHERE course_id = {c});
       SELECT 'tag', title, position, (SELECT name FROM context_modules m WHERE m.id = context_module_id) FROM content_tags WHERE context_id = {c} AND tag_type = 'context_module' ORDER BY title""")
-
-
-def norm_ids(t):
-    t = re.sub(r'"context_code":"course_\d+"', '"context_code":"course_<N>"', t)
-    return re.sub(r'"(id|context_module_id|content_id|created_at|updated_at|context_id)":("[^"]*"|\d+|null)', r'"\1":"<N>"', t)
 
 
 for side, base, k in (("rails", rails, 0), ("rust", rust, 1)):

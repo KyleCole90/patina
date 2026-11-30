@@ -481,6 +481,18 @@ async fn module_with_tags_and_perms(
     cm: &ContextModuleRow,
     me: Option<i64>,
 ) -> Result<Value, Fallback> {
+    module_as_json_with_tags(call, course, cm, me, true).await
+}
+
+/// `@module.as_json(include: :content_tags, methods: :workflow_state)`, with
+/// the `permissions:` hash when `with_perms`.
+pub(super) async fn module_as_json_with_tags(
+    call: &Call,
+    course: &CourseRow,
+    cm: &ContextModuleRow,
+    me: Option<i64>,
+    with_perms: bool,
+) -> Result<Value, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let cm = mdb::context_modules_by_ids(pool, &[cm.id])
         .await?
@@ -498,6 +510,12 @@ async fn module_with_tags_and_perms(
             inner.remove("quiz_lti");
         }
         tags_json.push(tag);
+    }
+    if !with_perms {
+        if let Some(obj) = val.get_mut("context_module").and_then(Value::as_object_mut) {
+            obj.insert("content_tags".into(), Value::Array(tags_json));
+        }
+        return Ok(val);
     }
 
     let scope = GroupScope {
