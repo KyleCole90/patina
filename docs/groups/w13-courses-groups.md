@@ -44,11 +44,12 @@ About 75 cp12 requests moved in 15 commits (6 shared-layer). Gate scripts are in
 - `d161187245d`: copy_course nested `day_substitutions` (1). G1 `w13-copy` 2/2 (`id_prepender` follows each twin's migration id). G2 course_copy 9/9, both modes.
 - `c2d7f885634`: course home for an observer with no observee (1). G1 `w13-home-observer` 4/4. G2 context_modules_menu_tools 23, courses_original 26, context_modules_observer 4, both modes.
 - `c93d0849d13` (page-k5's `k5_subject.rs`), `fd9988401ce`: the logged-out public K-5 subject home (1). G1 `w13-sv-k5` 9/9. G2 k5 course dashboard student 24 and teacher 30 in Rust mode (external mode fails 1 teacher example).
-- G3: no fallbacks left for these reasons in the gate 2 runs, except a viewer's own roster page, which stays on Rails.
+- `2fb3fc4971e`: courses#show claims a created course before the rights check, as Rails does, and touches its enrollments and users (1). G1 `w13-claim` 2/2 (twin courses, rows compared). G2 new_course_search 15/15 in both modes, courses 11 and courses_original 26 in Rust mode (a courses_spec stale-element flake passed on rerun). Two 401s that the course home used to render as a plain "Access Denied" now go to Rails, because Rails shows something else: "Not Yet Available" (with ENV.OBSERVER_OPTIONS) for someone enrolled in a claimed course, and the "has not started yet" message for a pending enrollment.
+- G3: no fallbacks left for these reasons in the gate 2 runs, except a viewer's own roster page and the two 401 cases above, which stay on Rails.
 - G4: a build with the report link's id broken failed exactly `profile_spec:674` and `:687`.
 - `course_settings_spec:812` fails in both modes on a freshly cloned slot DB too. Rails 8 loads routes lazily, and `CourseLinkValidator#valid_route?` reads `Rails.application.routes.set`. In the external modes the `run_jobs` validation runs in the spec process, which never generates a URL, so every internal link reads `:unreachable` (4 found instead of 3) unless an earlier example in the process loaded the routes. This is a harness ordering issue, not Rust: once a URL helper has loaded the routes, the validator reports the 3 expected links.
 
 Still not ported, not blocked:
-- `courses#show claim created course` (1): show calls `@context.claim` (a full course save through its callbacks) and `store_location`.
+- The course home's "Not Yet Available" and "not started yet" 401s: ENV.OBSERVER_OPTIONS before the rights check.
 - `reset_test_student` (1): `User#destroy` and its whole cascade.
 - `csp_settings with external tools` (1 + 1) is in `routes/accounts/csp.rs`, users-accounts' file.
