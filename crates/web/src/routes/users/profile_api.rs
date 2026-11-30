@@ -3072,7 +3072,7 @@ fn random_uuid_v4() -> String {
 }
 
 /// `CanvasSlug.generate_securish_uuid`: 40 random alphanumerics.
-fn securish_uuid() -> String {
+pub(super) fn securish_uuid() -> String {
     const ALPHABET: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
     let mut buf = [0u8; 40];
     getrandom::fill(&mut buf).expect("OS randomness");

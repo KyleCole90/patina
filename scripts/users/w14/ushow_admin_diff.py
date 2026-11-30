@@ -18,7 +18,16 @@ def fetch(base, path, who):
     except urllib.error.HTTPError as e: r = e
     return r.status, r.headers.get("location"), r.read().decode("utf-8", "replace")
 
+def sort_policies(html):
+    # Allowed: Rails builds PASSWORD_POLICIES from `Account.root_accounts` with
+    # no ORDER BY, so its key order is heap order; compare it with sorted keys.
+    def fix(m):
+        obj = json.loads(m.group(1))
+        return '"PASSWORD_POLICIES":' + json.dumps(dict(sorted(obj.items())), separators=(",", ":"))
+    return re.sub(r'"PASSWORD_POLICIES":(\{(?:[^{}]|\{[^{}]*\})*\})', fix, html)
+
 def norm(html):
+    html = sort_policies(html)
     # Allowed: Rails skips these when the action never called js_env before the
     # layout (statistics doesn't); the shared Rust layout always emits them.
     # Both are no-ops: consent state null vs undefined, and merging {} into ENV.

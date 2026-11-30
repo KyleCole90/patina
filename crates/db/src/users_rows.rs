@@ -4722,3 +4722,96 @@ pub async fn context_user_name(pool: &PgPool, user_id: i64) -> Result<Option<(St
             .await?;
     Ok(row.map(|(short, name, pronouns)| (short.or(name).unwrap_or_default(), pronouns)))
 }
+
+/// A student enrollment `UserObservationLink#create_linked_enrollments`
+/// mirrors for the observer, with the dates that decide its state.
+#[derive(Clone, Debug, FromRow)]
+pub struct LinkableEnrollment {
+    pub id: i64,
+    pub course_id: i64,
+    pub course_section_id: i64,
+    pub root_account_id: i64,
+    pub workflow_state: String,
+    pub has_dates: bool,
+    pub course_workflow_state: String,
+}
+
+/// `student.student_enrollments.all_active_or_pending` in the root accounts,
+/// by course id.
+pub async fn linkable_student_enrollments(
+    pool: &PgPool,
+    student_id: i64,
+    root_account_ids: &[i64],
+) -> Result<Vec<LinkableEnrollment>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT e.id, e.course_id, e.course_section_id, e.root_account_id, e.workflow_state,
+                (e.start_at IS NOT NULL OR e.end_at IS NOT NULL
+                 OR c.start_at IS NOT NULL OR c.conclude_at IS NOT NULL
+                 OR s.start_at IS NOT NULL OR s.end_at IS NOT NULL
+                 OR t.start_at IS NOT NULL OR t.end_at IS NOT NULL
+                 OR EXISTS (SELECT 1 FROM public.enrollment_dates_overrides o
+                            WHERE o.enrollment_term_id = c.enrollment_term_id)) AS has_dates,
+                c.workflow_state AS course_workflow_state
+         FROM public.enrollments e
+         JOIN public.courses c ON c.id = e.course_id
+         JOIN public.course_sections s ON s.id = e.course_section_id
+         LEFT JOIN public.enrollment_terms t ON t.id = c.enrollment_term_id
+         WHERE e.user_id = $1 AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
+           AND e.workflow_state NOT IN ('rejected', 'completed', 'deleted')
+           AND e.root_account_id = ANY($2)
+         ORDER BY e.course_id",
+    )
+    .bind(student_id)
+    .bind(root_account_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// `linked_enrollment_for(observer)`: the observer's enrollment for the
+/// student in the section, any state.
+pub async fn observer_enrollment_in_section(
+    pool: &PgPool,
+    observer_id: i64,
+    student_id: i64,
+    section_id: i64,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT workflow_state FROM public.enrollments
+         WHERE user_id = $1 AND type = 'ObserverEnrollment' AND associated_user_id = $2
+           AND course_section_id = $3
+         ORDER BY id LIMIT 1",
+    )
+    .bind(observer_id)
+    .bind(student_id)
+    .bind(section_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Whether the user has an active login in the account.
+pub async fn has_active_login_in(pool: &PgPool, user_id: i64, account_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.pseudonyms
+                        WHERE user_id = $1 AND account_id = $2 AND workflow_state = 'active')",
+    )
+    .bind(user_id)
+    .bind(account_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// Whether a course's account chain reaches an account the user has no
+/// `user_account_associations` row for (a new association on enrollment).
+pub async fn courses_add_account_associations(pool: &PgPool, user_id: i64, course_ids: &[i64]) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+           SELECT 1 FROM public.course_account_associations caa
+           WHERE caa.course_id = ANY($2)
+             AND NOT EXISTS (SELECT 1 FROM public.user_account_associations uaa
+                             WHERE uaa.user_id = $1 AND uaa.account_id = caa.account_id))",
+    )
+    .bind(user_id)
+    .bind(course_ids)
+    .fetch_one(pool)
+    .await
+}

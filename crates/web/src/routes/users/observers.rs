@@ -538,10 +538,15 @@ async fn observees_create_action(call: Call, user_id_raw: String) -> Outcome {
             return Ok(unauthorized(&call));
         }
     }
-    // If student has active/pending enrollments in those root accounts, linked ObserverEnrollments
-    // must be created via Rails callbacks (`create_linked_enrollments`).
-    if db::student_has_active_or_pending_enrollments(pool, student_id, &common_ras).await? {
-        return Err(Fallback("observees create linked enrollments"));
+    // `create_linked_enrollments` for the links this request adds
+    let mut new_roots = Vec::new();
+    for &ra in &common_ras {
+        if !db::has_observation_link(pool, observer_id, student_id, Some(ra)).await? {
+            new_roots.push(ra);
+        }
+    }
+    if !new_roots.is_empty() && db::student_has_active_or_pending_enrollments(pool, student_id, &new_roots).await? {
+        create_linked_enrollments(&call, observer_id, student_id, &new_roots, now).await?;
     }
     if let Some(id) = pairing_code_id {
         db::soft_delete_pairing_code(pool, id, now).await?;
@@ -671,10 +676,16 @@ async fn observees_create_by_credentials(
             return Ok(unauthorized(&call));
         }
     }
-    if db::student_has_active_or_pending_enrollments(pool, student_id, &common_ras).await? {
-        return Err(Fallback("observees create linked enrollments"));
-    }
     let now = call.ctx.clock.now_naive();
+    let mut new_roots = Vec::new();
+    for &ra in &common_ras {
+        if !db::has_observation_link(pool, observer_id, student_id, Some(ra)).await? {
+            new_roots.push(ra);
+        }
+    }
+    if !new_roots.is_empty() && db::student_has_active_or_pending_enrollments(pool, student_id, &new_roots).await? {
+        create_linked_enrollments(&call, observer_id, student_id, &new_roots, now).await?;
+    }
     let mut updated = false;
     for &ra in &common_ras {
         if !db::has_observation_link(pool, observer_id, student_id, Some(ra)).await? {
@@ -689,6 +700,94 @@ async fn observees_create_by_credentials(
     let mut data = render_observed_users_json(&call, me, &[student_id], &[], false, observer_id, admin_ras.as_deref())
         .await?;
     Ok(call.json(data.pop().unwrap()))
+}
+
+/// `UserObservationLink#create_linked_enrollments` for new links in
+/// `root_ids`: an observer enrollment mirroring each of the student's active
+/// or pending enrollments, then the observer's account associations. Runs
+/// before any other write of the request, so a `Fallback` leaves the DB as it
+/// was. The port covers enrollments whose state is their workflow state: no
+/// dates anywhere, an available course (or a pending enrollment).
+async fn create_linked_enrollments(
+    call: &Call,
+    observer_id: i64,
+    student_id: i64,
+    root_ids: &[i64],
+    now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+    use canvas_db::enrollments_store as store;
+    let pool = call.ctx.app.db.default_pool();
+    let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
+    let mut roots = root_ids.to_vec();
+    if let Some(sa) = site_admin {
+        if root_ids.iter().any(|&r| r != sa) {
+            roots.push(sa);
+        }
+    }
+    let mut todo = Vec::new();
+    for e in db::linkable_student_enrollments(pool, student_id, &roots).await? {
+        match db::observer_enrollment_in_section(pool, observer_id, student_id, e.course_section_id).await? {
+            Some(ws) if ws != "deleted" && ws != "inactive" => continue,
+            Some(_) => return Err(Fallback("observees linked enrollment restore")),
+            None => {}
+        }
+        if !db::has_active_login_in(pool, observer_id, e.root_account_id).await? {
+            return Err(Fallback("observees linked enrollment can_be_enrolled_in_course?"));
+        }
+        let state = match (e.workflow_state.as_str(), e.course_workflow_state.as_str()) {
+            ("active" | "invited", "available") => "active",
+            ("creation_pending", _) => "creation_pending",
+            _ => return Err(Fallback("observees linked enrollment state")),
+        };
+        if e.has_dates {
+            return Err(Fallback("observees linked enrollment dates"));
+        }
+        let role = store::built_in_role(pool, "ObserverEnrollment", e.root_account_id)
+            .await?
+            .ok_or(Fallback("observees linked enrollment role"))?;
+        todo.push((e, state, role.id));
+    }
+    // a new association syncs root_account_ids after commit: leave that to Rails
+    let course_ids: Vec<i64> = todo.iter().map(|(e, _, _)| e.course_id).collect();
+    if db::courses_add_account_associations(pool, observer_id, &course_ids).await? {
+        return Err(Fallback("observees create linked enrollments new account association"));
+    }
+    let mut tx = pool.begin().await?;
+    for (e, state, role_id) in &todo {
+        let uuid = super::profile_api::securish_uuid();
+        let id = store::insert_enrollment(
+            &mut *tx,
+            &store::NewEnrollment {
+                user_id: observer_id,
+                course_id: e.course_id,
+                kind: "ObserverEnrollment",
+                uuid: &uuid,
+                workflow_state: state,
+                course_section_id: e.course_section_id,
+                root_account_id: e.root_account_id,
+                role_id: *role_id,
+                associated_user_id: Some(student_id),
+                self_enrolled: None,
+                limit_privileges_to_course_section: false,
+                start_at: None,
+                end_at: None,
+                temporary_enrollment_source_user_id: None,
+                temporary_enrollment_pairing_id: None,
+            },
+            now,
+        )
+        .await?;
+        // created, then saved once more by its own callbacks: lock_version 1
+        for _ in 0..2 {
+            store::upsert_enrollment_state(&mut *tx, id, e.root_account_id, state, None, None, false, now).await?;
+        }
+    }
+    if !canvas_db::courses_rows::update_account_associations(&mut *tx, &[observer_id]).await? {
+        tx.rollback().await?;
+        return Err(Fallback("observees create linked enrollments account associations"));
+    }
+    tx.commit().await?;
+    Ok(())
 }
 
 async fn observees_update_action(call: Call, user_id_raw: String, observee_id_raw: String) -> Outcome {

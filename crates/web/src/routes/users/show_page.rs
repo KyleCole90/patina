@@ -66,6 +66,15 @@ const ACCOUNT_RIGHTS: &[&str] = &[
     "become_user",
     "manage_dsr_requests",
     "manage_site_settings",
+    "temporary_enrollments_add",
+    "temporary_enrollments_edit",
+    "temporary_enrollments_delete",
+    "allow_course_admin_actions",
+    "add_ta_to_course",
+    "add_student_to_course",
+    "add_teacher_to_course",
+    "add_designer_to_course",
+    "add_observer_to_course",
     "allow_course_admin_actions",
     "add_student_to_course",
     "add_teacher_to_course",
@@ -191,7 +200,8 @@ async fn show_page(req: Req, raw_id: String, account_raw: Option<String>) -> Res
         local: req.ctx.app.test_mode,
     };
     let root_target = canvas_flags::Target::account(&fenv, root_id).await?;
-    for flag in ["temporary_enrollments", "user_session_termination", "course_admin_role_masquerade_permission_check"] {
+    let temporary_enrollments = fenv.feature_enabled(&root_target, "temporary_enrollments").await?;
+    for flag in ["user_session_termination", "course_admin_role_masquerade_permission_check"] {
         if fenv.feature_enabled(&root_target, flag).await? {
             return Err(Fallback("users#show root feature flag"));
         }
@@ -512,6 +522,30 @@ async fn show_page(req: Req, raw_id: String, account_raw: Option<String>) -> Res
     perms.insert("can_manage_sis_pseudonyms".into(), json!(acct.can("manage_sis")));
     perms.insert("can_manage_user_details".into(), json!(ur("manage_user_details")));
     perms.insert("can_manage_dsr_requests".into(), json!(acct.can("manage_dsr_requests")));
+    if temporary_enrollments {
+        perms.insert("can_read_sis".into(), json!(acct.can("read_sis")));
+        for (key, right) in [
+            ("can_add_temporary_enrollments", "temporary_enrollments_add"),
+            ("can_edit_temporary_enrollments", "temporary_enrollments_edit"),
+            ("can_delete_temporary_enrollments", "temporary_enrollments_delete"),
+        ] {
+            perms.insert(key.into(), json!(acct.can(right)));
+        }
+        let view = ["temporary_enrollments_add", "temporary_enrollments_edit", "temporary_enrollments_delete"]
+            .iter()
+            .any(|r| acct.can(r));
+        perms.insert("can_view_temporary_enrollments".into(), json!(view));
+        for (key, right) in [
+            ("can_allow_course_admin_actions", "allow_course_admin_actions"),
+            ("can_add_ta", "add_ta_to_course"),
+            ("can_add_student", "add_student_to_course"),
+            ("can_add_teacher", "add_teacher_to_course"),
+            ("can_add_designer", "add_designer_to_course"),
+            ("can_add_observer", "add_observer_to_course"),
+        ] {
+            perms.insert(key.into(), json!(acct.can(right)));
+        }
+    }
     // in an account context the layout's `current_context` is the account
     if account_id.is_none() {
         env.insert(
