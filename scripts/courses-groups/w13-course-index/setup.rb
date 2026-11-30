@@ -3,6 +3,8 @@
 # restricted future view and listing, an invitation, concluded courses.
 require "json"
 root = Account.default
+root.settings[:allow_invitation_previews] = ARGV[0] == "preview"
+root.save!
 mk = ->(n) { u = User.create!(name: n); u.pseudonyms.create!(unique_id: "#{n.parameterize}#{rand(10**8)}@example.com", account: root); u }
 term = root.enrollment_terms.create!(name: "Future Term #{rand(10**6)}", start_at: 1.week.from_now, end_at: 1.month.from_now)
 sub = Account.create!(name: "Listing Sub", parent_account: root)
@@ -23,5 +25,6 @@ c5.enroll_student(s, enrollment_state: "active")
 c6 = Course.create!(name: "teacher future", account: root, start_at: 1.week.from_now, restrict_enrollments_to_course_dates: true)
 c6.enroll_teacher(t, enrollment_state: "active")
 c4.enroll_student(inv)
+inv.communication_channels.create!(path: "invitee#{rand(10**6)}@example.com", path_type: "email").confirm!
 EnrollmentState.where(enrollment_id: Enrollment.where(user_id: [s.id, t.id, inv.id]).select(:id)).find_each(&:ensure_current_state)
 puts JSON.generate(student: s.pseudonyms.first.id, teacher: t.pseudonyms.first.id, invitee: inv.pseudonyms.first.id)

@@ -128,6 +128,7 @@ pub struct IndexEnrollmentState {
     pub current: Option<bool>,
     pub section_start_at: Option<chrono::NaiveDateTime>,
     pub section_end_at: Option<chrono::NaiveDateTime>,
+    pub section_name: Option<String>,
 }
 
 pub async fn index_enrollment_states(
@@ -138,7 +139,7 @@ pub async fn index_enrollment_states(
     sqlx::query_as(
         "SELECT e.id AS enrollment_id, s.state, s.restricted_access,
                 (s.state_is_current AND s.access_is_current AND (s.state_valid_until IS NULL OR s.state_valid_until > $2)) AS current,
-                cs.start_at AS section_start_at, cs.end_at AS section_end_at
+                cs.start_at AS section_start_at, cs.end_at AS section_end_at, cs.name AS section_name
          FROM public.enrollments e
          LEFT JOIN public.enrollment_states s ON s.enrollment_id = e.id
          LEFT JOIN public.course_sections cs ON cs.id = e.course_section_id

@@ -2482,9 +2482,12 @@ async fn courses_index_page(req: Req) -> Result<Response, Fallback> {
         } else {
             e.workflow_state.clone()
         };
-        // `shared/_current_enrollment`: an invitation renders `shared/_invitation`
+        // `shared/_current_enrollment` renders `shared/_invitation` for these
         if e.workflow_state == "invited" && state != "inactive" {
-            return Err(Fallback("courses#index invitation row"));
+            let markdown = |t: &str| t.chars().any(|c| matches!(c, '*' | '_' | '`' | '[' | ']' | '\\'));
+            if markdown(e.course_name.as_deref().unwrap_or("")) || st.section_name.as_deref().is_some_and(markdown) {
+                return Err(Fallback("courses#index invitation markdown name"));
+            }
         }
         eff.insert(e.id, state);
     }
@@ -2583,12 +2586,27 @@ async fn courses_index_page(req: Req) -> Result<Response, Fallback> {
     sort_bucket(&mut past, "pc", true);
     sort_bucket(&mut future, "fc", false);
 
+    // `invitation.user.email` and `allow_invitation_previews?` for `shared/_invitation`
+    let invite_email = if enrolls.iter().any(|e| e.workflow_state == "invited") {
+        let email = cdb::user_primary_email(pool, me).await?;
+        if email.as_deref().is_some_and(|m| m.chars().any(|c| matches!(c, '*' | '_' | '`' | '[' | ']' | '\\'))) {
+            return Err(Fallback("courses#index invitation markdown email"));
+        }
+        email
+    } else {
+        None
+    };
+    let previews = shell.root_settings.truthy("allow_invitation_previews");
     let base_url = req.base_url();
     let render_rows = |rows: &[&cdb::CourseIndexEnrollmentRow], is_current: bool, is_past: bool, show_star: bool| -> String {
         let mut out = String::new();
         for e in rows {
             let unpub = matches!(e.course_workflow_state.as_str(), "created" | "claimed");
             let unpub_row = unpub && is_current;
+            if e.workflow_state == "invited" && eff[&e.id] != "inactive" {
+                out.push_str(&invitation_row(e, &states[&e.id], unpub_row, invite_email.as_deref(), previews, &req.ctx.csrf));
+                continue;
+            }
             let is_admin_enr = matches!(
                 e.r#type.as_str(),
                 "TeacherEnrollment" | "TaEnrollment" | "DesignerEnrollment"
@@ -3548,4 +3566,56 @@ pub(super) fn user_services_page(prefix: &str) -> Page {
         right_side: Some(right),
         ..Page::default()
     }
+}
+
+/// `shared/_current_enrollment` for an invitation: the reminder with
+/// `shared/_invitation` (accept or reject).
+fn invitation_row(
+    e: &cdb::CourseIndexEnrollmentRow,
+    st: &canvas_db::courses_self_enroll::IndexEnrollmentState,
+    unpub_row: bool,
+    email: Option<&str>,
+    previews: bool,
+    csrf: &crate::ctx::Csrf,
+) -> String {
+    let course = e.course_name.clone().unwrap_or_default();
+    // `Enrollment#long_name`
+    let long_name = match st.section_name.as_deref() {
+        Some(sec) if sec != course => format!("{course}, {sec}"),
+        _ => course,
+    };
+    let name = html_escape(&long_name);
+    let uuid = html_escape(&e.uuid);
+    let cid = e.course_id;
+    let role = match e.r#type.as_str() {
+        "TeacherEnrollment" => "teacher",
+        "TaEnrollment" => "TA",
+        "ObserverEnrollment" => "observer",
+        "DesignerEnrollment" => "designer",
+        _ => "student",
+    };
+    // `**%{email_address}**` with no email is just the asterisks
+    let account = match email.filter(|m| !m.is_empty()) {
+        Some(m) => format!("<strong>{}</strong>", html_escape(m)),
+        None => "****".to_string(),
+    };
+    let preview = if previews {
+        format!("Feel free to <a href=\"/courses/{cid}?invitation={uuid}\">wander around</a> and see what it&#39;s like.\n")
+    } else {
+        String::new()
+    };
+    let token = if csrf.protect {
+        let mut pad = [0u8; canvas_core::csrf::TOKEN_LEN];
+        let _ = getrandom::fill(&mut pad);
+        format!(
+            r#"<input type="hidden" name="authenticity_token" value="{}" autocomplete="off" />"#,
+            html_escape(&canvas_core::csrf::mask(&csrf.token, pad))
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "<tr class=\"course-list-table-row {}\">\n<div class=\"reminder\">\n<h2><a href=\"/courses/{cid}?invitation={uuid}\">{name}</a></h2>\n<div class=\"body\">\nYou&#39;ve been invited to join {name} as a <strong>{role}</strong> for the user account {account}.\n{preview}When you&#39;re ready, you can either accept or reject the invitation.\n<div class=\"button-container\">\n<form action=\"/courses/{cid}/enrollment_invitation\" accept-charset=\"UTF-8\" method=\"post\"><input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" />{token}\n<input type=\"hidden\" name=\"invitation\" value=\"{uuid}\" />\n<button type=\"submit\" name=\"accept\" class=\"btn btn-small positive btn-primary\">Accept Invitation</button>\n<button type=\"submit\" name=\"reject\" class=\"btn btn-small reject_button\">Reject Invitation</button>\n</form></div>\n</div>\n</div>\n</tr>\n",
+        if unpub_row { "course-list-unpublished-course-row" } else { "" }
+    )
 }
