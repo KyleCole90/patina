@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""Gate 1 for accepting and rejecting enrollment invitations through
+GraphQL (AcceptEnrollmentInvitation / RejectEnrollmentInvitation) and REST
+(enrollments/:id/accept and /reject): the response, and the enrollment's
+workflow state, its enrollment_states row and whether the user was touched.
+Twin courses. A section that ended is not invited by date.
+Usage: http_diff.py SLOT"""
+import base64, json, os, re, subprocess, sys, urllib.request, urllib.error
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import pagediff
+from pagediff import RAILS, RUST, RC, setup
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+def send(base, path, pseudo, body=None):
+    h = {"Host": "www.example.com", "Accept": "application/json", "X-Canvas-Test-Reset": "1", "X-Canvas-Test-Pseudonym": str(pseudo)}
+    data = None
+    if body is not None:
+        h["Content-Type"] = "application/json"
+        data = json.dumps(body).encode()
+    try:
+        r = pagediff.opener.open(urllib.request.Request(base + path, data=data, headers=h, method="POST"), timeout=60)
+    except urllib.error.HTTPError as e:
+        r = e
+    served = "x-request-context-id" not in {k.lower() for k in r.headers.keys()}
+    return r.status, r.read().decode(), served
+
+def state(row):
+    code = f'''e = Enrollment.find({row["enrollment"]}); s = EnrollmentState.find_by(enrollment_id: e.id)
+puts JSON.generate([e.workflow_state, s && [s.state, s.state_is_current, s.access_is_current, s.restricted_access], User.find({row["user"]}).updated_at.year > 2001])'''
+    out = subprocess.check_output(["docker", "exec", "-e", "DISABLE_SPRING=1", RC, "bin/rails", "runner", code], stderr=subprocess.DEVNULL, text=True)
+    return out.strip().splitlines()[-1]
+
+def norm(text, d):
+    for k, r in d["rows"].items():
+        rid = base64.b64encode(f"Enrollment-{r['enrollment']}".encode()).decode()
+        text = text.replace(rid, f"<{k}>").replace(r["uuid"], f"<{k}-uuid>")
+        text = re.sub(rf"(?<!\d){r['enrollment']}(?!\d)", f"<{k}>", text)
+    cid = base64.b64encode(f"Course-{d['course']}".encode()).decode()
+    return re.sub(rf"(?<!\d){d['course']}(?!\d)", "<course>", text.replace(cid, "<course-id>"))
+
+# the frontend's documents (Rust serves the operations it knows by their text)
+MUT = {"accept": """
+  mutation AcceptEnrollmentInvitation($enrollmentUuid: String!) {
+    acceptEnrollmentInvitation(input: {enrollmentUuid: $enrollmentUuid}) {
+      success
+      enrollment {
+        id
+        course {
+          id
+          name
+        }
+      }
+      errors {
+        message
+      }
+    }
+  }
+""", "reject": """
+  mutation RejectEnrollmentInvitation($enrollmentUuid: String!) {
+    rejectEnrollmentInvitation(input: {enrollmentUuid: $enrollmentUuid}) {
+      success
+      enrollment {
+        id
+      }
+      errors {
+        message
+      }
+    }
+  }
+"""}
+CASES = [("graphql accept teacher", "accept", "teacher", "gql"), ("graphql accept designer", "accept", "designer", "gql"),
+         ("graphql reject ta", "reject", "ta", "gql"), ("graphql accept ended section", "accept", "ended", "gql"),
+         ("rest accept teacher", "accept", "rest_teacher", "rest"), ("rest reject ta", "reject", "rest_ta", "rest")]
+s = setup(f"{HERE}/setup.rb")
+ok = total = 0
+for name, op, who, via in CASES:
+    res = {}
+    for side, base in (("rails", RAILS), ("rust", RUST)):
+        d = s[side]; r = d["rows"][who]
+        if via == "gql":
+            st, txt, served = send(base, "/api/graphql", r["pseudonym"], {"query": MUT[op], "variables": {"enrollmentUuid": r["uuid"]}})
+        else:
+            st, txt, served = send(base, f"/api/v1/courses/{d['course']}/enrollments/{r['enrollment']}/{op}", r["pseudonym"])
+        res[side] = (st, norm(txt, d), state(r), served)
+    a, b = res["rails"], res["rust"]
+    good = a[:3] == b[:3] and b[3]
+    total += 1; ok += good
+    print(("same " if good else "DIFF ") + f"{name} status={a[0]} state={a[2]} served={'rust' if b[3] else 'fallback'}")
+    if not good:
+        print("  rails", a); print("  rust ", b)
+print(f"{ok}/{total} identical")
+sys.exit(ok != total)

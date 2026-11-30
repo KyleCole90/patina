@@ -2331,6 +2331,60 @@ pub async fn destroy(call: Call, raw_course: String, raw_id: String, lang: Optio
     Ok(call.json(list.remove(0)))
 }
 
+/// `Enrollment#accept!` for an invited enrollment (REST accept and GraphQL
+/// `AcceptEnrollmentInvitation`): the workflow state, the recalculated
+/// `enrollment_states` row and the user's touch. `Ok(false)` when the
+/// enrollment's state by date isn't `invited` (no current invitation).
+pub(crate) async fn accept_invited_enrollment(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    enrollment_id: i64,
+    now: NaiveDateTime,
+) -> Result<bool, Fallback> {
+    let course = store::course_by_id(pool, course_id).await?.ok_or(Fallback("course row"))?;
+    let e = store::enrollment_in_course(pool, course_id, enrollment_id).await?.ok_or(Fallback("enrollment row"))?;
+    if store::has_enrollment_write_side_effects(pool, course.id, e.user_id).await? {
+        return Err(Fallback("enrollment accept with side effects"));
+    }
+
+    let sec = store::section_by_id(pool, e.course_section_id).await?.ok_or(Fallback("section row"))?;
+    let term = store::term_by_id(pool, course.root_account_id, course.enrollment_term_id).await?;
+    let overrides = store::term_overrides(pool, &[course.enrollment_term_id]).await?;
+    let (cur_es, _, _) = compute_enrollment_state(
+        "invited",
+        &e.kind,
+        e.start_at,
+        e.end_at,
+        &course,
+        &sec,
+        term.as_ref(),
+        &overrides,
+        now,
+    );
+    if cur_es != "invited" {
+        return Ok(false);
+    }
+    let (es_state, es_start, es_until) = compute_enrollment_state(
+        "active",
+        &e.kind,
+        e.start_at,
+        e.end_at,
+        &course,
+        &sec,
+        term.as_ref(),
+        &overrides,
+        now,
+    );
+
+    let mut tx = pool.begin().await?;
+    store::update_enrollment_workflow_state(&mut *tx, e.id, "active", None, now).await?;
+    store::upsert_enrollment_state(&mut *tx, e.id, e.root_account_id, &es_state, es_start, es_until, false, now).await?;
+    store::touch_user(&mut *tx, e.user_id, now).await?;
+    tx.commit().await?;
+
+    Ok(true)
+}
+
 /// `POST /api/v1/courses/:course_id/enrollments/:id/accept(.json)`.
 pub async fn accept(call: Call, raw_course: String, raw_id: String, lang: Option<String>) -> Outcome {
     check_english(&call, lang.as_deref()).await?;
@@ -2363,11 +2417,24 @@ pub async fn accept(call: Call, raw_course: String, raw_id: String, lang: Option
     if e.workflow_state != "invited" && e.workflow_state != "rejected" {
         return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!({"error": "no current invitation"}))));
     }
-    if store::has_enrollment_write_side_effects(pool, course.id, e.user_id).await? {
-        return Err(Fallback("enrollment accept with side effects"));
+    let now = call.ctx.clock.now_naive();
+    if !accept_invited_enrollment(pool, course.id, e.id, now).await? {
+        return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!({"error": "no current invitation"}))));
     }
 
-    let now = call.ctx.clock.now_naive();
+    Ok(call.json(json!({"success": true})))
+}
+
+/// `Enrollment#reject!` for an invited enrollment (REST reject and GraphQL
+/// `RejectEnrollmentInvitation`); `Ok(false)` when it isn't invited by date.
+pub(crate) async fn reject_invited_enrollment(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    enrollment_id: i64,
+    now: NaiveDateTime,
+) -> Result<bool, Fallback> {
+    let course = store::course_by_id(pool, course_id).await?.ok_or(Fallback("course row"))?;
+    let e = store::enrollment_in_course(pool, course_id, enrollment_id).await?.ok_or(Fallback("enrollment row"))?;
     let sec = store::section_by_id(pool, e.course_section_id).await?.ok_or(Fallback("section row"))?;
     let term = store::term_by_id(pool, course.root_account_id, course.enrollment_term_id).await?;
     let overrides = store::term_overrides(pool, &[course.enrollment_term_id]).await?;
@@ -2383,27 +2450,19 @@ pub async fn accept(call: Call, raw_course: String, raw_id: String, lang: Option
         now,
     );
     if cur_es != "invited" {
-        return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!({"error": "no current invitation"}))));
+        return Ok(false);
     }
-    let (es_state, es_start, es_until) = compute_enrollment_state(
-        "active",
-        &e.kind,
-        e.start_at,
-        e.end_at,
-        &course,
-        &sec,
-        term.as_ref(),
-        &overrides,
-        now,
-    );
+    if store::has_enrollment_write_side_effects(pool, course.id, e.user_id).await? {
+        return Err(Fallback("enrollment reject with side effects"));
+    }
 
     let mut tx = pool.begin().await?;
-    store::update_enrollment_workflow_state(&mut *tx, e.id, "active", None, now).await?;
-    store::upsert_enrollment_state(&mut *tx, e.id, e.root_account_id, &es_state, es_start, es_until, false, now).await?;
+    store::update_enrollment_workflow_state(&mut *tx, e.id, "rejected", None, now).await?;
+    store::upsert_enrollment_state(&mut *tx, e.id, e.root_account_id, "rejected", None, None, false, now).await?;
     store::touch_user(&mut *tx, e.user_id, now).await?;
     tx.commit().await?;
 
-    Ok(call.json(json!({"success": true})))
+    Ok(true)
 }
 
 /// `POST /api/v1/courses/:course_id/enrollments/:id/reject(.json)`.
@@ -2439,32 +2498,9 @@ pub async fn reject(call: Call, raw_course: String, raw_id: String, lang: Option
         return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!({"error": "no current invitation"}))));
     }
     let now = call.ctx.clock.now_naive();
-    let sec = store::section_by_id(pool, e.course_section_id).await?.ok_or(Fallback("section row"))?;
-    let term = store::term_by_id(pool, course.root_account_id, course.enrollment_term_id).await?;
-    let overrides = store::term_overrides(pool, &[course.enrollment_term_id]).await?;
-    let (cur_es, _, _) = compute_enrollment_state(
-        "invited",
-        &e.kind,
-        e.start_at,
-        e.end_at,
-        &course,
-        &sec,
-        term.as_ref(),
-        &overrides,
-        now,
-    );
-    if cur_es != "invited" {
+    if !reject_invited_enrollment(pool, course.id, e.id, now).await? {
         return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!({"error": "no current invitation"}))));
     }
-    if store::has_enrollment_write_side_effects(pool, course.id, e.user_id).await? {
-        return Err(Fallback("enrollment reject with side effects"));
-    }
-
-    let mut tx = pool.begin().await?;
-    store::update_enrollment_workflow_state(&mut *tx, e.id, "rejected", None, now).await?;
-    store::upsert_enrollment_state(&mut *tx, e.id, e.root_account_id, "rejected", None, None, false, now).await?;
-    store::touch_user(&mut *tx, e.user_id, now).await?;
-    tx.commit().await?;
 
     Ok(call.json(json!({"success": true})))
 }

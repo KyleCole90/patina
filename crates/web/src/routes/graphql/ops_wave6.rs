@@ -3645,10 +3645,16 @@ async fn handle_accept_enrollment_invitation(
         return Err(Fallback("graphql: AcceptEnrollmentInvitation student score recompute"));
     }
 
+    // `enrollment.accept!`: `invited?` goes by date, and the save recalculates
+    // the enrollment state row
     let now = req.call.ctx.clock.now_naive();
-    gw6::update_enrollment_workflow_state(pool, enr.id, "active", now)
-        .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+    if !crate::routes::enrollments::api::accept_invited_enrollment(pool, enr.course_id, enr.id, now).await? {
+        return graphql_exec_error(
+            req,
+            "acceptEnrollmentInvitation",
+            "Enrollment is not in invited state",
+        );
+    }
 
     let mut c_obj = Map::new();
     c_obj.insert("id".into(), Value::String(encode_relay_id("Course", enr.course_id)));
@@ -3700,10 +3706,15 @@ async fn handle_reject_enrollment_invitation(
         );
     }
 
+    // `enrollment.reject`: the save recalculates the enrollment state row
     let now = req.call.ctx.clock.now_naive();
-    gw6::update_enrollment_workflow_state(pool, enr.id, "rejected", now)
-        .await
-        .map_err(|_| Fallback("graphql: db error"))?;
+    if !crate::routes::enrollments::api::reject_invited_enrollment(pool, enr.course_id, enr.id, now).await? {
+        return graphql_exec_error(
+            req,
+            "rejectEnrollmentInvitation",
+            "Enrollment is not in invited state",
+        );
+    }
 
     let mut e_obj = Map::new();
     e_obj.insert("id".into(), Value::String(encode_relay_id("Enrollment", enr.id)));
