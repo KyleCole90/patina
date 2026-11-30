@@ -569,3 +569,22 @@ pub async fn all_students(pool: &PgPool, course_id: i64, users: &[i64]) -> Resul
     distinct.dedup();
     Ok(n == distinct.len() as i64)
 }
+
+pub async fn course_available(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT workflow_state = 'available' FROM public.courses WHERE id = $1")
+        .bind(course_id)
+        .fetch_optional(pool)
+        .await
+        .map(|v| v.unwrap_or(false))
+}
+
+/// The active series head of a calendar event series.
+pub async fn series_head_id(pool: &PgPool, series_uuid: &str) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM public.calendar_events WHERE series_uuid = $1::uuid AND series_head IS TRUE \
+         AND workflow_state <> 'deleted' ORDER BY id LIMIT 1",
+    )
+    .bind(series_uuid)
+    .fetch_optional(pool)
+    .await
+}

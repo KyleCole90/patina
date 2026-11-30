@@ -503,3 +503,40 @@ fn new_announcement(
         from_name: Some(course_name.to_string()),
     })
 }
+
+/// `event_date_changed.email.erb` and `.email.html.erb` for a course event, in UTC.
+pub(crate) fn event_date_changed(
+    base: &str,
+    course_id: i64,
+    course_name: &str,
+    event_id: i64,
+    title: &str,
+    start_at: Option<chrono::NaiveDateTime>,
+    end_at: Option<chrono::NaiveDateTime>,
+    now: chrono::NaiveDateTime,
+) -> Rendered {
+    let link = format!("{base}/courses/{course_id}/calendar_events/{event_id}");
+    let dt = |d| canvas_serializers::locked_for::datetime_string_event(d, now);
+    let when = match (start_at, end_at) {
+        (None, None) => "No Time Set".to_string(),
+        (Some(s), None) => dt(s),
+        (Some(s), Some(e)) if e == s => dt(s),
+        (Some(s), Some(e)) => format!("from {} to {}", dt(s), dt(e)),
+        (None, Some(e)) => format!("from  to {}", dt(e)),
+    };
+    let sentence = format!("The event, {title}, for the course, {course_name}, has changed times. It's now:");
+    let body = format!("\n{sentence}\n\n  {when}\n\nYou can see details here:\n{link}\n");
+    let inner = format!(
+        "\n<p>\n{}\n</p>\n\n<p><em>\n  {}\n</em></p>\n",
+        html_escape(&sentence),
+        html_escape(&when)
+    );
+    let footer = format!("<a href=\"{}\">\n    You can see details here\n  </a>", html_escape(&link));
+    Rendered {
+        subject: format!("Event Date Changed: {title}, {course_name}"),
+        body: with_footer(base, &body),
+        html_body: layout(base, &inner, Some(&footer)),
+        url: Some(link),
+        from_name: Some(course_name.to_string()),
+    }
+}

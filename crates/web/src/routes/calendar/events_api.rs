@@ -2099,7 +2099,110 @@ fn apply_date_defaults(
 // update
 // ============================================================================
 
+/// `event_date_changed` for an update, planned before its writes: the course
+/// event whose save broadcasts (the series head under `which=all`, else the event
+/// itself; none under `which=one` in a series).
+struct DateChangedBroadcast {
+    n: canvas_db::notify_store::Notification,
+    plan: canvas_db::notify_store::Plan,
+    root_account_id: i64,
+    course_id: i64,
+    course_name: String,
+    head_id: i64,
+    old: (Option<chrono::NaiveDateTime>, Option<chrono::NaiveDateTime>),
+}
+
+async fn plan_event_date_changed(call: &Call, raw_id: &str) -> Result<Option<DateChangedBroadcast>, Fallback> {
+    use canvas_db::notify_store as ns;
+    let pool = call.ctx.app.db.default_pool();
+    let dates = ["start_at", "end_at", "all_day", "rrule"].iter().any(|k| call.params.has(&format!("calendar_event[{k}]")));
+    if !dates || !cdb::has_any_notification(pool, &["Event Date Changed"]).await? {
+        return Ok(None);
+    }
+    let Some(viewer) = call.ctx.login.as_ref().map(|l| l.user.id) else { return Ok(None) };
+    let Ok(id) = parse_id(raw_id) else { return Ok(None) };
+    let Some(event) = cdb::calendar_event_by_id(pool, id).await? else { return Ok(None) };
+    if event.context_type != "Course" || call.params.has("calendar_event[rrule]") || call.params.has("calendar_event[all_day]") {
+        return Err(Fallback("calendar broadcast notifications"));
+    }
+    let head = match (&event.series_uuid, call.params.get("which").unwrap_or("one")) {
+        (None, _) => event.clone(),
+        (Some(_), "one") => return Ok(None),
+        (Some(uuid), "all") => {
+            let head = match canvas_db::notify_store::series_head_id(pool, uuid).await? {
+                Some(h) => cdb::calendar_event_by_id(pool, h).await?,
+                None => None,
+            };
+            head.ok_or(Fallback("calendar broadcast notifications"))?
+        }
+        _ => return Err(Fallback("calendar broadcast notifications")),
+    };
+    // `changed_in_state(:active, ...)`, `!hidden?`, `context.available?`
+    if head.workflow_state != "active" || !cdb::calendar_events_by_parent_ids(pool, &[head.id]).await?.is_empty() {
+        return Ok(None);
+    }
+    let course_id = event.context_id;
+    if !ns::course_available(pool, course_id).await? {
+        return Ok(None);
+    }
+    // `participants(include_observers: true) - [@updating_user]`
+    if ns::course_has_observers(pool, course_id).await? {
+        return Err(Fallback("calendar broadcast observers"));
+    }
+    let mut users = ns::course_participants_by_date(pool, course_id).await?;
+    users.retain(|u| *u != viewer);
+    let root_account_id = ns::course_root_account_id(pool, course_id).await?;
+    let Some((n, plan)) = crate::notifications::plan(pool, "Event Date Changed", &users, root_account_id).await? else {
+        return Ok(None);
+    };
+    let recipients: Vec<i64> = plan.deliveries.iter().map(|d| d.user_id).collect();
+    if !recipients.is_empty() && !ns::renders_in_utc(pool, &recipients, root_account_id).await? {
+        return Err(Fallback("calendar broadcast time zone"));
+    }
+    let course_name = ns::names(pool, "courses", &[course_id]).await?.pop().unwrap_or_default();
+    Ok(Some(DateChangedBroadcast {
+        n,
+        plan,
+        root_account_id,
+        course_id,
+        course_name,
+        head_id: head.id,
+        old: (head.start_at, head.end_at),
+    }))
+}
+
 async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outcome {
+    let pending = plan_event_date_changed(&call, &raw_id).await?;
+    let ctx = call.ctx.clone();
+    let res = update_action_inner(call, raw_id, lang).await?;
+    if let Some(b) = pending {
+        let pool = ctx.app.db.default_pool();
+        let now = ctx.clock.now_naive();
+        if res.status() == StatusCode::OK {
+            if let Some(head) = cdb::calendar_event_by_id(pool, b.head_id).await? {
+                if (head.start_at, head.end_at) != b.old && head.workflow_state == "active" {
+                    let base = crate::notifications::base_url(&ctx);
+                    let r = crate::notifications::event_date_changed(
+                        &base,
+                        b.course_id,
+                        &b.course_name,
+                        head.id,
+                        head.title.as_deref().unwrap_or(""),
+                        head.start_at,
+                        head.end_at,
+                        now,
+                    );
+                    let rendered = vec![r; b.plan.deliveries.len()];
+                    canvas_db::notify_store::write(pool, &b.n, &b.plan, "CalendarEvent", head.id, Some(b.root_account_id), &rendered, now)
+                        .await?;
+                }
+            }
+        }
+    }
+    Ok(res)
+}
+
+async fn update_action_inner(call: Call, raw_id: String, lang: Option<String>) -> Outcome {
     english(&call, lang.as_deref()).await?;
     let viewer_id = match require_user(&call)? {
         Ok(id) => id,
@@ -2143,14 +2246,6 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
         return assignments_cal::show_assignment_event(&call, &raw_id, viewer_id).await;
     }
     let pool = call.ctx.app.db.default_pool();
-    if (call.params.has("calendar_event[start_at]")
-        || call.params.has("calendar_event[end_at]")
-        || call.params.has("calendar_event[all_day]")
-        || call.params.has("calendar_event[rrule]"))
-        && cdb::has_any_notification(pool, &["Event Date Changed"]).await?
-    {
-        return Err(Fallback("calendar broadcast notifications"));
-    }
 
     let id = parse_id(&raw_id)?;
     let Some(mut event) = cdb::calendar_event_by_id(pool, id).await? else {
