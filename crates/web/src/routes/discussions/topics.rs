@@ -1163,21 +1163,26 @@ pub(crate) async fn update(
 
     let gscope = context_base_scope(&ctx, Some(me));
     let cw = CourseworkScope {
-        discussion_topics: vec![topic.id],
+        discussion_topics: std::iter::once(topic.id).chain(topic.root_topic_id).collect(),
         assignments: topic.assignment_id.into_iter().collect(),
         ..CourseworkScope::default()
     };
     let mut perm = DiscPerm::load(&call, &gscope, &cw, &FilesScope::default()).await?;
-    let (ctx_read, can_update, can_moderate, can_manage_content) = perm
+    let (ctx_read, can_update, can_moderate, can_manage_content, can_update_root) = perm
         .ask(|p| {
             let u = Some(UserId(me));
             let cr = context_can(p, &ctx, u, "read");
             let dt = &p.facts.coursework.discussion_topics[&topic.id];
+            let root_update = topic
+                .root_topic_id
+                .and_then(|r| p.facts.coursework.discussion_topics.get(&r))
+                .is_some_and(|rt| p.grants(rt, u, "update"));
             (
                 cr,
                 p.grants(dt, u, "update"),
                 context_can(p, &ctx, u, "moderate_forum"),
                 context_can(p, &ctx, u, "manage_course_content_add"),
+                root_update,
             )
         })
         .await?;
@@ -1383,10 +1388,9 @@ pub(crate) async fn update(
     let only_pinning = !allowed_non_pinned.iter().any(|k| call.params.has(k));
     if child_topic {
         // `authorized_action(only_pinning ? root_topic : @topic, :update)`
-        if only_pinning {
-            return Err(Fallback("discussion_topic#update group params"));
+        if !only_pinning || !can_update_root {
+            return Ok(unauthorized(&call));
         }
-        return Ok(unauthorized(&call));
     }
 
     // Announcement locked normalization (`discussion_topics_controller.rb:1535-1548`)
@@ -1901,6 +1905,13 @@ pub(crate) async fn update(
     } else {
         None
     };
+    let root_subtopics = match topic.root_topic_id {
+        Some(root_id) => match ddb::plan_subtopics(pool, root_id, None).await? {
+            ddb::SubtopicsPlan::Unsupported(why) => return Err(Fallback(why)),
+            plan => Some(plan),
+        },
+        None => None,
+    };
     if let Some(ap) = &adding {
         run_graded_topic_create(&call, ctx.id(), Some(topic.id), ap, &new_title, new_ws == "active", new_message.as_deref(), now).await?;
     }
@@ -1985,6 +1996,17 @@ pub(crate) async fn update(
     }
     if let Some(plan) = &subtopics {
         ddb::refresh_subtopics(pool, topic.id, plan, now).await?;
+    }
+    // `@topic.root_topic.try(:save)`: no changes, but `after_save` still syncs the
+    // children and touches the course
+    if let Some(plan) = &root_subtopics {
+        let root_id = topic.root_topic_id.expect("child topic");
+        ddb::refresh_subtopics(pool, root_id, plan, now).await?;
+        if let ResolvedContext::Group(g) = &ctx {
+            if g.context_type == "Course" {
+                canvas_db::modules_rows::touch_course(pool, g.context_id, now).await?;
+            }
+        }
     }
 
     if delayed_changed {
