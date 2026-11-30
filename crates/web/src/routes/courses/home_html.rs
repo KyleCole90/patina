@@ -332,6 +332,19 @@ async fn course_show_page(
     }
 
     let for_reload = req.params.get("for_reload").is_some();
+    // nobody logged in: a public K-5 subject home renders on the anonymous shell
+    if req.ctx.login.is_none() && !for_reload {
+        let pool = req.ctx.app.db.default_pool();
+        if let Some(course) = cdb::course_by_id(pool, cid).await?
+            && !course.horizon_course
+            && !course.homeroom_course
+            && account_inherited_bool(&pedb::account_chain_settings(pool, course.account_id).await?, "enable_as_k5_account", false)
+            && crate::routes::auth::login_redirect::anon_can_read_course(&req, cid).await?
+        {
+            let shell = Shell::load_anonymous(&req).await?;
+            return crate::routes::k5_subject::course_show_k5_subject(req, shell, cid, course, cookie_header).await;
+        }
+    }
     let shell = Shell::load_k5_observed_nicknames_embed(&req, Some(cid), cookie_header.as_deref()).await?;
     let pool = req.ctx.app.db.default_pool();
     let Some(course) = cdb::course_by_id(pool, cid).await? else {

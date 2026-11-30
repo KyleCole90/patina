@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Gate 1 for student view on courses#show and the course roster (a
 teacher session after POST /courses/:id/student_view, made on Rails and
-sent to both; also on a K-5 subject), and the K-5 subject home with ?embed.
+sent to both; also on a K-5 subject), and the K-5 subject home with ?embed and logged out (public course).
 Same DB for both servers; diffs status, headers, page DOM and ENV.
 Usage: http_diff.py SLOT"""
 import os, sys, urllib.error, urllib.request
@@ -14,7 +14,7 @@ s = setup(f"{HERE}/setup.rb")
 
 def student_view_cookie(course):
     # the teacher's session after student_view (redirects to the course)
-    h = {"Host": "www.example.com", "Accept": "text/html", "X-Canvas-Test-Pseudonym": str(s["teacher"])}
+    h = {"Host": "www.example.com", "Accept": "text/html", "X-Canvas-Test-Reset": "1", "X-Canvas-Test-Pseudonym": str(s["teacher"])}
     r0 = pagediff.opener.open(urllib.request.Request(f"{RAILS}/courses/{course}", headers=h), timeout=60)
     cookies = {c.split(";")[0].split("=", 1)[0]: c.split(";")[0] for c in r0.headers.get_all("Set-Cookie") or []}
     body = r0.read().decode()
@@ -58,7 +58,7 @@ ok += compare("student view k5 subject", f"/courses/{s['k5']}", None, True)
 pagediff.get = orig_get
 for name, q, who in [("k5 teacher embed", "?embed=1", "teacher"), ("k5 teacher embed true", "?embed=true", "teacher"),
                      ("k5 teacher embed 0", "?embed=0", "teacher"), ("k5 student embed", "?embed=1", "student"),
-                     ]:
+                     ("k5 logged out (public)", "", None)]:
     total += 1
     ok += compare(name, f"/courses/{s['k5']}{q}", s[who] if who else None, True)
 print(f"{ok}/{total} identical")
