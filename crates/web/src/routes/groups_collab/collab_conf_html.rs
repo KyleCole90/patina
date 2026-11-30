@@ -229,7 +229,15 @@ async fn course_lti_collaborations_page(
     if shell.fake_student() {
         return Err(Fallback("collaborations student view"));
     }
-    let extra = &["read", "create_collaborations", "manage_content"];
+    let extra = &[
+        "read",
+        "create_collaborations",
+        "manage_content",
+        "read_as_admin",
+        "manage_course_content_add",
+        "manage_course_content_edit",
+        "manage_course_content_delete",
+    ];
     let ctx = CourseShell::load(&req, &shell, cid, extra).await?;
     if !ctx.can("read") {
         return crate::routes::discussions::pages::render_course_unauthorized(
@@ -244,8 +252,16 @@ async fn course_lti_collaborations_page(
         )
         .await;
     }
-    // The nav's tab list hides this tab in cases Rails' `tabs_available` keeps it
+    // The nav's tab list hides this tab in cases Rails' `tabs_available` keeps
+    // it. `tabs_available` drops it only for a horizon course, or when the
+    // course hid it and the viewer can't manage content or read as admin.
     if !ctx.tab_enabled(nav::TAB_COLLABORATIONS_NEW) {
+        let admin = ["read_as_admin", "manage_course_content_add", "manage_course_content_edit", "manage_course_content_delete"]
+            .iter()
+            .any(|r| ctx.can(r));
+        if !ctx.horizon_course() && ctx.tab_hidden(nav::TAB_COLLABORATIONS_NEW) && !admin {
+            return crate::routes::discussions::pages::redirect_course_tab_disabled(&req, &headers, &shell.base_url, cid);
+        }
         return Err(Fallback("lti_collaborations unauthorized or tab disabled"));
     }
     let pool = req.ctx.app.db.default_pool();

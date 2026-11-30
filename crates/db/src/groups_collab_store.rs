@@ -824,6 +824,17 @@ pub async fn active_group_overrides_exist(pool: &PgPool, group_id: i64) -> Resul
     .await
 }
 
+/// `AssignmentOverride.active.where(set_type: "Group", set_id:).pluck(:assignment_id)`
+pub async fn active_group_override_assignment_ids(pool: &PgPool, group_id: i64) -> Result<Vec<i64>, Error> {
+    sqlx::query_scalar(
+        "SELECT assignment_id FROM public.assignment_overrides \
+         WHERE set_type = 'Group' AND set_id = $1 AND workflow_state = 'active' AND assignment_id IS NOT NULL",
+    )
+    .bind(group_id)
+    .fetch_all(pool)
+    .await
+}
+
 pub async fn category_has_active_group_discussions(pool: &PgPool, category_id: i64) -> Result<bool, Error> {
     sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM public.discussion_topics \

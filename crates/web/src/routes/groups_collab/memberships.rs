@@ -455,8 +455,11 @@ async fn create_diff_tag_memberships(call: Call, group: GroupRow) -> Outcome {
         return Ok(unauthorized(&call));
     }
 
-    // If active assignment overrides exist for this diff tag, fall back so SubmissionLifecycleManager runs
-    if gdb::active_group_overrides_exist(pool, group.id).await? {
+    // Bulk upserts skip `update_cached_due_dates`, so Rails recomputes the
+    // added users for the tag's override assignments itself. Anonymous or
+    // moderated ones audit the executing user, which this port doesn't write.
+    let override_assignments = gdb::active_group_override_assignment_ids(pool, group.id).await?;
+    if canvas_db::gradebook_rows::any_auditable_assignment(pool, &override_assignments).await? {
         return Err(Fallback("bulk diff tag create with active assignment_overrides"));
     }
 
@@ -480,7 +483,7 @@ async fn create_diff_tag_memberships(call: Call, group: GroupRow) -> Outcome {
 
     let now = call.ctx.clock.now_naive();
     let mut tx = pool.begin().await?;
-    let _added = gdb::bulk_upsert_diff_tag_memberships(
+    let added = gdb::bulk_upsert_diff_tag_memberships(
         &mut tx,
         group.id,
         group.root_account_id,
@@ -489,6 +492,12 @@ async fn create_diff_tag_memberships(call: Call, group: GroupRow) -> Outcome {
     )
     .await?;
     tx.commit().await?;
+    if !override_assignments.is_empty() && !added.is_empty() {
+        canvas_db::modules_rows::recompute_slm_for_users(
+            pool, group.context_id, group.root_account_id, &override_assignments, &added, now,
+        )
+        .await?;
+    }
 
     if !invalid_user_ids.is_empty() {
         Ok(call.json(json!({
