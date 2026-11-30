@@ -22,7 +22,6 @@ use axum::extract::{Path, Request, State};
 use axum::response::Response;
 use axum::routing::{get, post, put};
 use axum::Router;
-use canvas_core::id::GlobalId;
 use canvas_db::courses_rows::{self as cdb, CourseFull};
 use canvas_db::serializer_rows::{self as db, EnrollmentFilter, Roster, Visibility};
 use canvas_flags::Env;
@@ -342,14 +341,11 @@ pub(crate) async fn find_course_full(
     raw: &str,
     include_deleted: bool,
 ) -> Result<Result<CourseFull, Response>, Fallback> {
-    let Some(id) = GlobalId::parse(raw) else {
-        return Err(Fallback("api_find with a non-numeric id"));
+    let Some(id) = crate::api::find::course_id(call, raw).await? else {
+        return Ok(Err(call.error(ApiError::NotFound)));
     };
-    if id.shard() != 0 {
-        return Err(Fallback("cross-shard id"));
-    }
     let pool = call.ctx.app.db.default_pool();
-    let Some(course) = cdb::course_by_id(pool, id.0).await? else {
+    let Some(course) = cdb::course_by_id(pool, id).await? else {
         return Ok(Err(call.error(ApiError::NotFound)));
     };
     if course.workflow_state == "deleted" && !include_deleted {
@@ -559,14 +555,11 @@ impl From<Unported> for Fallback {
 
 /// `get_context` for `params[:course_id]`: `Ok(Err(response))` is the 404.
 pub(crate) async fn find_course(call: &Call, raw: &str) -> Result<Result<db::Course, Response>, Fallback> {
-    let Some(id) = GlobalId::parse(raw) else {
-        return Err(Fallback("api_find with a non-numeric id"));
+    let Some(id) = crate::api::find::course_id(call, raw).await? else {
+        return Ok(Err(call.error(ApiError::NotFound)));
     };
-    if id.shard() != 0 {
-        return Err(Fallback("cross-shard id"));
-    }
     let pool = call.ctx.app.db.default_pool();
-    let Some(course) = db::courses(pool, &[id.0]).await?.pop() else {
+    let Some(course) = db::courses(pool, &[id]).await?.pop() else {
         return Ok(Err(call.error(ApiError::NotFound)));
     };
     if course.workflow_state == "deleted" {

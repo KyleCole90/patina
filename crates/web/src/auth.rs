@@ -586,3 +586,10 @@ mod tests {
         assert_eq!(parse_scopes(Some("---\n- \"x\"\n")), None);
     }
 }
+
+/// `User#fake_student?`: a Student View user, for whom
+/// `not_fake_student_user` (locale, browser_locale) is the real user.
+pub(crate) async fn is_fake_student(pool: &canvas_db::PgPool, user_id: i64) -> Result<bool, crate::api::Fallback> {
+    let (prefs, has_student_view) = chrome_counts::fake_student_facts(pool, user_id).await?;
+    Ok(has_student_view && Settings::parse(prefs.as_deref()).truthy("fake_student"))
+}

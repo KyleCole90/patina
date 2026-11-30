@@ -33,7 +33,12 @@ pub async fn show_assignment(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
-    api::serve(app, req, move |call| show_assignment_action(call, course, asg, lang)).await
+    api::serve(app, req, move |call| async move {
+        let wins = crate::api::locale::course_locale_wins_for(&call, &course).await?;
+        let res = show_assignment_action(call, course, asg, lang).await?;
+        crate::api::locale::untranslated(res, wins)
+    })
+    .await
 }
 
 pub async fn show_page(
@@ -886,7 +891,12 @@ async fn show_assignment_action(
     raw_asg: String,
     lang: Option<String>,
 ) -> Outcome {
-    english(&call, lang.as_deref()).await?;
+    // the date details JSON has no translated text, so a course locale that
+    // wins `infer_locale` answers as English
+    let wins = crate::api::locale::course_locale_wins_for(&call, &raw_course).await?;
+    if !wins {
+        english(&call, lang.as_deref()).await?;
+    }
     if let Some(res) = require_user(&call)? {
         return Ok(res);
     }
@@ -894,7 +904,9 @@ async fn show_assignment_action(
         Ok(c) => c,
         Err(res) => return Ok(res),
     };
-    english_context(&call, &course).await?;
+    if !wins {
+        english_context(&call, &course).await?;
+    }
 
     let asg_id = parse_id(strip_json(&raw_asg), "assignment_id")?;
     let pool = call.ctx.app.db.default_pool();

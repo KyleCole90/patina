@@ -41,7 +41,12 @@ pub(crate) async fn item_sequence(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
-    api::serve(app, req, move |call| item_sequence_action(call, course, lang)).await
+    api::serve(app, req, move |call| async move {
+        let wins = crate::api::locale::course_locale_wins_for(&call, &course).await?;
+        let res = item_sequence_action(call, course, lang).await?;
+        crate::api::locale::untranslated(res, wins)
+    })
+    .await
 }
 
 pub(crate) async fn index(
@@ -189,7 +194,10 @@ async fn item_sequence_action(call: Call, raw_course: String, lang: Option<Strin
         Ok(c) => c,
         Err(res) => return Ok(res),
     };
-    check_english(&call, lang.as_deref(), Some(&course)).await?;
+    // the sequence JSON has no translated text
+    if !crate::api::locale::course_locale_wins(course.locale.as_deref()) {
+        check_english(&call, lang.as_deref(), Some(&course)).await?;
+    }
 
     let pool = call.ctx.app.db.default_pool();
     let me = call.ctx.login.as_ref().map(|l| l.user.id);

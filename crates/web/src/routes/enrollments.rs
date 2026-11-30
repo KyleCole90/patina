@@ -129,7 +129,12 @@ fn wants_json(req: &Request) -> bool {
 
 async fn sections_index(State(app): State<AppState>, Path(course): Path<String>, req: Request) -> Response {
     let lang = accept_language(&req);
-    web_api::serve(app, req, move |call| sections::index(call, course, lang)).await
+    web_api::serve(app, req, move |call| async move {
+        let wins = crate::api::locale::course_locale_wins_for(&call, &course).await?;
+        let res = sections::index(call, course, lang).await?;
+        crate::api::locale::untranslated(res, wins)
+    })
+    .await
 }
 
 async fn sections_api_create(State(app): State<AppState>, Path(course): Path<String>, req: Request) -> Response {
@@ -495,8 +500,12 @@ async fn pairings_show(
 // ---------------------------------------------------------------------------
 
 pub(self) async fn check_english(call: &Call, lang: Option<&str>) -> Result<(), Fallback> {
-    if call.ctx.login.as_ref().is_some_and(|l| l.real.is_some()) {
-        return Err(Fallback("masquerading"));
+    // `assign_localizer` reads `not_fake_student_user`: the masqueraded user,
+    // except in Student View, where it is the real one
+    if let Some(l) = call.ctx.login.as_ref().filter(|l| l.real.is_some()) {
+        if crate::auth::is_fake_student(call.ctx.app.db.default_pool(), l.user.id).await? {
+            return Err(Fallback("masquerading"));
+        }
     }
     english(call, lang).await
 }

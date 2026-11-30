@@ -156,7 +156,12 @@ async fn render_sections_json(
 /// `GET /api/v1/courses/:course_id/sections(.json)` (`SectionsController#index`).
 pub async fn index(call: Call, raw: String, lang: Option<String>) -> Outcome {
     let params = &call.params;
-    english(&call, lang.as_deref()).await?;
+    // the sections JSON has no translated text, so a course locale that wins
+    // `infer_locale` (before any user or browser source) answers as English
+    let wins = crate::api::locale::course_locale_wins_for(&call, &raw).await?;
+    if !wins {
+        english(&call, lang.as_deref()).await?;
+    }
     if let Some(res) = require_user(&call)? {
         return Ok(res);
     }
@@ -164,7 +169,9 @@ pub async fn index(call: Call, raw: String, lang: Option<String>) -> Outcome {
         Ok(c) => c,
         Err(res) => return Ok(res),
     };
-    english_context(&call, &course).await?;
+    if !wins {
+        english_context(&call, &course).await?;
+    }
     let pool = call.ctx.app.db.default_pool();
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
     let scope = GroupScope {

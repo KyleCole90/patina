@@ -176,7 +176,9 @@ pub async fn load_context(
         }
         ScopeKind::Course => {
             let raw = raw_id.unwrap_or_default();
-            let id = parse_id(raw)?;
+            let Some(id) = crate::api::find::course_id(call, raw).await? else {
+                return Ok(Err(call.error(ApiError::NotFound)));
+            };
             let Some(course) = db::find_course(pool, id).await? else {
                 return Ok(Err(call.error(ApiError::NotFound)));
             };
