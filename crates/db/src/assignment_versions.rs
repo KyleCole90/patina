@@ -210,6 +210,15 @@ where
     load_row_attrs(exec, "assignment_overrides", override_id).await
 }
 
+/// Any table's row as Ruby would load it, for a `simply_versioned` model
+/// whose columns are all plain types.
+pub async fn load_table_attrs<'e, E>(exec: E, table: &'static str, id: i64) -> Result<RowAttrs, VersionError>
+where
+    E: sqlx::Executor<'e, Database = Postgres> + Copy,
+{
+    load_row_attrs(exec, table, id).await
+}
+
 async fn load_row_attrs<'e, E>(exec: E, table: &'static str, id: i64) -> Result<RowAttrs, VersionError>
 where
     E: sqlx::Executor<'e, Database = Postgres> + Copy,
