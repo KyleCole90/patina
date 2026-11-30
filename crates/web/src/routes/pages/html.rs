@@ -2064,8 +2064,33 @@ pub(crate) async fn page_comment_destroy(
     Path((ep_id, entry_id, id)): Path<(String, String, String)>,
     req: Request,
 ) -> Response {
+    let xhr = is_xhr_request(&req);
     api::serve_json(app, req, move |call| {
-        page_comment_destroy_inner(call, ep_id, entry_id, id)
+        page_comment_destroy_inner(call, ep_id, entry_id, id, xhr)
+    })
+    .await
+}
+
+/// `request.xhr?`, which skips `cache_buster`.
+fn is_xhr_request(req: &Request) -> bool {
+    req.headers()
+        .get("x-requested-with")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"))
+}
+
+/// `POST` with `_method=delete` (`Rack::MethodOverride`).
+pub(crate) async fn page_comment_destroy_override(
+    State(app): State<AppState>,
+    Path((ep_id, entry_id, id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let xhr = is_xhr_request(&req);
+    api::serve_json(app, req, move |call| async move {
+        if !call.params.get("_method").is_some_and(|m| m.eq_ignore_ascii_case("delete")) {
+            return Err(Fallback("page_comment POST without _method delete"));
+        }
+        page_comment_destroy_inner(call, ep_id, entry_id, id, xhr).await
     })
     .await
 }
@@ -2075,6 +2100,7 @@ async fn page_comment_destroy_inner(
     raw_ep: String,
     raw_entry: String,
     raw_id: String,
+    xhr: bool,
 ) -> Result<Response, Fallback> {
     let ep_id = parse_id(&raw_ep)?;
     let entry_id = parse_id(&raw_entry)?;
@@ -2095,7 +2121,9 @@ async fn page_comment_destroy_inner(
     }
     db::delete_page_comment(pool, comment.id).await?;
     let mut res = call.json(page_comment_json(&comment));
-    set_no_store(&mut res);
+    if !xhr {
+        set_no_store(&mut res);
+    }
     Ok(res)
 }
 

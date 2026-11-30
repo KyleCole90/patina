@@ -173,7 +173,7 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/eportfolios/{eportfolio_id}/entries/{entry_id}/comments/{id}",
-            ported(delete(html::page_comment_destroy)),
+            ported(delete(html::page_comment_destroy).post(html::page_comment_destroy_override)),
         )
 }
 
