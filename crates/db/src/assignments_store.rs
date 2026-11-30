@@ -6089,3 +6089,100 @@ pub async fn assignment_visible_module_item_ids(pool: &PgPool, assignment_id: i6
     .fetch_all(pool)
     .await
 }
+
+/// `Attachment#copy_to_folder!(folder)` for a student annotation document
+/// (`clone_for(course, nil, force_copy: true)` then the copy's first save):
+/// record the source's `ClonedItem`, then insert a root-linked copy in `folder_id`.
+/// `locked` is the clone's `set_publish_state_for_usage_rights` (the source's own
+/// lock wins). Returns the copy's id.
+#[allow(clippy::too_many_arguments)]
+pub async fn copy_attachment_to_course_folder(
+    pool: &PgPool,
+    source_id: i64,
+    course_id: i64,
+    folder_id: i64,
+    root_account_id: i64,
+    usage_rights_required: bool,
+    migration_key: &str,
+    uuid: &str,
+    now: NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    let cloned: Option<i64> = sqlx::query_scalar("SELECT cloned_item_id FROM public.attachments WHERE id = $1")
+        .bind(source_id)
+        .fetch_one(pool)
+        .await?;
+    let cloned_item_id = match cloned {
+        Some(c) => c,
+        None => {
+            let c: i64 = sqlx::query_scalar(
+                "INSERT INTO public.cloned_items (original_item_id, original_item_type, created_at, updated_at) \
+                 VALUES ($1, 'Attachment', $2, $2) RETURNING id",
+            )
+            .bind(source_id)
+            .bind(now)
+            .fetch_one(pool)
+            .await?;
+            sqlx::query("UPDATE public.attachments SET cloned_item_id = $1 WHERE id = $2")
+                .bind(c)
+                .bind(source_id)
+                .execute(pool)
+                .await?;
+            c
+        }
+    };
+    sqlx::query_scalar(
+        "INSERT INTO public.attachments \
+           (context_id, context_type, size, folder_id, content_type, filename, uuid, display_name, \
+            created_at, updated_at, workflow_state, user_id, locked, file_state, deleted_at, position, \
+            lock_at, unlock_at, could_be_locked, root_attachment_id, cloned_item_id, migration_id, \
+            namespace, media_entry_id, md5, encoding, need_notify, upload_error_message, \
+            replacement_attachment_id, usage_rights_id, modified_at, viewed_at, instfs_uuid, \
+            root_account_id, category, word_count, visibility_level, only_visible_to_overrides) \
+         SELECT $2, 'Course', r.size, $3, r.content_type, r.filename, $4, s.display_name, \
+            $5, $5, 'processed', NULL, \
+            COALESCE(s.locked, FALSE) OR ($6 AND s.usage_rights_id IS NULL), \
+            s.file_state, s.deleted_at, s.position, \
+            s.lock_at, s.unlock_at, s.could_be_locked, r.id, $7, $8, \
+            r.namespace, s.media_entry_id, r.md5, s.encoding, s.need_notify, s.upload_error_message, \
+            s.replacement_attachment_id, s.usage_rights_id, COALESCE(s.modified_at, $5), s.viewed_at, s.instfs_uuid, \
+            $9, s.category, s.word_count, s.visibility_level, s.only_visible_to_overrides \
+         FROM public.attachments s JOIN public.attachments r ON r.id = COALESCE(s.root_attachment_id, s.id) \
+         WHERE s.id = $1 \
+         RETURNING id",
+    )
+    .bind(source_id)
+    .bind(course_id)
+    .bind(folder_id)
+    .bind(uuid)
+    .bind(now)
+    .bind(usage_rights_required)
+    .bind(cloned_item_id)
+    .bind(migration_key)
+    .bind(root_account_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// `assignment.annotatable_attachment = copy` before the create's save.
+pub async fn set_assignment_annotatable_attachment(
+    pool: &PgPool,
+    assignment_id: i64,
+    attachment_id: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.assignments SET annotatable_attachment_id = $2 WHERE id = $1")
+        .bind(assignment_id)
+        .bind(attachment_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// `touch_context` on a course (`update_all(updated_at:)`).
+pub async fn touch_course(pool: &PgPool, course_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.courses SET updated_at = $2 WHERE id = $1")
+        .bind(course_id)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    Ok(())
+}

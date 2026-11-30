@@ -3022,7 +3022,7 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
                 message.as_deref(),
                 update_checkpoints.is_some(),
                 delete_checkpoints,
-                final_group_category.is_some(),
+                final_group_category,
             )
             .await?;
             if delete_checkpoints {

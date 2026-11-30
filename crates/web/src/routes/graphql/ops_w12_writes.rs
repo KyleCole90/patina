@@ -765,6 +765,8 @@ pub(super) struct GradedTopicPlan {
     checkpointed: bool,
     /// checkpoints given for a topic without them: the creator service runs
     pub converting: bool,
+    /// the topic's group set after its save, which overrides validate against
+    group_category: Option<i64>,
 }
 
 fn graded_dt(v: Option<&Value>) -> Result<Option<NaiveDateTime>, Fallback> {
@@ -982,8 +984,9 @@ pub(super) async fn plan_graded_topic(
     message: Option<&str>,
     checkpointed: bool,
     deleting_checkpoints: bool,
-    grouped: bool,
+    group_category: Option<i64>,
 ) -> Result<GradedTopicPlan, Fallback> {
+    let grouped = group_category.is_some();
     let pool = req.call.ctx.app.db.default_pool();
     let fb = |r: &'static str| Fallback(r);
     let assignment = wdb::topic_assignment(pool, assignment_id)
@@ -1013,7 +1016,7 @@ pub(super) async fn plan_graded_topic(
     let mut params = Map::new();
     params.insert("assignment".into(), Value::Object(ap));
     let checkpointed = assignment.has_sub_assignments;
-    Ok(GradedTopicPlan { assignment, params, lock_at, unlock_at, description: message.map(str::to_string), checkpointed, converting })
+    Ok(GradedTopicPlan { assignment, params, lock_at, unlock_at, description: message.map(str::to_string), checkpointed, converting, group_category })
 }
 
 /// `CreateAssignment(input: assignment, submittable: topic)`: API params for
@@ -1065,7 +1068,7 @@ pub(super) async fn run_graded_create(
 pub(super) async fn run_graded_update(req: &GqlRequest, plan: &GradedTopicPlan, topic_id: i64) -> Result<Value, Fallback> {
     let (course_id, asg_id) = (plan.assignment.context_id, plan.assignment.id);
     super::ops_w12_inbox::rest_json(req, plan.params.clone(), |call| {
-        crate::routes::assignments::update_for_topic(call, course_id, asg_id, topic_id, plan.description.clone(), plan.checkpointed)
+        crate::routes::assignments::update_for_topic(call, course_id, asg_id, topic_id, plan.description.clone(), plan.checkpointed, plan.group_category)
     })
     .await
 }

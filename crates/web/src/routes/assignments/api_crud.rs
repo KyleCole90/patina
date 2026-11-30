@@ -658,6 +658,7 @@ fn check_complex_assignment_params(
     sub_types_has_external_tool: bool,
     has_active_asset_processors: bool,
     quiz_lti_ok: bool,
+    annotatable_ok: bool,
 ) -> Result<(), Fallback> {
     // `quiz_lti` triggers `assignment.quiz_lti!` whenever the key is present in Rails;
     // a create with the course's quiz tool handles it (`quiz_lti_ok`)
@@ -720,7 +721,7 @@ fn check_complex_assignment_params(
         }
     }
     if let Some(v) = ap.get("annotatable_attachment_id") {
-        if !is_blank_param(v) {
+        if !is_blank_param(v) && !annotatable_ok {
             return Err(Fallback("assignment complex param annotatable_attachment_id"));
         }
     }
@@ -788,6 +789,107 @@ fn check_complex_assignment_params(
         }
     }
     Ok(())
+}
+
+/// A student annotation's source file, checked before the create writes anything
+/// (`update_parameters_valid?`: it exists and the user can read it).
+struct AnnotatablePlan {
+    source: canvas_db::files_store::AttachmentRow,
+    usage_rights_required: bool,
+}
+
+async fn plan_annotatable(
+    call: &Call,
+    pool: &canvas_db::PgPool,
+    course: &canvas_db::serializer_rows::Course,
+    v: &Param,
+) -> Result<Option<AnnotatablePlan>, Fallback> {
+    const FB: Fallback = Fallback("assignment complex param annotatable_attachment_id");
+    let id = v.text().and_then(|t| t.trim().parse::<i64>().ok()).ok_or(FB)?;
+    let me = call.ctx.login.as_ref().map(|l| l.user.id).ok_or(FB)?;
+    let Some(source) = canvas_db::files_store::attachment_by_id(pool, id).await? else {
+        return Err(FB);
+    };
+    let ct = source.content_type.as_deref().unwrap_or("");
+    // `media_entry_id ||= "maybe"` and Canvadocs' render on the copy stay on Rails
+    if ct.starts_with("video") || ct.starts_with("audio") || source.display_name.as_deref().is_none_or(str::is_empty) {
+        return Err(FB);
+    }
+    if canvas_db::gradebook_rows::plugin_setting_enabled(pool, "canvadocs").await? {
+        return Err(FB);
+    }
+    let gscope = GroupScope { courses: vec![CourseId(course.id)], users: vec![UserId(me)], ..GroupScope::default() };
+    let files = canvas_policy::files_facts::FilesScope { attachments: vec![id], ..Default::default() };
+    let mut perm = CwPerm::load_with_files(call, &gscope, &CourseworkScope::default(), Some(files)).await?;
+    let readable = perm
+        .ask(|p| p.facts.files.attachments.get(&id).is_some_and(|a| p.grants(a, Some(UserId(me)), "read")))
+        .await?;
+    if !readable {
+        return Err(FB);
+    }
+    // `Course#usage_rights_required?`: a locked account value, else the course's, else the nearest account's
+    let chain = canvas_db::page_env_store::account_chain_settings(pool, course.account_id).await?;
+    let mut account_val = false;
+    let mut locked_val = None;
+    for a in &chain {
+        if let Some((val, locked)) = canvas_policy::facts::Settings::parse(a.settings.as_deref()).inheritable("usage_rights_required") {
+            if locked {
+                locked_val = Some(val);
+                break;
+            }
+            account_val = val;
+        }
+    }
+    let usage_rights_required = locked_val.unwrap_or_else(|| {
+        canvas_policy::facts::Settings::parse(course.settings.as_deref())
+            .inheritable("usage_rights_required")
+            .map_or(account_val, |(val, _)| val)
+    });
+    Ok(Some(AnnotatablePlan { source, usage_rights_required }))
+}
+
+/// `attachment.copy_to_student_annotation_documents_folder(course)`: the file
+/// itself when it's already there, else a copy (`copy_to_folder!`, renamed on a
+/// duplicate name). Returns the attachment id the assignment takes.
+async fn apply_annotatable(
+    pool: &canvas_db::PgPool,
+    course: &canvas_db::serializer_rows::Course,
+    plan: &AnnotatablePlan,
+    now: chrono::NaiveDateTime,
+) -> Result<i64, Fallback> {
+    let folder = canvas_db::files_store::get_or_create_unique_folder(
+        pool,
+        "Course",
+        course.id,
+        course.root_account_id,
+        "student annotation documents",
+        "Student Annotation Documents",
+        now,
+    )
+    .await?;
+    if plan.source.folder_id == Some(folder.id) {
+        return Ok(plan.source.id);
+    }
+    let key = crate::routes::migrations::cc_create_key(&format!("attachment_{}", plan.source.id), "", false);
+    let uuid = crate::file_store::generate_uuid();
+    let copy_id = store::copy_attachment_to_course_folder(
+        pool,
+        plan.source.id,
+        course.id,
+        folder.id,
+        course.root_account_id,
+        plan.usage_rights_required,
+        &key,
+        &uuid,
+        now,
+    )
+    .await?;
+    let copy = canvas_db::files_store::attachment_by_id(pool, copy_id)
+        .await?
+        .ok_or(Fallback("annotatable copy row"))?;
+    crate::file_store::handle_duplicates(pool, &copy, "rename", None, now).await?;
+    store::touch_course(pool, course.id, now).await?;
+    Ok(copy_id)
 }
 
 /// Who runs `create_api_assignment`.
@@ -905,7 +1007,19 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
     } else {
         None
     };
-    check_complex_assignment_params(ap, None, false, sub_types_has_ext, false, quiz_tool.is_some())?;
+    // `update_api_assignment` copies a student annotation's file into the course's
+    // "Student Annotation Documents" folder (`copy_to_student_annotation_documents_folder`)
+    let annotatable = match ap.get("annotatable_attachment_id") {
+        Some(v)
+            if !is_blank_param(v)
+                && matches!(caller, CreateCaller::Rest)
+                && sub_types.as_ref().is_some_and(|st| st.iter().any(|s| s == "student_annotation")) =>
+        {
+            plan_annotatable(&call, pool, &course, v).await?
+        }
+        _ => None,
+    };
+    check_complex_assignment_params(ap, None, false, sub_types_has_ext, false, quiz_tool.is_some(), annotatable.is_some())?;
 
     if store::course_has_grading_periods(pool, course.id, cmeta.enrollment_term_id).await? {
         return Err(Fallback("assignment create grading periods"));
@@ -934,7 +1048,8 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
         }
         let topic_types = matches!(caller, CreateCaller::Topic { .. }) && st.len() == 1 && st[0] == "discussion_topic";
         let tool_types = matches!(caller, CreateCaller::Rest) && st.len() == 1 && st[0] == "external_tool";
-        if quiz_tool.is_none() && !topic_types && !tool_types && !st.iter().all(|s| SIMPLE_SUBMISSION_TYPES.contains(&s.as_str())) {
+        let simple = |s: &String| SIMPLE_SUBMISSION_TYPES.contains(&s.as_str()) || (s == "student_annotation" && annotatable.is_some());
+        if quiz_tool.is_none() && !topic_types && !tool_types && !st.iter().all(simple) {
             return Err(Fallback("assignment create non-simple submission_types"));
         }
     }
@@ -1008,6 +1123,11 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
             },
         },
     };
+
+    // `annotatable_and_group_exclusivity_ok?`
+    if annotatable.is_some() && group_category_id.is_some() {
+        return Err(Fallback("assignment complex param annotatable_attachment_id"));
+    }
 
     // Validate dates (ISO 8601).
     let parse_opt_date = |key: &str| -> Result<Option<chrono::NaiveDateTime>, Fallback> {
@@ -1390,6 +1510,10 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
     )
     .await?;
     associations.apply(&crate::user_content::Req::from(&call), new_id).await?;
+    if let Some(plan) = &annotatable {
+        let att = apply_annotatable(pool, &course, plan, now).await?;
+        store::set_assignment_annotatable_attachment(pool, new_id, att).await?;
+    }
     if let Some(gs) = grading_standard_id {
         store::save_grading_standard_usage(pool, gs, now).await?;
     }
@@ -1531,7 +1655,10 @@ pub(crate) enum UpdateCaller<'a> {
     ///
     /// `publish`: the `publish!` save after a REST create (`publish_later`), whose
     /// sync is versioned like any save (`only_visible_to_overrides`, `due_at` first).
-    Topic { topic_id: i64, description: Option<&'a str>, rest: bool, checkpointed: bool, publish: bool },
+    ///
+    /// `group_category`: the topic's group set after its early save, for
+    /// `effective_group_category_id` (`group_category_id || discussion_topic&.group_category_id`).
+    Topic { topic_id: i64, description: Option<&'a str>, rest: bool, checkpointed: bool, publish: bool, group_category: Option<i64> },
 }
 
 /// `update_api_assignment` for a graded topic's assignment, with the params
@@ -1543,8 +1670,9 @@ pub(crate) async fn update_for_topic(
     topic_id: i64,
     description: Option<String>,
     checkpointed: bool,
+    group_category: Option<i64>,
 ) -> Outcome {
-    let caller = UpdateCaller::Topic { topic_id, description: description.as_deref(), rest: false, checkpointed, publish: false };
+    let caller = UpdateCaller::Topic { topic_id, description: description.as_deref(), rest: false, checkpointed, publish: false, group_category };
     update_action_as(call, course_id.to_string(), asg_id.to_string(), None, caller).await
 }
 
@@ -1558,7 +1686,7 @@ pub(crate) async fn update_for_rest_topic(
     topic_id: i64,
     description: Option<String>,
 ) -> Outcome {
-    let caller = UpdateCaller::Topic { topic_id, description: description.as_deref(), rest: true, checkpointed: false, publish: false };
+    let caller = UpdateCaller::Topic { topic_id, description: description.as_deref(), rest: true, checkpointed: false, publish: false, group_category: None };
     update_action_as(call, course_id.to_string(), asg_id.to_string(), None, caller).await
 }
 
@@ -1571,7 +1699,7 @@ pub(crate) async fn publish_for_rest_topic(
     topic_id: i64,
     description: Option<String>,
 ) -> Outcome {
-    let caller = UpdateCaller::Topic { topic_id, description: description.as_deref(), rest: true, checkpointed: false, publish: true };
+    let caller = UpdateCaller::Topic { topic_id, description: description.as_deref(), rest: true, checkpointed: false, publish: true, group_category: None };
     update_action_as(call, course_id.to_string(), asg_id.to_string(), None, caller).await
 }
 
@@ -1679,7 +1807,7 @@ async fn update_action_as(
         .get(&asg_id)
         .is_some_and(|a| a.ab_guid.as_ref().is_some_and(|v| !v.is_empty()));
     let has_active_aps = store::assignment_has_active_asset_processors(pool, asg_id).await?;
-    check_complex_assignment_params(ap, Some(&existing), existing_has_ab_guid, eff_has_ext, has_active_aps, false)?;
+    check_complex_assignment_params(ap, Some(&existing), existing_has_ab_guid, eff_has_ext, has_active_aps, false, false)?;
     // publishing a moderated assignment saves nothing moderation-specific: only the
     // `grader_count > 0` and `grader_section_ok?` validations run, and those hold here
     let moderated_publish_only = existing.moderated_grading
@@ -1909,7 +2037,10 @@ async fn update_action_as(
                 pool,
                 course.id,
                 &existing,
-                new_group_category_id,
+                match caller {
+                    UpdateCaller::Topic { group_category, .. } => new_group_category_id.or(group_category),
+                    UpdateCaller::Rest => new_group_category_id,
+                },
                 peer_review_flag,
                 ap.get("assignment_overrides"),
                 &mut perm,
@@ -2612,8 +2743,13 @@ async fn write_update_versions(
         let body = if before.is_none() {
             attrs.new_record_version_yaml()
         } else {
-            // `destroy`'s save
-            attrs.version_yaml(&["assignment_id", "workflow_state", "assignment_version", "quiz_id"])
+            // `destroy`'s save; `set_title_if_needed` writes `title = set.name` for a set
+            let adhoc = matches!(attrs.get("set_type"), Some(canvas_core::yaml::Value::Str(t)) if t == "ADHOC");
+            let mut lead = vec!["assignment_id", "workflow_state", "assignment_version", "quiz_id"];
+            if !adhoc && !matches!(attrs.get("set_id"), None | Some(canvas_core::yaml::Value::Nil)) {
+                lead.push("title");
+            }
+            attrs.version_yaml(&lead)
         };
         let mut tx = pool.begin().await?;
         av::insert_typed_version(&mut tx, "AssignmentOverride", id, &body, av::OVERRIDE_KEEP, now).await?;
