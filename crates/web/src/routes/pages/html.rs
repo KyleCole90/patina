@@ -578,17 +578,38 @@ async fn course_show_inner(
         }
     }
 
-    // Canonical HTML render
-    let shell = Shell::load(&req).await?;
+    // Canonical HTML render; logged out, a public course renders for nobody
+    use crate::routes::auth::login_redirect as anon;
+    let shell = if req.ctx.login.is_some() {
+        Shell::load(&req).await?
+    } else if anon::anon_can_read_course(&req, cid).await? {
+        if req.params.has("module_item_id") {
+            return Err(Fallback("page without a login"));
+        }
+        Shell::load_anonymous(&req).await?
+    } else {
+        let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
+        return anon::unauthorized_to_login(&req, cookie).map(anon::no_cache);
+    };
     let ctx = CourseShell::load_any_root(&req, &shell, cid, WIKI_HTML_EXTRA_RIGHTS).await?;
     let is_student = ctx.can("participate_as_student");
     let csp = guard_show_flags(&fenv, &shell, &course, is_student).await?;
 
-    let me = UserId(shell.user.id);
-    let facts = load_course_wiki_facts(pool, Some(me), shell.site_admin, shell.root.id, &course, wid, &[pg.id]).await?;
-    let (wiki_rights, page_rights, _) = eval_wiki_and_page_rights(&req, &fenv, &facts, wid, Some(pg.id), me, now).await?;
+    let me = (!shell.anonymous).then_some(UserId(shell.user.id));
+    let facts = load_course_wiki_facts(pool, me, shell.site_admin, shell.root.id, &course, wid, &[pg.id]).await?;
+    let (wiki_rights, page_rights, _) = eval_wiki_and_page_rights_for(&req, &fenv, &facts, wid, Some(pg.id), me, now).await?;
     let page_rights = page_rights.expect("page rights");
     let can_read_page = page_rights.iter().any(|&(k, v)| k == "read" && v);
+    if me.is_none() && !can_read_page {
+        // `authorized_action` with no user redirects to the login page
+        let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
+        return anon::unauthorized_to_login(&req, cookie).map(anon::no_cache);
+    }
+    if me.is_none()
+        && (pg.only_visible_to_overrides || pg.assignment_id.is_some() || db::page_has_active_overrides(pool, pg.id).await?)
+    {
+        return Err(Fallback("page without a login"));
+    }
     // `authorized_action(@page, :read)` runs after the before_actions, so its 401 page
     // carries their env (rights, wiki data, conditional release); built below
     if can_read_page && !check_page_da_visible(pool, &ctx, cid, shell.user.id, &pg).await? {
@@ -602,7 +623,7 @@ async fn course_show_inner(
         );
     }
 
-    let page_is_locked = eval_page_locked_deep(&req, &fenv, &facts, pg.id, me, now).await?;
+    let page_is_locked = eval_page_locked_deep_for(&req, &fenv, &facts, pg.id, me, now).await?;
 
     let editor_feature = determine_editor_feature(&fenv, &course).await?;
     if editor_feature == EditorFeature::BlockEditor {
@@ -1733,20 +1754,33 @@ pub(super) async fn eval_wiki_and_page_rights(
     me: UserId,
     now: chrono::NaiveDateTime,
 ) -> Result<(RightsVec, Option<RightsVec>, bool), Fallback> {
+    eval_wiki_and_page_rights_for(req, fenv, facts, wiki_id, page_id, Some(me), now).await
+}
+
+/// [`eval_wiki_and_page_rights`] for a user or nobody (a logged-out request).
+async fn eval_wiki_and_page_rights_for(
+    req: &Req,
+    fenv: &Env<'_>,
+    facts: &canvas_policy::facts::Facts,
+    wiki_id: i64,
+    page_id: Option<i64>,
+    me: Option<UserId>,
+    now: chrono::NaiveDateTime,
+) -> Result<(RightsVec, Option<RightsVec>, bool), Fallback> {
     let res = PolicyFlags::new(&req.ctx.app.flags)
         .settle(fenv, |fl| {
             let p = Policy::new(facts, fl, now);
             let w = p.wiki(wiki_id);
             let wr: RightsVec = WIKI_POLICY_RIGHTS
                 .iter()
-                .map(|&r| (r, p.grants(w, Some(me), r)))
+                .map(|&r| (r, p.grants(w, me, r)))
                 .collect();
             let can_read_wiki = wr.iter().any(|&(k, v)| k == "read" && v);
             let pr = page_id.map(|pid| {
                 let wp = p.wiki_page(pid);
                 PAGE_POLICY_RIGHTS
                     .iter()
-                    .map(|&r| (r, p.grants(wp, Some(me), r)))
+                    .map(|&r| (r, p.grants(wp, me, r)))
                     .collect()
             });
             (wr, pr, can_read_wiki)
@@ -1763,6 +1797,18 @@ pub(super) async fn eval_page_locked_deep(
     me: UserId,
     now: chrono::NaiveDateTime,
 ) -> Result<bool, Fallback> {
+    eval_page_locked_deep_for(req, fenv, facts, page_id, Some(me), now).await
+}
+
+/// [`eval_page_locked_deep`] for a user or nobody.
+async fn eval_page_locked_deep_for(
+    req: &Req,
+    fenv: &Env<'_>,
+    facts: &canvas_policy::facts::Facts,
+    page_id: i64,
+    me: Option<UserId>,
+    now: chrono::NaiveDateTime,
+) -> Result<bool, Fallback> {
     if page_id == 0 {
         return Ok(false);
     }
@@ -1773,7 +1819,7 @@ pub(super) async fn eval_page_locked_deep(
                 .wiki
                 .wiki_pages
                 .get(&page_id)
-                .map(|wp| p.wiki_page_lock_info(wp, Some(me), true, true))
+                .map(|wp| p.wiki_page_lock_info(wp, me, true, true))
                 .unwrap_or(WikiPageLockInfo::Unlocked)
         })
         .await?;
@@ -1801,9 +1847,10 @@ async fn build_html_wiki_page_json(
 ) -> Result<(Value, String), Fallback> {
     let pool = req.ctx.app.db.default_pool();
     let now = req.ctx.clock.now_naive();
-    let page_is_locked =
-        eval_page_locked_deep(req, fenv, facts, pg.id, UserId(shell.user.id), now).await?;
-    if pg.id != 0 && !page_is_locked {
+    let me = (!shell.anonymous).then_some(UserId(shell.user.id));
+    let page_is_locked = eval_page_locked_deep_for(req, fenv, facts, pg.id, me, now).await?;
+    // `context_module_action(nil, ...)` does nothing
+    if pg.id != 0 && !page_is_locked && me.is_some() {
         let _ = is_student;
         crate::routes::discussions::module_action::context_module_action(
             &req.ctx,
