@@ -1199,6 +1199,7 @@ struct Wave6Hashes {
     set_override_status_apollo: String,
     create_student_sub_comment_plain: String,
     create_student_sub_comment_apollo: String,
+    create_inbox_sub_comment: String,
     submission_details_plain: String,
     submission_details_apollo: String,
 }
@@ -1246,6 +1247,7 @@ fn hashes() -> &'static Wave6Hashes {
         set_override_status_apollo: doc_hash(DOC_SET_OVERRIDE_STATUS_APOLLO),
         create_student_sub_comment_plain: doc_hash(DOC_CREATE_STUDENT_SUBMISSION_COMMENT_PLAIN),
         create_student_sub_comment_apollo: doc_hash(DOC_CREATE_STUDENT_SUBMISSION_COMMENT_APOLLO),
+        create_inbox_sub_comment: doc_hash(include_str!("docs/create_inbox_submission_comment.graphql")),
         submission_details_plain: doc_hash(DOC_SUBMISSION_DETAILS_PLAIN),
         submission_details_apollo: doc_hash(DOC_SUBMISSION_DETAILS_APOLLO),
     })
@@ -1432,12 +1434,15 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
         }
         "CreateStudentSubmissionComment" => {
             if dh == h.create_student_sub_comment_plain {
-                Some(handle_create_student_submission_comment(req, false).await)
+                Some(handle_create_student_submission_comment(req, false, false).await)
             } else if dh == h.create_student_sub_comment_apollo {
-                Some(handle_create_student_submission_comment(req, true).await)
+                Some(handle_create_student_submission_comment(req, true, false).await)
             } else {
                 None
             }
+        }
+        "CreateInboxSubmissionComment" if dh == h.create_inbox_sub_comment => {
+            Some(handle_create_student_submission_comment(req, true, true).await)
         }
         "GetSubmissionDetails" => {
             if dh == h.submission_details_plain {
@@ -3819,16 +3824,19 @@ async fn handle_set_override_status(req: &GqlRequest, include_typename: bool) ->
 // 21. CreateStudentSubmissionComment
 // ============================================================================
 
+/// `inbox`: `CreateInboxSubmissionComment`, the inbox's document for the
+/// same mutation (`submissionId`/`body` variables, inbox payload fragment).
 async fn handle_create_student_submission_comment(
     req: &GqlRequest,
     include_typename: bool,
+    inbox: bool,
 ) -> Outcome {
-    let Some(raw_sid) = var_id(&req.variables, "id") else {
+    let Some(raw_sid) = var_id(&req.variables, if inbox { "submissionId" } else { "id" }) else {
         return Err(Fallback("graphql: CreateStudentSubmissionComment missing id"));
     };
     let sub_id = parse_relay_or_legacy_id(&raw_sid, "Submission")
         .map_err(|_| Fallback("graphql: CreateStudentSubmissionComment invalid id"))?;
-    let Some(raw_comment) = req.variables.get("comment").and_then(Value::as_str) else {
+    let Some(raw_comment) = req.variables.get(if inbox { "body" } else { "comment" }).and_then(Value::as_str) else {
         return Err(Fallback("graphql: CreateStudentSubmissionComment missing comment"));
     };
     let comment = raw_comment.trim();
@@ -3853,7 +3861,7 @@ async fn handle_create_student_submission_comment(
         None => None,
     };
 
-    let attempt = var_i64(&req.variables, "submissionAttempt").map(|a| a as i32);
+    let mut attempt = var_i64(&req.variables, "submissionAttempt").map(|a| a as i32);
 
     let pool = req.call.ctx.app.db.default_pool();
     let Some(sub) = gw6::find_submission_for_create_comment(pool, sub_id)
@@ -3966,6 +3974,14 @@ async fn handle_create_student_submission_comment(
         None
     };
 
+    if inbox {
+        // `input[:attempt] || latest_attempt`
+        if super::ops_reads::flag_on_course(req, sub.course_id, "assignments_2_student").await? {
+            attempt = sub.attempt;
+        }
+        // The payload node's fallbacks, before anything is written.
+        super::ops_reads::inbox_comment_node(req, sub.submission_id, None).await?;
+    }
     if attempt.is_some_and(|a| a > sub.attempt.unwrap_or(0).max(1)) {
         return Err(Fallback("graphql: CreateStudentSubmissionComment attempt validation"));
     }
@@ -4043,6 +4059,19 @@ async fn handle_create_student_submission_comment(
         )
         .await
         .map_err(|_| Fallback("graphql: db error"))?;
+    }
+
+    if inbox {
+        let node = super::ops_reads::inbox_comment_node(req, sub.submission_id, Some(cid))
+            .await?
+            .ok_or(Fallback("graphql: CreateInboxSubmissionComment comment not visible"))?;
+        let mut payload = Map::new();
+        payload.insert("submissionComment".into(), node);
+        payload.insert("errors".into(), Value::Null);
+        add_typename(&mut payload, true, "CreateSubmissionCommentPayload");
+        let mut data = Map::new();
+        data.insert("createSubmissionComment".into(), Value::Object(payload));
+        return Ok(req.call.json(data_response(data)));
     }
 
     let mut author_obj = Map::new();

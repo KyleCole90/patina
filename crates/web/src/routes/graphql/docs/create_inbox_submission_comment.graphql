@@ -1,0 +1,69 @@
+mutation CreateInboxSubmissionComment($submissionId: ID!, $body: String!) {
+  createSubmissionComment(input: {submissionId: $submissionId, comment: $body}) {
+    submissionComment {
+      ...InboxSubmissionComment
+      __typename
+    }
+    errors {
+      ...Error
+      __typename
+    }
+    __typename
+  }
+}
+
+fragment Error on ValidationError {
+  attribute
+  message
+  __typename
+}
+
+fragment InboxSubmissionComment on SubmissionComment {
+  _id
+  id
+  submissionId
+  createdAt
+  attempt
+  canReply
+  author {
+    ...InboxUser
+    __typename
+  }
+  assignment {
+    ...InboxAssignment
+    __typename
+  }
+  comment
+  htmlComment
+  course {
+    ...InboxCourse
+    __typename
+  }
+  read
+  __typename
+}
+
+fragment InboxUser on User {
+  _id
+  id
+  avatarUrl
+  pronouns
+  name
+  shortName
+  __typename
+}
+
+fragment InboxAssignment on Assignment {
+  id
+  _id
+  name
+  __typename
+}
+
+fragment InboxCourse on Course {
+  _id
+  courseNickname
+  contextName: name
+  assetString
+  __typename
+}

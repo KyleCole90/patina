@@ -1928,7 +1928,7 @@ async fn student_submission_json(
     ))
 }
 
-async fn flag_on_course(req: &GqlRequest, course_id: i64, flag: &str) -> Result<bool, Fallback> {
+pub(super) async fn flag_on_course(req: &GqlRequest, course_id: i64, flag: &str) -> Result<bool, Fallback> {
     let env = flag_env(&req.call).await?;
     let Some(t) = Target::load(&env, canvas_db::feature_flags::ContextRef::Course(course_id))
         .await
@@ -2749,6 +2749,34 @@ async fn inbox_comment_nodes(
             ));
         }
     Ok((read_state, cnodes))
+}
+
+/// The `InboxSubmissionComment` node of comment `cid` on submission `sid`,
+/// for `CreateInboxSubmissionComment`'s payload. With `cid: None` it only
+/// runs the checks (before the comment is written), so every fallback
+/// happens before the write.
+pub(super) async fn inbox_comment_node(req: &GqlRequest, sid: i64, cid: Option<i64>) -> Result<Option<Value>, Fallback> {
+    use canvas_db::inbox_store;
+    let pool = req.call.ctx.app.db.default_pool();
+    let s = rdb::viewable_submission_by_id(pool, sid)
+        .await
+        .map_err(db_err)?
+        .ok_or(Fallback("graphql: CreateInboxSubmissionComment submission"))?;
+    require_utc(req, "graphql: CreateInboxSubmissionComment non-UTC time zone").await?;
+    if rdb::user_has_course_nicknames(pool, req.user_id).await.map_err(db_err)? {
+        return Err(Fallback("graphql: CreateInboxSubmissionComment course nicknames"));
+    }
+    let root = inbox_store::find_account(pool, req.call.ctx.domain_root_account.id)
+        .await
+        .map_err(db_err)?
+        .ok_or(Fallback("graphql: root account"))?;
+    let can_add_pronouns = Settings::parse(root.settings.as_deref()).truthy("can_add_pronouns");
+    let mut cache = HashMap::new();
+    let (_, nodes) =
+        inbox_comment_nodes(req, &s, &mut cache, &root, can_add_pronouns, req.call.origin.as_str(), false).await?;
+    let Some(cid) = cid else { return Ok(None) };
+    let id = Value::String(cid.to_string());
+    Ok(nodes.into_iter().find(|n| n.get("_id") == Some(&id)))
 }
 
 /// `GetInboxSubmissionComments` (inbox submission comment thread).
