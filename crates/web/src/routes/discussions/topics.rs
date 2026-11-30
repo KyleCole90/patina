@@ -1222,6 +1222,10 @@ pub(crate) async fn update(
     let date_param = |k: &str| {
         call.params.has(k) && !(k == "delayed_post_at" && nulled_dpa) && !(k == "lock_at" && nulled_lock)
     };
+    // `apply_assignment_parameters` moves `assignment[group_category_id]` onto the topic
+    if matches!(&assignment_param, Some(crate::api::Param::Hash(ap)) if ap.get("group_category_id").and_then(|v| v.text()).is_some_and(|t| !t.is_empty())) {
+        return Err(Fallback("discussion_topic#update assignment group_category_id"));
+    }
     let graded = match (topic.assignment_id, assignment_param.as_ref()) {
         (Some(asg_id), Some(crate::api::Param::Hash(ap))) => {
             let removing = ap.get("set_assignment").is_some_and(|v| v.text().is_some_and(|t| !matches!(t.to_ascii_lowercase().as_str(), "yes" | "y" | "true" | "t" | "on" | "1")));
@@ -1632,6 +1636,11 @@ pub(crate) async fn update(
         if let Some(should_lock) = ann_locked_param {
             if should_lock != new_locked {
                 if should_lock {
+                    // `lock` raises `LockBeforeDueDate` unless `can_lock?` (assignment and
+                    // checkpoint due dates)
+                    if topic.assignment_id.is_some() {
+                        return Err(Fallback("discussion_topic#update lock graded topic"));
+                    }
                     new_locked = true;
                 } else {
                     new_lock_at = None;
