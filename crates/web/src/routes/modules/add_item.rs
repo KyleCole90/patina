@@ -135,7 +135,7 @@ pub(crate) async fn add_item_action(
 
     // Content lookup (`item` in Rails); a missing one renders the 400 below.
     let asset = match kind.as_str() {
-        "wiki_page" | "attachment" | "assignment" | "quiz" => match p("id") {
+        "wiki_page" | "attachment" | "assignment" | "quiz" | "discussion_topic" => match p("id") {
             None | Some("new") | Some("") => None,
             Some(raw) if raw.bytes().all(|b| b.is_ascii_digit()) => {
                 let id: i64 = raw.parse().map_err(|_| Fallback("add_item id overflow"))?;
@@ -144,7 +144,6 @@ pub(crate) async fn add_item_action(
             Some(_) => return Err(Fallback("add_item non-numeric item id")),
         },
         "external_url" | "context_module_sub_header" => None,
-        "discussion_topic" => return Err(Fallback("add_item discussion stream items")),
         "lti/message_handler" => return Err(Fallback("add_item lti message handler")),
         "context_external_tool" | "external_tool" => None,
         _ => None,
@@ -184,7 +183,7 @@ pub(crate) async fn add_item_action(
         if a.workflow_state == "deleted" {
             return Err(Fallback("add_item deleted content"));
         }
-        if matches!(kind.as_str(), "assignment" | "quiz")
+        if matches!(kind.as_str(), "assignment" | "quiz" | "discussion_topic")
             && mdb::module_has_active_overrides(pool, cm.id).await?
         {
             return Err(Fallback("add_item SubmissionLifecycleManager recompute"));
@@ -196,6 +195,7 @@ pub(crate) async fn add_item_action(
         "attachment" => ("Attachment", "attachments"),
         "assignment" => ("Assignment", "assignments"),
         "quiz" => ("Quizzes::Quiz", "quizzes"),
+        "discussion_topic" => ("DiscussionTopic", "discussion_topics"),
         "external_url" => ("ExternalUrl", ""),
         "context_external_tool" | "external_tool" => ("ContextExternalTool", ""),
         _ => ("ContextModuleSubHeader", ""),
@@ -204,6 +204,8 @@ pub(crate) async fn add_item_action(
         (None, _) => "unpublished",
         (Some(a), "assignment") => if a.workflow_state == "published" { "active" } else { "unpublished" },
         (Some(a), "quiz") => if a.workflow_state == "available" { "active" } else { "unpublished" },
+        // `DiscussionTopic#published?`; a delayed announcement isn't
+        (Some(a), "discussion_topic") => if a.workflow_state == "unpublished" { "unpublished" } else { "active" },
         (Some(a), _) => if a.workflow_state == "active" { "active" } else { "unpublished" },
     };
     let title = match p("title") {
@@ -269,6 +271,11 @@ pub(crate) async fn add_item_action(
     };
 
     let now = call.ctx.clock.now_naive();
+    // Decided before the write, so a fallback can't make Rails add the tag again.
+    let clear_topic_stream = match (&asset, kind.as_str()) {
+        (Some(a), "discussion_topic") => topic_stream_clear(&call, &cm, workflow_state).await?.then_some(a.id),
+        _ => None,
+    };
     let tag_id = mdb::insert_module_tag(
         pool,
         &NewModuleTag {
@@ -302,6 +309,9 @@ pub(crate) async fn add_item_action(
         )
         .await?;
     }
+    if let Some(topic_id) = clear_topic_stream {
+        canvas_db::discussions_store::delete_topic_stream_items(pool, topic_id).await?;
+    }
     if let Some(a) = &asset {
         mdb::mark_could_be_locked(pool, table, &[a.id]).await?;
     }
@@ -318,6 +328,23 @@ pub(crate) async fn add_item_action(
     }
 }
 
+/// The new tag's stream callbacks on a topic. `clear_stream_items_if_module_is_unpublished`
+/// (after_create) and `clear_discussion_stream_items` (`active` is the column default, so an
+/// unpublished tag counts as a change from it) clear the topic's stream items.
+/// `send_items_to_stream` needs a saved workflow change to `active`, which a new active tag
+/// never has.
+async fn topic_stream_clear(
+    call: &Call,
+    cm: &mdb::ContextModuleRow,
+    tag_state: &str,
+) -> Result<bool, Fallback> {
+    let clear = cm.workflow_state == "unpublished" || tag_state == "unpublished";
+    if clear && !call.ctx.app.test_mode {
+        return Err(Fallback("add_item topic stream clear outside test mode"));
+    }
+    Ok(clear)
+}
+
 async fn render_added(
     call: &Call,
     course: &mdb::CourseRow,
@@ -327,6 +354,23 @@ async fn render_added(
     me: i64,
     now: chrono::NaiveDateTime,
 ) -> Result<axum::response::Response, Fallback> {
+    let body = added_tag_json(call, course, cm, perm, tag_id, me, now, true).await?;
+    Ok(web_json(call, body))
+}
+
+/// `@tag.as_json` with the module item fields `add_item` (and, without
+/// `is_cyoe_able`, `duplicate`) merge into `content_tag`.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn added_tag_json(
+    call: &Call,
+    course: &mdb::CourseRow,
+    cm: &mdb::ContextModuleRow,
+    perm: &mut ModPerm<'_>,
+    tag_id: i64,
+    me: i64,
+    now: chrono::NaiveDateTime,
+    with_cyoe: bool,
+) -> Result<Value, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let tag = mdb::content_tags_by_ids(pool, &[tag_id])
         .await?
@@ -373,10 +417,13 @@ async fn render_added(
         "is_duplicate_able": item_duplicate_able(&tag, &data),
         "can_manage_assign_to": can_manage_assign_to,
     });
-    if let Value::Object(m) = extra {
+    if let Value::Object(mut m) = extra {
+        if !with_cyoe {
+            m.retain(|k, _| k != "is_cyoe_able");
+        }
         inner.extend(m);
     }
-    Ok(web_json(call, body))
+    Ok(body)
 }
 
 /// `module_item_publishable_id`: page url, content id, or the tag id (integers stay integers).

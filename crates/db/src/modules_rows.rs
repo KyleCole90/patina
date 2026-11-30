@@ -4056,6 +4056,12 @@ pub async fn add_item_asset(
              WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted' \
                AND id = $2 ORDER BY id LIMIT 1"
         }
+        // `context.discussion_topics.active`
+        "discussion_topic" => {
+            "SELECT id, title, workflow_state, NULL::text AS submission_types FROM public.discussion_topics \
+             WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted' \
+               AND id = $2 ORDER BY id LIMIT 1"
+        }
         "quiz" => {
             "SELECT id, title, workflow_state, NULL::text AS submission_types FROM public.quizzes \
              WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted' \
@@ -6227,4 +6233,66 @@ pub async fn upsert_module_override_students(
     .execute(pool)
     .await?;
     Ok(())
+}
+
+
+/// `Assignment.active.for_course(course_id).starting_with_title(prefix).pluck(:title)`.
+pub async fn active_assignment_titles_starting_with(
+    pool: &PgPool,
+    course_id: i64,
+    prefix: &str,
+) -> Result<Vec<String>, sqlx::Error> {
+    let pattern = format!("{prefix}%");
+    sqlx::query_scalar(
+        "SELECT title FROM public.assignments
+         WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted' AND type = 'Assignment'
+           AND title ILIKE $2",
+    )
+    .bind(course_id)
+    .bind(pattern)
+    .fetch_all(pool)
+    .await
+}
+
+/// A duplicate source: (title, submission_types, wiki page exists, quiz exists).
+pub async fn assignment_duplicate_source(
+    pool: &PgPool,
+    course_id: i64,
+    assignment_id: i64,
+) -> Result<Option<(String, Option<String>, bool, bool)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT a.title, a.submission_types,
+                EXISTS (SELECT 1 FROM public.wiki_pages w WHERE w.assignment_id = a.id AND w.workflow_state <> 'deleted'),
+                EXISTS (SELECT 1 FROM public.quizzes q WHERE q.assignment_id = a.id AND q.workflow_state <> 'deleted')
+         FROM public.assignments a
+         WHERE a.id = $2 AND a.context_type = 'Course' AND a.context_id = $1",
+    )
+    .bind(course_id)
+    .bind(assignment_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `context_module.content_tags.select(:id, :position)` (`order(position, title)`, deleted included).
+pub async fn module_tag_id_positions(pool: &PgPool, module_id: i64) -> Result<Vec<(i64, Option<i32>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, position FROM public.content_tags WHERE context_module_id = $1 ORDER BY position, title",
+    )
+    .bind(module_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `ContextModule.not_deleted.where(context_id:).starting_with_name(prefix).pluck(:name)`
+/// (no `context_type` filter, as in Rails).
+pub async fn module_names_starting_with(pool: &PgPool, context_id: i64, prefix: &str) -> Result<Vec<String>, sqlx::Error> {
+    let pattern = format!("{prefix}%");
+    sqlx::query_scalar(
+        "SELECT name FROM public.context_modules
+         WHERE context_id = $1 AND workflow_state <> 'deleted' AND name ILIKE $2 AND name IS NOT NULL",
+    )
+    .bind(context_id)
+    .bind(pattern)
+    .fetch_all(pool)
+    .await
 }
