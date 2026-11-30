@@ -47,6 +47,9 @@ pub struct FilesFacts {
     /// `attachment_id` -> whether any active submission on its assignment references it
     /// (for `Attachment#can_read_through_assignment?`).
     pub assignment_submission_attachments: HashMap<(i64, UserId), bool>,
+    /// Module tag id -> `ContentTag#locked_for?(user)` from the user's progression, for
+    /// tags gated by prerequisites or sequential progress. The caller fills it in.
+    pub gated_tag_locks: HashMap<i64, bool>,
 }
 
 /// Polymorphic context of a `Folder` or `Attachment`.
@@ -131,6 +134,8 @@ impl Attachment {
 /// Minimal `context_module` lock details for an attachment's `content_tags`.
 #[derive(Clone, Debug)]
 pub struct ModuleTagInfo {
+    pub tag_id: i64,
+    pub position: Option<i32>,
     pub module_id: i64,
     pub course_id: CourseId,
     pub module_name: Option<String>,
@@ -191,6 +196,8 @@ struct AttachmentRow {
 #[derive(FromRow)]
 struct ModuleTagRow {
     attachment_id: i64,
+    tag_id: i64,
+    position: Option<i32>,
     module_id: i64,
     context_id: i64,
     name: Option<String>,
@@ -356,7 +363,7 @@ pub async fn load_files(pool: &PgPool, scope: &FilesScope) -> Result<Facts, sqlx
     // 3. Context module tags for `could_be_locked` attachments.
     if !could_be_locked_ids.is_empty() {
         let rows: Vec<ModuleTagRow> = sqlx::query_as(
-            "SELECT t.content_id AS attachment_id, m.id AS module_id, m.context_id,
+            "SELECT t.content_id AS attachment_id, t.id AS tag_id, t.position, m.id AS module_id, m.context_id,
                     m.name, m.workflow_state, m.unlock_at, m.prerequisites,
                     m.require_sequential_progress, m.completion_requirements
              FROM public.content_tags t
@@ -379,6 +386,8 @@ pub async fn load_files(pool: &PgPool, scope: &FilesScope) -> Result<Facts, sqlx
                 .entry(r.attachment_id)
                 .or_default()
                 .push(ModuleTagInfo {
+                    tag_id: r.tag_id,
+                    position: r.position,
                     module_id: r.module_id,
                     course_id: CourseId(r.context_id),
                     module_name: r.name,

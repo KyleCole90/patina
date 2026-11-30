@@ -1004,7 +1004,7 @@ fn render_lock_info(
                 "This file is part of an unpublished module and is not available yet.".to_string()
             } else {
                 format!(
-                    "This file is part of the module <b>{mod_name}</b> and hasn't been unlocked yet."
+                    "This file is part of the module <b>{mod_name}</b> and hasn&#39;t been unlocked yet."
                 )
             };
             if workflow_state != "unpublished" {

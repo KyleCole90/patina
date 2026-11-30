@@ -250,14 +250,18 @@ impl Policy<'_> {
                             .is_some_and(|c| self.grants(c, user, "read_as_admin"));
                         let unpublished = tag.module_workflow_state != "active";
                         let future_unlock = tag.module_unlock_at.is_some_and(|t| t > now);
-                        let complex = tag.has_prerequisites
+                        let gated = tag.has_prerequisites
                             || (tag.require_sequential_progress && tag.has_completion_requirements);
+                        let resolved = self.facts.files.gated_tag_locks.get(&tag.tag_id).copied();
+                        let complex = gated && resolved.is_none();
                         let locked = if course_admin {
                             false
                         } else if unpublished || future_unlock {
                             true
+                        } else if gated {
+                            resolved.unwrap_or(true)
                         } else {
-                            complex
+                            false
                         };
                         if !locked {
                             all_locked = false;
