@@ -1,0 +1,23 @@
+# Wave 14: accounts (slot 9)
+
+Start `2026-11-30T08:30Z`, end `2026-11-30T15:04Z`. Gate 1 = `rust/scripts/accounts/w14_side.sh b1..b5` (fresh setup per side; status, Location, normalized body, and a DB dump; the Rust side prints the fallbacks it logged). Gate 2 = check-suite ids of each touched spec file, Rails-only vs Rust on slot 9. Gate 3 = `served="rust"` on the touched routes in the Rust log of the gate 2 run. Gate 4: saving `allowed_services` unchanged in update_api failed `accounts_api_spec.rb:833` ("updates services"), 1 of 194; reverted. Final gates ran on a build rebased onto `11295eeb960`; `table_tests` passes.
+
+Commits (cp13 requests moved):
+- `12ee89c5332` dev_keys `groups_in_first_seen_order` lib test: the group is now named "OAuth 2" (fixes the failing test on HEAD).
+- `9d2f7a43172` (shared, new module) `canvas_core::security`: `encrypt_password`/`decrypt_password` with Ruby's `Base64.encode64` wrapping.
+- `49c7978239e` (slot 10's `groups_collab.rs`, one route) `/accounts/:id/groups/` with a trailing slash (1 unregistered).
+- `3a73c0f7cd2` accounts tail: update_api `account[services]` (1) and reparenting a subaccount whose subtree has no courses, user associations or LTI context controls (2); account notification dates `Date._parse` drops become "can't be blank" (1); accounts#settings announcements pages, including a followed Next link (2), `settings[:provision]` unless `new_quizzes_separators` is on (1), and the Slack key: masked on the page, encrypted on update (2); reports_tab last-run history (1) and the reports API `description_html`/`parameters_html` cut from the captured tab (1); site admin `read_messages` on admin_tools (1); the Apps pages `/accounts/:id/apps*` (3 unregistered) and the unconfigured `learn_platform` filters/categories (2 unregistered). Fixed on the way: the update form now keeps nil settings unless `account[settings]` is sent (Rails prunes only in `settings=`), and the sis-id parent lookup is scoped to the domain root as `api_find` does. 18 of the 26 cp13 requests in my area now run in Rust; the other 8 are listed below.
+
+Gate results: g1 b1 21/21, b2 17/17, b3 10/10, b4 9/9, b5 11/11 identical, DB dumps equal; the Rust side logged only refusals (unauthorized, no login, sub-account Apps) and the intended fallbacks (announcement page out of range or with another query param, reparent into its own subtree or with a course below). g2: account_notifications_api 33/33, accounts_api 194/194, account_reports_api 21/21, groups_admin 1/1, admin_tools 39/39, admin_settings_announcements 10/10, admin_settings_tab 36/36, account_admin_settings 28/28 in both modes; apps_page_spec (not in the check suite) fails 3/3 in both modes. g3: on the touched routes 349 `served="rust"`, 1 proxied (`unmapped IANA time zone`, routes-tail's).
+
+Allowed diffs, normalized in `w14_lib.py`: setup ids, uuids, anonymous ids and timestamps; layout whitespace; `ENV` compared as a dict (its key order already differed on this page before this wave); report run timings.
+
+Left, with reasons:
+- csp_settings with external tools (2): both examples assert `example1.com`, an RSpec stub of `HostUrl.context_host` in the spec process (csp_settings_spec.rb:28). Real blocker.
+- accounts#settings external_integration_keys (1): the spec registers the key types and their rights in its own process (`ExternalIntegrationKey.key_type`). Real blocker.
+- LTI developer key (1): needs `Lti::Registration#canvas_configuration` and the IMS registration's `as_json`, the LTI area's serializers.
+- remove_user (3: full cascade 2, `sis_user_id:` 1): measured, not ported. Rails deletes the enrollments (and their states), pseudonyms and account users, retires the channels, rebuilds account associations, empties `root_account_ids`, writes a flash into the session and answers with the whole `User#to_json`. Setup, dump and the Rails answers are in `/scratch/wave14-leftovers/accounts/b6_*`.
+- test_ldap_connections (1): opens a TCP socket to the provider's host; canvas-web has no async DNS/TCP client without adding tokio's `net` feature, and the controller belongs to page-shell.
+- Reparenting with courses, user associations or context controls below, or into its own subtree: still Rails (`update_account_associations`).
+
+Cost: Ruby lines 1,402 (accounts 1,212 + dev-keys 190, route-groups.md). Rust +754/-52 over these commits, gate scripts +356. Shared-layer changes: `9d2f7a43172` (new core module), `49c7978239e` (one route in groups_collab.rs). Slowed by: release builds queued behind six others (25-40 min each), two of my gates passing vacuously until `w14_side.sh` printed the Rust fallbacks, and one refused commit (accounts.rs changed under me).
