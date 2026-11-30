@@ -404,6 +404,7 @@ async fn create_action(
             db::update_rubric_assessment(
                 pool,
                 ra.id,
+                replace_ratings,
                 me,
                 final_score,
                 data_yaml.as_deref(),

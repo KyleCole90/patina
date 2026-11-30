@@ -1530,7 +1530,7 @@ pub async fn insert_rubric_assessment(
     root_account_id: i64,
     now: NaiveDateTime,
 ) -> Result<SgRubricAssessment, sqlx::Error> {
-    sqlx::query_as::<_, SgRubricAssessment>(
+    let row = sqlx::query_as::<_, SgRubricAssessment>(
         "INSERT INTO public.rubric_assessments
             (user_id, rubric_id, rubric_association_id, score, data, artifact_id, artifact_type,
              assessment_type, assessor_id, artifact_attempt, hide_points, root_account_id,
@@ -1554,12 +1554,18 @@ pub async fn insert_rubric_assessment(
     .bind(root_account_id)
     .bind(now)
     .fetch_one(pool)
-    .await
+    .await?;
+    version_rubric_assessment(pool, row.id, None, now).await?;
+    Ok(row)
 }
 
+/// `RubricAssociation#assess`'s save of a found assessment. `ratings_replaced`:
+/// it assigned `score` and `data` (the criteria params had ratings).
+#[allow(clippy::too_many_arguments)]
 pub async fn update_rubric_assessment(
     pool: &PgPool,
     id: i64,
+    ratings_replaced: bool,
     assessor_id: i64,
     score: Option<f64>,
     data_yaml: Option<&str>,
@@ -1567,7 +1573,8 @@ pub async fn update_rubric_assessment(
     hide_points: bool,
     now: NaiveDateTime,
 ) -> Result<SgRubricAssessment, sqlx::Error> {
-    sqlx::query_as::<_, SgRubricAssessment>(
+    let before = rubric_assessment_attrs(pool, id).await?;
+    let row = sqlx::query_as::<_, SgRubricAssessment>(
         "UPDATE public.rubric_assessments
          SET assessor_id = $1, score = $2, data = $3, artifact_attempt = $4,
              hide_points = $5, updated_at = $6
@@ -1584,7 +1591,67 @@ pub async fn update_rubric_assessment(
     .bind(now)
     .bind(id)
     .fetch_one(pool)
-    .await
+    .await?;
+    // `check_if_changes_are_worth_versioning` runs before `htmlify_rating_comments`,
+    // so assigned ratings with comments differ from the stored ones (which
+    // carry `comments_html`).
+    let force = ratings_replaced && data_yaml.is_some_and(ratings_have_comments);
+    let lead: &[&str] = if ratings_replaced {
+        &["rubric_association_id", "assessor_id", "score", "data", "hide_points"]
+    } else {
+        &["rubric_association_id", "assessor_id", "hide_points"]
+    };
+    version_rubric_assessment(pool, id, Some((&before, lead, force)), now).await?;
+    Ok(row)
+}
+
+fn ratings_have_comments(data_yaml: &str) -> bool {
+    use canvas_core::yaml::Value as Y;
+    let Ok(Y::Array(ratings)) = canvas_core::yaml::decode(data_yaml) else {
+        return false;
+    };
+    ratings.iter().any(|r| match r {
+        Y::Hash(h) => h.iter().any(|(k, v)| {
+            matches!(k, Y::Symbol(k) if k == "comments") && matches!(v, Y::Str(c) if !c.trim().is_empty())
+        }),
+        _ => false,
+    })
+}
+
+fn version_error(e: crate::assignment_versions::VersionError) -> sqlx::Error {
+    match e {
+        crate::assignment_versions::VersionError::Db(e) => e,
+        crate::assignment_versions::VersionError::Unsupported(r) => sqlx::Error::Protocol(r.into()),
+    }
+}
+
+async fn rubric_assessment_attrs(pool: &PgPool, id: i64) -> Result<crate::assignment_versions::RowAttrs, sqlx::Error> {
+    crate::assignment_versions::load_table_attrs(pool, "rubric_assessments", id).await.map_err(version_error)
+}
+
+/// `simply_versioned` on `RubricAssessment`: a version on create, and on an
+/// update that changed more than `updated_at`.
+async fn version_rubric_assessment(
+    pool: &PgPool,
+    id: i64,
+    before: Option<(&crate::assignment_versions::RowAttrs, &[&str], bool)>,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    use crate::assignment_versions as av;
+    let mut after = rubric_assessment_attrs(pool, id).await?;
+    after.set("updated_at", av::yaml_time(now));
+    let yaml = match before {
+        None => {
+            after.set("created_at", av::yaml_time(now));
+            after.new_record_version_yaml()
+        }
+        Some((b, _, false)) if b.same_except_updated_at(&after) => return Ok(()),
+        Some((_, lead, _)) => after.version_yaml(lead),
+    };
+    let mut tx = pool.begin().await?;
+    // `simply_versioned` with no `keep`
+    av::insert_typed_version(&mut tx, "RubricAssessment", id, &yaml, i32::MAX, now).await?;
+    tx.commit().await
 }
 
 pub async fn incomplete_assessment_request_assessor_ids(
@@ -2785,6 +2852,7 @@ pub async fn publish_provisional_rubric_assessments(
         .await?;
 
         if let Some((eid, hide_points)) = existing {
+            let before = rubric_assessment_attrs(pool, eid).await?;
             sqlx::query(
                 "UPDATE public.rubric_assessments
                  SET score = $2, data = $3, updated_at = $4
@@ -2796,6 +2864,8 @@ pub async fn publish_provisional_rubric_assessments(
             .bind(now)
             .execute(pool)
             .await?;
+            // `publish_rubric_assessments!` assigns `score` and `data`
+            version_rubric_assessment(pool, eid, Some((&before, &["score", "data"], false)), now).await?;
             published.push(PublishedRubricAssessment {
                 provisional_id: ra.id,
                 id: eid,
@@ -2823,6 +2893,7 @@ pub async fn publish_provisional_rubric_assessments(
             .bind(ra.root_account_id)
             .fetch_one(pool)
             .await?;
+            version_rubric_assessment(pool, id, None, now).await?;
             // `rubric_assessments.build` leaves `hide_points` at its default
             published.push(PublishedRubricAssessment {
                 provisional_id: ra.id,

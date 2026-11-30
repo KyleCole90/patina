@@ -1157,6 +1157,7 @@ async fn api_update_action(
             sgdb::update_rubric_assessment(
                 pool,
                 existing.id,
+                replace_ratings,
                 viewer,
                 ra_score,
                 data_yaml.as_deref(),

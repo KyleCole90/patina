@@ -264,6 +264,10 @@ where
                 json_yaml(s).ok_or(bad("assignment version settings"))?
             }
             ("settings", _, _) if is_assignment => return Err(bad("assignment version settings")),
+            // `RubricAssessment` `serialize :data`
+            ("data", _, Some(s)) if table == "rubric_assessments" => {
+                yaml::decode(s).map_err(|_| bad("rubric assessment version data"))?
+            }
             (_, "timestamp", Some(s)) => NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f")
                 .map(yaml_time)
                 .map_err(|_| bad("assignment version timestamp"))?,
