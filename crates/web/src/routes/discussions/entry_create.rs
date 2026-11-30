@@ -85,7 +85,18 @@ pub(crate) async fn create_entry(
             };
             let d = pdepth.unwrap_or(0) + 1;
             if d > 50 {
-                return Err(Fallback("discussion_entry#add_reply max depth"));
+                // `validate_depth` fails the save: `render json: @entry.errors`
+                if call.params.has("attachment") {
+                    return Err(Fallback("discussion_entry#add_reply max depth"));
+                }
+                return Ok(call.enc.render(
+                    axum::http::StatusCode::BAD_REQUEST,
+                    serde_json::json!({ "errors": { "base": [{
+                        "attribute": null,
+                        "message": "Maximum entry depth reached",
+                        "type": "Maximum entry depth reached",
+                    }] } }),
+                ));
             }
             (Some(proot.unwrap_or(pid)), d)
         }
