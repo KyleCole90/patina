@@ -4815,3 +4815,46 @@ pub async fn courses_add_account_associations(pool: &PgPool, user_id: i64, cours
     .fetch_one(pool)
     .await
 }
+
+/// `users#invite_users`' existing-user check: active logins in the root
+/// whose user has a non-retired email channel matching `LOWER(path)`:
+/// (path, user_id, uuid, account_id, user name, account name).
+pub async fn invite_existing_rows(
+    pool: &PgPool,
+    root_id: i64,
+    email_lower: &str,
+) -> Result<Vec<(String, i64, Option<String>, i64, Option<String>, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT cc.path, p.user_id, u.uuid, p.account_id, u.name, a.name
+         FROM public.pseudonyms p
+         JOIN public.users u ON u.id = p.user_id
+         JOIN public.communication_channels cc ON cc.user_id = u.id
+         JOIN public.accounts a ON a.id = p.account_id
+         WHERE p.workflow_state <> 'deleted' AND p.account_id = $1
+           AND cc.path_type = 'email' AND LOWER(cc.path) = $2 AND cc.workflow_state <> 'retired'",
+    )
+    .bind(root_id)
+    .bind(email_lower)
+    .fetch_all(pool)
+    .await
+}
+
+/// The same scope with an unconfirmed matching channel (retired included).
+pub async fn invite_unconfirmed_exists(pool: &PgPool, root_id: i64, email_lower: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.pseudonyms p
+                        JOIN public.communication_channels cc ON cc.user_id = p.user_id
+                        WHERE p.workflow_state <> 'deleted' AND p.account_id = $1
+                          AND cc.path_type = 'email' AND LOWER(cc.path) = $2
+                          AND cc.workflow_state = 'unconfirmed')",
+    )
+    .bind(root_id)
+    .bind(email_lower)
+    .fetch_one(pool)
+    .await
+}
+
+/// A user's uuid.
+pub async fn user_uuid(pool: &PgPool, user_id: i64) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT uuid FROM public.users WHERE id = $1").bind(user_id).fetch_optional(pool).await.map(Option::flatten)
+}

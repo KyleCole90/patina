@@ -610,5 +610,123 @@ async fn invite_users_action(call: Call, raw_course: String) -> Outcome {
     if !open_reg && !can_manage_logins {
         return Ok(unauthorized(&call));
     }
-    Err(Fallback("users#invite_users user creation"))
+    // `User.token(id, uuid)`
+    fn token(id: i64, uuid: &str) -> String {
+        use sha2::{Digest, Sha256};
+        format!("{id}_{:x}", Sha256::digest(uuid.as_bytes()))
+    }
+    let simple_email = |e: &str| {
+        let Some((local, domain)) = e.split_once('@') else { return false };
+        !local.is_empty()
+            && local.chars().all(|c| c.is_ascii_alphanumeric() || "._+-".contains(c))
+            && domain.contains('.')
+            && domain.split('.').all(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+    };
+    let users: Vec<crate::api::Param> = match call.params.value("users") {
+        None | Some(crate::api::Param::Null) => Vec::new(),
+        Some(crate::api::Param::List(l)) => l.clone(),
+        Some(_) => return Err(Fallback("users#invite_users non-list users")),
+    };
+    // every fallback runs before the first user is saved
+    enum Plan {
+        Missing,
+        Existing(Vec<(String, i64, Option<String>, i64, Option<String>, Option<String>)>, bool),
+        Create(String, String, String),
+    }
+    let mut plans = Vec::new();
+    for u in &users {
+        let crate::api::Param::Hash(h) = u else { return Err(Fallback("users#invite_users non-hash user")) };
+        let email = match h.get("email") {
+            None | Some(crate::api::Param::Null) => None,
+            Some(crate::api::Param::Str(s)) => Some(s.as_str()),
+            Some(_) => return Err(Fallback("users#invite_users non-string email")),
+        };
+        let Some(email) = email.filter(|e| !e.trim().is_empty()) else {
+            plans.push(Plan::Missing);
+            continue;
+        };
+        if !simple_email(email) {
+            return Err(Fallback("users#invite_users email validation"));
+        }
+        let lower = email.to_ascii_lowercase();
+        let rows = db::invite_existing_rows(pool, root_id, &lower).await?;
+        if rows.len() > 1 {
+            return Err(Fallback("users#invite_users several matching logins"));
+        }
+        if !rows.is_empty() {
+            let unconfirmed = db::invite_unconfirmed_exists(pool, root_id, &lower).await?;
+            plans.push(Plan::Existing(rows, unconfirmed));
+            continue;
+        }
+        let name = match h.get("name") {
+            None | Some(crate::api::Param::Null) => email.to_string(),
+            Some(crate::api::Param::Str(s)) => s.clone(),
+            Some(_) => return Err(Fallback("users#invite_users non-string name")),
+        };
+        // `User#infer_defaults`' sortable name for one or two plain words
+        let words: Vec<&str> = name.split(' ').collect();
+        if words.len() > 2
+            || words.iter().any(|w| w.is_empty() || !w.chars().all(|c| c.is_ascii_alphanumeric() || "@._-+".contains(c)))
+        {
+            return Err(Fallback("users#invite_users new user name parts"));
+        }
+        let sortable = match words.as_slice() {
+            [first, last] => format!("{last}, {first}"),
+            _ => name.clone(),
+        };
+        plans.push(Plan::Create(email.to_string(), name, sortable));
+    }
+    let mut invited = Vec::new();
+    let mut errored = Vec::new();
+    for (u, plan) in users.iter().zip(plans) {
+        let serde_json::Value::Object(mut obj) = u.to_json() else { unreachable!("checked hash") };
+        match plan {
+            Plan::Missing => {
+                obj.insert("error".into(), json!("email required"));
+                errored.push(serde_json::Value::Object(obj));
+            }
+            Plan::Existing(rows, unconfirmed) => {
+                let existing: Vec<serde_json::Value> = rows
+                    .into_iter()
+                    .map(|(address, user_id, uuid, account_id, user_name, account_name)| {
+                        json!({
+                            "address": address,
+                            "user_id": user_id,
+                            "user_token": token(user_id, uuid.as_deref().unwrap_or("")),
+                            "user_name": user_name,
+                            "account_id": account_id,
+                            "account_name": account_name,
+                        })
+                    })
+                    .collect();
+                let message = if unconfirmed {
+                    "The email address provided conflicts with an existing user's email that is awaiting verification. Please add the user by either SIS ID or Login ID."
+                } else {
+                    "Matching user(s) already exist"
+                };
+                obj.insert("errors".into(), json!([{ "message": message }]));
+                obj.insert("existing_users".into(), serde_json::Value::Array(existing));
+                errored.push(serde_json::Value::Object(obj));
+            }
+            Plan::Create(email, name, sortable) => {
+                let uuid = super::profile_api::securish_uuid();
+                let id = db::create_user_list_user(
+                    pool,
+                    root_id,
+                    &name,
+                    &sortable,
+                    &uuid,
+                    &canvas_db::submissions_grading::generate_uuid_v4(),
+                    &email,
+                    &crate::routes::auth::crypto::canvas_slug(None, 25),
+                    call.ctx.clock.now_naive(),
+                )
+                .await?;
+                obj.insert("id".into(), json!(id));
+                obj.insert("user_token".into(), json!(token(id, &uuid)));
+                invited.push(serde_json::Value::Object(obj));
+            }
+        }
+    }
+    Ok(call.json(json!({ "invited_users": invited, "errored_users": errored })))
 }
