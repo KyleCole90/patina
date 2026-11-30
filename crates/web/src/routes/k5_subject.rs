@@ -236,9 +236,6 @@ pub(crate) async fn course_show_k5_subject(
     course: cdb::CourseFull,
     cookie_header: Option<String>,
 ) -> Result<Response, Fallback> {
-    if shell.fake_student() {
-        return Err(Fallback("student view user"));
-    }
     let pool = req.ctx.app.db.default_pool();
     if unported::account_notifications(pool).await? {
         return Err(Fallback("courses#show global announcements"));
@@ -301,7 +298,8 @@ pub(crate) async fn course_show_k5_subject(
 
     let is_available = course.workflow_state == "available";
     let is_published = is_available || course.workflow_state == "completed";
-    let is_student = is_available && cdb::user_is_student_in_course(pool, cid, me).await?;
+    // `user_is_student?` leaves out the student view's StudentViewEnrollment
+    let is_student = is_available && !shell.fake_student() && cdb::user_is_student_in_course(pool, cid, me).await?;
     let is_student_or_fake_student =
         is_available && k5db::user_is_student_or_fake_student(pool, cid, me).await?;
     let is_instructor =
@@ -571,6 +569,10 @@ pub(crate) async fn course_show_k5_subject(
     );
     env.insert("INCOMPLETE_REGISTRATION".into(), Value::Null);
     env.insert("USER_EMAIL".into(), json!(email));
+    // `set_badge_counts_for` runs before `set_tutorial_js_env`
+    if let Some(badge) = ctx.badge() {
+        env.insert("badge_counts".into(), json!({ "submissions": badge }));
+    }
     let fenv = FlagEnv {
         pool,
         registry: &req.ctx.app.flags,
@@ -656,7 +658,9 @@ pub(crate) async fn course_show_k5_subject(
     env.insert("STUDENT_PLANNER_ENABLED".into(), json!(planner_enabled));
     env.insert("TABS".into(), Value::Array(tabs_json));
     env.insert("OBSERVED_USERS_LIST".into(), Value::Array(obs.users_json.clone()));
-    env.insert("TAB_CONTENT_ONLY".into(), json!(false));
+    // `embed_mode`: the tab content alone, with no headers
+    let embed_mode = crate::routes::submissions::value_to_boolean(req.params.get("embed"));
+    env.insert("TAB_CONTENT_ONLY".into(), json!(embed_mode));
     env.insert("SHOW_IMMERSIVE_READER".into(), json!(show_immersive_reader));
     env.insert("GRADING_SCHEME".into(), grading_scheme_val);
     env.insert("POINTS_BASED".into(), json!(points_based));
@@ -759,6 +763,7 @@ pub(crate) async fn course_show_k5_subject(
         head_extra,
         keyboard_navigation: m.keyboard_navigation,
         student_view_button,
+        no_headers: embed_mode,
         ..Page::default()
     });
     let mut res = page::render(&req, &shell, page).await?;
@@ -1129,6 +1134,10 @@ pub(crate) async fn course_show_k5_homeroom(
     );
     env.insert("INCOMPLETE_REGISTRATION".into(), Value::Null);
     env.insert("USER_EMAIL".into(), json!(email));
+    // `set_badge_counts_for` runs before `set_tutorial_js_env`
+    if let Some(badge) = ctx.badge() {
+        env.insert("badge_counts".into(), json!({ "submissions": badge }));
+    }
     let fenv = FlagEnv {
         pool,
         registry: &req.ctx.app.flags,
