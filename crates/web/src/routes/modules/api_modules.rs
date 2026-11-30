@@ -960,12 +960,19 @@ async fn duplicate_action(
         }
     }
 
-    duplicate_module_rows(&call, &course, module_id, me).await
+    duplicate_module_rows(&call, &course, &mut perm, module_id, me, lang.as_deref()).await
 }
 
 /// `old_module.duplicate(user:)`, `save!`, `insert_at(old.position + 1)`, for
 /// modules whose items are assignments, text headers and URLs.
-async fn duplicate_module_rows(call: &Call, course: &mdb::CourseRow, module_id: i64, me: Option<i64>) -> Outcome {
+async fn duplicate_module_rows(
+    call: &Call,
+    course: &mdb::CourseRow,
+    perm: &mut ModPerm<'_>,
+    module_id: i64,
+    me: Option<i64>,
+    lang: Option<&str>,
+) -> Outcome {
     let pool = call.ctx.app.db.default_pool();
     let fb = || Fallback("context_modules_api duplicate deep copy");
     let old = mdb::context_modules_by_ids(pool, &[module_id]).await?.into_iter().next().ok_or_else(fb)?;
@@ -982,20 +989,15 @@ async fn duplicate_module_rows(call: &Call, course: &mdb::CourseRow, module_id: 
         }
         match t.content_type_str() {
             "ContextModuleSubHeader" | "ExternalUrl" => sources.push(None),
-            "Assignment" => {
-                let aid = t.content_id.ok_or_else(fb)?;
-                let Some((title, st, has_page, has_quiz)) = mdb::assignment_duplicate_source(pool, course.id, aid).await?
-                else {
-                    return Err(fb());
-                };
-                let st = st.unwrap_or_default();
-                if has_page || has_quiz || st.contains("online_quiz") || st.contains("wiki_page") || st.contains("discussion_topic") {
-                    return Err(fb());
+            "Assignment" | "WikiPage" | "DiscussionTopic" => {
+                let me = me.ok_or_else(fb)?;
+                let id = t.content_id.ok_or_else(fb)?;
+                if t.content_type_str() == "Assignment" {
+                    if let Some(why) = canvas_db::assignments_store::duplicate_unsupported(pool, id).await? {
+                        return Err(Fallback(why));
+                    }
                 }
-                if let Some(why) = canvas_db::assignments_store::duplicate_unsupported(pool, aid).await? {
-                    return Err(Fallback(why));
-                }
-                sources.push(Some((aid, title)));
+                sources.push(Some(super::duplicate_content::plan(call, course, perm, t.content_type_str(), id, me, lang).await?));
             }
             _ => return Err(fb()),
         }
@@ -1007,14 +1009,9 @@ async fn duplicate_module_rows(call: &Call, course: &mdb::CourseRow, module_id: 
     let now = call.ctx.clock.now_naive();
     // each copy is saved before the next title is picked
     let mut contents = Vec::with_capacity(sources.len());
-    for src in &sources {
+    for src in sources {
         contents.push(match src {
-            Some((aid, title)) => {
-                let copy = super::api_items::assignment_copy_title(pool, course.id, title).await?;
-                let id = crate::routes::assignments::duplicate_assignment(call, course.id, course.root_account_id, *aid, &copy, now)
-                    .await?;
-                Some((id, copy))
-            }
+            Some(plan) => Some(plan.run(call, course, me.ok_or_else(fb)?, now).await?),
             None => None,
         });
     }
@@ -1044,12 +1041,12 @@ async fn duplicate_module_rows(call: &Call, course: &mdb::CourseRow, module_id: 
         now,
     )
     .await?;
-    let mut new_asg_ids = Vec::new();
+    let mut locked: Vec<(&'static str, i64)> = Vec::new();
     for (t, content) in living.iter().zip(&contents) {
         let (content_id, title) = match content {
-            Some((id, title)) => {
-                new_asg_ids.push(*id);
-                (*id, title.as_str())
+            Some(d) => {
+                locked.push((d.table, d.id));
+                (d.id, d.title.as_str())
             }
             None => (t.content_id.unwrap_or(0), t.title.as_deref().unwrap_or("")),
         };
@@ -1072,8 +1069,8 @@ async fn duplicate_module_rows(call: &Call, course: &mdb::CourseRow, module_id: 
         )
         .await?;
     }
-    if !new_asg_ids.is_empty() {
-        mdb::mark_could_be_locked(pool, "assignments", &new_asg_ids).await?;
+    for (table, id) in &locked {
+        mdb::mark_could_be_locked(pool, table, &[*id]).await?;
     }
     super::api_modules_writes::move_module_position(
         pool,

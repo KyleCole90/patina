@@ -181,11 +181,27 @@ def dup_rows(c):
     return sql(f"""
       SELECT t.title, t.position, t.workflow_state, t.indent, t.content_type FROM content_tags t
       WHERE t.context_id = {c} AND t.context_type = 'Course' AND t.tag_type = 'context_module' ORDER BY t.position, t.title;
-      SELECT a.title, a.workflow_state, a.position, a.points_possible, a.duplicate_of_id IS NOT NULL, a.could_be_locked,
+      SELECT a.title, a.type, a.workflow_state, a.position, a.points_possible, a.duplicate_of_id IS NOT NULL, a.could_be_locked,
+        a.peer_review_count, a.grading_type, a.due_at - a.created_at > interval '4 days', a.parent_assignment_id IS NOT NULL,
+        (SELECT p.title FROM assignments p WHERE p.id = a.parent_assignment_id), a.lti_context_id IS NOT NULL,
         (SELECT count(*) FROM versions v WHERE v.versionable_type = 'Assignment' AND v.versionable_id = a.id),
+        (SELECT md5(string_agg(v.number || regexp_replace(regexp_replace(v.yaml, '[0-9a-f]{{8}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{12}}', 'U', 'g'), '[0-9]', '', 'g'), '|' ORDER BY v.number))
+         FROM versions v WHERE v.versionable_type = 'Assignment' AND v.versionable_id = a.id),
         (SELECT count(*) FROM post_policies p WHERE p.assignment_id = a.id),
         (SELECT count(*) FROM submissions s WHERE s.assignment_id = a.id)
-      FROM assignments a WHERE a.context_id = {c} AND a.context_type = 'Course' ORDER BY a.title""")
+      FROM assignments a WHERE a.context_id = {c} AND a.context_type = 'Course' ORDER BY a.title;
+      SELECT 'page', w.title, w.url, w.workflow_state, w.user_id IS NOT NULL, regexp_replace(w.body, '[0-9]', '', 'g'),
+        (SELECT count(*) FROM attachment_associations aa WHERE aa.context_type = 'WikiPage' AND aa.context_id = w.id),
+        (SELECT string_agg(coalesce(aa.user_id::text, '-') || coalesce(aa.context_concern, '') , ',') FROM attachment_associations aa WHERE aa.context_type = 'WikiPage' AND aa.context_id = w.id),
+        (SELECT count(*) FROM versions v WHERE v.versionable_type = 'WikiPage' AND v.versionable_id = w.id),
+        (SELECT md5(string_agg(v.number || regexp_replace(regexp_replace(v.yaml, '^ *(utc|zone|name):.*\n', '', 'gn'), '[0-9]', '', 'g'), '|')) FROM versions v WHERE v.versionable_type = 'WikiPage' AND v.versionable_id = w.id),
+        (SELECT count(*) FROM wiki_page_lookups l WHERE l.wiki_page_id = w.id)
+      FROM wiki_pages w WHERE w.context_id = {c} AND w.context_type = 'Course' ORDER BY w.title;
+      SELECT 'topic', t.title, t.workflow_state, t.pinned, t.position, t.user_id IS NOT NULL, t.message, t.could_be_locked, t.last_reply_at IS NULL,
+        (SELECT string_agg(p.workflow_state || ':' || p.subscribed::text, ',') FROM discussion_topic_participants p WHERE p.discussion_topic_id = t.id),
+        (SELECT count(*) FROM attachment_associations aa WHERE aa.context_type = 'DiscussionTopic' AND aa.context_id = t.id),
+        (SELECT count(*) FROM stream_items si WHERE si.asset_type = 'DiscussionTopic' AND si.asset_id = t.id)
+      FROM discussion_topics t WHERE t.context_id = {c} AND t.context_type = 'Course' ORDER BY t.title""")
 
 
 def dup_norm(body):
@@ -195,7 +211,8 @@ def dup_norm(body):
     return re.sub(r'"id":\d+', '"id":"<N>"', body)
 
 
-for name, key, who in (("hw", "hw", "teacher"), ("copy of copy", "essay", "teacher"), ("hw again", "hw", "teacher"),
+for name, key, who in (("page", "pg", "teacher"), ("topic", "tp", "teacher"), ("pinned topic", "pin", "teacher"),
+                       ("page again", "pg", "teacher"), ("peer review", "pr", "teacher"), ("hw", "hw", "teacher"), ("copy of copy", "essay", "teacher"), ("hw again", "hw", "teacher"),
                        ("attachment", "att", "teacher"), ("student", "hw", "dup_student")):
     res = []
     for base, k in ((rails, 0), (rust, 1)):
@@ -218,7 +235,7 @@ def mod_rows(c):
       FROM context_modules m WHERE m.context_id = {c} AND m.context_type = 'Course' ORDER BY m.position, m.name""") + dup_rows(c)
 
 
-for name, key, who in (("module", "dup_mod", "teacher"), ("module again", "dup_mod", "teacher"),
+for name, key, who in (("mixed module", "mixed", "teacher"), ("module", "dup_mod", "teacher"), ("module again", "dup_mod", "teacher"),
                        ("quiz module", "quiz_mod", "teacher"), ("module student", "dup_mod", "dup_student")):
     res = []
     for base, k in ((rails, 0), (rust, 1)):

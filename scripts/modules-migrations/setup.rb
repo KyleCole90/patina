@@ -117,6 +117,7 @@ topic_cases = {}
 end
 
 dup_student, dup_student_pid = make_user("Dup Stud", "dup_stud@example.com", root)
+root.enable_feature!(:allow_attachment_association_creation)
 dup_cases = %w[a b].map do |k|
   c = Course.create!(name: "Dup #{k}", account: root, root_account: root, workflow_state: "available")
   c.enroll_teacher(teacher, enrollment_state: "active")
@@ -138,7 +139,24 @@ dup_cases = %w[a b].map do |k|
   dm.add_item(type: "external_url", title: "Site", url: "https://example.com/x", new_tab: true)
   qm = c.context_modules.create!(name: "Quizzy")
   qm.add_item(type: "quiz", id: c.quizzes.create!(title: "Q").id)
-  { course: c.id, hw: t_hw.id, essay: t_essay.id, att: t_att.id, dup_mod: dm.id, quiz_mod: qm.id }
+  c.enable_feature!(:peer_review_allocation_and_grading)
+  pra = c.assignments.create!(title: "PR HW", points_possible: 10, peer_reviews: true, peer_review_count: 2,
+                              submission_types: "online_text_entry", workflow_state: "published")
+  PeerReview::PeerReviewCreatorService.call(parent_assignment: pra, points_possible: 4, grading_type: "points",
+                                            due_at: 5.days.from_now.change(usec: 0))
+  t_pr = m.add_item(type: "assignment", id: pra.id)
+  linked = Attachment.create!(context: c, filename: "l.txt", display_name: "l.txt", uploaded_data: StringIO.new("y"))
+  pg = c.wiki_pages.create!(title: "Notes Page", body: %(<p><a href="/courses/#{c.id}/files/#{linked.id}/download">file</a></p>), saving_user: teacher)
+  t_pg = m.add_item(type: "wiki_page", id: pg.id, indent: 1)
+  tp = c.discussion_topics.create!(title: "Chat", message: "<p>hi</p>", user: teacher)
+  t_tp = m.add_item(type: "discussion_topic", id: tp.id)
+  pin = c.discussion_topics.create!(title: "Pinned", message: "x", user: teacher, pinned: true)
+  t_pin = m.add_item(type: "discussion_topic", id: pin.id)
+  mm = c.context_modules.create!(name: "Mixed")
+  mm.add_item(type: "wiki_page", id: c.wiki_pages.create!(title: "Mixed Page", body: "plain").id)
+  mm.add_item(type: "discussion_topic", id: c.discussion_topics.create!(title: "Mixed Topic", message: "m", user: teacher).id)
+  mm.add_item(type: "assignment", id: c.assignments.create!(title: "Mixed HW", workflow_state: "published").id)
+  { course: c.id, hw: t_hw.id, essay: t_essay.id, att: t_att.id, dup_mod: dm.id, quiz_mod: qm.id, pr: t_pr.id, pg: t_pg.id, tp: t_tp.id, pin: t_pin.id, mixed: mm.id }
 end
 
 paced = %w[a b].map do |k|

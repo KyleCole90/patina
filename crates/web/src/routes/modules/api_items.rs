@@ -1563,19 +1563,11 @@ async fn duplicate_action(
         return Ok(super::bad_request_msg(&call, "Item cannot be duplicated"));
     }
 
-    if tag.content_type_str() != "Assignment" {
-        return Err(Fallback("context_module_items_api duplicate deep copy"));
-    }
     let me = me.ok_or(Fallback("duplicate without user"))?;
     let src_id = tag.content_id.ok_or(Fallback("duplicate tag content"))?;
-    let Some((src_title, st, has_page, has_quiz)) = mdb::assignment_duplicate_source(pool, course.id, src_id).await? else {
-        return Err(Fallback("context_module_items_api duplicate deep copy"));
-    };
-    // `can_duplicate?` and the copies `duplicate` makes beside the assignment
-    let st = st.unwrap_or_default();
-    if has_page || has_quiz || st.contains("online_quiz") || st.contains("wiki_page") || st.contains("discussion_topic") {
-        return Err(Fallback("context_module_items_api duplicate deep copy"));
-    }
+    let plan = super::duplicate_content::plan(&call, &course, &mut perm, tag.content_type_str(), src_id, me, lang.as_deref())
+        .await
+        .map_err(|_| Fallback("context_module_items_api duplicate deep copy"))?;
     // the new tag's `update_course_pace_module_items` and `update_module_item_submissions`
     if super::course_has_course_paces_setting(&course) && mdb::course_has_published_paces(pool, course.id).await? {
         return Err(Fallback("context_module_items_api duplicate with course_paces"));
@@ -1590,10 +1582,8 @@ async fn duplicate_action(
         .ok_or(Fallback("duplicate module row"))?;
 
     let now = call.ctx.clock.now_naive();
-    let title = assignment_copy_title(pool, course.id, &src_title).await?;
-    let new_id =
-        crate::routes::assignments::duplicate_assignment(&call, course.id, course.root_account_id, src_id, &title, now)
-            .await?;
+    let dup = plan.run(&call, &course, me, now).await?;
+    let (new_id, title) = (dup.id, dup.title.clone());
     // `context_module.add_item(type:, indent:, id:)`: the copy is unpublished
     let position = mdb::max_tag_position(pool, cm.id).await? + 1;
     let new_tag = mdb::insert_module_tag(
@@ -1603,7 +1593,7 @@ async fn duplicate_action(
             root_account_id: course.root_account_id,
             module_id: cm.id,
             content_id: new_id,
-            content_type: "Assignment",
+            content_type: dup.content_type,
             title: &title,
             url: None,
             new_tab: None,
@@ -1614,7 +1604,7 @@ async fn duplicate_action(
         now,
     )
     .await?;
-    mdb::mark_could_be_locked(pool, "assignments", &[new_id]).await?;
+    mdb::mark_could_be_locked(pool, dup.table, &[new_id]).await?;
     // `new_tag.insert_at(original_tag.position + 1)`
     let mut conn = pool.acquire().await?;
     mdb::tag_insert_at(&mut conn, cm.id, new_tag, Some(position), tag.position.unwrap_or(0) + 1, now).await?;
