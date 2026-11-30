@@ -445,7 +445,7 @@ pub async fn course_user_count(
     sqlx::query_scalar(sql).bind(course_id).fetch_one(pool).await
 }
 
-/// Assignment IDs (or their sub-assignments) that have real student submissions
+/// Assignment IDs whose own or sub-assignment submissions have a `submission_type`
 /// (`Assignment.assignment_ids_with_submissions` + `assignment_ids_with_sub_assignment_submissions`).
 pub async fn assignment_ids_with_submissions(
     pool: &PgPool,
@@ -454,35 +454,21 @@ pub async fn assignment_ids_with_submissions(
     if assignment_ids.is_empty() {
         return Ok(vec![]);
     }
+    // `Submission.active.having_submission`: any user, a `submission_type`
     sqlx::query_scalar(
-        "SELECT DISTINCT a.id \
-         FROM assignments a \
-         JOIN submissions s ON s.assignment_id = a.id \
-         WHERE a.id = ANY($1) \
+        "SELECT DISTINCT s.assignment_id \
+         FROM submissions s \
+         WHERE s.assignment_id = ANY($1) \
            AND s.workflow_state <> 'deleted' \
-           AND (s.submitted_at IS NOT NULL OR s.score IS NOT NULL OR s.grade IS NOT NULL \
-                OR s.workflow_state IN ('submitted', 'graded', 'pending_review')) \
-           AND EXISTS ( \
-               SELECT 1 FROM enrollments e \
-               WHERE e.course_id = a.context_id AND e.user_id = s.user_id \
-                 AND e.type = 'StudentEnrollment' \
-                 AND e.workflow_state <> 'deleted' \
-           ) \
+           AND s.submission_type IS NOT NULL \
          UNION \
          SELECT DISTINCT sub_a.parent_assignment_id \
          FROM assignments sub_a \
          JOIN submissions s ON s.assignment_id = sub_a.id \
          WHERE sub_a.parent_assignment_id = ANY($1) \
-           AND sub_a.workflow_state <> 'deleted' \
+           AND sub_a.type = 'SubAssignment' \
            AND s.workflow_state <> 'deleted' \
-           AND (s.submitted_at IS NOT NULL OR s.score IS NOT NULL OR s.grade IS NOT NULL \
-                OR s.workflow_state IN ('submitted', 'graded', 'pending_review')) \
-           AND EXISTS ( \
-               SELECT 1 FROM enrollments e \
-               WHERE e.course_id = sub_a.context_id AND e.user_id = s.user_id \
-                 AND e.type = 'StudentEnrollment' \
-                 AND e.workflow_state <> 'deleted' \
-           )",
+           AND s.submission_type IS NOT NULL",
     )
     .bind(assignment_ids)
     .fetch_all(pool)
