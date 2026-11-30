@@ -2439,24 +2439,27 @@ async fn show_assignment_inner(
     env.insert("ASSIGNMENT_ID".into(), json!(asg_id));
     env.insert("PREREQS".into(), json!({}));
 
-    // Log asset access
+    // Log asset access, only once no Fallback can follow, so Rails doesn't log it twice.
     let ag_code = a_row
         .assignment_group_id
         .map(|gid| format!("assignment_group_{gid}"))
         .unwrap_or_else(|| "unknown".into());
-    let _ = canvas_db::courses_rows::log_course_asset_access(
-        pool,
-        me,
-        course_id,
-        course_env.root_account_id,
-        &format!("assignment_{asg_id}"),
-        "assignments",
-        &ag_code,
-        None,
-        Some(&title),
-        now,
-    )
-    .await;
+    let asset_code = format!("assignment_{asg_id}");
+    let log_title = title.clone();
+    let log_access = || {
+        canvas_db::courses_rows::log_course_asset_access(
+            pool,
+            me,
+            course_id,
+            course_env.root_account_id,
+            &asset_code,
+            "assignments",
+            &ag_code,
+            None,
+            Some(&log_title),
+            now,
+        )
+    };
 
     let student_view_button = ctx
         .can("use_student_view")
@@ -2489,7 +2492,9 @@ async fn show_assignment_inner(
                 ..Page::default()
             },
         );
-        return page::render(&req, &shell, Page { immersive_reader_page: true, ..page }).await;
+        let resp = page::render(&req, &shell, Page { immersive_reader_page: true, ..page }).await?;
+        let _ = log_access().await;
+        return Ok(resp);
     }
     if a2_enh_teacher {
         let page = ctx.page_k5_mode(
@@ -2517,7 +2522,9 @@ async fn show_assignment_inner(
                 ..Page::default()
             },
         );
-        return page::render(&req, &shell, Page { immersive_reader_page: true, ..page }).await;
+        let resp = page::render(&req, &shell, Page { immersive_reader_page: true, ..page }).await?;
+        let _ = log_access().await;
+        return Ok(resp);
     }
 
     // --- Branch C: Classic Teacher View ---
@@ -3157,7 +3164,9 @@ async fn show_assignment_inner(
             ..Page::default()
         },
     );
-    page::render(&req, &shell, Page { immersive_reader_page: true, ..page }).await
+    let resp = page::render(&req, &shell, Page { immersive_reader_page: true, ..page }).await?;
+    let _ = log_access().await;
+    Ok(resp)
 }
 
 struct ClassicLockInfo {

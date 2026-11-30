@@ -754,29 +754,10 @@ async fn users_action(call: Call, raw: String, lang: Option<String>) -> Outcome 
         return Ok(unauthorized(&call));
     }
 
-    // `log_api_asset_access(["roster", @context], "roster", "other")` on token requests (page <= 1)
+    // `log_api_asset_access(["roster", @context], "roster", "other")` on token requests (page <= 1).
+    // Written only once no Fallback can follow, so Rails doesn't log it twice.
     let token = call.ctx.login.as_ref().is_some_and(|l| matches!(l.source, Source::Token(_)));
-    if token && params.get("page").is_none_or(|p| api::paginate::ruby_to_i(p) <= 1) {
-        if let Some(uid) = me {
-            let membership_type = cdb::first_course_enrollment_type(pool, course.id, uid).await?;
-            let cname = cdb::course_by_id(pool, course.id)
-                .await?
-                .and_then(|c| c.name);
-            let _ = cdb::log_course_asset_access(
-                pool,
-                uid,
-                course.id,
-                course.root_account_id,
-                &format!("roster:course_{}", course.id),
-                "roster",
-                "other",
-                membership_type.as_deref(),
-                cname.as_deref(),
-                call.ctx.clock.now_naive(),
-            )
-            .await;
-        }
-    }
+    let log_roster = token && params.get("page").is_none_or(|p| api::paginate::ruby_to_i(p) <= 1);
 
     // Validate `search_term` (matches `UserSearch.for_user_in_context` + `SearchTermHelper`)
     let raw_search = params.get("search_term").filter(|t| !t.is_empty());
@@ -784,6 +765,9 @@ async fn users_action(call: Call, raw: String, lang: Option<String>) -> Outcome 
         None => (false, None, None),
         Some(term) if term.trim().is_empty() => (true, None, None),
         Some(term) if term.chars().count() < 2 => {
+            if log_roster {
+                log_roster_access(&call, &course).await?;
+            }
             return Ok(call.error(ApiError::Json(
                 axum::http::StatusCode::BAD_REQUEST,
                 serde_json::json!({
@@ -1101,7 +1085,33 @@ async fn users_action(call: Call, raw: String, lang: Option<String>) -> Outcome 
                 .collect::<Result<Vec<_>, Unported>>()
         })
         .await??;
+    if log_roster {
+        log_roster_access(&call, &course).await?;
+    }
     Ok(api::with_link(call.json(Value::Array(body)), &link))
+}
+
+async fn log_roster_access(call: &Call, course: &db::Course) -> Result<(), Fallback> {
+    let Some(uid) = call.ctx.login.as_ref().map(|l| l.user.id) else {
+        return Ok(());
+    };
+    let pool = call.ctx.app.db.default_pool();
+    let membership_type = cdb::first_course_enrollment_type(pool, course.id, uid).await?;
+    let cname = cdb::course_by_id(pool, course.id).await?.and_then(|c| c.name);
+    let _ = cdb::log_course_asset_access(
+        pool,
+        uid,
+        course.id,
+        course.root_account_id,
+        &format!("roster:course_{}", course.id),
+        "roster",
+        "other",
+        membership_type.as_deref(),
+        cname.as_deref(),
+        call.ctx.clock.now_naive(),
+    )
+    .await;
+    Ok(())
 }
 
 /// The `Link` header for an ordinal page with no total (`total_entries:
