@@ -9,6 +9,7 @@ pub mod accounts_rows;
 pub mod accounts_roles_rows;
 pub mod accounts_ext_rows;
 pub mod assignment_versions;
+pub mod brand_configs_rows;
 pub mod checkpoint_writes;
 pub mod assignments_store;
 pub mod auditors;

@@ -11,6 +11,7 @@
 mod accounts_api;
 mod admins;
 mod alerts;
+mod brand_configs;
 mod courses_api;
 mod csp;
 mod notifications;
@@ -334,6 +335,20 @@ pub fn routes() -> Router<AppState> {
         .route("/accounts/{account_id}/statistics", ported(get(pages::statistics)))
         .route("/accounts/{account_id}/sis_import", ported(get(pages::sis_import)))
         .route("/accounts/{account_id}/theme_editor", ported(get(pages::theme_editor)))
+        .route("/accounts/{account_id}/theme-preview", ported(get(brand_configs::show)))
+        .route("/accounts/{account_id}/theme-preview/", ported(get(brand_configs::show)))
+        .route(
+            "/accounts/{account_id}/brand_configs",
+            ported(get(brand_configs::index).post(brand_configs::create).delete(brand_configs::destroy)),
+        )
+        .route(
+            "/accounts/{account_id}/brand_configs/save_to_user_session",
+            ported(post(brand_configs::save_to_user_session)),
+        )
+        .route(
+            "/accounts/{account_id}/brand_configs/save_to_account",
+            ported(post(brand_configs::save_to_account)),
+        )
         .route("/accounts/{account_id}/reports_tab", ported(get(pages::reports_tab)))
         .route(
             "/accounts/{account_id}/admin_tools",

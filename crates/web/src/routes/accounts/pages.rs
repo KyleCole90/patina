@@ -1174,9 +1174,27 @@ async fn theme_editor_page(req: Req, account_raw: String) -> Result<Response, Fa
     if root_id != account_id && !root_settings.truthy("sub_account_includes") {
         return Err(Fallback("theme_editor branding not allowed"));
     }
-    if account.brand_config_md5.is_some() {
-        return Err(Fallback("theme_editor active brand config"));
+    // `default_schema` reads the parent's config
+    super::brand_configs::no_parent_config(pool, account_id).await?;
+    if shell.k12() {
+        return Err(Fallback("theme_editor k12 base config"));
     }
+    // `active_brand_config(ignore_parents: true) || BrandConfig.new`
+    let session = req.ctx.session.as_ref();
+    let session_brand = session.and_then(|s| s.brand_config.clone());
+    let high_contrast = shell.flag(page::Owner::User, "high_contrast");
+    let active_md5 = match &session_brand {
+        _ if high_contrast => None,
+        Some(md5) => md5.clone(),
+        None => account.brand_config_md5.clone(),
+    };
+    let active = match &active_md5 {
+        Some(md5) => match canvas_db::brand_configs_rows::config_json(pool, md5).await? {
+            Some(raw) => Some(super::brand_configs::config_json(&raw)?),
+            None => None,
+        },
+        None => None,
+    };
     let fenv = Env {
         pool,
         registry: &req.ctx.app.flags,
@@ -1202,14 +1220,16 @@ async fn theme_editor_page(req: Req, account_raw: String) -> Result<Response, Fa
     let mut env = Map::new();
     env.insert(
         "brandConfig".into(),
-        json!({
-            "md5": null, "variables": {}, "share": false, "name": null, "created_at": null,
-            "js_overrides": null, "css_overrides": null, "mobile_js_overrides": null,
-            "mobile_css_overrides": null, "parent_md5": null,
+        active.unwrap_or_else(|| {
+            json!({
+                "md5": null, "variables": {}, "share": false, "name": null, "created_at": null,
+                "js_overrides": null, "css_overrides": null, "mobile_js_overrides": null,
+                "mobile_css_overrides": null, "parent_md5": null,
+            })
         }),
     );
-    env.insert("isDefaultConfig".into(), json!(false));
-    env.insert("hasUnsavedChanges".into(), json!(false));
+    env.insert("isDefaultConfig".into(), json!(session.is_some_and(|s| s.brand_config_default)));
+    env.insert("hasUnsavedChanges".into(), json!(session_brand.is_some()));
     env.insert("variableSchema".into(), theme_editor_schema().clone());
     env.insert("allowGlobalIncludes".into(), json!(global_includes));
     env.insert("account_id".into(), json!(account_id.to_string()));
