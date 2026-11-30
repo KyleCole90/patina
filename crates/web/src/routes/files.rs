@@ -799,7 +799,9 @@ async fn single_attachment_obj(
     let arows = AttachmentRows::load(pool, &need, domain_root).await?;
     let mut perm = FilePerm::load(call, arows.policy_scope(viewer, domain_root)).await?;
     let in_app_flag = in_app(call);
-    let mut obj = perm
+    let mut retried = false;
+    let mut obj = loop {
+        let r = perm
         .ask(|p| {
             attachment_json(
                 p,
@@ -818,12 +820,49 @@ async fn single_attachment_obj(
                 },
             )
         })
-        .await?
-        .map_err(|u| Fallback(u.0))?;
+        .await?;
+        match (r, viewer) {
+            (Err(u), Some(uid)) if u.0 == MODULE_GATED_ATTACHMENT && !retried => {
+                retried = true;
+                perm.facts.files.gated_tag_locks = attachment_gated_tag_locks(call, &perm, att_id, uid).await?;
+            }
+            (r, _) => break r.map_err(|u| Fallback(u.0))?,
+        }
+    };
     if with_doc_preview && obj.get("locked_for_user") != Some(&Value::Bool(true)) {
         obj.insert("canvadoc_session_url".into(), Value::Null);
     }
     Ok(obj)
+}
+
+/// The serializer reason [`attachment_gated_tag_locks`] resolves.
+const MODULE_GATED_ATTACHMENT: &str = "attachment locked by module prerequisites";
+
+/// `Attachment#locked_by_module_item?`: each module tag's `locked_for?(user)` from the
+/// user's progression (created as Rails does; no `deep_check_if_needed`).
+async fn attachment_gated_tag_locks(
+    call: &Call,
+    perm: &FilePerm<'_>,
+    att_id: i64,
+    user_id: i64,
+) -> Result<std::collections::HashMap<i64, bool>, Fallback> {
+    let tags = perm.facts.files.attachment_module_tags.get(&att_id).map(Vec::as_slice).unwrap_or(&[]);
+    let Some(course_id) = tags.first().map(|t| t.course_id.0) else {
+        return Err(Fallback(MODULE_GATED_ATTACHMENT));
+    };
+    if tags.iter().any(|t| t.course_id.0 != course_id) {
+        return Err(Fallback(MODULE_GATED_ATTACHMENT));
+    }
+    let items: Vec<crate::routes::modules::progression::ItemTag> = tags
+        .iter()
+        .map(|t| crate::routes::modules::progression::ItemTag {
+            tag_id: t.tag_id,
+            context_module_id: t.module_id,
+            position: t.position,
+        })
+        .collect();
+    crate::routes::modules::progression::gated_tag_locks_including_pending(&call.ctx, course_id, user_id, &items, false)
+        .await
 }
 
 fn parse_optional_datetime(raw: Option<&str>) -> Result<Option<NaiveDateTime>, Fallback> {
