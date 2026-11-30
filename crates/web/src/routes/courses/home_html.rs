@@ -2930,30 +2930,54 @@ async fn prior_users_page(req: Req, raw_course: String, headers: axum::http::Hea
         let public = course.is_public.unwrap_or(false).then(|| course.name.clone().unwrap_or_default());
         // `page_has_instui_topnav`
         return crate::routes::groups_collab::pages::render_unauthorized_page(
-            &req, &shell, &headers, Box::new(move |p| ctx.page(p)), public.as_deref(), None, true,
+            &req,
+            &shell,
+            &headers,
+            // no `js_env` before the view
+            Box::new(move |p| ctx.page(Page { js_env_from_view: true, ..p })),
+            public.as_deref(),
+            None,
+            true,
         )
         .await;
     }
     let pool = req.ctx.app.db.default_pool();
-    if cdb::course_prior_users_count(pool, cid).await? > 0 {
-        return Err(Fallback("prior_users non-empty list"));
+    if req.params.has("page") {
+        return Err(Fallback("prior_users page param"));
+    }
+    // more than one page would render `will_paginate` links
+    let users = cdb::course_prior_users(pool, cid, 21).await?;
+    if users.len() > 20 {
+        return Err(Fallback("prior_users more than one page"));
+    }
+    let mut rows = String::new();
+    for u in &users {
+        let esc = crate::redirect::html_escape;
+        let email = canvas_db::users::email(pool, u.id).await?.unwrap_or_default();
+        let readable = match u.enrollment_type.as_str() {
+            "TeacherEnrollment" => "Teacher",
+            "TaEnrollment" => "TA",
+            "DesignerEnrollment" => "Designer",
+            "ObserverEnrollment" => "Observer",
+            _ => "Student",
+        };
+        let score = if u.enrollment_type == "StudentEnrollment" {
+            let text = u.final_score.map_or_else(|| "--".to_string(), ruby_float);
+            format!("<a href=\"/courses/{cid}/grades/{}\">{}</a>", u.id, esc(&text))
+        } else {
+            String::new()
+        };
+        rows.push_str(&format!(
+            "      <tr>\n        <td class=\"name\">\n          <a href=\"/courses/{cid}/users/{id}\">{name}</a>\n          <div class=\"email\">\n            {email}\n          </div>\n        </td>\n        <td class=\"type\">\n          {readable}\n        </td>\n        <td class=\"score\">{score}</td>\n      </tr>\n",
+            id = u.id,
+            name = esc(u.sortable_name.as_deref().unwrap_or("")),
+            email = esc(&email),
+        ));
     }
 
-    let content = concat!(
-        "<h1>Prior Users</h1>\n",
-        "<table id=\"users\">\n",
-        "  <thead>\n",
-        "    <tr>\n",
-        "      <th scope=\"col\">Name</th>\n",
-        "      <th scope=\"col\">Type</th>\n",
-        "      <th scope=\"col\">Total</th>\n",
-        "    </tr>\n",
-        "  </thead>\n",
-        "  <tbody>\n",
-        "  </tbody>\n",
-        "</table>",
-    )
-    .to_string();
+    let content = format!(
+        "<h1>Prior Users</h1>\n<table id=\"users\">\n  <thead>\n    <tr>\n      <th scope=\"col\">Name</th>\n      <th scope=\"col\">Type</th>\n      <th scope=\"col\">Total</th>\n    </tr>\n  </thead>\n  <tbody>\n{rows}  </tbody>\n</table>"
+    );
     let right = format!(
         "<a href=\"/courses/{cid}/users\" class=\"btn button-sidebar-wide\">\n  <i class=\"icon-arrow-left\"></i>\n  Back to People\n</a>"
     );
@@ -2967,11 +2991,17 @@ async fn prior_users_page(req: Req, raw_course: String, headers: axum::http::Hea
         ],
         active_tab: Some("people"),
         instui_topnav: true,
+        js_env_from_view: true,
         content,
         right_side: Some(right),
         ..Page::default()
     });
     page::render(&req, &shell, page).await
+}
+
+/// Ruby `Float#to_s` for scores: a whole number keeps one decimal.
+fn ruby_float(f: f64) -> String {
+    if f.fract() == 0.0 && f.abs() < 1e16 { format!("{f:.1}") } else { format!("{f}") }
 }
 
 // ============================================================================
