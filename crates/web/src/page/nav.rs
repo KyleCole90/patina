@@ -28,6 +28,8 @@ impl Crumb {
 pub enum TabId {
     Builtin(i64),
     Tool(i64),
+    /// A `NavMenuLink` (`nav_menu_link_<id>`).
+    NavMenuLink(i64),
 }
 
 /// A tab hash from `tabs_available`, with its href already resolved.
@@ -472,13 +474,19 @@ fn course_defaults(id: i64, conference_label: &str) -> Vec<Tab> {
 /// `Course#tabs_available(user, include_external: true,
 /// include_hidden_unused: true)`, then `AvailableSectionTabs`' filter.
 pub fn course_tabs(c: &CourseFacts, can: &dyn Fn(&str) -> bool) -> Vec<Tab> {
-    course_tabs_with(c, can, false, false)
+    course_tabs_with(c, can, false, false, vec![])
 }
 
 /// [`course_tabs`] for the tabs API (`tabs_available(api: true)`): hidden
 /// external tools stay for a user who can `read_as_admin`.
 pub fn course_tabs_api(c: &CourseFacts, can: &dyn Fn(&str) -> bool) -> Vec<Tab> {
-    course_tabs_with(c, can, false, true)
+    course_tabs_with(c, can, false, true, vec![])
+}
+
+/// [`course_tabs_api`] with the course's `NavMenuLinkTabs.course_tabs`
+/// (external tabs after the tools; hidden ones stay, marked hidden).
+pub fn course_tabs_api_with_links(c: &CourseFacts, can: &dyn Fn(&str) -> bool, links: Vec<Tab>) -> Vec<Tab> {
+    course_tabs_with(c, can, false, true, links)
 }
 
 /// `Course::HORIZON_HIDDEN_TABS`.
@@ -488,10 +496,10 @@ const HORIZON_HIDDEN_TABS: [i64; 6] =
 /// [`course_tabs`] for a horizon course: `Course.horizon_course_nav_tabs`
 /// drops `HORIZON_HIDDEN_TABS` and renames Syllabus to Overview.
 pub fn horizon_course_nav_tabs(c: &CourseFacts, can: &dyn Fn(&str) -> bool) -> Vec<Tab> {
-    course_tabs_with(c, can, true, false)
+    course_tabs_with(c, can, true, false, vec![])
 }
 
-fn course_tabs_with(c: &CourseFacts, can: &dyn Fn(&str) -> bool, horizon: bool, api: bool) -> Vec<Tab> {
+fn course_tabs_with(c: &CourseFacts, can: &dyn Fn(&str) -> bool, horizon: bool, api: bool, links: Vec<Tab>) -> Vec<Tab> {
     use rights::*;
     let any = |rights: &[&[&str]]| rights.iter().flat_map(|r| r.iter()).any(|r| can(r));
     let p = |s: &str| format!("/courses/{}{s}", c.id);
@@ -522,6 +530,7 @@ fn course_tabs_with(c: &CourseFacts, can: &dyn Fn(&str) -> bool, horizon: bool, 
     let home = defaults.iter().find(|t| t.is(TAB_HOME)).cloned();
     let settings = defaults.iter().find(|t| t.is(TAB_SETTINGS)).cloned();
     let mut external: Vec<Tab> = c.tools.iter().map(|t| t.tab("courses", c.id)).collect();
+    external.extend(links);
 
     // the saved order, each entry filled in from its default or tool tab
     let mut tabs = vec![];
@@ -593,7 +602,8 @@ fn course_tabs_with(c: &CourseFacts, can: &dyn Fn(&str) -> bool, horizon: bool, 
     }
     // hidden tools never show in the nav (the API keeps them for admins)
     if !(api && can("read_as_admin")) {
-        tabs.retain(|t| !(t.external && t.hidden));
+        // (hidden nav menu links stay, crossed out)
+        tabs.retain(|t| !(t.external && t.hidden && !matches!(t.id, TabId::NavMenuLink(_))));
     }
     delete_unless(&mut tabs, &[TAB_GRADES], &[&["read_grades", "view_all_grades", "manage_grades"]]);
     delete_unless(&mut tabs, &[TAB_PEOPLE], &[&["read_roster"]]);
@@ -1131,6 +1141,7 @@ pub fn course_subject_tabs_json(
             let id_val = match t.id {
                 TabId::Builtin(i) => json!(i),
                 TabId::Tool(i) => json!(format!("context_external_tool_{i}")),
+                TabId::NavMenuLink(i) => json!(format!("nav_menu_link_{i}")),
             };
             if t.from_config {
                 m.insert("id".into(), id_val);

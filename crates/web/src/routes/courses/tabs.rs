@@ -402,6 +402,7 @@ async fn update_course_tab_action(
             let id_val = match &e.id {
                 TabId::Builtin(n) => YamlVal::Int(*n),
                 TabId::Tool(n) => YamlVal::Str(format!("context_external_tool_{n}")),
+                TabId::NavMenuLink(n) => YamlVal::Str(format!("nav_menu_link_{n}")),
             };
             pairs.push((YamlVal::Str("id".into()), id_val));
             if let Some(h) = e.hidden {
@@ -647,9 +648,6 @@ async fn compute_course_tabs(
     if cdb::unported_tab_sources_for_courses_tabs(pool).await? {
         return Err(Fallback("LTI 2 apps or plugin settings"));
     }
-    if cdb::has_nav_menu_links_for_context(pool, "Course", course.id).await? {
-        return Err(Fallback("course nav_menu_links"));
-    }
     let ctx = ContextRef::Course(course.id);
     let account = ContextRef::Account(course.account_id);
     let root = ContextRef::Account(course.root_account_id);
@@ -726,6 +724,24 @@ async fn compute_course_tabs(
         tools,
     };
     let can = |r: &str| rights.get(r).copied().unwrap_or(false);
+    // `NavMenuLinkTabs.course_tabs` under the root's `nav_menu_links`
+    let mut links = Vec::new();
+    if flag_enabled(call, root, "nav_menu_links").await? {
+        let rows = canvas_db::courses_self_enroll::course_nav_menu_links(pool, course.id, &chain_ids).await?;
+        if rows.iter().filter(|r| r.3).count() > 1 {
+            return Err(Fallback("course nav_menu_links without ORDER BY"));
+        }
+        for (id, label, url, _) in rows {
+            let mut t = nav::Tab::link(0, &label, &format!("nav_menu_link_{id}"), url);
+            t.id = TabId::NavMenuLink(id);
+            t.external = true;
+            t.target = Some("_blank".into());
+            links.push(t);
+        }
+    }
+    if !links.is_empty() && k5_subject {
+        return Err(Fallback("k5 course tabs with nav_menu_links"));
+    }
     let tabs = if k5_subject && subject_tabs {
         let groups = cdb::course_has_active_groups(pool, course.id).await?;
         nav::course_subject_tabs(&cf, &can, groups)
@@ -735,7 +751,7 @@ async fn compute_course_tabs(
         }
         nav::elementary_course_nav_tabs(&cf, &can)
     } else {
-        nav::course_tabs_api(&cf, &can)
+        nav::course_tabs_api_with_links(&cf, &can, links)
     };
     Ok(Some((true, tabs)))
 }
@@ -817,6 +833,8 @@ fn parse_tab_config_entries(raw: Option<&str>) -> Result<Vec<TabCfgEntry>, Fallb
                 if let Some(rest) = s.strip_prefix("context_external_tool_") {
                     let tid: i64 = rest.parse().map_err(|_| Fallback("tab_configuration tool id"))?;
                     TabId::Tool(tid)
+                } else if let Some(rest) = s.strip_prefix("nav_menu_link_") {
+                    TabId::NavMenuLink(rest.parse().map_err(|_| Fallback("tab_configuration nav menu link id"))?)
                 } else {
                     return Err(Fallback("tab_configuration non-standard id"));
                 }
@@ -849,7 +867,13 @@ fn tab_to_json(
     let mut m = Map::new();
     m.insert("id".into(), json!(tab.css_class));
     m.insert("html_url".into(), json!(tab.href));
-    m.insert("full_url".into(), json!(format!("{ctx_origin}{}", tab.href)));
+    // `nav_menu_link_url`: an absolute link keeps its URL
+    let full = if matches!(tab.id, TabId::NavMenuLink(_)) && !tab.href.starts_with('/') {
+        tab.href.clone()
+    } else {
+        format!("{ctx_origin}{}", tab.href)
+    };
+    m.insert("full_url".into(), json!(full));
     m.insert("position".into(), json!(position));
     if tab.hidden {
         m.insert("hidden".into(), json!(true));
