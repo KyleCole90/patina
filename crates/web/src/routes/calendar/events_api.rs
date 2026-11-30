@@ -3215,6 +3215,121 @@ async fn update_series_event(
 // destroy
 // ============================================================================
 
+/// A deleted reservation's broadcast, planned before the delete and sent after
+/// the writes commit (Rails broadcasts after the transaction, so the message
+/// counts the open slots then).
+struct ReservationBroadcast {
+    n: canvas_db::notify_store::Notification,
+    plan: canvas_db::notify_store::Plan,
+    root_account_id: i64,
+    /// `appointment_canceled_by_user`'s message inputs, when anyone gets one.
+    msg: Option<CanceledMsg>,
+}
+
+struct CanceledMsg {
+    ag_id: i64,
+    ppa: Option<i32>,
+    title: String,
+    start_at: chrono::NaiveDateTime,
+    updating_user: String,
+    course: String,
+    cancel_reason: Option<String>,
+}
+
+impl ReservationBroadcast {
+    async fn send(self, call: &Call, event_id: i64, now: chrono::NaiveDateTime) -> Result<(), Fallback> {
+        use canvas_db::notify_store as ns;
+        let pool = call.ctx.app.db.default_pool();
+        let rendered = match &self.msg {
+            None => Vec::new(),
+            Some(m) => {
+                let slots = match m.ppa {
+                    Some(ppa) => Some(ns::available_slots_current(pool, m.ag_id, ppa, now, 0).await?),
+                    None => None,
+                };
+                let base = crate::notifications::base_url(&call.ctx);
+                let r = crate::notifications::appointment_canceled_by_user(
+                    &base,
+                    &crate::notifications::ReservationMsg {
+                        ag_id: m.ag_id,
+                        title: &m.title,
+                        start_at: m.start_at,
+                        attendee: &m.updating_user,
+                        courses: &m.course,
+                        available_slots: slots,
+                        updating_user: &m.updating_user,
+                        cancel_reason: m.cancel_reason.as_deref(),
+                    },
+                    now,
+                );
+                vec![r; self.plan.deliveries.len()]
+            }
+        };
+        ns::write(pool, &self.n, &self.plan, "CalendarEvent", event_id, Some(self.root_account_id), &rendered, now).await?;
+        Ok(())
+    }
+}
+
+/// `CalendarEvent`'s policy for a deleted reservation by `updating_user`:
+/// `appointment_canceled_by_user` to the instructors when the participant
+/// cancels, else `appointment_deleted_for_user` to the participant.
+async fn plan_reservation_delete(
+    call: &Call,
+    event: &cdb::CalendarEventRow,
+    ag_id: i64,
+    updating_user: i64,
+    cancel_reason: Option<&str>,
+) -> Result<Option<ReservationBroadcast>, Fallback> {
+    use canvas_db::notify_store as ns;
+    let pool = call.ctx.app.db.default_pool();
+    let names = ["Appointment Canceled By User", "Appointment Deleted For User"];
+    if !cdb::has_any_notification(pool, &names).await? {
+        return Ok(None);
+    }
+    let facts = ns::appointment_facts(pool, ag_id).await?;
+    if facts.has_sub_contexts || event.context_type != "User" {
+        return Err(Fallback("calendar broadcast notifications"));
+    }
+    let participant = event.context_id;
+    let canceled_by_user = participant == updating_user;
+    if ns::has_observers_of(pool, &facts.course_ids, participant).await? {
+        return Err(Fallback("calendar broadcast observers"));
+    }
+    let (name, users) = if canceled_by_user {
+        (names[0], ns::course_instructor_ids(pool, &facts.course_ids).await?)
+    } else {
+        (names[1], vec![participant])
+    };
+    let root_account_id = match facts.course_ids.first() {
+        Some(&c) => ns::course_root_account_id(pool, c).await?,
+        None => return Err(Fallback("calendar broadcast notifications")),
+    };
+    let Some((n, plan)) = crate::notifications::plan(pool, name, &users, root_account_id).await? else {
+        return Ok(None);
+    };
+    if plan.deliveries.is_empty() {
+        return Ok(Some(ReservationBroadcast { n, plan, root_account_id, msg: None }));
+    }
+    if !canceled_by_user || facts.course_ids.len() != 1 {
+        return Err(Fallback("calendar broadcast notifications"));
+    }
+    let recipients: Vec<i64> = plan.deliveries.iter().map(|d| d.user_id).collect();
+    if !ns::renders_in_utc(pool, &recipients, root_account_id).await? {
+        return Err(Fallback("calendar broadcast time zone"));
+    }
+    let start_at = event.start_at.ok_or(Fallback("calendar broadcast notifications"))?;
+    let msg = CanceledMsg {
+        ag_id,
+        ppa: facts.participants_per_appointment,
+        title: event.title.clone().unwrap_or_default(),
+        start_at,
+        updating_user: ns::names(pool, "users", &[updating_user]).await?.pop().unwrap_or_default(),
+        course: ns::names(pool, "courses", &facts.course_ids).await?.pop().unwrap_or_default(),
+        cancel_reason: cancel_reason.map(str::to_string),
+    };
+    Ok(Some(ReservationBroadcast { n, plan, root_account_id, msg: Some(msg) }))
+}
+
 async fn destroy_action(call: Call, raw_id: String, lang: Option<String>) -> Outcome {
     english(&call, lang.as_deref()).await?;
     let viewer_id = match require_user(&call)? {
@@ -3233,7 +3348,8 @@ async fn destroy_action(call: Call, raw_id: String, lang: Option<String>) -> Out
         return Ok(call.error(ApiError::NotFound));
     };
     // Slot destroy cascades to child appointments, which fire the per-user notifications.
-    if (event.parent_calendar_event_id.is_some() || event.context_type == "AppointmentGroup")
+    // A reservation's own broadcasts are planned below, once the delete is allowed.
+    if event.context_type == "AppointmentGroup"
         && cdb::has_any_notification(
             pool,
             &["Appointment Canceled By User", "Appointment Deleted For User"],
@@ -3291,6 +3407,13 @@ async fn destroy_action(call: Call, raw_id: String, lang: Option<String>) -> Out
         }
     }
 
+    let broadcast = match (parent, ag_id) {
+        (Some(_), Some(aid)) => {
+            plan_reservation_delete(&call, &event, aid, viewer_id, call.params.get("cancel_reason")).await?
+        }
+        _ => None,
+    };
+
     let deleted = cdb::soft_delete_calendar_event(pool, event.id, now).await?;
     if let Some(children) = data.child_events.get(&event.id) {
         for ch in children {
@@ -3321,6 +3444,9 @@ async fn destroy_action(call: Call, raw_id: String, lang: Option<String>) -> Out
         }
     }
     cdb::touch_context(pool, &event.context_type, event.context_id, now).await?;
+    if let Some(b) = broadcast {
+        b.send(&call, event.id, now).await?;
+    }
 
     let excludes = param_strings(&call.params, "excludes");
     let (data2, mut perm2) =
@@ -3750,6 +3876,7 @@ async fn reserve_action(
     }
 
     let cancel_existing = call.params.boolean("cancel_existing");
+    let mut canceled_broadcasts = Vec::new();
     let mut active_res = existing_res.clone();
     if cancel_existing {
         for r in &existing_res {
@@ -3760,14 +3887,12 @@ async fn reserve_action(
                 return Ok(res);
             }
         }
-        if !existing_res.is_empty()
-            && cdb::has_any_notification(
-                pool,
-                &["Appointment Canceled By User", "Appointment Deleted For User"],
-            )
-            .await?
-        {
-            return Err(Fallback("calendar broadcast notifications"));
+        // `reservation.updating_user = user; reservation.destroy`, broadcast once the
+        // whole reservation commits
+        for r in &existing_res {
+            if let Some(b) = plan_reservation_delete(&call, r, ag.id, viewer_id, None).await? {
+                canceled_broadcasts.push((b, r.id));
+            }
         }
         for r in &existing_res {
             cdb::soft_delete_calendar_event(pool, r.id, now).await?;
@@ -3856,6 +3981,9 @@ async fn reserve_action(
 
     if event.workflow_state == "active" {
         cdb::set_calendar_event_workflow_state(pool, event.id, "locked", now).await?;
+    }
+    for (b, rid) in canceled_broadcasts {
+        b.send(&call, rid, now).await?;
     }
 
     let includes = vec!["child_events".to_string()];

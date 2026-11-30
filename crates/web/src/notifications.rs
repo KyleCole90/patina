@@ -192,18 +192,51 @@ fn html_text(html: &str) -> Result<String, &'static str> {
 
 /// The plan for `name` to `users`, or `None` when Rails has no such notification
 /// (`by_name` finds nothing and the broadcast is a no-op).
+/// A root account under `suppress_notifications` (`create_message` returns early) is
+/// `None` too.
 pub(crate) async fn plan(
     pool: &canvas_db::PgPool,
     name: &str,
     users: &[i64],
+    root_account_id: i64,
 ) -> Result<Option<(Notification, Plan)>, crate::api::Fallback> {
     let Some(n) = ns::notification_by_name(pool, name).await? else {
         return Ok(None);
     };
+    if suppressed(pool, root_account_id, n.category.as_deref().unwrap_or("")).await? {
+        return Ok(None);
+    }
     match ns::plan(pool, &n, users).await? {
         Ok(p) => Ok(Some((n, p))),
         Err(why) => Err(crate::api::Fallback(why)),
     }
+}
+
+/// `Account#suppress_notification?(notification)` for the root account.
+pub(crate) async fn suppressed(
+    pool: &canvas_db::PgPool,
+    root_account_id: i64,
+    category: &str,
+) -> Result<bool, crate::api::Fallback> {
+    let text = ns::account_settings(pool, root_account_id).await?;
+    let settings = canvas_policy::facts::Settings::parse(text.as_deref());
+    let Some(v) = settings.get("suppress_notifications") else {
+        return Ok(false);
+    };
+    if let Some(b) = v.as_bool() {
+        return Ok(b);
+    }
+    if let Some(list) = v.as_vec() {
+        // `category_slug`
+        let slug: String = category
+            .replace(' ', "_")
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect::<String>()
+            .to_lowercase();
+        return Ok(list.iter().any(|x| x.as_str() == Some(slug.as_str())));
+    }
+    Ok(false)
 }
 
 /// The page a wiki page message is about.
@@ -239,4 +272,73 @@ pub(crate) fn updated_wiki_page(base: &str, p: &WikiPageMsg) -> Result<Rendered,
         url: Some(link),
         from_name: Some(p.course_name.to_string()),
     })
+}
+
+/// A reservation (a child calendar event of an appointment group slot).
+pub(crate) struct ReservationMsg<'a> {
+    pub ag_id: i64,
+    pub title: &'a str,
+    pub start_at: chrono::NaiveDateTime,
+    /// The participant (`asset.context.name`): a user.
+    pub attendee: &'a str,
+    /// `contexts_for_user(recipient)` names joined.
+    pub courses: &'a str,
+    pub available_slots: Option<i64>,
+    pub updating_user: &'a str,
+    pub cancel_reason: Option<&'a str>,
+}
+
+/// `appointment_canceled_by_user.email.erb` and `.email.html.erb` for a user
+/// appointment group and a recipient who can read the event (an instructor).
+pub(crate) fn appointment_canceled_by_user(
+    base: &str,
+    m: &ReservationMsg,
+    now: chrono::NaiveDateTime,
+) -> Rendered {
+    let link = format!("{base}/appointment_groups/{}", m.ag_id);
+    let when = canvas_serializers::locked_for::datetime_string_event(m.start_at, now);
+    let reason = m.cancel_reason.unwrap_or("none given");
+    let mut body = format!(
+        "\n{u} canceled his/her reservation for \"{t}\".\n\nAppointment details:\nDate/time: {when}\nAttendee: {a}\nCourse: {c}\n",
+        u = m.updating_user,
+        t = m.title,
+        a = m.attendee,
+        c = m.courses
+    );
+    if let Some(n) = m.available_slots {
+        body.push_str(&format!("Available time slots: {n}\n"));
+    }
+    body.push_str(&format!("\nReason for canceling:\n{reason}\n\nView the appointment at the following link: {link}\n"));
+    let row = |indent: &str, label: &str, value: &str| {
+        format!(
+            "{indent}<tr>\n{indent}    <td style=\"padding-right: 10px;\" valign=\"top\">{label}:</td>\n{indent}    <td valign=\"top\">{}</td>\n{indent}</tr>\n",
+            html_escape(value)
+        )
+    };
+    let mut inner = format!(
+        "\n<p>{} canceled his/her reservation for {}.</p>\n\n<strong>Appointment Details:</strong>\n<p>\n<table border=\"0\" style=\"font-size: 14px; color: #444444;\n    font-family: 'Open Sans', 'Lucida Grande', 'Segoe UI', Arial, Verdana, 'Lucida Sans Unicode', Tahoma, 'Sans Serif';\n    border-collapse: collapse;\">\n",
+        html_escape(m.updating_user),
+        html_escape(m.title)
+    );
+    inner.push_str(&row("    ", "Date/Time", &when));
+    inner.push_str(&row("      ", "Attendee", m.attendee));
+    inner.push_str(&format!(
+        "    <tr>\n      <td style=\"padding-right: 10px;\" valign=\"top\">Course:</td>\n      <td valign=\"top\">{}</td>\n    </tr>\n",
+        html_escape(m.courses)
+    ));
+    if let Some(n) = m.available_slots {
+        inner.push_str(&row("      ", "Available time slots", &n.to_string()));
+    }
+    inner.push_str(&format!(
+        "</table>\n<p style=\"font-weight: bold;\">Reason for canceling</p>\n<p>{}</p>\n",
+        html_escape(reason)
+    ));
+    let footer = format!("<a href=\"{}\">\n    Click here to view the appointment\n  </a>", html_escape(&link));
+    Rendered {
+        subject: format!("Reservation canceled for {} ({})", m.title, m.courses),
+        body: with_footer(base, &body),
+        html_body: layout(base, &inner, Some(&footer)),
+        url: Some(link),
+        from_name: Some(m.updating_user.to_string()),
+    }
 }

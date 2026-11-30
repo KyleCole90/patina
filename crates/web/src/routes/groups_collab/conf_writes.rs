@@ -923,9 +923,26 @@ pub(crate) async fn prepare_event_conference(
 /// Writes nothing; refuses what `sync_conference`'s saves would broadcast.
 pub(crate) async fn event_conference_precheck(call: &Call) -> Result<(), Fallback> {
     let pool = call.ctx.app.db.default_pool();
-    // `web_conference_invitation` goes to the invitees `invite_users_from_context` adds
+    // `web_conference_invitation` goes to the invitees `invite_users_from_context` adds,
+    // unless the course's root account suppresses notifications
     if gdb::notification_exists(pool, "Web Conference Invitation").await? {
-        return Err(Fallback("web_conference invitation notification"));
+        let course_id = call
+            .params
+            .get("calendar_event[context_code]")
+            .and_then(|c| c.strip_prefix("course_"))
+            .and_then(|c| c.parse::<i64>().ok());
+        let suppressed = match course_id {
+            Some(cid) => {
+                let root = canvas_db::notify_store::course_root_account_id(pool, cid).await?;
+                let n = canvas_db::notify_store::notification_by_name(pool, "Web Conference Invitation").await?;
+                let category = n.and_then(|n| n.category).unwrap_or_default();
+                crate::notifications::suppressed(pool, root, &category).await?
+            }
+            None => false,
+        };
+        if !suppressed {
+            return Err(Fallback("web_conference invitation notification"));
+        }
     }
     // `scheduled_date` is written as a TimeWithZone in the request's zone
     let me = viewer_id(call).expect("require_user");

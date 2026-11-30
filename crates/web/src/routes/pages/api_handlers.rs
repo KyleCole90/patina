@@ -1327,7 +1327,7 @@ async fn plan_updated_wiki_page(
         return Err(Fallback("notify_of_update title change"));
     }
     let users = canvas_db::notify_store::course_participants_by_date(pool, course.id).await?;
-    let Some((n, plan)) = crate::notifications::plan(pool, "Updated Wiki Page", &users).await? else {
+    let Some((n, plan)) = crate::notifications::plan(pool, "Updated Wiki Page", &users, course.root_account_id).await? else {
         return Ok(None);
     };
     if plan.deliveries.is_empty() {

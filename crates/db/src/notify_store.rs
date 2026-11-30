@@ -393,3 +393,130 @@ pub async fn in_any_module(pool: &PgPool, content_type: &str, content_id: i64) -
     .fetch_one(pool)
     .await
 }
+
+/// What the appointment notifications read about an appointment group.
+#[derive(Clone, Debug)]
+pub struct AppointmentFacts {
+    /// Active course contexts (`active_contexts.grep(Course)`), by id.
+    pub course_ids: Vec<i64>,
+    /// Any sub contexts (sections or a group set): not modeled.
+    pub has_sub_contexts: bool,
+    pub participants_per_appointment: Option<i32>,
+}
+
+pub async fn appointment_facts(pool: &PgPool, ag_id: i64) -> Result<AppointmentFacts, sqlx::Error> {
+    let course_ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT c.id FROM public.appointment_group_contexts agc JOIN public.courses c ON c.id = agc.context_id \
+         WHERE agc.appointment_group_id = $1 AND agc.context_type = 'Course' AND c.workflow_state <> 'deleted' ORDER BY agc.id",
+    )
+    .bind(ag_id)
+    .fetch_all(pool)
+    .await?;
+    let has_sub_contexts: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.appointment_group_sub_contexts WHERE appointment_group_id = $1)",
+    )
+    .bind(ag_id)
+    .fetch_one(pool)
+    .await?;
+    let ppa: Option<i32> =
+        sqlx::query_scalar("SELECT participants_per_appointment FROM public.appointment_groups WHERE id = $1")
+            .bind(ag_id)
+            .fetch_one(pool)
+            .await?;
+    Ok(AppointmentFacts { course_ids, has_sub_contexts, participants_per_appointment: ppa })
+}
+
+/// `contexts.map(&:participating_instructors).flatten.uniq`.
+pub async fn course_instructor_ids(pool: &PgPool, course_ids: &[i64]) -> Result<Vec<i64>, sqlx::Error> {
+    let mut out: Vec<i64> = Vec::new();
+    for cid in course_ids {
+        let ids: Vec<i64> = sqlx::query_scalar(
+            "SELECT e.user_id FROM public.enrollments e WHERE e.course_id = $1 AND e.workflow_state = 'active' \
+             AND e.type IN ('TaEnrollment', 'TeacherEnrollment') ORDER BY e.id",
+        )
+        .bind(cid)
+        .fetch_all(pool)
+        .await?;
+        for u in ids {
+            if !out.contains(&u) {
+                out.push(u);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Whether anyone observes `user_id` in these courses (the observer recipients
+/// aren't modeled).
+pub async fn has_observers_of(pool: &PgPool, course_ids: &[i64], user_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.enrollments WHERE course_id = ANY($1) AND type = 'ObserverEnrollment' \
+         AND associated_user_id = $2 AND workflow_state <> 'deleted')",
+    )
+    .bind(course_ids)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// `available_slots(current_only: true)`: open places across the group's
+/// appointments that haven't ended.
+/// `excluding` is a reservation about to be deleted.
+pub async fn available_slots_current(
+    pool: &PgPool,
+    ag_id: i64,
+    ppa: i32,
+    now: NaiveDateTime,
+    excluding: i64,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT COALESCE(SUM(GREATEST(0, $2 - (SELECT count(*) FROM public.calendar_events ch \
+           WHERE ch.parent_calendar_event_id = e.id AND ch.workflow_state <> 'deleted' AND ch.id <> $4))), 0)::bigint \
+         FROM public.calendar_events e WHERE e.context_type = 'AppointmentGroup' AND e.context_id = $1 \
+           AND e.workflow_state <> 'deleted' AND e.end_at >= $3",
+    )
+    .bind(ag_id)
+    .bind(ppa as i64)
+    .bind(now)
+    .bind(excluding)
+    .fetch_one(pool)
+    .await
+}
+
+/// Whether messages for these users render in UTC: no user time zone and no
+/// root account default time zone.
+pub async fn renders_in_utc(pool: &PgPool, user_ids: &[i64], root_account_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT NOT EXISTS (SELECT 1 FROM public.users WHERE id = ANY($1) AND time_zone IS NOT NULL) \
+         AND NOT EXISTS (SELECT 1 FROM public.accounts WHERE id = $2 AND default_time_zone IS NOT NULL)",
+    )
+    .bind(user_ids)
+    .bind(root_account_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn names(pool: &PgPool, table: &str, ids: &[i64]) -> Result<Vec<String>, sqlx::Error> {
+    let mut out = Vec::new();
+    for id in ids {
+        let n: Option<String> = sqlx::query_scalar(&format!("SELECT name FROM public.{table} WHERE id = $1"))
+            .bind(id)
+            .fetch_optional(pool)
+            .await?
+            .flatten();
+        out.push(n.unwrap_or_default());
+    }
+    Ok(out)
+}
+
+pub async fn course_root_account_id(pool: &PgPool, course_id: i64) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar("SELECT root_account_id FROM public.courses WHERE id = $1").bind(course_id).fetch_one(pool).await
+}
+
+pub async fn account_settings(pool: &PgPool, account_id: i64) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT settings FROM public.accounts WHERE id = $1")
+        .bind(account_id)
+        .fetch_optional(pool)
+        .await
+        .map(Option::flatten)
+}
