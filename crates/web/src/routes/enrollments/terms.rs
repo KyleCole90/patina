@@ -626,9 +626,33 @@ pub async fn update(call: Call, raw_account: String, raw_id: String, is_api: boo
         }
     }
 
-    let dates_changed = new_start != term.start_at || new_end != term.end_at || !overrides.is_empty();
-    if dates_changed && store::term_has_any_courses(pool, term.id).await? {
-        return Err(Fallback("term date change with courses (touch/enrollment states/course paces)"));
+    // `update_courses_and_states_later`: a term date change, then each
+    // override whose save changed it, touch the term's courses and
+    // recalculate its enrollments' states (the override's type only)
+    let term_dates_changed = new_start != term.start_at || new_end != term.end_at;
+    let old_overrides = store::term_overrides(pool, &[term.id]).await?;
+    let changed_types: Vec<&str> = overrides
+        .iter()
+        .filter(|ov| {
+            old_overrides
+                .iter()
+                .find(|o| o.enrollment_type.as_deref() == Some(ov.enrollment_type))
+                .is_none_or(|o| o.start_at != ov.start_at || o.end_at != ov.end_at)
+        })
+        .map(|ov| ov.enrollment_type)
+        .collect();
+    let courses = if term_dates_changed || !changed_types.is_empty() {
+        store::term_courses(pool, term.id).await?
+    } else {
+        vec![]
+    };
+    // terms#update republishes paced courses after a term date change
+    if term_dates_changed
+        && courses.iter().any(|(_, settings, restrict)| {
+            *restrict != Some(true) && settings.as_deref().is_some_and(|s| s.contains("enable_course_paces: true"))
+        })
+    {
+        return Err(Fallback("term date change with paced courses"));
     }
 
     let mut new_sis = term.sis_source_id.clone();
@@ -676,7 +700,37 @@ pub async fn update(call: Call, raw_account: String, raw_id: String, is_api: boo
         .await?;
     }
     tx.commit().await?;
-    let all_overrides = store::term_overrides(pool, &[term.id]).await?;
+    if !courses.is_empty() {
+        store::touch_term_courses(pool, term.id, now).await?;
+        let kinds = term_dates_changed.then_some(None).into_iter().chain(changed_types.iter().map(|t| Some(*t)));
+        for kind in kinds {
+            for (course_id, ..) in &courses {
+                crate::routes::courses::recalculate_course_enrollment_states_of(pool, *course_id, kind, now).await?;
+            }
+        }
+    }
+    let mut all_overrides = store::term_overrides(pool, &[term.id]).await?;
+    // the overrides this request saved render their in-memory stuck set: the
+    // fields stuck before, then the newly changed ones (the column is sorted)
+    for ov in &overrides {
+        let old = old_overrides.iter().find(|o| o.enrollment_type.as_deref() == Some(ov.enrollment_type));
+        let mut order: Vec<String> = old
+            .and_then(|o| o.stuck_sis_fields.as_deref())
+            .unwrap_or("")
+            .split(',')
+            .filter(|f| !f.is_empty())
+            .map(str::to_string)
+            .collect();
+        let (old_start, old_end) = old.map_or((None, None), |o| (o.start_at, o.end_at));
+        for (f, changed) in [("start_at", ov.start_at != old_start), ("end_at", ov.end_at != old_end)] {
+            if changed && !order.iter().any(|x| x == f) {
+                order.push(f.to_string());
+            }
+        }
+        if let Some(row) = all_overrides.iter_mut().find(|o| o.enrollment_type.as_deref() == Some(ov.enrollment_type)) {
+            row.stuck_sis_fields = (!order.is_empty()).then(|| order.join(","));
+        }
+    }
 
     if is_api {
         let includes = vec!["overrides".to_string()];

@@ -2815,3 +2815,28 @@ pub async fn enrollment_notifications_exist(pool: &PgPool) -> Result<bool, sqlx:
     .fetch_one(pool)
     .await
 }
+
+/// `term.courses` (any state): id, settings and
+/// `restrict_enrollments_to_course_dates`.
+pub async fn term_courses(
+    pool: &PgPool,
+    term_id: i64,
+) -> Result<Vec<(i64, Option<String>, Option<bool>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, settings, restrict_enrollments_to_course_dates FROM public.courses
+         WHERE enrollment_term_id = $1 ORDER BY id",
+    )
+    .bind(term_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `term.courses.touch_all`.
+pub async fn touch_term_courses(pool: &PgPool, term_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.courses SET updated_at = $2 WHERE enrollment_term_id = $1")
+        .bind(term_id)
+        .bind(now)
+        .execute(pool)
+        .await
+        .map(drop)
+}
