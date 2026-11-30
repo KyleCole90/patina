@@ -1404,11 +1404,26 @@ pub(crate) async fn duplicate(
             json!({ "error": "cannot duplicate deleted page" }),
         )));
     }
+    let now = call.ctx.clock.now_naive();
+    let dup = duplicate_page_rows(&call, &ctx, &wiki, &page, now).await?;
+    let mut perm = WikiPerm::load(&call, &ctx, wiki.id, &[dup.id]).await?;
+    render_single_page(&call, &ctx, &wiki, &dup, &mut perm, false).await
+}
+
+/// `WikiPage#duplicate` and its `save!`: the copy (and its assignment's), its
+/// lookup, block editor and version. Callers have authorized the copy.
+pub(crate) async fn duplicate_page_rows(
+    call: &Call,
+    ctx: &PageContext,
+    wiki: &WikiRow,
+    page: &WikiPageRow,
+    now: chrono::NaiveDateTime,
+) -> Result<WikiPageRow, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
     let orig_title = page.title.as_deref().unwrap_or("");
     let copy_title = compute_copy_title(pool, wiki.id, orig_title).await?;
     let base_url = url_for_title(&copy_title).ok_or(Fallback("non-trivial Stringex to_url"))?;
 
-    let now = call.ctx.clock.now_naive();
     // `result.assignment = assignment.duplicate(duplicate_wiki_page: false, copy_title:)`,
     // before the page is written so a fallback there leaves nothing behind
     let new_assignment = match page.assignment_id {
@@ -1490,9 +1505,7 @@ pub(crate) async fn duplicate(
     db::insert_version(&mut tx, dup.id, &yaml, now).await?;
     db::touch_wiki_and_context(&mut tx, wiki.id, ctx.context_type(), ctx.id(), now).await?;
     tx.commit().await?;
-
-    let mut perm = WikiPerm::load(&call, &ctx, wiki.id, &[dup.id]).await?;
-    render_single_page(&call, &ctx, &wiki, &dup, &mut perm, false).await
+    Ok(dup)
 }
 
 /// `DuplicatingObjects#get_copy_title(self, "Copy", self.title)`.
