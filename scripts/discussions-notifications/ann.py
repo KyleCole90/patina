@@ -34,7 +34,7 @@ cases = [("create announcement (locked)", "CreateDiscussionTopic", CREATE, creat
          ("create announcement (unlocked)", "CreateDiscussionTopic", CREATE, dict(create, locked=False, message="<p>one</p><p>two</p>")),
          ("create rich announcement", "CreateDiscussionTopic", CREATE, dict(create, locked=False, message='<p>see <a href="/x">this</a></p>')),
          ("create delayed announcement", "CreateDiscussionTopic", CREATE, dict(create, locked=False, delayedPostAt="2026-12-01T12:00:00Z"))]
-if os.environ.get("ANN_UPDATE"):
+if True:  # the edit form's update, without and with notifyUsers
     upd = dict(COMMON, title="something", message="<p>hello my favorite section!Hi, this is my EDITED message</p>", locked=False,
                expanded=False, sortOrder="desc", discussionTopicId="ANN", removeAttachment=True)
     cases += [("update without notify", "UpdateDiscussionTopic", UPDATE, dict(upd, notifyUsers=False)),

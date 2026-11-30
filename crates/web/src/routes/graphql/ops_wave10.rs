@@ -2644,9 +2644,7 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
         Some(Value::Array(a)) => Some(a.clone()),
         Some(_) => return fb("graphql: UpdateDiscussionTopic overrides"),
     };
-    if matches!(vars.get("notifyUsers"), Some(Value::Bool(true))) {
-        return fb("graphql: UpdateDiscussionTopic notifyUsers");
-    }
+    let notify_users = matches!(vars.get("notifyUsers"), Some(Value::Bool(true)));
     if !matches!(vars.get("anonymousState"), None | Some(Value::Null)) {
         return fb("graphql: UpdateDiscussionTopic anonymousState");
     }
@@ -2677,8 +2675,11 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
         && graded_input.is_some_and(|g| !matches!(g.get("setAssignment"), Some(Value::Bool(false))));
     let state_reason = if topic.context_type != "Course" {
         Some("graphql: UpdateDiscussionTopic topic state: context")
-    } else if topic.is_announcement() {
+    } else if topic.is_announcement() && (topic.workflow_state != "active" || topic.is_section_specific) {
         Some("graphql: UpdateDiscussionTopic topic state: announcement")
+    } else if notify_users && !topic.is_announcement() {
+        // `notify_users` re-sends `new_discussion_topic`
+        Some("graphql: UpdateDiscussionTopic notifyUsers")
     } else if topic.workflow_state != "active" {
         Some("graphql: UpdateDiscussionTopic topic state: unpublished")
     } else if topic.root_topic_id.is_some() {
@@ -2760,7 +2761,7 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
     let ptopic = PolicyTopic {
         id: topic.id,
         context: TopicContext::Course(CourseId(course.id)),
-        is_announcement: false,
+        is_announcement: topic.is_announcement(),
         user_id: topic.user_id.map(UserId),
         workflow_state: topic.workflow_state.clone(),
         delayed_post_at: topic.delayed_post_at,
@@ -2827,7 +2828,13 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
         }
         _ => None,
     };
-    if gw7::has_any_notification(
+    // `Announcement`'s own policy is planned once the new dates are known
+    if topic.is_announcement() {
+        // `respect_context_lock_rules` would lock it on save
+        if canvas_db::notify_store::course_locks_announcements(pool, course.id).await.map_err(db_err)? {
+            return fb("graphql: UpdateDiscussionTopic announcement lock rules");
+        }
+    } else if gw7::has_any_notification(
         pool,
         &["New Discussion Topic", "New Announcement", "Announcement Created By You"],
     )
@@ -2953,6 +2960,30 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
         return fb("graphql: UpdateDiscussionTopic unlock date");
     }
     let delayed_changed = delayed_post_at != cur_delayed;
+    // an announcement update broadcasts only with `notify_users` (its state stays
+    // active); `validates :message, presence: true`
+    if topic.is_announcement() && message.as_deref().is_none_or(|m| m.trim().is_empty()) {
+        return fb("graphql: UpdateDiscussionTopic announcement message");
+    }
+    let ann_broadcast = if topic.is_announcement() && notify_users {
+        if post_delayed || admins_only || delayed_changed {
+            return fb("graphql: UpdateDiscussionTopic announcement visibility");
+        }
+        crate::notifications::plan_announcement(
+            pool,
+            &crate::notifications::AnnouncementFacts {
+                course_id: course.id,
+                root_account_id: topic.root_account_id,
+                author: topic.user_id,
+                locked: false,
+                section_specific: false,
+                message: message.as_deref(),
+            },
+        )
+        .await?
+    } else {
+        None
+    };
 
     // a11y scan job (same guard as create)
     if let Some(sa_id) = env.site_admin_id {
@@ -3192,6 +3223,11 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
         }
     }
 
+    if let Some(b) = ann_broadcast {
+        let base = crate::notifications::base_url(&req.call.ctx);
+        b.send(pool, &base, fresh.id, fresh.title.as_deref().unwrap_or(""), fresh.message.as_deref(), now).await?;
+    }
+
     let mut dt = Map::new();
     dt.insert("_id".into(), Value::String(fresh.id.to_string()));
     dt.insert("contextType".into(), Value::String("Course".into()));
@@ -3210,7 +3246,7 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
     dt.insert("todoDate".into(), opt_iso8601_utc(fresh.todo_date));
     dt.insert("podcastEnabled".into(), Value::Bool(fresh.podcast_enabled));
     dt.insert("podcastHasStudentPosts".into(), Value::Bool(fresh.podcast_has_student_posts));
-    dt.insert("isAnnouncement".into(), Value::Bool(false));
+    dt.insert("isAnnouncement".into(), Value::Bool(fresh.is_announcement()));
     dt.insert("replyToEntryRequiredCount".into(), json!(fresh.reply_to_entry_required_count));
     dt.insert("expanded".into(), Value::Bool(fresh.expanded));
     dt.insert("expandedLocked".into(), Value::Bool(fresh.expanded_locked));
