@@ -1,6 +1,6 @@
 //! Public one-off routes nothing else owns: `public/simple_response.json`,
 //! `graphql#graphiql`, `announcements#public_feed` (Atom), `plugins#show`
-//! for canvadocs, and
+//! for canvadocs, `media_objects#create_media_object`, and
 //! `communication_channels#confirm` (`/register/:nonce`) for a logged-out
 //! creation_pending user.
 
@@ -23,6 +23,7 @@ use crate::page::{self, Page, Req, Shell, assets};
 use crate::redirect::html_escape;
 
 mod feeds;
+mod media;
 mod plugins;
 mod public;
 
@@ -33,6 +34,7 @@ pub fn routes() -> Router<AppState> {
         .route("/graphiql", ported(get(public::graphiql)))
         .route("/feeds/announcements/{feed_code}", ported(get(feeds::announcements_feed)))
         .route("/plugins/{id}", ported(get(plugins::show)))
+        .route("/api/v1/media_objects", ported(axum::routing::post(media::create)))
 }
 
 /// What `confirm` decided before its `register` branch, for the one case
