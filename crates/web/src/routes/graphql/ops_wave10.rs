@@ -2650,8 +2650,6 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
         Some("graphql: UpdateDiscussionTopic topic state: child topic")
     } else if topic.assignment_id.is_some() != graded_input.is_some() && !creating_assignment {
         Some("graphql: UpdateDiscussionTopic topic state: graded conversion")
-    } else if topic.attachment_id.is_some() {
-        Some("graphql: UpdateDiscussionTopic topic state: attachment")
     } else if topic.is_section_specific {
         Some("graphql: UpdateDiscussionTopic topic state: section specific")
     } else if topic.require_initial_post {
@@ -2763,13 +2761,34 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
                 .map_err(db_err)?
                 .remove(&fid)
                 .ok_or(Fallback("graphql: UpdateDiscussionTopic fileId"))?;
-            if gw7::find_attachment_owner(pool, fid).await.map_err(db_err)?.flatten() != Some(req.user_id)
-                || att.context_type != "User"
-                || att.context_id != req.user_id
-            {
+            // `raise ActiveRecord::RecordNotFound unless attachment.user == current_user`
+            if gw7::find_attachment_owner(pool, fid).await.map_err(db_err)?.flatten() != Some(req.user_id) {
                 return fb("graphql: UpdateDiscussionTopic fileId owner");
             }
             Some(att)
+        }
+        _ => None,
+    };
+    // `remove_attachment` runs after `file_id`, so it wins
+    let remove_attachment = match vars.get("removeAttachment") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+        Some(Value::Bool(true)) => true,
+        Some(_) => return fb("graphql: UpdateDiscussionTopic removeAttachment"),
+    };
+    let new_file = if remove_attachment { None } else { new_file };
+    let kept_file = match topic.attachment_id {
+        Some(old) if !remove_attachment && new_file.is_none() => {
+            // `sync_attachment_with_publish_state` would relock it on a lock change
+            if vars.get("locked").and_then(Value::as_bool).is_some_and(|l| l != topic.locked) {
+                return fb("graphql: UpdateDiscussionTopic kept attachment lock change");
+            }
+            Some(
+                gdisc::attachments_by_ids(pool, &[old])
+                    .await
+                    .map_err(db_err)?
+                    .remove(&old)
+                    .ok_or(Fallback("graphql: UpdateDiscussionTopic kept attachment"))?,
+            )
         }
         _ => None,
     };
@@ -3079,6 +3098,8 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
     if let Some(att) = &new_file {
         // `sync_attachment_with_publish_state`: locked while the topic isn't available
         gw12::attach_topic_file(pool, topic.id, att.id, post_delayed || admins_only, now).await.map_err(db_err)?;
+    } else if remove_attachment && topic.attachment_id.is_some() {
+        gw12::detach_topic_file(pool, topic.id).await.map_err(db_err)?;
     }
     if let Some(groups) = &sub_groups {
         gw12::set_topic_group_category(pool, topic.id, final_group_category).await.map_err(db_err)?;
@@ -3122,7 +3143,7 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
                     &latest,
                     short_name.as_deref().unwrap_or(""),
                     None,
-                    new_file.as_ref().map(|a| (a.id, a.display_name.as_deref())),
+                    new_file.as_ref().or(kept_file.as_ref()).map(|a| (a.id, a.display_name.as_deref())),
                 );
                 let read_states = gw7::topic_participant_read_states(pool, topic.id, &recips)
                     .await
@@ -3168,7 +3189,16 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
             let no_verifier = env.feature_enabled(&root, "disable_adding_uuid_verifier_in_api").await.unwrap_or(false);
             edit_v2_attachment_json(req, att, true, post_delayed || admins_only, no_verifier, true, now).await?
         }
-        None => Value::Null,
+        None => match &kept_file {
+            Some(att) => {
+                let root = Target::account(&env, req.call.ctx.domain_root_account.id)
+                    .await
+                    .map_err(|_| Fallback("graphql: flag eval error"))?;
+                let no_verifier = env.feature_enabled(&root, "disable_adding_uuid_verifier_in_api").await.unwrap_or(false);
+                edit_v2_attachment_json(req, att, true, false, no_verifier, true, now).await?
+            }
+            None => Value::Null,
+        },
     };
     dt.insert("attachment".into(), attachment_json);
     if let Some(before) = &ungraded_before {

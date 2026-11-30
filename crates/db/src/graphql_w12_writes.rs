@@ -663,6 +663,15 @@ pub async fn active_course_admin_ids(pool: &PgPool, course_id: i64, now: NaiveDa
 
 /// `discussion_topic.attachment = attachment`, then `sync_attachment_with_publish_state`
 /// (`update_attribute(:locked, ...)` writes only a change).
+/// `remove_attachment`: the topic drops its file; the file itself is untouched.
+pub async fn detach_topic_file(pool: &PgPool, topic_id: i64) -> Result<(), Error> {
+    sqlx::query("UPDATE discussion_topics SET attachment_id = NULL WHERE id = $1")
+        .bind(topic_id)
+        .execute(pool)
+        .await
+        .map(drop)
+}
+
 pub async fn attach_topic_file(pool: &PgPool, topic_id: i64, attachment_id: i64, locked: bool, now: NaiveDateTime) -> Result<(), Error> {
     let mut tx = pool.begin().await?;
     sqlx::query("UPDATE discussion_topics SET attachment_id = $2 WHERE id = $1")
