@@ -560,15 +560,19 @@ pub(crate) async fn course_show_k5_subject(
 
     // Build ENV in Rails' exact key order
     let mut env = Map::new();
-    env.insert(
-        "OBSERVER_OPTIONS".into(),
-        json!({
-            "OBSERVED_USERS_LIST": obs.users_json,
-            "CAN_ADD_OBSERVEE": can_add_observee,
-        }),
-    );
-    env.insert("INCOMPLETE_REGISTRATION".into(), Value::Null);
-    env.insert("USER_EMAIL".into(), json!(email));
+    // nobody logged in: Rails sets none of these (`check_incomplete_registration`
+    // and the observer options need a user)
+    if !shell.anonymous {
+        env.insert(
+            "OBSERVER_OPTIONS".into(),
+            json!({
+                "OBSERVED_USERS_LIST": obs.users_json,
+                "CAN_ADD_OBSERVEE": can_add_observee,
+            }),
+        );
+        env.insert("INCOMPLETE_REGISTRATION".into(), Value::Null);
+        env.insert("USER_EMAIL".into(), json!(email));
+    }
     // `set_badge_counts_for` runs before `set_tutorial_js_env`
     if let Some(badge) = ctx.badge() {
         env.insert("badge_counts".into(), json!({ "submissions": badge }));
@@ -677,19 +681,22 @@ pub(crate) async fn course_show_k5_subject(
             let _ = mdb::create_progression_if_missing(pool, cm.id, me, root_acc, now).await;
         }
     }
-    let _ = cdb::log_course_asset_access(
-        pool,
-        me,
-        cid,
-        course.root_account_id,
-        &format!("home:course_{cid}"),
-        "home",
-        "other",
-        enrollment.as_ref().map(|e| e.r#type.as_str()),
-        Some(&course_name),
-        now,
-    )
-    .await;
+    // `log_asset_access` needs a user
+    if !shell.anonymous {
+        let _ = cdb::log_course_asset_access(
+            pool,
+            me,
+            cid,
+            course.root_account_id,
+            &format!("home:course_{cid}"),
+            "home",
+            "other",
+            enrollment.as_ref().map(|e| e.r#type.as_str()),
+            Some(&course_name),
+            now,
+        )
+        .await;
+    }
 
     // Atom feed `<link>` in `<head>`
     let feed_code = if let Some(ref e) = enrollment {
