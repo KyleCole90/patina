@@ -2870,3 +2870,15 @@ pub async fn clone_attachment_into(
     .await?;
     Ok(Some(row))
 }
+
+/// Whether a blueprint child course's copy of this file exists
+/// (`MasterCourses::ChildContentTag` for the attachment).
+pub async fn attachment_has_child_content_tag(pool: &PgPool, attachment_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM master_courses_child_content_tags \
+         WHERE content_type = 'Attachment' AND content_id = $1)",
+    )
+    .bind(attachment_id)
+    .fetch_one(pool)
+    .await
+}

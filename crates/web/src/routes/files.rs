@@ -4844,6 +4844,9 @@ async fn course_file_preview(
     Path((cid, fid)): Path<(String, String)>,
     req: Request,
 ) -> Response {
+    if is_media(&app, &fid).await {
+        return crate::page::serve(app, req, move |r| media_preview_page(r, "Course", cid, fid)).await;
+    }
     api::serve(app, req, |call| file_preview_action(call, "Course", cid, fid)).await
 }
 
@@ -4852,17 +4855,22 @@ async fn user_file_preview(
     Path((uid, fid)): Path<(String, String)>,
     req: Request,
 ) -> Response {
+    if is_media(&app, &fid).await {
+        return crate::page::serve(app, req, move |r| media_preview_page(r, "User", uid, fid)).await;
+    }
     api::serve(app, req, |call| file_preview_action(call, "User", uid, fid)).await
 }
 
 /// `FilePreviewsController#show`: only the Google Docs and `text/html`
 /// redirects. Every rendered template falls back.
-async fn file_preview_action(
-    call: Call,
+/// `FilePreviewsController#show` up to the file's type: the login, the file
+/// in its context, and the read and download rights.
+async fn preview_checks<'a>(
+    call: &'a Call,
     kind: &'static str,
-    raw_cid: String,
-    raw_id: String,
-) -> Outcome {
+    raw_cid: &str,
+    raw_id: &str,
+) -> Result<(AttachmentRow, ResolvedContext, i64, FilePerm<'a>), Fallback> {
     if call.params.has("sf_verifier") || call.params.has("access_token") {
         return Err(Fallback("file_preview token or sf_verifier"));
     }
@@ -4881,8 +4889,8 @@ async fn file_preview_action(
     {
         return Err(Fallback("page views"));
     }
-    let id = parse_numeric_id(&raw_id)?;
-    let rctx = match resolve_context(&call, kind, &raw_cid).await? {
+    let id = parse_numeric_id(raw_id)?;
+    let rctx = match resolve_context(call, kind, raw_cid).await? {
         Ok(c) => c,
         Err(_) => return Err(Fallback("file_preview context not found")),
     };
@@ -4900,7 +4908,7 @@ async fn file_preview_action(
     let domain_root = AccountId(call.ctx.domain_root_account.id);
     let now = call.ctx.clock.now_naive();
     let mut perm = FilePerm::load(
-        &call,
+        call,
         FilesScope {
             attachments: vec![att.id],
             ..FilesScope::default()
@@ -4924,15 +4932,148 @@ async fn file_preview_action(
             return Err(Fallback("file_preview unauthorized or locked template"));
         }
     }
-    if fdb::attachment_has_module_tags(pool, att.id).await? {
-        return Err(Fallback("file_preview context_module_action"));
-    }
     if att.instfs_uuid.is_some() {
         return Err(Fallback("file_preview instfs"));
     }
     // `canvadoc_url` is nil while Canvadocs is off.
     if canvas_db::gradebook_rows::plugin_setting_enabled(pool, "canvadocs").await? {
         return Err(Fallback("file_preview canvadocs"));
+    }
+    Ok((att, rctx, user_id, perm))
+}
+
+/// Routing only: whether `file_id` names an audio or video file, whose
+/// preview is a page. The page handler checks everything again.
+async fn is_media(app: &AppState, raw_id: &str) -> bool {
+    let Ok(id) = raw_id.parse::<i64>() else { return false };
+    match fdb::attachment_by_id(app.db.default_pool(), id).await {
+        Ok(Some(a)) => a.content_type.as_deref().is_some_and(|c| c.starts_with("audio/") || c.starts_with("video/")),
+        _ => false,
+    }
+}
+
+/// `log_asset_access(@file, "files", "files")`, logged by `log_participation`.
+async fn log_preview_access(
+    ctx: &crate::ctx::Ctx,
+    kind: &str,
+    rctx: &ResolvedContext,
+    att: &AttachmentRow,
+    user_id: i64,
+) -> Result<(), Fallback> {
+    let pool = ctx.app.db.default_pool();
+    let membership = match (kind, &ctx.context_enrollment) {
+        ("Course", Some(e)) => fdb::enrollment_type(pool, e.id).await?,
+        ("User", _) if rctx.context_id == user_id => Some("User".to_string()),
+        _ => None,
+    };
+    let root_account_id = match kind {
+        "Course" => rctx.root_account_id,
+        _ => att.root_account_id.unwrap_or(0),
+    };
+    canvas_db::groups_collab_store::log_asset_access(
+        pool,
+        user_id,
+        rctx.context_type,
+        rctx.context_id,
+        root_account_id,
+        &format!("attachment_{}", att.id),
+        "files",
+        "files",
+        att.display_name.as_deref(),
+        membership.as_deref(),
+        ctx.clock.now_naive(),
+    )
+    .await?;
+    Ok(())
+}
+
+/// `file_previews/media_preview` (`layout: false`) for an audio or video
+/// file: `_head`, the view's own `<body>`, `_foot`. The module read and the
+/// access log run once the page has rendered.
+async fn media_preview_page(req: crate::page::Req, kind: &'static str, raw_cid: String, raw_id: String) -> Result<Response, Fallback> {
+    use crate::page::{self, Page, Req, Shell};
+    let Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host, html_format } = req;
+    let call = Call { origin: format!("{scheme}://{host}"), ctx, params, enc: api::Encoding::default() };
+    let checked = preview_checks(&call, kind, &raw_cid, &raw_id).await.map(|(att, rctx, user_id, _)| (att, rctx, user_id));
+    let Call { ctx, params, .. } = call;
+    let req = Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host, html_format };
+    let (att, rctx, user_id) = checked?;
+    let pool = req.ctx.app.db.default_pool();
+    let ct = att.content_type.as_deref().unwrap_or("");
+    if !(ct.starts_with("audio/") || ct.starts_with("video/")) {
+        return Err(Fallback("file_preview rendered template"));
+    }
+    // `attachment_locked?`: a blueprint child's restricted file
+    if fdb::attachment_has_child_content_tag(pool, att.id).await? {
+        return Err(Fallback("file_preview blueprint child file"));
+    }
+    let shell = Shell::load(&req).await?;
+    let prefix = if kind == "Course" { "courses" } else { "users" };
+    // `media_preview_attributes`: `data-#{attr}=#{val} `, unquoted
+    let mut attrs = format!(
+        "data-attachment_id={} data-bp_locked_attachment=false data-type={} data-download_url=/{prefix}/{}/files/{}/download ",
+        att.id,
+        if ct.contains("video") { "video" } else { "audio" },
+        rctx.context_id,
+        att.id
+    );
+    if let Some(m) = att.media_entry_id.as_deref() {
+        attrs.push_str(&format!("data-media_entry_id={} ", crate::redirect::html_escape(m)));
+    }
+    let common = page::assets::get().map_err(Fallback)?.css_url("common", &shell.css_variant(false)).map_err(Fallback)?;
+    let mut env = Map::new();
+    env.insert("NEW_FILES_PREVIEW".into(), json!(1));
+    let p = Page {
+        js_bundles: vec!["file_preview"],
+        css_bundles: vec!["react_files"],
+        head_before_css: format!("<link rel=\"stylesheet\" href=\"{common}\" media=\"all\" />\n  "),
+        env,
+        bare: true,
+        bare_body: Some("<body style=\"margin:0; padding: 0; background: transparent;\">".into()),
+        content: format!(
+            "  <div id=\"content\" class=\"file_preview_container\">\n    <div id=\"media_preview\" {attrs}></div>\n  </div>"
+        ),
+        ..Page::default()
+    };
+    let p = if kind == "Course" {
+        // `@context` is the course: its ENV and time zone, no menu in a bare page
+        let cshell = page::CourseShell::load(&req, &shell, rctx.context_id, &[]).await?;
+        let mut p = cshell.page(Page { context_in_env: true, ..p });
+        p.tabs = None;
+        p.crumbs.clear();
+        p.crumb_ids.clear();
+        p
+    } else {
+        return Err(Fallback("file_preview media page for a user file"));
+    };
+    let res = page::render(&req, &shell, p).await?;
+    // the page rendered: now its writes, so a fallback can't repeat them
+    if kind == "Course" && fdb::attachment_has_module_tags(pool, att.id).await? {
+        crate::routes::discussions::module_action::context_module_action(
+            &req.ctx,
+            rctx.context_id,
+            user_id,
+            &[("Attachment", att.id)],
+            crate::routes::discussions::module_action::ModuleAction::Read,
+        )
+        .await?;
+    }
+    log_preview_access(&req.ctx, kind, &rctx, &att, user_id).await?;
+    Ok(res)
+}
+
+async fn file_preview_action(
+    call: Call,
+    kind: &'static str,
+    raw_cid: String,
+    raw_id: String,
+) -> Outcome {
+    let (att, rctx, user_id, mut perm) = preview_checks(&call, kind, &raw_cid, &raw_id).await?;
+    let pool = call.ctx.app.db.default_pool();
+    let domain_root = AccountId(call.ctx.domain_root_account.id);
+    let now = call.ctx.clock.now_naive();
+    if fdb::attachment_has_module_tags(pool, att.id).await? {
+        return Err(Fallback("file_preview context_module_action"));
     }
     let ct = att.content_type.as_deref().unwrap_or("");
     let services = canvas_db::accounts::layout(pool, domain_root.0)
@@ -4976,30 +5117,7 @@ async fn file_preview_action(
         )
     });
 
-    // `log_asset_access(@file, "files", "files")`, logged by `log_participation`.
-    let membership = match (kind, &call.ctx.context_enrollment) {
-        ("Course", Some(e)) => fdb::enrollment_type(pool, e.id).await?,
-        ("User", _) if rctx.context_id == user_id => Some("User".to_string()),
-        _ => None,
-    };
-    let root_account_id = match kind {
-        "Course" => rctx.root_account_id,
-        _ => att.root_account_id.unwrap_or(0),
-    };
-    canvas_db::groups_collab_store::log_asset_access(
-        pool,
-        user_id,
-        rctx.context_type,
-        rctx.context_id,
-        root_account_id,
-        &format!("attachment_{}", att.id),
-        "files",
-        "files",
-        att.display_name.as_deref(),
-        membership.as_deref(),
-        now,
-    )
-    .await?;
+    log_preview_access(&call.ctx, kind, &rctx, &att, user_id).await?;
     let global_user = canvas_db::default_shard_id(pool).await? * 10_000_000_000_000 + user_id;
     let mut res = match img_html {
         Some(body) => {
