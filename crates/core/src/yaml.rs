@@ -238,6 +238,11 @@ pub enum RubyValue {
         class: String,
         id: i64,
     },
+    /// `!ruby/ActiveRecord:<Class> <key>` for a string primary key (`BrandConfig#md5`)
+    ActiveRecordKey {
+        class: String,
+        key: String,
+    },
     /// `!ruby/class '<Name>'`
     Class(String),
     /// `!ruby/module '<Name>'`
@@ -2494,6 +2499,12 @@ impl Emitter {
                 self.push_char(' ');
                 let s = id.to_string();
                 self.push_str(&s);
+            }
+            RubyValue::ActiveRecordKey { class, key } => {
+                self.push_str("!ruby/ActiveRecord:");
+                self.push_str(class);
+                self.push_char(' ');
+                self.push_str(key);
             }
             RubyValue::Class(name) => {
                 self.emit_scalar(name, Some("!ruby/class"), ScalarStyle::SingleQuoted, indent, is_key);

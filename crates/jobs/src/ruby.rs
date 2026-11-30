@@ -82,6 +82,8 @@ pub fn ruby_set(elements: Vec<RubyValue>) -> RubyValue {
 pub enum Target {
     /// ActiveRecord model instance: `!ruby/ActiveRecord:<class> <id>`, tag `"<class>#<method>"`.
     ActiveRecord { class: String, id: i64 },
+    /// ActiveRecord model with a string primary key: `!ruby/ActiveRecord:<class> <key>`.
+    ActiveRecordKey { class: String, key: String },
     /// Ruby Class: `!ruby/class '<name>'`, tag `"<name>.<method>"`.
     Class(String),
     /// Ruby Module: `!ruby/module '<name>'`, tag `"<name>.<method>"`.
@@ -100,6 +102,10 @@ impl Target {
                 class: class.clone(),
                 id: *id,
             },
+            Target::ActiveRecordKey { class, key } => RubyValue::ActiveRecordKey {
+                class: class.clone(),
+                key: key.clone(),
+            },
             Target::Class(name) => RubyValue::Class(name.clone()),
             Target::Module(name) => RubyValue::Module(name.clone()),
             Target::Object { class, ivars } => RubyValue::Object {
@@ -112,7 +118,9 @@ impl Target {
     pub fn tag_for(&self, method: &str) -> String {
         match self {
             Target::Class(name) | Target::Module(name) => format!("{name}.{method}"),
-            Target::ActiveRecord { class, .. } | Target::Object { class, .. } => {
+            Target::ActiveRecord { class, .. }
+            | Target::ActiveRecordKey { class, .. }
+            | Target::Object { class, .. } => {
                 format!("{class}#{method}")
             }
         }
