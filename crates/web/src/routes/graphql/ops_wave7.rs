@@ -1501,17 +1501,18 @@ async fn update_entries_read_state(req: &GqlRequest, apollo: bool) -> Outcome {
 }
 
 /// `Mutations::UpdateDiscussionEntryParticipant`: `read` / `forcedReadState`.
-/// Report writes stay with Rails (they enqueue a notification).
+/// `reportType` writes the participant and enqueues the report notification.
 async fn update_entry_participant(req: &GqlRequest, apollo: bool) -> Outcome {
     let Some(entry_id) = req.variables.get("discussionEntryId").and_then(legacy_entry_id) else {
         return Err(Fallback("graphql: entry participant non-legacy id"));
     };
     let read = opt_bool(req, "read")?;
     let forced = opt_bool(req, "forcedReadState")?;
-    if !matches!(req.variables.get("reportType"), None | Some(Value::Null)) {
-        // `change_report_type` enqueues a report notification
-        return Err(Fallback("graphql: entry participant report"));
-    }
+    let report_type = match req.variables.get("reportType") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if matches!(s.as_str(), "inappropriate" | "offensive" | "other") => Some(s.clone()),
+        Some(_) => return Err(Fallback("graphql: entry participant report")),
+    };
     let rating = match req.variables.get("rating") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) if s == "liked" => Some(1),
@@ -1532,6 +1533,19 @@ async fn update_entry_participant(req: &GqlRequest, apollo: bool) -> Outcome {
         // `MaterializedView.for` creates a missing view row before enqueueing
         if dstore::find_materialized_view(pool, topic.id).await.map_err(db_err)?.is_none() {
             return Err(Fallback("graphql: entry participant rating without view"));
+        }
+    }
+
+    if let Some(rt) = &report_type {
+        // Repeating the current report type makes Rails' `change_report_type`
+        // call `.first` on nil (a 500), after any read or rating write.
+        let current = gdisc::entry_participants_for_user(pool, &[entry.id], req.user_id)
+            .await
+            .map_err(db_err)?
+            .remove(&entry.id)
+            .and_then(|p| p.report_type);
+        if current.as_deref() == Some(rt.as_str()) {
+            return Err(Fallback("graphql: entry participant same report type"));
         }
     }
 
@@ -1573,6 +1587,31 @@ async fn update_entry_participant(req: &GqlRequest, apollo: bool) -> Outcome {
             let now = req.call.ctx.clock.now_naive();
             crate::routes::discussions::entries::enqueue_materialized_view_update(pool, topic.id, now)
                 .await?;
+        }
+    }
+
+    if let Some(rt) = &report_type {
+        // `change_report_type`: `delay.broadcast_report_notification(report_type)`
+        // once the participant row changed.
+        if gw7::change_report_type(pool, entry.id, req.user_id, entry.root_account_id, rt)
+            .await
+            .map_err(db_err)?
+        {
+            use canvas_jobs::ruby::{PerformableMethod, RubyJob, RubyOptions, RubyValue};
+            let now = req.call.ctx.clock.now_naive();
+            let default_shard = canvas_db::default_shard_id(pool).await.map_err(db_err)?;
+            let job = RubyJob::PerformableMethod(
+                PerformableMethod::on_record("DiscussionEntry", entry.id, "broadcast_report_notification")
+                    .arg(RubyValue::Str(rt.clone())),
+            );
+            let opts = RubyOptions {
+                shard_id: canvas_jobs::ruby::shard_id_from_default(default_shard),
+                ..RubyOptions::default()
+            };
+            let mut conn = pool.acquire().await.map_err(db_err)?;
+            canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
+                .await
+                .map_err(|_| Fallback("graphql: entry participant report enqueue"))?;
         }
     }
 

@@ -104,6 +104,34 @@ pub async fn active_entry_ids(pool: &PgPool, ids: &[i64]) -> Result<Vec<i64>, sq
 /// `DiscussionEntry#change_rating` without the materialized view refresh:
 /// locks the entry, skips an unchanged rating, upserts the participant's
 /// rating (no timestamps on update, like Rails' raw upsert) and moves the
+/// `DiscussionEntryParticipant.upsert_for_entries(report_type:)`: true when a
+/// row was inserted or changed (its `RETURNING id`), which is when
+/// `change_report_type` enqueues the report notification.
+pub async fn change_report_type(
+    pool: &PgPool,
+    entry_id: i64,
+    user_id: i64,
+    root_account_id: i64,
+    report_type: &str,
+) -> Result<bool, sqlx::Error> {
+    let id: Option<i64> = sqlx::query_scalar(
+        "INSERT INTO public.discussion_entry_participants \
+         (discussion_entry_id, user_id, root_account_id, workflow_state, read_at, report_type) \
+         VALUES ($1, $2, $3, 'unread', NULL, $4) \
+         ON CONFLICT (discussion_entry_id, user_id) \
+         DO UPDATE SET report_type = $4 \
+         WHERE (discussion_entry_participants.report_type) IS DISTINCT FROM ($4) \
+         RETURNING id",
+    )
+    .bind(entry_id)
+    .bind(user_id)
+    .bind(root_account_id)
+    .bind(report_type)
+    .fetch_optional(pool)
+    .await?;
+    Ok(id.is_some())
+}
+
 /// entry's aggregates. Returns whether the rating changed.
 pub async fn change_rating(
     pool: &PgPool,
