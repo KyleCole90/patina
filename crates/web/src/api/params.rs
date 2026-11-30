@@ -91,7 +91,8 @@ impl Params {
             .map(|(k, v)| (k.into_owned(), v.into_owned()))
             .collect();
         let mut tree = Hash::new();
-        let malformed = !rack_parse(&mut tree, raw_count(raw.as_bytes()), query.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        let valued = has_value(raw.as_bytes());
+        let malformed = !rack_parse(&mut tree, raw_count(raw.as_bytes()), with_nils(query.iter().map(|(k, v)| (k.as_str(), v.as_str())), &valued));
         Params { query, tree, malformed }
     }
 
@@ -99,7 +100,8 @@ impl Params {
     pub fn with_form(self, body: &[u8]) -> Params {
         let mut tree = Hash::new();
         let pairs: Vec<_> = form_urlencoded::parse(body).collect();
-        let ok = rack_parse(&mut tree, raw_count(body), pairs.iter().map(|(k, v)| (k.as_ref(), v.as_ref())));
+        let valued = has_value(body);
+        let ok = rack_parse(&mut tree, raw_count(body), with_nils(pairs.iter().map(|(k, v)| (k.as_ref(), v.as_ref())), &valued));
         self.under(tree, ok)
     }
 
@@ -109,7 +111,7 @@ impl Params {
     pub fn with_multipart(self, content_type: &str, body: &[u8]) -> Option<Params> {
         let pairs = multipart_fields(content_type, body)?;
         let mut tree = Hash::new();
-        let ok = rack_parse(&mut tree, 0, pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        let ok = rack_parse(&mut tree, 0, pairs.iter().map(|(k, v)| (k.as_str(), Some(v.as_str()))));
         Some(self.under(tree, ok))
     }
 
@@ -296,8 +298,20 @@ fn raw_count(raw: &[u8]) -> usize {
     n.saturating_sub(trailing)
 }
 
-/// Rack's `parse_nested_query`: false when Rack would raise.
-fn rack_parse<'a>(tree: &mut Hash, raw: usize, pairs: impl Iterator<Item = (&'a str, &'a str)>) -> bool {
+/// For each pair `form_urlencoded::parse` yields (it skips empty pieces),
+/// whether it had an `=`. Rack reads `a` (no `=`) as `a => nil`, not `""`.
+fn has_value(raw: &[u8]) -> Vec<bool> {
+    raw.split(|&b| b == b'&').filter(|p| !p.is_empty()).map(|p| p.contains(&b'=')).collect()
+}
+
+fn with_nils<'a>(pairs: impl Iterator<Item = (&'a str, &'a str)>, valued: &[bool]) -> impl Iterator<Item = (&'a str, Option<&'a str>)> {
+    let valued = valued.to_vec();
+    pairs.enumerate().map(move |(i, (k, v))| (k, (valued.get(i) != Some(&false)).then_some(v)))
+}
+
+/// Rack's `parse_nested_query`: false when Rack would raise. A `None` value is
+/// Rack's `nil` (a pair without `=`).
+fn rack_parse<'a>(tree: &mut Hash, raw: usize, pairs: impl Iterator<Item = (&'a str, Option<&'a str>)>) -> bool {
     if raw > PARAMS_LIMIT {
         return false;
     }
@@ -312,14 +326,14 @@ fn rack_parse<'a>(tree: &mut Hash, raw: usize, pairs: impl Iterator<Item = (&'a 
 }
 
 /// Rack's `normalize_params` for one form pair. False when Rack would raise.
-fn rack_insert(tree: &mut Hash, key: &str, value: &str) -> bool {
+fn rack_insert(tree: &mut Hash, key: &str, value: Option<&str>) -> bool {
     normalize(tree, key, value, 0).is_ok()
 }
 
 /// What `_normalize_params` returns: the hash it was given, `[v]`, or nil.
 enum Ret {
     Same,
-    Wrapped(String),
+    Wrapped(Option<String>),
     Nil,
 }
 
@@ -329,7 +343,8 @@ impl Ret {
     fn into_param(self, h: Hash) -> Param {
         match self {
             Ret::Same => Param::Hash(h),
-            Ret::Wrapped(v) => Param::List(vec![Param::Str(v)]),
+            // deep munge turns `[nil]` into `[]`
+            Ret::Wrapped(v) => Param::List(v.map(Param::Str).into_iter().collect()),
             Ret::Nil => Param::Null,
         }
     }
@@ -337,7 +352,8 @@ impl Ret {
 
 /// A port of Rack 3's `QueryParser#_normalize_params`. `Err` is a raise:
 /// `ParamsTooDeepError` or `ParameterTypeError`.
-fn normalize(params: &mut Hash, name: &str, v: &str, depth: usize) -> Result<Ret, ()> {
+fn normalize(params: &mut Hash, name: &str, v: Option<&str>, depth: usize) -> Result<Ret, ()> {
+    let scalar = || v.map_or(Param::Null, |v| Param::Str(v.to_string()));
     if depth >= DEPTH_LIMIT {
         return Err(());
     }
@@ -358,14 +374,15 @@ fn normalize(params: &mut Hash, name: &str, v: &str, depth: usize) -> Result<Ret
     }
     if after.is_empty() {
         if k == "[]" && depth != 0 {
-            return Ok(Ret::Wrapped(v.to_string()));
+            return Ok(Ret::Wrapped(v.map(str::to_string)));
         }
-        params.insert(k.to_string(), Param::Str(v.to_string()));
+        params.insert(k.to_string(), scalar());
     } else if after == "[" {
-        params.insert(name.to_string(), Param::Str(v.to_string()));
+        params.insert(name.to_string(), scalar());
     } else if after == "[]" {
         match params.entry(k.to_string()).or_insert_with(|| Param::List(vec![])) {
-            Param::List(items) => items.push(Param::Str(v.to_string())),
+            // deep munge drops the `nil`s Rack pushes
+            Param::List(items) => items.extend(v.map(|v| Param::Str(v.to_string()))),
             _ => return Err(()),
         }
     } else if let Some(tail) = after.strip_prefix("[]") {
@@ -457,6 +474,19 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_key_without_equals_is_nil() {
+        let p = Params::from_query("").with_form(b"assignment_set_id=100&student_id&l[]&h[k]&e=");
+        assert_eq!(p.value("student_id"), Some(&Param::Null));
+        assert_eq!(p.get("student_id"), None);
+        assert!(p.has("student_id"));
+        assert_eq!(p.get("assignment_set_id"), Some("100"));
+        assert_eq!(p.value("l"), Some(&Param::List(vec![])));
+        assert_eq!(p.value("h[k]"), Some(&Param::Null));
+        assert_eq!(p.get("e"), Some(""));
+        assert_eq!(Params::from_query("x&&y=1").value("x"), Some(&Param::Null));
+    }
 
     #[test]
     fn reads_rails_style_params() {
