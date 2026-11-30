@@ -14,7 +14,7 @@ use serde_json::{Map, Value, json};
 use super::{
     ActionCat, ContextObj, Outcome, api_prologue, check_context_english, find_account, find_course,
     find_group, generate_uuid, load_context_obj, local_id, paginate_slice, params_array,
-    proxy_with_reason, render_groups_json, render_users_with_extras, strip_ext, viewer_id,
+    proxy_with_reason, render_groups_json, render_memberships_json, render_users_with_extras, strip_ext, viewer_id,
 };
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Param};
@@ -1431,8 +1431,96 @@ async fn preview_html_action(call: Call, raw_id: String, lang: Option<String>) -
     Ok(call.json(json!({ "html": out })))
 }
 
-pub async fn invite(State(app): State<AppState>, req: Request) -> Response {
-    proxy_with_reason(app, req, "UserList email invite and notifications").await
+pub async fn invite(State(app): State<AppState>, Path(group_id): Path<String>, req: Request) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| invite_action(call, group_id, lang)).await
+}
+
+/// `GroupsController#invite`: `UserList.new(params[:invitees], search_method: :preferred)`'s
+/// users (new ones created from email addresses), each `@group.invite_user`.
+async fn invite_action(call: Call, raw_id: String, lang: Option<String>) -> Outcome {
+    if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
+        return Ok(res);
+    }
+    let group = match find_group(&call, &raw_id).await? {
+        Ok(g) => g,
+        Err(res) => return Ok(res),
+    };
+    let pool = call.ctx.app.db.default_pool();
+    let me = viewer_id(&call).ok_or(Fallback("group invite without a user"))?;
+    let scope = GroupScope { users: vec![UserId(me)], groups: vec![group.id], ..Default::default() };
+    let mut perm = Perm::load(&call, &scope).await?;
+    let can_manage = perm
+        .ask(|p| p.facts.group_facts.groups.get(&group.id).is_some_and(|g| p.grants(g, Some(UserId(me)), "manage")))
+        .await?;
+    if !can_manage {
+        return Ok(unauthorized(&call));
+    }
+
+    // every fallback runs before `UserList#users` saves a new user
+    const MEMBERSHIP_NOTIFICATIONS: &[&str] = &[
+        "New Context Group Membership",
+        "New Context Group Membership Invitation",
+        "Group Membership Accepted",
+        "Group Membership Rejected",
+        "New Student Organized Group",
+    ];
+    if canvas_db::calendar_rows::has_any_notification(pool, MEMBERSHIP_NOTIFICATIONS).await? {
+        return Err(Fallback("UserList email invite and notifications"));
+    }
+    let cat = match group.group_category_id {
+        Some(cid) => gdb::find_active_group_category(pool, cid).await?,
+        None => None,
+    };
+    let limited = group.max_membership.is_some() || cat.as_ref().is_some_and(|c| c.group_limit.is_some());
+    if group.non_collaborative || limited || cat.as_ref().is_some_and(|c| c.self_signup.as_deref() == Some("restricted")) {
+        return Err(Fallback("group invite membership validation"));
+    }
+    let root_id = group.root_account_id;
+    let list = crate::routes::users::user_list_v1::resolve(pool, root_id, true, call.params.value("invitees")).await?;
+    let mut new_users = Vec::new();
+    let mut existing = Vec::new();
+    for a in &list.addresses {
+        match a.user_id {
+            Some(uid) => existing.push(uid),
+            None if a.kind == "email" => new_users.push((a, crate::routes::accounts::admins::user_list_user_names(a)?)),
+            None => return Err(Fallback("group invite non-email new user")),
+        }
+    }
+    // `User.where(id: ...)`: Postgres' order
+    let mut user_ids = canvas_db::notify_store::heap_order(pool, &existing).await?;
+    let now = call.ctx.clock.now_naive();
+    for (a, (name, sortable)) in new_users {
+        user_ids.push(
+            canvas_db::users_rows::create_user_list_user(
+                pool,
+                root_id,
+                &name,
+                &sortable,
+                &generate_uuid(),
+                &canvas_db::submissions_grading::generate_uuid_v4(),
+                &a.address,
+                &crate::routes::auth::crypto::canvas_slug(None, 25),
+                now,
+            )
+            .await?,
+        );
+    }
+    let scope = GroupScope {
+        users: std::iter::once(me).chain(user_ids.iter().copied()).map(UserId).collect(),
+        groups: vec![group.id],
+        ..Default::default()
+    };
+    let mut perm = Perm::load(&call, &scope).await?;
+    let mut memberships = Vec::with_capacity(user_ids.len());
+    for uid in user_ids {
+        match super::memberships::add_user(&call, &group, &mut perm, uid, Some("invited")).await? {
+            Ok((m, _)) => memberships.push(m),
+            Err(_) => return Err(Fallback("group invite membership validation")),
+        }
+    }
+    let rendered = render_memberships_json(&call, &group, &memberships, &[], false).await?;
+    Ok(call.json(Value::Array(rendered.into_iter().map(Value::Object).collect())))
 }
 
 pub async fn activity_stream(

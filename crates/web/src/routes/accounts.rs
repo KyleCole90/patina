@@ -9,7 +9,7 @@
 //! `GET` without `.fallback(...)` to avoid an axum route-merge panic.
 
 mod accounts_api;
-mod admins;
+pub(crate) mod admins;
 mod alerts;
 mod apps_page;
 mod brand_configs;

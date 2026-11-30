@@ -259,143 +259,10 @@ async fn create_action(call: Call, raw_group: String, lang: Option<String>) -> O
         return Ok(unauthorized(&call));
     }
 
-    // If this write would trigger SubmissionLifecycleManager or visibility cache invalidation, hand off to Rails
-    if group.context_type == "Course" {
-        if group.non_collaborative && gdb::active_group_overrides_exist(pool, group.id).await? {
-            return Err(Fallback("membership create triggers diff tag override recompute"));
-        }
-    }
-    let due_date_assignments = due_date_assignments(pool, &group).await?;
-
-    let cat = match group.group_category_id {
-        Some(cid) => gdb::find_active_group_category(pool, cid).await?,
-        None => None,
+    let (membership, just_created) = match add_user(&call, &group, &mut perm, target_uid, None).await? {
+        Ok(m) => m,
+        Err(res) => return Ok(res),
     };
-    let is_communities = cat.as_ref().is_some_and(|c| c.role.as_deref() == Some("communities"));
-    let is_student_organized =
-        cat.as_ref().is_some_and(|c| c.role.as_deref() == Some("student_organized"));
-    let allows_multiple = is_communities || is_student_organized;
-
-    // `Group#add_user`
-    let raw_state = match group.join_level.as_deref() {
-        Some("invitation_only") => "invited",
-        Some("parent_context_request") => "requested",
-        Some("parent_context_auto_join") => "accepted",
-        _ => "accepted",
-    };
-    // `GroupMembership#auto_join`: non-communities auto-accept requested/invited
-    let effective_state = if !is_communities && matches!(raw_state, "requested" | "invited") {
-        "accepted"
-    } else {
-        raw_state
-    };
-
-    let now = call.ctx.clock.now_naive();
-    let existing = gdb::find_group_membership_by_user(pool, group.id, target_uid).await?;
-    let state_changes = existing
-        .as_ref()
-        .is_none_or(|m| m.workflow_state != "accepted" && effective_state != m.workflow_state);
-    let (membership, just_created) = if let Some(m) = existing {
-        if m.workflow_state != "accepted" && effective_state != m.workflow_state {
-            let mut tx = pool.begin().await?;
-            let updated =
-                gdb::update_group_membership(&mut tx, m.id, effective_state, m.moderator, now)
-                    .await?;
-            gdb::touch_groups(&mut tx, &[group.id], now).await?;
-            tx.commit().await?;
-            (updated, false)
-        } else {
-            (m, false)
-        }
-    } else {
-        // Check `restricted_self_signup` homogeneity validation
-        if cat.as_ref().is_some_and(|c| c.self_signup.as_deref() == Some("restricted")) {
-            let ok = perm
-                .ask(|p| {
-                    p.facts
-                        .group_facts
-                        .groups
-                        .get(&group.id)
-                        .is_some_and(|pg| p.grants(pg, Some(UserId(target_uid)), "join"))
-                })
-                .await?;
-            if !ok {
-                return Err(Fallback("membership restricted_self_signup homogeneity error"));
-            }
-        }
-        // Check `group.full?`
-        if !is_student_organized {
-            let limit = group.max_membership.or_else(|| cat.as_ref().and_then(|c| c.group_limit));
-            if let Some(lim) = limit {
-                let cnt = gdb::group_members_counts(pool, &[group.id])
-                    .await?
-                    .into_iter()
-                    .next()
-                    .map(|(_, c)| c)
-                    .unwrap_or(0);
-                if cnt >= i64::from(lim) {
-                    return Ok(call.error(ApiError::Json(
-                        StatusCode::BAD_REQUEST,
-                        json!({"group_id": [{"type": "The group is full.", "message": "The group is full."}]}),
-                    )));
-                }
-            }
-        }
-
-        let uuid = generate_uuid();
-        let mut tx = pool.begin().await?;
-        let created = gdb::insert_group_membership(
-            &mut tx,
-            group.id,
-            target_uid,
-            effective_state,
-            false,
-            group.root_account_id,
-            &uuid,
-            now,
-        )
-        .await?;
-
-        // `ensure_mutually_exclusive_membership`
-        let mut touched = vec![group.id];
-        if !allows_multiple {
-            if let Some(cat_id) = group.group_category_id {
-                let peer_ids =
-                    gdb::delete_peer_group_memberships(&mut tx, group.id, cat_id, target_uid, now)
-                        .await?;
-                for pid in peer_ids {
-                    gdb::sync_group_leadership(
-                        &mut tx,
-                        pid,
-                        cat.as_ref().and_then(|c| c.auto_leader.as_deref()),
-                        random_u64(),
-                        now,
-                    )
-                    .await?;
-                    touched.push(pid);
-                }
-            }
-        }
-
-        gdb::touch_groups(&mut tx, &touched, now).await?;
-        gdb::sync_group_leadership(
-            &mut tx,
-            group.id,
-            cat.as_ref().and_then(|c| c.auto_leader.as_deref()),
-            random_u64(),
-            now,
-        )
-        .await?;
-        tx.commit().await?;
-        (created, true)
-    };
-
-    if state_changes {
-        canvas_db::gradebook_rows::membership_recompute_due_dates(
-            pool, group.context_id, group.root_account_id, &due_date_assignments, target_uid, now,
-        )
-        .await?;
-    }
 
     let includes = vec!["just_created".to_string()];
     let mut rendered =
@@ -885,4 +752,157 @@ async fn due_date_assignments(pool: &canvas_db::PgPool, group: &gdb::GroupRow) -
         return Err(Fallback("membership change audits due dates"));
     }
     Ok(aids)
+}
+
+/// `Group#add_user(user, new_record_state)` and the membership's callbacks
+/// (`auto_join`, mutual exclusion, leadership, touches, due dates). `forced_state`
+/// is the new record state; `None` derives it from the join level. `perm` must
+/// hold the target user. Returns the membership and whether it was created.
+pub(crate) async fn add_user(
+    call: &Call,
+    group: &GroupRow,
+    perm: &mut Perm<'_>,
+    target_uid: i64,
+    forced_state: Option<&'static str>,
+) -> Result<Result<(GroupMembershipRow, bool), Response>, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    // If this write would trigger SubmissionLifecycleManager or visibility cache invalidation, hand off to Rails
+    if group.context_type == "Course" {
+        if group.non_collaborative && gdb::active_group_overrides_exist(pool, group.id).await? {
+            return Err(Fallback("membership create triggers diff tag override recompute"));
+        }
+    }
+    let due_date_assignments = due_date_assignments(pool, &group).await?;
+
+    let cat = match group.group_category_id {
+        Some(cid) => gdb::find_active_group_category(pool, cid).await?,
+        None => None,
+    };
+    let is_communities = cat.as_ref().is_some_and(|c| c.role.as_deref() == Some("communities"));
+    let is_student_organized =
+        cat.as_ref().is_some_and(|c| c.role.as_deref() == Some("student_organized"));
+    let allows_multiple = is_communities || is_student_organized;
+
+    // `Group#add_user`
+    let raw_state = forced_state.unwrap_or(match group.join_level.as_deref() {
+        Some("invitation_only") => "invited",
+        Some("parent_context_request") => "requested",
+        Some("parent_context_auto_join") => "accepted",
+        _ => "accepted",
+    });
+    // `GroupMembership#auto_join`: non-communities auto-accept requested/invited
+    let effective_state = if !is_communities && matches!(raw_state, "requested" | "invited") {
+        "accepted"
+    } else {
+        raw_state
+    };
+
+    let now = call.ctx.clock.now_naive();
+    let existing = gdb::find_group_membership_by_user(pool, group.id, target_uid).await?;
+    let state_changes = existing
+        .as_ref()
+        .is_none_or(|m| m.workflow_state != "accepted" && effective_state != m.workflow_state);
+    let (membership, just_created) = if let Some(m) = existing {
+        if m.workflow_state != "accepted" && effective_state != m.workflow_state {
+            let mut tx = pool.begin().await?;
+            let updated =
+                gdb::update_group_membership(&mut tx, m.id, effective_state, m.moderator, now)
+                    .await?;
+            gdb::touch_groups(&mut tx, &[group.id], now).await?;
+            tx.commit().await?;
+            (updated, false)
+        } else {
+            (m, false)
+        }
+    } else {
+        // Check `restricted_self_signup` homogeneity validation
+        if cat.as_ref().is_some_and(|c| c.self_signup.as_deref() == Some("restricted")) {
+            let ok = perm
+                .ask(|p| {
+                    p.facts
+                        .group_facts
+                        .groups
+                        .get(&group.id)
+                        .is_some_and(|pg| p.grants(pg, Some(UserId(target_uid)), "join"))
+                })
+                .await?;
+            if !ok {
+                return Err(Fallback("membership restricted_self_signup homogeneity error"));
+            }
+        }
+        // Check `group.full?`
+        if !is_student_organized {
+            let limit = group.max_membership.or_else(|| cat.as_ref().and_then(|c| c.group_limit));
+            if let Some(lim) = limit {
+                let cnt = gdb::group_members_counts(pool, &[group.id])
+                    .await?
+                    .into_iter()
+                    .next()
+                    .map(|(_, c)| c)
+                    .unwrap_or(0);
+                if cnt >= i64::from(lim) {
+                    return Ok(Err(call.error(ApiError::Json(
+                        StatusCode::BAD_REQUEST,
+                        json!({"group_id": [{"type": "The group is full.", "message": "The group is full."}]}),
+                    ))));
+                }
+            }
+        }
+
+        let uuid = generate_uuid();
+        let mut tx = pool.begin().await?;
+        let created = gdb::insert_group_membership(
+            &mut tx,
+            group.id,
+            target_uid,
+            effective_state,
+            false,
+            group.root_account_id,
+            &uuid,
+            now,
+        )
+        .await?;
+
+        // `ensure_mutually_exclusive_membership`
+        let mut touched = vec![group.id];
+        if !allows_multiple {
+            if let Some(cat_id) = group.group_category_id {
+                let peer_ids =
+                    gdb::delete_peer_group_memberships(&mut tx, group.id, cat_id, target_uid, now)
+                        .await?;
+                for pid in peer_ids {
+                    gdb::sync_group_leadership(
+                        &mut tx,
+                        pid,
+                        cat.as_ref().and_then(|c| c.auto_leader.as_deref()),
+                        random_u64(),
+                        now,
+                    )
+                    .await?;
+                    touched.push(pid);
+                }
+            }
+        }
+
+        gdb::touch_groups(&mut tx, &touched, now).await?;
+        gdb::sync_group_leadership(
+            &mut tx,
+            group.id,
+            cat.as_ref().and_then(|c| c.auto_leader.as_deref()),
+            random_u64(),
+            now,
+        )
+        .await?;
+        tx.commit().await?;
+        (created, true)
+    };
+
+    if state_changes {
+        canvas_db::gradebook_rows::membership_recompute_due_dates(
+            pool, group.context_id, group.root_account_id, &due_date_assignments, target_uid, now,
+        )
+        .await?;
+    }
+
+    Ok(Ok((membership, just_created)))
 }

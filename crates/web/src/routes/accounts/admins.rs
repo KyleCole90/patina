@@ -968,7 +968,7 @@ async fn web_add_account_user_action(call: Call, raw_account: String, lang: Opti
 
 /// `User.new(name: a[:name] || a[:address])`'s name and sortable name, for
 /// names whose sortable form needs no suffix or prefix rules.
-fn user_list_user_names(a: &crate::routes::users::user_list_v1::Resolved) -> Result<(String, String), Fallback> {
+pub(crate) fn user_list_user_names(a: &crate::routes::users::user_list_v1::Resolved) -> Result<(String, String), Fallback> {
     let name = a.name.clone().unwrap_or_else(|| a.address.clone());
     let words: Vec<&str> = name.split(' ').collect();
     if words.len() > 2

@@ -93,7 +93,10 @@ struct ChannelRow {
 /// `NotificationMessageCreator.new(notification, asset, to_list: users).create_message`
 /// for the cases this module writes. `users` is the broadcast's `to` list in order.
 /// The ids `User.where(id: ids)` loads, in the order Postgres returns them.
-async fn heap_order(pool: &PgPool, ids: &[i64]) -> Result<Vec<i64>, sqlx::Error> {
+pub async fn heap_order(pool: &PgPool, ids: &[i64]) -> Result<Vec<i64>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
     let list = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(", ");
     sqlx::query_scalar(&format!("SELECT \"users\".\"id\" FROM \"public\".\"users\" WHERE \"users\".\"id\" IN ({list})"))
         .fetch_all(pool)
