@@ -436,6 +436,9 @@ async fn profile_show_own(req: Req, shell: Shell) -> Result<Response, Fallback> 
         can_manage_root,
     })?;
     let page = Page {
+        // `known_user` is a `MessageableUser` record: `js_env` stringifies ids
+        // only in hashes, so its `as_json` keeps the integer id
+        raw_env_keys: vec!["PROFILE.known_user"],
         title: Some("User Profile".into()),
         js_bundles: vec!["profile_show"],
         css_bundles: vec!["profile_show", "tinymce"],
@@ -854,7 +857,7 @@ pub(crate) async fn settings_page(req: Req) -> Result<Response, Fallback> {
     settings_page_with_shell(req, shell).await
 }
 
-async fn settings_page_with_shell(req: Req, shell: Shell) -> Result<Response, Fallback> {
+async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response, Fallback> {
     // `require_password_session`
     if req.ctx.session.as_ref().is_some_and(|s| s.used_remember_me_token) {
         return Err(Fallback("require_password_session"));
@@ -875,10 +878,28 @@ async fn settings_page_with_shell(req: Req, shell: Shell) -> Result<Response, Fa
         return Err(Fallback("profile#settings non-english accept-language"));
     }
 
-    // Guard bouncing channel dismissal side-effect
-    if shell.prefs.truthy("show_bouncing_channel_message") {
-        return Err(Fallback("profile#settings dismiss bouncing channel message"));
-    }
+    // `@user.dismiss_bouncing_channel_message!`: the layout already sees
+    // the dismissed preference; the save runs once the page has rendered,
+    // so a later fallback never leaves Rails a second write.
+    let dismissed_prefs = if shell.prefs.truthy("show_bouncing_channel_message") {
+        let raw = canvas_db::accounts_ext_rows::user_preferences_yaml(req.ctx.app.db.default_pool(), shell.user.id).await?;
+        let mut pairs = parse_yaml_hash(raw.as_deref());
+        if pairs.is_empty() {
+            return Err(Fallback("profile#settings dismiss bouncing channel message"));
+        }
+        match pairs
+            .iter_mut()
+            .find(|(k, _)| matches!(k, Yaml::Symbol(s) | Yaml::Str(s) if s == "show_bouncing_channel_message"))
+        {
+            Some((_, v)) => *v = Yaml::Bool(false),
+            None => return Err(Fallback("profile#settings dismiss bouncing channel message")),
+        }
+        let dumped = yaml::encode(&Yaml::Hash(pairs));
+        shell.prefs = Settings::parse(Some(&dumped));
+        Some(dumped)
+    } else {
+        None
+    };
 
     // Guard K5 account
     if shell.root_settings.truthy("enable_as_k5_account") {
@@ -1161,7 +1182,13 @@ async fn settings_page_with_shell(req: Req, shell: Shell) -> Result<Response, Fa
     profile_json.insert("can_edit".into(), Value::Bool(can_edit_profile));
     profile_json.insert("can_edit_channels".into(), Value::Bool(can_edit_channels));
     profile_json.insert("can_edit_avatar".into(), Value::Bool(can_edit_avatar));
-    profile_json.insert("known_user".into(), known_user_json(pool, me).await?);
+    let mut known_user = known_user_json(pool, me).await?;
+    // `known_user` is read after the dismissal's save
+    if let (Some(d), Some(user)) = (&dismissed_prefs, known_user.get_mut("user")) {
+        let prefs = yaml::decode(d).map_err(|_| Fallback("profile#settings preferences yaml"))?;
+        user["preferences"] = yaml_to_json_simple(&prefs)?;
+    }
+    profile_json.insert("known_user".into(), known_user);
     profile_json.insert("common_contexts".into(), json!([]));
 
     // Split channels
@@ -2322,6 +2349,9 @@ If you don&#39;t see it, <a href="/confirmations/{me}/re_send/{cc_id}" class="re
     }
 
     let page = Page {
+        // `known_user` is a `MessageableUser` record: `js_env` stringifies ids
+        // only in hashes, so its `as_json` keeps the integer id
+        raw_env_keys: vec!["PROFILE.known_user"],
         title: Some("\n  User Settings\n".into()),
         deferred_js_bundles,
         js_bundles,
@@ -2340,7 +2370,11 @@ If you don&#39;t see it, <a href="/confirmations/{me}/re_send/{cc_id}" class="re
         right_side,
         ..Page::default()
     };
-    page::render(&req, &shell, page).await
+    let resp = page::render(&req, &shell, page).await?;
+    if let Some(dumped) = dismissed_prefs {
+        db::update_user_preferences(req.ctx.app.db.default_pool(), shell.user.id, &dumped, now).await?;
+    }
+    Ok(resp)
 }
 
 fn fmt_dt(t: Option<chrono::NaiveDateTime>) -> Value {

@@ -3552,6 +3552,40 @@ pub async fn has_account_associations(pool: &PgPool, user_id: i64) -> Result<boo
         .await
 }
 
+/// `User#active_merged_into_user`'s associated account ids: the first user
+/// along `merged_into_users` (at most 20, stopping at a cycle) with account
+/// associations.
+pub async fn active_merged_into_accounts(pool: &PgPool, user_id: i64) -> Result<Option<Vec<i64>>, sqlx::Error> {
+    let next_of = |id: i64| async move {
+        sqlx::query_scalar::<_, Option<i64>>("SELECT merged_into_user_id FROM public.users WHERE id = $1")
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map(Option::flatten)
+    };
+    let mut chain: Vec<i64> = Vec::new();
+    let mut next = next_of(user_id).await?;
+    while let Some(id) = next {
+        if chain.contains(&id) || chain.len() >= 20 {
+            break;
+        }
+        chain.push(id);
+        next = next_of(id).await?;
+    }
+    for id in chain {
+        let accounts: Vec<i64> = sqlx::query_scalar(
+            "SELECT account_id FROM public.user_account_associations WHERE user_id = $1 ORDER BY depth, account_id",
+        )
+        .bind(id)
+        .fetch_all(pool)
+        .await?;
+        if !accounts.is_empty() {
+            return Ok(Some(accounts));
+        }
+    }
+    Ok(None)
+}
+
 /// `account.pseudonyms.active.where(user_id:).sis.exists?`
 pub async fn has_active_sis_login_in(pool: &PgPool, user_id: i64, account_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(

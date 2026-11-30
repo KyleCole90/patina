@@ -654,11 +654,19 @@ async fn api_show_action(call: Call, id_raw: String) -> Outcome {
     let Some(user) = db::find_user(pool, target_id).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
-    // a deleted user renders with status 404; one merged away also shows
-    // `merged_into_user_id`, which this `user_json` doesn't
-    if user.workflow_state == "deleted" && user.merged_into_user_id.is_some() {
-        return Err(Fallback("deleted merged user api_show"));
-    }
+    // A user merged away has no account associations or logins of its own:
+    // `check_accounts` asks `active_merged_into_user`'s accounts instead.
+    let merged = match user.merged_into_user_id {
+        Some(_) if user.workflow_state == "deleted" => {
+            if db::has_account_associations(pool, target_id).await?
+                || ruby_array(&call.params, "include").iter().any(|i| i == "avatar_state")
+            {
+                return Err(Fallback("deleted merged user api_show"));
+            }
+            Some(db::active_merged_into_accounts(pool, target_id).await?.unwrap_or_default())
+        }
+        _ => None,
+    };
     let root_id = call.ctx.domain_root_account.id;
     let need = Need {
         users: vec![target_id],
@@ -666,13 +674,22 @@ async fn api_show_action(call: Call, id_raw: String) -> Outcome {
         ..Need::default()
     };
     let rows = Rows::load(pool, &need, root_id).await?;
-    let pscope = rows.policy_scope(Some(me), root_id);
+    let mut pscope = rows.policy_scope(Some(me), root_id);
+    if let Some(accounts) = &merged {
+        pscope.accounts.extend(accounts.iter().copied().map(AccountId));
+    }
     let mut perm = Perm::load(&call, &pscope).await?;
+    let merged_accounts: Vec<i64> = merged.unwrap_or_default();
     let (can_show, can_manage_details, can_manage_logins) = perm
         .ask(|p| {
             let u = &p.facts.users[&UserId(target_id)];
+            // `check_accounts_right?(user, :manage_user_logins | :read_roster)`
+            let via_merge = merged_accounts.iter().filter(|&&a| p.facts.accounts.contains_key(&AccountId(a))).any(|&a| {
+                p.grants(p.account(AccountId(a)), Some(UserId(me)), "manage_user_logins")
+                    || p.grants(p.account(AccountId(a)), Some(UserId(me)), "read_roster")
+            });
             (
-                p.grants(u, Some(UserId(me)), "api_show_user"),
+                p.grants(u, Some(UserId(me)), "api_show_user") || via_merge,
                 p.grants(u, Some(UserId(me)), "manage_user_details"),
                 p.grants(p.account(AccountId(root_id)), Some(UserId(me)), "manage_user_logins"),
             )

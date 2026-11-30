@@ -19,7 +19,7 @@ mod learn_platform;
 mod notifications;
 pub(crate) use notifications::notifications_for_user_and_account;
 pub(crate) mod pages;
-mod reports_misc;
+pub(crate) mod reports_misc;
 mod roles;
 pub(crate) mod settings_data;
 mod settings_page;
@@ -628,10 +628,17 @@ impl<'a> Perm<'a> {
     pub async fn load(call: &'a Call, scope: &GroupScope) -> Result<Perm<'a>, Fallback> {
         let app = &call.ctx.app;
         let pool = app.db.default_pool();
-        let site_admin = canvas_db::accounts::special(pool, "site_admin")
-            .await?
-            .ok_or(Fallback("no site admin"))?
-            .id;
+        // `Account.site_admin` creates the account when it is missing (not in production)
+        let site_admin = match canvas_db::accounts::special(pool, "site_admin").await? {
+            Some(a) => a.id,
+            None if app.test_mode => {
+                let (uuid, dummy) = (crate::ctx::random_alnum(40), crate::ctx::random_alnum(40));
+                canvas_db::accounts::ensure_special(pool, "site_admin", "Site Admin", &uuid, &dummy, call.ctx.clock.now_naive())
+                    .await?
+                    .id
+            }
+            None => return Err(Fallback("no site admin")),
+        };
         let mut scope = scope.clone();
         scope
             .accounts

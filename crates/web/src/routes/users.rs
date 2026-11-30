@@ -257,6 +257,7 @@ pub fn routes() -> Router<AppState> {
             ),
         )
         .route("/profile/settings", ported(get(profile_settings::settings)))
+        .route("/profile/{segment}", ported(get(profile_no_route)))
         .route("/about/{id}", ported(get(profile_settings::profile_show_about)))
         .route("/users", ported(post(extra_actions::web_users_create)))
         .route(
@@ -652,4 +653,29 @@ pub(crate) fn yaml_hash_to_json(val: &Yaml) -> Result<Map<String, Value>, Fallba
         map.insert(ks, jv);
     }
     Ok(map)
+}
+
+/// `GET /profile/:segment` for a name `config/routes.rb` has no route for
+/// (as `/profile/null`): the router's 404 page. Rails' own `/profile/*` GETs
+/// that Rust doesn't serve go to Rails.
+async fn profile_no_route(
+    axum::extract::State(app): axum::extract::State<AppState>,
+    axum::extract::Path(segment): axum::extract::Path<String>,
+    req: axum::extract::Request,
+) -> Response {
+    const RAILS_GETS: &[&str] = &[
+        "communication", "settings", "content_shares", "observees", "profile_pictures",
+        "qr_mobile_login", "pseudonyms", "tokens", "update_profile", "communication_update",
+        "toggle_disable_inbox", "user_services",
+    ];
+    let name = segment.split('.').next().unwrap_or("");
+    let html = req
+        .headers()
+        .get(axum::http::header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|a| a.contains("text/html") || a.contains("*/*"));
+    if !html || segment.contains('.') || RAILS_GETS.contains(&name) {
+        return crate::proxy::forward(axum::extract::State(app), req).await;
+    }
+    super::chrome::routing_not_found_route(axum::extract::State(app), req).await
 }

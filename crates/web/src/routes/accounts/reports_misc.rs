@@ -1307,7 +1307,7 @@ fn preference_json(v: &YVal) -> Result<Value, Fallback> {
 }
 
 /// `flash[key] = msg` written into the session cookie on an API answer.
-fn add_flash_cookie(call: &Call, headers: &axum::http::HeaderMap, res: &mut Response, key: &str, msg: &str) {
+pub(crate) fn add_flash_cookie(call: &Call, headers: &axum::http::HeaderMap, res: &mut Response, key: &str, msg: &str) {
     use crate::routes::auth::session_cookie::{SessionHash, SessionVal, marshal_hash};
     let Some(cookie_key) = call.ctx.app.cookie_key.as_ref() else { return };
     let now_ts = call.ctx.clock.now().timestamp();
