@@ -295,6 +295,7 @@ pub(super) async fn create_action(
 
     let has_overrides = mdb::module_has_active_overrides(pool, cm.id).await?;
     let mut plans = Vec::with_capacity(raw_items.len());
+    let mut clear_topics: Vec<i64> = Vec::new();
 
     for (index, item) in raw_items.iter().enumerate() {
         let raw_type = item.get("type").and_then(Param::text).unwrap_or("");
@@ -310,9 +311,6 @@ pub(super) async fn create_action(
             return Err(Fallback("module_items_api create lti message handler"));
         }
         let is_tool = matches!(kind.as_str(), "context_external_tool" | "external_tool");
-        if kind == "discussion_topic" {
-            return Err(Fallback("module_items_api create discussion"));
-        }
 
         let resolved_asset = if is_page_api_type {
             match item.get("page_url").and_then(Param::text).filter(|s| !s.is_empty()) {
@@ -336,7 +334,7 @@ pub(super) async fn create_action(
                     }
                 }
             }
-        } else if matches!(kind.as_str(), "wiki_page" | "attachment" | "assignment" | "quiz") {
+        } else if matches!(kind.as_str(), "wiki_page" | "attachment" | "assignment" | "quiz" | "discussion_topic") {
             match item.get("content_id").and_then(Param::text) {
                 None | Some("") => None,
                 Some(raw) if raw.bytes().all(|b| b.is_ascii_digit()) => {
@@ -374,7 +372,7 @@ pub(super) async fn create_action(
             if a.workflow_state == "deleted" {
                 return Err(Fallback("module_items_api create deleted content"));
             }
-            if matches!(kind.as_str(), "assignment" | "quiz") && has_overrides {
+            if matches!(kind.as_str(), "assignment" | "quiz" | "discussion_topic") && has_overrides {
                 return Err(Fallback("module_items_api create SLM with overrides"));
             }
         }
@@ -384,6 +382,7 @@ pub(super) async fn create_action(
             "attachment" => ("Attachment", Some("attachments")),
             "assignment" => ("Assignment", Some("assignments")),
             "quiz" => ("Quizzes::Quiz", Some("quizzes")),
+            "discussion_topic" => ("DiscussionTopic", Some("discussion_topics")),
             "external_url" => ("ExternalUrl", None),
             "context_module_sub_header" => ("ContextModuleSubHeader", None),
             _ if is_tool => ("ContextExternalTool", None),
@@ -436,6 +435,14 @@ pub(super) async fn create_action(
                     "active"
                 } else {
                     "unpublished"
+                }
+            }
+            // `DiscussionTopic#published?`
+            (Some(a), "discussion_topic") => {
+                if a.workflow_state == "unpublished" {
+                    "unpublished"
+                } else {
+                    "active"
                 }
             }
             (Some(a), _) => {
@@ -499,6 +506,11 @@ pub(super) async fn create_action(
         };
 
         let comp_req = parse_comp_req(item.get("completion_requirement"))?;
+        if let (Some(a), "discussion_topic") = (&resolved_asset, kind.as_str()) {
+            if super::add_item::topic_stream_clear(&call, &cm, workflow_state).await? {
+                clear_topics.push(a.id);
+            }
+        }
         plans.push(CreatePlan::Insert {
             content_type,
             asset_table: table,
@@ -602,6 +614,9 @@ pub(super) async fn create_action(
         mdb::touch_context_modules_conn(&mut tx, &[cm.id], now).await?;
     }
     tx.commit().await?;
+    for topic_id in clear_topics {
+        canvas_db::discussions_store::delete_topic_stream_items(pool, topic_id).await?;
+    }
     if invalid_req && !is_bulk {
         // `render json: @tag.errors, status: :bad_request`
         return Ok(invalid_requirement_response(&call));
@@ -951,37 +966,8 @@ pub(super) async fn update_action(
             page,
         } => {
             if page.workflow_state != target_state {
-                let saved = pdb::update_wiki_page(
-                    &mut tx,
-                    &UpdateWikiPage {
-                        id: page.id,
-                        title: page.title.as_deref().unwrap_or(""),
-                        url: page.url.as_deref().unwrap_or(""),
-                        body: page.body.as_deref(),
-                        workflow_state: target_state,
-                        user_id: Some(me_id),
-                        editing_roles: page.editing_roles.as_deref(),
-                        revised_at: Some(now),
-                        todo_date: page.todo_date,
-                        publish_at: page.publish_at,
-                        now,
-                    },
-                )
-                .await?;
-                let yaml = encode_wiki_version_yaml(&saved);
-                pdb::insert_version(&mut tx, saved.id, &yaml, now).await?;
-                pdb::touch_wiki_and_context(&mut tx, saved.wiki_id, "Course", course.id, now)
+                apply_wiki_publish(&mut tx, course.id, Some(me_id), &page, tag.id, target_state, now)
                     .await?;
-                let touched = mdb::sync_content_tags_workflow_state_conn(
-                    &mut tx,
-                    "WikiPage",
-                    page.id,
-                    tag.id,
-                    target_state,
-                    now,
-                )
-                .await?;
-                mdb::touch_context_modules_conn(&mut tx, &touched, now).await?;
             }
             need_reval_mods.push(target_cm_id);
         }
@@ -1025,6 +1011,50 @@ pub(super) async fn update_action(
         .pop()
         .ok_or(Fallback("module_items_api update render missing"))?;
     Ok(call.json(obj))
+}
+
+/// `WikiPage#publish!`/`unpublish!` (`content.user = user` when given) plus
+/// `ContentTag.update_for(page, exclude_tag:)` syncing the page's other tags.
+pub(super) async fn apply_wiki_publish(
+    tx: &mut canvas_db::PgConnection,
+    course_id: i64,
+    user_id: Option<i64>,
+    page: &WikiPageRow,
+    exclude_tag_id: i64,
+    target_state: &str,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    let saved = pdb::update_wiki_page(
+        &mut *tx,
+        &UpdateWikiPage {
+            id: page.id,
+            title: page.title.as_deref().unwrap_or(""),
+            url: page.url.as_deref().unwrap_or(""),
+            body: page.body.as_deref(),
+            workflow_state: target_state,
+            user_id: user_id.or(page.user_id),
+            editing_roles: page.editing_roles.as_deref(),
+            revised_at: Some(now),
+            todo_date: page.todo_date,
+            publish_at: page.publish_at,
+            now,
+        },
+    )
+    .await?;
+    let yaml = encode_wiki_version_yaml(&saved);
+    pdb::insert_version(&mut *tx, saved.id, &yaml, now).await?;
+    pdb::touch_wiki_and_context(&mut *tx, saved.wiki_id, "Course", course_id, now).await?;
+    let touched = mdb::sync_content_tags_workflow_state_conn(
+        &mut *tx,
+        "WikiPage",
+        page.id,
+        exclude_tag_id,
+        target_state,
+        now,
+    )
+    .await?;
+    mdb::touch_context_modules_conn(&mut *tx, &touched, now).await?;
+    Ok(())
 }
 
 async fn plan_publish(

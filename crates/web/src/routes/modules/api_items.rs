@@ -636,6 +636,13 @@ async fn index_action(
     };
     let mut mrows = ModuleRows::load(pool, &need, domain_root, now).await?;
     mrows.thumbnail_host = super::default_host(&call.ctx);
+    // Contentless tag locks read the progression evaluated above for the student.
+    if let (Some(sid), true, Some(_)) = (student, inc_details, prog.as_ref()) {
+        if target_user == Some(sid) {
+            mrows.viewer_observer =
+                Some(canvas_db::enrollments_store::user_has_been_observer(pool, course.id, sid).await?);
+        }
+    }
     // `ContextModule#available_for?` for this module's tags, from the evaluated progression,
     // so assignment locks in a gated module don't need Rails.
     if let (Some(ar), Some(p)) = (mrows.assignment_rows.as_mut(), prog.as_ref()) {
@@ -878,6 +885,13 @@ async fn show_action(
     };
     let mut mrows = ModuleRows::load(pool, &need, domain_root, now).await?;
     mrows.thumbnail_host = super::default_host(&call.ctx);
+    // Contentless tag locks read the progression evaluated above for the student.
+    if let (Some(sid), true, Some(_)) = (student, inc_details, prog.as_ref()) {
+        if target_user == Some(sid) {
+            mrows.viewer_observer =
+                Some(canvas_db::enrollments_store::user_has_been_observer(pool, course.id, sid).await?);
+        }
+    }
     let (mut gscope, cw_scope) = match &mrows.assignment_rows {
         Some(ar) => ar.policy_scopes(target_user, domain_root),
         None => (GroupScope::default(), Default::default()),

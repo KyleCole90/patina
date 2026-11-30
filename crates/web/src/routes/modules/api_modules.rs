@@ -866,6 +866,10 @@ async fn batch_update_action(call: Call, raw_course: String, lang: Option<String
     // (SubHeader / ExternalUrl with no underlying asset state to sync).
     let target_state = if event == "publish" { "active" } else { "unpublished" };
     let mut tags_to_update: Vec<i64> = Vec::new();
+    // `ContentTag#trigger_publish!` / `trigger_unpublish!` for wiki page tags: the tag
+    // follows the event, then `update_asset_workflow_state!` syncs the page and its
+    // other tags. Page tag ids are kept to check that no page is visited twice.
+    let mut page_syncs: Vec<(i64, canvas_db::pages_store::WikiPageRow)> = Vec::new();
     if !skip_content_tags {
         for cm in &found_mods {
             let tags = mdb::module_non_deleted_tags(pool, cm.id).await?;
@@ -875,8 +879,46 @@ async fn batch_update_action(call: Call, raw_course: String, lang: Option<String
                     if tag.workflow_state != target_state {
                         tags_to_update.push(tag.id);
                     }
-                } else {
+                    continue;
+                }
+                if ct != "WikiPage" {
                     return Err(Fallback("batch_update_context_modules content item sync"));
+                }
+                let (Some(wid), Some(pid)) = (course.wiki_id, tag.content_id) else {
+                    return Err(Fallback("batch_update_context_modules content item sync"));
+                };
+                let Some(page) =
+                    canvas_db::pages_store::find_page_by_id(pool, wid, pid, true).await?
+                else {
+                    return Err(Fallback("batch_update_context_modules content item sync"));
+                };
+                if page.publish_at.is_some()
+                    || page.assignment_id.is_some()
+                    || page_syncs.iter().any(|(_, p)| p.id == page.id)
+                {
+                    return Err(Fallback("batch_update_context_modules content item sync"));
+                }
+                let can_change = event == "publish" || {
+                    let front = mdb::wiki_front_page_url(pool, wid).await?;
+                    !(front.is_some() && front == page.url)
+                };
+                let was = if tag.workflow_state == "active" { "active" } else { "unpublished" };
+                let tag_state = match (event, tag.workflow_state.as_str()) {
+                    ("publish", "unpublished") => "active",
+                    ("unpublish", "active") if can_change => "unpublished",
+                    _ => was,
+                };
+                if tag_state != tag.workflow_state {
+                    tags_to_update.push(tag.id);
+                }
+                let page_pub = page.workflow_state == "active";
+                let sync_page = match tag_state {
+                    "active" => !page_pub,
+                    "unpublished" => page_pub && can_change,
+                    _ => false,
+                };
+                if sync_page {
+                    page_syncs.push((tag.id, page));
                 }
             }
         }
@@ -890,6 +932,16 @@ async fn batch_update_action(call: Call, raw_course: String, lang: Option<String
     }
     for tid in tags_to_update {
         mdb::update_tag_workflow_state(&mut tx, tid, target_state, now).await?;
+    }
+    // `publish_items!(progress: nil)` passes no user, so the page keeps its user.
+    {
+        for (tag_id, page) in &page_syncs {
+            let state = if page.workflow_state == "active" { "unpublished" } else { "active" };
+            super::api_items_writes::apply_wiki_publish(
+                &mut tx, course.id, None, page, *tag_id, state, now,
+            )
+            .await?;
+        }
     }
     mdb::touch_course_conn(&mut tx, course.id, now).await?;
     tx.commit().await?;

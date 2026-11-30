@@ -333,7 +333,7 @@ pub(crate) async fn add_item_action(
 /// unpublished tag counts as a change from it) clear the topic's stream items.
 /// `send_items_to_stream` needs a saved workflow change to `active`, which a new active tag
 /// never has.
-async fn topic_stream_clear(
+pub(super) async fn topic_stream_clear(
     call: &Call,
     cm: &mdb::ContextModuleRow,
     tag_state: &str,

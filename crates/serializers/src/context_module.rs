@@ -148,6 +148,8 @@ pub struct ModuleRows {
     pub attachment_rows: Option<AttachmentRows>,
     /// Progressions for `viewer` across loaded modules (used by `locked_for?`).
     pub viewer_progressions: HashMap<i64, ProgressionRow>,
+    /// `Course#user_has_been_observer?(viewer)`; `None` leaves gated contentless tags unported.
+    pub viewer_observer: Option<bool>,
 }
 
 impl ModuleRows {
@@ -1317,7 +1319,7 @@ impl<'a> ModuleView<'a> {
 
     fn content_tag_lock_info(
         &self,
-        _tag: &ContentTagRow,
+        tag: &ContentTagRow,
         cm: &ContextModuleRow,
     ) -> Result<Option<LockInfo>, Unported> {
         if cm.deleted() {
@@ -1341,27 +1343,44 @@ impl<'a> ModuleView<'a> {
         if simple_available {
             return Ok(None);
         }
+        let lock = |unlock_at| LockInfo {
+            asset_string: format!("context_module_{}", cm.id),
+            unlock_at,
+            lock_at: None,
+            can_view: None,
+            context_module: Some(ContextModuleLock {
+                id: cm.id,
+                name: cm.name.clone(),
+                context_type: cm.context_type.clone(),
+                context_id: cm.context_id,
+                workflow_state: cm.workflow_state.clone(),
+                unlock_at: cm.unlock_at,
+            }),
+            manually_locked: None,
+            missing_permission: None,
+        };
         if !cm.active() {
-            return Ok(Some(LockInfo {
-                asset_string: format!("context_module_{}", cm.id),
-                unlock_at: None,
-                lock_at: None,
-                can_view: None,
-                context_module: Some(ContextModuleLock {
-                    id: cm.id,
-                    name: cm.name.clone(),
-                    context_type: cm.context_type.clone(),
-                    context_id: cm.context_id,
-                    workflow_state: cm.workflow_state.clone(),
-                    unlock_at: cm.unlock_at,
-                }),
-                manually_locked: None,
-                missing_permission: None,
-            }));
+            return Ok(Some(lock(None)));
         }
-        // Module is active but has unlock_at / prerequisites / sequential progress:
-        // progression evaluation may be needed, hand to Rails to avoid stale progression diffs.
-        Err(Unported("content_tag locked_for progression check"))
+        // `available_for?` from the viewer's progression, which the handler evaluated
+        // before loading rows (no `deep_check_if_needed`).
+        let available = match self.rows.viewer_observer {
+            Some(true) => true,
+            Some(false) => {
+                let Some(p) = self.rows.viewer_progressions.get(&cm.id) else {
+                    return Err(Unported("content_tag locked_for progression check"));
+                };
+                let seq_locked = tag.context_module_id == Some(cm.id)
+                    && cm.require_sequential_progress == Some(true)
+                    && p.current_position.zip(tag.position).is_some_and(|(cp, tp)| cp < tp);
+                p.workflow_state != "locked" && !seq_locked
+            }
+            None => return Err(Unported("content_tag locked_for progression check")),
+        };
+        if !available {
+            return Ok(Some(lock(None)));
+        }
+        Ok(to_be_unlocked.then(|| lock(cm.unlock_at)))
     }
 
     fn tag_quiz_lti(&self, tag: &ContentTagRow) -> bool {

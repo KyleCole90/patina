@@ -390,8 +390,9 @@ pub(crate) async fn module_redirect_first(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
+    let headers = req.headers().clone();
     api::serve(app, req, move |call| {
-        module_redirect_action(call, course, module_id, false, lang)
+        module_redirect_action(call, course, module_id, false, lang, headers)
     })
     .await
 }
@@ -402,8 +403,9 @@ pub(crate) async fn module_redirect_last(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
+    let headers = req.headers().clone();
     api::serve(app, req, move |call| {
-        module_redirect_action(call, course, module_id, true, lang)
+        module_redirect_action(call, course, module_id, true, lang, headers)
     })
     .await
 }
@@ -887,6 +889,7 @@ async fn module_redirect_action(
     raw_module: String,
     last: bool,
     lang: Option<String>,
+    headers: axum::http::HeaderMap,
 ) -> Outcome {
     let course = match find_course(&call, &raw_course).await? {
         Ok(c) => c,
@@ -937,11 +940,46 @@ async fn module_redirect_action(
         .collect();
     let target = if last { non_sub.last() } else { non_sub.first() };
     let Some(&tag) = target else {
-        // Sets flash[:notice] in session cookie -> hand to Rails
-        return Err(Fallback("module_redirect empty module flash"));
+        return empty_module_redirect(&call, &headers, course.id, cm.id, cm.name.as_deref().unwrap_or(""));
     };
 
     item_redirect_action(call, raw_course, tag.id.to_string(), lang).await
+}
+
+/// `flash[:notice] = "There are no items in the module ..."` and a redirect to the
+/// module's anchor on the modules page.
+fn empty_module_redirect(
+    call: &Call,
+    headers: &axum::http::HeaderMap,
+    course_id: i64,
+    module_id: i64,
+    name: &str,
+) -> Outcome {
+    use crate::routes::auth::session_cookie::{SessionHash, SessionVal, marshal_hash};
+    let Some(key) = call.ctx.app.cookie_key.as_ref() else {
+        return Err(Fallback("module_redirect empty module flash"));
+    };
+    let now = call.ctx.clock.now().timestamp();
+    let mut sess = SessionHash::from_headers(key, headers, now);
+    let msg = format!("There are no items in the module \"{name}\"");
+    sess.set(
+        "flash",
+        marshal_hash(vec![
+            ("discard", SessionVal::Array(Vec::new())),
+            (
+                "flashes",
+                marshal_hash(vec![(
+                    "notice",
+                    SessionVal::Str(msg.into_bytes(), canvas_core::marshal::Encoding::Utf8),
+                )]),
+            ),
+        ]),
+    );
+    let target = format!("{}/courses/{course_id}/modules#module_{module_id}", call.origin);
+    let mut res = crate::redirect::found(&target);
+    res.headers_mut()
+        .append(axum::http::header::SET_COOKIE, sess.to_set_cookie(key, now));
+    Ok(res)
 }
 
 /// Serializes `ContextModuleProgression#as_json` (`include_root_in_json = true`).
