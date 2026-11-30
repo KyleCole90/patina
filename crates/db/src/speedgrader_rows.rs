@@ -2750,7 +2750,8 @@ pub async fn publish_provisional_rubric_assessments(
     submission_id: i64,
     student_id: i64,
     now: NaiveDateTime,
-) -> Result<(), sqlx::Error> {
+) -> Result<Vec<PublishedRubricAssessment>, sqlx::Error> {
+    let mut published = Vec::new();
     let ras: Vec<SgRubricAssessment> = sqlx::query_as::<_, SgRubricAssessment>(
         "SELECT ra.id, ra.user_id, ra.rubric_id, ra.rubric_association_id, ra.score, ra.data,
                 ra.created_at, ra.updated_at, ra.artifact_id, ra.artifact_type,
@@ -2768,8 +2769,8 @@ pub async fn publish_provisional_rubric_assessments(
     .await?;
 
     for ra in ras {
-        let existing_id: Option<i64> = sqlx::query_scalar::<_, i64>(
-            "SELECT id FROM public.rubric_assessments
+        let existing: Option<(i64, bool)> = sqlx::query_as::<_, (i64, bool)>(
+            "SELECT id, hide_points FROM public.rubric_assessments
              WHERE rubric_association_id = $1
                AND artifact_type = 'Submission'
                AND artifact_id = $2
@@ -2783,7 +2784,7 @@ pub async fn publish_provisional_rubric_assessments(
         .fetch_optional(pool)
         .await?;
 
-        if let Some(eid) = existing_id {
+        if let Some((eid, hide_points)) = existing {
             sqlx::query(
                 "UPDATE public.rubric_assessments
                  SET score = $2, data = $3, updated_at = $4
@@ -2795,13 +2796,19 @@ pub async fn publish_provisional_rubric_assessments(
             .bind(now)
             .execute(pool)
             .await?;
+            published.push(PublishedRubricAssessment {
+                provisional_id: ra.id,
+                id: eid,
+                hide_points,
+            });
         } else {
-            sqlx::query(
+            let id: i64 = sqlx::query_scalar(
                 "INSERT INTO public.rubric_assessments (
                      user_id, rubric_id, rubric_association_id, score, data,
                      created_at, updated_at, artifact_id, artifact_type,
                      assessment_type, assessor_id, artifact_attempt, hide_points, root_account_id
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $6, $7, 'Submission', $8, $9, $10, $11, $12)",
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $6, $7, 'Submission', $8, $9, $10, false, $11)
+                 RETURNING id",
             )
             .bind(student_id)
             .bind(ra.rubric_id)
@@ -2813,13 +2820,25 @@ pub async fn publish_provisional_rubric_assessments(
             .bind(&ra.assessment_type)
             .bind(ra.assessor_id)
             .bind(ra.artifact_attempt)
-            .bind(ra.hide_points)
             .bind(ra.root_account_id)
-            .execute(pool)
+            .fetch_one(pool)
             .await?;
+            // `rubric_assessments.build` leaves `hide_points` at its default
+            published.push(PublishedRubricAssessment {
+                provisional_id: ra.id,
+                id,
+                hide_points: false,
+            });
         }
     }
-    Ok(())
+    Ok(published)
+}
+
+/// A submission's rubric assessment written from a provisional one.
+pub struct PublishedRubricAssessment {
+    pub provisional_id: i64,
+    pub id: i64,
+    pub hide_points: bool,
 }
 
 #[allow(clippy::too_many_arguments)]

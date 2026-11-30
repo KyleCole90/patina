@@ -27,7 +27,18 @@ use super::common::{
     param_i64_list, parse_id_or_404, parse_ruby_time, permits_moderation, provisional_grade_json,
     require_user, unauthorized, unique_i64s, visible_student_enrollments,
 };
+use super::rubric_assessments::{
+    Criterion, OutcomeTracker, OutcomeWrite, extract_ratings_from_yaml, parse_rubric_criteria,
+};
 use crate::AppState;
+
+/// An outcome-aligned provisional assessment that publishing copies.
+struct PublishedOutcomes {
+    tracker: OutcomeTracker,
+    assoc: db::SgRubricAssociation,
+    criteria: Vec<Criterion>,
+    ratings: Vec<(String, Option<i64>, Option<f64>)>,
+}
 use crate::api::{self, Call, Fallback, Page};
 
 // ============================================================================
@@ -693,28 +704,43 @@ async fn publish_action(
                 return Err(Fallback("provisional_grades#publish complex submission"));
             }
         }
-        for pg in &grades_to_publish {
-            let ras = db::rubric_assessments_for_provisional_grade(pool, pg.id).await?;
-            let mut lo_ids = Vec::new();
-            for ra in &ras {
-                if let Some(raw) = ra.data.as_deref() {
-                    if let Ok(parsed) = canvas_core::yaml::decode(raw) {
-                        if let Some(arr) = super::common::yaml_to_json(&parsed).as_array() {
-                            for item in arr {
-                                if let Some(lid) = item.get("learning_outcome_id").and_then(Value::as_i64) {
-                                    lo_ids.push(lid);
-                                }
-                            }
-                        }
-                    }
+        // `track_outcomes` on each published assessment: plan before writing
+        let mut outcome_plans: HashMap<i64, PublishedOutcomes> = HashMap::new();
+        for (sub, pg) in graded_submissions.iter().zip(grades_to_publish.iter()) {
+            for ra in db::rubric_assessments_for_provisional_grade(pool, pg.id).await? {
+                let ratings = extract_ratings_from_yaml(ra.data.as_deref());
+                let lo_ids = unique_i64s(ratings.iter().filter_map(|(_, lo, _)| *lo));
+                if lo_ids.is_empty()
+                    || matches!(ra.assessment_type.as_str(), "peer_review" | "self_assessment")
+                {
+                    continue;
                 }
-            }
-            if !lo_ids.is_empty()
-                && !db::assignment_outcome_alignments(pool, assignment.id, &unique_i64s(lo_ids))
+                let Some(assoc_id) = ra.rubric_association_id else { continue };
+                let Some(assoc) = db::find_rubric_association_in_course(pool, course.id, assoc_id)
                     .await?
-                    .is_empty()
-            {
-                return Err(Fallback("provisional_grades#publish rubric outcome tracking"));
+                    .filter(|a| a.workflow_state == "active")
+                else {
+                    continue;
+                };
+                if assoc.association_type != "Assignment" {
+                    return Err(Fallback("provisional_grades#publish rubric outcome tracking"));
+                }
+                let Some(rubric) = db::find_rubric(pool, assoc.rubric_id).await? else {
+                    continue;
+                };
+                let criteria = parse_rubric_criteria(rubric.data.as_deref())?;
+                let tracker = OutcomeTracker::plan(
+                    pool,
+                    &perm,
+                    &course,
+                    assoc.association_id,
+                    assoc.id,
+                    &lo_ids,
+                    sub.user_id,
+                    sub.attempt.unwrap_or(1),
+                )
+                .await?;
+                outcome_plans.insert(ra.id, PublishedOutcomes { tracker, assoc, criteria, ratings });
             }
         }
 
@@ -791,8 +817,32 @@ async fn publish_action(
             }
 
             db::publish_provisional_comments(pool, pg.id, now).await?;
-            db::publish_provisional_rubric_assessments(pool, pg.id, sub.id, sub.user_id, now)
-                .await?;
+            let published =
+                db::publish_provisional_rubric_assessments(pool, pg.id, sub.id, sub.user_id, now)
+                    .await?;
+            for ra in published {
+                let Some(plan) = outcome_plans.get_mut(&ra.provisional_id) else { continue };
+                plan.tracker
+                    .write(
+                        pool,
+                        &OutcomeWrite {
+                            assoc: &plan.assoc,
+                            criteria: &plan.criteria,
+                            ratings: &plan.ratings,
+                            user_id: sub.user_id,
+                            artifact_id: ra.id,
+                            attempt: sub.attempt.unwrap_or(1),
+                            submitted_at: sub.submitted_at,
+                            hide_points: ra.hide_points,
+                            root_account_id: plan
+                                .assoc
+                                .root_account_id
+                                .unwrap_or(course.root_account_id),
+                            now,
+                        },
+                    )
+                    .await?;
+            }
         }
 
         // `@context.recompute_student_scores(graded_users_ids)` (`delay_if_production`)

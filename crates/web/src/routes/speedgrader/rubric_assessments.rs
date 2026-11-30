@@ -281,48 +281,19 @@ async fn create_action(
         && assessment_type != "peer_review"
         && assessment_type != "self_assessment";
 
-    let mut outcome_alignments: Vec<db::OutcomeAlignmentRow> = vec![];
-    let mut existing_lors_by_tag: HashMap<i64, db::ExistingLorRow> = HashMap::new();
-    let mut outcomes_by_id: HashMap<i64, db::LearningOutcomeScoringRow> = HashMap::new();
+    let mut outcomes = OutcomeTracker::default();
     if should_track_outcomes && assoc.workflow_state == "active" {
-        if perm.site_admin_flag("outcomes_rollup_propagation").await? {
-            return Err(Fallback("rubric_assessments#create outcomes_rollup_propagation"));
-        }
-        if perm
-            .account_flag(course.root_account_id, "account_level_mastery_scales")
-            .await?
-            && db::has_active_outcome_proficiency(pool, course.id, course.root_account_id).await?
-        {
-            return Err(Fallback("rubric_assessments#create account_level_mastery_scales"));
-        }
-        outcome_alignments =
-            db::assignment_outcome_alignments(pool, assignment.id, &aligned_outcome_ids).await?;
-        let new_attempt = submission.attempt.unwrap_or(1);
-        for al in &outcome_alignments {
-            if let Some(existing) =
-                db::find_rubric_outcome_result(pool, al.id, assoc.id, target_user_id).await?
-            {
-                if existing.attempt.is_some_and(|a| new_attempt < a) {
-                    return Err(Fallback("rubric_assessments#create historical outcome version"));
-                }
-                existing_lors_by_tag.insert(al.id, existing);
-            } else if db::has_conflicting_assignment_lor(
-                pool,
-                assignment.id,
-                al.learning_outcome_id,
-                target_user_id,
-                assoc.id,
-            )
-            .await?
-            {
-                return Err(Fallback("rubric_assessments#create conflicting outcome result"));
-            }
-        }
-        if !outcome_alignments.is_empty() {
-            let oids = unique_i64s(outcome_alignments.iter().map(|a| a.learning_outcome_id));
-            outcomes_by_id =
-                map_by_id(db::learning_outcomes_scoring_by_ids(pool, &oids).await?, |o| o.id);
-        }
+        outcomes = OutcomeTracker::plan(
+            pool,
+            &perm,
+            &course,
+            assignment.id,
+            assoc.id,
+            &aligned_outcome_ids,
+            target_user_id,
+            submission.attempt.unwrap_or(1),
+        )
+        .await?;
     }
 
     // If provisional & moderated: check grader slot availability (if full, hand to Rails for exact error payload)
@@ -589,16 +560,7 @@ async fn create_action(
     }
 
     // `after_save :track_outcomes`
-    if should_track_outcomes && !outcome_alignments.is_empty() {
-        let target_users = db::full_users_by_ids(pool, &[target_user_id]).await?;
-        let (target_name, target_uuid) = target_users
-            .first()
-            .map(|u| (u.name.as_deref().unwrap_or(""), u.uuid.as_deref()))
-            .unwrap_or(("", None));
-        let assoc_title = assoc.title.as_deref().unwrap_or("");
-        let lor_title = truncate_text(&format!("{target_name}, {assoc_title}"), 250);
-        let attempt = submission.attempt.unwrap_or(1);
-
+    if should_track_outcomes {
         // Ratings to inspect for outcome alignment updates (matches Rails `(data || []).each`)
         let ratings_for_outcomes: Vec<(String, Option<i64>, Option<f64>)> = if replace_ratings {
             assessed_ratings
@@ -608,74 +570,23 @@ async fn create_action(
         } else {
             extract_ratings_from_yaml(saved_ra.data.as_deref())
         };
-
-        for (_, lo_id_opt, _) in &ratings_for_outcomes {
-            let Some(lo_id) = lo_id_opt else { continue };
-            for al in &outcome_alignments {
-                if al.learning_outcome_id != *lo_id {
-                    continue;
-                }
-                let crit = criteria
-                    .iter()
-                    .find(|c| c.learning_outcome_id == Some(al.learning_outcome_id));
-                let (possible, score_val, mastery) = if let Some(c) = crit {
-                    let crit_score = ratings_for_outcomes
-                        .iter()
-                        .find(|(cid, _, _)| cid == &c.id)
-                        .and_then(|(_, _, pts)| *pts);
-                    let threshold = c.mastery_points.unwrap_or(c.points);
-                    let m = crit_score.map(|s| s >= threshold);
-                    (Some(c.points), crit_score, m)
-                } else {
-                    (None, None, None)
-                };
-                let (o_pp, o_mp) = outcomes_by_id
-                    .get(&al.learning_outcome_id)
-                    .map(|o| parse_outcome_scoring(o.data.as_deref()))
-                    .unwrap_or((None, None));
-                let percent = calculate_outcome_percent(
-                    score_val,
-                    possible,
-                    al.mastery_score,
-                    o_pp,
-                    o_mp,
-                );
-                let existing_id = existing_lors_by_tag.get(&al.id).map(|e| e.id);
-                let saved_lor_id = db::upsert_rubric_outcome_result(
-                    pool,
-                    existing_id,
-                    &db::RubricOutcomeResultInput {
-                        content_tag_id: al.id,
-                        learning_outcome_id: al.learning_outcome_id,
-                        user_id: target_user_id,
-                        user_uuid: target_uuid,
-                        title: &lor_title,
-                        context_id: al.context_id,
-                        context_type: &al.context_type,
-                        association_id: assoc.id,
-                        artifact_id: saved_ra.id,
-                        score: score_val,
-                        possible,
-                        percent,
-                        mastery,
-                        attempt,
-                        submitted_at: submission.submitted_at,
-                        assessed_at: now,
-                        hide_points,
-                        hidden: assoc.hide_outcome_results.unwrap_or(false),
-                        root_account_id,
-                        now,
-                    },
-                )
-                .await?;
-                existing_lors_by_tag
-                    .entry(al.id)
-                    .or_insert(db::ExistingLorRow {
-                        id: saved_lor_id,
-                        attempt: Some(attempt),
-                    });
-            }
-        }
+        outcomes
+            .write(
+                pool,
+                &OutcomeWrite {
+                    assoc: &assoc,
+                    criteria: &criteria,
+                    ratings: &ratings_for_outcomes,
+                    user_id: target_user_id,
+                    artifact_id: saved_ra.id,
+                    attempt: submission.attempt.unwrap_or(1),
+                    submitted_at: submission.submitted_at,
+                    hide_points,
+                    root_account_id,
+                    now,
+                },
+            )
+            .await?;
     }
 
     // Reload submission after touch & build response matching `RubricAssessmentsController#update`
@@ -796,13 +707,224 @@ async fn create_action(
 // Rubric criteria parsing & rating evaluation
 // ============================================================================
 
+/// `RubricAssessment#track_outcomes` -> `update_outcomes_for_assessment`
+/// for a `Submission` artifact. [`OutcomeTracker::plan`] runs every check
+/// that hands the request to Rails before anything is written;
+/// [`OutcomeTracker::write`] then creates or updates the results.
+#[derive(Default)]
+pub(super) struct OutcomeTracker {
+    alignments: Vec<db::OutcomeAlignmentRow>,
+    existing_by_tag: HashMap<i64, db::ExistingLorRow>,
+    outcomes_by_id: HashMap<i64, db::LearningOutcomeScoringRow>,
+}
+
+pub(super) struct OutcomeWrite<'a> {
+    pub assoc: &'a db::SgRubricAssociation,
+    pub criteria: &'a [Criterion],
+    pub ratings: &'a [(String, Option<i64>, Option<f64>)],
+    pub user_id: i64,
+    pub artifact_id: i64,
+    pub attempt: i32,
+    pub submitted_at: Option<chrono::NaiveDateTime>,
+    pub hide_points: bool,
+    pub root_account_id: i64,
+    pub now: chrono::NaiveDateTime,
+}
+
+impl OutcomeTracker {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn plan(
+        pool: &canvas_db::PgPool,
+        perm: &SgPerm<'_>,
+        course: &db::SgCourse,
+        assignment_id: i64,
+        assoc_id: i64,
+        outcome_ids: &[i64],
+        user_id: i64,
+        new_attempt: i32,
+    ) -> Result<Self, Fallback> {
+        let mut t = Self::default();
+        if outcome_ids.is_empty() {
+            return Ok(t);
+        }
+        if perm.site_admin_flag("outcomes_rollup_propagation").await? {
+            return Err(Fallback("rubric_assessments#create outcomes_rollup_propagation"));
+        }
+        if perm
+            .account_flag(course.root_account_id, "account_level_mastery_scales")
+            .await?
+            && db::has_active_outcome_proficiency(pool, course.id, course.root_account_id).await?
+        {
+            return Err(Fallback("rubric_assessments#create account_level_mastery_scales"));
+        }
+        t.alignments = db::assignment_outcome_alignments(pool, assignment_id, outcome_ids).await?;
+        for al in &t.alignments {
+            if let Some(existing) =
+                db::find_rubric_outcome_result(pool, al.id, assoc_id, user_id).await?
+            {
+                if existing.attempt.is_some_and(|a| new_attempt < a) {
+                    return Err(Fallback("rubric_assessments#create historical outcome version"));
+                }
+                t.existing_by_tag.insert(al.id, existing);
+            } else if db::has_conflicting_assignment_lor(
+                pool,
+                assignment_id,
+                al.learning_outcome_id,
+                user_id,
+                assoc_id,
+            )
+            .await?
+            {
+                return Err(Fallback("rubric_assessments#create conflicting outcome result"));
+            }
+        }
+        if !t.alignments.is_empty() {
+            let oids = unique_i64s(t.alignments.iter().map(|a| a.learning_outcome_id));
+            t.outcomes_by_id =
+                map_by_id(db::learning_outcomes_scoring_by_ids(pool, &oids).await?, |o| o.id);
+        }
+        Ok(t)
+    }
+
+    pub(super) async fn write(
+        &mut self,
+        pool: &canvas_db::PgPool,
+        w: &OutcomeWrite<'_>,
+    ) -> Result<(), Fallback> {
+        if self.alignments.is_empty() {
+            return Ok(());
+        }
+        let target_users = db::full_users_by_ids(pool, &[w.user_id]).await?;
+        let (target_name, target_uuid) = target_users
+            .first()
+            .map(|u| (u.name.as_deref().unwrap_or(""), u.uuid.as_deref()))
+            .unwrap_or(("", None));
+        let assoc_title = w.assoc.title.as_deref().unwrap_or("");
+        let lor_title = truncate_text(&format!("{target_name}, {assoc_title}"), 250);
+        for (_, lo_id_opt, _) in w.ratings {
+            let Some(lo_id) = lo_id_opt else { continue };
+            for al in &self.alignments {
+                if al.learning_outcome_id != *lo_id {
+                    continue;
+                }
+                let crit = w
+                    .criteria
+                    .iter()
+                    .find(|c| c.learning_outcome_id == Some(al.learning_outcome_id));
+                let (possible, score_val, mastery) = if let Some(c) = crit {
+                    let crit_score = w
+                        .ratings
+                        .iter()
+                        .find(|(cid, _, _)| cid == &c.id)
+                        .and_then(|(_, _, pts)| *pts);
+                    let threshold = c.mastery_points.unwrap_or(c.points);
+                    let m = crit_score.map(|s| s >= threshold);
+                    (Some(c.points), crit_score, m)
+                } else {
+                    (None, None, None)
+                };
+                let (o_pp, o_mp) = self
+                    .outcomes_by_id
+                    .get(&al.learning_outcome_id)
+                    .map(|o| parse_outcome_scoring(o.data.as_deref()))
+                    .unwrap_or((None, None));
+                let percent = calculate_outcome_percent(
+                    score_val,
+                    possible,
+                    al.mastery_score,
+                    o_pp,
+                    o_mp,
+                );
+                let existing_id = self.existing_by_tag.get(&al.id).map(|e| e.id);
+                let saved_lor_id = db::upsert_rubric_outcome_result(
+                    pool,
+                    existing_id,
+                    &db::RubricOutcomeResultInput {
+                        content_tag_id: al.id,
+                        learning_outcome_id: al.learning_outcome_id,
+                        user_id: w.user_id,
+                        user_uuid: target_uuid,
+                        title: &lor_title,
+                        context_id: al.context_id,
+                        context_type: &al.context_type,
+                        association_id: w.assoc.id,
+                        artifact_id: w.artifact_id,
+                        score: score_val,
+                        possible,
+                        percent,
+                        mastery,
+                        attempt: w.attempt,
+                        submitted_at: w.submitted_at,
+                        assessed_at: w.now,
+                        hide_points: w.hide_points,
+                        hidden: w.assoc.hide_outcome_results.unwrap_or(false),
+                        root_account_id: w.root_account_id,
+                        now: w.now,
+                    },
+                )
+                .await?;
+                version_outcome_result(pool, saved_lor_id, existing_id.is_none(), w.now).await?;
+                self.existing_by_tag.entry(al.id).or_insert(db::ExistingLorRow {
+                    id: saved_lor_id,
+                    attempt: Some(w.attempt),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `LearningOutcomeResult`'s `simply_versioned` (no `keep`): the save in
+/// `save_to_version` writes a version of the row as saved.
+async fn version_outcome_result(
+    pool: &canvas_db::PgPool,
+    id: i64,
+    new_record: bool,
+    now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+    use canvas_db::assignment_versions as versions;
+    let attrs = versions::load_table_attrs(pool, "learning_outcome_results", id)
+        .await
+        .map_err(|_| Fallback("learning outcome result version"))?;
+    // A loaded record lists the attributes `create_outcome_result` touched
+    // first, in that order (ActiveModel's lazy attribute set).
+    let yaml = if new_record {
+        attrs.new_record_version_yaml()
+    } else {
+        attrs.version_yaml(&[
+            "content_tag_id",
+            "workflow_state",
+            "user_uuid",
+            "artifact_id",
+            "artifact_type",
+            "context_id",
+            "context_type",
+            "possible",
+            "score",
+            "mastery",
+            "attempt",
+            "submitted_at",
+            "title",
+            "hide_points",
+            "hidden",
+            "assessed_at",
+        ])
+    };
+    let mut tx = pool.begin().await.map_err(canvas_db::Error::from)?;
+    versions::insert_typed_version(&mut tx, "LearningOutcomeResult", id, &yaml, i32::MAX, now)
+        .await
+        .map_err(canvas_db::Error::from)?;
+    tx.commit().await.map_err(canvas_db::Error::from)?;
+    Ok(())
+}
+
 struct CriterionRating {
     id: String,
     points: f64,
     description: String,
 }
 
-struct Criterion {
+pub(super) struct Criterion {
     id: String,
     points: f64,
     learning_outcome_id: Option<i64>,
@@ -872,7 +994,7 @@ fn json_truthy_bool(v: &Value) -> bool {
     }
 }
 
-fn parse_rubric_criteria(raw: Option<&str>) -> Result<Vec<Criterion>, Fallback> {
+pub(super) fn parse_rubric_criteria(raw: Option<&str>) -> Result<Vec<Criterion>, Fallback> {
     let Some(s) = raw.filter(|s| !s.trim().is_empty()) else {
         return Ok(vec![]);
     };
@@ -1091,7 +1213,7 @@ fn build_ratings(
     )
 }
 
-fn extract_ratings_from_yaml(raw: Option<&str>) -> Vec<(String, Option<i64>, Option<f64>)> {
+pub(super) fn extract_ratings_from_yaml(raw: Option<&str>) -> Vec<(String, Option<i64>, Option<f64>)> {
     let Some(s) = raw.filter(|s| !s.trim().is_empty()) else {
         return vec![];
     };
