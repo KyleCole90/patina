@@ -59,6 +59,7 @@ pub mod pacing_rows;
 pub mod polls_ai;
 pub mod pseudonyms;
 pub mod recent_activity;
+pub mod registration_rows;
 pub mod serializer_rows;
 pub mod serializer_course_rows;
 pub mod serializer_assignment_rows;

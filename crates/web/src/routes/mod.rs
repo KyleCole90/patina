@@ -35,6 +35,7 @@ mod speedgrader;
 mod submissions;
 mod users;
 mod quizzes;
+mod registration;
 mod migrations;
 mod lti;
 mod gradebook;
@@ -91,6 +92,7 @@ pub fn table() -> Router<AppState> {
         .merge(polls_ai::routes())
         .merge(users::routes())
         .merge(quizzes::routes())
+        .merge(registration::routes())
         .merge(migrations::routes())
         .merge(lti::routes())
         .merge(gradebook::routes())
