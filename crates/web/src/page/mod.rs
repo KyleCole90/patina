@@ -207,6 +207,11 @@ pub struct Page {
     /// `layout: "layouts/bare"`: `_head`, `<body class="bare-layout">`, the
     /// content, `_foot`.
     pub bare: bool,
+    /// A `layout: false` view that renders `_head`, its own `<body>` start
+    /// tag and `_foot` (`file_previews/media_preview`): with [`Page::bare`],
+    /// this tag replaces the bare layout's `<body>`, and the layout's
+    /// `react-router-portals` div is left out.
+    pub bare_body: Option<String>,
 }
 
 /// Runs a page handler. A [`Fallback`] from it, or a context the port can't

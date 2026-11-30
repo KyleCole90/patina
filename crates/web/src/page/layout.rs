@@ -560,6 +560,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 favicon,
                 head_extra => Tpl::from_safe_string(page.head_extra),
                 head_before_css => Tpl::from_safe_string(page.head_before_css),
+                bare_body => page.bare_body.map(Tpl::from_safe_string),
                 inst => Tpl::from_safe_string(json_for_html(&{
                     let mut inst = serde_json::Map::new();
                     inst.insert("environment".into(), json!(if req.ctx.app.test_mode { "test" } else { "production" }));

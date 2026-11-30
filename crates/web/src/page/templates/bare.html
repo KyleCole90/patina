@@ -42,9 +42,14 @@
 {%- endif %}
   {{ prefetches }}
 </head>
+{%- if bare_body %}
+{{ bare_body }}
+{{ content }}
+{%- else %}
 <body class="{{ body_class }}">
 {{ content }}
 <div id="react-router-portals"></div>
+{%- endif %}
 {%- if microfrontend_overrides %}
 {% include "microfrontend_override_indicator.html" %}
 {%- endif %}
