@@ -1555,5 +1555,149 @@ async fn duplicate_action(
         return Ok(super::bad_request_msg(&call, "Item cannot be duplicated"));
     }
 
-    Err(Fallback("context_module_items_api duplicate deep copy"))
+    if tag.content_type_str() != "Assignment" {
+        return Err(Fallback("context_module_items_api duplicate deep copy"));
+    }
+    let me = me.ok_or(Fallback("duplicate without user"))?;
+    let src_id = tag.content_id.ok_or(Fallback("duplicate tag content"))?;
+    let Some((src_title, st, has_page, has_quiz)) = mdb::assignment_duplicate_source(pool, course.id, src_id).await? else {
+        return Err(Fallback("context_module_items_api duplicate deep copy"));
+    };
+    // `can_duplicate?` and the copies `duplicate` makes beside the assignment
+    let st = st.unwrap_or_default();
+    if has_page || has_quiz || st.contains("online_quiz") || st.contains("wiki_page") || st.contains("discussion_topic") {
+        return Err(Fallback("context_module_items_api duplicate deep copy"));
+    }
+    // the new tag's `update_course_pace_module_items` and `update_module_item_submissions`
+    if super::course_has_course_paces_setting(&course) && mdb::course_has_published_paces(pool, course.id).await? {
+        return Err(Fallback("context_module_items_api duplicate with course_paces"));
+    }
+    if mdb::module_has_active_overrides(pool, cm_id).await? {
+        return Err(Fallback("context_module_items_api duplicate SubmissionLifecycleManager recompute"));
+    }
+    let cm = mdb::context_modules_by_ids(pool, &[cm_id])
+        .await?
+        .into_iter()
+        .next()
+        .ok_or(Fallback("duplicate module row"))?;
+
+    let now = call.ctx.clock.now_naive();
+    let title = assignment_copy_title(pool, course.id, &src_title).await?;
+    let new_id =
+        crate::routes::assignments::duplicate_assignment(&call, course.id, course.root_account_id, src_id, &title, now)
+            .await?;
+    // `context_module.add_item(type:, indent:, id:)`: the copy is unpublished
+    let position = mdb::max_tag_position(pool, cm.id).await? + 1;
+    let new_tag = mdb::insert_module_tag(
+        pool,
+        &mdb::NewModuleTag {
+            course_id: course.id,
+            root_account_id: course.root_account_id,
+            module_id: cm.id,
+            content_id: new_id,
+            content_type: "Assignment",
+            title: &title,
+            url: None,
+            new_tab: None,
+            position,
+            indent: tag.indent,
+            workflow_state: "unpublished",
+        },
+        now,
+    )
+    .await?;
+    mdb::mark_could_be_locked(pool, "assignments", &[new_id]).await?;
+    // `new_tag.insert_at(original_tag.position + 1)`
+    let mut conn = pool.acquire().await?;
+    mdb::tag_insert_at(&mut conn, cm.id, new_tag, Some(position), tag.position.unwrap_or(0) + 1, now).await?;
+    drop(conn);
+    mdb::touch_context_modules(pool, &[cm.id], now).await?;
+    mdb::touch_course(pool, course.id, now).await?;
+
+    // Past this point the rows exist: a fallback would make Rails copy again.
+    let body = async {
+        let mut body =
+            super::add_item::added_tag_json(&call, &course, &cm, &mut perm, new_tag, me, now, false).await?;
+        let positions: Vec<Value> = mdb::module_tag_id_positions(pool, cm.id)
+            .await?
+            .into_iter()
+            // `quiz_lti` is false without a selected `content_type`
+            .map(|(id, pos)| json!({ "content_tag": { "id": id, "position": pos, "quiz_lti": false } }))
+            .collect();
+        body.as_object_mut().ok_or(Fallback("tag json"))?.insert("new_positions".into(), Value::Array(positions));
+        Ok::<Value, Fallback>(body)
+    }
+    .await;
+    match body {
+        Ok(b) => Ok(call.json(b)),
+        Err(Fallback(reason)) => {
+            tracing::error!(reason, new_tag, "duplicate render failed after write");
+            Ok(call.error(ApiError::Status(axum::http::StatusCode::INTERNAL_SERVER_ERROR)))
+        }
+    }
+}
+
+/// `DuplicatingObjects#get_copy_title(entity, "Copy", title)`: [`CopyTitle::new`]
+/// gives the `search` prefix for `get_potentially_conflicting_titles`, then
+/// [`CopyTitle::pick`] takes the titles found.
+pub(super) struct CopyTitle {
+    potential: String,
+    base: String,
+    num: u64,
+    pub search: String,
+}
+
+fn normalize_title(s: &str) -> String {
+    s.replace(' ', "-").to_lowercase()
+}
+
+impl CopyTitle {
+    pub fn new(entity_title: &str) -> Result<CopyTitle, Fallback> {
+        let norm = normalize_title(entity_title);
+        let is_multiple_copy = norm.rfind("copy-").is_some_and(|i| norm[i + 5..].bytes().all(|b| b.is_ascii_digit()));
+        let (potential, num) = if norm.ends_with("copy") || is_multiple_copy {
+            let digits: String =
+                norm.chars().rev().take_while(char::is_ascii_digit).collect::<Vec<_>>().into_iter().rev().collect();
+            (entity_title.to_string(), digits.parse::<u64>().map_or(2, |n| n + 1))
+        } else {
+            (format!("{entity_title} Copy"), 2)
+        };
+        let base = if is_multiple_copy {
+            potential.trim_end_matches(|c: char| c.is_ascii_digit()).to_string()
+        } else {
+            format!("{potential} ")
+        };
+        // `title_base[0...-1]` drops the last character
+        let mut search = base.clone();
+        search.pop();
+        if search.contains(['%', '_', '\\']) {
+            return Err(Fallback("duplicate copy title LIKE pattern"));
+        }
+        Ok(CopyTitle { potential, base, num, search })
+    }
+
+    pub fn pick(mut self, titles: &[String]) -> String {
+        let taken: HashSet<String> = titles.iter().map(|t| normalize_title(t)).collect();
+        if !taken.contains(&normalize_title(&self.potential)) {
+            return self.potential;
+        }
+        loop {
+            let attempt = format!("{}{}", self.base, self.num);
+            self.num += 1;
+            if !taken.contains(&normalize_title(&attempt)) {
+                return attempt;
+            }
+        }
+    }
+}
+
+/// [`CopyTitle`] for an assignment without a wiki page.
+pub(super) async fn assignment_copy_title(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    entity_title: &str,
+) -> Result<String, Fallback> {
+    let ct = CopyTitle::new(entity_title)?;
+    let titles = mdb::active_assignment_titles_starting_with(pool, course_id, &ct.search).await?;
+    Ok(ct.pick(&titles))
 }
