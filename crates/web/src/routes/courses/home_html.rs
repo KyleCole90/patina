@@ -547,7 +547,12 @@ async fn course_show_page(
         if has_obs_cookie || is_student || is_instructor || avatars_service_enabled(shell.root.allowed_services.as_deref()) {
             return Err(Fallback("courses#show observer enrollment"));
         }
-        let rows = cdb::course_observed_users_for_observer(pool, cid, me).await?;
+        let mut rows = cdb::course_observed_users_for_observer(pool, cid, me).await?;
+        if rows.is_empty() {
+            // `observed_users`: an observer with no observee lists themself
+            let sortable = cdb::user_sortable_name(pool, me).await?;
+            rows.push((me, shell.user.name.clone(), shell.user.short_name.clone(), sortable, shell.user.created_at));
+        }
         if rows.len() != 1 {
             return Err(Fallback("courses#show observer enrollment"));
         }
