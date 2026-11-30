@@ -5342,3 +5342,33 @@ pub async fn course_user_has_active_by_date_enrollment(pool: &PgPool, course_id:
     .fetch_one(pool)
     .await
 }
+
+/// Of `assignment_ids`, those where `has_student_submissions? ||
+/// has_student_submissions_for_sub_assignments?` holds as Rails computes it
+/// live (an active submission with a `submission_type` and a user, on the
+/// assignment or one of its active sub-assignments).
+pub async fn assignment_ids_having_student_submission(
+    pool: &PgPool,
+    assignment_ids: &[i64],
+) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT COALESCE(CASE WHEN a.id = ANY($1) THEN a.id END, a.parent_assignment_id)
+         FROM public.assignments a JOIN public.submissions s ON s.assignment_id = a.id
+         WHERE (a.id = ANY($1) OR (a.parent_assignment_id = ANY($1) AND a.workflow_state <> 'deleted'))
+           AND s.workflow_state <> 'deleted' AND s.submission_type IS NOT NULL AND s.user_id IS NOT NULL",
+    )
+    .bind(assignment_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// Of `assignment_ids`, those with a discussion topic (whose JSON nests it).
+pub async fn assignment_ids_with_topic(pool: &PgPool, assignment_ids: &[i64]) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT assignment_id FROM public.discussion_topics
+         WHERE assignment_id = ANY($1) AND workflow_state <> 'deleted'",
+    )
+    .bind(assignment_ids)
+    .fetch_all(pool)
+    .await
+}

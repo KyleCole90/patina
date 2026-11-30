@@ -2007,6 +2007,38 @@ pub(crate) async fn render_submissions_batch(
     exclude_response_fields: &[String],
     anonymize_user_id: bool,
 ) -> Result<HashMap<i64, Value>, Fallback> {
+    render_submissions_batch_as(
+        call, course_id, sub_ids, asg_ids, extra_users, includes, response_fields, exclude_response_fields,
+        anonymize_user_id, &[],
+    )
+    .await
+}
+
+/// [`render_submissions_batch`], rendering each `(submission, assignment)` in
+/// `as_assignment` against that assignment, as `submission_json(submission,
+/// assignment)` does with `attempt.assignment = assignment` (the activity
+/// stream renders a checkpoint's submission with its parent assignment).
+/// Each such assignment must be in `asg_ids`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn render_submissions_batch_as(
+    call: &Call,
+    course_id: i64,
+    sub_ids: &[i64],
+    asg_ids: &[i64],
+    extra_users: &[i64],
+    includes: &[String],
+    response_fields: Option<&[String]>,
+    exclude_response_fields: &[String],
+    anonymize_user_id: bool,
+    as_assignment: &[(i64, i64)],
+) -> Result<HashMap<i64, Value>, Fallback> {
+    let repoint = |rows: &mut AssignmentRows| {
+        for (sid, aid) in as_assignment {
+            if let Some(s) = rows.submissions.get_mut(sid) {
+                s.assignment_id = *aid;
+            }
+        }
+    };
     if sub_ids.is_empty() {
         return Ok(HashMap::new());
     }
@@ -2055,6 +2087,7 @@ pub(crate) async fn render_submissions_batch(
         need2.submissions.extend(nested);
         AssignmentRows::load(pool, &need2, domain_root, now).await?
     };
+    repoint(&mut rows);
     // Discussion checkpoint parents and graded discussions: preload like `show`
     // (sub-assignments, `discussion_entries`), then reload with the
     // sub-assignments and their submissions.
@@ -2083,6 +2116,7 @@ pub(crate) async fn render_submissions_batch(
         };
         need3.users.extend(extras.extra_user_ids.iter().copied());
         rows = AssignmentRows::load(pool, &need3, domain_root, now).await?;
+        repoint(&mut rows);
         super::checkpoints::finish(&mut rows, cp);
     }
 

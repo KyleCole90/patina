@@ -374,24 +374,39 @@ pub(crate) async fn render_activity_stream(
     let mut sub_json: HashMap<i64, Value> = HashMap::new();
     if !sub_ids.is_empty() {
         let found = db::stream_submission_assignments(pool, &sub_ids).await?;
-        if found.len() != sub_ids.iter().collect::<std::collections::HashSet<_>>().len()
-            || found.iter().any(|(_, _, _, parent)| parent.is_some())
-        {
+        if found.len() != sub_ids.iter().collect::<std::collections::HashSet<_>>().len() {
             return Err(Fallback("activity_stream checkpoint or non-course submission"));
         }
         let includes: Vec<String> =
             ["submission_comments", "assignment", "course", "html_url", "user"].iter().map(|s| s.to_string()).collect();
-        let mut by_course: HashMap<i64, (Vec<i64>, Vec<i64>)> = HashMap::new();
-        for (sid, aid, cid, _) in &found {
+        // a checkpoint's submission renders with its parent assignment
+        let mut by_course: HashMap<i64, (Vec<i64>, Vec<i64>, Vec<(i64, i64)>)> = HashMap::new();
+        for (sid, aid, cid, parent) in &found {
             let e = by_course.entry(*cid).or_default();
             e.0.push(*sid);
-            if !e.1.contains(aid) {
-                e.1.push(*aid);
+            let shown = parent.unwrap_or(*aid);
+            if !e.1.contains(&shown) {
+                e.1.push(shown);
+            }
+            if parent.is_some() {
+                e.2.push((*sid, shown));
             }
         }
-        for (cid, (sids, aids)) in by_course {
-            let rendered = crate::routes::submissions::render_submissions_batch(
-                call, cid, &sids, &aids, &[], &includes, None, &[], false,
+        // The nested topic's `can_group` (`can_unpublish?`, computed live) and
+        // the discussion serializer's preloaded set disagree when a submission
+        // has a grade but no `submission_type`: stay on Rails then.
+        let shown: Vec<i64> = by_course.values().flat_map(|(_, aids, _)| aids.iter().copied()).collect();
+        let shown = db::assignment_ids_with_topic(pool, &shown).await?;
+        let live: std::collections::HashSet<i64> =
+            db::assignment_ids_having_student_submission(pool, &shown).await?.into_iter().collect();
+        let preloaded: std::collections::HashSet<i64> =
+            canvas_db::discussions_store::assignment_ids_with_submissions(pool, &shown).await?.into_iter().collect();
+        if shown.iter().any(|a| live.contains(a) != preloaded.contains(a)) {
+            return Err(Fallback("activity_stream topic can_unpublish without submission_type"));
+        }
+        for (cid, (sids, aids, as_parent)) in by_course {
+            let rendered = crate::routes::submissions::render_submissions_batch_as(
+                call, cid, &sids, &aids, &[], &includes, None, &[], false, &as_parent,
             )
             .await?;
             sub_json.extend(rendered);
