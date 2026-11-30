@@ -1668,6 +1668,7 @@ pub(crate) struct AssignmentLaunchArgs<'a> {
 /// What the assignment page needs from the launch.
 pub(crate) struct AssignmentLaunch {
     pub tool_id: i64,
+    pub tool_name: String,
     pub selection_width: Value,
     pub selection_height: Value,
     /// `tag.new_tab`: a window launch, with no `redirect_return_*` ENV
@@ -1697,7 +1698,43 @@ pub(crate) async fn assignment_launch(
         return Err(Fallback("assignments#show external_tool tag without url"));
     };
     let new_tab = db::content_tag_new_tab(pool, tag.id).await?;
-    let Some(course) = db::find_course(pool, a.course_id).await? else {
+    let tag = TagLaunch {
+        course_id: a.course_id,
+        tag_id: tag.id,
+        url: &url,
+        content_id: tag.content_id,
+        new_tab,
+        title: a.title,
+        tab: "assignments",
+    };
+    tag_launch(req, shell, &tag, Some(a)).await
+}
+
+/// A content tag `content_tag_redirect` launches: an assignment's tool tag,
+/// or a `ContextExternalTool` module item.
+pub(crate) struct TagLaunch<'a> {
+    pub course_id: i64,
+    pub tag_id: i64,
+    pub url: &'a str,
+    pub content_id: Option<i64>,
+    pub new_tab: bool,
+    /// `@resource_title`
+    pub title: &'a str,
+    /// `success_url`'s page: `assignments` or `modules`
+    pub tab: &'a str,
+}
+
+/// `content_tag_redirect`'s LTI 1.1 launch for `tag`; with an assignment,
+/// `generate_post_payload_for_assignment`, else `generate_post_payload`.
+pub(crate) async fn tag_launch(
+    req: &page::Req,
+    shell: &Shell,
+    tag: &TagLaunch<'_>,
+    assignment: Option<&AssignmentLaunchArgs<'_>>,
+) -> Result<AssignmentLaunch, Fallback> {
+    let pool = req.ctx.app.db.default_pool();
+    let (url, new_tab) = (tag.url.to_string(), tag.new_tab);
+    let Some(course) = db::find_course(pool, tag.course_id).await? else {
         return Err(Fallback("course not found"));
     };
     let chain = db::account_chain(pool, course.account_id).await?;
@@ -1746,8 +1783,8 @@ pub(crate) async fn assignment_launch(
         }
     };
     // `opaque_identifier_for(@tag)`: content tags have no `lti_context_id`
-    let resource_link_id = hmac_sha1_hex(&format!("content_tag_{}", shard * IDS_PER_SHARD + tag.id), key);
-    let success_url = format!("{base_url}/courses/{}/assignments", course.id);
+    let resource_link_id = hmac_sha1_hex(&format!("content_tag_{}", shard * IDS_PER_SHARD + tag.tag_id), key);
+    let success_url = format!("{base_url}/courses/{}/{}", course.id, tag.tab);
     let return_url = if new_tab {
         success_url.clone()
     } else {
@@ -1755,64 +1792,66 @@ pub(crate) async fn assignment_launch(
     };
     let shape = LaunchShape {
         resource_link_id: &resource_link_id,
-        resource_link_title: a.title,
+        resource_link_title: tag.title,
         resource_type: None,
     };
     let mut params =
         lti1_html_params(req, &course, &tool, &settings, &url, &context_id, &return_url, &shape, shard).await?;
 
-    // `ToolLaunch#for_assignment!`
-    let learner = params
-        .get("roles")
-        .is_some_and(|r| r.split(',').any(|x| x == "Learner" || x == "urn:lti:role:ims/lis/Learner"));
-    if learner {
-        let payload = format!("{}-{}-{}-{me}", tool.id, course.id, a.assignment_id);
-        let sig = hmac_sha1_hex(&payload, key);
-        params.insert("lis_result_sourcedid".into(), format!("{payload}-{sig}"));
-    }
-    params.insert(
-        "lis_outcome_service_url".into(),
-        format!("{base_url}/api/lti/v1/tools/{}/grade_passback", tool.id),
-    );
-    params.insert(
-        "ext_ims_lis_basic_outcome_url".into(),
-        format!("{base_url}/api/lti/v1/tools/{}/ext_grade_passback", tool.id),
-    );
-    // `LtiAssignmentCreator::SUBMISSION_TYPES_MAP`
-    let return_types: Vec<&str> = a
-        .submission_types
-        .split(',')
-        .flat_map(|t| match t.trim() {
-            "online_upload" => &["file"][..],
-            "online_url" | "basic_lti_launch" => &["url"][..],
-            "external_tool" => &["url", "text"][..],
-            _ => &[][..],
-        })
-        .copied()
-        .collect();
-    params.insert("ext_outcome_data_values_accepted".into(), return_types.join(","));
-    for k in [
-        "ext_outcome_result_total_score_accepted",
-        "ext_outcome_submission_submitted_at_accepted",
-        "ext_outcome_submission_needs_additional_review_accepted",
-        "ext_outcome_submission_prioritize_non_tool_grade_accepted",
-    ] {
-        params.insert(k.into(), "true".into());
-    }
-    params.insert(
-        "ext_outcomes_tool_placement_url".into(),
-        format!("{base_url}/api/lti/v1/turnitin/outcomes_placement/{}", tool.id),
-    );
-    params.insert("custom_canvas_assignment_title".into(), a.title.to_string());
-    // `$Canvas.assignment.pointsPossible`: `round_if_whole`, or the literal when nil
-    let points = match a.points_possible {
-        Some(p) if p.is_finite() && p.trunc() == p => format!("{}", p as i64),
-        Some(p) => format!("{p:?}"),
-        None => "$Canvas.assignment.pointsPossible".into(),
-    };
-    params.insert("custom_canvas_assignment_points_possible".into(), points);
-    if let Some(lcid) = a.lti_context_id.filter(|s| !s.is_empty()) {
-        params.insert("ext_lti_assignment_id".into(), lcid.to_string());
+    if let Some(a) = assignment {
+        // `ToolLaunch#for_assignment!`
+        let learner = params
+            .get("roles")
+            .is_some_and(|r| r.split(',').any(|x| x == "Learner" || x == "urn:lti:role:ims/lis/Learner"));
+        if learner {
+            let payload = format!("{}-{}-{}-{me}", tool.id, course.id, a.assignment_id);
+            let sig = hmac_sha1_hex(&payload, key);
+            params.insert("lis_result_sourcedid".into(), format!("{payload}-{sig}"));
+        }
+        params.insert(
+            "lis_outcome_service_url".into(),
+            format!("{base_url}/api/lti/v1/tools/{}/grade_passback", tool.id),
+        );
+        params.insert(
+            "ext_ims_lis_basic_outcome_url".into(),
+            format!("{base_url}/api/lti/v1/tools/{}/ext_grade_passback", tool.id),
+        );
+        // `LtiAssignmentCreator::SUBMISSION_TYPES_MAP`
+        let return_types: Vec<&str> = a
+            .submission_types
+            .split(',')
+            .flat_map(|t| match t.trim() {
+                "online_upload" => &["file"][..],
+                "online_url" | "basic_lti_launch" => &["url"][..],
+                "external_tool" => &["url", "text"][..],
+                _ => &[][..],
+            })
+            .copied()
+            .collect();
+        params.insert("ext_outcome_data_values_accepted".into(), return_types.join(","));
+        for k in [
+            "ext_outcome_result_total_score_accepted",
+            "ext_outcome_submission_submitted_at_accepted",
+            "ext_outcome_submission_needs_additional_review_accepted",
+            "ext_outcome_submission_prioritize_non_tool_grade_accepted",
+        ] {
+            params.insert(k.into(), "true".into());
+        }
+        params.insert(
+            "ext_outcomes_tool_placement_url".into(),
+            format!("{base_url}/api/lti/v1/turnitin/outcomes_placement/{}", tool.id),
+        );
+        params.insert("custom_canvas_assignment_title".into(), a.title.to_string());
+        // `$Canvas.assignment.pointsPossible`: `round_if_whole`, or the literal when nil
+        let points = match a.points_possible {
+            Some(p) if p.is_finite() && p.trunc() == p => format!("{}", p as i64),
+            Some(p) => format!("{p:?}"),
+            None => "$Canvas.assignment.pointsPossible".into(),
+        };
+        params.insert("custom_canvas_assignment_points_possible".into(), points);
+        if let Some(lcid) = a.lti_context_id.filter(|s| !s.is_empty()) {
+            params.insert("ext_lti_assignment_id".into(), lcid.to_string());
+        }
     }
 
     let disable_post_only = page_flag_enabled(req, shell, root, "disable_lti_post_only").await?
@@ -1851,7 +1890,7 @@ pub(crate) async fn assignment_launch(
         &analytics_id,
         &path_of_url(&url),
         "tool_launch",
-        a.title,
+        tag.title,
         "100%",
         "100%",
     );
@@ -1859,6 +1898,7 @@ pub(crate) async fn assignment_launch(
     let form_submit_delay = canvas_db::settings::get(pool, &delay_key).await?.filter(|s| !s.is_empty());
     Ok(AssignmentLaunch {
         tool_id: tool.id,
+        tool_name: tool.name.clone(),
         selection_width: settings.get("selection_width").cloned().unwrap_or(Value::Null),
         selection_height: settings.get("selection_height").cloned().unwrap_or(Value::Null),
         new_tab,
