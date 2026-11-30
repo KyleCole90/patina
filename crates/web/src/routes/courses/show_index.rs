@@ -99,7 +99,9 @@ async fn api_show_action(
     };
 
     let clean_id = strip_json(&raw_id);
-    let course = match find_course_full(&call, clean_id, include_all).await? {
+    // `api_find(scope.not_deleted, params[:id])`: no token exception here
+    let course = match find_course_full(&call, clean_id, true).await? {
+        Ok(c) if c.workflow_state == "deleted" && !include_all => return Ok(call.error(ApiError::NotFound)),
         Ok(c) => c,
         Err(res) => return Ok(res),
     };
@@ -294,7 +296,6 @@ async fn courses_for_user_response(call: &Call, subject_user_id: i64, paginate_p
         "passback_status",
         "favorites",
         "post_manually",
-        "needs_grading_count",
         "html_url",
     ] {
         if includes.iter().any(|i| i == unported_inc) {
@@ -607,6 +608,36 @@ async fn courses_for_user_response(call: &Call, subject_user_id: i64, paginate_p
         for &cid in &page_course_ids {
             progress.insert(cid, super::misc::course_progress_evaluated(call, cid, subject_user_id).await?);
         }
+    }
+    // `needs_grading_count` for a participating instructor (full visibility)
+    if includes.iter().any(|i| i == "needs_grading_count") {
+        let mut counts = HashMap::new();
+        for (cid, _, list) in page_slice.iter() {
+            let instructor: Vec<_> = list
+                .iter()
+                .filter(|e| matches!(e.kind.as_str(), "TeacherEnrollment" | "TaEnrollment"))
+                .filter(|e| e.state_based_on_date.as_deref() == Some("active") && e.restricted_access != Some(true))
+                .collect();
+            if instructor.is_empty() {
+                counts.insert(*cid, None);
+                continue;
+            }
+            if instructor.iter().any(|e| rows.enrollments.get(&e.id).is_none_or(|r| r.limit_privileges_to_course_section)) {
+                return Err(Fallback("courses_for_user needs_grading_count section visibility"));
+            }
+            let asgs = canvas_db::courses_self_enroll::course_grading_assignments(pool, *cid).await?;
+            if asgs.iter().any(|a| a.1 || a.2) {
+                return Err(Fallback("courses_for_user needs_grading_count moderated or checkpoints"));
+            }
+            let ids: Vec<i64> = asgs.iter().map(|a| a.0).collect();
+            let n: i64 = canvas_db::serializer_assignment_rows::needs_grading_counts(pool, *cid, &ids, None)
+                .await?
+                .iter()
+                .map(|(_, c)| c)
+                .sum();
+            counts.insert(*cid, Some(n));
+        }
+        rows.course_needs_grading = Some(counts);
     }
     if includes.iter().any(|i| i == "tabs") {
         for &cid in &page_course_ids {
