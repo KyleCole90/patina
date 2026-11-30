@@ -2209,23 +2209,6 @@ async fn course_show_page(
 // GET /courses (`courses#index` HTML — 39 reqs)
 // ============================================================================
 
-fn course_index_bucket(e: &cdb::CourseIndexEnrollmentRow, now: NaiveDateTime) -> &'static str {
-    if e.workflow_state == "completed" || e.course_workflow_state == "completed" {
-        return "past";
-    }
-    let (start, end) = if e.restrict_enrollments_to_course_dates.unwrap_or(false) {
-        (e.start_at.or(e.course_start_at), e.end_at.or(e.course_conclude_at))
-    } else {
-        (e.start_at.or(e.term_start_at), e.end_at.or(e.term_end_at))
-    };
-    if let Some(end_dt) = end && now > end_dt {
-        return "past";
-    }
-    if let Some(start_dt) = start && now < start_dt {
-        return "future";
-    }
-    "current"
-}
 
 fn readable_role_name(e: &cdb::CourseIndexEnrollmentRow) -> String {
     if let Some(rn) = e.role_name.as_deref() {
@@ -2409,16 +2392,21 @@ async fn courses_index_page(req: Req) -> Result<Response, Fallback> {
     }
 
     let mut enrolls = cdb::user_enrollments_for_courses_index(pool, me).await?;
-    if enrolls.iter().any(|e| e.workflow_state == "invited" || e.horizon_course) {
+    if enrolls.iter().any(|e| e.horizon_course) {
         return Err(Fallback("courses#index invited or k5/horizon enrollment"));
     }
-    // `Course#elementary_enabled?` per listed course
+    // `Course#elementary_enabled?` and `account.restrict_student_future_listing`
+    // per listed course
     let mut elementary = HashSet::new();
+    let mut restrict_listing = HashSet::new();
     for e in &enrolls {
         let course = cdb::course_by_id(pool, e.course_id).await?.ok_or(Fallback("course row"))?;
         let chain = cdb::account_chain(pool, course.account_id).await?;
         if super::settings::resolve_inherited_bool(&chain, "enable_as_k5_account", false)?.0 {
             elementary.insert(e.course_id);
+        }
+        if super::settings::resolve_inherited_bool(&chain, "restrict_student_future_listing", false)?.0 {
+            restrict_listing.insert(e.course_id);
         }
     }
     let roles = shell.roles();
@@ -2462,14 +2450,80 @@ async fn courses_index_page(req: Req) -> Result<Response, Fallback> {
         None => HashMap::new(),
     };
 
+    // `load_enrollments_for_index`: one enrollment per course and type, by
+    // `state_based_on_date` (the enrollment state, kept current by Rails)
+    let ids: Vec<i64> = enrolls.iter().map(|e| e.id).collect();
+    let states: HashMap<i64, canvas_db::courses_self_enroll::IndexEnrollmentState> =
+        canvas_db::courses_self_enroll::index_enrollment_states(pool, &ids, now)
+            .await?
+            .into_iter()
+            .map(|s| (s.enrollment_id, s))
+            .collect();
+    let mut seen = HashSet::new();
+    for e in &enrolls {
+        if !seen.insert((e.course_id, e.r#type.clone())) {
+            return Err(Fallback("courses#index several enrollments of one type"));
+        }
+    }
+    let mut eff: HashMap<i64, String> = HashMap::new();
+    for e in &enrolls {
+        let st = states.get(&e.id).ok_or(Fallback("courses#index enrollment state"))?;
+        let state = if matches!(e.workflow_state.as_str(), "invited" | "active" | "completed") {
+            if st.current != Some(true) {
+                return Err(Fallback("courses#index stale enrollment state"));
+            }
+            match (st.restricted_access, st.state.as_deref()) {
+                (Some(true), _) => "inactive".to_string(),
+                (_, Some("pending_invited")) => "invited".to_string(),
+                (_, Some("pending_active")) => "accepted".to_string(),
+                (_, Some(s)) => s.to_string(),
+                (_, None) => return Err(Fallback("courses#index enrollment state")),
+            }
+        } else {
+            e.workflow_state.clone()
+        };
+        // `shared/_current_enrollment`: an invitation renders `shared/_invitation`
+        if e.workflow_state == "invited" && state != "inactive" {
+            return Err(Fallback("courses#index invitation row"));
+        }
+        eff.insert(e.id, state);
+    }
     let mut current = Vec::new();
     let mut past = Vec::new();
     let mut future = Vec::new();
     for e in &enrolls {
-        match course_index_bucket(e, now) {
-            "past" => past.push(e),
-            "future" => future.push(e),
-            _ => current.push(e),
+        let state = eff[&e.id].as_str();
+        let st = &states[&e.id];
+        let admin = matches!(e.r#type.as_str(), "TeacherEnrollment" | "TaEnrollment" | "DesignerEnrollment");
+        // `section_or_course_date_in_past?`
+        let date_in_past = match st.section_end_at {
+            Some(end) => end < now,
+            None => e.course_conclude_at.is_some_and(|c| c < now),
+        };
+        if matches!(state, "completed" | "rejected") || (matches!(state, "active" | "invited") && date_in_past) {
+            if e.workflow_state != "invited" {
+                past.push(e);
+            }
+        } else if e.workflow_state != "inactive" {
+            let pending = matches!(st.state.as_deref(), Some("pending_invited" | "pending_active"));
+            let unpublished = matches!(e.course_workflow_state.as_str(), "created" | "claimed");
+            if pending
+                || state == "creation_pending"
+                || (admin
+                    && e.restrict_enrollments_to_course_dates.unwrap_or(false)
+                    && e.course_start_at.is_some_and(|t| t > now)
+                    && st.section_start_at.is_none_or(|t| t > now))
+            {
+                // `restrict_future_listing?`
+                let restricted = pending
+                    && (st.restricted_access == Some(true) || (!admin && unpublished))
+                    && restrict_listing.contains(&e.course_id);
+                if !restricted {
+                    future.push(e);
+                }
+            } else if state != "inactive" {
+                current.push(e);
+            }
         }
     }
     let sort_bucket = |rows: &mut Vec<&cdb::CourseIndexEnrollmentRow>, prefix: &str, is_past: bool| {
@@ -2513,8 +2567,8 @@ async fn courses_index_page(req: Req) -> Result<Response, Fallback> {
                 rows.sort_by(|a, b| {
                     let a_pub = if a.course_workflow_state == "available" { 0 } else { 1 };
                     let b_pub = if b.course_workflow_state == "available" { 0 } else { 1 };
-                    let a_act = if is_past { 0 } else if a.workflow_state == "active" { 1 } else { 0 };
-                    let b_act = if is_past { 0 } else if b.workflow_state == "active" { 1 } else { 0 };
+                    let a_act = if is_past { 0 } else if eff[&a.id] == "active" { 1 } else { 0 };
+                    let b_act = if is_past { 0 } else if eff[&b.id] == "active" { 1 } else { 0 };
                     let a_name = a.course_name.as_deref().unwrap_or("").to_lowercase();
                     let b_name = b.course_name.as_deref().unwrap_or("").to_lowercase();
                     (a_pub, a_act, a_name, a.course_id).cmp(&(b_pub, b_act, b_name, b.course_id))
@@ -2541,7 +2595,7 @@ async fn courses_index_page(req: Req) -> Result<Response, Fallback> {
             );
             // `_current_enrollment.html.erb`: state_based_on_date in
             // active/invited/accepted/completed; past rows are :completed.
-            let show_link = (!unpub || is_admin_enr) && e.workflow_state != "inactive";
+            let show_link = matches!(eff[&e.id].as_str(), "active" | "invited" | "accepted" | "completed") && (!unpub || is_admin_enr);
             let cname = html_escape(e.course_name.as_deref().unwrap_or(""));
             let row_cls = if unpub_row { "course-list-unpublished-course-row" } else { "" };
             out.push_str(&format!("<tr class=\"course-list-table-row {row_cls}\">\n"));
@@ -2636,8 +2690,11 @@ async fn courses_index_page(req: Req) -> Result<Response, Fallback> {
     let course_label = if shell.k5_user { "Subject" } else { "Course" };
     let render_table = |id: &str, prefix: &str, rows: &[&cdb::CourseIndexEnrollmentRow], is_current: bool, is_past: bool| -> String {
         let show_star = rows.iter().any(|e| allows_favoriting(e));
+        // the future table has no `table-overflow-container`
+        let wrap = id != "future_enrollments_table";
         let mut t = format!(
-            "<div class=\"table-overflow-container\">\n<table id=\"{id}\" class=\"ic-Table ic-Table--bordered course-list-table\">\n<thead><tr>"
+            "{}<table id=\"{id}\" class=\"ic-Table ic-Table--bordered course-list-table\">\n<thead><tr>",
+            if wrap { "<div class=\"table-overflow-container\">\n" } else { "" }
         );
         if show_star {
             t.push_str(&sortable_th(prefix, "favorite", "Favorite", "course-list-star-column course-list-column-header course-list-no-left-border", &req.params));
@@ -2649,7 +2706,7 @@ async fn courses_index_page(req: Req) -> Result<Response, Fallback> {
         t.push_str(&sortable_th(prefix, "published", "Published", "course-list-published-column course-list-column-header course-list-no-left-border", &req.params));
         t.push_str("</tr></thead>\n<tbody>\n");
         t.push_str(&render_rows(rows, is_current, is_past, show_star));
-        t.push_str("</tbody></table></div>\n");
+        t.push_str(if wrap { "</tbody></table></div>\n" } else { "</tbody></table>\n" });
         t
     };
 
