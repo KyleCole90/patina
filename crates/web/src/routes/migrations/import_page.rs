@@ -169,12 +169,8 @@ async fn index_page(req: crate::page::Req, raw_cid: String) -> Result<Response, 
         env.insert("MISSING_POLICY_ENABLED".into(), json!(missing_policy));
         "<div id=\"instui_content_migrations\"></div>".to_string()
     } else {
-        if !db::migration_selection_external_tools(pool, "Course", cid, &account_ids)
-            .await?
-            .is_empty()
-        {
-            return Err(Fallback("migration_selection external tools"));
-        }
+        let tools =
+            super::content_migrations::migration_selection_tool_rows(pool, "Course", cid, &account_ids).await?;
         let per_page: i64 = req
             .params
             .get("per_page")
@@ -212,15 +208,44 @@ async fn index_page(req: crate::page::Req, raw_cid: String) -> Result<Response, 
             &[],
         )
         .await?;
-        let select_options = json!([
-            { "label": "Copy a Canvas Course", "id": "course_copy_importer" },
-            { "label": "Canvas Course Export Package", "id": "canvas_cartridge_importer" },
-            { "label": "Unzip .zip file into folder", "id": "zip_file_importer" },
-            { "label": "Common Cartridge 1.x Package", "id": "common_cartridge_importer" },
-            { "label": "Moodle 1.9/2.x", "id": "moodle_converter" },
-            { "label": "QTI .zip file", "id": "qti_converter" },
-        ]);
-        env.insert("EXTERNAL_TOOLS".into(), json!([]));
+        let mut select_options = vec![
+            json!({ "label": "Copy a Canvas Course", "id": "course_copy_importer" }),
+            json!({ "label": "Canvas Course Export Package", "id": "canvas_cartridge_importer" }),
+            json!({ "label": "Unzip .zip file into folder", "id": "zip_file_importer" }),
+            json!({ "label": "Common Cartridge 1.x Package", "id": "common_cartridge_importer" }),
+            json!({ "label": "Moodle 1.9/2.x", "id": "moodle_converter" }),
+            json!({ "label": "QTI .zip file", "id": "qti_converter" }),
+        ];
+        for t in &tools {
+            let s = canvas_policy::facts::Settings::parse(t.settings.as_deref());
+            select_options.push(json!({
+                "id": format!("context_external_tool_{}", t.id),
+                "label": crate::page::rce::label_for(t, &s, "migration_selection"),
+            }));
+        }
+        let external_tools = if tools.is_empty() {
+            Vec::new()
+        } else {
+            // `external_tools_json(external_tools, @context, @current_user, session)`
+            let call = crate::api::Call {
+                ctx: req.ctx.clone(),
+                params: req.params.clone(),
+                enc: crate::api::Encoding::default(),
+                origin: origin.clone(),
+            };
+            let e = crate::routes::lti::Env::new(&call).await?;
+            let ids: Vec<i64> = tools.iter().map(|t| t.id).collect();
+            let mut rows = canvas_db::lti_rows::find_external_tools_by_ids(pool, &ids).await?;
+            rows.sort_by_key(|r| ids.iter().position(|&i| i == r.id));
+            let mut placements: std::collections::HashMap<i64, Vec<String>> = std::collections::HashMap::new();
+            for (tid, p) in canvas_db::lti_rows::placements_for_tools(pool, &ids).await? {
+                placements.entry(tid).or_default().push(p);
+            }
+            crate::routes::lti::serialize_tools(&e, &rows, &placements, course.account_id, course.root_account_id)
+                .await?
+        };
+        let select_options = Value::Array(select_options);
+        env.insert("EXTERNAL_TOOLS".into(), Value::Array(external_tools));
         env.insert("UPLOAD_LIMIT".into(), json!(upload_limit));
         env.insert("SELECT_OPTIONS".into(), select_options);
         env.insert("QUESTION_BANKS".into(), json!([]));

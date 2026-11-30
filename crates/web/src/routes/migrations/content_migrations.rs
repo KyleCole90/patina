@@ -699,6 +699,28 @@ async fn migration_selection_tools(
     context_id: i64,
     chain: &[i64],
 ) -> Result<Vec<Value>, Fallback> {
+    let tools = migration_selection_tool_rows(pool, ct, context_id, chain).await?;
+    Ok(tools
+        .iter()
+        .map(|t| {
+            let s = canvas_policy::facts::Settings::parse(t.settings.as_deref());
+            json!({
+                "type": format!("context_external_tool_{}", t.id),
+                "requires_file_upload": false,
+                "name": crate::page::rce::label_for(t, &s, "migration_selection"),
+                "required_settings": [],
+            })
+        })
+        .collect())
+}
+
+/// The `fetch_external_tools` rows, sorted as [`migration_selection_tools`] lists them.
+pub(super) async fn migration_selection_tool_rows(
+    pool: &canvas_db::PgPool,
+    ct: &str,
+    context_id: i64,
+    chain: &[i64],
+) -> Result<Vec<canvas_db::page_env_store::ExternalToolRow>, Fallback> {
     let mut tools = canvas_db::page_env_store::active_tools_with_placement(
         pool,
         ct,
@@ -718,18 +740,7 @@ async fn migration_selection_tools(
         return Err(Fallback("migration_selection external tools"));
     }
     tools.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.id.cmp(&b.id)));
-    Ok(tools
-        .iter()
-        .map(|t| {
-            let s = canvas_policy::facts::Settings::parse(t.settings.as_deref());
-            json!({
-                "type": format!("context_external_tool_{}", t.id),
-                "requires_file_upload": false,
-                "name": crate::page::rce::label_for(t, &s, "migration_selection"),
-                "required_settings": [],
-            })
-        })
-        .collect())
+    Ok(tools)
 }
 
 // ---------------------------------------------------------------------------
