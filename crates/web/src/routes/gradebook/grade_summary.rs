@@ -946,23 +946,6 @@ async fn handle_grade_summary(
         .filter(|st| stats_visible_to_all || (st.count >= 5 && !hide_distribution_graphs))
         .map(|st| (st.assignment_id, st))
         .collect();
-    // an admin sees a distribution table built from nil stats (not ported)
-    if stats_visible_to_all {
-        let with_stats: HashSet<i64> = stats_rows.iter().map(|st| st.assignment_id).collect();
-        let scored: HashSet<i64> = submissions
-            .iter()
-            .filter(|s| s.score.is_some() || comments.iter().any(|c| c.submission_id == s.id))
-            .map(|s| s.assignment_id)
-            .collect();
-        if effective_asgs.iter().any(|ea| {
-            ea.row.points_possible.is_some_and(|p| p > 0.0)
-                && scored.contains(&ea.row.id)
-                && !with_stats.contains(&ea.row.id)
-        }) {
-            return Err(Fallback("gradebooks#grade_summary admin view without score_statistics"));
-        }
-    }
-
     let unread_items_raw = if student_is_user {
         db::grade_summary_unread_items(pool, &sub_ids, me).await?
     } else {
@@ -1603,6 +1586,7 @@ async fn handle_grade_summary(
         ctx.can("manage_grades"),
         course_post_manually,
         enhanced_stats,
+        stats_visible_to_all,
     );
 
     let mut js_bundles = vec!["grade_summary", "rubric_assessment"];
@@ -1994,6 +1978,7 @@ fn render_grade_summary_body(
     can_manage_grades: bool,
     course_post_manually: bool,
     enhanced_stats: bool,
+    stats_visible_to_all: bool,
 ) -> (String, bool) {
     let student_name_esc = html_escape(student.user_name.as_deref().unwrap_or(""));
     let cid = course.id;
@@ -2303,6 +2288,8 @@ fn render_grade_summary_body(
             // Details column (omit_from_final_grade, score details, rubric, comments)
             let omit = a.omit_from_final_grade.unwrap_or(false) && !hide;
             let stat = stats_map.get(&a.id).copied();
+            // `show_distribution_graph?`: an admin sees it without statistics too
+            let show_graph = stat.is_some() || stats_visible_to_all;
             let has_scoring_details = sub.is_some_and(|s| s.score.is_some())
                 && a.points_possible.is_some_and(|p| p > 0.0)
                 && !hide;
@@ -2317,7 +2304,7 @@ fn render_grade_summary_body(
             } else {
                 "aria-hidden='true' role='presentation' tabindex='-1' style='visibility: hidden;'".to_string()
             };
-            let score_attrs = if has_scoring_details && stat.is_some() {
+            let score_attrs = if has_scoring_details && show_graph {
                 format!("aria-expanded=\"false\" aria-controls=\"grade_info_{}\"", a.id)
             } else {
                 "aria-hidden='true' role='presentation' tabindex='-1' style='visibility: hidden;'".to_string()
@@ -2420,9 +2407,10 @@ fn render_grade_summary_body(
             // `should_display_details?`, then `has_grade_distribution? && show_distribution_graph?`
             if has_comments || has_scoring_details {
                 let dist = a.points_possible.is_some_and(|p| p > 0.0) && !hide;
-                match stat.filter(|_| dist) {
-                    Some(st) => out.push_str(&render_score_details_td(a, sub, st, fake_student, enhanced_stats)),
-                    None => out.push_str("<td colspan=\"6\" style=\"padding-bottom: 20px;\">"),
+                if dist && show_graph {
+                    out.push_str(&render_score_details_td(a, sub, stat, fake_student, enhanced_stats));
+                } else {
+                    out.push_str("<td colspan=\"6\" style=\"padding-bottom: 20px;\">");
                 }
             }
             out.push_str("</tr>\n");
@@ -2628,10 +2616,77 @@ fn render_grade_summary_body(
     (out, needs_progress_pill)
 }
 
+/// Ruby `Float#to_s` for the graph's pixel positions.
+fn ruby_float(x: f64) -> String {
+    if x == 0.0 {
+        return "0.0".into();
+    }
+    if x.is_finite() && (1e-4..1e16).contains(&x.abs()) {
+        return format!("{x:?}");
+    }
+    let s = format!("{x:e}");
+    match s.split_once('e') {
+        Some((m, e)) => {
+            let m = if m.contains('.') { m.to_string() } else { format!("{m}.0") };
+            let e = match e.strip_prefix('-') {
+                Some(n) => format!("-{n:0>2}"),
+                None => format!("+{e:0>2}"),
+            };
+            format!("{m}e{e}")
+        }
+        None => s,
+    }
+}
+
+/// `I18n.n(x)` (`number_to_delimited`); `nil` renders as nothing.
+fn n_delimited(v: Option<NumOrFloat>) -> String {
+    let s = match v {
+        None => return String::new(),
+        Some(NumOrFloat::Int(i)) => i.to_string(),
+        Some(NumOrFloat::Float(f)) => ruby_float(f),
+    };
+    let (sign, rest) = s.strip_prefix('-').map_or(("", s.as_str()), |r| ("-", r));
+    let (int, frac) = rest.split_once('.').map_or((rest, None), |(i, f)| (i, Some(f)));
+    if int.contains('e') || int.len() <= 3 {
+        return s;
+    }
+    let mut grouped = String::new();
+    for (i, c) in int.chars().enumerate() {
+        if i > 0 && (int.len() - i) % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(c);
+    }
+    match frac {
+        Some(f) => format!("{sign}{grouped}.{f}"),
+        None => format!("{sign}{grouped}"),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum NumOrFloat {
+    Int(i64),
+    Float(f64),
+}
+
+/// `round_if_whole`: a whole `Float` becomes an `Integer`.
+fn if_whole(v: Option<f64>) -> Option<NumOrFloat> {
+    v.map(|f| {
+        if f.is_finite() && f.trunc() == f && f.abs() < 9e15 {
+            NumOrFloat::Int(f as i64)
+        } else {
+            NumOrFloat::Float(f)
+        }
+    })
+}
+
+/// The score details row (`grade_summary.html.erb`) with
+/// `GradeSummaryGraph`; an admin can see it with no statistics row, when
+/// every value is `nil`.
 fn render_score_details_td(
     a: &GradeSummaryAssignmentRow,
     sub: Option<&GradeSummarySubmissionRow>,
-    st: &GradeSummaryStatRow,
+    st: Option<&GradeSummaryStatRow>,
     fake_student: bool,
     enhanced_stats: bool,
 ) -> String {
@@ -2646,28 +2701,32 @@ fn render_score_details_td(
     if fake_student {
         out.push_str("<td colspan=\"6\">Test Student scores are not included in grade statistics.</td>");
     } else {
-        let high = st.maximum.unwrap_or(0.0);
-        let low = st.minimum.unwrap_or(0.0);
-        let mean = st.mean.unwrap_or(0.0);
-        let median = st.median;
+        // `grade_distribution`: each stat `&.to_f&.round(2)`
+        let r2 = |v: Option<f64>| v.map(|x| canvas_db::grade_calculator::ruby_round(x, 2));
+        let (high, low, mean, median, low_q, high_q) = match st {
+            Some(st) => (
+                r2(st.maximum),
+                r2(st.minimum),
+                r2(st.mean),
+                r2(st.median),
+                r2(st.lower_q),
+                r2(st.upper_q),
+            ),
+            None => (None, None, None, None, None, None),
+        };
         let show_adv = enhanced_stats && median.is_some();
-        out.push_str(&format!("<td>Mean: {}", ruby_round_if_whole(mean)));
+        let stat = |v: Option<f64>| n_delimited(if_whole(v));
+        out.push_str(&format!("<td>Mean: {}", stat(mean)));
         if show_adv {
-            out.push_str(&format!("<br/>Median: {}", ruby_round_if_whole(median.unwrap_or(0.0))));
+            out.push_str(&format!("<br/>Median: {}", stat(median)));
         }
-        out.push_str(&format!("</td><td>High: {}", ruby_round_if_whole(high)));
+        out.push_str(&format!("</td><td>High: {}", stat(high)));
         if show_adv {
-            out.push_str(&format!(
-                "<br/>Upper Quartile: {}",
-                ruby_round_if_whole(st.upper_q.unwrap_or(0.0))
-            ));
+            out.push_str(&format!("<br/>Upper Quartile: {}", stat(high_q)));
         }
-        out.push_str(&format!("</td><td>Low: {}", ruby_round_if_whole(low)));
+        out.push_str(&format!("</td><td>Low: {}", stat(low)));
         if show_adv {
-            out.push_str(&format!(
-                "<br/>Lower Quartile: {}",
-                ruby_round_if_whole(st.lower_q.unwrap_or(0.0))
-            ));
+            out.push_str(&format!("<br/>Lower Quartile: {}", stat(low_q)));
         }
         out.push_str("</td>");
         let deduction = sub.and_then(|s| s.points_deducted).filter(|&d| d > 0.0);
@@ -2680,33 +2739,48 @@ fn render_score_details_td(
             ));
         }
         let colspan = if deduction.is_some() { 1 } else { 3 };
-        let pp = a.points_possible.unwrap_or(1.0).max(0.0001);
-        let px = |v: f64| ((v / pp) * 150.0).clamp(0.0, 150.0);
-        let low_pos = px(if show_adv { low } else { 0.0 });
-        let lq_pos = px(if show_adv { st.lower_q.unwrap_or(low) } else { low });
-        let uq_pos = px(if show_adv { st.upper_q.unwrap_or(high) } else { high });
-        let high_pos = px(high);
-        let med_pos = px(if show_adv { median.unwrap_or(mean) } else { mean });
+        // `GradeSummaryGraph`; `legacy` unless advanced statistics show
+        let pp = a.points_possible.unwrap_or(0.0);
+        let legacy = !show_adv;
+        let px = |v: Option<f64>| v.unwrap_or(0.0) / pp * 150.0;
+        let low_pos = px(if legacy { Some(0.0) } else { low });
+        let lq_pos = px(if legacy { low } else { low_q });
+        let uq_pos = px(if legacy { high } else { high_q });
+        let med_pos = px(if legacy { mean } else { median });
+        let high_pos = px(if legacy { Some(pp) } else { high });
+        let fl = |v: Option<f64>| n_delimited(v.map(NumOrFloat::Float));
+        let title = if legacy {
+            format!("Mean {}, High {}, Low {}", fl(mean), fl(high), fl(low))
+        } else {
+            format!("Median {}, High {}, Low {}", fl(median), fl(high), fl(low))
+        };
+        let (low_pos, lq_pos, uq_pos, high_pos, med_pos, width) = (
+            ruby_float(low_pos),
+            ruby_float(lq_pos),
+            ruby_float(uq_pos),
+            ruby_float(high_pos),
+            ruby_float(med_pos),
+            ruby_float(uq_pos - lq_pos),
+        );
         out.push_str(&format!(
             "<td colspan=\"{colspan}\"><svg viewBox=\"-1 0 160 30\" xmlns=\"http://www.w3.org/2000/svg\" style=\"cursor: pointer; float: right; height: 30px; margin-left: 20px; width: 161px; position: relative; margin-right: 30px;\" aria-hidden=\"true\">\
+             <title>{title}</title>\
              <line class=\"zero\" x1=\"0\" y1=\"3\" x2=\"0\" y2=\"27\" stroke=\"#556572\" />\
-             <line class=\"possible\" x1=\"150\" y1=\"3\" x2=\"150\" y2=\"27\" stroke=\"#556572\" />\
+             <line class=\"possible\" x1=\"150.0\" y1=\"3\" x2=\"150.0\" y2=\"27\" stroke=\"#556572\" />\
              <line class=\"min\" x1=\"{low_pos}\" y1=\"6\" x2=\"{low_pos}\" y2=\"24\" stroke=\"#556572\" stroke-width=\"2\" />\
              <line class=\"bottomQ\" x1=\"{low_pos}\" y1=\"15\" x2=\"{lq_pos}\" y2=\"15\" stroke=\"#556572\" stroke-width=\"2\" />\
              <line class=\"topQ\" x1=\"{uq_pos}\" y1=\"15\" x2=\"{high_pos}\" y2=\"15\" stroke=\"#556572\" stroke-width=\"2\" />\
              <line class=\"max\" x1=\"{high_pos}\" y1=\"6\" x2=\"{high_pos}\" y2=\"24\" stroke=\"#556572\" stroke-width=\"2\" />\
-             <rect class=\"mid50\" x=\"{lq_pos}\" y=\"3\" width=\"{}\" height=\"24\" stroke=\"#556572\" stroke-width=\"2\" rx=\"3\" fill=\"none\" />\
+             <rect class=\"mid50\" x=\"{lq_pos}\" y=\"3\" width=\"{width}\" height=\"24\" stroke=\"#556572\" stroke-width=\"2\" rx=\"3\" fill=\"none\" />\
              <line class=\"median\" x1=\"{med_pos}\" y1=\"3\" x2=\"{med_pos}\" y2=\"27\" stroke=\"#556572\" stroke-width=\"2\" />",
-            (uq_pos - lq_pos).max(0.0)
         ));
         if let Some(sc) = sub.and_then(|s| s.score) {
-            let sp = px(sc);
             out.push_str(&format!(
                 "<rect class=\"myScore\" x=\"{}\" y=\"8\" width=\"14\" height=\"14\" stroke=\"#224488\" stroke-width=\"2\" rx=\"3\" fill=\"#aabbdd\">\
                  <title>Your Score: {} out of {}</title></rect>",
-                sp - 7.0,
-                ruby_round_if_whole(sc),
-                ruby_round_if_whole(pp)
+                ruby_float(px(Some(sc)) - 7.0),
+                n_delimited(Some(NumOrFloat::Float(sc))),
+                n_delimited(if_whole(a.points_possible))
             ));
         }
         out.push_str("</svg></td>");
