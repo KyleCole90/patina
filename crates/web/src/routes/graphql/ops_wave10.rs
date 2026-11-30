@@ -2923,7 +2923,7 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
     let removing = graded_input.is_some_and(|i| matches!(i.get("setAssignment"), Some(Value::Bool(false))));
     let graded_remove = match (graded_input, topic.assignment_id) {
         (Some(input), Some(asg_id)) if removing => {
-            Some(super::ops_w12_writes::plan_graded_remove(req, input, asg_id, topic.id).await?)
+            Some(super::ops_w12_writes::plan_graded_remove(&req.call, input, asg_id, topic.id).await?)
         }
         _ => None,
     };
@@ -3175,7 +3175,7 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
         super::ops_w12_writes::version_ungraded_overrides(req, topic.id, before, now).await?;
     }
     if let Some(plan) = &graded_remove {
-        super::ops_w12_writes::finish_graded_remove(req, plan, topic.id, topic.root_account_id, &title, message.as_deref(), now)
+        super::ops_w12_writes::finish_graded_remove(&req.call, plan, topic.id, topic.root_account_id, &title, message.as_deref(), true, now)
             .await?;
         if plan.checkpointed {
             dt.insert("replyToEntryRequiredCount".into(), json!(0));

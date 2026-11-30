@@ -791,7 +791,7 @@ pub(crate) async fn create(
     };
 
     let (is_section_specific, section_ids) =
-        parse_and_validate_specific_sections(&call, pool, &ctx, me, &mut errors).await?;
+        parse_and_validate_specific_sections(&call, pool, &ctx, me, &mut errors, true).await?;
 
     let group_category_id = match (group_category_raw, &ctx) {
         (None, _) => None,
@@ -945,14 +945,34 @@ pub(crate) async fn create(
             }]),
         );
     }
+    let mut section_errors = Vec::new();
     if is_section_specific && section_ids.is_empty() {
+        section_errors.push("Section specific topics must have sections");
+    }
+    if is_section_specific && matches!(ctx, ResolvedContext::Group(_)) {
+        section_errors.push("Only course announcements and discussions can be section-specific");
+    }
+    if is_section_specific && matches!(ctx, ResolvedContext::Group(_)) {
+        // each section visibility fails its own validation against a group topic
+        model_errors.insert(
+            "discussion_topic_section_visibilities".into(),
+            Value::Array(
+                section_ids
+                    .iter()
+                    .map(|_| json!({ "attribute": "discussion_topic_section_visibilities", "message": "is invalid", "type": "invalid" }))
+                    .collect(),
+            ),
+        );
+    }
+    if !section_errors.is_empty() {
         model_errors.insert(
             "is_section_specific".into(),
-            json!([{
-                "attribute": "is_section_specific",
-                "message": "Section specific topics must have sections",
-                "type": "Section specific topics must have sections"
-            }]),
+            Value::Array(
+                section_errors
+                    .into_iter()
+                    .map(|m| json!({ "attribute": "is_section_specific", "message": m, "type": m }))
+                    .collect(),
+            ),
         );
     }
     if !model_errors.is_empty() {
@@ -1188,15 +1208,36 @@ pub(crate) async fn update(
         (_, p) => p.cloned(),
     };
     let mut adding: Option<indexmap::IndexMap<String, crate::api::Param>> = None;
+    let mut removing_plan = None;
+    // `prefer_assignment_availability_dates`: assignment dates null the
+    // topic's; ported only where the topic has no such date to change
+    let asg_has = |k: &str| matches!(call.params.value("assignment"), Some(crate::api::Param::Hash(h)) if h.contains_key(k));
+    let nulled_dpa = asg_has("unlock_at") && topic.delayed_post_at.is_none() && topic.unlock_at.is_none();
+    let nulled_lock = asg_has("lock_at") && topic.lock_at.is_none();
+    let date_param = |k: &str| {
+        call.params.has(k) && !(k == "delayed_post_at" && nulled_dpa) && !(k == "lock_at" && nulled_lock)
+    };
     let graded = match (topic.assignment_id, assignment_param.as_ref()) {
         (Some(asg_id), Some(crate::api::Param::Hash(ap))) => {
             let removing = ap.get("set_assignment").is_some_and(|v| v.text().is_some_and(|t| !matches!(t.to_ascii_lowercase().as_str(), "yes" | "y" | "true" | "t" | "on" | "1")));
-            if removing {
-                return Err(Fallback("discussion_topic#update remove assignment"));
-            }
             if !can_update || !matches!(ctx, ResolvedContext::Course(_)) {
                 return Err(Fallback("discussion_topic#update assignment params"));
             }
+            if removing {
+                // `submittable.assignment = nil; save!; assignment.destroy`, planned before any write
+                if topic.group_category_id.is_some()
+                    || topic.root_topic_id.is_some()
+                    || ["delayed_post_at", "lock_at", "unlock_at", "specific_sections", "group_category_id"]
+                        .iter()
+                        .any(|k| call.params.has(k))
+                {
+                    return Err(Fallback("discussion_topic#update remove assignment"));
+                }
+                removing_plan = Some(
+                    crate::routes::graphql::plan_graded_remove(&call, &serde_json::Map::new(), asg_id, topic.id).await?,
+                );
+                None
+            } else {
             if topic.is_section_specific || topic.group_category_id.is_some() {
                 return Err(Fallback("discussion_topic#update graded sections or group set"));
             }
@@ -1207,6 +1248,7 @@ pub(crate) async fn update(
                 return Err(Fallback("discussion_topic#update graded dates or sections"));
             }
             Some((asg_id, ap.clone()))
+            }
         }
         (None, None) => None,
         (None, Some(crate::api::Param::Hash(ap))) => {
@@ -1222,7 +1264,7 @@ pub(crate) async fn update(
                     || ddb::topic_has_old_assignment(pool, topic.id).await?
                     || ["delayed_post_at", "lock_at", "unlock_at", "specific_sections", "group_category_id"]
                         .iter()
-                        .any(|k| call.params.has(k))
+                        .any(|k| date_param(k))
                 {
                     return Err(Fallback("discussion_topic#update add assignment"));
                 }
@@ -1238,7 +1280,9 @@ pub(crate) async fn update(
     if call.params.has("attachment") || call.params.has("remove_attachment") {
         return Err(Fallback("discussion_topic#update attachment params"));
     }
-    if topic.root_topic_id.is_some() || call.params.has("group_category_id") {
+    // a group's child topic: decided once `only_pinning` is known
+    let child_topic = topic.root_topic_id.is_some();
+    if (child_topic && can_update) || call.params.has("group_category_id") {
         return Err(Fallback("discussion_topic#update group params"));
     }
     // `after_save :update_subtopics` syncs each group's child topic
@@ -1247,7 +1291,7 @@ pub(crate) async fn update(
     {
         return Err(Fallback("discussion_topic#update group params"));
     }
-    if !can_update {
+    if !can_update && !child_topic {
         return Ok(unauthorized(&call));
     }
 
@@ -1337,6 +1381,13 @@ pub(crate) async fn update(
         ]
     };
     let only_pinning = !allowed_non_pinned.iter().any(|k| call.params.has(k));
+    if child_topic {
+        // `authorized_action(only_pinning ? root_topic : @topic, :update)`
+        if only_pinning {
+            return Err(Fallback("discussion_topic#update group params"));
+        }
+        return Ok(unauthorized(&call));
+    }
 
     // Announcement locked normalization (`discussion_topics_controller.rb:1535-1548`)
     let ann_locked_param: Option<bool> = if is_ann {
@@ -1393,7 +1444,7 @@ pub(crate) async fn update(
     let (new_is_section_specific, replace_sections, new_section_ids) =
         if call.params.has("specific_sections") {
             let (is_spec, sids) =
-                parse_and_validate_specific_sections(&call, pool, &ctx, me, &mut errors).await?;
+                parse_and_validate_specific_sections(&call, pool, &ctx, me, &mut errors, false).await?;
             (is_spec, true, sids)
         } else {
             (topic.is_section_specific, false, vec![])
@@ -1511,14 +1562,14 @@ pub(crate) async fn update(
 
     // Dates: `process_future_date_parameters`
     let (mut new_delayed_post_at, mut new_unlock_at, delayed_changed) =
-        if !is_group && call.params.has("delayed_post_at") {
+        if !is_group && call.params.has("delayed_post_at") && !nulled_dpa {
             let parsed = parse_optional_dt(call.params.get("delayed_post_at"))?;
             let changed = parsed != topic.delayed_post_at || parsed != topic.unlock_at;
             (parsed, parsed, changed)
         } else {
             (topic.delayed_post_at, topic.unlock_at, false)
         };
-    let (mut new_lock_at, lock_at_changed) = if !is_group && call.params.has("lock_at") {
+    let (mut new_lock_at, lock_at_changed) = if !is_group && call.params.has("lock_at") && !nulled_lock {
         let parsed = parse_optional_dt(call.params.get("lock_at"))?;
         if parsed.is_some_and(is_midnight_utc) {
             return Err(Fallback("discussion_topic#update fancy_midnight lock_at"));
@@ -1894,6 +1945,19 @@ pub(crate) async fn update(
         },
     )
     .await?;
+    if let Some(plan) = &removing_plan {
+        crate::routes::graphql::finish_graded_remove(
+            &call,
+            plan,
+            topic.id,
+            topic.root_account_id,
+            &new_title,
+            new_message.as_deref(),
+            false,
+            now,
+        )
+        .await?;
+    }
     if let Some(a) = &associations {
         a.apply(&ucreq, topic.id).await?;
     }
@@ -2485,6 +2549,7 @@ async fn parse_and_validate_specific_sections(
     ctx: &ResolvedContext,
     me: i64,
     errors: &mut Map<String, Value>,
+    creating: bool,
 ) -> Result<(bool, Vec<i64>), Fallback> {
     if !call.params.has("specific_sections") {
         return Ok((false, vec![]));
@@ -2521,8 +2586,19 @@ async fn parse_and_validate_specific_sections(
 
     // Rails rejects section-specific group topics and sections of another
     // course in model validations; leave those inputs to it.
-    let ResolvedContext::Course(c) = ctx else {
-        return Err(Fallback("discussion_topic specific_sections in group"));
+    let c = match ctx {
+        ResolvedContext::Course(c) => c,
+        // a new group topic fails `only_course_topics_can_be_section_specific`;
+        // `CourseSection.find` must find every section first
+        ResolvedContext::Group(g) if creating && !parsed.is_empty() && g.context_type == "Course" => {
+            let cid = g.context_id;
+            let found = ddb::course_section_ids_in_course(pool, cid, &parsed).await?;
+            if found.len() != parsed.len() {
+                return Err(Fallback("discussion_topic specific_sections in group"));
+            }
+            return Ok((true, parsed));
+        }
+        ResolvedContext::Group(_) => return Err(Fallback("discussion_topic specific_sections in group")),
     };
     if !parsed.is_empty() {
         let found = ddb::course_section_ids_in_course(pool, c.id, &parsed).await?;

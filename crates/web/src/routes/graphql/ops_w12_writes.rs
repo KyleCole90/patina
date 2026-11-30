@@ -1169,7 +1169,7 @@ pub(super) async fn graded_topic_assignment_json(
 /// `set_discussion_assignment_association` with `set_assignment: false`: the
 /// topic's early save syncs, `assignment.destroy`, then `UpdateAssignment`
 /// still applies the input to the deleted row (only an unchanged input here).
-pub(super) struct GradedRemovePlan {
+pub(crate) struct GradedRemovePlan {
     asg_id: i64,
     course_id: i64,
     group_id: Option<i64>,
@@ -1178,15 +1178,15 @@ pub(super) struct GradedRemovePlan {
     pub checkpointed: bool,
 }
 
-pub(super) async fn plan_graded_remove(
-    req: &GqlRequest,
+pub(crate) async fn plan_graded_remove(
+    call: &crate::api::Call,
     input: &Map<String, Value>,
     assignment_id: i64,
     topic_id: i64,
 ) -> Result<GradedRemovePlan, Fallback> {
     use canvas_core::yaml::Value as Y;
     use canvas_db::assignment_versions as av;
-    let pool = req.call.ctx.app.db.default_pool();
+    let pool = call.ctx.app.db.default_pool();
     let fb = |r: &'static str| Fallback(r);
     let a = wdb::topic_assignment(pool, assignment_id)
         .await
@@ -1283,18 +1283,21 @@ pub(super) async fn removed_assignment_json(req: &GqlRequest, plan: &GradedRemov
     graded_topic_assignment_json(req, plan.asg_id, &api, checkpoints_enabled, false).await
 }
 
-pub(super) async fn finish_graded_remove(
-    req: &GqlRequest,
+/// `update_assignment_version`: GraphQL's `UpdateAssignment` saves the
+/// deleted row again; REST's `apply_assignment_parameters` does not.
+pub(crate) async fn finish_graded_remove(
+    call: &crate::api::Call,
     plan: &GradedRemovePlan,
     topic_id: i64,
     root_account_id: i64,
     title: &str,
     message: Option<&str>,
+    update_assignment_version: bool,
     now: NaiveDateTime,
 ) -> Result<(), Fallback> {
     use canvas_core::yaml::Value as Y;
     use canvas_db::assignment_versions as av;
-    let pool = req.call.ctx.app.db.default_pool();
+    let pool = call.ctx.app.db.default_pool();
     wdb::unlink_topic_assignment(pool, topic_id).await.map_err(db_err)?;
     wdb::sync_removed_topic_assignment(pool, plan.asg_id, title, message, now).await.map_err(db_err)?;
     let mut synced = plan.pre.clone();
@@ -1312,7 +1315,7 @@ pub(super) async fn finish_graded_remove(
     // the deleter runs after the topic's sync save
     if plan.checkpointed {
         crate::routes::assignments::checkpoints::delete_discussion_checkpoints(
-            &req.call,
+            call,
             plan.course_id,
             root_account_id,
             plan.asg_id,
@@ -1323,7 +1326,7 @@ pub(super) async fn finish_graded_remove(
         .await?;
     }
     crate::routes::assignments::destroy_assignment_saves(
-        &req.call,
+        call,
         plan.course_id,
         root_account_id,
         plan.asg_id,
@@ -1332,6 +1335,9 @@ pub(super) async fn finish_graded_remove(
         now,
     )
     .await?;
+    if !update_assignment_version {
+        return Ok(());
+    }
     // `UpdateAssignment`'s save of the deleted row
     let post = av::load_attrs(pool, plan.asg_id)
         .await

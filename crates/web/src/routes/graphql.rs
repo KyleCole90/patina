@@ -30,6 +30,7 @@ mod ops_w12_inbox;
 mod ops_w13;
 pub(crate) use ops_discussions::compute_subscription_hold;
 pub(crate) use ops_wave7::build_topic_stream_item_yaml_ext;
+pub(crate) use ops_w12_writes::{finish_graded_remove, plan_graded_remove};
 
 use axum::Router;
 use axum::extract::{Request, State};
