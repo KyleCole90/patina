@@ -378,6 +378,13 @@ pub(crate) async fn item_redirect(
                 })
                 .await;
             }
+            // `ContextExternalTool` tags render the LTI launch page.
+            if tags.iter().any(|t| t.content_type_str() == "ContextExternalTool" && !t.deleted()) {
+                return crate::page::serve(app, req, move |r| {
+                    super::html_views::external_tool_item_page(r, course, id)
+                })
+                .await;
+            }
         }
     }
     let lang = accept_language(&req);

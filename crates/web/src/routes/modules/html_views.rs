@@ -48,6 +48,9 @@ use crate::page::rce::{ToolContext, external_tools_display_hashes};
 use crate::page::{self, CourseShell, LoadOpts, Owner, Page, Req, Shell};
 use crate::policy_flags::PolicyFlags;
 
+mod tool_item;
+pub(super) use tool_item::external_tool_item_page;
+
 const PROGRESSIONS_RIGHTS: &[&str] = &["read", "view_all_grades", "use_student_view"];
 
 const INDEX_RIGHTS: &[&str] = &[
@@ -2243,43 +2246,7 @@ pub(super) async fn external_url_page(
         tag.id
     );
     if locked {
-        // `context_modules/lock_explanation`
-        let info = canvas_serializers::locked_for::LockInfo {
-            asset_string: format!("content_tag_{}", tag.id),
-            unlock_at: None,
-            lock_at: None,
-            can_view: None,
-            context_module: Some(canvas_serializers::locked_for::ContextModuleLock {
-                id: cm.id,
-                name: cm.name.clone(),
-                context_type: cm.context_type.clone(),
-                context_id: cm.context_id,
-                workflow_state: cm.workflow_state.clone(),
-                unlock_at: cm.unlock_at,
-            }),
-            manually_locked: None,
-            missing_permission: None,
-        };
-        let expl = canvas_serializers::locked_for::lock_explanation(&info, "", Some(cid), &shell.base_url, now)
-            .map_err(|e| Fallback(e.0))?;
-        let mut js = vec!["module_sequence_footer"];
-        // `lock_explanation` adds `js_bundle :prerequisites_lookup` unless the module is unpublished.
-        if !cm.unpublished() {
-            js.push("prerequisites_lookup");
-        }
-        let page = ctx.page(Page {
-            title: Some(title.clone()),
-            js_bundles: js,
-            crumbs: vec![
-                Crumb::link("Modules", format!("/courses/{cid}/modules")),
-                Crumb::link(cm.name.clone().unwrap_or_default(), format!("/courses/{cid}/modules")),
-                Crumb::text(title.clone()),
-            ],
-            active_tab: Some("modules"),
-            content: format!("<h2>{}</h2>\n{expl}\n\n{footer}", crate::redirect::html_escape(&title)),
-            ..Page::default()
-        });
-        return page::render(&req, &shell, page).await;
+        return lock_explanation_page(&req, &shell, ctx, cid, &cm, tag.id, &title, &footer, now).await;
     }
     super::progression::read_action(
         &req.ctx,
@@ -2326,4 +2293,59 @@ pub(super) async fn external_url_page(
         ..Page::default()
     });
     page::render(&req, &shell, page).await
+}
+
+/// `context_modules/lock_explanation` for a module item `tag_id` whose
+/// module locks it.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn lock_explanation_page(
+    req: &Req,
+    shell: &Shell,
+    ctx: CourseShell,
+    cid: i64,
+    cm: &mdb::ContextModuleRow,
+    tag_id: i64,
+    title: &str,
+    footer: &str,
+    now: chrono::NaiveDateTime,
+) -> Result<Response, Fallback> {
+    // `context_modules/lock_explanation`
+    let info = canvas_serializers::locked_for::LockInfo {
+        asset_string: format!("content_tag_{}", tag_id),
+        unlock_at: None,
+        lock_at: None,
+        can_view: None,
+        context_module: Some(canvas_serializers::locked_for::ContextModuleLock {
+            id: cm.id,
+            name: cm.name.clone(),
+            context_type: cm.context_type.clone(),
+            context_id: cm.context_id,
+            workflow_state: cm.workflow_state.clone(),
+            unlock_at: cm.unlock_at,
+        }),
+        manually_locked: None,
+        missing_permission: None,
+    };
+    let expl = canvas_serializers::locked_for::lock_explanation(&info, "", Some(cid), &shell.base_url, now)
+        .map_err(|e| Fallback(e.0))?;
+    let mut js = vec!["module_sequence_footer"];
+    // `lock_explanation` adds `js_bundle :prerequisites_lookup` unless the module is unpublished.
+    if !cm.unpublished() {
+        js.push("prerequisites_lookup");
+    }
+    let page = ctx.page(Page {
+        title: Some(title.to_string()),
+        js_bundles: js,
+        crumbs: vec![
+            Crumb::link("Modules", format!("/courses/{cid}/modules")),
+            Crumb::link(cm.name.clone().unwrap_or_default(), format!("/courses/{cid}/modules")),
+            Crumb::text(title.to_string()),
+        ],
+        active_tab: Some("modules"),
+        content: format!("<h2>{}</h2>\n{expl}\n\n{footer}", crate::redirect::html_escape(&title)),
+        // `content_tag_redirect` renders it before any `js_env`
+        js_env_from_view: true,
+        ..Page::default()
+    });
+    page::render(req, shell, page).await
 }
