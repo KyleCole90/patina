@@ -56,7 +56,7 @@ const ASSET_PROCESSOR_SCOPES: &[&str] = &[
 ];
 
 async fn developer_keys_page(req: Req, account: String) -> Result<Response, Fallback> {
-    let account = id(&account)?;
+    let account = page::account_id_param(&req, &account).await?;
     let shell = Shell::load(&req).await?;
     // account_context is the domain root here; another account checks site admin
     if account != shell.root.id {

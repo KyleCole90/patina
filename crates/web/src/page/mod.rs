@@ -358,3 +358,18 @@ fn renders_html_for_any_format(path: &str) -> bool {
 pub use layout::render;
 pub(crate) use layout::uuid_v4;
 pub(crate) use layout::json_env;
+
+/// `api_find(Account, id)` for a page's `:account_id`: `self` is the domain
+/// root account, `default` and `site_admin` the special accounts, else a
+/// plain numeric id. SIS and other lookups stay with Rails.
+pub async fn account_id_param(req: &Req, raw: &str) -> Result<i64, Fallback> {
+    let pool = req.ctx.app.db.default_pool();
+    match raw {
+        "self" => Ok(req.ctx.domain_root_account.id),
+        "default" | "site_admin" => Ok(canvas_db::accounts::special(pool, raw)
+            .await?
+            .ok_or(Fallback("special account creation"))?
+            .id),
+        _ => raw.parse().map_err(|_| Fallback("non-numeric id")),
+    }
+}

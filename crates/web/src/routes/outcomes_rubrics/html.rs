@@ -438,7 +438,7 @@ async fn course_outcomes_page(req: Req, raw_course: String) -> Result<Response, 
 }
 
 async fn account_outcomes_page(req: Req, raw_account: String) -> Result<Response, Fallback> {
-    let account_id: i64 = raw_account.parse().map_err(|_| Fallback("non-numeric id"))?;
+    let account_id = page::account_id_param(&req, &raw_account).await?;
     let shell = Shell::load(&req).await?;
     let ctx = AccountShell::load(&req, &shell, account_id, ACCOUNT_OUTCOMES_RIGHTS).await?;
     if !ctx.can("read") {
