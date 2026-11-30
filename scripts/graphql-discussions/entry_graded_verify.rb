@@ -23,7 +23,7 @@ def snapshot(env)
     env["student4_id"] => :student4
   }
   out = {}
-  %w[topic_id post_first_id with_att_topic_id graded_topic_id g_child_id].each do |tk|
+  %w[topic_id post_first_id with_att_topic_id graded_topic_id g_child_id ck_id].each do |tk|
     dt = DiscussionTopic.find(env[tk])
     entries = dt.discussion_entries.order(:id).map do |e|
       msi = StreamItem.find_by(asset_type: "DiscussionEntry", asset_id: e.id)
@@ -64,7 +64,9 @@ def snapshot(env)
      sub.late_policy_status, sub.seconds_late_override, sub.grade, sub.score, sub.grade_matches_current_submission,
      sub.versions.count, sub.lti_user_id.present?, sub.root_account_id.present?]
   end
-  [["submissions", asgn], ["g_submissions", Assignment.find(env["g_asgn_id"])]].each do |key, a|
+  ck_parent = Assignment.find(env["ck_asgn_id"])
+  cks = [["ck_parent", ck_parent]] + ck_parent.sub_assignments.order(:sub_assignment_tag).map { |sa| ["ck_#{sa.sub_assignment_tag}", sa] }
+  ([["submissions", asgn], ["g_submissions", Assignment.find(env["g_asgn_id"])]] + cks).each do |key, a|
     out[key] = a.submissions.order(:user_id).map do |sub|
       [umap[sub.user_id], sub.workflow_state, sub.submission_type, sub.group_id.present?,
        Attachment.where(id: sub.attachment_ids.to_s.split(",")).order(:id).pluck(:display_name),

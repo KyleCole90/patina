@@ -2274,6 +2274,9 @@ async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
     let mut first_submission_assignment: Option<i64> = None;
     // the submitter's entry attachments, all theirs (`update_attachment_associations`)
     let mut graded_attachment_ids: Vec<i64> = Vec::new();
+    // checkpoints: (sub assignment, submitted_at) to submit, and existing submissions
+    let mut checkpoint_submits: Vec<(i64, NaiveDateTime)> = Vec::new();
+    let mut checkpoint_existing: Vec<(i64, Option<String>)> = Vec::new();
     if let Some(aid) = effective_assignment_id {
         if gdisc::assignment_has_lti_asset_processors(pool, aid)
             .await
@@ -2287,7 +2290,7 @@ async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
         else {
             return Err(Fallback("graphql: CreateDiscussionEntry graded topic"));
         };
-        if asgn.has_sub_assignments
+        if (asgn.has_sub_assignments && !is_student_participant)
             || asgn.only_visible_to_overrides
             || gw7::has_context_module_tags_for_assignment(pool, aid)
                 .await
@@ -2318,6 +2321,25 @@ async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
                 }
             }
             graded_attachment_ids = att_ids;
+            if asgn.has_sub_assignments {
+                let course = ctx.course.as_ref().ok_or(Fallback("graphql: CreateDiscussionEntry graded topic"))?;
+                if asgn.group_category_id.is_some() || topic.root_topic_id.is_some() {
+                    return Err(Fallback("graphql: CreateDiscussionEntry checkpoints group"));
+                }
+                plan_checkpoint_submissions(
+                    req,
+                    &topic,
+                    course.account_id,
+                    aid,
+                    parent_entry_id.is_none(),
+                    now,
+                    &mut checkpoint_submits,
+                    &mut checkpoint_existing,
+                )
+                .await?;
+            }
+            // a checkpointed parent's submission follows its checkpoints' (aggregate)
+            if !asgn.has_sub_assignments {
             let sub = gw7::find_active_submission_for_user(pool, aid, req.user_id)
                 .await
                 .map_err(db_err)?;
@@ -2341,6 +2363,7 @@ async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
                     }
                     first_submission_assignment = Some(aid);
                 }
+            }
             }
         }
     }
@@ -2523,7 +2546,7 @@ async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
     if let Some(aid) = first_submission_assignment {
         // a group topic's course; checked before the entry was written
         let course = ctx.course.as_ref().ok_or(Fallback("graphql: CreateDiscussionEntry graded topic"))?;
-        submit_first_discussion_entry(req, &topic, course, aid, now).await?;
+        submit_first_discussion_entry(req, &topic, course, aid, None, now).await?;
         // `ensure_submission` then sets the new submission's `attachment_ids`
         if !graded_attachment_ids.is_empty() {
             let Some((sub_id, _, _, att_ids)) = gw7::find_active_submission_for_user(pool, aid, req.user_id)
@@ -2534,6 +2557,26 @@ async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
             };
             existing_graded_sub = Some((sub_id, att_ids));
         }
+    }
+    // `ensure_submission` with checkpoints: each due checkpoint submits, then
+    // every one of them takes the entries' attachments
+    for (sub_aid, at) in &checkpoint_submits {
+        let course = ctx.course.as_ref().ok_or(Fallback("graphql: CreateDiscussionEntry graded topic"))?;
+        submit_first_discussion_entry(req, &topic, course, *sub_aid, Some(*at), now).await?;
+        let Some((sub_id, _, _, att_ids)) =
+            gw7::find_active_submission_for_user(pool, *sub_aid, req.user_id).await.map_err(db_err)?
+        else {
+            return Err(Fallback("graphql: CreateDiscussionEntry checkpoint submission"));
+        };
+        checkpoint_existing.push((sub_id, att_ids));
+    }
+    for (sub_id, current_att_ids) in &checkpoint_existing {
+        gw7::sync_discussion_submission_attachments(pool, topic.id, req.user_id, *sub_id, current_att_ids.as_deref(), now)
+            .await
+            .map_err(db_err)?;
+        gw7::ensure_submission_attachment_associations(pool, *sub_id, topic.root_account_id, &graded_attachment_ids, now)
+            .await
+            .map_err(db_err)?;
     }
     if let Some((sub_id, current_att_ids)) = existing_graded_sub {
         gw7::sync_discussion_submission_attachments(
@@ -2658,7 +2701,7 @@ async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
     };
     let mut payload = Map::new();
     payload.insert("discussionEntry".into(), nodes.remove(0));
-    payload.insert("mySubAssignmentSubmissions".into(), json!([]));
+    payload.insert("mySubAssignmentSubmissions".into(), my_sub_assignment_submissions(req, &ctx, effective_assignment_id, apollo).await?);
     payload.insert("errors".into(), Value::Null);
     typename(&mut payload, apollo, "CreateDiscussionEntryPayload");
     let mut data = Map::new();
@@ -2674,10 +2717,14 @@ async fn submit_first_discussion_entry(
     topic: &gdisc::DiscussionTopicFullRow,
     course: &gdisc::CourseMetaRow,
     assignment_id: i64,
+    submitted_at: Option<NaiveDateTime>,
     now: NaiveDateTime,
 ) -> Result<(), Fallback> {
     let pool = req.call.ctx.app.db.default_pool();
-    let (submitted_at, _) = gw12::user_entry_stats(pool, topic.id, req.user_id).await.map_err(db_err)?;
+    let submitted_at = match submitted_at {
+        Some(at) => Some(at),
+        None => gw12::user_entry_stats(pool, topic.id, req.user_id).await.map_err(db_err)?.0,
+    };
     let (due_at, post_manually) = gw12::assignment_due_and_post_manually(pool, assignment_id)
         .await
         .map_err(db_err)?
@@ -2711,4 +2758,109 @@ async fn submit_first_discussion_entry(
         .await
         .map_err(|_| Fallback("graphql: CreateDiscussionEntry graded topic submit_homework"))?;
     crate::routes::submissions::enqueue_submission_save_jobs(pool, course.id, &res.all_sub_ids, now).await
+}
+
+/// `ensure_submission`'s checkpoint branch, before the entry is written: which
+/// checkpoints this entry makes due (`reply_to_topic` on a first top-level
+/// entry, `reply_to_entry` once there are enough replies), split into new
+/// submissions and existing ones.
+#[allow(clippy::too_many_arguments)]
+async fn plan_checkpoint_submissions(
+    req: &GqlRequest,
+    topic: &gdisc::DiscussionTopicFullRow,
+    course_account_id: i64,
+    parent_id: i64,
+    top_level: bool,
+    now: NaiveDateTime,
+    submits: &mut Vec<(i64, NaiveDateTime)>,
+    existing: &mut Vec<(i64, Option<String>)>,
+) -> Result<(), Fallback> {
+    let pool = req.call.ctx.app.db.default_pool();
+    let env = flag_env(&req.call).await?;
+    let acct = canvas_flags::Target::account(&env, course_account_id)
+        .await
+        .map_err(|_| Fallback("graphql: flag eval error"))?;
+    if !env.feature_enabled(&acct, "discussion_checkpoints").await.unwrap_or(false) {
+        // the parent itself submits without the flag
+        return Err(Fallback("graphql: CreateDiscussionEntry checkpoints without flag"));
+    }
+    let (top_min, replies, reply_min) =
+        gw7::user_entry_checkpoint_stats(pool, topic.id, req.user_id).await.map_err(db_err)?;
+    // this entry, created at `now`, joins the counts
+    let (top_min, replies, reply_min) = if top_level {
+        (top_min.or(Some(now)), replies, reply_min)
+    } else {
+        (top_min, replies + 1, reply_min.or(Some(now)))
+    };
+    for cp in gw12::ordered_checkpoints(pool, parent_id).await.map_err(db_err)? {
+        let at = match cp.sub_assignment_tag.as_deref() {
+            Some("reply_to_topic") => top_min,
+            Some("reply_to_entry") => {
+                (replies > 0 && replies >= i64::from(topic.reply_to_entry_required_count)).then_some(reply_min).flatten()
+            }
+            _ => return Err(Fallback("graphql: CreateDiscussionEntry checkpoint tag")),
+        };
+        let Some(at) = at else { continue };
+        if cp.only_visible_to_overrides
+            || gw7::has_active_overrides_for_assignment(pool, cp.id).await.map_err(db_err)?
+            || gw7::has_context_module_tags_for_assignment(pool, cp.id).await.map_err(db_err)?
+        {
+            return Err(Fallback("graphql: CreateDiscussionEntry checkpoint overrides or tags"));
+        }
+        match gw7::find_active_submission_for_user(pool, cp.id, req.user_id).await.map_err(db_err)? {
+            Some((sub_id, Some(st), ws, att_ids)) if st == "discussion_topic" && ws != "unsubmitted" => {
+                existing.push((sub_id, att_ids));
+            }
+            _ => {
+                let meta = sg::load_assignment_submit_meta(pool, cp.id)
+                    .await
+                    .map_err(db_err)?
+                    .ok_or(Fallback("graphql: CreateDiscussionEntry checkpoint"))?;
+                if meta.turnitin_enabled || meta.has_tool_lookup || meta.has_asset_processors {
+                    return Err(Fallback("graphql: CreateDiscussionEntry graded topic plagiarism"));
+                }
+                submits.push((cp.id, at));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `my_sub_assignment_submissions`: a checkpointed topic's sub assignment
+/// submissions for a user with a student enrollment in the course. Rails
+/// reads `sub_assignment_submissions.active.where(user_id:)` with no ORDER BY;
+/// like `GetDiscussionQuery`'s connection, this orders by id (at most two
+/// rows, written reply_to_topic first).
+async fn my_sub_assignment_submissions(
+    req: &GqlRequest,
+    ctx: &super::ops_discussions::ResolvedContext,
+    assignment_id: Option<i64>,
+    apollo: bool,
+) -> Result<Value, Fallback> {
+    let pool = req.call.ctx.app.db.default_pool();
+    let (Some(aid), Some(course)) = (assignment_id, ctx.course.as_ref()) else {
+        return Ok(json!([]));
+    };
+    let Some(asgn) = gw7::find_graded_topic_assignment(pool, aid).await.map_err(db_err)? else {
+        return Ok(json!([]));
+    };
+    if !asgn.has_sub_assignments || !gw7::user_has_student_enrollment(pool, course.id, req.user_id).await.map_err(db_err)? {
+        return Ok(json!([]));
+    }
+    let rows = gdisc::sub_assignment_submissions_for_user(pool, aid, req.user_id).await.map_err(db_err)?;
+    Ok(Value::Array(
+        rows.iter()
+            .map(|r| {
+                let mut m = Map::new();
+                m.insert("id".into(), Value::String(encode_relay_id("Submission", r.id)));
+                m.insert("_id".into(), Value::String(r.id.to_string()));
+                m.insert("submissionStatus".into(), json!(super::ops_discussions::compute_submission_status(r)));
+                m.insert("subAssignmentTag".into(), json!(r.sub_assignment_tag));
+                m.insert("cachedDueDate".into(), super::helpers::opt_iso8601_utc(r.cached_due_date));
+                m.insert("submittedAt".into(), super::helpers::opt_iso8601_utc(r.submitted_at));
+                typename(&mut m, apollo, "Submission");
+                Value::Object(m)
+            })
+            .collect(),
+    ))
 }

@@ -84,7 +84,7 @@ def normalize(obj, env, created_ids):
                 return s
             if key in ("htmlUrl", "url"):
                 s = x
-                for k in ("course_id", "teacher_id", "student_id", "student2_id", "student3_id", "student4_id", "student2_att_id", "student_att_id", "student4_att_id", "g_child_id"):
+                for k in ("course_id", "teacher_id", "student_id", "student2_id", "student3_id", "student4_id", "student2_att_id", "student_att_id", "student4_att_id", "g_child_id", "ck_id", "ck_e1_id"):
                     s = s.replace(f"/{env[k]}/", f"/<{k}>/").replace(f"/{env[k]}", f"/<{k}>")
                 s = re.sub(r"verifier=[A-Za-z0-9_-]+", "verifier=<VER>", s)
                 s = re.sub(r"location=discussion_entry_\d+", "location=discussion_entry_<NEW>", s)
@@ -105,6 +105,20 @@ def collect_new_ids(resp):
             if v.get("_id") and str(v["_id"]).isdigit():
                 ids.append(int(v["_id"]))
     return ids
+
+
+def sort_subs(resp):
+    """Allowed difference: Rails lists mySubAssignmentSubmissions with no
+    ORDER BY (heap order); compare it sorted by tag, submission ids masked."""
+    try:
+        subs = resp["data"]["createDiscussionEntry"]["mySubAssignmentSubmissions"]
+    except (KeyError, TypeError):
+        return resp
+    if isinstance(subs, list):
+        for x in subs:
+            x["_id"] = x["id"] = "<sub>"
+        subs.sort(key=lambda x: x.get("subAssignmentTag") or "")
+    return resp
 
 
 OP = "CreateDiscussionEntry"
@@ -144,6 +158,12 @@ cases = [
         "message": "<p>First graded submission with file</p>",
         "fileId": str(e["student_att_id"]),
     }),
+    ("student2:ck_reply_to_topic", "student2_pid", OP + "_apollo", lambda e: {
+        "discussionTopicId": str(e["ck_id"]), "message": "<p>ck root</p>"}),
+    ("student2:ck_reply_1", "student2_pid", OP + "_apollo", lambda e: {
+        "discussionTopicId": str(e["ck_id"]), "parentEntryId": str(e["ck_e1_id"]), "message": "<p>ck reply 1</p>"}),
+    ("student2:ck_reply_2", "student2_pid", OP + "_apollo", lambda e: {
+        "discussionTopicId": str(e["ck_id"]), "parentEntryId": str(e["ck_e1_id"]), "message": "<p>ck reply 2</p>"}),
     ("student3:group_child_first", "student3_pid", OP + "_apollo", lambda e: {
         "discussionTopicId": str(e["g_child_id"]),
         "message": "<p>Group first post</p>",
@@ -160,13 +180,25 @@ for label, who, dk, vfn in cases:
     r_env, u_env = SETUP["rails"], SETUP["rust"]
     rs, rb = gql_post(RAILS_URL, r_env[who], OP, dk, vfn(r_env))
     us, ub = gql_post(RUST_URL, u_env[who], OP, dk, vfn(u_env))
+    rb, ub = sort_subs(rb), sort_subs(ub)
     rn = normalize(rb, r_env, collect_new_ids(rb))
     un = normalize(ub, u_env, collect_new_ids(ub))
     if rs != us or rn != un:
         bad += 1
         print(f"DIFF {label}: status rails={rs} rust={us}")
-        print("  RAILS:", json.dumps(rn, sort_keys=True))
-        print("  RUST :", json.dumps(un, sort_keys=True))
+        def paths(x, p=""):
+            if isinstance(x, dict):
+                for k, v in x.items():
+                    yield from paths(v, f"{p}.{k}")
+            elif isinstance(x, list):
+                for i, v in enumerate(x):
+                    yield from paths(v, f"{p}[{i}]")
+            else:
+                yield p, x
+        pa, pb = dict(paths(rn)), dict(paths(un))
+        for k in sorted(set(pa) | set(pb)):
+            if pa.get(k, "<missing>") != pb.get(k, "<missing>"):
+                print(f"  {k}: rails={pa.get(k, '<missing>')!r} rust={pb.get(k, '<missing>')!r}")
     else:
         ok += 1
         print(f"OK   {label} ({rs})")

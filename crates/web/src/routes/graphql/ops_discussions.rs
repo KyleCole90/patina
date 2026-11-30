@@ -2199,7 +2199,7 @@ async fn serialize_edit_overrides(
     Ok(nodes)
 }
 
-fn compute_submission_status(s: &ddb::SubAssignmentSubmissionRow) -> &'static str {
+pub(super) fn compute_submission_status(s: &ddb::SubAssignmentSubmissionRow) -> &'static str {
     // Check `cached_tardiness` / `late_policy_status` / `workflow_state`
     if s.cached_tardiness.as_deref() == Some("missing")
         || s.late_policy_status.as_deref() == Some("missing")

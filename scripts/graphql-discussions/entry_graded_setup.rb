@@ -101,7 +101,15 @@ def twin(root, tag, side)
     content_type: "text/plain", file_state: "available"
   )
 
-  [topic, post_first, with_att_topic, graded_topic, g_child].each do |t|
+  Account.site_admin.enable_feature!(:discussion_checkpoints)
+  ck = DiscussionTopic.create_graded_topic!(course: course, title: "Checkpointed #{side}")
+  Checkpoints::DiscussionCheckpointCreatorService.call(discussion_topic: ck, checkpoint_label: CheckpointLabels::REPLY_TO_TOPIC,
+                                                       dates: [{ type: "everyone", due_at: 2.days.from_now }], points_possible: 6)
+  Checkpoints::DiscussionCheckpointCreatorService.call(discussion_topic: ck, checkpoint_label: CheckpointLabels::REPLY_TO_ENTRY,
+                                                       dates: [{ type: "everyone", due_at: 2.days.from_now }], points_possible: 7, replies_required: 2)
+  ck_e1 = ck.discussion_entries.create!(user: teacher, message: "<p>teacher root</p>")
+
+  [topic, post_first, with_att_topic, graded_topic, g_child, ck].each do |t|
     DiscussionTopic::MaterializedView.for(t)
   end
 
@@ -112,7 +120,7 @@ def twin(root, tag, side)
     "student3_pid" => sp3.id, "student3_id" => student3.id,
     "student4_pid" => sp4.id, "student4_id" => student4.id,
     "student_att_id" => student_att.id, "student4_att_id" => student4_att.id,
-    "g_child_id" => g_child.id, "g_asgn_id" => g_root.reload.assignment_id,
+    "g_child_id" => g_child.id, "ck_id" => ck.id, "ck_e1_id" => ck_e1.id, "ck_asgn_id" => ck.assignment_id, "g_asgn_id" => g_root.reload.assignment_id,
     "course_id" => course.id,
     "topic_id" => topic.id, "e1_id" => e1.id,
     "post_first_id" => post_first.id,

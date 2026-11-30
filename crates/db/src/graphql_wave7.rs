@@ -929,6 +929,37 @@ pub async fn find_active_submission_for_user(
 
 /// The attachments of a user's active entries in a topic, ascending, as
 /// `all_entries_for_user.where.not(attachment_id: nil).pluck(:attachment_id).sort`.
+/// A user's active entries in a topic for `ensure_submission` with
+/// checkpoints: the first top-level entry, and the replies' count and first.
+/// `current_user.student_enrollments.where(course_id:).exists?`
+pub async fn user_has_student_enrollment(pool: &PgPool, course_id: i64, user_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.enrollments WHERE course_id = $1 AND user_id = $2 AND type = 'StudentEnrollment')",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn user_entry_checkpoint_stats(
+    pool: &PgPool,
+    topic_id: i64,
+    user_id: i64,
+) -> Result<(Option<NaiveDateTime>, i64, Option<NaiveDateTime>), sqlx::Error> {
+    sqlx::query_as(
+        "SELECT MIN(created_at) FILTER (WHERE root_entry_id IS NULL), \
+                COUNT(*) FILTER (WHERE root_entry_id IS NOT NULL), \
+                MIN(created_at) FILTER (WHERE root_entry_id IS NOT NULL) \
+         FROM public.discussion_entries \
+         WHERE discussion_topic_id = $1 AND user_id = $2 AND workflow_state <> 'deleted'",
+    )
+    .bind(topic_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
 pub async fn user_entry_attachment_ids(pool: &PgPool, topic_id: i64, user_id: i64) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT attachment_id FROM public.discussion_entries \
