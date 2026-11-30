@@ -36,6 +36,10 @@ pub(super) struct ToolPage<'a> {
     pub can_view_sg_link: bool,
     pub non_scoring_rubrics: bool,
     pub show_external_tools_div: bool,
+    /// `@assignment.quiz_lti?`: no rubric partials
+    pub quiz_lti: bool,
+    /// `set_return_url` for a `quiz_lti?` assignment
+    pub quiz_return_url: Option<String>,
     /// the show page's `js_env` so far
     pub env: Map<String, Value>,
 }
@@ -56,6 +60,8 @@ pub(super) async fn render(
             points_possible: p.points_possible,
             lti_context_id: p.lti_context_id,
             submission_types: p.submission_types,
+            quiz_lti: p.quiz_lti,
+            quiz_return_url: p.quiz_return_url.clone(),
         },
     )
     .await?;
@@ -84,7 +90,7 @@ pub(super) async fn render(
     if let Some(delay) = &launch.form_submit_delay {
         env.insert("LTI_FORM_SUBMIT_DELAY".into(), json!(delay));
     }
-    if p.can_update {
+    if p.can_update && !p.quiz_lti {
         // `shared/_rubric_dialog`
         env.insert(
             "context_rubric_associations_url".into(),
@@ -114,7 +120,7 @@ pub(super) async fn render(
         ));
     }
     html.push_str(&launch.html);
-    if p.can_update {
+    if p.can_update && !p.quiz_lti {
         html.push_str(&format!(
             "    <div class=\"content-box\" id=\"assignment-rubric-section\">\n      <a\n        href=\"/courses/{cid}/rubrics\"\n        class=\"add_rubric_link Button icon-plus\"\n        style=\"\"\n      >\n        <span aria-hidden=\"true\">Rubric</span>\n        <span class=\"screenreader-only\">Add Rubric</span>\n      </a>\n    </div>\n"
         ));
@@ -143,7 +149,9 @@ pub(super) async fn render(
             has_active_rubric => false,
         })
         .map_err(|_| Fallback("rubrics_component render"))?;
-    html.push_str(&rubrics);
+    if !p.quiz_lti {
+        html.push_str(&rubrics);
+    }
     html.push_str("\n<div id=\"module_sequence_footer\"></div>\n");
 
     // `context_modules/_tool_sequence_footer`'s right side
@@ -171,7 +179,9 @@ pub(super) async fn render(
         Page {
             title: Some(p.title.to_string()),
             js_bundles,
-            css_bundles: if p.can_update {
+            css_bundles: if p.quiz_lti {
+                vec!["assignments"]
+            } else if p.can_update {
                 vec!["assignments", "learning_outcomes", "side_tabs_table"]
             } else {
                 vec!["assignments", "learning_outcomes"]
@@ -252,7 +262,19 @@ pub(super) async fn guard(
     has_current_submission: bool,
 ) -> Result<(), Fallback> {
     if is_quiz_lti {
-        return Err(Fallback("assignments#show external_tool quiz_lti"));
+        if !ctx.can("manage_assignments_edit") || ctx.can("participate_as_student") {
+            return Err(Fallback("assignments#show external_tool quiz_lti"));
+        }
+        if fenv.feature_enabled(course_target, "new_quizzes_native_experience").await? {
+            return Err(Fallback("assignments#show quiz_lti native experience"));
+        }
+        let site_admin = canvas_flags::Target::load(fenv, canvas_db::feature_flags::ContextRef::Account(shell.site_admin))
+            .await?
+            .ok_or(Fallback("assignments#show site_admin flag target"))?;
+        if fenv.feature_enabled(&site_admin, "new_quizzes_navigation_updates").await? {
+            // `show_student_view_button?` is false for a quiz tool
+            return Err(Fallback("assignments#show quiz_lti navigation updates"));
+        }
     }
     if req.params.get("display").is_some() || req.params.get("module_item_id").is_some() {
         return Err(Fallback("assignments#show external_tool display or module item"));
@@ -319,4 +341,72 @@ pub(super) async fn homework_tools(
     }
     let json = crate::routes::lti::serialize_tools(&e, &rows, &placements, account_id, root_account_id).await?;
     Ok((tabs, Value::Array(json)))
+}
+
+/// `@assignment.quiz_lti?`: the tag's content is the `Quizzes 2` tool.
+pub(super) async fn quiz_lti(
+    req: &Req,
+    tag: Option<&canvas_db::serializer_assignment_rows::ExternalToolTag>,
+) -> Result<bool, Fallback> {
+    let Some(tool_id) = tag.filter(|t| t.content_type.as_deref() == Some("ContextExternalTool")).and_then(|t| t.content_id) else {
+        return Ok(false);
+    };
+    let pool = req.ctx.app.db.default_pool();
+    Ok(canvas_db::lti_rows::find_external_tool(pool, tool_id)
+        .await?
+        .is_some_and(|t| t.tool_id.as_deref() == Some("Quizzes 2")))
+}
+
+/// `ApplicationController#set_return_url` for a `quiz_lti?` assignment:
+/// the page the referer names, else `None` (the `external_tool_redirect`
+/// success url).
+pub(super) async fn quiz_return_url(
+    shell: &Shell,
+    fenv: &canvas_flags::Env<'_>,
+    root_target: &canvas_flags::Target,
+    course_id: i64,
+    referer: Option<&str>,
+) -> Result<Option<String>, Fallback> {
+    let Some(r) = referer.filter(|r| !r.is_empty()) else {
+        return Ok(None);
+    };
+    let url = |seg: &str| Some(format!("{}/courses/{course_id}{seg}", shell.base_url));
+    let quiz_ref = r.contains("assignments/new") || courses_then(r, false, |rest| rest.starts_with("/quizzes")) || courses_any_then(r, "?quiz_lti");
+    if quiz_ref {
+        if fenv.feature_enabled(root_target, "newquizzes_on_quiz_page").await? {
+            return Ok(url("/quizzes"));
+        }
+    }
+    if courses_then(r, true, |rest| rest.starts_with("/gradebook")) {
+        return Ok(url("/gradebook"));
+    }
+    if courses_then(r, true, str::is_empty) {
+        return Ok(url(""));
+    }
+    if courses_then(r, false, |rest| rest.starts_with("/modules")) || courses_any_then(r, "?module_item_id=") {
+        return Ok(url("/modules"));
+    }
+    if r.find("/courses/").is_some_and(|i| r[i + 9..].contains("?quiz_lti")) {
+        return Ok(url("/quizzes"));
+    }
+    if courses_then(r, false, |rest| rest.starts_with("/assignments")) {
+        return Ok(url("/assignments"));
+    }
+    Ok(None)
+}
+
+/// `ref =~ %r{courses/\d+<rest>}`: some `courses/` followed by digits whose
+/// remainder satisfies `rest` (`i`: case-insensitive).
+fn courses_then(r: &str, ci: bool, rest: impl Fn(&str) -> bool) -> bool {
+    let hay = if ci { r.to_ascii_lowercase() } else { r.to_string() };
+    hay.match_indices("courses/").any(|(i, m)| {
+        let after = &hay[i + m.len()..];
+        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+        digits > 0 && rest(&after[digits..])
+    })
+}
+
+/// `ref =~ %r{courses/.*<needle>}`
+fn courses_any_then(r: &str, needle: &str) -> bool {
+    r.find("courses/").is_some_and(|i| r[i + 8..].contains(needle))
 }

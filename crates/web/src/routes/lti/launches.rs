@@ -1215,29 +1215,28 @@ fn parse_local_id(raw: &str, shard: i64) -> Result<i64, Fallback> {
     Ok(id.local())
 }
 
+/// `Lti::ToolFinder.from_url`: the exact, then query-tolerant, then domain
+/// match; the preferred tool wins when it `matches_host?` the url, unless it
+/// is 1.1 and the match is 1.3.
 fn find_tool_from_url(
     tools: &[ExternalToolRow],
     url: &str,
     preferred_tool_id: Option<i64>,
 ) -> Option<ExternalToolRow> {
-    if let Some(pid) = preferred_tool_id {
-        if let Some(t) = tools
-            .iter()
-            .find(|t| t.id == pid && (tool_matches_url(t, url, false) || tool_matches_domain(t, url)))
-        {
-            return Some(t.clone());
-        }
-    }
-    if let Some(t) = tools.iter().find(|t| tool_matches_url(t, url, true)) {
-        return Some(t.clone());
-    }
-    if let Some(t) = tools.iter().find(|t| tool_matches_url(t, url, false)) {
-        return Some(t.clone());
-    }
-    tools
+    let matched = tools
         .iter()
-        .find(|t| tool_matches_domain(t, url))
-        .cloned()
+        .find(|t| tool_matches_url(t, url, true))
+        .or_else(|| tools.iter().find(|t| tool_matches_url(t, url, false)))
+        .or_else(|| tools.iter().find(|t| tool_matches_domain(t, url)));
+    let preferred = preferred_tool_id.and_then(|pid| {
+        tools
+            .iter()
+            .find(|t| t.id == pid && tool_matches_host(t, url))
+    });
+    match preferred {
+        Some(p) if !(matched.is_some_and(|m| m.lti_version == "1.3") && p.lti_version != "1.3") => Some(p.clone()),
+        _ => matched.cloned(),
+    }
 }
 
 const LOGOUT_SERVICE_VAR: &str = "$Canvas.logoutService.url";
@@ -1663,6 +1662,11 @@ pub(crate) struct AssignmentLaunchArgs<'a> {
     pub points_possible: Option<f64>,
     pub lti_context_id: Option<&'a str>,
     pub submission_types: &'a str,
+    /// `@assignment.quiz_lti?`: the tag's own tool is the Quizzes 2 tool
+    pub quiz_lti: bool,
+    /// `set_return_url`'s answer for a `quiz_lti?` assignment, from the
+    /// referer; `None` keeps the `external_tool_redirect` success url
+    pub quiz_return_url: Option<String>,
 }
 
 /// What the assignment page needs from the launch.
@@ -1748,6 +1752,12 @@ pub(crate) async fn tag_launch(
     if tool.lti_version == "1.3" {
         return Err(Fallback("lti 1.3 html launch"));
     }
+    // `@tool.quiz_lti?` (the native-experience redirect, the student view
+    // button) must agree with `@assignment.quiz_lti?` (return url, rubrics)
+    let tool_quiz_lti = tool.tool_id.as_deref() == Some("Quizzes 2");
+    if assignment.is_some_and(|a| a.quiz_lti != tool_quiz_lti) {
+        return Err(Fallback("assignments#show external_tool quiz_lti tool mismatch"));
+    }
     if tool.workflow_state == "public" {
         // `$Canvas.module.*` and the other public-only substitutions
         return Err(Fallback("assignments#show external_tool public tool"));
@@ -1785,8 +1795,11 @@ pub(crate) async fn tag_launch(
     // `opaque_identifier_for(@tag)`: content tags have no `lti_context_id`
     let resource_link_id = hmac_sha1_hex(&format!("content_tag_{}", shard * IDS_PER_SHARD + tag.tag_id), key);
     let success_url = format!("{base_url}/courses/{}/{}", course.id, tag.tab);
+    let quiz_return_url = assignment.and_then(|a| a.quiz_return_url.clone());
     let return_url = if new_tab {
         success_url.clone()
+    } else if let Some(url) = quiz_return_url {
+        url
     } else {
         format!("{base_url}/courses/{}/external_content/success/external_tool_redirect", course.id)
     };

@@ -1854,7 +1854,7 @@ async fn show_assignment_inner(
 
     let is_external_tool = a_row.submission_types.as_deref() == Some("external_tool");
     let is_wiki_page = a_row.submission_types.as_deref() == Some("wiki_page");
-    let is_quiz_lti = is_external_tool && rows.external_tool_tags.get(&asg_id).is_some_and(|t| t.url.as_deref().is_some_and(|u| u.contains("quizzes")));
+    let is_quiz_lti = is_external_tool && tool_page::quiz_lti(&req, rows.external_tool_tags.get(&asg_id)).await?;
     if is_wiki_page {
         return Err(Fallback("assignments#show wiki_page"));
     }
@@ -2389,6 +2389,12 @@ async fn show_assignment_inner(
             return Err(Fallback("assignments#show external_tool teacher as student"));
         }
         let non_scoring_rubrics = fenv.feature_enabled(&root_target, "non_scoring_rubrics").await?;
+        let quiz_return_url = if is_quiz_lti {
+            let referer = headers.get(axum::http::header::REFERER).and_then(|v| v.to_str().ok());
+            tool_page::quiz_return_url(&shell, &fenv, &root_target, course_id, referer).await?
+        } else {
+            None
+        };
         let page = tool_page::ToolPage {
             course_id,
             assignment_id: asg_id,
@@ -2404,6 +2410,8 @@ async fn show_assignment_inner(
             can_view_sg_link,
             non_scoring_rubrics,
             show_external_tools_div: true,
+            quiz_lti: is_quiz_lti,
+            quiz_return_url,
             env,
         };
         return tool_page::render(&req, &shell, ctx, page).await;
@@ -3700,10 +3708,10 @@ async fn show_classic_student_view(
         if lock.is_some() {
             return Err(Fallback("assignments#show external_tool locked"));
         }
-        let is_quiz_lti = rows
-            .external_tool_tags
-            .get(&asg_id)
-            .is_some_and(|t| t.url.as_deref().is_some_and(|u| u.contains("quizzes")));
+        let is_quiz_lti = tool_page::quiz_lti(req, rows.external_tool_tags.get(&asg_id)).await?;
+        if is_quiz_lti {
+            return Err(Fallback("assignments#show external_tool quiz_lti"));
+        }
         tool_page::guard(
             req,
             shell,
@@ -3750,6 +3758,8 @@ async fn show_classic_student_view(
             can_view_sg_link: false,
             non_scoring_rubrics,
             show_external_tools_div: true,
+            quiz_lti: false,
+            quiz_return_url: None,
             env,
         };
         return tool_page::render(req, shell, ctx, page).await;
