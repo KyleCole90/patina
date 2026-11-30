@@ -504,10 +504,8 @@ impl View<'_> {
             }
         }
         if has_i("restrict_quantitative_data") {
-            if bool_setting(s, "restrict_quantitative_data", false)? {
-                return Err(Unported("restrict_quantitative_data on"));
-            }
-            json.insert("restrict_quantitative_data".into(), false.into());
+            bool_setting(s, "restrict_quantitative_data", false)?;
+            json.insert("restrict_quantitative_data".into(), self.course_rqd(id).into());
         }
         if has_i("syllabus_versions") {
             let flag_on = *self
@@ -746,6 +744,22 @@ impl View<'_> {
         Ok(m)
     }
 
+    /// `Course#restrict_quantitative_data?(@current_user)` (no extra permission check).
+    fn course_rqd(&self, id: i64) -> bool {
+        if self.viewer.is_none() {
+            return false;
+        }
+        let row = &self.course(id).row;
+        self.p.feature_enabled(AccountId(row.root_account_id), "restrict_quantitative_data")
+            && self.course(id).settings.truthy("restrict_quantitative_data")
+            && !self.account_can(row.account_id, "manage")
+    }
+
+    /// `GradingPeriod.current_period_for(course)`'s id.
+    pub(crate) fn current_grading_period_id(&self, course: i64) -> Result<Option<i64>, Unported> {
+        Ok(self.course_periods(course)?.current.map(|p| p.id))
+    }
+
     /// `Course#grading_periods?`, `#weighted_grading_periods?`,
     /// `#display_totals_for_all_grading_periods?` and
     /// `CourseJson#current_grading_period`.
@@ -800,9 +814,8 @@ impl View<'_> {
         } else {
             false
         };
-        if bool_setting(&course.settings, "restrict_quantitative_data", false)? {
-            return Err(Unported("restrict_quantitative_data on"));
-        }
+        bool_setting(&course.settings, "restrict_quantitative_data", false)?;
+        let rqd = self.course_rqd(e.course_id);
         let score = self.rows.scores.get(&e.id);
         let grade = |s: Option<f64>| self.course_score_to_grade(e.course_id, s);
         let field = |f: fn(&canvas_db::serializer_rows::Score) -> Option<f64>| score.and_then(f);
@@ -832,7 +845,9 @@ impl View<'_> {
             let (cur, fin) = (ov.or(cur), ov.or(fin));
             m.insert("computed_current_grade".into(), grade(cur)?);
             m.insert("computed_current_score".into(), opt(cur));
-            m.insert("computed_current_letter_grade".into(), grade(cur)?);
+            // `@course.score_to_grade(score, user:)`
+            let letter = if rqd { self.course_standard_score_to_grade(e.course_id, cur)? } else { grade(cur)? };
+            m.insert("computed_current_letter_grade".into(), letter);
             m.insert("computed_final_grade".into(), grade(fin)?);
             m.insert("computed_final_score".into(), opt(fin));
         }

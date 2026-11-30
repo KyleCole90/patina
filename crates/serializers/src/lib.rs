@@ -78,6 +78,9 @@ pub struct Need {
     pub account_json: Vec<i64>,
     /// `@current_user`, whose course nicknames `course_json` reads.
     pub viewer: Option<i64>,
+    /// `include[]=current_grading_period_scores`: `course`'s grading periods
+    /// and its students' period scores, for `user_json`'s enrollments.
+    pub current_period_scores: bool,
 }
 
 /// Every row the serializers read, loaded once per request.
@@ -138,6 +141,8 @@ pub struct Rows {
     pub grading_periods: HashMap<i64, Vec<cdb::GradingPeriod>>,
     /// `(enrollment, grading period)` -> the active grading period score.
     pub period_scores: HashMap<(i64, i64), db::Score>,
+    /// `Need::current_period_scores` was set.
+    pub current_period_scores_loaded: bool,
     pub viewer_nicknames: bool,
     /// The viewer's `course_nickname` per `course_json` course, when
     /// `viewer_nicknames`; `None` for a legacy inline preference hash.
@@ -281,8 +286,13 @@ impl Rows {
         for s in db::course_scores(pool, &students).await? {
             rows.scores.insert(s.enrollment_id, s);
         }
-        if !course_json.is_empty() {
-            for g in cdb::course_period_groups(pool, &course_json).await? {
+        let mut period_courses = course_json.clone();
+        rows.current_period_scores_loaded = need.current_period_scores;
+        if need.current_period_scores {
+            period_courses.extend(need.course.filter(|c| !course_json.contains(c)));
+        }
+        if !period_courses.is_empty() {
+            for g in cdb::course_period_groups(pool, &period_courses).await? {
                 rows.period_groups.entry(g.course_id).or_default().push(g);
             }
             for list in rows.period_groups.values_mut() {
@@ -499,12 +509,18 @@ impl View<'_> {
         course_id: i64,
         score: Option<f64>,
     ) -> Result<Value, Unported> {
-        let Some(score) = score else {
-            return Ok(Value::Null);
-        };
         if !self.course_grading_standard_enabled(course_id) {
             return Ok(Value::Null);
         }
+        self.course_standard_score_to_grade(course_id, score)
+    }
+
+    /// `grading_standard_or_default.score_to_grade(score)`, whether or not
+    /// the course enables its grading standard.
+    pub(crate) fn course_standard_score_to_grade(&self, course_id: i64, score: Option<f64>) -> Result<Value, Unported> {
+        let Some(score) = score else {
+            return Ok(Value::Null);
+        };
         let grade = match self.course_default_grading_standard(course_id) {
             Some(std) => {
                 let data = canvas_db::grading_config_rows::parse_standard_data(

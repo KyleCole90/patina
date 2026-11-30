@@ -21,12 +21,16 @@ pub struct User {
     pub locale: Option<String>,
     /// `serialize :preferences`: Psych YAML with symbol keys.
     pub preferences: Option<String>,
+    pub uuid: Option<String>,
+    /// Whether any `user_past_lti_ids` row exists (`past_uuid` may differ).
+    pub has_past_lti_ids: bool,
 }
 
 pub async fn users(pool: &PgPool, ids: &[i64]) -> Result<Vec<User>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, name, sortable_name, short_name, created_at, workflow_state, merged_into_user_id,
-                pronouns, avatar_image_url, avatar_image_source, avatar_state, locale, preferences
+                pronouns, avatar_image_url, avatar_image_source, avatar_state, locale, preferences, uuid,
+                EXISTS (SELECT 1 FROM public.user_past_lti_ids x WHERE x.user_id = users.id) AS has_past_lti_ids
          FROM public.users WHERE id = ANY($1)",
     )
     .bind(ids)
@@ -316,6 +320,7 @@ pub struct Account {
     pub grading_standard_id: Option<i64>,
     pub settings: Option<String>,
     pub default_locale: Option<String>,
+    pub uuid: Option<String>,
 }
 
 /// The accounts and every ancestor.
@@ -324,7 +329,7 @@ pub async fn accounts_with_chain(pool: &PgPool, ids: &[i64]) -> Result<Vec<Accou
         "WITH RECURSIVE chain AS (
            SELECT * FROM public.accounts WHERE id = ANY($1)
            UNION SELECT a.* FROM public.accounts a JOIN chain c ON a.id = c.parent_account_id)
-         SELECT id, parent_account_id, sis_source_id, allowed_services, grading_standard_id, settings, default_locale
+         SELECT id, parent_account_id, sis_source_id, allowed_services, grading_standard_id, settings, default_locale, uuid
          FROM chain",
     )
     .bind(ids)

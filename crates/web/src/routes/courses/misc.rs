@@ -574,6 +574,7 @@ async fn single_user_action(
         users: vec![target_uid],
         enrollments: enroll_ids.clone().unwrap_or_default(),
         observed: includes.iter().any(|i| i == "observed_users"),
+        current_period_scores: includes.iter().any(|i| i == "current_grading_period_scores"),
         ..Need::default()
     };
     let rows = Rows::load(pool, &need, call.ctx.domain_root_account.id).await?;

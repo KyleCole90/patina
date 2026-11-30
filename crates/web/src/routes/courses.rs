@@ -392,16 +392,21 @@ pub(crate) fn apply_test_mode_default_tz(call: &Call, rows: &mut Rows) {
 /// `set_locale`, which runs before `require_user`: the port answers only
 /// where Rails would pick English. Saves `browser_locale` as Rails does.
 pub(crate) async fn english(call: &Call, accept_language: Option<&str>) -> Result<(), Fallback> {
+    english_for(call, accept_language, call.ctx.login.as_ref().map(|l| l.user.id)).await
+}
+
+/// [`english`] with `infer_locale(user:)` given: `not_fake_student_user`
+/// is the real user in Student View.
+pub(crate) async fn english_for(call: &Call, accept_language: Option<&str>, user: Option<i64>) -> Result<(), Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let root = db::accounts_with_chain(pool, &[call.ctx.domain_root_account.id]).await?;
     if root.iter().any(|a| a.default_locale.is_some()) {
         return Err(Fallback("root account locale"));
     }
-    let Some(login) = &call.ctx.login else {
+    let Some(id) = user else {
         english_only(accept_language, None)?;
         return Ok(());
     };
-    let id = login.user.id;
     let user = canvas_db::users::profile(pool, id).await?.ok_or(Fallback("user row"))?;
     if user.locale.is_some() {
         return Err(Fallback("user locale"));
@@ -1024,6 +1029,7 @@ async fn users_action(call: Call, raw: String, lang: Option<String>) -> Outcome 
         users: ids.clone(),
         enrollments: enrollments.iter().flatten().map(|e| e.id).collect(),
         observed: has("observed_users"),
+        current_period_scores: has("current_grading_period_scores"),
         ..Need::default()
     };
     let mut rows = Rows::load(pool, &need, call.ctx.domain_root_account.id).await?;

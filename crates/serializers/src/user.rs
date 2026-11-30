@@ -20,7 +20,6 @@ const UNPORTED_INCLUDES: &[(&str, &str)] = &[
     ("time_zone", "user_json time_zone"),
     ("lti_id", "user_json lti_id"),
     ("uuid", "user_json uuid"),
-    ("current_grading_period_scores", "grading periods"),
     ("temporary_enrollment_providers", "temporary enrollment providers"),
 ];
 
@@ -98,7 +97,14 @@ impl View<'_> {
             }
         }
         if let Some(ids) = a.enrollments {
-            let opts = crate::enrollment::Opts { user: u.id, sis_pseudonym };
+            if has(a.includes, "current_grading_period_scores") && !self.rows.current_period_scores_loaded {
+                return Err(Unported("grading periods"));
+            }
+            let opts = crate::enrollment::Opts {
+                user: u.id,
+                sis_pseudonym,
+                current_period_scores: has(a.includes, "current_grading_period_scores"),
+            };
             let list = ids
                 .iter()
                 .map(|id| self.enrollment_json(*id, a.includes, a.excludes, &opts, a.course).map(Value::Object))
@@ -169,10 +175,11 @@ impl View<'_> {
         includes: &[String],
         excludes: &[String],
     ) -> Json {
-        if let Some((_, why)) = UNPORTED_INCLUDES.iter().find(|(i, _)| has(includes, i)) {
+        let uuid = has(includes, "uuid");
+        if let Some((_, why)) = UNPORTED_INCLUDES.iter().filter(|(i, _)| *i != "uuid").find(|(i, _)| has(includes, i)) {
             return Err(Unported(why));
         }
-        if !includes.is_empty() {
+        if includes.iter().any(|i| i != "uuid") {
             return Err(Unported("user_json_in_account with includes"));
         }
         let u = self.user(user);
@@ -205,6 +212,18 @@ impl View<'_> {
             if let Some(m) = u.merged_into_user_id {
                 json.insert("merged_into_user_id".into(), m.into());
             }
+        }
+        if uuid {
+            // `UserPastLtiId.uuid_for_user_in_context(user, account)`
+            if u.has_past_lti_ids {
+                return Err(Unported("user_json past_uuid"));
+            }
+            json.insert("uuid".into(), opt(u.uuid.clone()));
+            let root = self.rows.accounts.get(&self.domain_root).map(|a| a.row.uuid.clone());
+            let Some(root_uuid) = root else {
+                return Err(Unported("user_json account_uuid"));
+            };
+            json.insert("account_uuid".into(), opt(root_uuid));
         }
         Ok(json)
     }

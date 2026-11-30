@@ -342,7 +342,7 @@ async fn render_enrollments_json(
                 .iter()
                 .map(|&eid| {
                     let e = &rows.enrollments[&eid];
-                    let opts = Opts { user: e.user_id, sis_pseudonym: None };
+                    let opts = Opts { user: e.user_id, sis_pseudonym: None, current_period_scores: false };
                     let tstate = temp_states.get(&eid).map(String::as_str);
                     let fgo_on = Some(fgo_flags.get(&e.course_id).copied().unwrap_or(false));
                     let mut base = v.enrollment_json_ext(

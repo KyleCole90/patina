@@ -13,6 +13,8 @@ pub struct Opts<'a> {
     pub user: i64,
     /// `sis_pseudonym`, set only when it has a SIS id.
     pub sis_pseudonym: Option<&'a Pseudonym>,
+    /// `opts[:current_grading_period_scores]`; needs `Need::current_period_scores`.
+    pub current_period_scores: bool,
 }
 
 /// `Enrollment#student?`: StudentEnrollment and its StudentViewEnrollment subclass.
@@ -95,7 +97,7 @@ impl View<'_> {
         if is_student(&e.kind) {
             json.insert(
                 "grades".into(),
-                Value::Object(self.grades_hash(e, me, includes, final_grade_override_enabled)?),
+                Value::Object(self.grades_hash(e, me, includes, final_grade_override_enabled, opts.current_period_scores)?),
             );
         }
         if self.can_read_sis_data(Some(e.course_id)) {
@@ -175,11 +177,17 @@ impl View<'_> {
         me: i64,
         includes: &[String],
         final_grade_override_enabled: Option<bool>,
+        current_period_scores: bool,
     ) -> Json {
         let mut grades = Map::new();
         grades.insert("html_url".into(), self.url(&format!("/courses/{}/grades/{}", e.course_id, e.user_id)));
         if !self.grade_permissions(e, me)? {
             return Ok(grades);
+        }
+        // `grading_period(course, opts)`: `GradingPeriod.current_period_for(course)`
+        let period = if current_period_scores { self.current_grading_period_id(e.course_id)? } else { None };
+        if current_period_scores {
+            grades.insert("grading_period_id".into(), opt(period));
         }
         let course = self.course(e.course_id);
         let fgo_setting = course
@@ -195,7 +203,10 @@ impl View<'_> {
                 (true, None) => return Err(Unported("final grade override")),
             },
         };
-        let score = self.rows.scores.get(&e.id);
+        let score = match period {
+            Some(gp) => self.rows.period_scores.get(&(e.id, gp)),
+            None => self.rows.scores.get(&e.id),
+        };
         let ov_score = if allow_override { score.and_then(|s| s.override_score) } else { None };
         let grade = |s: Option<f64>| self.course_score_to_grade(e.course_id, s);
         let num = |f: fn(&canvas_db::serializer_rows::Score) -> Option<f64>| opt(score.and_then(f));
