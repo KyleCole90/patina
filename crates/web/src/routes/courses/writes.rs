@@ -357,6 +357,17 @@ async fn run_course_update(
             return Err(Fallback("course update complex field conditional_release"));
         }
     }
+    // the boolean setting's setter writes `false` over a missing key, and
+    // `changes[:conditional_release] == [nil, false]` runs
+    // `disable_conditional_release` (inline outside production)
+    let cr_false_over_nil = cm.contains_key("conditional_release")
+        && !param_to_bool(cm.get("conditional_release"))?
+        && get_yaml_val(&old_entries, "conditional_release").is_none();
+    if cr_false_over_nil
+        && (!call.ctx.app.test_mode || cdb::course_has_mastery_paths_only_visible_items(pool, course.id).await?)
+    {
+        return Err(Fallback("course update complex field conditional_release"));
+    }
 
     let mut audit_changes: Map<String, Value> = Map::new();
     let mut fields = CourseUpdateFields {
@@ -654,6 +665,46 @@ async fn run_course_update(
         }
     }
 
+    // `course_grading_standard_enabled=` comes later, with `attributes=`:
+    // unchecked clears the scheme, checked keeps it or uses the default (0)
+    if cm.contains_key("course_grading_standard_enabled") {
+        let next = if param_to_bool(cm.get("course_grading_standard_enabled"))? {
+            fields.grading_standard_id.or(Some(0))
+        } else {
+            None
+        };
+        if next != fields.grading_standard_id {
+            fields.grading_standard_id = next;
+            if next == course.grading_standard_id {
+                audit_changes.remove("grading_standard_id");
+            } else {
+                audit_changes.insert("grading_standard_id".into(), json!([course.grading_standard_id, next]));
+            }
+        }
+    }
+    // `default_wiki_editing_roles`; `update_default_pages` rewrites the pages'
+    // roles through their save callbacks
+    if cm.contains_key("default_wiki_editing_roles") {
+        let next = match cm.get("default_wiki_editing_roles") {
+            Some(Param::Null) => None,
+            _ => Some(get_str("default_wiki_editing_roles").ok_or(Fallback("default_wiki_editing_roles shape"))?),
+        };
+        if next != fields.default_wiki_editing_roles {
+            audit_changes.insert(
+                "default_wiki_editing_roles".into(),
+                json!([fields.default_wiki_editing_roles, next]),
+            );
+            fields.default_wiki_editing_roles = next;
+        }
+    }
+    // `@course.wiki.update_default_wiki_page_roles(new, was || "teachers")`
+    if call.params.has("update_default_pages") {
+        let was = course.default_wiki_editing_roles.as_deref().unwrap_or("teachers");
+        if fields.default_wiki_editing_roles.as_deref() != Some(was) {
+            return Err(Fallback("course update update_default_pages"));
+        }
+    }
+
     // `sis_course_id` (API only) / `sis_source_id`
     if (api_req && cm.contains_key("sis_course_id")) || cm.contains_key("sis_source_id") {
         if can_manage_sis {
@@ -691,7 +742,12 @@ async fn run_course_update(
         } else if old {
             set_yaml("lock_all_announcements", Some(YamlVal::Bool(false)));
             audit_changes.insert("lock_all_announcements".into(), json!([true, false]));
+        } else if get_yaml_val(&old_entries, "lock_all_announcements").is_none() {
+            set_yaml("lock_all_announcements", Some(YamlVal::Bool(false)));
         }
+    }
+    if cr_false_over_nil {
+        set_yaml("conditional_release", Some(YamlVal::Bool(false)));
     }
 
     // `course_color`
@@ -731,12 +787,19 @@ async fn run_course_update(
     let effective_restrict = if cm.contains_key("restrict_enrollments_to_course_dates") {
         match parse_strict_bool(cm.get("restrict_enrollments_to_course_dates")) {
             Some(b) => {
-                if fields.restrict_enrollments_to_course_dates != Some(b) {
+                // the attribute casts "" (the form's hidden field when unset) to nil
+                let blank = match cm.get("restrict_enrollments_to_course_dates") {
+                    Some(Param::Null) | None => true,
+                    Some(Param::Str(s)) => s.is_empty(),
+                    _ => false,
+                };
+                let stored = (!blank).then_some(b);
+                if fields.restrict_enrollments_to_course_dates != stored {
                     audit_changes.insert(
                         "restrict_enrollments_to_course_dates".into(),
-                        json!([fields.restrict_enrollments_to_course_dates, b]),
+                        json!([fields.restrict_enrollments_to_course_dates, stored]),
                     );
-                    fields.restrict_enrollments_to_course_dates = Some(b);
+                    fields.restrict_enrollments_to_course_dates = stored;
                 }
                 b
             }
@@ -1003,6 +1066,9 @@ async fn run_course_update(
         if let Some(wp) = want_paces {
             if wp != cur_paces {
                 return Err(Fallback("course update enable_course_paces transition"));
+            }
+            if !wp && get_yaml_val(&old_entries, "enable_course_paces").is_none() {
+                set_yaml("enable_course_paces", Some(YamlVal::Bool(false)));
             }
         }
     }
@@ -1291,6 +1357,9 @@ async fn run_course_update(
     }
 
     fields.settings_yaml = yaml::encode(&YamlVal::Hash(yaml_entries));
+    // `assert_defaults` on save (after `changes` was taken, so not audited)
+    fields.allow_student_wiki_edits =
+        Some(fields.default_wiki_editing_roles.as_deref().unwrap_or("").split(',').any(|r| r == "students"));
     let now = call.ctx.clock.now_naive();
     fields.updated_at = now;
     let event_source = if api_req { "api" } else { "manual" };
@@ -1378,6 +1447,7 @@ async fn run_course_update(
             .map_err(|_| Fallback("touch_course_public_content"))?;
     }
 
+    remove_empty_changes(&mut audit_changes);
     if !audit_changes.is_empty() {
         // ActiveSupport JSON escapes HTML entities
         let audit_data = Value::Object(audit_changes)
@@ -2447,6 +2517,7 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
                 .await
                 .map_err(|_| Fallback("upsert_course_post_policy"))?;
         }
+        remove_empty_changes(&mut audit_changes);
         if !audit_changes.is_empty() {
             // ActiveSupport JSON escapes HTML entities
         let audit_data = Value::Object(audit_changes)
@@ -4321,6 +4392,21 @@ async fn update_nav_action(
             call.origin, course.id
         )))
     }
+}
+
+/// `Auditors::Course.remove_empty_changes`: drop a change whose values are
+/// all `blank?` (nil, false, whitespace-only strings, empty collections).
+pub(super) fn remove_empty_changes(changes: &mut Map<String, Value>) {
+    fn blank(v: &Value) -> bool {
+        match v {
+            Value::Null | Value::Bool(false) => true,
+            Value::String(s) => s.chars().all(char::is_whitespace),
+            Value::Array(a) => a.is_empty(),
+            Value::Object(o) => o.is_empty(),
+            _ => false,
+        }
+    }
+    changes.retain(|_, change| !matches!(change, Value::Array(a) if a.iter().all(blank)));
 }
 
 /// `valid_hexcode?` (`/^#?(\h{3}|\h{6})$/`), then `normalize_hexcode`, which

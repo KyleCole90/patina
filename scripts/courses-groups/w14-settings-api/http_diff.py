@@ -2,11 +2,8 @@
 """Gate 1 for courses#update_settings with homeroom_course,
 sync_enrollments_from_homeroom and homeroom_course_id (the courses_api_spec
 K-5 request, and a homeroom link). Twin K-5 courses; compares status, JSON,
-the homeroom columns, settings (as a set) and each audit record's homeroom
-entries. Not compared: the settings key order and the audit entries for
-other settings (Rails' `changed_settings` reads a partly in-place mutated
-hash); Rust's update_settings already differed there before homeroom params
-were ported. Usage: http_diff.py SLOT"""
+the homeroom columns, settings (as a set) and the audit records (as dicts;
+Rails' `changed_settings` key order isn't compared). Usage: http_diff.py SLOT"""
 import json, os, re, subprocess, sys, urllib.parse, urllib.request, urllib.error
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import pagediff
@@ -25,7 +22,7 @@ def put(base, path, pseudo, body):
 
 def state(cid):
     code = f'''c = Course.find({cid})
-a = Auditors::ActiveRecord::CourseRecord.where(course_id: c.id).order(:id).map {{ |r| d = JSON.parse(r.data); [r.event_type, r.event_source, d.slice("homeroom_course", "sync_enrollments_from_homeroom", "homeroom_course_id")] }}
+a = Auditors::ActiveRecord::CourseRecord.where(course_id: c.id).order(:id).map {{ |r| [r.event_type, r.event_source, JSON.parse(r.data).sort.to_h] }}
 j = Delayed::Job.where("handler LIKE ?", "%release_mastery_paths_content_in_course%Course {cid}\\n%").count
 puts JSON.generate([c.homeroom_course, c.sync_enrollments_from_homeroom, c.homeroom_course_id, c.settings.except(:syllabus_updated_at).sort.to_h, a, j])'''
     out = subprocess.check_output(["docker", "exec", "-e", "DISABLE_SPRING=1", RC, "bin/rails", "runner", code], stderr=subprocess.DEVNULL, text=True)

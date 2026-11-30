@@ -367,6 +367,7 @@ async fn update_settings_action(call: Call, raw: String, lang: Option<String>) -
         .await
         .map_err(|_| Fallback("save_course_settings"))?;
 
+    super::writes::remove_empty_changes(&mut audit_changes);
     if !audit_changes.is_empty() {
         let audit_data = Value::Object(audit_changes).to_string();
         let audit_uuid = random_uuid();
