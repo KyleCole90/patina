@@ -36,6 +36,8 @@ pub struct Session {
     /// [`Session::unported_page_state`] for some key other than a `flash`
     /// that [`Session::flash`] holds, or `require_terms`.
     pub page_state_besides_flash: bool,
+    /// Users whose avatar this session reported (`session["reported_<id>"]`).
+    pub reported_avatars: Vec<i64>,
     /// `require_terms`: every HTML GET renders `shared/terms_required`.
     pub require_terms: bool,
     /// `oauth2`: a pending OAuth2 authorization.
@@ -271,6 +273,15 @@ pub fn read_with_expiry(
         has_oauth2: get("oauth2").is_some_and(|v| *v != Value::Nil),
         used_remember_me_token: get("used_remember_me_token").is_some_and(|v| !matches!(v, Value::Nil | Value::Bool(false))),
         enrollment_uuid: get("enrollment_uuid").is_some_and(|v| *v != Value::Nil),
+        reported_avatars: hash
+            .entries
+            .iter()
+            .filter(|(_, v)| !matches!(v, Value::Nil | Value::Bool(false)))
+            .filter_map(|(k, _)| match k {
+                Value::Str(s) => std::str::from_utf8(&s.bytes).ok()?.strip_prefix("reported_")?.parse().ok(),
+                _ => None,
+            })
+            .collect(),
     })
 }
 
