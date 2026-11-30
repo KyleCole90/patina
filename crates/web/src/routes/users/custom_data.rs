@@ -480,7 +480,11 @@ async fn page_views_index_action(call: Call, user_id_raw: String) -> Outcome {
     {
         return Err(Fallback("page views pv4"));
     }
-    let target_id = parse_user_param(&user_id_raw, me)?;
+    // `api_find(User, params[:user_id])`
+    let found = crate::api::find::user_id(pool, call.ctx.domain_root_account.id, Some(me), &user_id_raw).await?;
+    let Some(target_id) = found else {
+        return Ok(call.error(ApiError::NotFound));
+    };
     if db::find_user(pool, target_id).await?.is_none() {
         return Ok(call.error(ApiError::NotFound));
     }

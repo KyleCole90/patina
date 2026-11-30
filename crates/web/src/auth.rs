@@ -2,7 +2,6 @@
 //! access token first for API requests, then the session, then masquerading.
 //! JWT and InstAccess tokens are service-to-service and not ported.
 
-use canvas_core::id::GlobalId;
 use canvas_core::token;
 use canvas_db::PgPool;
 use canvas_db::access_tokens::{self, AccessToken};
@@ -381,12 +380,11 @@ async fn masquerade(
     api: bool,
     target: &str,
 ) -> Result<Option<Login>, CtxError> {
-    let id = GlobalId::parse(target).ok_or(CtxError::Unsupported("non-numeric as_user_id"))?;
-    if id.shard() != 0 {
-        return Err(CtxError::Unsupported("cross-shard masquerade"));
-    }
-    let target = match app.db.locate(id).await? {
-        Some(shard) => users::find(shard.pool, shard.local_id).await?,
+    // `api_find(User, as_user_id)`: SIS-style ids, and `self` for the token's user
+    let current = login.as_ref().map(|l| l.user.id);
+    let found = crate::api::find::user_id(app.db.default_pool(), root.id, current, target).await?;
+    let target = match found {
+        Some(id) => users::find(app.db.default_pool(), id).await?,
         None => None,
     };
     let invalid = || CtxError::Unauthorized {
@@ -429,10 +427,54 @@ async fn masquerade(
             return Ok(Some(login));
         }
         // the error names `merged_into_user_id` when the user may read it
-        if canvas_db::auth_rows::user_merged_into(pool, target.id).await?.is_some() {
-            return Err(CtxError::Unsupported("masquerade merged user"));
+        let Some(merged) = canvas_db::auth_rows::user_merged_into(pool, target.id).await? else {
+            return Err(invalid());
+        };
+        // `user.grants_right?(@current_user, :read)`
+        let site_admin_id = accounts::special(pool, "site_admin").await?.map(|a| a.id);
+        let mut scope_accounts = vec![AccountId(root.id)];
+        scope_accounts.extend(site_admin_id.map(AccountId));
+        let facts = load_facts(
+            pool,
+            &Scope {
+                users: vec![UserId(login.user.id), UserId(target.id), UserId(merged)],
+                accounts: scope_accounts,
+                courses: vec![],
+            },
+        )
+        .await?;
+        let env = FlagEnv {
+            pool,
+            registry: &app.flags,
+            site_admin_id,
+            domain_root_account_id: Some(root.id),
+            local: app.test_mode,
+        };
+        let now = clock.now_naive();
+        let can_read = PolicyFlags::new(&app.flags)
+            .settle(&env, |flags| {
+                let p = Policy::new(&facts, flags, now);
+                let me = Some(UserId(login.user.id));
+                let tid = UserId(target.id);
+                facts.users.get(&tid).is_some_and(|t| p.grants(t, me, "read"))
+                    // `check_accounts`: a merged user with no associations or
+                    // logins left asks the active user it was merged into
+                    || (!facts.user_accounts.iter().any(|(u, _, _)| *u == tid)
+                        && p.pseudonyms_of(tid).next().is_none()
+                        && facts.users.get(&UserId(merged)).is_some_and(|m| !m.deleted)
+                        && ["manage_students", "manage_user_logins"].iter().any(|r| {
+                            crate::routes::auth::user_check_accounts_right(&p, merged, login.user.id, r)
+                        }))
+            })
+            .await
+            .map_err(eval_to_ctx)?;
+        if !can_read {
+            return Err(invalid());
         }
-        return Err(invalid());
+        return Err(CtxError::Unauthorized {
+            body: json!({ "errors": "Invalid as_user_id", "merged_into_user_id": merged }),
+            www_authenticate: false,
+        });
     }
     // `User#can_masquerade?(masquerader, @domain_root_account)`
     let (target_prefs, has_student_view) = chrome_counts::fake_student_facts(pool, target.id).await?;

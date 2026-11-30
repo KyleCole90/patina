@@ -6,7 +6,7 @@ mod accounts;
 mod assignments;
 pub(crate) mod calendar;
 mod audit;
-mod auth;
+pub(crate) mod auth;
 mod chrome;
 mod courses;
 mod dashboard;
