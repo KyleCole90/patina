@@ -2117,7 +2117,7 @@ fn is_prunable_setting_value(val: &Yaml) -> bool {
     }
 }
 
-fn yaml_to_json(v: &Yaml) -> Result<Value, Fallback> {
+pub(super) fn yaml_to_json(v: &Yaml) -> Result<Value, Fallback> {
     Ok(match v {
         Yaml::Nil => Value::Null,
         Yaml::Bool(b) => Value::Bool(*b),

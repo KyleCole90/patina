@@ -1712,6 +1712,202 @@ pub async fn set_parent_account(pool: &PgPool, account_id: i64, parent: i64) -> 
     Ok(())
 }
 
+/// `api_find(User, "sis_user_id:…")`: users joined to an active pseudonym
+/// with that SIS id in the domain root account.
+pub async fn user_ids_by_sis_user_id(pool: &PgPool, root_id: i64, sis: &str) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT user_id FROM public.pseudonyms
+         WHERE sis_user_id = $1 AND account_id = $2 AND workflow_state <> 'deleted' ORDER BY user_id",
+    )
+    .bind(sis)
+    .bind(root_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// A user's active pseudonym, for `remove_from_root_account`.
+#[derive(Debug, sqlx::FromRow)]
+pub struct RemovePseudonym {
+    pub id: i64,
+    pub account_id: i64,
+    pub sis_user_id: Option<String>,
+}
+
+/// The user's active pseudonyms in every account, by `[position, id]`.
+pub async fn active_pseudonyms_for_user(pool: &PgPool, user_id: i64) -> Result<Vec<RemovePseudonym>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, account_id, sis_user_id FROM public.pseudonyms
+         WHERE user_id = $1 AND workflow_state <> 'deleted' ORDER BY position NULLS LAST, id",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Whether `user_id` has an active pseudonym with a SIS id in `root_id`
+/// (`account.pseudonyms.active.where(user_id:).sis`).
+pub async fn has_active_sis_pseudonym(pool: &PgPool, root_id: i64, user_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.pseudonyms WHERE account_id = $1 AND user_id = $2
+                        AND workflow_state <> 'deleted' AND sis_user_id IS NOT NULL)",
+    )
+    .bind(root_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// What `User#remove_from_root_account` would touch in `root_id`.
+#[derive(Debug)]
+pub struct RemoveScope {
+    /// `(enrollment id, course id, workflow_state)` of non-deleted enrollments
+    pub enrollments: Vec<(i64, i64, String)>,
+    /// active account_users on the root's accounts
+    pub account_user_ids: Vec<i64>,
+    /// group memberships, observation links or eportfolios to destroy
+    pub other_rows: bool,
+    /// `associated_accounts.where.not(id: root)`
+    pub other_roots: bool,
+}
+
+pub async fn remove_scope(pool: &PgPool, root_id: i64, user_id: i64) -> Result<RemoveScope, sqlx::Error> {
+    let enrollments: Vec<(i64, i64, String)> = sqlx::query_as(
+        "SELECT id, course_id, workflow_state FROM public.enrollments
+         WHERE user_id = $1 AND root_account_id = $2 AND workflow_state <> 'deleted' ORDER BY id",
+    )
+    .bind(user_id)
+    .bind(root_id)
+    .fetch_all(pool)
+    .await?;
+    let account_user_ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT au.id FROM public.account_users au JOIN public.accounts a ON a.id = au.account_id
+         WHERE au.user_id = $1 AND au.workflow_state <> 'deleted' AND (a.id = $2 OR a.root_account_id = $2)
+         ORDER BY au.id",
+    )
+    .bind(user_id)
+    .bind(root_id)
+    .fetch_all(pool)
+    .await?;
+    let (other_rows, other_roots): (bool, bool) = sqlx::query_as(
+        "SELECT
+           EXISTS (SELECT 1 FROM public.group_memberships WHERE user_id = $1 AND workflow_state <> 'deleted')
+           OR EXISTS (SELECT 1 FROM public.user_observers WHERE (user_id = $1 OR observer_id = $1) AND workflow_state <> 'deleted')
+           OR EXISTS (SELECT 1 FROM public.eportfolios WHERE user_id = $1 AND workflow_state <> 'deleted'),
+           EXISTS (SELECT 1 FROM public.user_account_associations uaa JOIN public.accounts a ON a.id = uaa.account_id
+                   WHERE uaa.user_id = $1 AND a.id <> $2 AND COALESCE(a.root_account_id, 0) <> $2)",
+    )
+    .bind(user_id)
+    .bind(root_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(RemoveScope { enrollments, account_user_ids, other_rows, other_roots })
+}
+
+/// `Pseudonym#destroy`: deleted, `deleted_at`, and Authlogic's new
+/// perishable token on save.
+pub async fn delete_pseudonym_for_removal(
+    conn: &mut sqlx::PgConnection,
+    id: i64,
+    perishable_token: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.pseudonyms SET workflow_state = 'deleted', deleted_at = $2, updated_at = $2,
+                perishable_token = $3 WHERE id = $1",
+    )
+    .bind(id)
+    .bind(now)
+    .bind(perishable_token)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// `communication_channels.unretired.each(&:destroy)`.
+pub async fn retire_user_channels(conn: &mut sqlx::PgConnection, user_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.communication_channels SET workflow_state = 'retired', updated_at = $2
+         WHERE user_id = $1 AND workflow_state <> 'retired'",
+    )
+    .bind(user_id)
+    .bind(now)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// `update_account_associations` once nothing in the root links the user:
+/// drop its rows for the root's accounts.
+pub async fn delete_root_user_associations(conn: &mut sqlx::PgConnection, root_id: i64, user_id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "DELETE FROM public.user_account_associations uaa USING public.accounts a
+         WHERE a.id = uaa.account_id AND uaa.user_id = $1 AND (a.id = $2 OR a.root_account_id = $2)",
+    )
+    .bind(user_id)
+    .bind(root_id)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// The `users` columns `User#to_json` prints (all but `serialization_excludes`).
+#[derive(Debug, sqlx::FromRow)]
+pub struct UserJsonRow {
+    pub id: i64,
+    pub name: Option<String>,
+    pub sortable_name: Option<String>,
+    pub workflow_state: String,
+    pub time_zone: Option<String>,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+    pub avatar_image_url: Option<String>,
+    pub avatar_image_source: Option<String>,
+    pub avatar_image_updated_at: Option<NaiveDateTime>,
+    pub school_name: Option<String>,
+    pub school_position: Option<String>,
+    pub short_name: Option<String>,
+    pub deleted_at: Option<NaiveDateTime>,
+    pub show_user_services: Option<bool>,
+    pub reminder_time_for_due_dates: Option<i32>,
+    pub reminder_time_for_grading: Option<i32>,
+    pub storage_quota: Option<i64>,
+    pub visible_inbox_types: Option<String>,
+    pub subscribe_to_emails: Option<bool>,
+    pub preferences: Option<String>,
+    pub avatar_state: Option<String>,
+    pub locale: Option<String>,
+    pub browser_locale: Option<String>,
+    pub unread_conversations_count: Option<i32>,
+    pub stuck_sis_fields: Option<String>,
+    pub public: Option<bool>,
+    pub initial_enrollment_type: Option<String>,
+    pub crocodoc_id: Option<i32>,
+    pub last_logged_out: Option<NaiveDateTime>,
+    pub lti_context_id: Option<String>,
+    pub turnitin_id: Option<i64>,
+    pub lti_id: Option<String>,
+    pub pronouns: Option<String>,
+    pub root_account_ids: Option<Vec<i64>>,
+    pub merged_into_user_id: Option<i64>,
+    pub instructure_identity_id: Option<String>,
+}
+
+pub async fn user_json_row(pool: &PgPool, id: i64) -> Result<Option<UserJsonRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, name, sortable_name, workflow_state, time_zone, created_at, updated_at, avatar_image_url,
+                avatar_image_source, avatar_image_updated_at, school_name, school_position, short_name, deleted_at,
+                show_user_services, reminder_time_for_due_dates, reminder_time_for_grading, storage_quota,
+                visible_inbox_types, subscribe_to_emails, preferences, avatar_state, locale, browser_locale,
+                unread_conversations_count, stuck_sis_fields, public, initial_enrollment_type, crocodoc_id,
+                last_logged_out, lti_context_id, turnitin_id, lti_id, pronouns, root_account_ids,
+                merged_into_user_id, instructure_identity_id
+         FROM public.users WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
 pub async fn has_account_reports(pool: &PgPool, account_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM public.account_reports WHERE account_id = $1 AND workflow_state <> 'deleted')")
         .bind(account_id)

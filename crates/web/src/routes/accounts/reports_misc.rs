@@ -133,7 +133,8 @@ pub async fn remove_user(
     req: Request,
 ) -> Response {
     let al = accept_language(&req);
-    api::serve(app, req, move |call| remove_user_inner(call, account_id, user_id, al)).await
+    let headers = req.headers().clone();
+    api::serve(app, req, move |call| remove_user_inner(call, account_id, user_id, al, headers)).await
 }
 
 // ===========================================================================
@@ -1076,6 +1077,7 @@ async fn remove_user_inner(
     account_id: String,
     user_id_raw: String,
     al: Option<String>,
+    headers: axum::http::HeaderMap,
 ) -> Outcome {
     english(&call, al.as_deref()).await?;
 
@@ -1089,11 +1091,22 @@ async fn remove_user_inner(
     if let Some(r) = require_user(&call)? {
         return Ok(r);
     }
-    let Some(target_uid) = GlobalId::parse(strip_json(&user_id_raw)).map(|g| g.0) else {
-        // `sis_user_id:…` and other api_find forms resolve in Rails.
-        return Err(Fallback("accounts#remove_user non-numeric user id"));
-    };
     let pool = call.ctx.app.db.default_pool();
+    // `api_find(User, params[:user_id])`
+    let raw = strip_json(&user_id_raw).trim();
+    let target_uid = if let Some(sis) = raw.strip_prefix("sis_user_id:") {
+        let ids = edb::user_ids_by_sis_user_id(pool, call.ctx.domain_root_account.id, sis).await?;
+        match ids.as_slice() {
+            [] => return Ok(call.error(ApiError::NotFound)),
+            [one] => *one,
+            _ => return Err(Fallback("accounts#remove_user ambiguous sis_user_id")),
+        }
+    } else {
+        match GlobalId::parse(raw) {
+            Some(g) => g.0,
+            None => return Err(Fallback("accounts#remove_user non-numeric user id")),
+        }
+    };
     if canvas_db::users::profile(pool, target_uid).await?.is_none() {
         return Ok(call.error(ApiError::NotFound));
     }
@@ -1101,17 +1114,211 @@ async fn remove_user_inner(
         return Ok(call.error(ApiError::NotFound));
     }
     let me = call.ctx.login.as_ref().unwrap().user.id;
+
+    // `allows_user_to_remove_from_account?`: the first visible pseudonym by
+    // [position, id] grants :delete, and :manage_sis or the remover has no
+    // SIS login in the account
+    let pseudonyms = edb::active_pseudonyms_for_user(pool, target_uid).await?;
+    if pseudonyms.iter().any(|p| p.account_id != account.id) {
+        return Err(Fallback("accounts#remove_user pseudonyms in another account"));
+    }
+    let Some(check) = pseudonyms.first() else {
+        return Err(Fallback("accounts#remove_user without a pseudonym"));
+    };
     let scope = GroupScope {
-        users: vec![UserId(me)],
+        users: vec![UserId(me), UserId(target_uid)],
         accounts: vec![AccountId(account.id)],
         ..Default::default()
     };
     let mut perm = Perm::load(&call, &scope).await?;
-    if !perm
-        .ask(|p| p.grants(p.account(AccountId(account.id)), Some(UserId(me)), "manage_user_logins"))
-        .await?
-    {
+    let (update, manage_sis) = perm
+        .ask(|p| {
+            let acct = p.account(AccountId(account.id));
+            let logins = p.grants(acct, Some(UserId(me)), "manage_user_logins");
+            let subset = p.has_subset_of_account_permissions(UserId(target_uid), Some(UserId(me)), AccountId(account.id));
+            let read = p.facts.users.get(&UserId(target_uid)).is_some_and(|u| p.grants(u, Some(UserId(me)), "read"));
+            let update = logins && subset && read;
+            (update, update && p.grants(acct, Some(UserId(me)), "manage_sis"))
+        })
+        .await?;
+    let delete = if check.sis_user_id.is_some() { manage_sis } else { update };
+    let allowed = delete && (manage_sis || !edb::has_active_sis_pseudonym(pool, account.id, me).await?);
+    if !allowed {
         return Ok(unauthorized(&call));
     }
-    Err(Fallback("User#remove_from_root_account full cascade"))
+
+    // `remove_from_root_account`: only what the Rails measurement covers
+    let rs = edb::remove_scope(pool, account.id, target_uid).await?;
+    if rs.other_rows {
+        return Err(Fallback("User#remove_from_root_account full cascade"));
+    }
+    for (_, course_id, _) in &rs.enrollments {
+        if canvas_db::enrollments_store::has_enrollment_write_side_effects(pool, *course_id, target_uid).await? {
+            return Err(Fallback("User#remove_from_root_account full cascade"));
+        }
+    }
+    let Some(user_row) = edb::user_json_row(pool, target_uid).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    // fail before writing if the answer can't be printed
+    user_to_json(&user_row, call.ctx.clock.now_naive())?;
+
+    let now = call.ctx.clock.now_naive();
+    let mut tx = pool.begin().await?;
+    {
+        use canvas_db::enrollments_store as es;
+        for (eid, course_id, _) in &rs.enrollments {
+            es::update_enrollment_workflow_state(&mut tx, *eid, "deleted", None, now).await?;
+            es::upsert_enrollment_state(&mut tx, *eid, account.id, "deleted", None, None, false, now).await?;
+            es::delete_student_allocation_rules(&mut tx, target_uid, *course_id).await?;
+            es::soft_delete_enrollment_scores(&mut tx, *eid, now).await?;
+        }
+    }
+    for p in &pseudonyms {
+        let mut raw = [0u8; 15];
+        getrandom::fill(&mut raw).map_err(|_| Fallback("random token"))?;
+        let token = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, raw);
+        edb::delete_pseudonym_for_removal(&mut tx, p.id, &token, now).await?;
+    }
+    if !rs.other_roots {
+        edb::retire_user_channels(&mut tx, target_uid, now).await?;
+    }
+    edb::delete_root_user_associations(&mut tx, account.id, target_uid).await?;
+    canvas_db::enrollments_store::touch_user(&mut tx, target_uid, now).await?;
+    tx.commit().await?;
+
+    // auditors, after the rows they name (as Rails' after_save hooks)
+    if canvas_db::settings::get(pool, "pseudonym_auditor_killswitch").await?.as_deref() != Some("true") {
+        let hostname = std::env::var("HOSTNAME").unwrap_or_else(|_| "rust".to_string());
+        let pid = std::process::id().to_string();
+        for p in &pseudonyms {
+            // `Canvas.infer_user` has no performing user here: 0
+            canvas_db::auth_rows::insert_pseudonym_audit(
+                pool, p.id, account.id, 0, "deleted", &hostname, &pid, &crate::page::uuid_v4(), None, now,
+            )
+            .await?;
+        }
+    }
+    for au in &rs.account_user_ids {
+        canvas_db::accounts_roles_rows::soft_delete_account_user(pool, *au, target_uid, account.id, me, false, &crate::page::uuid_v4(), now)
+            .await?;
+    }
+
+    let row = edb::user_json_row(pool, target_uid).await?.ok_or(Fallback("removed user row"))?;
+    let body = json!({ "user": user_to_json(&row, now)? });
+    let mut res = call.json(body);
+    if let (Some(name), crate::auth::Source::Session) =
+        (row.name.as_deref(), &call.ctx.login.as_ref().unwrap().source)
+    {
+        // `flash[:notice]` in the session
+        add_flash_cookie(&call, &headers, &mut res, "notice", &format!("{name} successfully deleted"));
+    }
+    Ok(res)
+}
+
+/// `User#to_json`: every column but `serialization_excludes`, through the
+/// readers `User` overrides.
+fn user_to_json(u: &edb::UserJsonRow, _now: chrono::NaiveDateTime) -> Result<Value, Fallback> {
+    let t = |d: Option<chrono::NaiveDateTime>| d.map(|d| d.format("%Y-%m-%dT%H:%M:%SZ").to_string());
+    if u.time_zone.is_some() || u.locale.is_some() || u.pronouns.is_some() {
+        return Err(Fallback("remove_user user json time zone, locale or pronouns"));
+    }
+    let Some(sortable) = u.sortable_name.clone() else {
+        return Err(Fallback("remove_user user json sortable_name"));
+    };
+    // `self["preferences"] ||= {}`, then the hash's own `as_json`
+    let preferences = match u.preferences.as_deref().map(str::trim) {
+        None | Some("") => json!({}),
+        Some(text) => match yaml::decode(text).map_err(|_| Fallback("remove_user user json preferences"))? {
+            YVal::Nil => json!({}),
+            v @ (YVal::Hash(_) | YVal::HashWithIndifferentAccess(_)) => preference_json(&v)?,
+            _ => return Err(Fallback("remove_user user json preferences")),
+        },
+    };
+    let avatar_state = match u.avatar_state.as_deref() {
+        Some(s @ ("none" | "submitted" | "approved" | "locked" | "reported" | "re_reported")) => s,
+        _ => "none",
+    };
+    let stuck: Vec<&str> = u.stuck_sis_fields.as_deref().unwrap_or("").split(',').filter(|s| !s.is_empty()).collect();
+    Ok(json!({
+        "id": u.id,
+        "name": u.name,
+        "sortable_name": sortable,
+        "workflow_state": u.workflow_state,
+        "time_zone": null,
+        "created_at": t(Some(u.created_at)),
+        "updated_at": t(Some(u.updated_at)),
+        "avatar_image_url": u.avatar_image_url,
+        "avatar_image_source": u.avatar_image_source,
+        "avatar_image_updated_at": t(u.avatar_image_updated_at),
+        "school_name": u.school_name,
+        "school_position": u.school_position,
+        "short_name": u.short_name.clone().or_else(|| u.name.clone()),
+        "deleted_at": t(u.deleted_at),
+        "show_user_services": u.show_user_services,
+        "reminder_time_for_due_dates": u.reminder_time_for_due_dates,
+        "reminder_time_for_grading": u.reminder_time_for_grading,
+        "storage_quota": u.storage_quota,
+        "visible_inbox_types": u.visible_inbox_types,
+        "subscribe_to_emails": u.subscribe_to_emails,
+        "preferences": preferences,
+        "avatar_state": avatar_state,
+        "locale": null,
+        "browser_locale": u.browser_locale,
+        "unread_conversations_count": u.unread_conversations_count,
+        "stuck_sis_fields": stuck,
+        "public": u.public,
+        "initial_enrollment_type": u.initial_enrollment_type,
+        "crocodoc_id": u.crocodoc_id,
+        "last_logged_out": t(u.last_logged_out),
+        "lti_context_id": u.lti_context_id,
+        "turnitin_id": u.turnitin_id,
+        "lti_id": u.lti_id,
+        "pronouns": null,
+        "root_account_ids": u.root_account_ids.clone().unwrap_or_default(),
+        "merged_into_user_id": u.merged_into_user_id,
+        "instructure_identity_id": u.instructure_identity_id,
+    }))
+}
+
+/// A preferences value's `as_json`: UTC times at second precision (Canvas's
+/// JSON time precision), anything else as the accounts YAML-to-JSON does.
+fn preference_json(v: &YVal) -> Result<Value, Fallback> {
+    Ok(match v {
+        YVal::Time(t) | YVal::DateTime(t) if t.utc || t.utc_offset == 0 => Value::String(format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+            t.year, t.month, t.day, t.hour, t.min, t.sec
+        )),
+        YVal::Array(items) => Value::Array(items.iter().map(preference_json).collect::<Result<_, _>>()?),
+        YVal::Hash(entries) | YVal::HashWithIndifferentAccess(entries) => {
+            let mut map = Map::new();
+            for (k, val) in entries {
+                let key = match k {
+                    YVal::Str(s) | YVal::Symbol(s) => s.clone(),
+                    YVal::Int(n) => n.to_string(),
+                    _ => return Err(Fallback("remove_user user json preferences key")),
+                };
+                map.insert(key, preference_json(val)?);
+            }
+            Value::Object(map)
+        }
+        other => super::web_update::yaml_to_json(other)?,
+    })
+}
+
+/// `flash[key] = msg` written into the session cookie on an API answer.
+fn add_flash_cookie(call: &Call, headers: &axum::http::HeaderMap, res: &mut Response, key: &str, msg: &str) {
+    use crate::routes::auth::session_cookie::{SessionHash, SessionVal, marshal_hash};
+    let Some(cookie_key) = call.ctx.app.cookie_key.as_ref() else { return };
+    let now_ts = call.ctx.clock.now().timestamp();
+    let mut sess = SessionHash::from_headers(cookie_key, headers, now_ts);
+    let flash = marshal_hash(vec![
+        ("discard", SessionVal::Array(Vec::new())),
+        (
+            "flashes",
+            marshal_hash(vec![(key, SessionVal::Str(msg.as_bytes().to_vec(), canvas_core::marshal::Encoding::Utf8))]),
+        ),
+    ]);
+    sess.set("flash", flash);
+    res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(cookie_key, now_ts));
 }

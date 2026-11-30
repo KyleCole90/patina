@@ -33,7 +33,7 @@ def walk(x, key=None):
     if isinstance(x, bool) or x is None: return x
     if isinstance(x, int): return IDS.get(x, x) if (x >= 1000 or key == "id" or (key or "").endswith("_id")) else x
     if isinstance(x, str):
-        if key in ("uuid", "created_at", "updated_at", "anonymous_id"): return "X"
+        if key in ("uuid", "created_at", "updated_at", "anonymous_id", "lti_id"): return "X"
         if x.isdigit() and int(x) in IDS and (int(x) >= 1000 or key == "id"): return IDS[int(x)]
         return norm(x, ws=False)
     return x
