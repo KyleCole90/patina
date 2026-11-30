@@ -215,8 +215,50 @@ where
     Fut: Future<Output = Result<Response, Fallback>>,
 {
     let (parts, body) = req.into_parts();
+    serve_parts(app, parts, body, None, handler).await
+}
+
+/// [`serve`] for an action that skips `verify_authenticity_token`: a POST
+/// with a form body (or none) runs the handler with the body's params.
+pub async fn serve_csrf_exempt<F, Fut>(app: AppState, req: Request, handler: F) -> Response
+where
+    F: FnOnce(Req) -> Fut,
+    Fut: Future<Output = Result<Response, Fallback>>,
+{
+    let (parts, body) = req.into_parts();
+    if parts.method != axum::http::Method::POST {
+        return serve_parts(app, parts, body, None, handler).await;
+    }
+    let Ok(bytes) = axum::body::to_bytes(body, 1 << 20).await else {
+        return axum::http::StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
+    let content_type = parts.headers.get(axum::http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+    if !bytes.is_empty() && !content_type.starts_with("application/x-www-form-urlencoded") {
+        return proxy::forward_parts(&app, parts, axum::body::Body::from(bytes), "non-form request body").await;
+    }
+    let form = bytes.clone();
+    serve_parts(app, parts, axum::body::Body::from(bytes), Some(form), handler).await
+}
+
+async fn serve_parts<F, Fut>(
+    app: AppState,
+    parts: Parts,
+    body: axum::body::Body,
+    form: Option<axum::body::Bytes>,
+    handler: F,
+) -> Response
+where
+    F: FnOnce(Req) -> Fut,
+    Fut: Future<Output = Result<Response, Fallback>>,
+{
     let outcome = match Ctx::build(&app, &parts).await {
-        Ok(ctx) => before_actions(&ctx, &parts).map(|()| Req::new(ctx, &parts)),
+        Ok(ctx) => before_actions(&ctx, &parts, form.is_some()).map(|()| {
+            let mut r = Req::new(ctx, &parts);
+            if let Some(form) = &form {
+                r.params = std::mem::replace(&mut r.params, Params::from_query("")).with_form(form);
+            }
+            r
+        }),
         Err(CtxError::Unsupported(what)) => Err(Fallback(what)),
         Err(e) => return e.into_response(),
     };
@@ -298,8 +340,8 @@ fn sweep_flash(app: &AppState, parts: &Parts, mut res: Response, now: i64) -> Re
 
 /// `ApplicationController` filters an HTML GET can trip that the port
 /// doesn't run.
-fn before_actions(ctx: &Ctx, parts: &Parts) -> Result<(), Fallback> {
-    if parts.method != axum::http::Method::GET {
+fn before_actions(ctx: &Ctx, parts: &Parts, csrf_exempt_post: bool) -> Result<(), Fallback> {
+    if parts.method != axum::http::Method::GET && !csrf_exempt_post {
         return Err(Fallback("page method"));
     }
     if ctx.session.as_ref().is_some_and(|s| s.pending_otp) {

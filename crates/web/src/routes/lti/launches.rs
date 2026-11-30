@@ -1086,7 +1086,7 @@ async fn resource_selection_action(
 // ============================================================================
 
 pub async fn mock_lti_login(State(app): State<AppState>, req: Request) -> Response {
-    page::serve(app, req, mock_lti_login_action).await
+    page::serve_csrf_exempt(app, req, mock_lti_login_action).await
 }
 
 /// `Test::MockLtiController#login` (`test/mock_lti/login.html.erb`, no layout).
@@ -1101,9 +1101,6 @@ async fn mock_lti_login_action(req: page::Req) -> Result<Response, Fallback> {
     let shard = canvas_db::default_shard_id(pool).await?;
     let client_id = shard * IDS_PER_SHARD + dk;
     let host = req.test_host.clone().unwrap_or_else(|| "localhost".into());
-    let mut pad = [0u8; 32];
-    let _ = getrandom::fill(&mut pad);
-    let csrf = canvas_core::csrf::mask(&req.ctx.csrf.token, pad);
     let field = |name: &str, value: Option<&str>| match value {
         Some(v) => format!(
             "<input type=\"hidden\" name=\"{name}\" id=\"{name}\" value=\"{}\" autocomplete=\"off\" />",
@@ -1126,9 +1123,9 @@ async fn mock_lti_login_action(req: page::Req) -> Result<Response, Fallback> {
         field("prompt", Some("none")),
     ];
     let mut body = format!(
-        "<html>\n  <body>\n    <form id=\"redirect-form\" action=\"http://{host}/api/lti/authorize_redirect\" accept-charset=\"UTF-8\" method=\"post\"><input type=\"hidden\" name=\"authenticity_token\" value=\"{}\" autocomplete=\"off\" />",
-        esc(&csrf)
+        "<html>\n  <body>\n    <form id=\"redirect-form\" action=\"http://{host}/api/lti/authorize_redirect\" accept-charset=\"UTF-8\" method=\"post\"><input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" />"
     );
+    // test.rb sets `allow_forgery_protection = false`: `form_tag` emits no token
     for f in fields {
         body.push_str("\n      ");
         body.push_str(&f);
@@ -1141,7 +1138,7 @@ async fn mock_lti_login_action(req: page::Req) -> Result<Response, Fallback> {
 }
 
 pub async fn authorize_redirect(State(app): State<AppState>, req: Request) -> Response {
-    page::serve(app, req, authorize_redirect_action).await
+    page::serve_csrf_exempt(app, req, authorize_redirect_action).await
 }
 
 /// Ruby's `CGI.escape` (what `Hash#to_query` uses).
