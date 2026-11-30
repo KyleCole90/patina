@@ -343,10 +343,6 @@ async fn course_show_page(
     if !course.horizon_course {
         let acct_chain = pedb::account_chain_settings(pool, course.account_id).await?;
         if account_inherited_bool(&acct_chain, "enable_as_k5_account", false) {
-            // the K-5 dashboard hides its headers under `embed`
-            if req.params.get("embed").is_some() {
-                return Err(Fallback("courses#show k5 embed"));
-            }
             if for_reload {
                 return Err(Fallback("courses#show k5 for_reload notice"));
             }
@@ -371,9 +367,6 @@ async fn course_show_page(
     }
     if shell.k5_user {
         return Err(Fallback("k5 user"));
-    }
-    if shell.fake_student() {
-        return Err(Fallback("student view user"));
     }
     if unported::account_notifications(pool).await? {
         return Err(Fallback("courses#show global announcements"));

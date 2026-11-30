@@ -209,9 +209,6 @@ async fn link_validator_page(req: Req, raw_course: String) -> Result<Response, F
 async fn course_roster_page(req: Req, raw_course: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     let cid = parse_course_id(&raw_course)?;
     let shell = Shell::load(&req).await?;
-    if shell.fake_student() {
-        return Err(Fallback("student view user"));
-    }
     let ctx = CourseShell::load(&req, &shell, cid, ROSTER_RIGHTS).await?;
     let pool = req.ctx.app.db.default_pool();
     let me = shell.user.id;
