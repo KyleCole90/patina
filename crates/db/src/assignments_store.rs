@@ -5642,7 +5642,7 @@ pub async fn insert_duplicate_assignment(pool: &PgPool, src_id: i64, title: &str
             "peer_reviews_assigned" => "false",
             "post_to_sis" => "false",
             "position" => "CASE WHEN a.assignment_group_id IS NULL THEN a.position ELSE \
-                (SELECT max(o.position) FROM assignments o WHERE o.assignment_group_id = a.assignment_group_id AND o.workflow_state <> 'deleted') + 1 END",
+                (SELECT max(o.position) FROM assignments o WHERE o.assignment_group_id = a.assignment_group_id AND o.workflow_state <> 'deleted' AND o.type = 'Assignment') + 1 END",
             _ => "",
         })
     };

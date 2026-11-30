@@ -1961,6 +1961,7 @@ pub async fn assignments_basic_meta(
                 EXISTS (
                   SELECT 1 FROM public.assignments sub
                   WHERE sub.parent_assignment_id = a.id AND sub.workflow_state <> 'deleted'
+                    AND sub.type = 'SubAssignment'
                 ) AS has_sub_assignments,
                 a.parent_assignment_id, a.sub_assignment_tag, a.peer_review_count,
                 (
@@ -6293,6 +6294,206 @@ pub async fn module_names_starting_with(pool: &PgPool, context_id: i64, prefix: 
     )
     .bind(context_id)
     .bind(pattern)
+    .fetch_all(pool)
+    .await
+}
+
+/// What `AbstractAssignment#duplicate` would copy beside a peer review sub
+/// assignment that the Rust copy doesn't: other children, checkpoints, a
+/// topic, an estimated duration, and the side tables `duplicate_unsupported`
+/// names before sub-assignments.
+pub async fn peer_review_duplicate_blocked(pool: &PgPool, assignment_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT
+           (SELECT count(*) FROM public.assignments WHERE parent_assignment_id = $1 AND workflow_state <> 'deleted') <> 1
+           OR NOT EXISTS (SELECT 1 FROM public.assignments WHERE parent_assignment_id = $1
+                          AND workflow_state <> 'deleted' AND type = 'PeerReviewSubAssignment')
+           OR COALESCE((SELECT has_sub_assignments FROM public.assignments WHERE id = $1), false)
+           OR EXISTS (SELECT 1 FROM public.discussion_topics WHERE assignment_id = $1 AND workflow_state <> 'deleted')
+           OR EXISTS (SELECT 1 FROM public.estimated_durations WHERE assignment_id = $1)
+           OR EXISTS (SELECT 1 FROM public.assignment_overrides WHERE assignment_id IN
+                        (SELECT id FROM public.assignments WHERE parent_assignment_id = $1) AND workflow_state = 'active')",
+    )
+    .bind(assignment_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// The parent columns `PeerReviewSubAssignment` copies.
+#[derive(Debug, sqlx::FromRow)]
+pub struct PrParentFields {
+    pub assignment_group_id: Option<i64>,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub workflow_state: String,
+    pub omit_from_final_grade: bool,
+    pub peer_reviews: bool,
+    pub automatic_peer_reviews: bool,
+    pub peer_review_count: Option<i32>,
+    pub peer_reviews_due_at: Option<NaiveDateTime>,
+    pub peer_reviews_assigned: bool,
+    pub intra_group_peer_reviews: bool,
+    pub anonymous_peer_reviews: bool,
+    pub peer_review_submission_required: bool,
+    pub peer_review_across_sections: bool,
+    pub group_category_id: Option<i64>,
+}
+
+pub async fn pr_parent_fields(pool: &PgPool, id: i64) -> Result<Option<PrParentFields>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT assignment_group_id, title, description, workflow_state,
+                COALESCE(omit_from_final_grade, false) AS omit_from_final_grade,
+                COALESCE(peer_reviews, false) AS peer_reviews,
+                COALESCE(automatic_peer_reviews, false) AS automatic_peer_reviews,
+                peer_review_count, peer_reviews_due_at,
+                COALESCE(peer_reviews_assigned, false) AS peer_reviews_assigned,
+                COALESCE(intra_group_peer_reviews, false) AS intra_group_peer_reviews,
+                COALESCE(anonymous_peer_reviews, false) AS anonymous_peer_reviews,
+                COALESCE(peer_review_submission_required, true) AS peer_review_submission_required,
+                COALESCE(peer_review_across_sections, true) AS peer_review_across_sections,
+                group_category_id
+         FROM public.assignments WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn set_assignment_peer_review_count(pool: &PgPool, id: i64, count: Option<i32>) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.assignments SET peer_review_count = $2 WHERE id = $1")
+        .bind(id)
+        .bind(count)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// `new_peer_review_sub.duplicate_of = original; save!`.
+pub async fn set_assignment_duplicate_of(pool: &PgPool, id: i64, of: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.assignments SET duplicate_of_id = $2, updated_at = $3 WHERE id = $1")
+        .bind(id)
+        .bind(of)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Whether a module item's content has an `estimated_durations` row.
+pub async fn content_has_estimated_duration(pool: &PgPool, content_type: &str, id: i64) -> Result<bool, sqlx::Error> {
+    let col = match content_type {
+        "Assignment" => "assignment_id",
+        "WikiPage" => "wiki_page_id",
+        "DiscussionTopic" => "discussion_topic_id",
+        "Quizzes::Quiz" => "quiz_id",
+        "Attachment" => "attachment_id",
+        _ => return Ok(false),
+    };
+    sqlx::query_scalar(&format!("SELECT EXISTS (SELECT 1 FROM public.estimated_durations WHERE {col} = $1)"))
+        .bind(id)
+        .fetch_one(pool)
+        .await
+}
+
+/// The `courses.horizon_course` column (`horizon_course?` also needs the account flag).
+pub async fn course_horizon_column(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT COALESCE(horizon_course, false) FROM public.courses WHERE id = $1")
+        .bind(course_id)
+        .fetch_one(pool)
+        .await
+}
+
+/// `course.discussion_topics.active.where(pinned: true).maximum(:position)`.
+pub async fn max_active_pinned_topic_position(pool: &PgPool, course_id: i64) -> Result<Option<i32>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT MAX(position) FROM public.discussion_topics
+         WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted' AND pinned",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// (id, context_type, context_id, file_state) for attachments.
+pub async fn attachment_contexts(pool: &PgPool, ids: &[i64]) -> Result<Vec<(i64, String, i64, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, context_type, context_id, file_state FROM public.attachments WHERE id = ANY($1) ORDER BY id",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// `AttachmentAssociation.insert_all` (no `context_concern`).
+pub async fn insert_attachment_associations(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+    attachment_ids: &[i64],
+    user_id: i64,
+    root_account_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    if attachment_ids.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO public.attachment_associations
+           (attachment_id, context_id, context_type, root_account_id, user_id, created_at, updated_at)
+         SELECT a, $2, $1, $5, $4, $6, $6 FROM unnest($3::bigint[]) AS a",
+    )
+    .bind(context_type)
+    .bind(context_id)
+    .bind(attachment_ids)
+    .bind(user_id)
+    .bind(root_account_id)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn topic_title(pool: &PgPool, id: i64) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT title FROM public.discussion_topics WHERE id = $1")
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .map(Option::flatten)
+}
+
+/// The newest version: (id, yaml).
+pub async fn latest_version(pool: &PgPool, versionable_type: &str, id: i64) -> Result<Option<(i64, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, yaml FROM public.versions WHERE versionable_type = $1 AND versionable_id = $2
+         ORDER BY number DESC LIMIT 1",
+    )
+    .bind(versionable_type)
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn set_version_yaml(pool: &PgPool, version_id: i64, yaml: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.versions SET yaml = $2 WHERE id = $1")
+        .bind(version_id)
+        .bind(yaml)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// (attachment_id, context_id, root_account_id, user_id, created_at), by id.
+pub async fn attachment_associations_for(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+) -> Result<Vec<(Option<i64>, Option<i64>, Option<i64>, Option<i64>, NaiveDateTime)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT attachment_id, context_id, root_account_id, user_id, created_at FROM public.attachment_associations
+         WHERE context_type = $1 AND context_id = $2 ORDER BY id",
+    )
+    .bind(context_type)
+    .bind(context_id)
     .fetch_all(pool)
     .await
 }

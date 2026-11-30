@@ -20,8 +20,24 @@ pub(crate) async fn duplicate_assignment(
     now: NaiveDateTime,
 ) -> Result<i64, Fallback> {
     let pool = call.ctx.app.db.default_pool();
-    if let Some(why) = canvas_db::assignments_store::duplicate_unsupported(pool, src_id).await? {
-        return Err(Fallback(why));
+    // `should_duplicate_peer_review_sub`: the copy gets its own
+    // `PeerReviewSubAssignment` when the course has the feature; without it the
+    // copy has none (and `peer_review_count` 0)
+    let mut pr_sub = None;
+    match canvas_db::assignments_store::duplicate_unsupported(pool, src_id).await? {
+        Some("assignment duplicate sub-assignments") => {
+            if canvas_db::modules_rows::peer_review_duplicate_blocked(pool, src_id).await? {
+                return Err(Fallback("assignment duplicate sub-assignments"));
+            }
+            let sub = canvas_db::assignments_store::find_peer_review_sub_full(pool, src_id)
+                .await?
+                .ok_or(Fallback("assignment duplicate sub-assignments"))?;
+            if super::api_crud::course_feature_enabled(call, course_id, "peer_review_allocation_and_grading").await? {
+                pr_sub = Some(sub);
+            }
+        }
+        Some(why) => return Err(Fallback(why)),
+        None => {}
     }
     let has_students = canvas_db::assignments_store::course_has_student_enrollments(pool, course_id).await?;
     let deprioritize = if has_students && call.ctx.app.test_mode {
@@ -39,17 +55,97 @@ pub(crate) async fn duplicate_assignment(
     };
 
     let new_id = canvas_db::assignments_store::insert_duplicate_assignment(pool, src_id, copy_title, now).await?;
+    if pr_sub.is_some() {
+        let count = canvas_db::modules_rows::pr_parent_fields(pool, src_id)
+            .await?
+            .ok_or(Fallback("assignment duplicate source row"))?
+            .peer_review_count;
+        canvas_db::modules_rows::set_assignment_peer_review_count(pool, new_id, count).await?;
+    }
     canvas_db::assignments_store::create_default_post_policy(pool, course_id, new_id, root_account_id, now).await?;
-    // version 1: a new record's yaml (`created_at` and `updated_at` one `Time`)
+    // version 1: a new record's yaml (`created_at` and `updated_at` one `Time`).
+    // With a peer review sub, `duplicate` saves the copy before it sets the
+    // unpublished state, `duplicate_of` and `post_to_sis`; the caller's save
+    // writes version 2.
     let attrs = av::load_attrs(pool, new_id).await.map_err(|_| Fallback("assignment duplicate version yaml"))?;
+    let first = if pr_sub.is_some() {
+        let src = av::load_attrs(pool, src_id).await.map_err(|_| Fallback("assignment duplicate version yaml"))?;
+        let mut early = attrs.clone();
+        for col in ["workflow_state", "post_to_sis"] {
+            early.set(col, src.get(col).cloned().ok_or(Fallback("assignment duplicate version yaml"))?);
+        }
+        early.set("duplicate_of_id", canvas_core::yaml::Value::Nil);
+        early
+    } else {
+        attrs.clone()
+    };
     let mut tx = pool.begin().await?;
-    av::insert_version(&mut tx, new_id, &attrs.new_record_version_yaml(), now).await?;
+    av::insert_version(&mut tx, new_id, &first.new_record_version_yaml(), now).await?;
     tx.commit().await?;
+    // `PeerReview::PeerReviewCreatorService.call(parent_assignment: result, ...)`
+    // with the original's points, grading type and dates, then `duplicate_of`
+    let mut recompute = vec![new_id];
+    if let Some(sub) = &pr_sub {
+        let p = canvas_db::modules_rows::pr_parent_fields(pool, new_id)
+            .await?
+            .ok_or(Fallback("assignment duplicate copy row"))?;
+        let src_workflow = canvas_db::modules_rows::pr_parent_fields(pool, src_id)
+            .await?
+            .ok_or(Fallback("assignment duplicate source row"))?
+            .workflow_state;
+        let plan = super::peer_review_crud::PlannedPeerReviewSync {
+            mode: super::peer_review_crud::PeerReviewSyncMode::Create,
+            points_possible: sub.points_possible,
+            grading_type: sub.grading_type.clone().unwrap_or_else(|| "points".into()),
+            due_at: sub.due_at,
+            unlock_at: sub.unlock_at,
+            lock_at: sub.lock_at,
+            overrides: None,
+        };
+        let applied = super::peer_review_crud::apply_peer_review_sync(
+            pool,
+            &super::peer_review_crud::ParentRowForPrSync {
+                id: new_id,
+                course_id,
+                root_account_id,
+                assignment_group_id: p.assignment_group_id,
+                title: p.title.as_deref().unwrap_or(""),
+                description: p.description.as_deref(),
+                workflow_state: &src_workflow,
+                omit_from_final_grade: p.omit_from_final_grade,
+                peer_reviews: p.peer_reviews,
+                automatic_peer_reviews: p.automatic_peer_reviews,
+                peer_review_count: p.peer_review_count,
+                peer_reviews_due_at: p.peer_reviews_due_at,
+                peer_reviews_assigned: p.peer_reviews_assigned,
+                intra_group_peer_reviews: p.intra_group_peer_reviews,
+                anonymous_peer_reviews: p.anonymous_peer_reviews,
+                peer_review_submission_required: p.peer_review_submission_required,
+                peer_review_across_sections: p.peer_review_across_sections,
+                group_category_id: p.group_category_id,
+            },
+            &plan,
+            now,
+        )
+        .await?;
+        let sub_id = applied.pr_sub_id;
+        canvas_db::assignments_store::create_default_post_policy(pool, course_id, sub_id, root_account_id, now).await?;
+        let sub_attrs = av::load_attrs(pool, sub_id).await.map_err(|_| Fallback("peer review sub version yaml"))?;
+        canvas_db::modules_rows::set_assignment_duplicate_of(pool, sub_id, sub.id, now).await?;
+        let sub_final = av::load_attrs(pool, sub_id).await.map_err(|_| Fallback("peer review sub version yaml"))?;
+        let mut tx = pool.begin().await?;
+        av::insert_version(&mut tx, sub_id, &sub_attrs.new_record_version_yaml(), now).await?;
+        av::insert_version(&mut tx, sub_id, &sub_final.version_yaml(&[]), now).await?;
+        // the caller's `save!` of the unpublished copy
+        av::insert_version(&mut tx, new_id, &attrs.version_yaml(&[]), now).await?;
+        tx.commit().await?;
+        recompute.push(sub_id);
+    }
     // `update_cached_due_dates` on a new record
     if has_students && call.ctx.app.test_mode {
-        canvas_db::modules_rows::recompute_slm_for_module_assignments(pool, course_id, root_account_id, &[new_id], deprioritize, now).await?;
+        canvas_db::modules_rows::recompute_slm_for_module_assignments(pool, course_id, root_account_id, &recompute, deprioritize, now).await?;
     } else if has_students {
-        super::enqueue_slm_recompute(pool, course_id, vec![new_id], false, call.ctx.login.as_ref().map(|l| l.user.id), "rust:assignment#duplicate", now).await?;
+        super::enqueue_slm_recompute(pool, course_id, recompute, false, call.ctx.login.as_ref().map(|l| l.user.id), "rust:assignment#duplicate", now).await?;
     }
     // the copy is unpublished: `workflow_change_refresh_content_partication_counts`
     super::refresh_participation_counts(pool, course_id, 1, now).await?;

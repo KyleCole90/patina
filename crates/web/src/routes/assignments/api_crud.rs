@@ -529,7 +529,7 @@ async fn course_peer_review_enabled(call: &Call, course_id: i64) -> Result<bool,
     course_feature_enabled(call, course_id, "peer_review_allocation_and_grading").await
 }
 
-async fn course_feature_enabled(call: &Call, course_id: i64, flag: &str) -> Result<bool, Fallback> {
+pub(super) async fn course_feature_enabled(call: &Call, course_id: i64, flag: &str) -> Result<bool, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let site_admin = canvas_db::accounts::special(pool, "site_admin")
         .await?
