@@ -16,6 +16,7 @@ pub(crate) use login::{LoginError, audit_login_registry, check_require_acceptanc
 pub(crate) mod login_redirect;
 mod login_pages;
 mod oauth2;
+mod provider_debugging;
 mod providers;
 mod pseudonyms;
 pub(crate) use pseudonyms::validate_password_policy;
@@ -213,6 +214,15 @@ pub fn routes() -> Router<AppState> {
                     .put(providers::web_update)
                     .patch(providers::web_update)
                     .delete(providers::web_destroy),
+            ),
+        )
+        .route(
+            "/accounts/{account_id}/authentication_providers/{id}/debugging",
+            ported(
+                get(provider_debugging::show)
+                    .put(provider_debugging::start)
+                    .delete(provider_debugging::stop)
+                    .post(provider_debugging::method_override),
             ),
         )
         .route(
