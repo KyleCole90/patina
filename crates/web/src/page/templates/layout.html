@@ -63,10 +63,19 @@
     <h1>You need to have JavaScript enabled in order to access this site.</h1>
   </div>
 </noscript>
-{%- if theme_preview_account %}
+{%- if theme_preview_editing %}
+
+  <div role="alert" class="ic-flash-static ic-flash-info ic-flash--Theme-Editor">
+      You&#39;re editing your Canvas Theme! The changes have not been applied yet.
+  </div>
+{%- elif theme_preview_account %}
 
   <div role="alert" class="ic-flash-static ic-flash-info ic-flash--Theme-Editor">
       You&#39;re editing your Canvas Theme! Apply or cancel changes from within the <a target="_top" href="/accounts/{{ theme_preview_account }}/theme_editor">Theme Editor</a>.
+{%- if theme_preview_note %}
+        <br />
+        Note: sub-account themes are not active during this preview. 
+{%- endif %}
   </div>
 {%- endif %}
 {%- if bouncing_notice %}
@@ -271,6 +280,9 @@
   <div class="NewUserTutorialTray__Container"></div>
 {%- endif %}
   <div id="react-router-portals"></div>
+{%- if microfrontend_overrides %}
+{% include "microfrontend_override_indicator.html" %}
+{%- endif %}
 
 {%- if forwarding_frame %}
   <iframe src="{{ forwarding_url }}" name="post_message_forwarding" title="post_message_forwarding" id="post_message_forwarding" sandbox="allow-scripts allow-same-origin" style="display:none;"></iframe>

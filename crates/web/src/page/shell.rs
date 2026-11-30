@@ -204,7 +204,7 @@ const KNOWN_PREFERENCES: &[&str] = &[
 /// `params` that switch layout modes the port doesn't render.
 const UNPORTED_PARAMS: &[&str] = &[
     "content_only", "hide_global_nav", "session_timezone", "global_includes",
-    "no_avatar_fallback", "editing_brand_config", "embed",
+    "no_avatar_fallback", "embed",
 ];
 
 /// The icons `_new_nav_header` renders from `shared/svg` partials.

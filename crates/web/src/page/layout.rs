@@ -43,6 +43,8 @@ fn templates() -> &'static Environment<'static> {
             .expect("bare template");
         e.add_template("nav_header.html", include_str!("templates/nav_header.html"))
             .expect("nav header template");
+        e.add_template("microfrontend_override_indicator.html", include_str!("templates/microfrontend_override_indicator.html"))
+            .expect("microfrontend override indicator template");
         e
     })
 }
@@ -480,14 +482,29 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
         .ok_or(missing("favicon"))?;
     // `shared/_static_notices`: the theme editor preview notice, naming
     // `Context.get_account(@context) || @domain_root_account`
-    let theme_preview_account = if shell.brand_preview && req.params.get("previewing_from_themeeditor").is_none() {
-        if page.context.is_some() {
-            return Err(Fallback("theme editor preview notice in a context"));
-        }
-        if shell.root_settings.truthy("sub_account_includes") {
-            return Err(Fallback("theme editor preview sub-account note"));
-        }
-        Some(shell.root.id)
+    // (`editing_brand_config` names no account: the theme-preview page)
+    let theme_preview_editing = shell.brand_preview
+        && req.params.get("previewing_from_themeeditor").is_none()
+        && req.params.get("editing_brand_config").is_some();
+    let mut theme_preview_note = false;
+    let theme_preview_account = if shell.brand_preview
+        && req.params.get("previewing_from_themeeditor").is_none()
+        && !theme_preview_editing
+    {
+        let account_id = match &page.context {
+            None => shell.root.id,
+            Some(c) if c.group.is_none() => c.account_id,
+            Some(_) => return Err(Fallback("theme editor preview notice in a context")),
+        };
+        theme_preview_note = if account_id == shell.root.id {
+            shell.root_settings.truthy("sub_account_includes")
+        } else {
+            let row = canvas_db::accounts_rows::find_account(req.ctx.app.db.default_pool(), account_id)
+                .await?
+                .ok_or(Fallback("theme editor preview notice in a context"))?;
+            canvas_policy::facts::Settings::parse(row.settings.as_deref()).truthy("sub_account_includes")
+        };
+        Some(account_id)
     } else {
         None
     };
@@ -496,6 +513,18 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     if bouncing_notice && (bare || page.borderless_lti || page.mobile_embed) {
         return Err(Fallback("bouncing channel notice outside the layout"));
     }
+    // `microfrontend_overrides`: the session's, while the Setting allows them
+    let session_overrides = req.ctx.session.as_ref().map_or(&[][..], |s| &s.microfrontend_overrides[..]);
+    let microfrontend_overrides: Vec<[&str; 2]> = if session_overrides.is_empty()
+        || canvas_db::settings::get(req.ctx.app.db.default_pool(), "allow_microfrontend_release_tag_override")
+            .await?
+            .as_deref()
+            != Some("true")
+    {
+        vec![]
+    } else {
+        session_overrides.iter().map(|(a, u)| [a.as_str(), u.as_str()]).collect()
+    };
     let template_name = if bare {
         "bare.html"
     } else if page.borderless_lti {
@@ -515,6 +544,12 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 brand_css => shell.brand_url(a, "css", false),
                 theme_preview_account,
                 bouncing_notice,
+                theme_preview_editing,
+                theme_preview_note,
+                // `button_to` adds a token while forgery protection is on
+                mfe_token => (!microfrontend_overrides.is_empty() && req.ctx.csrf.protect)
+                    .then(|| canvas_core::csrf::mask(&req.ctx.csrf.token, random_pad())),
+                microfrontend_overrides,
                 theme_color => shell.brand.as_ref().and_then(|b| b.value("ic-brand-global-nav-bgd")).unwrap_or("#334451"),
                 head_js_env => !page.js_env_from_view && !js_env_off,
                 pre_cookie_consent => Tpl::from_safe_string(js_env["PRE_COOKIE_CONSENT"].as_str().unwrap_or("null").to_string()),

@@ -51,9 +51,15 @@ pub struct Session {
     /// `session[:brand_config]` as `{md5:, type:}` (a theme editor preview):
     /// `Some(md5)`, the md5 itself nil for the default theme.
     pub brand_config: Option<Option<String>>,
+    /// `session[:brand_config][:type] == :default` (the theme editor started
+    /// from the parent theme).
+    pub brand_config_default: bool,
     /// [`Session::page_state_besides_flash`], not counting a `brand_config`
     /// that [`Session::brand_config`] holds.
     pub page_state_besides_flash_and_brand: bool,
+    /// `session[:microfrontend_overrides]` (app, assets URL) pairs, when
+    /// it's a Hash of Strings: the layouts' override indicator.
+    pub microfrontend_overrides: Vec<(String, String)>,
 }
 
 /// The `Set-Cookie` value for `raw_cookie`'s session without its `flash`
@@ -250,7 +256,22 @@ pub fn read_with_expiry(
         }),
         _ => None,
     };
-    let page_state_besides_flash_and_brand = get("microfrontend_overrides").is_some_and(|v| *v != Value::Nil)
+    let microfrontend_overrides: Option<Vec<(String, String)>> = match get("microfrontend_overrides") {
+        None | Some(Value::Nil) => Some(vec![]),
+        Some(Value::Hash(h)) => h
+            .entries
+            .iter()
+            .map(|(k, v)| {
+                let k = match k {
+                    Value::Symbol(k) => Some(k.clone()),
+                    k => text(k),
+                };
+                Some((k?, text(v)?))
+            })
+            .collect(),
+        Some(_) => None,
+    };
+    let page_state_besides_flash_and_brand = microfrontend_overrides.is_none()
         || (get("brand_config").is_some_and(|v| *v != Value::Nil) && brand_config.is_none())
         || (get("flash").is_some_and(|v| *v != Value::Nil) && flash.is_none());
     Some(Session {
@@ -267,8 +288,15 @@ pub fn read_with_expiry(
             .any(|k| get(k).is_some_and(|v| *v != Value::Nil)),
         flash,
         page_state_besides_flash,
+        brand_config_default: match get("brand_config") {
+            Some(Value::Hash(h)) => h.entries.iter().any(|(k, v)| {
+                matches!((k, v), (Value::Symbol(k), Value::Symbol(t)) if k == "type" && t == "default")
+            }),
+            _ => false,
+        },
         brand_config,
         page_state_besides_flash_and_brand,
+        microfrontend_overrides: microfrontend_overrides.unwrap_or_default(),
         require_terms: get("require_terms").is_some_and(|v| !matches!(v, Value::Nil | Value::Bool(false))),
         has_oauth2: get("oauth2").is_some_and(|v| *v != Value::Nil),
         used_remember_me_token: get("used_remember_me_token").is_some_and(|v| !matches!(v, Value::Nil | Value::Bool(false))),
