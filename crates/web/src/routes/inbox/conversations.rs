@@ -385,6 +385,13 @@ pub async fn show(
 // ---------------------------------------------------------------------------
 
 pub async fn create(call: Call, lang: Option<String>) -> Outcome {
+    create_with(call, lang, false).await
+}
+
+/// `conversations#create`; `graphql` is the `CreateConversation` mutation,
+/// which doesn't mark bulk messages `automated` and goes async whenever
+/// the batch has more recipients than `max_group_conversation_size`.
+pub async fn create_with(call: Call, lang: Option<String>, graphql: bool) -> Outcome {
     let login = match require_inbox_user(&call, lang.as_deref(), true).await? {
         Ok(l) => l,
         Err(res) => return Ok(res),
@@ -459,6 +466,7 @@ pub async fn create(call: Call, lang: Option<String>) -> Outcome {
 
     let group_conversation = params.boolean("group_conversation");
     let bulk_message = params.boolean("bulk_message");
+    let automated = bulk_message && !graphql;
     let force_new = params.boolean("force_new");
 
     // Normalize recipients (`ConversationsHelper#normalize_recipients`)
@@ -566,7 +574,8 @@ pub async fn create(call: Call, lang: Option<String>) -> Outcome {
     }
 
     let is_async_batch =
-        (batch_private_messages || batch_group_messages) && params.get("mode") == Some("async");
+        (batch_private_messages || batch_group_messages)
+            && (params.get("mode") == Some("async") || (graphql && recipients.len() > max_group_size));
 
     // Validate forwarded_message_ids
     let (forwarded_ids_str, fwd_has_att, fwd_has_media) =
@@ -607,7 +616,7 @@ pub async fn create(call: Call, lang: Option<String>) -> Outcome {
             me,
             body,
             false,
-            bulk_message,
+            automated,
             Some("Account"),
             Some(root.id),
             forwarded_ids_str.as_deref(),
@@ -703,7 +712,7 @@ pub async fn create(call: Call, lang: Option<String>) -> Outcome {
                 me,
                 body,
                 false,
-                bulk_message,
+                automated,
                 root.id,
                 forwarded_ids_str.as_deref(),
                 &extras,
