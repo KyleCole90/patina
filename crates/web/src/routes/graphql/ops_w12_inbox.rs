@@ -5,8 +5,9 @@
 //! `ConversationsController#create` / `#add_message`, so the writes go through
 //! the ported REST handlers with the mutation's arguments as their params,
 //! and the GraphQL payload is built from the rows they wrote. Inputs where the
-//! mutation and the controller differ fall back:
-//! - `bulkMessage` (the controller marks the message `automated`),
+//! mutation and the controller differ fall back (`bulkMessage` goes through
+//! `create_with`, as the mutation doesn't mark bulk messages `automated`
+//! and goes async past `max_group_conversation_size`):
 //! - no `contextCode` (the mutation's `Context cannot be blank` check),
 //! - course contexts that could be soft concluded or recipients outside the
 //!   course (the mutation's `validate_context`),
@@ -286,7 +287,7 @@ where
         origin: req.call.origin.clone(),
     };
     let resp = handler(call).await?;
-    if !matches!(resp.status(), StatusCode::OK | StatusCode::CREATED) {
+    if !matches!(resp.status(), StatusCode::OK | StatusCode::CREATED | StatusCode::ACCEPTED) {
         return Err(Fallback("graphql: inbox mutation validation error"));
     }
     let bytes = to_bytes(resp.into_body(), 16 * 1024 * 1024)
@@ -422,9 +423,6 @@ async fn participant_with_conversation(
 async fn create_conversation(req: &GqlRequest) -> Outcome {
     let v = &req.variables;
     let pool = req.call.ctx.app.db.default_pool();
-    if truthy(v.get("bulkMessage")) {
-        return Err(Fallback("graphql: CreateConversation bulk message"));
-    }
     if !str_list(v.get("attachmentIds"))?.is_empty()
         || !matches!(v.get("mediaCommentId"), None | Some(Value::Null))
     {
@@ -466,7 +464,9 @@ async fn create_conversation(req: &GqlRequest) -> Outcome {
     if !group && has_context_recipients {
         return Err(Fallback("graphql: CreateConversation private context recipients"));
     }
-    let batch = !group && user_ids.len() > 1;
+    let bulk = truthy(v.get("bulkMessage"));
+    // `batch_private_messages || batch_group_messages`
+    let batch = (!group && user_ids.len() > 1) || (group && bulk);
     if !group && !batch {
         // `Conversation.initiate` reuses an existing private conversation.
         if let Some(&other) = user_ids.first() {
@@ -486,6 +486,9 @@ async fn create_conversation(req: &GqlRequest) -> Outcome {
     if group {
         params.insert("group_conversation".into(), Value::String("true".into()));
     }
+    if bulk {
+        params.insert("bulk_message".into(), Value::String("true".into()));
+    }
     let tags = str_list(v.get("tags"))?;
     if !tags.is_empty() {
         params.insert("tags".into(), json!(tags));
@@ -500,7 +503,7 @@ async fn create_conversation(req: &GqlRequest) -> Outcome {
         Some(_) => return Err(Fallback("graphql: CreateConversation conversation id")),
     }
 
-    let out = rest_json(req, params, |call| rest::create(call, None)).await?;
+    let out = rest_json(req, params, |call| rest::create_with(call, None, true)).await?;
     let conv_ids: Vec<i64> = out
         .as_array()
         .ok_or(Fallback("graphql: CreateConversation rest body"))?
@@ -508,10 +511,8 @@ async fn create_conversation(req: &GqlRequest) -> Outcome {
         .map(|c| c.get("id").and_then(Value::as_i64))
         .collect::<Option<_>>()
         .ok_or(Fallback("graphql: CreateConversation rest body"))?;
-    if conv_ids.is_empty() {
-        return Err(Fallback("graphql: CreateConversation async batch"));
-    }
-
+    // An async batch (202, `[]`) has no conversations yet: Rails returns
+    // `conversations: []`.
     // `ConversationParticipant.where(id: batch.conversations)
     //    .order(visible_last_authored_at: :desc, last_message_at: :desc, id: :desc)`;
     // a single conversation is the one participant.
