@@ -151,12 +151,20 @@ async fn html_entry_submission(State(app): State<AppState>, req: Request) -> Res
     fallback_req(app, req, "submissions/show_preview HTML template").await
 }
 
-async fn html_named_category(State(app): State<AppState>, req: Request) -> Response {
-    fallback_req(app, req, "eportfolio HTML page (show + rce_js_env)").await
+async fn html_named_category(
+    State(app): State<AppState>,
+    Path(params): Path<Vec<(String, String)>>,
+    req: Request,
+) -> Response {
+    show_html::html_named(State(app), Path(params), req).await
 }
 
-async fn html_named_entry(State(app): State<AppState>, req: Request) -> Response {
-    fallback_req(app, req, "eportfolio HTML page (show + rce_js_env)").await
+async fn html_named_entry(
+    State(app): State<AppState>,
+    Path(params): Path<Vec<(String, String)>>,
+    req: Request,
+) -> Response {
+    show_html::html_named(State(app), Path(params), req).await
 }
 
 // --- API handlers ---

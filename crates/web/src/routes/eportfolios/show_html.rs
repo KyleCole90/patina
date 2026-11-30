@@ -23,7 +23,32 @@ pub(super) async fn html_show(
     req: Request,
 ) -> Response {
     let raw = params.first().map(|(_, v)| v.clone()).unwrap_or_default();
-    page::serve(app, req, move |r| show_page(r, raw)).await
+    page::serve(app, req, move |r| show_page(r, raw, Pick::First)).await
+}
+
+/// `eportfolio_categories#show` (`/eportfolios/:id/:category_name`) and
+/// `eportfolio_entries#show` (`/eportfolios/:id/:category_name/:entry_name`):
+/// the same `eportfolios/show` page on the named category or page.
+pub(super) async fn html_named(
+    State(app): State<AppState>,
+    Path(params): Path<Vec<(String, String)>>,
+    req: Request,
+) -> Response {
+    let get = |i: usize| params.get(i).map(|(_, v)| v.clone());
+    let raw = get(0).unwrap_or_default();
+    let pick = match (get(1), get(2)) {
+        (Some(c), Some(e)) => Pick::Entry(c, e),
+        (Some(c), None) => Pick::Category(c),
+        _ => Pick::First,
+    };
+    page::serve(app, req, move |r| show_page(r, raw, pick)).await
+}
+
+/// Which category and page the show page opens on.
+enum Pick {
+    First,
+    Category(String),
+    Entry(String, String),
 }
 
 /// What the view needs, read while `Env` borrows the request as a [`Call`].
@@ -39,6 +64,10 @@ struct View {
     structure: Vec<(store::EportfolioCategoryRow, Vec<store::EportfolioEntryRow>)>,
     entry_count: usize,
     owner_view: bool,
+    env_owner_view: bool,
+    /// `eportfolios#show` itself (not a named category or page).
+    first_pick: bool,
+    entry_pick: bool,
     manage: bool,
     update: bool,
     templates: Templates,
@@ -47,16 +76,16 @@ struct View {
     now: chrono::NaiveDateTime,
 }
 
-async fn show_page(req: Req, raw: String) -> Result<Response, Fallback> {
+async fn show_page(req: Req, raw: String, pick: Pick) -> Result<Response, Fallback> {
     let Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host, html_format } = req;
     let call = Call { origin: format!("{scheme}://{host}"), ctx, params, enc: Encoding::default() };
-    let view = load(&call, &raw).await;
+    let view = load(&call, &raw, &pick).await;
     let Call { ctx, params, .. } = call;
     let req = Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host, html_format };
     render(&req, view?).await
 }
 
-async fn load(call: &Call, raw: &str) -> Result<View, Fallback> {
+async fn load(call: &Call, raw: &str, pick: &Pick) -> Result<View, Fallback> {
     let e = Env::new(call, false, false).await?;
     if matches!(e.root_settings.get("enable_eportfolios"), Some(yaml_rust2::Yaml::Boolean(true))) {
         return Err(Fallback("eportfolio deprecation notice flag"));
@@ -83,7 +112,9 @@ async fn load(call: &Call, raw: &str) -> Result<View, Fallback> {
     let update = e.ep_grants(&facts, &ep, "update").await?;
     e.ensure_defaults(&ep).await?;
     let me = e.me();
-    let owner_view = me == Some(ep.user_id) && call.params.get("view") != Some("preview");
+    // ENV `owner_view`; only `eportfolios#show` also sets `@owner_view` for the template
+    let env_owner_view = me == Some(ep.user_id) && call.params.get("view") != Some("preview");
+    let owner_view = env_owner_view && matches!(pick, Pick::First);
     let mut templates = Templates::default();
     // only the page view renders the editing templates
     if manage && !owner_view {
@@ -97,8 +128,34 @@ async fn load(call: &Call, raw: &str) -> Result<View, Fallback> {
         let entries = store::list_entries_for_category(e.pool, c.id).await?;
         structure.push((c, entries));
     }
-    let (cat, entries) = structure.first().ok_or(Fallback("eportfolio without a category"))?;
-    let page = entries.first().cloned().ok_or(Fallback("eportfolio category without a page"))?;
+    let by_slug = |slug: &str| {
+        let hits: Vec<_> = structure.iter().filter(|(c, _)| c.slug.as_deref() == Some(slug)).collect();
+        match hits.as_slice() {
+            [one] => Ok(*one),
+            [] => Err(Fallback("eportfolio named category missing")),
+            _ => Err(Fallback("eportfolio named category slug ties")),
+        }
+    };
+    let (cat, page) = match pick {
+        Pick::First => {
+            let (cat, entries) = structure.first().ok_or(Fallback("eportfolio without a category"))?;
+            (cat, entries.first().cloned().ok_or(Fallback("eportfolio category without a page"))?)
+        }
+        Pick::Category(slug) => {
+            let (cat, entries) = by_slug(slug)?;
+            (cat, entries.first().cloned().ok_or(Fallback("eportfolio category without a page"))?)
+        }
+        Pick::Entry(cslug, eslug) => {
+            let (cat, entries) = by_slug(cslug)?;
+            let hits: Vec<_> = entries.iter().filter(|e| e.slug.as_deref() == Some(eslug.as_str())).collect();
+            let [one] = hits.as_slice() else { return Err(Fallback("eportfolio named page missing or ambiguous")) };
+            // its content renders with the legacy math handling
+            if one.content.as_deref().is_some_and(|c| c.contains("equation")) {
+                return Err(Fallback("eportfolio named page legacy math content"));
+            }
+            (cat, (*one).clone())
+        }
+    };
     let (sections, textarea) = parse_sections(page.content.as_deref())?;
     if !owner_view {
         // `page_section["content"]` on a String is a substring lookup
@@ -127,6 +184,9 @@ async fn load(call: &Call, raw: &str) -> Result<View, Fallback> {
         structure,
         entry_count,
         owner_view,
+        env_owner_view,
+        first_pick: matches!(pick, Pick::First),
+        entry_pick: matches!(pick, Pick::Entry(..)),
         manage,
         update,
         templates,
@@ -261,8 +321,10 @@ async fn render(req: &Req, v: View) -> Result<Response, Fallback> {
     .await?;
     env.insert("eportfolio_id".into(), json!(ep.id.to_string()));
     env.insert("category_id".into(), json!(v.cat_id.to_string()));
-    env.insert("owner_view".into(), json!(v.owner_view));
-    env.insert("show_eportfolio_deprecation_notice".into(), json!(false));
+    env.insert("owner_view".into(), json!(v.env_owner_view));
+    if v.first_pick {
+        env.insert("show_eportfolio_deprecation_notice".into(), json!(false));
+    }
     let me = shell.user.id;
     let unfiled = canvas_db::files_store::get_or_create_unfiled_folder(pool, "User", me, 0, now).await?;
     env.insert("folder_id".into(), json!(unfiled.id.to_string()));
@@ -313,6 +375,8 @@ async fn render(req: &Req, v: View) -> Result<Response, Fallback> {
     let content = format!("<div id=\"eportfolio_portal_mount\"></div>\n{content}{}", footer(&v));
 
     let page = Page {
+        // `use_new_math_equation_handling?` is false in `eportfolio_entries`
+        legacy_math: v.entry_pick,
         title: Some(format!("{}: {}: {}", page_name, v.cat_name, ep_name)),
         js_bundles: vec!["eportfolio", "eportfolios_wizard_box"],
         deferred_js_bundles: vec!["eportfolios_wizard_box"],
