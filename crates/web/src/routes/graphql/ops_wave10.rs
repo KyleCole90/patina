@@ -1374,19 +1374,49 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
     };
 
     // 8. Broadcast & observer-alert side-effect guards BEFORE writing.
-    if gw7::has_any_notification(
-        pool,
-        &[
-            "New Discussion Topic",
-            "New Announcement",
-            "Announcement Created By You",
-        ],
-    )
-    .await
-    .map_err(db_err)?
+    // `Announcement`'s policy replaces `DiscussionTopic`'s: a published course
+    // announcement that's available now sends both of its notifications.
+    let ann_broadcast = if is_announcement
+        && context_type == "Course"
+        && !should_not_post_yet
+        && final_ws == "active"
     {
-        return Err(Fallback("graphql: CreateDiscussionTopic broadcast notification"));
-    }
+        if should_lock_yet {
+            if gw7::has_any_notification(pool, &["New Announcement", "Announcement Created By You"])
+                .await
+                .map_err(db_err)?
+            {
+                return Err(Fallback("graphql: CreateDiscussionTopic broadcast notification"));
+            }
+            None
+        } else {
+            crate::notifications::plan_announcement(
+                pool,
+                &crate::notifications::AnnouncementFacts {
+                    course_id: context_id,
+                    root_account_id,
+                    author: Some(req.user_id),
+                    locked: final_locked,
+                    section_specific: is_section_specific,
+                    message: stored_message,
+                },
+            )
+            .await?
+        }
+    } else if is_announcement && context_type == "Course" {
+        // a post_delayed (or unpublished) announcement isn't new yet: no broadcast
+        None
+    } else {
+        let names: &[&str] = if is_announcement {
+            &["New Announcement", "Announcement Created By You"]
+        } else {
+            &["New Discussion Topic", "New Announcement", "Announcement Created By You"]
+        };
+        if gw7::has_any_notification(pool, names).await.map_err(db_err)? {
+            return Err(Fallback("graphql: CreateDiscussionTopic broadcast notification"));
+        }
+        None
+    };
     if is_announcement
         && context_type == "Course"
         && final_ws == "active"
@@ -1650,6 +1680,11 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
                 .map_err(db_err)?;
             }
         }
+    }
+
+    if let Some(b) = ann_broadcast {
+        let base = crate::notifications::base_url(&req.call.ctx);
+        b.send(pool, &base, topic_id, stored_title, stored_message, now).await?;
     }
 
     // 11. Build GraphQL response.

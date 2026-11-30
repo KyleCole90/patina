@@ -523,3 +523,49 @@ pub async fn account_settings(pool: &PgPool, account_id: i64) -> Result<Option<S
         .await
         .map(Option::flatten)
 }
+
+/// Any active observer enrollment in the course.
+pub async fn course_has_observers(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.enrollments WHERE course_id = $1 AND type = 'ObserverEnrollment' \
+         AND workflow_state NOT IN ('deleted', 'rejected', 'completed', 'inactive'))",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// Any role override of these permissions anywhere.
+pub async fn role_overrides_any(pool: &PgPool, permissions: &[&str]) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM public.role_overrides WHERE permission = ANY($1))")
+        .bind(permissions)
+        .fetch_one(pool)
+        .await
+}
+
+/// `lock_all_announcements` on the course or anywhere up its account chain.
+pub async fn course_locks_announcements(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.courses WHERE id = $1 AND settings LIKE '%lock_all_announcements%') \
+         OR EXISTS (SELECT 1 FROM public.accounts WHERE settings LIKE '%lock_all_announcements%')",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// Whether each user has an active student enrollment in the course.
+pub async fn all_students(pool: &PgPool, course_id: i64, users: &[i64]) -> Result<bool, sqlx::Error> {
+    let n: i64 = sqlx::query_scalar(
+        "SELECT count(DISTINCT user_id) FROM public.enrollments WHERE course_id = $1 AND user_id = ANY($2) \
+         AND workflow_state = 'active' AND type = 'StudentEnrollment'",
+    )
+    .bind(course_id)
+    .bind(users)
+    .fetch_one(pool)
+    .await?;
+    let mut distinct = users.to_vec();
+    distinct.sort_unstable();
+    distinct.dedup();
+    Ok(n == distinct.len() as i64)
+}

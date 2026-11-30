@@ -342,3 +342,164 @@ pub(crate) fn appointment_canceled_by_user(
         from_name: Some(m.updating_user.to_string()),
     }
 }
+
+/// `New Announcement` and `Announcement Created By You` for a published, available
+/// course announcement, planned before the topic's writes; [`AnnouncementBroadcast::send`]
+/// renders and writes them once the topic is saved.
+pub(crate) struct AnnouncementBroadcast {
+    items: Vec<(Notification, Plan)>,
+    course_id: i64,
+    course_name: String,
+    root_account_id: i64,
+    replyable: bool,
+}
+
+/// What `plan_announcement` needs about the course and topic.
+pub(crate) struct AnnouncementFacts<'a> {
+    pub course_id: i64,
+    pub root_account_id: i64,
+    pub author: Option<i64>,
+    /// After the save.
+    pub locked: bool,
+    pub section_specific: bool,
+    pub message: Option<&'a str>,
+}
+
+pub(crate) async fn plan_announcement(
+    pool: &canvas_db::PgPool,
+    f: &AnnouncementFacts<'_>,
+) -> Result<Option<AnnouncementBroadcast>, crate::api::Fallback> {
+    use crate::api::Fallback;
+    let mut items = Vec::new();
+    // `new_announcement_recipients`: participants (observers too) who can read
+    // announcements, minus the author
+    let recipients = {
+        let names = ["New Announcement", "Announcement Created By You"];
+        if !canvas_db::calendar_rows::has_any_notification(pool, &names).await? {
+            return Ok(None);
+        }
+        if f.section_specific {
+            return Err(Fallback("notification: section-specific announcement"));
+        }
+        if ns::course_has_observers(pool, f.course_id).await? {
+            return Err(Fallback("notification: announcement observers"));
+        }
+        if ns::role_overrides_any(pool, &["read_announcements", "post_to_forum"]).await? {
+            return Err(Fallback("notification: announcement role overrides"));
+        }
+        let mut users = ns::course_participants_by_date(pool, f.course_id).await?;
+        users.retain(|u| Some(*u) != f.author);
+        users
+    };
+    if let Some(p) = plan(pool, "New Announcement", &recipients, f.root_account_id).await? {
+        items.push(p);
+    }
+    if let Some(author) = f.author {
+        if let Some((n, p)) = plan(pool, "Announcement Created By You", &[author], f.root_account_id).await? {
+            if !p.deliveries.is_empty() {
+                return Err(Fallback("notification: announcement created by you template"));
+            }
+            items.push((n, p));
+        }
+    }
+    if items.iter().any(|(_, p)| !p.deliveries.is_empty()) {
+        // the html template's reply note (`grants_right?(user, :reply)`): students
+        // reply unless the topic is locked; comments_disabled isn't modeled
+        if ns::course_locks_announcements(pool, f.course_id).await? {
+            return Err(Fallback("notification: announcement comments disabled"));
+        }
+        if canvas_db::assignments_store::course_may_be_concluded(pool, f.course_id).await? {
+            return Err(Fallback("notification: announcement in a concluded course"));
+        }
+        let users: Vec<i64> = items.iter().flat_map(|(_, p)| p.deliveries.iter().map(|d| d.user_id)).collect();
+        if !ns::all_students(pool, f.course_id, &users).await? {
+            return Err(Fallback("notification: announcement recipient role"));
+        }
+        simple_paragraphs(f.message.unwrap_or(""))?;
+    }
+    let course_name = ns::names(pool, "courses", &[f.course_id]).await?.pop().unwrap_or_default();
+    Ok(Some(AnnouncementBroadcast {
+        items,
+        course_id: f.course_id,
+        course_name,
+        root_account_id: f.root_account_id,
+        replyable: !f.locked,
+    }))
+}
+
+/// Markup `html_to_simple_html` and `html_to_text` leave as written: `<p>` paragraphs
+/// of plain text.
+fn simple_paragraphs(html: &str) -> Result<(), crate::api::Fallback> {
+    let mut rest = html;
+    if rest.is_empty() {
+        return Err(crate::api::Fallback("notification: announcement message markup"));
+    }
+    while !rest.is_empty() {
+        let Some(inner) = rest.strip_prefix("<p>") else {
+            return Err(crate::api::Fallback("notification: announcement message markup"));
+        };
+        let Some(end) = inner.find("</p>") else {
+            return Err(crate::api::Fallback("notification: announcement message markup"));
+        };
+        let text = &inner[..end];
+        if text.is_empty() || text.contains(['<', '>', '&']) || text.trim() != text {
+            return Err(crate::api::Fallback("notification: announcement message markup"));
+        }
+        rest = &inner[end + 4..];
+    }
+    Ok(())
+}
+
+impl AnnouncementBroadcast {
+    pub(crate) async fn send(
+        self,
+        pool: &canvas_db::PgPool,
+        base: &str,
+        topic_id: i64,
+        title: &str,
+        message: Option<&str>,
+        now: chrono::NaiveDateTime,
+    ) -> Result<(), crate::api::Fallback> {
+        for (n, p) in &self.items {
+            let rendered = if p.deliveries.is_empty() {
+                Vec::new()
+            } else {
+                let r = new_announcement(base, self.course_id, &self.course_name, topic_id, title, message.unwrap_or(""), self.replyable)?;
+                vec![r; p.deliveries.len()]
+            };
+            ns::write(pool, n, p, "DiscussionTopic", topic_id, Some(self.root_account_id), &rendered, now).await?;
+        }
+        Ok(())
+    }
+}
+
+/// `new_announcement.email.erb` and `.email.html.erb` for a student recipient (who
+/// can reply unless the topic is locked), with a message [`simple_paragraphs`] accepted.
+fn new_announcement(
+    base: &str,
+    course_id: i64,
+    course_name: &str,
+    topic_id: i64,
+    title: &str,
+    message: &str,
+    replyable: bool,
+) -> Result<Rendered, crate::api::Fallback> {
+    let link = format!("{base}/courses/{course_id}/announcements/{topic_id}");
+    let text = html_text(message).map_err(crate::api::Fallback)?;
+    let body = format!("{text}\n\n\n{link}\n");
+    let inner = if replyable {
+        format!(
+            "\n{message}\n\n\n<p>\n    Replies to this email will be posted as a reply to the announcement, which will be seen by everyone in the course.\n</p>\n"
+        )
+    } else {
+        format!("\n{message}\n\n\n")
+    };
+    let footer = format!("<a href=\"{}\">\n    View announcement\n  </a>", html_escape(&link));
+    Ok(Rendered {
+        subject: format!("{title}: {course_name}"),
+        body: with_footer(base, &body),
+        html_body: layout(base, &inner, Some(&footer)),
+        url: Some(link),
+        from_name: Some(course_name.to_string()),
+    })
+}
