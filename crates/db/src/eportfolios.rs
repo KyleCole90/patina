@@ -516,6 +516,23 @@ pub async fn user_has_recent_submissions(pool: &PgPool, user_id: i64) -> Result<
     .await
 }
 
+/// `@portfolio.user.submissions.where(id:).first&.assignment&.title`: the
+/// owner's non-deleted submission's assignment title.
+pub async fn owner_submission_assignment_title(
+    pool: &PgPool,
+    user_id: i64,
+    submission_id: i64,
+) -> Result<Option<Option<String>>, Error> {
+    sqlx::query_scalar(
+        "SELECT a.title FROM submissions s JOIN assignments a ON a.id = s.assignment_id \
+         WHERE s.user_id = $1 AND s.id = $2 AND s.workflow_state <> 'deleted'",
+    )
+    .bind(user_id)
+    .bind(submission_id)
+    .fetch_optional(pool)
+    .await
+}
+
 pub async fn submission_exists_for_user(
     pool: &PgPool,
     user_id: i64,
@@ -622,6 +639,80 @@ pub async fn entry_page_comments(
          WHERE c.page_type = 'EportfolioEntry' AND c.page_id = $1 ORDER BY c.created_at DESC",
     )
     .bind(entry_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `@portfolio.attachments.not_deleted.where(display_name: "eportfolio.zip",
+/// workflow_state: [...], user_id:)`, oldest first.
+pub async fn eportfolio_zip_attachments(
+    pool: &PgPool,
+    eportfolio_id: i64,
+    user_id: i64,
+) -> Result<Vec<crate::submissions_rows::SubmissionZipAttachmentRow>, Error> {
+    let cols = crate::submissions_rows::ZIP_ATT_COLS;
+    let sql = format!(
+        "SELECT {cols} FROM public.attachments \
+         WHERE context_type = 'Eportfolio' AND context_id = $1 AND file_state <> 'deleted' \
+           AND display_name = 'eportfolio.zip' \
+           AND workflow_state IN ('to_be_zipped', 'zipping', 'zipped', 'unattached') \
+           AND user_id = $2 \
+         ORDER BY created_at ASC, id ASC"
+    );
+    sqlx::query_as(&sql).bind(eportfolio_id).bind(user_id).fetch_all(pool).await
+}
+
+/// `@portfolio.attachments.build(display_name: "eportfolio.zip")` saved as
+/// `to_be_zipped` with `file_state` "0" (the domain root's namespace).
+pub async fn create_eportfolio_zip_attachment(
+    pool: &PgPool,
+    eportfolio_id: i64,
+    user_id: i64,
+    root_account_id: i64,
+    uuid: &str,
+    now: NaiveDateTime,
+) -> Result<crate::submissions_rows::SubmissionZipAttachmentRow, Error> {
+    let cols = crate::submissions_rows::ZIP_ATT_COLS;
+    let sql = format!(
+        "INSERT INTO public.attachments ( \
+             context_id, context_type, content_type, display_name, uuid, \
+             created_at, updated_at, modified_at, workflow_state, file_state, \
+             user_id, namespace, root_account_id, category, \
+             visibility_level, only_visible_to_overrides \
+         ) VALUES ( \
+             $1, 'Eportfolio', 'unknown/unknown', 'eportfolio.zip', $2, \
+             $3, $3, $3, 'to_be_zipped', '0', \
+             $4, $5, $6, 'uncategorized', \
+             'inherit', FALSE \
+         ) RETURNING {cols}"
+    );
+    sqlx::query_as(&sql)
+        .bind(eportfolio_id)
+        .bind(uuid)
+        .bind(now)
+        .bind(user_id)
+        .bind(format!("account_{root_account_id}"))
+        .bind(root_account_id)
+        .fetch_one(pool)
+        .await
+}
+
+/// The owner's recent submissions as `eportfolios#recent_submissions` orders
+/// them (`COALESCE(submitted_at, created_at) DESC`): `(id, assignment_id,
+/// course_id, assignment title, course name, attachment_ids, sort key)`.
+pub async fn owner_recent_submissions(
+    pool: &PgPool,
+    user_id: i64,
+) -> Result<Vec<(i64, i64, i64, Option<String>, Option<String>, Option<String>, NaiveDateTime)>, Error> {
+    sqlx::query_as(
+        "SELECT s.id, s.assignment_id, c.id, a.title, c.name, s.attachment_ids, COALESCE(s.submitted_at, s.created_at) \
+         FROM submissions s JOIN courses c ON c.id = s.course_id JOIN assignments a ON a.id = s.assignment_id \
+         WHERE s.user_id = $1 AND s.workflow_state IN ('submitted', 'graded') \
+           AND c.workflow_state NOT IN ('created', 'claimed', 'deleted') \
+           AND a.workflow_state NOT IN ('unpublished', 'deleted') \
+         ORDER BY 7 DESC",
+    )
+    .bind(user_id)
     .fetch_all(pool)
     .await
 }

@@ -143,8 +143,75 @@ async fn html_user_index(State(app): State<AppState>, req: Request) -> Response 
     user_index_html::html_user_index(State(app), req).await
 }
 
-async fn web_export(State(app): State<AppState>, req: Request) -> Response {
-    fallback_req(app, req, "ContentZipper delayed job").await
+async fn web_export(
+    State(app): State<AppState>,
+    Path(params): Path<Vec<(String, String)>>,
+    req: Request,
+) -> Response {
+    if !wants_json(&req) {
+        return fallback_req(app, req, "ContentZipper delayed job").await;
+    }
+    let xhr = is_xhr(&req);
+    api::serve(app, req, move |call| async move {
+        if call.ctx.login.is_none() {
+            return Ok(web_unauthenticated(&call));
+        }
+        let e = Env::new(&call, false, xhr).await?;
+        web_export_action(&e, params).await.map(|r| e.finish(r))
+    })
+    .await
+}
+
+/// `eportfolios#export` as JSON: the owner's latest `eportfolio.zip`, or a
+/// fresh one queued for `ContentZipper`. An existing zip (redirect, flash or
+/// file) goes to Rails.
+async fn web_export_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
+    use canvas_jobs::ruby::{self as ruby_jobs, shard_id_from_default};
+    let id = e.local_id(params.first().map(|(_, v)| v.as_str()).unwrap_or_default())?;
+    let Some(ep) = store::find_active_eportfolio(e.pool, id).await? else {
+        return Err(Fallback("non-API 404 error page"));
+    };
+    let facts = e.load_facts(&[ep.user_id]).await?;
+    if !e.ep_grants(&facts, &ep, "update").await? {
+        return Ok(e.unauthorized());
+    }
+    let me = e.me().ok_or(Fallback("export without a user"))?;
+    let now = e.now();
+    let mut atts = store::eportfolio_zip_attachments(e.pool, ep.id, me).await?;
+    let mut attachment = atts.pop();
+    // `@attachments.where.not(id: @attachment).find_each(&:destroy_permanently_plus)`
+    if !atts.is_empty() {
+        if atts.iter().any(|a| a.filename.is_some()) {
+            return Err(Fallback("eportfolio export destroy stored file"));
+        }
+        let ids: Vec<i64> = atts.iter().map(|a| a.id).collect();
+        canvas_db::submissions_rows::delete_attachments_permanently(e.pool, &ids).await?;
+    }
+    if let Some(att) = &attachment {
+        // `stale_zip_file?`
+        let created = att.created_at.ok_or(Fallback("eportfolio export zip without created_at"))?;
+        let newest = store::list_entries_for_eportfolio(e.pool, ep.id).await?.iter().map(|x| x.updated_at).max();
+        if created < now - chrono::Duration::hours(1) || newest.is_some_and(|n| created < n) {
+            if att.filename.is_some() {
+                return Err(Fallback("eportfolio export destroy stale stored file"));
+            }
+            canvas_db::submissions_rows::delete_attachments_permanently(e.pool, &[att.id]).await?;
+            attachment = None;
+        }
+    }
+    if attachment.is_some() {
+        return Err(Fallback("eportfolio export existing zip"));
+    }
+    let root = e.call.ctx.domain_root_account.id;
+    let uuid = crate::file_store::generate_uuid();
+    let created = store::create_eportfolio_zip_attachment(e.pool, ep.id, me, root, &uuid, now).await?;
+    let shard_id = shard_id_from_default(e.shard);
+    let (job, opts) = ruby_jobs::content_zipper_process_attachment(created.id, shard_id);
+    let mut conn = e.pool.acquire().await.map_err(canvas_db::Error::from)?;
+    ruby_jobs::enqueue(&mut conn, &job, &opts, now)
+        .await
+        .map_err(|_| Fallback("eportfolio export enqueue ContentZipper"))?;
+    Ok(e.call.json(crate::routes::submissions::zip_attachment_json(&created, now)))
 }
 
 async fn html_entry_submission(State(app): State<AppState>, req: Request) -> Response {
@@ -222,8 +289,10 @@ async fn web_show(
         return show_html::html_show(State(app), Path(params), req).await;
     }
     let xhr = is_xhr(&req);
+    let headers = req.headers().clone();
     api::serve(app, req, move |call| async move {
-        let e = Env::new(&call, false, xhr).await?;
+        let mut e = Env::new(&call, false, xhr).await?;
+        e.session_ep_ids = session_eportfolio_ids(&call, &headers)?.map(|(_, ids)| ids);
         web_show_action(&e, params).await.map(|r| e.finish(r))
     })
     .await
@@ -460,7 +529,18 @@ async fn web_method_override(
     req: Request,
 ) -> Response {
     if !wants_json(&req) {
-        return fallback_req(app, req, "eportfolio HTML form").await;
+        // the page's `#delete_eportfolio_form`
+        let headers = req.headers().clone();
+        let xhr = is_xhr(&req);
+        return api::serve_json(app, req, move |call| async move {
+            let delete = call.params.get("_method").is_some_and(|m| m.eq_ignore_ascii_case("delete"));
+            if !delete || call.ctx.login.is_none() {
+                return Err(Fallback("eportfolio HTML form"));
+            }
+            let e = Env::new(&call, false, xhr).await?;
+            web_destroy_html(&e, params, &headers).await
+        })
+        .await;
     }
     let xhr = is_xhr(&req);
     api::serve_json(app, req, move |call| async move {
@@ -526,6 +606,31 @@ async fn entry_method_override(
     .await
 }
 
+/// The session and its `eportfolio_ids` (Integers), or `None` without a
+/// cookie key to read it with.
+fn session_eportfolio_ids(
+    call: &Call,
+    headers: &axum::http::HeaderMap,
+) -> Result<Option<(crate::routes::auth::session_cookie::SessionHash, Vec<i64>)>, Fallback> {
+    use crate::routes::auth::session_cookie::{SessionHash, SessionVal};
+    let Some(key) = call.ctx.app.cookie_key.as_ref() else {
+        return Ok(None);
+    };
+    let now = call.ctx.clock.now().timestamp();
+    let sess = SessionHash::from_headers_with_expiry(key, headers, now, call.ctx.session_expire_after);
+    let ids = match sess.get("eportfolio_ids") {
+        None | Some(SessionVal::Nil) => vec![],
+        Some(SessionVal::Array(a)) => {
+            a.iter().map(|v| match v {
+                SessionVal::Int(i) => Ok(*i),
+                _ => Err(Fallback("session eportfolio_ids")),
+            }).collect::<Result<_, _>>()?
+        }
+        Some(_) => return Err(Fallback("session eportfolio_ids")),
+    };
+    Ok(Some((sess, ids)))
+}
+
 // --- Shared environment & policy evaluation ---
 
 struct Env<'a> {
@@ -534,6 +639,8 @@ struct Env<'a> {
     shard: i64,
     xhr: bool,
     root_settings: Settings,
+    /// `session[:eportfolio_ids]`, when the handler read the session.
+    session_ep_ids: Option<Vec<i64>>,
 }
 
 impl<'a> Env<'a> {
@@ -552,7 +659,7 @@ impl<'a> Env<'a> {
             return Err(Fallback("require_confirmed_email"));
         }
         let shard = canvas_db::default_shard_id(pool).await?;
-        Ok(Env { call, pool, shard, xhr, root_settings })
+        Ok(Env { call, pool, shard, xhr, root_settings, session_ep_ids: None })
     }
 
     fn finish(&self, res: Response) -> Response {
@@ -707,8 +814,12 @@ impl<'a> Env<'a> {
                     return Ok(true);
                 }
                 // Private portfolio with a session cookie may carry `session[:eportfolio_ids]`
-                if !spam && enabled && self.call.ctx.session.is_some() {
-                    return Err(Fallback("session eportfolio_ids"));
+                if !spam && enabled {
+                    match &self.session_ep_ids {
+                        Some(ids) => return Ok(ids.contains(&ep.id)),
+                        None if self.call.ctx.session.is_some() => return Err(Fallback("session eportfolio_ids")),
+                        None => {}
+                    }
                 }
                 Ok(false)
             }
@@ -1114,6 +1225,101 @@ async fn web_destroy_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outco
     Ok(e.call.json(Value::Object(outer)))
 }
 
+/// `eportfolios#destroy` as HTML: a flash notice and a redirect to the
+/// user's profile.
+async fn web_destroy_html(e: &Env<'_>, params: Vec<(String, String)>, headers: &axum::http::HeaderMap) -> Outcome {
+    use crate::routes::auth::session_cookie::SessionHash;
+    let id = e.local_id(params.first().map(|(_, v)| v.as_str()).unwrap_or_default())?;
+    let Some(ep) = store::find_active_eportfolio(e.pool, id).await? else {
+        return Err(Fallback("non-API 404 error page"));
+    };
+    let facts = e.load_facts(&[ep.user_id]).await?;
+    if !e.ep_grants(&facts, &ep, "delete").await? {
+        return Err(Fallback("eportfolio unauthorized HTML"));
+    }
+    let me = e.me().ok_or(Fallback("eportfolio HTML form"))?;
+    let key = e.call.ctx.app.cookie_key.as_ref().filter(|_| e.call.ctx.app.test_mode).ok_or(Fallback("eportfolio HTML flash"))?;
+    let now_ts = e.call.ctx.clock.now().timestamp();
+    let mut sess = SessionHash::from_headers_with_expiry(key, headers, now_ts, e.call.ctx.session_expire_after);
+    if !sess.flash_keep_set("notice", "ePortfolio successfully deleted") {
+        return Err(Fallback("eportfolio HTML flash"));
+    }
+    store::soft_delete_eportfolio(e.pool, ep.id, e.now()).await?;
+    let mut res = crate::redirect::found(&format!("{}/about/{me}", e.call.origin));
+    res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, now_ts));
+    res.extensions_mut().insert(crate::page::FlashSwept);
+    Ok(e.finish(res))
+}
+
+/// `submission_json(s, s.assignment, @current_user, session)` plus the
+/// eportfolio page's `assignment_name`, `course_name`, `attachment_count` and
+/// `preview_url`, course by course.
+async fn recent_submissions_json(
+    e: &Env<'_>,
+    me: i64,
+    subs: &[(i64, i64, i64, Option<String>, Option<String>, Option<String>, NaiveDateTime)],
+) -> Result<Vec<Value>, Fallback> {
+    use canvas_serializers::assignment::{AssignmentNeed, AssignmentRows, AssignmentView};
+    use canvas_serializers::submission::SubmissionArgs;
+    if subs.iter().any(|s| s.5.as_deref().is_some_and(|a| !a.trim().is_empty())) {
+        return Err(Fallback("recent_submissions attachment_count"));
+    }
+    let call = e.call;
+    let root = call.ctx.domain_root_account.id;
+    let now = e.now();
+    let enc_key = call.ctx.app.encryption_keys.first().map(String::as_str).ok_or(Fallback("encryption_key missing"))?;
+    let jwt_key = super::assignments::jwt_encryption_key()?;
+    let mut by_id: std::collections::HashMap<i64, Value> = std::collections::HashMap::new();
+    let mut courses: Vec<i64> = subs.iter().map(|s| s.2).collect();
+    courses.sort_unstable();
+    courses.dedup();
+    for course in courses {
+        let mine: Vec<_> = subs.iter().filter(|s| s.2 == course).collect();
+        let need = AssignmentNeed {
+            course: Some(course),
+            assignments: mine.iter().map(|s| s.1).collect(),
+            submissions: mine.iter().map(|s| s.0).collect(),
+            viewer: Some(me),
+            ..AssignmentNeed::default()
+        };
+        let rows = AssignmentRows::load(e.pool, &need, root, now).await?;
+        let (gscope, cw_scope) = rows.policy_scopes(Some(me), root);
+        let mut perm = super::assignments::CwPerm::load(call, &gscope, &cw_scope).await?;
+        let out = perm
+            .ask(|p| {
+                let v = super::courses::view(call, p, &rows.base);
+                let av = AssignmentView { view: &v, rows: &rows, encryption_key: enc_key, jwt_key };
+                mine.iter()
+                    .map(|s| {
+                        av.submission_json(&SubmissionArgs { submission: s.0, assignment: s.1, ..SubmissionArgs::default() })
+                            .map(|j| (s.0, j))
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .await?
+            .map_err(|canvas_serializers::Unported(why)| Fallback(why))?;
+        for (id, j) in out {
+            by_id.insert(id, Value::Object(j));
+        }
+    }
+    let mut items = Vec::with_capacity(subs.len());
+    for s in subs {
+        let mut j = by_id.remove(&s.0).ok_or(Fallback("recent_submissions submission row"))?;
+        if let Value::Object(m) = &mut j {
+            m.insert("assignment_name".into(), json!(s.3));
+            m.insert("course_name".into(), json!(s.4));
+            m.insert("attachment_count".into(), json!(0));
+            m.insert(
+                "preview_url".into(),
+                // `context_url` here gives the path
+                json!(format!("/courses/{}/assignments/{}/submissions/{me}", s.2, s.1)),
+            );
+        }
+        items.push(j);
+    }
+    Ok(items)
+}
+
 async fn web_recent_submissions_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
     let raw_id = params.first().map(|(_, v)| v.as_str()).unwrap_or_default();
     let id = e.local_id(raw_id)?;
@@ -1125,15 +1331,17 @@ async fn web_recent_submissions_action(e: &Env<'_>, params: Vec<(String, String)
         return Ok(e.unauthorized());
     }
     if e.ep_grants(&facts, &ep, "manage").await? && e.me() == Some(ep.user_id) {
-        if store::user_has_recent_submissions(e.pool, ep.user_id).await? {
-            return Err(Fallback("submission_json serializer"));
+        let subs = store::owner_recent_submissions(e.pool, ep.user_id).await?;
+        if subs.windows(2).any(|w| w[0].6 == w[1].6) {
+            return Err(Fallback("recent_submissions order ties"));
         }
-        let Some(page) = Page::from_params(&e.call.params, 0) else {
+        let Some(page) = Page::from_params(&e.call.params, subs.len()) else {
             return Ok(e.call.error(ApiError::Status(StatusCode::NOT_FOUND)));
         };
+        let items = recent_submissions_json(e, ep.user_id, page.slice(&subs)).await?;
         let base = format!("{}/eportfolios/{raw_id}/recent_submissions", e.call.origin);
         let link = page.link_header(&base, &e.call.params);
-        Ok(api::with_link(e.call.json(Value::Array(vec![])), &link))
+        Ok(api::with_link(e.call.json(Value::Array(items)), &link))
     } else {
         Ok(e.call.json(Value::Array(vec![])))
     }

@@ -119,20 +119,27 @@ async fn developer_keys_page(req: Req, account: String) -> Result<Response, Fall
 }
 
 async fn accessibility(State(app): State<AppState>, Path(course): Path<String>, req: Request) -> Response {
-    page::serve(app, req, move |req| accessibility_page(req, course)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| accessibility_page(req, course, headers)).await
 }
 
 /// `Course::MAX_ACCESSIBILITY_SCAN_RESOURCES`.
 const MAX_SCAN_RESOURCES: i64 = 1000;
 
-async fn accessibility_page(req: Req, course: String) -> Result<Response, Fallback> {
+async fn accessibility_page(req: Req, course: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     let course = id(&course)?;
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load(&req, &shell, course, &["update"]).await?;
     // check_authorized_action: the tab, then [:read, :update]
     let tab = ctx.tabs().iter().any(|t| t.id == page::nav::TabId::Builtin(page::nav::TAB_ACCESSIBILITY));
     if !tab || !(ctx.can("read") || ctx.can("update")) {
-        return Err(Fallback("not authorized"));
+        // `render_unauthorized_action` from the before_action, before any js_env
+        let opts = crate::routes::discussions::pages::CourseUnauthOpts {
+            halted_before_action: true,
+            js_env_from_view: true,
+            ..Default::default()
+        };
+        return crate::routes::discussions::pages::render_course_unauthorized(&req, &shell, ctx, &headers, opts).await;
     }
     let pool = req.ctx.app.db.default_pool();
     let count = canvas_db::nav_tabs::accessibility_resource_count(pool, course).await?;

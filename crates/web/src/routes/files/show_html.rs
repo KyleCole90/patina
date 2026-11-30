@@ -71,12 +71,54 @@ async fn show_page_in(req: Req, owner: Owner, raw_cid: String, raw_id: String) -
     let req = Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host, html_format };
     match view? {
         Loaded::Page(v) => render(&req, v).await,
+        Loaded::NotFound(course) => not_found(&req, course).await,
         Loaded::Redirect(_) => unreachable!(),
     }
 }
 
+/// `rescue_action_in_public` for RecordNotFound: `shared/errors/404_message`
+/// in the layout (404s write no ErrorReport).
+async fn not_found(req: &Req, course: Option<i64>) -> Result<Response, Fallback> {
+    let shell = Shell::load(req).await?;
+    let mut p = Page {
+        title: Some("Page Not Found".into()),
+        js_bundles: vec!["not_found_index"],
+        css_bundles: vec!["not_found_index"],
+        // FilesController's `before_action { |c| c.active_tab = "files" }`
+        active_tab: Some("files"),
+        content: "<div>\n  <div id=\"not_found_root\"></div>\n\n<div class=\"ic-Error-page\">\n  <h1>Page Not Found</h1>\n</div>\n</div>".into(),
+        ..Default::default()
+    };
+    // `js_env(SENTRY_BOOT_MESSAGE: ...) if ActionController::InvalidAuthenticityToken` (always true)
+    p.env.insert("SENTRY_BOOT_MESSAGE".into(), serde_json::json!("Invalid authenticity token on post"));
+    // `get_context` found the course (`Course.active`) before the file lookup raised
+    let pool = req.ctx.app.db.default_pool();
+    let active = match course {
+        Some(cid) => canvas_db::page_env_store::course_env(pool, cid).await?.filter(|c| c.workflow_state != "deleted").map(|_| cid),
+        None => None,
+    };
+    if let Some(cid) = active {
+        let ctx = CourseShell::load(req, &shell, cid, &[]).await?;
+        p.context_in_env = true;
+        p = ctx.page(p);
+        // `render_rescue_action` clears the crumbs; the course menu stays
+        p.crumbs.clear();
+        p.crumb_ids.clear();
+    }
+    let mut res = page::render(req, &shell, p).await?;
+    *res.status_mut() = axum::http::StatusCode::NOT_FOUND;
+    // the rescue skips `cache_buster`
+    let h = res.headers_mut();
+    h.insert("x-robots-tag", HeaderValue::from_static("noindex, nofollow"));
+    h.insert("cache-control", HeaderValue::from_static("no-cache"));
+    h.remove("pragma");
+    Ok(res)
+}
+
 enum Loaded {
     Page(View),
+    /// No such file in the context (a course's id, for its context).
+    NotFound(Option<i64>),
     /// Inline content off to the safe files domain, which sends the browser back with `fd_cookie_set`.
     Redirect(String),
 }
@@ -96,9 +138,10 @@ async fn load(call: &Call, owner: Owner, raw_cid: &str, raw_id: &str, fullpath: 
     let verifier = call.params.get("verifier").filter(|v| !v.is_empty()).map(str::to_string);
     let pool = call.ctx.app.db.default_pool();
     let kind = if owner == Owner::User { "User" } else { "Course" };
-    let att = fdb::attachment_or_replacement(pool, kind, cid, id)
-        .await?
-        .ok_or(Fallback("files#show HTML 404 page"))?;
+    let Some(att) = fdb::attachment_or_replacement(pool, kind, cid, id).await? else {
+        // `attachment_or_replacement` raises RecordNotFound: the 404 page
+        return Ok(Loaded::NotFound((owner == Owner::Course).then_some(cid)));
+    };
     if att.file_state.as_deref() == Some("deleted") {
         return Err(Fallback("files#show HTML deleted file"));
     }
@@ -218,13 +261,17 @@ async fn render(req: &Req, v: View) -> Result<Response, Fallback> {
     let ct = att.content_type.as_deref().unwrap_or("");
     let size = crate::file_store::number_to_human_size(att.size.unwrap_or(0));
     let (body, bundle) = if let Some(src) = &v.iframe {
-        if shell.flag(crate::page::Owner::Root, "disable_iframe_sandbox_file_show") {
-            return Err(Fallback("files#show HTML iframe sandbox off"));
-        }
-        let sandbox = if ct == "text/html" { "allow-same-origin" } else { "allow-scripts allow-same-origin" };
+        // `js_env.dig(:FEATURES, :disable_iframe_sandbox_file_show)` drops the attribute
+        let sandbox = if shell.flag(crate::page::Owner::Root, "disable_iframe_sandbox_file_show") {
+            ""
+        } else if ct == "text/html" {
+            " sandbox=\"allow-same-origin\""
+        } else {
+            " sandbox=\"allow-scripts allow-same-origin\""
+        };
         (
             format!(
-                "<iframe id=\"file_content\" sandbox=\"{sandbox}\" src=\"{}\" style=\"width: 100%; height: 400px;\" title=\"File Content\">\n    </iframe>",
+                "<iframe id=\"file_content\"{sandbox} src=\"{}\" style=\"width: 100%; height: 400px;\" title=\"File Content\">\n    </iframe>",
                 h(src)
             ),
             Some("file"),

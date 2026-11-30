@@ -837,12 +837,11 @@ pub async fn plan_associations(
     // `Attachment.where(id:).find_each` walks by id.
     atts.sort_by_key(|a| a.id);
     let target = match owner.class {
-        "Course" | "Group" => owner.id.map(|id| (owner.class, id)),
+        // the after_save sees the new record's id, which no file's context can
+        // have yet: every Course or Group file is cross-context
+        "Course" | "Group" => Some((owner.class, owner.id.unwrap_or(i64::MIN))),
         _ => owner.context.filter(|(t, _)| matches!(*t, "Course" | "Group")),
     };
-    if matches!(owner.class, "Course" | "Group") && owner.id.is_none() {
-        return Err(Fallback("attachment association new context"));
-    }
     let atts: Vec<FileRow> = atts
         .into_iter()
         .filter(|a| {

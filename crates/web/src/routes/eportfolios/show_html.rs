@@ -16,6 +16,7 @@ use crate::api::{Call, Encoding, Fallback};
 use crate::page::rce::{RceContext, RceInputs, insert_rce_js_env};
 use crate::page::{self, Crumb, Page, Req, Shell};
 use crate::redirect::html_escape as h;
+use crate::routes::auth::session_cookie::SessionVal;
 
 pub(super) async fn html_show(
     State(app): State<AppState>,
@@ -23,7 +24,8 @@ pub(super) async fn html_show(
     req: Request,
 ) -> Response {
     let raw = params.first().map(|(_, v)| v.clone()).unwrap_or_default();
-    page::serve(app, req, move |r| show_page(r, raw, Pick::First)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |r| show_page(r, raw, Pick::First, headers)).await
 }
 
 /// `eportfolio_categories#show` (`/eportfolios/:id/:category_name`) and
@@ -41,7 +43,8 @@ pub(super) async fn html_named(
         (Some(c), None) => Pick::Category(c),
         _ => Pick::First,
     };
-    page::serve(app, req, move |r| show_page(r, raw, pick)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |r| show_page(r, raw, pick, headers)).await
 }
 
 /// Which category and page the show page opens on.
@@ -74,19 +77,21 @@ struct View {
     /// `@page.page_comments`: `(id, message, user name, created_at)`.
     comments: Vec<(i64, Option<String>, Option<String>, chrono::NaiveDateTime)>,
     now: chrono::NaiveDateTime,
+    /// The session `params[:verifier]` rewrote, as a `Set-Cookie` value.
+    session_cookie: Option<axum::http::HeaderValue>,
 }
 
-async fn show_page(req: Req, raw: String, pick: Pick) -> Result<Response, Fallback> {
+async fn show_page(req: Req, raw: String, pick: Pick, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     let Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host, html_format } = req;
     let call = Call { origin: format!("{scheme}://{host}"), ctx, params, enc: Encoding::default() };
-    let view = load(&call, &raw, &pick).await;
+    let view = load(&call, &raw, &pick, &headers).await;
     let Call { ctx, params, .. } = call;
     let req = Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host, html_format };
     render(&req, view?).await
 }
 
-async fn load(call: &Call, raw: &str, pick: &Pick) -> Result<View, Fallback> {
-    let e = Env::new(call, false, false).await?;
+async fn load(call: &Call, raw: &str, pick: &Pick, headers: &axum::http::HeaderMap) -> Result<View, Fallback> {
+    let mut e = Env::new(call, false, false).await?;
     if matches!(e.root_settings.get("enable_eportfolios"), Some(yaml_rust2::Yaml::Boolean(true))) {
         return Err(Fallback("eportfolio deprecation notice flag"));
     }
@@ -94,9 +99,25 @@ async fn load(call: &Call, raw: &str, pick: &Pick) -> Result<View, Fallback> {
     let Some(ep) = store::find_active_eportfolio(e.pool, id).await? else {
         return Err(Fallback("non-API 404 error page"));
     };
-    if call.params.get("verifier").is_some() && call.params.get("verifier") == ep.uuid.as_deref() {
-        return Err(Fallback("verifier writes session"));
-    }
+    // `session[:eportfolio_ids]`, which the read right checks
+    let mut session = super::session_eportfolio_ids(call, headers)?;
+    let verified = call.params.get("verifier").is_some() && call.params.get("verifier") == ep.uuid.as_deref();
+    let session_cookie = if verified {
+        // `session[:eportfolio_ids] << @portfolio.id`, a fresh `permissions_key`
+        let (sess, ids) = session.as_mut().ok_or(Fallback("verifier writes session"))?;
+        if !call.ctx.app.test_mode {
+            return Err(Fallback("verifier writes session"));
+        }
+        ids.push(ep.id);
+        sess.set("eportfolio_ids", SessionVal::Array(ids.iter().map(|&i| SessionVal::Int(i)).collect()));
+        sess.set_str("permissions_key", &crate::file_store::generate_uuid_v4_like());
+        sess.delete("flash");
+        let key = call.ctx.app.cookie_key.as_ref().ok_or(Fallback("verifier writes session"))?;
+        Some(sess.to_set_cookie(key, call.ctx.clock.now().timestamp()))
+    } else {
+        None
+    };
+    e.session_ep_ids = session.map(|(_, ids)| ids);
     let facts = e.load_facts(&[ep.user_id]).await?;
     if !e.ep_grants(&facts, &ep, "read").await? {
         return Err(Fallback("eportfolio unauthorized HTML"));
@@ -123,6 +144,22 @@ async fn load(call: &Call, raw: &str, pick: &Pick) -> Result<View, Fallback> {
         templates = editing_templates(e.pool, me, &call.ctx.clock.now_naive(), ep.id).await?;
     }
     let cats = store::list_categories(e.pool, ep.id).await?;
+    // `eportfolio_categories#show` on an empty category: an updater gets a
+    // fresh "New Page" (`@portfolio.eportfolio_entries.create`)
+    if let Pick::Category(slug) = pick
+        && update
+        && let [cat] = cats.iter().filter(|c| c.slug.as_deref() == Some(slug.as_str())).collect::<Vec<_>>().as_slice()
+        && store::list_entries_for_category(e.pool, cat.id).await?.is_empty()
+    {
+        if ep.spam_status.is_none() {
+            e.check_spam_settings_empty(true).await?;
+        }
+        let now = e.now();
+        let pos = store::next_entry_position(e.pool, cat.id).await?;
+        store::create_entry(e.pool, ep.id, cat.id, pos, "New Page", Some(true), Some(true), "new-page", None, now)
+            .await?;
+        store::touch_eportfolio(e.pool, ep.id, now).await?;
+    }
     let mut structure = Vec::with_capacity(cats.len());
     for c in cats {
         let entries = store::list_entries_for_category(e.pool, c.id).await?;
@@ -156,7 +193,20 @@ async fn load(call: &Call, raw: &str, pick: &Pick) -> Result<View, Fallback> {
             (cat, (*one).clone())
         }
     };
-    let (sections, textarea) = parse_sections(page.content.as_deref())?;
+    let (mut sections, textarea) = parse_sections(page.content.as_deref())?;
+    // a submission section's preview iframe, for the owner's own submission
+    for sec in &mut sections {
+        if let Section::Rich(r) = sec
+            && let Some((_, sid)) = r.submission
+            && let Some(title) = store::owner_submission_assignment_title(e.pool, ep.user_id, sid).await?
+        {
+            let title = h(&format!("{} preview", title.unwrap_or_default()));
+            r.body = format!(
+                "<iframe class=\"submission_preview\" src=\"/eportfolios/{}/entries/{}/submissions/{sid}\" style=\"border: 1px solid #aaa; width: 100%; height: 300px; display: block; margin-left: auto; margin-right: auto;\" title=\"{title}\">\n          </iframe>",
+                ep.id, page.id
+            );
+        }
+    }
     if !owner_view {
         // `page_section["content"]` on a String is a substring lookup
         if sections.iter().any(|s| match s {
@@ -192,6 +242,7 @@ async fn load(call: &Call, raw: &str, pick: &Pick) -> Result<View, Fallback> {
         templates,
         comments,
         now: call.ctx.clock.now_naive(),
+        session_cookie,
         ep,
     })
 }
@@ -293,8 +344,9 @@ async fn editing_templates(pool: &canvas_db::PgPool, me: i64, now: &chrono::Naiv
     Ok(t)
 }
 
-async fn render(req: &Req, v: View) -> Result<Response, Fallback> {
-    let shell = Shell::load(req).await?;
+async fn render(req: &Req, mut v: View) -> Result<Response, Fallback> {
+    let session_cookie = v.session_cookie.take();
+    let shell = if req.ctx.login.is_some() { Shell::load(req).await? } else { Shell::load_anonymous(req).await? };
     let pool = req.ctx.app.db.default_pool();
     let now = req.ctx.clock.now_naive();
     let assets = page::assets::get().map_err(Fallback)?;
@@ -313,7 +365,7 @@ async fn render(req: &Req, v: View) -> Result<Response, Fallback> {
             pool,
             test_mode: req.ctx.app.test_mode,
             domain: &shell.host,
-            has_user: true,
+            has_user: req.ctx.login.is_some(),
             context: RceContext::None,
             account_chain: None,
         },
@@ -325,10 +377,12 @@ async fn render(req: &Req, v: View) -> Result<Response, Fallback> {
     if v.first_pick {
         env.insert("show_eportfolio_deprecation_notice".into(), json!(false));
     }
-    let me = shell.user.id;
-    let unfiled = canvas_db::files_store::get_or_create_unfiled_folder(pool, "User", me, 0, now).await?;
-    env.insert("folder_id".into(), json!(unfiled.id.to_string()));
-    env.insert("context_code".into(), json!(format!("user_{me}")));
+    if req.ctx.login.is_some() {
+        let me = shell.user.id;
+        let unfiled = canvas_db::files_store::get_or_create_unfiled_folder(pool, "User", me, 0, now).await?;
+        env.insert("folder_id".into(), json!(unfiled.id.to_string()));
+        env.insert("context_code".into(), json!(format!("user_{me}")));
+    }
     env.insert("SKIP_ENHANCING_USER_CONTENT".into(), json!(true));
     env.insert("SECTION_COUNT_IDX".into(), json!(v.sections.len()));
 
@@ -369,7 +423,7 @@ async fn render(req: &Req, v: View) -> Result<Response, Fallback> {
     let content = if v.owner_view {
         owner_content(&v, &origin, &uuid, &csrf)
     } else {
-        let quota = canvas_db::files_store::get_quota(pool, "User", me, Some(shell.site_admin)).await?.0;
+        let quota = canvas_db::files_store::get_quota(pool, "User", shell.user.id, Some(shell.site_admin)).await?.0;
         page_content(&v, &origin, &move_png, &loader_gif, quota, &csrf)
     };
     let content = format!("<div id=\"eportfolio_portal_mount\"></div>\n{content}{}", footer(&v));
@@ -390,7 +444,12 @@ async fn render(req: &Req, v: View) -> Result<Response, Fallback> {
         head_extra,
         ..Page::default()
     };
-    page::render(req, &shell, page).await
+    let mut res = page::render(req, &shell, page).await?;
+    if let Some(cookie) = session_cookie {
+        res.headers_mut().append(axum::http::header::SET_COOKIE, cookie);
+        res.extensions_mut().insert(page::FlashSwept);
+    }
+    Ok(res)
 }
 
 const EDIT_LINK_TEXT: &str = "<i class=\"icon-edit\"></i> Edit This Page";
@@ -515,8 +574,12 @@ fn section_html(idx: &str, section: Option<&Section>, move_png: &str) -> String 
         Some(Section::Rich(r)) => r.stype.as_str(),
         _ => "rich_text",
     };
+    let (read_only, submission_id) = match section {
+        Some(Section::Rich(RichSection { submission: Some((raw, _)), .. })) => ("read_only", h(raw)),
+        _ => ("", "&nbsp;".to_string()),
+    };
     format!(
-        "<div class=\"section \" id=\"page_section_{idx}\">
+        "<div class=\"section {read_only}\" id=\"page_section_{idx}\">
   <a href=\"#\" class=\"move_link no-hover\" title=\"Drag to rearrange sections\"><img alt=\"Drag to rearrange sections\" src=\"{move_png}\" /></a>
   <div class=\"section_type_name\">{type_name}</div>
   <div class=\"links\">
@@ -526,7 +589,7 @@ fn section_html(idx: &str, section: Option<&Section>, move_png: &str) -> String 
   <div style=\"display: none;\">
     <span class=\"section_type\">{stype}</span>
     <span class=\"attachment_id\">&nbsp;</span>
-    <span class=\"submission_id\">&nbsp;</span>
+    <span class=\"submission_id\">{submission_id}</span>
   </div>
 </div>\n"
     )
@@ -878,6 +941,8 @@ struct RichSection {
     stype: String,
     type_name: &'static str,
     body: String,
+    /// A submission section's `submission_id` as stored and as an id.
+    submission: Option<(String, i64)>,
 }
 
 /// Ruby's `String#inspect` for the characters Rust renders; `None` otherwise.
@@ -929,14 +994,14 @@ fn parse_sections(raw: Option<&str>) -> Result<(Vec<Section>, String), Fallback>
                                 Some(n) => (n.to_string(), true),
                                 None => (k.clone(), false),
                             };
-                            let val = match &v {
-                                Yaml::String(t) => Some(t.clone()),
-                                Yaml::Null => None,
+                            let (val, shown) = match &v {
+                                Yaml::String(t) => {
+                                    (Some(t.clone()), ruby_inspect_str(t).ok_or(Fallback("eportfolio page section HTML"))?)
+                                }
+                                // `parse_content` stores `submission_id.to_i`
+                                Yaml::Integer(i) => (Some(i.to_string()), i.to_string()),
+                                Yaml::Null => (None, "nil".to_string()),
                                 _ => return Err(Fallback("eportfolio page section HTML")),
-                            };
-                            let shown = match &val {
-                                Some(t) => ruby_inspect_str(t).ok_or(Fallback("eportfolio page section HTML"))?,
-                                None => "nil".to_string(),
                             };
                             if sym {
                                 if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
@@ -950,10 +1015,23 @@ fn parse_sections(raw: Option<&str>) -> Result<(Vec<Section>, String), Fallback>
                         }
                         inspected.push(format!("{{{}}}", parts.join(", ")));
                         let get = |k: &str| fields.iter().find(|(n, _)| n == k).and_then(|(_, v)| v.clone());
-                        if get("attachment_id").is_some() || get("submission_id").is_some() {
+                        if get("attachment_id").is_some() {
                             return Err(Fallback("eportfolio page section HTML"));
                         }
                         let stype = get("section_type");
+                        if let Some(sub) = get("submission_id") {
+                            if stype.as_deref() != Some("submission") {
+                                return Err(Fallback("eportfolio page section HTML"));
+                            }
+                            let id = sub.parse::<i64>().map_err(|_| Fallback("eportfolio page section HTML"))?;
+                            sections.push(Section::Rich(RichSection {
+                                stype: "submission".into(),
+                                type_name: "Course Submission",
+                                body: String::new(),
+                                submission: Some((sub, id)),
+                            }));
+                            continue;
+                        }
                         let type_name = match stype.as_deref() {
                             // `page_section["section_type"] == "rich_text"`; a hash without one names nothing
                             None => "",
@@ -969,6 +1047,7 @@ fn parse_sections(raw: Option<&str>) -> Result<(Vec<Section>, String), Fallback>
                             stype: stype.unwrap_or_else(|| "rich_text".into()),
                             type_name,
                             body,
+                            submission: None,
                         }));
                     }
                     _ => return Err(Fallback("eportfolio page section HTML")),

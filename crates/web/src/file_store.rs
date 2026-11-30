@@ -1740,7 +1740,7 @@ pub fn generate_uuid() -> String {
         .collect()
 }
 
-fn generate_uuid_v4_like() -> String {
+pub(crate) fn generate_uuid_v4_like() -> String {
     let mut b = [0u8; 16];
     getrandom::fill(&mut b).expect("OS randomness");
     b[6] = (b[6] & 0x0f) | 0x40;

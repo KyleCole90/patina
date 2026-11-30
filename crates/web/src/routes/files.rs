@@ -280,6 +280,7 @@ pub fn routes() -> Router<AppState> {
         .route("/files_api", ported(post(files_api_upload)))
         .route("/files/pending", ported(post(files_create_pending)))
         .route("/files", ported(get(user_files_html::user_files_html)))
+        .route("/files/", ported(get(user_files_html::user_files_html)))
         .route("/files/folder", ported(get(user_files_html::user_files_html)))
         .route("/files/folder/{*full_path}", ported(get(user_files_html::user_files_html)))
         .route("/files/search", ported(get(user_files_html::user_files_html)))
