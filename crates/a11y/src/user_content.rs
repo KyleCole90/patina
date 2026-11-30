@@ -440,6 +440,27 @@ pub fn finish_api_user_content_full(
     finish_rewritten(&substituted, media_ctx, origin, sign)
 }
 
+/// `HtmlRewriter#translate_content` (non-precise) for `ApplicationController#user_content`:
+/// substitutes file URLs in stage 1 and leaves the result serialized, so a raw `&` in a
+/// replacement reads `&amp;` as Nokogiri's re-serialization in `UserContent.escape` writes it.
+pub fn substitute_file_urls_html(
+    stage1: &str,
+    ctx_table: &str,
+    ctx_id: i64,
+    replacements: &HashMap<String, String>,
+) -> Result<String, Unsupported> {
+    let re = toplevel_regex(ctx_table, ctx_id)?;
+    Ok(re
+        .replace_all(stage1, |caps: &regex::Captures<'_>| {
+            let full = caps.get(0).unwrap().as_str();
+            match replacements.get(full) {
+                Some(url) if !IGNORE_CLOSING_TAGS.contains(&full) => url.replace('&', "&amp;"),
+                _ => full.to_string(),
+            }
+        })
+        .into_owned())
+}
+
 /// `precise_translate_content`: replacement keys are matches in the serialized
 /// stage-1 HTML, where an attribute's `&` reads `&amp;`.
 fn precise_translate(

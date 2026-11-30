@@ -7,7 +7,9 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use canvas_a11y::user_content::{FileUrlMatch, finish_api_user_content_full, prepare_api_user_content_with_media};
+use canvas_a11y::user_content::{
+    FileUrlMatch, finish_api_user_content_full, prepare_api_user_content_with_media, substitute_file_urls_html,
+};
 use canvas_db::user_content_store::{self as store, FileRow};
 use canvas_flags::{Env, Target};
 use canvas_policy::Policy;
@@ -56,6 +58,24 @@ pub async fn rewrite(call: &Call, html: &str, c: &Content<'_>) -> Result<String,
 
 /// `api_user_content(html, ...)` for any request.
 pub async fn rewrite_in(req: &Req<'_>, html: &str, c: &Content<'_>) -> Result<String, Fallback> {
+    rewrite_mode(req, html, c, false).await
+}
+
+/// `ApplicationController#user_content(html, context:, user:, is_public:, location:)` for an
+/// HTML page: the same file links as `api_user_content`, then `UserContent.escape` instead of
+/// `rewrite_outgoing`. Content `escape` would change (object/embed, equation images) falls back.
+pub async fn rewrite_html(req: &Req<'_>, html: &str, c: &Content<'_>) -> Result<String, Fallback> {
+    if html.is_empty() {
+        return Ok(String::new());
+    }
+    let lower = html.to_ascii_lowercase();
+    if lower.contains("<object") || lower.contains("<embed") || lower.contains("equation_image") {
+        return Err(Fallback("user_content escape"));
+    }
+    rewrite_mode(req, html, c, true).await
+}
+
+async fn rewrite_mode(req: &Req<'_>, html: &str, c: &Content<'_>, html_mode: bool) -> Result<String, Fallback> {
     let call = req;
     if html.chars().all(char::is_whitespace) {
         return Ok(html.to_string());
@@ -84,7 +104,7 @@ pub async fn rewrite_in(req: &Req<'_>, html: &str, c: &Content<'_>) -> Result<St
             .is_some_and(|l| matches!(l.source, crate::auth::Source::Session));
 
     // Outside the app, `rewrite_outgoing` appends the brand's mobile CSS/JS.
-    if !in_app && canvas_db::pages_store::account_has_brand_config(pool, domain_root_id).await? {
+    if !html_mode && !in_app && canvas_db::pages_store::account_has_brand_config(pool, domain_root_id).await? {
         return Err(Fallback("api_user_content brand overrides"));
     }
 
@@ -101,7 +121,8 @@ pub async fn rewrite_in(req: &Req<'_>, html: &str, c: &Content<'_>) -> Result<St
     };
     let root_target = Target::account(&fenv, domain_root_id).await?;
     // `add_youtube_banner_if_needed` only runs for `native_app?`
-    if call.ctx.native_app
+    if !html_mode
+        && call.ctx.native_app
         && (lower.contains("youtube") || lower.contains("youtu.be"))
         && fenv.feature_enabled(&root_target, "youtube_overlay").await?
     {
@@ -121,6 +142,9 @@ pub async fn rewrite_in(req: &Req<'_>, html: &str, c: &Content<'_>) -> Result<St
     let (stage1, file_matches, media_refs) = prepare_api_user_content_with_media(html, ctx_table, c.ctx_id)
         .map_err(|_| Fallback("api_user_content HTML rewrite"))?;
 
+    if html_mode && !media_refs.is_empty() {
+        return Err(Fallback("user_content media comment"));
+    }
     if !media_refs.is_empty() {
         if c.media_ctx.is_none() {
             return Err(Fallback("api_user_content media context"));
@@ -145,6 +169,13 @@ pub async fn rewrite_in(req: &Req<'_>, html: &str, c: &Content<'_>) -> Result<St
 
     let site_target = Target::account(&fenv, site_admin).await?;
     let precise = fenv.feature_enabled(&site_target, "precise_link_replacements").await?;
+    if html_mode {
+        if precise {
+            return Err(Fallback("user_content precise link replacements"));
+        }
+        return substitute_file_urls_html(&stage1, ctx_table, c.ctx_id, &replacements)
+            .map_err(|_| Fallback("user_content HTML rewrite"));
+    }
     let media_ctx = c.media_ctx.filter(|_| !media_refs.is_empty());
     // `Canvas::Security.hmac_sha1(snippet)` for `object`/`embed` snapshots.
     let key = call.ctx.app.encryption_keys.first().cloned();
