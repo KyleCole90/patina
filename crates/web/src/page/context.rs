@@ -303,6 +303,11 @@ impl CourseShell {
             return Err(Fallback("horizon or homeroom course"));
         }
         for (c, f) in [(ctx, "smart_search"), (ctx, "youtube_migration"), (ctx, "new_quizzes_native_experience"), (ctx, "canvas_k6_theme"), (root, "ams_root_account_integration"), (root, "allow_limited_access_for_students")] {
+            // The search tab also needs `SmartSearch.bedrock_client`, which
+            // test servers never have, so there the flag changes no tab.
+            if f == "smart_search" && req.ctx.app.test_mode {
+                continue;
+            }
             if flags.get(c, f).await? {
                 return Err(Fallback("course navigation flag"));
             }
