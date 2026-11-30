@@ -1164,7 +1164,7 @@ async fn save_account_rce_favorites(
 // Shared helpers for external_tools
 // ============================================================================
 
-async fn serialize_tools(
+pub(crate) async fn serialize_tools(
     e: &Env<'_>,
     tools: &[ExternalToolRow],
     tool_placements: &HashMap<i64, Vec<String>>,
