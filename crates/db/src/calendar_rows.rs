@@ -2179,6 +2179,23 @@ pub async fn any_enabled_web_conference_plugin(pool: &PgPool) -> Result<bool, sq
     .await
 }
 
+/// Whether a web-conferencing plugin other than BigBlueButton and Wimba is
+/// enabled in `plugin_settings`.
+pub async fn any_enabled_web_conference_plugin_except_bbb(pool: &PgPool) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+           SELECT 1 FROM public.plugin_settings
+           WHERE disabled IS NOT TRUE
+             AND name IN (
+               'wiziq', 'webex', 'zoom', 'microsoft_teams', 'google_meet',
+               'adobe_connect', 'gotomeeting', 'dimdim'
+             )
+         )",
+    )
+    .fetch_one(pool)
+    .await
+}
+
 /// Updates `courses.settings` (used by `set_course_timetable`).
 pub async fn update_course_settings(
     pool: &PgPool,

@@ -4,7 +4,7 @@
 
 mod categories;
 pub(crate) mod collab_conf;
-mod collab_conf_html;
+pub(crate) mod collab_conf_html;
 mod collab_writes;
 pub(crate) mod conf_writes;
 mod groups;

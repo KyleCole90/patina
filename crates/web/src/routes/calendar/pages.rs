@@ -80,9 +80,17 @@ async fn calendars_show_page(req: Req) -> Result<Response, Fallback> {
     if !shell.tools.is_empty() {
         return Err(Fallback("calendars#show LTI tools"));
     }
-    if cdb::any_enabled_web_conference_plugin(pool).await? {
-        return Err(Fallback("calendars#show web conference plugin"));
-    }
+    // `add_conference_types_to_js_env`: plugin types this port renders are
+    // BigBlueButton and Wimba; LTI conference types need the site admin flag
+    let conference_plugins = {
+        use crate::routes::groups_collab::collab_conf_html as conf;
+        if cdb::any_enabled_web_conference_plugin_except_bbb(pool).await?
+            || conf::account_flag_enabled(&req, &shell, shell.site_admin, "conference_selection_lti_placement").await?
+        {
+            return Err(Fallback("calendars#show web conference plugin"));
+        }
+        conf::plugin_conference_types_json(&canvas_db::groups_collab_store::enabled_conference_plugins(pool).await?)
+    };
 
     let Some(user_row) = cdb::users_by_ids(pool, &[me]).await?.pop() else {
         return Err(Fallback("user row"));
@@ -387,10 +395,11 @@ async fn calendars_show_page(req: Req) -> Result<Response, Fallback> {
     let show_scheduler = shell.root_settings.truthy("show_scheduler");
 
     // Evaluate all contexts JSON + @manage_contexts + @hash
-    let (contexts_json, manage_contexts, last_course_sis_hash): (
+    let (contexts_json, manage_contexts, last_course_sis_hash, conference_contexts): (
         Vec<Value>,
         Vec<String>,
         Option<Map<String, Value>>,
+        Vec<String>,
     ) = flags
         .settle(&flag_env, |features| {
             let p = Policy::new(&facts, features, now);
@@ -398,6 +407,8 @@ async fn calendars_show_page(req: Req) -> Result<Response, Fallback> {
             let mut ctxs_out: Vec<Value> = Vec::with_capacity(1 + courses.len() + enabled_accts.len());
             let mut manage_out: Vec<String> = Vec::new();
             let mut sis_hash: Option<Map<String, Value>> = None;
+            // `calendar_contexts` granting `:create_conferences` (a user never does)
+            let mut conf_out: Vec<String> = Vec::new();
 
             // 1. User context (@current_user)
             let pu = &p.facts.users[&UserId(me)];
@@ -580,6 +591,9 @@ async fn calendars_show_page(req: Req) -> Result<Response, Fallback> {
                     .map(|v| v.iter().map(|(id, name)| json!({ "id": id, "name": name })).collect())
                     .unwrap_or_default();
 
+                if p.grants(pc, u, "create_conferences") {
+                    conf_out.push(c_asset.clone());
+                }
                 let mut info = Map::new();
                 info.insert("name".into(), json!(display_name));
                 info.insert("asset_string".into(), json!(c_asset));
@@ -759,6 +773,9 @@ async fn calendars_show_page(req: Req) -> Result<Response, Fallback> {
                     continue;
                 };
                 let g_asset = format!("group_{}", g.id);
+                if p.grants(pg, u, "create_conferences") {
+                    conf_out.push(g_asset.clone());
+                }
                 let can_manage_cal = p.grants(pg, u, "manage_calendar");
                 if can_manage_cal {
                     manage_out.push(g_asset.clone());
@@ -801,6 +818,9 @@ async fn calendars_show_page(req: Req) -> Result<Response, Fallback> {
               Entry::Account(a) => {
                 let pa = &p.facts.accounts[&AccountId(a.id)];
                 let a_asset = format!("account_{}", a.id);
+                if p.grants(pa, u, "create_conferences") {
+                    conf_out.push(a_asset.clone());
+                }
                 let can_manage_cal = p.grants(pa, u, "manage_calendar");
                 if can_manage_cal {
                     manage_out.push(a_asset.clone());
@@ -849,7 +869,14 @@ async fn calendars_show_page(req: Req) -> Result<Response, Fallback> {
               }
             }
 
-            (ctxs_out, manage_out, sis_hash)
+            // `(@contexts + [@domain_root_account]).uniq`
+            let root_asset = format!("account_{}", shell.root.id);
+            let root_listed = ctxs_out.iter().any(|c| c["asset_string"] == json!(root_asset));
+            if !root_listed && p.grants(&p.facts.accounts[&AccountId(shell.root.id)], u, "create_conferences") {
+                conf_out.push(root_asset);
+            }
+
+            (ctxs_out, manage_out, sis_hash, conf_out)
         })
         .await?;
 
@@ -874,10 +901,18 @@ async fn calendars_show_page(req: Req) -> Result<Response, Fallback> {
             js_env.insert(k, v);
         }
     }
-    js_env.insert(
-        "conferences".into(),
-        json!({ "conference_types": [] }),
-    );
+    let conference_types: Vec<Value> = if conference_contexts.is_empty() {
+        Vec::new()
+    } else {
+        conference_plugins
+            .into_iter()
+            .map(|mut t| {
+                t["contexts"] = json!(conference_contexts);
+                t
+            })
+            .collect()
+    };
+    js_env.insert("conferences".into(), json!({ "conference_types": conference_types }));
     js_env.insert(
         "CALENDAR".into(),
         json!({
@@ -895,15 +930,13 @@ async fn calendars_show_page(req: Req) -> Result<Response, Fallback> {
         }),
     );
     js_env.insert("STUDENT_PLANNER_ENABLED".into(), json!(has_student_enrollment));
-    js_env.insert(
-        "current_context".into(),
-        json!({
-            "id": me.to_string(),
-            "name": user_row.name,
-            "type": "User",
-            "url": format!("{}/about/{me}", shell.base_url),
-        }),
-    );
+    // `current_context` comes with the first `js_env` call (the base keys)
+    let current_context = json!({
+        "id": me.to_string(),
+        "name": user_row.name,
+        "type": "User",
+        "url": format!("{}/about/{me}", shell.base_url),
+    });
     if shell.user.time_zone.as_deref().is_some_and(|s| !s.is_empty()) {
         js_env.insert("CONTEXT_TIMEZONE".into(), json!(shell.time_zone));
     }
@@ -998,10 +1031,7 @@ async fn calendars_show_page(req: Req) -> Result<Response, Fallback> {
         js_bundles: vec!["calendar"],
         css_bundles: vec!["calendar2", "agenda_view"],
         env: js_env,
-        extra_features: vec![
-            ("canvas_k6_theme", json!(false)),
-            ("lti_asset_processor_course", json!(false)),
-        ],
+        user_current_context: Some(current_context),
         body_classes: vec!["full-width", "no-page-block"],
         crumbs: vec![],
         context_asset: Some(format!("user_{me}")),

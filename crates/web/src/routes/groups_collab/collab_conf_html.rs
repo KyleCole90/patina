@@ -22,7 +22,7 @@ use crate::page::{self, CourseShell, GroupShell, Owner, Page, Req, Shell};
 const FRAME_ALLOWANCES_JOINED: &str =
     "geolocation; microphone; camera; midi; encrypted-media; autoplay; clipboard-write; display-capture; fullscreen";
 
-async fn account_flag_enabled(
+pub(crate) async fn account_flag_enabled(
     req: &Req,
     shell: &Shell,
     account_id: i64,
@@ -125,6 +125,37 @@ pub(super) fn yaml_get_bool_pub(yaml: Option<&str>, key: &str) -> bool {
 
 pub(super) fn bbb_user_settings_json_pub(settings_yaml: Option<&str>) -> Value {
     bbb_user_settings_json(settings_yaml)
+}
+
+/// `conference_types_json(WebConference.plugin_types)` for enabled BigBlueButton
+/// and Wimba plugins (`all_for_tag` order), without `contexts`; only BBB's
+/// `record` field is visible, and only when recording is on.
+pub(crate) fn plugin_conference_types_json(plugins: &[gdb::PluginSettingRow]) -> Vec<Value> {
+    let mut out = Vec::new();
+    for (name, label) in [("big_blue_button", "BigBlueButton"), ("wimba", "Wimba")] {
+        let Some(p) = plugins.iter().find(|p| p.name == name) else { continue };
+        let settings = if name == "big_blue_button" && yaml_get_bool(p.settings.as_deref(), "recording_enabled") {
+            json!([{
+                "name": "Recording",
+                "description": "Enable recording for this conference",
+                "type": "boolean",
+                "default": false,
+                "field": "record",
+            }])
+        } else {
+            json!([])
+        };
+        out.push(json!({
+            "name": label,
+            "type": label,
+            "settings": settings,
+            "free_trial": yaml_get_bool(p.settings.as_deref(), "free_trial"),
+            "send_avatar": yaml_get_bool(p.settings.as_deref(), "send_avatar"),
+            "lti_settings": null,
+            "contexts": null,
+        }));
+    }
+    out
 }
 
 fn yaml_get_bool(yaml: Option<&str>, key: &str) -> bool {
