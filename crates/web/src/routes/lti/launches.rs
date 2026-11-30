@@ -1510,6 +1510,34 @@ async fn build_lti1_html_params(
     placement: &str,
     shard: i64,
 ) -> Result<BTreeMap<String, String>, Fallback> {
+    let shape = LaunchShape {
+        resource_link_id: link_code,
+        resource_link_title: &tool.name,
+        resource_type: Some(placement),
+    };
+    lti1_html_params(req, course, tool, settings, effective_url, link_code, return_url, &shape, shard).await
+}
+
+/// What `LtiOutbound::ToolLaunch#generate` takes from its caller: the
+/// resource link and, for a placement launch, its `resource_type`.
+struct LaunchShape<'a> {
+    resource_link_id: &'a str,
+    resource_link_title: &'a str,
+    resource_type: Option<&'a str>,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn lti1_html_params(
+    req: &page::Req,
+    course: &db::CourseRow,
+    tool: &ExternalToolRow,
+    settings: &Map<String, Value>,
+    effective_url: &str,
+    context_id: &str,
+    return_url: &str,
+    shape: &LaunchShape<'_>,
+    shard: i64,
+) -> Result<BTreeMap<String, String>, Fallback> {
     let mut out = BTreeMap::new();
     let pool = req.ctx.app.db.default_pool();
     let root = db::find_account(pool, course.root_account_id)
@@ -1524,9 +1552,9 @@ async fn build_lti1_html_params(
 
     out.insert("lti_message_type".into(), "basic-lti-launch-request".into());
     out.insert("lti_version".into(), "LTI-1p0".into());
-    out.insert("resource_link_id".into(), link_code.to_string());
-    out.insert("resource_link_title".into(), tool.name.clone());
-    out.insert("context_id".into(), link_code.to_string());
+    out.insert("resource_link_id".into(), shape.resource_link_id.to_string());
+    out.insert("resource_link_title".into(), shape.resource_link_title.to_string());
+    out.insert("context_id".into(), context_id.to_string());
     out.insert("context_title".into(), course.name.clone());
     if let Some(code) = &course.course_code {
         out.insert("context_label".into(), code.clone());
@@ -1590,15 +1618,17 @@ async fn build_lti1_html_params(
         }
     }
 
-    let dim_param = |key: &str, default: &str| -> String {
-        match extension_setting_prop(tool, settings, placement, key) {
-            Value::Number(n) if n.as_i64().unwrap_or(0) > 0 => n.to_string(),
-            Value::String(s) if !s.is_empty() && s != "0" => s,
-            _ => default.to_string(),
-        }
-    };
-    out.insert("launch_presentation_width".into(), dim_param("selection_width", "800"));
-    out.insert("launch_presentation_height".into(), dim_param("selection_height", "400"));
+    if let Some(placement) = shape.resource_type {
+        let dim_param = |key: &str, default: &str| -> String {
+            match extension_setting_prop(tool, settings, placement, key) {
+                Value::Number(n) if n.as_i64().unwrap_or(0) > 0 => n.to_string(),
+                Value::String(s) if !s.is_empty() && s != "0" => s,
+                _ => default.to_string(),
+            }
+        };
+        out.insert("launch_presentation_width".into(), dim_param("selection_width", "800"));
+        out.insert("launch_presentation_height".into(), dim_param("selection_height", "400"));
+    }
     out.insert("launch_presentation_locale".into(), "en".into());
     out.insert("launch_presentation_document_target".into(), "iframe".into());
     out.insert("launch_presentation_return_url".into(), return_url.to_string());
@@ -1610,7 +1640,7 @@ async fn build_lti1_html_params(
     out.insert("tool_consumer_info_version".into(), "cloud".into());
     out.insert("oauth_callback".into(), "about:blank".into());
 
-    append_custom_fields(&mut out, settings, Some(placement));
+    append_custom_fields(&mut out, settings, shape.resource_type);
     // `$Canvas.logoutService.url`: `lti_logout_service_url(Lti::LogoutService.create_token(tool, current_pseudonym))`
     if out.values().any(|v| v == LOGOUT_SERVICE_VAR) {
         if let Some(pid) = req.ctx.login.as_ref().and_then(|l| l.pseudonym.as_ref()).map(|p| p.id) {
@@ -1623,6 +1653,220 @@ async fn build_lti1_html_params(
         }
     }
     Ok(out)
+}
+
+/// An `external_tool` assignment, as `content_tag_redirect` launches it.
+pub(crate) struct AssignmentLaunchArgs<'a> {
+    pub course_id: i64,
+    pub assignment_id: i64,
+    pub title: &'a str,
+    pub points_possible: Option<f64>,
+    pub lti_context_id: Option<&'a str>,
+    pub submission_types: &'a str,
+}
+
+/// What the assignment page needs from the launch.
+pub(crate) struct AssignmentLaunch {
+    pub tool_id: i64,
+    pub selection_width: Value,
+    pub selection_height: Value,
+    /// `tag.new_tab`: a window launch, with no `redirect_return_*` ENV
+    pub new_tab: bool,
+    pub success_url: String,
+    pub tool_form_id: String,
+    pub form_submit_delay: Option<String>,
+    /// The insecure-content notice and `lti/_launch_iframe`
+    pub html: String,
+}
+
+/// `ApplicationController#content_tag_redirect` for an assignment's LTI 1.1
+/// tool tag: `LtiOutboundAdapter#generate_post_payload_for_assignment`.
+pub(crate) async fn assignment_launch(
+    req: &page::Req,
+    shell: &Shell,
+    a: &AssignmentLaunchArgs<'_>,
+) -> Result<AssignmentLaunch, Fallback> {
+    let pool = req.ctx.app.db.default_pool();
+    let Some(tag) = db::find_assignment_external_tool_tag(pool, a.assignment_id).await? else {
+        return Err(Fallback("assignments#show external_tool without tag"));
+    };
+    if tag.content_type.as_deref() != Some("ContextExternalTool") {
+        return Err(Fallback("assignments#show external_tool message handler"));
+    }
+    let Some(url) = tag.url.clone().filter(|u| !u.is_empty()) else {
+        return Err(Fallback("assignments#show external_tool tag without url"));
+    };
+    let new_tab = db::content_tag_new_tab(pool, tag.id).await?;
+    let Some(course) = db::find_course(pool, a.course_id).await? else {
+        return Err(Fallback("course not found"));
+    };
+    let chain = db::account_chain(pool, course.account_id).await?;
+    let account_ids: Vec<i64> = chain.iter().map(|x| x.id).collect();
+    let tools = db::list_active_tools_for_contexts(pool, &[course.id], &account_ids, &[]).await?;
+    // `ToolFinder.from_content_tag`: a 1.1 tool never short-circuits, so
+    // the tag's url is matched with its content as the preferred tool
+    let Some(tool) = find_tool_from_url(&tools, &url, tag.content_id) else {
+        return Err(Fallback("assignments#show external_tool no matching tool"));
+    };
+    if tool.lti_version == "1.3" {
+        return Err(Fallback("lti 1.3 html launch"));
+    }
+    if tool.workflow_state == "public" {
+        // `$Canvas.module.*` and the other public-only substitutions
+        return Err(Fallback("assignments#show external_tool public tool"));
+    }
+    let settings = parse_settings(tool.settings.as_deref())?;
+    if has_unported_html_variables(&settings, None) {
+        return Err(Fallback("lti custom variable expansion"));
+    }
+    let set = |k: &str| settings.get(k).filter(|v| !v.is_null() && **v != Value::Bool(false));
+    if set("post_only").is_some() || set("selection_width").is_some() || set("selection_height").is_some() {
+        return Err(Fallback("assignments#show external_tool launch settings"));
+    }
+    let root = canvas_db::feature_flags::ContextRef::Account(shell.root.id);
+    if page_flag_enabled(req, shell, root, "encrypted_sourcedids").await? {
+        return Err(Fallback("assignments#show external_tool encrypted sourcedids"));
+    }
+    let me = req.ctx.login.as_ref().map(|l| l.user.id).ok_or(Fallback("assignments#show external_tool no user"))?;
+
+    let shard = canvas_db::default_shard_id(pool).await?;
+    let key = req
+        .ctx
+        .app
+        .encryption_keys
+        .first()
+        .ok_or(Fallback("missing encryption key"))?;
+    let base_url = req.base_url();
+    let context_id = match course.lti_context_id.clone() {
+        Some(id) => id,
+        None => {
+            let computed = hmac_sha1_hex(&format!("course_{}", shard * IDS_PER_SHARD + course.id), key);
+            db::set_course_lti_context_id(pool, course.id, &computed, req.ctx.clock.now_naive()).await?;
+            computed
+        }
+    };
+    // `opaque_identifier_for(@tag)`: content tags have no `lti_context_id`
+    let resource_link_id = hmac_sha1_hex(&format!("content_tag_{}", shard * IDS_PER_SHARD + tag.id), key);
+    let success_url = format!("{base_url}/courses/{}/assignments", course.id);
+    let return_url = if new_tab {
+        success_url.clone()
+    } else {
+        format!("{base_url}/courses/{}/external_content/success/external_tool_redirect", course.id)
+    };
+    let shape = LaunchShape {
+        resource_link_id: &resource_link_id,
+        resource_link_title: a.title,
+        resource_type: None,
+    };
+    let mut params =
+        lti1_html_params(req, &course, &tool, &settings, &url, &context_id, &return_url, &shape, shard).await?;
+
+    // `ToolLaunch#for_assignment!`
+    let learner = params
+        .get("roles")
+        .is_some_and(|r| r.split(',').any(|x| x == "Learner" || x == "urn:lti:role:ims/lis/Learner"));
+    if learner {
+        let payload = format!("{}-{}-{}-{me}", tool.id, course.id, a.assignment_id);
+        let sig = hmac_sha1_hex(&payload, key);
+        params.insert("lis_result_sourcedid".into(), format!("{payload}-{sig}"));
+    }
+    params.insert(
+        "lis_outcome_service_url".into(),
+        format!("{base_url}/api/lti/v1/tools/{}/grade_passback", tool.id),
+    );
+    params.insert(
+        "ext_ims_lis_basic_outcome_url".into(),
+        format!("{base_url}/api/lti/v1/tools/{}/ext_grade_passback", tool.id),
+    );
+    // `LtiAssignmentCreator::SUBMISSION_TYPES_MAP`
+    let return_types: Vec<&str> = a
+        .submission_types
+        .split(',')
+        .flat_map(|t| match t.trim() {
+            "online_upload" => &["file"][..],
+            "online_url" | "basic_lti_launch" => &["url"][..],
+            "external_tool" => &["url", "text"][..],
+            _ => &[][..],
+        })
+        .copied()
+        .collect();
+    params.insert("ext_outcome_data_values_accepted".into(), return_types.join(","));
+    for k in [
+        "ext_outcome_result_total_score_accepted",
+        "ext_outcome_submission_submitted_at_accepted",
+        "ext_outcome_submission_needs_additional_review_accepted",
+        "ext_outcome_submission_prioritize_non_tool_grade_accepted",
+    ] {
+        params.insert(k.into(), "true".into());
+    }
+    params.insert(
+        "ext_outcomes_tool_placement_url".into(),
+        format!("{base_url}/api/lti/v1/turnitin/outcomes_placement/{}", tool.id),
+    );
+    params.insert("custom_canvas_assignment_title".into(), a.title.to_string());
+    // `$Canvas.assignment.pointsPossible`: `round_if_whole`, or the literal when nil
+    let points = match a.points_possible {
+        Some(p) if p.is_finite() && p.trunc() == p => format!("{}", p as i64),
+        Some(p) => format!("{p:?}"),
+        None => "$Canvas.assignment.pointsPossible".into(),
+    };
+    params.insert("custom_canvas_assignment_points_possible".into(), points);
+    if let Some(lcid) = a.lti_context_id.filter(|s| !s.is_empty()) {
+        params.insert("ext_lti_assignment_id".into(), lcid.to_string());
+    }
+
+    let disable_post_only = page_flag_enabled(req, shell, root, "disable_lti_post_only").await?
+        || settings.get("oauth_compliant").and_then(Value::as_bool).unwrap_or(false);
+    let now = req.ctx.clock.now().timestamp();
+    let nonce = random_hex(24);
+    let signed = sign_lti1_post_params(params, &url, &tool.consumer_key, &tool.shared_secret, disable_post_only, now, &nonce)
+        .ok_or(Fallback("invalid lti launch url"))?;
+
+    // `generate_params_deprecated`: the OAuth header params, the rest sorted, the signature
+    const HEAD: [&str; 5] = ["oauth_consumer_key", "oauth_signature_method", "oauth_timestamp", "oauth_nonce", "oauth_version"];
+    let mut ordered: Vec<(&str, &str)> = HEAD
+        .iter()
+        .filter_map(|k| signed.get(*k).map(|v| (*k, v.as_str())))
+        .collect();
+    ordered.extend(
+        signed
+            .iter()
+            .filter(|(k, _)| !HEAD.contains(&k.as_str()) && k.as_str() != "oauth_signature")
+            .map(|(k, v)| (k.as_str(), v.as_str())),
+    );
+    if let Some(sig) = signed.get("oauth_signature") {
+        ordered.push(("oauth_signature", sig.as_str()));
+    }
+    let tool_form_id = (u32::from_str_radix(&random_hex(4), 16).unwrap_or(0) % 1000).to_string();
+    let analytics_id = tool
+        .tool_id
+        .clone()
+        .unwrap_or_else(|| host_of_url(&url).unwrap_or_else(|| "unknown".into()));
+    let html = render_launch_iframe_html(
+        &url,
+        ordered,
+        Some(&tool_form_id),
+        &random_uuid_v4(),
+        if new_tab { "window" } else { "" },
+        &analytics_id,
+        &path_of_url(&url),
+        "tool_launch",
+        a.title,
+        "100%",
+        "100%",
+    );
+    let delay_key = format!("interop_8200_delay_form_submit_{}", shell.global_id(shell.root.id));
+    let form_submit_delay = canvas_db::settings::get(pool, &delay_key).await?.filter(|s| !s.is_empty());
+    Ok(AssignmentLaunch {
+        tool_id: tool.id,
+        selection_width: settings.get("selection_width").cloned().unwrap_or(Value::Null),
+        selection_height: settings.get("selection_height").cloned().unwrap_or(Value::Null),
+        new_tab,
+        success_url,
+        tool_form_id,
+        form_submit_delay,
+        html,
+    })
 }
 
 struct ComputedLtiRoles {
@@ -1866,6 +2110,39 @@ fn render_lti_message_html<K: AsRef<str>, V: AsRef<str>>(
     selection_width: &str,
     selection_height: &str,
 ) -> String {
+    let mut html = render_launch_iframe_html(
+        resource_url,
+        params,
+        tool_form_id,
+        post_message_token,
+        launch_type_attr,
+        analytics_id,
+        resource_path,
+        message_type,
+        label,
+        selection_width,
+        selection_height,
+    );
+    html.push_str("<div id=\"module_sequence_footer\"></div>");
+    html
+}
+
+/// The insecure-content notice and `lti/_launch_iframe`, without what
+/// `_lti_message` renders after them.
+#[allow(clippy::too_many_arguments)]
+fn render_launch_iframe_html<K: AsRef<str>, V: AsRef<str>>(
+    resource_url: &str,
+    params: impl IntoIterator<Item = (K, V)>,
+    tool_form_id: Option<&str>,
+    post_message_token: &str,
+    launch_type_attr: &str,
+    analytics_id: &str,
+    resource_path: &str,
+    message_type: &str,
+    label: &str,
+    selection_width: &str,
+    selection_height: &str,
+) -> String {
     let mut html = String::with_capacity(4096);
     if resource_url.starts_with("http://") {
         html.push_str(
@@ -1940,7 +2217,7 @@ fn render_lti_message_html<K: AsRef<str>, V: AsRef<str>>(
             allow = IFRAME_ALLOWANCES,
         ));
     }
-    html.push_str("</div>\n<div id=\"module_sequence_footer\"></div>");
+    html.push_str("</div>\n");
     html
 }
 

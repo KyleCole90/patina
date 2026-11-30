@@ -16,6 +16,7 @@ mod launches;
 mod lti_api;
 mod lti_apps;
 pub(crate) use external_tools::serialize_tools;
+pub(crate) use launches::{AssignmentLaunchArgs, assignment_launch};
 pub(crate) use lti_apps::lti1_launch_definition;
 mod originality_reports;
 pub mod settings;

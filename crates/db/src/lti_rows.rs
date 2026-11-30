@@ -1821,6 +1821,14 @@ pub async fn find_content_tag(pool: &PgPool, id: i64) -> Result<Option<ContentTa
     .await
 }
 
+/// `content_tags.new_tab` (nil reads as false).
+pub async fn content_tag_new_tab(pool: &PgPool, tag_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT COALESCE(new_tab, false) FROM public.content_tags WHERE id = $1")
+        .bind(tag_id)
+        .fetch_one(pool)
+        .await
+}
+
 pub async fn find_assignment_external_tool_tag(
     pool: &PgPool,
     assignment_id: i64,

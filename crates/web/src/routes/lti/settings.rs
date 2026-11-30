@@ -377,14 +377,14 @@ pub fn external_tool_json(
 
     // `only = %w[id name description url domain consumer_key created_at updated_at]`
     json.insert("id".into(), json!(tool.id));
-    json.insert("domain".into(), tool.domain.as_deref().map_or(Value::Null, |s| json!(s)));
-    json.insert("url".into(), tool.url.as_deref().map_or(Value::Null, |s| json!(s)));
-    json.insert("consumer_key".into(), json!(tool.consumer_key));
     json.insert("name".into(), json!(tool.name));
     json.insert(
         "description".into(),
         tool.description.as_deref().map_or(Value::Null, |s| json!(s)),
     );
+    json.insert("url".into(), tool.url.as_deref().map_or(Value::Null, |s| json!(s)));
+    json.insert("domain".into(), tool.domain.as_deref().map_or(Value::Null, |s| json!(s)));
+    json.insert("consumer_key".into(), json!(tool.consumer_key));
     json.insert("created_at".into(), json!(time(tool.created_at.and_utc())));
     json.insert("updated_at".into(), json!(time(tool.updated_at.and_utc())));
     if opts.allow_membership_flag {
