@@ -16,7 +16,13 @@ use crate::routes::pages::{ContextKind, PageContext};
 pub(super) enum DupPlan {
     Assignment { src_id: i64, src_title: String, horizon: bool },
     Page { horizon: bool, ctx: PageContext, wiki: canvas_db::pages_store::WikiRow, page: canvas_db::pages_store::WikiPageRow, links: Vec<i64> },
-    Topic { ctx: ResolvedContext, topic: canvas_db::discussions_store::TopicRow, initial_pos: Option<i32>, links: Vec<i64> },
+    Topic {
+        ctx: ResolvedContext,
+        topic: canvas_db::discussions_store::TopicRow,
+        initial_pos: Option<i32>,
+        links: Vec<i64>,
+        checkpoints: Vec<mdb::PlainCheckpoint>,
+    },
 }
 
 /// The copy: (content id, title, content type, table).
@@ -82,8 +88,25 @@ pub(super) async fn plan(
                 .ok_or(FB)?;
             // graded topics copy their assignment with the topic; `require_initial_post`
             // holds the author's subscription by a read right not modeled here
-            if topic.assignment_id.is_some() || topic.is_announcement() || topic.require_initial_post || topic.root_topic_id.is_some() {
+            if topic.is_announcement() || topic.require_initial_post || topic.root_topic_id.is_some() {
                 return Err(FB);
+            }
+            // a graded topic copies its assignment (`duplicate_discussion_topic: false`);
+            // checkpoints and the assignment's other side tables stay on Rails
+            let mut checkpoints = Vec::new();
+            if let Some(aid) = topic.assignment_id {
+                match canvas_db::assignments_store::duplicate_unsupported(pool, aid).await? {
+                    None | Some("assignment duplicate discussion topic") => {}
+                    // `checkpoints_parent?`: each checkpoint is recreated by the creator service
+                    Some("assignment duplicate sub-assignments") => {
+                        checkpoints = mdb::plain_checkpoints(pool, aid).await?.ok_or(FB)?;
+                        crate::routes::assignments::checkpoints::check_checkpoints_supported(pool, course.id).await?;
+                    }
+                    Some(_) => return Err(FB),
+                }
+                if mdb::content_has_estimated_duration(pool, "Assignment", aid).await? {
+                    return Err(FB);
+                }
             }
             let c = canvas_db::serializer_rows::courses(pool, &[course.id]).await?.pop().ok_or(FB)?;
             // `context.discussion_topics.active.where(pinned: true).maximum(:position) + 1`
@@ -93,7 +116,7 @@ pub(super) async fn plan(
                 None
             };
             let links = plan_links(call, course, perm, topic.message.as_deref(), me).await?;
-            Ok(DupPlan::Topic { ctx: ResolvedContext::Course(c), topic, initial_pos, links })
+            Ok(DupPlan::Topic { ctx: ResolvedContext::Course(c), topic, initial_pos, links, checkpoints })
         }
         _ => Err(FB),
     }
@@ -129,12 +152,24 @@ impl DupPlan {
                 }
                 Ok(Duplicated { id: dup.id, title: dup.title.unwrap_or_default(), content_type: "WikiPage", table: "wiki_pages" })
             }
-            DupPlan::Topic { ctx, topic, initial_pos, links } => {
+            DupPlan::Topic { ctx, topic, initial_pos, links, checkpoints } => {
                 // `duplicate_base_model`: unpublished, the duplicating user as author;
                 // a group set's root holds the author's subscription
                 let hold = topic.group_category_id.is_some();
                 let id = crate::routes::discussions::duplicate_topic_rows(pool, &ctx, &topic, me, "unpublished", initial_pos, None, hold, now)
                     .await?;
+                if let Some(aid) = topic.assignment_id {
+                    // `assignment.duplicate(copy_title: result.title, ...)` saved with
+                    // the topic: no version or recompute of its own
+                    let title = mdb::topic_title(pool, id).await?.unwrap_or_default();
+                    let new_aid = canvas_db::assignments_store::insert_duplicate_assignment(pool, aid, &title, now).await?;
+                    canvas_db::assignments_store::create_default_post_policy(pool, course.id, new_aid, course.root_account_id, now)
+                        .await?;
+                    mdb::link_topic_assignment(pool, id, new_aid).await?;
+                    if !checkpoints.is_empty() {
+                        copy_checkpoints(call, course, aid, new_aid, id, topic.reply_to_entry_required_count, &checkpoints, now).await?;
+                    }
+                }
                 mdb::insert_attachment_associations(pool, "DiscussionTopic", id, &links, me, course.root_account_id, now).await?;
                 let title = mdb::topic_title(pool, id).await?.unwrap_or_default();
                 Ok(Duplicated { id, title, content_type: "DiscussionTopic", table: "discussion_topics" })
@@ -305,5 +340,73 @@ async fn version_with_associations(pool: &canvas_db::PgPool, page_id: i64) -> Re
         .ok_or_else(bad)?;
     slot.1 = Y::Array(list);
     mdb::set_version_yaml(pool, vid, &yaml::encode(&Y::Hash(pairs))).await?;
+    Ok(())
+}
+
+/// `duplicate` with `discussion_topic_for_checkpoints`: the copy saves (version
+/// 1, the topic's sync already unpublished it), each checkpoint comes from
+/// `DiscussionCheckpointCreatorService` and then saves `duplicate_of` (its
+/// version 2), and the copy's own `duplicate_of` save is its version 2.
+#[allow(clippy::too_many_arguments)]
+async fn copy_checkpoints(
+    call: &Call,
+    course: &mdb::CourseRow,
+    src_parent: i64,
+    new_parent: i64,
+    topic_id: i64,
+    required_replies: i32,
+    checkpoints: &[mdb::PlainCheckpoint],
+    now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+    use crate::routes::assignments::checkpoints::{self as cp, CheckpointInput};
+    use canvas_db::assignment_versions as av;
+    let pool = call.ctx.app.db.default_pool();
+    let bad = |_| Fallback("checkpoint duplicate version yaml");
+    let _ = src_parent;
+    let final_attrs = av::load_attrs(pool, new_parent).await.map_err(bad)?;
+    let mut early = final_attrs.clone();
+    early.set("duplicate_of_id", canvas_core::yaml::Value::Nil);
+    let mut tx = pool.begin().await?;
+    av::insert_version(&mut tx, new_parent, &early.version_yaml(&[]), now).await?;
+    tx.commit().await?;
+    for c in checkpoints {
+        let tag = match c.tag.as_str() {
+            "reply_to_topic" => cp::REPLY_TO_TOPIC,
+            "reply_to_entry" => cp::REPLY_TO_ENTRY,
+            _ => return Err(Fallback("checkpoint duplicate tag")),
+        };
+        // `dates:` is one "everyone" date when the checkpoint has a due date
+        let (due_at, unlock_at, lock_at) = if c.due_at.is_some() { (c.due_at, c.unlock_at, c.lock_at) } else { (None, None, None) };
+        let input = CheckpointInput {
+            tag,
+            points_possible: c.points_possible,
+            due_at,
+            unlock_at,
+            lock_at,
+            replies_required: required_replies,
+            only_visible: false,
+            overrides: vec![],
+        };
+        let sub = cp::create_discussion_checkpoint(
+            call,
+            course.id,
+            course.root_account_id,
+            new_parent,
+            topic_id,
+            required_replies,
+            &input,
+            now,
+        )
+        .await?;
+        mdb::set_assignment_duplicate_of(pool, sub, c.id, now).await?;
+        let attrs = av::load_attrs(pool, sub).await.map_err(bad)?;
+        let mut tx = pool.begin().await?;
+        av::insert_version(&mut tx, sub, &attrs.version_yaml(&[]), now).await?;
+        tx.commit().await?;
+    }
+    let attrs = av::load_attrs(pool, new_parent).await.map_err(bad)?;
+    let mut tx = pool.begin().await?;
+    av::insert_version(&mut tx, new_parent, &attrs.version_yaml(&[]), now).await?;
+    tx.commit().await?;
     Ok(())
 }

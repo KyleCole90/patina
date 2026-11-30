@@ -162,11 +162,23 @@ dup_cases = %w[a b].map do |k|
   hp = hz.wiki_pages.create!(title: "Timed Page", body: "b")
   EstimatedDuration.create!(wiki_page: hp, duration: "PT1H5M")
   hz_tags = { ha: hm.add_item(type: "assignment", id: ha.id).id, hp: hm.add_item(type: "wiki_page", id: hp.id).id }
+  root.enable_feature!(:discussion_checkpoints)
+  gt = DiscussionTopic.create_graded_topic!(course: c, title: "Graded Talk")
+  gt.assignment.update!(points_possible: 7)
+  t_gt = m.add_item(type: "discussion_topic", id: gt.id)
+  ct = DiscussionTopic.create_graded_topic!(course: c, title: "Checked Talk")
+  Checkpoints::DiscussionCheckpointCreatorService.call(discussion_topic: ct, checkpoint_label: CheckpointLabels::REPLY_TO_TOPIC,
+                                                       dates: [{ type: "everyone", due_at: 3.days.from_now.change(usec: 0) }], points_possible: 5)
+  Checkpoints::DiscussionCheckpointCreatorService.call(discussion_topic: ct, checkpoint_label: CheckpointLabels::REPLY_TO_ENTRY,
+                                                       dates: [{ type: "everyone", due_at: 4.days.from_now.change(usec: 0) }], points_possible: 3,
+                                                       replies_required: 2)
+  cm_ = c.context_modules.create!(name: "Checked")
+  cm_.add_item(type: "discussion_topic", id: ct.id)
   mm = c.context_modules.create!(name: "Mixed")
   mm.add_item(type: "wiki_page", id: c.wiki_pages.create!(title: "Mixed Page", body: "plain").id)
   mm.add_item(type: "discussion_topic", id: c.discussion_topics.create!(title: "Mixed Topic", message: "m", user: teacher).id)
   mm.add_item(type: "assignment", id: c.assignments.create!(title: "Mixed HW", workflow_state: "published").id)
-  { course: c.id, hw: t_hw.id, essay: t_essay.id, att: t_att.id, dup_mod: dm.id, quiz_mod: qm.id, pr: t_pr.id, pg: t_pg.id, tp: t_tp.id, pin: t_pin.id, mixed: mm.id, hz: hz.id, hz_tags: }
+  { course: c.id, hw: t_hw.id, essay: t_essay.id, att: t_att.id, dup_mod: dm.id, quiz_mod: qm.id, pr: t_pr.id, pg: t_pg.id, tp: t_tp.id, pin: t_pin.id, mixed: mm.id, gt: t_gt.id, checked: cm_.id, hz: hz.id, hz_tags: }
 end
 
 paced = %w[a b].map do |k|

@@ -6523,3 +6523,53 @@ pub async fn copy_estimated_duration(
     .await?;
     Ok(())
 }
+
+/// `result.assignment = copy` on a new topic: `assignment_id` and `old_assignment_id`.
+pub async fn link_topic_assignment(pool: &PgPool, topic_id: i64, assignment_id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.discussion_topics SET assignment_id = $2, old_assignment_id = $2 WHERE id = $1")
+        .bind(topic_id)
+        .bind(assignment_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// A checkpoint `duplicate` recreates through the creator service.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct PlainCheckpoint {
+    pub id: i64,
+    pub tag: String,
+    pub points_possible: Option<f64>,
+    pub due_at: Option<NaiveDateTime>,
+    pub unlock_at: Option<NaiveDateTime>,
+    pub lock_at: Option<NaiveDateTime>,
+}
+
+/// A checkpointed parent's `sub_assignments`, or `None` when the parent or a
+/// child carries what the copy doesn't model (overrides, a peer review sub, an
+/// estimated duration, other children).
+pub async fn plain_checkpoints(pool: &PgPool, parent_id: i64) -> Result<Option<Vec<PlainCheckpoint>>, sqlx::Error> {
+    let blocked: bool = sqlx::query_scalar(
+        "SELECT NOT COALESCE((SELECT has_sub_assignments FROM public.assignments WHERE id = $1), false)
+           OR EXISTS (SELECT 1 FROM public.assignments WHERE parent_assignment_id = $1 AND workflow_state <> 'deleted'
+                      AND (type <> 'SubAssignment' OR sub_assignment_tag NOT IN ('reply_to_topic', 'reply_to_entry')))
+           OR EXISTS (SELECT 1 FROM public.assignment_overrides WHERE workflow_state = 'active' AND assignment_id IN
+                      (SELECT id FROM public.assignments WHERE id = $1 OR parent_assignment_id = $1))
+           OR EXISTS (SELECT 1 FROM public.estimated_durations WHERE assignment_id IN
+                      (SELECT id FROM public.assignments WHERE id = $1 OR parent_assignment_id = $1))",
+    )
+    .bind(parent_id)
+    .fetch_one(pool)
+    .await?;
+    if blocked {
+        return Ok(None);
+    }
+    let rows = sqlx::query_as(
+        "SELECT id, sub_assignment_tag AS tag, points_possible, due_at, unlock_at, lock_at FROM public.assignments
+         WHERE parent_assignment_id = $1 AND workflow_state <> 'deleted' ORDER BY id",
+    )
+    .bind(parent_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(Some(rows))
+}
