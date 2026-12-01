@@ -24,6 +24,7 @@ hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 libc = "0.2"
 minijinja = { version = "2", default-features = false, features = ["builtins", "macros", "multi_template", "serde"] }
 regex = "1"
+rsa = { version = "0.9", features = ["sha2"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
