@@ -349,9 +349,11 @@ async fn show_page(req: Req, raw_id: String, account_raw: Option<String>) -> Res
         if e.temporary_source.is_some() || e.associated_user_id.is_some() || e.kind == "StudentViewEnrollment" {
             return Err(Fallback("users#show temporary, linked or fake student enrollment"));
         }
+        // `creation_pending` (a student in an unpublished course) renders its
+        // workflow state and `get_display_state`'s "Pending"
         let cached = e.state_current
             && !e.restricted_access
-            && matches!(e.workflow_state.as_str(), "active" | "invited" | "completed")
+            && matches!(e.workflow_state.as_str(), "active" | "invited" | "completed" | "creation_pending")
             && e.date_state.as_deref() == Some(e.workflow_state.as_str());
         if !cached || !e.role_built_in || e.course_name.is_none() {
             return Err(Fallback("users#show enrollment state or role"));
@@ -748,6 +750,7 @@ fn enrollment_li(base: &str, v: &EnrollmentView, read_reports: bool) -> String {
     let readable_state = match state {
         "active" => "Active",
         "completed" => "Completed",
+        "creation_pending" => "Pending",
         _ => "Invited",
     };
     o.push_str(&format!(
