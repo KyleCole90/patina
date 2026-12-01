@@ -3586,6 +3586,139 @@ pub async fn active_merged_into_accounts(pool: &PgPool, user_id: i64) -> Result<
     Ok(None)
 }
 
+/// A deleted login `perform_sis_reactivation` brings back, and what its
+/// user carries that the port checks before reactivating.
+#[derive(Debug, sqlx::FromRow)]
+pub struct SisReactivation {
+    pub pseudonym_id: i64,
+    pub pseudonym_unique_id: String,
+    pub pseudonym_stuck: Option<String>,
+    pub user_id: i64,
+    pub user_name: Option<String>,
+    pub user_stuck: Option<String>,
+    pub user_root_account_ids: Option<Vec<i64>>,
+    /// enrollments, admin roles, other logins or account associations
+    pub user_has_more: bool,
+}
+
+/// `@context.pseudonyms.where(sis_user_id:, workflow_state: "deleted").first`
+pub async fn deleted_sis_login(pool: &PgPool, account_id: i64, sis_user_id: &str) -> Result<Option<SisReactivation>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT p.id AS pseudonym_id, p.unique_id AS pseudonym_unique_id, p.stuck_sis_fields AS pseudonym_stuck,
+                u.id AS user_id, u.name AS user_name, u.stuck_sis_fields AS user_stuck,
+                u.root_account_ids AS user_root_account_ids,
+                (EXISTS (SELECT 1 FROM public.enrollments e WHERE e.user_id = u.id AND e.workflow_state <> 'deleted')
+                 OR EXISTS (SELECT 1 FROM public.account_users au WHERE au.user_id = u.id AND au.workflow_state <> 'deleted')
+                 OR EXISTS (SELECT 1 FROM public.pseudonyms o WHERE o.user_id = u.id AND o.id <> p.id AND o.workflow_state <> 'deleted')
+                 OR EXISTS (SELECT 1 FROM public.user_account_associations a WHERE a.user_id = u.id)) AS user_has_more
+         FROM public.pseudonyms p JOIN public.users u ON u.id = p.user_id
+         WHERE p.account_id = $1 AND p.sis_user_id = $2 AND p.workflow_state = 'deleted'
+         ORDER BY p.id LIMIT 1",
+    )
+    .bind(account_id)
+    .bind(sis_user_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Another login in the account with this SIS id, in any state.
+pub async fn sis_user_id_taken_by_other(pool: &PgPool, account_id: i64, sis_user_id: &str, except: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM public.pseudonyms WHERE account_id = $1 AND sis_user_id = $2 AND id <> $3)")
+        .bind(account_id)
+        .bind(sis_user_id)
+        .bind(except)
+        .fetch_one(pool)
+        .await
+}
+
+/// The user's email channels as `(id, path, updated_at)`, newest update first.
+pub async fn email_channels_by_update(pool: &PgPool, user_id: i64) -> Result<Vec<(i64, String, NaiveDateTime)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, path, updated_at FROM public.communication_channels
+         WHERE user_id = $1 AND path_type = 'email' ORDER BY updated_at DESC, id",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub struct SisReactivationWrite<'a> {
+    pub root_id: i64,
+    pub pseudonym_id: i64,
+    pub user_id: i64,
+    /// `(name, sortable_name)` when the name changes
+    pub rename: Option<(&'a str, &'a str)>,
+    /// the channel `perform_sis_reactivation` links to the login
+    pub relink_channel: Option<i64>,
+    /// `(path, confirmation_code, root_account_ids)` of a new active email channel
+    pub new_channel: Option<(&'a str, &'a str, &'a [i64])>,
+    pub now: NaiveDateTime,
+}
+
+/// `perform_sis_reactivation`, then `@user.save!` with a new channel.
+pub async fn sis_reactivate(pool: &PgPool, w: &SisReactivationWrite<'_>) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("UPDATE public.pseudonyms SET workflow_state = 'active', updated_at = $2 WHERE id = $1")
+        .bind(w.pseudonym_id)
+        .bind(w.now)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO public.user_account_associations (user_id, account_id, root_account_id, depth, created_at, updated_at)
+         VALUES ($1, $2, $2, 0, $3, $3)",
+    )
+    .bind(w.user_id)
+    .bind(w.root_id)
+    .bind(w.now)
+    .execute(&mut *tx)
+    .await?;
+    if let Some(cc) = w.relink_channel {
+        sqlx::query("UPDATE public.communication_channels SET pseudonym_id = $2, workflow_state = 'active', updated_at = $3 WHERE id = $1")
+            .bind(cc)
+            .bind(w.pseudonym_id)
+            .bind(w.now)
+            .execute(&mut *tx)
+            .await?;
+    }
+    // `serialize :preferences` saves a nil column as an empty hash
+    match w.rename {
+        Some((name, sortable)) => {
+            sqlx::query("UPDATE public.users SET name = $2, sortable_name = $3, workflow_state = 'registered', updated_at = $4, preferences = COALESCE(preferences, E'--- {}\\n') WHERE id = $1")
+                .bind(w.user_id)
+                .bind(name)
+                .bind(sortable)
+                .bind(w.now)
+                .execute(&mut *tx)
+                .await?;
+        }
+        None => {
+            sqlx::query("UPDATE public.users SET workflow_state = 'registered', updated_at = $2, preferences = COALESCE(preferences, E'--- {}\\n') WHERE id = $1")
+                .bind(w.user_id)
+                .bind(w.now)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+    if let Some((path, code, roots)) = w.new_channel {
+        sqlx::query(
+            "INSERT INTO public.communication_channels (path, path_type, position, user_id, workflow_state,
+                                                        confirmation_code, bounce_count, confirmation_sent_count,
+                                                        root_account_ids, created_at, updated_at)
+             VALUES ($1, 'email',
+                     (SELECT COALESCE(MAX(position), 0) + 1 FROM public.communication_channels WHERE user_id = $2),
+                     $2, 'active', $3, 0, 0, $4, $5, $5)",
+        )
+        .bind(path)
+        .bind(w.user_id)
+        .bind(code)
+        .bind(roots)
+        .bind(w.now)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await
+}
+
 /// `account.pseudonyms.active.where(user_id:).sis.exists?`
 pub async fn has_active_sis_login_in(pool: &PgPool, user_id: i64, account_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(

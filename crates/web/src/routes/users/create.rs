@@ -174,8 +174,8 @@ pub(super) async fn create(call: Call, headers: HeaderMap, target: Target) -> Ou
     };
     // `perform_sis_reactivation` finding nothing carries on as a new user
     if let Some(sis) = sis_user_id.as_deref().filter(|_| truthy(params.get("enable_sis_reactivation"))) {
-        if cdb::deleted_sis_login_exists(pool, root_id, sis).await? {
-            return Err(Fallback("users#create sis reactivation"));
+        if let Some(found) = cdb::deleted_sis_login(pool, root_id, sis).await? {
+            return sis_reactivation(&call, root_id, me, sis, found, unique_id.as_deref(), manage_user_logins, can_manage_students, target.is_api).await;
         }
     }
     if let Some(u) = unique_id.as_deref() {
@@ -769,4 +769,143 @@ fn self_enrollment_enabled(c: &cdb::SelfEnrollmentCourse) -> bool {
         }
     }
     false
+}
+
+/// `perform_sis_reactivation` and the rest of `create_user` for the user it
+/// brings back: an admin's API call with a name, login fields and a
+/// confirmed channel. The login's own fields are validated but never saved
+/// (`@user.save!` autosaves only new records), so the reactivated login
+/// keeps its `unique_id` and password.
+#[allow(clippy::too_many_arguments)]
+async fn sis_reactivation(
+    call: &Call,
+    root_id: i64,
+    me: Option<i64>,
+    sis: &str,
+    found: cdb::SisReactivation,
+    unique_id: Option<&str>,
+    manage_user_logins: bool,
+    can_manage_students: bool,
+    is_api: bool,
+) -> Outcome {
+    let fb = |why| Err(Fallback(why));
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+    let params = &call.params;
+    let (user_p, ps_p, cc_p) = (map(params.value("user")), map(params.value("pseudonym")), map(params.value("communication_channel")));
+    let Some(me) = me else { return fb("users#create sis reactivation without a user") };
+    if !manage_user_logins {
+        return fb("users#create sis reactivation self registration");
+    }
+    let only = |m: Option<&IndexMap<String, Param>>, keys: &[&str]| m.is_none_or(|m| m.keys().all(|k| keys.contains(&k.as_str())));
+    const OTHER: &[&str] = &["force_validations", "self_enrollment", "pseudonym_type", "destination", "pairing_code", "observee"];
+    if !only(user_p, &["name", "skip_registration"])
+        || !only(ps_p, &["unique_id", "password", "sis_user_id"])
+        || !only(cc_p, &["skip_confirmation"])
+        || OTHER.iter().any(|k| params.has(k))
+        || !is_api
+    {
+        return fb("users#create sis reactivation params");
+    }
+    let skip_confirmation = cc_p.is_some() && can_manage_students && truthy(text(cc_p, "skip_confirmation"));
+    let skip_registration = truthy(text(user_p, "skip_registration"));
+    let Some(uid) = unique_id.filter(|u| !u.is_empty() && u.is_ascii() && u.chars().count() <= 100 && !u.chars().any(char::is_control))
+    else {
+        return fb("users#create sis reactivation unique_id");
+    };
+    let cc_addr = if email_valid(uid)? { Some(uid) } else { None };
+    // an unconfirmed channel would send a notification
+    if cc_addr.is_some() && !skip_confirmation {
+        return fb("users#create sis reactivation channel confirmation");
+    }
+    if found.user_has_more {
+        return fb("users#create sis reactivation account associations");
+    }
+    let stuck_has = |s: &Option<String>, f: &str| s.as_deref().is_some_and(|s| s.split(',').any(|x| x == f));
+    if !stuck_has(&found.pseudonym_stuck, "workflow_state") {
+        return fb("users#create sis reactivation login stickiness");
+    }
+    // `@pseudonym.valid?` with the request's fields (never saved)
+    if uid.eq_ignore_ascii_case(&found.pseudonym_unique_id)
+        || cdb::unique_id_taken(pool, root_id, uid).await?
+        || cdb::sis_user_id_taken_by_other(pool, root_id, sis, found.pseudonym_id).await?
+    {
+        return fb("users#create sis reactivation login validation");
+    }
+    if let Some(pw) = text(ps_p, "password") {
+        let account = canvas_db::auth_rows::find_account(pool, root_id).await?.ok_or(Fallback("users#create root"))?;
+        if crate::routes::auth::validate_password_policy(&call.ctx, &account, pw).await?.is_some() {
+            return fb("users#create sis reactivation password policy");
+        }
+    } else if ps_p.is_some_and(|m| m.contains_key("password")) {
+        return fb("users#create sis reactivation password");
+    }
+    // `@user.attributes = user_params` (`name ||= unique_id` keeps a name)
+    let name = text(user_p, "name").map(str::to_string);
+    let rename = match name {
+        Some(n) if Some(n.as_str()) != found.user_name.as_deref() => {
+            if n.is_empty() || !stuck_has(&found.user_stuck, "name") || !stuck_has(&found.user_stuck, "sortable_name") {
+                return fb("users#create sis reactivation rename");
+            }
+            Some((n.clone(), super::profile_api::sortable_name_of(Some(&n))))
+        }
+        _ if found.user_name.is_none() => return fb("users#create sis reactivation unnamed user"),
+        _ => None,
+    };
+    let channels = cdb::email_channels_by_update(pool, found.user_id).await?;
+    let relink = if skip_registration && skip_confirmation {
+        match channels.as_slice() {
+            [] => None,
+            [first, rest @ ..] => {
+                if rest.first().is_some_and(|second| second.2 == first.2) {
+                    return fb("users#create sis reactivation channel order");
+                }
+                Some(first.0)
+            }
+        }
+    } else {
+        None
+    };
+    if let Some(addr) = cc_addr {
+        if channels.iter().any(|c| c.1.eq_ignore_ascii_case(addr)) {
+            return fb("users#create sis reactivation existing channel");
+        }
+    }
+    let roots = found.user_root_account_ids.clone().unwrap_or_default();
+    let code = canvas_slug(None, 25);
+    cdb::sis_reactivate(
+        pool,
+        &cdb::SisReactivationWrite {
+            root_id,
+            pseudonym_id: found.pseudonym_id,
+            user_id: found.user_id,
+            rename: rename.as_ref().map(|(n, s)| (n.as_str(), s.as_str())),
+            relink_channel: relink,
+            new_channel: cc_addr.map(|a| (a, code.as_str(), roots.as_slice())),
+            now,
+        },
+    )
+    .await?;
+    // the new association's `update_root_account_ids_later`
+    if canvas_db::settings::get(pool, "sync_root_account_ids_on_user_records").await?.is_none_or(|v| v == "true") {
+        let job = canvas_jobs::ruby::RubyJob::PerformableMethod(
+            canvas_jobs::ruby::PerformableMethod::on_record("User", found.user_id, "update_root_account_ids")
+                .sender(canvas_jobs::ruby::Sender::SelfObject),
+        );
+        let default_shard_id = canvas_db::default_shard_id(pool).await?;
+        let opts = canvas_jobs::ruby::RubyOptions {
+            max_attempts: 5,
+            shard_id: canvas_jobs::ruby::shard_id_from_default(default_shard_id),
+            ..canvas_jobs::ruby::RubyOptions::default()
+        };
+        let mut conn = pool.acquire().await?;
+        canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
+            .await
+            .map_err(|_| Fallback("users#create update_root_account_ids job"))?;
+    }
+    let inc = vec!["locale".to_string(), "uuid".to_string()];
+    let body = super::profile_api::user_json_value_by_id(call, me, found.user_id, root_id, &inc)
+        .await?
+        .ok_or(Fallback("users#create user"))?;
+    Ok(call.json(body))
 }
