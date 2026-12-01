@@ -1928,21 +1928,6 @@ async fn show_assignment_inner(
         ..AssignmentNeed::default()
     };
     let rows = AssignmentRows::load(pool, &need, shell.root.id, now).await?;
-    // Test mode only, like `context_modules#index`: `ModuleListStudent.tsx` debounces
-    // `POST .../collapse` by 500ms and cancels it on unmount; specs navigate here
-    // right after expanding a module, relying on Rails' slower render.
-    if req.ctx.app.test_mode && !ctx.can("read_as_admin") {
-        let mod_ids: Vec<i64> = crate::routes::modules::progression::assignment_all_tags(&rows, asg_id)
-            .iter()
-            .map(|t| t.context_module_id)
-            .collect();
-        if !mod_ids.is_empty()
-            && fenv.feature_enabled(&course_target, "modules_page_rewrite_student_view").await?
-            && !canvas_db::modules_rows::progressions_for_user(pool, me, &mod_ids).await?.is_empty()
-        {
-            return Err(Fallback("assignments#show V2 modules reload 500ms debounce"));
-        }
-    }
     let (mut gscope, cw_scope) = rows.policy_scopes(Some(me), shell.root.id);
     gscope.accounts.push(AccountId(shell.site_admin));
     let mut facts = load_groups(pool, &gscope).await?;

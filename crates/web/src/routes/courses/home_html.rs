@@ -1046,13 +1046,6 @@ async fn course_show_page(
             !can_read_as_admin && mdb::course_has_selective_release_overrides(pool, cid).await?;
         let modules = mdb::course_modules(pool, cid, can_read_as_admin).await?;
         let mod_ids: Vec<i64> = modules.iter().map(|m| m.id).collect();
-        // Match context_modules#index V2 student test-mode 500ms collapse debounce guard
-        if is_modules_v2 && !can_read_as_admin && req.ctx.app.test_mode && !mod_ids.is_empty() {
-            let existing_progs = mdb::progressions_for_user(pool, me, &mod_ids).await?;
-            if !existing_progs.is_empty() {
-                return Err(Fallback("courses#show modules V2 student reload 500ms debounce"));
-            }
-        }
         let mod_id_set: HashSet<i64> = mod_ids.iter().copied().collect();
         let all_tags = mdb::course_context_module_tags(pool, cid, true).await?;
         let visible_tags: Vec<_> = all_tags

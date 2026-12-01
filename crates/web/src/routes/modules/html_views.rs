@@ -995,19 +995,6 @@ async fn index_build<'a>(
     let mod_ids: Vec<i64> = modules.iter().map(|m| m.id).collect();
     let mod_id_set: HashSet<i64> = mod_ids.iter().copied().collect();
 
-    // In test mode, `ModuleListStudent.tsx` debounces `POST .../collapse` by
-    // 500ms and cancels it on unmount; `course_modules2_student_spec` (:82, :413)
-    // reloads ~200ms after clicking expand, relying on Rails' ~500ms render time
-    // to let the debounce fire before navigation unmounts the old page.
-    if use_rewrite && !can_read_as_admin && req.ctx.app.test_mode && !mod_ids.is_empty() {
-        let existing_progs = mdb::progressions_for_user(pool, me, &mod_ids).await?;
-        if !existing_progs.is_empty() {
-            return Err(Fallback(
-                "context_modules#index V2 student reload 500ms debounce",
-            ));
-        }
-    }
-
     let visible_tags =
         visible_tags_for_course(pool, &mut perm, &course_row, viewer, &mod_id_set).await?;
 
