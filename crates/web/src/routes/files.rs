@@ -32,6 +32,7 @@ mod smart_search;
 mod safe_domain;
 mod services_api;
 mod show_html;
+mod show_json;
 mod user_files_html;
 use crate::api::{self, ApiError, Call, Fallback, Page, Param, Params};
 use crate::file_store::{self, LocalStore, PreflightOpts};
@@ -310,7 +311,7 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/users/{user_id}/files/{file_id}",
-            ported(get(show_html::user_file_show_html)),
+            ported(get(show_json::user_file_show)),
         )
         .route(
             "/users/{user_id}/files/{file_id}/download",
@@ -4421,35 +4422,30 @@ async fn files_public_url(
             perm
         };
 
-        let root_acc = AccountId(att.root_account_id.unwrap_or(call.ctx.domain_root_account.id));
-        if perm
-            .ask(|p| p.feature_enabled(root_acc, "file_association_access"))
-            .await?
-        {
-            return Err(Fallback("public_url with file_association_access JWT"));
-        }
-        let prefix = match (att.context_type.as_deref(), att.context_id) {
-            (Some("Course"), Some(cid)) => format!("/courses/{cid}"),
-            (Some("Group"), Some(gid)) => format!("/groups/{gid}"),
-            (Some("User"), Some(uid)) => format!("/users/{uid}"),
-            (Some("Account"), Some(aid)) => format!("/accounts/{aid}"),
-            (Some("ContentExport"), _) => String::new(),
-            _ => return Err(Fallback("public_url context prefix")),
-        };
-        let scheme = if call.origin.starts_with("https://") {
-            "https"
-        } else {
-            "http"
-        };
-        let host = default_canvas_host();
-        let url = format!(
-            "{scheme}://{host}{prefix}/files/{}/download?verifier={}",
-            att.id,
-            att.uuid.as_deref().unwrap_or("")
-        );
+        let url = public_download_url(&call, &mut perm, &att).await?;
         Ok(call.json(json!({ "public_url": url })))
     })
     .await
+}
+
+/// `Attachment#public_url` on local storage: the context's download URL
+/// with the file's verifier, on the default host.
+pub(super) async fn public_download_url(call: &Call, perm: &mut FilePerm<'_>, att: &AttachmentRow) -> Result<String, Fallback> {
+    let root_acc = AccountId(att.root_account_id.unwrap_or(call.ctx.domain_root_account.id));
+    if perm.ask(|p| p.feature_enabled(root_acc, "file_association_access")).await? {
+        return Err(Fallback("public_url with file_association_access JWT"));
+    }
+    let prefix = match (att.context_type.as_deref(), att.context_id) {
+        (Some("Course"), Some(cid)) => format!("/courses/{cid}"),
+        (Some("Group"), Some(gid)) => format!("/groups/{gid}"),
+        (Some("User"), Some(uid)) => format!("/users/{uid}"),
+        (Some("Account"), Some(aid)) => format!("/accounts/{aid}"),
+        (Some("ContentExport"), _) => String::new(),
+        _ => return Err(Fallback("public_url context prefix")),
+    };
+    let scheme = if call.origin.starts_with("https://") { "https" } else { "http" };
+    let host = default_canvas_host();
+    Ok(format!("{scheme}://{host}{prefix}/files/{}/download?verifier={}", att.id, att.uuid.as_deref().unwrap_or("")))
 }
 
 async fn course_file_ref(
