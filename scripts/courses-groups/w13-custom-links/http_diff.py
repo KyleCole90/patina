@@ -4,6 +4,7 @@ admin analytics tool: teacher, TA and student viewers, with the course's
 analytics_2 flag on and off, plus a concluded student. Same DB for both
 servers; diffs status and the JSON body. Usage: http_diff.py SLOT"""
 import json, os, sys
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../..')); from served import rust_served  # noqa: E402
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from pagediff import RAILS, RUST, setup, opener
 import urllib.error, urllib.request
@@ -15,7 +16,7 @@ def get(base, path, who):
         r = opener.open(urllib.request.Request(base + path, headers=h), timeout=60)
     except urllib.error.HTTPError as e:
         r = e
-    served = "x-request-context-id" not in {k.lower() for k in r.headers.keys()}
+    served = rust_served(r.headers)
     body = r.read().decode()
     try:
         body = json.loads(body.removeprefix("while(1);"))

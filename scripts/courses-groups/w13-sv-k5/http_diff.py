@@ -5,6 +5,7 @@ sent to both; also on a K-5 subject), and the K-5 subject home with ?embed and l
 Same DB for both servers; diffs status, headers, page DOM and ENV.
 Usage: http_diff.py SLOT"""
 import os, sys, urllib.error, urllib.request
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../..')); from served import rust_served  # noqa: E402
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import pagediff
 from pagediff import RAILS, setup, compare
@@ -39,7 +40,7 @@ def get_sv(base, path, who):
         r = pagediff.opener.open(urllib.request.Request(base + path, headers=h), timeout=60)
     except urllib.error.HTTPError as e:
         r = e
-    served = "x-request-context-id" not in {k.lower() for k in r.headers.keys()}
+    served = rust_served(r.headers)
     return r.status, {k: r.headers.get(k) for k in pagediff.HEADERS}, r.read().decode("utf-8", "replace"), served
 
 ok = total = 0

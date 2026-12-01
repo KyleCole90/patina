@@ -4,6 +4,7 @@ renderer with `contexts: [@context]`): events, due dates with section
 overrides (DA), submissions needing grading, a section-limited TA and a
 concluded teacher. Read-only, so one course serves both sides."""
 import difflib, html.parser, json, re, subprocess, sys, urllib.error, urllib.request
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../..')); from served import rust_served  # noqa: E402
 
 SLOT = int(sys.argv[1]) if len(sys.argv) > 1 else 9
 RC = f"canvas-test-server-{SLOT}"
@@ -98,7 +99,7 @@ def get(base, who, cid):
         r = e
     body = r.read().decode()
     body = re.sub(r'(authenticity_token"?\s*(?:value=|:)\s*)"[^"]*"', r'\1"<csrf>"', body)
-    return r.status, body, "x-request-context-id" not in {k.lower() for k in r.headers.keys()}
+    return r.status, body, rust_served(r.headers)
 
 def right(body):
     d = Dom(targets=("right-side",)); d.feed(body); return d.lines

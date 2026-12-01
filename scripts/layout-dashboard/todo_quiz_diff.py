@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Gate 1 HTTP parity for /api/v1/users/self/todo?include[]=ungraded_quizzes."""
 import json, re, subprocess, sys, urllib.error, urllib.request
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')); from served import rust_served  # noqa: E402
 
 SLOT = int(sys.argv[1]) if len(sys.argv) > 1 else 2
 RAILS_C = f"canvas-test-server-{SLOT}"
@@ -92,7 +93,7 @@ def check(label, path, who, expect_rust=True):
             r = e
         res.append((r.status, {k.lower(): v for k, v in r.headers.items()}, r.read().decode()))
     (sa, ha, ba), (sb, hb, bb) = res
-    by_rust = "x-request-context-id" not in hb
+    by_rust = rust_served(hb)
     served += int(by_rust)
     errs = []
     if sa != sb:
@@ -125,7 +126,7 @@ def pages(label, path, who):
         for base, u in zip((RAILS, RUST), urls):
             req = urllib.request.Request(base + u, headers={"Host": "127.0.0.1:3000", "X-Canvas-Test-Reset": "1", "Authorization": "Bearer " + setup[who]})
             r = OPENER.open(req)
-            res.append((r.status, r.headers.get("Link") or "", json.loads(r.read().decode()), "x-request-context-id" not in {k.lower() for k in r.headers.keys()}))
+            res.append((r.status, r.headers.get("Link") or "", json.loads(r.read().decode()), rust_served(r.headers)))
         (sa, la, ja, _), (sb, lb, jb, rust) = res
         served += int(rust)
         same = sa == sb and la == lb and ja == jb and rust

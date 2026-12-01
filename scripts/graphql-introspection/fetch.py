@@ -4,6 +4,7 @@ operationName, no variables) and print the raw response body. The document
 is crates/web/src/routes/graphql/introspection/query.graphql.
 Usage: fetch.py BASE_URL [PSEUDONYM_ID]"""
 import json, os, sys, urllib.request
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')); from served import rust_served  # noqa: E402
 
 base = sys.argv[1].rstrip("/")
 doc = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../crates/web/src/routes/graphql/introspection/query.graphql")).read()
@@ -16,5 +17,5 @@ try:
     r = urllib.request.urlopen(req, timeout=120)
 except urllib.error.HTTPError as e:
     r = e
-sys.stderr.write(f"status={r.status} served={'rails' if r.headers.get('x-request-context-id') else 'rust'}\n")
+sys.stderr.write(f"status={r.status} served={'rails' if (not rust_served(r.headers)) else 'rust'}\n")
 sys.stdout.write(r.read().decode())

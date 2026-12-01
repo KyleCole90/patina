@@ -3,6 +3,7 @@
 of one API and one page with a real login cookie. Prints median and p90 ms.
 Usage: timing.py <slot> <cookie-file> [n]"""
 import http.client, statistics, subprocess, sys, time
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')); from served import rust_served  # noqa: E402
 SLOT, CK, N = int(sys.argv[1]), open(sys.argv[2]).read().strip(), int(sys.argv[3]) if len(sys.argv) > 3 else 300
 host = subprocess.check_output(["docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", f"canvas-rust-test-server-{SLOT}"], text=True).strip()
 c = http.client.HTTPConnection(host, 3000)
@@ -14,6 +15,6 @@ for path, accept in [("/api/v1/users/self", "application/json"), ("/profile/sett
         r = c.getresponse(); r.read()
         if i >= 20:
             ts.append((time.perf_counter() - t) * 1000)
-            served += r.getheader("x-request-context-id") is None and r.status == 200
+            served += rust_served(r) and r.status == 200
     ts.sort()
     print(f"{path}: median {statistics.median(ts):.2f} ms, p90 {ts[int(len(ts) * .9)]:.2f} ms, rust-served 200s {served}/{N}")

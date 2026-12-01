@@ -5,6 +5,7 @@ when full), session[:user_id], and pseudonyms.last_request_at.
 Usage: http_diff.py [slot]. Costs are timings, so the diff keeps only
 their presence; remaining is rounded to whole units."""
 import json, re, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')); from served import rust_served  # noqa: E402
 
 SLOT = int(sys.argv[1]) if len(sys.argv) > 1 else 12
 RC = f"canvas-test-server-{SLOT}"
@@ -82,19 +83,19 @@ puts JSON.generate({uid: p.unique_id, p: p.id, u: u.global_id, token: t.full_tok
     redis("flushdb")
     # 1. first request with the fresh login cookie: session lacks user_id
     s, h, b = req(base, "GET", "/api/v1/users/self", ck)
-    by = "rust" if "x-request-context-id" not in h else "rails"
+    by = "rust" if rust_served(h) else "rails"
     r["first cookie request"] = {**summary(s, h, by), "session": session_keys(h)}
     ck = jar(ck, h)
     # 2. second request: the bucket is user:<global id>
     s, h, b = req(base, "GET", "/api/v1/users/self", ck)
-    r["second cookie request"] = {**summary(s, h, "rust" if "x-request-context-id" not in h else "rails"), "session": session_keys(h),
+    r["second cookie request"] = {**summary(s, h, "rust" if rust_served(h) else "rails"), "session": session_keys(h),
                                   "X-Canvas-User-Id": h.get("X-Canvas-User-Id") == str(u["u"]), "X-Canvas-Real-User-Id": h.get("X-Canvas-Real-User-Id")}
     r["redis keys after cookie requests"] = norm_keys(redis("keys", "request_throttling:*").split(), names)
     r["user bucket ttl"] = int(redis("ttl", f"request_throttling:user:{u['u']}") or -9) > 3500
     # 3. token request
     names[subprocess.check_output(["docker", "exec", RC, "ruby", "-ropenssl", "-e", f"puts OpenSSL::HMAC.hexdigest('sha1', 'facdd3a131ddd8988b14f6e4e01039c93cfa0160', '{u['token']}')"], text=True).strip()] = "T"
     s, h, b = req(base, "GET", "/api/v1/courses", headers={"Authorization": f"Bearer {u['token']}"})
-    r["token request"] = summary(s, h, "rust" if "x-request-context-id" not in h else "rails")
+    r["token request"] = summary(s, h, "rust" if rust_served(h) else "rails")
     r["redis keys after token"] = norm_keys(redis("keys", "request_throttling:*").split(), names)
     # 4. a full bucket: 403 Rate Limit Exceeded
     redis("hset", f"request_throttling:user:{u['u']}", "count", "700", "last_touched", str(time.time()))

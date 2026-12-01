@@ -4,6 +4,7 @@ browser sends it, read from Rails' settings page), with edits: the course
 row, settings and audit records must match Rails. Twin courses; the audit
 data is compared as a dict (key order aside). Usage: http_diff.py SLOT [case...]"""
 import html.parser, json, os, re, subprocess, sys, urllib.error, urllib.parse, urllib.request
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../..')); from served import rust_served  # noqa: E402
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import pagediff
 from pagediff import RAILS, RUST, RC, setup
@@ -45,7 +46,7 @@ def post(base, path, pseudo, fields):
         r = pagediff.opener.open(urllib.request.Request(base + path, data=urllib.parse.urlencode([tuple(f) for f in fields]).encode(), headers=h, method="POST"), timeout=60)
     except urllib.error.HTTPError as e:
         r = e
-    served = "x-request-context-id" not in {k.lower() for k in r.headers.keys()}
+    served = rust_served(r.headers)
     return r.status, r.headers.get("location"), served
 
 

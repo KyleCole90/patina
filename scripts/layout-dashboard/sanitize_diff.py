@@ -2,6 +2,7 @@
 """Gate 1 HTTP parity for CanvasSanitize + api_user_content in html_message,
 calendar_events (create/update/show/index), and activity_stream."""
 import json, subprocess, sys, urllib.error, urllib.parse, urllib.request
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')); from served import rust_served  # noqa: E402
 
 SLOT = int(sys.argv[1]) if len(sys.argv) > 1 else 2
 RAILS_C = f"canvas-test-server-{SLOT}"
@@ -168,7 +169,7 @@ def check(label, method, path, pseudonym=None, accept="application/json", data=N
     total += 1
     ra = fetch(RAILS, method, path, pseudonym, accept, data, token=token)
     rb = fetch(RUST, method, path, pseudonym, accept, data, token=token)
-    by_rust = "x-request-context-id" not in rb[1]
+    by_rust = rust_served(rb[1])
     served += int(by_rust)
     errs = []
     if ra[0] != rb[0]:

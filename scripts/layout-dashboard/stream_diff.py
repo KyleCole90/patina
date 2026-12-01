@@ -2,6 +2,7 @@
 """Gate 1 parity for GET /dashboard/stream_items with section-specific and
 delayed topics: Rails and Rust must hide the same ones (visible_for?)."""
 import difflib, json, re, subprocess, sys, urllib.error, urllib.request
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')); from served import rust_served  # noqa: E402
 
 SLOT = int(sys.argv[1]) if len(sys.argv) > 1 else 2
 def ip(n):
@@ -39,7 +40,7 @@ def get(base, who):
         r = urllib.request.urlopen(req)
     except urllib.error.HTTPError as e:
         r = e
-    return r.status, re.sub(r"\s+", " ", r.read().decode()), "x-request-context-id" not in {k.lower() for k in r.headers.keys()}
+    return r.status, re.sub(r"\s+", " ", r.read().decode()), rust_served(r.headers)
 
 ok = total = 0
 for who in ("sa", "sb", "t", "ta"):

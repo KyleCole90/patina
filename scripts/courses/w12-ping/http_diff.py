@@ -3,6 +3,7 @@
 after_action). Paired enrollments in each starting state; compares the
 response and how last_activity_at / total_activity_time moved."""
 import json, subprocess, sys, urllib.error, urllib.request
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../..')); from served import rust_served  # noqa: E402
 
 SLOT = int(sys.argv[1]) if len(sys.argv) > 1 else 9
 RC = f"canvas-test-server-{SLOT}"
@@ -40,7 +41,7 @@ def ping(base, ids):
         r = urllib.request.urlopen(urllib.request.Request(f"{base}/api/v1/courses/{ids['course']}/ping", data=b"", headers=h))
     except urllib.error.HTTPError as e:
         r = e
-    return r.status, r.read().decode(), "x-request-context-id" not in {k.lower() for k in r.headers.keys()}
+    return r.status, r.read().decode(), rust_served(r.headers)
 
 ok = total = 0
 for start in STARTS:

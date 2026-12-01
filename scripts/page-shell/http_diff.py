@@ -7,6 +7,7 @@ the same DB state. Usage:
   python3 rust/scripts/page-shell/http_diff.py RAILS_URL RUST_URL SETUP_JSON [--only TAG]
 """
 import difflib, html.parser, json, re, sys, urllib.error, urllib.request
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')); from served import rust_served  # noqa: E402
 
 rails, rust, setup = sys.argv[1], sys.argv[2], json.load(open(sys.argv[3]))
 ONLY = None
@@ -157,7 +158,7 @@ for tag, label, path, kwargs, kind, expect_rust in CASES:
     else:
         a = fetch(rails, path, **kwargs)
         b = fetch(rust, path, **kwargs)
-    by_rust = "x-request-context-id" not in b[1]
+    by_rust = rust_served(b[1])
     served += by_rust
     problems = []
     if a[0] != b[0]:

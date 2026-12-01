@@ -5,6 +5,7 @@ menu links: a course link placed by tab_configuration, a relative one
 teacher and a student. Same DB for both servers; compares status and JSON.
 Usage: http_diff.py SLOT"""
 import json, os, sys, urllib.error, urllib.request
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../..')); from served import rust_served  # noqa: E402
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from pagediff import RAILS, RUST, setup, opener
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -15,7 +16,7 @@ def get(base, path, who):
         r = opener.open(urllib.request.Request(base + path, headers=h), timeout=60)
     except urllib.error.HTTPError as e:
         r = e
-    served = "x-request-context-id" not in {k.lower() for k in r.headers.keys()}
+    served = rust_served(r.headers)
     return r.status, r.read().decode(), served
 
 s = setup(f"{HERE}/setup.rb")

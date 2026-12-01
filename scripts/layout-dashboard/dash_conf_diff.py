@@ -2,6 +2,7 @@
 """Gate 1 parity for GET / while some course has a started web conference:
 the user dashboard lists no conferences, so Rust serves it."""
 import difflib, json, re, subprocess, sys, urllib.error, urllib.request
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')); from served import rust_served  # noqa: E402
 
 SLOT = int(sys.argv[1]) if len(sys.argv) > 1 else 2
 def ip(n):
@@ -31,7 +32,7 @@ def get(base):
     except urllib.error.HTTPError as e:
         r = e
     h = {k.lower(): v for k, v in r.headers.items()}
-    return r.status, r.read().decode("utf-8", "replace"), "x-request-context-id" not in h
+    return r.status, r.read().decode("utf-8", "replace"), rust_served(h)
 
 def norm(t):
     t = t.replace("&#x2f;", "/")

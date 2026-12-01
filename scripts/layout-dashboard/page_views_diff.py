@@ -12,6 +12,7 @@ Checks:
 5. Unsupported enable_page_views="pv4" falls back cleanly to Rails.
 """
 import json, re, subprocess, sys, urllib.error, urllib.request
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')); from served import rust_served  # noqa: E402
 
 SLOT = int(sys.argv[1]) if len(sys.argv) > 1 else 3
 RAILS_C = f"canvas-test-server-{SLOT}"
@@ -126,7 +127,7 @@ def check_api(label, path, pseudonym=None, xhr=False, expect_rust=True, expect_p
     delta_rb = pv_count() - before_rb
     pv_rb = last_pv()
 
-    by_rust = "x-request-context-id" not in rb[1]
+    by_rust = rust_served(rb[1])
     served += int(by_rust)
     errs = []
     if ra[0] != rb[0]:
@@ -184,7 +185,7 @@ delta_ra = pv_count() - 1
 clear_non_seed_pvs()
 rb = fetch(RUST, "/", pseudonym=setup["p1"], accept="text/html,application/xhtml+xml")
 delta_rb = pv_count() - 1
-by_rust = "x-request-context-id" not in rb[1]
+by_rust = rust_served(rb[1])
 served += int(by_rust)
 errs = []
 if ra[0] != rb[0]:

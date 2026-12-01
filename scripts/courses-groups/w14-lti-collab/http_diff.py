@@ -5,6 +5,7 @@ has been disabled" flash (the flash is read back from the course home);
 a teacher still gets the page. Same DB for both servers.
 Usage: http_diff.py SLOT"""
 import http.cookiejar, os, re, sys, urllib.request, urllib.error
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../..')); from served import rust_served  # noqa: E402
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import pagediff
 from pagediff import RAILS, RUST, setup, compare
@@ -20,7 +21,7 @@ def flash_after(base, path, pseudo):
     except urllib.error.HTTPError as e:
         r = e
     st, loc = r.status, r.headers.get("location")
-    served = "x-request-context-id" not in {k.lower() for k in r.headers.keys()}
+    served = rust_served(r.headers)
     if not loc:
         return st, None, None, served
     try:

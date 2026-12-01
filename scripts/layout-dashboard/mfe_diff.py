@@ -4,6 +4,7 @@
 Sets overrides through Rails' own endpoint (a real session cookie), then renders
 / on Rails and Rust with that cookie and compares the indicator."""
 import http.cookiejar, re, subprocess, sys, urllib.parse, urllib.request
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')); from served import rust_served  # noqa: E402
 
 SLOT = int(sys.argv[1]) if len(sys.argv) > 1 else 2
 def ip(name):
@@ -63,7 +64,7 @@ def indicator(cookies, base):
     if r.status != 200:
         return None, f"{r.status} -> {r.headers.get('Location')}"
     html = r.read().decode()
-    by_rust = "x-request-context-id" not in {k.lower() for k in r.headers.keys()}
+    by_rust = rust_served(r.headers)
     m = re.search(r'<div id="microfrontend-override-indicator".*?</script>', html, re.S)
     seg = m.group(0) if m else ""
     return by_rust, re.sub(r">\s*<", "><", re.sub(r"\s+", " ", seg)).strip()

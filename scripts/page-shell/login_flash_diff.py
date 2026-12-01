@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Gate 1 HTTP parity for POST /login/canvas HTML error page & GET /login/canvas incoming session flash."""
 import http.cookiejar, json, re, subprocess, sys, urllib.error, urllib.parse, urllib.request
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')); from served import rust_served  # noqa: E402
 
 SLOT = int(sys.argv[1]) if len(sys.argv) > 1 else 3
 RAILS_C = f"canvas-test-server-{SLOT}"
@@ -83,7 +84,7 @@ def check_post_login_error(label, uid, pw):
 
     ra = req_raw(RAILS, "POST", "/login/canvas", {"Content-Type": "application/x-www-form-urlencoded", "Cookie": ck_a}, form_a)
     rb = req_raw(RUST, "POST", "/login/canvas", {"Content-Type": "application/x-www-form-urlencoded", "Cookie": ck_b}, form_b)
-    by_rust = "x-request-context-id" not in rb[1]
+    by_rust = rust_served(rb[1])
     served += int(by_rust)
     errs = []
     if ra[0] != rb[0]:
@@ -115,7 +116,7 @@ _, _, sc_redir, _ = req_raw(RAILS, "GET", "/profile/settings")
 ck_flash = "; ".join(c.split(";", 1)[0] for c in sc_redir if "_normandy_session=" in c)
 ra = req_raw(RAILS, "GET", "/login/canvas", {"Cookie": ck_flash})
 rb = req_raw(RUST, "GET", "/login/canvas", {"Cookie": ck_flash})
-by_rust = "x-request-context-id" not in rb[1]
+by_rust = rust_served(rb[1])
 served += int(by_rust)
 errs = []
 if ra[0] != rb[0]:

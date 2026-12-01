@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Gate 1 HTTP parity for `new_user_tutorial` (`layout feature flag`)."""
 import json, re, subprocess, sys, urllib.error, urllib.request
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')); from served import rust_served  # noqa: E402
 
 SLOT = int(sys.argv[1]) if len(sys.argv) > 1 else 2
 RAILS_C = f"canvas-test-server-{SLOT}"
@@ -109,7 +110,7 @@ def check(label, path, pseudonym, expect_rust=True):
     total += 1
     ra = fetch(RAILS, path, pseudonym)
     rb = fetch(RUST, path, pseudonym)
-    by_rust = "x-request-context-id" not in rb[1]
+    by_rust = rust_served(rb[1])
     served += int(by_rust)
     errs = []
     if ra[0] != rb[0]:

@@ -4,6 +4,7 @@ role_id, course_section_id, limit_privileges_to_course_section). Paired
 Rails/Rust courses; compares status, the JSON (ids normalized) and the rows
 written."""
 import json, re, subprocess, sys, urllib.error, urllib.parse, urllib.request
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../..')); from served import rust_served  # noqa: E402
 
 SLOT = int(sys.argv[1]) if len(sys.argv) > 1 else 9
 RC = f"canvas-test-server-{SLOT}"
@@ -90,7 +91,7 @@ def post(base, ids, form, as_json):
     body = re.sub(r'"id":\d+', '"id":<eid>', body)
     body = re.sub(r'"(communication_channel_id|pseudonym_id)":\d+', r'"\1":<other>', body)
     body = re.sub(r'(person)\d+@', r'\1<n>@', body)
-    return r.status, r.headers.get("Content-Type"), body, "x-request-context-id" not in {k.lower() for k in r.headers.keys()}
+    return r.status, r.headers.get("Content-Type"), body, rust_served(r.headers)
 
 CASES = [
     ("custom role", "plain", [("user_tokens[]", "<token>"), ("role_id", "<role>"), ("course_section_id", "<section>"), ("limit_privileges_to_course_section", "false")], True),

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Gate 1 HTTP parity for unregistered GET /api/session (404 HTML & XHR JSON)."""
 import json, re, subprocess, sys, urllib.error, urllib.request
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')); from served import rust_served  # noqa: E402
 
 SLOT = int(sys.argv[1]) if len(sys.argv) > 1 else 3
 RAILS_C = f"canvas-test-server-{SLOT}"
@@ -72,7 +73,7 @@ def check(label, pseudonym=None, accept="*/*", xhr=False, expect_rust=True):
         fetch(RAILS, "/api/session", pseudonym=pseudonym, accept=accept, xhr=xhr)
     ra = fetch(RAILS, "/api/session", pseudonym=pseudonym, accept=accept, xhr=xhr)
     rb = fetch(RUST, "/api/session", pseudonym=pseudonym, accept=accept, xhr=xhr)
-    by_rust = "x-request-context-id" not in rb[1]
+    by_rust = rust_served(rb[1])
     served += int(by_rust)
     errs = []
     if ra[0] != rb[0]:

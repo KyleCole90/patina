@@ -6,6 +6,7 @@ observer, ta, anonymous).
 Usage: http_diff.py RAILS_URL RUST_URL SETUP_JSON [--seed]
 """
 import difflib, html.parser, json, re, sys, urllib.request, urllib.error
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')); from served import rust_served  # noqa: E402
 
 rails, rust, setup = sys.argv[1], sys.argv[2], json.load(open(sys.argv[3]))
 SEED = "--seed" in sys.argv[4:]
@@ -228,7 +229,7 @@ for role, path, cdn, expect_rust in CASES:
     # run Rust first for non-redirect HTML, then Rails (both see identical DB state for 2nd fetch).
     a = fetch(rails, role, path, cdn)
     b = fetch(rust, role, path, cdn)
-    by_rust = "x-request-context-id" not in b[1]
+    by_rust = rust_served(b[1])
     served += by_rust
     if expect_rust and not by_rust:
         expected_rust_missed += 1

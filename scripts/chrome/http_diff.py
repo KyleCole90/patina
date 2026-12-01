@@ -7,6 +7,7 @@ Usage: http_diff.py RAILS_URL RUST_URL SETUP_JSON JWT_KEY
 Run it where both servers resolve, e.g.:
   docker exec -i canvas-rust-test-server-4 python3 - URL URL "$json" KEY < http_diff.py"""
 import base64, hashlib, hmac, json, sys, urllib.error, urllib.request
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')); from served import rust_served  # noqa: E402
 
 rails, rust, s, key = sys.argv[1], sys.argv[2], json.loads(sys.argv[3]), sys.argv[4]
 HEADERS = ["content-type", "cache-control", "pragma", "www-authenticate", "vary", "etag"]
@@ -89,7 +90,7 @@ cases.append(("/help_links?format=json", "help format param", {**WHO["student"],
 same = fallback = diffs = 0
 for path, who, headers in cases:
     a, b = get(rails, path, headers), get(rust, path, headers)
-    if "x-request-context-id" in b[1]:
+    if (not rust_served(b[1])):
         fallback += 1
         print(f"fallback {who} {path[:90]} (rails {a[0]}, via rust {b[0]})")
         continue

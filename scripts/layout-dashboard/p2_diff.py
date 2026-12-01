@@ -3,6 +3,7 @@
 dashboard/stream_items), PUT /api/v1/calendar_events/assignment_:id, and
 activity_stream submission items."""
 import difflib, json, re, subprocess, sys, urllib.error, urllib.parse, urllib.request
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')); from served import rust_served  # noqa: E402
 
 SLOT = int(sys.argv[1]) if len(sys.argv) > 1 else 2
 def ip(n):
@@ -44,7 +45,7 @@ def send(base, method, path, who=None, pid=None, form=None):
         r = urllib.request.urlopen(req)
     except urllib.error.HTTPError as e:
         r = e
-    return r.status, r.read().decode("utf-8", "replace"), "x-request-context-id" not in {k.lower() for k in r.headers.keys()}
+    return r.status, r.read().decode("utf-8", "replace"), rust_served(r.headers)
 
 def norm(t):
     t = t.replace("&#x2f;", "/")

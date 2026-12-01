@@ -4,6 +4,7 @@ compares status, JSON (ids normalized) and the queued job's event and course
 list (each id mapped to its fixture position; the list's order is not
 compared, since Rails plucks it without ORDER BY). Usage: http_diff.py SLOT"""
 import json, os, re, subprocess, sys, urllib.parse, urllib.request, urllib.error
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../..')); from served import rust_served  # noqa: E402
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import pagediff
 from pagediff import RAILS, RUST, RC, setup
@@ -16,7 +17,7 @@ def put(base, path, pseudo, body):
         r = pagediff.opener.open(urllib.request.Request(base + path, data=urllib.parse.urlencode(body).encode(), headers=h, method="PUT"), timeout=60)
     except urllib.error.HTTPError as e:
         r = e
-    served = "x-request-context-id" not in {k.lower() for k in r.headers.keys()}
+    served = rust_served(r.headers)
     return r.status, r.read().decode(), served
 
 def job(progress_id):

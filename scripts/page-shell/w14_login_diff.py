@@ -2,6 +2,7 @@
 """Gate 1 (w14): the classic GET /login/canvas page, whole HTML and ENV,
 for logged-out visitors across account settings, params and an incoming flash."""
 import http.cookiejar, json, re, subprocess, sys, urllib.error, urllib.parse, urllib.request
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')); from served import rust_served  # noqa: E402
 
 SLOT = int(sys.argv[1]) if len(sys.argv) > 1 else 4
 RAILS_C = f"canvas-test-server-{SLOT}"
@@ -93,7 +94,7 @@ def check(label, path, cookie_from=None, forgery=None):
         h["Cookie"] = "; ".join(c.split(";", 1)[0] for c in sc if "_normandy_session=" in c)
     ra = req_raw(RAILS, "GET", path, h)
     rb = req_raw(RUST, "GET", path, h)
-    by_rust = "x-request-context-id" not in rb[1]
+    by_rust = rust_served(rb[1])
     errs = []
     if ra[0] != rb[0]:
         errs.append(f"status {ra[0]} vs {rb[0]}")

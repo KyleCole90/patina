@@ -9,6 +9,7 @@ Usage: parity.py RAILS_URL RUST_URL SETUP_JSON [--seed]
   --seed  perturb each Rust page (one ENV value, one nav tab) to show the
           diff reports it. Exits 1 when anything differs."""
 import difflib, html.parser, json, re, sys, urllib.request, urllib.error
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')); from served import rust_served  # noqa: E402
 
 rails, rust, setup = sys.argv[1], sys.argv[2], json.load(open(sys.argv[3]))
 SEED = "--seed" in sys.argv[4:]
@@ -152,7 +153,7 @@ for role, path, cdn in CASES:
     fetch(rails, role, path, cdn)  # let Rails make any first-visit writes
     a, b = fetch(rails, role, path, cdn), fetch(rust, role, path, cdn)
     # Rails stamps every response it renders with a request context id
-    by_rust = "x-request-context-id" not in b[1]
+    by_rust = rust_served(b[1])
     served += by_rust
     body_b = seed(b[2]) if SEED else b[2]
     if SEED:

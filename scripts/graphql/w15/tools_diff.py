@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Gate 1 parity for GetExternalToolsQuery with tools (wave 15, twin fixtures)."""
 import base64
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../..')); from served import rust_served  # noqa: E402
 import json
 import re
 import sys
@@ -20,7 +21,7 @@ def post(base, pid, variables):
         "X-Canvas-Test-Reset": "1", "X-Canvas-Test-Forgery": "0", "X-Canvas-Test-Pseudonym": str(pid)})
     try:
         with urllib.request.urlopen(req, timeout=60) as r:
-            return r.status, json.loads(r.read().decode()), "x-request-context-id" not in {k.lower() for k in r.headers.keys()}
+            return r.status, json.loads(r.read().decode()), rust_served(r.headers)
     except urllib.error.HTTPError as e:
         return e.code, json.loads(e.read().decode()), False
 

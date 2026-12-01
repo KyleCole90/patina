@@ -5,6 +5,7 @@ Twin courses; compares status, JSON, the course state and each assignment's
 grading_standard_id (0, nil or its own scheme) and whether it was touched.
 The student is refused first. Usage: http_diff.py SLOT"""
 import json, os, re, subprocess, sys, urllib.request, urllib.error
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../..')); from served import rust_served  # noqa: E402
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import pagediff
 from pagediff import RAILS, RUST, RC, setup
@@ -16,7 +17,7 @@ def delete(base, path, pseudo):
         r = pagediff.opener.open(urllib.request.Request(base + path, headers=h, method="DELETE"), timeout=60)
     except urllib.error.HTTPError as e:
         r = e
-    served = "x-request-context-id" not in {k.lower() for k in r.headers.keys()}
+    served = rust_served(r.headers)
     return r.status, r.read().decode(), served
 
 def state(d):

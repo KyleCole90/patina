@@ -5,6 +5,7 @@ Two identical courses: one timetabled through Rails, one through Rust. Ruby then
 loads what each wrote (course settings, the enqueued builder jobs) and the two
 are compared with course and section ids normalized."""
 import json, re, subprocess, sys, urllib.error, urllib.parse, urllib.request
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')); from served import rust_served  # noqa: E402
 
 SLOT = int(sys.argv[1]) if len(sys.argv) > 1 else 2
 def ip(name):
@@ -39,7 +40,7 @@ def post(base, course, form, method="POST"):
         r = urllib.request.urlopen(req)
     except urllib.error.HTTPError as e:
         r = e
-    return r.status, json.loads(r.read().decode()), "x-request-context-id" not in {k.lower() for k in r.headers.keys()}
+    return r.status, json.loads(r.read().decode()), rust_served(r.headers)
 
 def norm(o, c):
     s = json.dumps(o, sort_keys=True)

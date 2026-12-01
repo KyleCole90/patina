@@ -4,6 +4,7 @@ Rails and on Rust, then each server's rows compared column by column.
 Masked: id/request_id, timestamps, render_time (timings), url host,
 and context_id/session_id/developer_key_id to presence (per-run ids)."""
 import json, sys
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')); from served import rust_served  # noqa: E402
 sys.argv = sys.argv[:1] + [sys.argv[1] if len(sys.argv) > 1 else "12"]
 src = open(__file__.rsplit("/", 1)[0] + "/http_diff.py").read().split("results = {}")[0].replace('__file__.rsplit("/", 1)[0]', repr(__file__.rsplit("/", 1)[0]))
 exec(src)
@@ -28,7 +29,7 @@ puts JSON.generate({uid: p.unique_id, u: u.id, token: t.full_token})''')
             if auth == "token":
                 hd["Authorization"] = f"Bearer {u['token']}"
             s, h, b = req(base, "GET", path, ck if auth == "cookie" else None, headers=hd)
-            served = "rails" if "x-request-context-id" in h else "rust"
+            served = "rails" if (not rust_served(h)) else "rust"
             got = runner(f'''require "json"; pv = PageView.where(user_id: {u["u"]}).order(:created_at).last
 puts JSON.generate(pv ? pv.attributes.slice(*{json.dumps(COLS)}).merge("count" => PageView.where(user_id: {u["u"]}).count) : nil)''')
             if got:

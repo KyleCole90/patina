@@ -4,6 +4,7 @@ and body. Cases: an account admin (the graphiql spec's user), a student, no
 login, and a different introspection document (must go to Rails).
 Usage: http_diff.py RAILS_URL RUST_URL ADMIN_PSEUDONYM STUDENT_PSEUDONYM"""
 import json, os, sys, urllib.request, urllib.error
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')); from served import rust_served  # noqa: E402
 
 rails, rust, admin, student = sys.argv[1:5]
 doc = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../crates/web/src/routes/graphql/introspection/query.graphql")).read()
@@ -19,7 +20,7 @@ def post(base, pid, query):
         r = urllib.request.urlopen(req, timeout=120)
     except urllib.error.HTTPError as e:
         r = e
-    return r.status, r.headers.get("content-type"), r.read(), not r.headers.get("x-request-context-id")
+    return r.status, r.headers.get("content-type"), r.read(), rust_served(r.headers)
 
 
 cases = [("admin", admin, doc), ("student", student, doc), ("logged out", None, doc),

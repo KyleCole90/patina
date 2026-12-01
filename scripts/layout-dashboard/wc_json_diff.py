@@ -2,6 +2,7 @@
 """Gate 1 parity for calendar events with a web conference (include web_conference):
 GET /api/v1/calendar_events/:id and the course's calendar_events index."""
 import json, subprocess, sys, urllib.error, urllib.request
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')); from served import rust_served  # noqa: E402
 
 SLOT = int(sys.argv[1]) if len(sys.argv) > 1 else 2
 def ip(n):
@@ -36,7 +37,7 @@ def get(base, path, who):
         r = urllib.request.urlopen(req)
     except urllib.error.HTTPError as e:
         r = e
-    return r.status, r.read().decode(), "x-request-context-id" not in {k.lower() for k in r.headers.keys()}
+    return r.status, r.read().decode(), rust_served(r.headers)
 
 def norm(t):
     # web_conference user, invitee and attendee ids are plucked without ORDER BY: compared as sets

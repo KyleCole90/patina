@@ -2,6 +2,7 @@
 """Gate 1 parity for PUT /api/v1/calendar_events/:id on appointment slots (the
 calendar's EditApptCalendarEventDialog): response, the slot, its reservation."""
 import json, re, subprocess, sys, urllib.error, urllib.parse, urllib.request
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')); from served import rust_served  # noqa: E402
 
 SLOT = int(sys.argv[1]) if len(sys.argv) > 1 else 2
 def ip(n):
@@ -38,7 +39,7 @@ def put(base, st, slot, form):
         r = urllib.request.urlopen(req)
     except urllib.error.HTTPError as e:
         r = e
-    return r.status, r.read().decode(), "x-request-context-id" not in {k.lower() for k in r.headers.keys()}
+    return r.status, r.read().decode(), rust_served(r.headers)
 
 def norm(text, st):
     for k, v in sorted(st["ids"].items(), key=lambda kv: -len(str(kv[1]))):

@@ -4,6 +4,7 @@ Rails and Rust test servers, each from the same restored DB state, and
 compares status, the API headers, the body, and the rows the write left
 (write_db.sh state). Usage: write_diff.py RAILS_URL RUST_URL SETUP_JSON"""
 import json, os, subprocess, sys, urllib.request, urllib.error, urllib.parse
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')); from served import rust_served  # noqa: E402
 
 rails, rust, s = sys.argv[1], sys.argv[2], json.load(open(sys.argv[3]))
 db = os.path.join(os.path.dirname(__file__), "write_db.sh")
@@ -108,7 +109,7 @@ for method, path, who, body in cases:
     if da != dbs:
         problems.append("db differs:\n" + "\n".join(f"      - {l}" for l in sorted(set(da.splitlines()) - set(dbs.splitlines())))
                         + "\n" + "\n".join(f"      + {l}" for l in sorted(set(dbs.splitlines()) - set(da.splitlines()))))
-    served = "rust" if "x-request-context-id" not in b[1] else "rails"
+    served = "rust" if rust_served(b[1]) else "rails"
     if os.environ.get("SHOW"):
         print(f"{method} {who} {path} -> {a[0]} ({served}) {a[2][:200]!r}")
     if problems:

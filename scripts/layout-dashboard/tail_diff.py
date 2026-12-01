@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Gate 1 HTTP parity for the calendar/todo tail: observer overrides, calendar2 groups and include_contexts, todo course_ids and grading counts."""
 import json, re, subprocess, sys, urllib.error, urllib.request
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')); from served import rust_served  # noqa: E402
 
 SLOT = int(sys.argv[1]) if len(sys.argv) > 1 else 2
 RAILS_C = f"canvas-test-server-{SLOT}"
@@ -97,7 +98,7 @@ def check(label, path, who, expect_rust=True, method="GET"):
             r = e
         res.append((r.status, {k.lower(): v for k, v in r.headers.items()}, r.read().decode()))
     (sa, ha, ba), (sb, hb, bb) = res
-    by_rust = "x-request-context-id" not in hb
+    by_rust = rust_served(hb)
     served += int(by_rust)
     errs = []
     if sa != sb:
@@ -129,7 +130,7 @@ def page_env(label, path, who):
         html = r.read().decode()
         m = re.search(r'"CALENDAR":(\{.*?"CONTEXTS":\[.*?\]),"', html, re.S)
         ctxs = re.search(r'"CONTEXTS":(\[.*?\]),"', html, re.S)
-        res.append((r.status, ctxs.group(1) if ctxs else None, "x-request-context-id" not in {k.lower() for k in r.headers.keys()}))
+        res.append((r.status, ctxs.group(1) if ctxs else None, rust_served(r.headers)))
     (sa, ca, _), (sb, cb, rust) = res
     served += int(rust)
     same = sa == sb and ca == cb and rust

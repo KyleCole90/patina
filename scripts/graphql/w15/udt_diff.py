@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Gate 1 HTTP parity for the UpdateDiscussionTopic wave 15 (twin fixtures)."""
 import base64
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../..')); from served import rust_served  # noqa: E402
 import json
 import os
 import re
@@ -29,7 +30,7 @@ def gql_post(base_url, pid, op, variables):
     )
     try:
         with urllib.request.urlopen(req, timeout=60) as r:
-            SERVED.append("x-request-context-id" not in {k.lower() for k in r.headers.keys()})
+            SERVED.append(rust_served(r.headers))
             return r.status, json.loads(r.read().decode())
     except urllib.error.HTTPError as e:
         SERVED.append(False)

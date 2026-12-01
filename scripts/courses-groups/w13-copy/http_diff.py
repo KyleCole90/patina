@@ -5,6 +5,7 @@ Twin courses (the copy writes a course and a content migration); compares
 status and the migration's workflow state and settings (without\n`id_prepender`, which follows each twin's migration id) and hash classes.
 Usage: http_diff.py SLOT"""
 import json, os, subprocess, sys, urllib.error, urllib.request
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../..')); from served import rust_served  # noqa: E402
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from pagediff import RAILS, RUST, RC, setup, opener
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -16,7 +17,7 @@ def post(base, ids, form):
         r = opener.open(urllib.request.Request(f"{base}/courses/{ids['course']}/copy", data=form.encode(), headers=h, method="POST"), timeout=60)
     except urllib.error.HTTPError as e:
         r = e
-    return r.status, "x-request-context-id" not in {k.lower() for k in r.headers.keys()}
+    return r.status, rust_served(r.headers)
 
 def mig(ids):
     code = f'''cm = ContentMigration.where(source_course_id: {ids["course"]}).order(:id).last

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Gate 1 HTTP parity for /feeds/calendars/:feed_code.{ics,atom}."""
 import json, re, subprocess, sys, urllib.error, urllib.request
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')); from served import rust_served  # noqa: E402
 
 SLOT = int(sys.argv[1]) if len(sys.argv) > 1 else 2
 RAILS_C = f"canvas-test-server-{SLOT}"
@@ -148,7 +149,7 @@ def check(label, path, kind="ics", expect_rust=True):
         open(f"{DUMP}/{label.replace(' ','_')}", "w").write(f"{ra[0]} {ra[1].get('content-type')}\n{ra[2]}")
         return
     rb = fetch(RUST, path)
-    by_rust = "x-request-context-id" not in rb[1]
+    by_rust = rust_served(rb[1])
     served += int(by_rust)
     errs = []
     if ra[0] != rb[0]:

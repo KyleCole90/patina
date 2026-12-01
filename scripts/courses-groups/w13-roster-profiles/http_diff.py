@@ -8,6 +8,7 @@ compared: Rails creates the profile-pics folder on the first visit. Same
 DB for both servers; diffs status, headers, page DOM and ENV.
 Usage: http_diff.py SLOT"""
 import os, sys
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../..')); from served import rust_served  # noqa: E402
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import pagediff
 from pagediff import setup, compare
@@ -46,7 +47,7 @@ for mode in ("plain", "avatars"):
                 rr = pagediff.opener.open(urllib.request.Request(base + path, headers=hh), timeout=60)
             except urllib.error.HTTPError as e:
                 rr = e
-            served = "x-request-context-id" not in {k.lower() for k in rr.headers.keys()}
+            served = rust_served(rr.headers)
             return rr.status, {k: rr.headers.get(k) for k in pagediff.HEADERS}, rr.read().decode("utf-8", "replace"), served
         pagediff.get = get_reported
         total += 1

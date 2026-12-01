@@ -2,6 +2,7 @@
 """Gate 1 parity for POST /api/v1/calendar_events with BYSETPOS rrules: response
 status and body, and the series each side stores (start/end times, rrule)."""
 import json, subprocess, sys, urllib.error, urllib.parse, urllib.request
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')); from served import rust_served  # noqa: E402
 
 SLOT = int(sys.argv[1]) if len(sys.argv) > 1 else 2
 def ip(n):
@@ -29,7 +30,7 @@ def post(base, cid, rrule, start):
         r = urllib.request.urlopen(req)
     except urllib.error.HTTPError as e:
         r = e
-    return r.status, r.read().decode(), "x-request-context-id" not in {k.lower() for k in r.headers.keys()}
+    return r.status, r.read().decode(), rust_served(r.headers)
 
 def stored(cid):
     return runner(f'evs = CalendarEvent.where(context_type: "Course", context_id: {cid}).order(:start_at, :id); out = evs.map {{ |e| [e.start_at.iso8601, e.end_at.iso8601, e.rrule, e.series_head, e.workflow_state] }}; evs.delete_all; puts JSON.generate(out)')

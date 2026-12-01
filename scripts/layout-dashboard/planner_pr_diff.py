@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Gate 1 HTTP parity for peer reviews in /api/v1/planner/items."""
 import json, re, subprocess, sys, urllib.error, urllib.request
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')); from served import rust_served  # noqa: E402
 
 SLOT = int(sys.argv[1]) if len(sys.argv) > 1 else 2
 RAILS_C = f"canvas-test-server-{SLOT}"
@@ -106,7 +107,7 @@ def check(label, path, who, expect_rust=True):
     (sa, ha, ba), (sb, hb, bb) = res
     if DUMP_JSON:
         print(label, json.dumps(json.loads(ba), indent=1))
-    by_rust = "x-request-context-id" not in hb
+    by_rust = rust_served(hb)
     served += int(by_rust)
     errs = []
     if sa != sb:

@@ -1,6 +1,7 @@
 """Shared gate 1 helpers for courses-groups: runner setup, GET with a
 test pseudonym, and a whole-page DOM + ENV normalization."""
 import html.parser, json, re, subprocess, urllib.error, urllib.request
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')); from served import rust_served  # noqa: E402
 
 import sys
 SLOT = int(sys.argv[1])
@@ -33,7 +34,7 @@ def get(base, path, pseudonym):
         r = opener.open(urllib.request.Request(base + path, headers=h), timeout=60)
     except urllib.error.HTTPError as e:
         r = e
-    served = "x-request-context-id" not in {k.lower() for k in r.headers.keys()}
+    served = rust_served(r.headers)
     return r.status, {k: r.headers.get(k) for k in HEADERS}, r.read().decode("utf-8", "replace"), served
 
 class Dom(html.parser.HTMLParser):

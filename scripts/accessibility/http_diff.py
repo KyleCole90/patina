@@ -4,6 +4,7 @@ sends them, to the Rails and Rust test servers and reports every difference
 in status, body, and the headers the frontend reads.
 Usage: http_diff.py RAILS_URL RUST_URL SETUP_JSON  (SETUP_JSON from http_setup.rb)"""
 import json, sys, urllib.request, urllib.error
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')); from served import rust_served  # noqa: E402
 
 rails, rust, s = sys.argv[1], sys.argv[2], json.load(open(sys.argv[3]))
 HEADERS = ["content-type", "link", "cache-control", "pragma"]
@@ -79,7 +80,7 @@ for who, path in cases:
         elif a[2] != b[2]:
             problems.append("body bytes differ (key order or escaping)")
         # Rust's own responses carry no X-Request-Context-Id; proxied ones do
-        if "x-request-context-id" not in b[1]:
+        if rust_served(b[1]):
             rust_served += 1
             if "etag" in b[1]:
                 c = get(rust, path, who, {**(extra or {}), "If-None-Match": b[1]["etag"]})
@@ -98,6 +99,6 @@ for who, path in html_cases:
         print(f"{who} {path} HTML status rails {a[0]} rust {b[0]}")
     else:
         same += 1
-        if "x-request-context-id" not in b[1]:
+        if rust_served(b[1]):
             rust_served += 1
 print(f"{same} same, {diffs} differ, {rust_served} served by Rust")

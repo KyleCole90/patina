@@ -3,6 +3,7 @@
 when previews are off). Paired Rails/Rust courses; compares the page (ids
 normalized), the accepted enrollment rows, and the decoded session keys."""
 import difflib, html.parser, json, re, subprocess, sys, urllib.error, urllib.request
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../..')); from served import rust_served  # noqa: E402
 
 SLOT = int(sys.argv[1]) if len(sys.argv) > 1 else 9
 RC = f"canvas-test-server-{SLOT}"
@@ -57,7 +58,7 @@ def get(base, ids, cookie=None, query=""):
     except urllib.error.HTTPError as e:
         r = e
     cookies = [v.split(";")[0] for v in (r.headers.get_all("Set-Cookie") or []) if v.startswith("_normandy_session=")]
-    return r.status, r.read().decode(), "x-request-context-id" not in {k.lower() for k in r.headers.keys()}, cookies
+    return r.status, r.read().decode(), rust_served(r.headers), cookies
 
 def session_keys(cookies, ids):
     out = []
@@ -160,7 +161,7 @@ def post(base, ids, cookie, form):
         r = e
     cookies = [v.split(";")[0] for v in (r.headers.get_all("Set-Cookie") or []) if v.startswith("_normandy_session=")]
     loc = (r.headers.get("Location") or "").replace(str(ids["course"]), "<course>")
-    return r.status, loc, "x-request-context-id" not in {k.lower() for k in r.headers.keys()}, cookies
+    return r.status, loc, rust_served(r.headers), cookies
 
 # the banner's buttons (previews on), and a direct post with previews off
 for kind, form, first_get in [("preview", {"invitation": "<uuid>", "accept": "Accept"}, True),

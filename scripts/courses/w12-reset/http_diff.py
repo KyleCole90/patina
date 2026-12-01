@@ -2,6 +2,7 @@
 Paired setups: Rails resets course a, Rust resets course b; the response and
 every row reset_content writes are compared with ids normalized."""
 import json, re, subprocess, sys, urllib.request, urllib.error
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../..')); from served import rust_served  # noqa: E402
 
 SLOT = sys.argv[1] if len(sys.argv) > 1 else "9"
 RC = f"canvas-test-server-{SLOT}"
@@ -81,7 +82,7 @@ def req(base, ids, who, method, path, body=None, accept="application/json"):
         r = urllib.request.build_opener(NoRedirect).open(urllib.request.Request(base + path.format(**ids), data=data, headers=h, method=method), timeout=60)
     except urllib.error.HTTPError as e:
         r = e
-    return r.status, r.read().decode(), "x-request-context-id" not in {k.lower() for k in r.headers.keys()}, r.headers.get("Location")
+    return r.status, r.read().decode(), rust_served(r.headers), r.headers.get("Location")
 
 def norm_body(text, ids, st):
     try:

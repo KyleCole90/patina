@@ -2,6 +2,7 @@
 """Gate 1 parity for GET /api/v1/appointment_groups/:id/users with context_code
 (possible_participants through normalize_recipients)."""
 import json, subprocess, sys, urllib.error, urllib.request
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')); from served import rust_served  # noqa: E402
 
 SLOT = int(sys.argv[1]) if len(sys.argv) > 1 else 2
 def ip(n):
@@ -34,7 +35,7 @@ def get(base, q):
     except urllib.error.HTTPError as e:
         r = e
     h = {k.lower(): v for k, v in r.headers.items()}
-    return r.status, r.read().decode(), h.get("link"), "x-request-context-id" not in h
+    return r.status, r.read().decode(), h.get("link"), rust_served(h)
 
 ok = total = 0
 for label, q, rust_expected in [("course 1", f"?context_code=course_{s['c1']}", True), ("course 2", f"?context_code=course_{s['c2']}", True),

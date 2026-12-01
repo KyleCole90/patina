@@ -10,6 +10,7 @@ Tests three Account.default.settings states against Rails and Rust on slot 3:
 3. settings with custom_help_links: [] + new_custom_help_links: true.
 """
 import json, re, subprocess, sys, urllib.error, urllib.request
+import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')); from served import rust_served  # noqa: E402
 
 SLOT = int(sys.argv[1]) if len(sys.argv) > 1 else 3
 RAILS_C = f"canvas-test-server-{SLOT}"
@@ -85,7 +86,7 @@ def check_json(label, path, pseudonym=None, expect_rust=True):
     total += 1
     ra = fetch(RAILS, path, pseudonym=pseudonym, accept="application/json")
     rb = fetch(RUST, path, pseudonym=pseudonym, accept="application/json")
-    by_rust = "x-request-context-id" not in rb[1]
+    by_rust = rust_served(rb[1])
     served += int(by_rust)
     errs = []
     if ra[0] != rb[0]:
@@ -113,7 +114,7 @@ def check_settings_env(label, pseudonym, expect_rust=True):
     fetch(RAILS, path, pseudonym=pseudonym, accept="text/html,application/xhtml+xml")
     ra = fetch(RAILS, path, pseudonym=pseudonym, accept="text/html,application/xhtml+xml")
     rb = fetch(RUST, path, pseudonym=pseudonym, accept="text/html,application/xhtml+xml")
-    by_rust = "x-request-context-id" not in rb[1]
+    by_rust = rust_served(rb[1])
     served += int(by_rust)
     errs = []
     if ra[0] != rb[0]:
