@@ -860,20 +860,31 @@ fn tz_to_iana(tz: &str) -> Result<&str, Fallback> {
     }
 }
 
-fn translate_pronoun(p: &str) -> String {
-    match p {
-        "she_her" => "She/Her".into(),
-        "he_him" => "He/Him".into(),
-        "they_them" => "They/Them".into(),
-        other => other.to_string(),
+/// `I18nTimeZone#keyify`: `name.gsub(/(\W|\s|-)/, "").underscore`.
+fn tz_keyify(name: &str) -> String {
+    let squashed: Vec<char> = name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+    // `ActiveSupport::Inflector.underscore`
+    let mut out = String::new();
+    for (i, &c) in squashed.iter().enumerate() {
+        if c.is_uppercase() && i > 0 {
+            let prev = squashed[i - 1];
+            let next_lower = squashed.get(i + 1).is_some_and(|n| n.is_lowercase());
+            if prev.is_lowercase() || prev.is_ascii_digit() || (prev.is_uppercase() && next_lower) {
+                out.push('_');
+            }
+        }
+        out.extend(c.to_lowercase());
     }
+    out
 }
 
 fn url_encode_query_val(s: &str) -> String {
     form_urlencoded::byte_serialize(s.as_bytes()).collect()
 }
 
-pub(crate) async fn settings_page(req: Req) -> Result<Response, Fallback> {
+pub(crate) async fn settings_page(mut req: Req) -> Result<Response, Fallback> {
+    // the page's strings are in `shell.locale` (`⟦⟧` runs resolved below)
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     settings_page_with_shell(req, shell).await
 }
@@ -887,17 +898,8 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response
         return Err(Fallback("student view user"));
     }
 
-    // Only serve English default locale
-    if shell.user.locale.is_some() || shell.root.default_locale.is_some() {
-        return Err(Fallback("profile#settings non-default locale"));
-    }
-    if req
-        .accept_language
-        .as_deref()
-        .is_some_and(|al| !al.is_empty() && !al.to_ascii_lowercase().starts_with("en"))
-    {
-        return Err(Fallback("profile#settings non-english accept-language"));
-    }
+    let l = shell.locale.clone();
+    let l = l.as_str();
 
     // `@user.dismiss_bouncing_channel_message!`: the layout already sees
     // the dismissed preference; the save runs once the page has rendered,
@@ -995,6 +997,10 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response
         let utc = |tz: Option<&str>| tz.is_none_or(|t| t == "UTC" || t == "Etc/UTC");
         if !utc(shell.user.time_zone.as_deref()) || !utc(shell.root.default_time_zone.as_deref()) {
             return Err(Fallback("profile#settings access_tokens in a non-UTC zone"));
+        }
+        // `_access_token` rows print localized dates and workflow states
+        if l != "en" {
+            return Err(Fallback("profile#settings access_tokens in a locale"));
         }
     }
     let now_naive = req.ctx.clock.now_naive();
@@ -1192,6 +1198,18 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response
         lti_context_id: user.lti_context_id.as_deref(),
     })
     .await?;
+    // `json[:locale] = user.locale`, `json[:effective_locale] = I18n.locale`
+    profile_json.insert("locale".into(), json!(shell.user.locale));
+    profile_json.insert("effective_locale".into(), json!(l));
+    // `user_json`'s `pronouns` is `User#pronouns`, translated in the locale
+    if profile_json.contains_key("pronouns") {
+        let translated = user
+            .pronouns
+            .as_deref()
+            .filter(|_| shell.root_settings.truthy("can_add_pronouns"))
+            .map(|p| crate::i18n::pronouns(l, p));
+        profile_json.insert("pronouns".into(), json!(translated));
+    }
     // `profile_data` additions
     profile_json.insert("can_edit_name".into(), Value::Bool(can_edit_name));
     profile_json.insert("can_edit_bio".into(), Value::Bool(can_edit_bio));
@@ -1205,6 +1223,16 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response
     if let (Some(d), Some(user)) = (&dismissed_prefs, known_user.get_mut("user")) {
         let prefs = yaml::decode(d).map_err(|_| Fallback("profile#settings preferences yaml"))?;
         user["preferences"] = yaml_to_json_simple(&prefs)?;
+    }
+    // `as_json` reads `User#pronouns`: translated, nil unless the root allows them
+    if let Some(user) = known_user.get_mut("user").filter(|u| u.get("pronouns").is_some()) {
+        let translated = shell
+            .user
+            .pronouns
+            .as_deref()
+            .filter(|_| shell.root_settings.truthy("can_add_pronouns"))
+            .map(|p| crate::i18n::pronouns(l, p));
+        user["pronouns"] = json!(translated);
     }
     profile_json.insert("known_user".into(), known_user);
     profile_json.insert("common_contexts".into(), json!([]));
@@ -1305,14 +1333,14 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response
         let single_cls = if email_channels.len() <= 1 { "single" } else { "" };
         let _ = write!(
             rs,
-            r#"<h2>Ways to Contact</h2>
+            r#"<h2>⟦profile.ways_to_contact.headers.ways_to_contact⟧Ways to Contact⟦/⟧</h2>
 <div>
   <table class="{single_cls} channel_list email_channels ic-Table ic-Table--condensed">
     <thead>
       <tr>
-        <th>Email Addresses</th>
-        <th><span class="screenreader-only">Set Email as Default</span></th>
-        <th><span class="screenreader-only">Email Actions</span></th>
+        <th>⟦⟧Email Addresses⟦/⟧</th>
+        <th><span class="screenreader-only">⟦⟧Set Email as Default⟦/⟧</span></th>
+        <th><span class="screenreader-only">⟦⟧Email Actions⟦/⟧</span></th>
       </tr>
     </thead>
 "#
@@ -1352,27 +1380,27 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response
                 rs,
                 r#"      </th>
       <td class="email_meta">
-        <a href="{origin}/profile" class="default_link no-hover" aria-label="Set default email address" >
-          <i class="icon-star standalone-icon" alt="Set email address as default" aria-hidden="true" title="Set email address as default"></i>
+        <a href="{origin}/profile" class="default_link no-hover" aria-label="⟦⟧Set default email address⟦/⟧" >
+          <i class="icon-star standalone-icon" alt="⟦⟧Set email address as default⟦/⟧" aria-hidden="true" title="⟦⟧Set email address as default⟦/⟧"></i>
 "#,
                 origin = html_esc(&origin),
             );
             if is_default {
-                rs.push_str(r#"            <span class="screenreader-only default_label">This is the default email address</span>"#);
+                rs.push_str(r#"            <span class="screenreader-only default_label">⟦⟧This is the default email address⟦/⟧</span>"#);
             } else {
-                rs.push_str(r#"            <span class="screenreader-only">Set as default email address</span>"#);
+                rs.push_str(r#"            <span class="screenreader-only">⟦⟧Set as default email address⟦/⟧</span>"#);
             }
             rs.push('\n');
             if is_unconfirmed {
                 rs.push_str(
-                    r#"            <span class="screenreader-only">This email address is unconfirmed</span>
+                    r#"            <span class="screenreader-only">⟦⟧This email address is unconfirmed⟦/⟧</span>
             <i class="icon-warning standalone-icon" alt="" aria-hidden="true"></i>
 "#,
                 );
             }
             rs.push_str(
                 r#"        </a>
-        <span class="screenreader-only unconfirmed_text">This email address is unconfirmed</span>
+        <span class="screenreader-only unconfirmed_text">⟦⟧This email address is unconfirmed⟦/⟧</span>
       </td>
       <td class="email_actions">
         <span class="hidden_for_single">
@@ -1382,7 +1410,7 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response
                 if let Some(ref code) = c.confirmation_code {
                     let _ = writeln!(
                         rs,
-                        r#"              <a href="{}/register/{}" class="confirm_channel_link no-hover" aria-label="Confirm Email Address"><i class="icon-check standalone-icon" alt="Confirm Email Address" title="Confirm Email Address"></i></a>"#,
+                        r#"              <a href="{}/register/{}" class="confirm_channel_link no-hover" aria-label="⟦profile.ways_to_contact.titles.confirm_email_address_aria_label⟧Confirm Email Address⟦/⟧"><i class="icon-check standalone-icon" alt="⟦profile.ways_to_contact.titles.confirm_email_address_alt⟧Confirm Email Address⟦/⟧" title="⟦profile.ways_to_contact.titles.confirm_email_address⟧Confirm Email Address⟦/⟧"></i></a>"#,
                         html_esc(&origin),
                         html_esc(code),
                     );
@@ -1396,13 +1424,13 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response
                 if edit_inst_email || !is_imported {
                     let _ = writeln!(
                         rs,
-                        r#"              <a href="{}/communication_channels/{}" class="delete_channel_link no-hover" aria-label="Remove email address" ><i class="icon-trash standalone-icon" alt="Remove email address" title="Remove email address"></i></a>"#,
+                        r#"              <a href="{}/communication_channels/{}" class="delete_channel_link no-hover" aria-label="⟦⟧Remove email address⟦/⟧" ><i class="icon-trash standalone-icon" alt="⟦⟧Remove email address⟦/⟧" title="⟦⟧Remove email address⟦/⟧"></i></a>"#,
                         html_esc(&origin),
                         c.id,
                     );
                 }
                 rs.push_str(
-                    r#"            <span class="screenreader-only cant_delete_default_text">You cannot remove your default email address</span>
+                    r#"            <span class="screenreader-only cant_delete_default_text">⟦⟧You cannot remove your default email address⟦/⟧</span>
 "#,
                 );
             }
@@ -1410,7 +1438,7 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response
                 if let Some(ref code) = c.confirmation_code {
                     let _ = writeln!(
                         rs,
-                        r#"            <a href="{}/register/{}" class="merge_users_link no-hover" aria-label="Another user has the same email address.  Click here to combine user accounts."><i class="icon-group-new standalone-icon" alt="Another user has the same email address.  Click here to combine user accounts." title="Another user has the same email address.  Click here to combine user accounts."></i></a>"#,
+                        r#"            <a href="{}/register/{}" class="merge_users_link no-hover" aria-label="⟦profile.ways_to_contact.titles.merge_users_aria_label⟧Another user has the same email address.  Click here to combine user accounts.⟦/⟧"><i class="icon-group-new standalone-icon" alt="⟦profile.ways_to_contact.titles.merge_users_alt⟧Another user has the same email address.  Click here to combine user accounts.⟦/⟧" title="⟦profile.ways_to_contact.titles.merge_users⟧Another user has the same email address.  Click here to combine user accounts.⟦/⟧"></i></a>"#,
                         html_esc(&origin),
                         html_esc(code),
                     );
@@ -1427,7 +1455,7 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response
             );
             if is_bouncing {
                 rs.push_str(
-                    r#"          <span class="bouncing-channel" data-tooltip="left" title="Canvas was unable to send email to this address. Please ensure the address is correct to continue receiving email from Canvas." aria-label="Canvas was unable to send email to this address. Please ensure the address is correct to continue receiving email from Canvas.">
+                    r#"          <span class="bouncing-channel" data-tooltip="left" title="⟦profile.ways_to_contact.bouncing_email⟧Canvas was unable to send email to this address. Please ensure the address is correct to continue receiving email from Canvas.⟦/⟧" aria-label="⟦profile.ways_to_contact.bouncing_email⟧Canvas was unable to send email to this address. Please ensure the address is correct to continue receiving email from Canvas.⟦/⟧">
             <i class="text text-warning icon-warning"></i>
           </span>
 "#,
@@ -1436,7 +1464,7 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response
             if c.bounce_count > 0 && (can_manage_user_details || can_manage_user_details_real) {
                 let _ = writeln!(
                     rs,
-                    r#"          <a href="{}/api/v1/users/{}/communication_channels/{}/reset_bounce_count" class="reset_bounce_count_link no-hover" aria-label="Reset this email address&#39;s bounce count"> <i class="icon-refresh standalone-icon" alt="Reset this email address&#39;s bounce count" title="Reset this email address&#39;s bounce count"></i></a>"#,
+                    r#"          <a href="{}/api/v1/users/{}/communication_channels/{}/reset_bounce_count" class="reset_bounce_count_link no-hover" aria-label="⟦⟧Reset this email address&#39;s bounce count⟦/⟧"> <i class="icon-refresh standalone-icon" alt="⟦⟧Reset this email address&#39;s bounce count⟦/⟧" title="⟦⟧Reset this email address&#39;s bounce count⟦/⟧"></i></a>"#,
                     html_esc(&origin),
                     c.user_id,
                     c.id,
@@ -1452,8 +1480,8 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response
       <a href="#" class="path email_channel contact_channel_path ellipsis" title="">&nbsp;</a>
     </th>
     <td class="email_meta">
-      <a href="{origin}/about/{me}" class="default_link no-hover"><i class="icon-star standalone-icon" title="Default email address"></i></a>
-      <span class="screenreader-only unconfirmed_text">This email address is unconfirmed</span>
+      <a href="{origin}/about/{me}" class="default_link no-hover"><i class="icon-star standalone-icon" title="⟦profile.ways_to_contact.titles.default_email_address⟧Default email address⟦/⟧"></i></a>
+      <span class="screenreader-only unconfirmed_text">⟦⟧This email address is unconfirmed⟦/⟧</span>
     </td>
     <td class="email_actions hidden_for_single">
 "##,
@@ -1462,7 +1490,7 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response
         if can_edit_channels {
             let _ = writeln!(
                 rs,
-                r#"        <a href="{}/communication_channels/%7B%7B%20channel_id%20%7D%7D" class="delete_channel_link no-hover" aria-label="Remove email address"><i class="icon-trash standalone-icon" alt="Remove email address" title="Remove email address"></i></a>"#,
+                r#"        <a href="{}/communication_channels/%7B%7B%20channel_id%20%7D%7D" class="delete_channel_link no-hover" aria-label="⟦⟧Remove email address⟦/⟧"><i class="icon-trash standalone-icon" alt="⟦⟧Remove email address⟦/⟧" title="⟦⟧Remove email address⟦/⟧"></i></a>"#,
                 html_esc(&origin),
             );
         }
@@ -1478,7 +1506,7 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response
             rs.push_str(
                 r##"    <tr>
       <td colspan="3" style="text-align: center;">
-        <a href="#" class="add_email_link icon-add" title="Add Email Address" aria-label="Add Email Address">Email Address</a>
+        <a href="#" class="add_email_link icon-add" title="⟦⟧Add Email Address⟦/⟧" aria-label="⟦⟧Add Email Address⟦/⟧">⟦profile.ways_to_contact.links.add_email_address⟧Email Address⟦/⟧</a>
       </td>
     </tr>
 "##,
@@ -1490,8 +1518,8 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response
   <table class="channel_list other_channels ic-Table ic-Table--condensed">
     <thead>
       <tr>
-        <th>Other Contacts</th>
-        <th colspan='2'>Type</th>
+        <th>⟦profile.ways_to_contact.headers.other_contact⟧Other Contacts⟦/⟧</th>
+        <th colspan='2'>⟦profile.ways_to_contact.headers.contact_type⟧Type⟦/⟧</th>
       </tr>
     </thead>
     <tbody>
@@ -1538,7 +1566,7 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response
                 if let Some(ref code) = c.confirmation_code {
                     let _ = writeln!(
                         rs,
-                        r#"              <a href="{}/register/{}" class="confirm_channel_link no-hover"><i class="icon-check standalone-icon" aria-hidden="true" title="Confirm contact method"></i><span class="screenreader-only">Confirm contact method</span></a>"#,
+                        r#"              <a href="{}/register/{}" class="confirm_channel_link no-hover"><i class="icon-check standalone-icon" aria-hidden="true" title="⟦⟧Confirm contact method⟦/⟧"></i><span class="screenreader-only">⟦⟧Confirm contact method⟦/⟧</span></a>"#,
                         html_esc(&origin),
                         html_esc(code),
                     );
@@ -1547,7 +1575,7 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response
             if can_edit_channels && user.otp_communication_channel_id != Some(c.id) {
                 let _ = writeln!(
                     rs,
-                    r#"              <a href="{}/communication_channels/{}" class="delete_channel_link no-hover"><i class="icon-trash standalone-icon" title="Remove contact method" aria-hidden="true"></i><span class="screenreader-only">Remove contact method</span></a>"#,
+                    r#"              <a href="{}/communication_channels/{}" class="delete_channel_link no-hover"><i class="icon-trash standalone-icon" title="⟦⟧Remove contact method⟦/⟧" aria-hidden="true"></i><span class="screenreader-only">⟦⟧Remove contact method⟦/⟧</span></a>"#,
                     html_esc(&origin),
                     c.id,
                 );
@@ -1566,7 +1594,7 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response
         rs.push_str(
             r##"    <tr class="channel blank unconfirmed" style="display: none;">
       <td><a href="#" class="path">&nbsp;</a></td>
-      <td><span id="communication_text_type">sms</span></td>
+      <td><span id="communication_text_type">⟦⟧sms⟦/⟧</span></td>
       <td style="padding: 0; text-align: center;">
 "##,
         );
@@ -1591,7 +1619,7 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response
                 r##"      <tfoot>
         <tr>
           <td colspan="3" style="text-align: center;">
-            <a href="#" class="add_contact_link icon-add" title="Add Contact Method" aria-label="Add Contact Method">Contact Method</a>
+            <a href="#" class="add_contact_link icon-add" title="⟦⟧Add Contact Method⟦/⟧" aria-label="⟦⟧Add Contact Method⟦/⟧">⟦profile.ways_to_contact.links.add_contact_method⟧Contact Method⟦/⟧</a>
           </td>
         </tr>
       </tfoot>
@@ -1610,7 +1638,7 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response
 "#,
         );
         if email_channels.is_empty() {
-            rs.push_str("    <option value=\"\">[Select Email]</option>\n");
+            rs.push_str("    <option value=\"\">⟦profile.email_select.default_email_option⟧[Select Email]⟦/⟧</option>\n");
         }
         for c in &email_channels {
             let _ = writeln!(
@@ -1622,13 +1650,13 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response
             );
         }
         rs.push_str(
-            r#"  <option value="new">New Email Address</option>
+            r#"  <option value="new">⟦profile.email_select.new_email_option⟧New Email Address⟦/⟧</option>
 </select>
   <select class="sms_select contact_select" name="channel_id">
 "#,
         );
         if sms_channels.is_empty() {
-            rs.push_str("      <option value=\"\" class=\"blank_option\">[Select Cell]</option>\n");
+            rs.push_str("      <option value=\"\" class=\"blank_option\">⟦profile.sms_select.default_sms_option⟧[Select Cell]⟦/⟧</option>\n");
         }
         for c in &sms_channels {
             let _ = writeln!(
@@ -1640,19 +1668,19 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response
             );
         }
         rs.push_str(
-            r##"    <option value="new">New Cell Number</option>
+            r##"    <option value="new">⟦profile.sms_select.new_sms_option⟧New Cell Number⟦/⟧</option>
   </select>
 </div>
   <div>
     <hr />
-    <a href="#" class="edit_settings_link btn button-sidebar-wide"><i class="icon-edit" aria-hidden="true"></i> Edit Settings</a>
+    <a href="#" class="edit_settings_link btn button-sidebar-wide"><i class="icon-edit" aria-hidden="true"></i> ⟦profile.profile.links.edit_settings⟧Edit Settings⟦/⟧</a>
 "##,
         );
         if mfa_level > 0 {
             let mfa_label = if has_otp {
-                "Reconfigure Multi-Factor Authentication"
+                "⟦profile.profile.links.reconfigure_mfa⟧Reconfigure Multi-Factor Authentication⟦/⟧"
             } else {
-                "Set Up Multi-Factor Authentication"
+                "⟦profile.profile.links.configure_mfa⟧Set Up Multi-Factor Authentication⟦/⟧"
             };
             let _ = writeln!(
                 rs,
@@ -1661,18 +1689,18 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response
         }
         if mfa_level == 1 && has_otp {
             rs.push_str(
-                r#"      <a href="/users/self/mfa" class="btn button-sidebar-wide" id="disable_mfa_link"><i class="icon-unlock" aria-hidden="true"></i> Disable Multi-Factor Authentication</a>"#,
+                r#"      <a href="/users/self/mfa" class="btn button-sidebar-wide" id="disable_mfa_link"><i class="icon-unlock" aria-hidden="true"></i> ⟦profile.profile.links.disable_mfa⟧Disable Multi-Factor Authentication⟦/⟧</a>"#,
             );
             rs.push('\n');
         }
         if mfa_level > 0 && has_otp {
             rs.push_str(
-                r#"        <a href="/users/self/otps" class="btn button-sidebar-wide" id="otp_backup_codes_link" target="_blank"><i class="icon-lock" aria-hidden="true"></i> Multi-Factor Authentication Backup Codes</a>"#,
+                r#"        <a href="/users/self/otps" class="btn button-sidebar-wide" id="otp_backup_codes_link" target="_blank"><i class="icon-lock" aria-hidden="true"></i> ⟦profile.profile.links.otp_backup_codes⟧Multi-Factor Authentication Backup Codes⟦/⟧</a>"#,
             );
             rs.push('\n');
         }
         rs.push_str(
-            r#"    <a href="/dashboard/data_exports" class="btn button-sidebar-wide"><i class="icon-download" aria-hidden="true"></i> Download Submissions</a>
+            r#"    <a href="/dashboard/data_exports" class="btn button-sidebar-wide"><i class="icon-download" aria-hidden="true"></i> ⟦⟧Download Submissions⟦/⟧</a>
 "#,
         );
         // Pairing code button
@@ -1686,7 +1714,7 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response
         if epub_export_allowed && !offline_export {
             rs.push_str(
                 r#"        <a class="btn button-sidebar-wide" href="/epub_exports">
-          <i class="icon-download" aria-hidden="true"></i> Download Course Content
+          <i class="icon-download" aria-hidden="true"></i> ⟦⟧Download Course Content⟦/⟧
 </a>"#,
             );
         }
@@ -1711,12 +1739,12 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response
             };
             let _ = write!(
                 out,
-                r##"    <a class="fs-exclude avatar profile_pic_link {av_state}" style="background-image: url({av_url})" href="#"><span class="screenreader-only">Click to change profile picture for {sn}</span><i class="icon-edit"></i></a>
+                r##"    <a class="fs-exclude avatar profile_pic_link {av_state}" style="background-image: url({av_url})" href="#"><span class="screenreader-only">{sr}</span><i class="icon-edit"></i></a>
     <div id="avatar-modal-mount"></div>
 "##,
                 av_state = html_esc(av_state),
                 av_url = html_esc(av_url),
-                sn = html_esc(short_name),
+                sr = html_esc(&crate::i18n::t_inferred(l, "Click to change profile picture for %{display_name}", &[("display_name", short_name)])),
             );
         } else {
             let _ = writeln!(
@@ -1728,11 +1756,14 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response
         }
     }
 
-    // Genitive in English: always `#{name}'s`
     let _ = writeln!(
         out,
-        r#"<h1 style="padding-top: 0.3em;">{}&#39;s Settings</h1>"#,
-        html_esc(short_name),
+        r#"<h1 style="padding-top: 0.3em;">{}</h1>"#,
+        html_esc(&crate::i18n::t_inferred(
+            l,
+            "%{user_with_genitive} Settings",
+            &[("user", short_name), ("user_with_genitive", &crate::i18n::proper_noun_genitive(l, short_name))]
+        )),
     );
     out.push_str("<div class=\"clear\"></div>\n");
 
@@ -1752,20 +1783,20 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response
         r#"<form class="form-inline" id="update_profile_form" style="margin-bottom: 20px;" action="/profile" accept-charset="UTF-8" method="post"><input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" /><input type="hidden" name="_method" value="patch" autocomplete="off" />{csrf_input}
 <table class="profile_table">
   <tr>
-    <th scope="row"><label for="user_name">Full Name:</label></th>
+    <th scope="row"><label for="user_name">⟦:profile.profile.labels.name⟧Full Name⟦/⟧</label></th>
     <td><span {name_id}class="full_name {name_cls}">{fn_esc}</span>
-{name_input}      <span id="hints_name" class="edit_or_show_data data_description"><br/>This name will be used for grading.</span>
+{name_input}      <span id="hints_name" class="edit_or_show_data data_description"><br/>⟦profile.profile.hints.name⟧This name will be used for grading.⟦/⟧</span>
   </tr>
   <tr>
-    <th scope="row"><label for="user_short_name">Display Name:</label></th>
+    <th scope="row"><label for="user_short_name">⟦:profile.profile.labels.short_name⟧Display Name⟦/⟧</label></th>
     <td><span {sn_id}class="short_name {name_cls}">{sn_esc}</span>
-{sn_input}      <span id="hints_short_name" class="edit_or_show_data data_description"><br/>People will see this name in discussions, messages and comments.</span>
+{sn_input}      <span id="hints_short_name" class="edit_or_show_data data_description"><br/>⟦profile.profile.hints.short_name⟧People will see this name in discussions, messages and comments.⟦/⟧</span>
     </td>
   </tr>
   <tr>
-    <th scope="row"><label for="user_sortable_name">Sortable Name:</label></th>
+    <th scope="row"><label for="user_sortable_name">⟦:profile.profile.labels.sortable_name⟧Sortable Name⟦/⟧</label></th>
     <td><span {sort_id}class="sortable_name {name_cls}">{sort_esc}</span>
-{sort_input}      <span id="hints_sortable_name" class="edit_or_show_data data_description"><br/>This name appears in sorted lists.</span>
+{sort_input}      <span id="hints_sortable_name" class="edit_or_show_data data_description"><br/>⟦profile.profile.hints.sortable_name⟧This name appears in sorted lists.⟦/⟧</span>
     </td>
   </tr>
 "#,
@@ -1808,17 +1839,20 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response
     // Pronouns row
     let can_add_pronouns = shell.root_settings.truthy("can_add_pronouns");
     let can_change_pronouns = shell.root_settings.not_false("can_change_pronouns");
-    if user.pronouns.is_some() || can_add_pronouns {
+    // `@user.pronouns`: translated, nil unless the root allows pronouns
+    let user_pronouns = user.pronouns.as_deref().filter(|_| can_add_pronouns).map(|p| crate::i18n::pronouns(l, p));
+    if user_pronouns.is_some() || can_add_pronouns {
         let can_edit_this_pronoun = if can_manage_courses_admin {
             can_add_pronouns
         } else {
             can_change_pronouns
         };
-        let cur_p_disp = user.pronouns.as_deref().unwrap_or("None");
+        let none = crate::i18n::t_inferred(l, "None", &[]);
+        let cur_p_disp = user_pronouns.as_deref().unwrap_or(&none);
         let _ = write!(
             out,
             r#"    <tr>
-      <th scope="row"><label for="user_pronouns">Pronouns:</label></th>
+      <th scope="row"><label for="user_pronouns">⟦:profile.profile.labels.pronouns⟧Pronouns⟦/⟧</label></th>
       <td>
         <span id="pronouns" class="{}">{}</span>
 "#,
@@ -1828,7 +1862,7 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response
         if can_edit_this_pronoun {
             out.push_str(
                 r#"            <span class="edit_data">
-              <select name="user[pronouns]" id="user_pronouns"><option value="">None</option>
+              <select name="user[pronouns]" id="user_pronouns"><option value="">⟦⟧None⟦/⟧</option>
 "#,
             );
             let mut opts: Vec<String> = Vec::new();
@@ -1837,25 +1871,25 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response
                 if let Some(Yaml::Array(arr)) = yget(&root_yaml, "pronouns") {
                     for item in arr {
                         if let Some(s) = item.as_str() {
-                            let tr = translate_pronoun(s);
+                            let tr = crate::i18n::pronouns(l, s);
                             if !opts.contains(&tr) {
                                 opts.push(tr);
                             }
                         }
                     }
                 } else {
-                    for def in ["She/Her", "He/Him", "They/Them"] {
-                        opts.push(def.to_string());
+                    for def in ["she_her", "he_him", "they_them"] {
+                        opts.push(crate::i18n::pronouns(l, def));
                     }
                 }
             }
-            if let Some(ref up) = user.pronouns {
+            if let Some(ref up) = user_pronouns {
                 if !up.is_empty() && !opts.contains(up) {
                     opts.push(up.clone());
                 }
             }
             for opt in opts {
-                let sel = if user.pronouns.as_deref() == Some(opt.as_str()) {
+                let sel = if user_pronouns.as_deref() == Some(opt.as_str()) {
                     r#" selected="selected""#
                 } else {
                     ""
@@ -1868,7 +1902,7 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response
         out.push_str(
             r#"        <span class="edit_or_show_data data_description">
           <br/>
-          This pronoun will appear after your name when enabled
+          ⟦⟧This pronoun will appear after your name when enabled⟦/⟧
         </span>
       </td>
     </tr>
@@ -1887,7 +1921,7 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response
         let _ = write!(
             out,
             r#"    <tr>
-      <th scope="row"><label for="default_email_id">Default Email:</label></th>
+      <th scope="row"><label for="default_email_id">⟦:profile.profile.labels.default_email⟧Default Email⟦/⟧</label></th>
       <td>
         <span class="default_email unique_id display_data">{}</span>
         <select id="default_email_id" name="default_email_id" class="default_email edit_data">
@@ -1910,28 +1944,54 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response
         out.push_str("        </select>\n      </td>\n    </tr>\n");
     }
 
-    // Language row
-    let no_language = "System Default (English (United States))";
+    // Language row: `available_locales` by `Canvas::ICU.collation_key` in
+    // the page's locale; the system default is `infer_locale` from the
+    // root account and the browser alone
+    let names: Vec<(&str, &str)> = if l == "en" {
+        LOCALES.to_vec()
+    } else {
+        let keys: Vec<String> = LOCALES.iter().map(|(_, n)| n.to_string()).collect();
+        let order = canvas_db::page_locale::collate(pool, crate::api::locale::collation(l), &keys).await?;
+        order.into_iter().map(|i| LOCALES[i]).collect()
+    };
+    let name_of = |code: &str| LOCALES.iter().find(|(c, _)| *c == code).map_or("", |(_, n)| *n);
+    let system = match shell.root.default_locale.as_deref().filter(|d| crate::api::locale::available(d)) {
+        Some(d) => d,
+        None => req
+            .accept_language
+            .as_deref()
+            .map(crate::page::locale::infer_browser_locale)
+            .transpose()?
+            .flatten()
+            .unwrap_or("en"),
+    };
+    let no_language = html_esc(&crate::i18n::t_inferred(l, "System Default (%{language})", &[("language", name_of(system))]));
+    let user_locale = shell.user.locale.as_deref();
+    let shown = match user_locale {
+        Some(code) => html_esc(name_of(code)),
+        None => no_language.clone(),
+    };
     let _ = write!(
         out,
         r#"  <tr>
-    <th scope="row"><label for="user_locale">Language:</label></th>
+    <th scope="row"><label for="user_locale">⟦:profile.profile.labels.locale⟧Language⟦/⟧</label></th>
     <td>
-      <span class="locale display_data">{no_language}</span>
+      <span class="locale display_data">{shown}</span>
       <span class="edit_data"><select class="locale" aria-describedby="hints_language" name="user[locale]" id="user_locale"><option value="">{no_language}</option>
 "#
     );
-    for &(code, label) in LOCALES {
-        let _ = writeln!(out, r#"<option value="{code}">{}</option>"#, html_esc(label));
+    for (code, label) in names {
+        let sel = if user_locale == Some(code) { r#"selected="selected" "# } else { "" };
+        let _ = writeln!(out, r#"<option {sel}value="{code}">{}</option>"#, html_esc(label));
     }
     out.push_str(
         r#"</select>
       <i style="display: none;" class="locale-warning icon-warning" data-tooltip='{"tooltipClass":"popover", "position":"right"}'
-   data-html-tooltip-title="<div class='popover-title'>Crowdsourced Language</div><div class='popover-content'><p>
-    The language you have selected was translated via crowdsourcing.
-    Instructure has not reviewed or verified the accuracy of the translation, and accepts no responsibility for your use of this language setting. Please use at your own discretion.</p></div>">
+   data-html-tooltip-title="<div class='popover-title'>⟦shared.locale_warning.crowdsourced_warning_title⟧Crowdsourced Language⟦/⟧</div><div class='popover-content'><p>
+    ⟦shared.locale_warning.crowdsourced_warning_message⟧The language you have selected was translated via crowdsourcing.
+    Instructure has not reviewed or verified the accuracy of the translation, and accepts no responsibility for your use of this language setting. Please use at your own discretion.⟦/⟧</p></div>">
 </i>
-      <span id="hints_language" class="data_description"><br/>This will override any browser or account settings.</span>
+      <span id="hints_language" class="data_description"><br/>⟦profile.profile.hints.language⟧This will override any browser or account settings.⟦/⟧</span>
       </span>
     </td>
   </tr>
@@ -1942,7 +2002,12 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response
     let root_tz = db::account_tz_and_settings(pool, root_id)
         .await?
         .and_then(|(tz, _)| tz);
-    let tz_display = user.time_zone.as_deref().unwrap_or("None");
+    // `I18nTimeZone#to_s` and the display: `time_zones.<keyify>` in the locale
+    let tz_name = |name: &str| crate::i18n::t(l, &format!("time_zones.{}", tz_keyify(name)), name, &[]);
+    let tz_display = match user.time_zone.as_deref() {
+        Some(name) => tz_name(name),
+        None => crate::i18n::t(l, "profile.profile.none", "None", &[]),
+    };
     let tz_selected = user
         .time_zone
         .as_deref()
@@ -1951,13 +2016,13 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response
     let _ = write!(
         out,
         r#"  <tr>
-    <th scope="row"><label for="user_time_zone">Time Zone:</label></th>
+    <th scope="row"><label for="user_time_zone">⟦:profile.profile.labels.time_zone⟧Time Zone⟦/⟧</label></th>
     <td>
       <span class="time_zone display_data">
           {}
       </span>
       <span class="edit_data"><select name="user[time_zone]" id="user_time_zone">"#,
-        html_esc(tz_display),
+        html_esc(&tz_display),
     );
     let mut tz_matched_first = false;
     for &(val, label, is_sep) in TIME_ZONES {
@@ -1970,7 +2035,11 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response
             } else {
                 ""
             };
-            let _ = writeln!(out, r#"<option{sel} value="{}">{}</option>"#, html_esc(val), html_esc(label));
+            let label = match label.strip_prefix(val) {
+                Some(offset) if l != "en" => format!("{}{offset}", tz_name(val)),
+                _ => label.to_string(),
+            };
+            let _ = writeln!(out, r#"<option{sel} value="{}">{}</option>"#, html_esc(val), html_esc(&label));
         }
     }
     out.push_str("</select></span>\n    </td>\n  </tr>\n");
@@ -1989,7 +2058,7 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response
         <div class="edit_data">
           <label for="user_subscribe_to_emails" class="checkbox">
             <input name="user[subscribe_to_emails]" type="hidden" value="0" autocomplete="off" /><input type="checkbox" value="1"{checked} name="user[subscribe_to_emails]" id="user_subscribe_to_emails" />
-            I want to receive information, news and tips from Instructure
+            ⟦profile.profile.subscribe_to_emails⟧I want to receive information, news and tips from Instructure⟦/⟧
           </label>
         </div>
       </td>
@@ -2002,8 +2071,8 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response
     if !password_pseudonyms.is_empty() {
         out.push_str(
             r#"  <tr class="edit_data_row select_change_password_row" style="display: none;">
-    <th scope="row">Password:</th>
-    <td><label for="change_password_checkbox" class="checkbox"><input type="checkbox" id="change_password_checkbox" name="pseudonym[change_password]" value="1"/>Change Password</label></td>
+    <th scope="row">⟦:profile.profile.labels.password⟧Password⟦/⟧</th>
+    <td><label for="change_password_checkbox" class="checkbox"><input type="checkbox" id="change_password_checkbox" name="pseudonym[change_password]" value="1"/>⟦profile.profile.labels.change_password⟧Change Password⟦/⟧</label></td>
   </tr>
 "#,
         );
@@ -2019,18 +2088,18 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response
                         out,
                         r#"        <tr class="change_password_row" style="display: none;">
           <td colspan="2">
-            Must be at least {} Characters in length
+            {}
           </td>
         </tr>
 "#,
-                        html_esc(&vs),
+                        html_esc(&crate::i18n::t_inferred(l, "Must be at least %{value} Characters in length", &[("value", &vs)])),
                     );
                 }
                 "require_number_characters" => {
                     out.push_str(
                         r#"        <tr class="change_password_row" style="display: none;">
           <td colspan="2">
-            Must contain a number character (ie: 0...9).
+            ⟦⟧Must contain a number character (ie: 0...9).⟦/⟧
           </td>
         </tr>
 "#,
@@ -2040,7 +2109,7 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response
                     out.push_str(
                         r#"        <tr class="change_password_row" style="display: none;">
           <td colspan="2">
-            Must contain a symbol character (ie: ! @ # $ %).
+            ⟦⟧Must contain a symbol character (ie: ! @ # $ %).⟦/⟧
           </td>
         </tr>
 "#,
@@ -2052,7 +2121,7 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response
         out.push_str(
             r#"    <tr class="change_password_row" style="display: none;">
       <td colspan="2">
-        Must not use words or sequences of characters common in passwords (ie: password, 12345, etc...)
+        ⟦⟧Must not use words or sequences of characters common in passwords (ie: password, 12345, etc...)⟦/⟧
       </td>
     </tr>
 "#,
@@ -2061,7 +2130,7 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response
 
     out.push_str(
         r#"  <tr class="change_password_row" style="display: none;">
-    <th class="nobr" scope="row"><label for="profile_pseudonym_id">Password For:</label></th>
+    <th class="nobr" scope="row"><label for="profile_pseudonym_id">⟦:profile.profile.labels.password_for⟧Password For⟦/⟧</label></th>
     <td>
       <select name="pseudonym[password_id]" id="profile_pseudonym_id">
 "#,
@@ -2079,26 +2148,26 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response
     </td>
   </tr>
   <tr class="change_password_row" style="display: none;">
-    <th scope="row"><label for="old_password">Old Password:</label></th>
+    <th scope="row"><label for="old_password">⟦:profile.profile.labels.old_password⟧Old Password⟦/⟧</label></th>
     <td><input type="password" style="width: 150px;" id="old_password" name="pseudonym[old_password]"/></td>
   </tr>
   <tr class="change_password_row" style="display: none;">
-    <th scope="row"><label for="pseudonym_password">New Password:</label></th>
+    <th scope="row"><label for="pseudonym_password">⟦:profile.profile.labels.new_password⟧New Password⟦/⟧</label></th>
     <td><input value="" style="width: 150px;" type="password" name="pseudonym[password]" id="pseudonym_password" /></td>
   </tr>
   <tr class="change_password_row" style="display: none;">
-    <th scope="row"><label for="pseudonym_password_confirmation">Confirm Password:</label></th>
+    <th scope="row"><label for="pseudonym_password_confirmation">⟦:profile.profile.labels.confirm_password⟧Confirm Password⟦/⟧</label></th>
     <td><input value="" style="width: 150px;" type="password" name="pseudonym[password_confirmation]" id="pseudonym_password_confirmation" /></td>
   </tr>
   <tr class="edit_data_row more_options_link_row" style="display: none;">
-    <th scope="row" colspan="2"><a href="#" class="more_options_link" style="display: none;">more options</a></th>
+    <th scope="row" colspan="2"><a href="#" class="more_options_link" style="display: none;">⟦profile.profile.links.more_options⟧more options⟦/⟧</a></th>
   </tr>
 
   <tr class="edit_data_row" style="display: none;">
     <td colspan="2">
       <div class="form-actions">
-        <button type="button" class="btn cancel_button">Cancel</button>
-        <button type="submit" class="btn btn-primary">Update Settings</button>
+        <button type="button" class="btn cancel_button">⟦buttons.cancel⟧Cancel⟦/⟧</button>
+        <button type="submit" class="btn btn-primary">⟦profile.profile.buttons.update_settings⟧Update Settings⟦/⟧</button>
       </div>
     </td>
   </tr>
@@ -2131,12 +2200,12 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response
         let _ = write!(
             out,
             r#"<div style="{login_hide}margin-bottom: 20px;">
-<h2>Ways to Log In</h2>
+<h2>⟦profile.profile.headers.ways_to_log_in⟧Ways to Log In⟦/⟧</h2>
 <table class="summary pseudonym_list">
   <thead>
     <tr>
-      <th scope="col">Organization</th>
-      <th scope="col">Login</th>
+      <th scope="col">⟦profile.profile.headers.organization⟧Organization⟦/⟧</th>
+      <th scope="col">⟦profile.profile.headers.login⟧Login⟦/⟧</th>
     </tr>
   </thead>
 "#
@@ -2150,7 +2219,7 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response
     <td>
       <div style="display: flex; flex-direction: row; justify-content: space-between;">
         <a style="margin-right: 6px" href="http://{}/login" class="not_external">{}</a>
-        <a class="delete_pseudonym_link no-hover" href="{}/profile/pseudonyms/{}" style="{del_style}" title="Remove account from this profile"><img alt="Remove account from this profile" src="{delete_img}" /></a>
+        <a class="delete_pseudonym_link no-hover" href="{}/profile/pseudonyms/{}" style="{del_style}" title="⟦profile.profile.titles.remove_account_from_profile⟧Remove account from this profile⟦/⟧"><img alt="⟦⟧Remove account from this profile⟦/⟧" src="{delete_img}" /></a>
       </div>
     </td>
   </tr>
@@ -2166,7 +2235,7 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response
         out.push_str(
             r##"</table>
 <div style="text-align: center; display: none;">
-  <a href="#" class="add">Add Account</a>
+  <a href="#" class="add">⟦profile.profile.links.add_account⟧Add Account⟦/⟧</a>
 </div>
 </div>
 "##,
@@ -2180,10 +2249,10 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response
             };
             let _ = write!(
                 out,
-                r#"<h2>Conversations Inbox Opt-out</h2>
+                r#"<h2>⟦profile.profile.headers.inbox_opt_out⟧Conversations Inbox Opt-out⟦/⟧</h2>
 <p>
   <label for="disable_inbox"><input type="checkbox" id="disable_inbox" {dis_checked}/>
-  Disable the Conversation&#39;s Inbox unread messages badge and send all conversation messages and notifications via email, ASAP.</label>
+  ⟦profile.profile.labels.disable_inbox⟧Disable the Conversation&#39;s Inbox unread messages badge and send all conversation messages and notifications via email, ASAP.⟦/⟧</label>
 </p>
 "#
             );
@@ -2200,37 +2269,37 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response
             let _ = write!(
                 out,
                 r##"<a name="registered_web_services"></a>
-<h2>Web Services</h2>
-<p>Canvas can make your life a lot easier by tying itself in with the web tools
-you already use.  Click any of the services in &quot;Other Services&quot; to see what we mean.</p>
+<h2>⟦profile.profile.headers.web_services⟧Web Services⟦/⟧</h2>
+<p>⟦profile.profile.web_services⟧Canvas can make your life a lot easier by tying itself in with the web tools
+you already use.  Click any of the services in &quot;Other Services&quot; to see what we mean.⟦/⟧</p>
 <p>
-<input type="checkbox" id="show_user_services" {show_svc_checked}/> <label for="show_user_services">Let fellow course/group members see which services I&#39;ve linked to my profile</label>
+<input type="checkbox" id="show_user_services" {show_svc_checked}/> <label for="show_user_services">⟦profile.profile.labels.show_user_services⟧Let fellow course/group members see which services I&#39;ve linked to my profile⟦/⟧</label>
 </p>
 <table role="presentation" style="width: 100%;"><tr>
   <td class="services-cell">
     <div>
-      <h3>Registered Services</h3>
+      <h3>⟦profile.profile.headers.registered_services⟧Registered Services⟦/⟧</h3>
       <div style="margin-left: 20px; margin-bottom: 20px;">
       <ul id="registered_services" class="unstyled_list">
         <li id="service_blank" class="service clearfix" style="display: none;">
-          <a href="{origin}/profile/user_services/%7B%7B%20id%20%7D%7D" class="delete_service_link no-hover" style="float: right;" title="Unregister Service"><img alt="Unregister Service" src="{delete_circle_img}" /></a>
+          <a href="{origin}/profile/user_services/%7B%7B%20id%20%7D%7D" class="delete_service_link no-hover" style="float: right;" title="⟦profile.profile.titles.unregister_service⟧Unregister Service⟦/⟧"><img alt="⟦⟧Unregister Service⟦/⟧" src="{delete_circle_img}" /></a>
           <span class="service">&nbsp;</span>
         </li>
       </ul>
-      No Registered Services
+      ⟦profile.profile.no_registered_services⟧No Registered Services⟦/⟧
       </div>
     </div>
   </td>
   <td class="services-cell">
-    <h3>Other Services</h3>
+    <h3>⟦profile.profile.headers.other_services⟧Other Services⟦/⟧</h3>
     <div style="margin-left: 20px;">
-    Click any service below to register:
+    ⟦:profile.profile.labels.other_services⟧Click any service below to register⟦/⟧
     <ul id="unregistered_services" class="unstyled_list">
       <li id="unregistered_service_google_drive" class="service" style="{gd_hide}">
-        <a href="#" class="btn btn-small"><img alt="" src="{gdrive_img}" /> Google Drive</a>
+        <a href="#" class="btn btn-small"><img alt="" src="{gdrive_img}" /> ⟦profile.profile.links.google_drive⟧Google Drive⟦/⟧</a>
       </li>
       <li id="unregistered_service_diigo" class="service" style="{diigo_hide}">
-        <a href="#" class="btn btn-small"><img alt="" src="{diigo_img}" /> Diigo</a>
+        <a href="#" class="btn btn-small"><img alt="" src="{diigo_img}" /> ⟦profile.profile.links.diigo⟧Diigo⟦/⟧</a>
       </li>
     </ul>
     <div id="register_service_mount_point"></div>
@@ -2247,33 +2316,33 @@ you already use.  Click any of the services in &quot;Other Services&quot; to see
         // Approved Integrations
         let disable_attr = if allow_token_creation { "" } else { "disabled" };
         let no_approved = if tokens.is_empty() {
-            "    <div id=\"no_approved_integrations\">Third-party applications can request permission to access\nthe Canvas site on your behalf.  As you begin authorizing\napplications you will see them listed here.</div>\n"
+            "    <div id=\"no_approved_integrations\">⟦profile.profile.no_approved_integrations⟧Third-party applications can request permission to access\nthe Canvas site on your behalf.  As you begin authorizing\napplications you will see them listed here.⟦/⟧</div>\n"
         } else {
             ""
         };
         let holder_style = if tokens.is_empty() { "display: none;" } else { "" };
         let _ = write!(
             out,
-            r##"<h2>Approved Integrations:</h2>
+            r##"<h2>⟦:profile.profile.labels.headers.approved_integrations⟧Approved Integrations⟦/⟧</h2>
 <div style="margin-left: 20px;">
 {no_approved}  <div id="access_tokens_holder" style="{holder_style}">
-    These are the third-party applications you have authorized
-to access the Canvas site on your behalf:
+    ⟦profile.profile.approved_integrations⟧These are the third-party applications you have authorized
+to access the Canvas site on your behalf:⟦/⟧
 
     <table id="access_tokens" class="summary" style="margin-top: 10px;">
       <thead>
         <tr>
-          <th scope="col">App</th>
-          <th scope="col">Status</th>
-          <th scope="col">Purpose</th>
-          <th scope="col">Dates</th>
-          <th scope="col">Details</th>
-          <th scope="col">Remove</th>
+          <th scope="col">⟦profile.profile.headers.application_abbrev⟧App⟦/⟧</th>
+          <th scope="col">⟦profile.profile.headers.state⟧Status⟦/⟧</th>
+          <th scope="col">⟦profile.profile.headers.purpose⟧Purpose⟦/⟧</th>
+          <th scope="col">⟦profile.profile.headers.dates⟧Dates⟦/⟧</th>
+          <th scope="col">⟦profile.profile.headers.action⟧Details⟦/⟧</th>
+          <th scope="col">⟦profile.profile.headers.remove⟧Remove⟦/⟧</th>
         </tr>
       </thead>
       <tbody>
         {token_rows}<tr class="access_token blank" style="display: none;">
-  <td class="app_name">No App</td>
+  <td class="app_name">⟦profile.access_token.default_app_name⟧No App⟦/⟧</td>
   <td class="workflow_state">
     
   </td>
@@ -2281,19 +2350,19 @@ to access the Canvas site on your behalf:
   <td class="dates">
     <table class="subtable" role="presentation">
       <tr>
-        <td>Expires:</td>
-        <td class="expires nobr">never</td>
+        <td>⟦:profile.access_token.labels.token_expires⟧Expires⟦/⟧</td>
+        <td class="expires nobr">⟦profile.access_token.profile.token_never_expires⟧never⟦/⟧</td>
       </tr><tr>
-        <td class="nobr">Last Used:</td>
+        <td class="nobr">⟦:profile.access_token.labels.token_last_used⟧Last Used⟦/⟧</td>
         <td class="used nobr">--</td>
       </tr>
     </table>
   </td>
   <td>
-    <a href="#" aria-label=" Details" rel="{origin}/api/v1/users/self/tokens/%7B%7B%20id%20%7D%7D" class="show_token_link">details</a>
+    <a href="#" aria-label="{blank_details}" rel="{origin}/api/v1/users/self/tokens/%7B%7B%20id%20%7D%7D" class="show_token_link">⟦profile.access_token.links.token_details⟧details⟦/⟧</a>
   </td>
   <td class="links">
-      <a href="#" aria-label="Delete  Token" class="delete_key_link" rel="{origin}/api/v1/users/self/tokens/%7B%7B%20id%20%7D%7D" title="Delete this Token"><i class="icon-trash" role="presentation"></i></a>
+      <a href="#" aria-label="{blank_delete}" class="delete_key_link" rel="{origin}/api/v1/users/self/tokens/%7B%7B%20id%20%7D%7D" title="⟦profile.access_token.titles.delete_this_token⟧Delete this Token⟦/⟧"><i class="icon-trash" role="presentation"></i></a>
   </td>
 </tr>
       </tbody>
@@ -2301,18 +2370,20 @@ to access the Canvas site on your behalf:
   </div>
   <div style="margin-top: 10px;">
     <a href="#" class="btn btn-primary add_access_token_link" {disable_attr} >
-      <i class="icon-plus" aria-hidden="true"></i> New Access Token
+      <i class="icon-plus" aria-hidden="true"></i> ⟦profile.profile.buttons.new_access_token⟧New Access Token⟦/⟧
     </a>
 "##,
             origin = html_esc(&origin),
+            blank_details = html_esc(&crate::i18n::t_inferred(l, "%{appName} Details", &[("appName", "")])),
+            blank_delete = html_esc(&crate::i18n::t_inferred(l, "Delete %{appName} Token", &[("appName", "")])),
         );
         if !allow_token_creation {
             out.push_str(
                 r#"      <a class="icon-info"
           tabindex="0"
           data-tooltip='{"tooltipClass":"popover popover-padded", "position":"right"}'
-          title="Your Canvas administrators have chosen to limit your ability to generate your own access token. Please reach out to your Canvas administrators to have them generate an access token on your behalf.">
-          <span class="screenreader-only">Why can&#39;t I create an access token?</span>
+          title="⟦⟧Your Canvas administrators have chosen to limit your ability to generate your own access token. Please reach out to your Canvas administrators to have them generate an access token on your behalf.⟦/⟧">
+          <span class="screenreader-only">⟦⟧Why can&#39;t I create an access token?⟦/⟧</span>
       </a>
 "#,
             );
@@ -2324,26 +2395,26 @@ to access the Canvas site on your behalf:
   <div id='new_access_token_mount_point'></div>
 </div>
 
-<h2 aria-hidden=true>Feature Options</h2>
+<h2 aria-hidden=true>⟦⟧Feature Options⟦/⟧</h2>
 <div class="feature-flag-wrapper">
   <!-- this is populated by FeatureFlagAdminView -->
 </div>
 
 <div id="profile_pic_dialog" style="display: none;">
   <a href="{origin}/profile/profile_pictures" class="profile_pics_url" style="display: none;">&nbsp;</a>
-  Select the image you&#39;d like to use as your profile pic, or upload a new image:
+  ⟦profile.profile.profile_pictures⟧Select the image you&#39;d like to use as your profile pic, or upload a new image:⟦/⟧
   <div class="profile_pic_list" style="background: #eee; padding: 5px; -moz-border-radius: 5px; margin: 5px 10px;">
-    <h3 style="padding-left: 10px; padding-top: 10px;">Loading Images...</h3>
+    <h3 style="padding-left: 10px; padding-top: 10px;">⟦profile.profile.headers.loading_images⟧Loading Images...⟦/⟧</h3>
     <div class="clear"></div>
   </div>
-  <a href="#" class="add_pic_link add">Upload a new Image</a>
+  <a href="#" class="add_pic_link add">⟦profile.profile.links.upload_new_image⟧Upload a new Image⟦/⟧</a>
   <form id="add_pic_form" style="display: none;" enctype="multipart/form-data" action="/users/{me}/files.json" accept-charset="UTF-8" method="post"><input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" />{csrf_input}
     <input type="hidden" name="format" value="text" />
     <input type="file" name="attachment[uploaded_data]" id="attachment_uploaded_data" />
-    <button type="submit" class="btn btn-small">Add File</button>
+    <button type="submit" class="btn btn-small">⟦profile.profile.buttons.add_picture_file⟧Add File⟦/⟧</button>
 </form>  <div class="form-actions">
-    <button type="button" class="btn cancel_button button-secondary">Cancel</button>
-    <button type="button" class="btn select_button btn-primary">Select Image</button>
+    <button type="button" class="btn cancel_button button-secondary">⟦buttons.cancel⟧Cancel⟦/⟧</button>
+    <button type="button" class="btn select_button btn-primary">⟦profile.profile.buttons.select_image⟧Select Image⟦/⟧</button>
   </div>
 </div>
 "##,
@@ -2354,30 +2425,37 @@ to access the Canvas site on your behalf:
         js_bundles.push("confirm_email");
         let email_str = default_email.map(|c| c.path.as_str()).unwrap_or("");
         let cc_id = default_email.map(|c| c.id).ok_or(Fallback("profile#settings unreg without cc"))?;
+        let wrapped = crate::i18n::t_wrapped(
+            l,
+            "",
+            "Before you can edit your profile, you need to verify your email address (%{email}) by clicking the link in the email we sent you.\nIf you don't see it, *click to re-send the email*, and make sure to check your spam box.\n",
+            &[("email", "\u{1}")],
+            &[&format!(r#"<a href="/confirmations/{me}/re_send/{cc_id}" class="re_send_confirmation_link">\1</a>"#)],
+        );
         let _ = write!(
             out,
-            r#"  <p class="alert alert-info">
-    Before you can edit your profile, you need to verify your email address ({email}) by clicking the link in the email we sent you.
-If you don&#39;t see it, <a href="/confirmations/{me}/re_send/{cc_id}" class="re_send_confirmation_link">click to re-send the email</a>, and make sure to check your spam box.
-
-  </p>
-"#,
-            email = html_esc(email_str),
+            "  <p class=\"alert alert-info\">\n    {}\n  </p>\n",
+            wrapped.replace('\u{1}', &html_esc(email_str)),
         );
     }
 
+    let out = crate::i18n::resolve(&out, l).ok_or(Fallback("profile#settings marked text"))?;
+    let right_side = match right_side {
+        Some(rs) => Some(crate::i18n::resolve(&rs, l).ok_or(Fallback("profile#settings marked text"))?),
+        None => None,
+    };
     let page = Page {
         // `known_user` is a `MessageableUser` record: `js_env` stringifies ids
         // only in hashes, so its `as_json` keeps the integer id
         raw_env_keys: vec!["PROFILE.known_user"],
-        title: Some("\n  User Settings\n".into()),
+        title: Some(format!("\n  {}\n", crate::i18n::t_inferred(l, "User Settings", &[]))),
         deferred_js_bundles,
         js_bundles,
         css_bundles,
         env,
         crumbs: vec![
             Crumb::link(short_name.to_string(), "/profile"),
-            Crumb::text("Settings"),
+            Crumb::text(crate::i18n::t_inferred(l, "Settings", &[])),
         ],
         tabs: Some(nav::profile_tabs(&shell)),
         active_tab: Some("profile_settings"),
