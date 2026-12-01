@@ -593,6 +593,19 @@ impl OutcomeCriterion {
         }
     }
 
+    /// `data && data[:rubric_criterion]`: the stored criterion, without the
+    /// default one [`Self::from_yaml`] falls back to.
+    pub fn stored(data: Option<&str>) -> Result<Option<OutcomeCriterion>, Fallback> {
+        let Some(raw) = data.filter(|s| !s.trim().is_empty()) else {
+            return Ok(None);
+        };
+        let doc = yaml::decode(raw).map_err(|_| Fallback("outcome data YAML decode"))?;
+        if doc.get("rubric_criterion").is_none() {
+            return Ok(None);
+        }
+        Self::from_yaml(data).map(Some)
+    }
+
     pub fn from_yaml(data: Option<&str>) -> Result<OutcomeCriterion, Fallback> {
         let Some(raw) = data.filter(|s| !s.trim().is_empty()) else {
             return Ok(Self::default_criterion());

@@ -458,7 +458,7 @@ async fn create_results(
                     for &(tag_id, outcome_id, mastery_score, ref lo_data) in &alignments {
                         let mastery = mastery_score.map(|ms| percent >= ms);
                         let (mut out_possible, mut out_score) = (possible, score);
-                        if let Ok(crit) = OutcomeCriterion::from_yaml(lo_data.as_deref()) {
+                        if let Ok(Some(crit)) = OutcomeCriterion::stored(lo_data.as_deref()) {
                             if let Some(pp) = crit.points_possible {
                                 out_possible = pp;
                                 out_score = percent * pp;

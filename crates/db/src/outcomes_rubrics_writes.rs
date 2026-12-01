@@ -776,8 +776,17 @@ pub async fn upsert_live_assessment_outcome_result(
     .fetch_optional(pool)
     .await?;
 
-    match existing {
+    // `simply_versioned`: the save versions the row if it changed it
+    use crate::assignment_versions::{self as av, VersionError};
+    let attrs = |id: i64| async move {
+        av::load_table_attrs(pool, "learning_outcome_results", id).await.map_err(|e| match e {
+            VersionError::Db(e) => e,
+            VersionError::Unsupported(r) => Error::Protocol(r.into()),
+        })
+    };
+    let (id, before) = match existing {
         Some(id) => {
+            let before = attrs(id).await?;
             sqlx::query(
                 "UPDATE public.learning_outcome_results \
                  SET workflow_state = 'active', title = $2, context_type = 'Course', \
@@ -803,11 +812,11 @@ pub async fn upsert_live_assessment_outcome_result(
             .bind(r.root_account_id)
             .bind(r.now)
             .execute(pool)
-            .await
-            .map(drop)
+            .await?;
+            (id, Some(before))
         }
         None => {
-            sqlx::query(
+            let id: i64 = sqlx::query_scalar(
                 "INSERT INTO public.learning_outcome_results \
                  (content_tag_id, learning_outcome_id, user_id, user_uuid, title, \
                   context_type, context_id, context_code, associated_asset_type, associated_asset_id, \
@@ -816,7 +825,7 @@ pub async fn upsert_live_assessment_outcome_result(
                   hide_points, hidden, root_account_id, workflow_state, created_at, updated_at) \
                  VALUES ($1, $2, $3, $4, $5, 'Course', $6, $7, 'LiveAssessments::Assessment', $8, \
                          'LiveAssessments::Submission', $9, $10, $10, $11, $12, $13, $14, \
-                         $11, $12, $14, 1, false, false, $15, 'active', $16, $16)",
+                         $11, $12, $14, NULL, false, false, $15, 'active', $16, $16) RETURNING id",
             )
             .bind(r.content_tag_id)
             .bind(r.learning_outcome_id)
@@ -834,11 +843,23 @@ pub async fn upsert_live_assessment_outcome_result(
             .bind(r.mastery)
             .bind(r.root_account_id)
             .bind(r.now)
-            .execute(pool)
-            .await
-            .map(drop)
+            .fetch_one(pool)
+            .await?;
+            (id, None)
         }
-    }
+    };
+    let mut after = attrs(id).await?;
+    // `outcome_result.submitted_at = assessed_at`: one object
+    after.alias_time("assessed_at", "submitted_at");
+    let yaml = match &before {
+        Some(b) if b.same_except_updated_at(&after) => return Ok(()),
+        Some(_) => after.version_yaml(&[]),
+        None => after.new_record_version_yaml(),
+    };
+    let mut tx = pool.begin().await?;
+    av::insert_typed_version(&mut tx, "LearningOutcomeResult", id, &yaml, i32::MAX, r.now).await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 pub async fn user_name_and_uuid(
