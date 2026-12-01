@@ -689,6 +689,17 @@ pub async fn scheme_update(call: &Call, meta: &Meta, ctx: &Context, raw: &str) -
     }
     let mut d = Draft::from(s);
     d.user_id = call.ctx.login.as_ref().map(|l| l.user.id);
+    scheme_payload(p, &mut d)?;
+    let row = match save(call, ctx, &mut d).await? {
+        Ok(row) => row,
+        Err(res) => return Ok(finish(call, meta, res)),
+    };
+    let body = r.scheme_json(&Std::read(row)?).await?;
+    Ok(finish(call, meta, call.json(body)))
+}
+
+/// `grading_scheme_payload`, assigned to the draft.
+fn scheme_payload(p: &crate::api::Params, d: &mut Draft) -> Result<(), Fallback> {
     // `grading_scheme_payload`: every key assigned, missing ones as nil
     d.title = match p.value("title") {
         None | Some(Param::Null) => None,
@@ -719,12 +730,81 @@ pub async fn scheme_update(call: &Call, meta: &Meta, ctx: &Context, raw: &str) -
         }
     }
     d.set_data(data);
+    Ok(())
+}
+
+/// `GradingSchemesJsonController#create`
+pub async fn scheme_create(call: &Call, meta: &Meta, ctx: &Context) -> Outcome {
+    let mut perms = Perms::load(call, ctx).await?;
+    if !perms.grants(on_context(ctx), "manage_grading_schemes").await? {
+        return Ok(finish(call, meta, unauthorized(call)));
+    }
+    let mut d = Draft::new();
+    scheme_payload(&call.params, &mut d)?;
     let row = match save(call, ctx, &mut d).await? {
         Ok(row) => row,
         Err(res) => return Ok(finish(call, meta, res)),
     };
+    let mut r = Render::new(call, &mut perms, ctx).await?;
     let body = r.scheme_json(&Std::read(row)?).await?;
     Ok(finish(call, meta, call.json(body)))
+}
+
+/// `GradingSchemesJsonController#destroy`
+pub async fn scheme_destroy(call: &Call, meta: &Meta, ctx: &Context, raw: &str) -> Outcome {
+    let mut perms = Perms::load(call, ctx).await?;
+    let mut r = Render::new(call, &mut perms, ctx).await?;
+    if call.params.get("assignment_id").is_some() {
+        return Err(Fallback("scheme destroy with assignment_id"));
+    }
+    let include_archived = call.params.get("include_archived") == Some("true");
+    let scope = r.scope_for_context(include_archived, true).await?;
+    let all = rows::standards(call.ctx.app.db.default_pool(), &scope).await?;
+    let Some(s) = super::standards::find_by_param(all, raw)?.map(Std::read).transpose()? else {
+        return not_found(call);
+    };
+    if !r.manage(&s.row).await? {
+        return Ok(finish(call, meta, unauthorized(call)));
+    }
+    let mut d = Draft::from(s);
+    if let Some(res) = destroy(call, ctx, &r, &mut d).await? {
+        return Ok(finish(call, meta, res));
+    }
+    Ok(finish(call, meta, call.json(json!({}))))
+}
+
+/// `GradingSchemesJsonController#unarchive`: `GradingStandard.archived.for_context(@context).find`.
+pub async fn unarchive(call: &Call, meta: &Meta, ctx: &Context, raw: &str) -> Outcome {
+    let mut perms = Perms::load(call, ctx).await?;
+    let mut r = Render::new(call, &mut perms, ctx).await?;
+    let scope = rows::Scope::Codes(rows::States::Archived, ctx.context_codes());
+    let all = rows::standards(call.ctx.app.db.default_pool(), &scope).await?;
+    let Some(s) = super::standards::find_by_param(all, raw)?.map(Std::read).transpose()? else {
+        return not_found(call);
+    };
+    if !r.manage(&s.row).await? {
+        return Ok(finish(call, meta, unauthorized(call)));
+    }
+    let mut d = Draft::from(s);
+    d.workflow_state = "active".into();
+    let row = save_unvalidated(call, ctx, &mut d).await?;
+    let body = r.scheme_json(&Std::read(row)?).await?;
+    Ok(finish(call, meta, call.json(body)))
+}
+
+/// `GradingSchemesJsonController#update_account_default_grading_scheme`, up
+/// to the write: the write recomputes every assignment using the default, so
+/// it goes to Rails before anything is written.
+pub async fn set_account_default(call: &Call, meta: &Meta, ctx: &Context) -> Outcome {
+    let mut perms = Perms::load(call, ctx).await?;
+    if !perms.site_admin_flag("default_account_grading_scheme").await? {
+        // the action returns without rendering
+        return Ok(finish(call, meta, super::standards::no_content()));
+    }
+    if !perms.grants(on_context(ctx), "manage").await? {
+        return Ok(finish(call, meta, unauthorized(call)));
+    }
+    Err(Fallback("account default scheme write recomputes assignments"))
 }
 
 #[cfg(test)]

@@ -457,6 +457,7 @@ pub fn routes() -> Router<AppState> {
             ported(
                 get(question_banks::course_bank_show)
                     .put(question_banks::course_bank_put)
+                    .patch(question_banks::course_bank_put)
                     .delete(question_banks::course_bank_delete)
                     .post(question_banks::course_bank_post_item),
             ),
@@ -466,6 +467,7 @@ pub fn routes() -> Router<AppState> {
             ported(
                 get(question_banks::account_bank_show)
                     .put(question_banks::account_bank_put)
+                    .patch(question_banks::account_bank_put)
                     .delete(question_banks::account_bank_delete)
                     .post(question_banks::account_bank_post_item),
             ),
@@ -506,6 +508,7 @@ pub fn routes() -> Router<AppState> {
             "/courses/{course_id}/question_banks/{question_bank_id}/assessment_questions/{id}",
             ported(
                 put(question_banks::course_aq_put)
+                    .patch(question_banks::course_aq_put)
                     .delete(question_banks::course_aq_delete)
                     .post(question_banks::course_aq_post_item),
             ),
@@ -514,6 +517,7 @@ pub fn routes() -> Router<AppState> {
             "/accounts/{account_id}/question_banks/{question_bank_id}/assessment_questions/{id}",
             ported(
                 put(question_banks::account_aq_put)
+                    .patch(question_banks::account_aq_put)
                     .delete(question_banks::account_aq_delete)
                     .post(question_banks::account_aq_post_item),
             ),

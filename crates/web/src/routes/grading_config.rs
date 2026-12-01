@@ -8,6 +8,7 @@ mod period_writes;
 mod periods;
 mod standard_writes;
 mod standards;
+mod used_locations;
 
 use axum::Router;
 use axum::extract::{Path, Request, State};
@@ -17,6 +18,7 @@ use axum::routing::{delete, get, patch, post, put};
 use self::context::{Meta, Outcome, Which, load_context, not_found};
 use self::standard_writes::ControllerWrite;
 use self::standards::SchemeRead;
+use self::used_locations::Used;
 use super::ported;
 use crate::AppState;
 use crate::api::{self, Call, Fallback};
@@ -68,23 +70,44 @@ pub fn routes() -> Router<AppState> {
         .route("/accounts/{account_id}/grading_settings/{*path}", ported(get(account_grading_settings_subpath)))
         .route(
             "/courses/{course_id}/grading_standards/{id}",
-            ported(put(course_update).delete(course_destroy).post(course_method_override)),
+            ported(put(course_update).patch(course_update).delete(course_destroy).post(course_method_override)),
         )
         .route(
             "/accounts/{account_id}/grading_standards/{id}",
-            ported(put(account_update).delete(account_destroy).post(account_method_override)),
+            ported(put(account_update).patch(account_update).delete(account_destroy).post(account_method_override)),
         )
-        .route("/courses/{course_id}/grading_schemes", ported(get(course_scheme_details)))
-        .route("/accounts/{account_id}/grading_schemes", ported(get(account_scheme_details)))
+        .route("/courses/{course_id}/grading_schemes", ported(get(course_scheme_details).post(course_scheme_create)))
+        .route("/accounts/{account_id}/grading_schemes", ported(get(account_scheme_details).post(account_scheme_create)))
         .route("/courses/{course_id}/grading_scheme_summaries", ported(get(course_scheme_summaries)))
         .route("/accounts/{account_id}/grading_scheme_summaries", ported(get(account_scheme_summaries)))
         .route("/courses/{course_id}/grading_schemes/default", ported(get(course_default_scheme)))
         .route("/accounts/{account_id}/grading_schemes/default", ported(get(account_default_scheme)))
-        .route("/accounts/{account_id}/grading_schemes/account_default", ported(get(account_set_default)))
-        .route("/courses/{course_id}/grading_schemes/{id}", ported(get(course_scheme).put(course_scheme_update)))
-        .route("/accounts/{account_id}/grading_schemes/{id}", ported(get(account_scheme).put(account_scheme_update)))
+        .route(
+            "/accounts/{account_id}/grading_schemes/account_default",
+            ported(get(account_set_default).put(account_set_default_update)),
+        )
+        .route(
+            "/courses/{course_id}/grading_schemes/{id}",
+            ported(get(course_scheme).put(course_scheme_update).delete(course_scheme_destroy)),
+        )
+        .route(
+            "/accounts/{account_id}/grading_schemes/{id}",
+            ported(get(account_scheme).put(account_scheme_update).delete(account_scheme_destroy)),
+        )
         .route("/courses/{course_id}/grading_schemes/{id}/archive", ported(post(course_archive)))
         .route("/accounts/{account_id}/grading_schemes/{id}/archive", ported(post(account_archive)))
+        .route("/courses/{course_id}/grading_schemes/{id}/unarchive", ported(post(course_unarchive)))
+        .route("/accounts/{account_id}/grading_schemes/{id}/unarchive", ported(post(account_unarchive)))
+        .route("/accounts/{account_id}/grading_scheme_grouped", ported(get(account_scheme_grouped)))
+        .route("/accounts/{account_id}/grading_schemes/{id}/used_locations", ported(get(account_used_courses)))
+        .route(
+            "/accounts/{account_id}/grading_schemes/{id}/used_locations/{course_id}",
+            ported(get(account_used_course_assignments)),
+        )
+        .route(
+            "/accounts/{account_id}/grading_schemes/{id}/account_used_locations",
+            ported(get(account_used_accounts)),
+        )
 }
 
 /// What a route hands its action: the context kind and the path params.
@@ -110,6 +133,11 @@ enum Action {
     ControllerMethodOverride,
     Archive,
     SchemeUpdate,
+    SchemeCreate,
+    SchemeDestroy,
+    Unarchive,
+    Used(Used),
+    SetAccountDefault,
 }
 
 macro_rules! route {
@@ -171,6 +199,26 @@ route!(course_archive, Which::Course, Action::Archive);
 route!(account_archive, Which::Account, Action::Archive);
 route!(course_scheme_update, Which::Course, Action::SchemeUpdate, serve_json);
 route!(account_scheme_update, Which::Account, Action::SchemeUpdate, serve_json);
+route!(course_scheme_create, Which::Course, Action::SchemeCreate, serve_json);
+route!(account_scheme_create, Which::Account, Action::SchemeCreate, serve_json);
+route!(course_scheme_destroy, Which::Course, Action::SchemeDestroy, serve_json);
+route!(account_scheme_destroy, Which::Account, Action::SchemeDestroy, serve_json);
+route!(course_unarchive, Which::Course, Action::Unarchive, serve_json);
+route!(account_unarchive, Which::Account, Action::Unarchive, serve_json);
+route!(account_scheme_grouped, Which::Account, Action::Scheme(SchemeRead::Grouped));
+route!(account_used_courses, Which::Account, Action::Used(Used::Courses));
+// `require_context` takes `params[:course_id]` before `account_id`, so the course is `@context`
+async fn account_used_course_assignments(
+    State(app): State<AppState>,
+    Path((_account, id, course)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let meta = Meta::read(&req);
+    let params = vec![("course_id".to_string(), course), ("id".to_string(), id)];
+    api::serve(app, req, move |call| run(call, meta, Which::Course, Action::Used(Used::CourseAssignments), params)).await
+}
+route!(account_used_accounts, Which::Account, Action::Used(Used::Accounts));
+route!(account_set_default_update, Which::Account, Action::SetAccountDefault, serve_json);
 
 async fn account_standards_or_page(
     State(app): State<AppState>,
@@ -292,5 +340,10 @@ async fn run(call: Call, meta: Meta, which: Which, action: Action, params: Vec<(
         }
         Action::Archive => standard_writes::archive(&call, &meta, &ctx, id.unwrap_or_default()).await,
         Action::SchemeUpdate => standard_writes::scheme_update(&call, &meta, &ctx, id.unwrap_or_default()).await,
+        Action::SchemeCreate => standard_writes::scheme_create(&call, &meta, &ctx).await,
+        Action::SchemeDestroy => standard_writes::scheme_destroy(&call, &meta, &ctx, id.unwrap_or_default()).await,
+        Action::Unarchive => standard_writes::unarchive(&call, &meta, &ctx, id.unwrap_or_default()).await,
+        Action::Used(which) => used_locations::used(&call, &meta, &ctx, which, id.unwrap_or_default()).await,
+        Action::SetAccountDefault => standard_writes::set_account_default(&call, &meta, &ctx).await,
     }
 }

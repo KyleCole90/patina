@@ -406,6 +406,7 @@ pub enum SchemeRead {
     Show,
     Default,
     AccountDefault,
+    Grouped,
 }
 
 pub async fn scheme_read(call: &Call, meta: &Meta, ctx: &Context, action: SchemeRead, id: Option<&str>) -> Outcome {
@@ -415,7 +416,7 @@ pub async fn scheme_read(call: &Call, meta: &Meta, ctx: &Context, action: Scheme
         Kind::Account(_) => "read",
     };
     // `validate_read_permission`
-    if matches!(action, SchemeRead::DetailList | SchemeRead::SummaryList | SchemeRead::Show)
+    if matches!(action, SchemeRead::DetailList | SchemeRead::SummaryList | SchemeRead::Show | SchemeRead::Grouped)
         && !perms.grants(on_context(ctx), read_right).await?
     {
         return Ok(finish(call, meta, unauthorized(call)));
@@ -432,6 +433,18 @@ pub async fn scheme_read(call: &Call, meta: &Meta, ctx: &Context, action: Scheme
                     .map(|s| json!({"title": s.row.title, "id": s.row.id.to_string(), "context_type": s.row.context_type}))
                     .collect(),
             )
+        }
+        SchemeRead::Grouped => {
+            let s = scheme_scope(&r, call, ctx, include_archived, true).await?;
+            let (mut archived, mut active) = (Vec::new(), Vec::new());
+            let list = r.load_sorted(&s).await?;
+            for s in list.iter().filter(|s| s.row.workflow_state == "archived") {
+                archived.push(r.scheme_json(s).await?);
+            }
+            for s in list.iter().filter(|s| s.row.workflow_state == "active") {
+                active.push(r.scheme_json(s).await?);
+            }
+            json!({"archived": archived, "active": active})
         }
         SchemeRead::DetailList => {
             let s = scheme_scope(&r, call, ctx, include_archived, false).await?;

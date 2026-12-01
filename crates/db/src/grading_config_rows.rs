@@ -1100,3 +1100,70 @@ mod score_to_grade_tests {
         assert_eq!(upgraded[1], ("B".into(), 0.0));
     }
 }
+
+/// `courses_using`: active courses that use the standard as their scheme or
+/// through an active assignment, `order(:name)`, as
+/// `(id, name, concluded?, with_assignments)`.
+pub async fn courses_using(
+    pool: &PgPool,
+    standard: i64,
+    now: NaiveDateTime,
+) -> Result<Vec<(i64, Option<String>, bool, bool)>, sqlx::Error> {
+    let course_ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT courses.id FROM public.courses WHERE courses.grading_standard_id = $1 AND courses.workflow_state <> 'deleted'",
+    )
+    .bind(standard)
+    .fetch_all(pool)
+    .await?;
+    let assignment_course_ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT assignments.context_id FROM public.assignments WHERE assignments.type = 'Assignment' AND assignments.grading_standard_id = $1 AND assignments.workflow_state <> 'deleted'",
+    )
+    .bind(standard)
+    .fetch_all(pool)
+    .await?;
+    let mut ids: Vec<i64> = assignment_course_ids.clone();
+    ids.extend(course_ids);
+    let rows: Vec<(i64, Option<String>, bool)> = sqlx::query_as(
+        "SELECT courses.id, courses.name,
+                courses.workflow_state = 'completed' OR COALESCE(CASE
+                  WHEN courses.conclude_at IS NOT NULL AND courses.restrict_enrollments_to_course_dates
+                    THEN courses.conclude_at < $2
+                  ELSE (SELECT t.end_at < $2 FROM public.enrollment_terms t WHERE t.id = courses.enrollment_term_id)
+                END, false)
+         FROM public.courses WHERE courses.id = ANY($1) AND courses.workflow_state <> 'deleted' ORDER BY courses.name",
+    )
+    .bind(&ids)
+    .bind(now)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, name, concluded)| (id, name, concluded, assignment_course_ids.contains(&id)))
+        .collect())
+}
+
+/// `grading_standard.accounts.order(:name).select(:id, :name)`
+pub async fn accounts_using(pool: &PgPool, standard: i64) -> Result<Vec<(i64, Option<String>)>, sqlx::Error> {
+    sqlx::query_as("SELECT accounts.id, accounts.name FROM public.accounts WHERE accounts.grading_standard_id = $1 ORDER BY accounts.name")
+        .bind(standard)
+        .fetch_all(pool)
+        .await
+}
+
+/// `grading_standard.assignments.where(context_id:, context_type: "Course").active.order(:title)`
+pub async fn course_assignments_using(
+    pool: &PgPool,
+    standard: i64,
+    course: i64,
+) -> Result<Vec<(i64, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT assignments.id, assignments.title FROM public.assignments
+         WHERE assignments.type = 'Assignment' AND assignments.grading_standard_id = $1 AND assignments.context_id = $2
+           AND assignments.context_type = 'Course' AND assignments.workflow_state <> 'deleted'
+         ORDER BY assignments.title",
+    )
+    .bind(standard)
+    .bind(course)
+    .fetch_all(pool)
+    .await
+}
