@@ -273,11 +273,6 @@ pub async fn create_web(
             }
         }
         let mut res = create_login(&call, None, Some(user_id)).await?;
-        // `render json: @pseudonym.errors` nests typed errors under `errors`;
-        // the port's 400 bodies are flat. Nothing is written before them.
-        if res.status() == StatusCode::BAD_REQUEST {
-            return Err(Fallback("pseudonyms#create validation errors"));
-        }
         if res.status() == StatusCode::OK
             && matches!(call.ctx.login.as_ref().map(|l| &l.source), Some(crate::auth::Source::Session))
         {
@@ -349,12 +344,8 @@ async fn create_login(call: &Call, raw_account_id: Option<String>, web_user_id: 
             )));
         }
     };
-    if !RECOGNIZED_LOGIN_KEYS.iter().any(|k| {
-        login_map
-            .get(*k)
-            .and_then(Param::text)
-            .is_some_and(|s| !s.is_empty())
-    }) {
+    // `params[:pseudonym].slice(...).blank?`: a key sent empty still counts
+    if !RECOGNIZED_LOGIN_KEYS.iter().any(|k| login_map.contains_key(*k)) {
         return Ok(call.error(ApiError::Json(
             StatusCode::BAD_REQUEST,
             json!({ "message": "missing required parameter" }),
@@ -444,7 +435,7 @@ async fn create_login(call: &Call, raw_account_id: Option<String>, web_user_id: 
         if !perms.passwordable {
             return Ok(call.error(ApiError::Json(
                 StatusCode::BAD_REQUEST,
-                json!({ "password": ["password can only be set for Canvas authentication"] }),
+                model_errors_json(vec![("password", "password can only be set for Canvas authentication".into(), None)]),
             )));
         }
         if !perms.change_password {
@@ -457,7 +448,7 @@ async fn create_login(call: &Call, raw_account_id: Option<String>, web_user_id: 
         if ws != "active" && ws != "suspended" {
             return Ok(call.error(ApiError::Json(
                 StatusCode::BAD_REQUEST,
-                json!({ "workflow_state": ["invalid workflow_state"] }),
+                model_errors_json(vec![("workflow_state", "invalid workflow_state".into(), None)]),
             )));
         }
         let can_del = if sis_user_id.is_some() {
@@ -478,36 +469,16 @@ async fn create_login(call: &Call, raw_account_id: Option<String>, web_user_id: 
         return Ok(call.error(ApiError::Unauthorized));
     }
 
-    // Validations
-    if unique_id.is_empty() || unique_id.len() > 100 || !unique_id.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
-        if !unique_id.is_ascii() {
-            return Err(Fallback("non-ASCII unique_id normalization"));
-        }
-        return Ok(call.error(ApiError::Json(
-            StatusCode::BAD_REQUEST,
-            json!({ "unique_id": ["is invalid"] }),
-        )));
+    // `Pseudonym`'s before_validation callbacks abort on their first error;
+    // its validations then collect every error (`render json: @pseudonym.errors`)
+    if !unique_id.is_ascii() {
+        return Err(Fallback("non-ASCII unique_id normalization"));
     }
     let Some(unique_id_normalized) = normalize_unique_id_ascii(&unique_id) else {
         return Err(Fallback("non-ASCII unique_id normalization"));
     };
-    if account_setting_bool(account.settings.as_deref(), "email_pseudonyms", false)
-        && !unique_id.contains('@')
-    {
-        return Ok(call.error(ApiError::Json(
-            StatusCode::BAD_REQUEST,
-            json!({ "unique_id": ["not_email"] }),
-        )));
-    }
-    if let Some(ref dut) = declared_user_type
-        && !VALID_DECLARED_USER_TYPES.contains(&dut.as_str())
-    {
-        return Ok(call.error(ApiError::Json(
-            StatusCode::BAD_REQUEST,
-            json!({ "declared_user_type": ["is not included in the list"] }),
-        )));
-    }
-
+    // `invalid_email?` reads `Account#email_pseudonyms`, an `attr_accessor`
+    // nothing sets for a request: never a `not_email` error here
     let legacy_filter = auth_provider
         .as_ref()
         .is_some_and(|ap| ap.auth_type.as_deref().is_some_and(|t| LEGACY_AUTH_TYPES.contains(&t)));
@@ -522,45 +493,43 @@ async fn create_login(call: &Call, raw_account_id: Option<String>, web_user_id: 
     .await
     .map_err(|_| Fallback("db error"))?
     {
-        return Ok(call.error(ApiError::Json(
-            StatusCode::BAD_REQUEST,
-            json!({ "unique_id": ["ID already in use for this account and authentication provider"] }),
-        )));
+        return Ok(model_errors(&call, vec![("unique_id", TAKEN.into(), Some("taken"))]));
     }
     if let Some(ref sis) = sis_user_id
         && db::exists_pseudonym_sis_user_id(pool, account.id, sis, None)
             .await
             .map_err(|_| Fallback("db error"))?
     {
-        return Ok(call.error(ApiError::Json(
-            StatusCode::BAD_REQUEST,
-            json!({ "sis_user_id": [format!("SIS ID \"{sis}\" is already in use")] }),
-        )));
+        return Ok(model_errors(&call, vec![("sis_user_id", format!("SIS ID \"{sis}\" is already in use"), Some("taken"))]));
     }
     if let Some(ref iid) = integration_id
         && db::exists_pseudonym_integration_id(pool, account.id, iid, None)
             .await
             .map_err(|_| Fallback("db error"))?
     {
-        return Ok(call.error(ApiError::Json(
-            StatusCode::BAD_REQUEST,
-            json!({ "integration_id": [format!("Integration ID \"{iid}\" is already in use")] }),
-        )));
+        return Ok(model_errors(&call, vec![("integration_id", format!("Integration ID \"{iid}\" is already in use"), Some("taken"))]));
     }
 
+    let mut errors = Vec::new();
+    if let Some(ref dut) = declared_user_type
+        && !VALID_DECLARED_USER_TYPES.contains(&dut.as_str())
+    {
+        errors.push(("declared_user_type", "is not included in the list".to_string(), Some("inclusion")));
+    }
+    errors.extend(unique_id_errors(&unique_id));
     // Validate password if explicitly given; else generate temporary password
     let (plain_pw, auto_generated) = match requested_password {
         Some(pw) => {
             if let Some(pw_errs) = validate_password_policy(&call.ctx, &account, &pw).await? {
-                return Ok(call.error(ApiError::Json(
-                    StatusCode::BAD_REQUEST,
-                    json!({ "password": pw_errs }),
-                )));
+                errors.extend(pw_errs.into_iter().map(|e| ("password", e.to_string(), None)));
             }
             (pw, false)
         }
         None => (friendly_token(20), true),
     };
+    if !errors.is_empty() {
+        return Ok(model_errors(&call, errors));
+    }
 
     let salt = friendly_token(20);
     let crypted = scrypt_encrypt(&plain_pw, &salt);
@@ -658,7 +627,7 @@ async fn update_api_action(call: Call, _raw_account_id: String, raw_id: String) 
             None => {
                 return Ok(call.error(ApiError::Json(
                     StatusCode::BAD_REQUEST,
-                    json!({ "old_password": ["parameter is required to change your password"] }),
+                    model_errors_json(vec![("old_password", "parameter is required to change your password".into(), None)]),
                 )));
             }
             Some(old_pw) => {
@@ -672,23 +641,14 @@ async fn update_api_action(call: Call, _raw_account_id: String, raw_id: String) 
                 if !ok {
                     return Ok(call.error(ApiError::Json(
                         StatusCode::BAD_REQUEST,
-                        json!({ "old_password": ["parameter is incorrect"] }),
+                        model_errors_json(vec![("old_password", "parameter is incorrect".into(), None)]),
                     )));
                 }
             }
         }
     }
 
-    if !RECOGNIZED_LOGIN_KEYS.iter().any(|k| {
-        login_map.get(*k).is_some_and(|p| match p {
-            Param::Null => false,
-            _ => p.text().is_some_and(|s| !s.is_empty()),
-        })
-    }) && !login_map.contains_key("authentication_provider_id")
-        && !login_map.contains_key("sis_user_id")
-        && !login_map.contains_key("integration_id")
-        && !login_map.contains_key("declared_user_type")
-    {
+    if !RECOGNIZED_LOGIN_KEYS.iter().any(|k| login_map.contains_key(*k)) {
         return Ok(call.error(ApiError::Json(
             StatusCode::BAD_REQUEST,
             json!({ "message": "missing required parameter" }),
@@ -805,7 +765,7 @@ async fn update_api_action(call: Call, _raw_account_id: String, raw_id: String) 
         if !perms.passwordable {
             return Ok(call.error(ApiError::Json(
                 StatusCode::BAD_REQUEST,
-                json!({ "password": ["password can only be set for Canvas authentication"] }),
+                model_errors_json(vec![("password", "password can only be set for Canvas authentication".into(), None)]),
             )));
         }
         if !perms.change_password {
@@ -828,7 +788,7 @@ async fn update_api_action(call: Call, _raw_account_id: String, raw_id: String) 
         if ws != "active" && ws != "suspended" {
             return Ok(call.error(ApiError::Json(
                 StatusCode::BAD_REQUEST,
-                json!({ "workflow_state": ["invalid workflow_state"] }),
+                model_errors_json(vec![("workflow_state", "invalid workflow_state".into(), None)]),
             )));
         }
         if !perms.delete {
@@ -854,30 +814,13 @@ async fn update_api_action(call: Call, _raw_account_id: String, raw_id: String) 
         return Ok(call.error(ApiError::Unauthorized));
     }
 
-    // Validations
-    if new_unique_id.is_empty()
-        || new_unique_id.len() > 100
-        || !new_unique_id.bytes().all(|b| (0x20..=0x7e).contains(&b))
-    {
-        if !new_unique_id.is_ascii() {
-            return Err(Fallback("non-ASCII unique_id normalization"));
-        }
-        return Ok(call.error(ApiError::Json(
-            StatusCode::BAD_REQUEST,
-            json!({ "unique_id": ["is invalid"] }),
-        )));
+    // before_validation aborts, then every validation error (see create)
+    if !new_unique_id.is_ascii() {
+        return Err(Fallback("non-ASCII unique_id normalization"));
     }
     let Some(new_norm) = normalize_unique_id_ascii(&new_unique_id) else {
         return Err(Fallback("non-ASCII unique_id normalization"));
     };
-    if let Some(ref dut) = new_declared
-        && !VALID_DECLARED_USER_TYPES.contains(&dut.as_str())
-    {
-        return Ok(call.error(ApiError::Json(
-            StatusCode::BAD_REQUEST,
-            json!({ "declared_user_type": ["is not included in the list"] }),
-        )));
-    }
     let legacy_filter = cur_ap_type
         .as_deref()
         .is_some_and(|t| LEGACY_AUTH_TYPES.contains(&t));
@@ -892,39 +835,39 @@ async fn update_api_action(call: Call, _raw_account_id: String, raw_id: String) 
     .await
     .map_err(|_| Fallback("db error"))?
     {
-        return Ok(call.error(ApiError::Json(
-            StatusCode::BAD_REQUEST,
-            json!({ "unique_id": ["ID already in use for this account and authentication provider"] }),
-        )));
+        return Ok(model_errors(&call, vec![("unique_id", TAKEN.into(), Some("taken"))]));
     }
     if let Some(ref sis) = cur_sis
         && db::exists_pseudonym_sis_user_id(pool, account.id, sis, Some(ps.id))
             .await
             .map_err(|_| Fallback("db error"))?
     {
-        return Ok(call.error(ApiError::Json(
-            StatusCode::BAD_REQUEST,
-            json!({ "sis_user_id": [format!("SIS ID \"{sis}\" is already in use")] }),
-        )));
+        return Ok(model_errors(&call, vec![("sis_user_id", format!("SIS ID \"{sis}\" is already in use"), Some("taken"))]));
     }
     if let Some(ref iid) = new_integration
         && db::exists_pseudonym_integration_id(pool, account.id, iid, Some(ps.id))
             .await
             .map_err(|_| Fallback("db error"))?
     {
-        return Ok(call.error(ApiError::Json(
-            StatusCode::BAD_REQUEST,
-            json!({ "integration_id": [format!("Integration ID \"{iid}\" is already in use")] }),
-        )));
+        return Ok(model_errors(&call, vec![("integration_id", format!("Integration ID \"{iid}\" is already in use"), Some("taken"))]));
+    }
+    let mut errors = Vec::new();
+    if let Some(ref dut) = new_declared
+        && !VALID_DECLARED_USER_TYPES.contains(&dut.as_str())
+    {
+        errors.push(("declared_user_type", "is not included in the list".to_string(), Some("inclusion")));
+    }
+    errors.extend(unique_id_errors(&new_unique_id));
+    if let Some(ref pw) = new_pw_plain
+        && let Some(pw_errs) = validate_password_policy(&call.ctx, &account, pw).await?
+    {
+        errors.extend(pw_errs.into_iter().map(|e| ("password", e.to_string(), None)));
+    }
+    if !errors.is_empty() {
+        return Ok(model_errors(&call, errors));
     }
 
     let new_pw_tuple = if let Some(ref pw) = new_pw_plain {
-        if let Some(pw_errs) = validate_password_policy(&call.ctx, &account, pw).await? {
-            return Ok(call.error(ApiError::Json(
-                StatusCode::BAD_REQUEST,
-                json!({ "password": pw_errs }),
-            )));
-        }
         let salt = friendly_token(20);
         let crypted = scrypt_encrypt(pw, &salt);
         let persistence = authlogic_hex_token();
@@ -1244,14 +1187,14 @@ async fn forgot_password_action(call: Call, is_api: bool, wants_json: bool) -> O
 /// `Api::V1::Pseudonym#pseudonym_json` (`lib/api/v1/pseudonym.rb`).
 pub fn pseudonym_json(p: &AuthPseudonymRow, include_sis: bool) -> Value {
     let mut m = Map::new();
-    m.insert("account_id".into(), json!(p.account_id));
     m.insert("id".into(), json!(p.id));
+    m.insert("user_id".into(), json!(p.user_id));
+    m.insert("account_id".into(), json!(p.account_id));
+    m.insert("unique_id".into(), json!(p.unique_id));
     if include_sis {
         m.insert("sis_user_id".into(), json!(p.sis_user_id));
         m.insert("integration_id".into(), json!(p.integration_id));
     }
-    m.insert("unique_id".into(), json!(p.unique_id));
-    m.insert("user_id".into(), json!(p.user_id));
     m.insert(
         "authentication_provider_id".into(),
         json!(p.authentication_provider_id),
@@ -1494,4 +1437,41 @@ pub(crate) async fn validate_password_policy(
     } else {
         Ok(Some(errs))
     }
+}
+
+const TAKEN: &str = "ID already in use for this account and authentication provider";
+
+/// `validates :unique_id, format: /\A[[:print:]]+\z/, length: 1..100`
+/// for an ASCII `unique_id`.
+fn unique_id_errors(unique_id: &str) -> Vec<(&'static str, String, Option<&'static str>)> {
+    let mut out = Vec::new();
+    if unique_id.is_empty() || !unique_id.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+        out.push(("unique_id", "is invalid".to_string(), Some("invalid")));
+    }
+    if unique_id.is_empty() {
+        out.push(("unique_id", "is too short (minimum is 1 character)".to_string(), Some("too_short")));
+    } else if unique_id.chars().count() > 100 {
+        out.push(("unique_id", "is too long (maximum is 100 characters)".to_string(), Some("too_long")));
+    }
+    out
+}
+
+/// `ActiveModel::Errors#as_json` as Canvas renders it: each attribute's
+/// errors, in the order they were added, as `{attribute, message, type}`.
+/// An error added with a plain string message has that string as its type.
+fn model_errors_json(errors: Vec<(&'static str, String, Option<&'static str>)>) -> Value {
+    let mut by_attr: Vec<(&str, Vec<Value>)> = Vec::new();
+    for (attr, message, kind) in errors {
+        let item = json!({ "attribute": attr, "message": message, "type": kind.map_or(message.clone(), str::to_string) });
+        match by_attr.iter_mut().find(|(a, _)| *a == attr) {
+            Some((_, list)) => list.push(item),
+            None => by_attr.push((attr, vec![item])),
+        }
+    }
+    let map: serde_json::Map<String, Value> = by_attr.into_iter().map(|(a, l)| (a.to_string(), Value::Array(l))).collect();
+    json!({ "errors": map })
+}
+
+fn model_errors(call: &Call, errors: Vec<(&'static str, String, Option<&'static str>)>) -> Response {
+    call.error(ApiError::Json(StatusCode::BAD_REQUEST, model_errors_json(errors)))
 }
