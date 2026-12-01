@@ -864,7 +864,25 @@ async fn course_show_inner(
         student_view_button,
         ..Page::default()
     });
-    page::render(&req, &shell, page).await
+    let res = page::render(&req, &shell, page).await?;
+    // `log_asset_access(@page, "wiki", @wiki)`
+    if !shell.anonymous {
+        let membership_type = canvas_db::courses_rows::first_course_enrollment_type(pool, cid, shell.user.id).await?;
+        let _ = canvas_db::courses_rows::log_course_asset_access(
+            pool,
+            shell.user.id,
+            cid,
+            course.root_account_id,
+            &format!("wiki_page_{}", pg.id),
+            "wiki",
+            &format!("wiki_{wid}"),
+            membership_type.as_deref(),
+            pg.title.as_deref(),
+            now,
+        )
+        .await;
+    }
+    Ok(res)
 }
 
 /// `GET /courses/:course_id/pages/:id/edit` (`wiki_pages#edit`).

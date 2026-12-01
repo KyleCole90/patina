@@ -477,7 +477,25 @@ async fn assignments_index_inner(req: Req, raw_course: String, headers: axum::ht
     if let (Some(nick), Some(first)) = (k5_nick, page.crumbs.first_mut()) {
         first.name = nick;
     }
-    page::render(&req, &shell, page).await
+    let res = page::render(&req, &shell, page).await?;
+    // `log_asset_access(["assignments", @context], "assignments", "other")`
+    if !shell.anonymous {
+        let membership_type = canvas_db::courses_rows::first_course_enrollment_type(pool, course_id, me).await?;
+        let _ = canvas_db::courses_rows::log_course_asset_access(
+            pool,
+            me,
+            course_id,
+            course_env.root_account_id,
+            &format!("assignments:course_{course_id}"),
+            "assignments",
+            "other",
+            membership_type.as_deref(),
+            None,
+            req.ctx.clock.now_naive(),
+        )
+        .await;
+    }
+    Ok(res)
 }
 
 fn account_inherited_i64(chain: &[penv::AccountSettingRow], key: &str) -> i64 {
