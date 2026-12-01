@@ -62,6 +62,9 @@ pub struct LoadOpts {
     /// The page renders the `borderless_lti` layout, which shows no section
     /// tabs, so tab sources the port can't list don't matter.
     pub borderless: bool,
+    /// A course `time_zone` other than UTC: the shell sets
+    /// `ENV.CONTEXT_TIMEZONE`; the page must format any course-zone times.
+    pub time_zone: bool,
 }
 
 /// An account page's `@context`.
@@ -259,7 +262,7 @@ impl CourseShell {
         extra: &[&'static str],
         opts: LoadOpts,
     ) -> Result<CourseShell, Fallback> {
-        let LoadOpts { any_root, k5: allow_k5, horizon: allow_horizon, borderless } = opts;
+        let LoadOpts { any_root, k5: allow_k5, horizon: allow_horizon, borderless, time_zone: allow_tz } = opts;
         let pool = req.ctx.app.db.default_pool();
         let me = shell.user.id;
         let course = db::course(pool, id).await?.ok_or(Fallback("course row"))?;
@@ -273,7 +276,8 @@ impl CourseShell {
         if course.homeroom_course && !allow_k5 {
             return Err(Fallback("horizon or homeroom course"));
         }
-        if course.time_zone.as_deref().is_some_and(|z| z != "UTC" && z != "Etc/UTC") {
+        let course_zone = crate::routes::calendar::tz::CalTz::resolve(course.time_zone.as_deref())?;
+        if !allow_tz && !course_zone.is_utc() {
             return Err(Fallback("course time zone"));
         }
         if !borderless && db::unported_tab_sources(pool).await? {
@@ -477,6 +481,7 @@ impl CourseShell {
                 k5_subject,
                 use_classic_font_in_k5,
                 horizon,
+                time_zone: course_zone.iana,
             }),
             account: None,
             group: None,

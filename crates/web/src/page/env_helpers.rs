@@ -621,3 +621,29 @@ mod tests {
         assert_eq!(keys, vec!["read", "create_page"]);
     }
 }
+
+/// `TimeWithZone#as_json` in `Time.zone`: `Z` in UTC, else the local time
+/// with its offset, the way `js_env` writes a `Time` attribute.
+pub fn iso8601_in(zone: &crate::routes::calendar::tz::CalTz, utc: NaiveDateTime) -> String {
+    let local = zone.utc_to_local(utc).format("%Y-%m-%dT%H:%M:%S");
+    if zone.is_utc() {
+        return format!("{local}Z");
+    }
+    let off = zone.offset_at_utc(utc);
+    let sign = if off < 0 { '-' } else { '+' };
+    let a = off.abs();
+    format!("{local}{sign}{:02}:{:02}", a / 3600, (a % 3600) / 60)
+}
+
+/// Rewrites the `...Z` timestamps under `keys` of `obj` with [`iso8601_in`].
+/// For a serializer that writes UTC where `js_env` would write `Time.zone`.
+pub fn localize_times(obj: &mut Map<String, Value>, keys: &[&str], zone: &crate::routes::calendar::tz::CalTz) {
+    if zone.is_utc() {
+        return;
+    }
+    for k in keys {
+        let Some(Value::String(s)) = obj.get(*k) else { continue };
+        let Ok(t) = NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%SZ") else { continue };
+        obj.insert((*k).to_string(), Value::String(iso8601_in(zone, t)));
+    }
+}

@@ -211,6 +211,11 @@ const UNPORTED_PARAMS: &[&str] = &[
 pub const HELP_ICONS: &[&str] = &["help", "information", "folder", "cog", "lifepreserver"];
 
 impl Shell {
+    /// `Time.zone` for this request.
+    pub fn zone(&self) -> Result<crate::routes::calendar::tz::CalTz, Fallback> {
+        crate::routes::calendar::tz::CalTz::resolve(Some(&self.time_zone))
+    }
+
     /// Refuses K-5 users: their layout differs from the classic one.
     pub async fn load(req: &Req) -> Result<Shell, Fallback> {
         let shell = Self::load_k5(req).await?;
@@ -258,6 +263,15 @@ impl Shell {
         cookie_hdr: Option<&str>,
     ) -> Result<Shell, Fallback> {
         Self::load_inner(req, true, course_id, cookie_hdr, false, false, Allow::default()).await
+    }
+
+    /// [`Shell::load_k5_observed`] allowing non-UTC user time zones.
+    pub async fn load_k5_observed_tz(
+        req: &Req,
+        course_id: Option<i64>,
+        cookie_hdr: Option<&str>,
+    ) -> Result<Shell, Fallback> {
+        Self::load_inner(req, true, course_id, cookie_hdr, false, true, Allow::default()).await
     }
 
     /// [`Shell::load_k5_observed`] that also allows `course_nicknames` rows,

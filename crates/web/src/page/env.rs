@@ -71,6 +71,8 @@ pub struct CourseEnv {
     pub use_classic_font_in_k5: bool,
     /// `@context.horizon_course?`.
     pub horizon: bool,
+    /// `ENV.CONTEXT_TIMEZONE`: the course's zone (IANA name).
+    pub time_zone: String,
 }
 
 /// A blueprint master or child course, for a user who can manage it.
@@ -237,7 +239,14 @@ pub fn base(i: &Inputs) -> Result<Map<String, Value>, &'static str> {
         put("ping_url", json!(c.ping_url));
     }
     put("TIMEZONE", json!(s.time_zone));
-    put("CONTEXT_TIMEZONE", if cx.is_some() { json!("Etc/UTC") } else { Value::Null });
+    put(
+        "CONTEXT_TIMEZONE",
+        match (cx, course) {
+            (_, Some(c)) => json!(c.time_zone),
+            (Some(_), None) => json!("Etc/UTC"),
+            (None, None) => Value::Null,
+        },
+    );
     put("LOCALES", json!(["en"]));
     put("BIGEASY_LOCALE", json!("en_US"));
     put("FULLCALENDAR_LOCALE", json!("en"));
