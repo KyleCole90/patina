@@ -158,7 +158,7 @@ pub fn routes() -> Router<AppState> {
         .route("/login/canvas/register/parent", ported(get(login_pages::canvas_new)))
         .route("/login/canvas/register/teacher", ported(get(login_pages::canvas_new)))
         .route("/login/canvas.json", ported(post(login::canvas_create)))
-        .route("/login/{id}", ported(get(login::login_new_with_id)))
+        .route("/login/{id}", ported(get(login::login_new_with_id).post(login::saml_create)))
         .route(
             "/logout",
             ported(

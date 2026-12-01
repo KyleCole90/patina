@@ -123,6 +123,91 @@ pub async fn logout_destroy(State(app): State<AppState>, req: Request) -> Respon
     run_web(app, req, logout_destroy_action).await
 }
 
+/// `POST /login/saml` (`login/saml#create`). Only the `parse_response`
+/// before_action is ported: a message that can't be XML answers as
+/// `rescue_from SAML2::InvalidMessage` does. A message that may be XML (an
+/// IdP's real response) goes to Rails.
+pub async fn saml_create(State(app): State<AppState>, Path(id): Path<String>, req: Request) -> Response {
+    if id != "saml" {
+        let (parts, body) = req.into_parts();
+        return proxy::forward_parts(&app, parts, body, "POST /login/:id").await;
+    }
+    run_web(app, req, |ctx, parts, params, _origin| async move {
+        if ctx.login.is_some() {
+            return Err(Fallback("saml create with a session"));
+        }
+        // `forbid_on_files_domain`
+        let host = header_str(&parts.headers, "host").unwrap_or("localhost");
+        if header_str(&parts.headers, "x-canvas-test-host").is_some_and(|th| !th.is_empty() && th != host) {
+            return Err(Fallback("forbid_on_files_domain"));
+        }
+        // `HTTP_POST.decode`: `SAMLRequest || SAMLResponse`, then `Base64.decode64`
+        let Some(b64) = params.get("SAMLRequest").or_else(|| params.get("SAMLResponse")) else {
+            return Err(Fallback("saml create without a message"));
+        };
+        if b64.len() > 65536 {
+            return Err(Fallback("saml create large message"));
+        }
+        let xml = ruby_decode64(b64);
+        // strict `Nokogiri::XML` fails on a document that can't start with `<`
+        // (allowing whitespace or a byte order mark first)
+        if xml.first().is_none_or(|b| matches!(b, b'<' | b' ' | b'\t' | b'\n' | b'\r' | 0xEF | 0xFE | 0xFF)) {
+            return Err(Fallback("saml create message may be XML"));
+        }
+        let mut res = (StatusCode::BAD_REQUEST, "SAML2::CorruptMessage").into_response();
+        let h = res.headers_mut();
+        for (k, v) in [
+            ("content-type", "text/plain; charset=utf-8"),
+            ("cache-control", "no-cache"),
+            ("vary", "Accept"),
+            ("x-content-type-options", "nosniff"),
+            ("x-xss-protection", "1; mode=block"),
+            ("referrer-policy", "no-referrer-when-downgrade"),
+            ("x-download-options", "noopen"),
+            ("x-permitted-cross-domain-policies", "none"),
+        ] {
+            h.insert(k, axum::http::HeaderValue::from_static(v));
+        }
+        // the masked `_csrf_token` every Rails response sets
+        let mut pad = [0u8; canvas_core::csrf::TOKEN_LEN];
+        getrandom::fill(&mut pad).map_err(|_| Fallback("csrf pad"))?;
+        let masked = canvas_core::csrf::mask(&ctx.csrf.token, pad);
+        let cookie: String = form_urlencoded::byte_serialize(masked.as_bytes()).collect();
+        h.append(
+            header::SET_COOKIE,
+            axum::http::HeaderValue::from_str(&format!("_csrf_token={cookie}; path=/")).map_err(|_| Fallback("cookie"))?,
+        );
+        Ok(res)
+    })
+    .await
+}
+
+/// Ruby's `Base64.decode64` (`unpack1("m")`): skips characters outside the
+/// alphabet, stops at `=`, and drops a trailing partial byte.
+fn ruby_decode64(s: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for c in s.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            _ => continue,
+        };
+        acc = (acc << 6) | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    out
+}
+
 pub async fn logout_post(State(app): State<AppState>, req: Request) -> Response {
     run_web(app, req, |ctx, parts, params, origin| async move {
         if params
