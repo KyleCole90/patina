@@ -354,10 +354,10 @@ async fn comment_bank_count(req: &GqlRequest, with_typename: bool) -> Outcome {
     let Some(user_id) = parse_legacy_id(&raw_id) else {
         return null_field(req, "legacyNode");
     };
-    // `UserType#comment_bank_items_connection` only returns items for `current_user`.
-    // Fall back for other users so `User#grants_right?(:read)` is evaluated identically.
+    // `UserType#comment_bank_items_connection` is `nil` for anyone but
+    // `current_user`; `GraphQLNodeLoader` decides whether the node shows.
     if user_id != req.user_id {
-        return Err(Fallback("graphql: commentBankItemsCount other user"));
+        return other_user_comment_bank(req, user_id, with_typename).await;
     }
     let pool = req.call.ctx.app.db.default_pool();
     let count = gdb::user_comment_bank_items_count(pool, user_id)
@@ -382,6 +382,45 @@ async fn comment_bank_count(req: &GqlRequest, with_typename: bool) -> Outcome {
     }
     let mut user_obj = Map::new();
     user_obj.insert("commentBankItemsConnection".into(), Value::Object(conn));
+    if with_typename {
+        user_obj.insert("__typename".into(), Value::String("User".into()));
+    }
+    let mut data = Map::new();
+    data.insert("legacyNode".into(), Value::Object(user_obj));
+    Ok(req.call.json(data_response(data)))
+}
+
+/// `GraphQLNodeLoader.load("User")` for another user: `nil` when the user
+/// doesn't exist; the node when `read_full_profile` or `read` is granted. The
+/// shared-course roster branch (cached) still goes to Rails.
+async fn other_user_comment_bank(req: &GqlRequest, user_id: i64, with_typename: bool) -> Outcome {
+    let pool = req.call.ctx.app.db.default_pool();
+    if !canvas_db::graphql_grading::user_exists(pool, user_id)
+        .await
+        .map_err(|_| Fallback("graphql: db error"))?
+    {
+        return null_field(req, "legacyNode");
+    }
+    let me = UserId(req.user_id);
+    let scope = GroupScope { users: vec![me, UserId(user_id)], ..Default::default() };
+    let facts = load_groups(pool, &scope).await.map_err(|_| Fallback("graphql: policy load error"))?;
+    let env = flag_env(&req.call).await?;
+    let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
+    let now = req.call.ctx.clock.now_naive();
+    let visible = flags
+        .settle(&env, |f| {
+            let p = Policy::new(&facts, f, now);
+            facts.users.get(&UserId(user_id)).is_some_and(|u| {
+                p.grants(u, Some(me), "read_full_profile") || p.grants(u, Some(me), "read")
+            })
+        })
+        .await
+        .map_err(|_| Fallback("graphql: policy eval error"))?;
+    if !visible {
+        return Err(Fallback("graphql: commentBankItemsCount other user shared courses"));
+    }
+    let mut user_obj = Map::new();
+    user_obj.insert("commentBankItemsConnection".into(), Value::Null);
     if with_typename {
         user_obj.insert("__typename".into(), Value::String("User".into()));
     }
