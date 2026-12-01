@@ -25,6 +25,7 @@ use yaml_rust2::{Yaml, YamlLoader};
 use super::ported;
 
 mod show_html;
+mod submission_html;
 mod user_index_html;
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Page};
@@ -63,7 +64,7 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/eportfolios/{eportfolio_id}/entries/{entry_id}/submissions/{submission_id}",
-            ported(get(html_entry_submission)),
+            ported(get(submission_html::html_submission)),
         )
         // Named HTML routes (fall back to Rails with named reasons)
         .route("/eportfolios/{eportfolio_id}/{category_name}", ported(get(html_named_category)))
@@ -212,10 +213,6 @@ async fn web_export_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcom
         .await
         .map_err(|_| Fallback("eportfolio export enqueue ContentZipper"))?;
     Ok(e.call.json(crate::routes::submissions::zip_attachment_json(&created, now)))
-}
-
-async fn html_entry_submission(State(app): State<AppState>, req: Request) -> Response {
-    fallback_req(app, req, "submissions/show_preview HTML template").await
 }
 
 async fn html_named_category(

@@ -716,3 +716,20 @@ pub async fn owner_recent_submissions(
     .fetch_all(pool)
     .await
 }
+
+/// `@portfolio.user.submissions.find(id)` (the association skips deleted
+/// rows): the submission's assignment and that assignment's course.
+pub async fn owner_submission_assignment(
+    pool: &PgPool,
+    user_id: i64,
+    submission_id: i64,
+) -> Result<Option<(i64, String, i64)>, Error> {
+    sqlx::query_as(
+        "SELECT a.id, a.context_type, a.context_id FROM submissions s JOIN assignments a ON a.id = s.assignment_id \
+         WHERE s.user_id = $1 AND s.id = $2 AND s.workflow_state <> 'deleted'",
+    )
+    .bind(user_id)
+    .bind(submission_id)
+    .fetch_optional(pool)
+    .await
+}

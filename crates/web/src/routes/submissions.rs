@@ -17,7 +17,7 @@ mod checkpoints;
 mod files_and_comments;
 mod peer_reviews;
 mod pending;
-mod previews;
+pub(crate) mod previews;
 pub(crate) mod read_state;
 mod reads;
 pub(crate) use previews::assignment_attributes_json;

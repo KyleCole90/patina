@@ -1584,3 +1584,28 @@ async fn find_quiz_submission_finished_version(
     }
     Ok(None)
 }
+
+/// The `show_preview` shapes other actions render with no submission context
+/// beyond these values (`eportfolio_entries#submission`).
+pub(crate) enum PreviewMode {
+    /// The submitted URL, or the current path when it is nil.
+    OnlineUrl(String),
+    NoPreviewAvailable,
+    NoSubmission,
+}
+
+/// `submissions/show_preview.html.erb`'s body for a [`PreviewMode`].
+pub(crate) fn render_preview_body(m: &PreviewMode) -> Result<String, Fallback> {
+    let (mode, submission_url) = match m {
+        PreviewMode::OnlineUrl(u) => ("online_url", u.as_str()),
+        PreviewMode::NoPreviewAvailable => ("no_preview_available", ""),
+        PreviewMode::NoSubmission => ("no_submission", ""),
+    };
+    templates()
+        .get_template("show_preview.html")
+        .and_then(|t| t.render(context! { mode, submission_url, url_has_image => false }))
+        .map_err(|e| {
+            tracing::error!("show_preview template: {e:#}");
+            Fallback("submissions/previews#show template error")
+        })
+}
