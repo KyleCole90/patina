@@ -443,8 +443,9 @@ async fn get_course_people(req: &GqlRequest, apollo: bool) -> Outcome {
         gp::VisibilityFilter::Limited
     };
 
+    let full_visibility = matches!(visibility, gp::VisibilityFilter::Full);
     // GraphQLTuning.default_page_size = 20. Fetch 21 to detect ties cleanly if needed.
-    let users = gp::query_course_people_users(
+    let mut users = gp::query_course_people_users(
         pool,
         &gp::CourseUsersQuery {
             course_id: course.id,
@@ -468,6 +469,13 @@ async fn get_course_people(req: &GqlRequest, apollo: bool) -> Outcome {
     // sis_id / login_id / section_name / role / total_activity_time. Keep fallback if ties exist.
     if !sort_desc {
         match sort_field {
+            // With ties, read the page with the SQL `UserSearch.order_scope`
+            // issues: Postgres orders the ties the same way for both servers.
+            "section_name" | "role"
+                if full_visibility && role_ids.is_none() && search_term.is_none() =>
+            {
+                users = gp::course_people_rails_order(pool, course.id, sort_field).await.map_err(db_err)?;
+            }
             "sis_id" | "login_id" | "section_name" => {
                 if users
                     .windows(2)

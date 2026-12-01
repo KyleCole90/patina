@@ -415,3 +415,54 @@ pub async fn course_people_enrollments(
         .fetch_all(pool)
         .await
 }
+
+/// The first course roster page in `UserSearch.order_scope`'s own SQL for an
+/// ascending `section_name` or `role` sort (no ORDER BY tie-breaker), for a
+/// viewer with full roster visibility, no search and no role filter. The
+/// course id is inlined as Rails inlines it, so Postgres plans and orders the
+/// ties the same way.
+pub async fn course_people_rails_order(
+    pool: &PgPool,
+    course_id: i64,
+    sort_field: &str,
+) -> Result<Vec<CoursePeopleUserRow>, sqlx::Error> {
+    use sqlx::Row;
+    let c = course_id;
+    let sub = match sort_field {
+        "section_name" => format!(
+            "(SELECT course_sections.name FROM \"public\".\"enrollments\" LEFT JOIN \"public\".\"course_sections\" \
+             ON enrollments.course_section_id = course_sections.id WHERE enrollments.user_id = users.id \
+             AND enrollments.workflow_state <> 'deleted' AND enrollments.type <> 'ObserverEnrollment' \
+             AND enrollments.course_id = {c} ORDER BY course_sections.name ASC NULLS LAST LIMIT 1) AS section_name"
+        ),
+        _ => format!(
+            "(SELECT CASE WHEN type = 'TeacherEnrollment' THEN 0 WHEN type = 'TaEnrollment' THEN 1 \
+             WHEN type = 'StudentEnrollment' THEN 2 WHEN type = 'ObserverEnrollment' THEN 3 \
+             WHEN type = 'DesignerEnrollment' THEN 4 ELSE NULL END as role FROM \"public\".\"enrollments\" \
+             WHERE enrollments.user_id = users.id AND enrollments.workflow_state <> 'deleted' \
+             AND enrollments.course_id = {c} ORDER BY role ASC NULLS LAST LIMIT 1) AS role"
+        ),
+    };
+    let key = if sort_field == "section_name" { "section_name" } else { "role" };
+    let sql = format!(
+        "SELECT DISTINCT users.*, {sub} FROM \"public\".\"users\" INNER JOIN \"public\".\"enrollments\" \
+         ON \"users\".\"id\" = \"enrollments\".\"user_id\" WHERE \"enrollments\".\"course_id\" = {c} \
+         AND (enrollments.workflow_state NOT IN ('rejected', 'completed', 'deleted')) \
+         AND (enrollments.type <> 'StudentViewEnrollment') ORDER BY {key} LIMIT 20 OFFSET 0"
+    );
+    let rows = sqlx::query(&sql).fetch_all(pool).await?;
+    rows.iter()
+        .map(|r| {
+            Ok(CoursePeopleUserRow {
+                id: r.try_get("id")?,
+                name: r.try_get("name")?,
+                pronouns: r.try_get("pronouns")?,
+                avatar_image_url: r.try_get("avatar_image_url")?,
+                avatar_image_source: r.try_get("avatar_image_source")?,
+                avatar_state: r.try_get("avatar_state")?,
+                sort_key_str: if key == "section_name" { r.try_get(key)? } else { None },
+                sort_key_i64: if key == "role" { r.try_get::<Option<i32>, _>(key)?.map(i64::from) } else { None },
+            })
+        })
+        .collect()
+}
