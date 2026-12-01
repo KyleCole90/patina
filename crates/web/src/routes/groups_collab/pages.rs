@@ -1066,10 +1066,6 @@ pub async fn collaborations_html(State(app): State<AppState>, req: Request) -> R
     proxy_with_reason(app, req, "collaborations HTML page / LTI redirect").await
 }
 
-pub async fn conferences_html(State(app): State<AppState>, req: Request) -> Response {
-    proxy_with_reason(app, req, "conferences HTML page / BBB plugin").await
-}
-
 /// `ApplicationController#render_unauthorized_action` (`shared/unauthorized.html.erb`) for a
 /// logged-in HTML request on a group: the context page with no left side and no crumbs.
 /// `wrap` is the shell's `page` (e.g. `GroupShell::page`); `public_name` is set when

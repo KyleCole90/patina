@@ -29,6 +29,7 @@ pub mod csp_tools;
 pub mod courses_self_enroll;
 pub mod courses_settings_rows;
 pub mod dashboard_rows;
+pub mod conference_join_rows;
 pub mod config;
 pub mod developer_keys;
 pub mod dev_keys_store;
