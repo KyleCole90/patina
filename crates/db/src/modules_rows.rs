@@ -4925,6 +4925,25 @@ pub async fn module_slm_blockers(
     course_id: i64,
     assignment_ids: &[i64],
 ) -> Result<bool, sqlx::Error> {
+    slm_blockers_inner(pool, course_id, assignment_ids, true).await
+}
+
+/// Like [`module_slm_blockers`], allowing checkpointed parents (handled by
+/// [`recompute_slm_with_checkpoints`]).
+pub async fn slm_blockers_with_checkpoints(
+    pool: &PgPool,
+    course_id: i64,
+    assignment_ids: &[i64],
+) -> Result<bool, sqlx::Error> {
+    slm_blockers_inner(pool, course_id, assignment_ids, false).await
+}
+
+async fn slm_blockers_inner(
+    pool: &PgPool,
+    course_id: i64,
+    assignment_ids: &[i64],
+    block_checkpoints: bool,
+) -> Result<bool, sqlx::Error> {
     if assignment_ids.is_empty() {
         return Ok(false);
     }
@@ -4935,10 +4954,11 @@ pub async fn module_slm_blockers(
               AND workflow_state <> 'deleted'
               AND (COALESCE(anonymous_grading, FALSE) = TRUE
                    OR COALESCE(moderated_grading, FALSE) = TRUE
-                   OR COALESCE(has_sub_assignments, FALSE) = TRUE)
+                   OR ($2 AND COALESCE(has_sub_assignments, FALSE) = TRUE))
          )",
     )
     .bind(assignment_ids)
+    .bind(block_checkpoints)
     .fetch_one(pool)
     .await?;
     if asg_blocker {
@@ -5217,7 +5237,7 @@ pub async fn recompute_slm_for_module_assignments(
     deprioritize_nonactive: bool,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    recompute_slm(pool, course_id, root_account_id, assignment_ids, None, true, deprioritize_nonactive, now).await
+    recompute_slm(pool, course_id, root_account_id, assignment_ids, None, true, deprioritize_nonactive, false, now).await
 }
 
 /// `SubmissionLifecycleManager.recompute(assignment, update_grades:)` for every
@@ -5231,7 +5251,35 @@ pub async fn recompute_slm_for_assignments(
     deprioritize_nonactive: bool,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    recompute_slm(pool, course_id, root_account_id, assignment_ids, None, update_grades, deprioritize_nonactive, now).await
+    recompute_slm(pool, course_id, root_account_id, assignment_ids, None, update_grades, deprioritize_nonactive, false, now).await
+}
+
+/// `SubmissionLifecycleManager.recompute` / `recompute_course` with explicit
+/// `create_sub_assignment_submissions` (`true` when the caller wants Rails'
+/// checkpoint branch and the course has `discussion_checkpoints` enabled).
+#[allow(clippy::too_many_arguments)]
+pub async fn recompute_slm_with_checkpoints(
+    pool: &PgPool,
+    course_id: i64,
+    root_account_id: i64,
+    assignment_ids: &[i64],
+    update_grades: bool,
+    deprioritize_nonactive: bool,
+    create_sub_assignment_submissions: bool,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    recompute_slm(
+        pool,
+        course_id,
+        root_account_id,
+        assignment_ids,
+        None,
+        update_grades,
+        deprioritize_nonactive,
+        create_sub_assignment_submissions,
+        now,
+    )
+    .await
 }
 
 /// `SubmissionLifecycleManager.recompute_users_for_course(user_ids, course, assignments)`
@@ -5243,7 +5291,7 @@ pub async fn recompute_slm_for_users(
     user_ids: &[i64],
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    recompute_slm(pool, course_id, root_account_id, assignment_ids, Some(user_ids), false, false, now).await
+    recompute_slm(pool, course_id, root_account_id, assignment_ids, Some(user_ids), false, false, false, now).await
 }
 
 /// `SubmissionLifecycleManager.recompute_users_for_course(user_ids, course,
@@ -5256,9 +5304,10 @@ pub async fn recompute_slm_for_users_with_grades(
     user_ids: &[i64],
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    recompute_slm(pool, course_id, root_account_id, assignment_ids, Some(user_ids), true, false, now).await
+    recompute_slm(pool, course_id, root_account_id, assignment_ids, Some(user_ids), true, false, false, now).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn recompute_slm(
     pool: &PgPool,
     course_id: i64,
@@ -5267,6 +5316,7 @@ async fn recompute_slm(
     only_users: Option<&[i64]>,
     update_grades: bool,
     deprioritize_nonactive: bool,
+    create_sub_assignment_submissions: bool,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     if assignment_ids.is_empty() {
@@ -5365,105 +5415,174 @@ async fn recompute_slm(
         .await?;
     }
 
-    if !edd_rows.is_empty() {
-        let quiz_lti_ids: HashSet<i64> = sqlx::query_scalar::<_, i64>(
-            "SELECT DISTINCT ct.context_id
-             FROM public.content_tags ct
-             INNER JOIN public.context_external_tools cet
-               ON ct.content_type = 'ContextExternalTool' AND cet.id = ct.content_id
-             WHERE ct.context_type = 'Assignment'
-               AND ct.context_id = ANY($1)
-               AND ct.workflow_state <> 'deleted'
-               AND cet.tool_id = 'Quizzes 2'",
-        )
-        .bind(assignment_ids)
-        .fetch_all(pool)
-        .await?
-        .into_iter()
-        .collect();
+    if edd_rows.is_empty() {
+        return Ok(());
+    }
 
-        let existing_anon_rows: Vec<(i64, String)> = sqlx::query_as(
-            "SELECT assignment_id, anonymous_id
-             FROM public.submissions
-             WHERE assignment_id = ANY($1) AND anonymous_id IS NOT NULL",
+    let quiz_lti_ids: HashSet<i64> = sqlx::query_scalar::<_, i64>(
+        "SELECT DISTINCT ct.context_id
+         FROM public.content_tags ct
+         INNER JOIN public.context_external_tools cet
+           ON ct.content_type = 'ContextExternalTool' AND cet.id = ct.content_id
+         WHERE ct.context_type = 'Assignment'
+           AND ct.context_id = ANY($1)
+           AND ct.workflow_state <> 'deleted'
+           AND cet.tool_id = 'Quizzes 2'",
+    )
+    .bind(assignment_ids)
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .collect();
+
+    let existing_anon_rows: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT assignment_id, anonymous_id
+         FROM public.submissions
+         WHERE assignment_id = ANY($1) AND anonymous_id IS NOT NULL",
+    )
+    .bind(assignment_ids)
+    .fetch_all(pool)
+    .await?;
+    let mut anon_by_asg: HashMap<i64, HashSet<String>> = HashMap::new();
+    for (aid, anon) in existing_anon_rows {
+        anon_by_asg.entry(aid).or_default().insert(anon);
+    }
+
+    let mut sub_by_parent: HashMap<i64, Vec<i64>> = HashMap::new();
+    let mut existing_sub_subs: HashSet<(i64, i64)> = HashSet::new();
+    if create_sub_assignment_submissions {
+        let cp_parents: Vec<i64> = sqlx::query_scalar(
+            "SELECT id FROM public.assignments
+             WHERE id = ANY($1)
+               AND type = 'Assignment'
+               AND COALESCE(has_sub_assignments, FALSE) = TRUE
+               AND workflow_state <> 'deleted'",
         )
         .bind(assignment_ids)
         .fetch_all(pool)
         .await?;
-        let mut anon_by_asg: HashMap<i64, HashSet<String>> = HashMap::new();
-        for (aid, anon) in existing_anon_rows {
-            anon_by_asg.entry(aid).or_default().insert(anon);
-        }
-
-        let mut tx = pool.begin().await?;
-        for r in &edd_rows {
-            let anon = generate_anonymous_id(
-                anon_by_asg.entry(r.assignment_id).or_default(),
-                r.assignment_id,
-                r.student_id,
-            );
-            let is_qlti = quiz_lti_ids.contains(&r.assignment_id);
-            sqlx::query(
-                "UPDATE public.submissions
-                 SET cached_due_date = $3,
-                     grading_period_id = $4,
-                     workflow_state = COALESCE(NULLIF(workflow_state, 'deleted'), (
-                       CASE
-                         WHEN submission_type = 'online_quiz' AND quiz_submission_id IS NOT NULL AND EXISTS (
-                           SELECT 1 FROM public.quiz_submissions qs
-                           WHERE quiz_submission_id = qs.id AND qs.workflow_state = 'pending_review'
-                         ) THEN 'pending_review'
-                         WHEN grade IS NOT NULL OR excused IS TRUE THEN 'graded'
-                         WHEN submission_type = 'online_quiz' AND quiz_submission_id IS NOT NULL THEN 'pending_review'
-                         WHEN submission_type IS NOT NULL AND submitted_at IS NOT NULL THEN 'submitted'
-                         ELSE 'unsubmitted'
-                       END
-                     )),
-                     anonymous_id = COALESCE(anonymous_id, $5),
-                     cached_quiz_lti = $6,
-                     updated_at = $7
-                 WHERE assignment_id = $1 AND user_id = $2
-                   AND (
-                     cached_due_date IS DISTINCT FROM $3
-                     OR grading_period_id IS DISTINCT FROM $4
-                     OR workflow_state = 'deleted'
-                     OR anonymous_id IS NULL
-                     OR cached_quiz_lti IS DISTINCT FROM $6
-                   )",
+        if !cp_parents.is_empty() {
+            let sub_rows: Vec<(i64, i64)> = sqlx::query_as(
+                "SELECT parent_assignment_id, id FROM public.assignments
+                 WHERE parent_assignment_id = ANY($1)
+                   AND type = 'SubAssignment'
+                   AND workflow_state <> 'deleted'",
             )
-            .bind(r.assignment_id)
-            .bind(r.student_id)
-            .bind(r.due_at)
-            .bind(r.grading_period_id)
-            .bind(&anon)
-            .bind(is_qlti)
-            .bind(now)
-            .execute(&mut *tx)
+            .bind(&cp_parents)
+            .fetch_all(pool)
             .await?;
-
-            sqlx::query(
-                "INSERT INTO public.submissions
-                   (assignment_id, user_id, workflow_state, created_at, updated_at, course_id,
-                    cached_due_date, grading_period_id, anonymous_id, cached_quiz_lti, root_account_id)
-                 SELECT $1, $2, 'unsubmitted', $7, $7, $8, $3, $4, $5, $6, $9
-                 WHERE NOT EXISTS (
-                   SELECT 1 FROM public.submissions WHERE assignment_id = $1 AND user_id = $2
-                 )",
+            for (pid, sid) in sub_rows {
+                sub_by_parent.entry(pid).or_default().push(sid);
+            }
+            let sub_sub_rows: Vec<(i64, i64)> = sqlx::query_as(
+                "SELECT DISTINCT sa.parent_assignment_id, s.user_id
+                 FROM public.submissions s
+                 INNER JOIN public.assignments sa ON sa.id = s.assignment_id
+                 WHERE sa.parent_assignment_id = ANY($1)
+                   AND sa.type = 'SubAssignment'
+                   AND sa.workflow_state <> 'deleted'
+                   AND s.workflow_state <> 'deleted'",
             )
-            .bind(r.assignment_id)
-            .bind(r.student_id)
-            .bind(r.due_at)
-            .bind(r.grading_period_id)
-            .bind(&anon)
-            .bind(is_qlti)
-            .bind(now)
-            .bind(course_id)
-            .bind(root_account_id)
-            .execute(&mut *tx)
+            .bind(&cp_parents)
+            .fetch_all(pool)
             .await?;
+            existing_sub_subs = sub_sub_rows.into_iter().collect();
         }
-        tx.commit().await?;
     }
+
+    let mut processed_pairs: HashSet<(i64, i64)> = HashSet::new();
+    let mut values: Vec<(i64, i64, Option<NaiveDateTime>, Option<i64>, String, bool)> = Vec::new();
+    for r in &edd_rows {
+        if !processed_pairs.insert((r.assignment_id, r.student_id)) {
+            continue;
+        }
+        let anon = generate_anonymous_id(
+            anon_by_asg.entry(r.assignment_id).or_default(),
+            r.assignment_id,
+            r.student_id,
+        );
+        let is_qlti = quiz_lti_ids.contains(&r.assignment_id);
+        if create_sub_assignment_submissions {
+            if let Some(sub_ids) = sub_by_parent.get(&r.assignment_id) {
+                if !existing_sub_subs.contains(&(r.assignment_id, r.student_id)) {
+                    for &sub_id in sub_ids {
+                        if processed_pairs.insert((sub_id, r.student_id)) {
+                            values.push((sub_id, r.student_id, None, r.grading_period_id, anon.clone(), is_qlti));
+                        }
+                    }
+                }
+            }
+        }
+        values.push((r.assignment_id, r.student_id, r.due_at, r.grading_period_id, anon, is_qlti));
+    }
+
+    if values.is_empty() {
+        return Ok(());
+    }
+    values.sort_by_key(|v| v.0);
+
+    let mut tx = pool.begin().await?;
+    for (aid, student_id, due_at, grading_period_id, anon, is_qlti) in &values {
+        sqlx::query(
+            "UPDATE public.submissions
+             SET cached_due_date = $3,
+                 grading_period_id = $4,
+                 workflow_state = COALESCE(NULLIF(workflow_state, 'deleted'), (
+                   CASE
+                     WHEN submission_type = 'online_quiz' AND quiz_submission_id IS NOT NULL AND EXISTS (
+                       SELECT 1 FROM public.quiz_submissions qs
+                       WHERE quiz_submission_id = qs.id AND qs.workflow_state = 'pending_review'
+                     ) THEN 'pending_review'
+                     WHEN grade IS NOT NULL OR excused IS TRUE THEN 'graded'
+                     WHEN submission_type = 'online_quiz' AND quiz_submission_id IS NOT NULL THEN 'pending_review'
+                     WHEN submission_type IS NOT NULL AND submitted_at IS NOT NULL THEN 'submitted'
+                     ELSE 'unsubmitted'
+                   END
+                 )),
+                 anonymous_id = COALESCE(anonymous_id, $5),
+                 cached_quiz_lti = $6,
+                 updated_at = $7
+             WHERE assignment_id = $1 AND user_id = $2
+               AND (
+                 cached_due_date IS DISTINCT FROM $3
+                 OR grading_period_id IS DISTINCT FROM $4
+                 OR workflow_state = 'deleted'
+                 OR anonymous_id IS NULL
+                 OR cached_quiz_lti IS DISTINCT FROM $6
+               )",
+        )
+        .bind(*aid)
+        .bind(*student_id)
+        .bind(*due_at)
+        .bind(*grading_period_id)
+        .bind(anon)
+        .bind(*is_qlti)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "INSERT INTO public.submissions
+               (assignment_id, user_id, workflow_state, created_at, updated_at, course_id,
+                cached_due_date, grading_period_id, anonymous_id, cached_quiz_lti, root_account_id)
+             SELECT $1, $2, 'unsubmitted', $7, $7, $8, $3, $4, $5, $6, $9
+             WHERE NOT EXISTS (
+               SELECT 1 FROM public.submissions WHERE assignment_id = $1 AND user_id = $2
+             )",
+        )
+        .bind(*aid)
+        .bind(*student_id)
+        .bind(*due_at)
+        .bind(*grading_period_id)
+        .bind(anon)
+        .bind(*is_qlti)
+        .bind(now)
+        .bind(course_id)
+        .bind(root_account_id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
 
     let visible_students: Vec<i64> = sqlx::query_scalar(
         "SELECT DISTINCT user_id FROM public.enrollments
