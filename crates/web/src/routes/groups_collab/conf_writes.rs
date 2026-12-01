@@ -1,9 +1,9 @@
 //! `ConferencesController#create` and `#close` (JSON, from `ui/features/conferences`).
 //!
 //! Ported for the Wimba and BigBlueButton plugins: creating a conference makes no plugin
-//! API call (BigBlueButton fetches recordings only once a meeting key exists). Anything
-//! that would create a calendar event, notify invitees, enqueue invites, or ask the
-//! plugin whether a meeting is running stays with Rails.
+//! API call (BigBlueButton fetches recordings only once a meeting key exists). A course
+//! conference created with `calendar_event` also saves its calendar event. Anything that
+//! would notify invitees or enqueue invites stays with Rails.
 
 use axum::extract::{Path, Request, State};
 use axum::response::Response;
@@ -325,11 +325,22 @@ async fn create_action(call: Call, kind: Kind, raw_ctx: String, lang: Option<Str
     if !matches!(call.params.value("web_conference"), Some(Param::Hash(_))) {
         return Err(Fallback("web_conference param shape"));
     }
-    let calendar_event = param_text(&call, "web_conference[calendar_event]")?;
-    if crate::routes::submissions::value_to_boolean(calendar_event) {
-        return Err(Fallback("web_conference create calendar_event"));
-    }
-    for unported in ["start_at", "end_at", "sync_attendees", "lti_settings"] {
+    // `create_or_update_calendar_event_for_conference` is nil outside a course
+    let calendar_event = kind == Kind::Course
+        && crate::routes::submissions::value_to_boolean(param_text(&call, "web_conference[calendar_event]")?);
+    // `start_at=`/`end_at=`: an ISO time with its offset; "null" (the UI's
+    // `URLSearchParams({start_at: null})`) casts to nil
+    let time_param = |name: &str| -> Result<Option<NaiveDateTime>, Fallback> {
+        match param_text(&call, name)? {
+            None | Some("" | "null") => Ok(None),
+            Some(raw) => chrono::DateTime::parse_from_rfc3339(raw.trim())
+                .map(|t| Some(t.naive_utc()))
+                .map_err(|_| Fallback("web_conference start_at/end_at format")),
+        }
+    };
+    let param_start_at = time_param("web_conference[start_at]")?;
+    let param_end_at = time_param("web_conference[end_at]")?;
+    for unported in ["sync_attendees", "lti_settings"] {
         let name = format!("web_conference[{unported}]");
         // the UI posts `URLSearchParams({start_at: null})`, i.e. "null", which casts to nil
         if call.params.value(&name).is_some_and(|p| !matches!(p.text(), Some("" | "null"))) {
@@ -450,6 +461,13 @@ async fn create_action(call: Call, kind: Kind, raw_ctx: String, lang: Option<Str
     if new_invitees && gdb::notification_exists(pool, "Web Conference Invitation").await? {
         return Err(Fallback("web_conference invitation notification"));
     }
+    // `infer_conference_details`: `end_at ||= start_at + duration.minutes`
+    let start_at = param_start_at;
+    let end_at = param_end_at.or_else(|| start_at.zip(duration).map(|(s, d)| s + chrono::Duration::nanoseconds((d * 60e9) as i64)));
+    let event = match calendar_event {
+        true => Some(plan_conference_event(&call, ctx.id, start_at, end_at).await?),
+        false => None,
+    };
 
     let now = call.ctx.clock.now_naive();
     let uuid = securish_uuid();
@@ -475,6 +493,9 @@ async fn create_action(call: Call, kind: Kind, raw_ctx: String, lang: Option<Str
         },
     )
     .await?;
+    if start_at.is_some() || end_at.is_some() {
+        gdb::set_web_conference_dates(&mut tx, conf_id, start_at, end_at).await?;
+    }
 
     // `on_create_send_to_streams { [user_id] }` (no participants yet)
     let data = StreamData {
@@ -490,22 +511,29 @@ async fn create_action(call: Call, kind: Kind, raw_ctx: String, lang: Option<Str
         context_code: &context_code,
         settings: &settings,
         user_short_name: gdb::user_short_name(pool, me).await?,
-        start_at: None,
-        end_at: None,
+        start_at,
+        end_at,
     }
     .yaml();
     gdb::insert_conference_stream_item(&mut tx, conf_id, ctx.type_name(), ctx.id, &data, me, now).await?;
+    settings.push(("invite_all", Setting::Bool(invite_all)));
+    if remove_observers {
+        settings.push(("remove_observers", Setting::Bool(true)));
+    }
+    let second_settings = yaml::encode_ruby(&settings_ruby(&settings));
+    if let Some(plan) = &event {
+        // the event's save autosaves the conference (its settings changed) first
+        gdb::update_conference_settings(&mut tx, conf_id, &second_settings, ctx.type_name(), ctx.id, now).await?;
+        tx.commit().await?;
+        save_conference_event(&call, plan, ctx.id, ctx.root_account_id, conf_id, &title, now).await?;
+        tx = pool.begin().await?;
+    }
 
     // `add_initiator(@current_user)`, then the invitees (`add_user` keeps the row, changes its type)
     gdb::upsert_conference_participant(&mut tx, conf_id, me, "initiator", ctx.root_account_id, now).await?;
     for uid in &invitees {
         gdb::upsert_conference_participant(&mut tx, conf_id, *uid, "invitee", ctx.root_account_id, now).await?;
     }
-    settings.push(("invite_all", Setting::Bool(invite_all)));
-    if remove_observers {
-        settings.push(("remove_observers", Setting::Bool(true)));
-    }
-    let second_settings = yaml::encode_ruby(&settings_ruby(&settings));
     gdb::update_conference_settings(&mut tx, conf_id, &second_settings, ctx.type_name(), ctx.id, now).await?;
     tx.commit().await?;
 
@@ -514,6 +542,114 @@ async fn create_action(call: Call, kind: Kind, raw_ctx: String, lang: Option<Str
         .ok_or(Fallback("conference vanished"))?;
     let body = conference_json(&call, &ctx, &r, &conf, plugin, &settings, false).await?;
     Ok(call.json(body))
+}
+
+/// The calendar event `create` saves for its conference, planned before any write.
+struct ConferenceEvent {
+    start_at: NaiveDateTime,
+    end_at: NaiveDateTime,
+    all_day: bool,
+}
+
+/// `create_or_update_calendar_event_for_conference`: an event built with the
+/// conference's title and dates, whose save runs `sync_conference`
+/// (`invite_users_from_context` over the whole course) and broadcasts.
+async fn plan_conference_event(
+    call: &Call,
+    course_id: i64,
+    start_at: Option<NaiveDateTime>,
+    end_at: Option<NaiveDateTime>,
+) -> Result<ConferenceEvent, Fallback> {
+    use canvas_db::notify_store as ns;
+    let pool = call.ctx.app.db.default_pool();
+    let me = viewer_id(call).expect("require_user");
+    // `populate_missing_dates`
+    let (Some(start), Some(end)) = (start_at.or(end_at), end_at.or(start_at)) else {
+        return Err(Fallback("conference calendar event without dates"));
+    };
+    let end = end.max(start);
+    // `all_day` and the dates' zone are the request's (`Time.zone`)
+    let zone = match canvas_db::users::profile(pool, me).await?.and_then(|u| u.time_zone) {
+        Some(z) => Some(z),
+        None => canvas_db::accounts::layout(pool, call.ctx.domain_root_account.id).await?.and_then(|r| r.default_time_zone),
+    };
+    if zone.as_deref().is_some_and(|z| !matches!(z, "UTC" | "Etc/UTC")) {
+        return Err(Fallback("conference calendar event non-UTC zone"));
+    }
+    // `sync_conference` invites every participating member; their invitations aren't modeled here
+    if gdb::notification_exists(pool, "Web Conference Invitation").await? {
+        return Err(Fallback("web_conference invitation notification"));
+    }
+    // `zoned_start_at.strftime("%H:%M") == "00:00"`, then `beginning_of_day`
+    let midnight = |t: NaiveDateTime| t.date().and_time(chrono::NaiveTime::MIN);
+    let all_day = start == end && start.format("%H:%M").to_string() == "00:00";
+    let (start, end) = if all_day { (midnight(start), midnight(end)) } else { (start, end) };
+    // `new_event_created` to `participants(include_observers: true)` (no `@updating_user`):
+    // a delivery's message isn't rendered here
+    if ns::course_available(pool, course_id).await? {
+        if ns::course_has_observers(pool, course_id).await? {
+            return Err(Fallback("calendar broadcast observers"));
+        }
+        let users = ns::course_participants_by_date(pool, course_id).await?;
+        let root = ns::course_root_account_id(pool, course_id).await?;
+        if let Some((_, plan)) = crate::notifications::plan(pool, "New Event Created", &users, root).await? {
+            if !plan.deliveries.is_empty() {
+                return Err(Fallback("calendar broadcast new_event_created"));
+            }
+        }
+    }
+    Ok(ConferenceEvent { start_at: start, end_at: end, all_day })
+}
+
+/// `calendar_event.save`: the row (no user), `touch_context`, `sync_conference`.
+async fn save_conference_event(
+    call: &Call,
+    plan: &ConferenceEvent,
+    course_id: i64,
+    root_account_id: i64,
+    conf_id: i64,
+    title: &str,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    use canvas_db::calendar_rows as cdb;
+    let pool = call.ctx.app.db.default_pool();
+    let context_code = format!("course_{course_id}");
+    let row = cdb::insert_calendar_event(
+        pool,
+        &cdb::NewCalendarEvent {
+            title: Some(title),
+            description: None,
+            location_name: None,
+            location_address: None,
+            start_at: Some(plan.start_at),
+            end_at: Some(plan.end_at),
+            context_id: course_id,
+            context_type: "Course",
+            workflow_state: "active",
+            user_id: None,
+            all_day: Some(plan.all_day),
+            all_day_date: plan.all_day.then(|| plan.start_at.date()),
+            context_code: &context_code,
+            time_zone_edited: None,
+            parent_calendar_event_id: None,
+            effective_context_code: None,
+            participants_per_appointment: None,
+            override_participants_per_appointment: None,
+            comments: None,
+            root_account_id: Some(root_account_id),
+            important_dates: false,
+            rrule: None,
+            series_uuid: None,
+            series_head: None,
+            blackout_date: false,
+            now,
+        },
+    )
+    .await?;
+    cdb::set_calendar_event_web_conference(pool, row.id, Some(conf_id)).await?;
+    cdb::touch_context(pool, "Course", course_id, now).await?;
+    sync_event_conference(call, conf_id, true, Some(title), Some(Some(plan.start_at))).await?;
+    Ok(())
 }
 
 async fn close_action(call: Call, raw_ctx: String, raw_id: String, lang: Option<String>) -> Outcome {
@@ -556,7 +692,11 @@ async fn close_action(call: Call, raw_ctx: String, raw_id: String, lang: Option<
     if !active {
         return Ok(call.json(json!({ "message": "conference is not active", "status": "bad_request" })));
     }
-    if conf.duration.is_none() {
+    // `as_json(permissions:)` asks `active?` again (`:resume`, `finished?`): `close` set
+    // `ended_at` to the time it ran, and a clock that has moved on since makes it false.
+    // A long-running conference has no other end, so a frozen clock asks Wimba's
+    // `statusClass` instead.
+    if conf.duration.is_none() && matches!(call.ctx.clock, crate::ctx::Clock::Frozen(_)) {
         return Err(Fallback("web_conference long_running active? check"));
     }
     gdb::close_conference(pool, conf.id, "Course", ctx.id, now).await?;
