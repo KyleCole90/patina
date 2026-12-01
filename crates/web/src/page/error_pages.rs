@@ -93,8 +93,8 @@ pub async fn invalid_authenticity(app: AppState, parts: Parts, body: Bytes) -> R
         let url = format!("{}://{}{}", req.scheme, req.host, req.fullpath);
         let roles = req.ctx.login.as_ref().map(|_| shell.roles().join(","));
         let email = match req.ctx.login.as_ref() {
-            Some(l) => canvas_db::chrome_counts::user_email(req.ctx.app.db.default_pool(), l.user.id).await?.unwrap_or_default(),
-            None => String::new(),
+            Some(l) => canvas_db::chrome_counts::user_email(req.ctx.app.db.default_pool(), l.user.id).await?,
+            None => Some(String::new()),
         };
         let content = format!(
             r##"<div style="width: 400px; margin-left: auto; margin-right: auto; margin-top: 50px;">
@@ -106,7 +106,7 @@ pub async fn invalid_authenticity(app: AppState, parts: Parts, body: Bytes) -> R
 
 </div>
 "##,
-            error_form("AUT", &url, roles.as_deref(), Some(email.as_str()).filter(|e| !e.is_empty()))
+            error_form("AUT", &url, roles.as_deref(), email.as_deref())
         );
         // a non-HTML request renders the template with an empty `js_env`
         let mut env = serde_json::Map::new();
@@ -203,8 +203,8 @@ pub async fn exception_page(
         let url = format!("{}://{}{}", req.scheme, req.host, req.fullpath);
         let roles = req.ctx.login.as_ref().map(|_| shell.roles().join(","));
         let email = match req.ctx.login.as_ref() {
-            Some(l) => canvas_db::chrome_counts::user_email(req.ctx.app.db.default_pool(), l.user.id).await?.unwrap_or_default(),
-            None => String::new(),
+            Some(l) => canvas_db::chrome_counts::user_email(req.ctx.app.db.default_pool(), l.user.id).await?,
+            None => Some(String::new()),
         };
         let content = format!(
             r##"<div class="ic-Error-page">
@@ -219,7 +219,7 @@ pub async fn exception_page(
   </div>
 </div>
 "##,
-            error_form("500", &url, roles.as_deref(), Some(email.as_str()).filter(|e| !e.is_empty()))
+            error_form("500", &url, roles.as_deref(), email.as_deref())
         );
         // a non-HTML request renders the template with an empty `js_env`
         let mut env = serde_json::Map::new();
