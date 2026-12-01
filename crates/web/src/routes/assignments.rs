@@ -16,6 +16,7 @@ mod index_page;
 mod overrides;
 mod pages;
 mod peer_review_crud;
+mod resource_links;
 mod rubric_views;
 mod web_actions;
 

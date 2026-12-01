@@ -552,6 +552,12 @@ fn parse_tool_tag(v: &Param) -> Result<Option<ToolTagInput>, Fallback> {
             },
             // only the 1.3 resource link reads these
             "title" | "iframe_width" | "iframe_height" => {}
+            // dropped by the nested attributes' `slice!`
+            "resource_link_id" | "resource_link_title" => {}
+            // `custom_params_valid?`; the value goes to the resource link
+            "custom_params" => {
+                super::resource_links::custom_json(v).ok_or(FB)?;
+            }
             _ => {
                 let mut one = indexmap::IndexMap::new();
                 one.insert(k.clone(), v.clone());
@@ -2131,22 +2137,37 @@ async fn update_action_as(
         .map(param_to_bool)
         .unwrap_or(existing.peer_reviews);
     // an external tool assignment: `peer_reviews = false`, and its tag (`update_only`)
+    let new_peer_reviews = new_peer_reviews && new_sub_types != "external_tool";
     let mut tool_tag_write: Option<(Option<i64>, ToolTagInput, Option<(i64, String)>)> = None;
+    let mut rl_update: Option<super::resource_links::Update> = None;
     if new_sub_types == "external_tool" {
-        if new_peer_reviews || existing.peer_reviews {
-            return Err(Fallback("assignment update external tool peer reviews"));
-        }
-        if store::assignment_has_line_items(pool, asg_id).await? {
-            return Err(Fallback("assignment update external tool line items"));
-        }
         let existing_tag = store::assignment_tool_tag(pool, asg_id).await?;
+        let mut tag_is_1_3 = false;
         if let Some((_, ref ctype, cid, ref url, _, ref ws)) = existing_tag {
             if ws != "active" || ctype.as_deref() != Some("ContextExternalTool") {
                 return Err(Fallback("assignment update external tool tag state"));
             }
-            // `update_line_items` builds a 1.3 tool's resource link and line item
-            resolve_tool_tag_content(pool, course.id, url.as_deref().unwrap_or(""), cid).await?;
+            // `tool_from_external_tool_tag`: the tag's tool, else the url's
+            match cid {
+                Some(cid) => {
+                    let tool = canvas_db::lti_rows::find_external_tool(pool, cid)
+                        .await?
+                        .ok_or(Fallback("assignment external tool tag missing tool"))?;
+                    tag_is_1_3 = tool.lti_version == "1.3";
+                }
+                None => {
+                    resolve_tool_tag_content(pool, course.id, url.as_deref().unwrap_or(""), None).await?;
+                }
+            }
         }
+        // `update_line_items`, planned before any write
+        let changed = new_title != existing.title.clone().unwrap_or_default()
+            || new_points != existing.points_possible
+            || new_due != existing.due_at
+            || new_unlock != existing.unlock_at;
+        let attrs = ap.get("external_tool_tag_attributes");
+        let fields = super::resource_links::LineItemFields { label: &new_title, score_maximum: new_points.unwrap_or(0.0), start: new_unlock, end: new_due };
+        rl_update = super::resource_links::plan_update(pool, asg_id, attrs, tag_is_1_3, changed.then_some(fields)).await?;
         if let Some(t) = ap.get("external_tool_tag_attributes").map(parse_tool_tag).transpose()?.flatten() {
             match existing_tag {
                 Some((id, _, cid, url, new_tab, _)) => {
@@ -2468,6 +2489,9 @@ async fn update_action_as(
         }
         None => {}
     }
+    if let Some(u) = &rl_update {
+        super::resource_links::apply(pool, u, now).await?;
+    }
     if let Some(a) = &associations {
         a.apply(&crate::user_content::Req::from(&call), asg_id).await?;
     }
@@ -2631,8 +2655,24 @@ async fn update_action_as(
 
     let override_dates = ap.get("override_dates").map(param_to_bool).unwrap_or(true);
     schedule_auto_peer_review(&call, course.id, asg_id, now).await?;
-    let body = serialize_assignment(&call, course.id, asg_id, override_dates, peer_review_flag).await?;
+    let mut body = serialize_assignment(&call, course.id, asg_id, override_dates, peer_review_flag).await?;
+    echo_blank_external_data(&mut body, ap);
     Ok(call.json(body))
+}
+
+/// The response's tag is the in-memory one: a blank `external_data` string
+/// the request assigned (`JSON.parse` runs only when it is `present?`)
+/// prints as given, though the jsonb column saves NULL.
+fn echo_blank_external_data(body: &mut Value, ap: &indexmap::IndexMap<String, Param>) {
+    let Some(Param::Str(raw)) = ap.get("external_tool_tag_attributes").and_then(|t| t.get("external_data")) else {
+        return;
+    };
+    if !raw.trim().is_empty() {
+        return;
+    }
+    if let Some(Value::Object(tool)) = body.get_mut("external_tool_tag_attributes") {
+        tool.insert("external_data".into(), Value::String(raw.clone()));
+    }
 }
 
 /// The version a create's save makes: the API's insert versions the new
