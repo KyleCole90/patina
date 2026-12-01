@@ -51,6 +51,9 @@ pub struct RowAttrs {
     /// `versioned_associations: [:attachment_associations]`, each row's
     /// `slice(*AttachmentAssociation.versioned_fields)`.
     associations: Option<Vec<Vec<(String, Yaml)>>>,
+    /// `(from, to)`: the save assigned `to` the same time object as `from`,
+    /// which Psych anchors and aliases.
+    same_time: Option<(&'static str, &'static str)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -88,6 +91,12 @@ fn raw_column(name: &str, stored: &str) -> Option<RawColumn> {
 pub type AssignmentAttrs = RowAttrs;
 
 impl RowAttrs {
+    /// The save assigned `to` the very time object it assigned `from`
+    /// (`submitted_at = assessed_at`); they alias in the yaml when equal.
+    pub fn alias_time(&mut self, from: &'static str, to: &'static str) {
+        self.same_time = Some((from, to));
+    }
+
     /// Replace one attribute (the value a save assigned).
     pub fn set(&mut self, name: &str, value: Yaml) {
         if let Some(slot) = self.attrs.iter_mut().find(|(k, _)| k == name) {
@@ -135,10 +144,23 @@ impl RowAttrs {
             && matches!((self.get("created_at"), self.get("updated_at")), (Some(Yaml::Time(a)), Some(Yaml::Time(b))) if a == b);
 
         let mut z = Zones { next_anchor: self.raw.as_ref().map_or(0, |r| r.anchors), zone: None, utc: None };
+        let same_time = self.same_time.filter(|(from, to)| {
+            matches!((self.get(from), self.get(to)), (Some(Yaml::Time(a)), Some(Yaml::Time(b))) if a == b)
+        });
+        let mut shared_object: Option<u32> = None;
         let mut out: Vec<(R, R)> = ordered
             .into_iter()
             .map(|(k, v)| {
                 let v = match v {
+                    Yaml::Time(_) if same_time.is_some_and(|(_, to)| to == k) && shared_object.is_some() => {
+                        R::Alias(shared_object.unwrap_or_default())
+                    }
+                    Yaml::Time(t) if same_time.is_some_and(|(from, _)| from == k) => {
+                        z.next_anchor += 1;
+                        let a = z.next_anchor;
+                        shared_object = Some(a);
+                        R::Anchor(a, Box::new(z.time_with_zone(R::Time(t), t)))
+                    }
                     Yaml::Time(t) => {
                         let utc = match (shared, k.as_str(), z.utc) {
                             (true, "created_at", _) => {
@@ -414,7 +436,7 @@ where
             )
         }
     };
-    Ok(RowAttrs { id: assignment_id, table, attrs, raw, associations })
+    Ok(RowAttrs { id: assignment_id, table, attrs, raw, associations, same_time: None })
 }
 
 /// `simply_versioned keep: 10` for assignment overrides.
