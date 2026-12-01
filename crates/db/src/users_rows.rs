@@ -3504,6 +3504,24 @@ pub async fn show_enrollments(pool: &PgPool, user_id: i64) -> Result<Vec<ShowEnr
     .await
 }
 
+/// Enrollment ids in the order of users#show's `@user.enrollments` query
+/// (`eager_load(:course)`, no ORDER BY): the same FROM and WHERE, so the
+/// same plan and row order.
+pub async fn show_enrollment_order(pool: &PgPool, user_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    use sqlx::Row;
+    let rows = sqlx::query(
+        "SELECT enrollments.*, courses.* FROM public.enrollments
+         LEFT OUTER JOIN public.courses ON courses.id = enrollments.course_id
+         WHERE enrollments.user_id = $1
+           AND (enrollments.workflow_state<>'deleted' AND courses.workflow_state<>'deleted')",
+    )
+    .bind(user_id)
+    .persistent(false)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.iter().map(|r| r.get::<i64, _>(0)).collect())
+}
+
 /// What the page lists or checks that the Rust port leaves to Rails when
 /// present: admin accounts, group memberships, linked observers, splittable
 /// merges, account outcomes.

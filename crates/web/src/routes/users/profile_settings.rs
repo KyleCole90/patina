@@ -961,11 +961,8 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response
         return Err(Fallback("profile#settings non-empty user_services"));
     }
 
-    // `_access_token` rows; `user.access_tokens` has no ORDER BY, so only one
+    // `_access_token` rows, in `user.access_tokens`' unordered scan order
     let tokens = canvas_db::users_profile_form::settings_tokens(pool, me).await?;
-    if tokens.len() > 1 {
-        return Err(Fallback("profile#settings several access_tokens"));
-    }
     if !tokens.is_empty() {
         // a pending token's activate link stays in Rails
         if tokens.iter().any(|t| t.workflow_state == "pending") {

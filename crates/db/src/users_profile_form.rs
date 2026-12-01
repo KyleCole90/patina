@@ -219,16 +219,24 @@ pub struct SettingsToken {
 }
 
 /// `AccessToken.visible_tokens(user.access_tokens)` for the settings page.
+/// `user.access_tokens` has no ORDER BY: scan the table the way Rails does
+/// (scalar subqueries leave its scan alone), so rows come in Rails' order.
 pub async fn settings_tokens(pool: &PgPool, user_id: i64) -> Result<Vec<SettingsToken>, sqlx::Error> {
-    sqlx::query_as(
-        "SELECT t.id, t.workflow_state, t.purpose, t.permanent_expires_at, t.last_used_at, t.token_hint, dk.name AS app_name
+    let rows: Vec<(SettingsToken, bool)> = sqlx::query_as::<_, (i64, String, Option<String>, Option<NaiveDateTime>, Option<NaiveDateTime>, Option<String>, Option<String>, bool)>(
+        "SELECT t.id, t.workflow_state, t.purpose, t.permanent_expires_at, t.last_used_at, t.token_hint,
+                (SELECT dk.name FROM public.developer_keys dk WHERE dk.id = t.developer_key_id),
+                COALESCE((SELECT dk.internal_service FROM public.developer_keys dk WHERE dk.id = t.developer_key_id), false)
          FROM public.access_tokens t
-         LEFT JOIN public.developer_keys dk ON dk.id = t.developer_key_id
-         WHERE t.user_id = $1 AND t.workflow_state IN ('active', 'pending')
-           AND COALESCE(dk.internal_service, false) = false
-         ORDER BY t.id",
+         WHERE t.user_id = $1 AND t.workflow_state IN ('active', 'pending')",
     )
     .bind(user_id)
+    .persistent(false)
     .fetch_all(pool)
-    .await
+    .await?
+    .into_iter()
+    .map(|(id, workflow_state, purpose, permanent_expires_at, last_used_at, token_hint, app_name, internal)| {
+        (SettingsToken { id, workflow_state, purpose, permanent_expires_at, last_used_at, token_hint, app_name }, internal)
+    })
+    .collect();
+    Ok(rows.into_iter().filter(|(_, internal)| !internal).map(|(t, _)| t).collect())
 }

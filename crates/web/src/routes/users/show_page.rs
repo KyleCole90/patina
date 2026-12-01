@@ -377,10 +377,11 @@ async fn show_page(req: Req, raw_id: String, account_raw: Option<String>) -> Res
             v.row.course_name.clone().unwrap_or_default(),
         )
     };
+    // Rails sorts its unordered rows with a stable sort: ties keep SQL order
+    let sql_order = sdb::show_enrollment_order(pool, target_id).await?;
+    let pos = |id: i64| sql_order.iter().position(|&x| x == id).unwrap_or(usize::MAX);
+    views.sort_by_key(|v| pos(v.row.id));
     views.sort_by_key(key);
-    if views.windows(2).any(|w| key(&w[0]) == key(&w[1])) {
-        return Err(Fallback("users#show enrollment order ties"));
-    }
 
     // `masquerade`: someone else with `become_user` on the root, a target
     // with a login and no admin role
