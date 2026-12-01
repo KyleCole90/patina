@@ -2108,3 +2108,68 @@ pub async fn assessment_requests_for_association(pool: &PgPool, id: i64) -> Resu
     .fetch_all(pool)
     .await
 }
+
+// ---- `RubricAssociationsController#destroy` ----
+
+/// What `destroy`'s callbacks need of the associated assignment.
+#[derive(Debug, sqlx::FromRow)]
+pub struct RaDestroyAssignment {
+    pub id: i64,
+    pub points_possible: Option<f64>,
+    pub anonymous_grading: Option<bool>,
+    pub moderated_grading: Option<bool>,
+}
+
+pub async fn ra_destroy_assignment(pool: &PgPool, id: i64) -> Result<Option<RaDestroyAssignment>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, points_possible, anonymous_grading, moderated_grading FROM public.assignments WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `Canvas::SoftDeletable#destroy`: `workflow_state = "deleted"` and a save,
+/// with `update_values` filling `bookmarked` and `context_code`.
+pub async fn ra_soft_delete(pool: &PgPool, id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.rubric_associations SET workflow_state = 'deleted', updated_at = $2,
+           bookmarked = CASE WHEN purpose = 'bookmark' OR bookmarked IS NULL THEN true ELSE bookmarked END,
+           context_code = COALESCE(context_code, lower(context_type) || '_' || context_id)
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(now)
+    .execute(pool)
+    .await
+    .map(drop)
+}
+
+/// `RubricAssociation.active.where(context:, rubric_id:).for_grading.count`
+pub async fn ra_active_grading_count_in_context(
+    pool: &PgPool,
+    rubric_id: i64,
+    context_type: &str,
+    context_id: i64,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM public.rubric_associations WHERE (rubric_associations.workflow_state<>'deleted')
+           AND context_id = $3 AND context_type = $2 AND rubric_id = $1 AND purpose = 'grading'",
+    )
+    .bind(rubric_id)
+    .bind(context_type)
+    .bind(context_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// `RubricAssociation.active.for_purpose("bookmark").where(rubric_id:).first` exists
+pub async fn ra_active_bookmark_exists(pool: &PgPool, rubric_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.rubric_associations WHERE (rubric_associations.workflow_state<>'deleted')
+           AND purpose = 'bookmark' AND rubric_id = $1)",
+    )
+    .bind(rubric_id)
+    .fetch_one(pool)
+    .await
+}

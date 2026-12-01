@@ -1967,3 +1967,117 @@ async fn assoc_create(call: Call, raw_course_id: String, is_api: bool) -> Outcom
         .await?,
     })))
 }
+
+// ---- RubricAssociationsController#destroy ----
+
+pub async fn course_assoc_destroy(
+    State(app): State<AppState>,
+    Path((cid, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, move |call| assoc_destroy(call, ScopeKind::Course, cid, id)).await
+}
+
+pub async fn account_assoc_destroy(
+    State(app): State<AppState>,
+    Path((aid, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, move |call| assoc_destroy(call, ScopeKind::Account, aid, id)).await
+}
+
+async fn assoc_destroy(call: Call, scope: ScopeKind, raw_ctx_id: String, raw_id: String) -> Outcome {
+    if call.ctx.login.is_none() {
+        return Err(Fallback("rubric_associations#destroy logged out"));
+    }
+    let ctx = match load_context(&call, scope, Some(&raw_ctx_id)).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    let (ct, cid) = ctx.context_pair().unwrap();
+    let pool = call.ctx.app.db.default_pool();
+    let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
+    // `@context.rubric_associations.find(params[:id])`
+    // (`rubric_associations` is the context's active ones)
+    let not_found = |call: &Call| {
+        if call.ctx.api { Ok(call.error(ApiError::NotFound)) } else { Err(Fallback("404 error page")) }
+    };
+    let id = parse_id(&raw_id)?;
+    let Some(assoc) = writes::find_rubric_association_in_context(pool, ct, cid, id)
+        .await?
+        .filter(|a| a.workflow_state == "active")
+    else {
+        return not_found(&call);
+    };
+    let Some(rubric) = writes::find_rubric_full(pool, assoc.rubric_id).await? else {
+        return Err(Fallback("rubric association without its rubric"));
+    };
+    // `authorized_action(@association, :delete)`: the context's manage_rubrics
+    let mut perm = Perm::load(&call, scope_for_context(&ctx, me), &OutcomesRubricsScope::default()).await?;
+    if !perm.context_grants(&ctx, me, "manage_rubrics").await? {
+        return Ok(unauthorized(&call));
+    }
+    let asgn = if assoc.association_type == "Assignment" {
+        writes::ra_destroy_assignment(pool, assoc.association_id).await?
+    } else {
+        None
+    };
+    if let Some(a) = &asgn {
+        if a.anonymous_grading == Some(true) || a.moderated_grading == Some(true) {
+            return Err(Fallback("auditable assignment rubric_association destroy"));
+        }
+        // `update_assignment_points` saves the assignment
+        if assoc.use_for_grading == Some(true)
+            && rubric.points_possible.is_some()
+            && a.points_possible != rubric.points_possible
+        {
+            return Err(Fallback("rubric_association destroy updates assignment points"));
+        }
+    }
+    if assoc.purpose == "grading"
+        && !writes::other_grading_rubric_associations(pool, &assoc.association_type, assoc.association_id, Some(assoc.id))
+            .await?
+            .is_empty()
+    {
+        return Err(Fallback("rubric_association destroy assert_uniqueness"));
+    }
+    // `destroy_for` may follow and audit another assignment; decide before any write
+    if writes::rubric_has_auditable_assignment_in_context(pool, rubric.id, ct, cid).await? {
+        return Err(Fallback("auditable assignment rubric_association destroy"));
+    }
+    let now = call.ctx.clock.now_naive();
+    writes::ra_soft_delete(pool, assoc.id, now).await?;
+    if let Some(a) = &asgn {
+        // `update_alignments` (deleted: no outcomes) and `touch_association`
+        let root = ctx.root_account_id(call.ctx.domain_root_account.id);
+        writes::sync_content_outcome_alignments(pool, "Assignment", a.id, ct, cid, root, &[], now).await?;
+        writes::update_assignment_points_and_touch(pool, a.id, None, now).await?;
+    }
+    writes::update_rubric_association_count(pool, rubric.id, now).await?;
+    let count = writes::ra_active_grading_count_in_context(pool, rubric.id, ct, cid).await?;
+    if !writes::ra_active_bookmark_exists(pool, rubric.id).await? && count == 0 {
+        writes::destroy_rubric_for_context(pool, rubric.id, ct, cid, now).await?;
+    }
+    let row = writes::find_rubric_association_in_context(pool, ct, cid, assoc.id)
+        .await?
+        .ok_or(Fallback("destroyed rubric association row"))?;
+    let Value::Object(mut all) = rubric_association_full_json(&row, None, None, None, false) else {
+        unreachable!("an object")
+    };
+    all.shift_remove("assessment_requests");
+    // ActiveRecord's attribute set lists the scope's `where` attributes, then
+    // the ones the save wrote, ahead of the rest
+    let mut lead = vec!["context_id", "workflow_state"];
+    if row.purpose == "bookmark" {
+        lead.push("bookmarked");
+    }
+    lead.extend(["rubric_id", "id"]);
+    let mut attrs = Map::new();
+    for k in &lead {
+        if let Some(v) = all.shift_remove(*k) {
+            attrs.insert(k.to_string(), v);
+        }
+    }
+    attrs.extend(all);
+    Ok(call.json(json!({ "rubric_association": attrs })))
+}

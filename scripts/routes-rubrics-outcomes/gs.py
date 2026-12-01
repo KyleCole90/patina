@@ -15,6 +15,9 @@ def fetch(base, method, path, pid, body=None):
     return r.status, r.headers.get("Content-Type"), r.headers.get("Link"), r.read().decode()
 def norm(d, x):
     x = x if isinstance(x, str) else repr(x)
+    if x.startswith("<!DOCTYPE"):  # an error page: compare its title
+        m = re.search(r"<title>(.*?)</title>", x, re.S)
+        x = "HTML " + (m.group(1).strip() if m else "?")
     keys = sorted(((k, v) for k, v in d.items() if isinstance(v, int)), key=lambda kv: -len(str(kv[1])))
     for k, v in keys: x = re.sub(rf'(?<![0-9a-fA-F]){v}(?![0-9a-fA-F])', k.upper(), x)
     x = re.sub(r'"current_user_(uuid|usage_metrics_id)":"[^"]*"', r'"current_user_\1":"M"', x)

@@ -25,7 +25,7 @@ mod rubrics_api;
 mod rubrics_writes;
 
 use axum::Router;
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 
 use super::ported;
 use crate::AppState;
@@ -156,6 +156,9 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/accounts/{account_id}/rubrics/download_rubrics", ported(post(ra::account_download_rubrics)))
         .route("/api/v1/courses/{course_id}/rubric_associations", ported(post(rw::course_api_assoc_create)))
         .route("/courses/{course_id}/rubric_associations", ported(post(rw::course_assoc_create)))
+        .route("/courses/{course_id}/rubric_associations/{id}", ported(delete(rw::course_assoc_destroy)))
+        .route("/api/v1/courses/{course_id}/rubric_associations/{id}", ported(delete(rw::course_assoc_destroy)))
+        .route("/accounts/{account_id}/rubric_associations/{id}", ported(delete(rw::account_assoc_destroy)))
         // LearningMasteryGradebookSettingsApiController & LmgbUserDetailsController (3 actions, 42 reqs)
         .route(
             "/api/v1/courses/{course_id}/learning_mastery_gradebook_settings",
