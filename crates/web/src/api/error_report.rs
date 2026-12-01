@@ -147,8 +147,20 @@ fn hostname() -> String {
     std::fs::read_to_string("/etc/hostname").map(|s| s.trim().to_string()).unwrap_or_default()
 }
 
-fn mime(json: bool) -> Y {
+fn mime(json: bool, accept: Option<&str>) -> Y {
     let s = |v: &str| Y::Str(v.into());
+    // `Accept: */*` alone is `Mime::ALL`: no symbol, no synonyms
+    if !json && accept.map(str::trim) == Some("*/*") {
+        return Y::Object {
+            class: "Mime::Type".into(),
+            ivars: vec![
+                (s("symbol"), Y::Nil),
+                (s("synonyms"), Y::Array(vec![])),
+                (s("string"), s("*/*")),
+                (s("hash"), Y::Int(0)),
+            ],
+        };
+    }
     let (symbol, synonyms, string) = if json {
         ("json", vec!["text/x-json", "application/jsonrequest", "application/problem+json"], "application/json")
     } else {
@@ -229,7 +241,7 @@ async fn log_for_team(
         (s("request_id"), s(request_context_id)),
         (s("session_id"), who.session_id.clone().map_or(Y::Nil, Y::Str)),
         (s("meta_headers"), s(raised.meta_headers)),
-        (s("format"), mime(raised.json)),
+        (s("format"), mime(raised.json, header("accept").as_deref())),
     ];
     let env: [(&str, Option<String>); 17] = [
         ("HTTP_ACCEPT", header("accept")),
