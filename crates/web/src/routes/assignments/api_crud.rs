@@ -49,7 +49,13 @@ pub async fn create(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
-    api::serve_json(app, req, move |call| create_action(call, course, lang)).await
+    api::serve_json(app, req, move |call| async move {
+        // the assignment JSON has no translated text: a course locale that
+        // wins `infer_locale` answers as English, but for errors
+        let wins = crate::api::locale::course_locale_wins_for(&call, &course).await?;
+        crate::api::locale::untranslated(create_action(call, course, lang).await?, wins)
+    })
+    .await
 }
 
 pub async fn update(
@@ -58,7 +64,11 @@ pub async fn update(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
-    api::serve_json(app, req, move |call| update_action(call, course, assignment, lang)).await
+    api::serve_json(app, req, move |call| async move {
+        let wins = crate::api::locale::course_locale_wins_for(&call, &course).await?;
+        crate::api::locale::untranslated(update_action(call, course, assignment, lang).await?, wins)
+    })
+    .await
 }
 
 pub async fn destroy(
@@ -932,7 +942,12 @@ async fn create_action(call: Call, raw_course: String, lang: Option<String>) -> 
 }
 
 async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, caller: CreateCaller<'_>) -> Outcome {
-    english(&call, lang.as_deref()).await?;
+    // a course locale that wins `infer_locale` (`api::locale`); only the REST
+    // create's caller falls back on its error answers
+    let wins = matches!(caller, CreateCaller::Rest) && crate::api::locale::course_locale_wins_for(&call, &raw_course).await?;
+    if !wins {
+        english(&call, lang.as_deref()).await?;
+    }
     if let Some(res) = require_user(&call)? {
         return Ok(res);
     }
@@ -940,7 +955,13 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
         Ok(c) => c,
         Err(res) => return Ok(res),
     };
-    english_context(&call, &course).await?;
+    if !wins {
+        english_context(&call, &course).await?;
+    }
+    // `Course#require_assignment_group` names the group in `I18n.locale`
+    let locale = if wins { course.locale.clone().unwrap_or_default() } else { "en".to_string() };
+    let group_name = crate::i18n::t(&locale, "assignment_group.default_name", "Assignments", &[]);
+    let default_asg_name = if locale == "en" { "Assignment".to_string() } else { group_name.clone() };
 
     let pool = call.ctx.app.db.default_pool();
     let cmeta = store::course_write_meta(pool, course.id).await?;
@@ -1221,7 +1242,7 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
     let group_id = if let Some(ag_p) = ap.get("assignment_group_id") {
         let s = ag_p.text().unwrap_or("");
         if s.is_empty() {
-            store::ensure_default_assignment_group(pool, course.id, Some(course.root_account_id), now)
+            store::ensure_default_assignment_group_named(pool, course.id, Some(course.root_account_id), now, &group_name, &default_asg_name)
                 .await?
                 .id
         } else {
@@ -1232,14 +1253,14 @@ async fn create_action_as(call: Call, raw_course: String, lang: Option<String>, 
             match store::find_active_assignment_group(pool, course.id, gid).await? {
                 Some(g) => g.id,
                 None => {
-                    store::ensure_default_assignment_group(pool, course.id, Some(course.root_account_id), now)
+                    store::ensure_default_assignment_group_named(pool, course.id, Some(course.root_account_id), now, &group_name, &default_asg_name)
                         .await?
                         .id
                 }
             }
         }
     } else {
-        store::ensure_default_assignment_group(pool, course.id, Some(course.root_account_id), now)
+        store::ensure_default_assignment_group_named(pool, course.id, Some(course.root_account_id), now, &group_name, &default_asg_name)
             .await?
             .id
     };
@@ -1732,7 +1753,10 @@ async fn update_action_as(
     caller: UpdateCaller<'_>,
 ) -> Outcome {
     let asg_id = parse_id(strip_json(&raw_asg), "assignment_id")?;
-    english(&call, lang.as_deref()).await?;
+    let wins = matches!(caller, UpdateCaller::Rest) && crate::api::locale::course_locale_wins_for(&call, &raw_course).await?;
+    if !wins {
+        english(&call, lang.as_deref()).await?;
+    }
     if let Some(res) = require_user(&call)? {
         return Ok(res);
     }
@@ -1740,7 +1764,9 @@ async fn update_action_as(
         Ok(c) => c,
         Err(res) => return Ok(res),
     };
-    english_context(&call, &course).await?;
+    if !wins {
+        english_context(&call, &course).await?;
+    }
 
     let pool = call.ctx.app.db.default_pool();
     let cmeta = store::course_write_meta(pool, course.id).await?;

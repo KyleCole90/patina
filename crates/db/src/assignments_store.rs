@@ -691,6 +691,19 @@ pub async fn ensure_default_assignment_group(
     root_account_id: Option<i64>,
     now: NaiveDateTime,
 ) -> Result<AssignmentGroup, sqlx::Error> {
+    ensure_default_assignment_group_named(pool, course_id, root_account_id, now, "Assignments", "Assignment").await
+}
+
+/// [`ensure_default_assignment_group`] with the group's translated name and
+/// `default_assignment_name` (the name itself outside English).
+pub async fn ensure_default_assignment_group_named(
+    pool: &PgPool,
+    course_id: i64,
+    root_account_id: Option<i64>,
+    now: NaiveDateTime,
+    name: &str,
+    default_assignment_name: &str,
+) -> Result<AssignmentGroup, sqlx::Error> {
     let existing: Option<AssignmentGroup> = sqlx::query_as(
         "SELECT id, name, position, group_weight, sis_source_id, integration_data, rules, \
                 context_id, context_type, workflow_state \
@@ -709,8 +722,8 @@ pub async fn ensure_default_assignment_group(
         &NewAssignmentGroup {
             course_id,
             root_account_id,
-            name: "Assignments",
-            default_assignment_name: "Assignment",
+            name,
+            default_assignment_name,
             position: 1,
             group_weight: 0.0,
             rules: None,
