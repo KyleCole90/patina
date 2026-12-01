@@ -34,7 +34,18 @@ pub async fn submissions_zip_upload(
     };
     let h = |name: &str| parts.headers.get(name).and_then(|v| v.to_str().ok());
     let ct = h("content-type").unwrap_or("").to_string();
-    let Some(form) = file_store::parse_multipart(&ct, &bytes) else {
+    // The reupload dialog first sends the zip through the files API, then
+    // posts this form urlencoded with only an `attachment_id`.
+    let form = if ct.starts_with("application/x-www-form-urlencoded") {
+        let params = Params::from_query("").with_form(&bytes);
+        let fields = ["authenticity_token", "attachment_id"]
+            .into_iter()
+            .filter_map(|k| Some((k.to_string(), params.get(k)?.to_string())))
+            .collect();
+        file_store::MultipartForm { fields, file: None }
+    } else if let Some(form) = file_store::parse_multipart(&ct, &bytes) {
+        form
+    } else {
         return proxy::forward_parts(&app, parts, Body::from(bytes), "submissions_zip_upload not multipart").await;
     };
     let submitted = [form.field("authenticity_token"), h("x-csrf-token")];
@@ -84,17 +95,32 @@ async fn upload(call: &Call, form: &file_store::MultipartForm, raw_course: &str,
         Some(_) => cs.truthy("large_roster"),
         None => Settings::parse(root_raw.as_deref()).truthy("large_course_rosters"),
     };
-    if large || form.field("attachment_id").is_some_and(|s| !s.is_empty()) {
-        return Err(Fallback("submissions_zip_upload large roster or attachment_id"));
+    if large {
+        return Err(Fallback("submissions_zip_upload large roster"));
+    }
+    let now = call.ctx.clock.now_naive();
+    let root = call.ctx.domain_root_account.id;
+    let shard = canvas_db::default_shard_id(pool).await?;
+    // `attachment_id.present?` wins over the file; `user.attachments.find_by(id:)`.
+    if let Some(raw_id) = form.field("attachment_id").filter(|s| !s.trim().is_empty()) {
+        let own = match raw_id.trim().parse::<i64>() {
+            Ok(id) => fdb::attachment_by_id(pool, id).await?.filter(|a| a.context_type.as_deref() == Some("User") && a.context_id == Some(me)),
+            Err(_) => None,
+        };
+        let Some(att) = own else {
+            return Err(Fallback("submissions_zip_upload attachment_id not the user's"));
+        };
+        let mut tx = pool.begin().await?;
+        let progress = canvas_jobs::progress::create(&mut tx, "submissions_reupload", "Assignment", asg.id, Some(me), now).await?;
+        tx.commit().await?;
+        enqueue(pool, &progress, asg.id, att.id, me, shard, now).await?;
+        return Ok(done(call, course.id, asg.id));
     }
     let Some(file) = form.file.as_ref().filter(|f| f.field_name == "submissions_zip") else {
         return Err(Fallback("submissions_zip_upload no file"));
     };
 
     // `generate_comments_from_files_later`: Progress, `user.attachments.create!(uploaded_data:)`
-    let now = call.ctx.clock.now_naive();
-    let root = call.ctx.domain_root_account.id;
-    let shard = canvas_db::default_shard_id(pool).await?;
     let raw_name = file.filename.clone().filter(|s| !s.is_empty()).ok_or(Fallback("submissions_zip_upload unnamed file"))?;
     let content_type = file
         .content_type
@@ -136,15 +162,33 @@ async fn upload(call: &Call, form: &file_store::MultipartForm, raw_course: &str,
     store
         .write(att.id, &sanitized, &file.bytes)
         .map_err(|_| Fallback("submissions_zip_upload local store write"))?;
+    enqueue(pool, &progress, asg.id, att.id, me, shard, now).await?;
+    Ok(done(call, course.id, asg.id))
+}
+
+fn done(call: &Call, course_id: i64, asg_id: i64) -> Response {
+    crate::redirect::found(&format!("{}/courses/{course_id}/gradebook/submissions_upload/{asg_id}", call.origin))
+}
+
+/// `progress.process_job(self, :generate_comments_from_files, {}, attachment, user, progress)`
+async fn enqueue(
+    pool: &canvas_db::PgPool,
+    progress: &canvas_jobs::progress::Progress,
+    asg_id: i64,
+    att_id: i64,
+    me: i64,
+    shard: i64,
+    now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
     let opts = ruby::progress_job_options(ruby::shard_id_from_default(shard));
     let mut conn = pool.acquire().await?;
     ruby::progress_process_job(
         &mut conn,
-        &progress,
-        ruby::Target::ActiveRecord { class: "Assignment".into(), id: asg.id },
+        progress,
+        ruby::Target::ActiveRecord { class: "Assignment".into(), id: asg_id },
         "generate_comments_from_files",
         vec![
-            RubyValue::ActiveRecord { class: "Attachment".into(), id: att.id },
+            RubyValue::ActiveRecord { class: "Attachment".into(), id: att_id },
             RubyValue::ActiveRecord { class: "User".into(), id: me },
             RubyValue::ActiveRecord { class: "Progress".into(), id: progress.id },
         ],
@@ -155,8 +199,5 @@ async fn upload(call: &Call, form: &file_store::MultipartForm, raw_course: &str,
     )
     .await
     .map_err(|_| Fallback("submissions_zip_upload enqueue"))?;
-    Ok(crate::redirect::found(&format!(
-        "{}/courses/{}/gradebook/submissions_upload/{}",
-        call.origin, course.id, asg.id
-    )))
+    Ok(())
 }
