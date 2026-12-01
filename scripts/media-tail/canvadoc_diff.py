@@ -44,9 +44,7 @@ for who in ("student", "teacher"):
     if a[0] != b[0]: probs.append(f"status rails={a[0]} rust={b[0]}")
     for h in L.HTML_HEADERS + ["content-security-policy"]:
         if norm(a[1].get(h) or "", "a") != norm(b[1].get(h) or "", "b"): probs.append(f"header {h}")
-    # pre-existing and not Canvadocs': Rust's preview page has no breadcrumbs (same with Canvadocs off)
-    strip = lambda p: re.sub(r'<nav id="breadcrumbs".*?</nav>', "", p, flags=re.S)
-    pa, pb = strip(norm(a[2], "a")), strip(norm(b[2], "b"))
+    pa, pb = norm(a[2], "a"), norm(b[2], "b")
     ea, eb = L.env_of(pa), L.env_of(pb)
     probs += L.env_diff(ea, eb) if ea is not None and eb is not None else ([] if ea == eb else ["ENV missing on one side"])
     ta, ca, da = L.parse_page(pa); tb, cb, db = L.parse_page(pb)

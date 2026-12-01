@@ -1034,7 +1034,6 @@ async fn preview_show_action(
         ..Default::default()
     });
     page.tabs = None;
-    page.crumbs.clear();
     // `flash.now[:notice] = flash_message`
     if let Some(msg) = flash_notice {
         page.flash_now.push(("notice", msg));
