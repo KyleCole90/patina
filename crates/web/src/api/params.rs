@@ -131,6 +131,12 @@ impl Params {
         self
     }
 
+    /// Drops a top-level key (a `_method` a handler already routed on).
+    pub fn remove(&mut self, name: &str) {
+        self.tree.shift_remove(name);
+        self.query.retain(|(k, _)| k != name);
+    }
+
     /// Rack refused a key, so Rails would answer 400.
     pub fn malformed(&self) -> bool {
         self.malformed
