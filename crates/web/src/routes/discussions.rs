@@ -90,6 +90,18 @@ pub fn routes() -> Router<AppState> {
             ported(get(ann_web_show)),
         )
         .route(
+            "/groups/{group_id}/announcements/{id}",
+            ported(get(ann_group_web_show)),
+        )
+        .route(
+            "/accounts/{account_id}/announcements",
+            ported(get(ann_account_web_index)),
+        )
+        .route(
+            "/accounts/{account_id}/announcements/{id}",
+            ported(get(ann_account_web_show)),
+        )
+        .route(
             "/courses/{course_id}/discussion_topics",
             ported(get(pages::course_topics_index)),
         )
@@ -473,6 +485,34 @@ async fn ann_web_show(
 ) -> Response {
     let lang = accept_language(&req);
     api::serve(app, req, move |call| announcements::web_show(call, course_id, id, lang)).await
+}
+
+async fn ann_group_web_show(
+    State(app): State<AppState>,
+    Path((group_id, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        announcements::web_group_show(call, group_id, id, lang)
+    })
+    .await
+}
+
+async fn ann_account_web_index(
+    State(app): State<AppState>,
+    Path(account_id): Path<String>,
+    req: Request,
+) -> Response {
+    let headers = req.headers().clone();
+    crate::page::serve(app, req, move |req| {
+        announcements::web_account_index(req, account_id, headers)
+    })
+    .await
+}
+
+async fn ann_account_web_show(State(app): State<AppState>, req: Request) -> Response {
+    api::serve(app, req, announcements::web_account_show).await
 }
 
 async fn course_topics_index(

@@ -633,3 +633,65 @@ pub(crate) async fn web_show(
     );
     Ok(res)
 }
+
+/// `AnnouncementsController#show` (`GET /groups/:group_id/announcements/:id`):
+/// simple 302 redirect to `/groups/:group_id/discussion_topics/:id`.
+pub(crate) async fn web_group_show(
+    call: Call,
+    group_raw: String,
+    id_raw: String,
+    lang: Option<String>,
+) -> Outcome {
+    if call.ctx.login.is_none() {
+        return Err(Fallback("announcements#show unauthenticated redirect"));
+    }
+    super::super::courses::english(&call, lang.as_deref()).await?;
+    let ctx = match resolve_context(&call, &ContextParam::Group(group_raw)).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    let id = parse_local_id(&id_raw, "non-numeric announcement id")?;
+    let loc = format!("{}/groups/{}/discussion_topics/{id}", call.origin, ctx.id());
+    Ok(crate::routes::auth::login_redirect::no_cache(
+        crate::redirect::found(&loc),
+    ))
+}
+
+/// `AnnouncementsController#index` (`GET /accounts/:account_id/announcements`):
+/// unauthorized users get 401 HTML; authorized requests hit Rails's Account
+/// missing `announcements` association (500), so fall back to Rails.
+pub(crate) async fn web_account_index(
+    req: crate::page::Req,
+    account_raw: String,
+    headers: axum::http::HeaderMap,
+) -> Result<axum::response::Response, Fallback> {
+    let aid = crate::page::account_id_param(&req, &account_raw).await?;
+    let shell = crate::page::Shell::load(&req).await?;
+    let ctx = crate::page::AccountShell::load(&req, &shell, aid, &["read"]).await?;
+    if !ctx.can("read") {
+        let wrap = Box::new(move |p| crate::page::Page {
+            js_env_from_view: true,
+            ..ctx.page(p)
+        });
+        return crate::routes::groups_collab::pages::render_unauthorized_page(
+            &req,
+            &shell,
+            &headers,
+            wrap,
+            None,
+            Some("announcements"),
+            false,
+        )
+        .await;
+    }
+    Err(Fallback("accounts announcements#index Rails 500"))
+}
+
+/// `AnnouncementsController#show` (`GET /accounts/:account_id/announcements/:id`):
+/// Rails raises 500 (no `account_discussion_topic_url`); logged-out redirects.
+pub(crate) async fn web_account_show(call: Call) -> Outcome {
+    if call.ctx.login.is_none() {
+        return Err(Fallback("announcements#show unauthenticated redirect"));
+    }
+    Err(Fallback("accounts announcements#show Rails 500"))
+}

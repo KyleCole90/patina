@@ -30,9 +30,12 @@ mod public;
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/register/{nonce}", ported(get(confirm_get).post(confirm_post)))
+        .route("/pseudonyms/{id}/register/{nonce}", ported(get(confirm_pseudonym_get)))
         .route("/simple_response.json", ported(get(public::simple_response)))
         .route("/graphiql", ported(get(public::graphiql)))
         .route("/feeds/announcements/{feed_code}", ported(get(feeds::announcements_feed)))
+        .route("/feeds/groups/{feed_code}", ported(get(feeds::groups_feed)))
+        .route("/feeds/conversations/{feed_code}", ported(get(feeds::conversations_feed)))
         .route("/plugins/{id}", ported(get(plugins::show)))
         .route("/api/v1/media_objects", ported(axum::routing::post(media::create)))
 }
@@ -124,6 +127,14 @@ fn plain_email(s: &str) -> bool {
 }
 
 async fn confirm_get(State(app): State<AppState>, Path(nonce): Path<String>, req: Request) -> Response {
+    page::serve(app, req, move |req| confirm_page(req, nonce)).await
+}
+
+async fn confirm_pseudonym_get(
+    State(app): State<AppState>,
+    Path((_id, nonce)): Path<(String, String)>,
+    req: Request,
+) -> Response {
     page::serve(app, req, move |req| confirm_page(req, nonce)).await
 }
 
