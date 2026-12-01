@@ -12,7 +12,7 @@ mod group_show;
 mod llm_summary;
 pub(crate) mod module_action;
 mod entry_create;
-mod topic_stream;
+pub(crate) mod topic_stream;
 pub(crate) mod entries;
 mod external_feeds;
 pub(crate) mod pages;
