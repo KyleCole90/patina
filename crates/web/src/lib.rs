@@ -7,6 +7,7 @@ mod auth;
 mod conditional;
 pub mod ctx;
 pub mod file_store;
+pub mod i18n;
 pub mod page;
 mod policy_flags;
 pub mod user_content;
