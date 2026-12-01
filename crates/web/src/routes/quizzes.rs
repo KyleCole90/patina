@@ -139,12 +139,16 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/courses/{course_id}/quizzes/{quiz_id}/groups",
-            ported(post(groups_questions_api::groups_create)),
+            ported(get(web_groups_index).post(groups_questions_api::groups_create)),
         )
         .route(
             "/courses/{course_id}/quizzes/{quiz_id}/groups/{id}",
             ported(
-                put(groups_questions_api::groups_update).post(groups_questions_api::groups_post_item),
+                put(groups_questions_api::groups_update)
+                    .post(groups_questions_api::groups_post_item)
+                    .get(web_groups_show)
+                    .patch(web_groups_update)
+                    .delete(web_groups_destroy),
             ),
         )
         .route(
@@ -342,6 +346,13 @@ pub fn routes() -> Router<AppState> {
                 get(index_page::quizzes_index).post(classic_writes::classic_quizzes_create),
             ),
         )
+        .route("/courses/{course_id}/quizzes/{quiz_id}/groups/{id}/reorder", ported(post(web_groups_reorder)))
+        // AMS client routes: `get "take/*path" => "quizzes/quizzes#index"` and friends
+        .route("/courses/{course_id}/activity_builder/{*path}", ported(get(quizzes_index_glob)))
+        .route("/courses/{course_id}/take/{*path}", ported(get(quizzes_index_glob)))
+        .route("/courses/{course_id}/reports/{*path}", ported(get(quizzes_index_glob)))
+        .route("/courses/{course_id}/submission-confirmation/{*path}", ported(get(quizzes_index_glob)))
+        .route("/courses/{course_id}/submission-screen/{*path}", ported(get(quizzes_index_glob)))
         .route(
             "/courses/{course_id}/quizzes/",
             ported(get(index_page::quizzes_index)),
@@ -364,6 +375,7 @@ pub fn routes() -> Router<AppState> {
                 get(show_page::quizzes_show)
                     .post(classic_writes::classic_quizzes_post_item)
                     .put(classic_writes::classic_quizzes_put_item)
+                    .patch(web_quizzes_patch)
                     .delete(index_page::quizzes_web_destroy),
             ),
         )
@@ -420,6 +432,7 @@ pub fn routes() -> Router<AppState> {
             ported(
                 get(submissions_api::web_submission_show)
                     .put(score_updates::update_web)
+                    .patch(web_quiz_submission_patch)
                     .post(score_updates::update_web),
             ),
         )
@@ -522,4 +535,60 @@ pub fn routes() -> Router<AppState> {
                     .post(question_banks::account_aq_post_item),
             ),
         )
+}
+
+/// `quizzes#index` through an AMS client route; `params[:path]` matters only
+/// to `render_ams_service`, which the index hands to Rails.
+async fn quizzes_index_glob(
+    state: axum::extract::State<AppState>,
+    axum::extract::Path((course, path)): axum::extract::Path<(String, String)>,
+    req: axum::extract::Request,
+) -> axum::response::Response {
+    if path.contains('.') {
+        // Rails reads a `.ext` off the glob as the format
+        return crate::proxy::forward(state, req).await;
+    }
+    index_page::quizzes_index(state, axum::extract::Path(course), req).await
+}
+
+// `resources :quiz_groups` off the API reaches the API controller's actions.
+type Ids3 = axum::extract::Path<(String, String, String)>;
+
+async fn web_groups_index(
+    state: axum::extract::State<AppState>,
+    ids: axum::extract::Path<(String, String)>,
+    req: axum::extract::Request,
+) -> axum::response::Response {
+    let app = state.0.clone();
+    super::grading_content::web_alias(app, req, |a, r| groups_questions_api::groups_index(axum::extract::State(a), ids, r)).await
+}
+
+async fn web_groups_show(state: axum::extract::State<AppState>, ids: Ids3, req: axum::extract::Request) -> axum::response::Response {
+    super::grading_content::web_alias(state.0, req, |a, r| groups_questions_api::groups_show(axum::extract::State(a), ids, r)).await
+}
+
+async fn web_groups_update(state: axum::extract::State<AppState>, ids: Ids3, req: axum::extract::Request) -> axum::response::Response {
+    super::grading_content::web_alias(state.0, req, |a, r| groups_questions_api::groups_update(axum::extract::State(a), ids, r)).await
+}
+
+async fn web_groups_destroy(state: axum::extract::State<AppState>, ids: Ids3, req: axum::extract::Request) -> axum::response::Response {
+    super::grading_content::web_alias(state.0, req, |a, r| groups_questions_api::groups_destroy(axum::extract::State(a), ids, r)).await
+}
+
+async fn web_groups_reorder(state: axum::extract::State<AppState>, ids: Ids3, req: axum::extract::Request) -> axum::response::Response {
+    super::grading_content::web_alias(state.0, req, |a, r| groups_questions_api::groups_reorder(axum::extract::State(a), ids, r)).await
+}
+
+/// `PATCH /courses/:course_id/quizzes/:id`: `quizzes#update`, as PUT.
+async fn web_quizzes_patch(
+    state: axum::extract::State<AppState>,
+    ids: axum::extract::Path<(String, String)>,
+    req: axum::extract::Request,
+) -> axum::response::Response {
+    super::grading_content::web_alias(state.0, req, |a, r| classic_writes::classic_quizzes_put_item(axum::extract::State(a), ids, r)).await
+}
+
+/// `PATCH /courses/:course_id/quizzes/:quiz_id/submissions/:id`: `quiz_submissions#update`, as PUT.
+async fn web_quiz_submission_patch(state: axum::extract::State<AppState>, ids: Ids3, req: axum::extract::Request) -> axum::response::Response {
+    super::grading_content::web_alias(state.0, req, |a, r| score_updates::update_web(axum::extract::State(a), ids, r)).await
 }

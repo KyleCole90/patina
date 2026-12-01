@@ -139,7 +139,8 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/courses/{course_id}/assignment_groups",
-            ported(post(web_actions::web_create_assignment_group)),
+            // `index` off the API answers the API's JSON
+            ported(get(web_assignment_groups_index).post(web_actions::web_create_assignment_group)),
         )
         .route(
             "/courses/{course_id}/external_content/success/{service}",
@@ -315,6 +316,27 @@ async fn assignment_groups_index(
 ) -> Response {
     let lang = accept_language(&req);
     api::serve(app, req, move |call| assignment_groups_action(call, course, lang)).await
+}
+
+/// `assignment_groups#index` off the API: the same JSON (its only format),
+/// for a session login, with `cache_buster`. A request that doesn't take
+/// JSON gets Rails' 406.
+async fn web_assignment_groups_index(
+    State(app): State<AppState>,
+    Path(course): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    // `respond_to { format.json }`: no Accept, or one that prefers HTML, is a 406
+    let accept = req.headers().get(axum::http::header::ACCEPT).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let wants_html = !(accept.contains("json") || accept.trim() == "*/*");
+    crate::routes::grading_content::serve_web(app, req, false, move |call| async move {
+        if wants_html {
+            return Err(Fallback("assignment_groups#index asked for HTML"));
+        }
+        assignment_groups_action(call, course, lang).await
+    })
+    .await
 }
 
 async fn assignments_index(

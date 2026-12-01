@@ -16,7 +16,7 @@ use canvas_db::gradebook_rows::{self as db, GradebookFilterRow, LatePolicyRow};
 use serde_json::{Map, Value, json};
 
 use super::{
-    Outcome, Perms, PrefSubKey, get_gradebook_settings_map, global_id, json_to_yaml, load_course,
+    Outcome, Perms, PrefSubKey, get_gradebook_settings_map, get_user_preference, global_id, json_to_yaml, load_course,
     not_found, param_to_bool, parse_id, render_json_unauthorized, set_user_preference, unauthorized,
 };
 use crate::AppState;
@@ -919,6 +919,70 @@ async fn handle_save_gradebook_column_order(call: Call, raw_course_id: String) -
     )
     .await?;
 
+    Ok(call.json(Value::Null))
+}
+
+// ---------------------------------------------------------------------------
+// POST /courses/{course_id}/gradebook/change_gradebook_column_size
+// ---------------------------------------------------------------------------
+
+pub async fn change_gradebook_column_size(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    crate::routes::grading_content::serve_web(app, req, true, move |call| {
+        handle_change_gradebook_column_size(call, course_id)
+    })
+    .await
+}
+
+/// `UserPreferenceValue::SHARED_GRADEBOOK_COLUMNS`
+const SHARED_GRADEBOOK_COLUMNS: &[&str] = &["student", "secondary_identifier", "total_grade"];
+
+async fn handle_change_gradebook_column_size(call: Call, raw_course_id: String) -> Outcome {
+    let course = match load_course(&call, &raw_course_id).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    let Some(ref login) = call.ctx.login else {
+        return Ok(unauthorized(&call));
+    };
+    let mut perms = Perms::load(&call, &course).await?;
+    if !perms
+        .grants_course_any(course.id, Some(login.user.id), &["manage_grades", "view_all_grades"])
+        .await?
+    {
+        return Ok(unauthorized(&call));
+    }
+    let (Some(Param::Str(column_id)), Some(Param::Str(column_size))) =
+        (call.params.value("column_id"), call.params.value("column_size"))
+    else {
+        return Err(Fallback("change_gradebook_column_size non-string params"));
+    };
+
+    let pool = call.ctx.app.db.default_pool();
+    let sub_key = if SHARED_GRADEBOOK_COLUMNS.contains(&column_id.as_str()) {
+        PrefSubKey::Str("shared".into())
+    } else {
+        let shard = canvas_db::default_shard_id(pool).await?;
+        PrefSubKey::Int(global_id(shard, course.id))
+    };
+    let (mut sizes, indifferent) =
+        match get_user_preference(pool, login.user.id, "gradebook_column_size", &sub_key).await? {
+            None => (Vec::new(), false),
+            Some(Yaml::Hash(entries)) => (entries, false),
+            Some(Yaml::HashWithIndifferentAccess(entries)) => (entries, true),
+            Some(_) => return Err(Fallback("non-hash gradebook_column_size preference")),
+        };
+    // `size_hash[params[:column_id]] = params[:column_size]`
+    match sizes.iter_mut().find(|(k, _)| matches!(k, Yaml::Str(s) if s == column_id)) {
+        Some((_, v)) => *v = Yaml::Str(column_size.clone()),
+        None => sizes.push((Yaml::Str(column_id.clone()), Yaml::Str(column_size.clone()))),
+    }
+    let now = call.ctx.clock.now_naive();
+    let value = if indifferent { Yaml::HashWithIndifferentAccess(sizes) } else { Yaml::Hash(sizes) };
+    set_user_preference(pool, login.user.id, "gradebook_column_size", &sub_key, Some(&value), now).await?;
     Ok(call.json(Value::Null))
 }
 

@@ -104,6 +104,9 @@ pub fn routes() -> Router<AppState> {
             "/courses/{course_id}/content_exports/{id}",
             ported(get(web_course_show).delete(web_course_destroy)),
         )
+        // The same actions through `resource :dashboard`: the context is the current user
+        .route("/dashboard/data_exports", ported(post(web_user_create)))
+        .route("/dashboard/data_exports/{id}", ported(get(web_user_show).delete(web_user_destroy)))
 }
 
 async fn course_index(State(app): State<AppState>, Path(id): Path<String>, req: Request) -> Response {
@@ -162,6 +165,15 @@ async fn web_course_show(State(app): State<AppState>, Path((cid, id)): Path<(Str
 }
 async fn web_course_destroy(State(app): State<AppState>, Path((cid, id)): Path<(String, String)>, req: Request) -> Response {
     api::serve_json(app, req, move |call| web_destroy_action(call, cid, id)).await
+}
+async fn web_user_create(State(app): State<AppState>, req: Request) -> Response {
+    crate::routes::grading_content::serve_web(app, req, true, web_user_create_action).await
+}
+async fn web_user_show(State(app): State<AppState>, Path(id): Path<String>, req: Request) -> Response {
+    crate::routes::grading_content::serve_web(app, req, false, move |call| web_user_find_action(call, id, false)).await
+}
+async fn web_user_destroy(State(app): State<AppState>, Path(id): Path<String>, req: Request) -> Response {
+    crate::routes::grading_content::serve_web(app, req, true, move |call| web_user_find_action(call, id, true)).await
 }
 
 // ---------------------------------------------------------------------------
@@ -1323,4 +1335,87 @@ async fn web_destroy_action(call: Call, course_id_raw: String, id_raw: String) -
     let now = call.ctx.clock.now_naive();
     db::update_content_export(pool, export.id, "deleted", export.settings.as_deref(), now).await?;
     Ok(call.json(json!({ "success": "true" })))
+}
+
+/// `require_permission` with `@context = @current_user`: a user may read
+/// themself, and `[:read, :read_as_admin]` both hold for them.
+async fn web_user_perm(call: &Call) -> Result<Result<(i64, Perm<'_>), Response>, Fallback> {
+    if let Some(res) = require_web_user(call)? {
+        return Ok(Err(res));
+    }
+    let me_id = call.ctx.login.as_ref().unwrap().user.id;
+    let me = Some(UserId(me_id));
+    let scope = GroupScope { users: vec![UserId(me_id)], ..Default::default() };
+    let mut perm = Perm::load(call, &scope).await?;
+    let allowed = perm
+        .ask(|p| {
+            p.facts
+                .users
+                .get(&UserId(me_id))
+                .is_some_and(|u| p.grants(u, me, "read") && p.grants(u, me, "read_as_admin"))
+        })
+        .await?;
+    if !allowed {
+        return Ok(Err(unauthorized(call)));
+    }
+    Ok(Ok((me_id, perm)))
+}
+
+/// `GET|DELETE /dashboard/data_exports/:id`: `content_exports_visible_to`
+/// for a user is the exports they made.
+async fn web_user_find_action(call: Call, id_raw: String, destroy: bool) -> Outcome {
+    let (me_id, perm) = match web_user_perm(&call).await? {
+        Ok(v) => v,
+        Err(res) => return Ok(res),
+    };
+    let id = parse_id(&id_raw)?;
+    let pool = call.ctx.app.db.default_pool();
+    let Some(export) = db::find_visible_content_export_for_web(pool, "User", me_id, me_id, false, id).await? else {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::NOT_FOUND,
+            json!({ "errors": { "base": "Export does not exist" } }),
+        )));
+    };
+    if !destroy {
+        return render_web_export(&call, &perm, &export).await;
+    }
+    if export.attachment_id.is_some() {
+        return Err(Fallback("content_export destroy with attachment"));
+    }
+    let now = call.ctx.clock.now_naive();
+    db::update_content_export(pool, export.id, "deleted", export.settings.as_deref(), now).await?;
+    Ok(call.json(json!({ "success": "true" })))
+}
+
+/// `POST /dashboard/data_exports`: a `user_data` export of the current user.
+async fn web_user_create_action(call: Call) -> Outcome {
+    let (me_id, perm) = match web_user_perm(&call).await? {
+        Ok(v) => v,
+        Err(res) => return Ok(res),
+    };
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+    if let Some(running) = db::find_running_content_export_for_web(pool, "User", me_id, me_id, false).await? {
+        return render_web_export(&call, &perm, &running).await;
+    }
+    let export = db::insert_content_export(pool, "User", me_id, Some(me_id), "user_data", "created", None, Some(0.0), false, now)
+        .await?;
+    // `export.export` with no options: `handle_asynchronously` delays the
+    // self-call with empty args
+    let default_shard = canvas_db::default_shard_id(pool).await?;
+    let pm = PerformableMethod::on_record("ContentExport", export.id, "export")
+        .sender(canvas_jobs::ruby::Sender::SelfObject)
+        .kwarg("synchronous", RubyValue::Bool(true))
+        .permanent_fail_cb("fail_with_error!");
+    let opts = RubyOptions {
+        priority: priority::LOW,
+        max_attempts: 1,
+        shard_id: shard_id_from_default(default_shard),
+        ..RubyOptions::default()
+    };
+    let mut conn = pool.acquire().await?;
+    ruby_jobs::enqueue(&mut conn, &RubyJob::PerformableMethod(pm), &opts, now)
+        .await
+        .map_err(|_| Fallback("content_export enqueue error"))?;
+    render_web_export(&call, &perm, &export).await
 }

@@ -6,8 +6,8 @@ require "json"
 
 conn = ActiveRecord::Base.connection
 tables = conn.tables - %w[schema_migrations ar_internal_metadata switchman_shards]
-non_empty = tables.select { |t| conn.select_value("SELECT 1 FROM #{conn.quote_table_name(t)} LIMIT 1") }
-conn.execute("TRUNCATE #{non_empty.map { |t| conn.quote_table_name(t) }.join(", ")} RESTART IDENTITY CASCADE") unless non_empty.empty?
+# every table, so each seed starts every id sequence at 1
+conn.execute("TRUNCATE #{tables.map { |t| conn.quote_table_name(t) }.join(", ")} RESTART IDENTITY CASCADE")
 Rails.cache.clear
 Account.time_zone_attribute_defaults[:default_time_zone] = "UTC"
 Account.clear_special_account_cache!(force: true)
@@ -59,7 +59,27 @@ g1.add_user(student)
 gp = g1.wiki_pages.create!(title: "Group Page", body: "<p>g</p>", workflow_state: "active")
 g2 = c1.groups.create!(name: "G2 no wiki", group_category: gcat)
 
+ce_t = ContentExport.create!(context: teacher, user: teacher, export_type: "user_data", workflow_state: "exported", progress: 100)
+ce_s = ContentExport.create!(context: student, user: student, export_type: "user_data", workflow_state: "created", progress: 0)
+
+mod1 = c1.context_modules.create!(name: "Module 1")
+asg = c1.assignments.create!(title: "A1", points_possible: 10, submission_types: "online_text_entry", workflow_state: "published")
+asg_sub = asg.submit_homework(student, body: "hello", submission_type: "online_text_entry")
+quiz = c1.quizzes.create!(title: "Q1", quiz_type: "assignment", workflow_state: "available")
+qg = quiz.quiz_groups.create!(name: "G", pick_count: 1, question_points: 2)
+qq = quiz.quiz_questions.create!(question_data: { question_name: "QQ", question_type: "true_false_question", question_text: "T?", points_possible: 1,
+                                                  answers: [{ text: "True", weight: 100 }, { text: "False", weight: 0 }] })
+quiz.generate_quiz_data
+quiz.published_at = Time.now
+quiz.workflow_state = "available"
+quiz.save!
+qs = quiz.generate_submission(student)
+Quizzes::SubmissionGrader.new(qs).grade_submission
+ep = Eportfolio.create!(user: student, name: "Student EP")
+
 puts({
+  mod1: mod1.id, asg: asg.id, sub_user: student.id, quiz: quiz.id, qg: qg.id, qq: qq.id, qs: qs.id, ep: ep.id,
+  ce_t: ce_t.id, ce_s: ce_s.id,
   p1_url: p1.url, p1_id: p1.id, g1: g1.id, g2: g2.id, gp_url: gp.url, gp_id: gp.id,
   root_id: root.id, sub_id: sub.id, c1: c1.id, c2: c2.id,
   bd1: @bd1.id, bd2: @bd2.id, bd3: @bd3.id, bda: @bda.id, bds: @bds.id,

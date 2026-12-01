@@ -34,11 +34,38 @@ def req(base, s, c):
     except urllib.error.HTTPError as e: r = e
     return r.status, {k.lower(): v for k, v in r.headers.items()}, r.read()
 
+import re, datetime
+TODAY = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+
+SEED_RANDOM_KEYS = {"lti_context_id", "secure_params", "uuid"}
+
+def mask_seed_times(v):
+    if isinstance(v, str): return re.sub(TODAY + r"T[0-9:.]+Z", "<seed time>", v)
+    if isinstance(v, list): return [mask_seed_times(x) for x in v]
+    if isinstance(v, dict): return {k: "<seed>" if k in SEED_RANDOM_KEYS else mask_seed_times(x) for k, x in v.items()}
+    return v
+
+def default_mask(t):
+    t = re.sub(r'nonce="[^"]*"', 'nonce=""', t)
+    t = re.sub(r'authenticity_token" value="[^"]+"', 'authenticity_token" value=""', t)
+    t = re.sub(r'<meta name="csrf-token" content="[^"]+"', '<meta name="csrf-token" content=""', t)
+    # random per seed (uuids, and keys derived from them)
+    t = re.sub(r'"(current_user_uuid|current_user_usage_metrics_id|DOMAIN_ROOT_ACCOUNT_UUID|user_cache_key)":"[^"]*"', r'"\1":"<seed>"', t)
+    if "<html" in t[:500]:
+        # blank lines from ERB whitespace aren't content (as layout-dashboard/http_diff.py)
+        t = t.replace("&#x2f;", "/")
+        t = re.sub(r"\s+", " ", t)
+        t = re.sub(r">\s*<", ">\n<", t).strip()
+        t = re.sub(r"(ENV = \{.*?\});", lambda m: m.group(1).replace(",\"", ",\n\""), t)
+    return t
+
 def dump():
     out = {}
     for q in cases_mod.DB_QUERIES:
         out[q] = subprocess.check_output(["docker", "compose", "exec", "-T", "postgres", "psql", "-U", "postgres",
                                           "-d", db, "-tA", "-c", q], text=True).strip()
+        # the seed runs on the wall clock; requests run on the frozen clock
+        out[q] = re.sub(TODAY + r"[ T][0-9:.]+", "<seed time>", out[q])
     return out
 
 def run(base):
@@ -55,9 +82,14 @@ for (c, ra), (_, rb) in zip(a, b):
     if ra[2] != rb[2]:
         try: ja, jb = json.loads(ra[2]), json.loads(rb[2])
         except ValueError: ja, jb = ra[2], rb[2]
+        if isinstance(ja, bytes): ja = default_mask(ja.decode(errors="replace"))
+        if isinstance(jb, bytes): jb = default_mask(jb.decode(errors="replace"))
+        ja, jb = mask_seed_times(ja), mask_seed_times(jb)
         ja = cases_mod.mask(ja) if hasattr(cases_mod, "mask") else ja
         jb = cases_mod.mask(jb) if hasattr(cases_mod, "mask") else jb
-        if repr(ja) != repr(jb):
+        if repr(ja) != repr(jb) and not isinstance(ja, str) and ja == jb:
+            probs.append("JSON key order only")
+        elif repr(ja) != repr(jb):
             if isinstance(ja, (str, bytes)) and isinstance(jb, (str, bytes)):
                 import difflib
                 ta = ja.decode(errors="replace") if isinstance(ja, bytes) else ja
@@ -65,11 +97,27 @@ for (c, ra), (_, rb) in zip(a, b):
                 d = list(difflib.unified_diff(ta.splitlines(), tb.splitlines(), "rails", "rust", n=0, lineterm=""))
                 probs.append("body\n    " + "\n    ".join(x[:300] for x in d[:40]))
             else:
-                probs.append(f"body\n  rails {str(ja)[:700]}\n  rust  {str(jb)[:700]}")
+                out = []
+                def walk(x, y, p=""):
+                    if isinstance(x, dict) and isinstance(y, dict):
+                        for k in list(dict.fromkeys(list(x) + list(y))):
+                            if k not in x or k not in y:
+                                out.append(f"{p}/{k} only in {'rails' if k in x else 'rust'}")
+                            else:
+                                walk(x[k], y[k], f"{p}/{k}")
+                    elif isinstance(x, list) and isinstance(y, list) and len(x) == len(y):
+                        for i, (u, v) in enumerate(zip(x, y)): walk(u, v, f"{p}[{i}]")
+                    elif x != y:
+                        out.append(f"{p}: {str(x)[:150]!s} | {str(y)[:150]!s}")
+                walk(ja, jb)
+                probs.append("body\n    " + "\n    ".join(out[:20]) if out else "JSON key order only")
     tag = f"{c[0]} {c[1]} {c[2]} {str(c[3])[:80]}"
     if probs: print(f"DIFF {tag} -> {ra[0]}: " + "; ".join(probs))
     else: same += 1
 for q in adb:
     print(f"db {'same' if adb[q] == bdb[q] else 'DIFF'}: {q[:90]}")
-    if adb[q] != bdb[q]: print(f"  rails {adb[q]!r}\n  rust  {bdb[q]!r}")
+    if adb[q] != bdb[q]:
+        import difflib
+        for x in list(difflib.unified_diff(adb[q].split("\n"), bdb[q].split("\n"), "rails", "rust", n=0, lineterm=""))[:30]:
+            print("    " + x[:400])
 print(f"{same} of {len(a)} identical")

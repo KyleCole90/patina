@@ -166,7 +166,8 @@ pub async fn update_web(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
-    let is_put = req.method() == axum::http::Method::PUT;
+    // `resources` routes PATCH to `update` as it does PUT
+    let is_put = matches!(*req.method(), axum::http::Method::PUT | axum::http::Method::PATCH);
     api::serve(app, req, move |call| async move {
         if !is_put && call.params.get("_method").map(str::to_ascii_lowercase).as_deref() != Some("put")
         {

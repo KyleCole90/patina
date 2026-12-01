@@ -158,6 +158,10 @@ pub fn routes() -> Router<AppState> {
             ported(post(settings_and_filters::save_gradebook_column_order)),
         )
         .route(
+            "/courses/{course_id}/gradebook/change_gradebook_column_size",
+            ported(post(settings_and_filters::change_gradebook_column_size)),
+        )
+        .route(
             "/courses/{course_id}/gradebook/update_submission",
             ported(post(update_submission::update_submission)),
         )

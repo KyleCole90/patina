@@ -29,6 +29,7 @@ mod outcomes_rubrics;
 mod pages;
 mod page_views;
 mod pacing;
+mod grading_content;
 mod polls_ai;
 mod profile;
 mod sis_jobs;
@@ -89,6 +90,7 @@ pub fn table() -> Router<AppState> {
         .merge(pages::routes())
         .merge(page_views::routes())
         .merge(pacing::routes())
+        .merge(grading_content::routes())
         .merge(sis_jobs::routes())
         .merge(speedgrader::routes())
         .merge(submissions::routes())
