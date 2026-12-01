@@ -10,14 +10,67 @@ pub struct TurnitinSubmission {
     pub submission_type: Option<String>,
     pub attempt: Option<i32>,
     pub group_id: Option<i64>,
+    pub attachment_id: Option<i64>,
+    pub attachment_ids: Option<String>,
     pub turnitin_data: Option<String>,
 }
 
 pub async fn submission(pool: &PgPool, id: i64) -> Result<Option<TurnitinSubmission>, sqlx::Error> {
-    sqlx::query_as("SELECT id, user_id, submission_type, attempt, group_id, turnitin_data FROM public.submissions WHERE id = $1")
-        .bind(id)
+    sqlx::query_as(
+        "SELECT id, user_id, submission_type, attempt, group_id, attachment_id, attachment_ids, turnitin_data \
+         FROM public.submissions WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `Submission#attachments`: attachments linked via `attachment_associations` whose
+/// ids appear in `attachment_ids_for_version`.
+pub async fn submission_attachments(pool: &PgPool, submission_id: i64, ids: &[i64]) -> Result<Vec<(i64, Option<String>)>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT a.id, a.content_type FROM public.attachments a \
+         WHERE a.id IN ( \
+           SELECT aa.attachment_id FROM public.attachment_associations aa \
+           WHERE aa.context_type = 'Submission' AND aa.context_id = $1 AND aa.attachment_id = ANY($2) \
+         )",
+    )
+    .bind(submission_id)
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// `assignment.vericite_enabled?`.
+pub async fn assignment_vericite_enabled(pool: &PgPool, assignment_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT COALESCE(vericite_enabled, false) FROM public.assignments WHERE id = $1")
+        .bind(assignment_id)
         .fetch_optional(pool)
         .await
+        .map(|v| v.unwrap_or(false))
+}
+
+#[derive(Debug, FromRow)]
+pub struct ExternalToolTagRow {
+    pub content_id: Option<i64>,
+    pub content_type: Option<String>,
+    pub url: Option<String>,
+}
+
+/// `assignment.external_tool_tag`: active `content_tags` with `content_type = 'ContextExternalTool'`.
+pub async fn assignment_external_tool_tag(pool: &PgPool, assignment_id: i64) -> Result<Option<ExternalToolTagRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT content_id, content_type, url FROM public.content_tags \
+         WHERE context_type = 'Assignment' AND context_id = $1 \
+           AND content_type = 'ContextExternalTool' AND workflow_state <> 'deleted' \
+         ORDER BY id LIMIT 1",
+    )
+    .bind(assignment_id)
+    .fetch_optional(pool)
+    .await
 }
 
 /// One account of a course's chain: `turnitin_account_id`, whether a shared secret is
