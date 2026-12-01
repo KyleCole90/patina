@@ -28,6 +28,7 @@ use super::ported;
 
 mod file_session;
 mod rce_linked;
+mod smart_search;
 mod safe_domain;
 mod services_api;
 mod show_html;
@@ -293,6 +294,7 @@ pub fn routes() -> Router<AppState> {
         .route("/files/folder", ported(get(user_files_html::user_files_html)))
         .route("/files/folder/{*full_path}", ported(get(user_files_html::user_files_html)))
         .route("/files/search", ported(get(user_files_html::user_files_html)))
+        .route("/courses/{course_id}/search", ported(get(smart_search::show)))
         .route(
             "/courses/{course_id}/files/{file_id}",
             ported(get(show_html::course_file_show_html)),
