@@ -1060,7 +1060,12 @@ async fn routing_not_found(app: AppState, req: Request) -> Response {
 /// `shared/errors/404_message` in the layout, status 404.
 async fn not_found_page(app: AppState, req: Request, sentry_boot: bool) -> Response {
     page::serve(app, req, |r| async move {
-        let shell = page::Shell::load(&r).await?;
+        let mut shell = page::Shell::load(&r).await?;
+        // `ExceptionsApp` renders with `PATH_INFO` set to `/404`
+        shell.fullpath = match shell.fullpath.split_once('?') {
+            Some((_, q)) => format!("/404?{q}"),
+            None => "/404".into(),
+        };
         let mut p = page::Page {
             title: Some("Page Not Found".into()),
             js_bundles: vec!["not_found_index"],
