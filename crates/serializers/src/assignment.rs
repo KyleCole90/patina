@@ -2644,7 +2644,7 @@ impl AssignmentView<'_> {
                 && !matches!(e.workflow_state.as_str(), "deleted" | "rejected" | "inactive")
         });
         if observer {
-            return Err(Unported("due_at for an observer"));
+            return self.observer_due_at_label(a, uid);
         }
         if !self.user_has_been_admin(a.context_id, uid) {
             return Err(Unported("due_at for a user without enrollments"));
@@ -2658,6 +2658,56 @@ impl AssignmentView<'_> {
         }
         // every visible date is the same, so the overridden due date is that date
         Ok(DueAtLabel::Single(distinct.pop().flatten()))
+    }
+
+    /// `due_at` for an observer of exactly one student: `multiple_due_dates_apply_to?`
+    /// counts `all_dates_visible_to(student)`, one date per override that applies
+    /// to the student (or the base date), so with at most one such override it is
+    /// false and `single_due_at(observer)` takes the student's overridden date.
+    fn observer_due_at_label(&self, a: &adb::Assignment, uid: i64) -> Result<DueAtLabel, Unported> {
+        let cw = &self.view.p.facts.coursework;
+        let course = CourseId(a.context_id);
+        // `ObserverEnrollment.observed_students`: `context.student_enrollments` of the linked users
+        let mut observed: Vec<i64> = cw
+            .cw_enrollments
+            .iter()
+            .filter(|e| {
+                e.course_id == course
+                    && e.user_id == UserId(uid)
+                    && e.kind == canvas_policy::facts::EnrollmentType::Observer
+                    && e.workflow_state != "deleted"
+            })
+            .filter_map(|e| e.associated_user_id.map(|u| u.0))
+            .filter(|&stu| {
+                cw.cw_enrollments.iter().any(|se| {
+                    se.course_id == course
+                        && se.user_id == UserId(stu)
+                        && matches!(
+                            se.kind,
+                            canvas_policy::facts::EnrollmentType::Student | canvas_policy::facts::EnrollmentType::StudentView
+                        )
+                        && !matches!(se.workflow_state.as_str(), "deleted" | "rejected" | "inactive" | "completed")
+                })
+            })
+            .collect();
+        observed.sort();
+        observed.dedup();
+        let [student] = observed[..] else {
+            return Err(Unported("due_at for an observer"));
+        };
+        let all_ovs = self.all_active_overrides_for(a);
+        let observer_adhoc = all_ovs.iter().any(|o| {
+            o.set_type.as_deref() == Some("ADHOC")
+                && self.rows.override_students.get(&o.id).is_some_and(|us| us.contains(&uid))
+        });
+        if observer_adhoc || self.overrides_for_user(a, student, &all_ovs).len() > 1 {
+            return Err(Unported("due_at for an observer"));
+        }
+        let due = self.overridden_dates_for(a, Some(uid)).2;
+        if due.is_none() && !all_ovs.is_empty() {
+            return Err(Unported("single_due_at from applied override dates"));
+        }
+        Ok(DueAtLabel::Single(due))
     }
 
     /// The `due_at`s of `dates_hash_visible_to(viewer)`, in its order.

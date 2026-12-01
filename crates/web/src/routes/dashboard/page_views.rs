@@ -3237,7 +3237,15 @@ pub(crate) async fn teacher_todo_and_coming_up(
                 let mut ulist = Vec::new();
                 for &aid in &upcoming_asg_ids {
                     let Some(a) = arows.assignments.get(&aid) else { continue };
-                    if !av.assignment_visible_to_user(a, Some(me)) {
+                    // Rails checks no visibility here, only `overridden_for(user)` dates;
+                    // an observer's come from the observed students' overrides
+                    let observer = p.facts.coursework.cw_enrollments.iter().any(|e| {
+                        e.course_id == CourseId(a.context_id)
+                            && e.user_id == UserId(me)
+                            && e.kind == canvas_policy::facts::EnrollmentType::Observer
+                            && e.workflow_state != "deleted"
+                    });
+                    if !observer && !av.assignment_visible_to_user(a, Some(me)) {
                         continue;
                     }
                     let has_ovs = arows
