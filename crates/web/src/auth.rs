@@ -186,7 +186,7 @@ async fn token_login(
         return Err(unauthorized("Invalid access token."));
     }
     if key.require_scopes {
-        validate_scopes(&token, req)?;
+        validate_scopes(&token, req, user.id)?;
     }
     access_tokens::touch(pool, &token, now).await?;
     Ok(Login {
@@ -199,8 +199,8 @@ async fn token_login(
 
 /// `AuthenticationMethods#validate_scopes` for a key that requires scopes.
 /// A refusal raises `AccessTokenScopeError`, which Rails answers with a 401
-/// and an `ErrorReport` row, so it stays with Rails.
-fn validate_scopes(token: &AccessToken, req: &Request<'_>) -> Result<(), CtxError> {
+/// and an `ErrorReport` row ([`CtxError::ScopeRefused`]).
+fn validate_scopes(token: &AccessToken, req: &Request<'_>, user_id: i64) -> Result<(), CtxError> {
     // `graphql_type_authorized?` forbids every type but `Query`
     if req.path == "/api/graphql" {
         return Err(CtxError::Unsupported("scoped access tokens on graphql"));
@@ -225,7 +225,10 @@ fn validate_scopes(token: &AccessToken, req: &Request<'_>) -> Result<(), CtxErro
     if req.path == "/login/oauth2/token" {
         return Ok(());
     }
-    Err(CtxError::Unsupported(if unmodeled { "scoped access token route pattern" } else { "insufficient scopes on access token" }))
+    if unmodeled {
+        return Err(CtxError::Unsupported("scoped access token route pattern"));
+    }
+    Err(CtxError::ScopeRefused { user_id })
 }
 
 /// A YAML array of plain strings, as `serialize :scopes, type: Array` writes it.

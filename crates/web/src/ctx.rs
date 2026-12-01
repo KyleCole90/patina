@@ -95,6 +95,9 @@ pub enum CtxError {
     },
     /// Rails would decide this with code the port doesn't have yet.
     Unsupported(&'static str),
+    /// `AccessTokenScopeError` from `validate_scopes`: [`Ctx::build`] writes
+    /// its `ErrorReport` and answers [`CtxError::Unauthorized`].
+    ScopeRefused { user_id: i64 },
     Db(canvas_db::Error),
 }
 
@@ -120,6 +123,10 @@ impl IntoResponse for CtxError {
                 }
                 res
             }
+            CtxError::ScopeRefused { .. } => crate::api::Encoding::default().render(
+                StatusCode::UNAUTHORIZED,
+                serde_json::json!({ "errors": [{ "message": "Insufficient scopes on access token." }] }),
+            ),
             CtxError::Unsupported(what) => {
                 (StatusCode::NOT_IMPLEMENTED, format!("not ported: {what}\n")).into_response()
             }
@@ -254,7 +261,38 @@ impl Ctx {
             session.as_ref(),
             &request,
         )
-        .await?;
+        .await;
+        let login = match login {
+            Err(CtxError::ScopeRefused { user_id }) => {
+                // `rescue_action_in_public`: a 401 with its `ErrorReport`
+                let rcid = crate::api::error_report::request_context_id();
+                let who = crate::api::error_report::Who {
+                    user_id: Some(user_id),
+                    account_id: domain_root_account.id,
+                    session_id: None,
+                };
+                let raised = crate::api::error_report::Raised {
+                    class: "AuthenticationMethods::AccessTokenScopeError",
+                    message: "AuthenticationMethods::AccessTokenScopeError",
+                    response_code: 401,
+                    meta_headers: "",
+                    path_parameters: &[],
+                    request_parameters: "{}",
+                    json: true,
+                };
+                let path_params = crate::api::error_report::route_path_parameters(parts);
+                let raised = crate::api::error_report::Raised { path_parameters: &path_params.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect::<Vec<_>>(), ..raised };
+                let id = crate::api::error_report::log_for(pool, clock.now_naive(), &who, parts, &raised, &rcid).await?;
+                return Err(CtxError::Unauthorized {
+                    body: serde_json::json!({
+                        "errors": [{ "message": "Insufficient scopes on access token." }],
+                        "error_report_id": id,
+                    }),
+                    www_authenticate: false,
+                });
+            }
+            other => other?,
+        };
 
         let in_app = match &login {
             Some(l) => matches!(l.source, Source::Session),
