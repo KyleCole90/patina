@@ -1,0 +1,89 @@
+14	graphql: unported operation	spec/selenium/discussions/discussions_reply_attachment_spec.rb spec/selenium/profile/profile_communications_spec.rb
+8	group_category assign_unassigned_members shuffles members	spec/apis/v1/group_categories_api_spec.rb
+7	graphql: GetProgressOverview course id count	spec/selenium/widget_dashboard/student_experience/dashboard_enrollment_state_spec.rb spec/selenium/widget_dashboard/student_experience/dashboard_progress_spec.rb
+7	context_modules#index V2 student reload 500ms debounce	spec/selenium/context_modules_v2/students/course_modules2_student_spec.rb
+6	assignments#show complex override table	spec/selenium/assignments/assignments_show_assign_to_spec.rb spec/selenium/assignments/assignments_create_edit_no_tray_assign_to_spec.rb spec/selenium/assignments/assignment_edit_spec.rb
+6	external/specialized login provider	spec/apis/auth_spec.rb spec/selenium/new_login/otp_page_spec.rb
+5	assignments#show module overrides	spec/selenium/assignments/assignments_show_assign_to_spec.rb spec/selenium/assignments/assignments_create_edit_no_tray_assign_to_spec.rb
+5	learning_object_dates update assignment checkpoints	spec/selenium/context_modules/selective_release/module_selective_release_item_assign_to_spec.rb spec/selenium/discussions/discussion_topic_show_spec.rb
+5	non-form request body	spec/selenium/grades/speedgrader/speedgrader_comments_spec.rb spec/apis/v1/discussion_topics_api_spec.rb
+5	appointment group groups without ORDER BY	spec/apis/v1/appointment_groups_api_spec.rb
+4	non-HTML format	spec/selenium/rcs/user_content_post_processing_spec.rb
+4	graphql: getCoursePeopleQuery non-deterministic asc tie	spec/selenium/people/people_spec.rb
+4	page without a login	spec/selenium/context_modules/context_modules_spec.rb spec/apis/lti/originality_reports_api_spec.rb
+4	assignments#show V2 modules reload 500ms debounce	spec/selenium/context_modules_v2/students/course_modules2_student_spec.rb
+4	BigBlueButton external API call	spec/selenium/conferences/big_blue_button_conference_spec.rb
+3	collaborations web write HTML redirect	spec/selenium/collaborations/collaborations_form_teacher_spec.rb spec/selenium/collaborations/collaborations_teacher_spec.rb spec/selenium/collaborations/collaborations_student_spec.rb
+3	discussion_topic#find_or_create_summary LLM call	spec/selenium/discussions/discussion_topic_show_spec.rb
+3	assignments#show plagiarism or annotation or asset_processor	spec/selenium/context_modules/performance_update/context_modules_student_spec.rb spec/selenium/lti/ims/asset_processor_spec.rb
+3	course locale	spec/apis/v1/courses_api_spec.rb spec/selenium/assignments/assignments_spec.rb
+3	root account locale	spec/selenium/courses/course_sections_spec.rb
+3	learning_object_dates update page mastery paths noop	spec/selenium/course_wiki_pages/course_wiki_page_assign_to_spec.rb spec/selenium/course_wiki_pages/course_wiki_page_create_edit_assign_to_spec.rb
+3	assignment update linked submittable or module tag	spec/selenium/assignments/assignments_quizzes_spec.rb spec/selenium/calendar/calendar2_agenda_spec.rb spec/selenium/assignments/assignments_discussion_spec.rb
+3	SNS push notification endpoint creation	spec/apis/v1/communication_channels_api_spec.rb
+3	conference recording_ready plugin JWT	spec/apis/v1/conferences_api_spec.rb
+2	graphql: GetStudentAssignment several assigned assessments	spec/selenium/assignments/assignments_index_peer_review_spec.rb
+2	assignment update external tool peer reviews	spec/selenium/assignments/assignment_edit_spec.rb
+2	turnitin_outcomes_placement sourcedid + processor	spec/apis/lti/lti_api_spec.rb
+2	file_session session near a logout	spec/selenium/files_v2/files_toggle_spec.rb spec/selenium/authorization/application_spec.rb
+2	submissions/previews#show canvadocs	spec/selenium/assignments/assignments_submissions_student_spec.rb
+2	user merge data beyond logins and channels	spec/selenium/people/users_spec.rb
+2	custom column data BadRequest error report	spec/apis/v1/custom_gradebook_column_data_api_spec.rb
+2	web_conference long_running active? check	spec/selenium/conferences/big_blue_button_conference_spec.rb spec/selenium/dashboard/dashboard_spec.rb
+2	kaltura startSession	spec/apis/v1/services_api_spec.rb
+2	assignment complex param external_tool_tag_attributes	spec/selenium/assignments/assignments_spec.rb
+1	graphql: GetStudentAssignment unreadable submission	spec/selenium/assignments/assignments_index_peer_review_spec.rb
+1	graphql: gradebook student moderated submission	spec/selenium/grades/enhanced_srgb/srgb_anonymous_moderated_spec.rb
+1	graphql: gradebook unpublished moderated submission	spec/selenium/grades/enhanced_srgb/srgb_anonymous_moderated_spec.rb
+1	lti 1.3 html launch	spec/selenium/assignments/assignments_external_tool_spec.rb
+1	graphql: GetStudentAssignment assignment kind	spec/selenium/assignments/assignments_index_peer_review_spec.rb
+1	assignment complex param moderated_grading	spec/selenium/assignments/assignments_moderated_spec.rb
+1	assignment update external tool line items	spec/selenium/assignments/assignments_external_tool_spec.rb
+1	user locale, time zone or pronouns	spec/selenium/profile/profile_spec.rb
+1	assignment destroy cascading submissions or linked items	spec/selenium/calendar/calendar2_month_spec.rb
+1	profile#settings several access_tokens	spec/selenium/profile/profile_spec.rb
+1	assignment create non-UTC user time zone	spec/selenium/assignments/assignments_spec.rb
+1	lti_apps index multi-page bookmarked Link	spec/apis/lti/lti_app_api_spec.rb
+1	lti_apps index bookmarked pagination page	spec/apis/lti/lti_app_api_spec.rb
+1	assignment update complex existing assignment	spec/selenium/assignments/assignments_spec.rb
+1	lti_apps multi-page bookmarked Link	spec/apis/lti/lti_app_api_spec.rb
+1	lti_apps bookmarked pagination page	spec/apis/lti/lti_app_api_spec.rb
+1	users#show enrollment order ties	spec/selenium/enrollment/temporary_enrollment_spec.rb
+1	LTI developer key	spec/apis/v1/developer_keys_spec.rb
+1	discussion_topic#insight PromptPresenter	spec/selenium/discussions/insight/discussion_insight_spec.rb
+1	resource_selection complex param	spec/selenium/lti/ims/platform_notification_service_spec.rb
+1	roster_user profiles page own profile	spec/selenium/people/people_spec.rb
+1	account users include_deleted_users	spec/apis/v1/users_api_spec.rb
+1	assignments#assign_peer_reviews creates assessment requests and reminders	spec/selenium/assignments/assignments_peer_reviews_spec.rb
+1	assignment create non-simple submission_types	spec/selenium/assignments/assignments_quizzes_spec.rb
+1	single_due_at from applied override dates	spec/selenium/differentiated_assignments/da_calendar_dashboard_spec.rb
+1	remember_me SessionPersistenceToken	spec/selenium/new_login/sign_in_page_spec.rb
+1	graphql: commentBankItemsCount other user	spec/selenium/grades/speedgrader/speedgrader_comment_library_spec.rb
+1	CSRF token	spec/selenium/grades/speedgrader/speedgrader_comment_library_spec.rb
+1	accounts#settings external_integration_keys	spec/selenium/admin/admin_settings_tab_spec.rb
+1	quiz_submissions create lockdown browser	spec/apis/v1/quizzes/quiz_submissions_api_spec.rb
+1	quiz complete lockdown browser check	spec/apis/v1/quizzes/quiz_submissions_api_spec.rb
+1	submissions#resubmit_to_turnitin external turnitin job	spec/selenium/grades/speedgrader/speedgrader_teacher_submission_spec.rb
+1	quiz answer lockdown browser check	spec/apis/v1/quizzes/quiz_submission_questions_api_spec.rb
+1	login/canvas non-en locale	spec/selenium/browser_operations/cdn_spec.rb
+1	web_conference create calendar_event	spec/selenium/conferences/big_blue_button_conference_spec.rb
+1	conferences HTML page / BBB plugin	spec/selenium/conferences/big_blue_button_conference_spec.rb
+1	override update module progression relock	spec/apis/v1/assignment_overrides_spec.rb
+1	override update preloaded student_ids order	spec/apis/v1/assignment_overrides_spec.rb
+1	role not found (BadRequest)	spec/apis/v1/enrollments_api_spec.rb
+1	submissions#show plagiarism	spec/selenium/assignments/assignments_peer_reviews_spec.rb
+1	users#media_download Kaltura client	spec/apis/v1/submissions_api_spec.rb
+1	course csp_settings with external tools	spec/apis/v1/csp_settings_spec.rb
+1	csp_settings with external tools	spec/apis/v1/csp_settings_spec.rb
+1	become_user_id masquerade confirmation	spec/selenium/collaborations/collaborations_teacher_spec.rb
+1	root locale, time zone or services	spec/selenium/courses/course_sections_spec.rb
+1	conversations#unread_count (owned by chrome)	spec/apis/v1/conversations_api_spec.rb
+1	graphql: UpdateDiscussionTopic overrides	spec/selenium/discussions/discussions_edit_page_spec.rb
+1	graphql: UpdateDiscussionTopic topic state: unpublished	spec/selenium/discussions/discussions_edit_page_spec.rb
+1	assignment update test_mode sync SLM edge case	spec/selenium/discussions/discussions_edit_page_spec.rb
+1	discussion_topic#update lock graded topic	spec/apis/v1/discussion_topics_api_spec.rb
+1	discussion_topic#update assignment group_category_id	spec/apis/v1/discussion_topics_api_spec.rb
+1	discussion_topic#update graded dates or sections	spec/apis/v1/discussion_topics_api_spec.rb
+1	insufficient scopes on access token	spec/apis/v1/token_scoping_api_spec.rb
+1	discussion_topic#duplicate model duplication	spec/selenium/discussions/discussions_index_page_teacher_v2_spec.rb
+1	convert_tag_overrides checkpointed discussion	spec/selenium/context_modules/selective_release/module_selective_release_item_assign_to_spec.rb

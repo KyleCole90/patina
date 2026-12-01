@@ -1,0 +1,10 @@
+     11 GetAccountNotificationPreferences
+      7 GetProgressOverview
+      4 GetStudentAssignmentWithReviewerSubmission
+      4 getCoursePeopleQuery
+      3 UpdateDiscussionTopic
+      2 UpdateAccountNotificationPreferences
+      1 SpeedGraderLegacy_CommentBankItemsCount
+      1 GetMentionableUsers
+      1 GradebookSubmissionsQuery
+      1 GradebookStudentQuery
