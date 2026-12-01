@@ -2536,6 +2536,19 @@ async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
         return Err(Fallback("graphql: CreateDiscussionEntry precheck"));
     }
 
+    // `submit_homework`'s own fallbacks (notifications, the grade change audit
+    // partition, conditional release), checked before the entry is written
+    let submit_ids = first_submission_assignment.into_iter().chain(checkpoint_submits.iter().map(|(aid, _)| *aid));
+    for aid in submit_ids {
+        sg::submit_homework_precheck(pool, aid, req.user_id, now)
+            .await
+            .map_err(|_| Fallback("graphql: CreateDiscussionEntry graded topic submit_homework"))?;
+    }
+    if first_submission_assignment.is_some() || !checkpoint_submits.is_empty() {
+        crate::routes::submissions::sub_encryption_key(&req.call)?;
+        flag_env(&req.call).await?;
+    }
+
     let update_last_reply_at = topic
         .last_reply_at
         .is_none_or(|lr| (now - lr).num_seconds() > 60);

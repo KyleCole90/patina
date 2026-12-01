@@ -4063,6 +4063,31 @@ pub struct SubmitHomeworkResult {
 }
 
 /// Port of `AbstractAssignment#submit_homework(original_student, opts)`.
+/// The checks [`submit_homework`] makes before it writes, for a caller that
+/// writes something else first (a discussion entry) and must not fall back
+/// after that write.
+pub async fn submit_homework_precheck(
+    pool: &PgPool,
+    assignment_id: i64,
+    original_student_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), GradeError> {
+    let Some(asg) = load_grading_assignment(pool, assignment_id).await? else {
+        return Err(GradeError::NotFound);
+    };
+    if load_grading_course(pool, asg.context_id).await?.is_none() {
+        return Err(GradeError::NotFound);
+    }
+    let Some(meta) = load_assignment_submit_meta(pool, assignment_id).await? else {
+        return Err(GradeError::NotFound);
+    };
+    if meta.turnitin_enabled || meta.has_tool_lookup || meta.has_asset_processors {
+        return Err(GradeError::Fallback("submit_homework turnitin/tool/asset_processor"));
+    }
+    let (_, students) = group_students(pool, asg.context_id, asg.group_category_id, original_student_id).await?;
+    check_write_guards(pool, asg.id, &students, now).await
+}
+
 pub async fn submit_homework(
     pool: &PgPool,
     assignment_id: i64,
