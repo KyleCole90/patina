@@ -237,8 +237,9 @@ pub async fn reset_test_student(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
+    let headers = req.headers().clone();
     api::serve_json(app, req, move |call| {
-        reset_test_student_action(call, course_id, lang)
+        reset_test_student_action(call, course_id, lang, headers)
     })
     .await
 }
@@ -250,9 +251,10 @@ pub async fn post_reset_test_student(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
+    let headers = req.headers().clone();
     api::serve_json(app, req, move |call| async move {
         if call.params.get("_method").is_some_and(|m| m.eq_ignore_ascii_case("delete")) {
-            reset_test_student_action(call, course_id, lang).await
+            reset_test_student_action(call, course_id, lang, headers).await
         } else {
             Err(Fallback("POST test_student without _method=delete"))
         }
@@ -1747,7 +1749,7 @@ pub(crate) async fn ensure_test_student(
             let s_tok = random_uuid();
             let per_tok = random_uuid();
             let enr_uuids: Vec<String> = (0..active_secs.len().max(1)).map(|_| random_uuid()).collect();
-            sdb::create_test_student_for_course(
+            let new_id = sdb::create_test_student_for_course(
                 pool,
                 course.id,
                 course.root_account_id,
@@ -1764,7 +1766,12 @@ pub(crate) async fn ensure_test_student(
                 now,
             )
             .await
-            .map_err(|_| Fallback("create test student db"))
+            .map_err(|_| Fallback("create test student db"))?;
+            // the new enrollment's `update_cached_due_dates` (after_commit)
+            let ids = cdb::course_active_assignment_ids(pool, course.id).await?;
+            canvas_db::modules_rows::recompute_slm_for_users(pool, course.id, course.root_account_id, &ids, &[new_id], now)
+                .await?;
+            Ok(new_id)
         }
     }
 }
@@ -1871,16 +1878,107 @@ async fn reset_test_student_action(
     call: Call,
     raw_course: String,
     lang: Option<String>,
+    headers: HeaderMap,
 ) -> Outcome {
     english(&call, lang.as_deref()).await?;
     if let Some(res) = require_user(&call)? {
         return Ok(res);
     }
-    let _course = match find_course_full(&call, &raw_course, false).await? {
+    let course = match find_course_full(&call, &raw_course, false).await? {
         Ok(c) => c,
         Err(res) => return Ok(res),
     };
-    Err(Fallback("courses#reset_test_student cascade destroy"))
+    let pool = call.ctx.app.db.default_pool();
+    let login = call.ctx.login.as_ref().expect("require_user");
+    // `@current_user.fake_student?`, as this course's test student
+    // (`@context.student_view_student` is the one destroyed)
+    let Some(real) = login.real.as_ref().map(|r| r.user.id) else {
+        return Err(Fallback("courses#reset_test_student not in student view"));
+    };
+    let fake = login.user.id;
+    if cdb::existing_test_student_id(pool, course.id).await? != Some(fake) {
+        return Err(Fallback("courses#reset_test_student not in student view"));
+    }
+    // `authorized_action(@context, @real_current_user, :use_student_view)`
+    let scope = GroupScope {
+        users: vec![UserId(real)],
+        courses: vec![CourseId(course.id)],
+        accounts: vec![AccountId(course.account_id), AccountId(course.root_account_id)],
+        ..Default::default()
+    };
+    let mut perm = Perm::load(&call, &scope).await?;
+    let allowed = perm
+        .ask(|p| p.grants(&p.facts.courses[&CourseId(course.id)], Some(UserId(real)), "use_student_view"))
+        .await?;
+    if !allowed {
+        return Err(Fallback("courses#reset_test_student unauthorized html"));
+    }
+    if estore::active_sections_for_course(pool, course.id).await?.len() != 1 {
+        return Err(Fallback("courses#student_view sync multi-section test student"));
+    }
+    if let Some(why) = cdb::reset_test_student_blocker(pool, fake).await? {
+        tracing::info!(why, "reset_test_student cascade");
+        return Err(Fallback("courses#reset_test_student cascade destroy"));
+    }
+    let Some(cookie_key) = call.ctx.app.cookie_key.as_ref() else {
+        return Err(Fallback("courses#reset_test_student missing cookie_key"));
+    };
+    if call.ctx.app.encryption_keys.first().is_none()
+        || cdb::built_in_role_id(pool, "StudentEnrollment", course.root_account_id).await?.is_none()
+    {
+        return Err(Fallback("create test student"));
+    }
+
+    let now = call.ctx.clock.now_naive();
+    let pseudonym_id = cdb::reset_test_student_destroy(pool, fake, now).await?;
+    // `Pseudonym#audit_log_update` (no performing user here)
+    if canvas_db::settings::get(pool, "pseudonym_auditor_killswitch").await?.as_deref() != Some("true") {
+        let hostname = std::env::var("HOSTNAME").unwrap_or_else(|_| "rust".to_string());
+        canvas_db::auth_rows::insert_pseudonym_audit(
+            pool,
+            pseudonym_id,
+            course.root_account_id,
+            0,
+            "deleted",
+            &hostname,
+            &std::process::id().to_string(),
+            &random_uuid_v4(),
+            None,
+            now,
+        )
+        .await?;
+    }
+    // `enter_student_view` with a new test student, after the notice
+    let new_fake = ensure_test_student(&call, &course).await?;
+    let now_ts = call.ctx.clock.now().timestamp();
+    let mut sess = SessionHash::from_headers(cookie_key, &headers, now_ts);
+    use crate::routes::auth::session_cookie::{SessionVal, marshal_hash};
+    let notice = SessionVal::Str(
+        b"The test student has been reset successfully.".to_vec(),
+        canvas_core::marshal::Encoding::Utf8,
+    );
+    sess.set(
+        "flash",
+        marshal_hash(vec![
+            ("discard", SessionVal::Array(Vec::new())),
+            ("flashes", marshal_hash(vec![("notice", notice)])),
+        ]),
+    );
+    sess.set_i64("become_user_id", new_fake);
+    sess.delete("masquerade_return_to");
+    let mut res = crate::redirect::found(&format!("{}/courses/{}", call.origin, course.id));
+    res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(cookie_key, now_ts));
+    Ok(res)
+}
+
+/// A random version 4 uuid, as `SecureRandom.uuid`.
+fn random_uuid_v4() -> String {
+    let mut b = [0u8; 16];
+    let _ = getrandom::fill(&mut b);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
 }
 
 async fn enrollment_invitation_action(

@@ -523,8 +523,8 @@ pub async fn create_test_student_for_course(
         "INSERT INTO public.pseudonyms (
             user_id, account_id, workflow_state, unique_id, unique_id_normalized,
             crypted_password, password_salt, persistence_token, single_access_token,
-            perishable_token, position, created_at, updated_at
-         ) VALUES ($1, $2, 'active', $3, $3, '', '', $4, $5, $6, 1, $7, $7)",
+            perishable_token, position, password_auto_generated, created_at, updated_at
+         ) VALUES ($1, $2, 'active', $3, $3, '', '', $4, $5, $6, 1, true, $7, $7)",
     )
     .bind(new_fake_id)
     .bind(root_account_id)
@@ -578,6 +578,11 @@ pub async fn create_test_student_for_course(
             now,
         )
         .await?;
+        // the enrollment's `after_save :recalculate_enrollment_state` saves it once more
+        sqlx::query("UPDATE public.enrollment_states SET lock_version = 1 WHERE enrollment_id = $1 AND lock_version = 0")
+            .bind(enr_id)
+            .execute(&mut *tx)
+            .await?;
     }
     tx.commit().await?;
     Ok(new_fake_id)

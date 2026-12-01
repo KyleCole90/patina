@@ -5769,3 +5769,76 @@ pub async fn set_concluded_assignments_grading_standard(
     .await
     .map(drop)
 }
+
+/// Why `courses#reset_test_student` can't be served for `user_id`, a course's
+/// test student: what its `User#destroy` and the controller's cascade would
+/// touch beyond the user, pseudonym, enrollment and blank submissions.
+pub async fn reset_test_student_blocker(pool: &PgPool, user_id: i64) -> Result<Option<&'static str>, sqlx::Error> {
+    let checks: [(&str, &str); 22] = [
+        ("enrollments", "(SELECT count(*) FROM public.enrollments WHERE user_id = $1) <> 1"),
+        ("pseudonyms", "(SELECT count(*) FROM public.pseudonyms WHERE user_id = $1) <> 1"),
+        ("scores", "EXISTS (SELECT 1 FROM public.scores sc JOIN public.enrollments e ON e.id = sc.enrollment_id WHERE e.user_id = $1)"),
+        ("submissions", "EXISTS (SELECT 1 FROM public.submissions WHERE user_id = $1 AND (workflow_state <> 'unsubmitted' OR submission_type IS NOT NULL OR score IS NOT NULL OR grade IS NOT NULL))"),
+        ("versions", "EXISTS (SELECT 1 FROM public.versions v JOIN public.submissions s ON s.id = v.versionable_id WHERE v.versionable_type = 'Submission' AND s.user_id = $1)"),
+        ("submission comments", "EXISTS (SELECT 1 FROM public.submission_comments c JOIN public.submissions s ON s.id = c.submission_id WHERE s.user_id = $1)"),
+        ("submission drafts", "EXISTS (SELECT 1 FROM public.submission_drafts d JOIN public.submissions s ON s.id = d.submission_id WHERE s.user_id = $1)"),
+        ("lti results", "EXISTS (SELECT 1 FROM public.lti_results WHERE user_id = $1)"),
+        ("auto grade results", "EXISTS (SELECT 1 FROM public.auto_grade_results g JOIN public.submissions s ON s.id = g.submission_id WHERE s.user_id = $1)"),
+        ("assessment requests", "EXISTS (SELECT 1 FROM public.assessment_requests WHERE user_id = $1 OR assessor_id = $1)"),
+        ("provisional grades", "EXISTS (SELECT 1 FROM public.moderated_grading_provisional_grades g JOIN public.submissions s ON s.id = g.submission_id WHERE s.user_id = $1)"),
+        ("moderation selections", "EXISTS (SELECT 1 FROM public.moderated_grading_selections WHERE student_id = $1)"),
+        ("originality reports", "EXISTS (SELECT 1 FROM public.originality_reports r JOIN public.submissions s ON s.id = r.submission_id WHERE s.user_id = $1)"),
+        ("moderation events", "EXISTS (SELECT 1 FROM public.anonymous_or_moderation_events e JOIN public.submissions s ON s.id = e.submission_id WHERE s.user_id = $1)"),
+        ("quiz submissions", "EXISTS (SELECT 1 FROM public.quiz_submissions WHERE user_id = $1)"),
+        ("outcome results", "EXISTS (SELECT 1 FROM public.learning_outcome_results WHERE user_id = $1)"),
+        ("group memberships", "EXISTS (SELECT 1 FROM public.group_memberships WHERE user_id = $1)"),
+        ("observers", "EXISTS (SELECT 1 FROM public.user_observers WHERE user_id = $1 OR observer_id = $1)"),
+        ("eportfolios", "EXISTS (SELECT 1 FROM public.eportfolios WHERE user_id = $1)"),
+        ("account users", "EXISTS (SELECT 1 FROM public.account_users WHERE user_id = $1)"),
+        ("channels", "EXISTS (SELECT 1 FROM public.communication_channels WHERE user_id = $1)"),
+        ("account associations or filters", "EXISTS (SELECT 1 FROM public.user_account_associations WHERE user_id = $1) OR EXISTS (SELECT 1 FROM public.gradebook_filters WHERE user_id = $1)"),
+    ];
+    for (why, cond) in checks {
+        let hit: bool = sqlx::query_scalar(&format!("SELECT {cond}")).bind(user_id).fetch_one(pool).await?;
+        if hit {
+            return Ok(Some(why));
+        }
+    }
+    Ok(None)
+}
+
+/// `User#destroy` for a blank test student (see [`reset_test_student_blocker`]):
+/// its enrollment and enrollment state, pseudonym and user marked deleted, and the
+/// controller's `all_submissions.destroy_all`. Returns the pseudonym id.
+pub async fn reset_test_student_destroy(pool: &PgPool, user_id: i64, now: NaiveDateTime) -> Result<i64, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("UPDATE public.enrollments SET workflow_state = 'deleted', updated_at = $2 WHERE user_id = $1")
+        .bind(user_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "UPDATE public.enrollment_states SET state = 'deleted', state_is_current = true, state_started_at = NULL,
+           state_valid_until = NULL, lock_version = lock_version + 1, updated_at = $2
+         WHERE enrollment_id IN (SELECT id FROM public.enrollments WHERE user_id = $1)",
+    )
+    .bind(user_id)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM public.submissions WHERE user_id = $1").bind(user_id).execute(&mut *tx).await?;
+    let pseudonym_id: i64 = sqlx::query_scalar(
+        "UPDATE public.pseudonyms SET workflow_state = 'deleted', deleted_at = $2, updated_at = $2 WHERE user_id = $1 RETURNING id",
+    )
+    .bind(user_id)
+    .bind(now)
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query("UPDATE public.users SET workflow_state = 'deleted', deleted_at = $2, updated_at = $2 WHERE id = $1")
+        .bind(user_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(pseudonym_id)
+}
