@@ -853,14 +853,16 @@ async fn update_user_ann_lock_pref(
 
 async fn enqueue_delayed_post_job(
     pool: &canvas_db::PgPool,
+    is_announcement: bool,
     topic_id: i64,
     run_at: NaiveDateTime,
     now: NaiveDateTime,
 ) -> Result<(), Fallback> {
     let default_shard_id = canvas_db::default_shard_id(pool).await.map_err(db_err)?;
     let job = canvas_jobs::ruby::RubyJob::PerformableMethod(
+        // the record's own class (`Announcement` is an STI subclass)
         canvas_jobs::ruby::PerformableMethod::on_record(
-            "DiscussionTopic",
+            if is_announcement { "Announcement" } else { "DiscussionTopic" },
             topic_id,
             "update_based_on_date",
         )
@@ -1627,7 +1629,7 @@ async fn create_discussion_topic(req: &GqlRequest, apollo: bool, widget: bool) -
     .map_err(db_err)?;
 
     if let Some(run_at) = delayed_post_at {
-        enqueue_delayed_post_job(pool, topic_id, run_at, now).await?;
+        enqueue_delayed_post_job(pool, is_announcement, topic_id, run_at, now).await?;
     }
     // `refresh_subtopics`: each group's child topic copies a few of the root's attributes
     if let Some(groups) = &sub_groups {
@@ -2688,8 +2690,6 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
         Some("graphql: UpdateDiscussionTopic topic state: graded conversion")
     } else if topic.is_section_specific {
         Some("graphql: UpdateDiscussionTopic topic state: section specific")
-    } else if topic.require_initial_post {
-        Some("graphql: UpdateDiscussionTopic topic state: initial post")
     } else if topic.locked {
         Some("graphql: UpdateDiscussionTopic topic state: locked")
     } else {
@@ -2956,17 +2956,23 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
     let admins_only = lock_at.is_some_and(|d| d < now);
     // `process_future_date_inputs`: a published topic posting later is post_delayed
     let post_delayed = delayed_post_at.is_some_and(|d| d > now);
-    if topic.unlock_at.is_some_and(|d| d > now) {
+    let delayed_changed = delayed_post_at != cur_delayed;
+    // `process_future_date_inputs` moves an active topic to post_delayed only
+    // when a date changed; an unchanged future date keeps it active
+    if post_delayed && !delayed_changed {
         return fb("graphql: UpdateDiscussionTopic unlock date");
     }
-    let delayed_changed = delayed_post_at != cur_delayed;
+    // outside test mode `clear_stream_items` is a job that also clears Redis
+    if topic.is_announcement() && post_delayed && !req.call.ctx.app.test_mode {
+        return fb("graphql: UpdateDiscussionTopic announcement stream clear job");
+    }
     // an announcement update broadcasts only with `notify_users` (its state stays
     // active); `validates :message, presence: true`
     if topic.is_announcement() && message.as_deref().is_none_or(|m| m.trim().is_empty()) {
         return fb("graphql: UpdateDiscussionTopic announcement message");
     }
     let ann_broadcast = if topic.is_announcement() && notify_users {
-        if post_delayed || admins_only || delayed_changed {
+        if post_delayed || admins_only {
             return fb("graphql: UpdateDiscussionTopic announcement visibility");
         }
         crate::notifications::plan_announcement(
@@ -3156,9 +3162,14 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
         gw12::link_topic_assignment(pool, topic.id, *asg_id).await.map_err(db_err)?;
     }
 
+    // `should_clear_all_stream_items?`: an announcement that isn't available yet
+    // after a date change (here: active to post_delayed)
+    if topic.is_announcement() && post_delayed {
+        canvas_db::discussions_store::delete_topic_stream_items(pool, topic.id).await.map_err(db_err)?;
+    }
     if delayed_changed {
         if let Some(run_at) = delayed_post_at {
-            enqueue_delayed_post_job(pool, topic.id, run_at, now).await?;
+            enqueue_delayed_post_job(pool, topic.is_announcement(), topic.id, run_at, now).await?;
         }
     }
     if let Some(att) = &new_file {
