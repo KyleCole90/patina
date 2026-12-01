@@ -621,8 +621,15 @@ pub(crate) async fn insight(
         return Ok(call.json(json!({ "workflow_state": Value::Null })));
     };
     if matches!(ins.workflow_state.as_str(), "completed" | "failed") {
-        // Terminal state requires `needs_processing?` (`PromptPresenter` SHA-256 hashes).
-        return Err(Fallback("discussion_topic#insight PromptPresenter"));
+        let super::ResolvedContext::Course(course) = &ctx else {
+            return Err(Fallback("discussion_topic#insight PromptPresenter"));
+        };
+        let (needs, ids) = super::llm_summary::insight_processing(pool, topic.id, course.id, ins.id).await?;
+        return Ok(call.json(json!({
+            "workflow_state": ins.workflow_state,
+            "needs_processing": needs,
+            "student_ids_needs_processing": ids,
+        })));
     }
     Ok(call.json(json!({ "workflow_state": ins.workflow_state })))
 }

@@ -141,3 +141,37 @@ pub(super) async fn generate(call: &Call, topic_id: i64, root_account_id: i64, m
         .await?;
     Ok(error(call, StatusCode::UNPROCESSABLE_ENTITY, UNABLE))
 }
+
+/// `DiscussionTopicInsight#needs_processing?` and `#student_ids_needs_processing`.
+/// An entry is unprocessed unless an insight entry stores the `hash_for_dynamic_content`
+/// of its `PromptPresenter#content_for_insight`. A stored hash that isn't 64 hex digits
+/// can't equal that SHA-256, so when no candidate's stored hash could, every candidate
+/// is unprocessed without building the content; otherwise Rails computes the hashes.
+pub(super) async fn insight_processing(
+    pool: &canvas_db::PgPool,
+    topic_id: i64,
+    course_id: i64,
+    insight_id: i64,
+) -> Result<(bool, Vec<String>), Fallback> {
+    let entries = canvas_db::llm_rows::insight_candidate_entries(pool, topic_id, course_id).await?;
+    let entry_ids: Vec<i64> = entries.iter().map(|(id, _)| *id).collect();
+    if canvas_db::llm_rows::insight_entries_have_real_hash(pool, topic_id, &entry_ids).await? {
+        return Err(Fallback("discussion_topic#insight PromptPresenter"));
+    }
+    // `locale`: the course's, else `I18n.default_locale`
+    let locale = canvas_db::llm_rows::course_locale(pool, course_id).await?.unwrap_or_else(|| "en".into());
+    let processed = canvas_db::llm_rows::processed_insight_entries(pool, topic_id, insight_id, &locale).await?;
+    let deleted: Vec<String> = processed
+        .iter()
+        .filter(|(state, _)| state == "deleted")
+        .map(|(_, user)| user.map_or(String::new(), |u| u.to_string()))
+        .collect();
+    let needs = !entries.is_empty() || !deleted.is_empty();
+    let mut ids: Vec<String> = Vec::new();
+    for id in entries.iter().map(|(_, u)| u.to_string()).chain(deleted) {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    Ok((needs, ids))
+}
