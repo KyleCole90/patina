@@ -1214,6 +1214,93 @@ async fn mark_rce_favorite_action(e: &Env<'_>, acc: AccountRow, tool_id: i64) ->
     Ok(e.call.json(json!({ "rce_favorite_tool_ids": rel })))
 }
 
+/// `POST /api/v1/accounts/:account_id/external_tools/top_nav_favorites/:id`
+pub async fn add_top_nav_favorite(
+    State(app): State<AppState>,
+    Path((account_id, tool_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, move |call| async move {
+        if let Some(err) = require_user_halt(&call) {
+            return Ok(err);
+        }
+        let e = Env::new(&call).await?;
+        let tid = e.local_id(path_id(&tool_id)?)?;
+        let Some(acc) = e.find_account(path_id(&account_id)?).await? else {
+            return e.render(ApiError::NotFound);
+        };
+        if !e.grants_account(acc.id, "manage_lti_add").await? {
+            return e.render(ApiError::Unauthorized);
+        }
+        let chain = db::account_chain(e.pool, acc.id).await?;
+        let account_ids: Vec<i64> = chain.iter().map(|a| a.id).collect();
+        // `Lti::ToolFinder.from_id(params[:id], @context)`
+        let tools = db::list_active_tools_for_contexts(e.pool, &[], &account_ids, &[]).await?;
+        let Some(tool) = tools.iter().find(|t| t.id == tid) else {
+            return e.render(ApiError::NotFound);
+        };
+        if tool.lti_version != "1.1" {
+            // `filter_by_unavailable_context_controls`
+            return Err(Fallback("top_nav_favorite 1.3 tool context controls"));
+        }
+        let placements: Vec<String> = db::placements_for_tools(e.pool, &[tool.id]).await?.into_iter().map(|(_, p)| p).collect();
+        if !has_placement(tool, &placements, "top_navigation") {
+            return e.render(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({ "message": "Tool does not have top_navigation placement" }),
+            ));
+        }
+        let mut ids = account_chain_i64_list(&chain, "top_nav_favorite_tool_ids").unwrap_or_default();
+        let gid = e.shard * IDS_PER_SHARD + tool.id;
+        if !ids.contains(&gid) {
+            ids.push(gid);
+        }
+        if ids.len() > 2 {
+            // the stale-id cleanup reads every top_navigation tool in the chain
+            return Err(Fallback("top_nav_favorite more than 2 ids"));
+        }
+        save_account_favorites(&e, &acc, "top_nav_favorite_tool_ids", &ids).await?;
+        let rel: Vec<i64> = ids.iter().map(|&g| g % IDS_PER_SHARD).collect();
+        Ok(e.call.json(json!({ "top_nav_favorite_tool_ids": rel })))
+    })
+    .await
+}
+
+/// `DELETE /api/v1/accounts/:account_id/external_tools/top_nav_favorites/:id`
+pub async fn remove_top_nav_favorite(
+    State(app): State<AppState>,
+    Path((account_id, tool_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, move |call| async move {
+        if let Some(err) = require_user_halt(&call) {
+            return Ok(err);
+        }
+        let e = Env::new(&call).await?;
+        let Some(acc) = e.find_account(path_id(&account_id)?).await? else {
+            return e.render(ApiError::NotFound);
+        };
+        if !e.grants_account(acc.id, "manage_lti_delete").await? {
+            return e.render(ApiError::Unauthorized);
+        }
+        let chain = db::account_chain(e.pool, acc.id).await?;
+        let mut ids = account_chain_i64_list(&chain, "top_nav_favorite_tool_ids").unwrap_or_default();
+        // `Shard.global_id_for(params[:id])`
+        let gid = match canvas_core::id::GlobalId::parse(&tool_id) {
+            Some(g) if g.shard() == 0 => e.shard * IDS_PER_SHARD + g.local(),
+            Some(g) => g.shard() * IDS_PER_SHARD + g.local(),
+            None => return Err(Fallback("top_nav_favorite non-numeric id")),
+        };
+        if let Some(i) = ids.iter().position(|&x| x == gid) {
+            ids.remove(i);
+            save_account_favorites(&e, &acc, "top_nav_favorite_tool_ids", &ids).await?;
+        }
+        let rel: Vec<i64> = ids.iter().map(|&g| g % IDS_PER_SHARD).collect();
+        Ok(e.call.json(json!({ "top_nav_favorite_tool_ids": rel })))
+    })
+    .await
+}
+
 async fn unmark_rce_favorite_action(e: &Env<'_>, acc: AccountRow, tool_id: i64) -> Outcome {
     if !e.grants_account(acc.id, "manage_lti_edit").await? {
         return e.render(ApiError::Unauthorized);
@@ -1256,6 +1343,12 @@ async fn save_account_rce_favorites(
     acc: &AccountRow,
     fav_ids: &[i64],
 ) -> Result<(), Fallback> {
+    save_account_favorites(e, acc, "rce_favorite_tool_ids", fav_ids).await
+}
+
+/// `@context.settings[key] = { value: ids }; @context.save!` for an
+/// inheritable id-list setting.
+async fn save_account_favorites(e: &Env<'_>, acc: &AccountRow, setting: &str, fav_ids: &[i64]) -> Result<(), Fallback> {
     let mut pairs = match acc.settings.as_deref().filter(|s| !s.trim().is_empty()) {
         Some(raw) => match yaml::decode(raw).map_err(|_| Fallback("account settings YAML"))? {
             YamlVal::Hash(p) | YamlVal::HashWithIndifferentAccess(p) => p,
@@ -1268,9 +1361,9 @@ async fn save_account_rce_favorites(
         YamlVal::Symbol("value".into()),
         YamlVal::Array(fav_ids.iter().map(|&id| YamlVal::Int(id)).collect()),
     )]);
-    let key = YamlVal::Symbol("rce_favorite_tool_ids".into());
+    let key = YamlVal::Symbol(setting.into());
     if let Some(slot) = pairs.iter_mut().find(|(k, _)| {
-        matches!(k, YamlVal::Symbol(s) | YamlVal::Str(s) if s == "rce_favorite_tool_ids")
+        matches!(k, YamlVal::Symbol(s) | YamlVal::Str(s) if s == setting)
     }) {
         slot.1 = val_entry;
     } else {

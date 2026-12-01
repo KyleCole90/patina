@@ -230,6 +230,10 @@ pub fn routes() -> Router<AppState> {
             ),
         )
         .route(
+            "/api/v1/accounts/{account_id}/external_tools/top_nav_favorites/{id}",
+            ported(post(external_tools::add_top_nav_favorite).delete(external_tools::remove_top_nav_favorite)),
+        )
+        .route(
             "/api/v1/accounts/{account_id}/external_tools/rce_favorites/{id}",
             ported(
                 post(external_tools::mark_rce_favorite).delete(external_tools::unmark_rce_favorite),
