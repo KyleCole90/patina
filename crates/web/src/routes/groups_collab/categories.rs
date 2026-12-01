@@ -563,19 +563,111 @@ fn parse_cat_params(call: &Call, is_course: bool, deadline_enabled: bool) -> Res
     })
 }
 
-/// `assign_unassigned_members` shuffles `unassigned_users` into the groups,
-/// so only the case with nobody to place is deterministic: it then just
-/// returns (`distribute_members_among_groups` with no members).
-async fn require_no_unassigned(call: &Call, parsed: &ParsedCatParams, ctx: &ContextObj, category: Option<i64>) -> Result<(), Fallback> {
-    if !parsed.assign_unassigned {
+/// Side effects of `assign_unassigned_members` the port doesn't model:
+/// auto leaders, the membership notification, a due-date recompute for the
+/// category's assignments and completing a running progress.
+async fn require_distributable(
+    call: &Call,
+    parsed: &ParsedCatParams,
+    ctx: &ContextObj,
+    existing: Option<&gdb::GroupCategoryRow>,
+) -> Result<(), Fallback> {
+    if !parsed.assign_unassigned || ctx.as_course().is_none() {
         return Ok(());
     }
-    let Some(course) = ctx.as_course() else { return Ok(()) };
     let pool = call.ctx.app.db.default_pool();
-    if gdb::course_students_not_in_category_groups(pool, course.id, category).await? > 0 {
-        return Err(Fallback("group_category assign_unassigned_members shuffles members"));
+    if parsed.auto_leader.is_some() || existing.is_some_and(|c| c.auto_leader.is_some()) {
+        return Err(Fallback("assign_unassigned_members auto leader"));
+    }
+    if gdb::notification_exists(pool, "New Context Group Membership").await? {
+        return Err(Fallback("assign_unassigned_members notification"));
+    }
+    if let Some(cat) = existing {
+        if gdb::category_has_course_assignments(pool, "Course", ctx.id(), cat.id).await?
+            || gdb::category_active_groups_and_progress(pool, cat.id).await?.1
+        {
+            return Err(Fallback("assign_unassigned_members recompute or progress"));
+        }
     }
     Ok(())
+}
+
+/// `distribute_members_among_groups(unassigned_users, groups.active)`, after
+/// `require_distributable`. Members are shuffled (rule 3: only counts, sizes
+/// and each member placed once are comparable with Rails).
+async fn distribute_unassigned(
+    tx: &mut canvas_db::PgConnection,
+    ctx: &ContextObj,
+    cat_id: i64,
+    allows_multiple: bool,
+    clock: &crate::ctx::Clock,
+) -> Result<(), Fallback> {
+    let groups = gdb::category_active_groups_with_sizes(tx, cat_id).await?;
+    let scope: Vec<i64> = if allows_multiple { Vec::new() } else { groups.iter().map(|g| g.0).collect() };
+    let mut members = gdb::course_users_not_in_groups(tx, ctx.id(), &scope).await?;
+    if groups.is_empty() || members.is_empty() {
+        return Ok(());
+    }
+    let allocation = water_allocation(members.len() as i64, &groups);
+    for i in (1..members.len()).rev() {
+        members.swap(i, (random_u64() % (i as u64 + 1)) as usize);
+    }
+    for (gid, _, _) in &groups {
+        let n = allocation[gid] as usize;
+        if n == 0 {
+            continue;
+        }
+        let take = members.split_off(members.len().saturating_sub(n));
+        // `bulk_insert_group_memberships`: one `Time.zone.now` per group
+        let now = clock.now_naive();
+        for uid in take {
+            let uuid = generate_uuid();
+            gdb::insert_group_membership(tx, *gid, uid, "accepted", false, ctx.root_account_id(), &uuid, now).await?;
+        }
+    }
+    // `finish_group_member_assignment` (no auto leader or assignments here)
+    gdb::touch_category_groups(tx, cat_id, clock.now_naive()).await?;
+    Ok(())
+}
+
+/// `reserve_space_for_members_in_groups`: fill the emptiest groups level by
+/// level, capped by `max_membership`.
+fn water_allocation(member_count: i64, groups: &[(i64, Option<i32>, i64)]) -> HashMap<i64, i64> {
+    let mut alloc: HashMap<i64, i64> = groups.iter().map(|g| (g.0, 0)).collect();
+    let mut available: Vec<&(i64, Option<i32>, i64)> = groups.iter().collect();
+    available.sort_by_key(|g| g.2);
+    let level = |g: &(i64, Option<i32>, i64), a: &HashMap<i64, i64>| g.2 + a[&g.0];
+    let mut remaining = member_count;
+    while remaining > 0 {
+        available.retain(|g| g.1.is_none_or(|m| level(g, &alloc) < m as i64));
+        if available.is_empty() {
+            break;
+        }
+        let low = level(available[0], &alloc);
+        let lowest: Vec<i64> = available.iter().take_while(|g| level(g, &alloc) == low).map(|g| g.0).collect();
+        let mut height = available.get(lowest.len()).map_or(i64::MAX, |g| level(g, &alloc) - low);
+        for g in available.iter().take(lowest.len()) {
+            if let Some(m) = g.1 {
+                height = height.min(m as i64 - level(g, &alloc));
+            }
+        }
+        if height == 0 {
+            break;
+        }
+        let n = lowest.len() as i64;
+        if height != i64::MAX && n * height < remaining {
+            for id in &lowest {
+                *alloc.get_mut(id).unwrap() += height;
+            }
+            remaining -= n * height;
+        } else {
+            for (i, id) in lowest.iter().enumerate() {
+                *alloc.get_mut(id).unwrap() += remaining / n + i64::from((i as i64) < remaining % n);
+            }
+            remaining = 0;
+        }
+    }
+    alloc
 }
 
 /// `GroupCategory#create_groups(num)` from the `auto_create_groups` after_save hook:
@@ -672,7 +764,7 @@ async fn create_action(call: Call, input: ContextInput, lang: Option<String>) ->
     if let Some(why) = parsed.needs_fallback {
         return Err(Fallback(why));
     }
-    require_no_unassigned(&call, &parsed, &ctx, None).await?;
+    require_distributable(&call, &parsed, &ctx, None).await?;
 
     // Validations matching `app/models/group_category.rb`
     let name = parsed.name.as_deref().unwrap_or("");
@@ -731,6 +823,9 @@ async fn create_action(call: Call, input: ContextInput, lang: Option<String>) ->
     .await?;
     if let Some(count) = parsed.create_group_count {
         create_groups(&mut tx, &ctx, cat.id, name, parsed.group_limit, count, now).await?;
+        if parsed.assign_unassigned {
+            distribute_unassigned(&mut tx, &ctx, cat.id, false, &call.ctx.clock).await?;
+        }
     }
     tx.commit().await?;
 
@@ -805,7 +900,7 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
     if let Some(why) = parsed.needs_fallback {
         return Err(Fallback(why));
     }
-    require_no_unassigned(&call, &parsed, &ctx, Some(cat.id)).await?;
+    require_distributable(&call, &parsed, &ctx, Some(&cat)).await?;
 
     // If changing self_signup to "restricted", check has_heterogenous_group?
     if parsed.self_signup.as_deref() == Some("restricted")
@@ -877,6 +972,10 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
     }
     if let Some(count) = parsed.create_group_count {
         create_groups(&mut tx, &ctx, cat.id, effective_name, parsed.group_limit, count, now).await?;
+        if parsed.assign_unassigned && ctx.as_course().is_some() {
+            let multiple = matches!(cat.role.as_deref(), Some("student_organized" | "communities"));
+            distribute_unassigned(&mut tx, &ctx, cat.id, multiple, &call.ctx.clock).await?;
+        }
     }
     tx.commit().await?;
 
@@ -1929,4 +2028,32 @@ fn csv_response(body: String, filename: &str) -> Response {
         res.headers_mut().insert(header::CONTENT_DISPOSITION, v);
     }
     res
+}
+
+#[cfg(test)]
+mod water_tests {
+    use super::water_allocation;
+
+    fn sizes(n: i64, groups: &[(i64, Option<i32>, i64)]) -> Vec<i64> {
+        let a = water_allocation(n, groups);
+        groups.iter().map(|g| a[&g.0]).collect()
+    }
+
+    #[test]
+    fn splits_evenly_into_empty_groups() {
+        assert_eq!(sizes(6, &[(1, None, 0), (2, None, 0), (3, None, 0)]), [2, 2, 2]);
+        assert_eq!(sizes(7, &[(1, None, 0), (2, None, 0), (3, None, 0)]), [3, 2, 2]);
+    }
+
+    #[test]
+    fn fills_the_emptiest_groups_first() {
+        // the header example in group_category.rb: levels 0,1,3 with 5 members
+        assert_eq!(sizes(5, &[(1, None, 3), (2, None, 1), (3, None, 0)]), [0, 2, 3]);
+    }
+
+    #[test]
+    fn respects_max_membership() {
+        assert_eq!(sizes(10, &[(1, Some(2), 0), (2, None, 0)]), [2, 8]);
+        assert_eq!(sizes(10, &[(1, Some(2), 0), (2, Some(3), 0)]), [2, 3]);
+    }
 }

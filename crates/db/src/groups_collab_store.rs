@@ -4077,3 +4077,51 @@ pub async fn course_students_not_in_category_groups(pool: &PgPool, course_id: i6
     .fetch_one(pool)
     .await
 }
+
+/// `groups.active` of a category with `g.users.size` (non-deleted memberships of
+/// non-deleted users), in the order Rails loads them: no `ORDER BY`.
+pub async fn category_active_groups_with_sizes(
+    conn: &mut PgConnection,
+    category_id: i64,
+) -> Result<Vec<(i64, Option<i32>, i64)>, Error> {
+    sqlx::query_as(
+        "SELECT g.id, g.max_membership,
+                (SELECT COUNT(*) FROM public.group_memberships gm JOIN public.users u ON u.id = gm.user_id
+                  WHERE gm.group_id = g.id AND gm.workflow_state <> 'deleted' AND u.workflow_state <> 'deleted')
+         FROM public.groups g WHERE g.group_category_id = $1 AND g.workflow_state <> 'deleted'",
+    )
+    .bind(category_id)
+    .fetch_all(conn)
+    .await
+}
+
+/// `course.users_not_in_groups(groups)`: distinct not-ended students with no
+/// live membership in `group_ids` (every student when `group_ids` is empty).
+pub async fn course_users_not_in_groups(
+    conn: &mut PgConnection,
+    course_id: i64,
+    group_ids: &[i64],
+) -> Result<Vec<i64>, Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT users.id FROM public.users
+         JOIN public.enrollments ON enrollments.user_id = users.id
+          AND enrollments.workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive')
+         WHERE enrollments.course_id = $1 AND enrollments.type = 'StudentEnrollment'
+           AND (cardinality($2::bigint[]) = 0 OR NOT EXISTS (SELECT * FROM public.group_memberships gm
+                WHERE gm.user_id = users.id AND gm.workflow_state <> 'deleted' AND gm.group_id = ANY($2)))",
+    )
+    .bind(course_id)
+    .bind(group_ids)
+    .fetch_all(conn)
+    .await
+}
+
+/// `Group.where(id: category.groups).touch_all`.
+pub async fn touch_category_groups(conn: &mut PgConnection, category_id: i64, now: NaiveDateTime) -> Result<u64, Error> {
+    sqlx::query("UPDATE public.groups SET updated_at = $2 WHERE group_category_id = $1")
+        .bind(category_id)
+        .bind(now)
+        .execute(conn)
+        .await
+        .map(|r| r.rows_affected())
+}
