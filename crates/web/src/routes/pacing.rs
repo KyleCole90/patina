@@ -8,6 +8,7 @@
 //! - `PUT /api/v1/courses/:course_id/course_pacing/:id` (`course_paces#update`)
 //! - `DELETE /api/v1/courses/:course_id/course_pacing/:id` (`course_paces#destroy`)
 
+mod blackout_dates;
 mod compress;
 mod index_page;
 mod presenter;
@@ -62,7 +63,71 @@ pub fn routes() -> Router<AppState> {
             "/api/v1/courses/{course_id}/course_pacing/{id}",
             ported(get(course_pacing_show).put(course_pacing_update).delete(course_pacing_destroy)),
         )
-        .route("/api/v1/courses/{course_id}/blackout_dates", ported(put(blackout_dates_bulk_update)))
+        .route(
+            "/api/v1/courses/{course_id}/blackout_dates",
+            ported(put(blackout_dates_bulk_update).get(course_bd_index).post(course_bd_create)),
+        )
+        .route("/api/v1/courses/{course_id}/blackout_dates/new", ported(get(course_bd_new)))
+        .route(
+            "/api/v1/courses/{course_id}/blackout_dates/{id}",
+            ported(get(course_bd_show).put(course_bd_update).delete(course_bd_destroy)),
+        )
+        .route("/api/v1/accounts/{account_id}/blackout_dates", ported(get(account_bd_index).post(account_bd_create)))
+        .route("/api/v1/accounts/{account_id}/blackout_dates/new", ported(get(account_bd_new)))
+        .route(
+            "/api/v1/accounts/{account_id}/blackout_dates/{id}",
+            ported(get(account_bd_show).put(account_bd_update).delete(account_bd_destroy)),
+        )
+}
+
+async fn blackout_dates(
+    app: AppState,
+    req: Request,
+    kind: blackout_dates::Kind,
+    context: String,
+    id: Option<String>,
+    action: blackout_dates::Action,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| async move {
+        if call.ctx.login.as_ref().is_some_and(|l| l.real.is_some()) {
+            return Err(Fallback("masquerading"));
+        }
+        english(&call, lang.as_deref()).await?;
+        blackout_dates::run(call, kind, context, id, action).await
+    })
+    .await
+}
+
+macro_rules! blackout_handlers {
+    ($($name:ident: $kind:ident $action:ident $($id:ident)?;)*) => {$(
+        blackout_handlers!(@one $name $kind $action $($id)?);
+    )*};
+    (@one $name:ident $kind:ident $action:ident) => {
+        async fn $name(State(app): State<AppState>, Path(ctx): Path<String>, req: Request) -> Response {
+            blackout_dates(app, req, blackout_dates::Kind::$kind, ctx, None, blackout_dates::Action::$action).await
+        }
+    };
+    (@one $name:ident $kind:ident $action:ident id) => {
+        async fn $name(State(app): State<AppState>, Path((ctx, id)): Path<(String, String)>, req: Request) -> Response {
+            blackout_dates(app, req, blackout_dates::Kind::$kind, ctx, Some(id), blackout_dates::Action::$action).await
+        }
+    };
+}
+
+blackout_handlers! {
+    course_bd_index: Course Index;
+    course_bd_create: Course Create;
+    course_bd_new: Course New;
+    course_bd_show: Course Show id;
+    course_bd_update: Course Update id;
+    course_bd_destroy: Course Destroy id;
+    account_bd_index: Account Index;
+    account_bd_create: Account Create;
+    account_bd_new: Account New;
+    account_bd_show: Account Show id;
+    account_bd_update: Account Update id;
+    account_bd_destroy: Account Destroy id;
 }
 
 async fn html_index(State(app): State<AppState>, Path(course): Path<String>, req: Request) -> Response {
