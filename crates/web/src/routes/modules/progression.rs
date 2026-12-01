@@ -329,8 +329,9 @@ async fn trigger_dependent_reevaluation(
     let dep_ids: Vec<i64> = dependents.iter().map(|(_, p)| p.id).collect();
     mdb::mark_progressions_outdated(pool, &dep_ids, &[uid], now).await?;
 
-    for (dep_mod, mut dep_prog) in dependents {
-        dep_prog.current = Some(false);
+    // `progression.evaluate!(self)` on the objects loaded before the `update_all`:
+    // one loaded current stays current in memory, and `outdated?` decides
+    for (dep_mod, dep_prog) in dependents {
         let _ =
             evaluate_progression(pool, perm, course, dep_mod, dep_prog, Some(cm.id), now).await?;
     }

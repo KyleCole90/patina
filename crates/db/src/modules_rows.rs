@@ -3623,8 +3623,9 @@ pub async fn mark_progressions_outdated(
 ) -> Result<(), sqlx::Error> {
     if !prog_ids.is_empty() {
         sqlx::query(
+            // `update_all` bumps the optimistic `lock_version`
             "UPDATE public.context_module_progressions \
-             SET current = false \
+             SET current = false, lock_version = COALESCE(lock_version, 0) + 1 \
              WHERE id = ANY($1) AND current = true",
         )
         .bind(prog_ids)
@@ -5217,6 +5218,20 @@ pub async fn recompute_slm_for_module_assignments(
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
     recompute_slm(pool, course_id, root_account_id, assignment_ids, None, true, deprioritize_nonactive, now).await
+}
+
+/// `SubmissionLifecycleManager.recompute(assignment, update_grades:)` for every
+/// student, synchronously (test mode's `delay_if_production`).
+pub async fn recompute_slm_for_assignments(
+    pool: &PgPool,
+    course_id: i64,
+    root_account_id: i64,
+    assignment_ids: &[i64],
+    update_grades: bool,
+    deprioritize_nonactive: bool,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    recompute_slm(pool, course_id, root_account_id, assignment_ids, None, update_grades, deprioritize_nonactive, now).await
 }
 
 /// `SubmissionLifecycleManager.recompute_users_for_course(user_ids, course, assignments)`
