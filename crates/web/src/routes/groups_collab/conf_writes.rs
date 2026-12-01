@@ -369,9 +369,17 @@ async fn create_action(call: Call, kind: Kind, raw_ctx: String, lang: Option<Str
             Some(d)
         }
     };
-    // `long_running?` makes `:resume` ask the plugin whether the meeting is active
+    // `long_running?` makes `:resume` ask the plugin whether the meeting is
+    // active: for BigBlueButton, `isMeetingRunning` with the conference's key,
+    // which is nil until it starts. The request doesn't depend on the writes,
+    // so it's made first; a call Rails gets `nil` from leaves it inactive.
     if duration.is_none() {
-        return Err(Fallback("web_conference long_running active? check"));
+        if plugin != Plugin::BigBlueButton {
+            return Err(Fallback("web_conference long_running active? check"));
+        }
+        let bbb = super::bbb::Bbb::load(pool, &call.ctx.app.encryption_keys).await?;
+        let fallback = bbb.uses_fallback(None);
+        bbb.send_request(pool, call.ctx.app.test_mode, "isMeetingRunning", &[("meetingID", "")], fallback).await?;
     }
 
     // `settings`: `default_return_url`, then `merge_user_settings` on the first save

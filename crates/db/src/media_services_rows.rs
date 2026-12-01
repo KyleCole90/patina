@@ -148,3 +148,13 @@ pub async fn link_quiz_submission(pool: &PgPool, quiz_submission_id: i64, submis
         .await?;
     Ok(())
 }
+
+/// The BigBlueButton plugin rows: (name, settings YAML, disabled).
+pub async fn bbb_plugin_settings(pool: &PgPool) -> Result<Vec<(String, Option<String>, Option<bool>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT name, settings, disabled FROM public.plugin_settings
+          WHERE name IN ('big_blue_button', 'big_blue_button_fallback') ORDER BY id",
+    )
+    .fetch_all(pool)
+    .await
+}

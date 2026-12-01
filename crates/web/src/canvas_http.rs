@@ -1,0 +1,349 @@
+//! Outbound HTTP the way Rails makes it: `CanvasHttp.get` (gems/canvas_http)
+//! inside `Canvas.timeout_protection` (lib/base/canvas.rb).
+//!
+//! `CanvasHttp` checks the host against its blocked IP ranges and its Redis
+//! circuit breaker, connects with a 5 s open timeout and a 30 s read
+//! timeout, and follows redirects. Its `verify_callback` returns true for
+//! every certificate ("never fail"), so this client accepts any certificate
+//! too. `timeout_protection` skips the call once a service's Redis timeout
+//! count reaches its cutoff, and counts each timeout.
+
+use std::net::IpAddr;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
+use tokio_rustls::rustls::{self, ClientConfig, DigitallySignedStruct, SignatureScheme};
+use tokio_rustls::rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+
+use crate::routes::auth::redis_client::RedisClient;
+
+const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// `CanvasHttp.blocked_ip_ranges`' defaults.
+const BLOCKED: &[(&str, u8)] = &[("127.0.0.1", 8), ("10.0.0.0", 8), ("172.16.0.0", 12), ("192.168.0.0", 16), ("fd00::", 8)];
+const CB_THRESHOLD: i64 = 10;
+const CB_INTERVAL: i64 = 15;
+const CB_WINDOW: i64 = 20;
+
+/// A response that arrived (any status).
+pub struct HttpResponse {
+    pub status: u16,
+    pub body: Vec<u8>,
+}
+
+/// Why no response arrived; Rails raises each of these.
+#[derive(Debug)]
+pub enum HttpError {
+    Url,
+    Insecure,
+    Unresolvable,
+    CircuitOpen,
+    TooManyRedirects,
+    OpenTimeout,
+    ReadTimeout,
+    Io(String),
+}
+
+#[derive(Debug)]
+struct AcceptAny(Arc<rustls::crypto::CryptoProvider>);
+
+impl ServerCertVerifier for AcceptAny {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.0.signature_verification_algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.0.signature_verification_algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+fn tls() -> TlsConnector {
+    static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+    let config = CONFIG.get_or_init(|| {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = ClientConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .expect("TLS versions")
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AcceptAny(provider)))
+            .with_no_client_auth();
+        Arc::new(config)
+    });
+    TlsConnector::from(config.clone())
+}
+
+struct Url {
+    https: bool,
+    host: String,
+    port: u16,
+    path: String,
+}
+
+fn parse(url: &str, last: Option<&Url>) -> Option<Url> {
+    if let Some(rest) = url.strip_prefix("https://").map(|r| (true, r)).or(url.strip_prefix("http://").map(|r| (false, r))) {
+        let (https, rest) = rest;
+        let (authority, path) = match rest.find(['/', '?']) {
+            Some(i) => (&rest[..i], &rest[i..]),
+            None => (rest, "/"),
+        };
+        let (host, port) = match authority.rsplit_once(':') {
+            Some((h, p)) if !h.contains(']') || h.ends_with(']') => (h, p.parse().ok()?),
+            _ => (authority, if https { 443 } else { 80 }),
+        };
+        if host.is_empty() || authority.contains('@') {
+            return None;
+        }
+        let path = if path.starts_with('?') { format!("/{path}") } else { path.to_string() };
+        return Some(Url { https, host: host.trim_matches(['[', ']']).to_string(), port, path });
+    }
+    // a relative redirect keeps the last host and scheme
+    let last = last?;
+    if !url.starts_with('/') {
+        return None;
+    }
+    Some(Url { https: last.https, host: last.host.clone(), port: last.port, path: url.to_string() })
+}
+
+fn in_range(ip: IpAddr, base: &str, bits: u8) -> bool {
+    match (ip, base.parse::<IpAddr>()) {
+        (IpAddr::V4(a), Ok(IpAddr::V4(b))) => {
+            let mask = if bits == 0 { 0 } else { u32::MAX << (32 - bits) };
+            u32::from(a) & mask == u32::from(b) & mask
+        }
+        (IpAddr::V6(a), Ok(IpAddr::V6(b))) => {
+            let mask = if bits == 0 { 0 } else { u128::MAX << (128 - bits) };
+            u128::from(a) & mask == u128::from(b) & mask
+        }
+        _ => false,
+    }
+}
+
+fn redis(test_mode: bool) -> Option<RedisClient> {
+    RedisClient::connect(test_mode).ok()
+}
+
+/// `CanvasHttp.get(url, redirect_limit:)`.
+pub async fn get(url: &str, redirect_limit: u32, test_mode: bool) -> Result<HttpResponse, HttpError> {
+    let mut url_str = url.to_string();
+    let mut last: Option<Url> = None;
+    let mut limit = redirect_limit;
+    loop {
+        if limit == 0 {
+            return Err(HttpError::TooManyRedirects);
+        }
+        let u = parse(&url_str, last.as_ref()).ok_or(HttpError::Url)?;
+        // `validate_url(check_host: true)`: `insecure_host?`
+        let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((u.host.as_str(), u.port))
+            .await
+            .map_err(|_| HttpError::Unresolvable)?
+            .collect();
+        if addrs.is_empty() {
+            return Err(HttpError::Unresolvable);
+        }
+        if addrs.iter().any(|a| BLOCKED.iter().any(|(b, n)| in_range(a.ip(), b, *n))) {
+            return Err(HttpError::Insecure);
+        }
+        // `CircuitBreaker.tripped?`
+        if let Some(mut r) = redis(test_mode) {
+            if r.get(&format!("http_cb_tripped_{}", u.host)).ok().flatten().is_some() {
+                return Err(HttpError::CircuitOpen);
+            }
+        }
+        let res = match fetch(&u, &addrs).await {
+            Err(e @ (HttpError::OpenTimeout | HttpError::ReadTimeout)) => {
+                trip_if_necessary(&u.host, test_mode);
+                return Err(e);
+            }
+            other => other?,
+        };
+        if (300..400).contains(&res.0) && res.0 != 304 {
+            let Some(loc) = res.1 else { return Err(HttpError::Io("redirect without Location".into())) };
+            url_str = loc;
+            last = Some(u);
+            limit -= 1;
+            continue;
+        }
+        return Ok(HttpResponse { status: res.0, body: res.2 });
+    }
+}
+
+fn trip_if_necessary(host: &str, test_mode: bool) {
+    let Some(mut r) = redis(test_mode) else { return };
+    let key = format!("http_cb_counter_{host}");
+    let _ = r.cmd(&["SETNX", &key, "0"]);
+    let _ = r.expire(&key, CB_WINDOW);
+    let count = r.cmd(&["INCR", &key]).ok().and_then(|v| v.into_i64()).unwrap_or(0);
+    if count > CB_THRESHOLD {
+        let _ = r.setex(&format!("http_cb_tripped_{host}"), CB_INTERVAL, "1");
+    }
+}
+
+/// One request: (status, Location, body).
+async fn fetch(u: &Url, addrs: &[std::net::SocketAddr]) -> Result<(u16, Option<String>, Vec<u8>), HttpError> {
+    let tcp = tokio::time::timeout(OPEN_TIMEOUT, TcpStream::connect(addrs))
+        .await
+        .map_err(|_| HttpError::OpenTimeout)?
+        .map_err(|e| HttpError::Io(e.to_string()))?;
+    let host_header = if (u.https && u.port == 443) || (!u.https && u.port == 80) {
+        u.host.clone()
+    } else {
+        format!("{}:{}", u.host, u.port)
+    };
+    let request = format!(
+        "GET {} HTTP/1.1\r\nAccept-Encoding: identity\r\nAccept: */*\r\nUser-Agent: Ruby\r\nHost: {host_header}\r\nConnection: close\r\n\r\n",
+        u.path
+    );
+    if u.https {
+        let name = ServerName::try_from(u.host.clone()).map_err(|_| HttpError::Url)?;
+        // `ssl_timeout` is the open timeout
+        let stream = tokio::time::timeout(OPEN_TIMEOUT, tls().connect(name, tcp))
+            .await
+            .map_err(|_| HttpError::OpenTimeout)?
+            .map_err(|e| HttpError::Io(e.to_string()))?;
+        exchange(stream, &request).await
+    } else {
+        exchange(tcp, &request).await
+    }
+}
+
+async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(mut s: S, request: &str) -> Result<(u16, Option<String>, Vec<u8>), HttpError> {
+    s.write_all(request.as_bytes()).await.map_err(|e| HttpError::Io(e.to_string()))?;
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = match tokio::time::timeout(READ_TIMEOUT, s.read(&mut buf)).await {
+            Err(_) => return Err(HttpError::ReadTimeout),
+            Ok(Ok(n)) => n,
+            // a TLS peer closing without close_notify still ends the body
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => 0,
+            Ok(Err(e)) => return Err(HttpError::Io(e.to_string())),
+        };
+        if n == 0 {
+            break;
+        }
+        raw.extend_from_slice(&buf[..n]);
+    }
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").ok_or(HttpError::Io("no header end".into()))?;
+    let head = String::from_utf8_lossy(&raw[..split]).to_string();
+    let mut body = raw[split + 4..].to_vec();
+    let mut lines = head.split("\r\n");
+    let status: u16 = lines
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse().ok())
+        .ok_or(HttpError::Io("bad status line".into()))?;
+    let mut location = None;
+    let mut chunked = false;
+    for l in lines {
+        let Some((k, v)) = l.split_once(':') else { continue };
+        let (k, v) = (k.trim().to_ascii_lowercase(), v.trim());
+        if k == "location" {
+            location = Some(v.to_string());
+        } else if k == "transfer-encoding" && v.eq_ignore_ascii_case("chunked") {
+            chunked = true;
+        }
+    }
+    if chunked {
+        body = dechunk(&body).ok_or(HttpError::Io("bad chunked body".into()))?;
+    }
+    Ok((status, location, body))
+}
+
+fn dechunk(mut raw: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let eol = raw.windows(2).position(|w| w == b"\r\n")?;
+        let size_hex = std::str::from_utf8(&raw[..eol]).ok()?.split(';').next()?.trim();
+        let size = usize::from_str_radix(size_hex, 16).ok()?;
+        raw = &raw[eol + 2..];
+        if size == 0 {
+            return Some(out);
+        }
+        out.extend_from_slice(raw.get(..size)?);
+        raw = raw.get(size + 2..)?;
+    }
+}
+
+/// `Canvas.timeout_protection(service)` without `raise_on_timeout`: `None`
+/// when the service's timeout count has reached its cutoff (the call is
+/// skipped) or the call times out (counted).
+pub async fn timeout_protection<T, F>(
+    pool: &canvas_db::PgPool,
+    service: &str,
+    test_mode: bool,
+    call: F,
+) -> Result<Option<T>, crate::api::Fallback>
+where
+    F: std::future::Future<Output = T>,
+{
+    let setting = |name: String| async move { canvas_db::settings::get(pool, &name).await };
+    let timeout: f64 = match setting(format!("service_{service}_timeout")).await? {
+        Some(v) => v.trim().parse().unwrap_or(0.0),
+        None => 15.0,
+    };
+    let mut r = redis(test_mode);
+    // `timeout_protection_method == "percentage"` keeps other Redis state
+    if setting(format!("service_{service}_timeout_protection_method")).await?.as_deref() == Some("percentage") && r.is_some() {
+        return Err(crate::api::Fallback("timeout_protection percentage method"));
+    }
+    let key = format!("service:timeouts:{service}:error_count");
+    if let Some(client) = r.as_mut() {
+        let cutoff: i64 = match setting(format!("service_{service}_cutoff")).await? {
+            Some(v) => v.trim().parse().unwrap_or(0),
+            None => match setting("service_generic_cutoff".into()).await? {
+                Some(v) => v.trim().parse().unwrap_or(0),
+                None => 3,
+            },
+        };
+        let count: i64 = client.get(&key).ok().flatten().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+        if count >= cutoff {
+            return Ok(None);
+        }
+    }
+    match tokio::time::timeout(Duration::from_secs_f64(timeout.max(0.0)), call).await {
+        Ok(v) => Ok(Some(v)),
+        Err(_) => {
+            if let Some(client) = r.as_mut() {
+                let ttl: i64 = match setting(format!("service_{service}_error_ttl")).await? {
+                    Some(v) => v.trim().parse().unwrap_or(0),
+                    None => match setting("service_generic_error_ttl".into()).await? {
+                        Some(v) => v.trim().parse().unwrap_or(0),
+                        None => 60,
+                    },
+                };
+                let _ = client.cmd(&["INCRBY", &key, "1"]);
+                let _ = client.expire(&key, ttl);
+            }
+            Ok(None)
+        }
+    }
+}

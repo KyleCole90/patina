@@ -2,6 +2,7 @@
 //! `GroupsController`, `GroupCategoriesController`, `GroupMembershipsController`,
 //! `CollaborationsController`, and `ConferencesController`.
 
+mod bbb;
 mod categories;
 pub(crate) mod collab_conf;
 pub(crate) mod collab_conf_html;
@@ -224,7 +225,7 @@ pub fn routes() -> Router<AppState> {
         .route("/groups/{id}", ported(get(pages::group_show_html)))
         .route(
             "/courses/{course_id}/collaborations",
-            ported(get(collab_conf_html::course_collaborations_html)),
+            ported(get(collab_conf_html::course_collaborations_html).post(collab_writes::create)),
         )
         .route(
             "/courses/{course_id}/collaborations/",
@@ -244,7 +245,7 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/groups/{group_id}/collaborations",
-            ported(get(collab_conf_html::group_collaborations_html)),
+            ported(get(collab_conf_html::group_collaborations_html).post(collab_writes::create)),
         )
         .route(
             "/groups/{group_id}/collaborations/",

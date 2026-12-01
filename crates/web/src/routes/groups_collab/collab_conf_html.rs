@@ -119,6 +119,10 @@ fn yaml_get_str<'a>(yaml: Option<&'a str>, key: &str) -> Option<String> {
     None
 }
 
+pub(super) fn yaml_get_str_pub(yaml: Option<&str>, key: &str) -> Option<String> {
+    yaml_get_str(yaml, key)
+}
+
 pub(super) fn yaml_get_bool_pub(yaml: Option<&str>, key: &str) -> bool {
     yaml_get_bool(yaml, key)
 }
@@ -1181,10 +1185,6 @@ pub(crate) async fn render_conferences_index(
     )
     .await?;
 
-    if conferences.iter().any(|c| bbb_needs_external_call(c, now)) {
-        return Err(Fallback("BigBlueButton external API call"));
-    }
-
     let conf_ids: Vec<i64> = conferences.iter().map(|c| c.id).collect();
     let participants = gdb::list_conference_participants(pool, &conf_ids).await?;
     let mut users_map: HashMap<i64, Vec<i64>> = HashMap::new();
@@ -1196,6 +1196,43 @@ pub(crate) async fn render_conferences_index(
             Some("invitee") => invitees_map.entry(p.web_conference_id).or_default().push(p.user_id),
             Some("attendee") => attendees_map.entry(p.web_conference_id).or_default().push(p.user_id),
             _ => {}
+        }
+    }
+
+    // BigBlueButton's API calls, all before the page's first write: the
+    // recordings `preload_recordings` asks for, then `active?` for each
+    // conference whose policy reads it (`finished?` once started, `resume`
+    // for a long-running one of the viewer's). A call Rails would get `nil`
+    // from leaves no recordings and an inactive conference.
+    let mut bbb_inactive: HashSet<i64> = HashSet::new();
+    if conferences.iter().any(|c| bbb_needs_external_call(c, now)) {
+        let bbb = super::bbb::Bbb::load(pool, &req.ctx.app.encryption_keys).await?;
+        let test_mode = req.ctx.app.test_mode;
+        let is_bbb = |c: &&WebConferenceRow| c.conference_type.as_deref() == Some("BigBlueButton");
+        let recorded: Vec<&WebConferenceRow> = conferences
+            .iter()
+            .filter(is_bbb)
+            .filter(|c| c.conference_key.is_some() && yaml_get_bool(c.settings.as_deref(), "record"))
+            .collect();
+        let (fallback, current): (Vec<&WebConferenceRow>, Vec<&WebConferenceRow>) =
+            recorded.into_iter().partition(|c| bbb.uses_fallback(c.settings.as_deref()));
+        for (group, use_fallback) in [(fallback, true), (current, false)] {
+            for chunk in group.chunks(50) {
+                let ids: Vec<&str> = chunk.iter().filter_map(|c| c.conference_key.as_deref()).collect();
+                bbb.send_request(pool, test_mode, "getRecordings", &[("meetingID", &ids.join(","))], use_fallback).await?;
+            }
+        }
+        for c in conferences.iter().filter(is_bbb) {
+            let resolved = c.ended_at.is_some()
+                || c.start_at.is_some_and(|st| c.end_at.is_none() || (now > st && c.end_at.is_some_and(|en| now < en)));
+            let in_users = users_map.get(&c.id).is_some_and(|u| u.contains(&me));
+            let reads = c.started_at.is_some() || (c.duration.is_none() && in_users && info.can_read);
+            if !resolved && reads {
+                let key = c.conference_key.as_deref().unwrap_or("");
+                let fb = bbb.uses_fallback(c.settings.as_deref());
+                bbb.send_request(pool, test_mode, "isMeetingRunning", &[("meetingID", key)], fb).await?;
+                bbb_inactive.insert(c.id);
+            }
         }
     }
 
@@ -1211,7 +1248,7 @@ pub(crate) async fn render_conferences_index(
         let in_users = u.contains(&me);
         let is_owner = c.user_id == me;
         let long_running = c.duration.is_none();
-        let active = conference_active_local(c, now);
+        let active = !bbb_inactive.contains(&c.id) && conference_active_local(c, now);
         let finished = c.started_at.is_some() && !active;
 
         let p_read = (in_users && info.can_read)
