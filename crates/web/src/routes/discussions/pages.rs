@@ -1587,6 +1587,38 @@ fn unreadable_topic_redirect(
     Ok(res)
 }
 
+/// `discussion_topics#show` with nobody logged in. A course nobody may read
+/// anonymously redirects to login before the action. In a public course
+/// `visible_for?(nil)` needs `read_forum` (or `read_announcements`), which a
+/// nil user lacks unless the course grants it, so the action ends at
+/// `render_unauthorized_action`: the login redirect. Its earlier exits (a
+/// deleted topic, a group discussion's one-group redirect) go to Rails.
+async fn anonymous_topic_show(req: &Req, cookie: Option<&str>, course_id: i64, topic_id: i64) -> Result<Response, Fallback> {
+    use crate::routes::auth::login_redirect as anon;
+    if !anon::anon_can_read_course(req, course_id).await? {
+        // `require_context_and_read_access`: before the action, no cache headers
+        return anon::unauthorized_to_login(req, cookie);
+    }
+    let pool = req.ctx.app.db.default_pool();
+    let Some(topic) = ddb::find_topic(pool, "Course", course_id, topic_id, false).await? else {
+        return Err(Fallback("page without a login"));
+    };
+    if topic.workflow_state == "deleted" || topic.group_category_id.is_some() {
+        return Err(Fallback("page without a login"));
+    }
+    let right = if topic.is_announcement() { "read_announcements" } else { "read_forum" };
+    if anon::anon_course_grants(req, course_id, right).await? {
+        return Err(Fallback("page without a login"));
+    }
+    // `horizon_course?` (the column, then an account flag) sends
+    // non-announcements to the modules first
+    let horizon = canvas_db::discussions_anon::course_horizon_column(pool, course_id).await?;
+    if horizon && !topic.is_announcement() {
+        return Err(Fallback("page without a login"));
+    }
+    anon::unauthorized_to_login(req, cookie).map(anon::no_cache)
+}
+
 async fn course_topic_show_inner(
     req: Req,
     raw_course: String,
@@ -1602,7 +1634,7 @@ async fn course_topic_show_inner(
     // `require_context_and_read_access` runs before the topic lookup
     if req.ctx.login.is_none() {
         let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
-        return crate::routes::auth::login_redirect::anon_course_page(&req, cookie, course_id).await;
+        return anonymous_topic_show(&req, cookie, course_id, topic_id).await;
     }
     let shell = if is_mobile_embed {
         Shell::load_allow_embed(&req).await?

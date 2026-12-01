@@ -31,6 +31,7 @@ pub mod dashboard_rows;
 pub mod config;
 pub mod developer_keys;
 pub mod dev_keys_store;
+pub mod discussions_anon;
 pub mod discussions_store;
 pub mod discussions_uploads;
 pub mod enrollments_store;
