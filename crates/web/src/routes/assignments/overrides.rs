@@ -8,6 +8,7 @@ use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use canvas_db::assignments_store as store;
+use canvas_db::assignment_versions as av;
 use canvas_db::serializer_assignment_rows as adb;
 use canvas_policy::coursework_facts::CourseworkScope;
 use canvas_policy::enrollment_facts::GroupScope;
@@ -1311,6 +1312,7 @@ async fn create_action(call: Call, raw_course: String, raw_asg: String, lang: Op
         },
     )
     .await?;
+    version_override(pool, ov.id, None, now).await?;
 
     if only_vis_slm || due_subs_slm {
         super::enqueue_slm_recompute(
@@ -1492,6 +1494,7 @@ async fn update_action(
         (Some(false), None)
     };
 
+    let before = override_attrs(pool, ov_id).await?;
     store::update_assignment_override(
         pool,
         ov_id,
@@ -1518,6 +1521,7 @@ async fn update_action(
         },
     )
     .await?;
+    version_override(pool, ov_id, Some((&before, &DATES_LEAD)), now).await?;
 
     if let Some(deprioritize) = inline_grades {
         canvas_db::modules_rows::recompute_slm_for_module_assignments(
@@ -1642,7 +1646,9 @@ async fn destroy_action(
         return Err(Fallback("override destroy graded submissions score recomputation"));
     }
 
+    let before = override_attrs(pool, ov_id).await?;
     store::destroy_assignment_override(pool, ov_id, asg_id, now).await?;
+    version_override(pool, ov_id, Some((&before, &DESTROY_LEAD)), now).await?;
     if has_subs {
         super::enqueue_slm_recompute(
             pool,
@@ -1913,8 +1919,21 @@ async fn batch_update_write(
         return Err(Fallback("override update graded submissions score recomputation"));
     }
 
+    // `run_if_overrides_changed!` (`delay_if_production`): inline in test mode.
+    // Checked before the writes, so a fallback doesn't make Rails redo them.
+    let deprioritize = if call.ctx.app.test_mode && !slm.is_empty() {
+        if canvas_db::modules_rows::module_slm_blockers(pool, course_id, &slm).await? {
+            return Err(Fallback("override batch_update test_mode sync SLM edge case"));
+        }
+        perm.ask(|p| p.feature_enabled(p.site_admin(), "deprioritize_section_overrides_for_nonactive_enrollments"))
+            .await?
+    } else {
+        false
+    };
+    let mut ov_versions = Vec::with_capacity(planned.len());
     for (aid, existing_ov, parsed) in &planned {
         let asg = &asgs[aid];
+        ov_versions.push((existing_ov.id, override_attrs(pool, existing_ov.id).await?));
         let due_at = parsed.due_at.map(fancy_midnight);
         let lock_at = parsed.lock_at.map(fancy_midnight);
         let (all_day, all_day_date) = if parsed.due_at_overridden {
@@ -1955,16 +1974,11 @@ async fn batch_update_write(
         )
         .await?;
     }
-    // `run_if_overrides_changed!` (`delay_if_production`): inline in test mode
-    let deprioritize = if call.ctx.app.test_mode && !slm.is_empty() {
-        if canvas_db::modules_rows::module_slm_blockers(pool, course_id, &slm).await? {
-            return Err(Fallback("override batch_update test_mode sync SLM edge case"));
-        }
-        perm.ask(|p| p.feature_enabled(p.site_admin(), "deprioritize_section_overrides_for_nonactive_enrollments"))
-            .await?
-    } else {
-        false
-    };
+    let mut batch_lead = DATES_LEAD.to_vec();
+    batch_lead.extend(["workflow_state", "assignment_version", "quiz_id", "title", "set_id"]);
+    for (id, before) in &ov_versions {
+        version_override(pool, *id, Some((before, &batch_lead)), now).await?;
+    }
 
     for &aid in &slm {
         if call.ctx.app.test_mode {
@@ -2346,13 +2360,18 @@ pub(super) async fn apply_sync_object_overrides(
     target: store::OverrideObjectTarget,
     plan: &PreparedOverrideSync,
     now: NaiveDateTime,
-) -> Result<usize, Fallback> {
+) -> Result<(usize, Vec<OverrideSave>), Fallback> {
     if plan.affected_count() == 0 {
-        return Ok(0);
+        return Ok((0, vec![]));
     }
+    let mut saves = Vec::new();
 
+    // `perform_batch_update_assignment_overrides` saves each override, so each
+    // destroy, update and create writes a version
     for &del_id in &plan.to_delete {
+        let before = override_attrs(pool, del_id).await?;
         store::destroy_override_and_peer_review_children(pool, del_id, now).await?;
+        saves.push(OverrideSave { id: del_id, before: Some((before, &DESTROY_LEAD[..])) });
     }
 
     for (ov_id, ex, parsed) in &plan.to_update {
@@ -2369,6 +2388,7 @@ pub(super) async fn apply_sync_object_overrides(
         } else {
             (Some(false), None)
         };
+        let before = override_attrs(pool, *ov_id).await?;
         store::update_object_override(
             pool,
             *ov_id,
@@ -2392,6 +2412,7 @@ pub(super) async fn apply_sync_object_overrides(
             },
         )
         .await?;
+        saves.push(OverrideSave { id: *ov_id, before: Some((before, &DATES_LEAD[..])) });
     }
 
     for parsed in &plan.to_create {
@@ -2403,7 +2424,7 @@ pub(super) async fn apply_sync_object_overrides(
         } else {
             (Some(false), None)
         };
-        store::create_object_override(
+        let created = store::create_object_override(
             pool,
             &store::ObjectOverrideWrite {
                 target,
@@ -2425,10 +2446,11 @@ pub(super) async fn apply_sync_object_overrides(
             },
         )
         .await?;
+        saves.push(OverrideSave { id: created.id, before: None });
     }
 
     store::touch_override_object(pool, target, now).await?;
-    Ok(plan.affected_count())
+    Ok((plan.affected_count(), saves))
 }
 
 /// Read-only validation and planning for `assignment_overrides` batch sync on an Assignment.
@@ -2485,5 +2507,67 @@ pub(super) async fn apply_sync_assignment_overrides(
         quiz_id: quiz_info.map(|(qid, _)| qid),
         quiz_version: quiz_info.map(|(_, qv)| qv),
     };
-    apply_sync_object_overrides(pool, root_acct, target, plan, now).await
+    // the caller versions these from `override_stamps`
+    Ok(apply_sync_object_overrides(pool, root_acct, target, plan, now).await?.0)
+}
+
+async fn override_attrs(pool: &canvas_db::PgPool, id: i64) -> Result<av::RowAttrs, Fallback> {
+    av::load_override_attrs(pool, id).await.map_err(|_| Fallback("assignment override version yaml"))
+}
+
+/// An override a batch saved, with its attributes before the save (none for a
+/// create) and what the save assigned first. [`write_override_versions`]
+/// versions it once the caller's own writes to it are done.
+pub(super) struct OverrideSave {
+    id: i64,
+    before: Option<(av::RowAttrs, &'static [&'static str])>,
+}
+
+pub(super) async fn write_override_versions(
+    pool: &canvas_db::PgPool,
+    saves: &[OverrideSave],
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    for s in saves {
+        version_override(pool, s.id, s.before.as_ref().map(|(b, lead)| (b, *lead)), now).await?;
+    }
+    Ok(())
+}
+
+/// What `destroy` assigns before its save, in order.
+const DESTROY_LEAD: [&str; 6] = ["assignment_id", "set_type", "workflow_state", "assignment_version", "quiz_id", "title"];
+
+/// What `interpret_assignment_override_data` assigns, in order.
+const DATES_LEAD: [&str; 10] = [
+    "assignment_id",
+    "set_type",
+    "due_at_overridden",
+    "due_at",
+    "all_day",
+    "all_day_date",
+    "unlock_at_overridden",
+    "unlock_at",
+    "lock_at_overridden",
+    "lock_at",
+];
+
+/// `AssignmentOverride`'s `simply_versioned keep: 10`: a version on create,
+/// and on a save that changed more than `updated_at`.
+async fn version_override(
+    pool: &canvas_db::PgPool,
+    id: i64,
+    before: Option<(&av::RowAttrs, &[&str])>,
+    now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+    let after = override_attrs(pool, id).await?;
+    let body = match before {
+        None => after.new_record_version_yaml(),
+        Some((b, _)) if b.same_except_updated_at(&after) => return Ok(()),
+        // the attributes the save touched first lead the yaml
+        Some((_, lead)) => after.version_yaml(lead),
+    };
+    let mut tx = pool.begin().await?;
+    av::insert_typed_version(&mut tx, "AssignmentOverride", id, &body, av::OVERRIDE_KEEP, now).await?;
+    tx.commit().await?;
+    Ok(())
 }

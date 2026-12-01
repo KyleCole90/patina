@@ -2670,7 +2670,7 @@ async fn write_create_versions(
 /// first versions the topic's sync save (when it changes something) and then
 /// always versions its own; the API versions a change to any column. The
 /// overrides the update saved record that version and are versioned too.
-async fn write_update_versions(
+pub(super) async fn write_update_versions(
     pool: &canvas_db::PgPool,
     caller: UpdateCaller<'_>,
     asg_id: i64,

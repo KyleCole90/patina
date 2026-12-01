@@ -210,7 +210,7 @@ pub(crate) async fn apply_quiz_override_batch(
         assignment_id: quiz.assignment_id,
         assignment_version: asg.as_ref().map(|a| a.version_number.unwrap_or(0)),
     };
-    let applied = super::overrides::apply_sync_object_overrides(pool, Some(root_account_id), target, &batch.0, now).await?;
+    let (applied, saves) = super::overrides::apply_sync_object_overrides(pool, Some(root_account_id), target, &batch.0, now).await?;
     // `default_values` restamps both versions on every save, updates and
     // destroys included
     let saved: Vec<i64> = batch.0.to_update.iter().map(|(id, _, _)| *id).chain(batch.0.to_delete.iter().copied()).collect();
@@ -221,6 +221,7 @@ pub(crate) async fn apply_quiz_override_batch(
         asg.as_ref().map(|a| a.version_number.unwrap_or(0)),
     )
     .await?;
+    super::overrides::write_override_versions(pool, &saves, now).await?;
     Ok(applied)
 }
 
@@ -1458,6 +1459,26 @@ async fn update_assignment_inner(
         return Err(Fallback("date_details assignment graded recomputation"));
     }
 
+    // `update_api_assignment` records `Time.zone.name` with an ISO 8601 `due_at`
+    let due_given = call.params.value("due_at").and_then(Param::text).is_some_and(|s| !s.is_empty());
+    if due_given {
+        let user_tz = match me {
+            Some(uid) => canvas_db::users::profile(pool, uid).await?.and_then(|u| u.time_zone),
+            None => None,
+        };
+        let request_tz = match user_tz {
+            Some(tz) => Some(tz),
+            None => canvas_db::accounts::layout(pool, call.ctx.domain_root_account.id).await?.and_then(|a| a.default_time_zone),
+        };
+        if request_tz.as_deref().is_some_and(|tz| !matches!(tz, "UTC" | "Etc/UTC")) {
+            return Err(Fallback("learning_object_dates update assignment user time zone"));
+        }
+    }
+    // `update_api_assignment` versions the assignment and the overrides it saves
+    let pre_attrs = canvas_db::assignment_versions::load_attrs(pool, asg_id)
+        .await
+        .map_err(|_| Fallback("date_details assignment version yaml"))?;
+    let pre_override_stamps = canvas_db::assignment_versions::override_stamps(pool, asg_id).await?;
     let (all_day, all_day_date) = all_day_interpretation(
         new_due,
         existing.due_at,
@@ -1476,6 +1497,9 @@ async fn update_assignment_inner(
         now,
     )
     .await?;
+    if due_given {
+        store::set_assignment_time_zone_edited(pool, asg_id, "UTC").await?;
+    }
     // `mark_module_progressions_outdated` when `update_cached_due_dates?`
     if new_due != existing.due_at || new_ov != existing.only_visible_to_overrides {
         store::mark_course_progressions_outdated(pool, course.id).await?;
@@ -1493,6 +1517,16 @@ async fn update_assignment_inner(
         )
         .await?;
     }
+    super::api_crud::write_update_versions(
+        pool,
+        super::api_crud::UpdateCaller::Rest,
+        asg_id,
+        &pre_attrs,
+        &pre_override_stamps,
+        call.params.has("due_at") || !call.params.has("assignment_overrides"),
+        now,
+    )
+    .await?;
 
     if store::course_has_student_enrollments(pool, course.id).await?
         || store::assignment_has_any_submissions(pool, asg_id).await?
@@ -1644,8 +1678,18 @@ async fn update_page_action(
     };
 
     store::update_wiki_page_dates(pool, page.id, new_unlock, new_lock, new_ov, now).await?;
+    // `simply_versioned`'s `when`: a change beyond `user_id` and `updated_at`
+    if new_unlock != page.unlock_at || new_lock != page.lock_at || new_ov != page.only_visible_to_overrides {
+        let saved = canvas_db::pages_store::find_page_by_id(pool, page.wiki_id, page.id, true)
+            .await?
+            .ok_or(Fallback("date_details page version row"))?;
+        let yaml = crate::routes::pages::json::encode_version_yaml(&saved);
+        let mut tx = pool.begin().await?;
+        canvas_db::pages_store::insert_version(&mut tx, page.id, &yaml, now).await?;
+        tx.commit().await?;
+    }
     if let Some(ref plan) = ov_plan {
-        super::overrides::apply_sync_object_overrides(
+        let (_, saves) = super::overrides::apply_sync_object_overrides(
             pool,
             Some(course.root_account_id),
             store::OverrideObjectTarget::WikiPage { id: page.id },
@@ -1653,6 +1697,7 @@ async fn update_page_action(
             now,
         )
         .await?;
+        super::overrides::write_override_versions(pool, &saves, now).await?;
     }
     Ok(no_content_response())
 }
@@ -1798,7 +1843,7 @@ async fn update_discussion_action(
 
     store::update_discussion_topic_dates(pool, topic.id, new_unlock, new_lock, new_ov, now).await?;
     if let Some(ref plan) = ov_plan {
-        super::overrides::apply_sync_object_overrides(
+        let (_, saves) = super::overrides::apply_sync_object_overrides(
             pool,
             Some(course.root_account_id),
             store::OverrideObjectTarget::DiscussionTopic { id: topic.id },
@@ -1806,6 +1851,7 @@ async fn update_discussion_action(
             now,
         )
         .await?;
+        super::overrides::write_override_versions(pool, &saves, now).await?;
     }
     if topic.is_section_specific {
         store::clear_discussion_section_visibilities(pool, topic.id, now).await?;
@@ -1979,7 +2025,7 @@ async fn update_quiz_action(
             assignment_id: quiz.assignment_id,
             assignment_version: linked_asg.as_ref().map(|a| a.version_number.unwrap_or(0)),
         };
-        super::overrides::apply_sync_object_overrides(
+        let (_, saves) = super::overrides::apply_sync_object_overrides(
             pool,
             Some(course.root_account_id),
             target,
@@ -1987,6 +2033,7 @@ async fn update_quiz_action(
             now,
         )
         .await?;
+        super::overrides::write_override_versions(pool, &saves, now).await?;
     }
 
     if let Some(aid) = quiz.assignment_id {

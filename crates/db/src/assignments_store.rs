@@ -2985,6 +2985,16 @@ pub async fn delete_assessment_request_by_id(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// `update_params["time_zone_edited"] = Time.zone.name`.
+pub async fn set_assignment_time_zone_edited(pool: &PgPool, assignment_id: i64, zone: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.assignments SET time_zone_edited = $1 WHERE id = $2")
+        .bind(zone)
+        .bind(assignment_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 pub async fn update_assignment_dates_only(
     pool: &PgPool,
     assignment_id: i64,
