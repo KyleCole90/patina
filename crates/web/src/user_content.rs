@@ -690,6 +690,8 @@ pub async fn prerender_discussions(
         };
         prerender(call, &mut rows.base.user_content, &location, &raw, &c).await;
     }
+    // a graded topic's nested `assignment_json` renders its description too
+    prerender_assignments(call, &mut rows.assignments, viewer).await;
 }
 
 /// `Api#process_incoming_html_content(html)`: strips this host and file
