@@ -14,7 +14,7 @@ use canvas_policy::ids::UserId;
 use chrono::NaiveDateTime;
 use serde_json::{Map, Value, json};
 
-use super::{ContextObj, Outcome, api_prologue, find_course, find_group, local_id, proxy_with_reason, viewer_id};
+use super::{ContextObj, Outcome, api_prologue, find_course, find_group, proxy_with_reason, viewer_id};
 use crate::AppState;
 use crate::api::{self, Call, Fallback, Param};
 use crate::routes::courses::{Perm, accept_language, unauthorized};
@@ -122,7 +122,9 @@ fn settings_ruby(settings: &[(&str, Setting)]) -> RubyValue {
 }
 
 fn wants_json(req: &Request) -> bool {
-    req.uri().path().ends_with(".json")
+    let p = req.uri().path();
+    p.ends_with(".json")
+        || p.starts_with("/api/")
         || req
             .headers()
             .get(axum::http::header::ACCEPT)
@@ -136,18 +138,6 @@ pub async fn course_create(State(app): State<AppState>, Path(ctx): Path<String>,
 
 pub async fn group_create(State(app): State<AppState>, Path(ctx): Path<String>, req: Request) -> Response {
     serve_create(app, req, Kind::Group, ctx).await
-}
-
-pub async fn course_close(
-    State(app): State<AppState>,
-    Path((ctx, id)): Path<(String, String)>,
-    req: Request,
-) -> Response {
-    if !wants_json(&req) {
-        return proxy_with_reason(app, req, "conferences web write / BBB plugin").await;
-    }
-    let lang = accept_language(&req);
-    api::serve_json(app, req, move |call| close_action(call, ctx, id, lang)).await
 }
 
 async fn serve_create(app: AppState, req: Request, kind: Kind, ctx: String) -> Response {
@@ -673,65 +663,6 @@ async fn save_conference_event(
         canvas_db::notify_store::write(pool, n, p, "CalendarEvent", row.id, Some(*root), &rendered, now).await?;
     }
     Ok(())
-}
-
-async fn close_action(call: Call, raw_ctx: String, raw_id: String, lang: Option<String>) -> Outcome {
-    if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
-        return Ok(res);
-    }
-    if call.params.has("become_user_id") {
-        return Err(Fallback("become_user_id masquerade confirmation"));
-    }
-    let pool = call.ctx.app.db.default_pool();
-    let me = viewer_id(&call).expect("require_user");
-    let conf_id = local_id(&raw_id)?;
-    let (ctx, r) = load_ctx(&call, Kind::Course, &raw_ctx).await?;
-    prologue(&call).await?;
-    let Some(conf) = gdb::find_context_conference(pool, "Course", ctx.id, conf_id).await? else {
-        return Err(Fallback("conference not found"));
-    };
-    let plugin = conf
-        .conference_type
-        .as_deref()
-        .and_then(Plugin::from_type)
-        .filter(|p| *p == Plugin::Wimba)
-        .ok_or(Fallback("conference close plugin API call"))?;
-    // `:close`
-    let can_close = r.create_conferences && (conf.user_id == Some(me) || r.content_delete);
-    if !can_close {
-        return Ok(unauthorized(&call));
-    }
-    let now = call.ctx.clock.now_naive();
-    // `active?` without asking the plugin
-    let active = if conf.ended_at.is_some_and(|e| now > e) {
-        false
-    } else if conf.start_at.is_some() && conf.end_at.is_none_or(|e| conf.start_at.is_some_and(|s| now > s) && now < e) {
-        true
-    } else if conf.ended_at.is_some_and(|e| now < e) {
-        true
-    } else {
-        return Err(Fallback("conference active? plugin check"));
-    };
-    if !active {
-        return Ok(call.json(json!({ "message": "conference is not active", "status": "bad_request" })));
-    }
-    // `as_json(permissions:)` asks `active?` again (`:resume`, `finished?`): `close` set
-    // `ended_at` to the time it ran, and a clock that has moved on since makes it false.
-    // A long-running conference has no other end, so a frozen clock asks Wimba's
-    // `statusClass` instead.
-    if conf.duration.is_none() && matches!(call.ctx.clock, crate::ctx::Clock::Frozen(_)) {
-        return Err(Fallback("web_conference long_running active? check"));
-    }
-    gdb::close_conference(pool, conf.id, "Course", ctx.id, now).await?;
-    let mut closed = conf;
-    closed.ended_at = Some(now);
-    closed.start_at = closed.start_at.or(closed.started_at);
-    closed.end_at = closed.end_at.or(Some(now));
-    // `finished?` (`started_at && !active?`): closing ends it
-    let finished = closed.started_at.is_some();
-    let settings = Vec::new();
-    let body = conference_json(&call, &ctx, &r, &closed, plugin, &settings, finished).await?;
-    Ok(call.json(body))
 }
 
 /// `WebConference#as_json(permissions:, url:)`.

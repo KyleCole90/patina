@@ -8,6 +8,7 @@ pub(crate) mod collab_conf;
 pub(crate) mod collab_conf_html;
 mod collab_update;
 mod collab_writes;
+mod conf_extra;
 mod conf_join;
 pub(crate) mod conf_writes;
 mod groups;
@@ -246,6 +247,14 @@ pub fn routes() -> Router<AppState> {
             ported(get(collab_conf::group_collaborations)),
         )
         .route(
+            "/api/v1/courses/{course_id}/collaborations/{id}",
+            ported(axum::routing::delete(collab_writes::course_destroy)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/collaborations/{id}",
+            ported(axum::routing::delete(collab_writes::group_destroy)),
+        )
+        .route(
             "/api/v1/collaborations/{id}/members",
             ported(get(collab_conf::collaboration_members)),
         )
@@ -256,13 +265,29 @@ pub fn routes() -> Router<AppState> {
         // --- Conferences API ---
         .route("/api/v1/conferences", ported(get(collab_conf::conferences_for_user)))
         .route("/api/v1/conferences.json", ported(get(collab_conf::conferences_for_user)))
-        .route("/api/v1/courses/{course_id}/conferences", ported(get(collab_conf::course_conferences)))
-        .route("/api/v1/courses/{course_id}/conferences.json", ported(get(collab_conf::course_conferences)))
-        .route("/api/v1/groups/{group_id}/conferences", ported(get(collab_conf::group_conferences)))
-        .route("/api/v1/groups/{group_id}/conferences.json", ported(get(collab_conf::group_conferences)))
+        .route(
+            "/api/v1/courses/{course_id}/conferences",
+            ported(get(collab_conf::course_conferences).post(conf_writes::course_create)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/conferences.json",
+            ported(get(collab_conf::course_conferences).post(conf_writes::course_create)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/conferences",
+            ported(get(collab_conf::group_conferences).post(conf_writes::group_create)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/conferences.json",
+            ported(get(collab_conf::group_conferences).post(conf_writes::group_create)),
+        )
         .route(
             "/api/v1/courses/{course_id}/conferences/{conference_id}/recording_ready",
-            ported(post(collab_conf::recording_ready)),
+            ported(post(conf_extra::course_recording_ready)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/conferences/{conference_id}/recording_ready",
+            ported(post(conf_extra::group_recording_ready)),
         )
         // --- HTML / Web routes ---
         .route("/courses/{course_id}/groups", ported(get(pages::course_groups_html).post(groups::web_course_create)))
@@ -327,6 +352,8 @@ pub fn routes() -> Router<AppState> {
             "/courses/{course_id}/collaborations/{id}",
             ported(
                 get(collab_writes::course_show)
+                    .put(collab_writes::course_update)
+                    .patch(collab_writes::course_update)
                     .delete(collab_writes::course_destroy)
                     .post(collab_writes::course_method_override),
             ),
@@ -334,6 +361,10 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/courses/{course_id}/lti_collaborations",
             ported(get(collab_conf_html::course_lti_collaborations_html)),
+        )
+        .route(
+            "/courses/{course_id}/lti_collaborations/{*all}",
+            ported(get(collab_conf_html::course_lti_collaborations_wildcard)),
         )
         .route(
             "/groups/{group_id}/collaborations",
@@ -347,6 +378,8 @@ pub fn routes() -> Router<AppState> {
             "/groups/{group_id}/collaborations/{id}",
             ported(
                 get(pages::collaborations_html)
+                    .put(collab_writes::group_update)
+                    .patch(collab_writes::group_update)
                     .delete(collab_writes::group_destroy)
                     .post(collab_writes::group_method_override),
             ),
@@ -356,22 +389,66 @@ pub fn routes() -> Router<AppState> {
             ported(get(collab_conf_html::group_lti_collaborations_html)),
         )
         .route(
+            "/groups/{group_id}/lti_collaborations/{*all}",
+            ported(get(collab_conf_html::group_lti_collaborations_wildcard)),
+        )
+        .route(
             "/courses/{course_id}/conferences",
             ported(get(collab_conf_html::course_conferences_html).post(conf_writes::course_create)),
         )
         .route(
             "/courses/{course_id}/conferences/{id}",
-            ported(get(collab_conf_html::course_conference_show)),
+            ported(
+                get(collab_conf_html::course_conference_show)
+                    .put(conf_extra::course_update)
+                    .patch(conf_extra::course_update)
+                    .delete(conf_extra::course_destroy),
+            ),
         )
-        .route("/courses/{course_id}/conferences/{conference_id}/join", ported(get(conf_join::course_join)))
-        .route("/courses/{course_id}/conferences/{conference_id}/close", ported(post(conf_writes::course_close)))
+        .route(
+            "/courses/{course_id}/conferences/{conference_id}/join",
+            ported(get(conf_join::course_join).post(conf_join::course_join)),
+        )
+        .route(
+            "/courses/{course_id}/conferences/{conference_id}/close",
+            ported(get(conf_extra::course_close).post(conf_extra::course_close)),
+        )
+        .route(
+            "/courses/{course_id}/conferences/{conference_id}/settings",
+            ported(get(conf_extra::course_settings)),
+        )
+        .route(
+            "/courses/{course_id}/conferences/{conference_id}/recording",
+            ported(get(conf_extra::course_recording).delete(conf_extra::course_delete_recording)),
+        )
         .route(
             "/groups/{group_id}/conferences",
             ported(get(collab_conf_html::group_conferences_html).post(conf_writes::group_create)),
         )
         .route(
             "/groups/{group_id}/conferences/{id}",
-            ported(get(collab_conf_html::group_conference_show)),
+            ported(
+                get(collab_conf_html::group_conference_show)
+                    .put(conf_extra::group_update)
+                    .patch(conf_extra::group_update)
+                    .delete(conf_extra::group_destroy),
+            ),
+        )
+        .route(
+            "/groups/{group_id}/conferences/{conference_id}/join",
+            ported(get(conf_join::group_join).post(conf_join::group_join)),
+        )
+        .route(
+            "/groups/{group_id}/conferences/{conference_id}/close",
+            ported(get(conf_extra::group_close).post(conf_extra::group_close)),
+        )
+        .route(
+            "/groups/{group_id}/conferences/{conference_id}/settings",
+            ported(get(conf_extra::group_settings)),
+        )
+        .route(
+            "/groups/{group_id}/conferences/{conference_id}/recording",
+            ported(get(conf_extra::group_recording).delete(conf_extra::group_delete_recording)),
         )
 }
 

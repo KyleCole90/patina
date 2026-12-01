@@ -22,7 +22,9 @@ enum Kind {
 }
 
 fn wants_json(req: &Request) -> bool {
-    req.uri().path().ends_with(".json")
+    let p = req.uri().path();
+    p.ends_with(".json")
+        || p.starts_with("/api/")
         || req
             .headers()
             .get(axum::http::header::ACCEPT)
@@ -63,6 +65,22 @@ pub async fn group_destroy(
     req: Request,
 ) -> Response {
     serve(app, req, Kind::Group, ctx, id, false).await
+}
+
+pub async fn course_update(
+    State(app): State<AppState>,
+    Path((ctx, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    super::collab_update::update_html(app, req, false, ctx, id).await
+}
+
+pub async fn group_update(
+    State(app): State<AppState>,
+    Path((ctx, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    super::collab_update::update_html(app, req, true, ctx, id).await
 }
 
 pub async fn group_method_override(

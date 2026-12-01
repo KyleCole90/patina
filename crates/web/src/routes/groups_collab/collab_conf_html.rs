@@ -62,6 +62,15 @@ pub async fn course_lti_collaborations_html(
     page::serve(app, req, move |req| course_lti_collaborations_page(req, course_id, headers)).await
 }
 
+pub async fn course_lti_collaborations_wildcard(
+    State(app): State<AppState>,
+    Path((course_id, _all)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| course_lti_collaborations_page(req, course_id, headers)).await
+}
+
 pub async fn group_collaborations_html(
     State(app): State<AppState>,
     Path(group_id): Path<String>,
@@ -76,7 +85,17 @@ pub async fn group_lti_collaborations_html(
     Path(group_id): Path<String>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| group_lti_collaborations_page(req, group_id)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| group_lti_collaborations_page(req, group_id, headers)).await
+}
+
+pub async fn group_lti_collaborations_wildcard(
+    State(app): State<AppState>,
+    Path((group_id, _all)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| group_lti_collaborations_page(req, group_id, headers)).await
 }
 
 pub async fn group_conferences_html(
@@ -921,7 +940,7 @@ async fn group_collaborations_page(req: Req, raw_group: String, headers: axum::h
     render_collaborations_index(&req, &shell, info).await
 }
 
-async fn group_lti_collaborations_page(req: Req, raw_group: String) -> Result<Response, Fallback> {
+async fn group_lti_collaborations_page(req: Req, raw_group: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     let gid: i64 = raw_group.parse().map_err(|_| Fallback("non-numeric id"))?;
     let shell = Shell::load(&req).await?;
     if shell.fake_student() {
@@ -929,7 +948,20 @@ async fn group_lti_collaborations_page(req: Req, raw_group: String) -> Result<Re
     }
     let extra = &["read", "create_collaborations"];
     let ctx = GroupShell::load(&req, &shell, gid, extra).await?;
-    if !ctx.can("read") || !ctx.tab_enabled(nav::GROUP_TAB_COLLABORATIONS_NEW) {
+    if !ctx.can("read") {
+        let public = ctx.group.is_public.unwrap_or(false).then(|| ctx.group.name.clone().unwrap_or_default());
+        return super::pages::render_unauthorized_page(
+            &req,
+            &shell,
+            &headers,
+            Box::new(move |p| ctx.page(p)),
+            public.as_deref(),
+            Some("collaborations"),
+            false,
+        )
+        .await;
+    }
+    if !ctx.tab_enabled(nav::GROUP_TAB_COLLABORATIONS_NEW) {
         return Err(Fallback("lti_collaborations unauthorized or tab disabled"));
     }
     let pool = req.ctx.app.db.default_pool();

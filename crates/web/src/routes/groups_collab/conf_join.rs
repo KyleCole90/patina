@@ -16,7 +16,7 @@ use chrono::{Duration, NaiveDateTime};
 use super::bbb::{self, Bbb};
 use crate::AppState;
 use crate::api::Fallback;
-use crate::page::{self, CourseShell, Req, Shell};
+use crate::page::{self, CourseShell, GroupShell, Page, Req, Shell};
 
 pub async fn course_join(
     State(app): State<AppState>,
@@ -24,7 +24,18 @@ pub async fn course_join(
     req: Request,
 ) -> Response {
     let headers = req.headers().clone();
-    page::serve(app, req, move |req| join(req, course_id, conf_id, headers)).await
+    let is_post = req.method() == axum::http::Method::POST;
+    page::serve_csrf_exempt(app, req, move |req| join(req, true, is_post, course_id, conf_id, headers)).await
+}
+
+pub async fn group_join(
+    State(app): State<AppState>,
+    Path((group_id, conf_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let headers = req.headers().clone();
+    let is_post = req.method() == axum::http::Method::POST;
+    page::serve_csrf_exempt(app, req, move |req| join(req, false, is_post, group_id, conf_id, headers)).await
 }
 
 /// `BigBlueButtonConference.user_setting_fields`: name and `type: :boolean`.
@@ -120,7 +131,7 @@ struct Conf {
 impl Conf {
     /// `save`: `infer_conference_details`, `merge_user_settings`, the UPDATE when
     /// a column changed, and `touch_context` (an after_save, so always).
-    async fn save(&mut self, tx: &mut canvas_db::PgConnection, course_id: i64, now: NaiveDateTime) -> Result<(), Fallback> {
+    async fn save(&mut self, tx: &mut canvas_db::PgConnection, ctx_type: &str, ctx_id: i64, now: NaiveDateTime) -> Result<(), Fallback> {
         let c = &mut self.cur;
         c.start_at = c.start_at.or(c.started_at);
         c.end_at = c.end_at.or(c.ended_at);
@@ -142,7 +153,7 @@ impl Conf {
             jdb::update_conference(tx, self.id, c, now).await?;
             self.saved = c.clone();
         }
-        gdb::touch_context(tx, "Course", course_id, now).await?;
+        gdb::touch_context(tx, ctx_type, ctx_id, now).await?;
         Ok(())
     }
 }
@@ -155,9 +166,24 @@ fn random_key() -> String {
     bytes.iter().map(|b| CHARS[(*b as usize) % CHARS.len()] as char).collect()
 }
 
-async fn join(req: Req, raw_course: String, raw_conf: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
-    let cid: i64 = raw_course.parse().map_err(|_| Fallback("non-numeric id"))?;
+async fn join(
+    req: Req,
+    is_course: bool,
+    is_post: bool,
+    raw_ctx: String,
+    raw_conf: String,
+    headers: axum::http::HeaderMap,
+) -> Result<Response, Fallback> {
+    if is_post {
+        let csrf_header = headers.get("x-csrf-token").and_then(|v| v.to_str().ok());
+        if ![req.params.get("authenticity_token"), csrf_header].iter().any(|t| req.ctx.csrf.accepts(*t)) {
+            return Err(Fallback("CSRF token"));
+        }
+    }
+    let ctx_id: i64 = raw_ctx.parse().map_err(|_| Fallback("non-numeric id"))?;
     let conf_id: i64 = raw_conf.parse().map_err(|_| Fallback("non-numeric id"))?;
+    let ctx_type = if is_course { "Course" } else { "Group" };
+    let ctx_path = if is_course { format!("/courses/{ctx_id}") } else { format!("/groups/{ctx_id}") };
     let shell = Shell::load(&req).await?;
     if shell.fake_student() {
         return Err(Fallback("conferences student view"));
@@ -174,27 +200,74 @@ async fn join(req: Req, raw_course: String, raw_conf: String, headers: axum::htt
         "manage_course_content_edit",
         "manage_course_content_delete",
     ];
-    let ctx = CourseShell::load(&req, &shell, cid, extra).await?;
-    let Some(row) = gdb::find_context_conference(pool, "Course", cid, conf_id).await? else {
+    let (can_read, cc, can_add, can_edit, can_del, root_account_id, course_meta, public_name, wrap_page): (
+        bool,
+        bool,
+        bool,
+        bool,
+        bool,
+        i64,
+        Option<(String, String)>,
+        Option<String>,
+        Box<dyn FnOnce(Page) -> Page + Send>,
+    ) = if is_course {
+        let ctx = CourseShell::load(&req, &shell, ctx_id, extra).await?;
+        let r = (
+            ctx.can("read"),
+            ctx.can("create_conferences"),
+            ctx.can("manage_course_content_add"),
+            ctx.can("manage_course_content_edit"),
+            ctx.can("manage_course_content_delete"),
+            ctx.course.root_account_id,
+            Some((
+                ctx.course.name.clone().unwrap_or_default(),
+                ctx.course.course_code.clone().unwrap_or_default(),
+            )),
+            None,
+        );
+        (r.0, r.1, r.2, r.3, r.4, r.5, r.6, r.7, Box::new(move |p| ctx.page(p)))
+    } else {
+        let ctx = GroupShell::load(&req, &shell, ctx_id, extra).await?;
+        let r = (
+            ctx.can("read"),
+            ctx.can("create_conferences"),
+            ctx.can("manage_course_content_add"),
+            ctx.can("manage_course_content_edit"),
+            ctx.can("manage_course_content_delete"),
+            ctx.group.root_account_id,
+            None,
+            ctx.group.is_public.unwrap_or(false).then(|| ctx.group.name.clone().unwrap_or_default()),
+        );
+        (r.0, r.1, r.2, r.3, r.4, r.5, r.6, r.7, Box::new(move |p| ctx.page(p)))
+    };
+
+    let Some(row) = gdb::find_context_conference(pool, ctx_type, ctx_id, conf_id).await? else {
         return Err(Fallback("conference not found"));
     };
     let me = shell.user.id;
     let my_type = jdb::participant_type(pool, row.id, me).await?;
-    let cc = ctx.can("create_conferences");
-    let can_join = (my_type.is_some() && ctx.can("read"))
-        || (cc
-            && (ctx.can("manage_course_content_add")
-                || ctx.can("manage_course_content_edit")
-                || ctx.can("manage_course_content_delete")));
+    let can_join = (my_type.is_some() && can_read) || (cc && (can_add || can_edit || can_del));
     if !can_join {
-        return Err(Fallback("conference join unauthorized"));
+        if !req.html_format {
+            return Err(Fallback("conference join unauthorized non-HTML"));
+        }
+        return super::pages::render_unauthorized_page(
+            &req,
+            &shell,
+            &headers,
+            wrap_page,
+            public_name.as_deref(),
+            Some("conferences"),
+            false,
+        )
+        .await;
     }
     // `valid_config?`
     if row.kind.as_deref() != Some("BigBlueButtonConference") || !plugins.iter().any(|p| p.name == "big_blue_button") {
         return Err(Fallback("conference join plugin"));
     }
     let author = row.user_id == Some(me);
-    let can_initiate = cc && (author || ctx.can("manage_course_content_add"));
+    let can_initiate = cc && (author || can_add);
     let bbb = Bbb::load(pool, &req.ctx.app.encryption_keys).await?;
     if truthy(Some(&bbb.config_value("send_avatar"))) {
         return Err(Fallback("conference join avatarURL"));
@@ -204,7 +277,13 @@ async fn join(req: Req, raw_course: String, raw_conf: String, headers: axum::htt
         return Err(Fallback("conference join invitation notification"));
     }
     let cookie_key = req.ctx.app.cookie_key.as_ref().ok_or(Fallback("flash redirect without cookie key"))?;
-    let membership = gdb::user_course_membership_type(pool, cid, me).await?;
+    let membership = if is_course {
+        gdb::user_course_membership_type(pool, ctx_id, me).await?
+    } else if gdb::user_has_group_membership(pool, ctx_id, me).await? {
+        Some("GroupMembership".to_string())
+    } else {
+        None
+    };
 
     let now = req.ctx.clock.now_naive();
     let saved = ConferenceTimes {
@@ -229,8 +308,8 @@ async fn join(req: Req, raw_course: String, raw_conf: String, headers: axum::htt
         true
     } else {
         // `:resume`: `users.include?(user) && context.grants_right?(user, session, :read) && long_running? && active?`
-        let can_resume = if my_type.is_some() && ctx.can("read") && conf.duration.is_none() {
-            check_active(pool, req.ctx.app.test_mode, &bbb, &mut conf, cid, now, false, &mut conference_active).await?
+        let can_resume = if my_type.is_some() && can_read && conf.duration.is_none() {
+            check_active(pool, req.ctx.app.test_mode, &bbb, &mut conf, ctx_type, ctx_id, now, false, &mut conference_active).await?
         } else {
             false
         };
@@ -238,7 +317,7 @@ async fn join(req: Req, raw_course: String, raw_conf: String, headers: axum::htt
             true
         } else {
             // `active?(force_check: true)`
-            check_active(pool, req.ctx.app.test_mode, &bbb, &mut conf, cid, now, true, &mut conference_active).await?
+            check_active(pool, req.ctx.app.test_mode, &bbb, &mut conf, ctx_type, ctx_id, now, true, &mut conference_active).await?
         }
     };
     if !allowed {
@@ -246,7 +325,7 @@ async fn join(req: Req, raw_course: String, raw_conf: String, headers: axum::htt
             &req,
             cookie_key,
             &headers,
-            &format!("{}/courses/{cid}", shell.base_url),
+            &format!("{}{ctx_path}", shell.base_url),
             "notice",
             "That conference is not currently active",
         );
@@ -255,9 +334,9 @@ async fn join(req: Req, raw_course: String, raw_conf: String, headers: axum::htt
     // `add_attendee`: the row keeps `initiator`; anyone attending starts it
     let mut tx = pool.begin().await?;
     let ptype = if my_type.as_ref().is_some_and(|t| t.as_deref() == Some("initiator")) { "initiator" } else { "attendee" };
-    gdb::upsert_conference_participant(&mut tx, row.id, me, ptype, ctx.course.root_account_id, now).await?;
+    gdb::upsert_conference_participant(&mut tx, row.id, me, ptype, root_account_id, now).await?;
     conf.cur.started_at = conf.cur.started_at.or(Some(now));
-    conf.save(&mut tx, cid, now).await?;
+    conf.save(&mut tx, ctx_type, ctx_id, now).await?;
     // `restart if ended_at && grants_right?(user, session, :initiate)`
     if conf.cur.ended_at.is_some() && can_initiate {
         let c = &mut conf.cur;
@@ -265,7 +344,7 @@ async fn join(req: Req, raw_course: String, raw_conf: String, headers: axum::htt
         c.end_at = conf.duration.zip(c.start_at).map(|(d, s)| s + Duration::nanoseconds((d * 60e9) as i64));
         c.started_at = c.started_at.or(c.start_at);
         c.ended_at = None;
-        conf.save(&mut tx, cid, now).await?;
+        conf.save(&mut tx, ctx_type, ctx_id, now).await?;
     }
     tx.commit().await?;
 
@@ -307,7 +386,7 @@ async fn join(req: Req, raw_course: String, raw_conf: String, headers: axum::htt
                 String::new()
             }
         } else if let Some(author_id) = row.user_id {
-            let author_can_create = author_has_create_conferences(&req, cid, author_id).await?;
+            let author_can_create = author_has_create_conferences(&req, is_course, ctx_id, author_id).await?;
             if author_can_create {
                 let author_name = jdb::user_name(pool, author_id).await?.unwrap_or_default();
                 let author_email = canvas_db::users::email(pool, author_id).await?.unwrap_or_default();
@@ -318,10 +397,10 @@ async fn join(req: Req, raw_course: String, raw_conf: String, headers: axum::htt
         } else {
             String::new()
         };
-        let ready_url = format!("http://{}/api/v1/courses/{cid}/conferences/{}/recording_ready", shell.default_host, row.id);
+        let ready_url = format!("http://{}/api/v1{ctx_path}/conferences/{}/recording_ready", shell.default_host, row.id);
         let flag = |key: &str| (if truthy(s.get(key)) { "false" } else { "true" }).to_string();
         let key = conf.cur.conference_key.clone().unwrap_or_default();
-        let params: Vec<(&str, String)> = vec![
+        let mut params: Vec<(&str, String)> = vec![
             ("meetingID", key),
             ("name", row.title.clone()),
             ("voiceBridge", format!("{:020}", shell.shard * 10_000_000_000_000 + row.id)),
@@ -331,15 +410,19 @@ async fn join(req: Req, raw_course: String, raw_conf: String, headers: axum::htt
             ("record", truthy(s.get("record")).to_string()),
             ("meta_canvas-recording-ready-user", ready_user),
             ("meta_canvas-recording-ready-url", ready_url),
-            ("bbbCanvasCourseName", ctx.course.name.clone().unwrap_or_default()),
-            ("bbbCanvasCourseCode", ctx.course.course_code.clone().unwrap_or_default()),
+        ];
+        if let Some((cname, ccode)) = course_meta {
+            params.push(("bbbCanvasCourseName", cname));
+            params.push(("bbbCanvasCourseCode", ccode));
+        }
+        params.extend([
             ("lockSettingsDisableCam", flag("share_webcam")),
             ("lockSettingsDisableMic", flag("share_microphone")),
             ("lockSettingsDisablePublicChat", flag("send_public_chat")),
             ("lockSettingsDisablePrivateChat", flag("send_private_chat")),
             ("guestPolicy", (if truthy(s.get("enable_waiting_room")) { "ASK_MODERATOR" } else { "ALWAYS_ACCEPT" }).to_string()),
             ("webcamsOnlyForModerator", flag("share_other_webcams")),
-        ];
+        ]);
         let pairs: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let use_fallback = bbb.uses_fallback(Some(&s.encode()));
         match bbb.request(pool, req.ctx.app.test_mode, "create", &pairs, use_fallback).await? {
@@ -348,7 +431,7 @@ async fn join(req: Req, raw_course: String, raw_conf: String, headers: axum::htt
                 let create_time = bbb::top_level_text(&xml, "createTime");
                 conf.settings.set("create_time", create_time.map_or(RubyValue::Nil, RubyValue::Str));
                 let mut tx = pool.begin().await?;
-                conf.save(&mut tx, cid, now).await?;
+                conf.save(&mut tx, ctx_type, ctx_id, now).await?;
                 tx.commit().await?;
                 true
             }
@@ -383,7 +466,7 @@ async fn join(req: Req, raw_course: String, raw_conf: String, headers: axum::htt
             &req,
             cookie_key,
             &headers,
-            &format!("{}/courses/{cid}", shell.base_url),
+            &format!("{}{ctx_path}", shell.base_url),
             "error",
             "There was an error joining the conference",
         )?
@@ -393,9 +476,9 @@ async fn join(req: Req, raw_course: String, raw_conf: String, headers: axum::htt
     canvas_db::discussions_store::log_asset_participate(
         pool,
         me,
-        "Course",
-        cid,
-        ctx.course.root_account_id,
+        ctx_type,
+        ctx_id,
+        root_account_id,
         &format!("web_conference_{}", row.id),
         "conferences",
         "conferences",
@@ -408,12 +491,14 @@ async fn join(req: Req, raw_course: String, raw_conf: String, headers: axum::htt
 }
 
 /// `WebConference#active?(force_check:, allow_check: true)` for a BigBlueButton conference.
+#[allow(clippy::too_many_arguments)]
 async fn check_active(
     pool: &canvas_db::PgPool,
     test_mode: bool,
     bbb: &Bbb,
     conf: &mut Conf,
-    course_id: i64,
+    ctx_type: &str,
+    ctx_id: i64,
     now: NaiveDateTime,
     force_check: bool,
     conference_active: &mut Option<bool>,
@@ -445,7 +530,7 @@ async fn check_active(
         let base = start.min(now);
         conf.cur.end_at = Some(base + Duration::nanoseconds((conf.duration.unwrap() * 60e9) as i64));
         let mut tx = pool.begin().await?;
-        conf.save(&mut tx, course_id, now).await?;
+        conf.save(&mut tx, ctx_type, ctx_id, now).await?;
         tx.commit().await?;
     } else if running && conf.cur.end_at.is_some_and(|e| e < now - Duration::minutes(15)) && conf.cur.ended_at.is_none() {
         conf.cur.ended_at = Some(now);
@@ -453,7 +538,7 @@ async fn check_active(
         conf.cur.end_at = conf.cur.end_at.or(conf.cur.ended_at);
         *conference_active = Some(false);
         let mut tx = pool.begin().await?;
-        conf.save(&mut tx, course_id, now).await?;
+        conf.save(&mut tx, ctx_type, ctx_id, now).await?;
         tx.commit().await?;
     } else if !running && conf.cur.started_at.is_some() && conf.cur.end_at.is_some_and(|e| e < now) && conf.cur.ended_at.is_none() {
         // `BigBlueButtonConference#close`: `end_meeting` then `super`
@@ -463,26 +548,36 @@ async fn check_active(
         conf.cur.start_at = conf.cur.start_at.or(conf.cur.started_at);
         conf.cur.end_at = conf.cur.end_at.or(conf.cur.ended_at);
         let mut tx = pool.begin().await?;
-        conf.save(&mut tx, course_id, now).await?;
+        conf.save(&mut tx, ctx_type, ctx_id, now).await?;
         tx.commit().await?;
     }
     Ok(conference_active.unwrap_or(false))
 }
 
-async fn author_has_create_conferences(req: &Req, course_id: i64, author_id: i64) -> Result<bool, Fallback> {
+async fn author_has_create_conferences(
+    req: &Req,
+    is_course: bool,
+    ctx_id: i64,
+    author_id: i64,
+) -> Result<bool, Fallback> {
     use canvas_policy::enrollment_facts::{GroupScope, load_groups};
     use canvas_policy::ids::{CourseId, UserId};
     use canvas_policy::Policy;
     let pool = req.ctx.app.db.default_pool();
-    let scope = GroupScope {
-        users: vec![UserId(author_id)],
-        courses: vec![CourseId(course_id)],
-        ..Default::default()
+    let scope = if is_course {
+        GroupScope {
+            users: vec![UserId(author_id)],
+            courses: vec![CourseId(ctx_id)],
+            ..Default::default()
+        }
+    } else {
+        GroupScope {
+            users: vec![UserId(author_id)],
+            groups: vec![ctx_id],
+            ..Default::default()
+        }
     };
     let facts = load_groups(pool, &scope).await?;
-    let Some(pc) = facts.courses.get(&CourseId(course_id)) else {
-        return Ok(false);
-    };
     let now = req.ctx.clock.now_naive();
     let mut flags = crate::policy_flags::PolicyFlags::new(&req.ctx.app.flags);
     let env = canvas_flags::Env {
@@ -492,9 +587,21 @@ async fn author_has_create_conferences(req: &Req, course_id: i64, author_id: i64
         domain_root_account_id: Some(req.ctx.domain_root_account.id),
         local: req.ctx.app.test_mode,
     };
-    let res = flags
-        .settle(&env, |f| Policy::new(&facts, f, now).grants(pc, Some(UserId(author_id)), "create_conferences"))
-        .await?;
+    let res = if is_course {
+        let Some(pc) = facts.courses.get(&CourseId(ctx_id)) else {
+            return Ok(false);
+        };
+        flags
+            .settle(&env, |f| Policy::new(&facts, f, now).grants(pc, Some(UserId(author_id)), "create_conferences"))
+            .await?
+    } else {
+        let Some(pg) = facts.group_facts.groups.get(&ctx_id) else {
+            return Ok(false);
+        };
+        flags
+            .settle(&env, |f| Policy::new(&facts, f, now).grants(pg, Some(UserId(author_id)), "create_conferences"))
+            .await?
+    };
     Ok(res)
 }
 

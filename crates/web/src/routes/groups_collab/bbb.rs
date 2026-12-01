@@ -125,6 +125,10 @@ impl Bbb {
         Some(format!("https://{}/bigbluebutton/api/{action}?{query}&checksum={checksum}", cfg.domain))
     }
 
+    pub(super) fn secret(&self, use_fallback_config: bool) -> Option<&str> {
+        self.config_to_use(use_fallback_config).map(|c| c.secret.as_str())
+    }
+
     fn config_to_use(&self, use_fallback_config: bool) -> Option<&Config> {
         match (use_fallback_config, &self.fallback) {
             (true, Some(f)) if !f.domain.is_empty() || !f.secret.is_empty() => Some(f),
