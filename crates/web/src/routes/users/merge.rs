@@ -83,10 +83,11 @@ pub(super) async fn merge(call: &Call, me: i64, from_id: i64, target_id: i64, de
     if db::merge_channel_conflict(pool, from_id, target_id).await? {
         return Err(Fallback("user merge shared channel"));
     }
-    // `can_move_lti_ids?` (the source's past LTI ids are a blocker above)
-    if target.lti_context_id.as_deref().is_some_and(|c| !c.is_empty()) || target.has_enrollment || target.has_account_user {
-        return Err(Fallback("user merge past LTI ids"));
-    }
+    // `can_move_lti_ids?` (the source's past LTI ids are a blocker above);
+    // otherwise `populate_past_lti_ids`
+    let move_lti =
+        !(target.lti_context_id.as_deref().is_some_and(|c| !c.is_empty()) || target.has_enrollment || target.has_account_user);
+    let enrollments = if from.has_enrollment { Some(plan_enrollments(call, &from, target_id, now).await?) } else { None };
 
     // items, in order
     let mut items: Vec<(i64, &str, String)> = vec![(target_id, "logs", yaml_str(&format!("{{merger_id: {me}, source: nil}}")))];
@@ -98,8 +99,10 @@ pub(super) async fn merge(call: &Call, me: i64, from_id: i64, target_id: i64, de
     };
     items.push((from_id, "user_preferences", prefs_item(&from.preferences)));
     items.push((target_id, "user_preferences", prefs_item(&target.preferences)));
-    items.push((target_id, "lti_id", yaml_str(target.lti_id.as_deref().ok_or(Fallback("user merge without lti_id"))?)));
-    items.push((target_id, "uuid", yaml_str(target.uuid.as_deref().ok_or(Fallback("user merge without uuid"))?)));
+    if move_lti {
+        items.push((target_id, "lti_id", yaml_str(target.lti_id.as_deref().ok_or(Fallback("user merge without lti_id"))?)));
+        items.push((target_id, "uuid", yaml_str(target.uuid.as_deref().ok_or(Fallback("user merge without uuid"))?)));
+    }
 
     // `target_user.preferences.merge(from_user.preferences)`
     let from_prefs = prefs_hash(from.preferences.as_deref())?;
@@ -120,7 +123,8 @@ pub(super) async fn merge(call: &Call, me: i64, from_id: i64, target_id: i64, de
             target: &target,
             items,
             target_preferences,
-            move_lti: Some((canvas_slug(None, 40), canvas_db::submissions_grading::generate_uuid_v4())),
+            move_lti: move_lti.then(|| (canvas_slug(None, 40), canvas_db::submissions_grading::generate_uuid_v4())),
+            enrollments,
             now,
         },
     )
@@ -139,6 +143,54 @@ pub(super) async fn merge(call: &Call, me: i64, from_id: i64, target_id: i64, de
     }
     enqueue(call, root_ids_job(target_id), 5).await?;
     render(call, me, target_id, dest_account).await
+}
+
+/// `move_enrollments`, planned before any write. A conflict the source's row
+/// wins hands the target's row the keeper's state, and
+/// `EnrollmentState.force_recalculation` recomputes it (inline, as Rails'
+/// `delay_if_production` runs it outside production); a recomputed state that
+/// differs (and would touch the user) stays on Rails.
+async fn plan_enrollments(
+    call: &Call,
+    from: &db::MergeUserRow,
+    target: i64,
+    now: chrono::NaiveDateTime,
+) -> Result<canvas_db::users_merge_enrollments::Plan, Fallback> {
+    use canvas_db::enrollments_store as es;
+    let pool = call.ctx.app.db.default_pool();
+    let (mut plan, recalc) = canvas_db::users_merge_enrollments::plan(pool, from, target).await?.map_err(Fallback)?;
+    if let Some(row) = recalc {
+        let e = es::enrollment_in_course(pool, row.course_id, row.id).await?.ok_or(Fallback("user merge enrollment row"))?;
+        let course = es::course_by_id(pool, e.course_id).await?.ok_or(Fallback("user merge course row"))?;
+        let sec = es::section_by_id(pool, e.course_section_id).await?.ok_or(Fallback("user merge section row"))?;
+        let term = es::term_by_id(pool, course.root_account_id, course.enrollment_term_id).await?;
+        let overrides = es::term_overrides(pool, &[course.enrollment_term_id]).await?;
+        let (state, started_at, valid_until) = crate::routes::enrollments::api::compute_enrollment_state(
+            &e.workflow_state,
+            &e.kind,
+            e.start_at,
+            e.end_at,
+            &course,
+            &sec,
+            term.as_ref(),
+            &overrides,
+            now,
+        );
+        let current: Option<String> = canvas_db::users_merge_enrollments::current_state(pool, e.id).await?;
+        if current.as_deref() != Some(state.as_str()) || state != "active" {
+            return Err(Fallback("user merge enrollment state change"));
+        }
+        if let Some(c) = plan.conflict.as_mut() {
+            c.recalc = Some(canvas_db::users_merge_enrollments::Recalc {
+                enrollment_id: e.id,
+                root_account_id: e.root_account_id,
+                state,
+                started_at,
+                valid_until,
+            });
+        }
+    }
+    Ok(plan)
 }
 
 /// `user_json(into_user, @current_user, session, %w[locale], destination_account)`.

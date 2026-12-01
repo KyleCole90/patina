@@ -4245,7 +4245,7 @@ pub async fn deleted_sis_login_exists(pool: &PgPool, account_id: i64, sis: &str)
 /// `destroy`) would move or delete for `from`, if any.
 pub async fn merge_blocker(pool: &PgPool, from: i64) -> Result<Option<String>, sqlx::Error> {
     const CHECKS: &[(&str, &str)] = &[
-        ("enrollments", "user_id = $1 OR associated_user_id = $1"),
+        // enrollments: `users_merge_enrollments`
         ("submissions", "user_id = $1"),
         ("quiz_submissions", "user_id = $1"),
         ("account_users", "user_id = $1"),
@@ -4360,6 +4360,8 @@ pub struct MergeWrite<'a> {
     pub target_preferences: Option<String>,
     /// `Some((from's new uuid, from's new lti_id))` when the LTI ids move.
     pub move_lti: Option<(String, String)>,
+    /// The source's enrollments: past LTI ids and the move.
+    pub enrollments: Option<crate::users_merge_enrollments::Plan>,
     pub now: NaiveDateTime,
 }
 
@@ -4456,6 +4458,10 @@ pub async fn perform_merge(pool: &PgPool, w: &MergeWrite<'_>) -> Result<i64, sql
             .execute(&mut *tx)
             .await?;
     }
+    // `populate_past_lti_ids` when the LTI ids can't move
+    if let (Some(plan), None) = (&w.enrollments, &w.move_lti) {
+        crate::users_merge_enrollments::write_past_lti_ids(&mut *tx, plan, target).await?;
+    }
     // channels: after the target's last position, with its root account ids
     let cc_max: i64 = sqlx::query_scalar(
         "SELECT COALESCE((SELECT position FROM public.communication_channels WHERE user_id = $1 ORDER BY position DESC NULLS LAST, id DESC LIMIT 1) + 1, 0)::bigint",
@@ -4477,6 +4483,9 @@ pub async fn perform_merge(pool: &PgPool, w: &MergeWrite<'_>) -> Result<i64, sql
     .bind(now)
     .execute(&mut *tx)
     .await?;
+    if let Some(plan) = &w.enrollments {
+        crate::users_merge_enrollments::write_move(&mut *tx, md, plan, from, target, now).await?;
+    }
     // logins: after the target's last position
     let ps_max: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(position), 0)::bigint FROM public.pseudonyms WHERE user_id = $1")
         .bind(target)

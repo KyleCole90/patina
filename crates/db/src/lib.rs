@@ -94,6 +94,7 @@ pub mod users;
 pub mod users_profile_form;
 pub mod users_file_access;
 pub mod users_rows;
+pub mod users_merge_enrollments;
 pub mod gradebook_rows;
 pub mod gradebook_rubrics_rows;
 pub mod grade_calculator;
