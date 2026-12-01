@@ -69,7 +69,7 @@ where
     F: FnOnce(Call) -> Fut,
     Fut: Future<Output = Result<Response, Fallback>>,
 {
-    run(app, req, false, true, handler).await
+    run(app, req, false, true, None, handler).await
 }
 
 /// [`serve`] for a handler that also takes an `application/json` body. Rails
@@ -81,7 +81,7 @@ where
     F: FnOnce(Call) -> Fut,
     Fut: Future<Output = Result<Response, Fallback>>,
 {
-    run(app, req, true, true, handler).await
+    run(app, req, true, true, None, handler).await
 }
 
 /// [`serve_json`] for controllers whose Rails `protect_from_forgery except:`
@@ -91,10 +91,65 @@ where
     F: FnOnce(Call) -> Fut,
     Fut: Future<Output = Result<Response, Fallback>>,
 {
-    run(app, req, true, false, handler).await
+    run(app, req, true, false, None, handler).await
 }
 
-async fn run<F, Fut>(app: AppState, req: Request, json: bool, check_csrf: bool, handler: F) -> Response
+/// [`serve_json`] for an action that reads one uploaded file as
+/// `params[field]` (Rack's `UploadedFile`). A multipart body with exactly one
+/// file part, named `field`, hands the file to the handler apart from
+/// `params`; any other body runs as [`serve_json`] would. A [`Fallback`]
+/// forwards the original body.
+pub async fn serve_json_upload<F, Fut>(app: AppState, req: Request, field: &'static str, handler: F) -> Response
+where
+    F: FnOnce(Call, Option<crate::file_store::UploadedFile>) -> Fut,
+    Fut: Future<Output = Result<Response, Fallback>>,
+{
+    let (parts, body) = req.into_parts();
+    let Ok(bytes) = to_bytes(body, MAX_BODY).await else {
+        return crate::proxy::forward_parts(&app, parts, Body::empty(), "body too large").await;
+    };
+    let ct = parts.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+    match split_upload(ct, &bytes, field) {
+        Some((text, file)) => {
+            run(app, Request::from_parts(parts, Body::from(text)), true, true, Some(bytes), move |c| handler(c, Some(file))).await
+        }
+        None => run(app, Request::from_parts(parts, Body::from(bytes)), true, true, None, move |c| handler(c, None)).await,
+    }
+}
+
+/// The body without its one file part (named `field`, with a filename), and
+/// the file. `None` when anything else could be a file to Rack: another
+/// `filename=` or a second typed part.
+fn split_upload(ct: &str, body: &[u8], field: &str) -> Option<(Vec<u8>, crate::file_store::UploadedFile)> {
+    if !ct.to_ascii_lowercase().starts_with("multipart/form-data") {
+        return None;
+    }
+    let count = |needle: &[u8]| body.windows(needle.len()).filter(|w| w.eq_ignore_ascii_case(needle)).count();
+    if count(b"filename=") != 1 || count(b"\ncontent-type:") != 1 {
+        return None;
+    }
+    let form = crate::file_store::parse_multipart(ct, body)?;
+    let file = form.file.filter(|f| f.field_name == field && f.filename.is_some())?;
+    let boundary = ct.split(';').skip(1).find_map(|p| {
+        let (k, v) = p.trim().split_once('=')?;
+        k.trim().eq_ignore_ascii_case("boundary").then(|| v.trim().trim_matches('"').to_string())
+    })?;
+    let mut text = Vec::new();
+    for (k, v) in &form.fields {
+        text.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n").as_bytes());
+    }
+    text.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    Some((text, file))
+}
+
+async fn run<F, Fut>(
+    app: AppState,
+    req: Request,
+    json: bool,
+    check_csrf: bool,
+    original: Option<axum::body::Bytes>,
+    handler: F,
+) -> Response
 where
     F: FnOnce(Call) -> Fut,
     Fut: Future<Output = Result<Response, Fallback>>,
@@ -245,7 +300,7 @@ where
     };
     match outcome {
         Ok(res) => res,
-        Err(Fallback(why)) => proxy::forward_parts(&app, parts, Body::from(bytes), why).await,
+        Err(Fallback(why)) => proxy::forward_parts(&app, parts, Body::from(original.unwrap_or(bytes)), why).await,
     }
 }
 
