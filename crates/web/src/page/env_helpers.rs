@@ -647,3 +647,22 @@ pub fn localize_times(obj: &mut Map<String, Value>, keys: &[&str], zone: &crate:
         obj.insert((*k).to_string(), Value::String(iso8601_in(zone, t)));
     }
 }
+
+/// [`localize_times`] for every `...Z` timestamp anywhere in `v`: for a
+/// `js_env` value Rails builds from `Time` attributes throughout (an API
+/// serializer's hash, `CourseDateRange`, `SECTION_LIST`).
+pub fn localize_all_times(v: &mut Value, zone: &crate::routes::calendar::tz::CalTz) {
+    if zone.is_utc() {
+        return;
+    }
+    match v {
+        Value::String(s) => {
+            if let Ok(t) = NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%SZ") {
+                *s = iso8601_in(zone, t);
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(|x| localize_all_times(x, zone)),
+        Value::Object(map) => map.values_mut().for_each(|x| localize_all_times(x, zone)),
+        _ => {}
+    }
+}
