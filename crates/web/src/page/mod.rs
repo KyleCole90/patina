@@ -12,6 +12,7 @@ pub mod brand;
 pub mod context;
 mod env;
 pub mod env_helpers;
+pub mod error_pages;
 mod layout;
 pub mod nav;
 pub mod csp;
@@ -225,7 +226,7 @@ where
     Fut: Future<Output = Result<Response, Fallback>>,
 {
     let (parts, body) = req.into_parts();
-    serve_parts(app, parts, body, None, handler).await
+    serve_parts(app, parts, body, None, false, handler).await
 }
 
 /// [`serve`] for an action that skips `verify_authenticity_token`: a POST
@@ -237,7 +238,7 @@ where
 {
     let (parts, body) = req.into_parts();
     if parts.method != axum::http::Method::POST {
-        return serve_parts(app, parts, body, None, handler).await;
+        return serve_parts(app, parts, body, None, false, handler).await;
     }
     let Ok(bytes) = axum::body::to_bytes(body, 1 << 20).await else {
         return axum::http::StatusCode::PAYLOAD_TOO_LARGE.into_response();
@@ -247,7 +248,29 @@ where
         return proxy::forward_parts(&app, parts, axum::body::Body::from(bytes), "non-form request body").await;
     }
     let form = bytes.clone();
-    serve_parts(app, parts, axum::body::Body::from(bytes), Some(form), handler).await
+    serve_parts(app, parts, axum::body::Body::from(bytes), Some(form), false, handler).await
+}
+
+/// [`serve_csrf_exempt`] for an error page `rescue_action_in_public`
+/// renders whatever the request's format (`formats: [:html]`).
+pub async fn serve_error_page<F, Fut>(app: AppState, parts: Parts, body: axum::body::Bytes, handler: F) -> Response
+where
+    F: FnOnce(Req) -> Fut,
+    Fut: Future<Output = Result<Response, Fallback>>,
+{
+    let content_type = parts.headers.get(axum::http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let form = (!body.is_empty() && content_type.starts_with("application/x-www-form-urlencoded")).then(|| body.clone());
+    serve_parts(app, parts, axum::body::Body::from(body), form.or(Some(axum::body::Bytes::new())), true, handler).await
+}
+
+/// [`serve_error_page`] for an exception raised inside an action that
+/// skips `check_pending_otp` (`Login::OtpController`).
+pub async fn serve_exception_page<F, Fut>(app: AppState, parts: Parts, body: axum::body::Bytes, handler: F) -> Response
+where
+    F: FnOnce(Req) -> Fut,
+    Fut: Future<Output = Result<Response, Fallback>>,
+{
+    serve_parts(app, parts, axum::body::Body::from(body), Some(axum::body::Bytes::new()), true, handler).await
 }
 
 async fn serve_parts<F, Fut>(
@@ -255,6 +278,7 @@ async fn serve_parts<F, Fut>(
     parts: Parts,
     body: axum::body::Body,
     form: Option<axum::body::Bytes>,
+    any_format: bool,
     handler: F,
 ) -> Response
 where
@@ -262,7 +286,7 @@ where
     Fut: Future<Output = Result<Response, Fallback>>,
 {
     let outcome = match Ctx::build(&app, &parts).await {
-        Ok(ctx) => before_actions(&ctx, &parts, form.is_some()).map(|()| {
+        Ok(ctx) => before_actions(&ctx, &parts, form.is_some(), any_format).map(|()| {
             let mut r = Req::new(ctx, &parts);
             if let Some(form) = &form {
                 r.params = std::mem::replace(&mut r.params, Params::from_query("")).with_form(form);
@@ -350,17 +374,22 @@ fn sweep_flash(app: &AppState, parts: &Parts, mut res: Response, now: i64) -> Re
 
 /// `ApplicationController` filters an HTML GET can trip that the port
 /// doesn't run.
-fn before_actions(ctx: &Ctx, parts: &Parts, csrf_exempt_post: bool) -> Result<(), Fallback> {
+fn before_actions(ctx: &Ctx, parts: &Parts, csrf_exempt_post: bool, any_format: bool) -> Result<(), Fallback> {
     if parts.method != axum::http::Method::GET && !csrf_exempt_post {
         return Err(Fallback("page method"));
     }
-    if ctx.session.as_ref().is_some_and(|s| s.pending_otp) {
+    // an exception page's action ran (it skips `check_pending_otp` or the
+    // exception came first)
+    if ctx.session.as_ref().is_some_and(|s| s.pending_otp) && !(any_format && parts.method == axum::http::Method::GET) {
         return Err(Fallback("check_pending_otp"));
     }
 
     // a JSON or JS request to a page action renders something else, except
     // where the action has no `respond_to`
     let format = format_of(parts);
+    if any_format {
+        return Ok(());
+    }
     if parts.uri.path().ends_with(".json")
         || (format == Format::Other
             && !(format_of_xhr_json(parts) && renders_html_for_any_format(parts.uri.path()))

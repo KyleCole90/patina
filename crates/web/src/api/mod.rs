@@ -298,6 +298,13 @@ where
         }
         Err(f) => Err(f),
     };
+    // `InvalidAuthenticityToken` outside the API: the `AUT` answer
+    let outcome = match outcome {
+        Err(Fallback("CSRF token")) => {
+            return crate::page::error_pages::invalid_authenticity(app, parts, bytes).await;
+        }
+        other => other,
+    };
     match outcome {
         Ok(res) => res,
         Err(Fallback(why)) => proxy::forward_parts(&app, parts, Body::from(original.unwrap_or(bytes)), why).await,
