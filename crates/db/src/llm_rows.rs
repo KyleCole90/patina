@@ -1,19 +1,135 @@
-//! Rows the LLM-backed discussion actions read and write before their call.
+//! Rows the LLM-backed discussion actions read and write.
 
 use chrono::NaiveDateTime;
-use sqlx::PgPool;
+use sqlx::{FromRow, PgPool};
 
-/// Whether the topic has any summary of this config version with no parent
-/// (`fetch_or_create_summary` would reuse one whose content hash matches).
-pub async fn root_summary_exists(pool: &PgPool, topic_id: i64, llm_config_version: &str) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.discussion_topic_summaries \
-         WHERE discussion_topic_id = $1 AND llm_config_version = $2 AND parent_id IS NULL)",
+#[derive(Debug, FromRow)]
+pub struct TopicForLlm {
+    pub id: i64,
+    pub context_id: i64,
+    pub user_id: Option<i64>,
+    pub title: Option<String>,
+    pub message: Option<String>,
+    pub summary_enabled: Option<bool>,
+}
+
+pub async fn topic_for_llm(pool: &PgPool, topic_id: i64) -> Result<Option<TopicForLlm>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, context_id, user_id, title, message, summary_enabled \
+         FROM public.discussion_topics WHERE id = $1",
+    )
+    .bind(topic_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `course.enrollments.active.select(:user_id, :type)` (no ORDER BY, matching Rails).
+pub async fn active_course_enrollments(pool: &PgPool, course_id: i64) -> Result<Vec<(i64, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT user_id, type FROM public.enrollments \
+         WHERE course_id = $1 AND workflow_state <> 'deleted'",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Debug, FromRow)]
+pub struct SummaryEntryRow {
+    pub id: i64,
+    pub parent_id: Option<i64>,
+    pub user_id: Option<i64>,
+    pub message: Option<String>,
+}
+
+/// `topic.discussion_entries.active` (no ORDER BY, matching Rails).
+pub async fn active_topic_entries(pool: &PgPool, topic_id: i64) -> Result<Vec<SummaryEntryRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, parent_id, user_id, message FROM public.discussion_entries \
+         WHERE discussion_topic_id = $1 AND workflow_state <> 'deleted'",
+    )
+    .bind(topic_id)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Debug, FromRow)]
+pub struct ExistingSummary {
+    pub id: i64,
+    pub summary: String,
+}
+
+/// `topic.summaries.where(llm_config_version:, dynamic_content_hash:, parent:).order(created_at: :desc).first`.
+pub async fn find_matching_summary(
+    pool: &PgPool,
+    topic_id: i64,
+    llm_config_version: &str,
+    dynamic_content_hash: &str,
+    parent_id: Option<i64>,
+) -> Result<Option<ExistingSummary>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, summary FROM public.discussion_topic_summaries \
+         WHERE discussion_topic_id = $1 AND llm_config_version = $2 AND dynamic_content_hash = $3 \
+           AND parent_id IS NOT DISTINCT FROM $4 \
+         ORDER BY created_at DESC LIMIT 1",
     )
     .bind(topic_id)
     .bind(llm_config_version)
+    .bind(dynamic_content_hash)
+    .bind(parent_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub struct NewSummary<'a> {
+    pub root_account_id: i64,
+    pub discussion_topic_id: i64,
+    pub llm_config_version: &'a str,
+    pub dynamic_content_hash: &'a str,
+    pub user_id: i64,
+    pub user_input: Option<&'a str>,
+    pub summary: &'a str,
+    pub input_tokens: i32,
+    pub output_tokens: i32,
+    pub generation_time: f64,
+    pub parent_id: Option<i64>,
+    pub locale: Option<&'a str>,
+    pub now: NaiveDateTime,
+}
+
+pub async fn insert_summary(pool: &PgPool, s: &NewSummary<'_>) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO public.discussion_topic_summaries \
+         (root_account_id, discussion_topic_id, llm_config_version, dynamic_content_hash, \
+          user_id, user_input, summary, input_tokens, output_tokens, generation_time, \
+          parent_id, locale, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $13) \
+         RETURNING id",
+    )
+    .bind(s.root_account_id)
+    .bind(s.discussion_topic_id)
+    .bind(s.llm_config_version)
+    .bind(s.dynamic_content_hash)
+    .bind(s.user_id)
+    .bind(s.user_input)
+    .bind(s.summary)
+    .bind(s.input_tokens)
+    .bind(s.output_tokens)
+    .bind(s.generation_time)
+    .bind(s.parent_id)
+    .bind(s.locale)
+    .bind(s.now)
     .fetch_one(pool)
     .await
+}
+
+pub async fn enable_topic_summary(pool: &PgPool, topic_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.discussion_topics SET summary_enabled = true, updated_at = $2 WHERE id = $1")
+        .bind(topic_id)
+        .bind(now)
+        .execute(pool)
+        .await
+        .map(drop)
 }
 
 /// `ErrorReport.log_exception` for `Canvas::Errors.capture_exception(type, e)`:
@@ -39,14 +155,30 @@ pub async fn insert_captured_error_report(
     .await
 }
 
+#[derive(Debug, FromRow)]
+pub struct InsightCandidateEntry {
+    pub id: i64,
+    pub user_id: i64,
+    pub message: Option<String>,
+    pub attachment_id: Option<i64>,
+    pub att_display_name: Option<String>,
+    pub att_filename: Option<String>,
+    pub att_content_type: Option<String>,
+    pub att_word_count: Option<i32>,
+}
+
 /// `unprocessed_entries`' candidates: the topic's live root entries by the course's
-/// active students, as `root_discussion_entries.where(user_id:)` reads them (no ORDER BY).
-pub async fn insight_candidate_entries(pool: &PgPool, topic_id: i64, course_id: i64) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+/// active students, with their attachment metadata for `PromptPresenter#content_for_insight`.
+pub async fn insight_candidate_entries(pool: &PgPool, topic_id: i64, course_id: i64) -> Result<Vec<InsightCandidateEntry>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, user_id FROM public.discussion_entries \
-         WHERE discussion_topic_id = $1 AND parent_id IS NULL AND workflow_state <> 'deleted' \
-           AND user_id IN (SELECT user_id FROM public.enrollments \
-                           WHERE course_id = $2 AND workflow_state <> 'deleted' AND type = 'StudentEnrollment')",
+        "SELECT de.id, de.user_id, de.message, de.attachment_id, \
+                a.display_name AS att_display_name, a.filename AS att_filename, \
+                a.content_type AS att_content_type, a.word_count AS att_word_count \
+         FROM public.discussion_entries de \
+         LEFT JOIN public.attachments a ON a.id = de.attachment_id \
+         WHERE de.discussion_topic_id = $1 AND de.parent_id IS NULL AND de.workflow_state <> 'deleted' \
+           AND de.user_id IN (SELECT user_id FROM public.enrollments \
+                              WHERE course_id = $2 AND workflow_state <> 'deleted' AND type = 'StudentEnrollment')",
     )
     .bind(topic_id)
     .bind(course_id)
@@ -54,16 +186,25 @@ pub async fn insight_candidate_entries(pool: &PgPool, topic_id: i64, course_id: 
     .await
 }
 
-/// Whether any insight entry for these discussion entries stores a hash that could be a
-/// `hash_for_dynamic_content` value (64 lowercase hex digits).
-pub async fn insight_entries_have_real_hash(pool: &PgPool, topic_id: i64, entry_ids: &[i64]) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.discussion_topic_insight_entries \
-         WHERE discussion_topic_id = $1 AND discussion_entry_id = ANY($2) AND dynamic_content_hash ~ '^[0-9a-f]{64}$')",
+/// Existing `(discussion_entry_id, dynamic_content_hash)` pairs in `discussion_topic_insight_entries`.
+pub async fn existing_insight_entry_hashes(
+    pool: &PgPool,
+    topic_id: i64,
+    entry_ids: &[i64],
+    hashes: &[String],
+) -> Result<Vec<(i64, String)>, sqlx::Error> {
+    if entry_ids.is_empty() || hashes.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT discussion_entry_id, dynamic_content_hash \
+         FROM public.discussion_topic_insight_entries \
+         WHERE discussion_topic_id = $1 AND discussion_entry_id = ANY($2) AND dynamic_content_hash = ANY($3)",
     )
     .bind(topic_id)
     .bind(entry_ids)
-    .fetch_one(pool)
+    .bind(hashes)
+    .fetch_all(pool)
     .await
 }
 
