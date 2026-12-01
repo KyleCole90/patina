@@ -194,17 +194,7 @@ async fn join(req: Req, raw_course: String, raw_conf: String, headers: axum::htt
         return Err(Fallback("conference join plugin"));
     }
     let author = row.user_id == Some(me);
-    if !(cc && (author || ctx.can("manage_course_content_add"))) {
-        // `:resume` and `active?(force_check: true)` ask BigBlueButton first
-        return Err(Fallback("conference join without :initiate"));
-    }
-    // `recording_ready_user` asks the author's rights
-    if !author {
-        return Err(Fallback("conference join by another initiator"));
-    }
-    if shell.user.pronouns.is_some() {
-        return Err(Fallback("conference join userdataPronouns"));
-    }
+    let can_initiate = cc && (author || ctx.can("manage_course_content_add"));
     let bbb = Bbb::load(pool, &req.ctx.app.encryption_keys).await?;
     if truthy(Some(&bbb.config_value("send_avatar"))) {
         return Err(Fallback("conference join avatarURL"));
@@ -214,7 +204,6 @@ async fn join(req: Req, raw_course: String, raw_conf: String, headers: axum::htt
         return Err(Fallback("conference join invitation notification"));
     }
     let cookie_key = req.ctx.app.cookie_key.as_ref().ok_or(Fallback("flash redirect without cookie key"))?;
-    let email = canvas_db::users::email(pool, me).await?;
     let membership = gdb::user_course_membership_type(pool, cid, me).await?;
 
     let now = req.ctx.clock.now_naive();
@@ -234,14 +223,43 @@ async fn join(req: Req, raw_course: String, raw_conf: String, headers: axum::htt
         settings: Settings::decode(row.settings.as_deref())?,
     };
 
+    // `@conference_active` memoization across `:resume`, `active?(force_check: true)`, and `retouch?`
+    let mut conference_active: Option<bool> = None;
+    let allowed = if can_initiate {
+        true
+    } else {
+        // `:resume`: `users.include?(user) && context.grants_right?(user, session, :read) && long_running? && active?`
+        let can_resume = if my_type.is_some() && ctx.can("read") && conf.duration.is_none() {
+            check_active(pool, req.ctx.app.test_mode, &bbb, &mut conf, cid, now, false, &mut conference_active).await?
+        } else {
+            false
+        };
+        if can_resume {
+            true
+        } else {
+            // `active?(force_check: true)`
+            check_active(pool, req.ctx.app.test_mode, &bbb, &mut conf, cid, now, true, &mut conference_active).await?
+        }
+    };
+    if !allowed {
+        return flash_redirect(
+            &req,
+            cookie_key,
+            &headers,
+            &format!("{}/courses/{cid}", shell.base_url),
+            "notice",
+            "That conference is not currently active",
+        );
+    }
+
     // `add_attendee`: the row keeps `initiator`; anyone attending starts it
     let mut tx = pool.begin().await?;
     let ptype = if my_type.as_ref().is_some_and(|t| t.as_deref() == Some("initiator")) { "initiator" } else { "attendee" };
     gdb::upsert_conference_participant(&mut tx, row.id, me, ptype, ctx.course.root_account_id, now).await?;
     conf.cur.started_at = conf.cur.started_at.or(Some(now));
     conf.save(&mut tx, cid, now).await?;
-    // `restart if ended_at`
-    if conf.cur.ended_at.is_some() {
+    // `restart if ended_at && grants_right?(user, session, :initiate)`
+    if conf.cur.ended_at.is_some() && can_initiate {
         let c = &mut conf.cur;
         c.start_at = c.start_at.or(Some(now));
         c.end_at = conf.duration.zip(c.start_at).map(|(d, s)| s + Duration::nanoseconds((d * 60e9) as i64));
@@ -251,86 +269,124 @@ async fn join(req: Req, raw_course: String, raw_conf: String, headers: axum::htt
     }
     tx.commit().await?;
 
-    // `initiate_conference`: a key and passwords for a new meeting
-    let s = &mut conf.settings;
-    if conf.cur.conference_key.is_none() {
-        // `feed_code`: `uuid || id`
-        let uuid = jdb::conference_uuid(pool, row.id).await?.unwrap_or_else(|| row.id.to_string());
-        let key: String =
-            format!("instructure_web_conference_{uuid}").chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect();
-        conf.cur.conference_key = Some(key);
-        let user_key = random_key();
-        s.set("user_key", RubyValue::Str(user_key.clone()));
-        let mut admin_key = random_key();
-        while admin_key == user_key {
-            admin_key = random_key();
-        }
-        s.set("admin_key", RubyValue::Str(admin_key));
-    }
-    if truthy(s.get("record")) {
-        s.set("record", bbb.config_value("recording_enabled"));
-    }
-    if !truthy(s.get("domain")) {
-        s.set("domain", bbb.config_value("domain"));
-    }
-    let return_url = match s.get("default_return_url") {
-        Some(v) if truthy(Some(v)) => param(Some(v))?,
-        _ => "http://www.instructure.com".to_string(),
-    };
-    let ready_user = if cc { format!("{} <{}>", shell.user.name.as_deref().unwrap_or(""), email.as_deref().unwrap_or("")) } else { String::new() };
-    let ready_url = format!("http://{}/api/v1/courses/{cid}/conferences/{}/recording_ready", shell.default_host, row.id);
-    let flag = |key: &str| (if truthy(s.get(key)) { "false" } else { "true" }).to_string();
-    let key = conf.cur.conference_key.clone().unwrap_or_default();
-    let params: Vec<(&str, String)> = vec![
-        ("meetingID", key.clone()),
-        ("name", row.title.clone()),
-        ("voiceBridge", format!("{:020}", shell.shard * 10_000_000_000_000 + row.id)),
-        ("attendeePW", param(s.get("user_key"))?),
-        ("moderatorPW", param(s.get("admin_key"))?),
-        ("logoutURL", return_url),
-        ("record", truthy(s.get("record")).to_string()),
-        ("meta_canvas-recording-ready-user", ready_user),
-        ("meta_canvas-recording-ready-url", ready_url),
-        ("bbbCanvasCourseName", ctx.course.name.clone().unwrap_or_default()),
-        ("bbbCanvasCourseCode", ctx.course.course_code.clone().unwrap_or_default()),
-        ("lockSettingsDisableCam", flag("share_webcam")),
-        ("lockSettingsDisableMic", flag("share_microphone")),
-        ("lockSettingsDisablePublicChat", flag("send_public_chat")),
-        ("lockSettingsDisablePrivateChat", flag("send_private_chat")),
-        ("guestPolicy", (if truthy(s.get("enable_waiting_room")) { "ASK_MODERATOR" } else { "ALWAYS_ACCEPT" }).to_string()),
-        ("webcamsOnlyForModerator", flag("share_other_webcams")),
-    ];
-    let pairs: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    let use_fallback = bbb.uses_fallback(Some(&s.encode()));
-    let answer = bbb.request(pool, req.ctx.app.test_mode, "create", &pairs, use_fallback).await?;
-
-    let res = match answer {
-        Some(xml) => {
-            // `settings[:create_time] = response[:createTime]; save`, then `touch`
-            let create_time = bbb::top_level_text(&xml, "createTime");
-            conf.settings.set("create_time", create_time.map_or(RubyValue::Nil, RubyValue::Str));
-            let mut tx = pool.begin().await?;
-            conf.save(&mut tx, cid, now).await?;
-            tx.commit().await?;
-            jdb::touch_conference(pool, row.id, now).await?;
-            // `admin_join_url`: always the current config
-            let s = &conf.settings;
-            let user_id = me.to_string();
-            let password = param(s.get("admin_key"))?;
-            let create_time = param(s.get("create_time"))?;
-            let join = [
-                ("fullName", shell.user.short_name()),
-                ("meetingID", key.as_str()),
-                ("password", password.as_str()),
-                ("userID", user_id.as_str()),
-                ("createTime", create_time.as_str()),
-            ];
-            match bbb.generate_request("join", &join, false) {
-                Some(url) => crate::routes::modules::redirect_302(&url, true)?,
-                None => return Err(Fallback("BigBlueButton join without a config")),
+    // `initiate_conference`: skip BBB `create` when `conference_key && !retouch?`
+    let retouch = conference_active.map_or(true, |a| !a);
+    let initiated = if conf.cur.conference_key.is_some() && !retouch {
+        true
+    } else {
+        let s = &mut conf.settings;
+        if conf.cur.conference_key.is_none() {
+            // `feed_code`: `uuid || id`
+            let uuid = jdb::conference_uuid(pool, row.id).await?.unwrap_or_else(|| row.id.to_string());
+            let key: String =
+                format!("instructure_web_conference_{uuid}").chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect();
+            conf.cur.conference_key = Some(key);
+            let user_key = random_key();
+            s.set("user_key", RubyValue::Str(user_key.clone()));
+            let mut admin_key = random_key();
+            while admin_key == user_key {
+                admin_key = random_key();
             }
+            s.set("admin_key", RubyValue::Str(admin_key));
         }
-        None => flash_redirect(&req, cookie_key, &headers, &format!("{}/courses/{cid}", shell.base_url), "There was an error joining the conference")?,
+        if truthy(s.get("record")) {
+            s.set("record", bbb.config_value("recording_enabled"));
+        }
+        if !truthy(s.get("domain")) {
+            s.set("domain", bbb.config_value("domain"));
+        }
+        let return_url = match s.get("default_return_url") {
+            Some(v) if truthy(Some(v)) => param(Some(v))?,
+            _ => "http://www.instructure.com".to_string(),
+        };
+        let ready_user = if author {
+            if cc {
+                let email = canvas_db::users::email(pool, me).await?;
+                format!("{} <{}>", shell.user.name.as_deref().unwrap_or(""), email.as_deref().unwrap_or(""))
+            } else {
+                String::new()
+            }
+        } else if let Some(author_id) = row.user_id {
+            let author_can_create = author_has_create_conferences(&req, cid, author_id).await?;
+            if author_can_create {
+                let author_name = jdb::user_name(pool, author_id).await?.unwrap_or_default();
+                let author_email = canvas_db::users::email(pool, author_id).await?.unwrap_or_default();
+                format!("{author_name} <{author_email}>")
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+        let ready_url = format!("http://{}/api/v1/courses/{cid}/conferences/{}/recording_ready", shell.default_host, row.id);
+        let flag = |key: &str| (if truthy(s.get(key)) { "false" } else { "true" }).to_string();
+        let key = conf.cur.conference_key.clone().unwrap_or_default();
+        let params: Vec<(&str, String)> = vec![
+            ("meetingID", key),
+            ("name", row.title.clone()),
+            ("voiceBridge", format!("{:020}", shell.shard * 10_000_000_000_000 + row.id)),
+            ("attendeePW", param(s.get("user_key"))?),
+            ("moderatorPW", param(s.get("admin_key"))?),
+            ("logoutURL", return_url),
+            ("record", truthy(s.get("record")).to_string()),
+            ("meta_canvas-recording-ready-user", ready_user),
+            ("meta_canvas-recording-ready-url", ready_url),
+            ("bbbCanvasCourseName", ctx.course.name.clone().unwrap_or_default()),
+            ("bbbCanvasCourseCode", ctx.course.course_code.clone().unwrap_or_default()),
+            ("lockSettingsDisableCam", flag("share_webcam")),
+            ("lockSettingsDisableMic", flag("share_microphone")),
+            ("lockSettingsDisablePublicChat", flag("send_public_chat")),
+            ("lockSettingsDisablePrivateChat", flag("send_private_chat")),
+            ("guestPolicy", (if truthy(s.get("enable_waiting_room")) { "ASK_MODERATOR" } else { "ALWAYS_ACCEPT" }).to_string()),
+            ("webcamsOnlyForModerator", flag("share_other_webcams")),
+        ];
+        let pairs: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let use_fallback = bbb.uses_fallback(Some(&s.encode()));
+        match bbb.request(pool, req.ctx.app.test_mode, "create", &pairs, use_fallback).await? {
+            Some(xml) => {
+                // `settings[:create_time] = response[:createTime]; save`
+                let create_time = bbb::top_level_text(&xml, "createTime");
+                conf.settings.set("create_time", create_time.map_or(RubyValue::Nil, RubyValue::Str));
+                let mut tx = pool.begin().await?;
+                conf.save(&mut tx, cid, now).await?;
+                tx.commit().await?;
+                true
+            }
+            None => false,
+        }
+    };
+
+    let res = if initiated {
+        jdb::touch_conference(pool, row.id, now).await?;
+        let s = &conf.settings;
+        let user_id = me.to_string();
+        let pw_key = if author || can_initiate { "admin_key" } else { "user_key" };
+        let password = param(s.get(pw_key))?;
+        let create_time = param(s.get("create_time"))?;
+        let key = conf.cur.conference_key.clone().unwrap_or_default();
+        let mut join = vec![
+            ("fullName", shell.user.short_name()),
+            ("meetingID", key.as_str()),
+            ("password", password.as_str()),
+            ("userID", user_id.as_str()),
+            ("createTime", create_time.as_str()),
+        ];
+        if let Some(pronouns) = shell.user.pronouns.as_deref() {
+            join.push(("userdataPronouns", pronouns));
+        }
+        match bbb.generate_request("join", &join, false) {
+            Some(url) => crate::routes::modules::redirect_302(&url, true)?,
+            None => return Err(Fallback("BigBlueButton join without a config")),
+        }
+    } else {
+        flash_redirect(
+            &req,
+            cookie_key,
+            &headers,
+            &format!("{}/courses/{cid}", shell.base_url),
+            "error",
+            "There was an error joining the conference",
+        )?
     };
 
     // `log_asset_access(@conference, "conferences", "conferences", "participate")`
@@ -351,12 +407,104 @@ async fn join(req: Req, raw_course: String, raw_conf: String, headers: axum::htt
     Ok(res)
 }
 
-/// `flash[:error] = message; redirect_to location`.
+/// `WebConference#active?(force_check:, allow_check: true)` for a BigBlueButton conference.
+async fn check_active(
+    pool: &canvas_db::PgPool,
+    test_mode: bool,
+    bbb: &Bbb,
+    conf: &mut Conf,
+    course_id: i64,
+    now: NaiveDateTime,
+    force_check: bool,
+    conference_active: &mut Option<bool>,
+) -> Result<bool, Fallback> {
+    if !force_check {
+        if conf.cur.ended_at.is_some_and(|e| now > e) {
+            return Ok(false);
+        }
+        if conf.cur.start_at.is_some_and(|s| conf.cur.end_at.is_none_or(|e| now > s && now < e)) {
+            return Ok(true);
+        }
+        if conf.cur.ended_at.is_some_and(|e| now < e) {
+            return Ok(true);
+        }
+        if let Some(cached) = *conference_active {
+            return Ok(cached);
+        }
+    }
+    let key = conf.cur.conference_key.as_deref().unwrap_or("");
+    let use_fb = bbb.uses_fallback(conf.cur.settings.as_deref());
+    let running = bbb
+        .request(pool, test_mode, "isMeetingRunning", &[("meetingID", key)], use_fb)
+        .await?
+        .is_some_and(|xml| bbb::top_level_text(&xml, "running").as_deref() == Some("true"));
+    *conference_active = Some(running);
+    if running && conf.cur.end_at.is_none() && conf.duration.is_some() {
+        let start = conf.cur.start_at.unwrap_or(now);
+        conf.cur.start_at = Some(start);
+        let base = start.min(now);
+        conf.cur.end_at = Some(base + Duration::nanoseconds((conf.duration.unwrap() * 60e9) as i64));
+        let mut tx = pool.begin().await?;
+        conf.save(&mut tx, course_id, now).await?;
+        tx.commit().await?;
+    } else if running && conf.cur.end_at.is_some_and(|e| e < now - Duration::minutes(15)) && conf.cur.ended_at.is_none() {
+        conf.cur.ended_at = Some(now);
+        conf.cur.start_at = conf.cur.start_at.or(conf.cur.started_at);
+        conf.cur.end_at = conf.cur.end_at.or(conf.cur.ended_at);
+        *conference_active = Some(false);
+        let mut tx = pool.begin().await?;
+        conf.save(&mut tx, course_id, now).await?;
+        tx.commit().await?;
+    } else if !running && conf.cur.started_at.is_some() && conf.cur.end_at.is_some_and(|e| e < now) && conf.cur.ended_at.is_none() {
+        // `BigBlueButtonConference#close`: `end_meeting` then `super`
+        let admin_pw = param(conf.settings.get("admin_key"))?;
+        let _ = bbb.request(pool, test_mode, "end", &[("meetingID", key), ("password", admin_pw.as_str())], use_fb).await?;
+        conf.cur.ended_at = Some(now);
+        conf.cur.start_at = conf.cur.start_at.or(conf.cur.started_at);
+        conf.cur.end_at = conf.cur.end_at.or(conf.cur.ended_at);
+        let mut tx = pool.begin().await?;
+        conf.save(&mut tx, course_id, now).await?;
+        tx.commit().await?;
+    }
+    Ok(conference_active.unwrap_or(false))
+}
+
+async fn author_has_create_conferences(req: &Req, course_id: i64, author_id: i64) -> Result<bool, Fallback> {
+    use canvas_policy::enrollment_facts::{GroupScope, load_groups};
+    use canvas_policy::ids::{CourseId, UserId};
+    use canvas_policy::Policy;
+    let pool = req.ctx.app.db.default_pool();
+    let scope = GroupScope {
+        users: vec![UserId(author_id)],
+        courses: vec![CourseId(course_id)],
+        ..Default::default()
+    };
+    let facts = load_groups(pool, &scope).await?;
+    let Some(pc) = facts.courses.get(&CourseId(course_id)) else {
+        return Ok(false);
+    };
+    let now = req.ctx.clock.now_naive();
+    let mut flags = crate::policy_flags::PolicyFlags::new(&req.ctx.app.flags);
+    let env = canvas_flags::Env {
+        pool,
+        registry: &req.ctx.app.flags,
+        site_admin_id: canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id),
+        domain_root_account_id: Some(req.ctx.domain_root_account.id),
+        local: req.ctx.app.test_mode,
+    };
+    let res = flags
+        .settle(&env, |f| Policy::new(&facts, f, now).grants(pc, Some(UserId(author_id)), "create_conferences"))
+        .await?;
+    Ok(res)
+}
+
+/// `flash[kind] = message; redirect_to location`.
 fn flash_redirect(
     req: &Req,
     key: &canvas_core::cookie::CookieKey,
     headers: &axum::http::HeaderMap,
     location: &str,
+    kind: &str,
     message: &str,
 ) -> Result<Response, Fallback> {
     use crate::routes::auth::session_cookie::{SessionHash, SessionVal, marshal_hash};
@@ -365,7 +513,7 @@ fn flash_redirect(
     let msg = SessionVal::Str(message.as_bytes().to_vec(), canvas_core::marshal::Encoding::Utf8);
     sess.set(
         "flash",
-        marshal_hash(vec![("discard", SessionVal::Array(Vec::new())), ("flashes", marshal_hash(vec![("error", msg)]))]),
+        marshal_hash(vec![("discard", SessionVal::Array(Vec::new())), ("flashes", marshal_hash(vec![(kind, msg)]))]),
     );
     let cookie = sess.to_set_cookie(key, now);
     let mut res = crate::routes::modules::redirect_302(location, true)?;

@@ -549,6 +549,7 @@ struct ConferenceEvent {
     start_at: NaiveDateTime,
     end_at: NaiveDateTime,
     all_day: bool,
+    broadcast: Option<(canvas_db::notify_store::Notification, canvas_db::notify_store::Plan, String, i64)>,
 }
 
 /// `create_or_update_calendar_event_for_conference`: an event built with the
@@ -584,24 +585,27 @@ async fn plan_conference_event(
     let midnight = |t: NaiveDateTime| t.date().and_time(chrono::NaiveTime::MIN);
     let all_day = start == end && start.format("%H:%M").to_string() == "00:00";
     let (start, end) = if all_day { (midnight(start), midnight(end)) } else { (start, end) };
-    // `new_event_created` to `participants(include_observers: true)` (no `@updating_user`):
-    // a delivery's message isn't rendered here
+    // `new_event_created` to `participants(include_observers: true)` (no `@updating_user`)
+    let mut broadcast = None;
     if ns::course_available(pool, course_id).await? {
         if ns::course_has_observers(pool, course_id).await? {
             return Err(Fallback("calendar broadcast observers"));
         }
         let users = ns::course_participants_by_date(pool, course_id).await?;
         let root = ns::course_root_account_id(pool, course_id).await?;
-        if let Some((_, plan)) = crate::notifications::plan(pool, "New Event Created", &users, root).await? {
-            if !plan.deliveries.is_empty() {
-                return Err(Fallback("calendar broadcast new_event_created"));
+        if let Some((n, plan)) = crate::notifications::plan(pool, "New Event Created", &users, root).await? {
+            let recipients: Vec<i64> = plan.deliveries.iter().map(|d| d.user_id).collect();
+            if !recipients.is_empty() && !ns::renders_in_utc(pool, &recipients, root).await? {
+                return Err(Fallback("calendar broadcast time zone"));
             }
+            let course_name = ns::names(pool, "courses", &[course_id]).await?.pop().unwrap_or_default();
+            broadcast = Some((n, plan, course_name, root));
         }
     }
-    Ok(ConferenceEvent { start_at: start, end_at: end, all_day })
+    Ok(ConferenceEvent { start_at: start, end_at: end, all_day, broadcast })
 }
 
-/// `calendar_event.save`: the row (no user), `touch_context`, `sync_conference`.
+/// `calendar_event.save`: the row (no user), `touch_context`, `sync_conference`, and `new_event_created`.
 async fn save_conference_event(
     call: &Call,
     plan: &ConferenceEvent,
@@ -649,6 +653,25 @@ async fn save_conference_event(
     cdb::set_calendar_event_web_conference(pool, row.id, Some(conf_id)).await?;
     cdb::touch_context(pool, "Course", course_id, now).await?;
     sync_event_conference(call, conf_id, true, Some(title), Some(Some(plan.start_at))).await?;
+    if let Some((n, p, course_name, root)) = &plan.broadcast {
+        let base = crate::notifications::base_url(&call.ctx);
+        let rendered = if p.deliveries.is_empty() {
+            Vec::new()
+        } else {
+            let r = crate::notifications::new_event_created(
+                &base,
+                course_id,
+                course_name,
+                row.id,
+                title,
+                Some(plan.start_at),
+                Some(plan.end_at),
+                now,
+            );
+            vec![r; p.deliveries.len()]
+        };
+        canvas_db::notify_store::write(pool, n, p, "CalendarEvent", row.id, Some(*root), &rendered, now).await?;
+    }
     Ok(())
 }
 

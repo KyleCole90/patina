@@ -69,3 +69,12 @@ pub async fn conference_uuid(pool: &PgPool, conference_id: i64) -> Result<Option
         .await
         .map(Option::flatten)
 }
+
+/// The conference author's `name` column (`user["name"]`).
+pub async fn user_name(pool: &PgPool, user_id: i64) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT name FROM public.users WHERE id = $1")
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await
+        .map(Option::flatten)
+}
