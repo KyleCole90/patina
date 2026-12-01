@@ -148,12 +148,35 @@ fn in_range(ip: IpAddr, base: &str, bits: u8) -> bool {
     }
 }
 
+/// Whether `CanvasHttp.validate_url` takes `url` as it is: an absolute
+/// http(s) URL with only the characters `URI.parse` accepts.
+pub fn plain_absolute_url(url: &str) -> bool {
+    url.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~:/?#[]@!$&'()*+,;=%".contains(&b)) && parse(url, None).is_some()
+}
+
+/// `CanvasHttp::CircuitBreaker.tripped?` for the URL's host.
+pub fn circuit_tripped(url: &str, test_mode: bool) -> bool {
+    let Some(u) = parse(url, None) else { return false };
+    redis(test_mode).is_some_and(|mut r| r.get(&format!("http_cb_tripped_{}", u.host)).ok().flatten().is_some())
+}
+
+/// The URL's host, as `URI#host` gives it.
+pub fn host(url: &str) -> Option<String> {
+    parse(url, None).map(|u| u.host)
+}
+
 fn redis(test_mode: bool) -> Option<RedisClient> {
     RedisClient::connect(test_mode).ok()
 }
 
 /// `CanvasHttp.get(url, redirect_limit:)`.
 pub async fn get(url: &str, redirect_limit: u32, test_mode: bool) -> Result<HttpResponse, HttpError> {
+    request("GET", url, redirect_limit, test_mode).await
+}
+
+/// `CanvasHttp.request(request_class, url, redirect_limit:)` with no body:
+/// `get`, `delete`, `head`. A redirect repeats the same method.
+pub async fn request(method: &'static str, url: &str, redirect_limit: u32, test_mode: bool) -> Result<HttpResponse, HttpError> {
     let mut url_str = url.to_string();
     let mut last: Option<Url> = None;
     let mut limit = redirect_limit;
@@ -179,7 +202,7 @@ pub async fn get(url: &str, redirect_limit: u32, test_mode: bool) -> Result<Http
                 return Err(HttpError::CircuitOpen);
             }
         }
-        let res = match fetch(&u, &addrs).await {
+        let res = match fetch(method, &u, &addrs).await {
             Err(e @ (HttpError::OpenTimeout | HttpError::ReadTimeout)) => {
                 trip_if_necessary(&u.host, test_mode);
                 return Err(e);
@@ -208,9 +231,9 @@ fn trip_if_necessary(host: &str, test_mode: bool) {
     }
 }
 
-/// One GET as `CanvasHttp` sends it: (status, Location, body).
-async fn fetch(u: &Url, addrs: &[std::net::SocketAddr]) -> Result<(u16, Option<String>, Vec<u8>), HttpError> {
-    let head = format!("GET {} HTTP/1.1\r\nAccept-Encoding: identity\r\nAccept: */*\r\nUser-Agent: Ruby\r\n", u.path);
+/// One bodyless request as `CanvasHttp` sends it: (status, Location, body).
+async fn fetch(method: &str, u: &Url, addrs: &[std::net::SocketAddr]) -> Result<(u16, Option<String>, Vec<u8>), HttpError> {
+    let head = format!("{method} {} HTTP/1.1\r\nAccept-Encoding: identity\r\nAccept: */*\r\nUser-Agent: Ruby\r\n", u.path);
     send(u, addrs, head, &[], OPEN_TIMEOUT, READ_TIMEOUT).await
 }
 
