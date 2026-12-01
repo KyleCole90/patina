@@ -213,6 +213,16 @@ where
                                             ctx.clock.now_naive(),
                                         )
                                     });
+                                // `request.session_options[:id]`: the cookie's, or the
+                                // fresh one the store makes for a request without one
+                                let pv_session_id: String = match ctx.session.as_ref().and_then(|s| s.session_id.clone()) {
+                                    Some(id) => id,
+                                    None => {
+                                        let mut b = [0u8; 16];
+                                        let _ = getrandom::fill(&mut b);
+                                        b.iter().map(|x| format!("{x:02x}")).collect()
+                                    }
+                                };
                                 match call(ctx, &parts, params, check_csrf) {
                                     Ok(Ok(c)) => {
                                         let origin = c.origin.clone();
@@ -248,15 +258,16 @@ where
                                                     .headers
                                                     .get(header::USER_AGENT)
                                                     .and_then(|v| v.to_str().ok());
-                                                let remote_ip = parts
-                                                    .headers
-                                                    .get("x-forwarded-for")
-                                                    .and_then(|v| v.to_str().ok())
-                                                    .and_then(|s| s.split(',').next())
-                                                    .map(str::trim);
+                                                let peer = parts
+                                                    .extensions
+                                                    .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+                                                    .map(|c| c.0.ip());
+                                                let remote_ip = crate::remote_ip::remote_ip(&parts.headers, peer)
+                                                    .map(|ip| ip.to_string());
+                                                let route = crate::route_actions::find(parts.method.as_str(), parts.uri.path());
                                                 let pv = canvas_db::page_views::NewPageView {
                                                     request_id: &request_id,
-                                                    session_id: None,
+                                                    session_id: Some(pv_session_id.as_str()),
                                                     user_id,
                                                     real_user_id,
                                                     account_id,
@@ -264,13 +275,13 @@ where
                                                     url: &url,
                                                     context_type: None,
                                                     context_id: None,
-                                                    controller: None,
-                                                    action: None,
+                                                    controller: route.map(|r| r.0),
+                                                    action: route.map(|r| r.1),
                                                     user_request: true,
                                                     render_time: started.elapsed().as_secs_f64(),
                                                     user_agent,
                                                     http_method: "get",
-                                                    remote_ip,
+                                                    remote_ip: remote_ip.as_deref(),
                                                     now,
                                                 };
                                                 if let Err(e) = canvas_db::page_views::insert(
