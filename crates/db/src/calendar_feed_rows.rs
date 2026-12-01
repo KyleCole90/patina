@@ -146,21 +146,21 @@ pub async fn log_user_asset_access(
         .bind(now)
         .execute(pool)
         .await
-        .map(drop)
+        .map(|_| crate::asset_access::record(id, false))
     } else {
-        sqlx::query(
+        sqlx::query_scalar::<_, i64>(
             "INSERT INTO public.asset_user_accesses
                 (asset_code, asset_group_code, user_id, context_id, context_type,
                  last_access, created_at, updated_at, asset_category, view_score,
                  action_level, root_account_id)
-             VALUES ($1, 'other', $2, $2, 'User', $3, $3, $3, 'calendar', 1.0, 'view', $4)",
+             VALUES ($1, 'other', $2, $2, 'User', $3, $3, $3, 'calendar', 1.0, 'view', $4) RETURNING id",
         )
         .bind(asset_code)
         .bind(user_id)
         .bind(now)
         .bind(root_account_id)
-        .execute(pool)
+        .fetch_one(pool)
         .await
-        .map(drop)
+        .map(|id| crate::asset_access::record(id, false))
     }
 }

@@ -2771,14 +2771,14 @@ pub async fn log_asset_access(
         .bind(membership_type)
         .execute(pool)
         .await
-        .map(drop)
+        .map(|_| crate::asset_access::record(id, false))
     } else {
-        sqlx::query(
+        sqlx::query_scalar::<_, i64>(
             "INSERT INTO public.asset_user_accesses \
              (asset_code, asset_group_code, user_id, context_id, context_type, \
               last_access, created_at, updated_at, asset_category, view_score, \
               action_level, display_name, membership_type, root_account_id) \
-             VALUES ($1, $2, $3, $4, $5, $6, $6, $6, $7, 1.0, 'view', $8, $9, $10)",
+             VALUES ($1, $2, $3, $4, $5, $6, $6, $6, $7, 1.0, 'view', $8, $9, $10) RETURNING id",
         )
         .bind(asset_code)
         .bind(asset_group_code)
@@ -2790,9 +2790,9 @@ pub async fn log_asset_access(
         .bind(crate::asset_access::display_name(asset_code, display_name))
         .bind(membership_type)
         .bind(root_account_id)
-        .execute(pool)
+        .fetch_one(pool)
         .await
-        .map(drop)
+        .map(|id| crate::asset_access::record(id, false))
     }
 }
 

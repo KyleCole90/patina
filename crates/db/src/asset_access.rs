@@ -1,4 +1,35 @@
-//! Shared rules of `AssetUserAccess#log`.
+//! Shared rules of `AssetUserAccess#log`, and the request's accessed asset.
+
+tokio::task_local! {
+    /// `@accessed_asset`/`@access` for the request being served: the last
+    /// asset user access a handler logged, which `log_participation` links
+    /// to the request's page view.
+    static ACCESSED: std::cell::Cell<Option<Accessed>>;
+}
+
+/// The row `AssetUserAccess.log` wrote and whether its level was
+/// `participate` or `submit`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Accessed {
+    pub id: i64,
+    pub participated: bool,
+}
+
+/// Runs `f` with an empty accessed-asset slot; returns its output and the
+/// last access a writer recorded inside it.
+pub async fn scope<F: std::future::Future>(f: F) -> (F::Output, Option<Accessed>) {
+    ACCESSED
+        .scope(std::cell::Cell::new(None), async {
+            let out = f.await;
+            (out, ACCESSED.with(|c| c.get()))
+        })
+        .await
+}
+
+/// Notes the row a writer logged, for the request's page view.
+pub fn record(id: i64, participated: bool) {
+    let _ = ACCESSED.try_with(|c| c.set(Some(Accessed { id, participated })));
+}
 
 /// `Context::ASSET_TYPES`, as asset string prefixes.
 const ASSET_TYPES: &[&str] = &[

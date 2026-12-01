@@ -1703,13 +1703,14 @@ pub async fn log_asset_user_access(
         .bind(now)
         .execute(pool)
         .await?;
+        crate::asset_access::record(id, false);
     } else {
-        sqlx::query(
+        sqlx::query_scalar::<_, i64>(
             "INSERT INTO public.asset_user_accesses
              (user_id, context_type, context_id, root_account_id, asset_code,
               asset_group_code, asset_category, view_score, participate_score,
               last_access, created_at, updated_at)
-             VALUES ($1, 'Course', $2, $3, $4, $5, $6, 1, 0, $7, $7, $7)",
+             VALUES ($1, 'Course', $2, $3, $4, $5, $6, 1, 0, $7, $7, $7) RETURNING id",
         )
         .bind(user_id)
         .bind(course_id)
@@ -1718,8 +1719,9 @@ pub async fn log_asset_user_access(
         .bind(asset_group_code)
         .bind(asset_category)
         .bind(now)
-        .execute(pool)
-        .await?;
+        .fetch_one(pool)
+        .await
+        .map(|id| crate::asset_access::record(id, false))?;
     }
     Ok(())
 }

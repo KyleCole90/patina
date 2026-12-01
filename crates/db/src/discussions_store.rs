@@ -3056,14 +3056,14 @@ pub async fn log_asset_access(
         .bind(membership_type)
         .execute(pool)
         .await
-        .map(drop)
+        .map(|_| crate::asset_access::record(id, false))
     } else {
-        sqlx::query(
+        sqlx::query_scalar::<_, i64>(
             "INSERT INTO public.asset_user_accesses \
              (asset_code, asset_group_code, user_id, context_id, context_type, \
               last_access, created_at, updated_at, asset_category, view_score, \
               action_level, display_name, membership_type, root_account_id) \
-             VALUES ($1, $2, $3, $4, $5, $6, $6, $6, $7, 1.0, 'view', $8, $9, $10)",
+             VALUES ($1, $2, $3, $4, $5, $6, $6, $6, $7, 1.0, 'view', $8, $9, $10) RETURNING id",
         )
         .bind(asset_code)
         .bind(asset_group_code)
@@ -3075,9 +3075,9 @@ pub async fn log_asset_access(
         .bind(crate::asset_access::display_name(asset_code, display_name))
         .bind(membership_type)
         .bind(root_account_id)
-        .execute(pool)
+        .fetch_one(pool)
         .await
-        .map(drop)
+        .map(|id| crate::asset_access::record(id, false))
     }
 }
 
@@ -4809,7 +4809,7 @@ pub async fn log_asset_participate(
     membership_type: Option<&str>,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    let updated = sqlx::query(
+    let updated: Option<i64> = sqlx::query_scalar(
         "UPDATE public.asset_user_accesses \
          SET view_score = COALESCE(view_score, 0) + 1, \
              participate_score = COALESCE(participate_score, 0) + 1, \
@@ -4817,7 +4817,7 @@ pub async fn log_asset_participate(
              membership_type = COALESCE(membership_type, $6) \
          WHERE id = (SELECT id FROM public.asset_user_accesses \
                      WHERE user_id = $1 AND context_id = $2 AND context_type = $3 AND asset_code = $4 \
-                     ORDER BY id ASC LIMIT 1)",
+                     ORDER BY id ASC LIMIT 1) RETURNING id",
     )
     .bind(user_id)
     .bind(context_id)
@@ -4825,17 +4825,18 @@ pub async fn log_asset_participate(
     .bind(asset_code)
     .bind(now)
     .bind(membership_type)
-    .execute(pool)
+    .fetch_optional(pool)
     .await?;
-    if updated.rows_affected() > 0 {
+    if let Some(id) = updated {
+        crate::asset_access::record(id, true);
         return Ok(());
     }
-    sqlx::query(
+    sqlx::query_scalar::<_, i64>(
         "INSERT INTO public.asset_user_accesses \
          (asset_code, asset_group_code, user_id, context_id, context_type, \
           last_access, created_at, updated_at, asset_category, view_score, participate_score, \
           action_level, display_name, membership_type, root_account_id) \
-         VALUES ($1, $2, $3, $4, $5, $6, $6, $6, $7, 1.0, 1.0, 'participate', $8, $9, $10)",
+         VALUES ($1, $2, $3, $4, $5, $6, $6, $6, $7, 1.0, 1.0, 'participate', $8, $9, $10) RETURNING id",
     )
     .bind(asset_code)
     .bind(asset_group_code)
@@ -4847,9 +4848,9 @@ pub async fn log_asset_participate(
     .bind(crate::asset_access::display_name(asset_code, display_name))
     .bind(membership_type)
     .bind(root_account_id)
-    .execute(pool)
+    .fetch_one(pool)
     .await
-    .map(drop)
+    .map(|id| crate::asset_access::record(id, true))
 }
 
 /// `StreamItem.delete_all_for(topic, topic)` (`item.destroy` with its instances).
