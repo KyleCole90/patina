@@ -99,4 +99,5 @@ pub mod graphql_w12_outcomes;
 pub mod graphql_w12_writes;
 pub mod graphql_w12_inbox;
 pub mod graphql_reads;
+pub mod graphql_notif_prefs;
 pub mod notify_store;

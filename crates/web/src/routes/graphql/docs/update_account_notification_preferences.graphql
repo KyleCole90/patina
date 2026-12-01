@@ -1,0 +1,39 @@
+mutation UpdateAccountNotificationPreferences($accountId: ID, $channelId: ID, $category: NotificationCategoryType, $frequency: NotificationFrequencyType, $sendScoresInEmails: Boolean, $sendObservedNamesInNotifications: Boolean, $hasReadPrivacyNotice: Boolean) {
+  updateNotificationPreferences(
+    input: {accountId: $accountId, contextType: Account, communicationChannelId: $channelId, notificationCategory: $category, frequency: $frequency, sendScoresInEmails: $sendScoresInEmails, sendObservedNamesInNotifications: $sendObservedNamesInNotifications, hasReadPrivacyNotice: $hasReadPrivacyNotice}
+  ) {
+    user {
+      _id
+      notificationPreferences {
+        sendScoresInEmails
+        sendObservedNamesInNotifications
+        readPrivacyNoticeDate
+        channels(channelId: $channelId) {
+          _id
+          path
+          pathType
+          notificationPolicies {
+            communicationChannelId
+            frequency
+            notification {
+              _id
+              category
+              categoryDisplayName
+              name
+              __typename
+            }
+            __typename
+          }
+          __typename
+        }
+        __typename
+      }
+      __typename
+    }
+    errors {
+      message
+      __typename
+    }
+    __typename
+  }
+}

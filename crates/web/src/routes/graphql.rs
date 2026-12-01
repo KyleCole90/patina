@@ -29,6 +29,7 @@ mod ops_w12_outcomes;
 mod ops_w12_writes;
 mod ops_w12_inbox;
 mod ops_w13;
+mod ops_w16_notif;
 pub(crate) use ops_discussions::compute_subscription_hold;
 pub(crate) use ops_wave7::build_topic_stream_item_yaml_ext;
 pub(crate) use ops_w12_writes::{finish_graded_remove, plan_graded_remove};
@@ -202,6 +203,7 @@ async fn execute_action(call: Call, accept_json: bool, raw: LoginRedirectHeaders
     if let Some(res) = ops_w12_writes::dispatch(&gql).await { return res; }
     if let Some(res) = ops_w12_inbox::dispatch(&gql).await { return res; }
     if let Some(res) = ops_w13::dispatch(&gql).await { return res; }
+    if let Some(res) = ops_w16_notif::dispatch(&gql).await { return res; }
     if let Some(res) = ops_reads::dispatch(&gql).await { return res; }
     if let Some(res) = ops_modules::dispatch(&gql).await {
         return res;

@@ -1,0 +1,46 @@
+query GetAccountNotificationPreferences($accountId: ID!, $userId: ID!) {
+  legacyNode(_id: $userId, type: User) {
+    ... on User {
+      _id
+      notificationPreferences {
+        sendScoresInEmails
+        sendObservedNamesInNotifications
+        channels {
+          _id
+          path
+          pathType
+          notificationPolicies {
+            communicationChannelId
+            frequency
+            notification {
+              _id
+              category
+              categoryDescription
+              categoryDisplayName
+              name
+              __typename
+            }
+            __typename
+          }
+          notificationPolicyOverrides(contextType: Account, accountId: $accountId) {
+            communicationChannelId
+            frequency
+            notification {
+              _id
+              category
+              categoryDescription
+              categoryDisplayName
+              name
+              __typename
+            }
+            __typename
+          }
+          __typename
+        }
+        __typename
+      }
+      __typename
+    }
+    __typename
+  }
+}
