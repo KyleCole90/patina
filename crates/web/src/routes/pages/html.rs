@@ -581,7 +581,7 @@ async fn course_show_inner(
     // Canonical HTML render; logged out, a public course renders for nobody
     use crate::routes::auth::login_redirect as anon;
     let shell = if req.ctx.login.is_some() {
-        Shell::load(&req).await?
+        Shell::load_tz(&req).await?
     } else if anon::anon_can_read_course(&req, cid).await? {
         if req.params.has("module_item_id") {
             return Err(Fallback("page without a login"));
@@ -624,6 +624,15 @@ async fn course_show_inner(
     }
 
     let page_is_locked = eval_page_locked_deep_for(&req, &fenv, &facts, pg.id, me, now).await?;
+    // the lock explanation formats its dates in `Time.zone`
+    // and an embedded assignment's JSON its own; both before any write below
+    let zone = shell.zone()?;
+    if !zone.is_utc() && page_is_locked {
+        return Err(Fallback("user time zone lock explanation"));
+    }
+    if !zone.is_utc() && pg.assignment_id.is_some() {
+        return Err(Fallback("user time zone page assignment"));
+    }
 
     let editor_feature = determine_editor_feature(&fenv, &course).await?;
     if editor_feature == EditorFeature::BlockEditor {
@@ -633,7 +642,7 @@ async fn course_show_inner(
     let account_chain = pedb::account_chain_settings(pool, course.account_id).await?;
     let sections = pedb::active_course_sections(pool, cid).await?;
 
-    let (page_json, effective_url) = build_html_wiki_page_json(
+    let (mut page_json, effective_url) = build_html_wiki_page_json(
         &req,
         &shell,
         &fenv,
@@ -646,6 +655,10 @@ async fn course_show_inner(
         ctx.can("participate_as_student"),
     )
     .await?;
+    // `js_env` writes the page's times in `Time.zone`
+    if let Value::Object(o) = &mut page_json {
+        crate::page::env_helpers::localize_times(o, &["created_at", "updated_at", "todo_date", "publish_at"], &zone);
+    }
     let latest_revision = pedb::wiki_page_max_version(pool, pg.id).await?;
 
     let needs_prereq_js = needs_prerequisites_lookup(&page_json);

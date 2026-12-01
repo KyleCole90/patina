@@ -1421,11 +1421,13 @@ async fn calendar_event_form_page(
         .get("course_id")
         .ok_or(Fallback("calendar_events form non-course context"))?;
     let cid = parse_id(raw_course)?;
-    let ctx = page::CourseShell::load_k5(
+    // the course's zone reaches the page only as `ENV.CONTEXT_TIMEZONE`
+    let ctx = page::CourseShell::load_opts(
         &req,
         &shell,
         cid,
         &["manage_calendar", "manage_files_add", "manage_files_edit", "read_as_admin"],
+        page::LoadOpts { k5: true, time_zone: true, ..Default::default() },
     )
     .await?;
     let title = match event_id {

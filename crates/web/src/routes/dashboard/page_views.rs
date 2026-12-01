@@ -131,7 +131,7 @@ async fn user_dashboard_action(req: Req, cookie_hdr: Option<String>) -> Outcome 
             }
         }
     }
-    let shell = Shell::load_k5_observed(&req, None, cookie_hdr.as_deref()).await?;
+    let shell = Shell::load_k5_observed_tz(&req, None, cookie_hdr.as_deref()).await?;
     // `reject_student_view_student` on `users#user_dashboard`
     if shell.fake_student() {
         return Err(Fallback("student view user"));
@@ -510,7 +510,10 @@ async fn user_dashboard_action(req: Req, cookie_hdr: Option<String>) -> Outcome 
         let today = now.date().and_time(NaiveTime::from_hms_opt(0, 0, 0).unwrap());
         let six_months_ago = subtract_months_utc(today, 6);
         let six_mo_esc = url_escape_iso(six_months_ago);
-        let bod_esc = url_escape_iso(today);
+        // `Time.zone.now.at_beginning_of_day` and the week in the user's zone
+        let zone = shell.zone()?;
+        let local_today = zone.today(now);
+        let bod_esc = url_escape_iso(zone.beginning_of_day_utc(local_today));
         let push_k5_dates = || -> Result<(String, String, String, String), Fallback> {
             use chrono::Datelike;
             let iso = |dt: chrono::NaiveDateTime| {
@@ -518,9 +521,9 @@ async fn user_dashboard_action(req: Req, cookie_hdr: Option<String>) -> Outcome 
             };
             let last_year = iso(today.checked_sub_months(chrono::Months::new(12)).ok_or(Fallback("date"))?);
             let next_year = iso(today.checked_add_months(chrono::Months::new(12)).ok_or(Fallback("date"))?);
-            let bow = today - chrono::Duration::days(i64::from(today.weekday().num_days_from_sunday()));
-            let eow = bow + chrono::Duration::days(7) - chrono::Duration::microseconds(1);
-            Ok((last_year, next_year, iso(bow), iso(eow)))
+            let bow = local_today - chrono::Duration::days(i64::from(local_today.weekday().num_days_from_sunday()));
+            let eow = bow + chrono::Duration::days(6);
+            Ok((last_year, next_year, iso(zone.beginning_of_day_utc(bow)), iso(zone.end_of_day_utc(eow))))
         };
         if !is_observer || cards_prefetch_obs == Some(me) {
             if k5 {
@@ -847,8 +850,15 @@ async fn load_observed_users(
         })
         .await?;
 
+    let mut users_json = users_json?;
+    let zone = shell.zone()?;
+    for u in &mut users_json {
+        if let Value::Object(o) = u {
+            crate::page::env_helpers::localize_times(o, &["created_at"], &zone);
+        }
+    }
     Ok(ObservedUsersState {
-        users_json: users_json?,
+        users_json,
         selected_id,
         clear_cookie_name,
     })
@@ -1501,6 +1511,18 @@ async fn render_announcements(
     me: i64,
     list: &[canvas_db::accounts_ext_rows::AccountNotificationRow],
 ) -> Result<String, Fallback> {
+    render_account_notifications(pool, host_with_port, me, list, false).await
+}
+
+/// `shared/_account_notification` for each of `list`; `for_display` is
+/// `@for_display`, which drops the close button.
+pub(crate) async fn render_account_notifications(
+    pool: &canvas_db::PgPool,
+    host_with_port: &str,
+    me: i64,
+    list: &[canvas_db::accounts_ext_rows::AccountNotificationRow],
+    for_display: bool,
+) -> Result<String, Fallback> {
     let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
     let mut out = String::new();
     for n in list {
@@ -1553,10 +1575,14 @@ async fn render_announcements(
                 .unwrap_or_default();
             format!("This is an announcement from <b>{}</b>", erb_escape(&name))
         };
+        let actions = if for_display {
+            String::new()
+        } else {
+            format!("    <div class=\"ic-notification__actions\">\n      <a href=\"#\" class=\"Button Button--icon-action\" onClick='showGlobalAlert()' data-url=\"/dashboard/account_notifications/{}\" data-remove=\".ic-notification\" title=\"close\" role=\"button\">\n        <i class=\"icon-x\"></i>\n        <span class=\"screenreader-only\">close</span>\n      </a>\n    </div>\n    <script>\n      function showGlobalAlert() {{\n        const event = new Event('globalAlertShouldRender')\n        document.dispatchEvent(event)\n      }}\n    </script>\n", n.id)
+        };
         out.push_str(&format!(
-            "<div class=\"ic-notification ic-notification--admin-created ic-notification--{container} account_notification\">\n  <div class=\"ic-notification__icon\" role=\"presentation\">\n    <i class=\"{icon_class}\"></i>\n    <span class=\"screenreader-only\">\n      {icon_text}\n    </span>\n  </div>\n\n<div class=\"notification_account_content\">\n  <div class=\"ic-notification__content\">\n    <div class=\"ic-notification__message\">\n      <h2 class=\"ic-notification__title\">\n        {}\n      </h2>\n      <span class=\"notification_message\">\n      {message}\n      </span>\n    </div>\n    <div class=\"ic-notification__actions\">\n      <a href=\"#\" class=\"Button Button--icon-action\" onClick='showGlobalAlert()' data-url=\"/dashboard/account_notifications/{}\" data-remove=\".ic-notification\" title=\"close\" role=\"button\">\n        <i class=\"icon-x\"></i>\n        <span class=\"screenreader-only\">close</span>\n      </a>\n    </div>\n    <script>\n      function showGlobalAlert() {{\n        const event = new Event('globalAlertShouldRender')\n        document.dispatchEvent(event)\n      }}\n    </script>\n  </div>\n  <span class=\"notification_account_content_text\">\n    {from}\n  </span>\n</div>\n\n</div>\n",
+            "\n<div class=\"ic-notification ic-notification--admin-created ic-notification--{container} account_notification\">\n  <div class=\"ic-notification__icon\" role=\"presentation\">\n    <i class=\"{icon_class}\"></i>\n    <span class=\"screenreader-only\">\n      {icon_text}\n    </span>\n  </div>\n\n<div class=\"notification_account_content\">\n  <div class=\"ic-notification__content\">\n    <div class=\"ic-notification__message\">\n      <h2 class=\"ic-notification__title\">\n        {}\n      </h2>\n      <span class=\"notification_message\">\n      {message}\n      </span>\n    </div>\n{actions}  </div>\n  <span class=\"notification_account_content_text\">\n      {from}\n  </span>\n</div>\n\n</div>\n",
             erb_escape(n.subject.as_deref().unwrap_or("")),
-            n.id,
         ));
     }
     Ok(out)

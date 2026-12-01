@@ -94,11 +94,29 @@ async fn communication_page(req: Req) -> Result<Response, Fallback> {
 
 async fn past_global_announcements_page(req: Req) -> Result<Response, Fallback> {
     let shell = Shell::load(&req).await?;
-    if canvas_db::unported::account_notifications(req.ctx.app.db.default_pool()).await? {
-        return Err(Fallback("global announcements to render"));
+    let pool = req.ctx.app.db.default_pool();
+    // `html_to_string`: the user's notifications, current and from the near
+    // past, each in pages of 5 rendered `@for_display`
+    let root_row = canvas_db::accounts_rows::find_account(pool, req.ctx.domain_root_account.id)
+        .await?
+        .ok_or(Fallback("root account row"))?;
+    let list =
+        crate::routes::accounts::notifications_for_user_and_account(&req.ctx, shell.user.id, &root_row, true).await?;
+    let now = req.ctx.clock.now_naive();
+    let (current, past): (Vec<_>, Vec<_>) = list.into_iter().partition(|n| n.end_at >= now);
+    let mut pages = serde_json::Map::new();
+    for (key, rows) in [("current", current), ("past", past)] {
+        let mut out = Vec::new();
+        for chunk in rows.chunks(5) {
+            out.push(Value::String(
+                crate::routes::dashboard::page_views::render_account_notifications(pool, &req.host, shell.user.id, chunk, true)
+                    .await?,
+            ));
+        }
+        pages.insert(key.into(), Value::Array(out));
     }
     let mut env = serde_json::Map::new();
-    env.insert("global_notifications".into(), json!({ "current": [], "past": [] }));
+    env.insert("global_notifications".into(), Value::Object(pages));
     let short_name = shell.user.short_name().to_string();
     let page = Page {
         js_bundles: vec!["past_global_announcements"],

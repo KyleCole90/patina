@@ -132,6 +132,10 @@ fn parse_course_id(raw: &str) -> Result<i64, Fallback> {
 }
 
 async fn root_flag_enabled(req: &Req, shell: &Shell, name: &str) -> Result<bool, Fallback> {
+    account_flag_enabled(req, shell, shell.root.id, name).await
+}
+
+async fn account_flag_enabled(req: &Req, shell: &Shell, account_id: i64, name: &str) -> Result<bool, Fallback> {
     let fenv = FlagEnv {
         pool: req.ctx.app.db.default_pool(),
         registry: &req.ctx.app.flags,
@@ -139,7 +143,7 @@ async fn root_flag_enabled(req: &Req, shell: &Shell, name: &str) -> Result<bool,
         domain_root_account_id: Some(shell.root.id),
         local: req.ctx.app.test_mode,
     };
-    let target = FlagTarget::load(&fenv, ContextRef::Account(shell.root.id))
+    let target = FlagTarget::load(&fenv, ContextRef::Account(account_id))
         .await
         .map_err(|_| Fallback("feature flag target load"))?
         .ok_or(Fallback("feature flag target missing"))?;
@@ -150,11 +154,12 @@ async fn root_flag_enabled(req: &Req, shell: &Shell, name: &str) -> Result<bool,
 
 async fn link_validator_page(req: Req, raw_course: String) -> Result<Response, Fallback> {
     let cid = parse_course_id(&raw_course)?;
-    let shell = Shell::load(&req).await?;
+    // the page shows no times and reads only the domain root
+    let shell = Shell::load_tz(&req).await?;
     if shell.fake_student() {
         return Err(Fallback("student view user"));
     }
-    let ctx = CourseShell::load(&req, &shell, cid, LINK_VALIDATOR_RIGHTS).await?;
+    let ctx = CourseShell::load_any_root(&req, &shell, cid, LINK_VALIDATOR_RIGHTS).await?;
     let allowed = LINK_VALIDATOR_RIGHTS.iter().any(|r| ctx.can(r));
     if !allowed {
         return Err(Fallback("not authorized"));
@@ -197,6 +202,8 @@ async fn link_validator_page(req: Req, raw_course: String) -> Result<Response, F
 
     let page = ctx.page(Page {
         title: Some(format!("Course Link Validator: {course_name}")),
+        // the action calls no `js_env`; the view's first call copies a nil `@js_env`
+        js_env_from_view: true,
         js_bundles: vec!["course_link_validator"],
         css_bundles: vec!["course_link_validator"],
         env,
@@ -209,7 +216,9 @@ async fn link_validator_page(req: Req, raw_course: String) -> Result<Response, F
 async fn course_roster_page(req: Req, raw_course: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     let cid = parse_course_id(&raw_course)?;
     let shell = Shell::load(&req).await?;
-    let ctx = CourseShell::load(&req, &shell, cid, ROSTER_RIGHTS).await?;
+    // `get_context` finds a course under any root; below, `@context.root_account`
+    // is the course's root, `@domain_root_account` the shell's
+    let ctx = CourseShell::load_any_root(&req, &shell, cid, ROSTER_RIGHTS).await?;
     let pool = req.ctx.app.db.default_pool();
     let me = shell.user.id;
     let Some(course) = cdb::course_by_id(pool, cid).await? else {
@@ -219,14 +228,20 @@ async fn course_roster_page(req: Req, raw_course: String, headers: axum::http::H
         // `render_unauthorized_action`, before `page_has_instui_topnav`
         let public = course.is_public.unwrap_or(false).then(|| course.name.clone().unwrap_or_default());
         return crate::routes::groups_collab::pages::render_unauthorized_page(
-            &req, &shell, &headers, Box::new(move |p| ctx.page(p)), public.as_deref(), None, false,
+            &req, &shell, &headers, Box::new(move |p| ctx.page(Page { js_env_from_view: true, ..p })), public.as_deref(), None, false,
         )
         .await;
     }
     if !ctx.tab_enabled(TAB_PEOPLE) {
         return Err(Fallback("people tab disabled"));
     }
-    let modernized_people = root_flag_enabled(&req, &shell, "people_page_modernization").await?;
+    let modernized_people = account_flag_enabled(&req, &shell, course.root_account_id, "people_page_modernization").await?;
+    let course_root_settings = if course.root_account_id == shell.root.id {
+        shell.root_settings.clone()
+    } else {
+        let root = canvas_db::accounts::layout(pool, course.root_account_id).await?.ok_or(Fallback("course root account row"))?;
+        Settings::parse(root.settings.as_deref())
+    };
 
     let now = req.ctx.clock.now_naive();
     let completed = course.workflow_state == "completed";
@@ -439,7 +454,7 @@ async fn course_roster_page(req: Req, raw_course: String, headers: axum::http::H
         || (ctx.can("participate_as_student")
             && course.allow_student_organized_groups.unwrap_or(true));
     let user_is_instructor = cdb::course_user_is_instructor(pool, cid, me).await?;
-    let self_registration = shell.root_settings.get("self_registration").is_some_and(|v| {
+    let self_registration = course_root_settings.get("self_registration").is_some_and(|v| {
         matches!(
             v.as_str(),
             Some("all" | "observer")
@@ -543,7 +558,7 @@ async fn course_roster_page(req: Req, raw_course: String, headers: axum::http::H
 
     if can_add_enrollments {
         env.insert("ROOT_ACCOUNT_NAME".into(), json!(shell.root.name));
-        let open_reg = shell.root_settings.truthy("open_registration");
+        let open_reg = course_root_settings.truthy("open_registration");
         let can_manage_logins = if open_reg {
             true
         } else {

@@ -598,7 +598,8 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
     }
 
     // Authorize `read_as_admin` BEFORE loading sensitive details or taking fast paths
-    let opts = LoadOpts { k5: true, horizon: true, ..LoadOpts::default() };
+    // the course's zone shows only in its `time_zone` select and `ENV.CONTEXT_TIMEZONE`
+    let opts = LoadOpts { any_root: true, k5: true, horizon: true, time_zone: true, ..LoadOpts::default() };
     let ctx = CourseShell::load_opts(&req, &shell, cid, SETTINGS_COURSE_RIGHTS, opts).await?;
     if !ctx.can("read_as_admin") {
         return Err(Fallback("courses#settings not authorized"));
@@ -1495,7 +1496,7 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
     if ctx.can("reset_content") && !is_master_course {
         let _ = write!(
             right,
-            "  <a class=\" Button Button--link Button--link--has-divider Button--course-settings reset_course_content_button\" href=\"/courses/{cid}/reset\"><i class=\"icon-reset\"></i>Reset Course Content</a>\n  <div style=\"display:none;\" id=\"reset_course_content_dialog\">\n    <p>Resetting course content will permanently delete all associated assignments, discussions, quizzes, modules, rubrics, pages, files, learning outcomes, question banks, collaborations, conferences, or any other content. This action is irreversible, and the data <em>cannot</em> be recovered. Are you sure you wish to continue?</p>\n    <form class=\"edit_course\" id=\"edit_course_{cid}\" action=\"/courses/{cid}/reset\" accept-charset=\"UTF-8\" method=\"post\"><input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" />{csrf}<div class=\"button-container\"><button type=\"button\" class=\"btn cancel_button\">Cancel</button><button type=\"submit\" class=\"btn btn-danger submit_button\">Reset Course Content</button></div></form>\n  </div>\n"
+            "  <a class=\" Button Button--link Button--link--has-divider Button--course-settings reset_course_content_button\" href=\"/courses/{cid}/reset\"><i class=\"icon-reset\"></i>Reset Course Content</a>\n  <div style='display:none;' id=\"reset_course_content_dialog\">\n    <p>Resetting course content will permanently delete all associated assignments, discussions, quizzes, modules, rubrics, pages, files, learning outcomes, question banks, collaborations, conferences, or any other content. This action is irreversible, and the data <em>cannot</em> be recovered. Are you sure you wish to continue?</p>\n    <form class=\"edit_course\" id=\"edit_course_{cid}\" action=\"/courses/{cid}/reset\" accept-charset=\"UTF-8\" method=\"post\"><input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" />{csrf}<div class=\"button-container\"><button type=\"button\" class=\"btn cancel_button\">Cancel</button><button type=\"submit\" class=\"btn btn-danger submit_button\">Reset Course Content</button></div></form>\n  </div>\n"
         );
     }
     let can_content_any = ctx.can("manage_course_content_add")
@@ -1585,7 +1586,7 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
     let form_dis = if can_manage { "" } else { " disabled=\"disabled\"" };
     let _ = write!(
         content,
-        "    <form id=\"course_form\" class=\"formtable\"{form_dis} action=\"/courses/{cid}\" accept-charset=\"UTF-8\" method=\"post\"><input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" /><input type=\"hidden\" name=\"_method\" value=\"patch\" autocomplete=\"off\" />{csrf}\n    <div class=\"coursesettings\">\n"
+        "    <form class=\"formtable\" id=\"course_form\"{form_dis} action=\"/courses/{cid}\" accept-charset=\"UTF-8\" method=\"post\"><input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" /><input type=\"hidden\" name=\"_method\" value=\"patch\" autocomplete=\"off\" />{csrf}\n    <div class=\"coursesettings\">\n"
     );
     if elementary_enabled {
         content.push_str(
@@ -1658,29 +1659,44 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
         "      <div class=\"form-row\">\n        <div class=\"form-label nobr\"><label for=\"course_course_template\">Course Template:</label></div>\n        <div class=\"nobr\"><div id=\"course_template_details\" data-is-editable={template_editable} %>></div></div>\n      </div>\n"
     );
     // Time Zone
+    // `Course#time_zone`: its own, else its root account's
+    let course_root_tz = if course.root_account_id == shell.root.id {
+        shell.root.default_time_zone.clone()
+    } else {
+        canvas_db::accounts::layout(pool, course.root_account_id).await?.and_then(|r| r.default_time_zone)
+    };
     let eff_tz = course
         .time_zone
         .as_deref()
         .filter(|s| !s.is_empty())
-        .or_else(|| shell.root.default_time_zone.as_deref().filter(|s| !s.is_empty()))
+        .or_else(|| course_root_tz.as_deref().filter(|s| !s.is_empty()))
         .unwrap_or("UTC");
     content.push_str("      <div class=\"form-row\">\n        <div class=\"form-label\"><label for=\"course_time_zone\">Time Zone:</label></div>\n        <div>");
     if can_manage {
         content.push_str("<select name=\"course[time_zone]\" id=\"course_time_zone\">");
         let mut selected_once = false;
+        // a zone stored by its IANA name selects the first Rails name for it
+        let eff_iana = eff_tz
+            .contains('/')
+            .then(|| crate::routes::calendar::tz::CalTz::resolve(Some(eff_tz)).map(|z| z.iana))
+            .transpose()?;
         for &(val, label, is_sep) in TIME_ZONES {
             if is_sep {
                 content.push_str("<option value=\"\" disabled=\"disabled\">-------------</option>");
             } else {
-                let sel = if !selected_once && (val == eff_tz || (eff_tz == "America/Denver" && val == "Mountain Time (US & Canada)")) {
+                let same_zone = match &eff_iana {
+                    Some(iana) => crate::routes::calendar::tz::CalTz::resolve(Some(val)).is_ok_and(|z| z.iana == *iana),
+                    None => false,
+                };
+                let sel = if !selected_once && (val == eff_tz || same_zone) {
                     selected_once = true;
-                    " selected=\"selected\""
+                    "selected=\"selected\" "
                 } else {
                     ""
                 };
                 let _ = write!(
                     content,
-                    "<option value=\"{}\"{sel}>{}</option>",
+                    "<option {sel}value=\"{}\">{}</option>",
                     html_escape(val),
                     html_escape(label)
                 );
@@ -1688,6 +1704,9 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
         }
         content.push_str("</select>");
     } else {
+        if eff_tz.contains('/') {
+            return Err(Fallback("courses#settings read-only IANA time zone"));
+        }
         let _ = write!(content, "{}", html_escape(eff_tz));
     }
     content.push_str("</div>\n      </div>\n");
@@ -1907,7 +1926,7 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
     content.push_str("      <div class=\"form-row language-row\">\n        <div class=\"form-label\"><label for=\"course_default_due_time\">Default due time:</label></div>\n        <div class=\"tall-row\">");
     if customizable_default_due_time {
         let ddt = course_due.as_deref().unwrap_or(&inherited_due);
-        let _ = write!(content, "<div id=\"default_due_time_container\" data-default-due-time=\"{}\" style=\"width: 350px\"></div>", html_escape(ddt));
+        let _ = write!(content, "<div id=\"default_due_time_container\" data-default-due-time={} style=\"width: 350px\"></div>", html_escape(ddt));
     } else {
         let dis = if can_manage { "" } else { " disabled=\"disabled\"" };
         let selected_key = course_due.as_deref().unwrap_or("inherit");
@@ -2155,7 +2174,7 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
     if !course_pace_from_acct_flag || acct_course_paces || course_paces_enabled {
         let _ = write!(
             content,
-            "      <div class=\"form-row course-paces-row\">\n        <div class=\"form-label nobr\"><label for=\"course_course_paces\">Course Pacing:</label></div>\n        <div class=\"tall-row\"><div class=\"nobr\">{}<label for=\"course_enable_course_paces\">Enable Course Pacing</label><a class=\"icon-question disabled-warning\" id=\"pacing_disabled_tooltip\" data-tooltip title=\"Course Pacing cannot be used with Homeroom Course\"></a><br/></div></div>\n      </div>\n",
+            "      <div class=\"form-row course-paces-row\">\n        <div class=\"form-label nobr\"><label for=\"course_course_paces\">Course Pacing:</label></div>\n        <div class=\"tall-row\"><div class=\"nobr\">{}<label for=\"course_enable_course_paces\">Enable Course Pacing</label><a class=\"icon-question disabled-warning\" id=\"pacing_disabled_tooltip\" data-tooltip title= \"Course Pacing cannot be used with Homeroom Course\"></a><br/></div></div>\n      </div>\n",
             render_checkbox("course_enable_course_paces", "course[enable_course_paces]", course_paces_enabled, !can_manage || course.homeroom_course, None)
         );
     }
@@ -2597,7 +2616,7 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
             String::new()
         },
         cid = cid,
-        default_gs_json = default_gs_json,
+        default_gs_json = html_escape(&default_gs_json),
         gs_update_href = course_gs
             .as_ref()
             .map(|g| format!("/courses/{cid}/grading_standards/{}", g.id))

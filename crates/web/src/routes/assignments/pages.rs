@@ -82,6 +82,7 @@ const SYLLABUS_RIGHTS: &[&'static str] = &[
     "read",
     "read_syllabus",
     "read_as_admin",
+    "use_student_view",
     "manage",
     "manage_files_add",
     "manage_files_edit",
@@ -5686,8 +5687,9 @@ async fn syllabus_inner(req: Req, raw_course: String, headers: axum::http::Heade
         return Err(Fallback("assignments#syllabus format suffix"));
     }
     let course_id = parse_id(&raw_course, "course_id")?;
+    // the page's only server-side time is the mini calendar's `Time.zone.today`
     let shell = if req.ctx.login.is_some() {
-        Shell::load_k5(&req).await?
+        Shell::load_k5_tz(&req).await?
     } else if crate::routes::auth::login_redirect::anon_can_read_course(&req, course_id).await? {
         Shell::load_anonymous(&req).await?
     } else if crate::routes::auth::login_redirect::anon_course_grants(&req, course_id, "read_syllabus").await? {
@@ -5699,7 +5701,8 @@ async fn syllabus_inner(req: Req, raw_course: String, headers: axum::http::Heade
         return crate::routes::auth::login_redirect::unauthorized_to_login(&req, cookie)
             .map(crate::routes::auth::login_redirect::no_cache);
     };
-    let opts = LoadOpts { k5: true, horizon: true, ..LoadOpts::default() };
+    let zone = shell.zone()?;
+    let opts = LoadOpts { k5: true, horizon: true, time_zone: true, ..LoadOpts::default() };
     let ctx = CourseShell::load_opts(&req, &shell, course_id, SYLLABUS_RIGHTS, opts).await?;
     if !ctx.can("read") && !ctx.can("read_syllabus") {
         // `rce_js_env` ran first
@@ -5821,7 +5824,7 @@ async fn syllabus_inner(req: Req, raw_course: String, headers: axum::http::Heade
     .await;
     }
 
-    let today = req.ctx.clock.now_naive().date();
+    let today = zone.today(req.ctx.clock.now_naive());
     let weeks = mini_calendar_weeks(today);
     let (month_name, year) = (MONTH_NAMES[today.month0() as usize], today.year());
     let mut tally = 0.0;
@@ -5900,18 +5903,9 @@ async fn syllabus_inner(req: Req, raw_course: String, headers: axum::http::Heade
     if show_summary {
         css_bundles.push("syllabus");
     }
-    let mut prefetches = String::new();
-    let a = assets::get().map_err(Fallback)?;
-    let entries = a.entries();
-    for url in a.scripts_for("syllabus") {
-        if !entries.contains(&url) {
-            prefetches.push_str(&format!(
-                "<link rel=\"preload\" href=\"{}\" as=\"script\" type=\"text/javascript\">\n",
-                crate::redirect::html_escape(&url)
-            ));
-        }
-    }
-    prefetches.push_str("<script>\n//<![CDATA[\n(window.deferredBundles || (window.deferredBundles = [])).push('syllabus');\n//]]>\n</script>");
+    // `show_student_view_button?`: `assignments#syllabus` => TAB_SYLLABUS
+    let student_view_button = (ctx.can("use_student_view") && !ctx.tab_hidden(crate::page::nav::TAB_SYLLABUS))
+        .then(|| format!("/courses/{course_id}/student_view/1"));
     let page = ctx.page_k5_mode(
         &shell,
         Page {
@@ -5936,7 +5930,9 @@ async fn syllabus_inner(req: Req, raw_course: String, headers: axum::http::Heade
             context_in_env: true,
             content,
             right_side,
-            prefetches,
+            // `deferred_js_bundle :syllabus`
+            deferred_js_bundles: vec!["syllabus"],
+            student_view_button,
             ..Page::default()
         },
     );

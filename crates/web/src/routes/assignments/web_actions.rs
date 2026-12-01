@@ -183,7 +183,8 @@ async fn external_content_success_page(
     };
     let course_id = parse_id(&raw_course, "course_id")?;
     let shell = crate::page::Shell::load(&req).await?;
-    let ctx = crate::page::CourseShell::load(&req, &shell, course_id, &[]).await?;
+    // `get_context` finds a course under any root; the page reads no root
+    let ctx = crate::page::CourseShell::load_any_root(&req, &shell, course_id, &[]).await?;
     // `named_context_url(@context, :retrieve_context_external_tools_path, url:)`
     let canvas_url = format!(
         "/courses/{course_id}/external_tools/retrieve?url={}",
