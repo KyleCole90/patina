@@ -147,8 +147,10 @@ pub(super) async fn web_update(
 ) -> Response {
     let lang = accept_language(&req);
     let json = accepts_json(&req);
-    api::serve_json(app, req, move |call| {
-        web_update_action(call, course_id, assignment_id, user_id, lang, json)
+    // SpeedGrader's comment with a file posts to `:id.text` (`ajaxJSONFiles`)
+    let (user_id, text) = split_text_format(user_id);
+    api::serve_json_upload_matching(app, req, is_comment_file_field, move |call, upload| {
+        web_update_action(call, course_id, assignment_id, user_id, lang, json, upload, text)
     })
     .await
 }
@@ -161,11 +163,28 @@ pub(super) async fn web_update_override(
 ) -> Response {
     let lang = accept_language(&req);
     let json = accepts_json(&req);
-    api::serve_json(app, req, move |call| async move {
+    let (user_id, text) = split_text_format(user_id);
+    api::serve_json_upload_matching(app, req, is_comment_file_field, move |call, upload| async move {
         super::require_put_override(&call)?;
-        web_update_action(call, course_id, assignment_id, user_id, lang, json).await
+        web_update_action(call, course_id, assignment_id, user_id, lang, json, upload, text).await
     })
     .await
+}
+
+/// A comment file SpeedGrader uploads: `attachments[n][uploaded_data]`, `n`
+/// counting from 1 per page (Rails reads every index).
+fn is_comment_file_field(name: &str) -> bool {
+    name.strip_prefix("attachments[")
+        .and_then(|r| r.strip_suffix("][uploaded_data]"))
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// `:id.text` (the router's `format: "text"`) and the bare id.
+fn split_text_format(raw: String) -> (String, bool) {
+    match raw.strip_suffix(".text") {
+        Some(id) => (id.to_string(), true),
+        None => (raw, false),
+    }
 }
 
 fn accepts_json(req: &Request) -> bool {
@@ -2884,6 +2903,7 @@ async fn create_submission_action(
 // 3. `submissions#update` (web)
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 async fn web_update_action(
     call: Call,
     raw_course: String,
@@ -2891,6 +2911,8 @@ async fn web_update_action(
     raw_user: String,
     lang: Option<String>,
     wants_json: bool,
+    upload: Option<crate::file_store::UploadedFile>,
+    text: bool,
 ) -> Outcome {
     english(&call, lang.as_deref()).await?;
     let ctx = match resolve_course_or_section(&call, Some(&raw_course), None).await? {
@@ -2915,13 +2937,21 @@ async fn web_update_action(
     let Some(uid) = parse_local_id(&raw_user)? else {
         return Ok(call.error(ApiError::NotFound));
     };
-    web_comment(call, ctx.course.id, asg_id, uid, wants_json).await
+    web_comment(call, ctx.course.id, asg_id, uid, wants_json, upload, text).await
 }
 
 /// `submissions#update` (web) for SpeedGrader's plain-text comment by a
 /// grader: `Assignment#update_submission` -> `Submission#add_comment`, then
 /// the legacy `Submission#as_json` list. Anything else goes to Rails.
-async fn web_comment(call: Call, course_id: i64, asg_id: i64, uid: i64, wants_json: bool) -> Outcome {
+async fn web_comment(
+    call: Call,
+    course_id: i64,
+    asg_id: i64,
+    uid: i64,
+    wants_json: bool,
+    upload: Option<crate::file_store::UploadedFile>,
+    text: bool,
+) -> Outcome {
     use crate::routes::speedgrader::common as sgc;
     use canvas_db::speedgrader_rows as sgdb;
     const FALLBACK: Fallback = Fallback("submissions#update web comment/submission write");
@@ -2932,10 +2962,12 @@ async fn web_comment(call: Call, course_id: i64, asg_id: i64, uid: i64, wants_js
     let Some(Param::Hash(sp)) = call.params.value("submission") else {
         return Err(Fallback("submissions#update web comment guard 1"));
     };
-    // `id` is dropped when Rails rebuilds params for a non-submitter.
+    // `id` and `user_id` (SpeedGrader's student) are dropped when Rails
+    // rebuilds params for a non-submitter.
     let allowed = [
         "assignment_id",
         "id",
+        "user_id",
         "comment",
         "group_comment",
         "draft_comment",
@@ -2943,7 +2975,8 @@ async fn web_comment(call: Call, course_id: i64, asg_id: i64, uid: i64, wants_js
         "provisional",
         "final",
     ];
-    if !wants_json
+    // `:id.text` (SpeedGrader's iframe upload) answers in that format whatever the Accept
+    if !(wants_json || text)
         || viewer == uid
         || call.params.value("attachments").is_some()
         || sp.keys().any(|k| !allowed.contains(&k.as_str()))
@@ -2957,10 +2990,18 @@ async fn web_comment(call: Call, course_id: i64, asg_id: i64, uid: i64, wants_js
     }
     let req_final = param_bool(sp.get("final"));
     let draft = param_bool(sp.get("draft_comment"));
-    let comment = sp.get("comment").and_then(Param::text).unwrap_or("").trim().to_string();
+    let mut comment = sp.get("comment").and_then(Param::text).unwrap_or("").trim().to_string();
+    // `add_comment`: a comment with files and no text says so
+    if comment.is_empty() && upload.is_some() {
+        comment = "Please see attached files.".to_string();
+    }
     if comment.is_empty() || comment.contains('<') || comment.len() > 16_384 {
         return Err(Fallback("submissions#update web comment guard 3"));
     }
+    let file = match upload {
+        Some(f) => Some(plan_comment_file(&call, f)?),
+        None => None,
+    };
     // `@context.all_students.find(params[:id])`
     if sdb::find_course_student_user(pool, course_id, uid).await?.is_none() {
         return Ok(call.error(ApiError::NotFound));
@@ -3117,12 +3158,24 @@ async fn web_comment(call: Call, course_id: i64, asg_id: i64, uid: i64, wants_js
         None
     };
 
+    // `@assignment.attachments.new(...)`, stored and saved before the comment
+    let file_id = match file {
+        Some(f) => Some(store_comment_file(&call, f, asg.id, viewer, now).await?),
+        None => None,
+    };
     let author_name = sdb::find_active_user_short_name(pool, viewer).await?;
     let comment_id = sdb::insert_submission_comment(
         pool, sub_id, course_id, asg.root_account_id, viewer, author_name.as_deref(), &comment, hidden,
         asg.anonymous_peer_reviews, now,
     )
     .await?;
+    if let Some(fid) = file_id {
+        // `infer_details`: `cached_attachments = attachments.map(&:attributes)`
+        let cached = canvas_db::submission_comment_files::attributes_yaml(pool, &[fid])
+            .await?
+            .ok_or(Fallback("submissions#update web comment file yaml"))?;
+        canvas_db::submission_comment_files::attach(pool, comment_id, &[fid], &cached).await?;
+    }
     if attempt.is_some() {
         sdb::set_submission_comment_attempt(pool, comment_id, attempt).await?;
     }
@@ -3230,10 +3283,130 @@ async fn web_comment(call: Call, course_id: i64, asg_id: i64, uid: i64, wants_js
     }
     obj.insert("submission_comments".into(), Value::Array(comments_json));
     let mut res = call.enc.render(StatusCode::CREATED, json!([{ "submission": obj }]));
+    if text {
+        // `format.text { render json: ... }`
+        res.headers_mut().insert(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("text/plain; charset=utf-8"),
+        );
+    }
     let location = format!("{}/courses/{course_id}/gradebook", call.origin);
     res.headers_mut().insert(
         axum::http::header::LOCATION,
         axum::http::HeaderValue::from_str(&location).map_err(|_| FALLBACK)?,
     );
     Ok(res)
+}
+
+/// A comment file Rails stores as given (`Attachments::Storage.store_for_attachment`).
+struct CommentFile {
+    file: crate::file_store::UploadedFile,
+    store: crate::file_store::LocalStore,
+    filename: String,
+    display_name: String,
+    content_type: String,
+}
+
+/// Checks before any write: a plain file the local store keeps (images and
+/// media get thumbnails or media objects on save).
+fn plan_comment_file(call: &Call, file: crate::file_store::UploadedFile) -> Result<CommentFile, Fallback> {
+    use crate::file_store;
+    let original = file.filename.clone().unwrap_or_default();
+    // `Attachment#filename=`: `attachment_fu`'s `sanitize_filename`
+    let filename: String = original
+        .trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-') { c } else { '_' })
+        .collect();
+    let mut pieces: Vec<&str> = filename.split('.').collect();
+    while pieces.last() == Some(&"") {
+        pieces.pop();
+    }
+    if pieces.len() < 2 {
+        return Err(Fallback("submissions#update web comment file without extension"));
+    }
+    let display_name = file_store::truncate_filename(&original, 255);
+    let content_type = match file.content_type.as_deref().map(str::trim) {
+        Some(ct) if !ct.is_empty() && ct != "application/octet-stream" => ct.to_string(),
+        _ => file_store::mimetype(&original).to_string(),
+    };
+    if content_type == "unknown/unknown" || content_type == "application/x-unknown" || content_type.contains("ERROR") {
+        return Err(Fallback("submissions#update web comment file content type"));
+    }
+    if content_type.starts_with("image")
+        || content_type.starts_with("video")
+        || content_type.starts_with("audio")
+        || content_type == "application/x-flash-video"
+    {
+        return Err(Fallback("submissions#update web comment file image or media"));
+    }
+    let store = file_store::LocalStore::from_env(call.ctx.app.test_mode)?;
+    Ok(CommentFile { file, store, filename, display_name, content_type })
+}
+
+/// The assignment's attachment: linked to a root with the same md5 in the
+/// root account's namespace, else written to the store (with `infer_encoding`
+/// queued for text).
+async fn store_comment_file(
+    call: &Call,
+    f: CommentFile,
+    assignment_id: i64,
+    me: i64,
+    now: chrono::NaiveDateTime,
+) -> Result<i64, Fallback> {
+    use canvas_db::submission_comment_files as scf;
+    let pool = call.ctx.app.db.default_pool();
+    let root_account = call.ctx.domain_root_account.id;
+    let namespace = format!("account_{root_account}");
+    let md5 = crate::file_store::md5_hex(&f.file.bytes);
+    let mut root = None;
+    for (id, filename) in canvas_db::discussions_uploads::md5_root_candidates(pool, &md5, &namespace, &f.content_type).await? {
+        if f.store.exists(id, &filename) {
+            root = Some((id, filename));
+            break;
+        }
+    }
+    let uuid = crate::file_store::generate_uuid();
+    let id = scf::insert(
+        pool,
+        &scf::NewCommentFile {
+            assignment_id,
+            root_account_id: root_account,
+            user_id: me,
+            filename: root.as_ref().map_or(f.filename.as_str(), |(_, n)| n.as_str()),
+            display_name: &f.display_name,
+            content_type: &f.content_type,
+            uuid: &uuid,
+            namespace: &namespace,
+            size: f.file.bytes.len() as i64,
+            md5: &md5,
+            root_attachment_id: root.as_ref().map(|(id, _)| *id),
+            now,
+        },
+    )
+    .await?;
+    if root.is_none() {
+        f.store
+            .write(id, &f.filename, &f.file.bytes)
+            .map_err(|_| Fallback("submissions#update web comment file store write"))?;
+        if f.content_type.contains("text") {
+            let default_shard_id = canvas_db::default_shard_id(pool).await?;
+            let job = canvas_jobs::ruby::RubyJob::PerformableMethod(
+                canvas_jobs::ruby::PerformableMethod::on_record("Attachment", id, "infer_encoding")
+                    .sender(canvas_jobs::ruby::Sender::SelfObject),
+            );
+            let opts = canvas_jobs::ruby::RubyOptions {
+                shard_id: canvas_jobs::ruby::shard_id_from_default(default_shard_id),
+                ..canvas_jobs::ruby::RubyOptions::default()
+            };
+            let mut conn = pool.acquire().await?;
+            canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
+                .await
+                .map_err(|_| Fallback("submissions#update web comment file job"))?;
+        }
+    }
+    Ok(id)
 }
