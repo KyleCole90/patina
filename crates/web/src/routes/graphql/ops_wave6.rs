@@ -3639,11 +3639,6 @@ async fn handle_accept_enrollment_invitation(
             "Enrollment is not in invited state",
         );
     }
-    // StudentEnrollment acceptance triggers `Enrollment.recompute_final_score_in_singleton`
-    // and auto-favorite callbacks; keep narrow fallback for StudentEnrollment.
-    if enr.enrollment_type == "StudentEnrollment" {
-        return Err(Fallback("graphql: AcceptEnrollmentInvitation student score recompute"));
-    }
 
     // `enrollment.accept!`: `invited?` goes by date, and the save recalculates
     // the enrollment state row
@@ -3654,6 +3649,13 @@ async fn handle_accept_enrollment_invitation(
             "acceptEnrollmentInvitation",
             "Enrollment is not in invited state",
         );
+    }
+    // `accept`: a StudentEnrollment then runs `Enrollment.recompute_final_score_in_singleton`
+    // (inline outside production)
+    if enr.enrollment_type == "StudentEnrollment" {
+        canvas_db::grade_calculator::recompute_final_score(pool, &[enr.user_id], enr.course_id, now, Default::default())
+            .await
+            .map_err(|_| Fallback("graphql: db error"))?;
     }
 
     let mut c_obj = Map::new();
