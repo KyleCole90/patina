@@ -85,6 +85,7 @@ pub mod speedgrader_rows;
 pub mod submissions_checkpoints;
 pub mod submissions_grading;
 pub mod submissions_rows;
+pub mod turnitin_rows;
 mod shards;
 pub mod unported;
 pub mod users;

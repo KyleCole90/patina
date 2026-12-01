@@ -21,6 +21,7 @@ mod pending;
 pub(crate) mod previews;
 pub(crate) mod read_state;
 mod reads;
+mod turnitin_resubmit;
 pub(crate) use previews::assignment_attributes_json;
 pub(crate) use reads::{render_submissions_batch, render_submissions_batch_as};
 mod updates;

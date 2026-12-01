@@ -1121,14 +1121,9 @@ async fn web_resubmit_to_turnitin_action(
         return Ok(unauthorized(&call));
     }
 
-    if asg.turnitin_enabled.unwrap_or(false)
-        || sub
-            .turnitin_data
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty() && s.trim() != "--- {}")
-    {
-        return Err(Fallback("submissions#resubmit_to_turnitin external turnitin job"));
-    }
+    // `Canvas::LiveEvents.plagiarism_resubmit`, then `@submission.resubmit_to_turnitin`
+    super::turnitin_resubmit::resubmit(&call, ctx.course.id, ctx.course.account_id, asg.id, asg.turnitin_enabled.unwrap_or(false), sub.id)
+        .await?;
 
     let mut res = Response::new(axum::body::Body::empty());
     *res.status_mut() = StatusCode::NO_CONTENT;
