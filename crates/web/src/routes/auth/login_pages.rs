@@ -71,7 +71,9 @@ pub async fn ldap_new(State(app): State<AppState>, req: Request) -> Response {
     provider_new(app, req, "ldap").await
 }
 
-async fn provider_new(app: AppState, req: Request, auth_type: &'static str) -> Response {
+async fn provider_new(app: AppState, mut req: Request, auth_type: &'static str) -> Response {
+    // a login controller's `new` keeps going after `invalidate_session`
+    req.extensions_mut().insert(crate::ctx::AllowVoidedSession);
     let (parts, body) = req.into_parts();
     let ctx = match Ctx::build(&app, &parts).await {
         Ok(c) => c,
@@ -299,7 +301,15 @@ async fn canvas_new_action(ctx: Ctx, parts: axum::http::request::Parts, auth_typ
     let mut used_remember_me = false;
     let mut logged_out_flash = false;
     let mut flash_notices = Vec::new();
-    if let Some(cookie_key) = ctx.app.cookie_key.as_ref() {
+    if let Some(cookie_key) = ctx.app.cookie_key.as_ref()
+        && ctx.voided_session
+    {
+        // `invalidate_session` (`destroy_session`): a fresh session
+        if super::session_cookie::has_remember_me_cookie(&parts.headers) {
+            return Err(Fallback("voided session with remember me"));
+        }
+        outgoing_session_cookie = Some(SessionHash::default().to_set_cookie(cookie_key, now_ts));
+    } else if let Some(cookie_key) = ctx.app.cookie_key.as_ref() {
         let mut sess = SessionHash::from_headers_with_expiry(
             cookie_key,
             &parts.headers,
@@ -358,14 +368,6 @@ async fn canvas_new_action(ctx: Ctx, parts: axum::http::request::Parts, auth_typ
         return Err(Fallback("login/canvas recaptcha enabled"));
     }
 
-    // Non-English default locale or Accept-Language
-    if root_row
-        .default_locale
-        .as_deref()
-        .is_some_and(|l| !l.is_empty() && l != "en")
-    {
-        return Err(Fallback("login/canvas non-en locale"));
-    }
 
     let all_aps = db::list_active_auth_providers(pool, root_id)
         .await
@@ -399,8 +401,7 @@ async fn canvas_new_action(ctx: Ctx, parts: axum::http::request::Parts, auth_typ
                 false,
             );
     let login_handle_name = account_setting_str(root_row.settings.as_deref(), "login_handle_name")
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "Email".to_string());
+        .filter(|s| !s.trim().is_empty());
     let enable_course_catalog =
         account_setting_bool(root_row.settings.as_deref(), "enable_course_catalog", false);
     let previewing = params
@@ -444,7 +445,7 @@ async fn canvas_new_action(ctx: Ctx, parts: axum::http::request::Parts, auth_typ
             &base_url,
             default_host,
             allow_robot_indexing,
-            &login_handle_name,
+            login_handle_name.as_deref().unwrap_or("Email"),
             enable_course_catalog,
             previewing,
             self_reg_type,
@@ -496,6 +497,7 @@ async fn canvas_new_action(ctx: Ctx, parts: axum::http::request::Parts, auth_typ
         return Err(Fallback("classic login page with robot indexing"));
     }
     let mut req = Req::from_parts(ctx, &parts);
+    req.ctx.localized = true;
     // the handler's own session write sweeps the flash; the layout prints
     // the notices built above
     if let Some(sess) = req.ctx.session.as_mut() {
@@ -509,7 +511,7 @@ async fn canvas_new_action(ctx: Ctx, parts: axum::http::request::Parts, auth_typ
     let (logo_url, logo_alt) = match shell.brand.as_ref().and_then(|b| b.value("ic-brand-Login-logo")) {
         None | Some("login/canvas-logo.svg") => (
             a.url_for("images/login/canvas-logo.svg").ok_or(Fallback("login logo asset"))?,
-            "Canvas by Instructure".to_string(),
+            crate::i18n::t_inferred(&shell.locale, "Canvas by Instructure", &[]),
         ),
         Some(u) if u.starts_with("http://") || u.starts_with("https://") || u.starts_with('/') => {
             (u.to_string(), root_row.name.clone().unwrap_or_default())
@@ -527,7 +529,9 @@ async fn canvas_new_action(ctx: Ctx, parts: axum::http::request::Parts, auth_typ
         &aacs_with_buttons,
         &params,
         default_host,
-        &login_handle_name,
+        &login_handle_name.unwrap_or_else(|| {
+            crate::i18n::t(&shell.locale, "authentication_provider.default_login_handle_name", "Email", &[])
+        }),
         enable_course_catalog,
         previewing,
         self_reg_type,
@@ -536,6 +540,7 @@ async fn canvas_new_action(ctx: Ctx, parts: axum::http::request::Parts, auth_typ
         &logo_url,
         &logo_alt,
         form_csrf.as_deref(),
+        &shell.locale,
     )
     .await?;
     let mut flash_now = vec![];
@@ -561,7 +566,7 @@ async fn canvas_new_action(ctx: Ctx, parts: axum::http::request::Parts, auth_typ
         flash_now.push((key, text));
     }
     let page = Page {
-        title: Some("Canvas Login | Instructure".into()),
+        title: Some(crate::i18n::t_inferred(&shell.locale, "Canvas Login | Instructure", &[])),
         meta_description: Some(
             "Official Login page for Canvas student login, School Search Canvas, Canvas Network, Canvas Community, and Canvas Free For Teacher accounts.".into(),
         ),
@@ -700,6 +705,17 @@ pub(crate) async fn can_render_login_error(
         .default_locale
         .as_deref()
         .is_some_and(|l| !l.is_empty() && l != "en")
+    {
+        return Ok(false);
+    }
+    // the page renders in English only: no session locale, and a browser
+    // locale (when the root has none) that infers English or nothing
+    if ctx.session.as_ref().is_some_and(|s| s.has_locale) {
+        return Ok(false);
+    }
+    if root_row.default_locale.as_deref() != Some("en")
+        && let Some(header) = header_str(&parts.headers, "accept-language")
+        && crate::page::locale::infer_browser_locale(header).map_or(true, |l| l.is_some_and(|l| l != "en"))
     {
         return Ok(false);
     }
@@ -1336,6 +1352,7 @@ async fn render_classic_login_html(
             &a.url_for("images/login/canvas-logo.svg").ok_or(Fallback("login logo asset"))?,
             "Canvas by Instructure",
             csrf,
+            "en",
         )
         .await?,
     );
@@ -1361,7 +1378,11 @@ async fn render_classic_login_content(
     logo_url: &str,
     logo_alt: &str,
     csrf: Option<&str>,
+    locale: &str,
 ) -> Result<String, Fallback> {
+    // `login/canvas/_new_login_content` (scope `login.canvas.new_login_content`)
+    let t = |key: &str, default: &str| html_escape(&crate::i18n::t(locale, &format!("login.canvas.new_login_content.{key}"), default, &[]));
+    let ti = |default: &str| html_escape(&crate::i18n::t_inferred(locale, default, &[]));
     let btn_type = if previewing { "button" } else { "submit" };
     let unique_id = params
         .get("login_hint")
@@ -1385,7 +1406,7 @@ async fn render_classic_login_content(
         == Some("true");
     let help_link_name = account_setting_str(root.settings.as_deref(), "help_link_name")
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "Help".to_string());
+        .unwrap_or_else(|| crate::i18n::t_inferred(locale, "Help", &[]));
     // `session_timeout_enabled?`: the `sessions` plugin setting
     let session_timeout_enabled = canvas_db::modules_rows::plugin_setting_enabled(pool, "sessions").await?;
     // `support_url`: the root's setting, else `default_support_url`
@@ -1407,12 +1428,14 @@ async fn render_classic_login_content(
     ));
     out.push_str("          </div>\n          <div class=\"ic-Login-header__links\">\n");
     if self_reg_type == Some("all") {
-        out.push_str(
-            "            <a id=\"register_link\" class=\"ic-Login__link ic-Login__register-banner\" href=\"/register_from_website\">\n              <div class=\"ic-Login__banner-title\">Need a Canvas Account?</div>\n              <div class=\"ic-Login__banner-subtitle\">Click Here, It&#39;s Free!</div>\n            </a>\n",
-        );
+        out.push_str(&format!(
+            "            <a id=\"register_link\" class=\"ic-Login__link ic-Login__register-banner\" href=\"/register_from_website\">\n              <div class=\"ic-Login__banner-title\">{}</div>\n              <div class=\"ic-Login__banner-subtitle\">{}</div>\n            </a>\n",
+            ti("Need a Canvas Account?"),
+            ti("Click Here, It's Free!")
+        ));
     }
     if enable_course_catalog {
-        out.push_str("            <a href=\"/search/all_courses\" class=\"ic-Login__link\">Browse courses</a>\n");
+        out.push_str(&format!("            <a href=\"/search/all_courses\" class=\"ic-Login__link\">{}</a>\n", t("browse_courses", "Browse courses")));
     }
     out.push_str("          </div>\n        </div>\n");
 
@@ -1430,19 +1453,22 @@ async fn render_classic_login_content(
     out.push_str(&format!(
         "          <form id=\"login_form\" action=\"/login/canvas\" accept-charset=\"UTF-8\" method=\"post\"><input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" />{token_input}\n"
     ));
-    out.push_str("            <h1 class=\"ui-helper-hidden-accessible\">\n              Log In\n            </h1>\n");
+    let log_in = t("log_in", "Log In");
+    out.push_str(&format!("            <h1 class=\"ui-helper-hidden-accessible\">\n              {log_in}\n            </h1>\n"));
     out.push_str("            <input type=\"hidden\" name=\"redirect_to_ssl\" value=\"1\"/>\n");
     out.push_str(&format!(
         "            <div class=\"ic-Form-control ic-Form-control--login\">\n              <label class=\"ic-Label\" for=\"pseudonym_session_unique_id\">{handle_esc}</label>\n              <input class=\"ic-Input text\"{uid_attr}{autofocus} type=\"text\" name=\"pseudonym_session[unique_id]\" id=\"pseudonym_session_unique_id\" />\n            </div>\n"
     ));
-    out.push_str(
-        "            <div class=\"ic-Form-control ic-Form-control--login\">\n              <label class=\"ic-Label\" for=\"pseudonym_session_password\">Password</label>\n              <input class=\"ic-Input text\" role=\"textbox\" type=\"password\" name=\"pseudonym_session[password]\" id=\"pseudonym_session_password\" />\n            </div>\n",
-    );
+    out.push_str(&format!(
+        "            <div class=\"ic-Form-control ic-Form-control--login\">\n              <label class=\"ic-Label\" for=\"pseudonym_session_password\">{}</label>\n              <input class=\"ic-Input text\" role=\"textbox\" type=\"password\" name=\"pseudonym_session[password]\" id=\"pseudonym_session_password\" />\n            </div>\n",
+        t("labels.password", "Password")
+    ));
     out.push_str("            <div class=\"ic-Login__actions\">\n              <div class=\"ic-Login__actions-timeout\">\n");
     if !session_timeout_enabled {
         let checked = if used_remember_me { " checked=\"checked\"" } else { "" };
         out.push_str(&format!(
-            "                <input name=\"pseudonym_session[remember_me]\" type=\"hidden\" value=\"0\" autocomplete=\"off\" /><input type=\"checkbox\" value=\"1\"{checked} name=\"pseudonym_session[remember_me]\" id=\"pseudonym_session_remember_me\" />\n                <label for=\"pseudonym_session_remember_me\">Stay signed in</label>\n"
+            "                <input name=\"pseudonym_session[remember_me]\" type=\"hidden\" value=\"0\" autocomplete=\"off\" /><input type=\"checkbox\" value=\"1\"{checked} name=\"pseudonym_session[remember_me]\" id=\"pseudonym_session_remember_me\" />\n                <label for=\"pseudonym_session_remember_me\">{}</label>\n",
+            t("labels.remember_me", "Stay signed in")
         ));
     }
     let (fp_href, fp_cls) = match forgot_url {
@@ -1450,10 +1476,11 @@ async fn render_classic_login_content(
         None => ("#".to_string(), "ic-Login__link forgot_password_link"),
     };
     out.push_str(&format!(
-        "                <div class=\"ic-Login__forgot\">\n                  <a class=\"{fp_cls}\" id=\"login_forgot_password\" href=\"{fp_href}\">Forgot Password?</a>\n                </div>\n              </div>\n"
+        "                <div class=\"ic-Login__forgot\">\n                  <a class=\"{fp_cls}\" id=\"login_forgot_password\" href=\"{fp_href}\">{}</a>\n                </div>\n              </div>\n",
+        html_escape(&crate::i18n::t(locale, "login.canvas.forgot_password_link.dont_know_password", "Forgot Password?", &[]))
     ));
     out.push_str(&format!(
-        "              <div class=\"ic-Form-control ic-Form-control--login\">\n                <input type=\"{btn_type}\" name=\"commit\" value=\"Log In\" class=\"Button Button--login\" data-disable-with=\"Log In\" />\n              </div>\n            </div> <!-- ic-Login__actions -->\n"
+        "              <div class=\"ic-Form-control ic-Form-control--login\">\n                <input type=\"{btn_type}\" name=\"commit\" value=\"{log_in}\" class=\"Button Button--login\" data-disable-with=\"{log_in}\" />\n              </div>\n            </div> <!-- ic-Login__actions -->\n"
     ));
 
     // SSO buttons (`_sso_buttons.html.erb`)
@@ -1476,7 +1503,7 @@ async fn render_classic_login_content(
             } else {
                 ""
             };
-            let msg = format!("Login with {}", auth_type_display_name(t));
+            let msg = html_escape(&crate::i18n::t_inferred(locale, "Login with %{provider}", &[("provider", auth_type_display_name(t))]));
             let svg = auth_type_svg(t).unwrap_or("");
             out.push_str(&format!(
                 "                <li class=\"ic-Login__sso-list__item\">\n                  <a href=\"{href}\" class=\"Button Button--primary {has_text_cls}ic-Login__sso-button ic-Login__sso-button--{t}\">\n                    <span class=\"ic-Login_icon-sso ic-Login_icon-sso--icon-only\" role=\"presentation\">{svg}</span>\n"
@@ -1500,19 +1527,30 @@ async fn render_classic_login_content(
     out.push_str(&format!(
         "          <form id=\"forgot_password_form\" style=\"display: none;\" action=\"/forgot_password\" accept-charset=\"UTF-8\" method=\"post\"><input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" />{token_input}\n"
     ));
-    out.push_str("            <h1 class=\"ui-helper-hidden-accessible\">Forgot Password?</h1>\n");
+    out.push_str(&format!("            <h1 class=\"ui-helper-hidden-accessible\">{}</h1>\n", ti("Forgot Password?")));
     out.push_str(&format!(
-        "            <p id=\"forgot_password_instructions\" class=\"ic-Login__forgot-text\">\n              Enter your {handle_esc} and we&#39;ll send you a link to change your password.\n            </p>\n"
+        "            <p id=\"forgot_password_instructions\" class=\"ic-Login__forgot-text\">\n              {}\n            </p>\n",
+        html_escape(&crate::i18n::t(
+            locale,
+            "login.canvas.new_login_content.login_handle",
+            "Enter your %{login_handle_name} and we'll send you a link to change your password.",
+            &[("login_handle_name", login_handle_name)]
+        ))
     ));
     out.push_str(&format!(
         "            <div class=\"ic-Form-control ic-Form-control--login\">\n              <label for=\"pseudonym_session_unique_id_forgot\" class=\"ic-Label\">\n                {handle_esc}\n              </label>\n              <input aria-describedby=\"forgot_password_instructions\" class=\"ic-Input email_address text\" type=\"text\" name=\"pseudonym_session[unique_id_forgot]\" value=\"\" id=\"pseudonym_session_unique_id_forgot\" />\n            </div>\n"
     ));
     out.push_str(&format!(
-        "            <div class=\"ic-Form-control ic-Form-control--login\">\n              <div class=\"ic-Login__actions\">\n                <a class=\"ic-Login__actions--left ic-Login__link login_link\" href=\"/login\">Back to Login</a>\n                <button type=\"{btn_type}\" class=\"Button Button--login\">\n                  Request Password\n                </button>\n              </div> <!-- end ic-Login__actions -->\n            </div>\n          </form>\n"
+        "            <div class=\"ic-Form-control ic-Form-control--login\">\n              <div class=\"ic-Login__actions\">\n                <a class=\"ic-Login__actions--left ic-Login__link login_link\" href=\"/login\">{back}</a>\n                <button type=\"{btn_type}\" class=\"Button Button--login\">\n                  {request}\n                </button>\n              </div> <!-- end ic-Login__actions -->\n            </div>\n          </form>\n",
+        back = t("back_to_login", "Back to Login"),
+        request = t("buttons.request_password", "Request Password"),
     ));
     out.push_str("        </div> <!-- end ic-Login__body -->\n      </div> <!-- end ic-Login__innerContent  -->\n      <footer role=\"contentinfo\" id=\"footer\" class=\"ic-Login-footer\">\n        <div id=\"footer-links\" class=\"ic-Login-footer__links\">\n");
     if show_opensource {
-        out.push_str("          <a href=\"http://instructure.com\">Open Source LMS</a>\n");
+        out.push_str(&format!(
+            "          <a href=\"http://instructure.com\">{}</a>\n",
+            t("open_source_learning_management_system", "Open Source LMS")
+        ));
     }
     out.push_str(&format!(
         "          <a class=\"{}help_dialog_trigger\" data-track-category=\"help system\" data-track-label=\"help button\" href=\"{}\">{}</a>\n",

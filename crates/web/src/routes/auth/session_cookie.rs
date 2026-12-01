@@ -481,3 +481,14 @@ mod tests {
         );
     }
 }
+
+/// The request carries a remember-me cookie, which `destroy_session`'s
+/// `PseudonymSession#destroy` would also clear.
+pub(crate) fn has_remember_me_cookie(headers: &axum::http::HeaderMap) -> bool {
+    headers
+        .get_all(axum::http::header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|c| c.split(';'))
+        .any(|c| c.trim_start().starts_with("pseudonym_credentials="))
+}

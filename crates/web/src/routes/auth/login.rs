@@ -72,7 +72,9 @@ const VALID_AUTH_TYPES: &[&str] = &[
     "saml_idp_discovery",
 ];
 
-pub async fn login_new(State(app): State<AppState>, req: Request) -> Response {
+pub async fn login_new(State(app): State<AppState>, mut req: Request) -> Response {
+    // a login controller's `new` keeps going after `invalidate_session`
+    req.extensions_mut().insert(crate::ctx::AllowVoidedSession);
     run_web(app, req, |ctx, parts, params, origin| {
         login_new_action(ctx, parts, params, origin, None)
     })
@@ -115,6 +117,8 @@ pub async fn login_new_with_id(
         let (parts, body) = req.into_parts();
         return proxy::forward_parts(&app, parts, body, "external/specialized login provider").await;
     }
+    let mut req = req;
+    req.extensions_mut().insert(crate::ctx::AllowVoidedSession);
     run_web(app, req, move |ctx, parts, params, origin| {
         login_new_action(ctx, parts, params, origin, Some(id))
     })
@@ -353,13 +357,15 @@ async fn login_new_action(
         return Err(Fallback("no session cookie key"));
     };
     let now_ts = ctx.clock.now().timestamp();
-    let mut sess = SessionHash::from_headers_with_expiry(
-        cookie_key,
-        &parts.headers,
-        now_ts,
-        ctx.session_expire_after,
-    );
-    let mut sess_dirty = false;
+    // `invalidate_session` reset a void session: a fresh one is written
+    let (mut sess, mut sess_dirty) = if ctx.voided_session {
+        if super::session_cookie::has_remember_me_cookie(&parts.headers) {
+            return Err(Fallback("voided session with remember me"));
+        }
+        (SessionHash::default(), true)
+    } else {
+        (SessionHash::from_headers_with_expiry(cookie_key, &parts.headers, now_ts, ctx.session_expire_after), false)
+    };
 
     // Check flash[:delegated_message]
     if let Some(flash) = sess.get("flash")
