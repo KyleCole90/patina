@@ -1629,6 +1629,225 @@ fn is_fancy_midnight(dt: NaiveDateTime) -> bool {
     dt.hour() == 23 && dt.minute() == 59 && dt.second() == 59
 }
 
+/// `OverrideListPresenter#visible_due_dates` over `dates_hash_visible_to(user)`
+/// for a viewer with full enrollment visibility, as rows for `_override_list`,
+/// and the due date of `assignment_overridden_for(viewer)`.
+async fn override_list_rows(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    asg_id: i64,
+    a: &adb::Assignment,
+    has_active_overrides: bool,
+    can_manage: bool,
+    cr_enabled: bool,
+    now: NaiveDateTime,
+) -> Result<(Vec<Value>, Option<NaiveDateTime>), Fallback> {
+    struct Date {
+        id: Option<i64>,
+        due_at: Option<NaiveDateTime>,
+        unlock_at: Option<NaiveDateTime>,
+        lock_at: Option<NaiveDateTime>,
+        title: Option<String>,
+        base: bool,
+    }
+    let module_ids = store::assignment_context_module_ids(pool, asg_id).await?;
+    let (mut overrides, adhoc) = store::override_list_overrides(pool, asg_id, course_id, &module_ids).await?;
+    let adhoc_ids: Vec<i64> = adhoc.iter().map(|o| o.id).collect();
+    let mut students: HashMap<i64, Vec<i64>> = HashMap::new();
+    if !adhoc_ids.is_empty() {
+        for (ov, user) in store::override_list_adhoc_students(pool, &adhoc_ids, course_id).await? {
+            students.entry(ov).or_default().push(user);
+        }
+    }
+    overrides.extend(adhoc);
+    // `reject { set_type == "Noop" }` unless conditional release is on
+    if !cr_enabled {
+        overrides.retain(|o| o.set_type.as_deref() != Some("Noop"));
+    }
+    let viewer_due_at = overridden_due_at_for_admin(pool, course_id, a, &overrides, can_manage).await?;
+    // `visible_to_everyone`: the base dates join `all_dates_visible_to`
+    let (modules_with_overrides, course_overrides) =
+        store::override_list_everyone_facts(pool, asg_id, &module_ids).await?;
+    let visible_to_everyone = course_overrides
+        || (!a.only_visible_to_overrides
+            && (module_ids.is_empty() || module_ids.iter().any(|m| !modules_with_overrides.contains(m))));
+
+    // `get_overridden_assignees`, only when there are module overrides
+    let ids_of = |st: &str| -> Vec<i64> {
+        overrides.iter().filter(|o| o.set_type.as_deref() == Some(st)).filter_map(|o| o.set_id).collect()
+    };
+    let dups = |ids: Vec<i64>| -> HashSet<i64> {
+        let mut seen = HashSet::new();
+        ids.into_iter().filter(|i| !seen.insert(*i)).collect()
+    };
+    let has_module = overrides.iter().any(|o| o.context_module_id.is_some());
+    let (dup_sections, dup_groups, dup_students) = if has_module {
+        let st: Vec<i64> = overrides
+            .iter()
+            .filter(|o| o.set_type.as_deref() == Some("ADHOC"))
+            .flat_map(|o| students.get(&o.id).cloned().unwrap_or_default())
+            .collect();
+        (dups(ids_of("CourseSection")), dups(ids_of("Group")), dups(st))
+    } else {
+        Default::default()
+    };
+
+    let mut result: Vec<Date> = Vec::new();
+    let mut everyone: Vec<Date> = Vec::new();
+    let mut section_override_count = 0usize;
+    for o in &overrides {
+        if o.unassign_item {
+            continue;
+        }
+        let mut title = Some(o.title.clone());
+        if o.context_module_id.is_some() {
+            match o.set_type.as_deref() {
+                Some("CourseSection") if o.set_id.is_some_and(|s| dup_sections.contains(&s)) => continue,
+                Some("Group") if o.set_id.is_some_and(|g| dup_groups.contains(&g)) => continue,
+                Some("ADHOC") => {
+                    let mut ids = students.get(&o.id).cloned().unwrap_or_default();
+                    if !dup_students.is_empty() {
+                        ids.retain(|u| !dup_students.contains(u));
+                        if ids.is_empty() {
+                            continue;
+                        }
+                    }
+                    if !ids.is_empty() {
+                        title = Some(format!("{} students", ids.len()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if o.set_type.as_deref() == Some("CourseSection") {
+            section_override_count += 1;
+        }
+        let d = Date {
+            id: Some(o.id),
+            due_at: o.due_at,
+            unlock_at: o.unlock_at,
+            lock_at: o.lock_at,
+            title,
+            base: false,
+        };
+        if o.set_type.as_deref() == Some("Course") {
+            everyone.push(d);
+        } else {
+            result.push(d);
+        }
+    }
+    if visible_to_everyone {
+        everyone.push(Date {
+            id: None,
+            due_at: a.due_at,
+            unlock_at: a.unlock_at,
+            lock_at: a.lock_at,
+            title: None,
+            base: true,
+        });
+    }
+    let active_sections = store::course_active_section_count(pool, course_id).await? as usize;
+    let include_everyone =
+        !everyone.is_empty() && !(active_sections > 0 && section_override_count == active_sections);
+    if include_everyone {
+        if everyone.len() > 1 {
+            everyone.retain(|d| !d.base);
+        }
+        let mut e = everyone.swap_remove(0);
+        e.title = Some(if result.is_empty() { "Everyone" } else { "Everyone else" }.to_string());
+        result.push(e);
+    }
+    // Rails' stable `sort_by`: dated first, ascending, undated last
+    result.sort_by_key(|d| (d.due_at.is_none(), d.due_at));
+
+    // `due_for`: current students of the assignment's own ADHOC overrides
+    let counts: HashMap<i64, i64> = store::adhoc_current_override_counts(pool, course_id, asg_id)
+        .await?
+        .into_iter()
+        .collect();
+    // `multiple_due_dates?`: the assignment's own active overrides
+    let multiple_due_dates = has_active_overrides;
+    let rows = result
+        .into_iter()
+        .map(|d| {
+            let due_for = match d.id.and_then(|id| counts.get(&id)) {
+                Some(1) => "1 student".to_string(),
+                Some(n) => format!("{n} students"),
+                None => d.title.clone().unwrap_or_else(|| {
+                    if multiple_due_dates { "Everyone else" } else { "Everyone" }.to_string()
+                }),
+            };
+            let (d_str, d_sr, d_tip) = format_override_date_cell(d.due_at, now, true);
+            let (u_str, u_sr, u_tip) = format_override_date_cell(d.unlock_at, now, false);
+            let (l_str, l_sr, l_tip) = format_override_date_cell(d.lock_at, now, false);
+            json!({
+                "due_at": d_str, "due_sr": d_sr, "due_title": d_tip,
+                "due_for": due_for,
+                "unlock_at": u_str, "unlock_sr": u_sr, "unlock_title": u_tip,
+                "lock_at": l_str, "lock_sr": l_sr, "lock_title": l_tip,
+            })
+        })
+        .collect();
+    Ok((rows, viewer_due_at))
+}
+
+/// `AssignmentOverrideApplicator.assignment_overridden_for(assignment, admin).due_at`,
+/// from the admin's override list (`overrides_for_assignment_and_user`).
+async fn overridden_due_at_for_admin(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    a: &adb::Assignment,
+    overrides: &[store::ListedOverride],
+    can_manage: bool,
+) -> Result<Option<NaiveDateTime>, Fallback> {
+    // overrides after the first unassigned one don't apply
+    let applied: Vec<&store::ListedOverride> = overrides.iter().take_while(|o| !o.unassign_item).collect();
+    let mut due = a.due_at;
+    if !applied.is_empty() {
+        // `override_for_due_at` / `select_override` (`:max`, an admin)
+        let candidates: Vec<&store::ListedOverride> = if applied.iter().all(|o| o.context_module_id.is_some()) {
+            applied.clone()
+        } else {
+            applied.iter().copied().filter(|o| o.due_at_overridden).collect()
+        };
+        let selected = candidates
+            .iter()
+            .find(|o| o.set_type.as_deref() == Some("ADHOC"))
+            .or_else(|| candidates.iter().find(|o| o.due_at.is_none()))
+            .or_else(|| candidates.iter().fold(None, |m: Option<&&store::ListedOverride>, o| match m {
+                Some(b) if b.due_at >= o.due_at => Some(b),
+                _ => Some(o),
+            }));
+        if let Some(o) = selected {
+            due = o.due_at;
+        }
+    }
+    // teachers see the assignment's date when it is more lenient, unless every
+    // section has an override
+    if can_manage {
+        let mut overridden: Vec<i64> = applied
+            .iter()
+            .filter(|o| o.set_type.as_deref() == Some("CourseSection"))
+            .filter_map(|o| o.set_id)
+            .collect();
+        let mut sections = store::course_active_section_ids(pool, course_id).await?;
+        overridden.sort_unstable();
+        sections.sort_unstable();
+        if overridden != sections {
+            let course_due = applied
+                .iter()
+                .find(|o| o.set_type.as_deref() == Some("Course"))
+                .and_then(|o| o.due_at)
+                .or(a.due_at);
+            due = match (course_due, due) {
+                (Some(x), Some(y)) => Some(x.max(y)),
+                _ => None,
+            };
+        }
+    }
+    Ok(due)
+}
+
 fn format_override_date_cell(
     dt: Option<NaiveDateTime>,
     now: NaiveDateTime,
@@ -2618,24 +2837,6 @@ async fn show_assignment_inner(
             }
         }
     }
-    // Module overrides or differentiation tags in override table -> narrow fallback
-    if active_ovs
-        .iter()
-        .any(|o| o.context_module_id.is_some() || o.unassign_item || o.set_type.as_deref() == Some("Noop"))
-    {
-        return Err(Fallback("assignments#show complex override table"));
-    }
-    if in_module {
-        let mod_ids = store::assignment_context_module_ids(pool, asg_id).await?;
-        if !mod_ids.is_empty()
-            && store::active_overrides_for_object_with_modules(pool, "assignment_id", asg_id, &mod_ids)
-                .await?
-                .iter()
-                .any(|o| o.context_module_id.is_some())
-        {
-            return Err(Fallback("assignments#show module overrides"));
-        }
-    }
 
     let tool_ctx = ToolContext::Course(course_id);
     let can_right = |r: &str| ctx.try_can(r);
@@ -2742,11 +2943,6 @@ async fn show_assignment_inner(
             rubric_self_assess,
         )
         .await?;
-    } else if can_update {
-        env.insert(
-            "context_rubric_associations_url".into(),
-            Value::String(format!("/courses/{course_id}/rubric_associations")),
-        );
     }
     env.insert(
         "AI_FEEDBACK_LINK".into(),
@@ -2770,122 +2966,35 @@ async fn show_assignment_inner(
         true,
     )
     .await?;
+    // the view's rubric partial adds this after the controller's env
+    if !enhanced_rubrics && can_update {
+        env.insert(
+            "context_rubric_associations_url".into(),
+            Value::String(format!("/courses/{course_id}/rubric_associations")),
+        );
+    }
 
-    // Build OverrideListPresenter rows
-    let adhoc_counts: HashMap<i64, i64> = if active_ovs
+    // `OverrideListPresenter#visible_due_dates` for a viewer with full
+    // enrollment visibility (`overrides_for_assignment_and_user`'s admin path)
+    let full_visibility = ["read_as_admin", "view_all_grades", "manage_grades", "manage_students", "allow_course_admin_actions"]
         .iter()
-        .any(|o| o.set_type.as_deref() == Some("ADHOC"))
-    {
-        store::adhoc_current_override_counts(pool, course_id, asg_id)
-            .await?
-            .into_iter()
-            .collect()
-    } else {
-        HashMap::new()
-    };
-    let mut ov_rows_with_due: Vec<(Option<NaiveDateTime>, Value)> = Vec::new();
-    let mut section_ov_count = 0usize;
-    let mut has_course_ov = false;
-    let mut course_ov_ref: Option<&adb::AssignmentOverride> = None;
-    for o in &active_ovs {
-        match o.set_type.as_deref() {
-            Some("Course") => {
-                has_course_ov = true;
-                course_ov_ref = Some(*o);
-            }
-            Some("CourseSection") => {
-                section_ov_count += 1;
-                let (due, unlock, lock) = (o.due_at, o.unlock_at, o.lock_at);
-                let sec_name = o
-                    .set_id
-                    .and_then(|sid| rows.base.sections.get(&sid))
-                    .map(|s| s.name.clone())
-                    .unwrap_or_else(|| o.title.clone());
-                let (d_str, d_sr, d_tip) = format_override_date_cell(due, now, true);
-                let (u_str, u_sr, u_tip) = format_override_date_cell(unlock, now, false);
-                let (l_str, l_sr, l_tip) = format_override_date_cell(lock, now, false);
-                ov_rows_with_due.push((due, json!({
-                    "due_at": d_str, "due_sr": d_sr, "due_title": d_tip,
-                    "due_for": sec_name,
-                    "unlock_at": u_str, "unlock_sr": u_sr, "unlock_title": u_tip,
-                    "lock_at": l_str, "lock_sr": l_sr, "lock_title": l_tip,
-                })));
-            }
-            Some("Group") => {
-                let (due, unlock, lock) = (o.due_at, o.unlock_at, o.lock_at);
-                let grp_name = o
-                    .set_id
-                    .and_then(|gid| rows.groups.get(&gid))
-                    .and_then(|g| g.name.clone())
-                    .unwrap_or_else(|| o.title.clone());
-                let (d_str, d_sr, d_tip) = format_override_date_cell(due, now, true);
-                let (u_str, u_sr, u_tip) = format_override_date_cell(unlock, now, false);
-                let (l_str, l_sr, l_tip) = format_override_date_cell(lock, now, false);
-                ov_rows_with_due.push((due, json!({
-                    "due_at": d_str, "due_sr": d_sr, "due_title": d_tip,
-                    "due_for": grp_name,
-                    "unlock_at": u_str, "unlock_sr": u_sr, "unlock_title": u_tip,
-                    "lock_at": l_str, "lock_sr": l_sr, "lock_title": l_tip,
-                })));
-            }
-            Some("ADHOC") => {
-                let (due, unlock, lock) = (o.due_at, o.unlock_at, o.lock_at);
-                let due_for = if let Some(&cnt) = adhoc_counts.get(&o.id) {
-                    if cnt == 0 {
-                        "No Students".into()
-                    } else if cnt == 1 {
-                        "1 student".into()
-                    } else {
-                        format!("{cnt} students")
-                    }
-                } else {
-                    if o.title.is_empty() {
-                        "No Students".into()
-                    } else {
-                        o.title.clone()
-                    }
-                };
-                let (d_str, d_sr, d_tip) = format_override_date_cell(due, now, true);
-                let (u_str, u_sr, u_tip) = format_override_date_cell(unlock, now, false);
-                let (l_str, l_sr, l_tip) = format_override_date_cell(lock, now, false);
-                ov_rows_with_due.push((due, json!({
-                    "due_at": d_str, "due_sr": d_sr, "due_title": d_tip,
-                    "due_for": due_for,
-                    "unlock_at": u_str, "unlock_sr": u_sr, "unlock_title": u_tip,
-                    "lock_at": l_str, "lock_sr": l_sr, "lock_title": l_tip,
-                })));
-            }
-            _ => return Err(Fallback("assignments#show unknown override set_type")),
-        }
+        .any(|r| ctx.can(r))
+        && !store::viewer_limited_to_sections(pool, course_id, me).await?;
+    if !full_visibility {
+        return Err(Fallback("assignments#show override table section-limited viewer"));
     }
-    let active_sec_count = store::course_active_section_count(pool, course_id).await? as usize;
-    let has_base = !a_row.only_visible_to_overrides;
-    let include_everyone = (has_base || has_course_ov)
-        && !(active_sec_count > 0 && section_ov_count == active_sec_count);
-    if include_everyone {
-        let (due, unlock, lock) = if let Some(co) = course_ov_ref {
-            (co.due_at, co.unlock_at, co.lock_at)
-        } else {
-            (a_row.due_at, a_row.unlock_at, a_row.lock_at)
-        };
-        let label = if ov_rows_with_due.is_empty() {
-            "Everyone"
-        } else {
-            "Everyone else"
-        };
-        let (d_str, d_sr, d_tip) = format_override_date_cell(due, now, true);
-        let (u_str, u_sr, u_tip) = format_override_date_cell(unlock, now, false);
-        let (l_str, l_sr, l_tip) = format_override_date_cell(lock, now, false);
-        ov_rows_with_due.push((due, json!({
-            "due_at": d_str, "due_sr": d_sr, "due_title": d_tip,
-            "due_for": label,
-            "unlock_at": u_str, "unlock_sr": u_sr, "unlock_title": u_tip,
-            "lock_at": l_str, "lock_sr": l_sr, "lock_title": l_tip,
-        })));
-    }
-    // `dates_hash_visible_to` sorts dated overrides ascending first, undated (`None`) last.
-    ov_rows_with_due.sort_by_key(|(due, _)| (due.is_none(), *due));
-    let ov_rows: Vec<Value> = ov_rows_with_due.into_iter().map(|(_, v)| v).collect();
+    let can_manage = ["manage_assignments_add", "manage_assignments_edit", "manage_assignments_delete"]
+        .iter()
+        .any(|r| ctx.can(r));
+    // `ConditionalRelease::Service.enabled_in_context?` keeps Noop overrides
+    let cr_enabled = course_inherited_bool(
+        course_env.settings.as_deref(),
+        &account_chain,
+        "conditional_release",
+        false,
+    );
+    let (ov_rows, viewer_due_at) =
+        override_list_rows(pool, course_id, asg_id, a_row, !active_ovs.is_empty(), can_manage, cr_enabled, now).await?;
 
     // Sidebar data
     let can_view_grades = ctx.can("view_all_grades");
@@ -2953,13 +3062,12 @@ async fn show_assignment_inner(
         None
     };
     let allowed_attempts = a_row.allowed_attempts.filter(|&n| n > 0);
-    let due_timestamp = a_row.due_at.map_or(0, |d| d.and_utc().timestamp());
-    let due_date_string = a_row
-        .due_at
+    // the sidebar shows `@assignment`, overridden for the viewer
+    let due_timestamp = viewer_due_at.map_or(0, |d| d.and_utc().timestamp());
+    let due_date_string = viewer_due_at
         .map(|d| d.format("%m/%d/%Y").to_string())
         .unwrap_or_default();
-    let due_time_string = a_row
-        .due_at
+    let due_time_string = viewer_due_at
         .map(|d| d.format("%I:%M%p").to_string().to_lowercase())
         .unwrap_or_default();
 

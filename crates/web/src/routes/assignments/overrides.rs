@@ -1388,11 +1388,11 @@ async fn update_action(
     let enc_key = encryption_key(&call)?.to_string();
     let jwt_key = jwt_encryption_key()?;
 
-    let (can_edit, existing_ov) = perm
+    let (can_edit, existing_ov, visible_users) = perm
         .ask(|p| {
             let can = p.grants(&p.facts.coursework.assignments[&asg_id], Some(UserId(me)), "update");
             if !can {
-                return Ok((false, None));
+                return Ok((false, None, HashSet::new()));
             }
             let v = view(&call, p, &rows.base);
             let av = AssignmentView {
@@ -1403,7 +1403,8 @@ async fn update_action(
             };
             let ovs = visible_overrides_for_user(&av, course.id, asg_id, me)?;
             let found = ovs.into_iter().find(|o| o.id == ov_id).cloned();
-            Ok::<(bool, Option<adb::AssignmentOverride>), Unported>((true, found))
+            let visible = visible_user_ids_for(&av, course.id, me);
+            Ok::<(bool, Option<adb::AssignmentOverride>, HashSet<i64>), Unported>((true, found, visible))
         })
         .await??;
 
@@ -1445,14 +1446,17 @@ async fn update_action(
         }
     }
 
-    // `assignment_override_json` reads `preloaded_student_ids`: the students before
-    // this update (several come back in unordered SQL)
+    // `assignment_override_json` reads `preloaded_student_ids`: the visible
+    // students before this update, in the order of Rails' unordered pluck
     let preloaded_students: Option<Vec<i64>> = if existing_st == "ADHOC" {
         let pre = rows.override_students.get(&ov_id).cloned().unwrap_or_default();
-        if parsed.student_ids.is_some() && pre.len() > 1 {
-            return Err(Fallback("override update preloaded student_ids order"));
+        let want: HashSet<i64> = pre.iter().copied().filter(|u| visible_users.contains(u)).collect();
+        let ordered = store::adhoc_preloaded_student_ids(pool, ov_id, course.id).await?;
+        // the SQL is `enrollments_visible_to` for a viewer who sees the whole course
+        if ordered.len() != want.len() || !ordered.iter().all(|u| want.contains(u)) {
+            return Err(Fallback("override update section-limited preloaded student_ids"));
         }
-        Some(pre)
+        Some(ordered)
     } else {
         None
     };

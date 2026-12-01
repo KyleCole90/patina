@@ -6199,3 +6199,147 @@ pub async fn touch_course(pool: &PgPool, course_id: i64, now: NaiveDateTime) -> 
         .await?;
     Ok(())
 }
+
+/// `preload_student_ids_for_adhoc_overrides` for one override and a viewer
+/// who sees the whole course: Rails' pluck, same SQL, so the same row order
+/// (it has no ORDER BY).
+pub async fn adhoc_preloaded_student_ids(pool: &PgPool, override_id: i64, course_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    let rows: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT DISTINCT \"assignment_override_students\".\"assignment_override_id\", \"assignment_override_students\".\"user_id\" \
+         FROM \"public\".\"assignment_override_students\" \
+         INNER JOIN \"public\".\"enrollments\" ON assignment_override_students.user_id=enrollments.user_id \
+         WHERE \"assignment_override_students\".\"assignment_override_id\" = $1 \
+         AND \"assignment_override_students\".\"workflow_state\" = 'active' \
+         AND \"enrollments\".\"course_id\" = $2 \
+         AND (enrollments.workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive'))",
+    )
+    .bind(override_id)
+    .bind(course_id)
+    .persistent(false)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(|r| r.1).collect())
+}
+
+/// An override as `OverrideListPresenter` reads it.
+#[derive(Debug, Clone, FromRow)]
+pub struct ListedOverride {
+    pub id: i64,
+    pub title: String,
+    pub set_type: Option<String>,
+    pub set_id: Option<i64>,
+    pub due_at: Option<NaiveDateTime>,
+    pub unlock_at: Option<NaiveDateTime>,
+    pub lock_at: Option<NaiveDateTime>,
+    pub context_module_id: Option<i64>,
+    pub unassign_item: bool,
+    pub due_at_overridden: bool,
+}
+
+/// `overrides_for_assignment_and_user`'s two queries for a viewer with full
+/// enrollment visibility (`all_assignment_overrides`, non-ADHOC then ADHOC
+/// with a visible student), as Rails writes them: neither has an ORDER BY, so
+/// the same SQL gives Rails' row order.
+pub async fn override_list_overrides(
+    pool: &PgPool,
+    assignment_id: i64,
+    course_id: i64,
+    module_ids: &[i64],
+) -> Result<(Vec<ListedOverride>, Vec<ListedOverride>), sqlx::Error> {
+    let modules = match module_ids {
+        [] => "1=0".to_string(),
+        [m] => format!("\"assignment_overrides\".\"context_module_id\" = {m}"),
+        ms => format!(
+            "\"assignment_overrides\".\"context_module_id\" IN ({})",
+            ms.iter().map(i64::to_string).collect::<Vec<_>>().join(", ")
+        ),
+    };
+    let scope = format!(
+        "(\"assignment_overrides\".\"assignment_id\" = {assignment_id} OR \"assignment_overrides\".\"workflow_state\" = 'active' AND {modules}) \
+         AND \"assignment_overrides\".\"workflow_state\" = 'active'"
+    );
+    let non_adhoc = sqlx::query_as(&format!(
+        "SELECT \"assignment_overrides\".* FROM \"public\".\"assignment_overrides\" WHERE {scope} \
+         AND \"assignment_overrides\".\"set_type\" != 'ADHOC'"
+    ))
+    .persistent(false)
+    .fetch_all(pool)
+    .await?;
+    let adhoc = sqlx::query_as(&format!(
+        "SELECT DISTINCT assignment_overrides.* FROM \"public\".\"assignment_overrides\" \
+         INNER JOIN \"public\".\"assignment_override_students\" ON \"assignment_override_students\".\"workflow_state\" = 'active' \
+         AND \"assignment_override_students\".\"assignment_override_id\" = \"assignment_overrides\".\"id\" \
+         INNER JOIN \"public\".\"enrollments\" ON assignment_override_students.user_id=enrollments.user_id \
+         WHERE {scope} AND \"enrollments\".\"course_id\" = {course_id} \
+         AND (enrollments.workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive'))"
+    ))
+    .persistent(false)
+    .fetch_all(pool)
+    .await?;
+    Ok((non_adhoc, adhoc))
+}
+
+/// `preload_student_ids_for_adhoc_overrides` for a viewer with full
+/// enrollment visibility: `(override id, user id)` pairs.
+pub async fn override_list_adhoc_students(
+    pool: &PgPool,
+    override_ids: &[i64],
+    course_id: i64,
+) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT DISTINCT aos.assignment_override_id, aos.user_id FROM public.assignment_override_students aos \
+         INNER JOIN public.enrollments ON aos.user_id = enrollments.user_id \
+         WHERE aos.assignment_override_id = ANY($1) AND aos.workflow_state = 'active' \
+         AND enrollments.course_id = $2 \
+         AND enrollments.workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive')",
+    )
+    .bind(override_ids)
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `context_module_overrides.map(&:context_module_id)` and `course_overrides?`
+/// for `visible_to_everyone`.
+pub async fn override_list_everyone_facts(
+    pool: &PgPool,
+    assignment_id: i64,
+    module_ids: &[i64],
+) -> Result<(Vec<i64>, bool), sqlx::Error> {
+    let with_overrides: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT context_module_id FROM public.assignment_overrides \
+         WHERE workflow_state = 'active' AND context_module_id = ANY($1)",
+    )
+    .bind(module_ids)
+    .fetch_all(pool)
+    .await?;
+    let course: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.assignment_overrides \
+         WHERE assignment_id = $1 AND workflow_state = 'active' AND set_type = 'Course')",
+    )
+    .bind(assignment_id)
+    .fetch_one(pool)
+    .await?;
+    Ok((with_overrides, course))
+}
+
+/// Whether the viewer's course enrollments all limit them to their sections
+/// (`visibility_limited_to_course_sections?`), so enrollment visibility isn't full.
+pub async fn viewer_limited_to_sections(pool: &PgPool, course_id: i64, user_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT COALESCE(bool_or(limit_privileges_to_course_section), false) FROM public.enrollments \
+         WHERE course_id = $1 AND user_id = $2 AND workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive')",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// `course.active_course_sections.map(&:id)`.
+pub async fn course_active_section_ids(pool: &PgPool, course_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar("SELECT id FROM public.course_sections WHERE course_id = $1 AND workflow_state <> 'deleted'")
+        .bind(course_id)
+        .fetch_all(pool)
+        .await
+}
