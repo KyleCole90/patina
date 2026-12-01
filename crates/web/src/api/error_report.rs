@@ -1,0 +1,378 @@
+//! The `ErrorReport` row Rails writes when a request raises
+//! (`ApplicationController#rescue_action_in_public` → `Canvas::Errors.capture`
+//! with `Canvas::Errors::Info#to_h`): the same columns and the same `data`
+//! hash, in the same key order.
+//!
+//! Only process facts differ from Rails: `backtrace` (Ruby frames),
+//! `hostname`, `pid` and the `Mime::Type`'s Ruby object `hash`.
+
+use axum::http::request::Parts;
+use canvas_core::yaml::{self, Value as Y};
+
+use crate::api::Fallback;
+use crate::ctx::Ctx;
+
+/// What the handler knows about the exception and the route.
+pub struct Raised<'a> {
+    /// `exception.class.name` (the `category` column).
+    pub class: &'a str,
+    /// `exception.to_s`.
+    pub message: &'a str,
+    pub response_code: u16,
+    /// `RequestContext::Generator`'s meta headers at the raise (`""` before
+    /// any were added; `"at=…;dk=…;o=…;n=…;"` later).
+    pub meta_headers: &'a str,
+    /// `request.path_parameters` in order, values as Ruby strings
+    /// (`[("format","json"),("controller","files"),…]`).
+    pub path_parameters: &'a [(&'a str, &'a str)],
+    /// `request.request_parameters`, already Ruby-`inspect`ed (`"{}"` for none).
+    pub request_parameters: &'a str,
+    /// The request's format: `json` or `html`.
+    pub json: bool,
+}
+
+/// `"unknown-#{HostUrl.outgoing_email_domain.gsub(/[^a-zA-Z0-9]/, "-")}@instructure.example.com"`.
+pub fn unknown_email() -> String {
+    let domain = &crate::api::outgoing_mail::config().domain;
+    let slug: String = domain.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    format!("unknown-{slug}@instructure.example.com")
+}
+
+/// Ruby 3.4 `String#inspect` for the plain strings request params hold.
+pub fn ruby_str(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            '#' => out.push('#'),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\x{:02X}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+const FILTERED: &[&str] = &[
+    "password", "old_password", "password_confirmation", "auth_password", "access_token", "api_key",
+    "client_secret", "fb_sig_friends", "refresh_token", "session_token",
+];
+
+/// `LoggingFilter.filter_params(params).inspect` for a form body: Rack's
+/// nested hash with string keys, `"key" => "value"`.
+pub fn inspect_form(body: &[u8]) -> String {
+    #[derive(Default)]
+    struct Node(Vec<(String, Entry)>);
+    enum Entry {
+        Leaf(String),
+        Hash(Node),
+    }
+    fn insert(node: &mut Node, keys: &[String], value: String) {
+        let (first, rest) = (&keys[0], &keys[1..]);
+        if rest.is_empty() {
+            match node.0.iter_mut().find(|(k, _)| k == first) {
+                Some((_, e)) => *e = Entry::Leaf(value),
+                None => node.0.push((first.clone(), Entry::Leaf(value))),
+            }
+            return;
+        }
+        if !node.0.iter().any(|(k, e)| k == first && matches!(e, Entry::Hash(_))) {
+            node.0.retain(|(k, _)| k != first);
+            node.0.push((first.clone(), Entry::Hash(Node::default())));
+        }
+        if let Some((_, Entry::Hash(child))) = node.0.iter_mut().find(|(k, _)| k == first) {
+            insert(child, rest, value);
+        }
+    }
+    fn render(node: &Node) -> String {
+        if node.0.is_empty() {
+            return "{}".into();
+        }
+        let items: Vec<String> = node
+            .0
+            .iter()
+            .map(|(k, e)| {
+                let v = if FILTERED.contains(&k.to_ascii_lowercase().as_str()) {
+                    ruby_str("[FILTERED]")
+                } else {
+                    match e {
+                        Entry::Leaf(s) => ruby_str(s),
+                        Entry::Hash(h) => render(h),
+                    }
+                };
+                format!("{} => {v}", ruby_str(k))
+            })
+            .collect();
+        format!("{{{}}}", items.join(", "))
+    }
+    let mut root = Node::default();
+    for (k, v) in form_urlencoded::parse(body) {
+        let mut keys = Vec::new();
+        let (head, mut rest) = match k.find('[') {
+            Some(i) => (&k[..i], &k[i..]),
+            None => (&k[..], ""),
+        };
+        keys.push(head.to_string());
+        while let Some(stripped) = rest.strip_prefix('[') {
+            let Some(end) = stripped.find(']') else { break };
+            keys.push(stripped[..end].to_string());
+            rest = &stripped[end + 1..];
+        }
+        if keys.iter().any(String::is_empty) {
+            continue;
+        }
+        insert(&mut root, &keys, v.into_owned());
+    }
+    render(&root)
+}
+
+fn hostname() -> String {
+    std::fs::read_to_string("/etc/hostname").map(|s| s.trim().to_string()).unwrap_or_default()
+}
+
+fn mime(json: bool) -> Y {
+    let s = |v: &str| Y::Str(v.into());
+    let (symbol, synonyms, string) = if json {
+        ("json", vec!["text/x-json", "application/jsonrequest", "application/problem+json"], "application/json")
+    } else {
+        ("html", vec!["application/xhtml+xml"], "text/html")
+    };
+    Y::Object {
+        class: "Mime::Type".into(),
+        ivars: vec![
+            (s("symbol"), Y::Symbol(symbol.into())),
+            (s("synonyms"), Y::Array(synonyms.into_iter().map(s).collect())),
+            (s("string"), s(string)),
+            // `Object#hash`: per Ruby process
+            (s("hash"), Y::Int(0)),
+        ],
+    }
+}
+
+/// Who raised: `Canvas::Errors::Info`'s tags and the session.
+pub struct Who {
+    pub user_id: Option<i64>,
+    pub account_id: i64,
+    pub session_id: Option<String>,
+}
+
+/// Writes the row and answers its id (`error_report_id` in the JSON body).
+pub async fn log(ctx: &Ctx, parts: &Parts, raised: &Raised<'_>, request_context_id: &str) -> Result<i64, Fallback> {
+    let who = Who {
+        user_id: ctx.login.as_ref().map(|l| l.user.id),
+        account_id: ctx.domain_root_account.id,
+        session_id: ctx.session.as_ref().and_then(|x| x.session_id.clone()),
+    };
+    Ok(log_for(ctx.app.db.default_pool(), ctx.clock.now_naive(), &who, parts, raised, request_context_id).await?)
+}
+
+/// [`log`] before a [`Ctx`] exists (a refusal inside `load_user`).
+pub async fn log_for(
+    pool: &canvas_db::PgPool,
+    now: chrono::NaiveDateTime,
+    who: &Who,
+    parts: &Parts,
+    raised: &Raised<'_>,
+    request_context_id: &str,
+) -> Result<i64, canvas_db::Error> {
+    let header = |n: &str| parts.headers.get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
+    let host = header("host").unwrap_or_else(|| "localhost".into());
+    let (server_name, server_port) = match host.rsplit_once(':') {
+        Some((n, p)) => (n.to_string(), p.to_string()),
+        None => (host.clone(), "80".into()),
+    };
+    let path = parts.uri.path();
+    let query = parts.uri.query().unwrap_or("");
+    let scheme = header("x-forwarded-proto").unwrap_or_else(|| "http".into());
+    let url = if query.is_empty() { format!("{scheme}://{host}{path}") } else { format!("{scheme}://{host}{path}?{query}") };
+    let filter = |s: &str| filter_query_string(s);
+    let s = |v: &str| Y::Str(v.into());
+    let mut data: Vec<(Y, Y)> = vec![
+        (s("inst.team"), s("unknown")),
+        (s("type"), Y::Nil),
+        (s("response_code"), Y::Int(raised.response_code.into())),
+        (s("request_id"), s(request_context_id)),
+        (s("session_id"), who.session_id.clone().map_or(Y::Nil, Y::Str)),
+        (s("meta_headers"), s(raised.meta_headers)),
+        (s("format"), mime(raised.json)),
+    ];
+    let env: [(&str, Option<String>); 17] = [
+        ("HTTP_ACCEPT", header("accept")),
+        ("HTTP_ACCEPT_ENCODING", header("accept-encoding")),
+        ("HTTP_HOST", header("host")),
+        ("HTTP_REFERER", header("referer")),
+        ("HTTP_USER_AGENT", header("user-agent")),
+        ("PATH_INFO", Some(path.to_string())),
+        ("QUERY_STRING", Some(filter(&format!("?{query}")))),
+        ("REMOTE_HOST", None),
+        ("REQUEST_METHOD", Some(parts.method.as_str().to_string())),
+        ("REQUEST_PATH", Some(path.to_string())),
+        ("REQUEST_URI", Some(filter(&url))),
+        ("SERVER_NAME", Some(server_name)),
+        ("SERVER_PORT", Some(server_port)),
+        ("SERVER_PROTOCOL", Some("HTTP/1.1".into())),
+        ("HTTP_X_FORWARDED_HOST", header("x-forwarded-host")),
+        ("HTTP_X_FORWARDED_PROTO", header("x-forwarded-proto")),
+        ("HTTP_X_FORWARDED_FOR", header("x-forwarded-for")),
+    ];
+    for (k, v) in env {
+        if let Some(v) = v {
+            data.push((s(k), Y::Str(v)));
+        }
+    }
+    let peer = parts.extensions.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0.ip());
+    let remote_ip = crate::remote_ip::remote_ip(&parts.headers, peer);
+    data.push((s("REMOTE_ADDR"), remote_ip.map_or(Y::Nil, |ip| Y::Str(ip.to_string()))));
+    let path_params: Vec<String> =
+        raised.path_parameters.iter().map(|(k, v)| format!("{k}: {}", ruby_str(v))).collect();
+    data.push((s("path_parameters"), Y::Str(format!("{{{}}}", path_params.join(", ")))));
+    let query_params = inspect_form(query.as_bytes());
+    data.push((s("query_parameters"), Y::Str(query_params)));
+    data.push((s("request_parameters"), Y::Str(raised.request_parameters.chars().take(65_535).collect())));
+    data.push((s("exception_message"), s(&truncate(raised.message))));
+    data.push((s("hostname"), Y::Str(hostname())));
+    data.push((s("pid"), Y::Int(std::process::id().into())));
+
+    let user_id = who.user_id;
+    let email = match user_id {
+        Some(id) => canvas_db::chrome_counts::user_email(pool, id).await?.filter(|e| !e.is_empty()),
+        None => None,
+    }
+    .unwrap_or_else(unknown_email);
+    let method = parts.method.as_str().to_ascii_lowercase();
+    let message = truncate(raised.message);
+    let user_agent = header("user-agent");
+    let data = yaml::encode(&Y::Hash(data));
+    let row = canvas_db::auth_error_reports::ExceptionRow {
+        message: &message,
+        category: raised.class,
+        backtrace: "",
+        email: &email,
+        user_agent: user_agent.as_deref(),
+        request_method: &method,
+        request_context_id,
+        user_id,
+        account_id: Some(who.account_id),
+        data: &data,
+    };
+    Ok(canvas_db::auth_error_reports::insert(pool, &row, now).await?)
+}
+
+/// `message.truncate(1024, omission: "...<truncated>")`.
+fn truncate(s: &str) -> String {
+    if s.chars().count() <= 1024 {
+        return s.to_string();
+    }
+    let mut t: String = s.chars().take(1024 - 14).collect();
+    t.push_str("...<truncated>");
+    t
+}
+
+/// `LoggingFilter.filter_query_string`.
+fn filter_query_string(qs: &str) -> String {
+    const EXT: &[&str] = &["pseudonym[password]", "pseudonym_session[password]", "login[password]", "login[old_password]"];
+    let mut out = String::new();
+    let mut rest = qs;
+    while let Some(i) = rest.find(['?', '&']) {
+        out.push_str(&rest[..=i]);
+        rest = &rest[i + 1..];
+        let end = rest.find('&').unwrap_or(rest.len());
+        let pair = &rest[..end];
+        match pair.split_once('=') {
+            Some((k, v)) if !v.is_empty() && (FILTERED.contains(&k) || EXT.contains(&k)) => {
+                out.push_str(k);
+                out.push_str("=[FILTERED]");
+            }
+            _ => out.push_str(pair),
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// A random `RequestContext::Generator.request_id` (a UUID v4).
+pub fn request_context_id() -> String {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b).expect("OS randomness");
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inspects_like_ruby() {
+        assert_eq!(
+            inspect_form(b"communication_channel[token]=registration_token&communication_channel[type]=push"),
+            r#"{"communication_channel" => {"token" => "registration_token", "type" => "push"}}"#
+        );
+        assert_eq!(inspect_form(b""), "{}");
+        assert_eq!(inspect_form(b"password=x&a=1"), r#"{"password" => "[FILTERED]", "a" => "1"}"#);
+        assert_eq!(filter_query_string("?access_token=abc&x=1"), "?access_token=[FILTERED]&x=1");
+    }
+}
+
+/// `request.path_parameters` from the check suite's route table
+/// (`rust/docs/route-actions.tsv`): API routes put their `format: "json"`
+/// default first; a `.json` suffix elsewhere comes last. Empty when no
+/// route matches.
+pub fn route_path_parameters(parts: &Parts) -> Vec<(String, String)> {
+    static TABLE: &str = include_str!("../../../../docs/route-actions.tsv");
+    let method = parts.method.as_str();
+    let raw = parts.uri.path();
+    let api = raw.starts_with("/api/");
+    let (path, suffix) = match raw.rsplit_once('.') {
+        Some((p, ext)) if !ext.contains('/') && !p.is_empty() => (p, Some(ext)),
+        _ => (raw, None),
+    };
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let mut best: Option<(usize, Vec<(String, String)>, &str)> = None;
+    for line in TABLE.lines().skip(1) {
+        let mut cols = line.split('\t');
+        let (Some(m), Some(pat), Some(ca)) = (cols.next(), cols.next(), cols.next()) else { continue };
+        if m != method || pat.contains('(') {
+            continue;
+        }
+        let psegs: Vec<&str> = pat.split('/').filter(|s| !s.is_empty()).collect();
+        let mut binds = Vec::new();
+        let mut literals = 0;
+        let mut ok = psegs.len() == segs.len();
+        for (p, s) in psegs.iter().zip(&segs) {
+            if !ok {
+                break;
+            }
+            if let Some(name) = p.strip_prefix(':') {
+                binds.push((name.to_string(), s.to_string()));
+            } else if p == s {
+                literals += 1;
+            } else {
+                ok = false;
+            }
+        }
+        if ok && best.as_ref().is_none_or(|(l, _, _)| literals > *l) {
+            best = Some((literals, binds, ca));
+        }
+    }
+    let Some((_, binds, ca)) = best else { return vec![] };
+    let (controller, action) = ca.split_once('#').unwrap_or((ca, ""));
+    let mut out = Vec::new();
+    if api {
+        out.push(("format".to_string(), "json".to_string()));
+    }
+    out.push(("controller".into(), controller.into()));
+    out.push(("action".into(), action.into()));
+    out.extend(binds);
+    if let (false, Some(ext)) = (api, suffix) {
+        out.push(("format".into(), ext.into()));
+    }
+    out
+}

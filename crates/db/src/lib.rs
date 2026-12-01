@@ -15,6 +15,7 @@ pub mod assignments_store;
 pub mod auditors;
 pub mod audit_rows;
 pub mod auth_rows;
+pub mod auth_error_reports;
 pub mod calendar_rows;
 pub mod calendar_feed_rows;
 pub mod chrome_counts;

@@ -3,6 +3,8 @@
 //! the request to Rails when the handler can't decide it.
 
 pub mod error;
+pub mod error_report;
+pub mod outgoing_mail;
 pub mod find;
 pub mod locale;
 pub mod json;
