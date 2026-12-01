@@ -45,6 +45,43 @@ pub struct RowAttrs {
     pub id: i64,
     table: &'static str,
     attrs: Vec<(String, Yaml)>,
+    /// A `serialize`d column written out as its stored yaml (`quiz_data`):
+    /// Psych re-dumps the loaded objects as they were stored, anchors first.
+    raw: Option<RawColumn>,
+    /// `versioned_associations: [:attachment_associations]`, each row's
+    /// `slice(*AttachmentAssociation.versioned_fields)`.
+    associations: Option<Vec<Vec<(String, Yaml)>>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct RawColumn {
+    name: String,
+    body: String,
+    anchors: u32,
+}
+
+/// `serialize :col` yaml as it sits under `col:` in an enclosing document.
+fn raw_column(name: &str, stored: &str) -> Option<RawColumn> {
+    let anchors = stored
+        .split(|c: char| c == ' ' || c == '\n')
+        .filter_map(|w| w.strip_prefix('&')?.parse::<u32>().ok())
+        .max()
+        .unwrap_or(0);
+    // `--- value` on one line stays inline; a block sequence sits under the
+    // key unindented. Anything else (a block mapping) isn't spliced here.
+    let body = if let Some(rest) = stored.strip_prefix("---\n") {
+        if !rest.starts_with("- ") || rest.lines().any(|l| !l.starts_with("- ") && !l.starts_with("  ")) {
+            return None;
+        }
+        format!("\n{rest}")
+    } else {
+        let v = stored.strip_prefix("--- ")?;
+        if v.trim_end().contains('\n') {
+            return None;
+        }
+        format!(" {v}")
+    };
+    Some(RawColumn { name: name.to_string(), body, anchors })
 }
 
 /// An `assignments` row.
@@ -64,7 +101,8 @@ impl RowAttrs {
 
     /// Whether a save changed anything worth a version (`changes - updated_at`).
     pub fn same_except_updated_at(&self, other: &RowAttrs) -> bool {
-        self.attrs.len() == other.attrs.len()
+        self.raw == other.raw
+            && self.attrs.len() == other.attrs.len()
             && self.attrs.iter().zip(other.attrs.iter()).all(|((k, a), (_, b))| k == "updated_at" || a == b)
     }
 
@@ -92,58 +130,103 @@ impl RowAttrs {
             for name in VIRTUAL_NIL_ATTRS {
                 ordered.push(((*name).to_string(), Yaml::Nil));
             }
-            ordered.push(("attachment_associations".to_string(), Yaml::Array(vec![])));
         }
         let shared = shared_timestamps
             && matches!((self.get("created_at"), self.get("updated_at")), (Some(Yaml::Time(a)), Some(Yaml::Time(b))) if a == b);
 
-        // Psych numbers anchors in the order it meets repeated objects.
-        let mut next_anchor = 0u32;
-        let mut zone_anchor: Option<u32> = None;
-        let mut utc_anchor: Option<u32> = None;
-        let out = ordered
+        let mut z = Zones { next_anchor: self.raw.as_ref().map_or(0, |r| r.anchors), zone: None, utc: None };
+        let mut out: Vec<(R, R)> = ordered
             .into_iter()
             .map(|(k, v)| {
                 let v = match v {
                     Yaml::Time(t) => {
-                        let utc = match (shared, k.as_str(), utc_anchor) {
+                        let utc = match (shared, k.as_str(), z.utc) {
                             (true, "created_at", _) => {
-                                next_anchor += 1;
-                                utc_anchor = Some(next_anchor);
-                                R::Anchor(next_anchor, Box::new(R::Time(t)))
+                                z.next_anchor += 1;
+                                z.utc = Some(z.next_anchor);
+                                R::Anchor(z.next_anchor, Box::new(R::Time(t)))
                             }
                             (true, "updated_at", Some(a)) => R::Alias(a),
                             _ => R::Time(t),
                         };
-                        let zone = match zone_anchor {
-                            Some(a) => R::Alias(a),
-                            None => {
-                                next_anchor += 1;
-                                zone_anchor = Some(next_anchor);
-                                R::Anchor(
-                                    next_anchor,
-                                    Box::new(R::Object {
-                                        class: "ActiveSupport::TimeZone".into(),
-                                        ivars: vec![(R::Str("name".into()), R::Str("Etc/UTC".into()))],
-                                    }),
-                                )
-                            }
-                        };
-                        R::Object {
-                            class: "ActiveSupport::TimeWithZone".into(),
-                            ivars: vec![
-                                (R::Str("utc".into()), utc),
-                                (R::Str("zone".into()), zone),
-                                (R::Str("time".into()), R::Time(t)),
-                            ],
-                        }
+                        z.time_with_zone(utc, t)
                     }
                     other => R::from(other),
                 };
                 (R::Str(k), v)
             })
             .collect();
-        yaml::encode_ruby(&R::Hash(out))
+        if let Some(assocs) = &self.associations {
+            // `assoc.slice(*versioned_fields)`: HashWithIndifferentAccess rows
+            let rows = assocs
+                .iter()
+                .map(|row| {
+                    R::HashWithIndifferentAccess(
+                        row.iter()
+                            .map(|(k, v)| {
+                                let v = match v {
+                                    Yaml::Time(t) => z.time_with_zone(R::Time(*t), *t),
+                                    other => R::from(other.clone()),
+                                };
+                                (R::Str(k.clone()), v)
+                            })
+                            .collect(),
+                    )
+                })
+                .collect();
+            out.push((R::Str("attachment_associations".into()), R::Array(rows)));
+        }
+        let text = yaml::encode_ruby(&R::Hash(out));
+        match &self.raw {
+            Some(r) => text.replacen(&format!("\n{}: {RAW_SENTINEL}\n", r.name), &format!("\n{}:{}", r.name, r.body), 1),
+            None => text,
+        }
+    }
+}
+
+/// Psych anchors, numbered in the order it meets repeated objects: every
+/// time shares `Time.zone`.
+struct Zones {
+    next_anchor: u32,
+    zone: Option<u32>,
+    utc: Option<u32>,
+}
+
+impl Zones {
+    fn time_with_zone(&mut self, utc: R, t: YamlTime) -> R {
+        let zone = match self.zone {
+            Some(a) => R::Alias(a),
+            None => {
+                self.next_anchor += 1;
+                self.zone = Some(self.next_anchor);
+                R::Anchor(
+                    self.next_anchor,
+                    Box::new(R::Object {
+                        class: "ActiveSupport::TimeZone".into(),
+                        ivars: vec![(R::Str("name".into()), R::Str("Etc/UTC".into()))],
+                    }),
+                )
+            }
+        };
+        R::Object {
+            class: "ActiveSupport::TimeWithZone".into(),
+            ivars: vec![
+                (R::Str("utc".into()), utc),
+                (R::Str("zone".into()), zone),
+                (R::Str("time".into()), R::Time(t)),
+            ],
+        }
+    }
+}
+
+const RAW_SENTINEL: &str = "RAW_COLUMN_SENTINEL";
+
+/// The `attachment_associations` `context_type` of a model that versions them.
+fn attachment_context(table: &str) -> Option<&'static str> {
+    match table {
+        "assignments" => Some("Assignment"),
+        "quizzes" => Some("Quizzes::Quiz"),
+        _ => None,
     }
 }
 
@@ -225,6 +308,7 @@ where
 {
     let assignment_id = id;
     let is_assignment = table == "assignments";
+    let context_type = attachment_context(table).unwrap_or("");
     let cols: Vec<(String, String)> = sqlx::query_as(
         "SELECT column_name::text, udt_name::text FROM information_schema.columns \
          WHERE table_schema = current_schema() AND table_name = $1 ORDER BY ordinal_position",
@@ -238,10 +322,11 @@ where
     let list = cols.iter().map(|(c, _)| format!("a.\"{c}\"::text")).collect::<Vec<_>>().join(", ");
     let row: Option<(Vec<Option<String>>, bool)> = sqlx::query_as(&format!(
         "SELECT ARRAY[{list}]::text[], \
-           EXISTS(SELECT 1 FROM attachment_associations aa WHERE aa.context_type = 'Assignment' AND aa.context_id = a.id) \
+           EXISTS(SELECT 1 FROM attachment_associations aa WHERE aa.context_type = $2 AND aa.context_id = a.id) \
          FROM {table} a WHERE a.id = $1"
     ))
     .bind(assignment_id)
+    .bind(context_type)
     .fetch_optional(exec)
     .await?;
     let Some((values, has_associations)) = row else {
@@ -255,11 +340,17 @@ where
     }
     let bad = |r: &'static str| VersionError::Unsupported(r);
     let mut attrs = Vec::with_capacity(cols.len());
+    let mut raw = None;
     for ((name, udt), v) in cols.iter().zip(values.iter()) {
         let y = match (name.as_str(), udt.as_str(), v.as_deref()) {
             ("allowed_extensions", _, v) if is_assignment => serialized(v, false)?,
             ("turnitin_settings" | "integration_data", _, v) if is_assignment => serialized(v, true)?,
             (_, _, None) => Yaml::Nil,
+            // `Quizzes::Quiz` `serialize :quiz_data`
+            ("quiz_data", _, Some(s)) if table == "quizzes" => {
+                raw = Some(raw_column(name, s).ok_or(bad("quiz version quiz_data"))?);
+                Yaml::Str(RAW_SENTINEL.into())
+            }
             ("settings", "jsonb", Some(s)) if is_assignment => {
                 json_yaml(s).ok_or(bad("assignment version settings"))?
             }
@@ -291,7 +382,39 @@ where
         };
         attrs.push((name.clone(), y));
     }
-    Ok(RowAttrs { id: assignment_id, table, attrs })
+    let associations = match context_type {
+        "" => None,
+        _ if !has_associations => Some(vec![]),
+        _ => {
+            let rows: Vec<(Option<i64>, Option<String>, Option<i64>, Option<String>, Option<NaiveDateTime>, Option<i64>, Option<i64>)> =
+                sqlx::query_as(
+                    "SELECT attachment_id, context_concern, context_id, context_type, created_at, root_account_id, user_id \
+                     FROM attachment_associations WHERE context_type = $1 AND context_id = $2",
+                )
+                .bind(context_type)
+                .bind(assignment_id)
+                .fetch_all(exec)
+                .await?;
+            let int = |v: Option<i64>| v.map_or(Yaml::Nil, Yaml::Int);
+            let text = |v: Option<String>| v.map_or(Yaml::Nil, Yaml::Str);
+            Some(
+                rows.into_iter()
+                    .map(|(a, cc, ci, ct, at, ra, u)| {
+                        vec![
+                            ("attachment_id".to_string(), int(a)),
+                            ("context_concern".to_string(), text(cc)),
+                            ("context_id".to_string(), int(ci)),
+                            ("context_type".to_string(), text(ct)),
+                            ("created_at".to_string(), at.map_or(Yaml::Nil, yaml_time)),
+                            ("root_account_id".to_string(), int(ra)),
+                            ("user_id".to_string(), int(u)),
+                        ]
+                    })
+                    .collect(),
+            )
+        }
+    };
+    Ok(RowAttrs { id: assignment_id, table, attrs, raw, associations })
 }
 
 /// `simply_versioned keep: 10` for assignment overrides.
