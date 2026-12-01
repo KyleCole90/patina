@@ -1059,8 +1059,9 @@ async fn routing_not_found(app: AppState, req: Request) -> Response {
 
 /// `shared/errors/404_message` in the layout, status 404.
 async fn not_found_page(app: AppState, req: Request, sentry_boot: bool) -> Response {
-    page::serve(app, req, |r| async move {
-        let mut shell = page::Shell::load(&r).await?;
+    page::serve(app, req, move |r| async move {
+        // logged out: the same page in the logged-out layout
+        let mut shell = if r.ctx.login.is_some() { page::Shell::load(&r).await? } else { page::Shell::load_anonymous(&r).await? };
         // `ExceptionsApp` renders with `PATH_INFO` set to `/404`
         shell.fullpath = match shell.fullpath.split_once('?') {
             Some((_, q)) => format!("/404?{q}"),
@@ -1077,6 +1078,8 @@ async fn not_found_page(app: AppState, req: Request, sentry_boot: bool) -> Respo
         // (the class constant is always truthy), so every HTML rescue sets this key.
         // (not when the request asked for JSON: Rails renders the page from
         // another format branch, without it)
+        // a JSON request renders the page "as JSON": no head consent script
+        p.js_env_from_view = !sentry_boot;
         if sentry_boot {
             p.env.insert(
                 "SENTRY_BOOT_MESSAGE".into(),
@@ -1085,6 +1088,20 @@ async fn not_found_page(app: AppState, req: Request, sentry_boot: bool) -> Respo
         }
         let mut res = page::render(&r, &shell, p).await?;
         *res.status_mut() = StatusCode::NOT_FOUND;
+        if !sentry_boot {
+            // nor a CSRF cookie
+            let keep: Vec<HeaderValue> = res
+                .headers()
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .filter(|v| !v.as_bytes().starts_with(b"_csrf_token="))
+                .cloned()
+                .collect();
+            res.headers_mut().remove(header::SET_COOKIE);
+            for v in keep {
+                res.headers_mut().append(header::SET_COOKIE, v);
+            }
+        }
         Ok(res)
     })
     .await
