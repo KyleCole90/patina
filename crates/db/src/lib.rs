@@ -107,3 +107,4 @@ pub mod graphql_w12_inbox;
 pub mod graphql_reads;
 pub mod graphql_notif_prefs;
 pub mod notify_store;
+pub mod media_services_rows;

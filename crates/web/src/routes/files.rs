@@ -26,7 +26,9 @@ use serde_json::{Map, Value, json};
 
 use super::ported;
 
+mod canvadoc_session;
 mod file_session;
+mod media_player;
 mod rce_linked;
 mod smart_search;
 mod safe_domain;
@@ -48,6 +50,9 @@ pub fn routes() -> Router<AppState> {
             "/courses/{course_id}/pages/{id}/some/image",
             ported(get(super::chrome::routing_not_found_route)),
         )
+        .route("/media_attachments_iframe/{attachment_id}", ported(get(media_player::iframe)))
+        .route("/media_attachments/{attachment_id}/info", ported(get(media_player::info)))
+        .route("/api/v1/canvadoc_session", ported(axum::routing::post(canvadoc_session::create)))
         // ---- Folders ----
         .route(
             "/api/v1/courses/{course_id}/folders/by_path",

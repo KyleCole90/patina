@@ -15,6 +15,7 @@ mod notifications;
 pub mod proxy;
 pub mod redirect;
 pub mod remote_ip;
+mod rescue;
 mod routes;
 pub mod session;
 
