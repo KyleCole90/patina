@@ -1671,8 +1671,8 @@ async fn show_assignment_inner(
     }
     let course_id = parse_id(&raw_course, "course_id")?;
     let asg_id = parse_id(&raw_asg, "assignment_id")?;
-    let shell = Shell::load_k5(&req).await?;
-    let ctx = CourseShell::load_k5(&req, &shell, course_id, SHOW_RIGHTS).await?;
+    let shell = Shell::load_k5_tz(&req).await?;
+    let ctx = CourseShell::load_opts(&req, &shell, course_id, SHOW_RIGHTS, crate::page::LoadOpts { k5: true, time_zone: true, ..Default::default() }).await?;
     let pool = req.ctx.app.db.default_pool();
     let fenv = flag_env(&req, &shell);
     let course_target = Target::load(&fenv, ContextRef::Course(course_id))
@@ -4391,14 +4391,14 @@ async fn new_assignment_inner(req: Req, raw_course: String, headers: axum::http:
         return Err(Fallback("assignments#new format suffix"));
     }
     let course_id = parse_id(&raw_course, "course_id")?;
-    let shell = Shell::load_k5(&req).await?;
+    let shell = Shell::load_k5_tz(&req).await?;
     let ctx = CourseShell::load_opts(
         &req,
         &shell,
         course_id,
         SHOW_RIGHTS,
         // a course under another root account: #new and #edit read `@context.root_account`
-        crate::page::LoadOpts { any_root: true, k5: true, ..Default::default() },
+        crate::page::LoadOpts { any_root: true, k5: true, time_zone: true, ..Default::default() },
     ).await?;
 
     if req.params.get("submission_types") == Some("discussion_topic") {
@@ -4470,14 +4470,14 @@ async fn edit_assignment_inner(
     }
     let course_id = parse_id(&raw_course, "course_id")?;
     let asg_id = parse_id(&raw_asg, "assignment_id")?;
-    let shell = Shell::load_k5(&req).await?;
+    let shell = Shell::load_k5_tz(&req).await?;
     let ctx = CourseShell::load_opts(
         &req,
         &shell,
         course_id,
         SHOW_RIGHTS,
         // a course under another root account: #new and #edit read `@context.root_account`
-        crate::page::LoadOpts { any_root: true, k5: true, ..Default::default() },
+        crate::page::LoadOpts { any_root: true, k5: true, time_zone: true, ..Default::default() },
     ).await?;
 
     let pool = req.ctx.app.db.default_pool();
@@ -5509,6 +5509,16 @@ async fn render_classic_edit_or_new(
         }
     }
 
+    // `js_env` writes these values' `Time`s in `Time.zone`
+    let zone = shell.zone()?;
+    for k in [
+        "ASSIGNMENT", "ASSIGNMENT_GROUPS", "ASSIGNMENT_OVERRIDES", "CONDITIONAL_RELEASE_ENV", "GROUP_CATEGORIES",
+        "MASTER_COURSE_DATA", "SECTION_LIST", "VALID_DATE_RANGE",
+    ] {
+        if let Some(v) = env.get_mut(k) {
+            crate::page::env_helpers::localize_all_times(v, &zone);
+        }
+    }
     let page = ctx.page_k5_mode(
         shell,
         Page {
