@@ -4920,8 +4920,7 @@ pub enum SubtopicsPlan {
     None,
     /// Children to create or sync, one per active group of the category (by id).
     Groups(Vec<(i64, String)>),
-    /// A child title over 250 characters (`CanvasTextHelper.truncate_text`) or root
-    /// attachment associations to copy: not ported.
+    /// A child title over 250 characters (`CanvasTextHelper.truncate_text`): not ported.
     Unsupported(&'static str),
 }
 
@@ -4932,6 +4931,17 @@ pub async fn plan_subtopics(
     root_id: i64,
     title: Option<&str>,
 ) -> Result<SubtopicsPlan, sqlx::Error> {
+    plan_subtopics_with(pool, root_id, title, None).await
+}
+
+/// [`plan_subtopics`] for a root topic whose group category will be `category`
+/// once an update not written yet saves.
+pub async fn plan_subtopics_with(
+    pool: &PgPool,
+    root_id: i64,
+    title: Option<&str>,
+    category: Option<i64>,
+) -> Result<SubtopicsPlan, sqlx::Error> {
     let title_override = title;
     let row: Option<(Option<i64>, Option<i64>, String, Option<String>)> = sqlx::query_as(
         "SELECT group_category_id, root_topic_id, workflow_state, title FROM public.discussion_topics WHERE id = $1",
@@ -4939,21 +4949,12 @@ pub async fn plan_subtopics(
     .bind(root_id)
     .fetch_optional(pool)
     .await?;
+    let row = row.map(|(c, r, w, t)| (category.or(c), r, w, t));
     let Some((Some(cat), None, ws, title)) = row else {
         return Ok(SubtopicsPlan::None);
     };
     if ws == "deleted" {
         return Ok(SubtopicsPlan::None);
-    }
-    let has_assoc: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM public.attachment_associations \
-         WHERE context_type = 'DiscussionTopic' AND context_id = $1)",
-    )
-    .bind(root_id)
-    .fetch_one(pool)
-    .await?;
-    if has_assoc {
-        return Ok(SubtopicsPlan::Unsupported("refresh_subtopics attachment associations"));
     }
     let groups: Vec<(i64, Option<String>)> = sqlx::query_as(
         "SELECT id, name FROM public.groups \
@@ -5107,6 +5108,31 @@ pub async fn refresh_subtopics(
         };
         ids.push(id);
     }
+    // `AttachmentAssociation.copy_associations(self, sub_topics) if sub_topics.any?`
+    if !ids.is_empty() {
+        sqlx::query(
+            "DELETE FROM public.attachment_associations \
+             WHERE context_type = 'DiscussionTopic' AND context_id = ANY($1) AND context_concern IS NULL",
+        )
+        .bind(&ids)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO public.attachment_associations \
+               (context_type, context_id, attachment_id, user_id, context_concern, root_account_id, created_at, updated_at) \
+             SELECT 'DiscussionTopic', t.id, a.attachment_id, a.user_id, NULL, t.root_account_id, $3, $3 \
+             FROM public.attachment_associations a \
+             CROSS JOIN unnest($2::bigint[]) WITH ORDINALITY AS k(id, n) \
+             JOIN public.discussion_topics t ON t.id = k.id \
+             WHERE a.context_type = 'DiscussionTopic' AND a.context_id = $1 AND a.context_concern IS NULL \
+             ORDER BY a.id, k.n",
+        )
+        .bind(root_id)
+        .bind(&ids)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    }
     sqlx::query(
         "UPDATE public.discussion_topics SET workflow_state = 'deleted' \
          WHERE root_topic_id = $1 AND NOT (id = ANY($2))",
@@ -5232,4 +5258,30 @@ pub async fn assignment_due_at_and_checkpoints(
         .bind(assignment_id)
         .fetch_optional(pool)
         .await
+}
+
+/// `group_category=` on a topic update (`process_group_parameters`).
+pub async fn set_topic_group_category(pool: &PgPool, topic_id: i64, category_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.discussion_topics SET group_category_id = $2, updated_at = $3 WHERE id = $1")
+        .bind(topic_id)
+        .bind(category_id)
+        .bind(now)
+        .execute(pool)
+        .await
+        .map(drop)
+}
+
+/// What blocks moving a graded topic into a group category here: entries
+/// (`can_group?`), section visibility, or the overrides that
+/// `validate_assignment_overrides(force_override_destroy: true)` cleans up.
+pub async fn group_category_change_blocked(pool: &PgPool, topic_id: i64, assignment_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.discussion_entries WHERE discussion_topic_id = $1)
+             OR EXISTS (SELECT 1 FROM public.discussion_topics WHERE id = $1 AND (is_section_specific OR type = 'Announcement'))
+             OR EXISTS (SELECT 1 FROM public.assignment_overrides WHERE assignment_id = $2 AND workflow_state = 'active' AND set_type IN ('Group', 'ADHOC'))",
+    )
+    .bind(topic_id)
+    .bind(assignment_id)
+    .fetch_one(pool)
+    .await
 }

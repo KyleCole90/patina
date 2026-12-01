@@ -18,7 +18,7 @@ mod external_feeds;
 pub(crate) mod pages;
 mod state;
 mod topics;
-pub(crate) use topics::duplicate_topic_rows;
+pub(crate) use topics::{duplicate_topic_rows, schedule_copy_delayed_post};
 
 use std::sync::OnceLock;
 

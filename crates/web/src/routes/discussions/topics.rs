@@ -1219,7 +1219,7 @@ pub(crate) async fn update(
     // A graded save without `assignment` params only syncs the topic into its assignment
     // (`update_assignment`); the REST topic mode with no extra params writes the same.
     let empty = indexmap::IndexMap::new();
-    let assignment_param = match (topic.assignment_id, call.params.value("assignment")) {
+    let mut assignment_param = match (topic.assignment_id, call.params.value("assignment")) {
         (Some(_), None) => Some(crate::api::Param::Hash(empty)),
         (_, p) => p.cloned(),
     };
@@ -1233,9 +1233,36 @@ pub(crate) async fn update(
     let date_param = |k: &str| {
         call.params.has(k) && !(k == "delayed_post_at" && nulled_dpa) && !(k == "lock_at" && nulled_lock)
     };
-    // `apply_assignment_parameters` moves `assignment[group_category_id]` onto the topic
-    if matches!(&assignment_param, Some(crate::api::Param::Hash(ap)) if ap.get("group_category_id").and_then(|v| v.text()).is_some_and(|t| !t.is_empty())) {
-        return Err(Fallback("discussion_topic#update assignment group_category_id"));
+    // `process_group_parameters` moves `assignment[group_category_id]` onto the topic
+    let mut new_group_category: Option<i64> = None;
+    if let Some(crate::api::Param::Hash(ap)) = assignment_param.as_mut() {
+        if let Some(v) = ap.shift_remove("group_category_id") {
+            let raw = v.text().unwrap_or("").to_string();
+            const UNSUPPORTED: Fallback = Fallback("discussion_topic#update assignment group_category_id");
+            if !raw.is_empty() {
+                // an ungraded topic gets its assignment from the rest of the params
+                let (ResolvedContext::Course(c), false) = (&ctx, call.params.has("group_category_id")) else {
+                    return Err(UNSUPPORTED);
+                };
+                let asg_id = topic.assignment_id.unwrap_or(0);
+                let id: i64 = raw.parse().map_err(|_| UNSUPPORTED)?;
+                if topic.group_category_id != Some(id) {
+                    // `can_set_group_category?` and `@context.group_categories.find`
+                    let can_set = perm.ask(|p| context_can(p, &ctx, Some(UserId(me)), "manage_groups_add")).await?;
+                    if !can_set
+                        || ddb::course_group_category(pool, c.id, id).await?.is_none()
+                        || ddb::group_category_change_blocked(pool, topic.id, asg_id).await?
+                        || super::topic_stream::topic_notifications_exist(pool).await?
+                    {
+                        return Err(UNSUPPORTED);
+                    }
+                    new_group_category = Some(id);
+                }
+            } else {
+                // `""` is no nil: `group_categories.find("")`, or ungrouping
+                return Err(UNSUPPORTED);
+            }
+        }
     }
     let graded = match (topic.assignment_id, assignment_param.as_ref()) {
         (Some(asg_id), Some(crate::api::Param::Hash(ap))) => {
@@ -1939,8 +1966,8 @@ pub(crate) async fn update(
     } else {
         None
     };
-    let subtopics = if topic.group_category_id.is_some() {
-        match ddb::plan_subtopics(pool, topic.id, Some(&new_title)).await? {
+    let subtopics = if topic.group_category_id.is_some() || new_group_category.is_some() {
+        match ddb::plan_subtopics_with(pool, topic.id, Some(&new_title), new_group_category).await? {
             ddb::SubtopicsPlan::Unsupported(why) => return Err(Fallback(why)),
             plan => Some(plan),
         }
@@ -2035,6 +2062,9 @@ pub(crate) async fn update(
     }
     if let Some(recips) = &stream_recips {
         super::topic_stream::upsert_topic_stream_item(pool, &ctx, topic.id, recips, now).await?;
+    }
+    if let Some(cat) = new_group_category {
+        ddb::set_topic_group_category(pool, topic.id, cat, now).await?;
     }
     if let Some(plan) = &subtopics {
         ddb::refresh_subtopics(pool, topic.id, plan, now).await?;
@@ -2460,9 +2490,28 @@ pub(crate) async fn duplicate(
         return Ok(unauthorized(&call));
     }
 
-    if topic.assignment_id.is_some() {
-        // `assignment.duplicate` isn't ported
-        return Err(Fallback("discussion_topic#duplicate model duplication"));
+    // `assignment.duplicate(duplicate_discussion_topic: false, discussion_topic_for_checkpoints:)`
+    // for an unpublished copy of a course topic; its checkpoints are recreated by the
+    // creator service. Planned before any write.
+    const DUP: Fallback = Fallback("discussion_topic#duplicate model duplication");
+    let mut checkpoints = Vec::new();
+    let mut graded_course = None;
+    if let Some(aid) = topic.assignment_id {
+        let ResolvedContext::Course(_) = &ctx else { return Err(DUP) };
+        if !can_moderate || topic.group_category_id.is_some() || topic.require_initial_post || topic.root_topic_id.is_some() {
+            return Err(DUP);
+        }
+        match canvas_db::assignments_store::duplicate_unsupported(pool, aid).await? {
+            None | Some("assignment duplicate discussion topic") => {}
+            Some("assignment duplicate sub-assignments") => {
+                checkpoints = canvas_db::discussions_dup_rows::duplicable_checkpoints(pool, aid).await?.ok_or(DUP)?;
+                crate::routes::assignments::checkpoints::check_checkpoints_supported(pool, ctx.id()).await?;
+            }
+            Some(_) => return Err(DUP),
+        }
+        let course = canvas_db::modules_rows::find_course(pool, ctx.id()).await?.ok_or(DUP)?;
+        let position = canvas_db::discussions_dup_rows::assignment_list_position(pool, aid).await?;
+        graded_course = Some((aid, course, position));
     }
 
     let now = call.ctx.clock.now_naive();
@@ -2502,6 +2551,22 @@ pub(crate) async fn duplicate(
         };
     let new_id =
         duplicate_topic_rows(pool, &ctx, &topic, me, workflow_state, initial_pos, last_reply_at, hold, now).await?;
+    // the copy's assignment, saved with the topic
+    let mut new_assignment = None;
+    if let Some((aid, course, _)) = &graded_course {
+        let title = canvas_db::modules_rows::topic_title(pool, new_id).await?.unwrap_or_default();
+        let new_aid = canvas_db::assignments_store::insert_duplicate_assignment(pool, *aid, &title, now).await?;
+        canvas_db::assignments_store::create_default_post_policy(pool, course.id, new_aid, course.root_account_id, now).await?;
+        canvas_db::modules_rows::link_topic_assignment(pool, new_id, new_aid).await?;
+        if !checkpoints.is_empty() {
+            crate::routes::modules::duplicate_content::copy_checkpoints(
+                &call, course, *aid, new_aid, new_id, topic.reply_to_entry_required_count, &checkpoints, now,
+            )
+            .await?;
+        }
+        new_assignment = Some(new_aid);
+    }
+    schedule_copy_delayed_post(pool, &topic, new_id, now).await?;
     if let Some(recips) = &stream_recips {
         super::topic_stream::upsert_topic_stream_item(pool, &ctx, new_id, recips, now).await?;
     }
@@ -2567,10 +2632,39 @@ pub(crate) async fn duplicate(
         }
         obj.insert("new_positions".into(), Value::Object(pos_map));
     }
+    // `new_topic.assignment.insert_at(@topic.assignment.position + 1)`, then a
+    // version for that save
+    if let (Some(new_aid), Some((_, _, position))) = (new_assignment, &graded_course) {
+        let target = position.ok_or(DUP)? + 1;
+        if canvas_db::discussions_dup_rows::assignment_insert_at(pool, new_aid, target, now).await? {
+            let attrs = canvas_db::assignment_versions::load_attrs(pool, new_aid)
+                .await
+                .map_err(|_| Fallback("duplicate version yaml"))?;
+            let mut tx = pool.begin().await?;
+            canvas_db::assignment_versions::insert_version(&mut tx, new_aid, &attrs.version_yaml(&[]), now).await?;
+            tx.commit().await?;
+        }
+        obj.insert("set_assignment".into(), json!(true));
+    }
 
     Ok(call.json(Value::Object(obj)))
 }
 
+
+/// The copy's `schedule_delayed_transitions` on its first save (a new
+/// record's `delayed_post_at` counts as changed). A graded copy saves after
+/// its assignment, so callers run this once the assignment's rows are written.
+pub(crate) async fn schedule_copy_delayed_post(
+    pool: &canvas_db::PgPool,
+    topic: &TopicRow,
+    new_id: i64,
+    now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+    match topic.delayed_post_at {
+        Some(run_at) => enqueue_delayed_post_job(pool, new_id, run_at, now).await,
+        None => Ok(()),
+    }
+}
 
 /// `DiscussionTopic#duplicate` and its `save!` for a topic without an
 /// assignment: the copy (`copy_title` from `get_copy_title`), the author's

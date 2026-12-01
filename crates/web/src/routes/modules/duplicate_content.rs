@@ -170,6 +170,7 @@ impl DupPlan {
                         copy_checkpoints(call, course, aid, new_aid, id, topic.reply_to_entry_required_count, &checkpoints, now).await?;
                     }
                 }
+                crate::routes::discussions::schedule_copy_delayed_post(pool, &topic, id, now).await?;
                 mdb::insert_attachment_associations(pool, "DiscussionTopic", id, &links, me, course.root_account_id, now).await?;
                 let title = mdb::topic_title(pool, id).await?.unwrap_or_default();
                 Ok(Duplicated { id, title, content_type: "DiscussionTopic", table: "discussion_topics" })
