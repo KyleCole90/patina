@@ -2089,9 +2089,11 @@ async fn show_assignment_inner(
     if fenv.feature_enabled(&course_target, "horizon_course").await? {
         return Err(Fallback("assignments#show horizon course"));
     }
+    // an external tool assignment's page is the tool launch, which no
+    // config tool lookup changes
     if a_row.turnitin_enabled
         || a_row.vericite_enabled
-        || store::assignment_has_config_tool_lookup(pool, asg_id).await?
+        || (!is_external_tool && store::assignment_has_config_tool_lookup(pool, asg_id).await?)
     {
         return Err(Fallback("assignments#show plagiarism or annotation or asset_processor"));
     }
@@ -2590,7 +2592,6 @@ async fn show_assignment_inner(
             course_id,
             asg_id,
             is_quiz_lti,
-            in_module,
             desc,
             user_sub.as_ref().is_some_and(|s| s.submission_type.is_some() || s.grade.is_some() || s.score.is_some() || s.excused == Some(true)),
         )
@@ -2622,6 +2623,9 @@ async fn show_assignment_inner(
             show_external_tools_div: true,
             quiz_lti: is_quiz_lti,
             quiz_return_url,
+            module_tag_id: if in_module { canvas_db::lti13_launch::assignment_first_module_tag_id(pool, asg_id).await? } else { None },
+            mark_done,
+            rubric_sequence_footer: in_module && !(a2_student && !is_admin),
             env,
         };
         return tool_page::render(&req, &shell, ctx, page).await;
@@ -3835,7 +3839,6 @@ async fn show_classic_student_view(
             course_id,
             asg_id,
             is_quiz_lti,
-            in_module,
             desc_raw,
             current_user_sub.is_some(),
         )
@@ -3874,6 +3877,9 @@ async fn show_classic_student_view(
             show_external_tools_div: true,
             quiz_lti: false,
             quiz_return_url: None,
+            module_tag_id: if in_module { canvas_db::lti13_launch::assignment_first_module_tag_id(pool, asg_id).await? } else { None },
+            mark_done,
+            rubric_sequence_footer: in_module && !(a2_student && !ctx.can("read_as_admin")),
             env,
         };
         return tool_page::render(req, shell, ctx, page).await;

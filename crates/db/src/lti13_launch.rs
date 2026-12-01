@@ -244,3 +244,14 @@ pub async fn registration_state(pool: &PgPool, id: i64) -> Result<Option<String>
         .fetch_optional(pool)
         .await
 }
+
+/// `@assignment.context_module_tags.first`: `first` orders by id.
+pub async fn assignment_first_module_tag_id(pool: &PgPool, assignment_id: i64) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM public.content_tags WHERE content_id = $1 AND content_type = 'Assignment' \
+         AND tag_type = 'context_module' AND workflow_state <> 'deleted' ORDER BY id ASC LIMIT 1",
+    )
+    .bind(assignment_id)
+    .fetch_optional(pool)
+    .await
+}

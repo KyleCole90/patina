@@ -40,6 +40,12 @@ pub(super) struct ToolPage<'a> {
     pub quiz_lti: bool,
     /// `set_return_url` for a `quiz_lti?` assignment
     pub quiz_return_url: Option<String>,
+    /// `@module_tag`: `@assignment.context_module_tags.first`
+    pub module_tag_id: Option<i64>,
+    /// `MarkDonePresenter`: (item id, module id, checked?) when it `has_requirement?`
+    pub mark_done: Option<(i64, i64, bool)>,
+    /// `shared/_rubrics_component`'s sequence footer: module tags and not the A2 student view
+    pub rubric_sequence_footer: bool,
     /// the show page's `js_env` so far
     pub env: Map<String, Value>,
 }
@@ -106,8 +112,9 @@ pub(super) async fn render(
         );
     }
     html.push_str(&format!(
-        "<div id='assignment_show'>\n  <div class='assignment-title'>\n    <div class='title-content'>\n      <div style='margin-top: 2rem'>\n        <h1 class=\"title\">\n          {}\n        </h1>\n      </div>\n    </div>\n    <div class='assignment-buttons'>\n      <span style=\"display: inline-block\">\n        \n\n      </span>\n    </div>\n  </div>\n",
-        esc(p.title)
+        "<div id='assignment_show'>\n  <div class='assignment-title'>\n    <div class='title-content'>\n      <div style='margin-top: 2rem'>\n        <h1 class=\"title\">\n          {}\n        </h1>\n      </div>\n    </div>\n    <div class='assignment-buttons'>\n      <span style=\"display: inline-block\">\n        \n\n{}      </span>\n    </div>\n  </div>\n",
+        esc(p.title),
+        p.mark_done.map(|m| mark_as_done_html(cid, m)).unwrap_or_default()
     ));
     if let Some(o) = &p.overview {
         html.push_str(&overview_html(o));
@@ -140,7 +147,7 @@ pub(super) async fn render(
             base_url => base,
             find_png => &find_png,
             rubric_comment_png => &rubric_comment_png,
-            has_module_tags => false,
+            has_module_tags => p.rubric_sequence_footer,
             can_update => p.can_update,
             non_scoring_rubrics => p.non_scoring_rubrics,
             show_grading => true,
@@ -152,7 +159,14 @@ pub(super) async fn render(
     if !p.quiz_lti {
         html.push_str(&rubrics);
     }
-    html.push_str("\n<div id=\"module_sequence_footer\"></div>\n");
+    html.push('\n');
+    // `context_modules/_tool_sequence_footer`: `shared/_sequence_footer` for `@module_tag`
+    if let Some(tag_id) = p.module_tag_id {
+        html.push_str(&format!(
+            "  <div id=\"sequence_footer\" data-course-id=\"{cid}\" data-asset-id=\"{tag_id}\" data-asset-type=\"ModuleItem\"></div>\n"
+        ));
+    }
+    html.push_str("<div id=\"module_sequence_footer\"></div>\n");
 
     // `context_modules/_tool_sequence_footer`'s right side
     let mut right = String::new();
@@ -257,7 +271,6 @@ pub(super) async fn guard(
     course_id: i64,
     asg_id: i64,
     is_quiz_lti: bool,
-    in_module: bool,
     description: &str,
     has_current_submission: bool,
 ) -> Result<(), Fallback> {
@@ -278,10 +291,6 @@ pub(super) async fn guard(
     }
     if req.params.get("display").is_some() || req.params.get("module_item_id").is_some() {
         return Err(Fallback("assignments#show external_tool display or module item"));
-    }
-    if in_module {
-        // `@module_tag`: the sequence footer and mark-as-done
-        return Err(Fallback("assignments#show external_tool module item"));
     }
     if has_current_submission {
         // `lti/_conditional_submission_sidebar`
@@ -409,4 +418,16 @@ fn courses_then(r: &str, ci: bool, rest: impl Fn(&str) -> bool) -> bool {
 /// `ref =~ %r{courses/.*<needle>}`
 fn courses_any_then(r: &str, needle: &str) -> bool {
     r.find("courses/").is_some_and(|i| r[i + 8..].contains(needle))
+}
+
+/// `shared/_mark_as_done` for a `has_requirement?` presenter.
+fn mark_as_done_html(course_id: i64, (item_id, module_id, checked): (i64, i64, bool)) -> String {
+    let on = |a: &'static str, b: &'static str| if checked { a } else { b };
+    format!(
+        "  <span id=\"mark-as-done-container\">\n    <button id=\"mark-as-done-checkbox\" class=\"btn {}\"\n         data-url=\"/api/v1/courses/{course_id}/modules/{module_id}/items/{item_id}/done\" data-is-checked=\"{checked}\">\n      <i class=\"{}\"> </i>\n      <span class=\"mark-done-labels\">\n        <span class=\"{}\">Done</span>\n        <span class=\"{}\">Mark as done</span>\n      </span>\n    </button>\n  </span>\n",
+        on("btn-success", ""),
+        on("icon-complete", "icon-empty"),
+        on("visible", ""),
+        on("", "visible"),
+    )
 }
