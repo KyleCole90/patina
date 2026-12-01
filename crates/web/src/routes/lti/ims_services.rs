@@ -34,7 +34,7 @@ use super::settings::yaml_to_json;
 use super::{ContextKind, Env, Outcome, path_id, require_user};
 use crate::api::{self, ApiError, Encoding, Fallback, Page, Params};
 use crate::ctx::Clock;
-use crate::{AppState, proxy};
+use crate::{AppState, canvas_http, proxy};
 
 const MAX_BODY: usize = 1 << 20;
 
@@ -1690,25 +1690,39 @@ async fn accept_update(e: &Env<'_>, parts: &Parts, ctx: ContextKind, tpid: i64) 
     if !matches!(tcp, None | Some(yaml::Value::Nil)) {
         return Err(Fallback("accept_update ToolProxyService and acknowledgement call"));
     }
+    // `Canvas::Errors` appends the cause
+    tool_proxy_raise(
+        e,
+        parts,
+        &ctx,
+        "accept_update",
+        "URI::InvalidURIError",
+        "bad URI (is not URI?): nil caused by undefined method 'to_str' for nil",
+    )
+    .await
+}
+
+/// An exception raised in a `lti/tool_proxy` action: Rails' ErrorReport
+/// row and the API 500.
+async fn tool_proxy_raise(e: &Env<'_>, parts: &Parts, ctx: &ContextKind, action: &str, class: &str, message: &str) -> Outcome {
     // `request.path_parameters`, the path's raw segments
     let segs: Vec<&str> = parts.uri.path().split('/').collect();
-    let (ctx_key, ctx_type, ctx_id) = match &ctx {
+    let (ctx_key, ctx_type, ctx_id) = match ctx {
         ContextKind::Course(c) => ("course_id", "Course", c.id),
         _ => ("account_id", "Account", ctx.id()),
     };
     let path_params = [
         ("format", "json"),
         ("controller", "lti/tool_proxy"),
-        ("action", "accept_update"),
+        ("action", action),
         (ctx_key, segs.get(4).copied().unwrap_or_default()),
         ("tool_proxy_id", segs.get(6).copied().unwrap_or_default()),
     ];
-    let meta_headers = format!("o=lti/tool_proxy;n=accept_update;t={ctx_type};i={ctx_id};");
+    let meta_headers = format!("o=lti/tool_proxy;n={action};t={ctx_type};i={ctx_id};");
     let request_parameters = api::error_report::inspect_form(&[]);
     let raised = api::error_report::Raised {
-        class: "URI::InvalidURIError",
-        // `Canvas::Errors` appends the cause
-        message: "bad URI (is not URI?): nil caused by undefined method 'to_str' for nil",
+        class,
+        message,
         response_code: 500,
         meta_headers: &meta_headers,
         path_parameters: &path_params,
@@ -1720,4 +1734,144 @@ async fn accept_update(e: &Env<'_>, parts: &Parts, ctx: ContextKind, tpid: i64) 
         StatusCode::INTERNAL_SERVER_ERROR,
         json!({ "errors": [{ "message": "An error occurred.", "error_code": "internal_server_error" }], "error_report_id": id }),
     ))
+}
+
+/// `DELETE /api/v1/accounts/:account_id/tool_proxies/:tool_proxy_id/update`
+/// (`lti/tool_proxy#dismiss_update`).
+pub async fn account_tool_proxy_dismiss_update(
+    State(app): State<AppState>,
+    Path((account_id, tool_proxy_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let snap = parts_snapshot(&req);
+    api::serve_json(app, req, move |call| async move {
+        if let Some(err) = require_user(&call) {
+            return Ok(err);
+        }
+        let e = Env::new(&call).await?;
+        let tpid = e.local_id(path_id(&tool_proxy_id)?)?;
+        let Some(acc) = e.find_account(path_id(&account_id)?).await? else {
+            return e.render(ApiError::NotFound);
+        };
+        dismiss_update(&e, &snap, ContextKind::Account(acc), tpid).await
+    })
+    .await
+}
+
+/// `DELETE /api/v1/courses/:course_id/tool_proxies/:tool_proxy_id/update`
+pub async fn course_tool_proxy_dismiss_update(
+    State(app): State<AppState>,
+    Path((course_id, tool_proxy_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let snap = parts_snapshot(&req);
+    api::serve_json(app, req, move |call| async move {
+        if let Some(err) = require_user(&call) {
+            return Ok(err);
+        }
+        let e = Env::new(&call).await?;
+        let cid = e.local_id(path_id(&course_id)?)?;
+        let tpid = e.local_id(path_id(&tool_proxy_id)?)?;
+        let Some(c) = db::find_course(e.pool, cid).await? else {
+            return e.render(ApiError::NotFound);
+        };
+        if c.workflow_state == "deleted" {
+            return e.render(ApiError::NotFound);
+        }
+        dismiss_update(&e, &snap, ContextKind::Course(c), tpid).await
+    })
+    .await
+}
+
+/// Rails clears `update_payload`, saves, then `CanvasHttp.delete`s the
+/// acknowledgement URL and renders success whatever the tool answers. A
+/// raise in the call comes after the save, so Rust saves too, makes the
+/// same call, and writes the ErrorReport Rails writes for that raise.
+async fn dismiss_update(e: &Env<'_>, parts: &Parts, ctx: ContextKind, tpid: i64) -> Outcome {
+    let Some(tp) = db::find_tool_proxy_by_id(e.pool, tpid).await? else {
+        return e.render(ApiError::NotFound);
+    };
+    if !e.grants_context(&ctx, "update").await? {
+        return e.render(ApiError::Unauthorized);
+    }
+    let test_mode = e.call.ctx.app.test_mode;
+    // `@tool_proxy.update_payload[:acknowledgement_url]`
+    let payload = match tp.update_payload.as_deref() {
+        None => return tool_proxy_raise(e, parts, &ctx, "dismiss_update", "NoMethodError", "undefined method '[]' for nil").await,
+        Some(text) if text.starts_with("---") => yaml::decode(text).map_err(|_| Fallback("dismiss_update unparseable update_payload"))?,
+        Some(_) => return Err(Fallback("dismiss_update non-YAML update_payload")),
+    };
+    // a plain Hash answers the symbol key, an indifferent one the string key
+    let ack_url = match &payload {
+        yaml::Value::Hash(h) => h.iter().find_map(|(k, v)| matches!(k, yaml::Value::Symbol(s) if s == "acknowledgement_url").then_some(v)),
+        yaml::Value::HashWithIndifferentAccess(h) => {
+            h.iter().find_map(|(k, v)| matches!(k, yaml::Value::Str(s) if s == "acknowledgement_url").then_some(v))
+        }
+        _ => return Err(Fallback("dismiss_update non-hash update_payload")),
+    };
+    // `CanvasHttp.validate_url`: `value&.strip`, blank raises ArgumentError
+    let url = match ack_url {
+        None | Some(yaml::Value::Nil) => None,
+        Some(yaml::Value::Str(s)) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
+        Some(_) => return Err(Fallback("dismiss_update non-string acknowledgement_url")),
+    };
+    if let Some(url) = &url {
+        if !canvas_http::plain_absolute_url(url) {
+            return Err(Fallback("dismiss_update acknowledgement_url URI.parse shape"));
+        }
+        // a tripped breaker is rescued as an expected error, not a 500
+        if canvas_http::circuit_tripped(url, test_mode) {
+            return Err(Fallback("dismiss_update circuit breaker tripped"));
+        }
+    }
+    // Lti::ToolProxy#manage_subscription runs after the save
+    let raw = parse_raw_data(&tp.raw_data)?;
+    let is_plagiarism = raw
+        .get("enabled_capability")
+        .and_then(Value::as_array)
+        .is_some_and(|a| a.iter().any(|v| v.as_str() == Some("Canvas.placements.similarityDetection")));
+    if (tp.subscription_id.is_none() && tp.workflow_state == "active" && is_plagiarism)
+        || (tp.subscription_id.is_some() && tp.workflow_state != "active")
+    {
+        return Err(Fallback("tool_proxy plagiarism subscription HTTP"));
+    }
+    db::clear_tool_proxy_update_payload(e.pool, tp.id, e.call.ctx.clock.now_naive()).await?;
+    let Some(url) = url else {
+        return tool_proxy_raise(e, parts, &ctx, "dismiss_update", "ArgumentError", "ArgumentError").await;
+    };
+    match canvas_http::request("DELETE", &url, 3, test_mode).await {
+        Ok(_) => Ok(e.call.json(json!({ "status": "success" }))),
+        Err(err) => {
+            let host = canvas_http::host(&url).unwrap_or_default();
+            let (class, message) = ruby_http_error(&err, &host, &url);
+            tool_proxy_raise(e, parts, &ctx, "dismiss_update", class, &message).await
+        }
+    }
+}
+
+/// The exception class and message `CanvasHttp.request` raises for `err`.
+fn ruby_http_error(err: &canvas_http::HttpError, host: &str, url: &str) -> (&'static str, String) {
+    use canvas_http::HttpError as H;
+    let port = if url.starts_with("https://") { 443 } else { 80 };
+    let port = url
+        .split_once("://")
+        .and_then(|(_, r)| r.split(['/', '?', '#']).next())
+        .and_then(|a| a.rsplit_once(':'))
+        .and_then(|(_, p)| p.parse::<u16>().ok())
+        .unwrap_or(port);
+    match err {
+        H::Url => ("URI::InvalidURIError", format!("bad URI (is not URI?): {url:?}")),
+        H::Unresolvable => ("CanvasHttp::UnresolvableUriError", format!("{host} cannot be resolved to any address")),
+        H::Insecure => ("CanvasHttp::InsecureUriError", "CanvasHttp::InsecureUriError".into()),
+        H::CircuitOpen => ("CanvasHttp::CircuitBreakerError", "CanvasHttp::CircuitBreakerError".into()),
+        H::TooManyRedirects => ("CanvasHttp::TooManyRedirectsError", "CanvasHttp::TooManyRedirectsError".into()),
+        H::OpenTimeout => ("Net::OpenTimeout", format!("Failed to open TCP connection to {host}:{port} (execution expired)")),
+        H::ReadTimeout => ("Net::ReadTimeout", "Net::ReadTimeout with #<TCPSocket:(closed)>".into()),
+        H::Io(m) if m.contains("Connection refused") => (
+            "Errno::ECONNREFUSED",
+            format!("Failed to open TCP connection to {host}:{port} (Connection refused - connect(2) for \"{host}\" port {port})"),
+        ),
+        H::Io(m) if m.contains("Connection reset") => ("Errno::ECONNRESET", "Connection reset by peer".into()),
+        H::Io(m) => ("SystemCallError", m.clone()),
+    }
 }

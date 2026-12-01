@@ -875,6 +875,16 @@ pub async fn update_tool_proxy_workflow_state(
     Ok(())
 }
 
+/// `lti/tool_proxy#dismiss_update`: `update_payload = nil; save!`.
+pub async fn clear_tool_proxy_update_payload(pool: &PgPool, id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.lti_tool_proxies SET update_payload = NULL, updated_at = $2 WHERE id = $1")
+        .bind(id)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 pub async fn tool_proxy_has_message_handler_for_type_code(
     pool: &PgPool,
     tool_proxy_id: i64,

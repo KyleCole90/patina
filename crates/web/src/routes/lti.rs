@@ -265,11 +265,11 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/api/v1/accounts/{account_id}/tool_proxies/{tool_proxy_id}/update",
-            ported(put(ims_services::account_tool_proxy_accept_update)),
+            ported(put(ims_services::account_tool_proxy_accept_update).delete(ims_services::account_tool_proxy_dismiss_update)),
         )
         .route(
             "/api/v1/courses/{course_id}/tool_proxies/{tool_proxy_id}/update",
-            ported(put(ims_services::course_tool_proxy_accept_update)),
+            ported(put(ims_services::course_tool_proxy_accept_update).delete(ims_services::course_tool_proxy_dismiss_update)),
         )
         .route(
             "/api/v1/courses/{course_id}/tool_proxies/{tool_proxy_id}",
