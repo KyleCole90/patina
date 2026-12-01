@@ -282,14 +282,22 @@ async fn root_flag(call: &Call, root_account_id: i64, flag: &str) -> Result<bool
 }
 
 /// `simply_versioned versioned_associations: [:attachment_associations]`: the
-/// copy's version lists the associations its save created.
+/// copy's version lists the associations its save created. They go in as
+/// text, so the rest of the version stays as written; where it anchored
+/// `Time.zone`, the association times alias that anchor.
 async fn version_with_associations(pool: &canvas_db::PgPool, page_id: i64) -> Result<(), Fallback> {
-    use canvas_core::yaml::{self, Value as Y};
+    use canvas_core::yaml::{self, RubyValue as R};
     use chrono::{Datelike, Timelike};
     let bad = || Fallback("page duplicate version associations");
     let (vid, text) = mdb::latest_version(pool, "WikiPage", page_id).await?.ok_or_else(bad)?;
-    let Y::Hash(mut pairs) = yaml::decode(&text).map_err(|_| bad())? else {
-        return Err(bad());
+    let head = text.strip_suffix("attachment_associations: []\n").ok_or_else(bad)?;
+    let anchor: Option<u32> = head.split("zone: &").nth(1).and_then(|rest| rest.split(' ').next()?.parse().ok());
+    let zone = || match anchor {
+        Some(a) => R::Alias(a),
+        None => R::Object {
+            class: "ActiveSupport::TimeZone".into(),
+            ivars: vec![(R::Str("name".into()), R::Str("Etc/UTC".into()))],
+        },
     };
     let time = |dt: chrono::NaiveDateTime| {
         let t = yaml::Time {
@@ -303,43 +311,34 @@ async fn version_with_associations(pool: &canvas_db::PgPool, page_id: i64) -> Re
             utc: true,
             utc_offset: 0,
         };
-        Y::Object {
+        R::Object {
             class: "ActiveSupport::TimeWithZone".into(),
             ivars: vec![
-                (Y::Str("utc".into()), Y::Time(t)),
-                (
-                    Y::Str("zone".into()),
-                    Y::Object {
-                        class: "ActiveSupport::TimeZone".into(),
-                        ivars: vec![(Y::Str("name".into()), Y::Str("Etc/UTC".into()))],
-                    },
-                ),
-                (Y::Str("time".into()), Y::Time(t)),
+                (R::Str("utc".into()), R::Time(t)),
+                (R::Str("zone".into()), zone()),
+                (R::Str("time".into()), R::Time(t)),
             ],
         }
     };
-    let opt = |v: Option<i64>| v.map_or(Y::Nil, Y::Int);
-    let list: Vec<Y> = mdb::attachment_associations_for(pool, "WikiPage", page_id)
+    let opt = |v: Option<i64>| v.map_or(R::Nil, R::Int);
+    let list: Vec<R> = mdb::attachment_associations_for(pool, "WikiPage", page_id)
         .await?
         .into_iter()
         .map(|(att, ctx_id, root, user, created)| {
-            Y::HashWithIndifferentAccess(vec![
-                (Y::Str("attachment_id".into()), opt(att)),
-                (Y::Str("context_concern".into()), Y::Nil),
-                (Y::Str("context_id".into()), opt(ctx_id)),
-                (Y::Str("context_type".into()), Y::Str("WikiPage".into())),
-                (Y::Str("created_at".into()), time(created)),
-                (Y::Str("root_account_id".into()), opt(root)),
-                (Y::Str("user_id".into()), opt(user)),
+            R::HashWithIndifferentAccess(vec![
+                (R::Str("attachment_id".into()), opt(att)),
+                (R::Str("context_concern".into()), R::Nil),
+                (R::Str("context_id".into()), opt(ctx_id)),
+                (R::Str("context_type".into()), R::Str("WikiPage".into())),
+                (R::Str("created_at".into()), time(created)),
+                (R::Str("root_account_id".into()), opt(root)),
+                (R::Str("user_id".into()), opt(user)),
             ])
         })
         .collect();
-    let slot = pairs
-        .iter_mut()
-        .find(|(k, _)| matches!(k, Y::Str(s) if s == "attachment_associations"))
-        .ok_or_else(bad)?;
-    slot.1 = Y::Array(list);
-    mdb::set_version_yaml(pool, vid, &yaml::encode(&Y::Hash(pairs))).await?;
+    let block = yaml::encode_ruby(&R::Hash(vec![(R::Str("attachment_associations".into()), R::Array(list))]));
+    let block = block.strip_prefix("---\n").ok_or_else(bad)?;
+    mdb::set_version_yaml(pool, vid, &format!("{head}{block}")).await?;
     Ok(())
 }
 
