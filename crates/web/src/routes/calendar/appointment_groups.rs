@@ -1218,18 +1218,30 @@ async fn groups_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
     if ag_participant_type(ag_subs) != "Group" {
         return Ok(call.json(Value::Array(vec![])));
     }
-    // Group JSON serializer lives in groups-collab; fall back when there are groups to serialize
     let cat_ids: Vec<i64> = ag_subs
         .iter()
         .filter(|s| s.sub_context_type.as_deref() == Some("GroupCategory"))
         .filter_map(|s| s.sub_context_id)
         .collect();
-    let groups = cdb::groups_in_categories(pool, &cat_ids).await?;
-    // Rails lists GroupCategory#groups with no ORDER BY, so its row order is
-    // whatever plan Postgres picks; Rust can't reproduce that reliably.
-    if groups.len() > 1 {
-        return Err(Fallback("appointment group groups without ORDER BY"));
+    // `possible_participants` sorts by `[Canvas::ICU.collation_key(name), id]`
+    // (`collation_key(nil)` is nil: all-nil names sort by id; Ruby can't
+    // compare nil with a key, so a mix goes to Rails)
+    let mut keyed = Vec::new();
+    for g in cdb::groups_in_categories(pool, &cat_ids).await? {
+        let key = match g.name.as_deref() {
+            None => None,
+            Some(n) => Some(
+                canvas_core::icu_collation::collation_key(n)
+                    .ok_or(Fallback("appointment group groups name outside ICU table"))?,
+            ),
+        };
+        keyed.push((key, g));
     }
+    if keyed.iter().any(|k| k.0.is_none()) && keyed.iter().any(|k| k.0.is_some()) {
+        return Err(Fallback("appointment group groups nil and named"));
+    }
+    keyed.sort_by(|a, b| (&a.0, a.1.id).cmp(&(&b.0, b.1.id)));
+    let groups: Vec<_> = keyed.into_iter().map(|(_, g)| g).collect();
     let registered_ids: HashSet<i64> = data
         .ag_all_reservations
         .get(&ag.id)
