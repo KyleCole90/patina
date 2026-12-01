@@ -46,6 +46,8 @@ pub fn routes() -> Router<AppState> {
         // rce_next_spec's `<img src='some/image'/>`, resolved at the root or
         // against a page path: no route, so Rails' routing 404
         .route("/some/image", ported(get(super::chrome::routing_not_found_route)))
+        // and its `<img src="image.jpg">` in the a11y checker badge example
+        .route("/image.jpg", ported(get(image_jpg_not_found)))
         .route(
             "/courses/{course_id}/pages/{id}/some/image",
             ported(get(super::chrome::routing_not_found_route)),
@@ -5677,4 +5679,22 @@ mod tests {
     fn files_router_builds_without_route_conflicts() {
         let _r = routes();
     }
+}
+
+/// `GET /image.jpg`: no route. A browser-like Accept (`*/*` beside other
+/// types) is ignored, so Rails takes the format from the path's extension
+/// (`format_from_path_extension`, jpeg) and renders the 404 page as a
+/// non-HTML format.
+async fn image_jpg_not_found(state: axum::extract::State<AppState>, mut req: axum::extract::Request) -> axum::response::Response {
+    let accept = req.headers().get(axum::http::header::ACCEPT).and_then(|v| v.to_str().ok()).unwrap_or("");
+    if browser_like_accept(accept) {
+        req.headers_mut().insert(axum::http::header::ACCEPT, axum::http::HeaderValue::from_static("image/jpeg"));
+    }
+    super::chrome::routing_not_found_route(state, req).await
+}
+
+/// `BROWSER_LIKE_ACCEPTS = /,\s*\*\/\*|\*\/\*\s*,/`.
+fn browser_like_accept(accept: &str) -> bool {
+    let compact: String = accept.chars().filter(|c| !c.is_whitespace()).collect();
+    compact.contains(",*/*") || compact.contains("*/*,")
 }
