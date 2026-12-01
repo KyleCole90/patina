@@ -307,12 +307,8 @@ impl CourseShell {
             return Err(Fallback("horizon or homeroom course"));
         }
         for (c, f) in [(ctx, "smart_search"), (ctx, "youtube_migration"), (ctx, "new_quizzes_native_experience"), (ctx, "canvas_k6_theme"), (root, "ams_root_account_integration"), (root, "allow_limited_access_for_students")] {
-            // The search tab also needs `SmartSearch.bedrock_client`, which
-            // test servers never have, so there the flag changes no tab.
-            if f == "smart_search" && req.ctx.app.test_mode {
-                continue;
-            }
-            if flags.get(c, f).await? {
+            // `smart_search_available?` also needs `SmartSearch.bedrock_client`.
+            if flags.get(c, f).await? && (f != "smart_search" || bedrock_client_present()?) {
                 return Err(Fallback("course navigation flag"));
             }
         }
@@ -1522,4 +1518,35 @@ mod tests {
         assert!(tools_supported(&[mk(None, &["module_menu", "module_menu_modal", "module_index_menu_modal", "submission_type_selection"])]));
         assert!(tools_supported(&[mk(None, &["file_menu", "file_index_menu"])]));
     }
+}
+
+/// `SmartSearch.bedrock_client.present?`: credentials from `bedrock.yml`'s
+/// vault path, else the `bedrock_creds` Rails credential (the unencrypted
+/// `credentials.test.yml` only under `Rails.env.test?`). A vault path or an
+/// encrypted credentials file is read the way only Rails can, so it falls back.
+fn bedrock_client_present() -> Result<bool, Fallback> {
+    static PRESENT: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let found = *PRESENT.get_or_init(|| {
+        let root = std::env::var("CANVAS_ROOT").unwrap_or_else(|_| ".".into());
+        let read = |name: &str| std::fs::read_to_string(format!("{root}/config/{name}")).ok();
+        let bedrock_yml = read("dynamic_settings.yml")
+            .unwrap_or_default()
+            .lines()
+            .any(|l| !l.trim_start().starts_with('#') && l.contains("bedrock.yml"));
+        let encrypted = std::path::Path::new(&format!("{root}/config/credentials.yml.enc")).exists();
+        if bedrock_yml || encrypted {
+            return None;
+        }
+        let env = std::env::var("RAILS_ENV").unwrap_or_else(|_| "development".into());
+        if env != "test" {
+            return Some(false);
+        }
+        let Some(raw) = read("credentials.test.yml") else { return Some(false) };
+        let docs = yaml_rust2::YamlLoader::load_from_str(&raw).ok()?;
+        let creds = docs.first().map(|d| &d["bedrock_creds"]);
+        Some(creds.is_some_and(|c| {
+            !c["aws_access_key_id"].is_badvalue() && !c["aws_secret_access_key"].is_badvalue()
+        }))
+    });
+    found.ok_or(Fallback("smart_search bedrock credentials"))
 }
