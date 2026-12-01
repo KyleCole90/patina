@@ -36,6 +36,19 @@ pub struct HttpResponse {
     pub body: Vec<u8>,
 }
 
+/// A response with its lowercase response headers.
+pub struct HttpFullResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl HttpFullResponse {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+    }
+}
+
 /// Why no response arrived; Rails raises each of these.
 #[derive(Debug)]
 pub enum HttpError {
@@ -220,7 +233,7 @@ pub async fn request(method: &'static str, url: &str, redirect_limit: u32, test_
             limit -= 1;
             continue;
         }
-        return Ok(HttpResponse { status: res.0, body: res.2 });
+        return Ok(HttpResponse { status: res.0, body: res.3 });
     }
 }
 
@@ -235,8 +248,8 @@ fn trip_if_necessary(host: &str, test_mode: bool) {
     }
 }
 
-/// One bodyless request as `CanvasHttp` sends it: (status, Location, body).
-async fn fetch(method: &str, u: &Url, addrs: &[std::net::SocketAddr]) -> Result<(u16, Option<String>, Vec<u8>), HttpError> {
+/// One bodyless request as `CanvasHttp` sends it: (status, Location, headers, body).
+async fn fetch(method: &str, u: &Url, addrs: &[std::net::SocketAddr]) -> Result<(u16, Option<String>, Vec<(String, String)>, Vec<u8>), HttpError> {
     let head = format!("{method} {} HTTP/1.1\r\nAccept-Encoding: identity\r\nAccept: */*\r\nUser-Agent: Ruby\r\n", u.path);
     send(u, addrs, head, &[], OPEN_TIMEOUT, READ_TIMEOUT).await
 }
@@ -250,7 +263,7 @@ async fn send(
     body: &[u8],
     open_timeout: Duration,
     read_timeout: Duration,
-) -> Result<(u16, Option<String>, Vec<u8>), HttpError> {
+) -> Result<(u16, Option<String>, Vec<(String, String)>, Vec<u8>), HttpError> {
     let tcp = tokio::time::timeout(open_timeout, TcpStream::connect(addrs))
         .await
         .map_err(|_| HttpError::OpenTimeout)?
@@ -296,8 +309,33 @@ pub async fn faraday_post_form(url: &str, form: &[(&str, &str)]) -> Result<HttpR
         u.path,
         body.len()
     );
-    let (status, _, body) = send(&u, &addrs, head, body.as_bytes(), NET_HTTP_TIMEOUT, NET_HTTP_TIMEOUT).await?;
+    let (status, _, _, body) = send(&u, &addrs, head, body.as_bytes(), NET_HTTP_TIMEOUT, NET_HTTP_TIMEOUT).await?;
     Ok(HttpResponse { status, body })
+}
+
+/// An HTTP/HTTPS POST with caller-supplied headers (such as AWS SigV4) and raw
+/// body, returning status, response headers, and body.
+pub async fn post_with_headers(
+    url: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> Result<HttpFullResponse, HttpError> {
+    const TIMEOUT: Duration = Duration::from_secs(60);
+    let u = parse(url, None).ok_or(HttpError::Url)?;
+    let addrs: Vec<std::net::SocketAddr> =
+        tokio::net::lookup_host((u.host.as_str(), u.port)).await.map_err(|_| HttpError::Unresolvable)?.collect();
+    if addrs.is_empty() {
+        return Err(HttpError::Unresolvable);
+    }
+    let mut head = format!("POST {} HTTP/1.1\r\nAccept-Encoding: identity\r\nContent-Length: {}\r\n", u.path, body.len());
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("host") || k.eq_ignore_ascii_case("connection") || k.eq_ignore_ascii_case("content-length") {
+            continue;
+        }
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    let (status, _, resp_headers, resp_body) = send(&u, &addrs, head, body, TIMEOUT, TIMEOUT).await?;
+    Ok(HttpFullResponse { status, headers: resp_headers, body: resp_body })
 }
 
 /// `Addressable::URI.form_encode`'s escaping: unreserved characters stay,
@@ -318,7 +356,7 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
     mut s: S,
     request: &[u8],
     read_timeout: Duration,
-) -> Result<(u16, Option<String>, Vec<u8>), HttpError> {
+) -> Result<(u16, Option<String>, Vec<(String, String)>, Vec<u8>), HttpError> {
     s.write_all(request).await.map_err(|e| HttpError::Io(e.to_string()))?;
     let mut raw = Vec::new();
     let mut buf = [0u8; 16 * 1024];
@@ -346,6 +384,7 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
         .ok_or(HttpError::Io("bad status line".into()))?;
     let mut location = None;
     let mut chunked = false;
+    let mut resp_headers = Vec::new();
     for l in lines {
         let Some((k, v)) = l.split_once(':') else { continue };
         let (k, v) = (k.trim().to_ascii_lowercase(), v.trim());
@@ -354,11 +393,12 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
         } else if k == "transfer-encoding" && v.eq_ignore_ascii_case("chunked") {
             chunked = true;
         }
+        resp_headers.push((k, v.to_string()));
     }
     if chunked {
         body = dechunk(&body).ok_or(HttpError::Io("bad chunked body".into()))?;
     }
-    Ok((status, location, body))
+    Ok((status, location, resp_headers, body))
 }
 
 fn dechunk(mut raw: &[u8]) -> Option<Vec<u8>> {
