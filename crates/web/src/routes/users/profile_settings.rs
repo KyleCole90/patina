@@ -82,7 +82,6 @@ async fn profile_show_other(req: Req, shell: Shell, target: db::ProfileSettingsU
     let tid = target.id;
     let short_name = target.short_name.clone().or_else(|| target.name.clone()).unwrap_or_default();
     let mut o = String::with_capacity(form.len() + 512);
-    o.push_str("<div class=\"ic-Profile-layout\">\n  <h1>User Profile</h1>\n\n  <div class=\"ic-Profile-layout__Primary\">\n    \n");
     o.push_str("  <div class=\"header-block legacy\">\n    <div  class=\"account-info-block\">\n");
     o.push_str(&form);
     o.push_str("    </div>\n    <div  class=\"button-area-block\">\n    </div>\n  </div>\n  </div>\n</div>\n");
@@ -313,7 +312,17 @@ fn readable_enrollment_type(t: &str) -> &'static str {
 
 /// `ProfileController#show` for the current user (`profile/show.html.erb`
 /// with `shared/_profile_main` and `shared/_profile_form`).
-async fn profile_show_own(req: Req, shell: Shell) -> Result<Response, Fallback> {
+/// The owner's `@user_data` and `shared/_profile_main` (legacy view), shared by
+/// `/about/:id` and the roster page: `ENV.PROFILE` (when editable), the user's
+/// short name, and the header block. No writes: the caller creates the
+/// profile pictures folder (`ENV.folder_id`) once nothing can fall back.
+pub(crate) struct OwnProfile {
+    pub profile: Option<Map<String, Value>>,
+    pub short_name: String,
+    pub main_html: String,
+}
+
+pub(crate) async fn own_profile_main(req: &Req, shell: &Shell) -> Result<OwnProfile, Fallback> {
     if shell.fake_student() {
         return Err(Fallback("student view user"));
     }
@@ -370,7 +379,7 @@ async fn profile_show_own(req: Req, shell: Shell) -> Result<Response, Fallback> 
         })?;
     let ed = details_editable(&pseudonyms, user.avatar_state.as_deref());
     let mut profile = profile_core_json(ProfileCore {
-        req: &req,
+        req,
         pflags: &mut pflags,
         fenv: &fenv,
         facts: &facts,
@@ -415,16 +424,8 @@ async fn profile_show_own(req: Req, shell: Shell) -> Result<Response, Fallback> 
     let bio = profile_row.as_ref().and_then(|p| p.bio.clone());
     let pronunciation = profile_row.as_ref().and_then(|p| p.pronunciation.clone());
 
-    let mut env = Map::new();
-    env.insert("enable_gravatar".into(), Value::Bool(shell.root_settings.not_false("enable_gravatar")));
-    if ed.profile {
-        env.insert("PROFILE".into(), Value::Object(profile));
-    }
-    let folder_id = db::get_or_create_profile_pics_folder(pool, me, root_id, now).await?;
-    env.insert("folder_id".into(), json!(folder_id));
-
-    let content = profile_page_html(&ProfileHtml {
-        shell: &shell,
+    let main_html = profile_main_html(&ProfileHtml {
+        shell,
         user: &user,
         short_name: &short_name,
         pronouns: pronouns.as_deref(),
@@ -435,6 +436,22 @@ async fn profile_show_own(req: Req, shell: Shell) -> Result<Response, Fallback> 
         ed: &ed,
         can_manage_root,
     })?;
+    Ok(OwnProfile { profile: ed.profile.then_some(profile), short_name, main_html })
+}
+
+async fn profile_show_own(req: Req, shell: Shell) -> Result<Response, Fallback> {
+    let OwnProfile { profile, short_name, main_html } = own_profile_main(&req, &shell).await?;
+    let pool = req.ctx.app.db.default_pool();
+    let me = shell.user.id;
+    let now = req.ctx.clock.now_naive();
+    let mut env = Map::new();
+    env.insert("enable_gravatar".into(), Value::Bool(shell.root_settings.not_false("enable_gravatar")));
+    if let Some(p) = profile {
+        env.insert("PROFILE".into(), Value::Object(p));
+    }
+    let folder_id = db::get_or_create_profile_pics_folder(pool, me, shell.root.id, now).await?;
+    env.insert("folder_id".into(), json!(folder_id));
+    let content = profile_page_html(&main_html);
     let page = Page {
         // `known_user` is a `MessageableUser` record: `js_env` stringifies ids
         // only in hashes, so its `as_json` keeps the integer id
@@ -469,13 +486,17 @@ struct ProfileHtml<'a> {
     can_manage_root: bool,
 }
 
-/// `profile/show.html.erb` for the owner, legacy (non-`instui_nav`) layout.
-fn profile_page_html(h: &ProfileHtml<'_>) -> Result<String, Fallback> {
+/// `profile/profile.html.erb` around `shared/_profile_main`.
+fn profile_page_html(main: &str) -> String {
+    format!("<div class=\"ic-Profile-layout\">\n  <h1>User Profile</h1>\n\n  <div class=\"ic-Profile-layout__Primary\">\n    \n{main}  </div>\n</div>\n")
+}
+
+/// `shared/_profile_main` for the owner, legacy view.
+fn profile_main_html(h: &ProfileHtml<'_>) -> Result<String, Fallback> {
     let root_settings = &h.shell.root_settings;
     let name = html_esc(h.short_name);
     let pron = h.pronouns.map(|p| format!("<i>({})</i>", html_esc(p))).unwrap_or_default();
     let mut o = String::with_capacity(4096);
-    o.push_str("<div class=\"ic-Profile-layout\">\n  <h1>User Profile</h1>\n\n  <div class=\"ic-Profile-layout__Primary\">\n    \n");
     o.push_str("  <div class=\"header-block legacy\">\n    <div  class=\"account-info-block\">\n");
     if service_enabled(h.shell.root.allowed_services.as_deref(), "avatars") {
         // `avatar(@user_data[:id], size: 128, url: nil, ...)`: a span, sized
@@ -597,7 +618,7 @@ fn profile_page_html(h: &ProfileHtml<'_>) -> Result<String, Fallback> {
             h.user.id
         );
     }
-    o.push_str("    </div>\n  </div>\n  </div>\n</div>\n");
+    o.push_str("    </div>\n  </div>\n");
     Ok(o)
 }
 

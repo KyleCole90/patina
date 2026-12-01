@@ -270,6 +270,7 @@ pub(super) async fn page(
     let pairing =
         rights.generate_observer_pairing_code && facts.target_has_student_enrollment && facts.root_self_registration;
 
+    let mut own_profile = None;
     let (right, content) = if profiles {
         // `avatar(@user_data[:id], size: 128, url: nil)` in `shared/_profile_main`
         let avatar = if shell.avatars_enabled {
@@ -289,7 +290,7 @@ pub(super) async fn page(
         } else {
             None
         };
-        profiles_view(&req, &shell, &ctx, &facts, &rights, &enrollments, &membership, target, logins.as_deref(), pairing, pool, &root_settings, avatar.as_deref()).await?
+        profiles_view(&req, &shell, &ctx, &facts, &rights, &enrollments, &membership, target, logins.as_deref(), pairing, pool, &root_settings, avatar.as_deref(), &mut own_profile).await?
     } else {
         classic_view(&req, &shell, &ctx, &facts, &rights, &enrollments, &membership, &user, target, logins.as_deref(), pairing, pool, &root_settings).await?
     };
@@ -323,6 +324,15 @@ pub(super) async fn page(
     env.insert("TIMEZONES".into(), timezones().clone());
     env.insert("DEFAULT_TIMEZONE_NAME".into(), json!(default_tz));
     env.insert("CONTEXT_USER_DISPLAY_NAME".into(), json!(short_name));
+    // `shared/_profile_main` for the viewer's own profile
+    let own = own_profile.is_some();
+    if let Some(profile) = own_profile {
+        if let Some(p) = profile {
+            env.insert("PROFILE".into(), Value::Object(p));
+        }
+        let folder_id = canvas_db::users_rows::get_or_create_profile_pics_folder(pool, me, shell.root.id, req.ctx.clock.now_naive()).await?;
+        env.insert("folder_id".into(), json!(folder_id));
+    }
     if logins.is_some() {
         // `Canvas::Security::PasswordPolicy.default_policy` (no root override; checked above)
         env.insert(
@@ -379,6 +389,8 @@ pub(super) async fn page(
         active_tab: Some("people"),
         body_classes: vec!["not-editing"],
         student_view_button,
+        // `known_user` is a `MessageableUser` record: its `as_json` keeps the integer id
+        raw_env_keys: if own { vec!["PROFILE.known_user"] } else { vec![] },
         ..Page::default()
     });
     let _ = ContextRef::Course(cid);
@@ -791,13 +803,10 @@ async fn profiles_view(
     pool: &canvas_db::PgPool,
     root_settings: &Settings,
     avatar: Option<&str>,
+    own_profile: &mut Option<Option<serde_json::Map<String, Value>>>,
 ) -> Result<(String, String), Fallback> {
     let cid = ctx.course.id;
     let me = shell.user.id;
-    if me == target {
-        // the owner's `profile_data` is editable (`ENV.PROFILE`, the edit form)
-        return Err(Fallback("roster_user profiles page own profile"));
-    }
     let base = req.base_url();
     let now = req.ctx.clock.now_naive();
     let has_admin = ctx.can("read_as_admin")
@@ -839,15 +848,23 @@ async fn profiles_view(
     }
     right.push_str(&format!("</div>\n<a href=\"/about/{me}\" class=\"profile_url\" style=\"display: none;\">&nbsp;</a>\n"));
 
-    // ---- `shared/_profile_main` for another user (legacy header block)
-    let profile_target = canvas_db::users_rows::find_user_for_profile_settings(pool, target)
-        .await?
-        .ok_or(Fallback("roster_user profile user row"))?;
-    let form = crate::routes::users::other_profile_form(req, shell, &profile_target, true).await?;
-    let mut content = String::from("<div class=\"header-block legacy\">\n<div  class=\"account-info-block\">\n");
-    content.push_str(avatar.unwrap_or(""));
-    content.push_str(&form);
-    content.push_str("</div>\n<div  class=\"button-area-block\">\n</div>\n</div>\n");
+    // ---- `shared/_profile_main` (legacy header block)
+    let mut content = if me == target {
+        // the owner's: editable, with `ENV.PROFILE` and `ENV.folder_id`
+        let own = crate::routes::users::own_profile_main(req, shell).await?;
+        *own_profile = Some(own.profile);
+        own.main_html
+    } else {
+        let profile_target = canvas_db::users_rows::find_user_for_profile_settings(pool, target)
+            .await?
+            .ok_or(Fallback("roster_user profile user row"))?;
+        let form = crate::routes::users::other_profile_form(req, shell, &profile_target, true).await?;
+        let mut c = String::from("<div class=\"header-block legacy\">\n<div  class=\"account-info-block\">\n");
+        c.push_str(avatar.unwrap_or(""));
+        c.push_str(&form);
+        c.push_str("</div>\n<div  class=\"button-area-block\">\n</div>\n</div>\n");
+        c
+    };
 
     // ---- memberships
     let can_manage_students = ctx.can("manage_students");
