@@ -22,6 +22,7 @@ pub mod calendar_rows;
 pub mod calendar_feed_rows;
 pub mod chrome_counts;
 pub mod courses_rows;
+pub mod csp_tools;
 pub mod courses_self_enroll;
 pub mod courses_settings_rows;
 pub mod dashboard_rows;

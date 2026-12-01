@@ -703,9 +703,7 @@ async fn build_account_csp_json(
         .into_iter()
         .map(|a| a.id)
         .collect();
-    if edb::count_active_external_tools_for_accounts(pool, &chain_ids).await? > 0 {
-        return Err(Fallback("csp_settings with external tools"));
-    }
+    let tools = tool_domains(pool, None, &chain_ids).await?;
 
     let state = load_account_csp_state(pool, account).await?;
     let mut obj = Map::new();
@@ -727,6 +725,7 @@ async fn build_account_csp_json(
                 }
             }
         }
+        eff.extend(tools.iter().map(|(d, _)| d.clone()));
         eff.sort();
         eff.dedup();
         obj.insert(
@@ -735,7 +734,12 @@ async fn build_account_csp_json(
         );
     }
 
-    obj.insert("tools_whitelist".into(), Value::Object(Map::new()));
+    let mut tw = Map::new();
+    for (domain, ts) in &tools {
+        let list = ts.iter().map(|t| json!({ "id": t.id, "name": t.name, "account_id": t.context_id })).collect();
+        tw.insert(domain.clone(), Value::Array(list));
+    }
+    obj.insert("tools_whitelist".into(), Value::Object(tw));
     let mut current_wl = edb::active_csp_domains(pool, account.id).await?;
     current_wl.sort();
     obj.insert(
@@ -758,11 +762,7 @@ async fn build_course_csp_json(
         .into_iter()
         .map(|a| a.id)
         .collect();
-    if edb::count_active_external_tools_for_accounts(pool, &chain_ids).await? > 0
-        || edb::count_active_external_tools_for_course(pool, course.id).await? > 0
-    {
-        return Err(Fallback("course csp_settings with external tools"));
-    }
+    let tools = tool_domains(pool, Some(course.id), &chain_ids).await?;
 
     let acct_state = load_account_csp_state(pool, &account).await?;
     let disabled = course_csp_disabled(course.settings.as_deref());
@@ -788,6 +788,7 @@ async fn build_course_csp_json(
                 }
             }
         }
+        eff.extend(tools.iter().map(|(d, _)| d.clone()));
         eff.sort();
         eff.dedup();
         obj.insert(
@@ -832,4 +833,64 @@ fn is_valid_ruby_uri(s: &str) -> bool {
             || c.is_whitespace()
             || matches!(c, '<' | '>' | '"' | '{' | '}' | '|' | '\\' | '^' | '`')
     })
+}
+
+/// `csp_tools_grouped_by_domain`: each tool's `Csp::Domain.domains_for_tool`,
+/// keyed in the order the tools come back.
+async fn tool_domains(
+    pool: &canvas_db::PgPool,
+    course_id: Option<i64>,
+    account_ids: &[i64],
+) -> Result<Vec<(String, Vec<canvas_db::csp_tools::CspTool>)>, Fallback> {
+    use canvas_db::csp_tools;
+    if csp_tools::has_lti13_tools(pool, course_id, account_ids).await? {
+        return Err(Fallback("csp_settings with LTI 1.3 tools"));
+    }
+    let mut out: Vec<(String, Vec<csp_tools::CspTool>)> = Vec::new();
+    for tool in csp_tools::tools_for(pool, course_id, account_ids).await? {
+        if tool.settings.as_deref().is_some_and(|s| s.contains("environments")) {
+            return Err(Fallback("csp_settings tool environment overrides"));
+        }
+        let base = match tool.domain.as_deref() {
+            Some(d) => url_host(d)?.unwrap_or_else(|| d.to_string()),
+            None => match tool.url.as_deref() {
+                Some(u) => match url_host(u)? {
+                    Some(h) => h,
+                    None => continue,
+                },
+                None => continue,
+            },
+        };
+        if base.is_empty() || !base.is_ascii() {
+            return Err(Fallback("csp_settings unusual tool domain"));
+        }
+        let base = base.to_ascii_lowercase();
+        for domain in [base.clone(), format!("*.{base}")] {
+            match out.iter_mut().find(|(d, _)| *d == domain) {
+                Some((_, ts)) => ts.push(tool.clone()),
+                None => out.push((domain, vec![tool.clone()])),
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// `Addressable::URI.parse(s).normalize.host` for a plain `scheme://host...`
+/// URL; `None` without a scheme (no host). Anything less plain falls back.
+fn url_host(s: &str) -> Result<Option<String>, Fallback> {
+    if s.starts_with("//") {
+        return Err(Fallback("csp_settings tool url without scheme"));
+    }
+    let Some((scheme, rest)) = s.split_once("://") else {
+        return Ok(None);
+    };
+    if scheme.is_empty() || !scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) {
+        return Err(Fallback("csp_settings tool url scheme"));
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('@') || authority.contains('[') || authority.contains('%') || !authority.is_ascii() {
+        return Err(Fallback("csp_settings tool url host"));
+    }
+    let host = authority.split(':').next().unwrap_or("");
+    Ok((!host.is_empty()).then(|| host.to_ascii_lowercase()))
 }
