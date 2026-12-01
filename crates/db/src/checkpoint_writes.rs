@@ -560,3 +560,154 @@ pub async fn clear_has_sub_assignments(pool: &PgPool, parent_id: i64, now: Naive
         .await
         .map(drop)
 }
+
+/// One override's columns the checkpoint updater services read and write.
+#[derive(Clone, Debug, sqlx::FromRow)]
+pub struct OverrideDates {
+    pub id: i64,
+    pub assignment_id: Option<i64>,
+    pub set_type: Option<String>,
+    pub set_id: Option<i64>,
+    pub workflow_state: String,
+    pub parent_override_id: Option<i64>,
+    pub due_at: Option<NaiveDateTime>,
+    pub due_at_overridden: bool,
+    pub all_day: Option<bool>,
+    pub all_day_date: Option<NaiveDate>,
+    pub unlock_at: Option<NaiveDateTime>,
+    pub unlock_at_overridden: bool,
+    pub lock_at: Option<NaiveDateTime>,
+    pub lock_at_overridden: bool,
+    pub assignment_version: Option<i32>,
+}
+
+pub async fn override_dates(pool: &PgPool, id: i64) -> Result<Option<OverrideDates>, Error> {
+    sqlx::query_as(
+        "SELECT id, assignment_id, set_type, set_id, workflow_state, parent_override_id, due_at, due_at_overridden, \
+           all_day, all_day_date, unlock_at, unlock_at_overridden, lock_at, lock_at_overridden, assignment_version \
+         FROM assignment_overrides WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `parent_override.child_overrides` (no order, as Rails loads them) with
+/// each child's assignment's `sub_assignment_tag`.
+pub async fn child_overrides_with_tags(pool: &PgPool, parent_override_id: i64) -> Result<Vec<(i64, Option<String>)>, Error> {
+    let kids: Vec<(i64, Option<i64>)> =
+        sqlx::query_as("SELECT id, assignment_id FROM assignment_overrides WHERE parent_override_id = $1")
+            .bind(parent_override_id)
+            .fetch_all(pool)
+            .await?;
+    let mut out = Vec::with_capacity(kids.len());
+    for (id, asg) in kids {
+        let tag: Option<String> = match asg {
+            Some(a) => sqlx::query_scalar("SELECT sub_assignment_tag FROM assignments WHERE id = $1")
+                .bind(a)
+                .fetch_optional(pool)
+                .await?
+                .flatten(),
+            None => None,
+        };
+        out.push((id, tag));
+    }
+    Ok(out)
+}
+
+/// An override's active students' user ids.
+pub async fn override_student_ids(pool: &PgPool, override_id: i64) -> Result<Vec<i64>, Error> {
+    sqlx::query_scalar(
+        "SELECT user_id FROM assignment_override_students WHERE assignment_override_id = $1 AND workflow_state <> 'deleted'",
+    )
+    .bind(override_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// A course group for a "Group" override: (name, non_collaborative,
+/// active, group_category_id).
+pub async fn course_group(pool: &PgPool, course_id: i64, group_id: i64) -> Result<Option<(String, bool, bool, Option<i64>)>, Error> {
+    let row: Option<(Option<String>, Option<bool>, String, Option<i64>)> = sqlx::query_as(
+        "SELECT name, non_collaborative, workflow_state, group_category_id FROM groups \
+         WHERE id = $1 AND context_type = 'Course' AND context_id = $2",
+    )
+    .bind(group_id)
+    .bind(course_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|(n, nc, w, gc)| (n.unwrap_or_default(), nc.unwrap_or(false), w != "deleted", gc)))
+}
+
+/// `apply_overridden_dates` then `save!` on a loaded override: every date
+/// overridden, the assignment's current version stamped.
+#[allow(clippy::too_many_arguments)]
+pub async fn update_override_dates(
+    pool: &PgPool,
+    id: i64,
+    due_at: Option<NaiveDateTime>,
+    all_day: bool,
+    all_day_date: Option<NaiveDate>,
+    unlock_at: Option<NaiveDateTime>,
+    lock_at: Option<NaiveDateTime>,
+    assignment_version: i32,
+    now: NaiveDateTime,
+) -> Result<(), Error> {
+    sqlx::query(
+        "UPDATE assignment_overrides SET due_at_overridden = TRUE, due_at = $2, all_day = $3, all_day_date = $4, \
+           unlock_at_overridden = TRUE, unlock_at = $5, lock_at_overridden = TRUE, lock_at = $6, assignment_version = $7, \
+           updated_at = $8 WHERE id = $1",
+    )
+    .bind(id)
+    .bind(due_at)
+    .bind(all_day)
+    .bind(all_day_date)
+    .bind(unlock_at)
+    .bind(lock_at)
+    .bind(assignment_version)
+    .bind(now)
+    .execute(pool)
+    .await
+    .map(drop)
+}
+
+/// `ScheduledSmartAlert.find_by(...)&.destroy` for an override.
+pub async fn delete_override_smart_alert(pool: &PgPool, override_id: i64) -> Result<(), Error> {
+    sqlx::query("DELETE FROM scheduled_smart_alerts WHERE context_type = 'AssignmentOverride' AND context_id = $1 AND alert_type = 'due_date_reminder'")
+        .bind(override_id)
+        .execute(pool)
+        .await
+        .map(drop)
+}
+
+/// The topic's `reply_to_entry_required_count` and the parent assignment's
+/// `effective_group_category_id` (its own, else the topic's).
+pub async fn topic_checkpoint_context(pool: &PgPool, topic_id: i64, parent_id: i64) -> Result<(Option<i32>, Option<i64>), Error> {
+    sqlx::query_as(
+        "SELECT t.reply_to_entry_required_count, COALESCE(a.group_category_id, t.group_category_id) \
+         FROM discussion_topics t, assignments a WHERE t.id = $1 AND a.id = $2",
+    )
+    .bind(topic_id)
+    .bind(parent_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// `update_from_sub_assignment`: the parent takes the checkpoint's
+/// availability dates.
+pub async fn set_parent_availability(
+    pool: &PgPool,
+    parent_id: i64,
+    unlock_at: Option<NaiveDateTime>,
+    lock_at: Option<NaiveDateTime>,
+    now: NaiveDateTime,
+) -> Result<(), Error> {
+    sqlx::query("UPDATE assignments SET unlock_at = $2, lock_at = $3, updated_at = $4 WHERE id = $1")
+        .bind(parent_id)
+        .bind(unlock_at)
+        .bind(lock_at)
+        .bind(now)
+        .execute(pool)
+        .await
+        .map(drop)
+}

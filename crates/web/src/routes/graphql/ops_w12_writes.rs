@@ -1507,6 +1507,7 @@ pub(super) fn parse_checkpoints(v: &Value) -> Result<Vec<crate::routes::assignme
                         due_at,
                         unlock_at,
                         lock_at,
+                        unassign_item: false,
                     });
                 }
                 _ => return Err(fb("graphql: checkpoints dates")),

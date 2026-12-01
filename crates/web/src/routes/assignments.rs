@@ -9,6 +9,7 @@
 pub(crate) mod api_crud;
 mod blueprint;
 pub(crate) mod checkpoints;
+mod checkpoint_dates;
 mod date_details;
 mod duplicate;
 mod groups_api;

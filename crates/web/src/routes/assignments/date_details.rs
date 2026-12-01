@@ -827,6 +827,19 @@ async fn build_assignment_date_details_response(
             } else {
                 vec![]
             };
+            // `Checkpoint#overrides` serializes without a `@current_user`,
+            // so a differentiation tag's title is never readable
+            let sub_ov_json: Vec<Value> = sub_ov_json
+                .into_iter()
+                .map(|mut o| {
+                    if let Some(m) = o.as_object_mut() {
+                        if m.get("non_collaborative") == Some(&Value::Bool(true)) {
+                            m.shift_remove("title");
+                        }
+                    }
+                    o
+                })
+                .collect();
             let mut cp = Map::new();
             cp.insert("name".into(), sub.title.map_or(Value::Null, Value::String));
             cp.insert("tag".into(), sub.sub_assignment_tag.map_or(Value::Null, Value::String));
@@ -1753,6 +1766,9 @@ async fn update_discussion_action(
     }
 
     if let Some(asg_id) = topic.assignment_id {
+        if !canvas_db::checkpoint_writes::active_checkpoints(pool, asg_id).await?.is_empty() {
+            return super::checkpoint_dates::update_checkpointed_topic(&call, &course, topic.id, asg_id).await;
+        }
         let (res, new_unlock, new_lock) = update_assignment_inner(&call, &course, asg_id, false).await?;
         if res.status() == StatusCode::NO_CONTENT {
             store::prefer_assignment_availability_dates_on_discussion(
@@ -2188,7 +2204,9 @@ async fn convert_tag_overrides_assignment_action(
         return Ok(unauthorized(&call));
     }
     if asg.has_sub_assignments {
-        return Err(Fallback("convert_tag_overrides checkpointed assignment"));
+        let root = asg.root_account_id.unwrap_or(course.root_account_id);
+        super::checkpoints::convert_checkpointed_tag_overrides(&call, course.id, root, asg_id, now).await?;
+        return Ok(no_content_response());
     }
 
     run_convert_tag_overrides(
@@ -2255,7 +2273,9 @@ async fn convert_tag_overrides_discussion_action(
     if let Some(aid) = topic.assignment_id {
         if let Some(asg) = store::find_active_assignment_meta(pool, course.id, aid).await? {
             if asg.has_sub_assignments {
-                return Err(Fallback("convert_tag_overrides checkpointed discussion"));
+                let root = asg.root_account_id.unwrap_or(course.root_account_id);
+                super::checkpoints::convert_checkpointed_tag_overrides(&call, course.id, root, aid, now).await?;
+                return Ok(no_content_response());
             }
             return run_convert_tag_overrides(
                 pool,
