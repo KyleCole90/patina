@@ -1409,6 +1409,7 @@ async fn bulk_user_progress_action(
         desc: false,
         limit: probe.per_page,
         offset,
+        collation: "und-u-kn-true",
     };
     let total = cdb::roster_search_count(pool, &q).await?;
     let uids = cdb::roster_search_page(pool, &q).await?;

@@ -366,7 +366,22 @@ pub(crate) async fn find_course_full(
 
 async fn users(State(app): State<AppState>, Path(course): Path<String>, req: Request) -> Response {
     let lang = accept_language(&req);
-    api::serve(app, req, move |call| users_action(call, course, lang)).await
+    api::serve(app, req, move |call| async move {
+        let wins = crate::api::locale::course_locale_wins_for(&call, &course).await?;
+        let res = crate::api::locale::untranslated(users_action(call, course, lang, wins).await?, wins)?;
+        if !wins {
+            return Ok(res);
+        }
+        // `User#pronouns` translates the three built-in pronouns
+        let (parts, body) = res.into_parts();
+        let bytes = axum::body::to_bytes(body, usize::MAX).await.map_err(|_| Fallback("users body"))?;
+        let text = String::from_utf8_lossy(&bytes);
+        if ["She/Her", "He/Him", "They/Them"].iter().any(|p| text.contains(&format!("\"pronouns\":\"{p}\""))) {
+            return Err(Fallback("course locale pronouns"));
+        }
+        Ok(Response::from_parts(parts, axum::body::Body::from(bytes)))
+    })
+    .await
 }
 
 pub(crate) fn accept_language(req: &Request) -> Option<String> {
@@ -704,9 +719,13 @@ fn split_csv_or_array(params: &Params, name: &str) -> Option<Vec<String>> {
     })
 }
 
-async fn users_action(call: Call, raw: String, lang: Option<String>) -> Outcome {
+/// `wins`: the course locale wins `infer_locale`, and the roster JSON has no
+/// translated text (`api::locale`).
+async fn users_action(call: Call, raw: String, lang: Option<String>, wins: bool) -> Outcome {
     let params = &call.params;
-    english(&call, lang.as_deref()).await?;
+    if !wins {
+        english(&call, lang.as_deref()).await?;
+    }
     if let Some(res) = require_user(&call)? {
         return Ok(res);
     }
@@ -714,7 +733,14 @@ async fn users_action(call: Call, raw: String, lang: Option<String>) -> Outcome 
         Ok(c) => c,
         Err(res) => return Ok(res),
     };
-    english_context(&call, &course).await?;
+    if !wins {
+        english_context(&call, &course).await?;
+    }
+    // `best_unicode_collation_key` sorts in the course locale's collation
+    let collation = match course.locale.as_deref() {
+        Some(l) if wins => crate::api::locale::collation(l),
+        _ => "und-u-kn-true",
+    };
     let pool = call.ctx.app.db.default_pool();
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
     let scope = GroupScope {
@@ -933,6 +959,7 @@ async fn users_action(call: Call, raw: String, lang: Option<String>) -> Outcome 
                 desc,
                 limit: 1,
                 offset: 0,
+                collation,
             };
             if let Some(pos) = cdb::roster_user_position(pool, &pos_q, target_uid).await? {
                 let p = ((pos + page.per_page - 1) / page.per_page).max(1);
@@ -969,6 +996,7 @@ async fn users_action(call: Call, raw: String, lang: Option<String>) -> Outcome 
                 desc,
                 limit: page.per_page,
                 offset,
+                collation,
             },
         )
         .await?

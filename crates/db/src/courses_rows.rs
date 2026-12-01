@@ -3250,6 +3250,9 @@ pub struct RosterSearchQuery<'a> {
     pub desc: bool,
     pub limit: i64,
     pub offset: i64,
+    /// `best_unicode_collation_key`'s collation for the request's locale
+    /// (`und-u-kn-true` in English); a fixed name, never request text.
+    pub collation: &'static str,
 }
 
 fn roster_search_where(q: &RosterSearchQuery<'_>) -> (String, Vec<i64>) {
@@ -3318,11 +3321,12 @@ pub async fn roster_search_page(
     q: &RosterSearchQuery<'_>,
 ) -> Result<Vec<i64>, sqlx::Error> {
     let (where_sql, vis_ids) = roster_search_where(q);
+    let coll = q.collation;
     let order_tail = if q.desc { " DESC NULLS LAST, u.id DESC" } else { " ASC, u.id ASC" };
     let dir = if q.desc { "DESC" } else { "ASC" };
     let order_sql = match q.sort {
         "name" => format!(
-            "ORDER BY (u.name COLLATE public.\"und-u-kn-true\") {dir}, u.id {dir}"
+            "ORDER BY (u.name COLLATE public.\"{coll}\") {dir}, u.id {dir}"
         ),
         "id" => format!("ORDER BY u.id {dir}"),
         "email" => format!(
@@ -3338,7 +3342,7 @@ pub async fn roster_search_page(
                            WHERE p.user_id = u.id AND p.account_id = $15
                            ORDER BY p.workflow_state,
                                     CASE WHEN p.sis_user_id IS NOT NULL THEN 0 ELSE 1 END,
-                                    (p.unique_id COLLATE public.\"und-u-kn-true\"),
+                                    (p.unique_id COLLATE public.\"{coll}\"),
                                     p.position
                            LIMIT 1){order_tail}"
             )
@@ -3348,7 +3352,7 @@ pub async fn roster_search_page(
                        WHERE p.user_id = u.id AND p.workflow_state <> 'deleted' AND p.account_id = $15
                        ORDER BY p.workflow_state,
                                 CASE WHEN p.sis_user_id IS NOT NULL THEN 0 ELSE 1 END,
-                                (p.unique_id COLLATE public.\"und-u-kn-true\"),
+                                (p.unique_id COLLATE public.\"{coll}\"),
                                 p.position
                        LIMIT 1){order_tail}"
         ),
@@ -3394,7 +3398,7 @@ pub async fn roster_search_page(
                        WHERE p.user_id = u.id AND p.account_id = $15 AND p.workflow_state = 'active'){order_tail}"
         ),
         _ => format!(
-            "ORDER BY (u.sortable_name COLLATE public.\"und-u-kn-true\") {dir}, u.id {dir}"
+            "ORDER BY (u.sortable_name COLLATE public.\"{coll}\") {dir}, u.id {dir}"
         ),
     };
     let sql = format!(
@@ -3433,6 +3437,7 @@ pub async fn roster_user_position(
     target_user_id: i64,
 ) -> Result<Option<i64>, sqlx::Error> {
     let (where_sql, vis_ids) = roster_search_where(q);
+    let coll = q.collation;
     let sortable: Option<String> = sqlx::query_scalar(&format!(
         "SELECT u.sortable_name FROM public.users u WHERE u.id = $16 AND {where_sql} LIMIT 1"
     ))
@@ -3460,8 +3465,8 @@ pub async fn roster_user_position(
     let pos: i64 = sqlx::query_scalar(&format!(
         "SELECT COUNT(DISTINCT u.id) FROM public.users u
          WHERE {where_sql}
-           AND (u.sortable_name COLLATE public.\"und-u-kn-true\")
-               <= ($16::text COLLATE public.\"und-u-kn-true\")"
+           AND (u.sortable_name COLLATE public.\"{coll}\")
+               <= ($16::text COLLATE public.\"{coll}\")"
     ))
     .bind(q.course_id)
     .bind(q.states)
