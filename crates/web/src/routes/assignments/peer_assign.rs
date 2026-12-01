@@ -42,7 +42,8 @@ fn ystr(s: Option<&str>) -> Y {
 }
 
 /// Pairs and writes the requests, then the assignment's save.
-pub(super) async fn assign(call: &Call, course_id: i64, asg_id: i64, now: NaiveDateTime) -> Result<(), Fallback> {
+/// Returns the requests made (`res`), in order.
+pub(super) async fn assign(call: &Call, course_id: i64, asg_id: i64, now: NaiveDateTime) -> Result<Vec<i64>, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     let fb = |why| Err(Fallback(why));
     let a = canvas_db::assignments_store::find_active_assignment_meta(pool, course_id, asg_id)
@@ -96,6 +97,7 @@ pub(super) async fn assign(call: &Call, course_id: i64, asg_id: i64, now: NaiveD
     order.sort_by_key(|(r, _)| *r);
     let pre_attrs = canvas_db::assignment_versions::load_attrs(pool, asg_id).await.map_err(|_| Fallback("assign_peer_reviews version yaml"))?;
     let pre_stamps = canvas_db::assignment_versions::override_stamps(pool, asg_id).await?;
+    let mut made = Vec::new();
     for (_, sub) in order {
         let existing = reviewing.get(&sub.id).cloned().unwrap_or_default();
         let needed = count as usize;
@@ -131,6 +133,7 @@ pub(super) async fn assign(call: &Call, course_id: i64, asg_id: i64, now: NaiveD
                 now,
             )
             .await?;
+            made.push(ar.id);
             let data = Y::Hash(vec![
                 (Y::Str("id".into()), Y::Int(ar.id)),
                 (Y::Str("rubric_assessment_id".into()), Y::Nil),
@@ -157,5 +160,5 @@ pub(super) async fn assign(call: &Call, course_id: i64, asg_id: i64, now: NaiveD
     }
     sdb::mark_peer_reviews_assigned(pool, asg_id, count, intra, now).await?;
     super::api_crud::write_update_versions(pool, super::api_crud::UpdateCaller::Rest, asg_id, &pre_attrs, &pre_stamps, true, &[], now).await?;
-    Ok(())
+    Ok(made)
 }

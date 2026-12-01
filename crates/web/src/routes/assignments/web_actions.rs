@@ -522,10 +522,18 @@ async fn assign_peer_reviews_action(
         }
         return Ok(unauthorized(&call));
     }
+    let made = super::peer_assign::assign(&call, course.id, asg_id, now).await?;
     if wants_json {
-        return Err(Fallback("assignments#assign_peer_reviews json"));
+        // `render json: request`: each AssessmentRequest under its root, `uuid` excluded
+        let mut out = Vec::with_capacity(made.len());
+        for id in made {
+            let raw = store::assessment_request_row_json(pool, id).await?.ok_or(Fallback("assign_peer_reviews request row"))?;
+            let mut row = ar_row_as_json(&raw)?;
+            row.remove("uuid");
+            out.push(json!({ "assessment_request": row }));
+        }
+        return Ok(call.enc.render(StatusCode::OK, Value::Array(out)));
     }
-    super::peer_assign::assign(&call, course.id, asg_id, now).await?;
     // `named_context_url(@context, :context_assignment_peer_reviews_url, @assignment.id)`
     let loc = format!("{}/courses/{}/assignments/{}/peer_reviews", call.origin, course.id, asg_id);
     Ok(crate::redirect::found(&loc))
