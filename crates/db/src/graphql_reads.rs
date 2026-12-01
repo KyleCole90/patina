@@ -625,6 +625,7 @@ pub async fn closest_turnitin_originality(pool: &PgPool, account_id: i64) -> Res
 /// `submission.assigned_assessments`: requests where this submission is the assessor's.
 #[derive(Clone, Debug, FromRow)]
 pub struct AssignedAssessmentRow {
+    pub id: i64,
     pub user_id: i64,
     pub user_name: Option<String>,
     pub user_short_name: Option<String>,
@@ -632,12 +633,34 @@ pub struct AssignedAssessmentRow {
     pub asset_id: i64,
     pub asset_type: String,
     pub asset_submission_type: Option<String>,
+    pub asset_anonymous_id: Option<String>,
 }
 
+/// `submission.assigned_assessments`, in the order of the preload
+/// `load_association` issues (no ORDER BY): the ids come from that same SQL,
+/// with the id inlined as Rails inlines it.
 pub async fn assigned_assessments(pool: &PgPool, submission_id: i64) -> Result<Vec<AssignedAssessmentRow>, sqlx::Error> {
+    use sqlx::Row;
+    let order: Vec<i64> = sqlx::query(&format!(
+        "SELECT \"assessment_requests\".* FROM \"public\".\"assessment_requests\" \
+         WHERE \"assessment_requests\".\"assessor_asset_type\" = 'Submission' \
+         AND \"assessment_requests\".\"assessor_asset_id\" = {submission_id}"
+    ))
+    .fetch_all(pool)
+    .await?
+    .iter()
+    .map(|r| r.try_get("id"))
+    .collect::<Result<_, _>>()?;
+    let mut rows = assigned_assessment_rows(pool, submission_id).await?;
+    rows.sort_by_key(|r| order.iter().position(|id| *id == r.id));
+    Ok(rows)
+}
+
+async fn assigned_assessment_rows(pool: &PgPool, submission_id: i64) -> Result<Vec<AssignedAssessmentRow>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT ar.user_id, u.name AS user_name, u.short_name AS user_short_name, ar.workflow_state,
-                ar.asset_id, ar.asset_type, s.submission_type AS asset_submission_type
+        "SELECT ar.id, ar.user_id, u.name AS user_name, u.short_name AS user_short_name, ar.workflow_state,
+                ar.asset_id, ar.asset_type, s.submission_type AS asset_submission_type,
+                s.anonymous_id AS asset_anonymous_id
          FROM public.assessment_requests ar
          LEFT JOIN public.users u ON u.id = ar.user_id
          LEFT JOIN public.submissions s ON ar.asset_type = 'Submission' AND s.id = ar.asset_id

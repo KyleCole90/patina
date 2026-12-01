@@ -1535,7 +1535,6 @@ async fn get_student_assignment(req: &GqlRequest, with_reviewer: bool) -> Outcom
     if a.has_sub_assignments == Some(true)
         || a.moderated_grading == Some(true)
         || a.anonymous_grading == Some(true)
-        || a.anonymous_peer_reviews == Some(true)
         || a.group_category_id.is_some()
     {
         return Err(Fallback("graphql: GetStudentAssignment assignment kind"));
@@ -1557,22 +1556,22 @@ async fn get_student_assignment(req: &GqlRequest, with_reviewer: bool) -> Outcom
     }
     // A peer reviewer reads someone else's submission (`Submission` policy).
     let (sub_readable, sub_read_grade) = submission_rights(req, course_id, a.id, &s).await?;
-    if !sub_readable {
-        return Err(Fallback("graphql: GetStudentAssignment unreadable submission"));
-    }
+    // An unreadable submission is `null` (`GraphQLNodeLoader`'s `:read` check),
+    // as for a reviewer who hasn't submitted yet.
     if a.turnitin_settings.as_deref().is_some_and(|t| {
         let t = t.trim();
         !t.is_empty() && t != "--- {}" && t != "{}"
     }) {
         return Err(Fallback("graphql: GetStudentAssignment turnitin settings"));
     }
-    if s.attachment_id.is_some()
+    if sub_readable
+        && (s.attachment_id.is_some()
         || has_ids(s.attachment_ids.as_deref())
         || s.media_comment_id.as_deref().is_some_and(|m| !m.is_empty())
         || s.proxy_submitter_id.is_some()
         || (s.has_drafts && s.user_id == me)
         || s.has_originality_reports
-        || s.turnitin_data.as_deref().is_some_and(|t| !t.trim().is_empty() && t.trim() != "--- {}")
+        || s.turnitin_data.as_deref().is_some_and(|t| !t.trim().is_empty() && t.trim() != "--- {}"))
     {
         return Err(Fallback("graphql: GetStudentAssignment submission content"));
     }
@@ -1693,7 +1692,11 @@ async fn get_student_assignment(req: &GqlRequest, with_reviewer: bool) -> Outcom
         return Err(Fallback("graphql: GetStudentAssignment missing assignment group"));
     }
 
-    let submission = student_submission_json(req, &a, &s, s.user_id == me || sub_read_grade).await?;
+    let submission = if sub_readable {
+        student_submission_json(req, &a, &s, s.user_id == me || sub_read_grade).await?
+    } else {
+        Value::Null
+    };
     let mut data = Map::new();
     data.insert("assignment".into(), assignment);
     data.insert("submission".into(), submission);
@@ -1907,26 +1910,24 @@ async fn student_submission_json(
     } else {
         vec![]
     };
-    if ars.len() > 1 {
-        // `has_many :assigned_assessments` has no ORDER BY.
-        return Err(Fallback("graphql: GetStudentAssignment several assigned assessments"));
-    }
     let mut assessed = Vec::with_capacity(ars.len());
     for r in &ars {
         if r.asset_type != "Submission" {
             return Err(Fallback("graphql: GetStudentAssignment assessment asset type"));
         }
         let short = r.user_short_name.clone().or_else(|| r.user_name.clone());
+        // `anonymous_peer_reviews?`: no user, the asset's anonymous id
+        let anon = a.anonymous_peer_reviews == Some(true);
+        let user = if anon {
+            Value::Null
+        } else {
+            obj(vec![("_id", Value::String(r.user_id.to_string())), ("displayName", str_val(short.as_deref()))], "User")
+        };
+        let anonymous_id = if anon { str_val(r.asset_anonymous_id.as_deref()) } else { Value::Null };
         assessed.push(obj(
             vec![
-                (
-                    "anonymizedUser",
-                    obj(
-                        vec![("_id", Value::String(r.user_id.to_string())), ("displayName", str_val(short.as_deref()))],
-                        "User",
-                    ),
-                ),
-                ("anonymousId", Value::Null),
+                ("anonymizedUser", user),
+                ("anonymousId", anonymous_id),
                 ("workflowState", Value::String(r.workflow_state.clone())),
                 ("assetSubmissionType", str_val(r.asset_submission_type.as_deref())),
                 ("assetId", Value::String(r.asset_id.to_string())),
