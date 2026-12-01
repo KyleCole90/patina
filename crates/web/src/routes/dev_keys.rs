@@ -5,6 +5,7 @@
 
 mod input;
 mod json;
+mod lti_config;
 mod scopes;
 
 use axum::Router;
@@ -22,7 +23,7 @@ use canvas_policy::load::{Scope, load};
 use serde_json::{Value, json};
 
 use self::input::{Attrs, Input, Submitted};
-use self::json::{Opts, key_json};
+use self::json::{Lti, Opts, key_json};
 use super::ported;
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Page};
@@ -152,6 +153,10 @@ impl<'a> Env<'a> {
 
     /// `Account.site_admin.feature_enabled?(flag)`.
     async fn site_admin_flag(&self, flag: &str) -> Result<bool, Fallback> {
+        self.account_flag(self.site_admin, flag).await
+    }
+
+    async fn account_flag(&self, account_id: i64, flag: &str) -> Result<bool, Fallback> {
         let env = FlagEnv {
             pool: self.pool,
             registry: &self.call.ctx.app.flags,
@@ -159,7 +164,7 @@ impl<'a> Env<'a> {
             domain_root_account_id: Some(self.call.ctx.domain_root_account.id),
             local: self.call.ctx.app.test_mode,
         };
-        let target = Target::account(&env, self.site_admin).await?;
+        let target = Target::account(&env, account_id).await?;
         Ok(env.feature_enabled(&target, flag).await?)
     }
 
@@ -217,11 +222,68 @@ impl<'a> Env<'a> {
         chain.reverse();
         let mut out = Vec::with_capacity(keys.len());
         for k in keys {
-            json::plain(k)?;
             let binding = store::binding_for(self.pool, k, self.site_admin, &chain).await?;
-            out.push(key_json(k, binding.as_ref(), opts)?);
+            let lti = self.lti_parts(k, context, opts).await?;
+            out.push(key_json(k, binding.as_ref(), opts, lti)?);
         }
         Ok(Value::Array(out))
+    }
+
+    /// The key's LTI associations, as `developer_key_json` reads them. An
+    /// overlay, a manual configuration, or a registration with no
+    /// configuration (Rails raises) falls back.
+    async fn lti_parts(&self, k: &Key, context: &AccountRow, opts: &Opts) -> Result<Lti, Fallback> {
+        use canvas_db::dev_keys_lti as dkl;
+        let ims = dkl::ims_for_key(self.pool, k.id).await?;
+        if ims.len() > 1 {
+            return Err(Fallback("LTI developer key several ims registrations"));
+        }
+        let ims = ims.into_iter().next();
+        let reg = match k.lti_registration_id {
+            Some(id) => Some(dkl::registration(self.pool, id).await?.ok_or(Fallback("LTI developer key registration row"))?),
+            None => None,
+        };
+        let registration_workflow_state = if k.is_lti_key && self.account_flag(resolved_root(context), "lti_deactivate_registrations").await? {
+            Some(reg.as_ref().map_or(Value::Null, |r| json!(r.workflow_state)))
+        } else {
+            None
+        };
+        let mut lti = Lti {
+            registration_workflow_state,
+            tool_configuration: Value::Null,
+            ims_registration: Value::Null,
+            has_ims_registration: ims.is_some(),
+        };
+        if !opts.include_tool_config {
+            return Ok(lti);
+        }
+        // `Lti::Registration#canvas_configuration(context:)`: its own IMS registration
+        let registration_config = |id: i64| async move {
+            let r = dkl::registration(self.pool, id).await?.ok_or(Fallback("LTI developer key registration row"))?;
+            if r.has_overlays {
+                return Err(Fallback("LTI developer key overlay"));
+            }
+            let mut rows = dkl::ims_for_registration(self.pool, id).await?;
+            if rows.len() > 1 {
+                return Err(Fallback("LTI developer key several ims registrations"));
+            }
+            match rows.pop() {
+                Some(row) => Ok((row.id, lti_config::from_internal(lti_config::internal_lti_configuration(&row)?)?)),
+                None if r.has_manual_configuration => Err(Fallback("LTI developer key manual configuration")),
+                None => Err(Fallback("LTI developer key registration without configuration")),
+            }
+        };
+        if let Some(id) = k.lti_registration_id {
+            lti.tool_configuration = registration_config(id).await?.1;
+        }
+        if let Some(row) = &ims {
+            let id = row.lti_registration_id.ok_or(Fallback("LTI developer key ims registration without lti_registration"))?;
+            if registration_config(id).await?.0 != row.id {
+                return Err(Fallback("LTI developer key ims registration mismatch"));
+            }
+            lti.ims_registration = lti_config::ims_as_json(row, |id| opts.global(id))?;
+        }
+        Ok(lti)
     }
 
     async fn key_json(&self, id: i64, context: &AccountRow) -> Outcome {

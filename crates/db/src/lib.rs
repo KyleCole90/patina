@@ -34,6 +34,7 @@ pub mod canvadoc_rows;
 pub mod config;
 pub mod llm_rows;
 pub mod developer_keys;
+pub mod dev_keys_lti;
 pub mod dev_keys_store;
 pub mod discussions_anon;
 pub mod discussions_store;

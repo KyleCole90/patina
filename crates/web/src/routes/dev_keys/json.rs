@@ -47,8 +47,20 @@ pub fn plain(k: &Key) -> Result<(), Fallback> {
     Ok(())
 }
 
-pub fn key_json(k: &Key, binding: Option<&Binding>, opts: &Opts) -> Result<Value, Fallback> {
-    plain(k)?;
+/// What `developer_key_json` reads through the key's LTI associations.
+pub struct Lti {
+    /// `lti_registration_workflow_state`, when `lti_deactivate_registrations`
+    /// is on and the key `is_lti_key`.
+    pub registration_workflow_state: Option<Value>,
+    /// `key.lti_registration&.canvas_configuration(context:)` (with `include_tool_config`).
+    pub tool_configuration: Value,
+    /// `key.ims_registration` as JSON (with `include_tool_config`).
+    pub ims_registration: Value,
+    /// `key.ims_registration?`
+    pub has_ims_registration: bool,
+}
+
+pub fn key_json(k: &Key, binding: Option<&Binding>, opts: &Opts, lti: Lti) -> Result<Value, Fallback> {
     let mut h = Map::new();
     let at = |t: NaiveDateTime| json!(time(Utc.from_utc_datetime(&t)));
     // api_json(only: ...): the attributes in the list's order
@@ -95,6 +107,9 @@ pub fn key_json(k: &Key, binding: Option<&Binding>, opts: &Opts) -> Result<Value
     if let Some(b) = binding {
         h.insert("developer_key_account_binding".into(), binding_json(b, opts.context, opts));
     }
+    if let Some(ws) = lti.registration_workflow_state {
+        h.insert("lti_registration_workflow_state".into(), ws);
+    }
     if opts.inherited {
         let from = if k.account_id.is_some() { "federated_parent" } else { "global" };
         h.insert("inherited_from".into(), json!(from));
@@ -106,12 +121,11 @@ pub fn key_json(k: &Key, binding: Option<&Binding>, opts: &Opts) -> Result<Value
         h.insert("visible".into(), json!(k.visible));
     }
     if opts.include_tool_config {
-        // no lti_registration and no ims_registration (`plain`)
-        h.insert("tool_configuration".into(), Value::Null);
-        h.insert("lti_registration".into(), Value::Null);
+        h.insert("tool_configuration".into(), lti.tool_configuration);
+        h.insert("lti_registration".into(), lti.ims_registration);
     }
     h.insert("is_lti_key".into(), json!(k.is_lti_key));
-    h.insert("is_lti_registration".into(), json!(false));
+    h.insert("is_lti_registration".into(), json!(lti.has_ims_registration));
     h.insert("id".into(), json!(opts.global(k.id)));
     Ok(Value::Object(h))
 }
