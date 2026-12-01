@@ -13,6 +13,7 @@
 //!   `destroy`, plus named-reason fallback for `annotation_notification`.
 //! - `submissions#create`: named-reason fallback for `submit_homework`.
 
+mod canvadoc_links;
 mod checkpoints;
 mod files_and_comments;
 mod peer_reviews;

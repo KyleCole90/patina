@@ -199,6 +199,23 @@
               data-submission-type="{{ submission_type }}"
             ></td>
             <td class="file-upload-submission-attachment">
+            {%- if att.canvadoc %}
+                <a
+                  href={{ att.preview_url }}
+                  data-tooltip title="{{ att.canvadoc.preview_document }}"
+                  class="modal_preview_link Button--link"
+                  role="button"
+                  data-attachment_id="{{ att.id }}"
+                  data-submission_id="{{ submission_id }}"
+                  data-dialog-title="{{ att.display_name }}"
+                  {{ att.canvadoc.attributes }}
+                >
+                  {{ att.canvadoc.button_text }}
+                </a>
+              {%- if att.canvadoc.unread %}
+                  <span class="submission_annotation unread_indicator" aria-hidden="true"></span>
+              {%- endif %}
+            {%- endif %}
             </td>
           </tr>
         {%- endfor %}

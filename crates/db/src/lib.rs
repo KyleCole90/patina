@@ -30,6 +30,7 @@ pub mod courses_self_enroll;
 pub mod courses_settings_rows;
 pub mod dashboard_rows;
 pub mod conference_join_rows;
+pub mod canvadoc_rows;
 pub mod config;
 pub mod llm_rows;
 pub mod developer_keys;

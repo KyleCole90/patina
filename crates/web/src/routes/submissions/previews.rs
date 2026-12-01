@@ -851,9 +851,51 @@ async fn preview_show_action(
             }
         }
         if !att_ids.is_empty() {
-            if sdb::plugin_setting_enabled(pool, "canvadocs").await? {
-                return Err(Fallback("submissions/previews#show canvadocs"));
-            }
+            // `Canvadocs.enabled?`: each canvadocable file gets its preview link
+            let canvadocs = match canvas_db::canvadoc_rows::canvadocs_settings(pool).await? {
+                None => None,
+                Some(settings) => {
+                    if req.params.has("access_token") {
+                        return Err(Fallback("submissions/previews#show canvadocs access_token"));
+                    }
+                    // `user_type(@context, @current_user)`: no enrollment asks the account
+                    let enrollment_type = match canvas_db::canvadoc_rows::first_enrollment_type(pool, cid, viewer).await? {
+                        Some(t) => {
+                            let t = t.trim_end_matches("Enrollment").to_ascii_lowercase();
+                            if matches!(t.as_str(), "studentview" | "observer") { "student".to_string() } else { t }
+                        }
+                        None => return Err(Fallback("submissions/previews#show canvadocs user_type admin")),
+                    };
+                    let anon = if course_shell.can("manage_grades") {
+                        json!(canvas_db::canvadoc_rows::anonymous_instructor_annotations(pool, asg.id).await?)
+                    } else {
+                        json!(false)
+                    };
+                    let annotations_supported = super::canvadoc_links::annotations_supported(settings.as_deref());
+                    Some(super::canvadoc_links::Canvadocs {
+                        annotations_supported,
+                        iwork: super::super::groups_collab::collab_conf_html::account_flag_enabled(
+                            &req,
+                            &shell,
+                            shell.root.id,
+                            "docviewer_enable_iwork_files",
+                        )
+                        .await?,
+                        anonymous_instructor_annotations: anon,
+                        submission_id: sub.id,
+                        enrollment_type: Some(enrollment_type),
+                        user_global_id: shell.global_id(viewer),
+                        unread: sdb::user_preference_truthy(pool, viewer, "unread_submission_annotations", shell.global_id(sub.id))
+                            .await?,
+                        hmac_key: req.ctx.app.encryption_keys.first().cloned().ok_or(Fallback("no encryption key"))?,
+                        base_url: shell.base_url.clone(),
+                    })
+                }
+            };
+            let canvadoc_rows: HashMap<i64, canvas_db::canvadoc_rows::CanvadocAttachment> = match &canvadocs {
+                Some(_) => canvas_db::canvadoc_rows::canvadoc_attachments(pool, &att_ids).await?.into_iter().map(|a| (a.id, a)).collect(),
+                None => HashMap::new(),
+            };
             let att_map: HashMap<i64, sdb::PreviewAttachmentRow> =
                 sdb::find_preview_attachments(pool, &att_ids)
                     .await?
@@ -891,8 +933,13 @@ async fn preview_show_action(
                     } else {
                         String::new()
                     };
+                    let canvadoc = match (&canvadocs, canvadoc_rows.get(&att.id)) {
+                        (Some(c), Some(row)) => c.link(row, att.display_name.as_deref().unwrap_or(""))?,
+                        _ => None,
+                    };
                     attachments_ctx.push(context! {
                         id => att.id,
+                        canvadoc,
                         preview_url,
                         mime_class => mime_class(att.content_type.as_deref()),
                         display_name => att.display_name.as_deref().unwrap_or(""),
