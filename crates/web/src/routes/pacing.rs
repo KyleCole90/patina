@@ -60,7 +60,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/courses/{course_id}/course_pacing", ported(post(course_pacing_create)))
         .route(
             "/api/v1/courses/{course_id}/course_pacing/{id}",
-            ported(put(course_pacing_update).delete(course_pacing_destroy)),
+            ported(get(course_pacing_show).put(course_pacing_update).delete(course_pacing_destroy)),
         )
         .route("/api/v1/courses/{course_id}/blackout_dates", ported(put(blackout_dates_bulk_update)))
 }
@@ -113,6 +113,22 @@ async fn course_pacing_create(State(app): State<AppState>, Path(course): Path<St
         }
         english(&call, lang.as_deref()).await?;
         writes::create_course_pace(call, course).await
+    })
+    .await
+}
+
+async fn course_pacing_show(
+    State(app): State<AppState>,
+    Path((course, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| async move {
+        if call.ctx.login.as_ref().is_some_and(|l| l.real.is_some()) {
+            return Err(Fallback("masquerading"));
+        }
+        english(&call, lang.as_deref()).await?;
+        show_action(call, course, id).await
     })
     .await
 }
@@ -512,6 +528,54 @@ async fn pace_contexts_action(call: Call, raw_course: String) -> Outcome {
 }
 
 /// `GET /api/v1/courses/:course_id/course_pacing/new` (`course_paces#new`).
+/// `course_paces#api_show`: before_actions load the course, check the
+/// flag and find the pace (404s), then the action authorizes.
+async fn show_action(call: Call, raw_course: String, raw_id: String) -> Outcome {
+    if call.params.has("enrollment_id") || call.params.has("course_section_id") {
+        return Err(Fallback("api_show with non-course context param"));
+    }
+    let course = match find_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    if let Some(res) = ensure_pacing_enabled(&call, &course) {
+        return Ok(res);
+    }
+    let pace_id = local_id(&call, &raw_id).await?;
+    let pool = call.ctx.app.db.default_pool();
+    let Some(pace) = db::find_course_pace(pool, course.id, pace_id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    if let Some(res) = authorize_course(&call, &course, GRANULAR_MANAGE_COURSE_CONTENT).await? {
+        return Ok(res);
+    }
+    let chain = db::account_chain(pool, course.account_id).await?;
+    ensure_utc_course(&call, &course, &chain)?;
+    let flags = course_flags(&call, &course).await?;
+    let now = call.ctx.clock.now_naive();
+    let progress = resolve_load_and_run_progress(pool, pace.id, &call.origin, now).await?;
+    let model = PaceModel::from_row(&pace, db::pace_module_items(pool, pace.id).await?);
+    let term = db::find_term(pool, course.enrollment_term_id)
+        .await?
+        .ok_or(Fallback("enrollment term"))?;
+    let all_paces = db::course_paces_not_deleted(pool, course.id).await?;
+    let pace_json = course_pace_json(
+        pool,
+        &model,
+        &course,
+        &term,
+        &all_paces,
+        flags.skip_selected_days,
+        flags.mastery_paths,
+        now,
+    )
+    .await?;
+    let mut body = Map::new();
+    body.insert("course_pace".into(), pace_json);
+    body.insert("progress".into(), progress.unwrap_or(Value::Null));
+    Ok(call.json(Value::Object(body)))
+}
+
 async fn new_action(call: Call, raw_course: String) -> Outcome {
     let pool = call.ctx.app.db.default_pool();
     enum Ctx {
