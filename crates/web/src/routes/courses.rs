@@ -895,7 +895,11 @@ async fn users_action(call: Call, raw: String, lang: Option<String>) -> Outcome 
     let desc = false;
 
     // Backcompat `limit` param: `params[:per_page] ||= params[:limit]`
-    let mut page = Page::from_params(params, 0).ok_or(Fallback("users invalid page"))?;
+    // `Folio::InvalidPage` on a non-numeric or non-positive page: a 404
+    // through `rescue_responses`, not a `RecordNotFound`
+    let Some(mut page) = Page::from_params(params, 0) else {
+        return Ok(call.error(ApiError::Status(axum::http::StatusCode::NOT_FOUND)));
+    };
     if params.get("per_page").is_none() {
         if let Some(lim_str) = params.get("limit") {
             let n = api::paginate::ruby_to_i(lim_str);
