@@ -7,6 +7,7 @@ publish.workspace = true
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query", "json"] }
 base64 = "0.22"
+bcrypt = "0.17"
 canvas-a11y = { path = "../a11y" }
 canvas-core = { path = "../core" }
 canvas-db = { path = "../db" }
@@ -24,6 +25,7 @@ minijinja = { version = "2", default-features = false, features = ["builtins", "
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
+tokio = { version = "1", features = ["net", "time"] }
 tracing = "0.1"
 yaml-rust2 = "0.10"
 
