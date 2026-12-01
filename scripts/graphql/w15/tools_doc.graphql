@@ -1,0 +1,44 @@
+
+  query GetExternalToolsQuery($courseId: ID!, $after: String) {
+    course: legacyNode(_id: $courseId, type: Course) {
+      ... on Course {
+        externalToolsConnection(first: 100, after: $after, filter: {placementList: [link_selection, resource_selection]}) {
+          nodes {
+            _id
+            name
+            description
+            domain
+            url
+            placements {
+              courseAssignmentsMenu {
+                title
+                url
+              }
+              moduleIndexMenuModal {
+                title
+                url
+              }
+              assignmentSelection {
+                title
+                url
+              }
+              linkSelection {
+                title
+                url
+              }
+              moduleMenuModal {
+                title
+                url
+              }
+            }
+          }
+          pageInfo {
+            hasNextPage
+            hasPreviousPage
+            endCursor
+            startCursor
+          }
+        }
+      }
+    }
+  }

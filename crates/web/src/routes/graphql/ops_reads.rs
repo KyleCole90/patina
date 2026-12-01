@@ -2513,8 +2513,9 @@ async fn viewable_submissions(req: &GqlRequest) -> Outcome {
     Ok(req.call.json(data_response(data)))
 }
 
-/// `GetExternalToolsQuery` (modules "add item" tool list) when the course and
-/// its accounts have no tools: an empty `externalToolsConnection`.
+/// `GetExternalToolsQuery` (modules "add item" tool list):
+/// `Lti::ContextToolFinder.all_tools_for(course, placements: [link_selection,
+/// resource_selection])` for LTI 1.1 tools.
 async fn get_external_tools(req: &GqlRequest) -> Outcome {
     let pool = req.call.ctx.app.db.default_pool();
     if var_str(&req.variables, "after").is_some() {
@@ -2538,22 +2539,105 @@ async fn get_external_tools(req: &GqlRequest) -> Outcome {
         .into_iter()
         .map(|a| a.id)
         .collect();
-    if rdb::any_external_tool(pool, course_id, &chain).await.map_err(db_err)? {
-        return Err(Fallback("graphql: GetExternalToolsQuery course has tools"));
-    }
+    let tools = if rdb::any_external_tool(pool, course_id, &chain).await.map_err(db_err)? {
+        external_tool_nodes(pool, course_id, &chain).await?
+    } else {
+        vec![]
+    };
+    // graphql-ruby's offset cursors
+    let cursor = |i: usize| Value::String(super::helpers::encode_cursor(i));
     let mut pi = Map::new();
     pi.insert("hasNextPage".into(), Value::Bool(false));
     pi.insert("hasPreviousPage".into(), Value::Bool(false));
-    pi.insert("endCursor".into(), Value::Null);
-    pi.insert("startCursor".into(), Value::Null);
+    pi.insert("endCursor".into(), if tools.is_empty() { Value::Null } else { cursor(tools.len()) });
+    pi.insert("startCursor".into(), if tools.is_empty() { Value::Null } else { cursor(1) });
     let mut conn = Map::new();
-    conn.insert("nodes".into(), Value::Array(vec![]));
+    conn.insert("nodes".into(), Value::Array(tools));
     conn.insert("pageInfo".into(), Value::Object(pi));
     let mut c = Map::new();
     c.insert("externalToolsConnection".into(), Value::Object(conn));
     let mut data = Map::new();
     data.insert("course".into(), Value::Object(c));
     Ok(req.call.json(data_response(data)))
+}
+
+/// The `ExternalTool` nodes of [`get_external_tools`], in `all_tools_for`'s order
+/// (`best_unicode_collation_key(name), id`).
+async fn external_tool_nodes(pool: &canvas_db::PgPool, course_id: i64, chain: &[i64]) -> Result<Vec<Value>, Fallback> {
+    use crate::routes::lti::settings as ls;
+    let fb = || Fallback("graphql: GetExternalToolsQuery course has tools");
+    let all = canvas_db::lti_rows::list_active_tools_for_contexts(pool, &[course_id], chain, &[])
+        .await
+        .map_err(db_err)?;
+    let ids: Vec<i64> = all.iter().map(|t| t.id).collect();
+    let placements = canvas_db::lti_rows::placements_for_tools(pool, &ids).await.map_err(db_err)?;
+    // `ContextExternalTool.placements(link_selection, resource_selection)`: a
+    // placement row, or LTI 1.1's default `link_selection`
+    let has_row = |id: i64| {
+        placements
+            .iter()
+            .any(|(t, p)| *t == id && (p == "link_selection" || p == "resource_selection"))
+    };
+    let blank = |s: &Option<String>| s.as_deref().is_none_or(str::is_empty);
+    let mut tools: Vec<_> = all
+        .into_iter()
+        .filter(|t| {
+            has_row(t.id) || (t.lti_version == "1.1" && !t.not_selectable && !(blank(&t.url) && blank(&t.domain)))
+        })
+        .collect();
+    // 1.3 tools go through context controls; ICU collation is only modeled
+    // for plain ASCII names that don't tie case-insensitively
+    if tools.len() > 100 || tools.iter().any(|t| t.lti_version != "1.1") {
+        return Err(fb());
+    }
+    if tools.len() > 1 {
+        if tools.iter().any(|t| !t.name.chars().all(|c| c.is_ascii_alphanumeric() || c == ' ')) {
+            return Err(fb());
+        }
+        tools.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.id.cmp(&b.id)));
+        if tools
+            .windows(2)
+            .any(|w| w[0].name != w[1].name && w[0].name.eq_ignore_ascii_case(&w[1].name))
+        {
+            return Err(fb());
+        }
+    }
+    let mut out = Vec::with_capacity(tools.len());
+    for t in &tools {
+        let settings = ls::parse_settings(t.settings.as_deref())?;
+        let str_or_null = |v: Option<&str>| v.map_or(Value::Null, |s| Value::String(s.to_string()));
+        // `login_or_launch_url` for a 1.1 tool: `settings[:url] || url`
+        let url = settings
+            .get("url")
+            .and_then(Value::as_str)
+            .or(t.url.as_deref());
+        // `PlacementsInterface#placements`: one entry per placement row
+        let place = |ty: &str| -> Value {
+            if !placements.iter().any(|(id, p)| *id == t.id && p == ty) {
+                return Value::Null;
+            }
+            let u = match ls::extension_setting_prop(t, &settings, ty, "url") {
+                Value::Null => ls::extension_default_value(t, ty, "url"),
+                v => v,
+            };
+            json!({"title": ls::label_for(t, &settings, Some(ty), "en"), "url": u})
+        };
+        out.push(json!({
+            "_id": t.id.to_string(),
+            "name": t.name,
+            "description": str_or_null(t.description.as_deref()),
+            "domain": str_or_null(t.domain.as_deref()),
+            "url": str_or_null(url),
+            "placements": {
+                "courseAssignmentsMenu": place("course_assignments_menu"),
+                "moduleIndexMenuModal": place("module_index_menu_modal"),
+                "assignmentSelection": place("assignment_selection"),
+                "linkSelection": place("link_selection"),
+                "moduleMenuModal": place("module_menu_modal"),
+            },
+        }));
+    }
+    Ok(out)
 }
 
 /// `Course#users_visible_to(current_user)` for roster queries: `None` when the
