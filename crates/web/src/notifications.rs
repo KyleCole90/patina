@@ -541,6 +541,44 @@ pub(crate) fn event_date_changed(
     }
 }
 
+/// `new_event_created.email.erb` and `.email.html.erb` for a course event (non-series), in UTC.
+pub(crate) fn new_event_created(
+    base: &str,
+    course_id: i64,
+    course_name: &str,
+    event_id: i64,
+    title: &str,
+    start_at: Option<chrono::NaiveDateTime>,
+    end_at: Option<chrono::NaiveDateTime>,
+    now: chrono::NaiveDateTime,
+) -> Rendered {
+    let link = format!("{base}/courses/{course_id}/calendar_events/{event_id}");
+    let dt = |d| canvas_serializers::locked_for::datetime_string_event(d, now);
+    let when = match (start_at, end_at) {
+        (None, None) => "No Time Set".to_string(),
+        (Some(s), None) => dt(s),
+        (Some(s), Some(e)) if e == s => dt(s),
+        (Some(s), Some(e)) => format!("from {} to {}", dt(s), dt(e)),
+        (None, Some(e)) => format!("from  to {}", dt(e)),
+    };
+    let sentence = format!("There's a new event scheduled for {course_name} that you should be aware of:");
+    let body = format!("\n{sentence}\n\n{title}\n\n  {when}\n\nYou can see details here:\n{link}\n");
+    let inner = format!(
+        "\n<p>{}</p>\n\n<p><strong>{}</strong></p>\n\n<p><em>\n    {}\n</em>\n</p>\n\n",
+        html_escape(&sentence),
+        html_escape(title),
+        html_escape(&when),
+    );
+    let footer = format!("<a href=\"{}\">\n    You can see details here\n  </a>", html_escape(&link));
+    Rendered {
+        subject: format!("New Event - {title}, {course_name}"),
+        body: with_footer(base, &body),
+        html_body: layout(base, &inner, Some(&footer)),
+        url: Some(link),
+        from_name: Some(course_name.to_string()),
+    }
+}
+
 /// `web_conference_invitation.email.erb` and `.email.html.erb` for a course conference.
 pub(crate) fn web_conference_invitation(base: &str, course_id: i64, course_name: &str, title: &str) -> Rendered {
     let link = format!("{base}/courses/{course_id}/conferences");
