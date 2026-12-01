@@ -52,6 +52,10 @@ pub struct Session {
     pub used_remember_me_token: bool,
     /// `session[:locale]`, `infer_locale`'s third source.
     pub has_locale: bool,
+    /// `browser_key`: the user agent checksum `browser_supported?` last saw.
+    pub browser_key: Option<i64>,
+    /// `browser_supported`, truthy or not, when the key is there.
+    pub browser_supported: Option<bool>,
     /// `enrollment_uuid`: an invitation the session accepted the link to,
     /// which the dashboard lists with the user's own.
     pub enrollment_uuid: bool,
@@ -97,6 +101,16 @@ pub fn rewritten(
         return None;
     }
     let plain = marshal::encode(&Value::Hash(std::rc::Rc::new(hash)));
+    let mut iv = [0u8; 16];
+    getrandom::fill(&mut iv).ok()?;
+    let sealed = key.seal(&plain, iv, u32::try_from(now).ok()?);
+    Some(format!("{COOKIE}={}; path=/; HttpOnly; SameSite=Lax", canvas_core::cookie::rack_escape(&sealed)))
+}
+
+/// The `Set-Cookie` value for a new session holding `entries`, sealed the
+/// way [`rewritten`] seals one.
+pub fn fresh(key: &CookieKey, now: i64, entries: Vec<(Value, Value)>) -> Option<String> {
+    let plain = marshal::encode(&Value::Hash(std::rc::Rc::new(marshal::RHash { entries, default: None })));
     let mut iv = [0u8; 16];
     getrandom::fill(&mut iv).ok()?;
     let sealed = key.seal(&plain, iv, u32::try_from(now).ok()?);
@@ -310,6 +324,8 @@ pub fn read_with_expiry(
         oauth2_oob: get("oauth2").is_some_and(|v| oauth2_oob(&v)),
         used_remember_me_token: get("used_remember_me_token").is_some_and(|v| !matches!(v, Value::Nil | Value::Bool(false))),
         has_locale: get("locale").is_some_and(|v| *v != Value::Nil),
+        browser_key: get("browser_key").and_then(Value::as_i64),
+        browser_supported: get("browser_supported").map(|v| !matches!(v, Value::Nil | Value::Bool(false))),
         enrollment_uuid: get("enrollment_uuid").is_some_and(|v| *v != Value::Nil),
         reported_avatars: hash
             .entries

@@ -2,6 +2,7 @@
 //! request goes to Rails through `proxy`, unchanged.
 
 pub mod api;
+mod browser_support;
 mod canvas_http;
 mod activity;
 mod auth;

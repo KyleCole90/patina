@@ -11,10 +11,15 @@
 //! before anything runs, since the locale or zone also applies to the
 //! response it renders.
 //!
+//! Also `browser_supported?`'s `browser_key` and `browser_supported`, which a
+//! layout page stores when the user agent changed (a new session for a
+//! request without one).
+//!
 //! [`Ctx::build`](crate::ctx::Ctx::build) records the user in the request's
 //! [`UserIdSlot`]; the layer writes the cookie after a Rust-served response
-//! below 400 (after_actions don't run when a filter halts or an action
-//! raises) that didn't already set the session cookie itself.
+//! that didn't already set the session cookie itself. Below 400 only for the
+//! user id and flash (after_actions don't run when a filter halts or an
+//! action raises); the browser keys a page wrote while rendering, always.
 
 use std::sync::{Arc, Mutex};
 
@@ -36,6 +41,8 @@ pub(crate) struct UserIdSlot(Arc<Mutex<Seen>>);
 #[derive(Default)]
 struct Seen {
     store: Option<i64>,
+    /// `browser_supported?`'s new `browser_key` and `browser_supported`.
+    browser: Option<(i64, bool)>,
     /// (`@current_user`, `@real_current_user`) global ids.
     header: Option<(i64, Option<i64>)>,
 }
@@ -48,9 +55,43 @@ impl UserIdSlot {
         }
     }
 
+    /// `browser_supported?` saw a user agent the session hasn't checked.
+    pub(crate) fn set_browser(&self, key: i64, supported: bool) {
+        if let Ok(mut g) = self.0.lock() {
+            g.browser = Some((key, supported));
+        }
+    }
+
+    /// Writes the session keys this request changed into `entries` (and
+    /// forgets them, so the session is written once). True when any changed.
+    pub(crate) fn apply(&self, entries: &mut Vec<(Value, Value)>) -> bool {
+        let (store, browser) = self.0.lock().map(|mut g| (g.store.take(), g.browser.take())).unwrap_or_default();
+        let mut changed = false;
+        let mut set = |k: &str, v: Value| {
+            let k = text(k);
+            match entries.iter_mut().find(|(e, _)| *e == k) {
+                Some((_, old)) => *old = v,
+                None => entries.push((k, v)),
+            }
+            changed = true;
+        };
+        if let Some(gid) = store {
+            set("user_id", Value::int(gid));
+        }
+        if let Some((key, supported)) = browser {
+            set("browser_key", Value::int(key));
+            set("browser_supported", Value::Bool(supported));
+        }
+        changed
+    }
+
     fn take(&self) -> Seen {
         self.0.lock().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default()
     }
+}
+
+fn text(s: &str) -> Value {
+    Value::Str(std::rc::Rc::new(RString { bytes: s.as_bytes().to_vec(), encoding: Encoding::Utf8 }))
 }
 
 /// `Shard.default.id * 10**13`, read once.
@@ -80,16 +121,25 @@ pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) ->
         .flat_map(|v| v.split(';'))
         .find_map(|c| c.trim().strip_prefix(session::COOKIE)?.strip_prefix('=').map(str::to_string));
     let clock = crate::ctx::request_clock(&app, req.headers());
+    let rc = req.extensions().get::<crate::request_context::RequestContext>().cloned();
     // `request.xhr? || request.format.to_s == "text/plain"`
     let discard_flash = {
         let h = |n: &str| req.headers().get(n).and_then(|v| v.to_str().ok()).unwrap_or("");
         h("x-requested-with").eq_ignore_ascii_case("XMLHttpRequest") || h("accept").starts_with("text/plain")
     };
     let mut res = next.run(req).await;
-    if res.extensions().get::<Proxied>().is_some() || res.status().as_u16() >= 400 {
+    if res.extensions().get::<Proxied>().is_some() {
         return res;
     }
-    let seen = slot.take();
+    // the after_actions (and what this layer models of load_user) stop at a
+    // 4xx or 5xx; what a page wrote while rendering (`browser_supported?`) stays
+    let failed = res.status().as_u16() >= 400;
+    let mut seen = slot.take();
+    if failed {
+        seen.store = None;
+        seen.header = None;
+    }
+    let discard_flash = discard_flash && !failed;
     if let Some((user, real)) = seen.header {
         let h = res.headers_mut();
         if !h.contains_key("x-canvas-user-id") {
@@ -101,35 +151,36 @@ pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) ->
             h.insert("x-canvas-real-user-id", HeaderValue::from(real));
         }
     }
-    let user_id = seen.store;
-    let (Some(raw), Some(key)) = (raw, app.cookie_key.as_ref()) else {
+    let Some(key) = app.cookie_key.as_ref() else {
         return res;
     };
-    if user_id.is_none() && !discard_flash {
+    if seen.store.is_none() && seen.browser.is_none() && !discard_flash {
         return res;
     }
     let prefix = format!("{}=", session::COOKIE);
     if res.headers().get_all(header::SET_COOKIE).iter().any(|v| v.to_str().is_ok_and(|c| c.starts_with(&prefix))) {
         return res;
     }
-    let text = |s: &str| Value::Str(std::rc::Rc::new(RString { bytes: s.as_bytes().to_vec(), encoding: Encoding::Utf8 }));
-    let cookie = session::rewritten(key, &raw, clock.now().timestamp(), |entries| {
-        let mut changed = false;
-        if discard_flash {
-            let before = entries.len();
-            entries.retain(|(k, _)| *k != text("flash"));
-            changed |= entries.len() != before;
-        }
-        if let Some(gid) = user_id {
-            let k = text("user_id");
-            match entries.iter_mut().find(|(e, _)| *e == k) {
-                Some((_, v)) => *v = Value::int(gid),
-                None => entries.push((k, Value::int(gid))),
+    let pending = UserIdSlot(Arc::new(Mutex::new(Seen { store: seen.store, browser: seen.browser, header: None })));
+    let now = clock.now().timestamp();
+    let cookie = match raw {
+        Some(raw) => session::rewritten(key, &raw, now, |entries| {
+            let mut changed = false;
+            if discard_flash {
+                let before = entries.len();
+                entries.retain(|(k, _)| *k != text("flash"));
+                changed |= entries.len() != before;
             }
-            changed = true;
-        }
-        changed
-    });
+            pending.apply(entries) || changed
+        }),
+        // a new session: the store's id, then what the request wrote
+        None if seen.browser.is_some() => rc.and_then(|rc| rc.session_id()).and_then(|sid| {
+            let mut entries = vec![(text("session_id"), text(&sid))];
+            pending.apply(&mut entries);
+            session::fresh(key, now, entries)
+        }),
+        None => None,
+    };
     if let Some(v) = cookie.and_then(|c| HeaderValue::from_str(&c).ok()) {
         res.headers_mut().append(header::SET_COOKIE, v);
     }

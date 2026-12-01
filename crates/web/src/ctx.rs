@@ -42,6 +42,10 @@ pub struct Ctx {
     pub native_app: bool,
     /// The request's page view (`page_view::layer`); `None` outside it.
     pub page_view: Option<crate::page_view::Slot>,
+    /// Session keys the response writes (`session_sync::layer`).
+    pub(crate) session_writes: Option<crate::session_sync::UserIdSlot>,
+    /// The `unsupported_browser_dismissed` cookie is set.
+    pub(crate) unsupported_browser_dismissed: bool,
 }
 
 /// The request's clock. Real outside test mode.
@@ -419,6 +423,8 @@ impl Ctx {
             test_host: test.test_host.map(str::to_string),
             page_view_request: matches!(parts.method, Method::GET | Method::HEAD) && !is_xhr,
             page_view: parts.extensions.get::<crate::page_view::Slot>().cloned(),
+            session_writes: parts.extensions.get::<crate::session_sync::UserIdSlot>().cloned(),
+            unsupported_browser_dismissed: cookie(&parts.headers, "unsupported_browser_dismissed").is_some_and(|v| !v.is_empty()),
             native_app: parts
                 .headers
                 .get(axum::http::header::USER_AGENT)

@@ -284,7 +284,18 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 js_env.insert("badge_counts".into(), json!({ "submissions": badge }));
             }
         }
-        js_env.insert("notices".into(), flash_notices(req, &page.flash_now, &page.flash_cleared));
+        let mut notices = flash_notices(req, &page.flash_now, &page.flash_cleared);
+        // `flash_notices`: `browser_supported?` first
+        if !browser_supported(req) && req.params.get("embedded").is_none() && !req.ctx.unsupported_browser_dismissed {
+            if let Value::Array(n) = &mut notices {
+                n.insert(0, json!({
+                    "type": "warning",
+                    "content": { "html": UNSUPPORTED_BROWSER },
+                    "classes": "unsupported_browser",
+                }));
+            }
+        }
+        js_env.insert("notices".into(), notices);
     }
     if page.active_tab.is_some() || !js_env.contains_key("active_context_tab") {
         js_env.insert("active_context_tab".into(), json!(page.active_tab));
@@ -673,6 +684,25 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     let cookie: String = form_urlencoded::byte_serialize(masked.as_bytes()).collect();
     h.append(header::SET_COOKIE, HeaderValue::from_str(&format!("_csrf_token={cookie}; path=/")).expect("cookie"));
     Ok(res)
+}
+
+/// `unsupported_browser`, in English.
+const UNSUPPORTED_BROWSER: &str = "Your browser does not meet the minimum requirements for Canvas. Please visit the <a href=\"https://community.canvaslms.com/t5/Canvas-Basics-Guide/What-are-the-browser-and-computer-requirements-for-Canvas/ta-p/66\">Canvas Community</a> for a complete list of supported browsers.";
+
+/// `ApplicationController#browser_supported?`: a user agent the session
+/// hasn't checked is checked and stored in it.
+fn browser_supported(req: &Req) -> bool {
+    let ua = req.user_agent.as_deref().unwrap_or("");
+    let key = crate::browser_support::key(ua);
+    let session = req.ctx.session.as_ref();
+    if session.and_then(|s| s.browser_key) == Some(key) {
+        return session.and_then(|s| s.browser_supported).unwrap_or(false);
+    }
+    let supported = crate::browser_support::supported(ua);
+    if let Some(w) = &req.ctx.session_writes {
+        w.set_browser(key, supported);
+    }
+    supported
 }
 
 /// `ApplicationController#flash_notices` for the session's flash.

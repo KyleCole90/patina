@@ -370,7 +370,16 @@ fn sweep_flash(app: &AppState, parts: &Parts, mut res: Response, now: i64) -> Re
         .flat_map(|v| v.split(';'))
         .find_map(|pair| pair.trim().strip_prefix(prefix.as_str()))
         .ok_or(Fallback("flash session reread"))?;
-    let cookie = crate::session::without_flash(key, raw, now).ok_or(Fallback("flash session reread"))?;
+    // the keys the request wrote go in the same cookie
+    let writes = parts.extensions.get::<crate::session_sync::UserIdSlot>();
+    let cookie = crate::session::rewritten(key, raw, now, |entries| {
+        entries.retain(|(k, _)| !matches!(k, canvas_core::marshal::Value::Str(s) if s.bytes == b"flash"));
+        if let Some(w) = writes {
+            w.apply(entries);
+        }
+        true
+    })
+    .ok_or(Fallback("flash session reread"))?;
     res.headers_mut().append(SET_COOKIE, axum::http::HeaderValue::from_str(&cookie).map_err(|_| Fallback("flash cookie"))?);
     Ok(res)
 }
