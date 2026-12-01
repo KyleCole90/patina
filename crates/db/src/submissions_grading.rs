@@ -3442,11 +3442,14 @@ pub async fn post_submission_for_comment(
     if has_cr {
         return Err(GradeError::Fallback("comment_post conditional release"));
     }
-    sqlx::query("UPDATE public.submissions SET posted_at = $2, updated_at = $2 WHERE id = $1")
-        .bind(submission_id)
-        .bind(now)
-        .execute(pool)
-        .await?;
+    // `update!(posted_at:)`: its `before_save :set_lti_id` fills a missing lti_id
+    sqlx::query(
+        "UPDATE public.submissions SET posted_at = $2, updated_at = $2, lti_id = COALESCE(lti_id, gen_random_uuid()::text) WHERE id = $1",
+    )
+    .bind(submission_id)
+    .bind(now)
+    .execute(pool)
+    .await?;
 
     post_submissions(
         pool,

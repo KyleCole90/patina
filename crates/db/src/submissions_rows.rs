@@ -1039,8 +1039,8 @@ pub async fn find_or_create_submission_minimal(
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO public.submissions
             (assignment_id, user_id, course_id, root_account_id, workflow_state,
-             grade_matches_current_submission, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, 'unsubmitted', TRUE, $5, $5)
+             grade_matches_current_submission, created_at, updated_at, lti_id)
+         VALUES ($1, $2, $3, $4, 'unsubmitted', TRUE, $5, $5, gen_random_uuid()::text)
          ON CONFLICT (assignment_id, user_id) DO UPDATE SET updated_at = submissions.updated_at
          RETURNING id",
     )
