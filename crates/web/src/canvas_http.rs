@@ -1,5 +1,6 @@
 //! Outbound HTTP the way Rails makes it: `CanvasHttp.get` (gems/canvas_http)
-//! inside `Canvas.timeout_protection` (lib/base/canvas.rb).
+//! inside `Canvas.timeout_protection` (lib/base/canvas.rb), and Faraday's
+//! default connection posting a form (Signet's OAuth2 token refresh).
 //!
 //! `CanvasHttp` checks the host against its blocked IP ranges and its Redis
 //! circuit breaker, connects with a 5 s open timeout and a 30 s read
@@ -207,9 +208,23 @@ fn trip_if_necessary(host: &str, test_mode: bool) {
     }
 }
 
-/// One request: (status, Location, body).
+/// One GET as `CanvasHttp` sends it: (status, Location, body).
 async fn fetch(u: &Url, addrs: &[std::net::SocketAddr]) -> Result<(u16, Option<String>, Vec<u8>), HttpError> {
-    let tcp = tokio::time::timeout(OPEN_TIMEOUT, TcpStream::connect(addrs))
+    let head = format!("GET {} HTTP/1.1\r\nAccept-Encoding: identity\r\nAccept: */*\r\nUser-Agent: Ruby\r\n", u.path);
+    send(u, addrs, head, &[], OPEN_TIMEOUT, READ_TIMEOUT).await
+}
+
+/// One request: the request line and headers in `head` (Host and Connection
+/// are added), then `body`.
+async fn send(
+    u: &Url,
+    addrs: &[std::net::SocketAddr],
+    head: String,
+    body: &[u8],
+    open_timeout: Duration,
+    read_timeout: Duration,
+) -> Result<(u16, Option<String>, Vec<u8>), HttpError> {
+    let tcp = tokio::time::timeout(open_timeout, TcpStream::connect(addrs))
         .await
         .map_err(|_| HttpError::OpenTimeout)?
         .map_err(|e| HttpError::Io(e.to_string()))?;
@@ -218,29 +233,70 @@ async fn fetch(u: &Url, addrs: &[std::net::SocketAddr]) -> Result<(u16, Option<S
     } else {
         format!("{}:{}", u.host, u.port)
     };
-    let request = format!(
-        "GET {} HTTP/1.1\r\nAccept-Encoding: identity\r\nAccept: */*\r\nUser-Agent: Ruby\r\nHost: {host_header}\r\nConnection: close\r\n\r\n",
-        u.path
-    );
+    let mut request = format!("{head}Host: {host_header}\r\nConnection: close\r\n\r\n").into_bytes();
+    request.extend_from_slice(body);
     if u.https {
         let name = ServerName::try_from(u.host.clone()).map_err(|_| HttpError::Url)?;
         // `ssl_timeout` is the open timeout
-        let stream = tokio::time::timeout(OPEN_TIMEOUT, tls().connect(name, tcp))
+        let stream = tokio::time::timeout(open_timeout, tls().connect(name, tcp))
             .await
             .map_err(|_| HttpError::OpenTimeout)?
             .map_err(|e| HttpError::Io(e.to_string()))?;
-        exchange(stream, &request).await
+        exchange(stream, &request, read_timeout).await
     } else {
-        exchange(tcp, &request).await
+        exchange(tcp, &request, read_timeout).await
     }
 }
 
-async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(mut s: S, request: &str) -> Result<(u16, Option<String>, Vec<u8>), HttpError> {
-    s.write_all(request.as_bytes()).await.map_err(|e| HttpError::Io(e.to_string()))?;
+/// Faraday's default connection (`Net::HTTP`, 60 s timeouts, no redirects,
+/// no host checks) posting a form, as Signet does for an OAuth2 token.
+pub async fn faraday_post_form(url: &str, form: &[(&str, &str)]) -> Result<HttpResponse, HttpError> {
+    const NET_HTTP_TIMEOUT: Duration = Duration::from_secs(60);
+    let u = parse(url, None).ok_or(HttpError::Url)?;
+    let addrs: Vec<std::net::SocketAddr> =
+        tokio::net::lookup_host((u.host.as_str(), u.port)).await.map_err(|_| HttpError::Unresolvable)?.collect();
+    if addrs.is_empty() {
+        return Err(HttpError::Unresolvable);
+    }
+    // `Addressable::URI.form_encode`
+    let body = form
+        .iter()
+        .map(|(k, v)| format!("{}={}", form_escape(k), form_escape(v)))
+        .collect::<Vec<_>>()
+        .join("&");
+    let head = format!(
+        "POST {} HTTP/1.1\r\nUser-Agent: Faraday v2.14.1\r\nContent-Type: application/x-www-form-urlencoded\r\nAccept-Encoding: identity\r\nAccept: */*\r\nContent-Length: {}\r\n",
+        u.path,
+        body.len()
+    );
+    let (status, _, body) = send(&u, &addrs, head, body.as_bytes(), NET_HTTP_TIMEOUT, NET_HTTP_TIMEOUT).await?;
+    Ok(HttpResponse { status, body })
+}
+
+/// `Addressable::URI.form_encode`'s escaping: unreserved characters stay,
+/// a space is `+`, everything else is `%XX`.
+fn form_escape(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => out.push(b as char),
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
+    mut s: S,
+    request: &[u8],
+    read_timeout: Duration,
+) -> Result<(u16, Option<String>, Vec<u8>), HttpError> {
+    s.write_all(request).await.map_err(|e| HttpError::Io(e.to_string()))?;
     let mut raw = Vec::new();
     let mut buf = [0u8; 16 * 1024];
     loop {
-        let n = match tokio::time::timeout(READ_TIMEOUT, s.read(&mut buf)).await {
+        let n = match tokio::time::timeout(read_timeout, s.read(&mut buf)).await {
             Err(_) => return Err(HttpError::ReadTimeout),
             Ok(Ok(n)) => n,
             // a TLS peer closing without close_notify still ends the body

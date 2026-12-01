@@ -51,6 +51,9 @@ pub async fn course_method_override(
     Path((ctx, id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
+    if !wants_json(&req) {
+        return super::collab_update::update_html(app, req, false, ctx, id).await;
+    }
     serve(app, req, Kind::Course, ctx, id, true).await
 }
 
@@ -67,6 +70,9 @@ pub async fn group_method_override(
     Path((ctx, id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
+    if !wants_json(&req) {
+        return super::collab_update::update_html(app, req, true, ctx, id).await;
+    }
     serve(app, req, Kind::Group, ctx, id, true).await
 }
 

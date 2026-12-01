@@ -6,6 +6,7 @@ mod bbb;
 mod categories;
 pub(crate) mod collab_conf;
 pub(crate) mod collab_conf_html;
+mod collab_update;
 mod collab_writes;
 mod conf_join;
 pub(crate) mod conf_writes;
