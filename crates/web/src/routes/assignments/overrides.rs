@@ -1464,14 +1464,26 @@ async fn update_action(
     let lock_at = parsed.lock_at.map(fancy_midnight);
     let due_changed = parsed.due_at_overridden != existing_ov.due_at_overridden
         || (parsed.due_at_overridden && due_at != existing_ov.due_at);
-    if store::assignment_in_any_context_module(pool, asg_id).await? {
-        return Err(Fallback("override update module progression relock"));
-    }
+    let relock_mods = super::relock::plan(&call, asg_id).await?;
     let needs_slm = (due_changed || parsed.student_ids.is_some())
         && store::assignment_has_any_submissions(pool, asg_id).await?;
+    // test mode: `run_if_overrides_changed_later!` runs inline (`delay_if_production`)
+    let test_inline = if call.ctx.app.test_mode {
+        if store::course_has_student_enrollments(pool, course.id).await?
+            && canvas_db::modules_rows::module_slm_blockers(pool, course.id, &[asg_id]).await?
+        {
+            return Err(Fallback("override update test_mode sync SLM edge case"));
+        }
+        Some(
+            perm.ask(|p| p.feature_enabled(p.site_admin(), "deprioritize_section_overrides_for_nonactive_enrollments"))
+                .await?,
+        )
+    } else {
+        None
+    };
     // with graded work the recompute changes scores: port it only where Rails'
     // `update_grades` (only_visible_to_overrides) holds and runs inline (test mode)
-    let inline_grades = if needs_slm && store::course_has_graded_submissions(pool, course.id).await? {
+    let inline_grades = if test_inline.is_none() && needs_slm && store::course_has_graded_submissions(pool, course.id).await? {
         if !(call.ctx.app.test_mode && asg.only_visible_to_overrides) {
             return Err(Fallback("override update graded submissions score recomputation"));
         }
@@ -1527,7 +1539,37 @@ async fn update_action(
     .await?;
     version_override(pool, ov_id, Some((&before, &DATES_LEAD)), now).await?;
 
-    if let Some(deprioritize) = inline_grades {
+    // `run_if_overrides_changed_later!` when the save changed something; an ADHOC
+    // student change relocks only `changed_student_ids`
+    let changed_students: Vec<i64> = match (&parsed.student_ids, rows.override_students.get(&ov_id)) {
+        (Some(new), old) if existing_st == "ADHOC" => {
+            let old = old.cloned().unwrap_or_default();
+            new.iter().filter(|u| !old.contains(u)).chain(old.iter().filter(|u| !new.contains(u))).copied().collect()
+        }
+        _ => Vec::new(),
+    };
+    let after = override_attrs(pool, ov_id).await?;
+    let override_changed = !changed_students.is_empty() || !before.same_except_updated_at(&after);
+    if override_changed && !relock_mods.is_empty() {
+        let only = (!changed_students.is_empty()).then_some(changed_students.as_slice());
+        super::relock::apply(&call, course.id, &relock_mods, only, now).await?;
+    }
+
+    if let Some(deprioritize) = test_inline {
+        if override_changed {
+            // `SubmissionLifecycleManager.recompute(self, update_grades: only_visible_to_overrides?)`
+            canvas_db::modules_rows::recompute_slm_for_assignments(
+                pool,
+                course.id,
+                course.root_account_id,
+                &[asg_id],
+                asg.only_visible_to_overrides,
+                deprioritize,
+                now,
+            )
+            .await?;
+        }
+    } else if let Some(deprioritize) = inline_grades {
         canvas_db::modules_rows::recompute_slm_for_module_assignments(
             pool,
             course.id,

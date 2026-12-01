@@ -1487,6 +1487,22 @@ async fn update_assignment_inner(
             return Err(Fallback("learning_object_dates update assignment user time zone"));
         }
     }
+    // `SubmissionLifecycleManager.recompute` runs inline in test mode
+    // (`delay_if_production`), as the API update's does
+    let needs_slm = store::course_has_student_enrollments(pool, course.id).await?
+        || store::assignment_has_any_submissions(pool, asg_id).await?;
+    // `@overrides_affected > 0 || cached_due_dates_changed`
+    let rails_slm = vis_changed || overrides_affected > 0 || new_due != existing.due_at;
+    let inline_slm = needs_slm && call.ctx.app.test_mode && rails_slm;
+    let deprioritize_nonactive = if inline_slm {
+        if canvas_db::modules_rows::module_slm_blockers(pool, course.id, &[asg_id]).await? {
+            return Err(Fallback("date_details assignment test_mode sync SLM edge case"));
+        }
+        perm.ask(|p| p.feature_enabled(p.site_admin(), "deprioritize_section_overrides_for_nonactive_enrollments"))
+            .await?
+    } else {
+        false
+    };
     // `update_api_assignment` versions the assignment and the overrides it saves
     let pre_attrs = canvas_db::assignment_versions::load_attrs(pool, asg_id)
         .await
@@ -1537,13 +1553,22 @@ async fn update_assignment_inner(
         &pre_attrs,
         &pre_override_stamps,
         call.params.has("due_at") || !call.params.has("assignment_overrides"),
+        &[],
         now,
     )
     .await?;
 
-    if store::course_has_student_enrollments(pool, course.id).await?
-        || store::assignment_has_any_submissions(pool, asg_id).await?
-    {
+    if inline_slm {
+        canvas_db::modules_rows::recompute_slm_for_module_assignments(
+            pool,
+            course.id,
+            course.root_account_id,
+            &[asg_id],
+            deprioritize_nonactive,
+            now,
+        )
+        .await?;
+    } else if needs_slm && !call.ctx.app.test_mode {
         super::enqueue_slm_recompute(
             pool,
             course.id,
@@ -1620,7 +1645,15 @@ async fn update_page_action(
             matches!(item, Param::Hash(h) if h.get("noop_id").and_then(Param::text).is_some_and(|s| !s.is_empty()))
         });
         if has_noop {
-            return Err(Fallback("learning_object_dates update page mastery paths noop"));
+            if store::course_is_blueprint_child(pool, course.id).await?
+                || store::is_master_course_child_content(pool, "WikiPage", page.id).await?
+            {
+                return Err(Fallback("learning_object_dates update page mastery paths noop"));
+            }
+            let prep = super::page_assignment::prepare(&call, &course, page.wiki_id, page.id).await?;
+            let asg_id = super::page_assignment::create(&call, &course, &prep).await?;
+            let (res, _, _) = update_assignment_inner(&call, &course, asg_id, false).await?;
+            return Ok(res);
         }
     }
 

@@ -14,11 +14,16 @@ mod date_details;
 mod duplicate;
 mod groups_api;
 mod index_page;
+mod moderation;
 mod overrides;
+mod page_assignment;
 mod pages;
+mod relock;
+mod peer_assign;
 mod peer_review_crud;
 mod resource_links;
 mod rubric_views;
+mod submittable;
 mod web_actions;
 
 pub(crate) use api_crud::{create_bare_for_rest_topic, create_for_topic, destroy_assignment_saves, publish_for_rest_topic, update_for_rest_topic, update_for_topic};

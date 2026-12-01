@@ -516,11 +516,19 @@ async fn assign_peer_reviews_action(
         .ask(|p| p.grants(&p.facts.coursework.assignments[&asg_id], me.map(UserId), "grade"))
         .await?;
     if !can_grade {
+        // the HTML form gets Rails' unauthorized page
+        if !wants_json {
+            return Err(Fallback("assignments#assign_peer_reviews unauthorized page"));
+        }
         return Ok(unauthorized(&call));
     }
-
-    let _ = wants_json;
-    Err(Fallback("assignments#assign_peer_reviews creates assessment requests and reminders"))
+    if wants_json {
+        return Err(Fallback("assignments#assign_peer_reviews json"));
+    }
+    super::peer_assign::assign(&call, course.id, asg_id, now).await?;
+    // `named_context_url(@context, :context_assignment_peer_reviews_url, @assignment.id)`
+    let loc = format!("{}/courses/{}/assignments/{}/peer_reviews", call.origin, course.id, asg_id);
+    Ok(crate::redirect::found(&loc))
 }
 
 // ---------------------------------------------------------------------------
@@ -1096,28 +1104,8 @@ async fn web_destroy_assignment_action(
         return Ok(unauthorized(&call));
     }
 
-    if store::is_master_course_child_content(pool, "Assignment", asg_id).await? {
-        return Err(Fallback("assignment destroy master course child"));
-    }
-    // submissions stay (the lifecycle job removes them later); linked items,
-    // the grading rubric association and Mastery Paths rows need their own destroys
-    if store::assignment_has_submittables_or_tags(pool, asg_id).await? {
-        return Err(Fallback("assignment destroy cascading submissions or linked items"));
-    }
-    if store::assignment_grading_rubric_association_active(pool, asg_id).await? {
-        return Err(Fallback("assignment destroy cascading rubric association"));
-    }
-    if store::assignment_has_conditional_release_rows(pool, asg_id).await? {
-        return Err(Fallback("assignment destroy cascading mastery paths"));
-    }
-    let has_students = store::course_has_student_enrollments(pool, course.id).await?;
-
-    store::soft_delete_assignment(pool, asg_id, existing.assignment_group_id, now).await?;
-    // the workflow change: `mark_module_progressions_outdated`
-    store::mark_course_progressions_outdated(pool, course.id).await?;
-    if has_students {
-        super::enqueue_course_score_recompute(pool, course.id, now).await?;
-    }
+    // `@assignment.destroy`, the API's cascade
+    super::api_crud::destroy_cascade(&call, &course, &existing, asg_id, now).await?;
 
     let loc = format!("{}/courses/{}/assignments", call.origin, course.id);
     Ok(crate::redirect::found(&loc))

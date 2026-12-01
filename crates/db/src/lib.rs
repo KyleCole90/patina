@@ -14,6 +14,7 @@ pub mod quiz_versions;
 pub mod brand_configs_rows;
 pub mod checkpoint_writes;
 pub mod assignments_store;
+pub mod assignments_submittable;
 pub mod auditors;
 pub mod audit_rows;
 pub mod auth_rows;

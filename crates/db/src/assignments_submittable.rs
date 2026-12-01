@@ -1,0 +1,569 @@
+//! Rows for `AbstractAssignment#update_submittable`: the quiz or discussion
+//! topic an assignment save also saves, and the assignment's `settings`.
+
+use chrono::NaiveDateTime;
+use sqlx::PgPool;
+
+/// `assignments.settings` as jsonb text.
+pub async fn assignment_settings(pool: &PgPool, assignment_id: i64) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT settings::text FROM public.assignments WHERE id = $1")
+        .bind(assignment_id)
+        .fetch_optional(pool)
+        .await
+        .map(Option::flatten)
+}
+
+/// `Quizzes::Quiz.where(assignment_id: self).first`, any state.
+pub async fn quiz_for_assignment(pool: &PgPool, assignment_id: i64) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar("SELECT id FROM public.quizzes WHERE assignment_id = $1 ORDER BY id LIMIT 1")
+        .bind(assignment_id)
+        .fetch_optional(pool)
+        .await
+}
+
+/// `assignment.discussion_topic`: the root topic, oldest first, any state.
+pub async fn topic_for_assignment(pool: &PgPool, assignment_id: i64) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM public.discussion_topics WHERE assignment_id = $1 AND root_topic_id IS NULL \
+         ORDER BY created_at LIMIT 1",
+    )
+    .bind(assignment_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Whether the quiz has questions or groups (`root_entries` would count them).
+pub async fn quiz_has_entries(pool: &PgPool, quiz_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.quiz_questions WHERE quiz_id = $1 AND workflow_state <> 'deleted') \
+             OR EXISTS(SELECT 1 FROM public.quiz_groups WHERE quiz_id = $1)",
+    )
+    .bind(quiz_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// Anything besides `quiz_id` an assignment save would also have to save or
+/// cascade through: other quizzes, topics, pages, tool tags, child assignments.
+pub async fn links_besides_quiz(pool: &PgPool, assignment_id: i64, quiz_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT ( \
+           EXISTS(SELECT 1 FROM public.quizzes WHERE assignment_id = $1 AND id <> $2 AND workflow_state <> 'deleted') \
+           OR EXISTS(SELECT 1 FROM public.discussion_topics WHERE assignment_id = $1 AND workflow_state <> 'deleted') \
+           OR EXISTS(SELECT 1 FROM public.wiki_pages WHERE assignment_id = $1 AND workflow_state <> 'deleted') \
+           OR EXISTS(SELECT 1 FROM public.content_tags WHERE context_type = 'Assignment' AND context_id = $1 AND workflow_state <> 'deleted') \
+           OR EXISTS(SELECT 1 FROM public.assignments WHERE parent_assignment_id = $1 AND type <> 'PeerReviewSubAssignment' AND workflow_state <> 'deleted') \
+         )",
+    )
+    .bind(assignment_id)
+    .bind(quiz_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// The columns `update_submittable` assigns on a quiz.
+pub struct QuizFromAssignment<'a> {
+    pub quiz_id: i64,
+    pub title: &'a str,
+    pub description: Option<&'a str>,
+    pub due_at: Option<NaiveDateTime>,
+    pub unlock_at: Option<NaiveDateTime>,
+    pub lock_at: Option<NaiveDateTime>,
+    pub points_possible: Option<f64>,
+    pub assignment_group_id: Option<i64>,
+    pub question_count: i32,
+    pub now: NaiveDateTime,
+}
+
+/// The quiz's save, `set_defaults`' question count included.
+pub async fn update_quiz_from_assignment(pool: &PgPool, q: &QuizFromAssignment<'_>) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.quizzes SET title = $2, description = $3, due_at = $4, unlock_at = $5, lock_at = $6, \
+           points_possible = $7, assignment_group_id = $8, question_count = $9, updated_at = $10 \
+         WHERE id = $1",
+    )
+    .bind(q.quiz_id)
+    .bind(q.title)
+    .bind(q.description)
+    .bind(q.due_at)
+    .bind(q.unlock_at)
+    .bind(q.lock_at)
+    .bind(q.points_possible)
+    .bind(q.assignment_group_id)
+    .bind(q.question_count)
+    .bind(q.now)
+    .execute(pool)
+    .await
+    .map(drop)
+}
+
+/// `set_unpublished_question_count`'s `update_all`.
+pub async fn set_unpublished_question_count(pool: &PgPool, quiz_id: i64, count: i32) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.quizzes SET unpublished_question_count = $2 WHERE id = $1")
+        .bind(quiz_id)
+        .bind(count)
+        .execute(pool)
+        .await
+        .map(drop)
+}
+
+/// `save_submittable(topic)`: title, message, `updated_at`, and `edited_at`
+/// when the title or message changed (`set_edited_at`).
+pub async fn update_topic_from_assignment(
+    pool: &PgPool,
+    topic_id: i64,
+    title: &str,
+    message: Option<&str>,
+    edited: bool,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.discussion_topics SET title = $2, message = $3, updated_at = $4, \
+           edited_at = CASE WHEN $5 THEN $4 ELSE edited_at END \
+         WHERE id = $1",
+    )
+    .bind(topic_id)
+    .bind(title)
+    .bind(message)
+    .bind(now)
+    .bind(edited)
+    .execute(pool)
+    .await
+    .map(drop)
+}
+
+/// `assignment.students_with_visibility` for an assignment differentiated
+/// assignments doesn't apply to: the course's students whose enrollment isn't
+/// inactive or rejected.
+pub async fn course_student_ids_not_inactive(pool: &PgPool, course_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT user_id FROM public.enrollments \
+         WHERE course_id = $1 AND type IN ('StudentEnrollment', 'StudentViewEnrollment') \
+           AND workflow_state NOT IN ('deleted', 'inactive', 'rejected')",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Whether the topic or its assignment is a module item (`locked_by_module?`,
+/// `in_unpublished_module?`).
+pub async fn topic_in_module(pool: &PgPool, topic_id: i64, assignment_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.content_tags WHERE tag_type = 'context_module' AND workflow_state <> 'deleted' \
+           AND ((content_type = 'DiscussionTopic' AND content_id = $1) OR (content_type = 'Assignment' AND content_id = $2)))",
+    )
+    .bind(topic_id)
+    .bind(assignment_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// `course.participating_admins`: active instructor enrollments, any date.
+pub async fn course_participating_admin_ids(pool: &PgPool, course_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT user_id FROM public.enrollments \
+         WHERE course_id = $1 AND workflow_state = 'active' \
+           AND type IN ('TaEnrollment', 'TeacherEnrollment', 'DesignerEnrollment')",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `submittable.assignment = @assignment` saved: the page points at its new
+/// assignment (`old_assignment_id` follows, `WikiPage#default_submission_values`).
+pub async fn link_page_assignment(pool: &PgPool, page_id: i64, assignment_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.wiki_pages SET assignment_id = $2, old_assignment_id = $2, updated_at = $3 WHERE id = $1")
+        .bind(page_id)
+        .bind(assignment_id)
+        .bind(now)
+        .execute(pool)
+        .await
+        .map(drop)
+}
+
+/// The Assignment a Mastery Paths page's sync save inserts: the columns Rails
+/// writes, the rest left to their defaults.
+pub async fn insert_wiki_page_assignment(
+    pool: &PgPool,
+    course_id: i64,
+    root_account_id: i64,
+    title: &str,
+    lti_context_id: &str,
+    now: NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO public.assignments (title, grading_type, submission_types, context_id, context_type, created_at, updated_at, \
+           muted, lti_context_id, root_account_id) \
+         VALUES ($1, 'not_graded', 'wiki_page', $2, 'Course', $3, $3, TRUE, $4, $5) RETURNING id",
+    )
+    .bind(title)
+    .bind(course_id)
+    .bind(now)
+    .bind(lti_context_id)
+    .bind(root_account_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// The quiz `update_submittable` builds for a new `online_quiz` assignment.
+pub struct NewQuiz<'a> {
+    pub course_id: i64,
+    pub root_account_id: i64,
+    pub assignment_id: i64,
+    pub title: &'a str,
+    pub description: Option<&'a str>,
+    pub due_at: Option<NaiveDateTime>,
+    pub unlock_at: Option<NaiveDateTime>,
+    pub lock_at: Option<NaiveDateTime>,
+    pub points_possible: Option<f64>,
+    pub assignment_group_id: i64,
+    pub now: NaiveDateTime,
+}
+
+/// `context.quizzes.build` saved unpublished (`set_defaults`: one attempt,
+/// `keep_highest`, no questions), then `set_unpublished_question_count`.
+pub async fn insert_quiz_for_assignment(pool: &PgPool, q: &NewQuiz<'_>) -> Result<i64, sqlx::Error> {
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO public.quizzes (title, description, points_possible, context_id, context_type, assignment_id, workflow_state, \
+           allowed_attempts, scoring_policy, quiz_type, due_at, unlock_at, lock_at, created_at, updated_at, question_count, \
+           assignment_group_id, root_account_id) \
+         VALUES ($1, $2, $3, $4, 'Course', $5, 'unpublished', 1, 'keep_highest', 'assignment', $6, $7, $8, $9, $9, 0, $10, $11) \
+         RETURNING id",
+    )
+    .bind(q.title)
+    .bind(q.description)
+    .bind(q.points_possible)
+    .bind(q.course_id)
+    .bind(q.assignment_id)
+    .bind(q.due_at)
+    .bind(q.unlock_at)
+    .bind(q.lock_at)
+    .bind(q.now)
+    .bind(q.assignment_group_id)
+    .bind(q.root_account_id)
+    .fetch_one(pool)
+    .await?;
+    set_unpublished_question_count(pool, id, 0).await?;
+    Ok(id)
+}
+
+/// `ContextModule.where(id: ContentTag.where(content: assignment).not_deleted.select(:context_module_id))`:
+/// Rails' statement, no `ORDER BY`.
+pub async fn modules_tagging_assignment(pool: &PgPool, assignment_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM public.context_modules WHERE id IN (SELECT context_module_id FROM public.content_tags \
+           WHERE content_id = $1 AND content_type = 'Assignment' AND workflow_state <> 'deleted')",
+    )
+    .bind(assignment_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `relock_progressions`' `update_all`: unlocked progressions (of `student_ids`,
+/// when given) lock and go stale.
+pub async fn lock_module_progressions(pool: &PgPool, module_id: i64, student_ids: Option<&[i64]>) -> Result<u64, sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.context_module_progressions SET workflow_state = 'locked', lock_version = lock_version + 1, current = FALSE \
+         WHERE context_module_id = $1 AND workflow_state <> 'locked' AND ($2::bigint[] IS NULL OR user_id = ANY($2))",
+    )
+    .bind(module_id)
+    .bind(student_ids)
+    .execute(pool)
+    .await
+    .map(|r| r.rows_affected())
+}
+
+/// `acts_as_list scope: :assignment_group`'s `bottom_position` on the base class:
+/// the group's highest position over every row, any type or state.
+pub async fn acts_as_list_bottom(pool: &PgPool, assignment_group_id: i64) -> Result<i32, sqlx::Error> {
+    sqlx::query_scalar::<_, Option<i32>>("SELECT MAX(position) FROM public.assignments WHERE assignment_group_id = $1")
+        .bind(assignment_group_id)
+        .fetch_one(pool)
+        .await
+        .map(|p| p.unwrap_or(0))
+}
+
+/// Whether `user_id` is one of `course.participating_instructors`.
+pub async fn is_participating_instructor(pool: &PgPool, course_id: i64, user_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.enrollments WHERE course_id = $1 AND user_id = $2 \
+           AND type IN ('TeacherEnrollment', 'TaEnrollment') AND workflow_state = 'active')",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// The moderation columns a save turning moderated grading on writes.
+pub async fn enable_moderated_grading(
+    pool: &PgPool,
+    assignment_id: i64,
+    grader_count: i32,
+    final_grader_id: Option<i64>,
+    graders_anonymous_to_graders: bool,
+    grader_comments_visible_to_graders: bool,
+    grader_names_visible_to_final_grader: bool,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.assignments SET moderated_grading = TRUE, muted = TRUE, grader_count = $2, final_grader_id = $3, \
+           graders_anonymous_to_graders = $4, grader_comments_visible_to_graders = $5, grader_names_visible_to_final_grader = $6 \
+         WHERE id = $1",
+    )
+    .bind(assignment_id)
+    .bind(grader_count)
+    .bind(final_grader_id)
+    .bind(graders_anonymous_to_graders)
+    .bind(grader_comments_visible_to_graders)
+    .bind(grader_names_visible_to_final_grader)
+    .execute(pool)
+    .await
+    .map(drop)
+}
+
+/// `AbstractAssignment::AUDITABLE_ATTRIBUTES` of a row as a JSON object.
+pub async fn auditable_attributes_json(pool: &PgPool, assignment_id: i64) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT json_build_object('muted', muted, 'due_at', due_at, 'points_possible', points_possible, \
+           'anonymous_grading', anonymous_grading, 'moderated_grading', moderated_grading, 'final_grader_id', final_grader_id, \
+           'grader_count', grader_count, 'omit_from_final_grade', omit_from_final_grade, 'hide_in_gradebook', hide_in_gradebook, \
+           'grader_names_visible_to_final_grader', grader_names_visible_to_final_grader, \
+           'grader_comments_visible_to_graders', grader_comments_visible_to_graders, \
+           'graders_anonymous_to_graders', graders_anonymous_to_graders, \
+           'anonymous_instructor_annotations', anonymous_instructor_annotations)::text \
+         FROM public.assignments WHERE id = $1",
+    )
+    .bind(assignment_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `create_audit_event!(event_type: :assignment_updated, payload:)`.
+pub async fn insert_assignment_updated_event(
+    pool: &PgPool,
+    assignment_id: i64,
+    user_id: Option<i64>,
+    payload_json: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO public.anonymous_or_moderation_events (assignment_id, user_id, event_type, payload, created_at, updated_at) \
+         VALUES ($1, $2, 'assignment_updated', $3::jsonb, $4, $4)",
+    )
+    .bind(assignment_id)
+    .bind(user_id)
+    .bind(payload_json)
+    .bind(now)
+    .execute(pool)
+    .await
+    .map(drop)
+}
+
+/// `create_moderation_selections_for_assignment`: a selection for each student
+/// with a live submission who has none.
+pub async fn create_moderation_selections(pool: &PgPool, assignment_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO public.moderated_grading_selections (assignment_id, student_id, created_at, updated_at) \
+         SELECT $1, s.user_id, $2, $2 FROM public.submissions s \
+         WHERE s.assignment_id = $1 AND s.workflow_state <> 'deleted' \
+           AND NOT EXISTS (SELECT 1 FROM public.moderated_grading_selections m WHERE m.assignment_id = $1 AND m.student_id = s.user_id) \
+         ORDER BY s.user_id",
+    )
+    .bind(assignment_id)
+    .bind(now)
+    .execute(pool)
+    .await
+    .map(drop)
+}
+
+/// One submission `assign_peer_reviews` pairs.
+#[derive(Clone, Debug, sqlx::FromRow)]
+pub struct PeerSubmission {
+    pub id: i64,
+    pub user_id: i64,
+    pub group_id: Option<i64>,
+}
+
+/// `submissions.having_submission.for_user(students_with_visibility(context.students.not_fake_student))`
+/// for an assignment differentiated assignments doesn't apply to.
+pub async fn peer_review_submissions(pool: &PgPool, assignment_id: i64, course_id: i64) -> Result<Vec<PeerSubmission>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT s.id, s.user_id, s.group_id FROM public.submissions s \
+         WHERE s.assignment_id = $1 AND s.workflow_state <> 'deleted' AND s.submission_type IS NOT NULL \
+           AND s.user_id IN (SELECT e.user_id FROM public.enrollments e WHERE e.course_id = $2 AND e.type = 'StudentEnrollment' \
+             AND e.workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive')) \
+         ORDER BY s.id",
+    )
+    .bind(assignment_id)
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Existing requests among `submission_ids`: `(asset_id, assessor_asset_id)`.
+pub async fn peer_review_pairs(pool: &PgPool, submission_ids: &[i64]) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT asset_id, assessor_asset_id FROM public.assessment_requests \
+         WHERE asset_type = 'Submission' AND assessor_asset_type = 'Submission' \
+           AND (asset_id = ANY($1) OR assessor_asset_id = ANY($1)) ORDER BY id",
+    )
+    .bind(submission_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// `user.short_name` for each id.
+pub async fn user_short_names(pool: &PgPool, ids: &[i64]) -> Result<Vec<(i64, Option<String>)>, sqlx::Error> {
+    sqlx::query_as("SELECT id, short_name FROM public.users WHERE id = ANY($1)").bind(ids).fetch_all(pool).await
+}
+
+/// `AssessmentRequest`'s stream item (`on_create_send_to_streams { assessor }`):
+/// the item and its assessor's instance (`workflow_state` nil), then the user touch.
+pub async fn insert_assessment_request_stream_item(
+    pool: &PgPool,
+    request_id: i64,
+    course_id: i64,
+    assessor_id: i64,
+    data_yaml: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let item: i64 = sqlx::query_scalar(
+        "INSERT INTO public.stream_items (data, created_at, updated_at, context_type, context_id, asset_type, asset_id) \
+         VALUES ($1, $2, $2, 'Course', $3, 'AssessmentRequest', $4) RETURNING id",
+    )
+    .bind(data_yaml)
+    .bind(now)
+    .bind(course_id)
+    .bind(request_id)
+    .fetch_one(pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO public.stream_item_instances (stream_item_id, user_id, hidden, workflow_state, context_type, context_id) \
+         VALUES ($1, $2, FALSE, NULL, 'Course', $3) ON CONFLICT DO NOTHING",
+    )
+    .bind(item)
+    .bind(assessor_id)
+    .bind(course_id)
+    .execute(pool)
+    .await?;
+    sqlx::query("UPDATE public.users SET updated_at = $2 WHERE id = $1")
+        .bind(assessor_id)
+        .bind(now)
+        .execute(pool)
+        .await
+        .map(drop)
+}
+
+/// `assign_peer_reviews`' closing `save`: the count and `peer_reviews_assigned`.
+pub async fn mark_peer_reviews_assigned(pool: &PgPool, assignment_id: i64, count: i32, intra_group: bool, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.assignments SET peer_review_count = $2, intra_group_peer_reviews = $3, peer_reviews_assigned = TRUE, updated_at = $4 \
+         WHERE id = $1",
+    )
+    .bind(assignment_id)
+    .bind(count)
+    .bind(intra_group)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    // `touch_assignment_group`, `touch_context`
+    sqlx::query("UPDATE public.assignment_groups SET updated_at = $2 WHERE id = (SELECT assignment_group_id FROM public.assignments WHERE id = $1)")
+        .bind(assignment_id)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    sqlx::query("UPDATE public.courses SET updated_at = $2 WHERE id = (SELECT context_id FROM public.assignments WHERE id = $1)")
+        .bind(assignment_id)
+        .bind(now)
+        .execute(pool)
+        .await
+        .map(drop)
+}
+
+/// A checkpointed topic's parent assignment whose destroy cascades only through
+/// its topic and `SubAssignment`s: `(topic_id, sub_ids)`, the subs in Rails'
+/// `sub_assignments.destroy_all` order (no `ORDER BY`).
+pub async fn checkpointed_topic_destroy_plan(pool: &PgPool, assignment_id: i64) -> Result<Option<(i64, Vec<i64>)>, sqlx::Error> {
+    let topics: Vec<(i64, Option<String>, Option<i64>, Option<i64>)> = sqlx::query_as(
+        "SELECT id, type, root_topic_id, attachment_id FROM public.discussion_topics WHERE assignment_id = $1 AND workflow_state <> 'deleted'",
+    )
+    .bind(assignment_id)
+    .fetch_all(pool)
+    .await?;
+    let [(topic_id, kind, root, att)] = topics.as_slice() else {
+        return Ok(None);
+    };
+    if kind.as_deref().is_some_and(|k| k != "DiscussionTopic") || root.is_some() || att.is_some() {
+        return Ok(None);
+    }
+    let subs: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM public.assignments WHERE parent_assignment_id = $1 AND workflow_state <> 'deleted' AND type = 'SubAssignment'",
+    )
+    .bind(assignment_id)
+    .fetch_all(pool)
+    .await?;
+    let others: bool = sqlx::query_scalar(
+        "SELECT ( \
+           EXISTS(SELECT 1 FROM public.quizzes WHERE assignment_id = ANY($1) AND workflow_state <> 'deleted') \
+           OR EXISTS(SELECT 1 FROM public.wiki_pages WHERE assignment_id = ANY($1) AND workflow_state <> 'deleted') \
+           OR EXISTS(SELECT 1 FROM public.content_tags WHERE content_type IN ('Assignment', 'SubAssignment') AND content_id = ANY($1) AND workflow_state <> 'deleted') \
+           OR EXISTS(SELECT 1 FROM public.content_tags WHERE context_type IN ('Assignment', 'SubAssignment') AND context_id = ANY($1) AND workflow_state <> 'deleted') \
+           OR EXISTS(SELECT 1 FROM public.content_tags WHERE content_type = 'DiscussionTopic' AND content_id = $2 AND workflow_state <> 'deleted') \
+           OR EXISTS(SELECT 1 FROM public.assignments WHERE parent_assignment_id = $3 AND workflow_state <> 'deleted' AND type <> 'SubAssignment') \
+           OR EXISTS(SELECT 1 FROM public.discussion_topics WHERE root_topic_id = $2 AND workflow_state <> 'deleted') \
+         )",
+    )
+    .bind(subs.iter().copied().chain([assignment_id]).collect::<Vec<_>>())
+    .bind(topic_id)
+    .bind(assignment_id)
+    .fetch_one(pool)
+    .await?;
+    Ok((!others && !subs.is_empty()).then_some((*topic_id, subs)))
+}
+
+/// `parent_assignment.update!(has_sub_assignments: false)`.
+pub async fn clear_has_sub_assignments(pool: &PgPool, assignment_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.assignments SET has_sub_assignments = FALSE, updated_at = $2 WHERE id = $1")
+        .bind(assignment_id)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    sqlx::query("UPDATE public.assignment_groups SET updated_at = $2 WHERE id = (SELECT assignment_group_id FROM public.assignments WHERE id = $1)")
+        .bind(assignment_id)
+        .bind(now)
+        .execute(pool)
+        .await
+        .map(drop)
+}
+
+/// `AbstractAssignment#destroy`'s smart alert cleanup.
+pub async fn delete_destroyed_assignment_alerts(pool: &PgPool, assignment_id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "DELETE FROM public.scheduled_smart_alerts WHERE (context_type = 'Assignment' AND context_id = $1) \
+           OR (context_type = 'AssignmentOverride' AND context_id IN (SELECT id FROM public.assignment_overrides WHERE assignment_id = $1))",
+    )
+    .bind(assignment_id)
+    .execute(pool)
+    .await
+    .map(drop)
+}
+
+/// `AbstractAssignment#destroy`'s save: `workflow_state` deleted and the group
+/// touched (`touch_assignment_group`); overrides are left alone.
+pub async fn soft_delete_assignment_row(pool: &PgPool, assignment_id: i64, assignment_group_id: Option<i64>, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.assignments SET workflow_state = 'deleted', updated_at = $1 WHERE id = $2")
+        .bind(now)
+        .bind(assignment_id)
+        .execute(pool)
+        .await?;
+    if let Some(gid) = assignment_group_id {
+        sqlx::query("UPDATE public.assignment_groups SET updated_at = $1 WHERE id = $2")
+            .bind(now)
+            .bind(gid)
+            .execute(pool)
+            .await?;
+    }
+    Ok(())
+}
