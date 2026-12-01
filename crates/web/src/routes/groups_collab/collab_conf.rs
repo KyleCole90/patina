@@ -6,7 +6,7 @@ use base64::Engine as _;
 use chrono::NaiveDateTime;
 
 use axum::extract::{Path, Request, State};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use canvas_db::feature_flags::ContextRef;
 use canvas_db::groups_collab_store::{
     self as gdb, CollaborationRow, CollaboratorRow, WebConferenceRow,
@@ -971,8 +971,62 @@ async fn render_conferences_json(
     Ok(out)
 }
 
-pub async fn recording_ready(State(app): State<AppState>, req: Request) -> Response {
-    proxy_with_reason(app, req, "conference recording_ready plugin JWT").await
+/// `conferences#recording_ready` for a BigBlueButton conference while the
+/// BigBlueButton plugin isn't enabled: `@conference.config` is nil, so
+/// `config[:secret_dec]` raises `NoMethodError` (an `ErrorReport` and the
+/// API's 500). With the plugin, the JWT check goes to Rails.
+pub async fn recording_ready(
+    State(app): State<AppState>,
+    Path((course_id, conf_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let (parts, body) = req.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, 1 << 20).await else {
+        return axum::http::StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
+    let facts = crate::rescue::RequestFacts::with_body(&parts, &bytes);
+    // `skip_before_action :load_user`: no token or session user
+    let mut parts = parts;
+    parts.headers.remove(axum::http::header::AUTHORIZATION);
+    parts.headers.remove("x-canvas-test-pseudonym");
+    let req = Request::from_parts(parts, axum::body::Body::from(bytes));
+    api::serve(app, req, move |mut call| async move {
+        call.ctx.login = None;
+        let pool = call.ctx.app.db.default_pool();
+        // `require_context`
+        let course = match find_course(&call, &course_id).await? {
+            Ok(c) => c,
+            Err(res) => return Ok(res),
+        };
+        // `require_config`
+        let plugins = gdb::enabled_conference_plugins(pool).await?;
+        if plugins.is_empty() {
+            return Err(Fallback("conferences require_config redirect"));
+        }
+        if plugins.iter().any(|p| p.name == "big_blue_button") {
+            return Err(Fallback("conference recording_ready plugin JWT"));
+        }
+        let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.ok_or(Fallback("no site admin"))?.id;
+        if feature_enabled(&call, ContextRef::Account(site_admin), "conference_selection_lti_placement").await? {
+            return Err(Fallback("conference_selection_lti_placement enabled"));
+        }
+        // `get_conference`
+        let id = local_id(&conf_id)?;
+        let kind = canvas_db::media_services_rows::course_conference_type(pool, course.id, id).await?;
+        if kind.as_deref() != Some("BigBlueButtonConference") {
+            return Err(Fallback("recording_ready conference type or not found"));
+        }
+        let act = crate::rescue::Action {
+            controller: "conferences",
+            action: "recording_ready",
+            path_params: &[("course_id", &course_id), ("conference_id", &conf_id)],
+            format_json: true,
+            context: Some(("Course", course.id)),
+        };
+        let raised = crate::rescue::Raised { class: "NoMethodError", message: "undefined method '[]' for nil" };
+        crate::rescue::api_error(&call, &facts, &act, &raised).await
+    })
+    .await
 }
 
 /// Decodes a merged `Plannable::Bookmarker` page token: `["courses"|"groups", [created_at, id]]`.
