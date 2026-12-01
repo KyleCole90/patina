@@ -17,6 +17,7 @@ pub mod assignments_store;
 pub mod auditors;
 pub mod audit_rows;
 pub mod auth_rows;
+pub mod bearer_tokens;
 pub mod auth_error_reports;
 pub mod auth_push;
 pub mod auth_remember;

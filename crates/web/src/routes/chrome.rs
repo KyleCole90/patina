@@ -987,6 +987,27 @@ pub async fn api_session_not_found(State(app): State<AppState>, req: Request) ->
 /// A route Rails doesn't have: its `ExceptionsApp` renders the 404 page,
 /// for `Accept: application/json` too. An XHR or a request with a token is
 /// left to Rails.
+/// A `Bearer` token that is not a JWE and hashes to no access token.
+async fn unknown_bearer(app: &AppState, headers: &axum::http::HeaderMap) -> Result<bool, canvas_db::Error> {
+    let Some(token) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .filter(|t| !t.is_empty())
+    else {
+        return Ok(false);
+    };
+    if token.matches('.').count() == 4 {
+        return Ok(false);
+    }
+    let hashes: Vec<String> =
+        app.encryption_keys.iter().map(|k| crate::routes::lti::crypto::hmac_sha1_hex(token, k)).collect();
+    if hashes.is_empty() {
+        return Ok(false);
+    }
+    Ok(!canvas_db::bearer_tokens::any_with_crypted_token(app.db.default_pool(), &hashes).await?)
+}
+
 pub(crate) async fn routing_not_found_route(State(app): State<AppState>, req: Request) -> Response {
     let xhr = req
         .headers()
@@ -995,8 +1016,22 @@ pub(crate) async fn routing_not_found_route(State(app): State<AppState>, req: Re
         .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
     // a token is checked (401) before the page renders here, but Rails'
     // router 404s first
-    if xhr || req.headers().contains_key(header::AUTHORIZATION) {
+    if xhr {
         return crate::proxy::forward(State(app), req).await;
+    }
+    let mut req = req;
+    if req.headers().contains_key(header::AUTHORIZATION) {
+        // `rescue_action_dispatch_exception` renders the logged-out page for a
+        // Bearer token no `access_tokens` row hashes to (an LTI 2 tool's JWT);
+        // a real token, or a services JWE, goes to Rails
+        let unknown = match unknown_bearer(&app, req.headers()).await {
+            Ok(u) => u,
+            Err(_) => false,
+        };
+        if !unknown {
+            return crate::proxy::forward(State(app), req).await;
+        }
+        req.headers_mut().remove(header::AUTHORIZATION);
     }
     // The router raises before any controller runs and renders the HTML
     // page for any Accept, so render it as a GET for HTML. A non-GET moves
