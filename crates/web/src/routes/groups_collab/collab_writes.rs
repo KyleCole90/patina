@@ -245,10 +245,11 @@ pub async fn course_show(
 ) -> Response {
     let lang = accept_language(&req);
     let path_and_query = req.uri().path_and_query().map(|p| p.as_str().to_string()).unwrap_or_default();
+    let headers = req.headers().clone();
     api::serve(app, req, move |call| async move {
         let me = viewer_id(&call);
         let pool = call.ctx.app.db.default_pool().clone();
-        let mut res = show_action(call, ctx, id, lang, path_and_query).await?;
+        let mut res = show_action(call, ctx, id, lang, path_and_query, headers).await?;
         if res.status() == axum::http::StatusCode::FOUND {
             use axum::http::{HeaderValue, header};
             let h = res.headers_mut();
@@ -260,16 +261,23 @@ pub async fn course_show(
     .await
 }
 
-async fn show_action(call: Call, raw_ctx: String, raw_id: String, lang: Option<String>, path_and_query: String) -> Outcome {
+async fn show_action(
+    call: Call,
+    raw_ctx: String,
+    raw_id: String,
+    lang: Option<String>,
+    path_and_query: String,
+    headers: axum::http::HeaderMap,
+) -> Outcome {
     if call.params.has("become_user_id") {
         return Err(Fallback("become_user_id masquerade confirmation"));
     }
     if call.ctx.login.is_none() {
         return Err(Fallback("collaborations#show without a login"));
     }
-    if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
-        return Ok(res);
-    }
+    // masquerading is answered below, after the read check
+    crate::routes::courses::english(&call, lang.as_deref()).await?;
+    let masquerading = call.ctx.login.as_ref().is_some_and(|l| l.real.is_some());
     let pool = call.ctx.app.db.default_pool();
     let me = viewer_id(&call).expect("require_user");
     let collab_id = local_id(&raw_id)?;
@@ -306,6 +314,11 @@ async fn show_action(call: Call, raw_ctx: String, raw_id: String, lang: Option<S
     if !can_read {
         return Err(Fallback("collaborations#show unauthorized HTML"));
     }
+    // `GoogleDrive::MasqueradingException` (captured at :warn, so no ErrorReport)
+    if masquerading {
+        gdb::touch_collaboration(pool, collab.id, call.ctx.clock.now_naive()).await?;
+        return masquerade_flash_redirect(&call, &headers, course.id);
+    }
     // `valid_user?`: Google Docs needs the viewer's google_drive service
     if collab.user_id.is_some() && gdb::user_has_any_google_drive_service(pool, me).await? {
         return Err(Fallback("collaborations HTML page / LTI redirect"));
@@ -315,6 +328,26 @@ async fn show_action(call: Call, raw_ctx: String, raw_id: String, lang: Option<S
         form_urlencoded::byte_serialize(format!("{}{path_and_query}", call.origin).as_bytes()).collect();
     let location = format!("{}/oauth?return_to={return_to}&service=google_drive", call.origin);
     Ok(crate::redirect::found(&location))
+}
+
+/// `flash[:error]` and a redirect to the course's collaborations list.
+fn masquerade_flash_redirect(call: &Call, headers: &axum::http::HeaderMap, course_id: i64) -> Outcome {
+    use crate::routes::auth::session_cookie::{SessionHash, SessionVal, marshal_hash};
+    let key = call.ctx.app.cookie_key.as_ref().ok_or(Fallback("flash redirect without cookie key"))?;
+    let now = call.ctx.clock.now().timestamp();
+    let mut sess = SessionHash::from_headers(key, headers, now);
+    let msg = "Viewing a collaboration while acting as another user is not permitted.";
+    let msg = SessionVal::Str(msg.as_bytes().to_vec(), canvas_core::marshal::Encoding::Utf8);
+    sess.set(
+        "flash",
+        marshal_hash(vec![
+            ("discard", SessionVal::Array(Vec::new())),
+            ("flashes", marshal_hash(vec![("error", msg)])),
+        ]),
+    );
+    let mut res = crate::redirect::found(&format!("{}/courses/{course_id}/collaborations", call.origin));
+    res.headers_mut().append(axum::http::header::SET_COOKIE, sess.to_set_cookie(key, now));
+    Ok(res)
 }
 
 /// `ApplicationController#set_response_headers`: `X-Canvas-User-Id` for a logged-in user.
