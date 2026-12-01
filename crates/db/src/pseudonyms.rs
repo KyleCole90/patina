@@ -64,3 +64,20 @@ pub async fn sis_for(
     .fetch_optional(pool)
     .await
 }
+
+/// `PseudonymSession#save_record` for a session that only moved
+/// `last_request_at` (Authlogic's `last_request_at_threshold`, 10 minutes):
+/// a row last seen at least 10 minutes ago gets `now`. A NULL
+/// `last_request_at` stays NULL, as Rails' `update_all` condition leaves it.
+pub async fn touch_last_request_at(
+    pool: &PgPool,
+    id: i64,
+    now: chrono::NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.pseudonyms SET last_request_at = $2 WHERE id = $1 AND last_request_at < $2 - interval '10 minutes'")
+        .bind(id)
+        .bind(now)
+        .execute(pool)
+        .await
+        .map(|_| ())
+}

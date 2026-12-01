@@ -345,6 +345,9 @@ async fn session_login(
     if pseudonym.suspended() {
         return Ok(None);
     }
+    if test_pseudonym.is_none() {
+        pseudonyms::touch_last_request_at(pool, pseudonym.id, clock.now_naive()).await?;
+    }
     Ok(Some(Login {
         user,
         pseudonym: Some(pseudonym),
