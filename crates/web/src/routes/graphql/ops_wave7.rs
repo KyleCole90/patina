@@ -2411,12 +2411,38 @@ async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
     if let Some(rtid) = topic.root_topic_id {
         tag_topic_ids.push(rtid);
     }
-    if gw7::has_context_module_tags_for_topics(pool, &tag_topic_ids)
+    // `DiscussionEntry#context_module_action` (after_save, inline in test mode):
+    // `DiscussionTopic#context_module_action(user, :contributed)` on the topic's
+    // and its assignment's module items, after the entry and its submission.
+    let mut module_contents: Vec<(&str, i64)> = vec![("DiscussionTopic", topic.id)];
+    module_contents.extend(topic.assignment_id.map(|a| ("Assignment", a)));
+    let module_action_course = if gw7::has_context_module_tags_for_topics(pool, &tag_topic_ids)
         .await
         .map_err(db_err)?
     {
-        return Err(Fallback("graphql: CreateDiscussionEntry module tag"));
-    }
+        let course = match (&ctx.course, topic.root_topic_id) {
+            (Some(c), None) => c,
+            _ => return Err(Fallback("graphql: CreateDiscussionEntry module tag")),
+        };
+        // the module action's own fallbacks, checked before the entry is written
+        let tags = canvas_db::discussions_store::context_module_tags_for_contents(pool, &module_contents)
+            .await
+            .map_err(db_err)?;
+        if tags.len() > 1 {
+            return Err(Fallback("graphql: CreateDiscussionEntry module tag"));
+        }
+        let module_ids: Vec<i64> = tags.iter().filter_map(|t| t.1).collect();
+        let modules = canvas_db::modules_rows::context_modules_by_ids(pool, &module_ids).await.map_err(db_err)?;
+        if modules
+            .iter()
+            .any(|m| m.completion_events.as_deref().is_some_and(|e| e.split(',').any(|e| e == "publish_final_grade")))
+        {
+            return Err(Fallback("graphql: CreateDiscussionEntry module tag"));
+        }
+        Some(course.id)
+    } else {
+        None
+    };
     let notif_names: &[&str] = if mentioned_user_ids.is_empty() {
         &["New Discussion Entry", "Announcement Reply"]
     } else {
@@ -2729,6 +2755,17 @@ async fn create_discussion_entry(req: &GqlRequest, apollo: bool) -> Outcome {
                 .map_err(db_err)?;
             }
         }
+    }
+
+    if let Some(course_id) = module_action_course {
+        crate::routes::discussions::module_action::context_module_action(
+            &req.call.ctx,
+            course_id,
+            req.user_id,
+            &module_contents,
+            crate::routes::discussions::module_action::ModuleAction::Contributed,
+        )
+        .await?;
     }
 
     let Some(entry) = gdisc::find_entry(pool, entry_id).await.map_err(db_err)? else {
