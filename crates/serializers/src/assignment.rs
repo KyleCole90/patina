@@ -2632,8 +2632,9 @@ impl AssignmentView<'_> {
         };
         if self.user_has_been_student(a.context_id, uid) {
             let due = self.overridden_dates_for(a, Some(uid)).2;
-            if due.is_none() && !self.all_active_overrides_for(a).is_empty() {
-                return Err(Unported("single_due_at from applied override dates"));
+            if due.is_none() {
+                let all = self.all_active_overrides_for(a);
+                return Ok(DueAtLabel::Single(self.first_applied_due_at(a, uid, &all)?));
             }
             return Ok(DueAtLabel::Single(due));
         }
@@ -2704,10 +2705,28 @@ impl AssignmentView<'_> {
             return Err(Unported("due_at for an observer"));
         }
         let due = self.overridden_dates_for(a, Some(uid)).2;
-        if due.is_none() && !all_ovs.is_empty() {
-            return Err(Unported("single_due_at from applied override dates"));
+        if due.is_none() {
+            return Ok(DueAtLabel::Single(self.first_applied_due_at(a, uid, &all_ovs)?));
         }
         Ok(DueAtLabel::Single(due))
+    }
+
+    /// `single_due_at`'s `applied_overrides.filter_map(&:due_at).first` when
+    /// the overridden assignment has no due date. With several different
+    /// dates the first depends on the applicator's order, which stays unported.
+    fn first_applied_due_at(
+        &self,
+        a: &adb::Assignment,
+        uid: i64,
+        all_ovs: &[&adb::AssignmentOverride],
+    ) -> Result<Option<NaiveDateTime>, Unported> {
+        let mut dues: Vec<NaiveDateTime> = self.overrides_for_user(a, uid, all_ovs).iter().filter_map(|o| o.due_at).collect();
+        dues.sort();
+        dues.dedup();
+        if dues.len() > 1 {
+            return Err(Unported("single_due_at from applied override dates"));
+        }
+        Ok(dues.pop())
     }
 
     /// The `due_at`s of `dates_hash_visible_to(viewer)`, in its order.

@@ -261,6 +261,8 @@ pub struct CheckpointOverrideRow<'a> {
     pub all_day_date: Option<NaiveDate>,
     pub unlock_at: Option<NaiveDateTime>,
     pub lock_at: Option<NaiveDateTime>,
+    /// due, unlock and lock `*_overridden`
+    pub overridden: [bool; 3],
     pub unassign_item: bool,
     pub now: NaiveDateTime,
 }
@@ -272,7 +274,7 @@ pub async fn insert_checkpoint_override(pool: &PgPool, o: &CheckpointOverrideRow
         "INSERT INTO assignment_overrides (assignment_id, assignment_version, root_account_id, parent_override_id, \
            set_type, set_id, title, workflow_state, due_at_overridden, due_at, all_day, all_day_date, \
            unlock_at_overridden, unlock_at, lock_at_overridden, lock_at, unassign_item, created_at, updated_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, 'active', TRUE, $8, $9, $10, TRUE, $11, TRUE, $12, $13, $14, $14) RETURNING id",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'active', $15, $8, $9, $10, $16, $11, $17, $12, $13, $14, $14) RETURNING id",
     )
     .bind(o.assignment_id)
     .bind(o.assignment_version)
@@ -288,6 +290,9 @@ pub async fn insert_checkpoint_override(pool: &PgPool, o: &CheckpointOverrideRow
     .bind(o.lock_at)
     .bind(o.unassign_item)
     .bind(o.now)
+    .bind(o.overridden[0])
+    .bind(o.overridden[1])
+    .bind(o.overridden[2])
     .fetch_one(pool)
     .await
 }
@@ -645,6 +650,7 @@ pub async fn course_group(pool: &PgPool, course_id: i64, group_id: i64) -> Resul
 pub async fn update_override_dates(
     pool: &PgPool,
     id: i64,
+    overridden: [bool; 3],
     due_at: Option<NaiveDateTime>,
     all_day: bool,
     all_day_date: Option<NaiveDate>,
@@ -654,8 +660,8 @@ pub async fn update_override_dates(
     now: NaiveDateTime,
 ) -> Result<(), Error> {
     sqlx::query(
-        "UPDATE assignment_overrides SET due_at_overridden = TRUE, due_at = $2, all_day = $3, all_day_date = $4, \
-           unlock_at_overridden = TRUE, unlock_at = $5, lock_at_overridden = TRUE, lock_at = $6, assignment_version = $7, \
+        "UPDATE assignment_overrides SET due_at_overridden = $9, due_at = $2, all_day = $3, all_day_date = $4, \
+           unlock_at_overridden = $10, unlock_at = $5, lock_at_overridden = $11, lock_at = $6, assignment_version = $7, \
            updated_at = $8 WHERE id = $1",
     )
     .bind(id)
@@ -666,6 +672,9 @@ pub async fn update_override_dates(
     .bind(lock_at)
     .bind(assignment_version)
     .bind(now)
+    .bind(overridden[0])
+    .bind(overridden[1])
+    .bind(overridden[2])
     .execute(pool)
     .await
     .map(drop)

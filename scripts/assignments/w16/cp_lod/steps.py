@@ -18,13 +18,28 @@ show_spec = body(T0, "2031-03-18T15:00:00Z", [
 ])
 tag_card = body(None, None, [ov(group_id="{dtag_id}", unlock_at="2022-12-31T23:59:00Z")])
 G = (D % "ct1_id") + "?include[]=child_override_due_dates"
+def drop(o, *keys):
+    o = dict(o)
+    for k in keys:
+        o.pop(k)
+    return o
+# like the show spec: unset card dates are left out of the JSON
+spec_partial = body(T0, "2031-03-18T15:00:00Z", [
+    show_spec["assignment_overrides"][0],
+    drop(show_spec["assignment_overrides"][1], "unlock_at", "lock_at", "due_at"),
+    drop(show_spec["assignment_overrides"][2], "unlock_at", "lock_at", "due_at"),
+])
 steps = [
     ("student refused", "PUT", D % "ct1_id", show_spec, "s1_pid"),
+    ("partial keys update", "PUT", D % "ct1_id", spec_partial, "teacher_pid"),
+    ("partial keys get", "GET", D % "ct1_id", None, "teacher_pid"),
     ("show spec update", "PUT", D % "ct1_id", show_spec, "teacher_pid"),
     ("show spec get", "GET", D % "ct1_id", None, "teacher_pid"),
     ("same again (no-op)", "PUT", D % "ct1_id", show_spec, "teacher_pid"),
     ("drop section, keep others", "PUT", D % "ct1_id", body(T0, T0, show_spec["assignment_overrides"][::2]), "teacher_pid"),
     ("get ct1", "GET", D % "ct1_id", None, "teacher_pid"),
+    ("new card without unlock key", "PUT", D % "ct2_id", body(None, None, [drop(ov(student_ids=["{s1_id}"], reply_to_topic_due_at=T0), "unlock_at", "required_replies_due_at")]), "teacher_pid"),
+    ("get ct2 partial", "GET", D % "ct2_id", None, "teacher_pid"),
     ("diff tag card", "PUT", D % "ct2_id", tag_card, "teacher_pid"),
     ("get ct2", "GET", D % "ct2_id", None, "teacher_pid"),
     ("remove tag card", "PUT", D % "ct2_id", body(None, None, []), "teacher_pid"),

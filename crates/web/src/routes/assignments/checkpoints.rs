@@ -41,6 +41,9 @@ pub(crate) struct CheckpointOverride {
     pub lock_at: Option<NaiveDateTime>,
     /// `unassign_item` (the ADHOC and section creators keep it)
     pub unassign_item: bool,
+    /// due, unlock and lock dates the request left out: `apply_overridden_dates`
+    /// overrides only the dates given
+    pub absent: [bool; 3],
 }
 
 /// What would make the creator service do something the port doesn't:
@@ -424,8 +427,15 @@ async fn insert_override(
     published: bool,
     now: NaiveDateTime,
 ) -> Result<i64, Fallback> {
-    let due_at = if shell { None } else { o.due_at.map(super::fancy_midnight) };
-    let (all_day, all_day_date) = super::all_day_interpretation(due_at, None, false, None);
+    let [no_due, no_unlock, no_lock] = o.absent;
+    let due_at = if shell || no_due { None } else { o.due_at.map(super::fancy_midnight) };
+    // a due date never assigned leaves `all_day` unset
+    let (all_day, all_day_date) = if no_due {
+        (None, None)
+    } else {
+        let (d, dd) = super::all_day_interpretation(due_at, None, false, None);
+        (Some(d), dd)
+    };
     let version = av::max_version_number(pool, "Assignment", assignment_id).await?;
     let id = cdb::insert_checkpoint_override(
         pool,
@@ -438,10 +448,11 @@ async fn insert_override(
             set_id,
             title,
             due_at,
-            all_day: Some(all_day),
+            all_day,
             all_day_date,
-            unlock_at: o.unlock_at,
-            lock_at: o.lock_at.map(super::fancy_midnight),
+            unlock_at: o.unlock_at.filter(|_| !no_unlock),
+            lock_at: o.lock_at.map(super::fancy_midnight).filter(|_| !no_lock),
+            overridden: [!no_due, !no_unlock, !no_lock],
             unassign_item: o.unassign_item && matches!(o.set_type, "ADHOC" | "CourseSection"),
             now,
         },
@@ -648,18 +659,28 @@ async fn save_override_dates(
     now: NaiveDateTime,
 ) -> Result<bool, Fallback> {
     let assignment_id = row.assignment_id.unwrap_or_default();
-    let due_at = if shell { None } else { o.due_at.map(super::fancy_midnight) };
-    let (all_day, all_day_date) =
-        super::all_day_interpretation(due_at, row.due_at, row.all_day.unwrap_or(false), row.all_day_date);
-    let lock_at = o.lock_at.map(super::fancy_midnight);
+    let [no_due, no_unlock, no_lock] = o.absent;
+    let due_at = if no_due { row.due_at } else if shell { None } else { o.due_at.map(super::fancy_midnight) };
+    let (all_day, all_day_date) = if no_due {
+        (row.all_day.unwrap_or(false), row.all_day_date)
+    } else {
+        super::all_day_interpretation(due_at, row.due_at, row.all_day.unwrap_or(false), row.all_day_date)
+    };
+    let unlock_at = if no_unlock { row.unlock_at } else { o.unlock_at };
+    let lock_at = if no_lock { row.lock_at } else { o.lock_at.map(super::fancy_midnight) };
+    let overridden = [
+        if no_due { row.due_at_overridden } else { true },
+        if no_unlock { row.unlock_at_overridden } else { true },
+        if no_lock { row.lock_at_overridden } else { true },
+    ];
     let secs = |t: Option<NaiveDateTime>| t.map(|t| t.and_utc().timestamp_micros());
-    let due_changed = !row.due_at_overridden || secs(row.due_at) != secs(due_at);
+    let due_changed = row.due_at_overridden != overridden[0] || secs(row.due_at) != secs(due_at);
     let dates_changed = due_changed
-        || row.all_day.unwrap_or(false) != all_day
+        || (!no_due && row.all_day.unwrap_or(false) != all_day)
         || row.all_day_date != all_day_date
-        || !row.unlock_at_overridden
-        || secs(row.unlock_at) != secs(o.unlock_at)
-        || !row.lock_at_overridden
+        || row.unlock_at_overridden != overridden[1]
+        || secs(row.unlock_at) != secs(unlock_at)
+        || row.lock_at_overridden != overridden[2]
         || secs(row.lock_at) != secs(lock_at);
     // the ADHOC updater saves only a changed override
     if o.set_type == "ADHOC" && !dates_changed {
@@ -668,11 +689,11 @@ async fn save_override_dates(
     let version = av::max_version_number(pool, "Assignment", assignment_id).await?;
     let before = av::load_override_attrs(pool, row.id).await.map_err(|_| Fallback("checkpoint override version yaml"))?;
     if dates_changed || row.assignment_version != Some(version) {
-        cdb::update_override_dates(pool, row.id, due_at, all_day, all_day_date, o.unlock_at, lock_at, version, now).await?;
+        cdb::update_override_dates(pool, row.id, overridden, due_at, all_day, all_day_date, unlock_at, lock_at, version, now).await?;
         let after = av::load_override_attrs(pool, row.id).await.map_err(|_| Fallback("checkpoint override version yaml"))?;
         if !before.same_except_updated_at(&after) {
             let mut tx = pool.begin().await?;
-            let lead = override_update_lead(o.set_type, shell);
+            let lead = override_update_lead(o.set_type, shell, o.absent);
             av::insert_typed_version(&mut tx, "AssignmentOverride", row.id, &after.version_yaml(&lead), av::OVERRIDE_KEEP, now).await?;
             tx.commit().await?;
         }
@@ -703,17 +724,21 @@ const OVERRIDE_DATES: [&str; 8] = [
 /// What an updater's save reads and assigns first: the ADHOC services set
 /// the title before the dates (a parent loaded through `parent_override`
 /// has no `assignment_id` read); the others validate the set after.
-fn override_update_lead(set_type: &str, shell: bool) -> Vec<&'static str> {
+fn override_update_lead(set_type: &str, shell: bool, absent: [bool; 3]) -> Vec<&'static str> {
+    // `apply_overridden_dates` assigns only the dates given (`override_due_at`
+    // sets `all_day` and `all_day_date` too)
+    let groups: [&[&'static str]; 3] = [&OVERRIDE_DATES[0..4], &OVERRIDE_DATES[4..6], &OVERRIDE_DATES[6..8]];
+    let dates: Vec<&'static str> = groups.iter().zip(absent).filter(|(_, a)| !a).flat_map(|(g, _)| g.iter().copied()).collect();
     let mut lead = Vec::new();
     if set_type == "ADHOC" {
         if !shell {
             lead.push("assignment_id");
         }
         lead.push("title");
-        lead.extend(OVERRIDE_DATES);
+        lead.extend(dates);
     } else {
         lead.push("assignment_id");
-        lead.extend(OVERRIDE_DATES);
+        lead.extend(dates);
         lead.extend(["workflow_state", "assignment_version", "quiz_id", "title", "set_type", "set_id"]);
     }
     lead
@@ -862,6 +887,7 @@ pub(crate) async fn convert_checkpointed_tag_overrides(
                 unlock_at: t.as_ref().and_then(|t| t.unlock_at),
                 lock_at: t.as_ref().and_then(|t| t.lock_at),
                 unassign_item: t.as_ref().is_some_and(|t| t.unassign_item),
+                absent: [false; 3],
             });
         }
         dates.push(pair);
@@ -903,5 +929,6 @@ fn clone_override(o: &CheckpointOverride) -> CheckpointOverride {
         unlock_at: o.unlock_at,
         lock_at: o.lock_at,
         unassign_item: o.unassign_item,
+        absent: o.absent,
     }
 }

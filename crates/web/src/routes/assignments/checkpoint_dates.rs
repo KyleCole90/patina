@@ -156,10 +156,7 @@ async fn prepare_checkpoints_dates(
             return Err(Fallback("learning_object_dates checkpoint overrides shape"));
         };
         let has = |k: &str| h.contains_key(k);
-        // `apply_overridden_dates` overrides only the dates given
-        if !has("unlock_at") || !has("lock_at") || due_keys.iter().any(|k| !has(k)) {
-            return Err(Fallback("learning_object_dates checkpoint partial override dates"));
-        }
+
         let present = |k: &str| h.get(k).is_some_and(|v| !matches!(v, Param::Null));
         let (set_type, set_id, student_ids) = if present("student_ids") {
             let ids = match h.get("student_ids") {
@@ -200,7 +197,12 @@ async fn prepare_checkpoints_dates(
             if has_id && id.is_none() {
                 return Err(Fallback("learning_object_dates checkpoint override child"));
             }
+            let absent = [!has(due_keys[n]), !has("unlock_at"), !has("lock_at")];
             if set_type == "Course" {
+                // `everyone_date` slices only the given dates; the rest inherit
+                if absent.contains(&true) {
+                    return Err(Fallback("learning_object_dates checkpoint partial course dates"));
+                }
                 course_dates[n].get_or_insert((due_at, unlock_at, lock_at));
             }
             overrides[n].push(CheckpointOverride {
@@ -212,6 +214,7 @@ async fn prepare_checkpoints_dates(
                 unlock_at,
                 lock_at,
                 unassign_item,
+                absent,
             });
         }
     }

@@ -50,6 +50,12 @@ def norm(side, text):
     try:
         body = json.loads(text)
     except ValueError:
+        if cfg.get("extract"):
+            m = re.search(cfg["extract"], text, re.S)
+            text = re.sub(r"\s+", " ", m.group(0)) if m else "NO MATCH"
+            for n, name in sorted(ids.items(), key=lambda kv: -len(str(kv[0]))):
+                text = re.sub(rf"(?<![0-9A-Za-z]){n}(?![0-9A-Za-z])", name, text)
+            return text
         if cfg.get("crumbs"):
             m = re.search(r'<nav id="breadcrumbs".*?</nav>', text, re.S)
             text = re.sub(r"\s+", " ", m.group(0)) if m else "NO CRUMBS"

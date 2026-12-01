@@ -1508,6 +1508,7 @@ pub(super) fn parse_checkpoints(v: &Value) -> Result<Vec<crate::routes::assignme
                         unlock_at,
                         lock_at,
                         unassign_item: false,
+                        absent: [false; 3],
                     });
                 }
                 _ => return Err(fb("graphql: checkpoints dates")),
