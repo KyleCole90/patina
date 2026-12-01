@@ -1820,35 +1820,7 @@ async fn course_show_page(
             }),
         );
         env.insert("COURSE_HOME".into(), json!(true));
-        let _ = cdb::log_course_asset_access(
-            pool,
-            me,
-            cid,
-            course.root_account_id,
-            &format!("assignments:course_{cid}"),
-            "assignments",
-            "other",
-            enrollment.as_ref().map(|e| e.r#type.as_str()),
-            Some(&course_name),
-            now,
-        )
-        .await;
     }
-
-    // Log AssetUserAccess (`home:course_{cid}`)
-    let _ = cdb::log_course_asset_access(
-        pool,
-        me,
-        cid,
-        course.root_account_id,
-        &format!("home:course_{cid}"),
-        "home",
-        "other",
-        enrollment.as_ref().map(|e| e.r#type.as_str()),
-        Some(&course_name),
-        now,
-    )
-    .await;
 
     // Determine show_cc_prefs? and show_welcome_message?
     let pseud_id = req.ctx.login.as_ref().and_then(|l| l.pseudonym.as_ref().map(|p| p.id));
@@ -2241,6 +2213,35 @@ async fn course_show_page(
     }
     page.crumb_ids = vec![Some(format!("crumb_course_{cid}"))];
     let mut res = page::render(&req, &shell, page).await?;
+    // AssetUserAccess, logged once no Fallback can follow
+    if is_assignments_home && !is_syllabus_home {
+        let _ = cdb::log_course_asset_access(
+            pool,
+            me,
+            cid,
+            course.root_account_id,
+            &format!("assignments:course_{cid}"),
+            "assignments",
+            "other",
+            enrollment.as_ref().map(|e| e.r#type.as_str()),
+            Some(&course_name),
+            now,
+        )
+        .await;
+    }
+    let _ = cdb::log_course_asset_access(
+        pool,
+        me,
+        cid,
+        course.root_account_id,
+        &format!("home:course_{cid}"),
+        "home",
+        "other",
+        enrollment.as_ref().map(|e| e.r#type.as_str()),
+        Some(&course_name),
+        now,
+    )
+    .await;
     if let Some(i) = invite {
         // `flash_notices` deletes the notice it renders, so the flash ends empty
         res.headers_mut().append(axum::http::header::SET_COOKIE, i.cookie);

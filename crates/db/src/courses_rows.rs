@@ -1713,7 +1713,7 @@ pub async fn log_course_asset_access(
         .bind(course_id)
         .bind(now)
         .bind(asset_category)
-        .bind(display_name)
+        .bind(crate::asset_access::display_name(asset_code, display_name))
         .bind(membership_type)
         .bind(root_account_id)
         .execute(pool)

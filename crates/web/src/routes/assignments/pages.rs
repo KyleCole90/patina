@@ -5816,26 +5816,6 @@ async fn syllabus_inner(req: Req, raw_course: String, headers: axum::http::Heade
     env.insert("CAN_READ".into(), json!(true));
     env.insert("SYLLABUS_BODY".into(), json!(rendered_body.as_deref().unwrap_or("")));
 
-    // `log_asset_access(["syllabus", @context], "syllabus", "other")`
-    // `log_asset_access` needs a user
-    let me = shell.user.id;
-    if !shell.anonymous {
-    let membership_type = canvas_db::courses_rows::first_course_enrollment_type(pool, course_id, me).await?;
-    let _ = canvas_db::courses_rows::log_course_asset_access(
-        pool,
-        me,
-        course_id,
-        course.root_account_id,
-        &format!("syllabus:course_{course_id}"),
-        "syllabus",
-        "other",
-        membership_type.as_deref(),
-        course.name.as_deref(),
-        req.ctx.clock.now_naive(),
-    )
-    .await;
-    }
-
     let today = zone.today(req.ctx.clock.now_naive());
     let weeks = mini_calendar_weeks(today);
     let (month_name, year) = (MONTH_NAMES[today.month0() as usize], today.year());
@@ -5948,7 +5928,27 @@ async fn syllabus_inner(req: Req, raw_course: String, headers: axum::http::Heade
             ..Page::default()
         },
     );
-    page::render(&req, &shell, Page { immersive_reader_page: true, ..page }).await
+    let resp = page::render(&req, &shell, Page { immersive_reader_page: true, ..page }).await?;
+    // `log_asset_access(["syllabus", @context], "syllabus", "other")`
+    // `log_asset_access` needs a user; logged once no Fallback can follow
+    let me = shell.user.id;
+    if !shell.anonymous {
+        let membership_type = canvas_db::courses_rows::first_course_enrollment_type(pool, course_id, me).await?;
+        let _ = canvas_db::courses_rows::log_course_asset_access(
+            pool,
+            me,
+            course_id,
+            course.root_account_id,
+            &format!("syllabus:course_{course_id}"),
+            "syllabus",
+            "other",
+            membership_type.as_deref(),
+            course.name.as_deref(),
+            req.ctx.clock.now_naive(),
+        )
+        .await;
+    }
+    Ok(resp)
 }
 
 const MONTH_NAMES: [&str; 12] = [

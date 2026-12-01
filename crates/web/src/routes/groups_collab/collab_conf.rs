@@ -390,6 +390,21 @@ async fn collaborations_api_index(
     };
     let _ = can_read;
 
+    let list = gdb::list_external_tool_collaborations(
+        pool,
+        ctx_type,
+        ctx_id,
+        me,
+        can_manage_content,
+    )
+    .await?;
+    let (page_list, link) = paginate_slice(&call, &base_path, &list)?;
+
+    let body: Vec<Value> = page_list
+        .iter()
+        .map(|c| collaboration_json(c, me, can_edit, can_delete, can_create))
+        .collect();
+    // logged once no Fallback can follow, so Rails doesn't log it twice
     if is_token_request(&call)
         && call.params.get("page").map_or(0, api::paginate::ruby_to_i) <= 1
     {
@@ -428,20 +443,6 @@ async fn collaborations_api_index(
         }
     }
 
-    let list = gdb::list_external_tool_collaborations(
-        pool,
-        ctx_type,
-        ctx_id,
-        me,
-        can_manage_content,
-    )
-    .await?;
-    let (page_list, link) = paginate_slice(&call, &base_path, &list)?;
-
-    let body: Vec<Value> = page_list
-        .iter()
-        .map(|c| collaboration_json(c, me, can_edit, can_delete, can_create))
-        .collect();
     Ok(api::with_link(call.json(Value::Array(body)), &link))
 }
 
@@ -748,6 +749,25 @@ async fn conferences_index_action(call: Call, ctx_in: ConfContext, lang: Option<
         }
     };
 
+    let participant_filter = if can_manage_content { None } else { Some(me) };
+    let list = gdb::list_context_conferences(
+        pool,
+        ctx_type,
+        ctx_id,
+        &enabled_types,
+        participant_filter,
+    )
+    .await?;
+    let (page_list, link) = paginate_slice(&call, &base_path, &list)?;
+    if page_list.iter().any(|c| {
+        c.conference_type.as_deref() == Some("BigBlueButton")
+            && c.conference_key.is_some()
+            && super::collab_conf_html::yaml_get_bool_pub(c.settings.as_deref(), "record")
+    }) {
+        return Err(Fallback("BigBlueButton preload_recordings"));
+    }
+    let rendered = render_conferences_json(&call, page_list, lti_placement).await?;
+    // logged once no Fallback can follow, so Rails doesn't log it twice
     if is_token_request(&call)
         && call.params.get("page").map_or(0, api::paginate::ruby_to_i) <= 1
     {
@@ -780,24 +800,6 @@ async fn conferences_index_action(call: Call, ctx_in: ConfContext, lang: Option<
         .await;
     }
 
-    let participant_filter = if can_manage_content { None } else { Some(me) };
-    let list = gdb::list_context_conferences(
-        pool,
-        ctx_type,
-        ctx_id,
-        &enabled_types,
-        participant_filter,
-    )
-    .await?;
-    let (page_list, link) = paginate_slice(&call, &base_path, &list)?;
-    if page_list.iter().any(|c| {
-        c.conference_type.as_deref() == Some("BigBlueButton")
-            && c.conference_key.is_some()
-            && super::collab_conf_html::yaml_get_bool_pub(c.settings.as_deref(), "record")
-    }) {
-        return Err(Fallback("BigBlueButton preload_recordings"));
-    }
-    let rendered = render_conferences_json(&call, page_list, lti_placement).await?;
     Ok(api::with_link(
         call.json(json!({ "conferences": rendered })),
         &link,

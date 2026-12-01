@@ -129,22 +129,6 @@ async fn api_show_action(
 
     let mut enrollment_ids = Vec::new();
     if let Some(uid) = me {
-        // `log_asset_access` on courses#show
-        let membership_type = cdb::first_course_enrollment_type(pool, course.id, uid).await?;
-        let _ = cdb::log_course_asset_access(
-            pool,
-            uid,
-            course.id,
-            course.root_account_id,
-            &format!("home:course_{}", course.id),
-            "home",
-            "other",
-            membership_type.as_deref(),
-            course.name.as_deref(),
-            call.ctx.clock.now_naive(),
-        )
-        .await;
-
         let cur = cdb::course_current_enrollments_for_user(pool, course.id, uid).await?;
         let mut observed_uids = Vec::new();
         for (eid, kind, assoc) in cur {
@@ -201,6 +185,24 @@ async fn api_show_action(
             })
         })
         .await??;
+
+    // `log_asset_access` on courses#show, once no Fallback can follow
+    if let Some(uid) = me {
+        let membership_type = cdb::first_course_enrollment_type(pool, course.id, uid).await?;
+        let _ = cdb::log_course_asset_access(
+            pool,
+            uid,
+            course.id,
+            course.root_account_id,
+            &format!("home:course_{}", course.id),
+            "home",
+            "other",
+            membership_type.as_deref(),
+            course.name.as_deref(),
+            call.ctx.clock.now_naive(),
+        )
+        .await;
+    }
 
     Ok(call.json(Value::Object(body)))
 }

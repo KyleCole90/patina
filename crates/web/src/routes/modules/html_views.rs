@@ -789,7 +789,7 @@ async fn index_page(
     {
         return Err(Fallback("context_modules#index k5 subject course"));
     }
-    let page = match index_build(&req, &shell, cid, course_row, cookie_header.as_deref(), false, false).await {
+    let (page, effects) = match index_build(&req, &shell, cid, course_row, cookie_header.as_deref(), false, false).await {
         Err(Fallback(UNAUTHORIZED)) => {
             // `authorized_action(@context, @current_user, :read)`
             let opts = LoadOpts { horizon: true, any_root: true, ..LoadOpts::default() };
@@ -809,7 +809,11 @@ async fn index_page(
         }
         r => r?,
     };
-    page::render(&req, &shell, page).await
+    let resp = page::render(&req, &shell, page).await?;
+    if let Some(effects) = effects {
+        effects.run(pool).await?;
+    }
+    Ok(resp)
 }
 
 const UNAUTHORIZED: &str = "context_modules#index unauthorized";
@@ -855,7 +859,7 @@ async fn course_home_classic_inner(
         return Err(Fallback("course not found"));
     };
     let name = course_row.name.clone().unwrap_or_default();
-    let mut page = index_build(req, shell, cid, course_row, None, true, k5_subject_home).await?;
+    let (mut page, _) = index_build(req, shell, cid, course_row, None, true, k5_subject_home).await?;
     // `_content_next` with `course_home: true` swaps the h1 for these.
     const H1: &str = r##"<h1 class="context-modules-title screenreader-only">Course Modules</h1>"##;
     page.content = page.content.replacen(
@@ -875,15 +879,15 @@ async fn course_home_classic_inner(
     })
 }
 
-async fn index_build(
-    req: &Req,
+async fn index_build<'a>(
+    req: &'a Req,
     shell: &Shell,
     cid: i64,
     course_row: mdb::CourseRow,
     cookie_header: Option<&str>,
     course_home: bool,
     k5_subject_home: bool,
-) -> Result<Page, Fallback> {
+) -> Result<(Page, Option<IndexEffects<'a>>), Fallback> {
     let pool = req.ctx.app.db.default_pool();
     let ctx = if k5_subject_home {
         CourseShell::load_k5(req, shell, cid, INDEX_RIGHTS).await?
@@ -1659,39 +1663,19 @@ async fn index_build(
     };
 
     if course_home {
-        return Ok(Page { js_bundles, env, content, keyboard_navigation, csp, ..Page::default() });
+        return Ok((Page { js_bundles, env, content, keyboard_navigation, csp, ..Page::default() }, None));
     }
-    // Side effects (ONLY after all fallbacks!)
-    if is_student && !modules.is_empty() {
-        let _ = super::progression::evaluate_for_modules(
-            pool,
-            &mut perm,
-            &course_row,
-            &modules,
-            me,
-            now,
-        )
-        .await?;
-    }
-    // `log_asset_access` needs a user
-    if !shell.anonymous {
-    let mtype = mdb::user_course_membership_type(pool, cid, me).await?;
-    let asset_code = format!("modules:course_{cid}");
-    let _ = mdb::log_asset_access(
-        pool,
-        me,
-        "Course",
+    // Side effects run once the page renders (render can still fall back)
+    let effects = IndexEffects {
+        evaluate: is_student && !modules.is_empty(),
+        log: !shell.anonymous,
+        perm,
+        course_row,
+        modules,
         cid,
-        course_row.root_account_id,
-        &asset_code,
-        "modules",
-        "other",
-        Some("modules"),
-        mtype.as_deref(),
+        me,
         now,
-    )
-    .await;
-    }
+    };
 
     let student_view_button = (ctx.can("use_student_view") && !ctx.tab_hidden(TAB_MODULES))
         .then(|| format!("/courses/{cid}/student_view/1"));
@@ -1711,7 +1695,49 @@ async fn index_build(
         csp,
         ..Page::default()
     });
-    Ok(page)
+    Ok((page, Some(effects)))
+}
+
+/// `load_modules`' progression evaluation and `log_asset_access`.
+struct IndexEffects<'a> {
+    evaluate: bool,
+    log: bool,
+    perm: ModPerm<'a>,
+    course_row: mdb::CourseRow,
+    modules: Vec<mdb::ContextModuleRow>,
+    cid: i64,
+    me: i64,
+    now: chrono::NaiveDateTime,
+}
+
+impl IndexEffects<'_> {
+    async fn run(mut self, pool: &canvas_db::PgPool) -> Result<(), Fallback> {
+        let IndexEffects { cid, me, now, .. } = self;
+        if self.evaluate {
+            let _ = super::progression::evaluate_for_modules(pool, &mut self.perm, &self.course_row, &self.modules, me, now)
+                .await?;
+        }
+        // `log_asset_access` needs a user
+        if self.log {
+            let mtype = mdb::user_course_membership_type(pool, cid, me).await?;
+            let asset_code = format!("modules:course_{cid}");
+            let _ = mdb::log_asset_access(
+                pool,
+                me,
+                "Course",
+                cid,
+                self.course_row.root_account_id,
+                &asset_code,
+                "modules",
+                "other",
+                Some("modules"),
+                mtype.as_deref(),
+                now,
+            )
+            .await;
+        }
+        Ok(())
+    }
 }
 
 // ============================================================================

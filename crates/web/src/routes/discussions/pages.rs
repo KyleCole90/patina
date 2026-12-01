@@ -485,6 +485,8 @@ async fn group_announcements_index_inner(
     let group_id = parse_local_id(&raw_group, "group_id")?;
     let shell = Shell::load(&req).await?;
     let ctx = page::GroupShell::load(&req, &shell, group_id, GROUP_ANN_RIGHTS).await?;
+    // for the access log, which runs after `ctx.page` takes `ctx`
+    let (log_root_account_id, log_has_membership) = (ctx.group.root_account_id, ctx.has_membership_row);
     if !ctx.can("read") {
         return render_group_unauthorized(&req, &shell, ctx, &headers, Map::new(), Some("announcements"), false, false)
             .await;
@@ -498,21 +500,6 @@ async fn group_announcements_index_inner(
     let now = req.ctx.clock.now_naive();
     let membership_uuid = ddb::user_group_membership_uuid(pool, group_id, me).await?;
     let has_membership = ctx.has_membership_row;
-    ddb::log_asset_access(
-        pool,
-        me,
-        "Group",
-        group_id,
-        ctx.group.root_account_id,
-        &format!("announcements:group_{group_id}"),
-        "announcements",
-        "other",
-        Some("announcements"),
-        has_membership.then_some("GroupMembership"),
-        now,
-    )
-    .await?;
-
     let group_feed = format!("group_{}", ctx.group.uuid);
     let member_feed = if has_membership {
         Some(format!(
@@ -584,7 +571,23 @@ async fn group_announcements_index_inner(
         content: String::new(),
         ..Page::default()
     });
-    page::render(&req, &shell, page).await
+    let resp = page::render(&req, &shell, page).await?;
+    // logged once no Fallback can follow, so Rails doesn't log it twice
+    ddb::log_asset_access(
+        pool,
+        me,
+        "Group",
+        group_id,
+        log_root_account_id,
+        &format!("announcements:group_{group_id}"),
+        "announcements",
+        "other",
+        Some("announcements"),
+        has_membership.then_some("GroupMembership"),
+        now,
+    )
+    .await?;
+    Ok(resp)
 }
 
 async fn course_announcements_index_inner(
@@ -634,21 +637,6 @@ async fn course_announcements_index_inner(
     let enr_feed = ddb::user_course_enrollment_feed(pool, course_id, me).await?;
     let course_uuid = ddb::course_feed_uuid(pool, course_id).await?;
     let mtype = enr_feed.as_ref().map(|(_, t)| t.as_str());
-    ddb::log_asset_access(
-        pool,
-        me,
-        "Course",
-        course_id,
-        course_env.root_account_id,
-        &format!("announcements:course_{course_id}"),
-        "announcements",
-        "other",
-        Some("announcements"),
-        mtype,
-        now,
-    )
-    .await?;
-
     let enr_feed_code = enr_feed
         .as_ref()
         .and_then(|(u, _)| u.as_deref())
@@ -728,7 +716,23 @@ async fn course_announcements_index_inner(
             ..Page::default()
         },
     );
-    page::render(&req, &shell, page).await
+    let resp = page::render(&req, &shell, page).await?;
+    // logged once no Fallback can follow, so Rails doesn't log it twice
+    ddb::log_asset_access(
+        pool,
+        me,
+        "Course",
+        course_id,
+        course_env.root_account_id,
+        &format!("announcements:course_{course_id}"),
+        "announcements",
+        "other",
+        Some("announcements"),
+        mtype,
+        now,
+    )
+    .await?;
+    Ok(resp)
 }
 
 // ============================================================================
@@ -859,6 +863,8 @@ async fn group_topics_index_inner(
         return Err(Fallback("non-UTC user time zone"));
     }
     let ctx = page::GroupShell::load(&req, &shell, group_id, GROUP_TOPIC_RIGHTS).await?;
+    // for the access log, which runs after `ctx.page` takes `ctx`
+    let (log_root_account_id, log_has_membership) = (ctx.group.root_account_id, ctx.has_membership_row);
     if !ctx.can("read") {
         return render_group_unauthorized(&req, &shell, ctx, &headers, Map::new(), None, false, true).await;
     }
@@ -970,21 +976,6 @@ async fn group_topics_index_inner(
             open_topics.push(entry);
         }
     }
-
-    ddb::log_asset_access(
-        pool,
-        me,
-        "Group",
-        group_id,
-        ctx.group.root_account_id,
-        &format!("topics:group_{group_id}"),
-        "topics",
-        "other",
-        Some("topics"),
-        ctx.has_membership_row.then_some("GroupMembership"),
-        now,
-    )
-    .await?;
 
     let fenv = flag_env(&req, &shell);
     let root_target = Target::load(&fenv, ContextRef::Account(shell.root.id))
@@ -1146,7 +1137,23 @@ async fn group_topics_index_inner(
         content: String::new(),
         ..Page::default()
     });
-    page::render(&req, &shell, page).await
+    let resp = page::render(&req, &shell, page).await?;
+    // logged once no Fallback can follow, so Rails doesn't log it twice
+    ddb::log_asset_access(
+        pool,
+        me,
+        "Group",
+        group_id,
+        log_root_account_id,
+        &format!("topics:group_{group_id}"),
+        "topics",
+        "other",
+        Some("topics"),
+        log_has_membership.then_some("GroupMembership"),
+        now,
+    )
+    .await?;
+    Ok(resp)
 }
 
 async fn course_topics_index_inner(
@@ -1236,21 +1243,6 @@ async fn course_topics_index_inner(
 
     let enr_feed = ddb::user_course_enrollment_feed(pool, course_id, me).await?;
     let mtype = enr_feed.as_ref().map(|(_, t)| t.as_str());
-    ddb::log_asset_access(
-        pool,
-        me,
-        "Course",
-        course_id,
-        course_env.root_account_id,
-        &format!("topics:course_{course_id}"),
-        "topics",
-        "other",
-        Some("topics"),
-        mtype,
-        now,
-    )
-    .await?;
-
     // Compute visible discussion count for `totalDiscussions` & `prefetch_xhr`
     let can_see_all = ctx.can("read_as_admin") || ctx.can("manage") || ctx.can("moderate_forum");
     let full_obs = !ddb::user_is_observing_full_course(pool, me, &[course_id])
@@ -1509,7 +1501,23 @@ async fn course_topics_index_inner(
             ..Page::default()
         },
     );
-    page::render(&req, &shell, page).await
+    let resp = page::render(&req, &shell, page).await?;
+    // logged once no Fallback can follow, so Rails doesn't log it twice
+    ddb::log_asset_access(
+        pool,
+        me,
+        "Course",
+        course_id,
+        course_env.root_account_id,
+        &format!("topics:course_{course_id}"),
+        "topics",
+        "other",
+        Some("topics"),
+        mtype,
+        now,
+    )
+    .await?;
+    Ok(resp)
 }
 
 // ============================================================================
@@ -1888,21 +1896,6 @@ async fn course_topic_show_inner(
     } else {
         format!("discussion_topic_{}", topic.id)
     };
-    ddb::log_asset_access(
-        pool,
-        me,
-        "Course",
-        course_id,
-        course_env.root_account_id,
-        &topic_asset_str,
-        "topics",
-        "topics",
-        topic.title.as_deref(),
-        mtype,
-        now,
-    )
-    .await?;
-
     let mut env = Map::new();
     let domain = shell
         .base_url
@@ -2262,7 +2255,23 @@ async fn course_topic_show_inner(
             ..Page::default()
         },
     );
-    page::render(&req, &shell, page).await
+    let resp = page::render(&req, &shell, page).await?;
+    // logged once no Fallback can follow, so Rails doesn't log it twice
+    ddb::log_asset_access(
+        pool,
+        me,
+        "Course",
+        course_id,
+        course_env.root_account_id,
+        &topic_asset_str,
+        "topics",
+        "topics",
+        topic.title.as_deref(),
+        mtype,
+        now,
+    )
+    .await?;
+    Ok(resp)
 }
 
 // ============================================================================

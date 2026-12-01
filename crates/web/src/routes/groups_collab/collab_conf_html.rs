@@ -717,6 +717,20 @@ pub(crate) async fn render_collaborations_index(
         }
         _ => None,
     };
+
+    let page = (info.wrap_page)(Page {
+        title: Some(format!("Collaboration: {}", info.name)),
+        js_bundles: vec!["collaborations"],
+        env,
+        crumbs: vec![Crumb::link("Collaborations", format!("{}/collaborations", info.path_prefix))],
+        active_tab: Some("collaborations"),
+        instui_topnav: true,
+        content: html,
+        right_side: Some(right_side),
+        ..Page::default()
+    });
+    let resp = page::render(req, shell, page).await?;
+    // logged once no Fallback can follow, so Rails doesn't log it twice
     let _ = gdb::log_asset_access(
         pool,
         me,
@@ -731,19 +745,7 @@ pub(crate) async fn render_collaborations_index(
         now,
     )
     .await;
-
-    let page = (info.wrap_page)(Page {
-        title: Some(format!("Collaboration: {}", info.name)),
-        js_bundles: vec!["collaborations"],
-        env,
-        crumbs: vec![Crumb::link("Collaborations", format!("{}/collaborations", info.path_prefix))],
-        active_tab: Some("collaborations"),
-        instui_topnav: true,
-        content: html,
-        right_side: Some(right_side),
-        ..Page::default()
-    });
-    page::render(req, shell, page).await
+    Ok(resp)
 }
 
 // ---------------------------------------------------------------------------
@@ -1543,6 +1545,20 @@ pub(crate) async fn render_conferences_index(
         }
         _ => None,
     };
+
+    let page = (info.wrap_page)(Page {
+        title: Some(format!("Web Conferences: {}", info.name)),
+        js_bundles: vec!["conferences"],
+        css_bundles: vec!["conferences"],
+        env,
+        crumbs: vec![Crumb::link("Conferences", format!("{}/conferences", info.path_prefix))],
+        active_tab: Some("conferences"),
+        instui_topnav: true,
+        content: html,
+        ..Page::default()
+    });
+    let resp = page::render(req, shell, page).await?;
+    // logged once no Fallback can follow, so Rails doesn't log it twice
     let _ = gdb::log_asset_access(
         pool,
         me,
@@ -1557,17 +1573,5 @@ pub(crate) async fn render_conferences_index(
         now,
     )
     .await;
-
-    let page = (info.wrap_page)(Page {
-        title: Some(format!("Web Conferences: {}", info.name)),
-        js_bundles: vec!["conferences"],
-        css_bundles: vec!["conferences"],
-        env,
-        crumbs: vec![Crumb::link("Conferences", format!("{}/conferences", info.path_prefix))],
-        active_tab: Some("conferences"),
-        instui_topnav: true,
-        content: html,
-        ..Page::default()
-    });
-    page::render(req, shell, page).await
+    Ok(resp)
 }
