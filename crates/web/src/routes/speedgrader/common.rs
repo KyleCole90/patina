@@ -701,6 +701,11 @@ pub(crate) fn yaml_to_json(v: &Yaml) -> Value {
             "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
             t.year, t.month, t.day, t.hour, t.min, t.sec
         )),
+        // a serialized `ActiveSupport::TimeWithZone` (`cached_attachments`) renders its UTC time
+        Yaml::Object { class, ivars } if class == "ActiveSupport::TimeWithZone" => ivars
+            .iter()
+            .find(|(k, _)| matches!(k, Yaml::Str(s) if s == "utc"))
+            .map_or(Value::Null, |(_, utc)| yaml_to_json(utc)),
         _ => Value::Null,
     }
 }
