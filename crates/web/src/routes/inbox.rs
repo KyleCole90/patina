@@ -31,6 +31,21 @@ pub fn routes() -> Router<AppState> {
         // HTML + non-API conversation routes
         .route("/conversations", ported(get(conversations_web_index).post(conversations_create)))
         .route("/conversations.json", ported(get(conversations_index).post(conversations_create)))
+        // web (non-API) copies of the conversation actions
+        .route("/inbox", ported(get(context_inbox)))
+        .route("/conversations/unread", ported(get(|a, r| scope_redirect(a, r, "unread"))))
+        .route("/conversations/starred", ported(get(|a, r| scope_redirect(a, r, "starred"))))
+        .route("/conversations/sent", ported(get(|a, r| scope_redirect(a, r, "sent"))))
+        .route("/conversations/archived", ported(get(|a, r| scope_redirect(a, r, "archived"))))
+        .route("/conversations/batches", ported(get(web_batches)))
+        .route("/conversations/mark_all_as_read", ported(post(web_mark_all_as_read)))
+        .route(
+            "/conversations/{id}",
+            ported(get(web_show).put(web_update).patch(web_update).delete(web_destroy)),
+        )
+        .route("/conversations/{id}/add_message", ported(post(web_add_message)))
+        .route("/conversations/{id}/add_recipients", ported(post(web_add_recipients)))
+        .route("/conversations/{id}/remove_messages", ported(post(web_remove_messages)))
         // API v1 conversations collection + static sub-routes
         .route(
             "/api/v1/conversations",
@@ -83,6 +98,111 @@ async fn conversations_web_index(State(app): State<AppState>, req: Request) -> R
         page::inbox_index(app, req).await
     }
 }
+
+/// `GET /inbox` (`context#inbox`): `redirect_to conversations_url, status: :moved_permanently`.
+async fn context_inbox(State(app): State<AppState>, req: Request) -> Response {
+    crate::routes::auth::login_redirect::serve_user(app, req, |r| async move {
+        reject_fake_student(&r).await?;
+        let mut res = crate::redirect::found(&format!("{}/conversations", r.base_url()));
+        *res.status_mut() = StatusCode::MOVED_PERMANENTLY;
+        Ok(crate::routes::auth::login_redirect::no_cache(res))
+    })
+    .await
+}
+
+/// `reject_student_view_student` renders the unauthorized page, which isn't ported here.
+async fn reject_fake_student(r: &crate::page::Req) -> Result<(), Fallback> {
+    let me = r.ctx.login.as_ref().ok_or(Fallback("page without a login"))?.user.id;
+    let pool = r.ctx.app.db.default_pool();
+    let (prefs, student_view) = canvas_db::chrome_counts::fake_student_facts(pool, me).await?;
+    if student_view && Settings::parse(prefs.as_deref()).truthy("fake_student") {
+        return Err(Fallback("student view user"));
+    }
+    Ok(())
+}
+
+/// `GET /conversations/<scope>`: `conversations#index` with `redirect_scope`,
+/// after `require_user`, `reject_student_view_student` and `infer_scope`.
+async fn scope_redirect(State(app): State<AppState>, req: Request, scope: &'static str) -> Response {
+    crate::routes::auth::login_redirect::serve_user(app, req, move |r| async move {
+        reject_fake_student(&r).await?;
+        if r.params.get("filter_mode").is_some_and(|m| m != "or" && m != "and") {
+            return Err(Fallback("conversations#index invalid filter_mode"));
+        }
+        // `conversations_path(scope: params[:redirect_scope])`: the route's
+        // `redirect_scope` default isn't a query value, so Rails drops it
+        let _ = scope;
+        Ok(crate::routes::auth::login_redirect::no_cache(crate::redirect::found(&format!("{}/conversations?", r.base_url()))))
+    })
+    .await
+}
+
+/// Web (non-API) paths: nobody logged in gets the login redirect, a 404
+/// is rendered by the HTML error path (neither ported here), and a
+/// non-XHR answer carries `no-store` like Rails' logged-in HTML responses.
+async fn web<F>(logged_in: bool, xhr: bool, run: F) -> Outcome
+where
+    F: std::future::Future<Output = Outcome>,
+{
+    if !logged_in && !xhr {
+        return Err(Fallback("web path without a login"));
+    }
+    let res = run.await?;
+    if res.status() == StatusCode::NOT_FOUND {
+        return Err(Fallback("conversation not found on a web path"));
+    }
+    Ok(if xhr { res } else { crate::routes::auth::login_redirect::no_cache(res) })
+}
+
+async fn web_show(State(app): State<AppState>, Path(id): Path<String>, req: Request) -> Response {
+    let xhr = is_xhr(&req);
+    let lang = accept_language(&req);
+    let has_json_ext = id.ends_with(".json");
+    api::serve(app, req, move |call| async move {
+        let logged_in = call.ctx.login.is_some();
+        web(logged_in, xhr, conversations::show(call, id, xhr, has_json_ext, lang)).await
+    })
+    .await
+}
+
+async fn web_batches(State(app): State<AppState>, req: Request) -> Response {
+    let xhr = is_xhr(&req);
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| async move {
+        let logged_in = call.ctx.login.is_some();
+        web(logged_in, xhr, conversations::batches(call, lang)).await
+    })
+    .await
+}
+
+async fn web_mark_all_as_read(State(app): State<AppState>, req: Request) -> Response {
+    let xhr = is_xhr(&req);
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| async move {
+        let logged_in = call.ctx.login.is_some();
+        web(logged_in, xhr, conversations::mark_all_as_read(call, lang)).await
+    })
+    .await
+}
+
+macro_rules! web_write {
+    ($name:ident, $action:path) => {
+        async fn $name(State(app): State<AppState>, Path(id): Path<String>, req: Request) -> Response {
+            let xhr = is_xhr(&req);
+            let lang = accept_language(&req);
+            api::serve_json(app, req, move |call| async move {
+                let logged_in = call.ctx.login.is_some();
+                web(logged_in, xhr, $action(call, id, lang)).await
+            })
+            .await
+        }
+    };
+}
+web_write!(web_update, conversations::update);
+web_write!(web_destroy, conversations::destroy);
+web_write!(web_add_message, conversations::add_message);
+web_write!(web_add_recipients, conversations::add_recipients);
+web_write!(web_remove_messages, conversations::remove_messages);
 
 async fn conversations_index(State(app): State<AppState>, req: Request) -> Response {
     let lang = accept_language(&req);

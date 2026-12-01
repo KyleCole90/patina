@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 
 use axum::http::{HeaderValue, StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use canvas_db::PgPool;
 use canvas_db::feature_flags::ContextRef;
 use canvas_db::inbox_store::{
@@ -293,23 +293,9 @@ pub async fn show(
     // Non-XHR, non-JSON format redirect (for HTML visits to /conversations/:id)
     let is_json_req = call.ctx.api || xhr || has_json_ext || call.params.get("format") == Some("json");
     if !is_json_req {
-        let redir_scope = if cp.workflow_state == "archived" {
-            "archived"
-        } else if cp.visible_last_authored_at.is_some() && cp.last_message_at.is_none() {
-            "sent"
-        } else {
-            "default"
-        };
-        let mut loc = format!("/conversations?id={}&scope={redir_scope}", cp.conversation_id);
-        if let Some(msg) = call.params.get("message") {
-            loc.push_str(&format!("&message={}", crate::api::params::cgi_escape(msg)));
-        }
-        let mut res = (StatusCode::FOUND, "").into_response();
-        res.headers_mut().insert(
-            header::LOCATION,
-            HeaderValue::from_str(&loc).map_err(|_| Fallback("redirect location"))?,
-        );
-        return Ok(res);
+        // `conversations_path(scope:, id:, message:)` on the `resources`
+        // route drops every option: Rails redirects to `/conversations?`
+        return Ok(crate::redirect::found(&format!("{}/conversations?", call.origin)));
     }
 
     // auto_mark_as_read?
