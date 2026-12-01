@@ -2343,7 +2343,7 @@ pub(crate) async fn accept_invited_enrollment(
 ) -> Result<bool, Fallback> {
     let course = store::course_by_id(pool, course_id).await?.ok_or(Fallback("course row"))?;
     let e = store::enrollment_in_course(pool, course_id, enrollment_id).await?.ok_or(Fallback("enrollment row"))?;
-    if store::has_enrollment_write_side_effects(pool, course.id, e.user_id).await? {
+    if store::has_enrollment_accept_side_effects(pool, course.id, e.user_id).await? {
         return Err(Fallback("enrollment accept with side effects"));
     }
 
@@ -2381,6 +2381,14 @@ pub(crate) async fn accept_invited_enrollment(
     store::upsert_enrollment_state(&mut *tx, e.id, e.root_account_id, &es_state, es_start, es_until, false, now).await?;
     store::touch_user(&mut *tx, e.user_id, now).await?;
     tx.commit().await?;
+
+    // `update_cached_due_dates` (after_commit); `accept`'s final score
+    // recompute is the caller's
+    if e.kind == "StudentEnrollment" || e.kind == "StudentViewEnrollment" {
+        let ids = canvas_db::courses_rows::course_active_assignment_ids(pool, course.id).await?;
+        canvas_db::modules_rows::recompute_slm_for_users(pool, course.id, course.root_account_id, &ids, &[e.user_id], now)
+            .await?;
+    }
 
     Ok(true)
 }
@@ -2420,6 +2428,10 @@ pub async fn accept(call: Call, raw_course: String, raw_id: String, lang: Option
     let now = call.ctx.clock.now_naive();
     if !accept_invited_enrollment(pool, course.id, e.id, now).await? {
         return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!({"error": "no current invitation"}))));
+    }
+    // `Enrollment.recompute_final_score_in_singleton` (inline outside production)
+    if e.kind == "StudentEnrollment" {
+        canvas_db::grade_calculator::recompute_final_score(pool, &[e.user_id], course.id, now, Default::default()).await?;
     }
 
     Ok(call.json(json!({"success": true})))

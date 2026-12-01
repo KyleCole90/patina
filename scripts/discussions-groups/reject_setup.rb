@@ -26,7 +26,16 @@ sides = %w[a b].to_h do |side|
   other.pseudonyms.create!(unique_id: "other#{side}@example.com", account: root)
   e2 = course.enroll_student(other, enrollment_state: "invited")
   course.groups.create!(name: "g#{side}").add_user(other)
-  [side, { course: course.id, e: e.id, e2: e2.id,
+  acc = User.create!(name: "acc#{side}", workflow_state: "registered")
+  acc.pseudonyms.create!(unique_id: "acc#{side}@example.com", account: root)
+  e3 = course.enroll_student(acc, enrollment_state: "invited")
+  fav = User.create!(name: "fav#{side}", workflow_state: "registered")
+  fav.pseudonyms.create!(unique_id: "fav#{side}@example.com", account: root)
+  e4 = course.enroll_student(fav, enrollment_state: "invited")
+  fav.favorites.create!(context: course)
+  [side, { course: course.id, e: e.id, e2: e2.id, e3: e3.id, e4: e4.id,
+           tok3: acc.access_tokens.create!(purpose: "c", developer_key: DeveloperKey.default).full_token,
+           tok4: fav.access_tokens.create!(purpose: "c", developer_key: DeveloperKey.default).full_token,
            tok: st.access_tokens.create!(purpose: "c", developer_key: DeveloperKey.default).full_token,
            tok2: other.access_tokens.create!(purpose: "c", developer_key: DeveloperKey.default).full_token,
            ttok: t.access_tokens.create!(purpose: "c", developer_key: DeveloperKey.default).full_token }]

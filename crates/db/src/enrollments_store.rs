@@ -1596,6 +1596,26 @@ pub async fn has_enrollment_write_side_effects(
     .await
 }
 
+/// What `Enrollment#accept!` does beyond its own rows, due dates and scores
+/// that Rust doesn't port: observers' linked enrollments, invite-all
+/// conferences (`sync_to_invite_all_conferences`) and `add_to_favorites`.
+pub async fn has_enrollment_accept_side_effects(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT
+           EXISTS (SELECT 1 FROM public.user_observers WHERE user_id = $2 AND workflow_state <> 'deleted')
+           OR EXISTS (SELECT 1 FROM public.web_conferences WHERE context_id = $1 AND context_type = 'Course')
+           OR EXISTS (SELECT 1 FROM public.favorites WHERE user_id = $2 AND context_type = 'Course')",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
 /// What `Enrollment#reject!` does beyond its own rows that Rust doesn't port:
 /// observers' linked enrollments (`update_linked_enrollments`) and
 /// `audit_groups_for_deleted_enrollments` on the user's course groups.
