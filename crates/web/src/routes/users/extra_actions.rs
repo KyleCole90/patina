@@ -283,12 +283,6 @@ async fn masquerade_action(
         return Err(Fallback("require_user without a pseudonym"));
     }
     let pool = call.ctx.app.db.default_pool();
-    if canvas_db::settings::get(pool, "enable_page_views")
-        .await?
-        .is_some_and(|v| v != "false")
-    {
-        return Err(Fallback("page views"));
-    }
 
     let me = login.user.id;
     let accept_json = prefers_json(&headers);

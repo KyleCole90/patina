@@ -4892,13 +4892,6 @@ async fn preview_checks<'a>(
     }
     let user_id = login.user.id;
     let pool = call.ctx.app.db.default_pool();
-    if call.ctx.page_view_request
-        && canvas_db::settings::get(pool, "enable_page_views")
-            .await?
-            .is_some_and(|v| v != "false")
-    {
-        return Err(Fallback("page views"));
-    }
     let id = parse_numeric_id(raw_id)?;
     let rctx = match resolve_context(call, kind, raw_cid).await? {
         Ok(c) => c,

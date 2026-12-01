@@ -251,7 +251,7 @@ pub(crate) fn parse_local_id(raw: &str) -> Result<Option<i64>, Fallback> {
 }
 
 /// Common pre-checks for `ConversationsController` and `SearchController#recipients`:
-/// single-shard check, English locale check, page views check, `require_user`,
+/// single-shard check, English locale check, `require_user`,
 /// no masquerading, and optional `reject_student_view_student`.
 pub(crate) async fn require_inbox_user<'a>(
     call: &'a Call,
@@ -261,12 +261,6 @@ pub(crate) async fn require_inbox_user<'a>(
     let pool = call.ctx.app.db.default_pool();
     if inbox_store::shard_count(pool).await? > 1 {
         return Err(Fallback("multi-shard environment"));
-    }
-    if canvas_db::settings::get(pool, "enable_page_views")
-        .await?
-        .is_some_and(|v| v != "false")
-    {
-        return Err(Fallback("page views"));
     }
     // English-only locale check (matches `courses.rs`)
     let root = canvas_db::accounts::layout(pool, call.ctx.domain_root_account.id)

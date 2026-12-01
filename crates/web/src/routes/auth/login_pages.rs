@@ -252,13 +252,6 @@ async fn canvas_new_action(ctx: Ctx, parts: axum::http::request::Parts, auth_typ
     }
 
     let pool = ctx.app.db.default_pool();
-    if ctx.login.is_some()
-        && canvas_db::settings::get(pool, "enable_page_views")
-            .await?
-            .is_some_and(|v| v != "false")
-    {
-        return Err(Fallback("page views"));
-    }
     if canvas_db::settings::get(pool, "deferred_js_bundles")
         .await?
         .is_some_and(|v| !v.is_empty())
