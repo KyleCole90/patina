@@ -2,7 +2,7 @@
   <button type="button" class="Button Button--icon-action-rev Button--large mobile-header-hamburger">
     <i class="icon-solid icon-hamburger"></i>
     <span id="mobileHeaderInboxUnreadBadge" class="menu-item__badge" style="min-width: 0; top: 12px; height: 12px; right: 6px; display:none;"></span>
-    <span class="screenreader-only">Global Navigation Menu</span>
+    <span class="screenreader-only">{{ t("Global Navigation Menu", key="shared.new_nav_header.global_navigation_menu") }}</span>
   </button>
   <div class="mobile-header-space"></div>
 {%- if crumbs %}
@@ -28,12 +28,12 @@
     <div id="mobile-top-nav-tools-mount-point"></div>
 {%- endif %}
 {%- if blueprint_button %}
-    <button class="mobile-header-blueprint-button Button Button--icon-action-rev Button--large" aria-label="Open Blueprint Sidebar">
+    <button class="mobile-header-blueprint-button Button Button--icon-action-rev Button--large" aria-label="{{ t("Open Blueprint Sidebar") }}">
       <i class="icon-blueprint"></i>
     </button>
 {%- endif %}
 {%- if crumbs %}
-    <button type="button" class="Button Button--icon-action-rev Button--large mobile-header-arrow" aria-label="Navigation Menu">
+    <button type="button" class="Button Button--icon-action-rev Button--large mobile-header-arrow" aria-label="{{ t("Navigation Menu") }}">
       <i class="icon-arrow-open-down" id="mobileHeaderArrowIcon"></i>
     </button>
 {%- else %}
@@ -42,13 +42,13 @@
 </header>
 <nav id="mobileContextNavContainer"></nav>
 
-<header id="header" class="ic-app-header no-print {% if anonymous %}no-user{% endif %}" aria-label="Global Header">
-  <a href="#content" id="skip_navigation_link">Skip To Content</a>
-  <div role="region" class="ic-app-header__main-navigation" aria-label="Global Navigation">
+<header id="header" class="ic-app-header no-print {% if anonymous %}no-user{% endif %}" aria-label="{{ t("Global Header") }}">
+  <a href="#content" id="skip_navigation_link">{{ t("Skip To Content", key="shared.new_nav_header.links.skip_to_content") }}</a>
+  <div role="region" class="ic-app-header__main-navigation" aria-label="{{ t("Global Navigation") }}">
 {%- if not high_contrast %}
       <div class="ic-app-header__logomark-container">
         <a href="{{ dashboard_url }}" class="ic-app-header__logomark">
-          <span class="screenreader-only">{% if k5_user %}Home{% else %}Dashboard{% endif %}</span>
+          <span class="screenreader-only">{% if k5_user %}{{ t("Home") }}{% else %}{{ t("Dashboard") }}{% endif %}</span>
         </a>
       </div>
 {%- endif %}
@@ -60,7 +60,7 @@
               {{ svg.login }}
             </div>
             <div class="menu-item__text">
-              Login
+              {{ t("Login") }}
             </div>
           </a>
         </li>
@@ -74,7 +74,7 @@
               <span class="menu-item__badge"></span>
             </div>
             <div class="menu-item__text">
-              Account
+              {{ t("Account") }}
             </div>
           </a>
         </li>
@@ -86,7 +86,7 @@
               {{ svg.accounts }}
             </div>
             <div class="menu-item__text">
-              Admin
+              {{ t("Admin") }}
             </div>
           </a>
         </li>
@@ -97,7 +97,7 @@
             {% if k5_user %}{{ svg.home }}{% else %}{{ svg.dashboard }}{% endif %}
           </div>
           <div class="menu-item__text">
-            {% if k5_user %}Home{% else %}Dashboard{% endif %}
+            {% if k5_user %}{{ t("Home") }}{% else %}{{ t("Dashboard") }}{% endif %}
           </div>
         </a>
       </li>
@@ -108,7 +108,7 @@
               {{ svg.courses }}
             </div>
             <div class="menu-item__text">
-              {% if k5_user %}Subjects{% else %}Courses{% endif %}
+              {% if k5_user %}{{ t("Subjects") }}{% else %}{{ t("Courses") }}{% endif %}
             </div>
           </a>
         </li>
@@ -120,7 +120,7 @@
               {{ svg.groups }}
             </div>
             <div class="menu-item__text">
-              Groups
+              {{ t("Groups") }}
             </div>
           </a>
         </li>
@@ -131,7 +131,7 @@
             {{ svg.calendar }}
           </div>
           <div class="menu-item__text">
-            Calendar
+            {{ t("Calendar") }}
           </div>
         </a>
       </li>
@@ -143,7 +143,7 @@
             <span class="menu-item__badge"></span>
           </div>
           <div class="menu-item__text">
-            Inbox
+            {{ t("Inbox") }}
           </div>
         </a>
       </li>
@@ -154,7 +154,7 @@
             {{ svg.history }}
           </div>
           <div class="menu-item__text">
-            History
+            {{ t("History") }}
           </div>
         </a>
       </li>
@@ -196,8 +196,8 @@
           role="button"
           href="#"
           class="ic-app-header__menu-list-link ic-app-header__menu-list-link--nav-toggle"
-          aria-label="{% if collapse_global_nav %}Expand global navigation{% else %}Minimize global navigation{% endif %}"
-          title="{% if collapse_global_nav %}Expand global navigation{% else %}Minimize global navigation{% endif %}"
+          aria-label="{% if collapse_global_nav %}{{ t("Expand global navigation") }}{% else %}{{ t("Minimize global navigation") }}{% endif %}"
+          title="{% if collapse_global_nav %}{{ t("Expand global navigation") }}{% else %}{{ t("Minimize global navigation") }}{% endif %}"
         >
           <div class="menu-item-icon-container" aria-hidden="true">
             {{ svg.navtoggle }}

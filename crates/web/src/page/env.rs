@@ -134,7 +134,8 @@ pub fn base(i: &Inputs) -> Result<Map<String, Value>, &'static str> {
         "display_name": s.user.short_name(),
         "avatar_image_url": s.avatar_url,
         "html_url": format!("{}/about/{}", s.base_url, s.user.id),
-        "pronouns": if s.root_settings.truthy("can_add_pronouns") { s.user.pronouns.as_deref() } else { None },
+        // `User#pronouns`: nil unless the root allows them, translated
+        "pronouns": s.user.pronouns.as_deref().filter(|_| s.root_settings.truthy("can_add_pronouns")).map(|p| crate::i18n::pronouns(&s.locale, p)),
     });
     if s.avatars_enabled {
         current_user["avatar_is_fallback"] = json!(s.avatar_is_fallback);
@@ -247,10 +248,11 @@ pub fn base(i: &Inputs) -> Result<Map<String, Value>, &'static str> {
             (None, None) => Value::Null,
         },
     );
-    put("LOCALES", json!(["en"]));
-    put("BIGEASY_LOCALE", json!("en_US"));
-    put("FULLCALENDAR_LOCALE", json!("en"));
-    put("MOMENT_LOCALE", json!("en"));
+    let locales = crate::i18n::js_locales(&s.locale);
+    put("LOCALES", json!(locales));
+    put("BIGEASY_LOCALE", json!(crate::i18n::bigeasy_locale(&s.locale)));
+    put("FULLCALENDAR_LOCALE", json!(crate::i18n::fullcalendar_locale(&s.locale)));
+    put("MOMENT_LOCALE", json!(crate::i18n::moment_locale(&s.locale)));
     put("rce_auto_save_max_age_ms", json!(i.rce_auto_save_max_age_ms));
     put("K5_USER", json!(s.k5_user));
     put("USE_CLASSIC_FONT", json!(course.map_or(s.k5_classic_font, |c| c.use_classic_font_in_k5)));
@@ -258,7 +260,7 @@ pub fn base(i: &Inputs) -> Result<Map<String, Value>, &'static str> {
     put("K5_SUBJECT_COURSE", json!(course.is_some_and(|c| c.k5_subject)));
     put(
         "LOCALE_TRANSLATION_FILE",
-        json!(a.url_for("javascripts/translations/en.json").ok_or("no translation file")?),
+        json!(a.url_for(&format!("javascripts/translations/{}.json", locales[0])).ok_or("no translation file")?),
     );
     put("ACCOUNT_ID", json!(cx.map_or(s.root.id, |c| c.account_id)));
     let mut mac = Hmac::<Sha512>::new_from_slice(i.encryption_key.as_bytes()).expect("any key length");

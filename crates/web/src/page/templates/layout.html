@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html dir="ltr" lang="en">
+<html dir="ltr" lang="{{ locale }}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -51,9 +51,9 @@
 {%- if masquerade %}
   <div role="alert" class="screenreader-only">
 {%- if masquerade.student_view_course %}
-        You are currently logged into Student View
+        {{ t("You are currently logged into Student View") }}
 {%- else %}
-        You are currently acting as {{ user_short_name }}
+        {{ t("You are currently acting as %{user_name}", user_name=user_short_name) }}
 {%- endif %}
   </div>
 {%- endif %}
@@ -63,21 +63,21 @@
     <div class="ic-flash__icon" aria-hidden="true">
       <i class="icon-warning"></i>
     </div>
-    <h1>You need to have JavaScript enabled in order to access this site.</h1>
+    <h1>{{ t("You need to have JavaScript enabled in order to access this site.", key="shared.static_notices.javascript_required") }}</h1>
   </div>
 </noscript>
 {%- if theme_preview_editing %}
 
   <div role="alert" class="ic-flash-static ic-flash-info ic-flash--Theme-Editor">
-      You&#39;re editing your Canvas Theme! The changes have not been applied yet.
+      {{ t("You're editing your Canvas Theme! The changes have not been applied yet.") }}
   </div>
 {%- elif theme_preview_account %}
 
   <div role="alert" class="ic-flash-static ic-flash-info ic-flash--Theme-Editor">
-      You&#39;re editing your Canvas Theme! Apply or cancel changes from within the <a target="_top" href="/accounts/{{ theme_preview_account }}/theme_editor">Theme Editor</a>.
+      {{ t("You're editing your Canvas Theme! Apply or cancel changes from within the *Theme Editor*.", wrapper='<a target="_top" href="/accounts/' ~ theme_preview_account ~ '/theme_editor">\\1</a>') }}
 {%- if theme_preview_note %}
         <br />
-        Note: sub-account themes are not active during this preview. 
+        {{ t("Note: sub-account themes are not active during this preview. ") }}
 {%- endif %}
   </div>
 {%- endif %}
@@ -87,7 +87,7 @@
     <div class="ic-flash__icon" aria-hidden="true">
       <i class="icon-warning"></i>
     </div>
-    There appears to be a problem with one of your contact methods. Please check your <a href="/profile/settings">Settings Page</a>.
+    {{ t("There appears to be a problem with one of your contact methods. Please check your *Settings Page*.", key="shared.static_notices.bouncing_communication_channels", wrapper='<a href="/profile/settings">\\1</a>') }}
   </div>
 {%- endif %}
 
@@ -102,8 +102,8 @@
 {%- endif %}
 
   <div id="instructure_ajax_error_box">
-    <div style="text-align: right; background-color: #fff;"><a href="#" class="close_instructure_ajax_error_box_link">Close</a></div>
-    <iframe id="instructure_ajax_error_result" src="about:blank" style="border: 0;" title="Error"></iframe>
+    <div style="text-align: right; background-color: #fff;"><a href="#" class="close_instructure_ajax_error_box_link">{{ t("Close", key="layouts.application.links.close") }}</a></div>
+    <iframe id="instructure_ajax_error_result" src="about:blank" style="border: 0;" title="{{ t("Error") }}"></iframe>
   </div>
 
   <div id="wrapper" class="ic-Layout-wrapper">
@@ -122,14 +122,14 @@
           <div class="ic-app-crumbs {% if enhanced_rubrics %}ic-app-crumbs-enhanced-rubrics{% endif %}">
 {%- if k5_subject_id %}
             <a class="btn k5-back-to-subject" id="back_to_subject" href="/courses/{{ k5_subject_id }}">
-              <i class="icon-arrow-open-left"></i> Back to Subject
+              <i class="icon-arrow-open-left"></i> {{ t("Back to Subject") }}
 </a>
 {%- elif horizon_units_id %}
             <a class="btn horizon-back-to-units" id="back_to_units" href="/courses/{{ horizon_units_id }}">
-              <i class="icon-arrow-open-left"></i> Back to Units
+              <i class="icon-arrow-open-left"></i> {{ t("Back to Units") }}
 </a>
 {%- else %}
-              <nav id="breadcrumbs" role="navigation" aria-label="breadcrumbs"><ol><li class="home"><a href="/"><span class="ellipsible"><i class="icon-home" title="My Dashboard"><span class="screenreader-only">My Dashboard</span></i></span></a></li>
+              <nav id="breadcrumbs" role="navigation" aria-label="{{ crumbs_label }}"><ol><li class="home"><a href="/"><span class="ellipsible"><i class="icon-home" title="{{ my_dashboard }}"><span class="screenreader-only">{{ my_dashboard }}</span></i></span></a></li>
               {%- for c in crumbs %}<li{% if c.id %} id="{{ c.id }}"{% endif %}{% if loop.last %} aria-current="page"{% endif %}>{% if c.url %}<a href="{{ c.url }}"><span class="ellipsible">{{ c.name }}</span></a>{% else %}<span class="ellipsible">{{ c.name }}</span>{% endif %}</li>{% endfor %}</ol></nav>
 {%- endif %}
           </div>
@@ -211,7 +211,7 @@
 <footer role="contentinfo" id="footer" class="ic-app-footer">
   <a href="http://www.instructure.com" class="footer-logo ic-app-footer__logo-link">
     <span class="screenreader-only">
-      By Instructure
+      {{ t("By Instructure", key="shared.canvas_footer.by_instructure") }}
     </span>
   </a>
   <div id="footer-links" class="ic-app-footer__links">
@@ -226,15 +226,15 @@
       <div class="ic-alert-masquerade-student-view-module ic-alert-masquerade-student-view-module--header">
         <div class="ic-image-text-combo">
           <i class="icon-student-view"></i>
-          <div class="ic-image-text-combo__text">You are currently logged into Student View</div>
+          <div class="ic-image-text-combo__text">{{ t("You are currently logged into Student View", key="layouts.fixed_bottom.student_view.warning_title") }}</div>
         </div>
       </div>
       <div class="button-explanation ic-alert-masquerade-student-view-module ic-alert-masquerade-student-view-module--description">
-        Resetting the test student will clear all history for this student, allowing you to view the course as a brand new student.
+        {{ t("Resetting the test student will clear all history for this student, allowing you to view the course as a brand new student.", key="layouts.fixed_bottom.student_view.reset_explanation") }}
       </div>
       <div class="buttons ic-alert-masquerade-student-view-module ic-alert-masquerade-student-view-module--buttons">
-        <a data-method="delete" rel="nofollow" class="Button reset_test_student" href="/courses/{{ masquerade.student_view_course }}/test_student">Reset Student</a>
-        <a data-method="delete" rel="nofollow" class="Button leave_student_view" href="/courses/{{ masquerade.student_view_course }}/student_view">Leave Student View</a>
+        <a data-method="delete" rel="nofollow" class="Button reset_test_student" href="/courses/{{ masquerade.student_view_course }}/test_student">{{ t("Reset Student", key="layouts.fixed_bottom.student_view.reset") }}</a>
+        <a data-method="delete" rel="nofollow" class="Button leave_student_view" href="/courses/{{ masquerade.student_view_course }}/student_view">{{ t("Leave Student View", key="layouts.fixed_bottom.student_view.leave") }}</a>
       </div>
     </div>
 {%- else %}
@@ -242,12 +242,12 @@
       <div class="ic-alert-masquerade-student-view-module ic-alert-masquerade-student-view-module--header">
         <div class="ic-image-text-combo">
           <div class="ic-image-text-combo__text">
-            You are currently acting as {{ user_short_name }}
+            {{ t("You are currently acting as %{user_name}", user_name=user_short_name) }}
           </div>
         </div>
       </div>
       <div class="buttons ic-fixed-bottom-module ic-fixed-bottom-module--buttons">
-        <a data-method="post" rel="nofollow" class="Button stop_masquerading" href="{{ dashboard_url }}users/{{ masquerade.real_user_id }}/masquerade">Stop Acting as User</a>
+        <a data-method="post" rel="nofollow" class="Button stop_masquerading" href="{{ dashboard_url }}users/{{ masquerade.real_user_id }}/masquerade">{{ t("Stop Acting as User") }}</a>
       </div>
     </div>
 {%- endif %}
@@ -258,7 +258,7 @@
     <div id="wizard_box" tabindex="-1">
       <div class="wizard_content">
         <div class="links">
-          <a href="#" class="close_wizard_link"><i class="icon-x"></i><span class="screenreader-only">Close</span></a>
+          <a href="#" class="close_wizard_link"><i class="icon-x"></i><span class="screenreader-only">{{ t("Close", key="layouts.application.links.close") }}</span></a>
         </div>
         {{ wizard_box }}
       </div>
@@ -268,7 +268,7 @@
     <div id="keyboard_navigation">
       {{ keyboard_navigation }}
       <div class='hidden-readable' tabindex='0'>
-        Press comma to close this dialog
+        {{ t("Press comma to close this dialog", key="layouts.application.keyboard_navigation.close") }}
       </div>
     </div>
 {%- endif %}

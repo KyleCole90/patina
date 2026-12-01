@@ -14,6 +14,7 @@ mod env;
 pub mod env_helpers;
 pub mod error_pages;
 mod layout;
+pub(crate) mod locale;
 pub mod nav;
 pub mod csp;
 pub mod rce;

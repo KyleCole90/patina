@@ -46,6 +46,17 @@ pub struct Ctx {
     pub(crate) session_writes: Option<crate::session_sync::UserIdSlot>,
     /// The `unsupported_browser_dismissed` cookie is set.
     pub(crate) unsupported_browser_dismissed: bool,
+    /// The page handler renders its own strings in the page's locale
+    /// (through [`crate::i18n`]), so [`crate::page::Shell`] may load in a
+    /// locale other than `en`. Set before the shell loads; any other page
+    /// in another locale goes to Rails.
+    pub localized: bool,
+    /// The session was void ([`CtxError::VoidedSession`]) and the handler
+    /// asked for it ([`AllowVoidedSession`]): `login` is `None`, and the
+    /// handler starts a fresh session (`destroy_session`).
+    pub voided_session: bool,
+    /// `request.headers["Accept-Language"]`, for `infer_locale`.
+    pub accept_language: Option<String>,
 }
 
 /// The request's clock. Real outside test mode.
@@ -104,8 +115,19 @@ pub enum CtxError {
     /// `AccessTokenScopeError` from `validate_scopes`: [`Ctx::build`] writes
     /// its `ErrorReport` and answers [`CtxError::Unauthorized`].
     ScopeRefused { user_id: i64 },
+    /// `load_user` found the session void (refreshed before the user's
+    /// logout) and runs `invalidate_session`. [`Ctx::build`] hands it to
+    /// Rails as [`CtxError::Unsupported`], unless the request carries
+    /// [`AllowVoidedSession`].
+    VoidedSession,
     Db(canvas_db::Error),
 }
+
+/// A request extension for the handlers that port `invalidate_session`
+/// (the login pages' `new` actions, `file_session/clear`): [`Ctx::build`]
+/// answers a void session with no login and [`Ctx::voided_session`] set.
+#[derive(Clone, Copy)]
+pub struct AllowVoidedSession;
 
 impl From<canvas_db::Error> for CtxError {
     fn from(e: canvas_db::Error) -> CtxError {
@@ -135,6 +157,9 @@ impl IntoResponse for CtxError {
             ),
             CtxError::Unsupported(what) => {
                 (StatusCode::NOT_IMPLEMENTED, format!("not ported: {what}\n")).into_response()
+            }
+            CtxError::VoidedSession => {
+                (StatusCode::NOT_IMPLEMENTED, "not ported: voided session\n").into_response()
             }
             CtxError::Db(e) => {
                 tracing::error!("ctx: {e}");
@@ -247,7 +272,7 @@ impl Ctx {
         } else {
             session::EXPIRE_AFTER_SECS
         };
-        let session = match (&app.cookie_key, raw_session_cookie) {
+        let mut session = match (&app.cookie_key, raw_session_cookie) {
             (Some(key), Some(raw)) => {
                 session::read_with_expiry(key, raw, clock.now().timestamp(), session_expire_after)
             }
@@ -265,7 +290,9 @@ impl Ctx {
             query: parts.uri.query().unwrap_or(""),
             params,
             test_pseudonym: test.pseudonym,
+            allow_voided: parts.extensions.get::<AllowVoidedSession>().is_some(),
         };
+        let mut voided_session = false;
         let login = auth::load_user(
             app,
             &clock,
@@ -303,8 +330,18 @@ impl Ctx {
                     www_authenticate: false,
                 });
             }
+            // `invalidate_session` stays with Rails unless the handler ports it
+            Err(CtxError::VoidedSession) if request.allow_voided => {
+                voided_session = true;
+                None
+            }
+            Err(CtxError::VoidedSession) => return Err(CtxError::Unsupported("voided session")),
             other => other?,
         };
+        // `destroy_session`: the handler starts from an empty session
+        if voided_session {
+            session = None;
+        }
 
         let in_app = match &login {
             Some(l) => matches!(l.source, Source::Session),
@@ -435,6 +472,9 @@ impl Ctx {
                         .iter()
                         .any(|a| ua.contains(a))
                 }),
+            localized: false,
+            voided_session,
+            accept_language: parts.headers.get(header::ACCEPT_LANGUAGE).and_then(|v| v.to_str().ok()).map(str::to_string),
         })
     }
 }

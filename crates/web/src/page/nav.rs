@@ -5,6 +5,7 @@
 //! [`super::context`] loads.
 
 use super::Shell;
+use crate::api::Fallback;
 
 /// One `add_crumb(name, url)`.
 #[derive(Clone, Debug)]
@@ -72,12 +73,25 @@ impl Tab {
 
     /// `SectionTabTag#to_html`.
     pub fn html(&self, active_tab: Option<&str>) -> String {
+        self.html_in(active_tab, "en")
+    }
+
+    /// [`Tab::html`] in `locale`, for a tab whose label is already in it
+    /// ([`Tab::localized`]).
+    pub fn html_in(&self, active_tab: Option<&str>, locale: &str) -> String {
+        use crate::i18n::t_inferred;
         let active = active_tab == Some(self.css_class.as_str());
         let off = self.hidden || self.unused;
-        let title = if self.hidden {
-            "Disabled. Not visible to students"
+        let (title, labelled) = if self.hidden {
+            (
+                t_inferred(locale, "Disabled. Not visible to students", &[]),
+                t_inferred(locale, "%{label}. Disabled. Not visible to students", &[("label", &self.label)]),
+            )
         } else {
-            "No content. Not visible to students"
+            (
+                t_inferred(locale, "No content. Not visible to students", &[]),
+                t_inferred(locale, "%{label}. No content. Not visible to students", &[("label", &self.label)]),
+            )
         };
         let id = match &self.id {
             TabId::Tool(id) if self.external => format!("context_external_tool_{id}-link"),
@@ -89,7 +103,7 @@ impl Tab {
         }
         let mut a = format!(r#"<a id="{}" href="{}""#, esc(&id), esc(&self.href));
         if off {
-            a += &format!(r#" aria-label="{}. {title}""#, esc(&self.label));
+            a += &format!(r#" aria-label="{}""#, esc(&labelled));
         }
         if active {
             a += r#" aria-current="page""#;
@@ -102,7 +116,7 @@ impl Tab {
             a += &format!(r#" target="{}""#, esc(t));
         }
         if off {
-            a += &format!(r#" data-tooltip="" data-html-tooltip-title="{title}""#);
+            a += &format!(r#" data-tooltip="" data-html-tooltip-title="{}""#, esc(&title));
         }
         a.push('>');
         if NEW_TABS.contains(&self.css_class.as_str()) {
@@ -115,6 +129,100 @@ impl Tab {
         a += "</a>";
         format!(r#"<li class="section{}">{a}</li>"#, if off { " section-hidden" } else { "" })
     }
+}
+
+impl Tab {
+    /// The tab with its label in `locale`, as the `tabs_available` hash's
+    /// `t("#tabs.home", "Home")` gives it. A tool's or link's label is the
+    /// tool's own; a built-in label the port can't key falls back.
+    pub fn localized(&self, locale: &str) -> Result<Tab, Fallback> {
+        if locale == "en" || !matches!(self.id, TabId::Builtin(_)) {
+            return Ok(self.clone());
+        }
+        if self.css_class == "conferences" && self.href.starts_with("/courses/") {
+            // `WebConference.conference_tab_name`: the plugins' names, or
+            // `#tabs.conferences`
+            let names: Option<Vec<String>> = self
+                .label
+                .split(' ')
+                .map(|n| match n {
+                    "BigBlueButton" => Some(crate::i18n::t(locale, "plugins.big_blue_button.name", n, &[])),
+                    "Wimba" => Some(crate::i18n::t(locale, "plugins.wimba.name", n, &[])),
+                    _ => None,
+                })
+                .collect();
+            let label = match (self.label.as_str(), names) {
+                ("Conferences", _) => crate::i18n::t(locale, "tabs.conferences", "Conferences", &[]),
+                (_, Some(names)) => crate::i18n::t_inferred(locale, "%{conference_type_names}", &[("conference_type_names", &names.join(" "))]),
+                _ => return Err(Fallback("tab label in a locale")),
+            };
+            return Ok(Tab { label, ..self.clone() });
+        }
+        let Some(key) = builtin_label_key(&self.href, &self.css_class, &self.label) else {
+            tracing::info!(label = %self.label, css = %self.css_class, href = %self.href, "tab label without a key");
+            return Err(Fallback("tab label in a locale"));
+        };
+        let label = match key {
+            "" => crate::i18n::t_inferred(locale, &self.label, &[]),
+            k => crate::i18n::t(locale, k, &self.label, &[]),
+        };
+        Ok(Tab { label, ..self.clone() })
+    }
+}
+
+/// The translation key of a built-in tab's label (`""`: inferred from the
+/// English), by its context (the href), css class and English label.
+fn builtin_label_key(href: &str, css: &str, label: &str) -> Option<&'static str> {
+    const COURSE: &[(&str, &str, &str)] = &[
+        ("home", "Home", "tabs.home"), ("announcements", "Announcements", "tabs.announcements"),
+        ("assignments", "Assignments", "tabs.assignments"), ("discussions", "Discussions", "tabs.discussions"),
+        ("grades", "Grades", "tabs.grades"), ("people", "People", "tabs.people"), ("pages", "Pages", "tabs.pages"),
+        ("files", "Files", "tabs.files"), ("syllabus", "Syllabus", "tabs.syllabus"), ("outcomes", "Outcomes", "tabs.outcomes"),
+        ("rubrics", "Rubrics", "tabs.rubrics"), ("quizzes", "Quizzes", "tabs.quizzes"), ("modules", "Modules", "tabs.modules"),
+        ("collaborations", "Collaborations", "tabs.collaborations"), ("settings", "Settings", "tabs.settings"),
+        ("schedule", "Schedule", "tabs.schedule"), ("groups", "Groups", "tabs.groups"),
+        ("course_paces", "Course Pacing", "tabs.course_paces"), ("accessibility", "Accessibility", "tabs.accessibility"),
+        ("notebook", "Notebook", "tabs.notebook"), ("syllabus", "Important Info", ""), ("syllabus", "Overview", ""),
+        ("ai_experiences", "AI Experiences", "tabs.ai_experiences"), ("youtube_migration", "YouTube Migration", "tabs.youtube_migration"),
+    ];
+    const GROUP: &[(&str, &str, &str)] = &[
+        ("home", "Home", "group.tabs.home"), ("announcements", "Announcements", "tabs.announcements"),
+        ("pages", "Pages", "group.tabs.pages"), ("people", "People", "group.tabs.people"),
+        ("discussions", "Discussions", "group.tabs.discussions"), ("files", "Files", "group.tabs.files"),
+        ("collaborations", "Collaborations", "tabs.collaborations"),
+    ];
+    const ACCOUNT: &[(&str, &str, &str)] = &[
+        ("users", "People", ""), ("permissions", "Permissions", "account.tab_permissions"),
+        ("sub_accounts", "Sub-Accounts", "account.tab_sub_accounts"), ("authentication", "Authentication", "account.tab_authentication"),
+        ("plugins", "Plugins", "account.tab_plugins"), ("rate_limiting", "Rate Limiting", "account.tab_rate_limiting"),
+        ("jobs", "Jobs", "account.tab_jobs"), ("courses", "Courses", "account.tab_courses"),
+        ("statistics", "Statistics", "account.tab_statistics"), ("account_reports", "Reports", ""),
+        ("outcomes", "Outcomes", "account.tab_outcomes"), ("rubrics", "Rubrics", "account.tab_rubrics"),
+        ("grading_standards", "Grading", "account.tab_grading_standards"), ("question_banks", "Question Banks", "account.tab_question_banks"),
+        ("accessibility", "Accessibility", "account.tab_accessibility"), ("account_calendars", "Account Calendars", ""),
+        ("terms", "Terms", "account.tab_terms"), ("brand_configs", "Themes", "account.tab_brand_configs"),
+        ("developer_keys", "Developer Keys", "account.tab_developer_keys"), ("analytics_hub", "Analytics Hub", "account.tab_analytics_hub"),
+        ("apps", "Apps", "account.tab_apps"), ("admin_tools", "Admin Tools", "account.tab_admin_tools"),
+        ("settings", "Settings", "account.tab_settings"), ("sis_import", "SIS Import", "account.tab_sis_import"),
+        ("release_notes", "Release Notes", ""),
+    ];
+    const PROFILE: &[(&str, &str, &str)] = &[
+        ("notifications", "Notifications", "user_profile.tabs.notifications"), ("files", "Files", "tabs.files"),
+        ("profile_settings", "Settings", "user_profile.tabs.settings"), ("profile", "Profile", "user_profile.tabs.profile"),
+        ("eportfolios", "ePortfolios", ""), ("eportfolios", "ePortfolios (Legacy)", ""), ("content_shares", "Shared Content", ""),
+        ("past_global_announcements", "Global Announcements", "tabs.past_global_announcements"),
+        ("observees", "Observing", "tabs.observees"), ("qr_mobile_login", "QR for Mobile Login", "tabs.qr_mobile_login"),
+    ];
+    let table = if href.starts_with("/courses/") {
+        COURSE
+    } else if href.starts_with("/groups/") {
+        GROUP
+    } else if href.starts_with("/accounts/") || href == "/plugins" || href == "/jobs" {
+        ACCOUNT
+    } else {
+        PROFILE
+    };
+    table.iter().find(|(c, l, _)| *c == css && *l == label).map(|(_, _, k)| *k)
 }
 
 /// `SectionTabTag::NEW_TABS`: tabs with a "new" pill.

@@ -33,6 +33,7 @@ fn templates() -> &'static Environment<'static> {
                 _ => minijinja::escape_formatter(out, state, value),
             }
         });
+        e.add_function("t", template_t);
         e.add_template("layout.html", include_str!("templates/layout.html")).expect("layout template");
         e.add_template("borderless_lti.html", include_str!("templates/borderless_lti.html"))
             .expect("borderless_lti template");
@@ -46,6 +47,34 @@ fn templates() -> &'static Environment<'static> {
             .expect("microfrontend override indicator template");
         e
     })
+}
+
+/// `t(default, key=..., wrapper=..., **vars)` in a template: the
+/// translation in the render's `locale`, by `key` (absolute) or the key
+/// i18nliner infers from `default`. With `wrapper`, the escaped text's
+/// `*runs*` become the wrapper's HTML (`\\1` is the run) and the result is
+/// safe HTML.
+fn template_t(state: &minijinja::State, default: String, kwargs: minijinja::value::Kwargs) -> Result<Tpl, minijinja::Error> {
+    let locale = state.lookup("locale").and_then(|v| v.as_str().map(str::to_string)).unwrap_or_else(|| "en".into());
+    let key: Option<String> = kwargs.get("key")?;
+    let wrapper: Option<String> = kwargs.get("wrapper")?;
+    let mut vars = Vec::new();
+    for name in kwargs.args() {
+        if name != "key" && name != "wrapper" {
+            let v: Tpl = kwargs.get(name)?;
+            vars.push((name.to_string(), v.to_string()));
+        }
+    }
+    kwargs.assert_all_used()?;
+    let vars: Vec<(&str, &str)> = vars.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    if let Some(w) = wrapper {
+        let html = crate::i18n::t_wrapped(&locale, key.as_deref().unwrap_or(""), &default, &vars, &[&w]);
+        return Ok(Tpl::from_safe_string(html));
+    }
+    Ok(Tpl::from(match key {
+        Some(k) => crate::i18n::t(&locale, &k, &default, &vars),
+        None => crate::i18n::t_inferred(&locale, &default, &vars),
+    }))
 }
 
 macro_rules! svg {
@@ -394,9 +423,24 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                     .ok_or(missing("timezone js"))?,
             );
         }
-        head_scripts.push(a.url_for("timezone/en_US.js").ok_or(missing("locale js"))?);
+        let bigeasy = crate::i18n::bigeasy_locale(&shell.locale);
+        head_scripts.push(a.url_for(&format!("timezone/{bigeasy}.js")).ok_or(missing("locale js"))?);
+        // `include_head_js`: the moment locale's chunks, unless English
+        let moment = crate::i18n::moment_locale(&shell.locale);
+        if moment != "en" {
+            head_scripts.extend(a.scripts_for(&format!("moment/locale/{moment}")));
+        }
     }
 
+    // `preload_translation_file`, pushed onto `@content_for_head` by the
+    // first `js_env` call
+    let head_extra = match js_env.get("LOCALE_TRANSLATION_FILE").and_then(Value::as_str) {
+        Some(file) if !js_env_off && !page.js_env_from_view && shell.locale != "en" => {
+            let link = format!(r#"<link rel="preload" href="{file}" as="fetch" type="application/json" crossorigin="anonymous">"#);
+            if page.head_extra.is_empty() { link } else { format!("{link}\n  {}", page.head_extra) }
+        }
+        _ => std::mem::take(&mut page.head_extra),
+    };
     let right_side = page.right_side.filter(|r| !r.trim().is_empty());
     let left_side = page.left_side.filter(|l| !l.trim().is_empty());
     let wizard_box = page.wizard_box.filter(|w| !w.trim().is_empty());
@@ -456,12 +500,13 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     let mut seen = std::collections::HashSet::new();
     body.retain(|c| seen.insert(c.clone()));
 
+    let locale = shell.locale.as_str();
     let tabs: Vec<Tpl> = page
         .tabs
         .iter()
         .flatten()
-        .map(|t| Tpl::from_safe_string(t.html(page.active_tab)))
-        .collect();
+        .map(|t| t.localized(locale).map(|t| Tpl::from_safe_string(t.html_in(page.active_tab, locale))))
+        .collect::<Result<_, _>>()?;
     let enhanced_rubrics = page.context.as_ref().is_some_and(|c| c.enhanced_rubrics);
     let crumbs: Vec<Tpl> = page
         .crumbs
@@ -473,7 +518,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
         })
         .collect();
     let path = shell.fullpath.as_str();
-    let title = page.title.unwrap_or_else(|| "Canvas LMS".into());
+    let title = page.title.unwrap_or_else(|| crate::i18n::t(locale, "layouts.head.default_page_title", "Canvas LMS", &[]));
     let header_title = page.header_title.unwrap_or_else(|| title.clone());
     let fonts_css = a.css_url("fonts", &variant).map_err(Fallback)?;
     let common_css = a.css_url("common", &variant).map_err(Fallback)?;
@@ -563,7 +608,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 css_bundles => css,
                 apple_touch_icon,
                 favicon,
-                head_extra => Tpl::from_safe_string(page.head_extra),
+                head_extra => Tpl::from_safe_string(head_extra),
                 head_before_css => Tpl::from_safe_string(page.head_before_css),
                 bare_body => page.bare_body.map(Tpl::from_safe_string),
                 inst => Tpl::from_safe_string(json_for_html(&{
@@ -600,7 +645,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 k5_subject_name => page.k5_subject_header.as_ref().map(|(_, n)| Tpl::from_safe_string(super::nav::esc(n))),
                 horizon_units_id => page.horizon_header.as_ref().map(|(id, _)| *id),
                 horizon_units_name => page.horizon_header.as_ref().map(|(_, n)| Tpl::from_safe_string(super::nav::esc(n))),
-                student_view_text => if course.is_some_and(|c| c.horizon) { "View as Learner" } else { "View as Student" },
+                student_view_text => crate::i18n::t_inferred(locale, if course.is_some_and(|c| c.horizon) { "View as Learner" } else { "View as Student" }, &[]),
                 enhanced_rubrics,
                 observer_picker => course.is_some_and(|c| c.observer_picker),
                 student_view_href => page.student_view_button,
@@ -608,8 +653,12 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 tabs => (!tabs.is_empty()).then_some(tabs),
                 group_switch => group.is_some_and(|g| g.group_information.is_some()),
                 term_subtitle => page.term_subtitle,
-                nav_name => nav::nav_name(path),
-                hide_menu_text => if collapse_course_menu { nav::show_menu_text(path) } else { nav::hide_menu_text(path) },
+                nav_name => crate::i18n::t_inferred(locale, nav::nav_name(path), &[]),
+                hide_menu_text => crate::i18n::t_inferred(locale, if collapse_course_menu { nav::show_menu_text(path) } else { nav::hide_menu_text(path) }, &[]),
+                locale,
+                crumbs_label => crate::i18n::t_inferred(locale, "breadcrumbs", &[]),
+                // the home crumb is built before `get_context`
+                my_dashboard => crate::i18n::t(&shell.crumb_locale, "links.dashboard", "My Dashboard", &[]),
                 left_side_display => if collapse_course_menu { "none" } else { "block" },
                 content => Tpl::from_safe_string(page.content),
                 right_side => Tpl::from_safe_string(right_side.unwrap_or_default()),

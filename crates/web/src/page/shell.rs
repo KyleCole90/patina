@@ -66,6 +66,11 @@ pub struct Shell {
     pub open_registration: bool,
     /// `ApplicationHelper#help_link_name`.
     pub help_link_name: String,
+    /// `I18n.locale` once the localizer ran ([`super::locale::infer`]):
+    /// `en` unless the handler set [`crate::ctx::Ctx::localized`].
+    pub locale: String,
+    /// The home crumb's locale: the localizer's pass before `get_context`.
+    pub crumb_locale: String,
     /// `ApplicationHelper#help_link_icon`, one of [`HELP_ICONS`].
     pub help_link_icon: &'static str,
     /// Every active LTI tool; [`super::context`] reads their tabs.
@@ -393,10 +398,6 @@ impl Shell {
         if user.uuid.is_none() {
             return Err(Fallback("user without a uuid"));
         }
-        let user_locale_en = matches!(tz_user.locale.as_deref(), Some("en"));
-        if [&user, tz_user].iter().any(|u| u.locale.as_deref().is_some_and(|l| !l.is_empty() && l != "en")) {
-            return Err(Fallback("user locale, time zone or pronouns"));
-        }
         let user_tz = crate::routes::calendar::tz::CalTz::resolve(tz_user.time_zone.as_deref())?;
         if !allow_user_tz && !user_tz.is_utc() {
             return Err(Fallback("user locale, time zone or pronouns"));
@@ -412,21 +413,21 @@ impl Shell {
                 time_zone = crate::routes::calendar::tz::CalTz::resolve(Some(z))?.iana;
             }
         }
-        if user.pronouns.is_some() && root_settings.truthy("can_add_pronouns") {
-            return Err(Fallback("user locale, time zone or pronouns"));
-        }
-        let root_locale_en = matches!(root.default_locale.as_deref(), Some("en"));
-        if root.default_locale.as_deref().is_some_and(|l| !l.is_empty() && l != "en")
-            || (root_tz.is_some() && !allow.root_time_zone)
+        if (root_tz.is_some() && !allow.root_time_zone)
             || (!allow.root_services && !root_services_supported(root.allowed_services.as_deref()))
         {
             return Err(Fallback("root locale, time zone or services"));
         }
-        if !user_locale_en
-            && !root_locale_en
-            && english_only(req.accept_language.as_deref(), tz_user.browser_locale.as_deref())?
-        {
-            if !users::set_browser_locale(pool, locale_user, "en", ctx.clock.now_naive()).await? {
+        let inferred = super::locale::infer(
+            req,
+            Some((locale_user, tz_user.locale.as_deref(), tz_user.browser_locale.as_deref())),
+            root.default_locale.as_deref(),
+        )
+        .await?;
+        let locale = page_locale(req, inferred.locale)?;
+        let crumb_locale = page_locale(req, inferred.crumb_locale)?;
+        if let Some(l) = inferred.save_browser_locale {
+            if !users::set_browser_locale(pool, locale_user, &l, ctx.clock.now_naive()).await? {
                 return Err(Fallback("browser_locale save with callbacks"));
             }
             // the save may have renamed the user
@@ -450,7 +451,7 @@ impl Shell {
         // `help_link_name` / `help_link_icon`: a setting or the default; the
         // nav header renders a partial for these icons, `svg_icon` otherwise
         let help_link_name = match root_settings.get("help_link_name") {
-            None => "Help".to_string(),
+            None => crate::i18n::t_inferred(&locale, "Help", &[]),
             Some(v) => v.as_str().ok_or(Fallback("root account setting"))?.to_string(),
         };
         let help_link_icon = match root_settings.get("help_link_icon") {
@@ -655,6 +656,8 @@ impl Shell {
             open_registration,
             help_link_name,
             help_link_icon,
+            locale,
+            crumb_locale,
             tools,
             k5_user: false,
             k5_classic_font: false,
@@ -711,27 +714,25 @@ impl Shell {
             .await?
             .ok_or(Fallback("root account row"))?;
         let root_settings = Settings::parse(root.settings.as_deref());
-        let root_locale_en = matches!(root.default_locale.as_deref(), Some("en"));
-        if root.default_locale.as_deref().is_some_and(|l| !l.is_empty() && l != "en")
-            || root
-                .default_time_zone
-                .as_deref()
-                .is_some_and(|z| !z.is_empty() && z != "UTC" && z != "Etc/UTC")
+        if root
+            .default_time_zone
+            .as_deref()
+            .is_some_and(|z| !z.is_empty() && z != "UTC" && z != "Etc/UTC")
             || !root_services_supported(root.allowed_services.as_deref())
         {
             return Err(Fallback("root locale, time zone or services"));
         }
-        // `infer_locale` from the browser alone; nothing is saved
-        if !root_locale_en {
-            english_only(req.accept_language.as_deref(), None)?;
-        }
+        // `infer_locale` without a user; nothing is saved
+        let inferred = super::locale::infer(req, None, root.default_locale.as_deref()).await?;
+        let locale = page_locale(req, inferred.locale)?;
+        let crumb_locale = page_locale(req, inferred.crumb_locale)?;
         for key in ["dashboard_url", "horizon_account_ids"] {
             if root_settings.truthy(key) {
                 return Err(Fallback("root account setting"));
             }
         }
         let help_link_name = match root_settings.get("help_link_name") {
-            None => "Help".to_string(),
+            None => crate::i18n::t_inferred(&locale, "Help", &[]),
             Some(v) => v.as_str().ok_or(Fallback("root account setting"))?.to_string(),
         };
         let help_link_icon = match root_settings.get("help_link_icon") {
@@ -831,6 +832,8 @@ impl Shell {
             open_registration,
             help_link_name,
             help_link_icon,
+            locale,
+            crumb_locale,
             tools,
             k5_user: false,
             k5_classic_font: false,
@@ -1258,6 +1261,22 @@ async fn site_admin_id(req: &Req) -> Result<i64, Fallback> {
     )
     .await?;
     Ok(a.id)
+}
+
+/// A page renders a locale other than English only when its handler put
+/// its strings through the catalogue ([`crate::ctx::Ctx::localized`]). Right-to-left
+/// locales (`dir="rtl"`, the RTL stylesheets) stay with Rails.
+fn page_locale(req: &Req, locale: String) -> Result<String, Fallback> {
+    if locale == "en" {
+        return Ok(locale);
+    }
+    if !req.ctx.localized {
+        return Err(Fallback("page in a locale"));
+    }
+    if crate::i18n::rtl(&locale) {
+        return Err(Fallback("right-to-left locale"));
+    }
+    Ok(locale)
 }
 
 /// `infer_locale` for a user and root with no locale of their own: the

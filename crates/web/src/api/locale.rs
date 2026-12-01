@@ -9,6 +9,17 @@ const AVAILABLE: &[&str] = &[
     "zh-Hans", "zh-Hant",
 ];
 
+/// `I18n.locale_available?`.
+pub fn available(locale: &str) -> bool {
+    AVAILABLE.contains(&locale)
+}
+
+/// `LocaleSelection.locales_with_aliases`: each available locale, plus the
+/// `aliases` `locales.yml` gives (`zh-CN`, `zh-TW`) with what they stand for.
+pub fn with_aliases() -> impl Iterator<Item = (&'static str, &'static str)> {
+    AVAILABLE.iter().map(|l| (*l, *l)).chain([("zh-CN", "zh-Hans"), ("zh-TW", "zh-Hant")])
+}
+
 /// The course's own locale is the first source `infer_locale` asks: when it
 /// is an available locale, it wins, and no later source (user, account,
 /// browser, with its `browser_locale` save) runs. An action whose JSON has
@@ -20,15 +31,55 @@ pub fn course_locale_wins(locale: Option<&str>) -> bool {
 /// [`course_locale_wins`] for the request's `:course_id`, when a user is
 /// logged in (the actions that use it answer 401 first otherwise).
 pub async fn course_locale_wins_for(call: &super::Call, raw_course: &str) -> Result<bool, super::Fallback> {
-    if call.ctx.login.is_none() {
-        return Ok(false);
-    }
-    let raw = raw_course.strip_suffix(".json").unwrap_or(raw_course);
-    let Some(id) = super::find::course_id(call, raw).await? else {
-        return Ok(false);
+    Ok(course_locale_for(call, raw_course).await?.is_some())
+}
+
+/// The home crumb's pass of the localizer: `add_crumb` in
+/// `ApplicationController` runs before `get_context`, so its `I18n.t`
+/// infers the locale without the context, and the browser source saves
+/// `browser_locale` even where the course's locale then wins. Run once a
+/// context's locale has settled.
+async fn crumb_pass(call: &super::Call) -> Result<(), super::Fallback> {
+    use super::Fallback;
+    let Some(login) = call.ctx.login.as_ref() else {
+        return Ok(());
     };
-    let locale = canvas_db::api_find::course_locale(call.ctx.app.db.default_pool(), id).await?;
-    Ok(course_locale_wins(locale.as_deref()))
+    let pool = call.ctx.app.db.default_pool();
+    let Some(user) = canvas_db::users::profile(pool, login.user.id).await? else {
+        return Ok(());
+    };
+    if user.locale.as_deref().is_some_and(available) {
+        return Ok(());
+    }
+    if call.ctx.session.as_ref().is_some_and(|s| s.has_locale) {
+        return Err(Fallback("session locale"));
+    }
+    let root = canvas_db::serializer_rows::accounts_with_chain(pool, &[call.ctx.domain_root_account.id]).await?;
+    if root
+        .iter()
+        .find(|a| a.id == call.ctx.domain_root_account.id)
+        .and_then(|a| a.default_locale.as_deref())
+        .is_some_and(available)
+    {
+        return Ok(());
+    }
+    let Some(header) = call.ctx.accept_language.as_deref() else {
+        return Ok(());
+    };
+    let Some(l) = crate::page::locale::infer_browser_locale(header)? else {
+        return Ok(());
+    };
+    if user.browser_locale.as_deref() == Some(l) {
+        return Ok(());
+    }
+    // `not_fake_student_user` is another user while masquerading
+    if login.real.is_some() {
+        return Err(Fallback("browser_locale save while masquerading"));
+    }
+    if !canvas_db::users::set_browser_locale(pool, login.user.id, l, call.ctx.clock.now_naive()).await? {
+        return Err(Fallback("browser_locale save with callbacks"));
+    }
+    Ok(())
 }
 
 /// Only a successful answer is free of translated text: error messages
@@ -38,6 +89,62 @@ pub fn untranslated(res: axum::response::Response, wins: bool) -> Result<axum::r
         return Err(super::Fallback("course locale"));
     }
     Ok(res)
+}
+
+/// The course's locale when it wins `infer_locale` ([`course_locale_wins`])
+/// for the request's `:course_id`, with a user logged in.
+pub async fn course_locale_for(call: &super::Call, raw_course: &str) -> Result<Option<String>, super::Fallback> {
+    if call.ctx.login.is_none() {
+        return Ok(None);
+    }
+    let raw = raw_course.strip_suffix(".json").unwrap_or(raw_course);
+    let Some(id) = super::find::course_id(call, raw).await? else {
+        return Ok(None);
+    };
+    let locale = canvas_db::api_find::course_locale(call.ctx.app.db.default_pool(), id).await?;
+    let locale = locale.filter(|l| course_locale_wins(Some(l)));
+    if locale.is_some() {
+        crumb_pass(call).await?;
+    }
+    Ok(locale)
+}
+
+/// [`untranslated`] that answers the errors whose text it can translate:
+/// `render_json_unauthorized`'s 401 and 403 (`lib.auth.*`), and the 404's
+/// untranslated `The specified resource does not exist.`. Any other error
+/// in a locale other than English goes to Rails.
+pub async fn localized(res: axum::response::Response, locale: Option<&str>) -> Result<axum::response::Response, super::Fallback> {
+    let Some(locale) = locale.filter(|l| *l != "en") else {
+        return Ok(res);
+    };
+    if res.status().is_success() {
+        return Ok(res);
+    }
+    const MESSAGES: &[(&str, &str)] = &[
+        ("lib.auth.not_authorized", "user not authorized to perform that action"),
+        ("lib.auth.authentication_required", "user authorization required"),
+    ];
+    let (mut parts, body) = res.into_parts();
+    let bytes = axum::body::to_bytes(body, 1 << 16).await.map_err(|_| super::Fallback("course locale"))?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| super::Fallback("course locale"))?;
+    let message = |m: &str| format!(r#"[{{"message":"{m}"}}]"#);
+    let body = if text.ends_with(&format!(r#""errors":{}}}"#, message("The specified resource does not exist."))) {
+        text.to_string()
+    } else {
+        let (key, english) = MESSAGES
+            .iter()
+            .find(|(_, english)| text.ends_with(&format!(r#""errors":{}}}"#, message(english))))
+            .ok_or(super::Fallback("course locale"))?;
+        // `to_json`: ActiveSupport escapes `<`, `>` and `&`
+        let translated = serde_json::to_string(&crate::i18n::t(locale, key, english, &[]))
+            .map_err(|_| super::Fallback("course locale"))?
+            .replace('<', "\\u003c")
+            .replace('>', "\\u003e")
+            .replace('&', "\\u0026");
+        text.replace(&format!(r#""message":"{english}""#), &format!(r#""message":{translated}"#))
+    };
+    parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+    Ok(axum::response::Response::from_parts(parts, axum::body::Body::from(body)))
 }
 
 /// `Canvas::ICU.choose_pg12_collation` for a locale from [`AVAILABLE`]:
@@ -81,6 +188,7 @@ pub async fn settled_locale(
     if let Some((locale, _)) = course
         && let Some(l) = available(locale)
     {
+        crumb_pass(call).await?;
         return Ok(Some(l));
     }
     let pool = call.ctx.app.db.default_pool();
@@ -103,6 +211,7 @@ pub async fn settled_locale(
         let mut id = Some(account_id);
         while let Some(a) = id.and_then(|i| chain.iter().find(|a| a.id == i)) {
             if let Some(l) = available(a.default_locale.as_deref()) {
+                crumb_pass(call).await?;
                 return Ok(Some(l));
             }
             id = a.parent_account_id;
