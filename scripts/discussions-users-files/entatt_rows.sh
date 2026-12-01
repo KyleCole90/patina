@@ -1,0 +1,9 @@
+# side SIDE COURSE CLOSED TEACHER STUDENT: entries, the users' attachments and folders
+side() {
+  local s=$1 c=$2 cc=$3 t=$4 st=$5
+  local who="CASE e.user_id WHEN $t THEN 'T' WHEN $st THEN 'S' ELSE 'X' END"
+  q "SELECT tp.title, e.message, $who, e.depth, e.parent_id IS NOT NULL, a.display_name, a.filename ~ '^[0-9]+_[0-9]+__' OR a.filename IS NULL, a.content_type, a.size, a.workflow_state, a.file_state, a.context_type, a.namespace, a.category, a.position, f.name, f.full_name, a.root_attachment_id IS NOT NULL, a.user_id = e.user_id, a.locked, a.visibility_level, a.media_entry_id, a.could_be_locked, a.instfs_uuid IS NULL, e.updated_at >= e.created_at FROM discussion_entries e JOIN discussion_topics tp ON tp.id = e.discussion_topic_id LEFT JOIN attachments a ON a.id = e.attachment_id LEFT JOIN folders f ON f.id = a.folder_id WHERE tp.context_id IN ($c, $cc) ORDER BY e.id" | sed -E 's/Course [ab]/Course/g'
+  q "SELECT f.name, f.full_name, f.workflow_state, f.parent_folder_id IS NULL, f.position, f.context_type, f.root_account_id IS NOT NULL FROM folders f WHERE f.context_type = 'User' AND f.context_id IN ($t, $st) ORDER BY f.id" | sed -E 's/[0-9]+//g; s/(Course) [ab]/\1/g'
+  q "SELECT tp.title, e.message, (to_jsonb(a) - ARRAY['id','created_at','updated_at','modified_at','uuid','context_id','folder_id','root_attachment_id','namespace','root_account_id'])::text, a.root_attachment_id = r.id, r.display_name FROM discussion_entries e JOIN discussion_topics tp ON tp.id = e.discussion_topic_id JOIN attachments a ON a.id = e.attachment_id LEFT JOIN attachments r ON r.id = a.root_attachment_id WHERE tp.context_id IN ($c, $cc) ORDER BY e.id" | sed -E 's/"md5": "[0-9a-f]+"/"md5": "M"/' 
+  q "SELECT a.display_name, a.position, a.context_type, a.root_account_id, a.user_id IN ($t, $st), a.file_state FROM attachments a WHERE a.context_type = 'User' AND a.context_id IN ($t, $st) ORDER BY a.id"
+}
