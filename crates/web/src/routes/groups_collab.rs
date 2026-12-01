@@ -225,6 +225,8 @@ pub fn routes() -> Router<AppState> {
         .route("/accounts/{account_id}/groups/", ported(get(pages::account_groups_html)))
         .route("/groups", ported(get(pages::groups_index_html)))
         .route("/groups/{id}", ported(get(pages::group_show_html)))
+        .route("/courses/{course_id}/groups/{id}", ported(get(pages::context_group_show_html)))
+        .route("/accounts/{account_id}/groups/{id}", ported(get(pages::context_group_show_html)))
         .route(
             "/courses/{course_id}/collaborations",
             ported(get(collab_conf_html::course_collaborations_html).post(collab_writes::create)),

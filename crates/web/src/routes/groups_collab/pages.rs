@@ -578,10 +578,62 @@ pub async fn group_show_html(
     req: Request,
 ) -> Response {
     let headers = req.headers().clone();
-    page::serve(app, req, move |req| group_show_page(req, id, headers)).await
+    page::serve(app, req, move |req| group_show_page(req, id, headers, None, false)).await
 }
 
-async fn group_show_page(req: Req, raw_id: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
+/// `GET /courses/:course_id/groups/:id` and `/accounts/:account_id/groups/:id`:
+/// `find_group` looks the id up among the context's groups, then the page is
+/// the same as `/groups/:id`.
+pub async fn context_group_show_html(
+    State(app): State<AppState>,
+    Path((context_id, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let headers = req.headers().clone();
+    let context_type = if req.uri().path().starts_with("/courses/") { "Course" } else { "Account" };
+    page::serve(app, req, move |req| async move {
+        let cid: i64 = context_id.parse().map_err(|_| Fallback("non-numeric context id"))?;
+        let gid: i64 = id.parse().map_err(|_| Fallback("non-numeric id"))?;
+        let pool = req.ctx.app.db.default_pool();
+        match canvas_db::groups_web_rows::group_context(pool, gid).await? {
+            Some((t, c)) if t == context_type && c == cid => {}
+            _ => return Err(Fallback("group not in the context")),
+        }
+        // `get_context`: the context must be active, and `@context_membership`
+        // replaces the group's own feed code in the head's atom link
+        let me = req.ctx.login.as_ref().ok_or(Fallback("page without a login"))?.user.id;
+        // Rails' `get_context` also adds the course crumb (nickname, link if
+        // readable): handled for one active enrollment in an available course
+        let feed = if context_type == "Course" {
+            let (available, nicknames, rows) = canvas_db::groups_web_rows::course_memberships(pool, cid, me).await?;
+            if !available || nicknames {
+                return Err(Fallback("course crumb state"));
+            }
+            match rows.as_slice() {
+                [(uuid, w, st)] if w == "active" && st == "active" => Some(format!("enrollment_{uuid}")),
+                _ => return Err(Fallback("course enrollment state")),
+            }
+        } else {
+            match canvas_db::groups_web_rows::account_membership(pool, cid, me).await? {
+                (false, _) => return Err(Fallback("account not active")),
+                (true, true) => return Err(Fallback("account user feed code")),
+                (true, false) => None,
+            }
+        };
+        let course_path = context_type == "Course";
+        group_show_page(req, id, headers, feed, course_path).await
+    })
+    .await
+}
+
+/// `membership_feed` is `@context_membership.feed_code` when `get_context` found one.
+async fn group_show_page(
+    req: Req,
+    raw_id: String,
+    headers: axum::http::HeaderMap,
+    membership_feed: Option<String>,
+    course_path: bool,
+) -> Result<Response, Fallback> {
     if raw_id.contains('.') {
         return Err(Fallback("groups#show format suffix"));
     }
@@ -639,8 +691,9 @@ async fn group_show_page(req: Req, raw_id: String, headers: axum::http::HeaderMa
 
     if !ctx.can("read") {
         let public = ctx.group.is_public.unwrap_or(false).then(|| ctx.group.name.clone().unwrap_or_default());
-        return render_unauthorized_page(&req, &shell, &headers, Box::new(move |p| ctx.page(p)), public.as_deref(), None, true)
-            .await;
+        // `groups#show` reaches `authorized_action` without calling `js_env`
+        let wrap = Box::new(move |p| Page { js_env_from_view: true, ..ctx.page(p) });
+        return render_unauthorized_page(&req, &shell, &headers, wrap, public.as_deref(), None, true).await;
     }
 
     let pool = req.ctx.app.db.default_pool();
@@ -813,14 +866,17 @@ async fn group_show_page(req: Req, raw_id: String, headers: axum::http::HeaderMa
     };
     let title = format!("{gname}: {full_name}");
 
-    let head_extra = if grow.workflow_state == "available" {
-        format!(
-            "<link rel=\"alternate\" type=\"application/atom+xml\" title=\"Group Atom Feed\" href=\"{}/feeds/groups/group_{}.atom\" />",
-            shell.base_url, grow.uuid
-        )
-    } else {
-        String::new()
+    let feed = match membership_feed {
+        Some(code) => Some(code),
+        None if grow.workflow_state == "available" => Some(format!("group_{}", grow.uuid)),
+        None => None,
     };
+    let head_extra = feed.map_or(String::new(), |code| {
+        format!(
+            "<link rel=\"alternate\" type=\"application/atom+xml\" title=\"Group Atom Feed\" href=\"{}/feeds/groups/{code}.atom\" />",
+            shell.base_url
+        )
+    });
 
     let mut env = Map::new();
     env.insert("student_mode".into(), json!(true));
@@ -837,8 +893,17 @@ async fn group_show_page(req: Req, raw_id: String, headers: axum::http::HeaderMa
         head_extra,
         content,
         right_side: Some(right_side),
+        // the view, not the action, calls `js_env`: no head consent script
+        js_env_from_view: true,
         ..Page::default()
     });
+    let mut page = page;
+    if course_path && let Some(first) = page.crumbs.first().cloned() {
+        page.crumbs.insert(0, first);
+        if !page.crumb_ids.is_empty() {
+            page.crumb_ids.insert(0, None);
+        }
+    }
     page::render(&req, &shell, page).await
 }
 

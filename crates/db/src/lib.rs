@@ -22,6 +22,8 @@ pub mod auth_error_reports;
 pub mod auth_push;
 pub mod auth_remember;
 pub mod calendar_rows;
+pub mod calendar_web_rows;
+pub mod groups_web_rows;
 pub mod calendar_feed_rows;
 pub mod chrome_counts;
 pub mod courses_rows;

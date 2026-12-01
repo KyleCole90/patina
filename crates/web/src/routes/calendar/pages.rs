@@ -1526,6 +1526,41 @@ pub async fn calendar_event_show_html(
     page::serve(app, req, move |req| calendar_event_show_page(req, path)).await
 }
 
+/// `GET /course_sections/:course_section_id/calendar_events/:id`: with a
+/// section context `calendar_events#show` always redirects to the calendar
+/// once the event is readable. Only plain course events are handled here.
+pub async fn section_calendar_event_show(
+    State(app): State<AppState>,
+    Path((section, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    crate::routes::auth::login_redirect::serve_user(app, req, move |req| async move {
+        let section = parse_id(&section)?;
+        let id = parse_id(&id)?;
+        let pool = req.ctx.app.db.default_pool();
+        if cdb::sections_by_ids(pool, &[section]).await?.is_empty() {
+            return Err(Fallback("course section not found"));
+        }
+        let ev = cdb::calendar_event_by_id(pool, id).await?.ok_or(Fallback("calendar event not found"))?;
+        let cid = ev.context_id;
+        if ev.context_type != "Course"
+            || ev.workflow_state != "active"
+            || ev.parent_calendar_event_id.is_some()
+            || ev.effective_context_code.as_deref().is_some_and(|c| c != format!("course_{cid}"))
+        {
+            return Err(Fallback("calendar_events#show section event"));
+        }
+        let shell = Shell::load_k5_tz(&req).await?;
+        let ctx = page::CourseShell::load_k5(&req, &shell, cid, &["read"]).await?;
+        if !ctx.can("read") {
+            return Err(Fallback("calendar_events#show not authorized"));
+        }
+        let res = crate::redirect::found(&format!("{}/calendar?event_id={id}&include_contexts=course_{cid}", shell.base_url));
+        Ok(crate::routes::auth::login_redirect::no_cache(res))
+    })
+    .await
+}
+
 /// `calendar_events#show` HTML for a plain event of the URL's course.
 async fn calendar_event_show_page(req: Req, path: HashMap<String, String>) -> Result<Response, Fallback> {
     let raw_course = path.get("course_id").ok_or(Fallback("calendar_events#show non-course"))?;

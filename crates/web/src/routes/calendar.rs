@@ -7,6 +7,7 @@
 //! - `CalendarEventsController` HTML actions (named fallbacks)
 
 mod account_calendars;
+mod ag_web;
 mod appointment_groups;
 pub(crate) mod assignments_cal;
 pub(crate) mod events_api;
@@ -153,6 +154,12 @@ pub fn routes() -> Router<AppState> {
         // HTML pages
         .route("/calendar", ported(get(pages::calendars_show)))
         .route("/calendar2", ported(get(pages::calendars_show)))
+        .route(
+            "/course_sections/{course_section_id}/calendar_events/{id}",
+            ported(get(pages::section_calendar_event_show)),
+        )
+        .route("/appointment_groups", ported(get(ag_web::web_index)))
+        .route("/appointment_groups/{id}", ported(get(ag_web::web_show)))
         .route(
             "/appointment_groups/{id}/edit",
             ported(get(pages::appointment_group_edit)),
