@@ -36,14 +36,9 @@ fn primary(k: &[u8]) -> &[u8] {
 const NUMERIC_LEAD_ICU4X: u8 = 0x10;
 const NUMERIC_LEAD_ICU70: u8 = 0x0f;
 
-/// `Canvas::ICU.collation_key(s)` as bytes, or `None` outside printable ASCII,
-/// with a `W`, or with a digit run whose number takes more than one byte (74
-/// and up).
+/// `Canvas::ICU.collation_key(s)` as bytes, or `None` outside printable ASCII
+/// or with a digit run whose number needs more than one collation element.
 pub fn collation_key(s: &str) -> Option<Vec<u8>> {
-    // ICU 70 gives `W` another tertiary weight; leave it out
-    if s.contains('W') {
-        return None;
-    }
     let key = icu4x_key(s);
     let mut p70 = Vec::new();
     let mut p4x = Vec::new();
@@ -54,11 +49,14 @@ pub fn collation_key(s: &str) -> Option<Vec<u8>> {
             let j = b[i..].iter().position(|c| !c.is_ascii_digit()).map_or(b.len(), |n| i + n);
             let run = icu4x_key(&s[i..j]);
             let run = primary(&run);
-            if run.len() != 2 || run[0] != NUMERIC_LEAD_ICU4X {
+            // one numeric CE (numbers below about a million): the lead
+            // byte, then up to three bytes the two versions share
+            if !(2..=4).contains(&run.len()) || run[0] != NUMERIC_LEAD_ICU4X {
                 return None;
             }
             p4x.extend_from_slice(run);
-            p70.extend_from_slice(&[NUMERIC_LEAD_ICU70, run[1]]);
+            p70.push(NUMERIC_LEAD_ICU70);
+            p70.extend_from_slice(&run[1..]);
             i = j;
         } else {
             let w = ICU70_PRIMARY.iter().find(|(c, _)| *c == b[i])?.1;
@@ -72,8 +70,28 @@ pub fn collation_key(s: &str) -> Option<Vec<u8>> {
     if primary(&key) != p4x.as_slice() {
         return None;
     }
+    let primary_len = p70.len();
     p70.extend_from_slice(&key[p4x.len()..]);
+    if s.contains('W') {
+        w_tertiary(s, &mut p70[primary_len..])?;
+    }
     Some(p70)
+}
+
+// ICU 70 gives `W` tertiary 0xe0 where ICU4X gives 0xdc. In printable ASCII
+// only the uppercase letters have a non-common tertiary weight (0xdc), one
+// byte each, so the k-th 0xdc of the tertiary level is the k-th uppercase
+// letter.
+fn w_tertiary(s: &str, rest: &mut [u8]) -> Option<()> {
+    // `rest` is [0x01, secondary.., 0x01, tertiary..]
+    let second = rest.iter().skip(1).position(|&b| b == 1)? + 1;
+    let mut upper = s.bytes().filter(u8::is_ascii_uppercase);
+    for b in &mut rest[second + 1..] {
+        if *b == 0xdc && upper.next()? == b'W' {
+            *b = 0xe0;
+        }
+    }
+    upper.next().is_none().then_some(())
 }
 
 // `Canvas::ICU.collation_key(c)`'s primary section for each printable ASCII
@@ -181,7 +199,7 @@ mod tests {
                 checked += 1;
             }
         }
-        assert!(checked > 600, "{checked}");
+        assert!(checked > 2000, "{checked}");
     }
 
     fn hex(h: &str) -> Vec<u8> {
