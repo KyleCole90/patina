@@ -3431,9 +3431,10 @@ async fn gradebook_submissions(req: &GqlRequest) -> Outcome {
     let include_pr =
         course_feature_enabled(&env, course.id, "peer_review_allocation_and_grading").await?;
 
-    let rows = ggdb::gradebook_course_submissions(pool, course.id, &allowed_user_ids, include_pr)
+    let mut rows = ggdb::gradebook_course_submissions(pool, course.id, &allowed_user_ids, include_pr)
         .await
         .map_err(|_| Fallback("graphql: db error"))?;
+    rails_order_for_moderated(pool, course.id, &allowed_user_ids, include_pr, cursor.is_none(), &mut rows).await?;
     let page = paginate_connection(&rows, Some(100), cursor, None, None, DEFAULT_MAX_PAGE_SIZE);
 
     let sub_parent_ids: Vec<i64> = page
@@ -3485,15 +3486,6 @@ async fn gradebook_submissions(req: &GqlRequest) -> Outcome {
                 }
             }
         }
-    }
-    // Course `submissionsConnection` has no ORDER BY; provisional grades rewrite
-    // submission rows on moderated assignments, so heap order is not stable.
-    if page
-        .edges
-        .iter()
-        .any(|(_, s)| s.asgn_moderated_grading && s.asgn_grades_published_at.is_none())
-    {
-        return Err(Fallback("graphql: gradebook unpublished moderated submission"));
     }
     if page
         .edges
@@ -4371,9 +4363,10 @@ async fn gradebook_student(req: &GqlRequest) -> Outcome {
     let include_pr =
         course_feature_enabled(&env, course.id, "peer_review_allocation_and_grading").await?;
 
-    let rows = ggdb::gradebook_course_submissions(pool, course.id, &allowed_user_ids, include_pr)
+    let mut rows = ggdb::gradebook_course_submissions(pool, course.id, &allowed_user_ids, include_pr)
         .await
         .map_err(|_| Fallback("graphql: db error"))?;
+    rails_order_for_moderated(pool, course.id, &allowed_user_ids, include_pr, cursor.is_none(), &mut rows).await?;
     let page = paginate_connection(&rows, Some(100), cursor, None, None, DEFAULT_MAX_PAGE_SIZE);
 
     let sub_parent_ids: Vec<i64> = page
@@ -4417,14 +4410,6 @@ async fn gradebook_student(req: &GqlRequest) -> Outcome {
                 }
             }
         }
-    }
-    // Same heap-order caveat as `GradebookSubmissionsQuery`.
-    if page
-        .edges
-        .iter()
-        .any(|(_, s)| s.asgn_moderated_grading && s.asgn_grades_published_at.is_none())
-    {
-        return Err(Fallback("graphql: gradebook student moderated submission"));
     }
     if page
         .edges
@@ -8416,4 +8401,33 @@ async fn assigned_students(req: &GqlRequest, with_typename: bool) -> Outcome {
     let mut data = Map::new();
     data.insert("assignment".into(), Value::Object(a_obj));
     Ok(req.call.json(data_response(data)))
+}
+
+/// Course `submissionsConnection` has no ORDER BY. Rust lists rows by id,
+/// which is heap order until rows are rewritten; provisional grades rewrite
+/// submissions on an unpublished moderated assignment, so there the first
+/// page takes the order of the SQL Rails issues.
+async fn rails_order_for_moderated(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    user_ids: &[i64],
+    include_pr: bool,
+    first_page: bool,
+    rows: &mut Vec<ggdb::GradebookSubmissionRow>,
+) -> Result<(), Fallback> {
+    if !rows.iter().any(|s| s.asgn_moderated_grading && s.asgn_grades_published_at.is_none()) {
+        return Ok(());
+    }
+    if !first_page || rows.len() > 100 {
+        return Err(Fallback("graphql: gradebook moderated submission past the first page"));
+    }
+    let order = ggdb::rails_order_submission_ids(pool, course_id, user_ids, include_pr)
+        .await
+        .map_err(|_| Fallback("graphql: db error"))?;
+    let ours: HashSet<i64> = rows.iter().map(|s| s.id).collect();
+    if order.len() != rows.len() || order.iter().any(|id| !ours.contains(id)) {
+        return Err(Fallback("graphql: gradebook moderated submission set"));
+    }
+    rows.sort_by_key(|s| order.iter().position(|id| *id == s.id));
+    Ok(())
 }

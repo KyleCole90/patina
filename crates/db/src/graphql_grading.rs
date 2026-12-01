@@ -2235,3 +2235,42 @@ pub async fn kaltura_plugin_enabled(pool: &PgPool) -> Result<bool, sqlx::Error> 
     .await?;
     Ok(found.is_some())
 }
+
+/// The submission ids of `CourseType#submissions_connection`'s first page in
+/// the order Rails reads them: its own SQL (no ORDER BY) with the user and
+/// assignment ids inlined as ActiveRecord inlines them.
+pub async fn rails_order_submission_ids(
+    pool: &PgPool,
+    course_id: i64,
+    user_ids: &[i64],
+    include_peer_review_sub_assignments: bool,
+) -> Result<Vec<i64>, sqlx::Error> {
+    use sqlx::Row;
+    let types = if include_peer_review_sub_assignments { "'Assignment', 'PeerReviewSubAssignment'" } else { "'Assignment'" };
+    let aids: Vec<i64> = sqlx::query_scalar(&format!(
+        "SELECT id FROM public.assignments WHERE context_id = $1 AND context_type = 'Course' \
+         AND workflow_state = 'published' AND type IN ({types})"
+    ))
+    .bind(course_id)
+    .fetch_all(pool)
+    .await?;
+    if user_ids.is_empty() || aids.is_empty() {
+        return Ok(vec![]);
+    }
+    let cond = |col: &str, ids: &[i64]| match ids {
+        [one] => format!("\"submissions\".\"{col}\" = {one}"),
+        _ => format!(
+            "\"submissions\".\"{col}\" IN ({})",
+            ids.iter().map(i64::to_string).collect::<Vec<_>>().join(", ")
+        ),
+    };
+    let sql = format!(
+        "SELECT \"submissions\".* FROM \"public\".\"submissions\" INNER JOIN \"public\".\"assignments\" \
+         ON \"assignments\".\"id\" = \"submissions\".\"assignment_id\" WHERE (submissions.workflow_state <> 'deleted') \
+         AND {} AND {} AND \"submissions\".\"workflow_state\" IN ('graded', 'pending_review', 'submitted', 'ungraded', 'unsubmitted') \
+         LIMIT 100 OFFSET 0",
+        cond("user_id", user_ids),
+        cond("assignment_id", &aids)
+    );
+    sqlx::query(&sql).fetch_all(pool).await?.iter().map(|r| r.try_get("id")).collect()
+}
