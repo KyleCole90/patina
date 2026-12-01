@@ -2235,3 +2235,71 @@ pub async fn find_active_course_assignment(
     .fetch_optional(pool)
     .await
 }
+
+/// `tool.progresses.where.not(workflow_state: "completed").first`: its `results` YAML.
+pub async fn tool_running_progress_results(pool: &PgPool, tool_id: i64) -> Result<Option<Option<String>>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT results FROM public.progresses WHERE context_type = 'ContextExternalTool' AND context_id = $1
+           AND workflow_state <> 'completed' ORDER BY id ASC LIMIT 1",
+    )
+    .bind(tool_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `Delayed::Job.where(strand:).count`
+pub async fn delayed_job_count_for_strand(pool: &PgPool, strand: &str) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar("SELECT count(*) FROM public.delayed_jobs WHERE strand = $1")
+        .bind(strand)
+        .fetch_one(pool)
+        .await
+}
+
+/// The `context_external_tools` columns `ContextExternalTool#as_json` prints
+/// (every column but `shared_secret` and `settings`), in table order.
+#[derive(Clone, Debug, FromRow)]
+pub struct ToolModelRow {
+    pub id: i64,
+    pub context_id: Option<i64>,
+    pub context_type: Option<String>,
+    pub domain: Option<String>,
+    pub url: Option<String>,
+    pub consumer_key: Option<String>,
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub settings: Option<String>,
+    pub workflow_state: Option<String>,
+    pub created_at: Option<NaiveDateTime>,
+    pub updated_at: Option<NaiveDateTime>,
+    pub migration_id: Option<String>,
+    pub cloned_item_id: Option<i64>,
+    pub tool_id: Option<String>,
+    pub not_selectable: Option<bool>,
+    pub app_center_id: Option<String>,
+    pub allow_membership_service_access: Option<bool>,
+    pub developer_key_id: Option<i64>,
+    pub root_account_id: Option<i64>,
+    pub is_rce_favorite: Option<bool>,
+    pub identity_hash: Option<String>,
+    pub lti_version: Option<String>,
+    pub unified_tool_id: Option<String>,
+    pub unified_tool_id_needs_update: Option<bool>,
+    pub unified_tool_id_last_updated_at: Option<NaiveDateTime>,
+    pub lti_registration_id: Option<i64>,
+    pub asset_processor_eula_required: Option<bool>,
+    pub app_id: Option<i64>,
+}
+
+pub async fn tool_model_row(pool: &PgPool, id: i64) -> Result<Option<ToolModelRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, context_id, context_type, domain, url, consumer_key, name, description, settings, workflow_state,
+           created_at, updated_at, migration_id, cloned_item_id, tool_id, not_selectable, app_center_id,
+           allow_membership_service_access, developer_key_id, root_account_id, is_rce_favorite, identity_hash,
+           lti_version, unified_tool_id, unified_tool_id_needs_update, unified_tool_id_last_updated_at,
+           lti_registration_id, asset_processor_eula_required, app_id
+         FROM public.context_external_tools WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}

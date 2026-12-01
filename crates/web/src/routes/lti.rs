@@ -12,10 +12,12 @@
 mod authorize;
 pub mod crypto;
 mod external_tools;
+mod finished;
 pub mod ims_services;
 mod launches;
 mod lti_api;
 mod lti_apps;
+mod migration_info;
 pub(crate) use external_tools::serialize_tools;
 pub(crate) use launches::{AssignmentLaunchArgs, TagLaunch, assignment_launch, eula_launch_urls, tag_launch};
 pub(crate) use lti_apps::lti1_launch_definition;
@@ -23,6 +25,7 @@ mod originality_reports;
 pub mod settings;
 pub(crate) mod tool_finder;
 mod tool_settings;
+mod web_index;
 
 use axum::Router;
 use axum::response::Response;
@@ -120,11 +123,49 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/courses/{course_id}/external_tools/{id}",
-            ported(get(launches::course_external_tool_show_html)),
+            ported(
+                get(launches::course_external_tool_show_html)
+                    .put(web_index::course_update)
+                    .patch(web_index::course_update)
+                    .delete(web_index::course_destroy),
+            ),
         )
         .route(
             "/courses/{course_id}/external_tools/{id}/resource_selection",
-            ported(get(launches::course_resource_selection_html)),
+            ported(get(launches::course_resource_selection_html).post(launches::course_resource_selection_post)),
+        )
+        .route(
+            "/courses/{course_id}/external_tools",
+            ported(get(web_index::course_index).post(web_index::course_create)),
+        )
+        .route(
+            "/accounts/{account_id}/external_tools",
+            ported(get(web_index::account_index).post(web_index::account_create)),
+        )
+        .route("/groups/{group_id}/external_tools", ported(get(web_index::group_index)))
+        .route(
+            "/courses/{course_id}/external_tools/{id}/finished",
+            ported(get(finished::course_finished)),
+        )
+        .route(
+            "/accounts/{account_id}/external_tools/{id}",
+            ported(put(web_index::account_update).patch(web_index::account_update).delete(web_index::account_destroy)),
+        )
+        .route(
+            "/accounts/{account_id}/external_tools/{id}/finished",
+            ported(get(finished::account_finished)),
+        )
+        .route(
+            "/groups/{group_id}/external_tools/{id}/finished",
+            ported(get(finished::group_finished)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/external_tools/{external_tool_id}/migration_info",
+            ported(get(migration_info::course_migration_info)),
+        )
+        .route(
+            "/api/v1/accounts/{account_id}/external_tools/{external_tool_id}/migration_info",
+            ported(get(migration_info::account_migration_info)),
         )
         .route(
             "/courses/{course_id}/external_tools/{id}/eula_launch",

@@ -127,16 +127,16 @@ pub async fn course_create(
     req: Request,
 ) -> Response {
     api::serve_json(app, req, move |call| async move {
-        if let Some(err) = require_user(&call) {
+        if let Some(err) = require_user_halt(&call) {
             return Ok(err);
         }
         let e = Env::new(&call).await?;
         let cid = e.local_id(path_id(&course_id)?)?;
         let Some(c) = db::find_course(e.pool, cid).await? else {
-            return e.render(ApiError::NotFound);
+            return not_found(&e);
         };
         if c.workflow_state == "deleted" {
-            return e.render(ApiError::NotFound);
+            return not_found(&e);
         }
         create_action(&e, ContextKind::Course(c)).await
     })
@@ -149,12 +149,12 @@ pub async fn account_create(
     req: Request,
 ) -> Response {
     api::serve_json(app, req, move |call| async move {
-        if let Some(err) = require_user(&call) {
+        if let Some(err) = require_user_halt(&call) {
             return Ok(err);
         }
         let e = Env::new(&call).await?;
         let Some(a) = e.find_account(path_id(&account_id)?).await? else {
-            return e.render(ApiError::NotFound);
+            return not_found(&e);
         };
         create_action(&e, ContextKind::Account(a)).await
     })
@@ -167,17 +167,17 @@ pub async fn course_update(
     req: Request,
 ) -> Response {
     api::serve_json(app, req, move |call| async move {
-        if let Some(err) = require_user(&call) {
+        if let Some(err) = require_user_halt(&call) {
             return Ok(err);
         }
         let e = Env::new(&call).await?;
         let cid = e.local_id(path_id(&course_id)?)?;
         let tid = e.local_id(path_id(&tool_id)?)?;
         let Some(c) = db::find_course(e.pool, cid).await? else {
-            return e.render(ApiError::NotFound);
+            return not_found(&e);
         };
         if c.workflow_state == "deleted" {
-            return e.render(ApiError::NotFound);
+            return not_found(&e);
         }
         update_action(&e, ContextKind::Course(c), tid).await
     })
@@ -190,13 +190,13 @@ pub async fn account_update(
     req: Request,
 ) -> Response {
     api::serve_json(app, req, move |call| async move {
-        if let Some(err) = require_user(&call) {
+        if let Some(err) = require_user_halt(&call) {
             return Ok(err);
         }
         let e = Env::new(&call).await?;
         let tid = e.local_id(path_id(&tool_id)?)?;
         let Some(a) = e.find_account(path_id(&account_id)?).await? else {
-            return e.render(ApiError::NotFound);
+            return not_found(&e);
         };
         update_action(&e, ContextKind::Account(a), tid).await
     })
@@ -209,17 +209,17 @@ pub async fn course_destroy(
     req: Request,
 ) -> Response {
     api::serve(app, req, move |call| async move {
-        if let Some(err) = require_user(&call) {
+        if let Some(err) = require_user_halt(&call) {
             return Ok(err);
         }
         let e = Env::new(&call).await?;
         let cid = e.local_id(path_id(&course_id)?)?;
         let tid = e.local_id(path_id(&tool_id)?)?;
         let Some(c) = db::find_course(e.pool, cid).await? else {
-            return e.render(ApiError::NotFound);
+            return not_found(&e);
         };
         if c.workflow_state == "deleted" {
-            return e.render(ApiError::NotFound);
+            return not_found(&e);
         }
         destroy_action(&e, ContextKind::Course(c), tid).await
     })
@@ -232,13 +232,13 @@ pub async fn account_destroy(
     req: Request,
 ) -> Response {
     api::serve(app, req, move |call| async move {
-        if let Some(err) = require_user(&call) {
+        if let Some(err) = require_user_halt(&call) {
             return Ok(err);
         }
         let e = Env::new(&call).await?;
         let tid = e.local_id(path_id(&tool_id)?)?;
         let Some(a) = e.find_account(path_id(&account_id)?).await? else {
-            return e.render(ApiError::NotFound);
+            return not_found(&e);
         };
         destroy_action(&e, ContextKind::Account(a), tid).await
     })
@@ -594,6 +594,9 @@ async fn create_action(e: &Env<'_>, ctx: ContextKind) -> Outcome {
     db::touch_context(&mut *tx, ctx.db_type(), ctx.id(), now).await?;
     tx.commit().await?;
 
+    if !e.call.ctx.api {
+        return model_json(e, tool.id, &[]).await;
+    }
     let mut tp_map = HashMap::new();
     tp_map.insert(tool.id, placements);
     let mut list =
@@ -607,13 +610,18 @@ async fn update_action(e: &Env<'_>, ctx: ContextKind, tool_id: i64) -> Outcome {
     }
     let Some(existing) = db::find_active_tool_in_context(e.pool, ctx.db_type(), ctx.id(), tool_id).await?
     else {
-        return e.render(ApiError::NotFound);
+        return not_found(e);
     };
     if !e.grants_context(&ctx, "manage_lti_edit").await? {
         return e.render(ApiError::Unauthorized);
     }
     if existing.lti_version == "1.3" {
         return Err(Fallback("LTI 1.3 external_tool update"));
+    }
+    // off the API path the response is `as_json`, whose key order follows
+    // which attributes the params touched first (ActiveRecord's lazy set)
+    if !e.call.ctx.api {
+        return Err(Fallback("external_tools#update as_json attribute order"));
     }
 
     let p = &e.call.params;
@@ -805,7 +813,7 @@ async fn destroy_action(e: &Env<'_>, ctx: ContextKind, tool_id: i64) -> Outcome 
     }
     let Some(existing) = db::find_active_tool_in_context(e.pool, ctx.db_type(), ctx.id(), tool_id).await?
     else {
-        return e.render(ApiError::NotFound);
+        return not_found(e);
     };
     if !e.grants_context(&ctx, "manage_lti_delete").await? {
         return e.render(ApiError::Unauthorized);
@@ -835,6 +843,15 @@ async fn destroy_action(e: &Env<'_>, ctx: ContextKind, tool_id: i64) -> Outcome 
     db::touch_context(&mut *tx, ctx.db_type(), ctx.id(), now).await?;
     tx.commit().await?;
 
+    if !e.call.ctx.api {
+        // `delete_tool`: `destroy` sets workflow_state, then the identity
+        // hash reads the tool's fields
+        const READ: &[&str] = &[
+            "context_id", "workflow_state", "name", "context_type", "domain", "url", "consumer_key", "description",
+            "identity_hash", "id",
+        ];
+        return model_json(e, deleted.id, READ).await;
+    }
     let placement_rows = db::placements_for_tools(e.pool, &[deleted.id]).await?;
     let mut tp_map: HashMap<i64, Vec<String>> = HashMap::new();
     for (tid, p) in placement_rows {
@@ -843,6 +860,111 @@ async fn destroy_action(e: &Env<'_>, ctx: ContextKind, tool_id: i64) -> Outcome 
     let mut list =
         serialize_tools(e, &[deleted], &tp_map, ctx.account_id(), ctx.root_account_id()).await?;
     Ok(e.call.json(list.remove(0)))
+}
+
+/// `RecordNotFound`: the API's JSON 404, or off the API path Rails' 404 page.
+fn not_found(e: &Env<'_>) -> Outcome {
+    if !e.call.ctx.api {
+        return Err(Fallback("external_tools web 404 page"));
+    }
+    e.render(ApiError::NotFound)
+}
+
+/// `ApplicationController`'s `before_action :require_user` (this controller
+/// skips it only for its launch and read actions): with no user it halts in
+/// `redirect_to_login` before `require_context`, so the 401 has no cache
+/// headers of its own (Rack's `no-cache`), and `WWW-Authenticate` only on
+/// the API path.
+pub(super) fn require_user_halt(call: &api::Call) -> Option<Response> {
+    if call.ctx.login.as_ref().and_then(|l| l.pseudonym.as_ref()).is_some() {
+        return None;
+    }
+    let mut res = call.error(ApiError::Unauthenticated);
+    let h = res.headers_mut();
+    h.insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-cache"));
+    h.remove(axum::http::header::PRAGMA);
+    if !call.ctx.api {
+        h.remove(axum::http::header::WWW_AUTHENTICATE);
+    }
+    Some(res)
+}
+
+/// Outside `/api/v1`, `create`, `update` and `destroy` render
+/// `@tool.as_json(methods: [:readable_state, :custom_fields_string])`.
+/// `front`: the attributes the action read or wrote first, which
+/// ActiveRecord's lazy attribute set lists before the rest (table order).
+async fn model_json(e: &Env<'_>, tool_id: i64, front: &[&str]) -> Outcome {
+    let t = db::tool_model_row(e.pool, tool_id).await?.ok_or(Fallback("tool row after write"))?;
+    let at = |v: Option<chrono::NaiveDateTime>| v.map_or(Value::Null, |t| json!(api::json::time(chrono::TimeZone::from_utc_datetime(&chrono::Utc, &t))));
+    let ws = t.workflow_state.clone().unwrap_or_default();
+    // `String#titleize`
+    let readable_state = ws
+        .split('_')
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let mut c = w.chars();
+            c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    // `custom_fields_string`: "key=value" lines, sorted
+    let settings = parse_settings(t.settings.as_deref())?;
+    let mut lines: Vec<String> = match settings.get("custom_fields") {
+        None | Some(Value::Null) => vec![],
+        Some(Value::Object(m)) => m
+            .iter()
+            .map(|(k, v)| match v {
+                Value::String(s) => Ok(format!("{k}={s}")),
+                Value::Null => Ok(format!("{k}=")),
+                Value::Number(n) => Ok(format!("{k}={n}")),
+                Value::Bool(b) => Ok(format!("{k}={b}")),
+                _ => Err(Fallback("custom_fields_string nested value")),
+            })
+            .collect::<Result<_, _>>()?,
+        Some(_) => return Err(Fallback("custom_fields_string non-hash")),
+    };
+    lines.sort();
+    let row = json!({
+        "id": t.id,
+        "context_id": t.context_id,
+        "context_type": t.context_type,
+        "domain": t.domain,
+        "url": t.url,
+        "consumer_key": t.consumer_key,
+        "name": t.name,
+        "description": t.description,
+        "workflow_state": t.workflow_state,
+        "created_at": at(t.created_at),
+        "updated_at": at(t.updated_at),
+        "migration_id": t.migration_id,
+        "cloned_item_id": t.cloned_item_id,
+        "tool_id": t.tool_id,
+        "not_selectable": t.not_selectable,
+        "app_center_id": t.app_center_id,
+        "allow_membership_service_access": t.allow_membership_service_access,
+        "developer_key_id": t.developer_key_id,
+        "root_account_id": t.root_account_id,
+        "is_rce_favorite": t.is_rce_favorite,
+        "identity_hash": t.identity_hash,
+        "lti_version": t.lti_version,
+        "unified_tool_id": t.unified_tool_id,
+        "unified_tool_id_needs_update": t.unified_tool_id_needs_update,
+        "unified_tool_id_last_updated_at": at(t.unified_tool_id_last_updated_at),
+        "lti_registration_id": t.lti_registration_id,
+        "asset_processor_eula_required": t.asset_processor_eula_required,
+        "app_id": t.app_id,
+    });
+    let Value::Object(mut row) = row else { unreachable!("an object literal") };
+    let mut out = Map::new();
+    for k in front {
+        if let Some(v) = row.shift_remove(*k) {
+            out.insert((*k).to_string(), v);
+        }
+    }
+    out.extend(row);
+    out.insert("readable_state".into(), json!(readable_state));
+    out.insert("custom_fields_string".into(), json!(lines.join("\n")));
+    Ok(e.call.json(Value::Object(out)))
 }
 
 // ============================================================================

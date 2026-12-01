@@ -1,0 +1,84 @@
+//! `GET /{courses,accounts,groups}/:id/external_tools/:external_tool_id/finished`
+//! (`external_tools#finished`): the page a tool sends the user to when it is
+//! done, with `@headers = false`.
+
+use axum::extract::{Path, Request, State};
+use axum::response::Response;
+
+use crate::AppState;
+use crate::api::Fallback;
+use crate::page::nav::esc;
+use crate::page::{self, AccountShell, CourseShell, GroupShell, Page, Shell};
+
+enum Ctx {
+    Course,
+    Account,
+    Group,
+}
+
+pub async fn course_finished(State(app): State<AppState>, Path((id, _tool)): Path<(String, String)>, req: Request) -> Response {
+    page::serve(app, req, move |req| async move { finished(req, Ctx::Course, id).await }).await
+}
+
+pub async fn account_finished(State(app): State<AppState>, Path((id, _tool)): Path<(String, String)>, req: Request) -> Response {
+    page::serve(app, req, move |req| async move { finished(req, Ctx::Account, id).await }).await
+}
+
+pub async fn group_finished(State(app): State<AppState>, Path((id, _tool)): Path<(String, String)>, req: Request) -> Response {
+    page::serve(app, req, move |req| async move { finished(req, Ctx::Group, id).await }).await
+}
+
+/// `external_tools/finished.html.erb`
+fn content(req: &page::Req) -> Result<String, Fallback> {
+    let param = |k: &str| -> Result<Option<String>, Fallback> {
+        match req.params.value(k) {
+            None => Ok(None),
+            Some(v) => v.text().map(|s| Some(s.to_string())).ok_or(Fallback("finished non-string message param")),
+        }
+    };
+    let body = match param("lti_errormsg")? {
+        Some(err) => format!(
+            "    <h2>Tool Failed to Load</h2>\n    There was a problem loading the specified tool. Please contact your administrator if these problems persist.\n    <div class=\"error\" style=\"color: #a40; margin-top: 20px;\">\n      {}\n    </div>\n",
+            esc(&err)
+        ),
+        None => format!(
+            "    <h2>Tool Use Finished</h2>\n    You are free to navigate away from this page.\n    <div class=\"error\" style=\"color: #a40; margin-top: 20px;\">\n      {}\n    </div>\n",
+            esc(&param("lti_msg")?.unwrap_or_default())
+        ),
+    };
+    Ok(format!("\n\n<div style=\"margin: 50px auto; width: 400px;\">\n{body}</div>\n"))
+}
+
+async fn finished(req: page::Req, kind: Ctx, raw_id: String) -> Result<Response, Fallback> {
+    let id = canvas_core::id::GlobalId::parse(&raw_id).ok_or(Fallback("non-numeric context id"))?.local();
+    let shell = Shell::load(&req).await?;
+    let mut page = Page { content: content(&req)?, no_headers: true, ..Page::default() };
+    // `require_context`, then `require_access_to_context`
+    page = match kind {
+        Ctx::Course => {
+            let cs = CourseShell::load_any_root(&req, &shell, id, &["read"]).await?;
+            if !cs.can("read") {
+                return Err(Fallback("external_tools#finished unauthorized"));
+            }
+            cs.page(page)
+        }
+        Ctx::Account => {
+            if req.ctx.login.is_none() {
+                return Err(Fallback("external_tools#finished without a user"));
+            }
+            AccountShell::load(&req, &shell, id, &[]).await?.page(page)
+        }
+        Ctx::Group => {
+            let gs = GroupShell::load_any_root(&req, &shell, id, &["read"]).await?;
+            if !gs.can("read") {
+                return Err(Fallback("external_tools#finished unauthorized"));
+            }
+            gs.page(page)
+        }
+    };
+    page.no_headers = true;
+    // no left-side menu, and `js_env` first runs from the layout's body
+    page.tabs = None;
+    page.js_env_from_view = true;
+    page::render(&req, &shell, page).await
+}
