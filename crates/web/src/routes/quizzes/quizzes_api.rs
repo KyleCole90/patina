@@ -799,6 +799,11 @@ async fn create_action(
     // `set_defaults` (when `quiz_type` is still nil), so NO assignment is created unless `published`
     // is also passed (which triggers a second save after `set_defaults`!).
     let should_build_assignment = is_graded && (explicit_graded || publish_requested.is_some());
+    // `Quiz.new(quiz_params)`'s own group, before a built assignment fills it
+    let param_assignment_group_id = assignment_group_id;
+    // `set_defaults`: an explicitly graded quiz's assignment is built first, so
+    // `current_points_possible` is that assignment's (nil) points
+    let points_possible = if explicit_graded && quiz_type == "assignment" { None } else { points_possible };
     let created_asg_id = if should_build_assignment {
         let ag_id = match assignment_group_id {
             Some(id) => id,
@@ -826,7 +831,8 @@ async fn create_action(
             points_possible,
             asg_ws,
             only_visible_to_overrides,
-            Some(allowed_attempts),
+            // `build_assignment` and `update_assignment` never set it
+            None,
             now,
         )
         .await?;
@@ -870,6 +876,16 @@ async fn create_action(
     if let Some(plan) = &desc_assoc {
         plan.apply(&crate::user_content::Req::from(&call), quiz.id).await?;
     }
+    // the first save: an explicitly graded quiz has its assignment already
+    let mut first = canvas_db::quiz_versions::snapshot(pool, quiz.id).await?;
+    if explicit_graded {
+        if let Some(aid) = created_asg_id {
+            first.set("assignment_id", canvas_core::yaml::Value::Int(aid));
+        }
+    } else {
+        first.set("assignment_group_id", param_assignment_group_id.map_or(canvas_core::yaml::Value::Nil, canvas_core::yaml::Value::Int));
+    }
+    canvas_db::quiz_versions::insert_first(pool, &first, now).await?;
 
     if created_asg_id.is_some()
         || publish_requested == Some(true)
@@ -880,7 +896,6 @@ async fn create_action(
     {
         quiz.assignment_id = created_asg_id;
         if publish_requested == Some(true) {
-            let _ = qdb::insert_initial_quiz_version(pool, quiz.id, now).await;
             quiz.workflow_state = "available".to_string();
             quiz.published_at = Some(now);
             quiz.quiz_data = Some("--- []\n".to_string());
@@ -928,8 +943,10 @@ async fn create_action(
             now,
         )
         .await?;
-    } else {
-        let _ = qdb::insert_initial_quiz_version(pool, quiz.id, now).await;
+        // `update_api_quiz` saves again only for `published`
+        if publish_requested.is_some() {
+            canvas_db::quiz_versions::after_save(pool, Some(&first), quiz.id, now).await?;
+        }
     }
 
     let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, true, has_gp, call.ctx.clock.now_naive()).await?;
@@ -1537,6 +1554,10 @@ async fn update_action(
                         new_quiz_data = Some(qdata);
                         published_question_count = Some(qcount);
                     } else {
+                        // `generate_quiz_data`: no entries count 0 points
+                        if !quiz.is_survey() {
+                            quiz.points_possible = Some(0.0);
+                        }
                         new_quiz_data = Some("--- []\n".to_string());
                     }
                     quiz.quiz_data = new_quiz_data.clone();
@@ -1564,6 +1585,7 @@ async fn update_action(
     }
 
     if !obj.is_empty() {
+        let before = canvas_db::quiz_versions::snapshot(pool, quiz.id).await?;
         qdb::update_quiz_full_fields(
             pool,
             quiz.id,
@@ -1612,6 +1634,7 @@ async fn update_action(
             quiz.question_count = Some(qcount);
             quiz.unpublished_question_count = Some(qcount);
         }
+        canvas_db::quiz_versions::after_save(pool, Some(&before), quiz.id, now).await?;
 
         if let Some(aid) = quiz.assignment_id {
             let asg_ws = if quiz.is_published() {
@@ -1737,11 +1760,41 @@ async fn destroy_action(
     if quiz.assignment_id.is_some() && has_subs {
         return Err(Fallback("quizzes_api destroy linked assignment with submissions"));
     }
+    // `for_assignment? && !assignment.deleted?`: (id, assignment group)
+    let mut live_asg = None;
+    if let Some(aid) = quiz.assignment_id {
+        live_asg = canvas_db::assignments_store::find_active_assignment_meta(pool, course.id, aid)
+            .await?
+            .map(|a| (a.id, a.assignment_group_id));
+    }
+    if let Some((aid, _)) = live_asg {
+        // `assignment.destroy` cascades only through what `destroy_assignment_saves` covers
+        if canvas_db::assignments_store::assignment_has_links_besides_quiz(pool, aid, quiz.id).await?
+            || canvas_db::assignments_store::assignment_grading_rubric_association_active(pool, aid).await?
+            || canvas_db::assignments_store::assignment_has_conditional_release_rows(pool, aid).await?
+        {
+            return Err(Fallback("quizzes_api destroy linked assignment cascade"));
+        }
+        // its version yaml, before the quiz's save writes anything
+        canvas_db::assignment_versions::load_attrs(pool, aid)
+            .await
+            .map_err(|_| Fallback("assignment destroy version yaml"))?;
+    }
 
     let now = call.ctx.clock.now_naive();
     qdb::soft_delete_quiz(pool, quiz.id, now).await?;
-    if let Some(aid) = quiz.assignment_id {
-        qdb::soft_delete_assignment(pool, aid, now).await?;
+    if let Some((aid, group_id)) = live_asg {
+        // `Quizzes::Quiz#destroy` -> `assignment.destroy`
+        crate::routes::assignments::api_crud::destroy_assignment_saves(
+            &call,
+            course.id,
+            course.root_account_id,
+            aid,
+            group_id,
+            super::index_page::QUIZ_ASSIGNMENT_VERSION_LEAD,
+            now,
+        )
+        .await?;
     }
     quiz.workflow_state = "deleted".into();
     quiz.deleted_at = Some(now);

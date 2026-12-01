@@ -620,7 +620,26 @@ async fn quizzes_index_inner(req: Req, raw_course: String, cookie: Option<String
         student_view_button,
         ..Page::default()
     });
-    page::render(&req, &shell, page).await
+    let resp = page::render(&req, &shell, page).await?;
+    // `log_asset_access(["quizzes", @context], "quizzes", "other")`, which
+    // needs a user; logged once no Fallback can follow
+    if !shell.anonymous {
+        let membership_type = canvas_db::courses_rows::first_course_enrollment_type(pool, course_id, me).await?;
+        let _ = canvas_db::courses_rows::log_course_asset_access(
+            pool,
+            me,
+            course_id,
+            course_env.root_account_id,
+            &format!("quizzes:course_{course_id}"),
+            "quizzes",
+            "other",
+            membership_type.as_deref(),
+            course_env.name.as_deref(),
+            req.ctx.clock.now_naive(),
+        )
+        .await;
+    }
+    Ok(resp)
 }
 
 // ============================================================================
@@ -732,7 +751,7 @@ pub async fn quizzes_web_destroy(
     .await
 }
 
-const QUIZ_ASSIGNMENT_VERSION_LEAD: &[&str] = &[
+pub(super) const QUIZ_ASSIGNMENT_VERSION_LEAD: &[&str] = &[
     "points_possible", "description", "title", "due_at", "lock_at", "unlock_at",
     "only_visible_to_overrides", "submission_types", "assignment_group_id", "workflow_state",
     "final_grader_id", "grader_count", "grader_names_visible_to_final_grader",
@@ -791,6 +810,10 @@ pub(super) async fn quizzes_web_destroy_action(
         {
             return Err(Fallback("quizzes#destroy linked assignment cascade"));
         }
+        // its version yaml, before the quiz's save writes anything
+        canvas_db::assignment_versions::load_attrs(pool, aid)
+            .await
+            .map_err(|_| Fallback("assignment destroy version yaml"))?;
     }
 
     let now = call.ctx.clock.now_naive();
@@ -815,6 +838,10 @@ pub(super) async fn quizzes_web_destroy_action(
         quiz_deleted.workflow_state = "deleted".to_string();
         quiz_deleted.deleted_at = Some(now);
         quiz_deleted.updated_at = now;
+        // `set_defaults`: `last_assignment_id = assignment_id_was`
+        if quiz_deleted.assignment_id.is_some() {
+            quiz_deleted.last_assignment_id = quiz_deleted.assignment_id;
+        }
         let mut attrs = super::classic_writes::quiz_ar_attributes(&quiz_deleted)?;
         let mut m = Map::new();
         for k in ["context_id", "id", "workflow_state", "deleted_at"] {

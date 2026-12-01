@@ -2787,7 +2787,7 @@ pub async fn log_asset_access(
         .bind(context_type)
         .bind(now)
         .bind(asset_category)
-        .bind(display_name)
+        .bind(crate::asset_access::display_name(asset_code, display_name))
         .bind(membership_type)
         .bind(root_account_id)
         .execute(pool)
@@ -4400,13 +4400,15 @@ pub async fn update_quiz_title(
     title: &str,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let before = crate::quiz_versions::snapshot(pool, id).await?;
     sqlx::query("UPDATE public.quizzes SET title = $2, updated_at = $3 WHERE id = $1")
         .bind(id)
         .bind(title)
         .bind(now)
         .execute(pool)
-        .await
-        .map(drop)
+        .await?;
+    crate::quiz_versions::after_save(pool, Some(&before), id, now).await?;
+    Ok(())
 }
 
 pub async fn update_discussion_topic_title(

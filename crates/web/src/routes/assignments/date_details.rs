@@ -2019,9 +2019,11 @@ async fn update_quiz_action(
     .await?;
 
     if let Some(ref plan) = ov_plan {
+        // `default_values`: the quiz's version after `quiz.update!`
+        let version = canvas_db::quizzes_store::version_number(pool, "Quizzes::Quiz", quiz.id).await?;
         let target = store::OverrideObjectTarget::Quiz {
             id: quiz.id,
-            version: quiz.version_number.unwrap_or(0),
+            version: version as i32,
             assignment_id: quiz.assignment_id,
             assignment_version: linked_asg.as_ref().map(|a| a.version_number.unwrap_or(0)),
         };

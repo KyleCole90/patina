@@ -3037,6 +3037,7 @@ pub async fn update_quiz_dates_only(
     only_visible_to_overrides: bool,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let before = crate::quiz_versions::snapshot(pool, quiz_id).await?;
     let mut tx = pool.begin().await?;
     sqlx::query(
         "UPDATE public.quizzes SET \
@@ -3070,6 +3071,8 @@ pub async fn update_quiz_dates_only(
         .await?;
     }
     tx.commit().await?;
+    // `quiz.update!(params)`
+    crate::quiz_versions::after_save(pool, Some(&before), quiz_id, now).await?;
     Ok(())
 }
 

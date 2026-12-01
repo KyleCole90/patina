@@ -1229,6 +1229,7 @@ async fn add_existing_questions_action(
     let include_bank_id =
         site_admin_feature_enabled(call, "ams_add_question_bank_to_quiz_question").await?;
     let now = call.ctx.clock.now_naive();
+    let quiz_before = canvas_db::quiz_versions::snapshot(pool, quiz.id).await?;
     let root_account_id = quiz.root_account_id.unwrap_or(course.root_account_id);
     let mut pos = match quiz_group_id {
         Some(gid) => qdb::max_question_position_in_group(pool, gid).await?,
@@ -1282,7 +1283,9 @@ async fn add_existing_questions_action(
     if !out.is_empty() {
         qdb::mark_quiz_edited(pool, quiz.id, now).await?;
         if quiz.workflow_state == "created" {
-            qdb::mark_quiz_did_edit(pool, quiz.id, now).await?;
+            let (_, points, count) = super::classic_writes::build_quiz_data_for_publish(pool, &quiz, now).await?;
+            let points = if quiz.is_survey() { quiz.points_possible } else { points };
+            qdb::mark_quiz_did_edit(pool, &quiz_before, points, count, now).await?;
         }
     }
     Ok(call.json(Value::Array(out)))
@@ -1370,6 +1373,7 @@ async fn questions_create_action(
     process_incoming_question_html(&call, &mut incoming, true).await?;
     let qdata = build_question_data(&incoming, None, None, true, true)?;
     let now = call.ctx.clock.now_naive();
+    let quiz_before = canvas_db::quiz_versions::snapshot(pool, quiz.id).await?;
     let root_account_id = quiz.root_account_id.unwrap_or(course.root_account_id);
 
     // `translate_links` (after the new assessment question saves) copies each
@@ -1513,7 +1517,9 @@ async fn questions_create_action(
 
     qdb::mark_quiz_edited(pool, quiz.id, now).await?;
     if quiz.workflow_state == "created" {
-        qdb::mark_quiz_did_edit(pool, quiz.id, now).await?;
+        let (_, points, count) = super::classic_writes::build_quiz_data_for_publish(pool, &quiz, now).await?;
+        let points = if quiz.is_survey() { quiz.points_possible } else { points };
+        qdb::mark_quiz_did_edit(pool, &quiz_before, points, count, now).await?;
     }
 
     render_created_or_updated_question(
@@ -1659,6 +1665,7 @@ async fn questions_update_action(
         None
     };
     let now = call.ctx.clock.now_naive();
+    let quiz_before = canvas_db::quiz_versions::snapshot(pool, quiz.id).await?;
     let root_account_id = quiz.root_account_id.unwrap_or(course.root_account_id);
     let is_text_only = qdata.get("question_type").and_then(Value::as_str)
         == Some("text_only_question");
@@ -1748,7 +1755,9 @@ async fn questions_update_action(
     }
     qdb::mark_quiz_edited(pool, quiz.id, now).await?;
     if quiz.workflow_state == "created" {
-        qdb::mark_quiz_did_edit(pool, quiz.id, now).await?;
+        let (_, points, count) = super::classic_writes::build_quiz_data_for_publish(pool, &quiz, now).await?;
+        let points = if quiz.is_survey() { quiz.points_possible } else { points };
+        qdb::mark_quiz_did_edit(pool, &quiz_before, points, count, now).await?;
     }
 
     let aq_qdata_for_json = if let Some(ref aq) = aq_row {

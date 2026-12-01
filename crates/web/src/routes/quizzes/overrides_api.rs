@@ -355,15 +355,21 @@ async fn all_quizzes_action(call: Call, raw_course_id: String, lang: Option<Stri
         return Ok(call.error(ApiError::NotFound));
     }
 
-    // Token requests call `log_api_asset_access`
-    if let Some(uid) = me {
+    if qdb::course_has_master_course(pool, course.id).await? {
+        return Err(Fallback("all_quizzes master course restrictions"));
+    }
+    // `log_api_asset_access(["quizzes.next", @context], ...)`: not for the
+    // app's own requests (`in_app?`) or pages after the first
+    let logs = crate::routes::groups_collab::is_token_request(&call)
+        && call.params.get("page").map_or(0, crate::api::paginate::ruby_to_i) <= 1;
+    if let (Some(uid), true) = (me, logs) {
         let _ = qdb::log_asset_user_access(
             pool,
             uid,
             "Course",
             course.id,
             course.root_account_id,
-            &format!("quizzes:course_{}", course.id),
+            &format!("quizzes.next:course_{}", course.id),
             "quizzes",
             "other",
             Some("quizzes"),
@@ -373,9 +379,6 @@ async fn all_quizzes_action(call: Call, raw_course_id: String, lang: Option<Stri
     }
 
     let search = call.params.get("search_term").filter(|s| !s.is_empty());
-    if qdb::course_has_master_course(pool, course.id).await? {
-        return Err(Fallback("all_quizzes master course restrictions"));
-    }
 
     let quizzes =
         qdb::list_course_quizzes(pool, course.id, !cp.read_as_admin, search, None).await?;

@@ -991,6 +991,23 @@ async fn classic_quizzes_create_action(
     )
     .await?;
 
+    // `@quiz.update!(quiz_params)` versions the new record. Only an explicitly
+    // graded `quiz_type` has the controller build its assignment first; otherwise
+    // the `did_edit` save builds it, and this save's `set_defaults` sets the
+    // points of a quiz with no questions and no assignment to 0.0.
+    let explicit_graded = matches!(param_str_opt(qhash, "quiz_type").as_deref(), Some("assignment" | "graded_survey"));
+    let mut first = canvas_db::quiz_versions::snapshot(pool, quiz.id).await?;
+    if explicit_graded {
+        if let Some(aid) = assignment_id {
+            first.set("assignment_id", canvas_core::yaml::Value::Int(aid));
+        }
+    } else {
+        first.set("assignment_group_id", canvas_core::yaml::Value::Nil);
+        if quiz_type != "survey" {
+            first.set("points_possible", canvas_core::yaml::Value::Float(0.0));
+        }
+    }
+    canvas_db::quiz_versions::insert_first(pool, &first, now).await?;
     // Rails `@quiz.did_edit if @quiz.created?` transitions `created` -> `edited`.
     quiz.workflow_state = "edited".to_string();
     quiz.assignment_id = assignment_id;
@@ -1036,8 +1053,8 @@ async fn classic_quizzes_create_action(
         now,
     )
     .await?;
-    let _ = qdb::insert_initial_quiz_version(pool, quiz.id, now).await;
-    qdb::update_quiz_counts_and_last_edited(pool, quiz.id, 0, 0, Some(now), assignment_id).await?;
+    canvas_db::quiz_versions::after_save(pool, Some(&first), quiz.id, now).await?;
+    qdb::update_quiz_counts_and_last_edited(pool, quiz.id, 0, 0, None, None).await?;
 
     let fresh = qdb::find_course_quiz(pool, course.id, quiz.id)
         .await?
@@ -1145,7 +1162,11 @@ async fn classic_quizzes_publish_action(
         }
     }
 
+    let mut befores = Vec::with_capacity(targets.len());
     for q in &targets {
+        befores.push(canvas_db::quiz_versions::snapshot(pool, q.id).await?);
+    }
+    for (q, before) in targets.iter().zip(&befores) {
         if publish {
             let (qdata_yaml, pts, qcount) = build_quiz_data_for_publish(pool, q, now).await?;
             qdb::update_quiz_full_fields(
@@ -1187,7 +1208,7 @@ async fn classic_quizzes_publish_action(
                 now,
             )
             .await?;
-            qdb::update_quiz_counts_and_last_edited(pool, q.id, qcount, qcount, Some(now), None)
+            qdb::update_quiz_counts_and_last_edited(pool, q.id, qcount, qcount, None, None)
                 .await?;
             if let Some(aid) = q.assignment_id {
                 qdb::sync_quiz_linked_assignment(
@@ -1266,6 +1287,7 @@ async fn classic_quizzes_publish_action(
                 .await?;
             }
         }
+        canvas_db::quiz_versions::after_save(pool, Some(before), q.id, now).await?;
     }
 
     if wants_json(accept.as_deref(), is_xhr) {
@@ -1757,6 +1779,8 @@ async fn classic_quizzes_update_action(
         false
     };
 
+    // `with_versioning(enabled: auto_publish) { @quiz.save! }`
+    let before = canvas_db::quiz_versions::snapshot(pool, quiz.id).await?;
     qdb::update_quiz_full_fields(
         pool,
         quiz.id,
@@ -1798,8 +1822,13 @@ async fn classic_quizzes_update_action(
     .await?;
 
     if let Some(qcount) = new_q_count {
-        qdb::update_quiz_counts_and_last_edited(pool, quiz.id, qcount, qcount, Some(now), None)
+        qdb::update_quiz_counts_and_last_edited(pool, quiz.id, qcount, qcount, None, None)
             .await?;
+    }
+    if auto_publish {
+        canvas_db::quiz_versions::after_save(pool, Some(&before), quiz.id, now).await?;
+    } else {
+        canvas_db::quiz_versions::set_last_assignment_id(pool, &before).await?;
     }
 
     if let Some(aid) = quiz.assignment_id {

@@ -1659,21 +1659,6 @@ async fn quizzes_history_page_inner(
         None
     };
 
-    // Log asset access (`log_asset_access(@quiz, "quizzes", "quizzes")`).
-    let _ = qdb::log_asset_user_access(
-        pool,
-        me,
-        "Course",
-        course_id,
-        course_env.root_account_id,
-        &format!("quizzes:quiz_{}", quiz.id),
-        "quizzes",
-        "quizzes",
-        Some(&display_title),
-        now,
-    )
-    .await;
-
     let mut env = Map::new();
     env.insert(
         "GRADE_BY_QUESTION".into(),
@@ -1752,7 +1737,22 @@ async fn quizzes_history_page_inner(
         no_headers: !headers,
         ..Page::default()
     });
-    page::render(&req, &shell, page).await
+    let resp = page::render(&req, &shell, page).await?;
+    // Log asset access (`log_asset_access(@quiz, "quizzes", "quizzes")`), once no Fallback can follow.
+    let _ = qdb::log_asset_user_access(
+        pool,
+        me,
+        "Course",
+        course_id,
+        course_env.root_account_id,
+        &format!("quizzes:quiz_{}", quiz.id),
+        "quizzes",
+        "quizzes",
+        Some(&display_title),
+        now,
+    )
+    .await;
+    Ok(resp)
 }
 
 /// Renders `app/views/quizzes/quizzes/_quiz_right_side.html.erb` for a completed

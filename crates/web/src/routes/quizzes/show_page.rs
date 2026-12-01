@@ -1190,21 +1190,6 @@ pub(super) async fn quizzes_show_inner(
         env.insert("MASTER_COURSE_DATA".into(), mc);
     }
 
-    // Log asset access (`log_asset_access(@quiz, "quizzes", "quizzes")`).
-    let _ = qdb::log_asset_user_access(
-        pool,
-        me,
-        "Course",
-        course_id,
-        course_env.root_account_id,
-        &format!("quizzes:quiz_{}", quiz.id),
-        "quizzes",
-        "quizzes",
-        Some(&display_title),
-        now,
-    )
-    .await;
-
     let headers = req.params.get("headless").is_none();
     let csrf = masked_csrf_token(&req);
 
@@ -1504,6 +1489,20 @@ pub(super) async fn quizzes_show_inner(
         ..Page::default()
     });
     let resp = page::render(&req, &shell, page).await?;
+    // Log asset access (`log_asset_access(@quiz, "quizzes", "quizzes")`), once no Fallback can follow.
+    let _ = qdb::log_asset_user_access(
+        pool,
+        me,
+        "Course",
+        course_id,
+        course_env.root_account_id,
+        &format!("quizzes:quiz_{}", quiz.id),
+        "quizzes",
+        "quizzes",
+        Some(&display_title),
+        now,
+    )
+    .await;
     if let Some(sub_id) = lock_results_sub_id {
         let _ = qdb::mark_quiz_submission_results_seen(pool, sub_id).await;
     }

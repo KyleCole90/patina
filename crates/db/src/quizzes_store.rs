@@ -227,6 +227,7 @@ pub async fn soft_delete_quiz(
     quiz_id: i64,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let before = crate::quiz_versions::snapshot(pool, quiz_id).await?;
     sqlx::query(
         "UPDATE public.quizzes \
          SET workflow_state = 'deleted', deleted_at = $2, updated_at = $2 \
@@ -236,8 +237,7 @@ pub async fn soft_delete_quiz(
     .bind(now)
     .execute(pool)
     .await?;
-    let yaml = format!("---\nid: {quiz_id}\nworkflow_state: deleted\n");
-    let _ = insert_quiz_version(pool, quiz_id, &yaml, now).await;
+    crate::quiz_versions::after_save(pool, Some(&before), quiz_id, now).await?;
     Ok(())
 }
 
@@ -1685,8 +1685,7 @@ pub async fn insert_draft_quiz(
     .bind(assignment_group_id)
     .fetch_one(pool)
     .await?;
-    let yaml = format!("---\nid: {quiz_id}\n");
-    insert_quiz_version(pool, quiz_id, &yaml, now).await?;
+    crate::quiz_versions::after_save(pool, None, quiz_id, now).await?;
     Ok(quiz_id)
 }
 
@@ -1715,15 +1714,22 @@ pub async fn log_asset_user_access(
     .fetch_optional(pool)
     .await?;
 
+    // `membership_type ||= @context_membership.class`
+    let membership_type = match context_type {
+        "Course" => crate::courses_rows::first_course_enrollment_type(pool, context_id, user_id).await?,
+        _ => None,
+    };
     if let Some((id, view_score)) = existing {
         sqlx::query(
             "UPDATE public.asset_user_accesses \
-             SET view_score = $2, last_access = $3, updated_at = $3 \
+             SET view_score = $2, last_access = $3, updated_at = $3, \
+                 membership_type = COALESCE(membership_type, $4) \
              WHERE id = $1",
         )
         .bind(id)
         .bind(view_score.unwrap_or(0.0) + 1.0)
         .bind(now)
+        .bind(membership_type.as_deref())
         .execute(pool)
         .await
         .map(drop)
@@ -1732,8 +1738,8 @@ pub async fn log_asset_user_access(
             "INSERT INTO public.asset_user_accesses \
              (asset_code, asset_group_code, user_id, context_id, context_type, \
               last_access, created_at, updated_at, asset_category, view_score, \
-              action_level, display_name, root_account_id) \
-             VALUES ($1, $2, $3, $4, $5, $6, $6, $6, $7, 1.0, 'view', $8, $9)",
+              action_level, display_name, root_account_id, membership_type) \
+             VALUES ($1, $2, $3, $4, $5, $6, $6, $6, $7, 1.0, 'view', $8, $9, $10)",
         )
         .bind(asset_code)
         .bind(asset_group_code)
@@ -1742,8 +1748,9 @@ pub async fn log_asset_user_access(
         .bind(context_type)
         .bind(now)
         .bind(asset_category)
-        .bind(display_name)
+        .bind(crate::asset_access::display_name(asset_code, display_name))
         .bind(root_account_id)
+        .bind(membership_type.as_deref())
         .execute(pool)
         .await
         .map(drop)
@@ -1779,6 +1786,7 @@ pub async fn update_quiz_simple_fields(
     lockdown_browser_monitor_data: Option<&str>,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
+    let before = crate::quiz_versions::snapshot(pool, quiz_id).await?;
     sqlx::query(
         "UPDATE public.quizzes SET \
            title = $2, description = $3, time_limit = $4, \
@@ -1824,8 +1832,7 @@ pub async fn update_quiz_simple_fields(
     .bind(now)
     .execute(pool)
     .await?;
-    let yaml = format!("---\nid: {quiz_id}\n");
-    let _ = insert_quiz_version(pool, quiz_id, &yaml, now).await;
+    crate::quiz_versions::after_save(pool, Some(&before), quiz_id, now).await?;
     Ok(())
 }
 
@@ -2284,7 +2291,7 @@ pub async fn insert_api_quiz(
            require_lockdown_browser_monitor, created_at, updated_at \
          ) VALUES ( \
            $1, $2, $3, 'Course', $4, \
-           $5, 'unpublished', $6, $7, \
+           $5, 'created', $6, $7, \
            $8, $9, $10, \
            $11, $12, \
            $13, $14, $15, \
@@ -2413,23 +2420,6 @@ pub async fn insert_quiz_submission_snapshot(
     .bind(quiz_submission_id)
     .bind(attempt)
     .bind(data_yaml)
-    .bind(now)
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
-pub async fn insert_initial_quiz_version(
-    pool: &PgPool,
-    quiz_id: i64,
-    now: NaiveDateTime,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "INSERT INTO public.versions \
-           (versionable_id, versionable_type, number, yaml, created_at) \
-         VALUES ($1, 'Quizzes::Quiz', 1, '--- {}\n', $2)",
-    )
-    .bind(quiz_id)
     .bind(now)
     .execute(pool)
     .await?;
@@ -2847,8 +2837,6 @@ pub async fn update_quiz_full_fields(
     .bind(now)
     .execute(pool)
     .await?;
-    let yaml = format!("---\nid: {quiz_id}\n");
-    let _ = insert_quiz_version(pool, quiz_id, &yaml, now).await;
     Ok(())
 }
 
@@ -2922,18 +2910,18 @@ pub async fn insert_quiz_linked_assignment(
     .bind(assignment_group_id)
     .fetch_one(pool)
     .await?;
-    sqlx::query_scalar(
+    let id: i64 = sqlx::query_scalar(
         "INSERT INTO public.assignments \
            (context_id, context_type, root_account_id, assignment_group_id, \
             title, description, due_at, lock_at, unlock_at, points_possible, \
             submission_types, grading_type, workflow_state, muted, \
             only_visible_to_overrides, allowed_attempts, position, \
-            created_at, updated_at) \
+            lti_context_id, created_at, updated_at) \
          VALUES ($1, 'Course', $2, $3, \
                  $4, $5, $6, $7, $8, $9, \
                  'online_quiz', 'points', $10, true, \
                  $11, $12, $13, \
-                 $14, $14) \
+                 gen_random_uuid()::text, $14, $14) \
          RETURNING id",
     )
     .bind(course_id)
@@ -2951,7 +2939,18 @@ pub async fn insert_quiz_linked_assignment(
     .bind(pos)
     .bind(now)
     .fetch_one(pool)
-    .await
+    .await?;
+    // `Quiz#build_assignment`'s save versions it (title, due date, group,
+    // workflow), before the quiz's `update_assignment` syncs the rest unversioned
+    let mut attrs = crate::assignment_versions::load_attrs(pool, id).await.map_err(|e| match e {
+        crate::assignment_versions::VersionError::Db(e) => e,
+        crate::assignment_versions::VersionError::Unsupported(r) => sqlx::Error::Protocol(r.into()),
+    })?;
+    for synced in ["points_possible", "description", "lock_at", "unlock_at"] {
+        attrs.set(synced, canvas_core::yaml::Value::Nil);
+    }
+    crate::assignment_versions::insert_version_now(pool, id, &attrs.new_record_version_yaml(), now).await?;
+    Ok(id)
 }
 
 /// First active assignment group ID for a course, creating a default "Assignments" group if none exists.
@@ -3291,19 +3290,57 @@ pub async fn insert_quiz_question(
         .await
 }
 
+/// `Quiz#did_edit` on a `created` quiz. Its save runs `set_defaults`
+/// (`points_possible` from the questions, `last_assignment_id`) and
+/// `update_assignment` (the unpublished question count, the assignment's
+/// points), and versions the quiz as loaded (`before`), so
+/// `mark_quiz_edited`'s `update_all` isn't in the version.
 pub async fn mark_quiz_did_edit(
     pool: &PgPool,
-    quiz_id: i64,
+    before: &crate::assignment_versions::RowAttrs,
+    points_possible: Option<f64>,
+    unpublished_question_count: i32,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "UPDATE public.quizzes SET workflow_state = 'edited', updated_at = $2 \
+    use canvas_core::yaml::Value as Y;
+    let quiz_id = before.id;
+    let changed = sqlx::query(
+        "UPDATE public.quizzes SET workflow_state = 'edited', points_possible = $3, \
+           unpublished_question_count = $4, updated_at = $2 \
          WHERE id = $1 AND workflow_state = 'created'",
     )
     .bind(quiz_id)
     .bind(now)
+    .bind(points_possible)
+    .bind(unpublished_question_count)
     .execute(pool)
-    .await?;
+    .await?
+    .rows_affected();
+    if changed == 0 {
+        return Ok(());
+    }
+    crate::quiz_versions::set_last_assignment_id(pool, before).await?;
+    let assignment_id = match before.get("assignment_id") {
+        Some(Y::Int(a)) => Some(*a),
+        _ => None,
+    };
+    if let Some(aid) = assignment_id {
+        sqlx::query("UPDATE public.assignments SET points_possible = $2, updated_at = $3 WHERE id = $1")
+            .bind(aid)
+            .bind(points_possible)
+            .bind(now)
+            .execute(pool)
+            .await?;
+    }
+    let mut saved = before.clone();
+    saved.set("workflow_state", Y::Str("edited".into()));
+    saved.set("updated_at", crate::assignment_versions::yaml_time(now));
+    saved.set("points_possible", points_possible.map_or(Y::Nil, Y::Float));
+    saved.set("unpublished_question_count", Y::Int(unpublished_question_count.into()));
+    if let Some(aid) = assignment_id {
+        saved.set("last_assignment_id", Y::Int(aid));
+    }
+    insert_quiz_version(pool, quiz_id, &saved.version_yaml(&[]), now).await?;
     Ok(())
 }
 
