@@ -6,7 +6,7 @@
 //! which the test setup doesn't have, so a logged-in request goes to Rails.
 
 use axum::extract::{Request, State};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value, json};
 
 use crate::AppState;
@@ -17,12 +17,34 @@ use crate::page::{self, CourseShell, Page, Req, Shell};
 /// Rights `rce_js_env` reads on a course.
 const COURSE_RIGHTS: &[&str] = &["manage_files_add", "manage_files_edit", "read_as_admin"];
 
+/// With no Kaltura plugin settings, `CanvasKaltura::ClientV3.new` raises
+/// `NoMethodError` on the nil config: an `ErrorReport` and the API's 500.
 pub(super) async fn start_kaltura_session(State(app): State<AppState>, req: Request) -> Response {
-    api::serve(app, req, |call| async move {
+    let (parts, body) = req.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, 1 << 20).await else {
+        return axum::http::StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
+    let facts = crate::rescue::RequestFacts::with_body(&parts, &bytes);
+    api::serve(app, Request::from_parts(parts, axum::body::Body::from(bytes)), |call| async move {
         if call.ctx.login.is_none() {
             return Ok(call.error(ApiError::Unauthenticated));
         }
-        Err(Fallback("kaltura startSession"))
+        let pool = call.ctx.app.db.default_pool();
+        if canvas_db::media_services_rows::plugin_setting_exists(pool, "kaltura").await? {
+            return Err(Fallback("kaltura startSession"));
+        }
+        let act = crate::rescue::Action {
+            controller: "services_api",
+            action: "start_kaltura_session",
+            path_params: &[],
+            format_json: true,
+            context: None,
+        };
+        let raised = crate::rescue::Raised {
+            class: "NoMethodError",
+            message: "undefined method '[]' for nil",
+        };
+        crate::rescue::api_error(&call, &facts, &act, &raised).await
     })
     .await
 }
