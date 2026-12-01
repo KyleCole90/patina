@@ -120,3 +120,31 @@ pub async fn insert_draft_annotation_context(
     .await?;
     Ok(())
 }
+
+/// A quiz's assignment for `QuizSubmission#update_assignment_submission`:
+/// its `submission_types`, and the user's submission id when one exists.
+pub async fn quiz_assignment_submission(
+    pool: &PgPool,
+    assignment_id: i64,
+    user_id: i64,
+) -> Result<Option<(Option<String>, Option<i64>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT a.submission_types, s.id FROM public.assignments a
+           LEFT JOIN public.submissions s ON s.assignment_id = a.id AND s.user_id = $2
+          WHERE a.id = $1 ORDER BY s.id LIMIT 1",
+    )
+    .bind(assignment_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `self.submission = ...` on a quiz submission that has none yet.
+pub async fn link_quiz_submission(pool: &PgPool, quiz_submission_id: i64, submission_id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.quiz_submissions SET submission_id = $1 WHERE id = $2 AND submission_id IS NULL")
+        .bind(submission_id)
+        .bind(quiz_submission_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}

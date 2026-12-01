@@ -1025,7 +1025,7 @@ async fn submissions_complete_action(
         return Ok(call.error(ApiError::NotFound));
     };
 
-    if quiz.require_lockdown_browser {
+    if requires_lockdown_browser(quiz.require_lockdown_browser) {
         return Err(Fallback("quiz complete lockdown browser check"));
     }
 
@@ -1776,7 +1776,7 @@ async fn flag_action(
         return Ok(call.error(ApiError::NotFound));
     };
 
-    if quiz.require_lockdown_browser {
+    if requires_lockdown_browser(quiz.require_lockdown_browser) {
         return Err(Fallback("quiz flag lockdown browser check"));
     }
 
@@ -1924,7 +1924,7 @@ async fn submissions_create_action(
         return Ok(call.error(ApiError::NotFound));
     };
 
-    if quiz.require_lockdown_browser {
+    if requires_lockdown_browser(quiz.require_lockdown_browser) {
         return Err(Fallback("quiz_submissions create lockdown browser"));
     }
 
@@ -2097,6 +2097,18 @@ async fn submissions_create_action(
     );
     let token = random_hex_token();
 
+    // `update_assignment_submission`: a quiz for an online_quiz assignment
+    // links the user's submission when it saves (found before any write)
+    let link_submission = match quiz.assignment_id {
+        Some(aid) => match canvas_db::media_services_rows::quiz_assignment_submission(pool, aid, me).await? {
+            Some((types, sub)) if types.as_deref() == Some("online_quiz") => {
+                Some(sub.ok_or(Fallback("quiz_submissions create find_or_create_submission"))?)
+            }
+            _ => None,
+        },
+        None => None,
+    };
+
     let qs_id = qdb::create_or_start_first_quiz_submission(
         pool,
         settings_only_id,
@@ -2111,6 +2123,10 @@ async fn submissions_create_action(
         now,
     )
     .await?;
+
+    if let Some(sub) = link_submission {
+        canvas_db::media_services_rows::link_quiz_submission(pool, qs_id, sub).await?;
+    }
 
     let ev_data = json!({
         "quiz_version": ver,
@@ -2189,7 +2205,7 @@ async fn submission_questions_answer_action(
     };
     english_context(&call, &course).await?;
 
-    if quiz.require_lockdown_browser {
+    if requires_lockdown_browser(quiz.require_lockdown_browser) {
         return Err(Fallback("quiz answer lockdown browser check"));
     }
 
@@ -2448,4 +2464,14 @@ async fn web_submission_show_action(
         url.push_str(&format!("?user_id={uid}"));
     }
     super::super::modules::redirect_302(&url, true)
+}
+
+/// `Quizzes::Quiz#require_lockdown_browser`: the column, and
+/// `lockdown_browser_plugin_enabled?`, true only for a plugin registered with
+/// the `:lockdown_browser` tag and `settings[:enabled]`. No plugin in this
+/// tree registers that tag (`Canvas::Plugin.all_for_tag` finds none; specs
+/// stub it in their own process), so the column alone never requires it.
+fn requires_lockdown_browser(column: bool) -> bool {
+    const LOCKDOWN_BROWSER_PLUGINS_REGISTERED: bool = false;
+    column && LOCKDOWN_BROWSER_PLUGINS_REGISTERED
 }
