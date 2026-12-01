@@ -40,8 +40,10 @@ cd "$wt/rust"
 # instead of ~100s per wave 10 commit). One shared target dir: cargo's
 # lock queues concurrent guards instead of rebuilding per worker.
 if ! out=$(CARGO_PROFILE_DEV_DEBUG=0 CARGO_TARGET_DIR=/scratch/cargo/guard mise exec rust@stable -- \
-  cargo test -q -p canvas-web --lib table_tests 2>&1); then
-  echo "commit-guard: HEAD plus this commit does not build or its route table collides:" >&2
+  cargo test -q -p canvas-web --lib -- table_tests introspection::tests 2>&1); then
+  # introspection::tests: the stored IntrospectionQuery answer no longer
+  # matches app/graphql (rerun rust/scripts/graphql-introspection/regen.sh)
+  echo "commit-guard: HEAD plus this commit does not build, its route table collides, or the stored IntrospectionQuery answer is stale:" >&2
   echo "$out" | grep -E '^(error|warning: unused)|-->|panicked' | head -20 >&2
   echo "commit-guard: commit the files it depends on too, or fix it." >&2
   exit 1
