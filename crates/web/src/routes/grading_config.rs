@@ -2,7 +2,7 @@
 //! standards and schemes, grading periods and their sets, and the grading
 //! standards / account grading settings HTML pages.
 
-mod context;
+pub(crate) mod context;
 mod pages;
 mod period_writes;
 mod periods;
