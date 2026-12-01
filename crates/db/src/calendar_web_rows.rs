@@ -1,7 +1,211 @@
-//! Queries for the calendar web pages that redirect into `/calendar2`
-//! (`AppointmentGroupsController#web_index` and `#web_show`).
+//! Queries for calendar web routes (`AppointmentGroupsController#web_index`/
+//! `#web_show`, `CalendarEventsController` web writes).
 
+use chrono::NaiveDateTime;
 use sqlx::PgPool;
+
+/// Extra `calendar_events` columns rendered by `CalendarEvent#as_json`.
+pub async fn calendar_event_extra_cols(
+    pool: &PgPool,
+    id: i64,
+) -> Result<(Option<i64>, Option<String>), sqlx::Error> {
+    let row: Option<(Option<i64>, Option<String>)> = sqlx::query_as(
+        "SELECT cloned_item_id, migration_id FROM public.calendar_events WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.unwrap_or((None, None)))
+}
+
+/// Upserts an `asset_user_accesses` row for `log_asset_access(..., "participate")`.
+#[allow(clippy::too_many_arguments)]
+pub async fn log_asset_access_participate(
+    pool: &PgPool,
+    user_id: i64,
+    context_type: &str,
+    context_id: i64,
+    root_account_id: i64,
+    asset_code: &str,
+    asset_category: &str,
+    asset_group_code: &str,
+    membership_type: Option<&str>,
+    display_name: Option<&str>,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let existing: Option<(i64, Option<f64>, Option<f64>)> = sqlx::query_as(
+        "SELECT id, view_score, participate_score FROM public.asset_user_accesses
+         WHERE user_id = $1 AND context_id = $2 AND context_type = $3 AND asset_code = $4
+         ORDER BY id ASC LIMIT 1",
+    )
+    .bind(user_id)
+    .bind(context_id)
+    .bind(context_type)
+    .bind(asset_code)
+    .fetch_optional(pool)
+    .await?;
+
+    if let Some((id, view_score, part_score)) = existing {
+        sqlx::query(
+            "UPDATE public.asset_user_accesses
+             SET view_score = $2, participate_score = $3, action_level = 'participate',
+                 last_access = $4, updated_at = $4,
+                 membership_type = COALESCE($5, membership_type),
+                 display_name = COALESCE($6, display_name)
+             WHERE id = $1",
+        )
+        .bind(id)
+        .bind(view_score.unwrap_or(0.0) + 1.0)
+        .bind(part_score.unwrap_or(0.0) + 1.0)
+        .bind(now)
+        .bind(membership_type)
+        .bind(display_name)
+        .execute(pool)
+        .await?;
+    } else {
+        sqlx::query(
+            "INSERT INTO public.asset_user_accesses (
+                asset_code, asset_group_code, user_id, context_id, context_type,
+                last_access, created_at, updated_at, asset_category, view_score,
+                participate_score, action_level, membership_type, display_name, root_account_id
+             ) VALUES (
+                $1, $2, $3, $4, $5,
+                $6, $6, $6, $7, 1.0,
+                1.0, 'participate', $8, $9, $10
+             )",
+        )
+        .bind(asset_code)
+        .bind(asset_group_code)
+        .bind(user_id)
+        .bind(context_id)
+        .bind(context_type)
+        .bind(now)
+        .bind(asset_category)
+        .bind(membership_type)
+        .bind(display_name)
+        .bind(root_account_id)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Upsert an `asset_user_accesses` row for `log_asset_access(..., "view")`.
+#[allow(clippy::too_many_arguments)]
+pub async fn log_asset_access_view(
+    pool: &PgPool,
+    user_id: i64,
+    context_type: &str,
+    context_id: i64,
+    root_account_id: i64,
+    asset_code: &str,
+    asset_category: &str,
+    asset_group_code: &str,
+    membership_type: Option<&str>,
+    display_name: Option<&str>,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let existing: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM public.asset_user_accesses
+         WHERE user_id = $1 AND asset_code = $2 AND context_id = $3 AND context_type = $4
+         LIMIT 1",
+    )
+    .bind(user_id)
+    .bind(asset_code)
+    .bind(context_id)
+    .bind(context_type)
+    .fetch_optional(pool)
+    .await?;
+
+    if let Some(id) = existing {
+        sqlx::query(
+            "UPDATE public.asset_user_accesses
+             SET last_access = $2,
+                 updated_at = $2,
+                 view_score = COALESCE(view_score, 0) + 1.0,
+                 membership_type = COALESCE(membership_type, $3),
+                 display_name = $4
+             WHERE id = $1",
+        )
+        .bind(id)
+        .bind(now)
+        .bind(membership_type)
+        .bind(display_name)
+        .execute(pool)
+        .await?;
+    } else {
+        sqlx::query(
+            "INSERT INTO public.asset_user_accesses (
+                asset_code, asset_group_code, user_id, context_id, context_type,
+                last_access, created_at, updated_at, asset_category, view_score,
+                participate_score, action_level, membership_type, display_name, root_account_id
+             ) VALUES (
+                $1, $2, $3, $4, $5,
+                $6, $6, $6, $7, 1.0,
+                NULL, 'view', $8, $9, $10
+             )",
+        )
+        .bind(asset_code)
+        .bind(asset_group_code)
+        .bind(user_id)
+        .bind(context_id)
+        .bind(context_type)
+        .bind(now)
+        .bind(asset_category)
+        .bind(membership_type)
+        .bind(display_name)
+        .bind(root_account_id)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}
+
+/// First active/invited enrollment type or group membership type for `log_asset_access`.
+pub async fn context_membership_type(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+    user_id: i64,
+) -> Result<Option<String>, sqlx::Error> {
+    match context_type {
+        "Course" => {
+            sqlx::query_scalar(
+                "SELECT type FROM public.enrollments
+                 WHERE course_id = $1 AND user_id = $2
+                   AND workflow_state NOT IN ('deleted', 'rejected', 'inactive')
+                 ORDER BY id ASC LIMIT 1",
+            )
+            .bind(context_id)
+            .bind(user_id)
+            .fetch_optional(pool)
+            .await
+        }
+        "Group" => {
+            let exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM public.group_memberships
+                 WHERE group_id = $1 AND user_id = $2 AND workflow_state = 'accepted')",
+            )
+            .bind(context_id)
+            .bind(user_id)
+            .fetch_one(pool)
+            .await?;
+            Ok(exists.then(|| "GroupMembership".to_string()))
+        }
+        "Account" => {
+            let exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM public.account_users
+                 WHERE account_id = $1 AND user_id = $2 AND workflow_state = 'active')",
+            )
+            .bind(context_id)
+            .bind(user_id)
+            .fetch_one(pool)
+            .await?;
+            Ok(exists.then(|| "AccountUser".to_string()))
+        }
+        _ => Ok(None),
+    }
+}
 
 /// Whether `user_id` is in `@group.appointments_participants.pluck(:user_id)`
 /// or `@group.users_with_reservations_through_group`.

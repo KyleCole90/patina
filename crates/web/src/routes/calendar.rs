@@ -11,6 +11,7 @@ mod ag_web;
 mod appointment_groups;
 pub(crate) mod assignments_cal;
 pub(crate) mod events_api;
+mod events_web;
 mod feed;
 pub(crate) mod json;
 mod pages;
@@ -169,7 +170,15 @@ pub fn routes() -> Router<AppState> {
             ported(get(pages::calendar_event_new_html)),
         )
         .route(
+            "/groups/{group_id}/calendar_events/new",
+            ported(get(pages::calendar_event_new_html)),
+        )
+        .route(
             "/users/{user_id}/calendar_events/new",
+            ported(get(pages::calendar_event_new_html)),
+        )
+        .route(
+            "/accounts/{account_id}/calendar_events/new",
             ported(get(pages::calendar_event_new_html)),
         )
         .route(
@@ -177,12 +186,68 @@ pub fn routes() -> Router<AppState> {
             ported(get(pages::calendar_event_edit_html)),
         )
         .route(
+            "/groups/{group_id}/calendar_events/{id}/edit",
+            ported(get(pages::calendar_event_edit_html)),
+        )
+        .route(
             "/users/{user_id}/calendar_events/{id}/edit",
             ported(get(pages::calendar_event_edit_html)),
         )
         .route(
+            "/accounts/{account_id}/calendar_events/{id}/edit",
+            ported(get(pages::calendar_event_edit_html)),
+        )
+        .route(
+            "/courses/{course_id}/calendar_events",
+            ported(post(events_web::course_create)),
+        )
+        .route(
+            "/groups/{group_id}/calendar_events",
+            ported(post(events_web::group_create)),
+        )
+        .route(
+            "/users/{user_id}/calendar_events",
+            ported(post(events_web::user_create)),
+        )
+        .route(
+            "/accounts/{account_id}/calendar_events",
+            ported(post(events_web::account_create)),
+        )
+        .route(
             "/courses/{course_id}/calendar_events/{id}",
-            ported(get(pages::calendar_event_show_html)),
+            ported(
+                get(pages::calendar_event_show_html)
+                    .put(events_web::course_update)
+                    .patch(events_web::course_update)
+                    .delete(events_web::course_destroy),
+            ),
+        )
+        .route(
+            "/groups/{group_id}/calendar_events/{id}",
+            ported(
+                get(pages::calendar_event_show_html)
+                    .put(events_web::group_update)
+                    .patch(events_web::group_update)
+                    .delete(events_web::group_destroy),
+            ),
+        )
+        .route(
+            "/users/{user_id}/calendar_events/{id}",
+            ported(
+                get(pages::calendar_event_show_html)
+                    .put(events_web::user_update)
+                    .patch(events_web::user_update)
+                    .delete(events_web::user_destroy),
+            ),
+        )
+        .route(
+            "/accounts/{account_id}/calendar_events/{id}",
+            ported(
+                get(pages::calendar_event_show_html)
+                    .put(events_web::account_update)
+                    .patch(events_web::account_update)
+                    .delete(events_web::account_destroy),
+            ),
         )
 }
 

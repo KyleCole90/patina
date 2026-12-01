@@ -2057,7 +2057,7 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
 }
 
 /// Applies `CalendarEvent#populate_missing_dates` and `populate_all_day_flag` in `edited_tz`.
-fn apply_date_defaults(
+pub(crate) fn apply_date_defaults(
     raw_start: Option<NaiveDateTime>,
     raw_end: Option<NaiveDateTime>,
     explicit_all_day: Option<bool>,
