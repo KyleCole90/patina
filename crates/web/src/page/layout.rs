@@ -8,11 +8,10 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use canvas_db::page_views::{NewPageView, PageViewMode};
 use hmac::{Hmac, Mac};
 use minijinja::{Environment, Value as Tpl, context};
 use serde_json::{Value, json};
-use sha2::{Sha256, Sha512};
+use sha2::Sha512;
 
 use super::env::{self, Inputs};
 use super::nav;
@@ -123,7 +122,6 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     // the bare layout is the borderless one inside `<body class="bare-layout">`
     let bare = page.bare;
     page.borderless_lti |= bare;
-    let started = std::time::Instant::now();
     let a = assets::get().map_err(Fallback)?;
     // The forwarding frame's JWT is signed with the lti_platform_storage
     // credential, or the JWT key when it's unset (as in test), and its
@@ -157,34 +155,28 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     if canvas_db::settings::get(pool, "deferred_js_bundles").await?.is_some_and(|v| !v.is_empty()) {
         return Err(Fallback("deferred_js_bundles"));
     }
-    let pv_mode = canvas_db::page_views::mode(pool).await?;
-    let page_views_enabled = match pv_mode {
-        PageViewMode::Disabled => false,
-        PageViewMode::Unsupported => return Err(Fallback("page views")),
-        PageViewMode::Db if shell.anonymous => return Err(Fallback("anonymous page view")),
-        PageViewMode::Db => {
-            if page.context.is_some()
-                || (req.params.get("page_view_token").is_some()
-                    && req.params.get("interaction_seconds").is_some())
-                || req
-                    .ctx
-                    .login
-                    .as_ref()
-                    .and_then(|l| l.pseudonym.as_ref())
-                    .is_some_and(|p| p.unique_id == "pingdom@instructure.com")
-            {
-                return Err(Fallback("page views"));
+    // `set_page_view`'s page view: its id and update url go in the page.
+    // `@context` is the page's, and `users#user_dashboard` turns page views
+    // off for pingdom after generating one.
+    let page_views_enabled = canvas_db::page_views::config(pool).await?.enabled;
+    let pv_record = match &req.ctx.page_view {
+        Some(slot) if page_views_enabled && req.ctx.page_view_request && !shell.anonymous => {
+            if let Some(asset) = &page.context_asset {
+                slot.set_context_asset(asset);
             }
-            true
+            let pingdom = req
+                .ctx
+                .login
+                .as_ref()
+                .and_then(|l| l.pseudonym.as_ref())
+                .is_some_and(|p| p.unique_id == "pingdom@instructure.com");
+            if pingdom && req.path == "/" {
+                slot.disable();
+            }
+            slot.generated(&a.jwt_key)
         }
+        _ => None,
     };
-    let pv_now = req.ctx.clock.now();
-    let pv_record = (page_views_enabled && req.ctx.page_view_request).then(|| {
-        let request_id = uuid_v4();
-        let token = page_view_jwt(&request_id, shell.global_id(shell.user.id), pv_now, &a.jwt_key);
-        let update_url = format!("/page_views/{request_id}?page_view_token={token}");
-        (request_id, update_url)
-    });
     let rce_age = match canvas_db::settings::get(pool, "rce_auto_save_max_age_ms").await? {
         Some(v) => v.trim().parse().map_err(|_| Fallback("rce_auto_save_max_age_ms"))?,
         None => 86_400_000,
@@ -655,38 +647,6 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
             Fallback("layout template error")
         })?;
 
-    if let Some((request_id, _)) = &pv_record {
-        let full_url = format!("{}{}", shell.base_url, shell.fullpath);
-        let url = canvas_db::page_views::filter_uri(&full_url);
-        let dev_key_id = req.ctx.login.as_ref().and_then(|l| match &l.source {
-            crate::auth::Source::Token(t) => Some(t.developer_key_id),
-            crate::auth::Source::Session => None,
-        });
-        let real_user_id = req.ctx.login.as_ref().and_then(|l| l.real.as_ref().map(|r| r.user.id));
-        let pv = NewPageView {
-            request_id,
-            session_id: None,
-            user_id: shell.user.id,
-            real_user_id,
-            account_id: shell.root.id,
-            developer_key_id: dev_key_id,
-            url: &url,
-            context_type: None,
-            context_id: None,
-            controller: None,
-            action: None,
-            user_request: true,
-            render_time: started.elapsed().as_secs_f64(),
-            user_agent: req.user_agent.as_deref(),
-            http_method: "get",
-            remote_ip: None,
-            now: pv_now.naive_utc(),
-        };
-        if let Err(e) = canvas_db::page_views::insert(pool, &pv).await {
-            tracing::warn!("page_view insert failed: {e}");
-        }
-    }
-
     let mut res = (StatusCode::OK, html).into_response();
     let h = res.headers_mut();
     let set = |h: &mut axum::http::HeaderMap, k: &'static str, v: &str| {
@@ -783,30 +743,6 @@ pub(crate) fn uuid_v4() -> String {
     )
 }
 
-/// `CanvasSecurity::PageViewJwt.generate`: HS256 JWT over `{i, u, c}`.
-fn page_view_jwt(
-    request_id: &str,
-    global_user_id: i64,
-    created_at: chrono::DateTime<chrono::Utc>,
-    key: &str,
-) -> String {
-    let head = URL_SAFE_NO_PAD.encode(br#"{"typ":"JWT","alg":"HS256"}"#);
-    let centis = created_at.timestamp_subsec_nanos() / 10_000_000;
-    let created_str = format!("{}.{:02}Z", created_at.format("%Y-%m-%dT%H:%M:%S"), centis);
-    let body = URL_SAFE_NO_PAD.encode(
-        json!({
-            "i": request_id,
-            "u": global_user_id,
-            "c": created_str,
-        })
-        .to_string(),
-    );
-    let signing = format!("{head}.{body}");
-    let mut mac = Hmac::<Sha256>::new_from_slice(key.as_bytes()).expect("any key length");
-    mac.update(signing.as_bytes());
-    format!("{signing}.{}", URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes()))
-}
-
 fn random_pad() -> [u8; canvas_core::csrf::TOKEN_LEN] {
     let mut b = [0; canvas_core::csrf::TOKEN_LEN];
     getrandom::fill(&mut b).expect("OS randomness");
@@ -860,18 +796,6 @@ mod tests {
     fn jwt_matches_rails_shape() {
         let t = parent_domain_jwt("127.0.0.1:3000", "k");
         assert!(t.starts_with("eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzUxMiJ9.eyJwYXJlbnRfZG9tYWluIjoiMTI3LjAuMC4xOjMwMDAifQ."));
-    }
-
-    #[test]
-    fn page_view_jwt_matches_rails_shape() {
-        let ts = chrono::DateTime::from_timestamp(1_764_233_712, 340_000_000).unwrap();
-        let t = page_view_jwt("req-1", 42, ts, "k");
-        let parts: Vec<_> = t.split('.').collect();
-        assert_eq!(parts.len(), 3);
-        let head = String::from_utf8(URL_SAFE_NO_PAD.decode(parts[0]).unwrap()).unwrap();
-        let body = String::from_utf8(URL_SAFE_NO_PAD.decode(parts[1]).unwrap()).unwrap();
-        assert_eq!(head, r#"{"typ":"JWT","alg":"HS256"}"#);
-        assert_eq!(body, r#"{"i":"req-1","u":42,"c":"2025-11-27T08:55:12.34Z"}"#);
     }
 
     #[test]

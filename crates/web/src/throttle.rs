@@ -371,9 +371,9 @@ async fn read_bulk(conn: &mut BufReader<TcpStream>, len: &str) -> Option<String>
     String::from_utf8(data).ok()
 }
 
-/// `LeakyBucket#increment`: leak, add `amount`, store, and return the new
-/// count. `None` when Redis is unreachable (Rails rescues and keeps 0.0).
-async fn increment(app: &AppState, key: &str, amount: f64, now: f64, l: &Limits) -> Option<f64> {
+/// Runs one Redis command on a pooled connection. `None` when Redis is
+/// unreachable (Rails' failsafe).
+pub(crate) async fn redis(app: &AppState, args: &[&str]) -> Option<Vec<String>> {
     let conn = CONNS.lock().ok().and_then(|mut c| c.pop());
     let mut conn = match conn {
         Some(c) => c,
@@ -392,19 +392,28 @@ async fn increment(app: &AppState, key: &str, amount: f64, now: f64, l: &Limits)
             }
         }
     };
-    let (a, t, o, m) = (ruby_float(amount), ruby_float(now), ruby_float(l.outflow), ruby_float(l.maximum));
-    let reply = tokio::time::timeout(
-        Duration::from_millis(500),
-        command(&mut conn, &["EVAL", LUA, "1", key, &a, &t, &o, &m]),
-    )
-    .await
-    .ok()
-    .flatten()?;
+    let reply = tokio::time::timeout(Duration::from_millis(500), command(&mut conn, args)).await.ok().flatten()?;
     if let Ok(mut c) = CONNS.lock()
         && c.len() < 16
     {
         c.push(conn);
     }
+    Some(reply)
+}
+
+/// `PageView#store_page_view_to_user_counts`: the user's global id in the
+/// 5-minute `active_users:` set.
+pub(crate) async fn redis_user_count(app: &AppState, bucket: &str, global_user_id: i64, exptime: i64) {
+    if redis(app, &["SADD", bucket, &global_user_id.to_string()]).await.is_some() {
+        redis(app, &["EXPIRE", bucket, &exptime.to_string()]).await;
+    }
+}
+
+/// `LeakyBucket#increment`: leak, add `amount`, store, and return the new
+/// count. `None` when Redis is unreachable (Rails rescues and keeps 0.0).
+async fn increment(app: &AppState, key: &str, amount: f64, now: f64, l: &Limits) -> Option<f64> {
+    let (a, t, o, m) = (ruby_float(amount), ruby_float(now), ruby_float(l.outflow), ruby_float(l.maximum));
+    let reply = redis(app, &["EVAL", LUA, "1", key, &a, &t, &o, &m]).await?;
     reply.first()?.parse().ok()
 }
 

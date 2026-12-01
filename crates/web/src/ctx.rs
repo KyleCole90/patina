@@ -40,6 +40,8 @@ pub struct Ctx {
     pub page_view_request: bool,
     /// `native_app?`: a Canvas mobile app's user agent.
     pub native_app: bool,
+    /// The request's page view (`page_view::layer`); `None` outside it.
+    pub page_view: Option<crate::page_view::Slot>,
 }
 
 /// The request's clock. Real outside test mode.
@@ -322,19 +324,19 @@ impl Ctx {
             .get("x-requested-with")
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.eq_ignore_ascii_case("XMLHttpRequest"));
-        let context_enrollment = match &login {
-            Some(l) => {
-                activity::resolve_context_enrollment(
-                    app,
-                    &parts.method,
-                    parts.uri.path(),
-                    is_xhr,
-                    domain_root_account.id,
-                    l.user.id,
-                )
-                .await?
+        let context_course = match &login {
+            Some(_) => {
+                activity::resolve_course_id(app, &parts.method, parts.uri.path(), is_xhr, domain_root_account.id)
+                    .await?
             }
             None => None,
+        };
+        // `@context_enrollment`
+        let context_enrollment = match (&login, context_course) {
+            (Some(l), Some(course_id)) => {
+                canvas_db::recent_activity::find_context_enrollment(pool, course_id, l.user.id).await?
+            }
+            _ => None,
         };
         if let (Some(enrollment), Some(slot)) = (
             context_enrollment.as_ref(),
@@ -358,6 +360,35 @@ impl Ctx {
             slot.set(store, gid, l.real.as_ref().map(|r| base + r.user.id));
         }
 
+        // `set_page_view` reads the user `load_user` found
+        if let (Some(l), Some(slot)) = (&login, parts.extensions.get::<crate::page_view::Slot>()) {
+            let base = crate::session_sync::global_base(pool).await?;
+            slot.set_user(crate::page_view::User {
+                config: canvas_db::page_views::config(pool).await?,
+                user_id: l.user.id,
+                global_user_id: base + l.user.id,
+                real_user_id: l.real.as_ref().map(|r| r.user.id),
+                account_id: domain_root_account.id,
+                developer_key_id: match &l.source {
+                    Source::Token(t) => Some(t.developer_key_id),
+                    Source::Session => None,
+                },
+                // `request.session_options[:id]`: the cookie's, or the fresh
+                // one the store makes for a request without one
+                session_id: session.as_ref().and_then(|s| s.session_id.clone()).unwrap_or_else(|| {
+                    let mut b = [0u8; 16];
+                    let _ = getrandom::fill(&mut b);
+                    b.iter().map(|x| format!("{x:02x}")).collect()
+                }),
+                api,
+                clock,
+                created_at: clock.now(),
+            });
+            if let Some(course_id) = context_course {
+                slot.default_context("Course", course_id);
+            }
+        }
+
         Ok(Ctx {
             app: app.clone(),
             clock,
@@ -371,6 +402,7 @@ impl Ctx {
             rcs_host: test.rcs_host.map(str::to_string),
             test_host: test.test_host.map(str::to_string),
             page_view_request: matches!(parts.method, Method::GET | Method::HEAD) && !is_xhr,
+            page_view: parts.extensions.get::<crate::page_view::Slot>().cloned(),
             native_app: parts
                 .headers
                 .get(axum::http::header::USER_AGENT)

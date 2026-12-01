@@ -291,6 +291,9 @@ where
             if let Some(form) = &form {
                 r.params = std::mem::replace(&mut r.params, Params::from_query("")).with_form(form);
             }
+            if let Some(slot) = &r.ctx.page_view {
+                slot.note_interaction(r.params.get("page_view_token"), r.params.get("interaction_seconds"));
+            }
             r
         }),
         Err(CtxError::Unsupported(what)) => Err(Fallback(what)),

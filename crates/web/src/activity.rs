@@ -78,33 +78,23 @@ pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) ->
     res
 }
 
-/// Resolves the request's `@context_enrollment` (if this request runs Rails'
-/// `get_context` in a Course context and does not skip
-/// `update_enrollment_last_activity_at`).
-pub(crate) async fn resolve_context_enrollment(
+/// The `Course` `get_context` sets as `@context` for this request, if the
+/// action keeps `update_enrollment_last_activity_at`.
+pub(crate) async fn resolve_course_id(
     app: &AppState,
     method: &Method,
     path: &str,
     is_xhr: bool,
     root_account_id: i64,
-    user_id: i64,
-) -> Result<Option<ContextEnrollment>, canvas_db::Error> {
+) -> Result<Option<i64>, canvas_db::Error> {
     let Some(target) = course_context_target(method, path, is_xhr) else {
         return Ok(None);
     };
     let pool = app.db.default_pool();
-    let course_id = match target {
-        CourseTarget::Course(raw) => {
-            recent_activity::resolve_active_course_id(pool, &raw, root_account_id).await?
-        }
-        CourseTarget::Section(raw) => {
-            recent_activity::resolve_section_active_course_id(pool, &raw, root_account_id).await?
-        }
-    };
-    let Some(course_id) = course_id else {
-        return Ok(None);
-    };
-    recent_activity::find_context_enrollment(pool, course_id, user_id).await
+    match target {
+        CourseTarget::Course(raw) => recent_activity::resolve_active_course_id(pool, &raw, root_account_id).await,
+        CourseTarget::Section(raw) => recent_activity::resolve_section_active_course_id(pool, &raw, root_account_id).await,
+    }
 }
 
 /// Determines whether a request hits a Rails action that sets `@context` to a

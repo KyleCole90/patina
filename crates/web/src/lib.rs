@@ -10,6 +10,7 @@ pub mod ctx;
 pub mod file_store;
 pub mod i18n;
 pub mod page;
+pub mod page_view;
 mod policy_flags;
 pub mod user_content;
 mod notifications;
@@ -54,6 +55,7 @@ pub fn app(state: AppState) -> Router {
     }
     routes::table()
         .fallback(proxy::forward)
+        .layer(axum::middleware::from_fn_with_state(state.clone(), page_view::layer))
         .layer(axum::middleware::from_fn_with_state(state.clone(), activity::layer))
         .layer(axum::middleware::from_fn_with_state(state.clone(), conditional::layer))
         .layer(axum::middleware::from_fn_with_state(state.clone(), session_sync::layer))

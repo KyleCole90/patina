@@ -27,6 +27,7 @@ mod k5_subject;
 mod modules;
 mod outcomes_rubrics;
 mod pages;
+mod page_views;
 mod pacing;
 mod polls_ai;
 mod profile;
@@ -86,6 +87,7 @@ pub fn table() -> Router<AppState> {
         .merge(modules::routes())
         .merge(outcomes_rubrics::routes())
         .merge(pages::routes())
+        .merge(page_views::routes())
         .merge(pacing::routes())
         .merge(sis_jobs::routes())
         .merge(speedgrader::routes())
