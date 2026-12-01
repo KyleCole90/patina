@@ -12,8 +12,9 @@ use crate::AppState;
 use crate::api::Fallback;
 use crate::routes::auth::session_cookie::{SessionHash, SessionVal};
 
-/// The `submit_error_form` partial (`shared/errors/_error_form`).
-pub fn error_form(category: &str, url: &str, roles: Option<&str>, email: &str) -> String {
+/// The `submit_error_form` partial (`shared/errors/_error_form`). `email` is
+/// the field's `value`; `None` renders no attribute (`@current_user.email` nil).
+pub fn error_form(category: &str, url: &str, roles: Option<&str>, email: Option<&str>) -> String {
     let esc = crate::redirect::html_escape;
     let (label, roles) = match roles {
         Some(r) => (
@@ -25,7 +26,7 @@ pub fn error_form(category: &str, url: &str, roles: Option<&str>, email: &str) -
         ),
         None => ("Email (required):", String::new()),
     };
-    let email_value = if email.is_empty() { String::new() } else { format!("value=\"{}\" ", esc(email)) };
+    let email_value = email.map_or(String::new(), |e| format!("value=\"{}\" ", esc(e)));
     format!(
         r##"<form id="submit_error_form" style="display: none;" action="/error_reports" method="POST">
   <input value="{category}" autocomplete="off" type="hidden" name="error[category]" id="error_category" />
@@ -105,7 +106,7 @@ pub async fn invalid_authenticity(app: AppState, parts: Parts, body: Bytes) -> R
 
 </div>
 "##,
-            error_form("AUT", &url, roles.as_deref(), &email)
+            error_form("AUT", &url, roles.as_deref(), Some(email.as_str()).filter(|e| !e.is_empty()))
         );
         // a non-HTML request renders the template with an empty `js_env`
         let mut env = serde_json::Map::new();
@@ -218,7 +219,7 @@ pub async fn exception_page(
   </div>
 </div>
 "##,
-            error_form("500", &url, roles.as_deref(), &email)
+            error_form("500", &url, roles.as_deref(), Some(email.as_str()).filter(|e| !e.is_empty()))
         );
         // a non-HTML request renders the template with an empty `js_env`
         let mut env = serde_json::Map::new();

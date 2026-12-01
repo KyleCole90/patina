@@ -13,7 +13,6 @@ use serde_json::json;
 
 use crate::api::Fallback;
 use crate::page::{self, Page, Req, Shell};
-use crate::redirect::html_escape as h;
 
 /// The exception the Rails action raises.
 pub(crate) struct Raised<'a> {
@@ -268,23 +267,16 @@ async fn error_page_content(req: &Req, shell: &Shell, f: &RequestFacts) -> Resul
         f.path(),
         if f.query().is_empty() { String::new() } else { format!("?{}", f.query()) }
     );
-    let (label, roles, email) = match &req.ctx.login {
+    let (roles, email) = match &req.ctx.login {
         Some(l) => {
             let pool = req.ctx.app.db.default_pool();
             let email = canvas_db::chrome_counts::user_email(pool, l.user.id).await?;
-            let roles = format!(
-                "\n      <input value=\"{}\" autocomplete=\"off\" type=\"hidden\" name=\"error[user_roles]\" id=\"error_user_roles\" />",
-                h(&shell.roles().join(","))
-            );
-            ("Email (optional):", roles, email)
+            (Some(shell.roles().join(",")), email)
         }
         // `@current_user.email rescue ""`
-        None => ("Email (required):", String::new(), Some(String::new())),
+        None => (None, Some(String::new())),
     };
-    let email_value = match &email {
-        Some(e) => format!("value=\"{}\" ", h(e)),
-        None => String::new(),
-    };
+    let form = crate::page::error_pages::error_form("500", &url, roles.as_deref(), email.as_deref());
     Ok(format!(
         r##"<div class="ic-Error-page">
   <img class="ic-Error-img" role="presentation" alt="" aria-hidden="true" src="/images/500_pageerror.svg">
@@ -293,27 +285,11 @@ async fn error_page_content(req: &Req, shell: &Shell, f: &RequestFacts) -> Resul
   <br>If you have a moment, <a href="#" class="submit_error_link">click here to tell us what happened</a>.</p>
   <div class="ic-Error-form">
 
-<form id="submit_error_form" style="display: none;" action="/error_reports" method="POST">
-  <input value="500" autocomplete="off" type="hidden" name="error[category]" id="error_category" />
-  <input autocomplete="off" type="hidden" name="error[id]" id="error_id" />
-  <input value="{url}" autocomplete="off" type="hidden" name="error[url]" id="error_url" />
-  <div style="width: 100%; margin: 0px auto;">
-    <input value="" type="text" name="error[username]" id="error_username" />
-    <textarea style="width: 100%; height: 100px; border: 1px solid #888;" name="error[comments]" id="error_comments">
-</textarea>
-      {label}{roles}
-    <input {email_value}style="border: 1px solid #888;" type="text" name="error[email]" id="error_email" />
-  </div>
-  <div class="button-container">
-    <button type="submit" class="btn">Send Comments</button>
-  </div>
-</form>
-
+{form}
 
   </div>
 </div>
-"##,
-        url = h(&url),
+"##
     ))
 }
 
