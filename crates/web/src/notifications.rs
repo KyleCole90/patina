@@ -133,7 +133,7 @@ pub(crate) fn base_url(ctx: &crate::ctx::Ctx) -> String {
 }
 
 /// `apply_html_template`: the layout around `inner`, with the footer link if any.
-fn layout(base: &str, inner: &str, footer_link: Option<&str>) -> String {
+pub(crate) fn layout(base: &str, inner: &str, footer_link: Option<&str>) -> String {
     let mut s = String::with_capacity(LAYOUT_HEAD.len() + inner.len() + 2048);
     s.push_str(LAYOUT_HEAD);
     s.push_str(inner);
