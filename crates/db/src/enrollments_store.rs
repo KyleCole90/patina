@@ -630,6 +630,8 @@ pub struct UpdateSection<'a> {
     pub start_at: Option<NaiveDateTime>,
     pub end_at: Option<NaiveDateTime>,
     pub restrict_enrollments_to_section_dates: Option<bool>,
+    /// `set_sis_stickiness`'s sorted list, when it changed.
+    pub stuck_sis_fields: Option<&'a str>,
 }
 
 pub async fn update_section(
@@ -642,7 +644,7 @@ pub async fn update_section(
         "UPDATE public.course_sections
          SET name = $2, sis_source_id = $3, integration_id = $4,
              start_at = $5, end_at = $6, restrict_enrollments_to_section_dates = $7,
-             updated_at = $8
+             updated_at = $8, stuck_sis_fields = COALESCE($9, stuck_sis_fields)
          WHERE id = $1
          RETURNING {SECTION_COLS}"
     ))
@@ -654,6 +656,7 @@ pub async fn update_section(
     .bind(s.end_at)
     .bind(s.restrict_enrollments_to_section_dates)
     .bind(now)
+    .bind(s.stuck_sis_fields)
     .fetch_one(conn)
     .await
 }

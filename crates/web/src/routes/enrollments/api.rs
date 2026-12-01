@@ -754,7 +754,36 @@ pub async fn course_or_section_index(
     lang: Option<String>,
     raw: Option<crate::routes::raw_request::RawRequest>,
 ) -> Outcome {
-    check_english(&call, lang.as_deref()).await?;
+    // a locale settled before the browser source (`api::locale`): the
+    // enrollments JSON has no translated text, but its errors do
+    let pool = call.ctx.app.db.default_pool();
+    let peek = match (raw_section.as_deref(), raw_course.as_deref()) {
+        (Some(rs), _) => match api_find_section(&call, rs).await? {
+            Ok(sec) => store::course_by_id(pool, sec.course_id).await?,
+            Err(_) => None,
+        },
+        (None, Some(rc)) => api_find_course(&call, rc).await?.ok(),
+        (None, None) => None,
+    };
+    // an unknown `role_id` or `role` writes an ErrorReport before its 400: keep the
+    // English checks there, so nothing falls back after a write
+    let settled = ["role_id", "role"].iter().all(|k| ruby_array(&call.params, k).is_none_or(|r| r.is_empty()))
+        && crate::api::locale::settled_before_browser(&call, peek.as_ref().map(|c| (c.locale.as_deref(), c.account_id))).await?;
+    let res = course_or_section_index_in(call, raw_course, raw_section, lang, settled, raw).await?;
+    crate::api::locale::untranslated(res, settled)
+}
+
+async fn course_or_section_index_in(
+    call: Call,
+    raw_course: Option<String>,
+    raw_section: Option<String>,
+    lang: Option<String>,
+    settled: bool,
+    raw: Option<crate::routes::raw_request::RawRequest>,
+) -> Outcome {
+    if !settled {
+        check_english(&call, lang.as_deref()).await?;
+    }
     let numeric = uses_numeric_pagination(&call).await?;
     if let Some(res) = require_user(&call)? {
         return Ok(res);
@@ -781,7 +810,9 @@ pub async fn course_or_section_index(
         };
         (c, None)
     };
-    check_english_course(&call, &course).await?;
+    if !settled {
+        check_english_course(&call, &course).await?;
+    }
 
     let base_url = if let Some(ref sec) = section {
         format!("{}/api/v1/sections/{}/enrollments", call.origin, sec.id)

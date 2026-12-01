@@ -181,10 +181,11 @@ async fn sections_web_method_override(
 ) -> Response {
     let lang = accept_language(&req);
     let json = wants_json(&req);
+    let headers = req.headers().clone();
     web_api::serve_json(app, req, move |call| async move {
         let method = call.params.get("_method").map(str::to_ascii_lowercase);
         match method.as_deref() {
-            Some("put") | Some("patch") => sections::update(call, Some(course), id, false, lang, json).await,
+            Some("put") | Some("patch") => sections::update(call, Some(course), id, false, lang, json, headers).await,
             Some("delete") => sections::destroy(call, Some(course), id, false, lang, json).await,
             _ => Err(Fallback("POST sections without _method override")),
         }
@@ -194,7 +195,8 @@ async fn sections_web_method_override(
 
 async fn sections_api_update(State(app): State<AppState>, Path(id): Path<String>, req: Request) -> Response {
     let lang = accept_language(&req);
-    web_api::serve_json(app, req, move |call| sections::update(call, None, id, true, lang, true)).await
+    let headers = req.headers().clone();
+    web_api::serve_json(app, req, move |call| sections::update(call, None, id, true, lang, true, headers)).await
 }
 
 async fn sections_web_update(
@@ -204,7 +206,8 @@ async fn sections_web_update(
 ) -> Response {
     let lang = accept_language(&req);
     let json = wants_json(&req);
-    web_api::serve_json(app, req, move |call| sections::update(call, Some(course), id, false, lang, json)).await
+    let headers = req.headers().clone();
+    web_api::serve_json(app, req, move |call| sections::update(call, Some(course), id, false, lang, json, headers)).await
 }
 
 async fn sections_api_destroy(State(app): State<AppState>, Path(id): Path<String>, req: Request) -> Response {

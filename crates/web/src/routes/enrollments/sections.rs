@@ -506,8 +506,47 @@ pub async fn update(
     is_api: bool,
     lang: Option<String>,
     accept_json: bool,
+    headers: axum::http::HeaderMap,
 ) -> Outcome {
-    check_english(&call, lang.as_deref()).await?;
+    // a locale settled before the browser source (`api::locale`): the
+    // section JSON and redirect have no translated text, its errors do
+    let peek = match strip_json_suffix(&raw_id) {
+        Ok(id) => load_course_and_section(&call, raw_course.as_deref(), id).await?.ok().map(|(c, _)| c),
+        Err(_) => None,
+    };
+    let locale =
+        crate::api::locale::settled_locale(&call, peek.as_ref().map(|c| (c.locale.as_deref(), c.account_id))).await?;
+    let settled = locale.is_some();
+    let res = update_in(call, raw_course, raw_id, is_api, lang, accept_json, locale, headers).await?;
+    // a failed save sets `flash[:error]` too; its 400s come before any write
+    if !is_api && res.status() == axum::http::StatusCode::BAD_REQUEST {
+        return Err(Fallback("sections#update failed save flash"));
+    }
+    // a redirect (the HTML form's answer) is a success too
+    if settled && !(res.status().is_success() || res.status().is_redirection()) {
+        return Err(Fallback("root account locale"));
+    }
+    Ok(res)
+}
+
+async fn update_in(
+    call: Call,
+    raw_course: Option<String>,
+    raw_id: String,
+    is_api: bool,
+    lang: Option<String>,
+    accept_json: bool,
+    locale: Option<String>,
+    headers: axum::http::HeaderMap,
+) -> Outcome {
+    let settled = locale.is_some();
+    if !settled {
+        check_english(&call, lang.as_deref()).await?;
+    }
+    // `flash[:notice]` merges into a flash already in the session
+    if !is_api && call.ctx.session.as_ref().is_some_and(|s| s.flash.is_some() || s.unported_page_state) {
+        return Err(Fallback("sections#update with page state in the session"));
+    }
     if let Some(res) = require_user(&call)? {
         return Ok(res);
     }
@@ -516,7 +555,9 @@ pub async fn update(
         Ok(pair) => pair,
         Err(res) => return Ok(res),
     };
-    check_english_course(&call, &course).await?;
+    if !settled {
+        check_english_course(&call, &course).await?;
+    }
 
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
     let scope = GroupScope {
@@ -668,8 +709,36 @@ pub async fn update(
     } else {
         vec![]
     };
+    // `are_sis_sticky :course_id, :name, :start_at, :end_at,
+    // :restrict_enrollments_to_section_dates`: a changed field sticks. The
+    // column is the sorted list; the model (and its JSON) keeps the stuck
+    // ones first, then the newly changed in declaration order.
+    let stuck: Vec<String> = section
+        .stuck_sis_fields
+        .as_deref()
+        .unwrap_or("")
+        .split(',')
+        .filter(|f| !f.is_empty())
+        .map(str::to_string)
+        .collect();
+    let mut model_stuck = stuck.clone();
+    for (field, changed) in [
+        ("name", new_name != section.name),
+        ("start_at", new_start != section.start_at),
+        ("end_at", new_end != section.end_at),
+        ("restrict_enrollments_to_section_dates", new_restrict != section.restrict_enrollments_to_section_dates),
+    ] {
+        if changed && !model_stuck.iter().any(|f| f == field) {
+            model_stuck.push(field.to_string());
+        }
+    }
+    let column = (model_stuck.len() != stuck.len()).then(|| {
+        let mut sorted = model_stuck.clone();
+        sorted.sort();
+        sorted.join(",")
+    });
     let mut tx = pool.begin().await?;
-    let updated = store::update_section(
+    let mut updated = store::update_section(
         &mut *tx,
         section.id,
         &UpdateSection {
@@ -679,10 +748,14 @@ pub async fn update(
             start_at: new_start,
             end_at: new_end,
             restrict_enrollments_to_section_dates: new_restrict,
+            stuck_sis_fields: column.as_deref(),
         },
         now,
     )
     .await?;
+    if column.is_some() {
+        updated.stuck_sis_fields = Some(model_stuck.join(","));
+    }
     if dates_changed {
         let enrollments = store::section_enrollments_for_recalc(&mut *tx, section.id).await?;
         recalculate_section_enrollment_states(
@@ -700,10 +773,17 @@ pub async fn update(
     store::touch_course(&mut *tx, course.id, now).await?;
     tx.commit().await?;
 
-    if !is_api && !accept_json {
-        return Ok(found(&format!("{}/courses/{}/sections/{}", call.origin, course.id, updated.id)));
+    let mut res = if !is_api && !accept_json {
+        found(&format!("{}/courses/{}/sections/{}", call.origin, course.id, updated.id))
+    } else {
+        render_written_section(&call, &course, &updated, is_api).await?
+    };
+    if !is_api {
+        // `flash[:notice] = t("section_updated", ...)`, whatever the format
+        let msg = crate::i18n::t(locale.as_deref().unwrap_or("en"), "sections.section_updated", "Section successfully updated!", &[]);
+        crate::routes::accounts::reports_misc::add_flash_cookie(&call, &headers, &mut res, "notice", &msg);
     }
-    render_written_section(&call, &course, &updated, is_api).await
+    Ok(res)
 }
 
 /// `DELETE /api/v1/sections/:id(.json)` and `DELETE /courses/:course_id/sections/:id`.
