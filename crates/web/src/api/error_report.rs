@@ -147,8 +147,19 @@ fn hostname() -> String {
     std::fs::read_to_string("/etc/hostname").map(|s| s.trim().to_string()).unwrap_or_default()
 }
 
-fn mime(json: bool, accept: Option<&str>) -> Y {
+fn mime(json: bool, js: bool, accept: Option<&str>) -> Y {
     let s = |v: &str| Y::Str(v.into());
+    if js {
+        return Y::Object {
+            class: "Mime::Type".into(),
+            ivars: vec![
+                (s("symbol"), Y::Symbol("js".into())),
+                (s("synonyms"), Y::Array(vec![s("application/javascript"), s("application/x-javascript")])),
+                (s("string"), s("text/javascript")),
+                (s("hash"), Y::Int(0)),
+            ],
+        };
+    }
     // `Accept: */*` alone is `Mime::ALL`: no symbol, no synonyms
     if !json && accept.map(str::trim) == Some("*/*") {
         return Y::Object {
@@ -190,6 +201,16 @@ pub async fn log(ctx: &Ctx, parts: &Parts, raised: &Raised<'_>, request_context_
     log_team(ctx, parts, raised, request_context_id, "unknown").await
 }
 
+/// [`log`] when `fix_xhr_requests` (or a JS Accept header) set `request.format = :js`.
+pub async fn log_js(ctx: &Ctx, parts: &Parts, raised: &Raised<'_>, request_context_id: &str) -> Result<i64, Fallback> {
+    let who = Who {
+        user_id: ctx.login.as_ref().map(|l| l.user.id),
+        account_id: ctx.domain_root_account.id,
+        session_id: ctx.session.as_ref().and_then(|x| x.session_id.clone()),
+    };
+    Ok(log_for_team_fmt(ctx.app.db.default_pool(), ctx.clock.now_naive(), &who, parts, raised, request_context_id, "unknown", true).await?)
+}
+
 /// [`log`] for an exception raised in a file `config/teams/*.yml` owns
 /// (`CodeOwnership.for_backtrace`): `inst.team` is that team's name.
 pub async fn log_team(ctx: &Ctx, parts: &Parts, raised: &Raised<'_>, request_context_id: &str, team: &str) -> Result<i64, Fallback> {
@@ -198,7 +219,7 @@ pub async fn log_team(ctx: &Ctx, parts: &Parts, raised: &Raised<'_>, request_con
         account_id: ctx.domain_root_account.id,
         session_id: ctx.session.as_ref().and_then(|x| x.session_id.clone()),
     };
-    Ok(log_for_team(ctx.app.db.default_pool(), ctx.clock.now_naive(), &who, parts, raised, request_context_id, team).await?)
+    Ok(log_for_team_fmt(ctx.app.db.default_pool(), ctx.clock.now_naive(), &who, parts, raised, request_context_id, team, false).await?)
 }
 
 /// [`log`] before a [`Ctx`] exists (a refusal inside `load_user`).
@@ -210,10 +231,10 @@ pub async fn log_for(
     raised: &Raised<'_>,
     request_context_id: &str,
 ) -> Result<i64, canvas_db::Error> {
-    log_for_team(pool, now, who, parts, raised, request_context_id, "unknown").await
+    log_for_team_fmt(pool, now, who, parts, raised, request_context_id, "unknown", false).await
 }
 
-async fn log_for_team(
+async fn log_for_team_fmt(
     pool: &canvas_db::PgPool,
     now: chrono::NaiveDateTime,
     who: &Who,
@@ -221,6 +242,7 @@ async fn log_for_team(
     raised: &Raised<'_>,
     request_context_id: &str,
     team: &str,
+    js: bool,
 ) -> Result<i64, canvas_db::Error> {
     let header = |n: &str| parts.headers.get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
     let host = header("host").unwrap_or_else(|| "localhost".into());
@@ -241,7 +263,7 @@ async fn log_for_team(
         (s("request_id"), s(request_context_id)),
         (s("session_id"), who.session_id.clone().map_or(Y::Nil, Y::Str)),
         (s("meta_headers"), s(raised.meta_headers)),
-        (s("format"), mime(raised.json, header("accept").as_deref())),
+        (s("format"), mime(raised.json, js, header("accept").as_deref())),
     ];
     let env: [(&str, Option<String>); 17] = [
         ("HTTP_ACCEPT", header("accept")),

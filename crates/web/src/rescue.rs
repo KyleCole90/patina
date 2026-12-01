@@ -97,6 +97,7 @@ impl RequestFacts {
 enum Format {
     Html,
     Json,
+    Js,
     All,
 }
 
@@ -120,6 +121,7 @@ fn request_format(f: &RequestFacts, format_json: bool) -> Result<Format, Fallbac
     match accept.split(',').next().unwrap_or("").split(';').next().unwrap_or("").trim() {
         "text/html" => Ok(Format::Html),
         "application/json" | "application/json+canvas-string-ids" => Ok(Format::Json),
+        "text/javascript" | "application/javascript" | "application/x-javascript" => Ok(Format::Js),
         // `error_report` reads `Mime::ALL` from the header only when it's the whole Accept
         "*/*" if accept.trim() == "*/*" => Ok(Format::All),
         _ => Err(Fallback("rescue request format")),
@@ -134,6 +136,7 @@ async fn log_exception(
     act: &Action<'_>,
     raised: &Raised<'_>,
     request_context_id: &str,
+    html_xhr: bool,
 ) -> Result<i64, Fallback> {
     // `request.request_parameters`: a form body's params
     let request_parameters = match (&f.body, f.has_body) {
@@ -156,6 +159,9 @@ async fn log_exception(
     }
     path_params.extend([("controller", act.controller), ("action", act.action)]);
     path_params.extend(act.path_params.iter().copied());
+    let fmt = request_format(f, act.format_json)?;
+    // `fix_xhr_requests`: `request.format = :js if request.xhr? && request.format == :html && !params[:html_xhr]`
+    let is_js = fmt == Format::Js || (f.xhr() && fmt == Format::Html && !html_xhr);
     let r = crate::api::error_report::Raised {
         class: raised.class,
         message: raised.message,
@@ -163,9 +169,13 @@ async fn log_exception(
         meta_headers: &meta,
         path_parameters: &path_params,
         request_parameters: &request_parameters,
-        json: request_format(f, act.format_json)? == Format::Json,
+        json: fmt == Format::Json,
     };
-    crate::api::error_report::log(ctx, &f.parts, &r, request_context_id).await
+    if is_js {
+        crate::api::error_report::log_js(ctx, &f.parts, &r, request_context_id).await
+    } else {
+        crate::api::error_report::log(ctx, &f.parts, &r, request_context_id).await
+    }
 }
 
 /// `load_pseudonym_from_access_token`'s meta headers for a token login.
@@ -206,7 +216,8 @@ pub(crate) async fn server_error(
         None => SessionHash::default(),
     };
     let request_context_id = crate::api::error_report::request_context_id();
-    let id = log_exception(&req.ctx, f, act, raised, &request_context_id).await?;
+    let html_xhr = req.params.get("html_xhr").is_some_and(|v| !v.is_empty());
+    let id = log_exception(&req.ctx, f, act, raised, &request_context_id, html_xhr).await?;
     sess.set("last_error_id", SessionVal::Int(id));
 
     let mut res = if f.xhr() {
@@ -301,7 +312,7 @@ pub(crate) async fn api_error(
     act: &Action<'_>,
     raised: &Raised<'_>,
 ) -> Result<Response, Fallback> {
-    let id = log_exception(&call.ctx, f, act, raised, &crate::api::error_report::request_context_id()).await?;
+    let id = log_exception(&call.ctx, f, act, raised, &crate::api::error_report::request_context_id(), false).await?;
     let body = json!({
         "errors": [{ "message": "An error occurred.", "error_code": "internal_server_error" }],
         "error_report_id": id,
