@@ -238,7 +238,7 @@ where
     Fut: Future<Output = Result<Response, Fallback>>,
 {
     let (parts, body) = req.into_parts();
-    if parts.method != axum::http::Method::POST {
+    if !matches!(parts.method, axum::http::Method::POST | axum::http::Method::PUT | axum::http::Method::PATCH) {
         return serve_parts(app, parts, body, None, false, handler).await;
     }
     let Ok(bytes) = axum::body::to_bytes(body, 1 << 20).await else {
