@@ -21,6 +21,7 @@ mod prefs;
 mod profile_api;
 mod profile_settings;
 pub(crate) use profile_settings::other_profile_form;
+pub(crate) use extra_actions::become_user_redirect;
 mod profile_update;
 mod show_page;
 pub(crate) mod user_list_v1;

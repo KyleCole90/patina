@@ -301,73 +301,7 @@ async fn masquerade_action(
 
     // `@user.can_masquerade?(@real_current_user || @current_user, @domain_root_account)`
     let masquerader_id = login.real.as_ref().map(|r| r.user.id).unwrap_or(me);
-    let can_masquerade = if target_id == masquerader_id {
-        true
-    } else {
-        let (t_prefs, t_has_sv) =
-            canvas_db::chrome_counts::fake_student_facts(pool, target_id).await?;
-        if t_has_sv && Settings::parse(t_prefs.as_deref()).truthy("fake_student") {
-            true
-        } else {
-            let root_id = call.ctx.domain_root_account.id;
-            let scope = GroupScope {
-                users: vec![UserId(masquerader_id)],
-                accounts: vec![AccountId(root_id)],
-                ..GroupScope::default()
-            };
-            let mut perm = Perm::load(call, &scope).await?;
-            let can_become = perm
-                .ask(|p| {
-                    p.grants(
-                        p.account(AccountId(root_id)),
-                        Some(UserId(masquerader_id)),
-                        "become_user",
-                    )
-                })
-                .await?;
-            if !can_become {
-                false
-            } else {
-                let has_pseudonym = canvas_db::pseudonyms::sis_for(pool, target_id, root_id)
-                    .await?
-                    .is_some()
-                    || !db::active_pseudonyms_for_merge(pool, target_id)
-                        .await?
-                        .is_empty();
-                if !has_pseudonym {
-                    return Err(Fallback("masquerade target sis_pseudonym check"));
-                }
-                let site_admin_id = canvas_db::accounts::special(pool, "site_admin")
-                    .await?
-                    .map(|a| a.id);
-                let env = FlagEnv {
-                    pool,
-                    registry: &call.ctx.app.flags,
-                    site_admin_id,
-                    domain_root_account_id: Some(root_id),
-                    local: call.ctx.app.test_mode,
-                };
-                let root_target = Target::account(&env, root_id).await?;
-                if env
-                    .feature_enabled(&root_target, "course_admin_role_masquerade_permission_check")
-                    .await?
-                {
-                    return Err(Fallback("course_admin_role_masquerade_permission_check"));
-                }
-                if canvas_db::nav_tabs::user_has_account_users_in_root(
-                    pool,
-                    target_id,
-                    root_id,
-                    site_admin_id,
-                )
-                .await?
-                {
-                    return Err(Fallback("masquerade as account admin"));
-                }
-                true
-            }
-        }
-    };
+    let can_masquerade = can_masquerade(call, target_id, masquerader_id).await?;
 
     if !can_masquerade {
         return if accept_json {
@@ -728,4 +662,120 @@ async fn invite_users_action(call: Call, raw_course: String) -> Outcome {
         }
     }
     Ok(call.json(json!({ "invited_users": invited, "errored_users": errored })))
+}
+
+/// `User#can_masquerade?(masquerader, @domain_root_account)`.
+pub(crate) async fn can_masquerade(call: &Call, target_id: i64, masquerader_id: i64) -> Result<bool, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    Ok(if target_id == masquerader_id {
+        true
+    } else {
+        let (t_prefs, t_has_sv) =
+            canvas_db::chrome_counts::fake_student_facts(pool, target_id).await?;
+        if t_has_sv && Settings::parse(t_prefs.as_deref()).truthy("fake_student") {
+            true
+        } else {
+            let root_id = call.ctx.domain_root_account.id;
+            let scope = GroupScope {
+                users: vec![UserId(masquerader_id)],
+                accounts: vec![AccountId(root_id)],
+                ..GroupScope::default()
+            };
+            let mut perm = Perm::load(call, &scope).await?;
+            let can_become = perm
+                .ask(|p| {
+                    p.grants(
+                        p.account(AccountId(root_id)),
+                        Some(UserId(masquerader_id)),
+                        "become_user",
+                    )
+                })
+                .await?;
+            if !can_become {
+                false
+            } else {
+                let has_pseudonym = canvas_db::pseudonyms::sis_for(pool, target_id, root_id)
+                    .await?
+                    .is_some()
+                    || !db::active_pseudonyms_for_merge(pool, target_id)
+                        .await?
+                        .is_empty();
+                if !has_pseudonym {
+                    return Err(Fallback("masquerade target sis_pseudonym check"));
+                }
+                let site_admin_id = canvas_db::accounts::special(pool, "site_admin")
+                    .await?
+                    .map(|a| a.id);
+                let env = FlagEnv {
+                    pool,
+                    registry: &call.ctx.app.flags,
+                    site_admin_id,
+                    domain_root_account_id: Some(root_id),
+                    local: call.ctx.app.test_mode,
+                };
+                let root_target = Target::account(&env, root_id).await?;
+                if env
+                    .feature_enabled(&root_target, "course_admin_role_masquerade_permission_check")
+                    .await?
+                {
+                    return Err(Fallback("course_admin_role_masquerade_permission_check"));
+                }
+                if canvas_db::nav_tabs::user_has_account_users_in_root(
+                    pool,
+                    target_id,
+                    root_id,
+                    site_admin_id,
+                )
+                .await?
+                {
+                    return Err(Fallback("masquerade as account admin"));
+                }
+                true
+            }
+        }
+    })
+}
+
+/// `load_user`'s `become_user_id`: a user who may act as the target goes to
+/// the act-as page, with `session[:masquerade_return_to]` set to this page.
+/// `None` when Rails carries on with the action.
+pub(crate) async fn become_user_redirect(call: &Call, headers: &HeaderMap, path: &str) -> Result<Option<Response>, Fallback> {
+    let Some(raw) = call.params.get("become_user_id") else {
+        return Ok(None);
+    };
+    let Some(login) = call.ctx.login.as_ref() else {
+        return Ok(None);
+    };
+    if ["me", "become_teacher", "become_student"].iter().any(|k| call.params.has(k)) {
+        return Err(Fallback("load_user become_teacher or become_student"));
+    }
+    // `url_for(params_without_become)` rebuilds any other query params
+    if !call.params.to_query(&["become_user_id"]).is_empty() {
+        return Err(Fallback("load_user become_user_id with other params"));
+    }
+    let Ok(target_id) = raw.parse::<i64>() else {
+        return Err(Fallback("load_user non-numeric become_user_id"));
+    };
+    let pool = call.ctx.app.db.default_pool();
+    if db::find_user(pool, target_id).await?.is_none() {
+        return Ok(None);
+    }
+    let Some(key) = call.ctx.app.cookie_key.as_ref() else {
+        return Err(Fallback("load_user missing cookie key"));
+    };
+    let now_ts = call.ctx.clock.now().timestamp();
+    let mut sh = SessionHash::from_headers(key, headers, now_ts);
+    // `session[:become_user_id].to_i`
+    let current = call.ctx.session.as_ref().and_then(|s| s.become_user_id.as_deref()).map_or(0, crate::api::paginate::ruby_to_i);
+    if target_id == current {
+        return Ok(None);
+    }
+    let masquerader = login.real.as_ref().map(|r| r.user.id).unwrap_or(login.user.id);
+    if !can_masquerade(call, target_id, masquerader).await? {
+        return Ok(None);
+    }
+    sh.set_str("masquerade_return_to", path);
+    let mut res = crate::redirect::found(&format!("{}/users/{target_id}/masquerade", call.origin));
+    res.headers_mut().append(header::SET_COOKIE, sh.to_set_cookie(key, now_ts));
+    Ok(Some(res))
 }

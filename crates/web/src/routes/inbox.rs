@@ -23,7 +23,6 @@ use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Params};
 use crate::auth::Login;
 use crate::page::english_only;
-use crate::proxy;
 
 pub type Outcome = Result<Response, Fallback>;
 
@@ -105,10 +104,9 @@ async fn conversations_show(
     Path(id): Path<String>,
     req: Request,
 ) -> Response {
-    // Do not shadow `conversations#unread_count.json`, owned by `chrome`.
+    // `conversations#unread_count` with a format: `chrome` owns the action
     if id == "unread_count" || id == "unread_count.json" {
-        let (parts, body) = req.into_parts();
-        return proxy::forward_parts(&app, parts, body, "conversations#unread_count (owned by chrome)").await;
+        return super::chrome::conversations_unread_count(State(app), req).await;
     }
     let xhr = is_xhr(&req);
     let lang = accept_language(&req);

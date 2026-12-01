@@ -269,8 +269,9 @@ async fn show_action(
     path_and_query: String,
     headers: axum::http::HeaderMap,
 ) -> Outcome {
-    if call.params.has("become_user_id") {
-        return Err(Fallback("become_user_id masquerade confirmation"));
+    let path = path_and_query.split('?').next().unwrap_or("");
+    if let Some(res) = crate::routes::users::become_user_redirect(&call, &headers, path).await? {
+        return Ok(res);
     }
     if call.ctx.login.is_none() {
         return Err(Fallback("collaborations#show without a login"));
