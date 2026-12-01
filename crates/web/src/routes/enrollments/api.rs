@@ -2452,7 +2452,7 @@ pub(crate) async fn reject_invited_enrollment(
     if cur_es != "invited" {
         return Ok(false);
     }
-    if store::has_enrollment_write_side_effects(pool, course.id, e.user_id).await? {
+    if store::has_enrollment_reject_side_effects(pool, course.id, e.user_id).await? {
         return Err(Fallback("enrollment reject with side effects"));
     }
 
@@ -2461,6 +2461,13 @@ pub(crate) async fn reject_invited_enrollment(
     store::upsert_enrollment_state(&mut *tx, e.id, e.root_account_id, "rejected", None, None, false, now).await?;
     store::touch_user(&mut *tx, e.user_id, now).await?;
     tx.commit().await?;
+
+    // `set_update_cached_due_dates` / `update_cached_due_dates` (after_commit)
+    if e.kind == "StudentEnrollment" || e.kind == "StudentViewEnrollment" {
+        let ids = canvas_db::courses_rows::course_active_assignment_ids(pool, course.id).await?;
+        canvas_db::modules_rows::recompute_slm_for_users(pool, course.id, course.root_account_id, &ids, &[e.user_id], now)
+            .await?;
+    }
 
     Ok(true)
 }

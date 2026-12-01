@@ -5220,3 +5220,15 @@ pub async fn course_grading_standard_id(pool: &PgPool, course_id: i64) -> Result
         .await
         .map(|o: Option<Option<i64>>| o.flatten())
 }
+
+/// `DiscussionTopic#can_lock?` inputs: the assignment's `due_at` and whether it
+/// has checkpoints (`None` when the assignment row is missing).
+pub async fn assignment_due_at_and_checkpoints(
+    pool: &PgPool,
+    assignment_id: i64,
+) -> Result<Option<(Option<NaiveDateTime>, bool)>, sqlx::Error> {
+    sqlx::query_as("SELECT due_at, COALESCE(has_sub_assignments, false) FROM public.assignments WHERE id = $1")
+        .bind(assignment_id)
+        .fetch_optional(pool)
+        .await
+}

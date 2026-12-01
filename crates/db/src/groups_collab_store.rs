@@ -3531,6 +3531,18 @@ pub async fn notification_exists(pool: &PgPool, name: &str) -> Result<bool, Erro
         .await
 }
 
+/// The `user_ids` whose `course.membership_for_user(user)` is `active?` (the
+/// first enrollment by `workflow_state` sorts `active` first).
+pub async fn course_active_member_ids(pool: &PgPool, course_id: i64, user_ids: &[i64]) -> Result<Vec<i64>, Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT user_id FROM public.enrollments WHERE course_id = $1 AND user_id = ANY($2) AND workflow_state = 'active'",
+    )
+    .bind(course_id)
+    .bind(user_ids)
+    .fetch_all(pool)
+    .await
+}
+
 // ---------------------------------------------------------------------------
 // Conference web writes (`ConferencesController#create` / `#close`)
 // ---------------------------------------------------------------------------
@@ -4038,6 +4050,19 @@ pub async fn group_has_user_services(pool: &PgPool, group_id: i64, user_id: i64)
 /// `Course#users_not_in_groups(category.groups.active).count`: users with a
 /// not-ended StudentEnrollment in the course and no accepted-or-invited
 /// membership in the category's active groups (`None`: a new category).
+/// `assign_unassigned_members`' no-op inputs: whether the category has an
+/// active group, and whether it has a `current_progress` (queued or running).
+pub async fn category_active_groups_and_progress(pool: &PgPool, category_id: i64) -> Result<(bool, bool), Error> {
+    sqlx::query_as(
+        "SELECT EXISTS (SELECT 1 FROM public.groups WHERE group_category_id = $1 AND workflow_state <> 'deleted'),
+                EXISTS (SELECT 1 FROM public.progresses WHERE context_type = 'GroupCategory' AND context_id = $1
+                          AND workflow_state IN ('queued', 'running'))",
+    )
+    .bind(category_id)
+    .fetch_one(pool)
+    .await
+}
+
 pub async fn course_students_not_in_category_groups(pool: &PgPool, course_id: i64, category_id: Option<i64>) -> Result<i64, Error> {
     sqlx::query_scalar(
         "SELECT COUNT(DISTINCT e.user_id) FROM public.enrollments e

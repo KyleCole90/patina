@@ -192,6 +192,7 @@ pub fn routes() -> Router<AppState> {
             ported(
                 get(course_topic_show)
                     .put(course_topic_update)
+                    .post(course_topic_method_override)
                     .delete(course_topic_destroy),
             ),
         )
@@ -571,6 +572,31 @@ async fn course_topic_update(
     let lang = accept_language(&req);
     api::serve_json(app, req, move |call| {
         topics::update(call, ContextParam::Course(course_id), topic_id, lang)
+    })
+    .await
+}
+
+/// `Rack::MethodOverride`: a form POST with `_method=put` (the calendar's
+/// planner edits) is the update; anything else is Rails' 404.
+async fn course_topic_method_override(
+    State(app): State<AppState>,
+    Path((course_id, topic_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    // Rack reads `_method` from a form body only
+    let form = req.headers().get(axum::http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|ct| {
+        ct.starts_with("application/x-www-form-urlencoded") || ct.starts_with("multipart/form-data")
+    });
+    api::serve_json(app, req, move |mut call| async move {
+        match call.params.get("_method").map(str::to_ascii_lowercase).as_deref().filter(|_| form) {
+            Some("put") | Some("patch") => {
+                // routed already, so `check_no_method_override` must not see it
+                call.params.remove("_method");
+                topics::update(call, ContextParam::Course(course_id), topic_id, lang).await
+            }
+            _ => Err(Fallback("POST discussion topic without _method override")),
+        }
     })
     .await
 }

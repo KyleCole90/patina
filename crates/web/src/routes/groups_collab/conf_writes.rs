@@ -931,18 +931,16 @@ pub(crate) async fn event_conference_precheck(call: &Call) -> Result<(), Fallbac
             .get("calendar_event[context_code]")
             .and_then(|c| c.strip_prefix("course_"))
             .and_then(|c| c.parse::<i64>().ok());
-        let suppressed = match course_id {
-            Some(cid) => {
-                let root = canvas_db::notify_store::course_root_account_id(pool, cid).await?;
-                let n = canvas_db::notify_store::notification_by_name(pool, "Web Conference Invitation").await?;
-                let category = n.and_then(|n| n.category).unwrap_or_default();
-                crate::notifications::suppressed(pool, root, &category).await?
-            }
-            None => false,
-        };
-        if !suppressed {
+        let Some(cid) = course_id else {
             return Err(Fallback("web_conference invitation notification"));
-        }
+        };
+        // every member `invite_users_from_context` could add must be one the writer
+        // can plan for (the real recipients, planned again after the event saves,
+        // are a subset)
+        let members = gdb::course_participating_user_ids(pool, cid, &gdb::course_user_ids(pool, cid).await?).await?;
+        let users = gdb::course_active_member_ids(pool, cid, &members).await?;
+        let root = canvas_db::notify_store::course_root_account_id(pool, cid).await?;
+        crate::notifications::plan(pool, "Web Conference Invitation", &users, root).await?;
     }
     // `scheduled_date` is written as a TimeWithZone in the request's zone
     let me = viewer_id(call).expect("require_user");
@@ -1164,6 +1162,17 @@ pub(crate) async fn sync_event_conference(
         .filter(|(_, t)| t.as_deref() == Some("invitee"))
         .map(|(u, _)| u)
         .collect();
+    // `web_conference_invitation`: the new participants with an active membership,
+    // when the course is available
+    let participants: Vec<i64> = gdb::conference_participants(pool, conf_id).await?.into_iter().map(|(u, _)| u).collect();
+    let new_participants: Vec<i64> = members.iter().copied().filter(|u| !participants.contains(u)).collect();
+    let invitation = if !new_participants.is_empty() && canvas_db::notify_store::course_available(pool, course_id).await? {
+        let users = gdb::course_active_member_ids(pool, course_id, &new_participants).await?;
+        let users: Vec<i64> = new_participants.iter().copied().filter(|u| users.contains(u)).collect();
+        crate::notifications::plan(pool, "Web Conference Invitation", &users, root).await?
+    } else {
+        None
+    };
     let mut tx = pool.begin().await?;
     for uid in members.iter().filter(|u| !invitees.contains(u)) {
         gdb::upsert_conference_participant(&mut tx, conf_id, *uid, "invitee", root, now).await?;
@@ -1174,5 +1183,12 @@ pub(crate) async fn sync_event_conference(
     )
     .await?;
     tx.commit().await?;
+    if let Some((n, plan)) = invitation {
+        let course_name = canvas_db::notify_store::names(pool, "courses", &[course_id]).await?.pop().unwrap_or_default();
+        let base = crate::notifications::base_url(&call.ctx);
+        let r = crate::notifications::web_conference_invitation(&base, course_id, &course_name, &title);
+        let rendered = vec![r; plan.deliveries.len()];
+        canvas_db::notify_store::write(pool, &n, &plan, "WebConference", conf_id, Some(root), &rendered, now).await?;
+    }
     Ok(invitees)
 }

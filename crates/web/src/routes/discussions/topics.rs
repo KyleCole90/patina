@@ -1648,8 +1648,16 @@ pub(crate) async fn update(
                 if should_lock {
                     // `lock` raises `LockBeforeDueDate` unless `can_lock?` (assignment and
                     // checkpoint due dates)
-                    if topic.assignment_id.is_some() {
-                        return Err(Fallback("discussion_topic#update lock graded topic"));
+                    if let Some(asg_id) = topic.assignment_id {
+                        let asg_params = matches!(call.params.value("assignment"), Some(crate::api::Param::Hash(h)) if !h.is_empty());
+                        let can_lock = match ddb::assignment_due_at_and_checkpoints(pool, asg_id).await? {
+                            Some((due_at, false)) => due_at.is_none_or(|d| d <= now),
+                            _ => false,
+                        };
+                        // `LockBeforeDueDate` is a 500 with an ErrorReport
+                        if asg_params || !can_lock {
+                            return Err(Fallback("discussion_topic#update lock graded topic"));
+                        }
                     }
                     new_locked = true;
                 } else {

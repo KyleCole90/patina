@@ -1596,6 +1596,26 @@ pub async fn has_enrollment_write_side_effects(
     .await
 }
 
+/// What `Enrollment#reject!` does beyond its own rows that Rust doesn't port:
+/// observers' linked enrollments (`update_linked_enrollments`) and
+/// `audit_groups_for_deleted_enrollments` on the user's course groups.
+pub async fn has_enrollment_reject_side_effects(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT
+           EXISTS (SELECT 1 FROM public.user_observers WHERE user_id = $2 AND workflow_state <> 'deleted')
+           OR EXISTS (SELECT 1 FROM public.group_memberships gm JOIN public.groups g ON g.id = gm.group_id
+                      WHERE gm.user_id = $2 AND g.context_type = 'Course' AND g.context_id = $1)",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
 pub struct NewEnrollment<'a> {
     pub user_id: i64,
     pub course_id: i64,

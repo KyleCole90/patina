@@ -540,3 +540,22 @@ pub(crate) fn event_date_changed(
         from_name: Some(course_name.to_string()),
     }
 }
+
+/// `web_conference_invitation.email.erb` and `.email.html.erb` for a course conference.
+pub(crate) fn web_conference_invitation(base: &str, course_id: i64, course_name: &str, title: &str) -> Rendered {
+    let link = format!("{base}/courses/{course_id}/conferences");
+    let body = format!(
+        "\nYou've been invited to participate in a web conference, {title} for {course_name}.\n\nYou can see the details here: {link}\n"
+    );
+    // `t` escapes the whole sentence, its apostrophe included
+    let sentence = format!("You've been invited to participate in a web conference, {title} for {course_name}.");
+    let inner = format!("\n<p>{}</p>\n", html_escape(&sentence));
+    let footer = format!("<a href=\"{}\">\n    Click here to see the details\n  </a>", html_escape(&link));
+    Rendered {
+        subject: format!("Web Conference Invitation: {course_name}"),
+        body: with_footer(base, &body),
+        html_body: layout(base, &inner, Some(&footer)),
+        url: Some(link),
+        from_name: Some(course_name.to_string()),
+    }
+}

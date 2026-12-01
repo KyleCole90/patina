@@ -1562,7 +1562,21 @@ async fn assign_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
     if by_section {
         return Err(Fallback("assign_unassigned_members group_by_section"));
     }
-    // Sync distribution enqueues broadcast notifications per member & calls SubmissionLifecycleManager
+    // `distribute_members_among_groups(unassigned_users, groups.active)` with no
+    // groups or nobody to place returns `[]` (and completes no progress here);
+    // otherwise it shuffles members and broadcasts
+    let pool = call.ctx.app.db.default_pool();
+    let (has_groups, has_progress) = gdb::category_active_groups_and_progress(pool, cat.id).await?;
+    let nobody = match ctx.as_course() {
+        // `allows_multiple_memberships?` (student organized was refused above)
+        Some(course) if cat.role.as_deref() != Some("communities") => {
+            gdb::course_students_not_in_category_groups(pool, course.id, Some(cat.id)).await? == 0
+        }
+        _ => false,
+    };
+    if !has_progress && (nobody || !has_groups) {
+        return Ok(call.json(json!([])));
+    }
     Err(Fallback("assign_unassigned_members sync distribution notifications"))
 }
 

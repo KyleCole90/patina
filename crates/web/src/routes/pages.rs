@@ -61,7 +61,7 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/api/v1/courses/{course_id}/pages/{url_or_id}",
-            ported(get(api_course_show).put(api_course_update).delete(api_course_destroy)),
+            ported(get(api_course_show).put(api_course_update).post(api_course_method_override).delete(api_course_destroy)),
         )
         .route(
             "/api/v1/courses/{course_id}/pages/{url_or_id}/duplicate",
@@ -222,6 +222,22 @@ async fn api_group_show_front_page(State(app): State<AppState>, Path(id): Path<S
 async fn api_course_update(State(app): State<AppState>, Path((id, url)): Path<(String, String)>, req: Request) -> Response {
     let lang = accept_language(&req);
     api::serve_json(app, req, move |call| api_handlers::update(call, ContextKind::Course, id, Some(strip_json_ext(url)), lang)).await
+}
+/// `Rack::MethodOverride`: a form POST with `_method=put` (the calendar's
+/// planner edits) is the update; anything else is Rails' 404.
+async fn api_course_method_override(State(app): State<AppState>, Path((id, url)): Path<(String, String)>, req: Request) -> Response {
+    let lang = accept_language(&req);
+    // Rack reads `_method` from a form body only
+    let form = req.headers().get(axum::http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|ct| {
+        ct.starts_with("application/x-www-form-urlencoded") || ct.starts_with("multipart/form-data")
+    });
+    api::serve_json(app, req, move |call| async move {
+        match call.params.get("_method").map(str::to_ascii_lowercase).as_deref().filter(|_| form) {
+            Some("put") | Some("patch") => api_handlers::update(call, ContextKind::Course, id, Some(strip_json_ext(url)), lang).await,
+            _ => Err(Fallback("POST wiki page without _method override")),
+        }
+    })
+    .await
 }
 async fn api_group_update(State(app): State<AppState>, Path((id, url)): Path<(String, String)>, req: Request) -> Response {
     let lang = accept_language(&req);
