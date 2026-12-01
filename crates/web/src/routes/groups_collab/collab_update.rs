@@ -20,7 +20,7 @@ use super::{ContextObj, find_course, find_group, local_id};
 use crate::AppState;
 use crate::api::{Call, Encoding, Fallback};
 use crate::canvas_http;
-use crate::page::{self, CourseShell, Page, Req, Shell};
+use crate::page::{self, CourseShell, GroupShell, Page, Req, Shell};
 use crate::rescue::{Action, Raised, RequestFacts};
 use crate::routes::courses::Perm;
 
@@ -40,15 +40,12 @@ pub(super) async fn update_html(app: AppState, req: Request, group: bool, raw_ct
         _ => {}
     }
     let facts = RequestFacts::with_body(&seen, &bytes);
-    // `fix_xhr_requests` makes an XHR's format `:js`, which the error report records
+    let is_put_or_patch = matches!(parts.method, axum::http::Method::PUT | axum::http::Method::PATCH);
     let xhr = parts.headers.get("x-requested-with").and_then(|v| v.to_str().ok()).is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
     let csrf_header = parts.headers.get("x-csrf-token").and_then(|v| v.to_str().ok()).map(str::to_string);
     let req = Request::from_parts(parts, axum::body::Body::from(bytes));
     page::serve_csrf_exempt(app, req, move |r| async move {
-        if xhr {
-            return Err(Fallback("collaborations update XHR (format js)"));
-        }
-        update(r, facts, csrf_header, group, raw_ctx, raw_id).await
+        update(r, facts, csrf_header, is_put_or_patch, xhr, group, raw_ctx, raw_id).await
     })
     .await
 }
@@ -57,14 +54,13 @@ async fn update(
     r: Req,
     facts: RequestFacts,
     csrf_header: Option<String>,
+    is_put_or_patch: bool,
+    xhr: bool,
     group: bool,
     raw_ctx: String,
     raw_id: String,
 ) -> Result<Response, Fallback> {
-    if group {
-        return Err(Fallback("collaborations web update"));
-    }
-    if !matches!(r.params.get("_method").map(str::to_ascii_lowercase).as_deref(), Some("put" | "patch")) {
+    if !is_put_or_patch && !matches!(r.params.get("_method").map(str::to_ascii_lowercase).as_deref(), Some("put" | "patch")) {
         return Err(Fallback("collaborations web write HTML redirect"));
     }
     // `verify_authenticity_token`
@@ -226,11 +222,21 @@ async fn update(
     };
     let raised = Raised { class: "Google::Auth::AuthorizationError", message: &message };
     // the layout keeps `@context` (its navigation, `active_tab`, ENV); `render_rescue_action`
-    // clears the crumbs
-    let course = CourseShell::load(&req, &shell, ctx_id, &[]).await?;
-    let mut p = course.page(Page { active_tab: Some("collaborations"), ..Page::default() });
-    p.crumbs.clear();
-    p.crumb_ids.clear();
-    p.context_crumbs = 0;
+    // clears the crumbs. XHR renders JSON (`render_xhr_exception`) and skips the layout.
+    let p = if xhr {
+        Page::default()
+    } else {
+        let mut p = if group {
+            let g = GroupShell::load(&req, &shell, ctx_id, &[]).await?;
+            g.page(Page { active_tab: Some("collaborations"), ..Page::default() })
+        } else {
+            let course = CourseShell::load(&req, &shell, ctx_id, &[]).await?;
+            course.page(Page { active_tab: Some("collaborations"), ..Page::default() })
+        };
+        p.crumbs.clear();
+        p.crumb_ids.clear();
+        p.context_crumbs = 0;
+        p
+    };
     crate::rescue::server_error(&req, &shell, &facts, &act, &raised, p).await
 }
