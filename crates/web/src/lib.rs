@@ -16,6 +16,7 @@ pub mod user_content;
 mod notifications;
 pub mod proxy;
 pub mod redirect;
+pub mod request_context;
 pub mod remote_ip;
 mod rescue;
 mod route_actions;
@@ -60,5 +61,6 @@ pub fn app(state: AppState) -> Router {
         .layer(axum::middleware::from_fn_with_state(state.clone(), conditional::layer))
         .layer(axum::middleware::from_fn_with_state(state.clone(), session_sync::layer))
         .layer(axum::middleware::from_fn_with_state(state.clone(), throttle::layer))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), request_context::layer))
         .with_state(state)
 }

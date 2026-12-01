@@ -143,14 +143,19 @@ pub async fn insert(pool: &PgPool, pv: &NewPageView<'_>) -> Result<(), sqlx::Err
     Ok(())
 }
 
+/// `developer_key.unified_tool_id` (the `utid` meta header).
+pub async fn unified_tool_id(pool: &PgPool, developer_key_id: i64) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT unified_tool_id FROM public.developer_keys WHERE id = $1")
+        .bind(developer_key_id)
+        .fetch_optional(pool)
+        .await
+        .map(Option::flatten)
+}
+
 /// `user.profile`'s id, inserting the row `build_profile` made when there
 /// is none (the page view's `belongs_to :context` autosaves it).
 pub async fn user_profile_id(pool: &PgPool, user_id: i64) -> Result<i64, sqlx::Error> {
-    if let Some(id) = sqlx::query_scalar("SELECT id FROM public.user_profiles WHERE user_id = $1 ORDER BY id LIMIT 1")
-        .bind(user_id)
-        .fetch_optional(pool)
-        .await?
-    {
+    if let Some(id) = existing_user_profile_id(pool, user_id).await? {
         return Ok(id);
     }
     sqlx::query_scalar("INSERT INTO public.user_profiles (user_id) VALUES ($1) RETURNING id")
@@ -159,19 +164,34 @@ pub async fn user_profile_id(pool: &PgPool, user_id: i64) -> Result<i64, sqlx::E
         .await
 }
 
-/// The row `find_for_update` loads: `(user_id, interaction_seconds,
-/// created_at, updated_at, context_id)`.
-pub async fn find(
-    pool: &PgPool,
-    request_id: &str,
-) -> Result<Option<(i64, Option<f64>, NaiveDateTime, NaiveDateTime, Option<i64>)>, sqlx::Error> {
+/// The row `find_for_update` loads.
+#[derive(sqlx::FromRow)]
+pub struct Found {
+    pub user_id: i64,
+    pub interaction_seconds: Option<f64>,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+    pub context_id: Option<i64>,
+    pub participated: Option<bool>,
+    pub asset_user_access_id: Option<i64>,
+}
+
+pub async fn find(pool: &PgPool, request_id: &str) -> Result<Option<Found>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT user_id, interaction_seconds, created_at, updated_at, context_id \
+        "SELECT user_id, interaction_seconds, created_at, updated_at, context_id, participated, asset_user_access_id \
          FROM public.page_views WHERE request_id = $1 LIMIT 1",
     )
     .bind(request_id)
     .fetch_optional(pool)
     .await
+}
+
+/// `user.profile`'s id when the row exists.
+pub async fn existing_user_profile_id(pool: &PgPool, user_id: i64) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar("SELECT id FROM public.user_profiles WHERE user_id = $1 ORDER BY id LIMIT 1")
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await
 }
 
 /// `do_update` then `store`'s save: the columns an interaction update

@@ -155,15 +155,15 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     if canvas_db::settings::get(pool, "deferred_js_bundles").await?.is_some_and(|v| !v.is_empty()) {
         return Err(Fallback("deferred_js_bundles"));
     }
-    // `set_page_view`'s page view: its id and update url go in the page.
-    // `@context` is the page's, and `users#user_dashboard` turns page views
+    // `@context` is the page's. `set_page_view`'s page view: its id and update
+    // url go in the page, and `users#user_dashboard` turns page views
     // off for pingdom after generating one.
     let page_views_enabled = canvas_db::page_views::config(pool).await?.enabled;
+    if let (Some(slot), Some(asset)) = (&req.ctx.page_view, &page.context_asset) {
+        slot.set_context_asset(asset);
+    }
     let pv_record = match &req.ctx.page_view {
         Some(slot) if page_views_enabled && req.ctx.page_view_request && !shell.anonymous => {
-            if let Some(asset) = &page.context_asset {
-                slot.set_context_asset(asset);
-            }
             let pingdom = req
                 .ctx
                 .login

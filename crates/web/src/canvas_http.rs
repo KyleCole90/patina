@@ -202,7 +202,11 @@ pub async fn request(method: &'static str, url: &str, redirect_limit: u32, test_
                 return Err(HttpError::CircuitOpen);
             }
         }
-        let res = match fetch(method, &u, &addrs).await {
+        // `request_cost += elapsed_time` per request in the chain
+        let started = std::time::Instant::now();
+        let fetched = fetch(method, &u, &addrs).await;
+        canvas_db::query_time::add_http(started.elapsed().as_secs_f64());
+        let res = match fetched {
             Err(e @ (HttpError::OpenTimeout | HttpError::ReadTimeout)) => {
                 trip_if_necessary(&u.host, test_mode);
                 return Err(e);

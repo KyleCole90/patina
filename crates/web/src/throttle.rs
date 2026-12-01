@@ -4,17 +4,19 @@
 //! `X-Rate-Limit-Remaining` headers, and the 403 (or 429) "Rate Limit
 //! Exceeded" answer when a client's bucket is full or blocklisted.
 //!
-//! A proxied request is left to Rails' own middleware after the up-front
-//! check, so its cost is counted once. Rust doesn't reserve the transient
-//! `up_front_cost` while a handler runs (it can't know in advance whether the
-//! handler falls back); it adds it to the count when judging `full?`, which
-//! is what Rails' reservation does for a single request.
+//! Like `RequestThrottle#call`: the bucket reserves the up-front cost
+//! (`up_front_cost_by_path_regex` from the private dynamic settings, else
+//! the client's `up_front_cost`) while the request runs, judges `full?`, and
+//! then trades the reservation for the request's cost: its user CPU time
+//! (the handler task's, polled on whatever thread), its SQL time
+//! (`canvas_db::query_time`) and its outbound HTTP time (`CanvasHttp.cost`),
+//! each weighted by its `request_throttle.*_cost_weight` setting. A request
+//! Rust hands to Rails gives its reservation back first, so Rails' own
+//! middleware counts it once.
 //!
-//! Not modelled: LTI Advantage JWT clients and `inst-*` service user agents
-//! (Rust leaves those requests unthrottled), `up_front_cost_by_path_regex`
-//! from Consul, and `extra-request-cost`. The cost is the handler's wall time
-//! weighted by `request_throttle.cpu_cost_weight`, where Rails measures user
-//! CPU plus DB time.
+//! LTI Advantage service routes (controllers with `LtiServices`) all go to
+//! Rails, whose middleware buckets them by the token's client id; Rust
+//! doesn't reserve or judge them. InstAccess service tokens aren't read.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -38,6 +40,10 @@ const SETTINGS_TTL: Duration = Duration::from_secs(30);
 struct Settings {
     enabled: bool,
     cpu_cost_weight: f64,
+    db_cost_weight: f64,
+    canvas_http_cost_weight: f64,
+    /// `LeakyBucket.up_front_cost_by_path_regex`.
+    up_front_cost_by_path: Vec<(regex::Regex, f64)>,
     send_429: bool,
     use_custom_overrides: bool,
     blocklist: Vec<String>,
@@ -52,9 +58,12 @@ struct Settings {
 
 static SETTINGS: Mutex<Option<(Instant, Arc<Settings>)>> = Mutex::new(None);
 
-async fn settings(app: &AppState) -> Arc<Settings> {
+/// `reset`: the test-mode `X-Canvas-Test-Reset` header, on which Rails drops
+/// its settings cache.
+async fn settings(app: &AppState, reset: bool) -> Arc<Settings> {
     if let Some((at, s)) = SETTINGS.lock().ok().and_then(|g| g.clone())
         && at.elapsed() < SETTINGS_TTL
+        && !reset
     {
         return s;
     }
@@ -67,6 +76,9 @@ async fn settings(app: &AppState) -> Arc<Settings> {
     let s = Arc::new(Settings {
         enabled: get("enabled", "true") == "true",
         cpu_cost_weight: ruby_to_f(&get("cpu_cost_weight", "1.0")),
+        db_cost_weight: ruby_to_f(&get("db_cost_weight", "1.0")),
+        canvas_http_cost_weight: ruby_to_f(&canvas_db::settings::get(app.db.default_pool(), "canvas_http_cost_weight").await.ok().flatten().unwrap_or_else(|| "1.0".into())),
+        up_front_cost_by_path: up_front_cost_by_path(app.test_mode),
         send_429: get("send_429_response", "false") == "true",
         use_custom_overrides: get("use_custom_overrides", "false") == "true",
         blocklist: list_from_setting(&get("blocklist", "")),
@@ -146,16 +158,18 @@ async fn client_identifiers(
 ) -> Option<Vec<String>> {
     let path = uri.path();
     let token = access_token(headers, uri.query());
-    if token.is_some()
-        && (path.starts_with("/api/lti/")
-            || headers
-                .get(header::USER_AGENT)
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(service_user_agent))
-    {
+    if token.is_some() && lti_services_route(method, path) {
         return None;
     }
     let mut ids = vec![];
+    // `site_admin_service_user_key`: an `inst-*` service with a site admin
+    // developer key's token
+    let service = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).is_some_and(service_user_agent);
+    if let (true, Some(t)) = (service, &token)
+        && let Some(dk) = site_admin_developer_key(app, t, now).await
+    {
+        ids.push(format!("service_user_key:{dk}"));
+    }
     if let (Some(t), Some(key)) = (&token, app.encryption_keys.first()) {
         ids.push(format!("token:{}", canvas_core::token::hashed(t, key)));
     }
@@ -184,6 +198,50 @@ async fn client_identifiers(
         ids.push(format!("ip:{ip}"));
     }
     Some(ids)
+}
+
+/// `Lti::IMS::AdvantageAccessTokenRequestHelper.lti_advantage_route?`: a
+/// route whose controller includes `Lti::IMS::Concerns::LtiServices`.
+fn lti_services_route(method: &Method, path: &str) -> bool {
+    const LTI_SERVICES: &[&str] = &[
+        "lti/account_external_tools",
+        "lti/account_lookup",
+        "lti/data_services",
+        "lti/feature_flags",
+        "lti/ims/asset_processor",
+        "lti/ims/asset_processor_eula",
+        "lti/ims/line_items",
+        "lti/ims/names_and_roles",
+        "lti/ims/notice_handlers",
+        "lti/ims/progress",
+        "lti/ims/results",
+        "lti/ims/scores",
+        "lti/public_jwk",
+    ];
+    path.starts_with("/api/lti/")
+        && crate::route_actions::find(method.as_str(), path).is_some_and(|(c, _)| LTI_SERVICES.contains(&c))
+}
+
+/// `AccessToken.site_admin?(token)`: a usable token's global developer key
+/// id, when the key lives on the default shard (every key, on one shard).
+async fn site_admin_developer_key(app: &AppState, token: &str, now: i64) -> Option<i64> {
+    let pool = app.db.default_pool();
+    let hashes: Vec<String> = app.encryption_keys.iter().map(|k| canvas_core::token::hashed(token, k)).collect();
+    let t = canvas_db::access_tokens::find_by_crypted(pool, &hashes).await.ok()??;
+    let now = chrono::DateTime::from_timestamp(now, 0)?.naive_utc();
+    let key = canvas_db::developer_keys::find(pool, t.developer_key_id).await.ok()??;
+    // `usable?`
+    let usable = t.workflow_state != "deleted"
+        && t.workflow_state != "pending"
+        && !t.permanent_expires_at.is_some_and(|e| e < now)
+        && key.workflow_state == "active"
+        && !(key.auto_expire_tokens && t.expires_at.is_some_and(|e| e < now))
+        && t.user_id.is_some();
+    if !usable {
+        return None;
+    }
+    let base = canvas_db::default_shard_id(pool).await.ok()? * canvas_core::id::IDS_PER_SHARD;
+    Some(base + t.developer_key_id)
 }
 
 /// `AuthenticationMethods.access_token(request, :GET)`.
@@ -226,6 +284,7 @@ async fn grade_passback_tool_domain(app: &AppState, path: &str) -> Option<String
 
 /// `LeakyBucket` limits for one client: `client_overrides`, then
 /// `custom_settings`, then the `request_throttle.*` setting.
+#[derive(Clone)]
 struct Limits {
     maximum: f64,
     hwm: f64,
@@ -235,7 +294,7 @@ struct Limits {
 
 async fn limits(app: &AppState, s: &Settings, ids: &[String]) -> Limits {
     let overrides = if s.use_custom_overrides { client_overrides(app, ids).await } else { [None; 4] };
-    let custom = s.custom.get(&ids[0]);
+    let custom = ids.first().and_then(|id| s.custom.get(id));
     let pick = |i: usize, name: &str, default: f64| {
         overrides[i]
             .or_else(|| {
@@ -261,7 +320,7 @@ async fn limits(app: &AppState, s: &Settings, ids: &[String]) -> Limits {
 async fn client_overrides(app: &AppState, ids: &[String]) -> [Option<f64>; 4] {
     let pool = app.db.default_pool();
     let mut pairs: Vec<(String, String)> = vec![];
-    if let Some(hashed) = ids[0].strip_prefix("token:") {
+    if let Some(hashed) = ids.first().and_then(|id| id.strip_prefix("token:")) {
         let key = canvas_db::request_throttle::token_developer_key(pool, hashed).await.ok().flatten();
         if let Some((dk, product)) = key {
             if let Some(p) = product {
@@ -426,45 +485,76 @@ fn rate_limit_exceeded(send_429: bool) -> Response {
     res
 }
 
-pub async fn layer(State(app): State<AppState>, req: Request, next: Next) -> Response {
+pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) -> Response {
+    let rc = req.extensions().get::<crate::request_context::RequestContext>().cloned();
+    let mem_before = Usage::sample().mem_kb;
     let clock = crate::ctx::request_clock(&app, req.headers());
     let now = clock.now();
-    let s = settings(&app).await;
+    let reset = app.test_mode && req.headers().contains_key("x-canvas-test-reset");
+    let s = settings(&app, reset).await;
     let peer = crate::remote_ip::peer(&req);
     let (method, uri, headers) = (req.method().clone(), req.uri().clone(), req.headers().clone());
     let Some(ids) = client_identifiers(&app, &method, &uri, &headers, peer, now.timestamp()).await else {
+        // an LTI Advantage service route: Rails' middleware buckets it
         return next.run(req).await;
     };
     let approved = ids.iter().any(|i| s.approvelist.contains(i));
     let blocked = ids.iter().any(|i| s.blocklist.contains(i));
-    let Some(id) = ids.first().cloned() else {
-        return next.run(req).await;
-    };
-    if approved {
-        return next.run(req).await;
-    }
+    let id = ids.first().cloned();
     let l = limits(&app, &s, &ids).await;
-    let key = format!("request_throttling:{id}");
-    let start = Instant::now();
+    let up_front = s
+        .up_front_cost_by_path
+        .iter()
+        .find(|(re, _)| re.is_match(uri.path_and_query().map_or(uri.path(), |p| p.as_str())))
+        .map_or(l.up_front_cost, |(_, c)| *c);
+    let key = id.as_ref().map(|id| format!("request_throttling:{id}"));
+    let prejudged = approved || blocked;
     let mut count = 0.0;
-    let throttled = if blocked {
-        true
-    } else {
-        if let Some(c) = increment(&app, &key, 0.0, now_f(&clock), &l).await {
-            count = c;
+    // `reserve_capacity`: the up-front cost holds a place while the request runs
+    let reservation = match (&key, prejudged) {
+        (Some(k), false) => {
+            if let Some(c) = increment(&app, k, up_front, now_f(&clock), &l).await {
+                count = c;
+            }
+            let r = Reservation(Arc::new(ReservationInner {
+                app: app.clone(),
+                key: k.clone(),
+                amount: up_front,
+                limits: l.clone(),
+                clock,
+                released: std::sync::atomic::AtomicBool::new(false),
+            }));
+            req.extensions_mut().insert(r.clone());
+            Some(r)
         }
-        s.enabled && (count + l.up_front_cost).min(l.maximum) >= l.hwm
+        _ => None,
     };
-    let mut res = if throttled { rate_limit_exceeded(s.send_429) } else { next.run(req).await };
+    // `allowed?`
+    let throttled = !approved && (blocked || (s.enabled && count >= l.hwm));
+    let (res, used) = if throttled {
+        (rate_limit_exceeded(s.send_429), Used::default())
+    } else {
+        Used::measure(next.run(req)).await
+    };
     if res.extensions().get::<Proxied>().is_some() {
+        // the proxy gave the reservation back before Rails counted it
+        if let Some(r) = reservation {
+            r.release().await;
+        }
         return res;
     }
-    let cost = start.elapsed().as_secs_f64() * s.cpu_cost_weight;
-    if !blocked && let Some(c) = increment(&app, &key, cost, now_f(&clock), &l).await {
+    let cost = used.user * s.cpu_cost_weight
+        + used.db * s.db_cost_weight
+        + if used.http > 0.0 { used.http * s.canvas_http_cost_weight } else { 0.0 };
+    if let Some(r) = reservation
+        && r.take()
+        && let Some(c) = increment(&app, &r.0.key, cost - up_front, now_f(&clock), &l).await
+    {
         count = c;
     }
-    if !id.starts_with("session") {
-        let remaining = if blocked { "0.0".to_string() } else { ruby_float(l.hwm - count) };
+    let remaining = if blocked { "0.0".to_string() } else { ruby_float(l.hwm - count) };
+    let mut res = res;
+    if id.as_ref().is_some_and(|id| !id.starts_with("session")) {
         let h = res.headers_mut();
         if !throttled && let Ok(v) = HeaderValue::from_str(&ruby_float(cost)) {
             h.insert("x-request-cost", v);
@@ -473,7 +563,150 @@ pub async fn layer(State(app): State<AppState>, req: Request, next: Next) -> Res
             h.insert("x-rate-limit-remaining", v);
         }
     }
+    if let Some(rc) = &rc {
+        // `report_on_stats`, then the remaining limit
+        rc.add_meta("b", mem_before);
+        rc.add_meta("m", Usage::sample().mem_kb);
+        rc.add_meta("u", format!("{:.2}", used.user));
+        rc.add_meta("y", format!("{:.2}", used.system));
+        rc.add_meta("d", format!("{:.2}", used.db));
+        rc.add_meta("rlr", remaining);
+    }
     res
+}
+
+/// The up-front cost a running request holds in its bucket.
+#[derive(Clone)]
+pub(crate) struct Reservation(Arc<ReservationInner>);
+
+struct ReservationInner {
+    app: AppState,
+    key: String,
+    amount: f64,
+    limits: Limits,
+    clock: crate::ctx::Clock,
+    released: std::sync::atomic::AtomicBool,
+}
+
+impl Reservation {
+    /// Claims the reservation; false when it was already given back.
+    fn take(&self) -> bool {
+        !self.0.released.swap(true, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Gives the up-front cost back without counting the request: Rails
+    /// counts a request Rust hands it.
+    pub(crate) async fn release(&self) {
+        if self.take() {
+            let r = &self.0;
+            increment(&r.app, &r.key, -r.amount, now_f(&r.clock), &r.limits).await;
+        }
+    }
+}
+
+/// What a request used: its task's user and system CPU seconds, and the
+/// seconds its SQL and outbound HTTP calls took.
+#[derive(Default, Clone, Copy)]
+struct Used {
+    user: f64,
+    system: f64,
+    db: f64,
+    http: f64,
+}
+
+impl Used {
+    async fn measure(f: impl std::future::Future<Output = Response> + Send + 'static) -> (Response, Used) {
+        let mut timed = CpuTimed { inner: Box::pin(f), user: 0.0, system: 0.0 };
+        let ((res, (user, system)), t) = canvas_db::query_time::scope(async move {
+            let res = (&mut timed).await;
+            (res, (timed.user, timed.system))
+        })
+        .await;
+        (res, Used { user, system, db: t.db, http: t.http })
+    }
+}
+
+/// Adds the thread CPU time each poll of `inner` takes: the request's own
+/// CPU time, whichever worker thread polls it (`Process.times` in Rails'
+/// one-request-per-process model).
+struct CpuTimed {
+    inner: std::pin::Pin<Box<dyn std::future::Future<Output = Response> + Send>>,
+    user: f64,
+    system: f64,
+}
+
+impl std::future::Future for CpuTimed {
+    type Output = Response;
+    fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Response> {
+        let before = thread_times();
+        let out = self.inner.as_mut().poll(cx);
+        let after = thread_times();
+        self.user += after.0 - before.0;
+        self.system += after.1 - before.1;
+        out
+    }
+}
+
+/// This thread's (user, system) CPU seconds.
+fn thread_times() -> (f64, f64) {
+    // SAFETY: getrusage only writes the struct it is given
+    let ru = unsafe {
+        let mut ru: libc::rusage = std::mem::zeroed();
+        libc::getrusage(libc::RUSAGE_THREAD, &mut ru);
+        ru
+    };
+    let secs = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 / 1e6;
+    (secs(ru.ru_utime), secs(ru.ru_stime))
+}
+
+/// `LeakyBucket.up_front_cost_by_path_regex`: `request_throttle.yml` in the
+/// private dynamic settings, which without Consul come from
+/// `config/dynamic_settings.yml` (none in test). A bad entry empties the map,
+/// as Rails logs and clears it.
+fn up_front_cost_by_path(test_mode: bool) -> Vec<(regex::Regex, f64)> {
+    let root = std::path::PathBuf::from(std::env::var("CANVAS_ROOT").unwrap_or_else(|_| ".".into()));
+    let env = if test_mode { "test".to_string() } else { std::env::var("RAILS_ENV").unwrap_or_else(|_| "production".into()) };
+    let Ok(yml) = std::fs::read_to_string(root.join("config/dynamic_settings.yml")) else { return vec![] };
+    let Some(doc) = yaml_rust2::YamlLoader::load_from_str(&yml).ok().and_then(|d| d.into_iter().next()) else {
+        return vec![];
+    };
+    let Some(inner) = doc[env.as_str()]["private"]["canvas"]["request_throttle.yml"].as_str() else { return vec![] };
+    let Some(conf) = yaml_rust2::YamlLoader::load_from_str(inner).ok().and_then(|d| d.into_iter().next()) else {
+        return vec![];
+    };
+    let Some(map) = conf["up_front_cost_by_path_regex"].as_hash() else { return vec![] };
+    let mut out = vec![];
+    for (k, v) in map {
+        let cost = match v {
+            yaml_rust2::Yaml::Integer(i) => *i as f64,
+            yaml_rust2::Yaml::Real(r) => r.parse().unwrap_or(f64::NAN),
+            _ => f64::NAN,
+        };
+        match (k.as_str().and_then(|p| regex::Regex::new(p).ok()), cost.is_finite()) {
+            (Some(re), true) => out.push((re, cost)),
+            _ => {
+                tracing::error!("ERROR in request_throttle.yml: up_front_cost_by_path_regex must use Regex => Numeric key-value pairs");
+                return vec![];
+            }
+        }
+    }
+    out
+}
+
+/// The process's memory, as `Canvas.sample_memory` reads it.
+struct Usage {
+    /// `/proc/self/statm`'s size, in KB.
+    mem_kb: i64,
+}
+
+impl Usage {
+    fn sample() -> Usage {
+        let mem_kb = std::fs::read_to_string("/proc/self/statm")
+            .ok()
+            .and_then(|s| s.split_whitespace().next()?.parse::<i64>().ok())
+            .map_or(0, |pages| pages * 4096 / 1024);
+        Usage { mem_kb }
+    }
 }
 
 /// `Time.zone.now.to_f`.

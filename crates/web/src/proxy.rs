@@ -51,6 +51,10 @@ pub async fn forward_parts(app: &AppState, parts: Parts, body: Body, why: &str) 
 }
 
 async fn send(upstream: &Upstream, mut req: Request) -> Response {
+    // Rails' own throttle counts the request: give back Rust's reservation
+    if let Some(r) = req.extensions().get::<crate::throttle::Reservation>().cloned() {
+        r.release().await;
+    }
     let mut parts = req.uri().clone().into_parts();
     parts.scheme = Some(Scheme::HTTP);
     parts.authority = Some(upstream.authority.clone());

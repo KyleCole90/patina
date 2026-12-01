@@ -68,9 +68,9 @@ pub(crate) struct User {
 }
 
 impl Slot {
-    fn new() -> Slot {
+    fn new(request_id: String) -> Slot {
         Slot(Arc::new(Mutex::new(Inner {
-            request_id: crate::page::uuid_v4(),
+            request_id,
             started: Instant::now(),
             user: None,
             context: None,
@@ -157,7 +157,8 @@ impl Slot {
 }
 
 pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) -> Response {
-    let slot = Slot::new();
+    let rc = req.extensions().get::<crate::request_context::RequestContext>().cloned();
+    let slot = Slot::new(rc.as_ref().map_or_else(crate::page::uuid_v4, |rc| rc.id()));
     req.extensions_mut().insert(slot.clone());
     let method = req.method().clone();
     let xhr = req
@@ -190,14 +191,37 @@ pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) ->
         interaction: s.interaction.take(),
         put_override: s.put_override,
     });
+    if let Some(rc) = &rc {
+        rc.store_request_meta(method.as_str(), &path);
+    }
+    // the `after_action`s: a filter that rendered or an exception (Rust's
+    // 4xx and 5xx answers) skips them
+    if res.status().is_client_error() || res.status().is_server_error() {
+        return res;
+    }
+    let pool = app.db.default_pool();
+    // `@context`: the action's own, else the page's or `get_context`'s
+    let own = action_context(pool, route, &path, st.user.as_ref()).await;
+    // `set_response_headers`: `store_context_meta(@context)` (a new profile
+    // has no id yet)
+    if let Some(rc) = &rc {
+        let meta = match own {
+            Some(Context::Profile(user_id)) => {
+                Some(("UserProfile", page_views::existing_user_profile_id(pool, user_id).await.ok().flatten()))
+            }
+            Some(Context::Row(t, id)) => Some((t, Some(id))),
+            None => st.context.or_else(|| api_group_context(&path)).map(|(t, id)| (t, Some(id))),
+        };
+        if let Some((t, id)) = meta {
+            rc.add_meta("t", t);
+            rc.add_meta("i", id.map(|i| i.to_string()).unwrap_or_default());
+        }
+    }
     let Some(u) = st.user else { return res };
-    // `log_page_view` is an `after_action`: a filter that rendered or an
-    // exception (Rust's 4xx and 5xx answers) skips it
-    if st.disabled || res.status().is_client_error() || res.status().is_server_error() {
+    if st.disabled {
         return res;
     }
     let method = if st.put_override { Method::PUT } else { method };
-    let pool = app.db.default_pool();
     let jwt_key = match crate::page::assets::get() {
         Ok(a) => a.jwt_key.clone(),
         Err(_) => return res,
@@ -211,13 +235,29 @@ pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) ->
 
     // `add_interaction_seconds`
     if let Some((tok, secs)) = st.interaction.filter(|_| (xhr || method == Method::PUT) && u.config.enabled) {
-        if let Some(found) = interaction_update(pool, &u, &tok, &secs, &jwt_key, st.context, now).await {
-            let (request_id, created_at, user_global_id, seconds_param) = found;
-            let t = token(&request_id, user_global_id, created_at, &jwt_key);
-            if let Ok(v) = HeaderValue::from_str(&format!("/page_views/{request_id}?page_view_token={t}")) {
-                res.headers_mut().insert("x-canvas-page-view-update-url", v);
+        if let Some(up) = interaction_update(pool, &u, &tok, &secs, &jwt_key, st.context, now).await {
+            let created = iso8601_2(up.created_at);
+            if up.saved {
+                let t = token(&up.request_id, up.user_global_id, up.created_at, &jwt_key);
+                if let Ok(v) = HeaderValue::from_str(&format!("/page_views/{}?page_view_token={t}", up.request_id)) {
+                    res.headers_mut().insert("x-canvas-page-view-update-url", v);
+                }
+            } else {
+                // `find_for_update`'s new page view has an id and no user
+                let t = token(&up.request_id, None, up.created_at, &jwt_key);
+                if let Ok(v) = HeaderValue::from_str(&format!("/page_views/{}?page_view_token={t}", up.request_id)) {
+                    res.headers_mut().insert("x-canvas-page-view-update-url", v);
+                }
             }
-            let _ = seconds_param;
+            if let Some(rc) = &rc {
+                // `store_interaction_seconds_update`, then `finalize_page_view`'s
+                // `store_page_view_meta`
+                rc.add_meta("r", format!("{}|{created}|{secs}", up.request_id));
+                rc.add_meta("x", crate::throttle::ruby_float(up.seconds));
+                rc.add_meta("p", if up.participated { "t" } else { "f" });
+                rc.add_meta("e", up.asset_user_access_id.map(|i| i.to_string()).unwrap_or_default());
+                rc.add_meta("f", created);
+            }
             update = true;
         }
     }
@@ -244,13 +284,14 @@ pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) ->
         return res;
     }
     if u.config.db {
-        let context = match action_context(pool, route, &path, &u).await {
-            Some(c) => Some(c),
+        let context = match own {
+            Some(Context::Profile(user_id)) => page_views::user_profile_id(pool, user_id).await.ok().map(|id| ("UserProfile", id)),
+            Some(Context::Row(t, id)) => Some((t, id)),
             None => st.context.or_else(|| api_group_context(&path)),
         };
         let pv = NewPageView {
             request_id: &st.request_id,
-            session_id: Some(u.session_id.as_str()),
+            session_id: Some(u.session_id.as_str()).filter(|s| !s.is_empty()),
             user_id: u.user_id,
             real_user_id: u.real_user_id,
             account_id: u.account_id,
@@ -282,7 +323,22 @@ pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) ->
             .unwrap_or(86_400);
         crate::throttle::redis_user_count(&app, &page_views::user_count_bucket(u.created_at), u.global_user_id, exp).await;
     }
+    // `store_page_view_meta`
+    if let Some(rc) = &rc {
+        rc.add_meta("x", "5.0");
+        rc.add_meta("p", if participated == Some(true) { "t" } else { "f" });
+        rc.add_meta("e", aua.map(|i| i.to_string()).unwrap_or_default());
+        rc.add_meta("f", iso8601_2(u.created_at));
+    }
     res
+}
+
+/// An `@context` the action sets itself.
+#[derive(Clone, Copy)]
+enum Context {
+    Row(&'static str, i64),
+    /// `user.profile`, which may not be saved yet.
+    Profile(i64),
 }
 
 /// The `@context` an action sets itself, where neither the page nor
@@ -293,29 +349,42 @@ async fn action_context(
     pool: &canvas_db::PgPool,
     route: Option<(&str, &str)>,
     path: &str,
-    u: &User,
-) -> Option<(&'static str, i64)> {
+    u: Option<&User>,
+) -> Option<Context> {
     let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
-    let profile_of = match (route?, segs.as_slice()) {
+    let me = u.map(|u| u.user_id);
+    match (route?, segs.as_slice()) {
         (("profile", "settings" | "communication" | "observees" | "content_shares" | "qr_mobile_login"), ["profile", ..]) => {
-            Some(u.user_id)
+            me.map(Context::Profile)
         }
         // `@context = @user.profile if @user == @current_user`
-        (("profile", "show"), ["profile"]) => Some(u.user_id),
-        (("profile", "show"), ["about", id]) => id.parse().ok().filter(|id| *id == u.user_id),
+        (("profile", "show"), ["profile"]) => me.map(Context::Profile),
+        (("profile", "show"), ["about", id]) => id.parse().ok().filter(|id| Some(*id) == me).map(Context::Profile),
         // `/api/v1/users/:user_id/profile`: `@user.profile`
         (("profile", "settings"), ["api", "v1", "users", id, "profile"]) => {
-            if *id == "self" { Some(u.user_id) } else { id.parse().ok() }
+            if *id == "self" { me } else { id.parse().ok() }.map(Context::Profile)
         }
         (("courses", "show"), ["api", "v1", "courses", id] | ["api", "v1", "accounts", _, "courses", id]) => {
-            let id = canvas_db::recent_activity::resolve_active_course_id(pool, id, u.account_id).await.ok()??;
-            return Some(("Course", id));
+            let root = u.map(|u| u.account_id)?;
+            let id = canvas_db::recent_activity::resolve_active_course_id(pool, id, root).await.ok()??;
+            Some(Context::Row("Course", id))
         }
-        (("groups", "show"), ["api", "v1", "groups", id]) => return id.parse().ok().map(|id| ("Group", id)),
+        (("groups", "show"), ["api", "v1", "groups", id]) => id.parse().ok().map(|id| Context::Row("Group", id)),
         _ => None,
-    }?;
-    let id = page_views::user_profile_id(pool, profile_of).await.ok()?;
-    Some(("UserProfile", id))
+    }
+}
+
+/// What `add_interaction_seconds` updated.
+struct Updated {
+    request_id: String,
+    created_at: DateTime<Utc>,
+    /// Saved to the row (`db?` and updates on); else a new page view `store`
+    /// can't save.
+    saved: bool,
+    user_global_id: Option<i64>,
+    seconds: f64,
+    participated: bool,
+    asset_user_access_id: Option<i64>,
 }
 
 /// `get_context`'s group for a group-scoped API route
@@ -328,8 +397,7 @@ fn api_group_context(path: &str) -> Option<(&'static str, i64)> {
 }
 
 /// `add_interaction_seconds`'s `find_for_update`, `do_update` and save for a
-/// `page_view_token`. Returns the page view's id, `created_at`, global user
-/// id (for the next update url) and the seconds param.
+/// `page_view_token`.
 async fn interaction_update(
     pool: &canvas_db::PgPool,
     u: &User,
@@ -338,7 +406,7 @@ async fn interaction_update(
     jwt_key: &str,
     context: Option<(&'static str, i64)>,
     now: DateTime<Utc>,
-) -> Option<(String, DateTime<Utc>, Option<i64>, String)> {
+) -> Option<Updated> {
     let claims = crate::file_store::decode_jwt(tok, &[jwt_key.to_string()], now.timestamp())?;
     let request_id = claims.get("i")?.as_str()?.to_string();
     let token_created = claims
@@ -348,23 +416,36 @@ async fn interaction_update(
         .map(|c| c.with_timezone(&Utc));
     let param = ruby_to_i(secs);
     if !(u.config.db && u.config.updates_enabled) {
-        // a new, unsaved page view: `store` finds no user and saves nothing
-        return Some((request_id, token_created.unwrap_or(now), None, secs.to_string()));
+        // a new page view: no seconds yet, and `store` finds no user
+        let created_at = token_created.unwrap_or(now);
+        // (`updated_at` is now, so no seconds pass; `store` never saves, so
+        // nothing caps them)
+        let seconds = if param > 0 { param as f64 } else { 0.0 };
+        return Some(Updated {
+            request_id,
+            created_at,
+            saved: false,
+            user_global_id: None,
+            seconds,
+            participated: false,
+            asset_user_access_id: None,
+        });
     }
     if u.config.pv4 {
         return None;
     }
-    let (user_id, seconds, created_at, updated_at, context_id) = page_views::find(pool, &request_id).await.ok()??;
-    let created_at = created_at.and_utc();
-    let mut seconds = seconds.unwrap_or(0.0);
+    let row = page_views::find(pool, &request_id).await.ok()??;
+    let created_at = row.created_at.and_utc();
+    let mut seconds = row.interaction_seconds.unwrap_or(0.0);
     if param > 0 {
         seconds += param as f64;
     } else {
-        let since = (now - updated_at.and_utc()).as_seconds_f64();
+        let since = (now - row.updated_at.and_utc()).as_seconds_f64();
         seconds += since.min(5.0);
         seconds = seconds.min((now - created_at).as_seconds_f64());
     }
-    let context = context.filter(|_| context_id.is_none());
+    let seconds = seconds.min(600.0);
+    let context = context.filter(|_| row.context_id.is_none());
     if let Err(e) = page_views::update_interaction(
         pool,
         &request_id,
@@ -379,7 +460,15 @@ async fn interaction_update(
         tracing::warn!("page_view update failed: {e}");
     }
     let base = crate::session_sync::global_base(pool).await.unwrap_or(0);
-    Some((request_id, created_at, Some(base + user_id), secs.to_string()))
+    Some(Updated {
+        request_id,
+        created_at,
+        saved: true,
+        user_global_id: Some(base + row.user_id),
+        seconds,
+        participated: row.participated == Some(true),
+        asset_user_access_id: row.asset_user_access_id,
+    })
 }
 
 /// Ruby's `String#to_i`: leading digits with an optional sign, else 0.
@@ -395,12 +484,15 @@ fn ruby_to_i(s: &str) -> i64 {
     if neg { -n } else { n }
 }
 
+/// `Time#utc.iso8601(2)`: centiseconds, truncated.
+fn iso8601_2(t: DateTime<Utc>) -> String {
+    format!("{}.{:02}Z", t.format("%Y-%m-%dT%H:%M:%S"), t.timestamp_subsec_nanos() / 10_000_000)
+}
+
 /// `CanvasSecurity::PageViewJwt.generate`: HS256 JWT over `{i, u, c}`.
 pub(crate) fn token(request_id: &str, global_user_id: Option<i64>, created_at: DateTime<Utc>, key: &str) -> String {
     let head = URL_SAFE_NO_PAD.encode(br#"{"typ":"JWT","alg":"HS256"}"#);
-    let centis = created_at.timestamp_subsec_nanos() / 10_000_000;
-    let created_str = format!("{}.{:02}Z", created_at.format("%Y-%m-%dT%H:%M:%S"), centis);
-    let body = URL_SAFE_NO_PAD.encode(json!({ "i": request_id, "u": global_user_id, "c": created_str }).to_string());
+    let body = URL_SAFE_NO_PAD.encode(json!({ "i": request_id, "u": global_user_id, "c": iso8601_2(created_at) }).to_string());
     let signing = format!("{head}.{body}");
     let mut mac = Hmac::<Sha256>::new_from_slice(key.as_bytes()).expect("any key length");
     mac.update(signing.as_bytes());

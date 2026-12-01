@@ -324,13 +324,35 @@ impl Ctx {
             .get("x-requested-with")
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.eq_ignore_ascii_case("XMLHttpRequest"));
-        let context_course = match &login {
-            Some(_) => {
-                activity::resolve_course_id(app, &parts.method, parts.uri.path(), is_xhr, domain_root_account.id)
-                    .await?
+        // `load_pseudonym_from_access_token` then `set_pre_response_headers`
+        let rc = parts.extensions.get::<crate::request_context::RequestContext>();
+        if let Some(rc) = rc {
+            if let Some(Login { source: Source::Token(t), .. }) = &login {
+                let base = crate::session_sync::global_base(pool).await?;
+                rc.add_meta("at", base + t.id);
+                rc.add_meta("dk", base + t.developer_key_id);
+                if let Some(utid) = canvas_db::page_views::unified_tool_id(pool, t.developer_key_id).await? {
+                    rc.add_meta("utid", utid);
+                }
             }
-            None => None,
-        };
+            rc.store_request_meta(parts.method.as_str(), parts.uri.path());
+        }
+        // `request.session_options[:id]`: the cookie's, or the fresh one the
+        // store makes when the request reads the session (any page, and a
+        // logged-in API request; an anonymous API request never does)
+        let session_id = session.as_ref().and_then(|s| s.session_id.clone()).or_else(|| {
+            (!api || login.is_some()).then(|| {
+                let mut b = [0u8; 16];
+                let _ = getrandom::fill(&mut b);
+                b.iter().map(|x| format!("{x:02x}")).collect::<String>()
+            })
+        });
+        if let (Some(rc), Some(sid)) = (rc, &session_id) {
+            rc.load_session_id(sid);
+        }
+        // `get_context`'s course
+        let context_course =
+            activity::resolve_course_id(app, &parts.method, parts.uri.path(), is_xhr, domain_root_account.id).await?;
         // `@context_enrollment`
         let context_enrollment = match (&login, context_course) {
             (Some(l), Some(course_id)) => {
@@ -373,20 +395,14 @@ impl Ctx {
                     Source::Token(t) => Some(t.developer_key_id),
                     Source::Session => None,
                 },
-                // `request.session_options[:id]`: the cookie's, or the fresh
-                // one the store makes for a request without one
-                session_id: session.as_ref().and_then(|s| s.session_id.clone()).unwrap_or_else(|| {
-                    let mut b = [0u8; 16];
-                    let _ = getrandom::fill(&mut b);
-                    b.iter().map(|x| format!("{x:02x}")).collect()
-                }),
+                session_id: session_id.clone().unwrap_or_default(),
                 api,
                 clock,
                 created_at: clock.now(),
             });
-            if let Some(course_id) = context_course {
-                slot.default_context("Course", course_id);
-            }
+        }
+        if let (Some(course_id), Some(slot)) = (context_course, parts.extensions.get::<crate::page_view::Slot>()) {
+            slot.default_context("Course", course_id);
         }
 
         Ok(Ctx {

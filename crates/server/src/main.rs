@@ -17,14 +17,40 @@ use canvas_web::{App, proxy::Upstream};
 
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
+    use tracing_subscriber::prelude::*;
+    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::fmt::layer().with_filter(env_filter))
+        // sqlx's per-statement events (debug), for `db_runtime`; printed by
+        // the fmt layer only when its own filter asks for them
+        .with(DbTime.with_filter(tracing_subscriber::filter::Targets::new().with_target("sqlx::query", tracing::Level::DEBUG)))
         .init();
     if let Err(e) = run().await {
         tracing::error!("boot: {e}");
         std::process::exit(1);
+    }
+}
+
+/// Adds each statement's `elapsed_secs` to the running request's
+/// `canvas_db::query_time` total.
+struct DbTime;
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for DbTime {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        struct Secs(Option<f64>);
+        impl tracing::field::Visit for Secs {
+            fn record_f64(&mut self, field: &tracing::field::Field, value: f64) {
+                if field.name() == "elapsed_secs" {
+                    self.0 = Some(value);
+                }
+            }
+            fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+        }
+        let mut secs = Secs(None);
+        event.record(&mut secs);
+        if let Some(s) = secs.0 {
+            canvas_db::query_time::add(s);
+        }
     }
 }
 

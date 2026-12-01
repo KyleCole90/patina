@@ -32,6 +32,9 @@ pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) ->
         operation_name = op;
         req = rebuilt;
     }
+    // the response's `X-Request-Context-Id`: parity scripts look it up here
+    // to tell who served a response (`rust/scripts/served.py`)
+    let rust_request_id = req.extensions().get::<crate::request_context::RequestContext>().map(|rc| rc.id());
     let conditional = matches!(method, Method::GET | Method::HEAD);
     let if_none_match = header_string(req.headers(), header::IF_NONE_MATCH);
     let if_modified_since = header_string(req.headers(), header::IF_MODIFIED_SINCE);
@@ -44,6 +47,7 @@ pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) ->
             status = res.status().as_u16(),
             example,
             operationName = operation_name,
+            request_id = header_string(res.headers(), HeaderName::from_static("x-request-context-id")),
         );
         return res;
     }
@@ -65,6 +69,7 @@ pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) ->
         status = res.status().as_u16(),
         example,
         operationName = operation_name,
+        request_id = rust_request_id,
     );
     res
 }
