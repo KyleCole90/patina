@@ -893,5 +893,8 @@ pub(crate) async fn find_or_create_summary(
     if !user_can_summarize(&call, &ctx, &topic, me).await? {
         return Ok(unauthorized(&call));
     }
-    Err(Fallback("discussion_topic#find_or_create_summary LLM call"))
+    let super::ResolvedContext::Course(course) = &ctx else {
+        return Err(Fallback("discussion_topic#find_or_create_summary LLM call"));
+    };
+    super::llm_summary::generate(&call, topic.id, course.root_account_id, me).await
 }
