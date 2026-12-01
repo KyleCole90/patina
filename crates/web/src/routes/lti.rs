@@ -9,6 +9,7 @@
 //! - `external_tools`: `external_tools` JSON API (`index`, `show`, `create`, `update`,
 //!   `destroy`, `all_visible_nav_tools`, `visible_course_nav_tools`, `mark/unmark_rce_favorite`).
 
+mod authorize;
 pub mod crypto;
 mod external_tools;
 pub mod ims_services;
@@ -138,6 +139,7 @@ pub fn routes() -> Router<AppState> {
             ported(get(launches::launch_report)),
         )
         .route("/test/mock_lti/login", ported(post(launches::mock_lti_login)))
+        .route("/api/lti/authorize", ported(get(authorize::authorize)))
         .route(
             "/api/v1/accounts/{account_id}/lti_registrations",
             ported(get(lti_apps::account_lti_registrations_list)),

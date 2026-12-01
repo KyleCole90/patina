@@ -46,7 +46,7 @@ def norm(t, side):
     return re.sub(r"\s+>", ">", t.replace("> <", "><"))
 def names(t, side):
     w = S[side]
-    for k in ("course", "a", "ap", "rep", "tool", "key", "sub", "t", "s", "o", "ut", "us", "uo"):
+    for k in ("course", "a", "tool", "key", "sub", "t", "s", "o", "ut", "us", "uo"):
         t = re.sub(rf"(?<![\d.]){w[k]}(?!\d)", k.upper(), t) if w[k] >= 100 else t
     t = re.sub(r"/asset_processors/\d+/reports/\d+/", "/asset_processors/AP/reports/REP/", t)
     t = re.sub(rf"rr_t_{side}_", "rr_t_SIDE_", t)

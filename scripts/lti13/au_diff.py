@@ -54,7 +54,8 @@ for name, k, p, body in cases:
         since = sql("select now()::timestamp")
         time.sleep(0.01)
         sent = json.loads(json.dumps(body).replace("TOOL13", str(S[side]["tool13"])))
-        st, b = put(base, f"/api/v1/courses/{S[side]['course']}/assignments/{a}", S[side][p], {"assignment": sent})
+        course = S[side]["course_pr" if k == "pr" else "course"]
+        st, b = put(base, f"/api/v1/courses/{course}/assignments/{a}", S[side][p], {"assignment": sent})
         res.append((st, norm(b), rows(a, since)))
     ok = res[0] == res[1]
     same += ok

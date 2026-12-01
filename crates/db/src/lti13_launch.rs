@@ -236,3 +236,11 @@ pub async fn asset_processor(pool: &PgPool, id: i64) -> Result<Option<ProcessorR
     .fetch_optional(pool)
     .await
 }
+
+/// `lti_registrations.workflow_state`.
+pub async fn registration_state(pool: &PgPool, id: i64) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT workflow_state FROM public.lti_registrations WHERE id = $1")
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+}
