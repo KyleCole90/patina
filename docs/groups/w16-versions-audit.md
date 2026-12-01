@@ -24,4 +24,4 @@ cp15 requests moved: none. These targets were wrong writes, not proxied requests
 - Raw key order of updated rows (quiz, LOR) follows Rails' touched-attribute order only partly; parsed equal.
 
 ## Cost
-Rust +1004/-413 in `crates/` over 7 commits, plus fixtures in `rust/scripts/audit/w16/`. No new dependencies. Slowed by 10-minute release builds and a long commit queue.
+Rust +933/-421 in `crates/` over 7 commits, plus fixtures in `rust/scripts/audit/w16/`. No new dependencies. Slowed by 10-minute release builds and a long commit queue.
