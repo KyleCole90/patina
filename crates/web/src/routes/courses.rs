@@ -367,8 +367,9 @@ pub(crate) async fn find_course_full(
 async fn users(State(app): State<AppState>, Path(course): Path<String>, req: Request) -> Response {
     let lang = accept_language(&req);
     api::serve(app, req, move |call| async move {
-        let wins = crate::api::locale::course_locale_wins_for(&call, &course).await?;
-        let res = crate::api::locale::untranslated(users_action(call, course, lang, wins).await?, wins)?;
+        let locale = crate::api::locale::course_locale_for(&call, &course).await?;
+        let wins = locale.is_some();
+        let res = crate::api::locale::localized(users_action(call, course, lang, wins).await?, locale.as_deref()).await?;
         if !wins {
             return Ok(res);
         }

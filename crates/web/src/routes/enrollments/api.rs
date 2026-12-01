@@ -767,10 +767,14 @@ pub async fn course_or_section_index(
     };
     // an unknown `role_id` or `role` writes an ErrorReport before its 400: keep the
     // English checks there, so nothing falls back after a write
-    let settled = ["role_id", "role"].iter().all(|k| ruby_array(&call.params, k).is_none_or(|r| r.is_empty()))
-        && crate::api::locale::settled_before_browser(&call, peek.as_ref().map(|c| (c.locale.as_deref(), c.account_id))).await?;
+    let locale = if ["role_id", "role"].iter().all(|k| ruby_array(&call.params, k).is_none_or(|r| r.is_empty())) {
+        crate::api::locale::settled_locale(&call, peek.as_ref().map(|c| (c.locale.as_deref(), c.account_id))).await?
+    } else {
+        None
+    };
+    let settled = locale.is_some();
     let res = course_or_section_index_in(call, raw_course, raw_section, lang, settled, raw).await?;
-    crate::api::locale::untranslated(res, settled)
+    crate::api::locale::localized(res, locale.as_deref()).await
 }
 
 async fn course_or_section_index_in(

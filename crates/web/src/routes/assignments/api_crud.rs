@@ -52,8 +52,8 @@ pub async fn create(
     api::serve_json(app, req, move |call| async move {
         // the assignment JSON has no translated text: a course locale that
         // wins `infer_locale` answers as English, but for errors
-        let wins = crate::api::locale::course_locale_wins_for(&call, &course).await?;
-        crate::api::locale::untranslated(create_action(call, course, lang).await?, wins)
+        let locale = crate::api::locale::course_locale_for(&call, &course).await?;
+        crate::api::locale::localized(create_action(call, course, lang).await?, locale.as_deref()).await
     })
     .await
 }
@@ -65,8 +65,8 @@ pub async fn update(
 ) -> Response {
     let lang = accept_language(&req);
     api::serve_json(app, req, move |call| async move {
-        let wins = crate::api::locale::course_locale_wins_for(&call, &course).await?;
-        crate::api::locale::untranslated(update_action(call, course, assignment, lang).await?, wins)
+        let locale = crate::api::locale::course_locale_for(&call, &course).await?;
+        crate::api::locale::localized(update_action(call, course, assignment, lang).await?, locale.as_deref()).await
     })
     .await
 }

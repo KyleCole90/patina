@@ -34,9 +34,9 @@ pub async fn show_assignment(
 ) -> Response {
     let lang = accept_language(&req);
     api::serve(app, req, move |call| async move {
-        let wins = crate::api::locale::course_locale_wins_for(&call, &course).await?;
+        let locale = crate::api::locale::course_locale_for(&call, &course).await?;
         let res = show_assignment_action(call, course, asg, lang).await?;
-        crate::api::locale::untranslated(res, wins)
+        crate::api::locale::localized(res, locale.as_deref()).await
     })
     .await
 }

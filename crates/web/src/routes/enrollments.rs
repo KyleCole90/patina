@@ -130,9 +130,9 @@ fn wants_json(req: &Request) -> bool {
 async fn sections_index(State(app): State<AppState>, Path(course): Path<String>, req: Request) -> Response {
     let lang = accept_language(&req);
     web_api::serve(app, req, move |call| async move {
-        let wins = crate::api::locale::course_locale_wins_for(&call, &course).await?;
+        let locale = crate::api::locale::course_locale_for(&call, &course).await?;
         let res = sections::index(call, course, lang).await?;
-        crate::api::locale::untranslated(res, wins)
+        crate::api::locale::localized(res, locale.as_deref()).await
     })
     .await
 }

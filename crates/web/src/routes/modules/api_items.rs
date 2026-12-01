@@ -42,9 +42,9 @@ pub(crate) async fn item_sequence(
 ) -> Response {
     let lang = accept_language(&req);
     api::serve(app, req, move |call| async move {
-        let wins = crate::api::locale::course_locale_wins_for(&call, &course).await?;
+        let locale = crate::api::locale::course_locale_for(&call, &course).await?;
         let res = item_sequence_action(call, course, lang).await?;
-        crate::api::locale::untranslated(res, wins)
+        crate::api::locale::localized(res, locale.as_deref()).await
     })
     .await
 }
