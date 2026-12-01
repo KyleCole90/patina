@@ -9,6 +9,7 @@
 //! `missing_submissions`, `todo`, `history`, `files`'s `/api/v1/users/{user_id}/files`,
 //! `profile.rs`'s `/profile/communication`) are intentionally not re-registered here.
 
+mod confirmations;
 mod create;
 mod custom_data;
 mod extra_actions;
@@ -245,6 +246,8 @@ pub fn routes() -> Router<AppState> {
         // ---- HTML Pages & Web Actions ----
         .route("/profile/content_shares", ported(get(pages::content_shares)))
         .route("/users/{user_id}/admin_merge", ported(get(pages::admin_merge)))
+        .route("/confirmations/{user_id}/re_send", ported(post(confirmations::re_send)))
+        .route("/confirmations/{user_id}/re_send/{id}", ported(post(confirmations::re_send_id)))
         .route("/grades", ported(get(pages::grades)))
         .route("/users/{user_id}/messages", ported(get(pages::user_messages)))
         .route("/register", ported(get(pages::register_from_website)))

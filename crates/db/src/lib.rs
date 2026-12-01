@@ -62,6 +62,7 @@ pub mod modules_rows;
 pub mod modules_html_rows;
 pub mod nav_tabs;
 pub mod notifications;
+pub mod confirmations_store;
 pub mod outcomes_rubrics_rows;
 pub mod outcomes_rubrics_writes;
 pub mod pages_store;
