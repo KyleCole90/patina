@@ -1513,3 +1513,74 @@ async fn import_group(
 fn group_root_account(ctx: &ContextObj, call: &Call) -> i64 {
     ctx.root_account_id(call.ctx.domain_root_account.id)
 }
+
+// ---- account_chain ----
+
+pub async fn course_account_chain(State(app): State<AppState>, Path(cid): Path<String>, req: Request) -> Response {
+    api::serve(app, req, move |call| account_chain(call, ScopeKind::Course, cid)).await
+}
+pub async fn account_account_chain(State(app): State<AppState>, Path(aid): Path<String>, req: Request) -> Response {
+    api::serve(app, req, move |call| account_chain(call, ScopeKind::Account, aid)).await
+}
+
+/// `OutcomeGroupsApiController#account_chain`: each account above the
+/// context with its root outcome group, paginated.
+async fn account_chain(call: Call, scope: ScopeKind, raw_ctx_id: String) -> Outcome {
+    // logged out, the API's `require_user`-style refusal comes before the context lookup
+    if call.ctx.login.is_none() {
+        return Ok(unauthorized(&call));
+    }
+    let ctx = match load_context(&call, scope, Some(&raw_ctx_id)).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
+    let mut perm = Perm::load(&call, scope_for_context(&ctx, me), &OutcomesRubricsScope::default()).await?;
+    if !can_manage_outcomes(&mut perm, &ctx, me).await? {
+        return Ok(unauthorized(&call));
+    }
+    // the description is translated
+    let which = match &ctx {
+        ContextObj::Course(_) => crate::routes::grading_config::context::Which::Course,
+        _ => crate::routes::grading_config::context::Which::Account,
+    };
+    let gctx = crate::routes::grading_config::context::load_context(&call, which, &raw_ctx_id)
+        .await?
+        .ok_or(Fallback("context for the locale"))?;
+    if !gctx.english(&call).await? {
+        return Err(Fallback("translated account_chain description"));
+    }
+    let pool = call.ctx.app.db.default_pool();
+    let ids = match &ctx {
+        ContextObj::Account(a) => db::account_chain_ids(pool, a.id).await?.into_iter().skip(1).collect::<Vec<_>>(),
+        ContextObj::Course(c) => db::account_chain_ids(pool, c.account_id).await?,
+        ContextObj::Global => return Err(Fallback("account_chain on the global context")),
+    };
+    let page = Page::from_params(&call.params, ids.len()).ok_or(Fallback("invalid page"))?;
+    // `root_outcome_group` creates a missing group, but only for the page's
+    // accounts as it maps all of them first; any missing one goes to Rails
+    let mut all = Vec::new();
+    for id in &ids {
+        let acct = db::find_account(pool, *id).await?.ok_or(Fallback("account in the chain"))?;
+        let Some(g) = db::find_root_outcome_group(pool, Some(("Account", *id))).await? else {
+            return Err(Fallback("account_chain creates a root outcome group"));
+        };
+        let base = format!("/api/v1/accounts/{id}/outcome_groups/{}", g.id);
+        all.push(json!({
+            "id": g.id,
+            "title": acct.name,
+            "description": "Account level outcomes group.",
+            "dontImport": true,
+            "url": base,
+            "subgroups_url": format!("{base}/subgroups"),
+            "outcomes_url": format!("{base}/outcomes"),
+        }));
+    }
+    let path = format!("/api/v1/{}/outcome_groups/account_chain", ctx.api_segment());
+    let link = page.link_header(&path, &call.params);
+    let mut res = call.json(Value::Array(page.slice(&all).to_vec()));
+    if !link.is_empty() {
+        res.headers_mut().insert(header::LINK, HeaderValue::from_str(&link).map_err(|_| Fallback("link header"))?);
+    }
+    Ok(res)
+}

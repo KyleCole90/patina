@@ -58,6 +58,8 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/courses/{course_id}/outcome_groups", ported(get(og::course_index)))
         .route("/api/v1/accounts/{account_id}/outcome_groups", ported(get(og::account_index)))
         .route("/api/v1/courses/{course_id}/outcome_group_links", ported(get(og::course_link_index)))
+        .route("/api/v1/courses/{course_id}/outcome_groups/account_chain", ported(get(og::course_account_chain)))
+        .route("/api/v1/accounts/{account_id}/outcome_groups/account_chain", ported(get(og::account_account_chain)))
         .route("/api/v1/accounts/{account_id}/outcome_group_links", ported(get(og::account_link_index)))
         .route(
             "/api/v1/courses/{course_id}/outcome_groups/{id}",
