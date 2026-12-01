@@ -47,6 +47,8 @@ pub struct Session {
     /// `used_remember_me_token`: `require_password_session` actions send
     /// the user to log in again.
     pub used_remember_me_token: bool,
+    /// `session[:locale]`, `infer_locale`'s third source.
+    pub has_locale: bool,
     /// `enrollment_uuid`: an invitation the session accepted the link to,
     /// which the dashboard lists with the user's own.
     pub enrollment_uuid: bool,
@@ -303,6 +305,7 @@ pub fn read_with_expiry(
         has_oauth2: get("oauth2").is_some_and(|v| *v != Value::Nil),
         oauth2_oob: get("oauth2").is_some_and(|v| oauth2_oob(&v)),
         used_remember_me_token: get("used_remember_me_token").is_some_and(|v| !matches!(v, Value::Nil | Value::Bool(false))),
+        has_locale: get("locale").is_some_and(|v| *v != Value::Nil),
         enrollment_uuid: get("enrollment_uuid").is_some_and(|v| *v != Value::Nil),
         reported_avatars: hash
             .entries
