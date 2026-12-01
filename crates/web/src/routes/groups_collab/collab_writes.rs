@@ -30,6 +30,14 @@ fn wants_json(req: &Request) -> bool {
             .is_some_and(|a| a.contains("application/json"))
 }
 
+/// `collaborations#create`: `verify_authenticity_token` runs before anything
+/// else, so a request whose CSRF token doesn't match gets Rails' `AUT`
+/// answer from the shared filter. A create itself (Google Docs, Etherpad,
+/// LTI content items) goes to Rails.
+pub async fn create(State(app): State<AppState>, req: Request) -> Response {
+    api::serve_json(app, req, |_call| async move { Err(Fallback("collaborations create")) }).await
+}
+
 pub async fn course_destroy(
     State(app): State<AppState>,
     Path((ctx, id)): Path<(String, String)>,
