@@ -69,10 +69,20 @@ pub fn inspect_form(body: &[u8]) -> String {
     struct Node(Vec<(String, Entry)>);
     enum Entry {
         Leaf(String),
+        List(Vec<String>),
         Hash(Node),
     }
     fn insert(node: &mut Node, keys: &[String], value: String) {
         let (first, rest) = (&keys[0], &keys[1..]);
+        // `name[]=v`: Rack appends to an array
+        if rest.len() == 1 && rest[0].is_empty() {
+            match node.0.iter_mut().find(|(k, _)| k == first) {
+                Some((_, Entry::List(l))) => l.push(value),
+                Some((_, e)) => *e = Entry::List(vec![value]),
+                None => node.0.push((first.clone(), Entry::List(vec![value]))),
+            }
+            return;
+        }
         if rest.is_empty() {
             match node.0.iter_mut().find(|(k, _)| k == first) {
                 Some((_, e)) => *e = Entry::Leaf(value),
@@ -101,6 +111,7 @@ pub fn inspect_form(body: &[u8]) -> String {
                 } else {
                     match e {
                         Entry::Leaf(s) => ruby_str(s),
+                        Entry::List(l) => format!("[{}]", l.iter().map(|s| ruby_str(s)).collect::<Vec<_>>().join(", ")),
                         Entry::Hash(h) => render(h),
                     }
                 };
@@ -122,7 +133,9 @@ pub fn inspect_form(body: &[u8]) -> String {
             keys.push(stripped[..end].to_string());
             rest = &stripped[end + 1..];
         }
-        if keys.iter().any(String::is_empty) {
+        let list = keys.len() > 1 && keys.last().is_some_and(String::is_empty);
+        let named = if list { &keys[..keys.len() - 1] } else { &keys[..] };
+        if named.iter().any(String::is_empty) {
             continue;
         }
         insert(&mut root, &keys, v.into_owned());
@@ -162,12 +175,18 @@ pub struct Who {
 
 /// Writes the row and answers its id (`error_report_id` in the JSON body).
 pub async fn log(ctx: &Ctx, parts: &Parts, raised: &Raised<'_>, request_context_id: &str) -> Result<i64, Fallback> {
+    log_team(ctx, parts, raised, request_context_id, "unknown").await
+}
+
+/// [`log`] for an exception raised in a file `config/teams/*.yml` owns
+/// (`CodeOwnership.for_backtrace`): `inst.team` is that team's name.
+pub async fn log_team(ctx: &Ctx, parts: &Parts, raised: &Raised<'_>, request_context_id: &str, team: &str) -> Result<i64, Fallback> {
     let who = Who {
         user_id: ctx.login.as_ref().map(|l| l.user.id),
         account_id: ctx.domain_root_account.id,
         session_id: ctx.session.as_ref().and_then(|x| x.session_id.clone()),
     };
-    Ok(log_for(ctx.app.db.default_pool(), ctx.clock.now_naive(), &who, parts, raised, request_context_id).await?)
+    Ok(log_for_team(ctx.app.db.default_pool(), ctx.clock.now_naive(), &who, parts, raised, request_context_id, team).await?)
 }
 
 /// [`log`] before a [`Ctx`] exists (a refusal inside `load_user`).
@@ -178,6 +197,18 @@ pub async fn log_for(
     parts: &Parts,
     raised: &Raised<'_>,
     request_context_id: &str,
+) -> Result<i64, canvas_db::Error> {
+    log_for_team(pool, now, who, parts, raised, request_context_id, "unknown").await
+}
+
+async fn log_for_team(
+    pool: &canvas_db::PgPool,
+    now: chrono::NaiveDateTime,
+    who: &Who,
+    parts: &Parts,
+    raised: &Raised<'_>,
+    request_context_id: &str,
+    team: &str,
 ) -> Result<i64, canvas_db::Error> {
     let header = |n: &str| parts.headers.get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
     let host = header("host").unwrap_or_else(|| "localhost".into());
@@ -192,7 +223,7 @@ pub async fn log_for(
     let filter = |s: &str| filter_query_string(s);
     let s = |v: &str| Y::Str(v.into());
     let mut data: Vec<(Y, Y)> = vec![
-        (s("inst.team"), s("unknown")),
+        (s("inst.team"), s(team)),
         (s("type"), Y::Nil),
         (s("response_code"), Y::Int(raised.response_code.into())),
         (s("request_id"), s(request_context_id)),
@@ -316,6 +347,7 @@ mod tests {
             r#"{"communication_channel" => {"token" => "registration_token", "type" => "push"}}"#
         );
         assert_eq!(inspect_form(b""), "{}");
+        assert_eq!(inspect_form(b"role[]=garbage&role[]=x"), r#"{"role" => ["garbage", "x"]}"#);
         assert_eq!(inspect_form(b"password=x&a=1"), r#"{"password" => "[FILTERED]", "a" => "1"}"#);
         assert_eq!(filter_query_string("?access_token=abc&x=1"), "?access_token=[FILTERED]&x=1");
     }
