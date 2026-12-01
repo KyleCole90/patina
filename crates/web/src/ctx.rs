@@ -188,6 +188,12 @@ impl<'a> TestHeaders<'a> {
     }
 }
 
+/// The request's clock (the test headers' in test mode), for layers that run
+/// before a handler builds its [`Ctx`].
+pub(crate) fn request_clock(app: &AppState, headers: &HeaderMap) -> Clock {
+    if app.test_mode { TestHeaders::read(headers).clock() } else { Clock::Real }
+}
+
 impl Ctx {
     pub async fn build(app: &AppState, parts: &Parts) -> Result<Ctx, CtxError> {
         Ctx::build_with_params(app, parts, None).await

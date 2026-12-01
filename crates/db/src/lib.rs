@@ -73,6 +73,7 @@ pub mod serializer_rows;
 pub mod serializer_course_rows;
 pub mod serializer_assignment_rows;
 pub mod settings;
+pub mod request_throttle;
 pub mod sis_jobs_rows;
 pub mod speedgrader_rows;
 pub mod submissions_checkpoints;

@@ -20,6 +20,9 @@ pub struct Session {
     pub persistence_token: Option<String>,
     /// `become_user_id`, an Integer or a String id in Rails.
     pub become_user_id: Option<String>,
+    /// `user_id`, the logged-in user's global id `load_user` stores for
+    /// the request throttle.
+    pub user_id: Option<String>,
     /// CAS or OIDC logins, whose expiry checks are not ported.
     pub external_login: bool,
     /// `pending_otp`: mid multi-factor login (`check_pending_otp`).
@@ -284,6 +287,7 @@ pub fn read_with_expiry(
         credentials,
         persistence_token,
         become_user_id: get("become_user_id").and_then(id_text),
+        user_id: get("user_id").and_then(id_text),
         external_login: get("cas_session").is_some_and(|v| *v != Value::Nil)
             || get("oidc_id_token_iss").is_some_and(|v| *v != Value::Nil),
         pending_otp: get("pending_otp").is_some_and(|v| !matches!(v, Value::Nil | Value::Bool(false))),
