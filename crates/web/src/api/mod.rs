@@ -104,12 +104,27 @@ where
     F: FnOnce(Call, Option<crate::file_store::UploadedFile>) -> Fut,
     Fut: Future<Output = Result<Response, Fallback>>,
 {
+    serve_json_upload_matching(app, req, move |name| name == field, handler).await
+}
+
+/// [`serve_json_upload`] for a file part whose name `field` accepts (e.g. any
+/// index of `attachments[n][uploaded_data]`).
+pub async fn serve_json_upload_matching<F, Fut>(
+    app: AppState,
+    req: Request,
+    field: impl Fn(&str) -> bool,
+    handler: F,
+) -> Response
+where
+    F: FnOnce(Call, Option<crate::file_store::UploadedFile>) -> Fut,
+    Fut: Future<Output = Result<Response, Fallback>>,
+{
     let (parts, body) = req.into_parts();
     let Ok(bytes) = to_bytes(body, MAX_BODY).await else {
         return crate::proxy::forward_parts(&app, parts, Body::empty(), "body too large").await;
     };
     let ct = parts.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
-    match split_upload(ct, &bytes, field) {
+    match split_upload(ct, &bytes, &field) {
         Some((text, file)) => {
             run(app, Request::from_parts(parts, Body::from(text)), true, true, Some(bytes), move |c| handler(c, Some(file))).await
         }
@@ -120,7 +135,7 @@ where
 /// The body without its one file part (named `field`, with a filename), and
 /// the file. `None` when anything else could be a file to Rack: another
 /// `filename=` or a second typed part.
-fn split_upload(ct: &str, body: &[u8], field: &str) -> Option<(Vec<u8>, crate::file_store::UploadedFile)> {
+fn split_upload(ct: &str, body: &[u8], field: &dyn Fn(&str) -> bool) -> Option<(Vec<u8>, crate::file_store::UploadedFile)> {
     if !ct.to_ascii_lowercase().starts_with("multipart/form-data") {
         return None;
     }
@@ -129,7 +144,7 @@ fn split_upload(ct: &str, body: &[u8], field: &str) -> Option<(Vec<u8>, crate::f
         return None;
     }
     let form = crate::file_store::parse_multipart(ct, body)?;
-    let file = form.file.filter(|f| f.field_name == field && f.filename.is_some())?;
+    let file = form.file.filter(|f| field(&f.field_name) && f.filename.is_some())?;
     let boundary = ct.split(';').skip(1).find_map(|p| {
         let (k, v) = p.trim().split_once('=')?;
         k.trim().eq_ignore_ascii_case("boundary").then(|| v.trim().trim_matches('"').to_string())
