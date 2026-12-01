@@ -471,6 +471,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
         .collect();
     let path = shell.fullpath.as_str();
     let title = page.title.unwrap_or_else(|| "Canvas LMS".into());
+    let header_title = page.header_title.unwrap_or_else(|| title.clone());
     let fonts_css = a.css_url("fonts", &variant).map_err(Fallback)?;
     let common_css = a.css_url("common", &variant).map_err(Fallback)?;
     if shell.brand.as_ref().is_some_and(|b| b.value("ic-brand-favicon").is_some() || b.value("ic-brand-apple-touch-icon").is_some()) {
@@ -539,6 +540,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
         .and_then(|t| {
             t.render(context! {
                 title,
+                header_title,
                 font_preloads => fonts,
                 fonts_css,
                 brand_css => shell.brand_url(a, "css", false),

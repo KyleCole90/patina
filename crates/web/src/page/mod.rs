@@ -95,6 +95,9 @@ impl Req {
 pub struct Page {
     /// `@page_title` or `provide :page_title`; the layout defaults it.
     pub title: Option<String>,
+    /// `provide :page_title` when `@page_title` is set too: the mobile
+    /// header shows it, the `<title>` shows `@page_title`. `None` uses `title`.
+    pub header_title: Option<String>,
     /// `provide :meta_description` (`<meta name="description">` in `_head`).
     pub meta_description: Option<String>,
     /// The action's `js_bundle` calls, in order.
@@ -359,7 +362,9 @@ fn before_actions(ctx: &Ctx, parts: &Parts, csrf_exempt_post: bool) -> Result<()
     // where the action has no `respond_to`
     let format = format_of(parts);
     if parts.uri.path().ends_with(".json")
-        || (format == Format::Other && !(format_of_xhr_json(parts) && renders_html_for_any_format(parts.uri.path())))
+        || (format == Format::Other
+            && !(format_of_xhr_json(parts) && renders_html_for_any_format(parts.uri.path()))
+            && !handles_any_format(parts.uri.path()))
     {
         return Err(Fallback("non-HTML format"));
     }
@@ -402,6 +407,14 @@ fn renders_html_for_any_format(path: &str) -> bool {
         .and_then(|rest| rest.split_once('/'))
         .is_some_and(|(id, action)| id.bytes().all(|b| b.is_ascii_digit()) && matches!(action, "modules" | "grades"));
     path == "/" || course_action
+}
+
+/// Actions whose handler answers every format itself (`media_objects#show`
+/// at `/media_attachments/:id/info`).
+fn handles_any_format(path: &str) -> bool {
+    path.strip_prefix("/media_attachments/")
+        .and_then(|rest| rest.strip_suffix("/info"))
+        .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
 }
 
 pub use layout::render;
