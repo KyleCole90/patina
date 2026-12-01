@@ -181,6 +181,7 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/test/mock_lti/login", ported(post(launches::mock_lti_login)))
         .route("/api/lti/authorize", ported(get(authorize::authorize)))
+        .route("/api/lti/courses/{course_id}/jwt_token", ported(get(launches::course_jwt_token)))
         .route(
             "/api/v1/accounts/{account_id}/lti_registrations",
             ported(get(lti_apps::account_lti_registrations_list)),

@@ -26,6 +26,8 @@ use super::{ContextKind, Env, Outcome, path_id, require_user};
 
 mod deep_linking;
 mod eula;
+mod jwt_token;
+pub(crate) use jwt_token::course_jwt_token;
 mod report_review;
 pub(crate) use report_review::launch_report;
 pub(crate) use eula::eula_launch_urls;
@@ -1652,7 +1654,25 @@ async fn build_lti1_html_params(
         resource_link_title: &tool.name,
         resource_type: Some(placement),
     };
-    lti1_html_params(req, course, tool, settings, effective_url, link_code, return_url, &shape, shard).await
+    lti1_html_params(&LaunchReq::of(req), course, tool, settings, effective_url, link_code, return_url, &shape, shard).await
+}
+
+/// What a 1.1 launch reads from the request: the context, and
+/// `request.host_with_port` and its scheme.
+pub(super) struct LaunchReq<'a> {
+    pub ctx: &'a crate::ctx::Ctx,
+    pub host: &'a str,
+    pub scheme: &'a str,
+}
+
+impl<'a> LaunchReq<'a> {
+    pub fn of(req: &'a page::Req) -> LaunchReq<'a> {
+        LaunchReq { ctx: &req.ctx, host: &req.host, scheme: &req.scheme }
+    }
+
+    fn base_url(&self) -> String {
+        format!("{}://{}", self.scheme, self.host)
+    }
 }
 
 /// What `LtiOutbound::ToolLaunch#generate` takes from its caller: the
@@ -1665,7 +1685,7 @@ struct LaunchShape<'a> {
 
 #[allow(clippy::too_many_arguments)]
 async fn lti1_html_params(
-    req: &page::Req,
+    req: &LaunchReq<'_>,
     course: &db::CourseRow,
     tool: &ExternalToolRow,
     settings: &Map<String, Value>,
@@ -1947,7 +1967,7 @@ pub(crate) async fn tag_launch(
         resource_type: None,
     };
     let mut params =
-        lti1_html_params(req, &course, &tool, &settings, &url, &context_id, &return_url, &shape, shard).await?;
+        lti1_html_params(&LaunchReq::of(req), &course, &tool, &settings, &url, &context_id, &return_url, &shape, shard).await?;
 
     if let Some(a) = assignment {
         // `ToolLaunch#for_assignment!`
