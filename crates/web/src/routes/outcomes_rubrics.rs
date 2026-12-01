@@ -15,6 +15,7 @@ mod academic_benchmark;
 pub(crate) mod common;
 pub(crate) mod html;
 mod live_assessments;
+mod no_context;
 mod lmgb;
 mod outcome_groups;
 mod outcome_imports;
@@ -159,6 +160,11 @@ pub fn routes() -> Router<AppState> {
         .route("/courses/{course_id}/rubric_associations/{id}", ported(delete(rw::course_assoc_destroy)))
         .route("/api/v1/courses/{course_id}/rubric_associations/{id}", ported(delete(rw::course_assoc_destroy)))
         .route("/accounts/{account_id}/rubric_associations/{id}", ported(delete(rw::account_assoc_destroy)))
+        // `/rubrics/...`: no context, so `require_context` 404s
+        .route("/rubrics", ported(no_context::every_method()))
+        .route("/rubrics/{id}", ported(no_context::every_method()))
+        .route("/rubrics/{rubric_id}/assessments", ported(no_context::every_method()))
+        .route("/rubrics/{rubric_id}/assessments/{id}", ported(no_context::every_method()))
         // LearningMasteryGradebookSettingsApiController & LmgbUserDetailsController (3 actions, 42 reqs)
         .route(
             "/api/v1/courses/{course_id}/learning_mastery_gradebook_settings",
