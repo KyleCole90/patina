@@ -245,7 +245,63 @@ async fn index_action(
     }
 }
 
+/// `POST /users/:user_id/pseudonyms` (the user page's Add Login modal).
+pub async fn create_web(
+    State(app): State<AppState>,
+    Path(user_id): Path<String>,
+    headers: axum::http::HeaderMap,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, move |call| async move {
+        // `format.html` redirects to the profile; only the JSON answer is here.
+        if !headers
+            .get(axum::http::header::ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|a| a.contains("application/json"))
+        {
+            return Err(Fallback("pseudonyms#create HTML format"));
+        }
+        // `flash[:notice] = ...` would merge into a flash already in the session.
+        if let Some(key) = call.ctx.app.cookie_key.as_ref() {
+            let sess = crate::routes::auth::session_cookie::SessionHash::from_headers(
+                key,
+                &headers,
+                call.ctx.clock.now().timestamp(),
+            );
+            if sess.get("flash").is_some() {
+                return Err(Fallback("pseudonyms#create with a flash in the session"));
+            }
+        }
+        let mut res = create_login(&call, None, Some(user_id)).await?;
+        // `render json: @pseudonym.errors` nests typed errors under `errors`;
+        // the port's 400 bodies are flat. Nothing is written before them.
+        if res.status() == StatusCode::BAD_REQUEST {
+            return Err(Fallback("pseudonyms#create validation errors"));
+        }
+        if res.status() == StatusCode::OK
+            && matches!(call.ctx.login.as_ref().map(|l| &l.source), Some(crate::auth::Source::Session))
+        {
+            crate::routes::accounts::reports_misc::add_flash_cookie(
+                &call,
+                &headers,
+                &mut res,
+                "notice",
+                "Account registered!",
+            );
+        }
+        Ok(res)
+    })
+    .await
+}
+
 async fn create_api_action(call: Call, raw_account_id: String) -> Outcome {
+    create_login(&call, Some(raw_account_id), None).await
+}
+
+/// `create`: the API form (`login[...]` on `/accounts/:id/logins`) or the
+/// web form (`pseudonym[...]` on `/users/:user_id/pseudonyms`).
+async fn create_login(call: &Call, raw_account_id: Option<String>, web_user_id: Option<String>) -> Outcome {
+    let web = web_user_id.is_some();
     let Some(login) = &call.ctx.login else {
         return Ok(call.error(ApiError::Unauthenticated));
     };
@@ -258,20 +314,33 @@ async fn create_api_action(call: Call, raw_account_id: String) -> Outcome {
         return Err(Fallback("reject_student_view_student"));
     }
 
-    let Some(account) = resolve_account(&call.ctx, &raw_account_id).await? else {
+    let Some(target_user_id) = get_target_user(call, web_user_id.as_deref(), actor_id).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
-    let Some(target_user_id) = get_target_user(&call, None, actor_id).await? else {
+    let account_raw = match &raw_account_id {
+        Some(raw) => raw.clone(),
+        None => {
+            // `params[:pseudonym].delete(:account_id)`, else `@domain_root_account`
+            let Some(Param::Hash(h)) = call.params.value("pseudonym") else {
+                return Err(Fallback("pseudonyms#create without pseudonym params"));
+            };
+            if h.get("account_id").is_some_and(|v| v.text() != Some(&call.ctx.domain_root_account.id.to_string())) {
+                return Err(Fallback("pseudonyms#create in another root account"));
+            }
+            call.ctx.domain_root_account.id.to_string()
+        }
+    };
+    let Some(account) = resolve_account(&call.ctx, &account_raw).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
-    if !account.is_root_account() {
+    if !web && !account.is_root_account() {
         return Ok(call.error(ApiError::Json(
             StatusCode::BAD_REQUEST,
             json!({ "message": "Action must be called on a root account." }),
         )));
     }
 
-    let login_map = match call.params.value("login") {
+    let login_map = match call.params.value(if web { "pseudonym" } else { "login" }) {
         Some(Param::Hash(h)) => h,
         _ => {
             return Ok(call.error(ApiError::Json(
@@ -365,6 +434,12 @@ async fn create_api_action(call: Call, raw_account_id: String) -> Outcome {
         .get("password")
         .and_then(Param::text)
         .map(str::to_string);
+    // The API copies `password` into `password_confirmation`; the web form sends both.
+    if web
+        && login_map.get("password_confirmation").and_then(Param::text).map(str::to_string) != requested_password
+    {
+        return Err(Fallback("pseudonyms#create password confirmation"));
+    }
     if login_map.contains_key("password") {
         if !perms.passwordable {
             return Ok(call.error(ApiError::Json(

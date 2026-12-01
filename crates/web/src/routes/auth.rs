@@ -67,7 +67,12 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/api/v1/users/{user_id}/tokens/{id}",
-            ported(get(tokens::show).put(tokens::update).delete(tokens::destroy)),
+            ported(
+                get(tokens::show)
+                    .put(tokens::update)
+                    .delete(tokens::destroy)
+                    .post(tokens::method_override),
+            ),
         )
         // ---- CommunicationChannelsController ----
         .route(
@@ -103,6 +108,7 @@ pub fn routes() -> Router<AppState> {
             ported(get(communication_channels::limit_reached_with_id)),
         )
         // ---- PseudonymsController ----
+        .route("/users/{user_id}/pseudonyms", ported(post(pseudonyms::create_web)))
         .route(
             "/api/v1/accounts/{account_id}/logins",
             ported(get(pseudonyms::index_account).post(pseudonyms::create_api)),

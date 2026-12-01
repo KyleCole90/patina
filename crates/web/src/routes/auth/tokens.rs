@@ -89,6 +89,22 @@ pub async fn destroy(
     api::serve(app, req, move |call| destroy_action(call, user_id, id)).await
 }
 
+/// `POST` with `_method` (Rack::MethodOverride, as `$.ajaxJSON` sends a DELETE).
+pub async fn method_override(
+    State(app): State<AppState>,
+    Path((user_id, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, move |call| async move {
+        match call.params.get("_method").map(str::to_ascii_lowercase).as_deref() {
+            Some("delete") => destroy_action(call, user_id, id).await,
+            Some("put") => update_action(call, user_id, id).await,
+            _ => Err(Fallback("tokens POST without a method override")),
+        }
+    })
+    .await
+}
+
 /// Shared `TokensController` before_actions:
 /// `require_registered_user`, `get_context`, `require_password_session`.
 async fn load_token_ctx(call: &Call, raw_user_id: &str) -> Result<Result<(i64, i64, i64), Response>, Fallback> {
