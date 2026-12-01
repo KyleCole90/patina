@@ -366,12 +366,16 @@ async fn terms_web_method_override(
 
 async fn enrollments_course_index(State(app): State<AppState>, Path(course): Path<String>, req: Request) -> Response {
     let lang = accept_language(&req);
-    web_api::serve(app, req, move |call| api::course_or_section_index(call, Some(course), None, lang)).await
+    let (req, raw) = match crate::routes::raw_request::RawRequest::split(req).await {
+        Ok(x) => x,
+        Err(res) => return res,
+    };
+    web_api::serve(app, req, move |call| api::course_or_section_index(call, Some(course), None, lang, Some(raw))).await
 }
 
 async fn enrollments_section_index(State(app): State<AppState>, Path(section): Path<String>, req: Request) -> Response {
     let lang = accept_language(&req);
-    web_api::serve(app, req, move |call| api::course_or_section_index(call, None, Some(section), lang)).await
+    web_api::serve(app, req, move |call| api::course_or_section_index(call, None, Some(section), lang, None)).await
 }
 
 async fn enrollments_user_index(State(app): State<AppState>, Path(user): Path<String>, req: Request) -> Response {

@@ -544,7 +544,11 @@ pub async fn data_bulk_update(
     Path(course_id): Path<String>,
     req: Request,
 ) -> Response {
-    api::serve_json(app, req, move |call| handle_data_bulk_update(call, course_id)).await
+    let (req, raw) = match crate::routes::raw_request::RawRequest::split(req).await {
+        Ok(x) => x,
+        Err(res) => return res,
+    };
+    api::serve_json(app, req, move |call| handle_data_bulk_update(call, course_id, raw)).await
 }
 
 pub async fn data_bulk_update_method_override(
@@ -553,16 +557,20 @@ pub async fn data_bulk_update_method_override(
     req: Request,
 ) -> Response {
     let hdr = super::header_method_override(&req);
+    let (req, raw) = match crate::routes::raw_request::RawRequest::split(req).await {
+        Ok(x) => x,
+        Err(res) => return res,
+    };
     api::serve_json(app, req, move |call| async move {
         match super::effective_post_override(&call, hdr).as_deref() {
-            Some("put") | Some("patch") => handle_data_bulk_update(call, course_id).await,
+            Some("put") | Some("patch") => handle_data_bulk_update(call, course_id, raw).await,
             _ => Err(Fallback("POST custom_gradebook_column_data bulk without _method override")),
         }
     })
     .await
 }
 
-async fn handle_data_bulk_update(call: Call, raw_course_id: String) -> Outcome {
+async fn handle_data_bulk_update(call: Call, raw_course_id: String, raw: crate::routes::raw_request::RawRequest) -> Outcome {
     let course = match load_course(&call, &raw_course_id).await? {
         Ok(c) => c,
         Err(res) => return Ok(res),
@@ -577,9 +585,8 @@ async fn handle_data_bulk_update(call: Call, raw_course_id: String) -> Outcome {
         _ => vec![],
     };
     if entries.is_empty() {
-        // `raise ActionController::BadRequest`: Rails writes an ErrorReport
-        // (with a Ruby backtrace) and renders its `error_report_id`
-        return Err(Fallback("custom column data BadRequest error report"));
+        // `raise ActionController::BadRequest`: an ErrorReport and its id
+        return raw.bad_request(&call, "evaluate", "ActionController::BadRequest", Some(("Course", course.id))).await;
     }
 
     struct BulkEntry {

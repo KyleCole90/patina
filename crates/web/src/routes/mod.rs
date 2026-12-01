@@ -39,6 +39,7 @@ mod registration;
 mod migrations;
 mod lti;
 mod gradebook;
+pub(crate) mod raw_request;
 mod microfrontends;
 
 use axum::Router;

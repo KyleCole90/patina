@@ -519,6 +519,8 @@ async fn resolve_role_ids_for_index(
     call: &Call,
     account_id: i64,
     root_account_id: i64,
+    raw: Option<&crate::routes::raw_request::RawRequest>,
+    context: Option<(&str, i64)>,
 ) -> Result<Result<Option<Vec<i64>>, Response>, Fallback> {
     let params = &call.params;
     let role_ids_raw = ruby_array(params, "role_id").unwrap_or_default();
@@ -536,9 +538,9 @@ async fn resolve_role_ids_for_index(
     for name in &role_names {
         let role = find_course_role_by_name(pool, root_account_id, &chain, name).await?;
         let Some(r) = role else {
-            // `ActionController::BadRequest` writes an ErrorReport (with a Ruby
-            // backtrace) and renders its `error_report_id`
-            return Err(Fallback("role not found (BadRequest)"));
+            // `raise ActionController::BadRequest, "role not found"`
+            let Some(raw) = raw else { return Err(Fallback("role not found (BadRequest)")) };
+            return Ok(Err(raw.bad_request(call, "unknown", "role not found", context).await?));
         };
         ids.push(r.id);
     }
@@ -750,6 +752,7 @@ pub async fn course_or_section_index(
     raw_course: Option<String>,
     raw_section: Option<String>,
     lang: Option<String>,
+    raw: Option<crate::routes::raw_request::RawRequest>,
 ) -> Outcome {
     check_english(&call, lang.as_deref()).await?;
     let numeric = uses_numeric_pagination(&call).await?;
@@ -832,7 +835,7 @@ pub async fn course_or_section_index(
             json!({"message": "Insufficient permissions to filter by SIS fields"}),
         )));
     }
-    let role_ids = match resolve_role_ids_for_index(&call, course.account_id, course.root_account_id).await? {
+    let role_ids = match resolve_role_ids_for_index(&call, course.account_id, course.root_account_id, raw.as_ref(), Some(("Course", course.id))).await? {
         Ok(r) => r,
         Err(res) => return Ok(res),
     };
@@ -1032,7 +1035,7 @@ async fn run_user_index(
                 Some(c) => (c.account_id, c.root_account_id),
                 None => (domain_root, domain_root),
             };
-            let role_ids = match resolve_role_ids_for_index(call, role_account, role_root).await? {
+            let role_ids = match resolve_role_ids_for_index(call, role_account, role_root, None, None).await? {
                 Ok(r) => r,
                 Err(res) => return Ok(res),
             };
@@ -1270,7 +1273,7 @@ async fn run_user_index(
         Some(c) => (c.account_id, c.root_account_id),
         None => (domain_root, domain_root),
     };
-    let role_ids = match resolve_role_ids_for_index(call, role_account, role_root).await? {
+    let role_ids = match resolve_role_ids_for_index(call, role_account, role_root, None, None).await? {
         Ok(r) => r,
         Err(res) => return Ok(res),
     };
