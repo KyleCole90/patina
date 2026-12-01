@@ -54,6 +54,11 @@ pub struct RowAttrs {
     /// `(from, to)`: the save assigned `to` the same time object as `from`,
     /// which Psych anchors and aliases.
     same_time: Option<(&'static str, &'static str)>,
+    /// `Time.zone` when it isn't UTC: its tzinfo name and each time's local
+    /// wall clock (`TimeWithZone#time`).
+    zone: Option<(String, Vec<(YamlTime, YamlTime)>)>,
+    /// Virtual attributes a save assigned (`lti_resource_link_custom_params`).
+    virtuals: Vec<(String, Yaml)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -97,10 +102,32 @@ impl RowAttrs {
         self.same_time = Some((from, to));
     }
 
+    /// Write times as `TimeWithZone`s in `zone` (a tzinfo name), `to_local`
+    /// giving each UTC time's wall clock there.
+    pub fn in_zone(&mut self, zone: &str, to_local: impl Fn(NaiveDateTime) -> NaiveDateTime) {
+        let locals = self
+            .attrs
+            .iter()
+            .filter_map(|(_, v)| match v {
+                Yaml::Time(t) => {
+                    let utc = NaiveDate::from_ymd_opt(t.year, u32::from(t.month), u32::from(t.day))?
+                        .and_hms_nano_opt(u32::from(t.hour), u32::from(t.min), u32::from(t.sec), t.nsec)?;
+                    let Yaml::Time(local) = yaml_time(to_local(utc)) else { return None };
+                    Some((*t, local))
+                }
+                _ => None,
+            })
+            .collect();
+        self.zone = Some((zone.to_string(), locals));
+    }
+
     /// Replace one attribute (the value a save assigned).
     pub fn set(&mut self, name: &str, value: Yaml) {
         if let Some(slot) = self.attrs.iter_mut().find(|(k, _)| k == name) {
             slot.1 = value;
+        } else if self.table == "assignments" && VIRTUAL_NIL_ATTRS.contains(&name) {
+            self.virtuals.retain(|(k, _)| k != name);
+            self.virtuals.push((name.to_string(), value));
         }
     }
 
@@ -137,13 +164,14 @@ impl RowAttrs {
         ordered.extend(entries);
         if self.table == "assignments" {
             for name in VIRTUAL_NIL_ATTRS {
-                ordered.push(((*name).to_string(), Yaml::Nil));
+                let v = self.virtuals.iter().find(|(k, _)| k == name).map_or(Yaml::Nil, |(_, v)| v.clone());
+                ordered.push(((*name).to_string(), v));
             }
         }
         let shared = shared_timestamps
             && matches!((self.get("created_at"), self.get("updated_at")), (Some(Yaml::Time(a)), Some(Yaml::Time(b))) if a == b);
 
-        let mut z = Zones { next_anchor: self.raw.as_ref().map_or(0, |r| r.anchors), zone: None, utc: None };
+        let mut z = Zones { next_anchor: self.raw.as_ref().map_or(0, |r| r.anchors), zone: None, utc: None, named: self.zone.as_ref() };
         let same_time = self.same_time.filter(|(from, to)| {
             matches!((self.get(from), self.get(to)), (Some(Yaml::Time(a)), Some(Yaml::Time(b))) if a == b)
         });
@@ -208,14 +236,17 @@ impl RowAttrs {
 
 /// Psych anchors, numbered in the order it meets repeated objects: every
 /// time shares `Time.zone`.
-struct Zones {
+struct Zones<'a> {
     next_anchor: u32,
     zone: Option<u32>,
     utc: Option<u32>,
+    named: Option<&'a (String, Vec<(YamlTime, YamlTime)>)>,
 }
 
-impl Zones {
+impl Zones<'_> {
     fn time_with_zone(&mut self, utc: R, t: YamlTime) -> R {
+        let name = self.named.map_or("Etc/UTC", |(n, _)| n.as_str()).to_string();
+        let local = self.named.and_then(|(_, l)| l.iter().find(|(u, _)| *u == t).map(|(_, l)| *l)).unwrap_or(t);
         let zone = match self.zone {
             Some(a) => R::Alias(a),
             None => {
@@ -225,7 +256,7 @@ impl Zones {
                     self.next_anchor,
                     Box::new(R::Object {
                         class: "ActiveSupport::TimeZone".into(),
-                        ivars: vec![(R::Str("name".into()), R::Str("Etc/UTC".into()))],
+                        ivars: vec![(R::Str("name".into()), R::Str(name))],
                     }),
                 )
             }
@@ -235,7 +266,7 @@ impl Zones {
             ivars: vec![
                 (R::Str("utc".into()), utc),
                 (R::Str("zone".into()), zone),
-                (R::Str("time".into()), R::Time(t)),
+                (R::Str("time".into()), R::Time(local)),
             ],
         }
     }
@@ -436,7 +467,7 @@ where
             )
         }
     };
-    Ok(RowAttrs { id: assignment_id, table, attrs, raw, associations, same_time: None })
+    Ok(RowAttrs { id: assignment_id, table, attrs, raw, associations, same_time: None, zone: None, virtuals: Vec::new() })
 }
 
 /// `simply_versioned keep: 10` for assignment overrides.
