@@ -347,7 +347,7 @@ async fn version_with_associations(pool: &canvas_db::PgPool, page_id: i64) -> Re
 /// `DiscussionCheckpointCreatorService` and then saves `duplicate_of` (its
 /// version 2), and the copy's own `duplicate_of` save is its version 2.
 #[allow(clippy::too_many_arguments)]
-async fn copy_checkpoints(
+pub(crate) async fn copy_checkpoints(
     call: &Call,
     course: &mdb::CourseRow,
     src_parent: i64,

@@ -12,7 +12,7 @@ pub(crate) use api_items::sequence_items_by_asset_id;
 mod api_items_writes;
 mod api_modules;
 mod api_modules_writes;
-mod duplicate_content;
+pub(crate) mod duplicate_content;
 mod assignment_info;
 mod html_fragments;
 mod html_views;
