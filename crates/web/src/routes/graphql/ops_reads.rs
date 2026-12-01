@@ -809,40 +809,89 @@ fn submission_json(
 /// `GetProgressOverview` (widget dashboard progress widget): `courses(ids:)`
 /// with `submissionStatistics(observedUserId:)`.
 async fn get_progress_overview(req: &GqlRequest) -> Outcome {
-    use super::ops_dashboard::{submission_is_graded, submission_is_missing, submission_seconds_late};
-    use canvas_db::graphql_dashboard as gdash;
-
     let pool = req.call.ctx.app.db.default_pool();
     let me = req.user_id;
-    let now = req.call.ctx.clock.now_naive();
     let ids = match req.variables.get("courseIds") {
         Some(Value::Array(a)) => a,
         _ => return Err(Fallback("graphql: GetProgressOverview non-list courseIds")),
     };
-    // `Course.where(id:)` has no ORDER BY: only one id is deterministic.
-    let [Value::String(raw)] = ids.as_slice() else {
-        return Err(Fallback("graphql: GetProgressOverview course id count"));
-    };
-    let course_id = legacy_id(raw).ok_or(Fallback("graphql: GetProgressOverview non-numeric course id"))?;
+    if ids.len() > 100 {
+        return Err(Fallback("graphql: GetProgressOverview more than 100 ids"));
+    }
+    let mut course_ids = Vec::new();
+    for v in ids {
+        let Value::String(raw) = v else {
+            return Err(Fallback("graphql: GetProgressOverview non-string course id"));
+        };
+        let id = legacy_id(raw).ok_or(Fallback("graphql: GetProgressOverview non-numeric course id"))?;
+        if !course_ids.contains(&id) {
+            course_ids.push(id);
+        }
+    }
     let observed = match var_id_str(req, "observedUserId")? {
         None => None,
         Some(s) if s.is_empty() => None,
         Some(s) => Some(legacy_id(&s).ok_or(Fallback("graphql: GetProgressOverview non-numeric observedUserId"))?),
     };
-
-    let exists = gdb::find_course(pool, course_id).await.map_err(db_err)?.is_some();
-    let readable = exists && course_rights(req, course_id).await?.0;
-    if !readable {
+    // `accessible_courses_by_ids`: the readable courses
+    let mut readable = Vec::new();
+    for &cid in &course_ids {
+        if gdb::find_course(pool, cid).await.map_err(db_err)?.is_some() && course_rights(req, cid).await?.0 {
+            readable.push(cid);
+        }
+    }
+    if readable.is_empty() {
         let mut data = Map::new();
         data.insert("courses".into(), Value::Array(vec![]));
         return Ok(req.call.json(data_response(data)));
     }
     require_utc(req, "graphql: GetProgressOverview non-UTC time zone").await?;
-    let (name, code) = rdb::course_name_code(pool, course_id)
-        .await
-        .map_err(db_err)?
-        .unwrap_or_default();
+    // `sort_by! { Canvas::ICU.collation_key(course.nickname_for(user)) }`.
+    // With distinct keys the order doesn't depend on the unordered
+    // `Course.where(id:)` read; equal names go to Rails.
+    let mut named = Vec::new();
+    for &cid in &readable {
+        let (name, code) = rdb::course_name_code(pool, cid).await.map_err(db_err)?.unwrap_or_default();
+        named.push((cid, name, code));
+    }
+    if readable.len() > 1 {
+        if rdb::any_course_alt_name(pool, &readable).await.map_err(db_err)? {
+            return Err(Fallback("graphql: GetProgressOverview friendly_name"));
+        }
+        let prefs = rdb::user_preferences_raw(pool, me).await.map_err(db_err)?;
+        let prefs = crate::routes::users::decode_prefs_hash(prefs.as_deref())?;
+        let nicks = crate::routes::dashboard::read_all_nicknames(pool, me, &prefs).await?;
+        let key = |cid: i64, name: &Option<String>| nicks.get(&cid).cloned().or_else(|| name.clone()).unwrap_or_default();
+        let keys: Vec<String> = named.iter().map(|(c, n, _)| key(*c, n)).collect();
+        let distinct: std::collections::HashSet<&String> = keys.iter().collect();
+        if distinct.len() != keys.len() || keys.iter().any(|k| k.chars().any(char::is_control)) {
+            return Err(Fallback("graphql: GetProgressOverview nickname ties"));
+        }
+        let order = rdb::icu_order(pool, &keys).await.map_err(db_err)?;
+        named.sort_by_key(|(c, n, _)| order.iter().position(|k| *k == key(*c, n)));
+    }
+    let mut out = Vec::new();
+    for (course_id, name, code) in named {
+        out.push(progress_course(req, course_id, observed, name, code).await?);
+    }
+    let mut data = Map::new();
+    data.insert("courses".into(), Value::Array(out));
+    Ok(req.call.json(data_response(data)))
+}
 
+/// One `GetProgressOverview` course with its `submissionStatistics`.
+async fn progress_course(
+    req: &GqlRequest,
+    course_id: i64,
+    observed: Option<i64>,
+    name: Option<String>,
+    code: Option<String>,
+) -> Result<Value, Fallback> {
+    use super::ops_dashboard::{submission_is_graded, submission_is_missing, submission_seconds_late};
+    use canvas_db::graphql_dashboard as gdash;
+    let pool = req.call.ctx.app.db.default_pool();
+    let me = req.user_id;
+    let now = req.call.ctx.clock.now_naive();
     // `submission_statistics(observed_user_id:)`
     let mut students: Vec<i64> = gdash::observed_students_in_courses(pool, me, &[course_id])
         .await
@@ -933,9 +982,7 @@ async fn get_progress_overview(req: &GqlRequest) -> Outcome {
     c.insert("name".into(), str_val(name.as_deref()));
     c.insert("courseCode".into(), str_val(code.as_deref()));
     c.insert("submissionStatistics".into(), stats);
-    let mut data = Map::new();
-    data.insert("courses".into(), Value::Array(vec![Value::Object(c)]));
-    Ok(req.call.json(data_response(data)))
+    Ok(Value::Object(c))
 }
 
 /// Static validation error for a root `Query` field this schema doesn't define

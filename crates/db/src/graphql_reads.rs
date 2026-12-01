@@ -1076,3 +1076,28 @@ pub async fn submission_in_group_assignment(pool: &PgPool, submission_id: i64) -
     .await?;
     Ok(found.is_some())
 }
+
+/// Any of the courses may have an `alt_name` setting (`friendly_name`
+/// for an elementary course).
+pub async fn any_course_alt_name(pool: &PgPool, ids: &[i64]) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM public.courses WHERE id = ANY($1) AND settings LIKE '%alt_name%')")
+        .bind(ids)
+        .fetch_one(pool)
+        .await
+}
+
+pub async fn user_preferences_raw(pool: &PgPool, user_id: i64) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar::<_, Option<String>>("SELECT preferences FROM public.users WHERE id = $1")
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await
+        .map(Option::flatten)
+}
+
+/// `values` in `Canvas::ICU.collation_key` order (`und-u-kn-true`).
+pub async fn icu_order(pool: &PgPool, values: &[String]) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT v FROM unnest($1::text[]) AS v ORDER BY v COLLATE public.\"und-u-kn-true\"")
+        .bind(values)
+        .fetch_all(pool)
+        .await
+}
