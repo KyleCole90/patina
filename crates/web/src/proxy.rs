@@ -56,6 +56,17 @@ async fn send(upstream: &Upstream, mut req: Request) -> Response {
     parts.authority = Some(upstream.authority.clone());
     *req.uri_mut() = Uri::from_parts(parts).expect("an origin-form URI plus scheme and authority");
     strip_hop_by_hop(req.headers_mut());
+    // as a reverse proxy does, so Rails' remote_ip and the request
+    // throttle's ip bucket see the client rather than this server
+    if let Some(peer) = crate::remote_ip::peer(&req) {
+        let forwarded = match req.headers().get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+            Some(prev) if !prev.trim().is_empty() => format!("{prev}, {peer}"),
+            _ => peer.to_string(),
+        };
+        if let Ok(v) = axum::http::HeaderValue::from_str(&forwarded) {
+            req.headers_mut().insert("x-forwarded-for", v);
+        }
+    }
 
     let mut res = match upstream.client.request(req).await {
         Ok(res) => {
