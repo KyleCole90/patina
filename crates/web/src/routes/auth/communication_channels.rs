@@ -38,11 +38,17 @@ pub async fn create_api(
     Path(user_id): Path<String>,
     req: Request,
 ) -> Response {
-    api::serve_json(app, req, move |call| create_action(call, Some(user_id))).await
+    let (parts, body) = req.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, 1 << 20).await else {
+        return crate::proxy::forward_parts(&app, parts, axum::body::Body::empty(), "body too large").await;
+    };
+    let raw = (parts.clone(), bytes.clone());
+    let req = Request::from_parts(parts, axum::body::Body::from(bytes));
+    api::serve_json(app, req, move |call| create_action(call, Some(user_id), Some(raw))).await
 }
 
 pub async fn create_web(State(app): State<AppState>, req: Request) -> Response {
-    api::serve_json(app, req, move |call| create_action(call, None)).await
+    api::serve_json(app, req, move |call| create_action(call, None, None)).await
 }
 
 pub async fn destroy_by_id(
@@ -205,7 +211,12 @@ async fn index_action(call: Call, raw_user_id: String) -> Outcome {
     Ok(api::with_link(call.json(Value::Array(items)), &link))
 }
 
-async fn create_action(call: Call, raw_user_id: Option<String>) -> Outcome {
+/// `raw`: the request as sent, for the `ErrorReport` of a push channel.
+async fn create_action(
+    call: Call,
+    raw_user_id: Option<String>,
+    raw: Option<(axum::http::request::Parts, axum::body::Bytes)>,
+) -> Outcome {
     let actor_id = match reject_fake_student(&call).await {
         Ok(id) => id,
         Err(res) => return res,
@@ -276,7 +287,7 @@ async fn create_action(call: Call, raw_user_id: Option<String>) -> Outcome {
                 json!({ "errors": { "type": "SNS is not configured for this developer key" } }),
             )));
         }
-        return Err(Fallback("SNS push notification endpoint creation"));
+        return push_endpoint(&call, tok, cc_param.get("token").and_then(Param::text), raw).await;
     }
 
     let build_pseudonym = !is_api && call.params.boolean("build_pseudonym");
@@ -649,4 +660,67 @@ fn is_valid_simple_email(s: &str) -> bool {
         return false;
     };
     !local.is_empty() && !domain.is_empty() && !domain.contains('@')
+}
+
+/// Where `Rails.application.credentials.sns_creds` can come from
+/// (`Canvas::Credentials`): the encrypted credentials, Vault, and in the test
+/// environment `config/credentials.test.yml`. The port reads only the last.
+fn sns_creds_possible() -> bool {
+    let root = std::path::PathBuf::from(std::env::var("CANVAS_ROOT").unwrap_or_else(|_| ".".into()));
+    if root.join("config/credentials.yml.enc").exists() || root.join("config/vault.yml").exists() {
+        return true;
+    }
+    if crate::api::outgoing_mail::rails_env() != "test" {
+        return false;
+    }
+    let text = std::fs::read_to_string(root.join("config/credentials.test.yml")).unwrap_or_default();
+    yaml_rust2::YamlLoader::load_from_str(&text)
+        .ok()
+        .and_then(|d| d.into_iter().next())
+        .is_some_and(|d| !d["sns_creds"].is_badvalue() && !d["sns_creds"].is_null())
+}
+
+/// The push branch past the `sns_arn` check: `NotificationEndpoint#create!`
+/// calls `DeveloperKey.sns(region:)`, which is nil without `sns_creds`, so
+/// `create_platform_endpoint` raises `NoMethodError` before any row is
+/// written: a 500 with its `ErrorReport`. With credentials (a real SNS call)
+/// or an existing endpoint, Rails answers.
+async fn push_endpoint(
+    call: &Call,
+    tok: &canvas_db::access_tokens::AccessToken,
+    token: Option<&str>,
+    raw: Option<(axum::http::request::Parts, axum::body::Bytes)>,
+) -> Outcome {
+    let Some((parts, body)) = raw else {
+        return Err(Fallback("SNS push notification endpoint creation"));
+    };
+    let ct = parts.headers.get(axum::http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+    if !ct.starts_with("application/x-www-form-urlencoded") || sns_creds_possible() {
+        return Err(Fallback("SNS push notification endpoint creation"));
+    }
+    let pool = call.ctx.app.db.default_pool();
+    if canvas_db::auth_push::endpoint_exists(pool, tok.id, token.unwrap_or("")).await? {
+        return Err(Fallback("push channel with an existing endpoint"));
+    }
+    let path_params = crate::api::error_report::route_path_parameters(&parts);
+    let path_params: Vec<(&str, &str)> = path_params.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let meta = format!("at={};dk={};o=communication_channels;n=create;", tok.id, tok.developer_key_id);
+    let raised = crate::api::error_report::Raised {
+        class: "NoMethodError",
+        message: "undefined method 'create_platform_endpoint' for nil",
+        response_code: 500,
+        meta_headers: &meta,
+        path_parameters: &path_params,
+        request_parameters: &crate::api::error_report::inspect_form(&body),
+        json: true,
+    };
+    let rcid = crate::api::error_report::request_context_id();
+    let id = crate::api::error_report::log(&call.ctx, &parts, &raised, &rcid).await?;
+    Ok(call.enc.render(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        json!({
+            "errors": [{ "message": "An error occurred.", "error_code": "internal_server_error" }],
+            "error_report_id": id,
+        }),
+    ))
 }

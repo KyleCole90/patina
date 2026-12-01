@@ -13,6 +13,8 @@
 //!   - `DELETE    /accounts/:account_id/authentication_providers/:id`
 //!   - `PUT       /accounts/:account_id/sso_settings`
 
+use std::time::Duration;
+
 use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
@@ -2108,5 +2110,88 @@ async fn update_sso_settings_action(
             "/accounts/{}/authentication_providers",
             account.id
         )))
+    }
+}
+
+/// `GET /accounts/:account_id/test_ldap_connections`
+/// (`authentication_providers#test_ldap_connection`): opens a TCP connection
+/// to each active LDAP provider's host and port, as `TCPSocket.open` does,
+/// and reports the result.
+pub async fn test_ldap_connections(State(app): State<AppState>, Path(account): Path<String>, req: Request) -> Response {
+    let wants_json = req
+        .headers()
+        .get(axum::http::header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|a| a.contains("application/json"));
+    let lang = crate::routes::courses::accept_language(&req);
+    api::serve(app, req, move |call| async move {
+        crate::routes::courses::english(&call, lang.as_deref()).await?;
+        let Some(account) = resolve_account(&call.ctx, &account).await? else {
+            return Err(Fallback("test_ldap_connections account not found"));
+        };
+        // `require_root_account_management`; its HTML refusals are pages
+        if let Some(resp) = check_root_account_management(&call, &account, true).await? {
+            if !wants_json {
+                return Err(Fallback("test_ldap_connections refused HTML"));
+            }
+            return Ok(resp);
+        }
+        let pool = call.ctx.app.db.default_pool();
+        let timeout = canvas_db::settings::get(pool, "test_ldap_connection_timeout")
+            .await
+            .map_err(|_| Fallback("db error"))?
+            .map(|v| v.trim().parse::<u64>().unwrap_or(0))
+            .unwrap_or(5);
+        let providers = db::list_active_auth_providers(pool, account.id).await.map_err(|_| Fallback("db error"))?;
+        let mut results = Vec::new();
+        for p in providers.iter().filter(|p| p.auth_type.as_deref() == Some("ldap")) {
+            let (Some(host), Some(port)) = (p.auth_host.clone(), p.auth_port) else {
+                return Err(Fallback("ldap provider without host or port"));
+            };
+            let error = ldap_connect_error(&host, port, timeout).await?;
+            results.push(json!({
+                "account_authorization_config_id": p.id,
+                "ldap_connection_test": error.is_none(),
+                "errors": error.map(|e| vec![json!({ "ldap_connection_test": e })]).unwrap_or_default(),
+            }));
+        }
+        Ok(call.json(Value::Array(results)))
+    })
+    .await
+}
+
+/// `AuthenticationProvider::LDAP#test_ldap_connection`'s error message, or
+/// `None` when the connection opened.
+async fn ldap_connect_error(host: &str, port: i32, timeout_secs: u64) -> Result<Option<String>, Fallback> {
+    let port = u16::try_from(port).map_err(|_| Fallback("ldap port"))?;
+    // `Timeout.timeout(0)` never times out
+    let deadline = if timeout_secs == 0 { Duration::from_secs(3600) } else { Duration::from_secs(timeout_secs) };
+    let attempt = tokio::time::timeout(deadline, async {
+        // `SocketError` (`Socket::ResolutionError`) when the host doesn't resolve
+        let addrs: Vec<std::net::SocketAddr> = match tokio::net::lookup_host((host, port)).await {
+            Ok(a) => a.collect(),
+            Err(_) => return Ok(Some(format!("Unknown host: {host}"))),
+        };
+        let mut last = None;
+        for addr in addrs {
+            match tokio::net::TcpStream::connect(addr).await {
+                Ok(_) => return Ok(None),
+                Err(e) => last = Some(e),
+            }
+        }
+        let Some(e) = last else { return Ok(Some(format!("Unknown host: {host}"))) };
+        // `SystemCallError#message`: the errno text, then the call
+        let text = match e.kind() {
+            std::io::ErrorKind::ConnectionRefused => "Connection refused",
+            std::io::ErrorKind::HostUnreachable => "No route to host",
+            std::io::ErrorKind::NetworkUnreachable => "Network is unreachable",
+            _ => return Err(Fallback("ldap connect error kind")),
+        };
+        Ok(Some(format!("{text} - connect(2) for \"{host}\" port {port}")))
+    })
+    .await;
+    match attempt {
+        Ok(r) => r,
+        Err(_) => Ok(Some("Timeout when connecting".to_string())),
     }
 }

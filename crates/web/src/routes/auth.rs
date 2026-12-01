@@ -9,6 +9,7 @@
 //! External SSO login callbacks (SAML/CAS/LDAP) remain proxied to Rails.
 
 mod auth_providers_page;
+mod cas;
 mod communication_channels;
 pub mod crypto;
 mod login;
@@ -16,6 +17,7 @@ pub(crate) use login::{LoginError, audit_login_registry, check_require_acceptanc
 pub(crate) mod login_redirect;
 mod login_pages;
 mod oauth2;
+mod otp;
 mod provider_debugging;
 mod providers;
 mod pseudonyms;
@@ -146,6 +148,7 @@ pub fn routes() -> Router<AppState> {
             ported(post(pseudonyms::forgot_password_web)),
         )
         // ---- LoginController & Login::CanvasController ----
+        .route("/accounts/{account_id}/test_ldap_connections", ported(get(providers::test_ldap_connections)))
         .route("/login", ported(get(login::login_new)))
         .route(
             "/login/canvas",

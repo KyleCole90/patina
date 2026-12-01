@@ -105,6 +105,12 @@ pub async fn login_new_with_id(
         "oauth",
         "oauth2",
     ];
+    if id == "otp" && req.method() == axum::http::Method::GET {
+        return crate::routes::auth::otp::new(State(app), req).await;
+    }
+    if id == "cas" {
+        return run_web(app, req, crate::routes::auth::cas::new_action).await;
+    }
     if RESERVED_LOGIN_SUBROUTES.contains(&id.as_str()) {
         let (parts, body) = req.into_parts();
         return proxy::forward_parts(&app, parts, body, "external/specialized login provider").await;
@@ -569,9 +575,6 @@ async fn canvas_create_action(
         params.get("pseudonym_session[remember_me]"),
         Some("1") | Some("true")
     );
-    if remember_me {
-        return Err(Fallback("remember_me SessionPersistenceToken"));
-    }
 
     if unique_id_raw.len() > 255 {
         return unsuccessful_login(
@@ -864,6 +867,28 @@ async fn canvas_create_action(
     };
     let _ = db::register_user_and_set_tz(pool, user.id, new_ws, new_tz, now).await;
 
+    // `PseudonymSession#save_cookie`: a `SessionPersistenceToken` and its
+    // `pseudonym_credentials` cookie for two weeks
+    let remember_cookie: Option<String> = if remember_me {
+        let salt = crate::routes::auth::crypto::random_hex(8);
+        let token = crate::routes::auth::crypto::random_hex(32);
+        // `Authlogic::CryptoProviders::BCrypt.encrypt(salt, token)`: cost 10, `$2a$`
+        let crypted = bcrypt::hash_with_result(format!("{salt}{token}"), 10)
+            .map_err(|_| Fallback("bcrypt"))?
+            .format_for_version(bcrypt::Version::TwoA);
+        let id = canvas_db::auth_remember::insert_session_persistence_token(pool, ps.id, &crypted, &salt, now)
+            .await
+            .map_err(|_| Fallback("db insert session_persistence_token"))?;
+        let value = format!("{id}::{}::{token}", ps.persistence_token);
+        let expires = (now_dt + chrono::Duration::weeks(2)).format("%a, %d %b %Y %H:%M:%S GMT");
+        let enc: String = form_urlencoded::byte_serialize(value.as_bytes()).collect();
+        // `secure` is Authlogic's default (`session_options[:secure]` is nil),
+        // and ActionDispatch writes a secure cookie only on an SSL request
+        origin.starts_with("https://").then(|| format!("pseudonym_credentials={enc}; path=/; expires={expires}; secure; httponly"))
+    } else {
+        None
+    };
+
     // 9. Audit login record
     let auth_uuid = random_uuid();
     let req_id = header_str(&parts.headers, "x-request-id")
@@ -895,6 +920,9 @@ async fn canvas_create_action(
         } else {
             redirect::found(&format!("{origin}/login/otp"))
         };
+        if let Some(c) = remember_cookie.as_deref().and_then(|c| c.parse().ok()) {
+            res.headers_mut().append(header::SET_COOKIE, c);
+        }
         res.headers_mut().append(header::SET_COOKIE, sess_cookie);
         res.headers_mut().append(header::SET_COOKIE, csrf_cookie);
         return Ok(res);
@@ -940,6 +968,9 @@ async fn canvas_create_action(
     } else {
         redirect::found(&redirect_target)
     };
+    if let Some(c) = remember_cookie.as_deref().and_then(|c| c.parse().ok()) {
+        res.headers_mut().append(header::SET_COOKIE, c);
+    }
     res.headers_mut().append(header::SET_COOKIE, sess_cookie);
     res.headers_mut().append(header::SET_COOKIE, csrf_cookie);
     Ok(res)
