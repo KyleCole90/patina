@@ -1,0 +1,238 @@
+//! Reads an LTI 1.3 `ResourceLinkRequest` (`Lti::Messages::JwtMessage`)
+//! needs beyond the tool and context rows.
+
+use sqlx::PgPool;
+
+/// The user columns the id_token claims read.
+#[derive(Debug, sqlx::FromRow)]
+pub struct LaunchUser {
+    pub name: Option<String>,
+    pub sortable_name: Option<String>,
+    pub avatar_image_url: Option<String>,
+    pub avatar_image_source: Option<String>,
+}
+
+pub async fn user(pool: &PgPool, id: i64) -> Result<Option<LaunchUser>, sqlx::Error> {
+    sqlx::query_as("SELECT name, sortable_name, avatar_image_url, avatar_image_source FROM public.users WHERE id = $1")
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+}
+
+/// `User#email`: `communication_channels.email.unretired.first&.path`.
+pub async fn email(pool: &PgPool, user_id: i64) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT path FROM public.communication_channels
+         WHERE user_id = $1 AND path_type = 'email' AND workflow_state <> 'retired'
+         ORDER BY position, id LIMIT 1",
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Whether any of the user's pseudonyms carry a SIS id (`$Person.sourcedId`).
+pub async fn has_sis_pseudonym(pool: &PgPool, user_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.pseudonyms WHERE user_id = $1 AND sis_user_id IS NOT NULL AND workflow_state <> 'deleted')",
+    )
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// `course.sis_source_id` (`$CourseSection.sourcedId`).
+pub async fn course_sis_source_id(pool: &PgPool, course_id: i64) -> Result<Option<String>, sqlx::Error> {
+    Ok(sqlx::query_scalar::<_, Option<String>>("SELECT sis_source_id FROM public.courses WHERE id = $1")
+        .bind(course_id)
+        .fetch_optional(pool)
+        .await?
+        .flatten())
+}
+
+/// `@user.observer_enrollments.current.where(course_id:)` exists.
+pub async fn observes_in_course(pool: &PgPool, user_id: i64, course_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.enrollments WHERE user_id = $1 AND course_id = $2
+           AND type = 'ObserverEnrollment' AND workflow_state NOT IN ('deleted', 'rejected', 'completed', 'inactive'))",
+    )
+    .bind(user_id)
+    .bind(course_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// `developer_key.scopes`, as the YAML text the column holds.
+pub async fn developer_key_scopes(pool: &PgPool, id: i64) -> Result<Option<String>, sqlx::Error> {
+    Ok(sqlx::query_scalar::<_, Option<String>>("SELECT scopes FROM public.developer_keys WHERE id = $1")
+        .bind(id)
+        .fetch_optional(pool)
+        .await?
+        .flatten())
+}
+
+/// The resource link of an assignment's first line item (`line_items.find(&:assignment_line_item?)`).
+#[derive(Debug, sqlx::FromRow)]
+pub struct ResourceLink {
+    pub id: i64,
+    pub resource_link_uuid: String,
+    pub custom: Option<String>,
+    pub lti_1_1_id: Option<String>,
+    pub title: Option<String>,
+}
+
+pub async fn assignment_resource_link(pool: &PgPool, assignment_id: i64) -> Result<Option<ResourceLink>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT l.id, l.resource_link_uuid::text AS resource_link_uuid, l.custom::text AS custom, l.lti_1_1_id, l.title
+         FROM (SELECT lti_resource_link_id FROM public.lti_line_items WHERE assignment_id = $1 ORDER BY created_at LIMIT 1) li
+         JOIN public.lti_resource_links l ON l.id = li.lti_resource_link_id",
+    )
+    .bind(assignment_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `content_tags.link_settings` of the launching tag.
+pub async fn tag_link_settings(pool: &PgPool, tag_id: i64) -> Result<Option<String>, sqlx::Error> {
+    Ok(sqlx::query_scalar::<_, Option<String>>("SELECT link_settings::text FROM public.content_tags WHERE id = $1")
+        .bind(tag_id)
+        .fetch_optional(pool)
+        .await?
+        .flatten())
+}
+
+/// `assignment.description`.
+pub async fn assignment_description(pool: &PgPool, id: i64) -> Result<Option<String>, sqlx::Error> {
+    Ok(sqlx::query_scalar::<_, Option<String>>("SELECT description FROM public.assignments WHERE id = $1")
+        .bind(id)
+        .fetch_optional(pool)
+        .await?
+        .flatten())
+}
+
+/// What `migrate_to_1_3_if_needed!` looks at: whether an active line item
+/// exists, and the primary resource link (`resource_link_uuid: lti_context_id`)
+/// with its `lti_1_1_id`.
+pub async fn migration_state(pool: &PgPool, assignment_id: i64) -> Result<(bool, bool, Option<(i64, Option<String>)>), sqlx::Error> {
+    let active_items: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.lti_line_items WHERE assignment_id = $1 AND workflow_state = 'active')",
+    )
+    .bind(assignment_id)
+    .fetch_one(pool)
+    .await?;
+    let any_links: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.lti_resource_links WHERE context_type = 'Assignment' AND context_id = $1)",
+    )
+    .bind(assignment_id)
+    .fetch_one(pool)
+    .await?;
+    let primary: Option<(i64, Option<String>)> = sqlx::query_as(
+        "SELECT l.id, l.lti_1_1_id FROM public.lti_resource_links l JOIN public.assignments a ON a.id = $1
+         WHERE l.context_type = 'Assignment' AND l.context_id = $1 AND l.resource_link_uuid::text = a.lti_context_id LIMIT 1",
+    )
+    .bind(assignment_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok((active_items, any_links, primary))
+}
+
+pub async fn set_lti_1_1_id(pool: &PgPool, link_id: i64, value: &str, now: chrono::NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.lti_resource_links SET lti_1_1_id = $2, updated_at = $3 WHERE id = $1")
+        .bind(link_id)
+        .bind(value)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// A tool behind an assignment's active asset processors, in the order
+/// `assignment.lti_asset_processors.preload(:context_external_tool)` loads them.
+#[derive(Debug, sqlx::FromRow)]
+pub struct ProcessorTool {
+    pub id: i64,
+    pub name: String,
+    pub context_type: Option<String>,
+    pub context_id: Option<i64>,
+    pub settings: Option<String>,
+    pub asset_processor_eula_required: Option<bool>,
+    pub developer_key_scopes: Option<String>,
+    /// the user's active acceptance's `accepted`
+    pub accepted: Option<bool>,
+}
+
+pub async fn asset_processor_tools(pool: &PgPool, assignment_id: i64, user_id: i64) -> Result<Vec<ProcessorTool>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT t.id, t.name, t.context_type, t.context_id, t.settings, t.asset_processor_eula_required,
+                dk.scopes AS developer_key_scopes,
+                (SELECT e.accepted FROM public.lti_asset_processor_eula_acceptances e
+                  WHERE e.user_id = $2 AND e.context_external_tool_id = t.id AND e.workflow_state = 'active'
+                  LIMIT 1) AS accepted
+         FROM (SELECT context_external_tool_id FROM public.lti_asset_processors
+               WHERE assignment_id = $1 AND workflow_state = 'active') ap
+         JOIN public.context_external_tools t ON t.id = ap.context_external_tool_id
+         LEFT JOIN public.developer_keys dk ON dk.id = t.developer_key_id",
+    )
+    .bind(assignment_id)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// An `Lti::AssetReport` with what `launch_report` and `ReportReviewRequest` read.
+#[derive(Debug, sqlx::FromRow)]
+pub struct ReportRow {
+    pub asset_processor_id: i64,
+    pub report_type: String,
+    pub visible_to_owner: Option<bool>,
+    pub extensions: Option<String>,
+    pub asset_uuid: String,
+    pub asset_attachment_id: Option<i64>,
+    pub asset_entry_version_id: Option<i64>,
+    pub asset_attempt: Option<i32>,
+    pub submission_id: Option<i64>,
+    pub submission_user_id: Option<i64>,
+    pub submission_lti_id: Option<String>,
+    pub submission_type: Option<String>,
+}
+
+pub async fn asset_report(pool: &PgPool, id: i64) -> Result<Option<ReportRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT r.lti_asset_processor_id AS asset_processor_id, r.report_type, r.visible_to_owner, r.extensions::text AS extensions,
+                a.uuid::text AS asset_uuid, a.attachment_id AS asset_attachment_id,
+                a.discussion_entry_version_id AS asset_entry_version_id, a.submission_attempt AS asset_attempt,
+                s.id AS submission_id, s.user_id AS submission_user_id, s.lti_id AS submission_lti_id, s.submission_type
+         FROM public.lti_asset_reports r
+         JOIN public.lti_assets a ON a.id = r.lti_asset_id
+         LEFT JOIN public.submissions s ON s.id = a.submission_id
+         WHERE r.id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// An `Lti::AssetProcessor` with its assignment.
+#[derive(Debug, sqlx::FromRow)]
+pub struct ProcessorRow {
+    pub context_external_tool_id: i64,
+    pub assignment_id: i64,
+    pub report: Option<String>,
+    pub custom: Option<String>,
+    pub course_id: Option<i64>,
+    pub assignment_title: Option<String>,
+    pub assignment_lti_context_id: Option<String>,
+}
+
+pub async fn asset_processor(pool: &PgPool, id: i64) -> Result<Option<ProcessorRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT p.context_external_tool_id, p.assignment_id, p.report::text AS report, p.custom::text AS custom,
+                CASE WHEN a.context_type = 'Course' THEN a.context_id END AS course_id,
+                a.title AS assignment_title, a.lti_context_id AS assignment_lti_context_id
+         FROM public.lti_asset_processors p JOIN public.assignments a ON a.id = p.assignment_id
+         WHERE p.id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}

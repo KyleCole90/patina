@@ -25,6 +25,10 @@ use super::settings::{
 use super::{ContextKind, Env, Outcome, path_id, require_user};
 
 mod eula;
+mod report_review;
+pub(crate) use report_review::launch_report;
+pub(crate) use eula::eula_launch_urls;
+mod resource_link;
 pub(crate) use eula::{account_eula_launch, course_eula_launch};
 use crate::AppState;
 use crate::api::{self, ApiError, Fallback};
@@ -1750,7 +1754,7 @@ pub(crate) async fn tag_launch(
         return Err(Fallback("assignments#show external_tool no matching tool"));
     };
     if tool.lti_version == "1.3" {
-        return Err(Fallback("lti 1.3 html launch"));
+        return lti13_tag_launch(req, shell, &course, &tool, tag, assignment).await;
     }
     // `@tool.quiz_lti?` (the native-experience redirect, the student view
     // button) must agree with `@assignment.quiz_lti?` (return url, rubrics)
@@ -1915,6 +1919,65 @@ pub(crate) async fn tag_launch(
         selection_width: settings.get("selection_width").cloned().unwrap_or(Value::Null),
         selection_height: settings.get("selection_height").cloned().unwrap_or(Value::Null),
         new_tab,
+        success_url,
+        tool_form_id,
+        form_submit_delay,
+        html,
+    })
+}
+
+/// [`tag_launch`] for a 1.3 tool: `generate_post_payload_for_assignment`'s
+/// login-initiation form in the same iframe page.
+async fn lti13_tag_launch(
+    req: &page::Req,
+    shell: &Shell,
+    course: &db::CourseRow,
+    tool: &ExternalToolRow,
+    tag: &TagLaunch<'_>,
+    assignment: Option<&AssignmentLaunchArgs<'_>>,
+) -> Result<AssignmentLaunch, Fallback> {
+    let Some(a) = assignment else {
+        return Err(Fallback("lti 1.3 html launch"));
+    };
+    if a.quiz_lti || tool.tool_id.as_deref() == Some("Quizzes 2") {
+        return Err(Fallback("lti 1.3 quiz_lti launch"));
+    }
+    let pool = req.ctx.app.db.default_pool();
+    let settings = parse_settings(tool.settings.as_deref())?;
+    let base_url = req.base_url();
+    let success_url = format!("{base_url}/courses/{}/{}", course.id, tag.tab);
+    let return_url = if tag.new_tab {
+        success_url.clone()
+    } else {
+        format!("{base_url}/courses/{}/external_content/success/external_tool_redirect", course.id)
+    };
+    let form = resource_link::assignment_login(req, shell, course, tool, &settings, tag, a, &return_url).await?;
+    let tool_form_id = (u32::from_str_radix(&random_hex(4), 16).unwrap_or(0) % 1000).to_string();
+    let analytics_id = tool
+        .tool_id
+        .clone()
+        .unwrap_or_else(|| host_of_url(&form.action).unwrap_or_else(|| "unknown".into()));
+    let html = render_launch_iframe_html(
+        &form.action,
+        form.params.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+        Some(&tool_form_id),
+        &random_uuid_v4(),
+        if tag.new_tab { "window" } else { "" },
+        &analytics_id,
+        &path_of_url(&form.action),
+        "tool_launch",
+        tag.title,
+        "100%",
+        "100%",
+    );
+    let delay_key = format!("interop_8200_delay_form_submit_{}", shell.global_id(shell.root.id));
+    let form_submit_delay = canvas_db::settings::get(pool, &delay_key).await?.filter(|s| !s.is_empty());
+    Ok(AssignmentLaunch {
+        tool_id: tool.id,
+        tool_name: tool.name.clone(),
+        selection_width: settings.get("selection_width").cloned().unwrap_or(Value::Null),
+        selection_height: settings.get("selection_height").cloned().unwrap_or(Value::Null),
+        new_tab: tag.new_tab,
         success_url,
         tool_form_id,
         form_submit_delay,
@@ -2176,6 +2239,7 @@ fn render_lti_message_html<K: AsRef<str>, V: AsRef<str>>(
         selection_width,
         selection_height,
     );
+    html.push_str("<!--Show partial rubrics ERB if enhanced_rubrics_assignments is not enabled or in Student View-->");
     html.push_str("<div id=\"module_sequence_footer\"></div>");
     html
 }

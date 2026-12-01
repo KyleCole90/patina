@@ -11,13 +11,13 @@ use super::*;
 use crate::page::Req;
 
 /// `Lti::RedisMessageClient::LTI_1_3_PREFIX`, `TTL` and the hint lifespan.
-const ID_TOKEN_PREFIX: &str = "external_tool:id_token:";
-const CACHE_TTL: i64 = 300;
-const HINT_LIFESPAN: i64 = 300;
+pub(super) const ID_TOKEN_PREFIX: &str = "external_tool:id_token:";
+pub(super) const CACHE_TTL: i64 = 300;
+pub(super) const HINT_LIFESPAN: i64 = 300;
 
-const EULA_USER_SCOPE: &str = "https://purl.imsglobal.org/spec/lti/scope/eula/user";
-const EULA_DEPLOYMENT_SCOPE: &str = "https://purl.imsglobal.org/spec/lti/scope/eula/deployment";
-const CLAIM: &str = "https://purl.imsglobal.org/spec/lti/claim/";
+pub(super) const EULA_USER_SCOPE: &str = "https://purl.imsglobal.org/spec/lti/scope/eula/user";
+pub(super) const EULA_DEPLOYMENT_SCOPE: &str = "https://purl.imsglobal.org/spec/lti/scope/eula/deployment";
+pub(super) const CLAIM: &str = "https://purl.imsglobal.org/spec/lti/claim/";
 
 pub async fn course_eula_launch(
     State(app): State<AppState>,
@@ -36,23 +36,23 @@ pub async fn account_eula_launch(
 }
 
 /// The launch context (`Course` or `Account`).
-struct LaunchCtx {
-    kind: &'static str,
-    id: i64,
-    name: String,
-    label: Option<String>,
-    lti_context_id: Option<String>,
-    account_id: i64,
-    root_account_id: i64,
+pub(super) struct LaunchCtx {
+    pub kind: &'static str,
+    pub id: i64,
+    pub name: String,
+    pub label: Option<String>,
+    pub lti_context_id: Option<String>,
+    pub account_id: i64,
+    pub root_account_id: i64,
 }
 
-enum CtxShell {
+pub(super) enum CtxShell {
     Course(CourseShell),
     Account(AccountShell),
 }
 
 /// `Canvas::Security.config["lti_iss"]` from config/security.yml.
-fn lti_iss() -> Option<String> {
+pub(super) fn lti_iss() -> Option<String> {
     let root = std::env::var("CANVAS_ROOT").unwrap_or_else(|_| ".".into());
     let text = std::fs::read_to_string(format!("{root}/config/security.yml")).ok()?;
     let line = text.lines().find(|l| l.trim_start().starts_with("lti_iss:"))?;
@@ -61,7 +61,7 @@ fn lti_iss() -> Option<String> {
 }
 
 /// `Lti::SubstitutionsHelper#all_roles("lti1_3")`.
-async fn all_roles_lti13(
+pub(super) async fn all_roles_lti13(
     pool: &canvas_db::PgPool,
     user_id: i64,
     course_id: Option<i64>,
@@ -114,7 +114,7 @@ async fn all_roles_lti13(
 }
 
 /// `Lti::V1p1::Asset.opaque_identifier_for(context)`, saving the id if unset.
-async fn context_opaque_id(req: &Req, c: &LaunchCtx, shard: i64) -> Result<String, Fallback> {
+pub(super) async fn context_opaque_id(req: &Req, c: &LaunchCtx, shard: i64) -> Result<String, Fallback> {
     if let Some(id) = &c.lti_context_id {
         return Ok(id.clone());
     }
@@ -219,32 +219,8 @@ async fn eula_launch(req: Req, kind: &'static str, raw_ctx_id: String, raw_tool_
     };
     // `unexpanded_custom_parameters`: the tool's custom fields plus the EULA's
     let mut custom = Map::new();
-    // `expand_variables!`: only `$Canvas.user.id` is ported (a 1.3 tool gets
-    // numbers as strings)
-    let expand = |v: &Value| -> Result<Value, Fallback> {
-        match v {
-            Value::String(s) if s == "$Canvas.user.id" => Ok(json!(login.user.id.to_string())),
-            Value::String(s) if s.contains('$') => Err(Fallback("eula_launch custom variable expansion")),
-            Value::String(_) => Ok(v.clone()),
-            _ => Err(Fallback("eula_launch non-string custom field")),
-        }
-    };
-    // `set_custom_fields(nil)`, then `slice! "custom_"` on each key
-    if let Some(fields) = settings.get("custom_fields") {
-        let fields = fields.as_object().ok_or(Fallback("eula_launch non-hash custom_fields"))?;
-        for (k, v) in fields {
-            let mut key: String = k
-                .chars()
-                .map(|ch| if ch.is_alphanumeric() || ch == '_' { ch } else { '_' })
-                .collect::<String>()
-                .to_lowercase();
-            if !key.starts_with("custom_") {
-                key = format!("custom_{key}");
-            }
-            let key = key.replacen("custom_", "", 1);
-            custom.insert(key, expand(v)?);
-        }
-    }
+    let expand = |v: &Value| expand_custom_value(v, login.user.id);
+    tool_custom_fields(&settings, &mut custom, login.user.id)?;
     // `eula_custom_fields`: values `to_s`
     if let Some(fields) = eula.get("custom_fields").and_then(Value::as_object) {
         for (k, v) in fields {
@@ -367,16 +343,34 @@ async fn eula_launch(req: Req, kind: &'static str, raw_ctx_id: String, raw_tool_
         ("lti_storage_target".into(), "post_message_forwarding".into()),
     ];
 
-    let label = label_for(&tool, &settings, None, "en");
-    let analytics_id = tool.tool_id.clone().unwrap_or_else(|| host_of_url(&login_url).unwrap_or_else(|| "unknown".into()));
+    render_launch_page(&req, &shell, cshell, &tool, &settings, &login_url, &params, c.kind, c.id).await
+}
+
+/// The borderless page `Lti::AppUtil.display_template("borderless")`
+/// renders around a 1.3 login-initiation form.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn render_launch_page(
+    req: &Req,
+    shell: &Shell,
+    cshell: CtxShell,
+    tool: &ExternalToolRow,
+    settings: &Map<String, Value>,
+    login_url: &str,
+    params: &[(String, String)],
+    ctx_kind: &str,
+    ctx_id: i64,
+) -> Result<Response, Fallback> {
+    let pool = req.ctx.app.db.default_pool();
+    let label = label_for(tool, settings, None, "en");
+    let analytics_id = tool.tool_id.clone().unwrap_or_else(|| host_of_url(login_url).unwrap_or_else(|| "unknown".into()));
     let html = render_lti_message_html(
-        &login_url,
+        login_url,
         params.iter().map(|(k, v)| (k.as_str(), v.as_str())),
         None,
         &random_uuid_v4(),
         "self",
         &analytics_id,
-        &path_of_url(&login_url),
+        &path_of_url(login_url),
         "tool_launch",
         &label,
         "100%",
@@ -385,8 +379,8 @@ async fn eula_launch(req: Req, kind: &'static str, raw_ctx_id: String, raw_tool_
     let mut page = Page::default();
     page.title = Some(label);
     page.js_bundles.push("external_tools_show");
-    let enhanced = page_flag_enabled(&req, &shell, canvas_db::feature_flags::ContextRef::Account(shell.site_admin), "enhanced_rubrics_assignments").await?
-        && page_flag_enabled(&req, &shell, match c.kind { "Course" => canvas_db::feature_flags::ContextRef::Course(c.id), _ => canvas_db::feature_flags::ContextRef::Account(c.id) }, "enhanced_rubrics").await?;
+    let enhanced = page_flag_enabled(req, shell, canvas_db::feature_flags::ContextRef::Account(shell.site_admin), "enhanced_rubrics_assignments").await?
+        && page_flag_enabled(req, shell, match ctx_kind { "Course" => canvas_db::feature_flags::ContextRef::Course(ctx_id), _ => canvas_db::feature_flags::ContextRef::Account(ctx_id) }, "enhanced_rubrics").await?;
     if !enhanced {
         page.js_bundles.push("edit_rubric");
     }
@@ -402,9 +396,88 @@ async fn eula_launch(req: Req, kind: &'static str, raw_ctx_id: String, raw_tool_
     // `js_env` runs only from the view (`lti/_launch_iframe`)
     page.js_env_from_view = true;
     page.content = html;
-    page::render(&req, &shell, page).await
+    page::render(req, shell, page).await
 }
 
 fn iss_value(cached: &Value) -> String {
     cached["post_payload"]["iss"].as_str().unwrap_or_default().to_string()
+}
+
+/// `Lti::EulaUiService.eula_launch_urls(user:, assignment:)`: the EULA
+/// launches a student still has to accept, for the assignment page's ENV.
+/// The caller checks the root account's `lti_asset_processor` flag.
+pub(crate) async fn eula_launch_urls(
+    pool: &canvas_db::PgPool,
+    host: &str,
+    user_id: i64,
+    assignment_id: i64,
+) -> Result<Value, Fallback> {
+    let tools = canvas_db::lti13_launch::asset_processor_tools(pool, assignment_id, user_id).await?;
+    let mut seen = Vec::new();
+    let mut out = Vec::new();
+    for t in tools {
+        if seen.contains(&t.id) {
+            continue;
+        }
+        seen.push(t.id);
+        let settings = parse_settings(t.settings.as_deref())?;
+        // `eula_enabled?`: the first `LtiEulaRequest` message setting's `enabled`
+        let enabled = settings
+            .get("message_settings")
+            .and_then(Value::as_array)
+            .and_then(|a| a.iter().find(|m| m.get("type").and_then(Value::as_str) == Some("LtiEulaRequest")))
+            .and_then(|m| m.get("enabled"))
+            .is_some_and(|v| !matches!(v, Value::Null | Value::Bool(false)));
+        if !enabled || t.asset_processor_eula_required == Some(false) {
+            continue;
+        }
+        let scopes = match t.developer_key_scopes.as_deref() {
+            None => Vec::new(),
+            Some(text) => match canvas_core::yaml::decode(text).map_err(|_| Fallback("eula_launch_urls scopes yaml"))? {
+                canvas_core::yaml::Value::Array(a) => a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
+                canvas_core::yaml::Value::Nil => Vec::new(),
+                _ => return Err(Fallback("eula_launch_urls scopes yaml")),
+            },
+        };
+        if !scopes.iter().any(|s| s == EULA_USER_SCOPE) || t.accepted == Some(true) {
+            continue;
+        }
+        let url = match (t.context_type.as_deref(), t.context_id) {
+            (Some("Course"), Some(id)) => format!("http://{host}/courses/{id}/external_tools/{}/eula_launch", t.id),
+            (Some("Account"), Some(id)) => format!("http://{host}/accounts/{id}/external_tools/{}/eula_launch", t.id),
+            _ => return Err(Fallback("eula_launch_urls tool context")),
+        };
+        out.push(json!({ "name": t.name, "url": url }));
+    }
+    Ok(Value::Array(out))
+}
+
+/// `expand_variables!` on one custom value: only `$Canvas.user.id` is ported
+/// (a 1.3 tool gets numbers as strings).
+pub(super) fn expand_custom_value(v: &Value, user_id: i64) -> Result<Value, Fallback> {
+    match v {
+        Value::String(s) if s == "$Canvas.user.id" => Ok(json!(user_id.to_string())),
+        Value::String(s) if s.contains('$') => Err(Fallback("lti 1.3 custom variable expansion")),
+        Value::String(_) => Ok(v.clone()),
+        _ => Err(Fallback("lti 1.3 non-string custom field")),
+    }
+}
+
+/// `set_custom_fields(nil)`, then `slice! "custom_"` on each key, expanded.
+pub(super) fn tool_custom_fields(settings: &Map<String, Value>, custom: &mut Map<String, Value>, user_id: i64) -> Result<(), Fallback> {
+    let Some(fields) = settings.get("custom_fields") else { return Ok(()) };
+    let fields = fields.as_object().ok_or(Fallback("lti 1.3 non-hash custom_fields"))?;
+    for (k, v) in fields {
+        let mut key: String = k
+            .chars()
+            .map(|ch| if ch.is_alphanumeric() || ch == '_' { ch } else { '_' })
+            .collect::<String>()
+            .to_lowercase();
+        if !key.starts_with("custom_") {
+            key = format!("custom_{key}");
+        }
+        let key = key.replacen("custom_", "", 1);
+        custom.insert(key, expand_custom_value(v, user_id)?);
+    }
+    Ok(())
 }

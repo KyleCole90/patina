@@ -16,7 +16,7 @@ mod launches;
 mod lti_api;
 mod lti_apps;
 pub(crate) use external_tools::serialize_tools;
-pub(crate) use launches::{AssignmentLaunchArgs, TagLaunch, assignment_launch, tag_launch};
+pub(crate) use launches::{AssignmentLaunchArgs, TagLaunch, assignment_launch, eula_launch_urls, tag_launch};
 pub(crate) use lti_apps::lti1_launch_definition;
 mod originality_reports;
 pub mod settings;
@@ -132,6 +132,10 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/accounts/{account_id}/external_tools/{id}/eula_launch",
             ported(get(launches::account_eula_launch)),
+        )
+        .route(
+            "/asset_processors/{asset_processor_id}/reports/{report_id}/launch",
+            ported(get(launches::launch_report)),
         )
         .route("/test/mock_lti/login", ported(post(launches::mock_lti_login)))
         .route(

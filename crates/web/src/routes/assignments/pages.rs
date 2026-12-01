@@ -2092,10 +2092,15 @@ async fn show_assignment_inner(
     if a_row.turnitin_enabled
         || a_row.vericite_enabled
         || store::assignment_has_config_tool_lookup(pool, asg_id).await?
-        || store::assignment_has_active_asset_processors(pool, asg_id).await?
     {
         return Err(Fallback("assignments#show plagiarism or annotation or asset_processor"));
     }
+    // `asset_processor_eula_js_env`: `Lti::EulaUiService.eula_launch_urls`
+    let eula_launch_urls = if fenv.feature_enabled(&root_target, "lti_asset_processor").await? {
+        crate::routes::lti::eula_launch_urls(pool, &shell.default_host, me, asg_id).await?
+    } else {
+        json!([])
+    };
 
     let is_admin = ctx.can("read_as_admin");
     let in_module = store::assignment_in_any_context_module(pool, asg_id).await?;
@@ -2249,7 +2254,7 @@ async fn show_assignment_inner(
             "media_comment_asset_string".into(),
             Value::String(format!("user_{me}")),
         );
-        env.insert("ASSET_PROCESSOR_EULA_LAUNCH_URLS".into(), json!([]));
+        env.insert("ASSET_PROCESSOR_EULA_LAUNCH_URLS".into(), eula_launch_urls.clone());
         env.insert(
             "OBSERVER_OPTIONS".into(),
             // `observed_users`: a student with an own enrollment sees only themself.
@@ -3229,7 +3234,7 @@ async fn show_assignment_inner(
         .await?
         .is_some_and(|t| matches!(t.as_str(), "StudentEnrollment" | "StudentViewEnrollment"))
     {
-        env.insert("ASSET_PROCESSOR_EULA_LAUNCH_URLS".into(), json!([]));
+        env.insert("ASSET_PROCESSOR_EULA_LAUNCH_URLS".into(), eula_launch_urls.clone());
     }
 
     let page = ctx.page_k5_mode(
@@ -3743,7 +3748,13 @@ async fn show_classic_student_view(
         Value::String(format!("user_{me}")),
     );
     if is_student_enrolled {
-        env.insert("ASSET_PROCESSOR_EULA_LAUNCH_URLS".into(), json!([]));
+        // `Lti::EulaUiService.eula_launch_urls`
+        let urls = if fenv.feature_enabled(root_target, "lti_asset_processor").await? {
+            crate::routes::lti::eula_launch_urls(pool, &shell.default_host, me, asg_id).await?
+        } else {
+            json!([])
+        };
+        env.insert("ASSET_PROCESSOR_EULA_LAUNCH_URLS".into(), urls);
     }
     env.insert("COURSE_ID".into(), json!(course_id));
     env.insert(
