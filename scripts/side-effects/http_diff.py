@@ -87,7 +87,8 @@ puts JSON.generate({uid: p.unique_id, p: p.id, u: u.global_id, token: t.full_tok
     ck = jar(ck, h)
     # 2. second request: the bucket is user:<global id>
     s, h, b = req(base, "GET", "/api/v1/users/self", ck)
-    r["second cookie request"] = {**summary(s, h, "rust" if "x-request-context-id" not in h else "rails"), "session": session_keys(h)}
+    r["second cookie request"] = {**summary(s, h, "rust" if "x-request-context-id" not in h else "rails"), "session": session_keys(h),
+                                  "X-Canvas-User-Id": h.get("X-Canvas-User-Id") == str(u["u"]), "X-Canvas-Real-User-Id": h.get("X-Canvas-Real-User-Id")}
     r["redis keys after cookie requests"] = norm_keys(redis("keys", "request_throttling:*").split(), names)
     r["user bucket ttl"] = int(redis("ttl", f"request_throttling:user:{u['u']}") or -9) > 3500
     # 3. token request
