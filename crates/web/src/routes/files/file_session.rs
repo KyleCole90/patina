@@ -10,7 +10,9 @@ use crate::AppState;
 use crate::api::{self, Fallback};
 use crate::routes::auth::session_cookie::{SessionHash, clean_return_to};
 
-pub(super) async fn clear_file_session(State(app): State<AppState>, req: Request) -> Response {
+pub(super) async fn clear_file_session(State(app): State<AppState>, mut req: Request) -> Response {
+    // `load_user`'s `invalidate_session` is ported below
+    req.extensions_mut().insert(crate::ctx::AllowVoidedSession);
     let headers = req.headers().clone();
     let fullpath = req.uri().path_and_query().map_or("/", |p| p.as_str()).to_string();
     api::serve(app, req, move |call| async move {
@@ -20,7 +22,11 @@ pub(super) async fn clear_file_session(State(app): State<AppState>, req: Request
         let test_login = call.ctx.app.test_mode && headers.contains_key("x-canvas-test-pseudonym");
         let stale = test_login
             || call.ctx.session.as_ref().is_some_and(|s| s.credentials.is_some() || s.persistence_token.is_some());
-        let voided = voided_by_logout(&call, &headers).await?;
+        let voided = call.ctx.voided_session;
+        if voided && crate::routes::auth::session_cookie::has_remember_me_cookie(&headers) {
+            // `PseudonymSession#destroy` also clears the remember-me cookie
+            return Err(Fallback("file_session voided session with remember me"));
+        }
         if stale && call.ctx.login.is_none() && !voided {
             return Err(Fallback("file_session invalidated session"));
         }
@@ -92,35 +98,4 @@ pub(super) async fn clear_file_session(State(app): State<AppState>, req: Request
         Ok(res)
     })
     .await
-}
-
-/// `load_user` finds a login (the session's credentials, or the test
-/// header's pseudonym) and voids the session because the user logged out
-/// after it was refreshed: `Time.at(cookie seconds) < last_logged_out`
-/// with the logout's microseconds, and a logout in the future ignored
-/// (`invalidate_session`). A remember-me cookie, which
-/// `PseudonymSession#destroy` also clears, isn't modeled.
-async fn voided_by_logout(call: &api::Call, headers: &axum::http::HeaderMap) -> Result<bool, Fallback> {
-    let Some(sess) = &call.ctx.session else { return Ok(false) };
-    let pool = call.ctx.app.db.default_pool();
-    let header = headers.get("x-canvas-test-pseudonym").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<i64>().ok());
-    let pseudonym = match (header.filter(|_| call.ctx.app.test_mode), &sess.credentials) {
-        (Some(id), _) => canvas_db::pseudonyms::find(pool, id).await?,
-        (None, Some((id, persistence))) => canvas_db::pseudonyms::find(pool, id.local())
-            .await?
-            .filter(|p| p.persistence_token == *persistence && p.account_id == call.ctx.domain_root_account.id),
-        (None, None) => return Ok(false),
-    };
-    let Some(p) = pseudonym.filter(|p| !p.suspended()) else { return Ok(false) };
-    let Some(user) = canvas_db::users::find(pool, p.user_id).await? else { return Ok(false) };
-    let Some(out) = user.last_logged_out else { return Ok(false) };
-    let refreshed = chrono::DateTime::from_timestamp(sess.refreshed_at, 0).map(|t| t.naive_utc());
-    if out > call.ctx.clock.now_naive() || refreshed.is_none_or(|r| r >= out) {
-        return Ok(false);
-    }
-    let cookies = headers.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok());
-    if cookies.flat_map(|c| c.split(';')).any(|c| c.trim_start().starts_with("pseudonym_credentials=")) {
-        return Err(Fallback("file_session voided session with remember me"));
-    }
-    Ok(true)
 }
