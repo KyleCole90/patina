@@ -8,3 +8,4 @@ publish.workspace = true
 canvas-core = { path = "../core" }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 sqlx = { version = "0.8", default-features = false, features = ["postgres", "runtime-tokio", "chrono", "macros"] }
+tokio = { version = "1", features = ["rt"] }
