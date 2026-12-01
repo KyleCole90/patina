@@ -18,6 +18,7 @@ pub mod remote_ip;
 mod rescue;
 mod routes;
 pub mod session;
+mod session_sync;
 mod throttle;
 
 use std::sync::Arc;
@@ -53,6 +54,7 @@ pub fn app(state: AppState) -> Router {
         .fallback(proxy::forward)
         .layer(axum::middleware::from_fn_with_state(state.clone(), activity::layer))
         .layer(axum::middleware::from_fn_with_state(state.clone(), conditional::layer))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), session_sync::layer))
         .layer(axum::middleware::from_fn_with_state(state.clone(), throttle::layer))
         .with_state(state)
 }

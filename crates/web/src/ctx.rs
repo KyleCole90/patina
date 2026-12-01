@@ -346,6 +346,18 @@ impl Ctx {
             });
         }
 
+        // `load_user`: `session[:user_id] = @current_user.global_id` for a
+        // cookie session, and `set_user_id_header`
+        if let (Some(l), Some(slot)) = (&login, parts.extensions.get::<crate::session_sync::UserIdSlot>()) {
+            let base = crate::session_sync::global_base(pool).await?;
+            let gid = base + l.user.id;
+            let store = (matches!(l.source, Source::Session)
+                && test.pseudonym.is_none()
+                && session.as_ref().is_some_and(|s| s.user_id.as_deref() != Some(gid.to_string().as_str())))
+            .then_some(gid);
+            slot.set(store, gid, l.real.as_ref().map(|r| base + r.user.id));
+        }
+
         Ok(Ctx {
             app: app.clone(),
             clock,
