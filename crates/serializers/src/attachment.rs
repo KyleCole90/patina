@@ -369,10 +369,12 @@ pub fn attachment_json(
         } else {
             let mut q: BTreeMap<&str, String> = BTreeMap::new();
             q.insert("download_frd", "1".into());
-            if !disable_uuid_verifier {
-                if let Some(v) = url_opts.verifier.filter(|s| !s.is_empty()) {
-                    q.insert("verifier", v.to_string());
-                } else if !(opts.omit_verifier_in_app && opts.in_app) {
+            // `file_download_url(attachment, url_options.merge(h))`: a given
+            // verifier stays even when the flag keeps the uuid out
+            if let Some(v) = url_opts.verifier.filter(|s| !s.is_empty()) {
+                q.insert("verifier", v.to_string());
+            } else if !disable_uuid_verifier {
+                if !(opts.omit_verifier_in_app && opts.in_app) {
                     if let Some(u) = a.uuid.as_deref().filter(|s| !s.is_empty()) {
                         q.insert("verifier", u.to_string());
                     }
