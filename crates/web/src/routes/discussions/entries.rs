@@ -2,6 +2,7 @@
 //! `entry_list`, `view`, `add_entry`, `add_reply`, `rate_entry`) and
 //! `DiscussionEntriesController` (`update`, `destroy`).
 
+use crate::file_store::UploadedFile;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use axum::http::StatusCode;
@@ -799,6 +800,7 @@ pub(crate) async fn add_entry(
     ctx_param: ContextParam,
     topic_raw: String,
     lang: Option<String>,
+    upload: Option<UploadedFile>,
 ) -> Outcome {
     if let Some(res) = check_prereqs(&call, lang.as_deref()).await? {
         return Ok(res);
@@ -825,7 +827,7 @@ pub(crate) async fn add_entry(
     if !can_reply && !topic.is_announcement() {
         return Ok(unauthorized(&call));
     }
-    super::entry_create::create_entry(&call, &ctx, topic.id, None, me).await
+    super::entry_create::create_entry(&call, &ctx, topic.id, None, me, upload).await
 }
 
 /// `DiscussionTopicsApiController#add_reply` (`POST .../entries/:entry_id/replies`)
@@ -835,6 +837,7 @@ pub(crate) async fn add_reply(
     topic_raw: String,
     entry_raw: String,
     lang: Option<String>,
+    upload: Option<UploadedFile>,
 ) -> Outcome {
     if let Some(res) = check_prereqs(&call, lang.as_deref()).await? {
         return Ok(res);
@@ -857,7 +860,7 @@ pub(crate) async fn add_reply(
         return Ok(call.error(ApiError::NotFound));
     }
     let parent = super::entry_create::Parent { id: entry_id };
-    super::entry_create::create_entry(&call, &ctx, topic.id, Some(parent), me).await
+    super::entry_create::create_entry(&call, &ctx, topic.id, Some(parent), me, upload).await
 }
 
 /// `DiscussionEntriesController#update` (`PUT .../entries/:entry_id`)

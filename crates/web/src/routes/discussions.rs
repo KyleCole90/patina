@@ -715,8 +715,8 @@ async fn course_topic_add_entry(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
-    api::serve_json(app, req, move |call| {
-        entries::add_entry(call, ContextParam::Course(course_id), topic_id, lang)
+    api::serve_json_upload(app, req, "attachment", move |call, upload| {
+        entries::add_entry(call, ContextParam::Course(course_id), topic_id, lang, upload)
     })
     .await
 }
@@ -727,8 +727,8 @@ async fn group_topic_add_entry(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
-    api::serve_json(app, req, move |call| {
-        entries::add_entry(call, ContextParam::Group(group_id), topic_id, lang)
+    api::serve_json_upload(app, req, "attachment", move |call, upload| {
+        entries::add_entry(call, ContextParam::Group(group_id), topic_id, lang, upload)
     })
     .await
 }
@@ -787,8 +787,8 @@ async fn course_entry_add_reply(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
-    api::serve_json(app, req, move |call| {
-        entries::add_reply(call, ContextParam::Course(course_id), topic_id, entry_id, lang)
+    api::serve_json_upload(app, req, "attachment", move |call, upload| {
+        entries::add_reply(call, ContextParam::Course(course_id), topic_id, entry_id, lang, upload)
     })
     .await
 }
@@ -799,8 +799,8 @@ async fn group_entry_add_reply(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
-    api::serve_json(app, req, move |call| {
-        entries::add_reply(call, ContextParam::Group(group_id), topic_id, entry_id, lang)
+    api::serve_json_upload(app, req, "attachment", move |call, upload| {
+        entries::add_reply(call, ContextParam::Group(group_id), topic_id, entry_id, lang, upload)
     })
     .await
 }

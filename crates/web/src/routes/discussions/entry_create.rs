@@ -4,6 +4,8 @@
 //! the GraphQL `CreateDiscussionEntry` port runs.
 
 use axum::http::StatusCode;
+use canvas_db::discussions_uploads as du;
+use canvas_db::files_store as fdb;
 use canvas_db::graphql_discussions as gdisc;
 use canvas_db::graphql_wave7 as gw7;
 use canvas_db::graphql_wave10 as gw10;
@@ -17,6 +19,7 @@ use canvas_serializers::discussion::EntryArgs;
 use super::super::courses::{Outcome, unauthorized};
 use super::{DiscPerm, ResolvedContext, context_base_scope, context_can};
 use crate::api::{Call, Fallback};
+use crate::file_store::{self, LocalStore, UploadedFile};
 use crate::routes::graphql::{build_topic_stream_item_yaml_ext, compute_subscription_hold};
 
 /// The entry being replied to by `add_reply`.
@@ -30,6 +33,7 @@ pub(crate) async fn create_entry(
     topic_id: i64,
     parent: Option<Parent>,
     me: i64,
+    upload: Option<UploadedFile>,
 ) -> Outcome {
     if call.params.has("attachment") {
         return Err(Fallback("discussion_entry#add_entry attachment"));
@@ -55,7 +59,7 @@ pub(crate) async fn create_entry(
         ..CourseworkScope::default()
     };
     let mut perm = DiscPerm::load(call, &gscope, &cw, &FilesScope::default()).await?;
-    let (can_create, is_student) = perm
+    let (can_create, is_student, can_attach) = perm
         .ask(|p| {
             let draft = PolicyEntry {
                 id: 0,
@@ -67,7 +71,7 @@ pub(crate) async fn create_entry(
                 ResolvedContext::Course(_) => context_can(p, ctx, Some(UserId(me)), "participate_as_student"),
                 ResolvedContext::Group(_) => false,
             };
-            (p.grants(&draft, Some(UserId(me)), "create"), stud)
+            (p.grants(&draft, Some(UserId(me)), "create"), stud, p.grants(&draft, Some(UserId(me)), "attach"))
         })
         .await?;
     if !can_create {
@@ -243,6 +247,11 @@ pub(crate) async fn create_entry(
         None
     };
     super::check_utc_user_and_root(call).await?;
+    // `has_attachment`: a non-empty file the user may `:attach`
+    let upload = match upload.filter(|f| !f.bytes.is_empty() && can_attach) {
+        Some(f) => Some(plan_upload(call, f, assignment_id)?),
+        None => None,
+    };
 
     let entry_id = gw7::insert_discussion_entry(
         pool,
@@ -366,6 +375,12 @@ pub(crate) async fn create_entry(
     )
     .await?;
 
+    if let Some(plan) = upload {
+        let mut touched = vec![topic.id];
+        touched.extend(topic.root_topic_id);
+        attach_upload(call, plan, entry_id, &touched, me, now).await?;
+    }
+
     let eargs = EntryArgs {
         context: ctx.kind(),
         include_user_name: true,
@@ -380,6 +395,142 @@ pub(crate) async fn create_entry(
         .pop()
         .ok_or(Fallback("discussion_entry#add_entry serialize"))?;
     Ok(call.enc.render(StatusCode::CREATED, out))
+}
+
+/// An uploaded `attachment` as `Attachment#uploaded_data=` reads it, checked
+/// before any write.
+struct UploadPlan {
+    file: UploadedFile,
+    store: LocalStore,
+    filename: String,
+    display_name: String,
+    content_type: String,
+}
+
+fn plan_upload(call: &Call, file: UploadedFile, assignment_id: Option<i64>) -> Result<UploadPlan, Fallback> {
+    if assignment_id.is_some() {
+        // `create_attachment` files it in the user's submissions folder
+        return Err(Fallback("discussion_entry#add_entry attachment on a graded topic"));
+    }
+    if file.bytes.len() > 1024 {
+        return Err(Fallback("discussion_entry#add_entry attachment quota check"));
+    }
+    let original = file.filename.clone().unwrap_or_default();
+    // `Attachment#filename=`: the display name keeps the original name, the
+    // filename is `attachment_fu`'s `sanitize_filename`
+    let filename = sanitize_upload_filename(&original);
+    // `assert_file_extension` appends one when Ruby's `split(".")` (trailing
+    // empties dropped) has fewer than two pieces
+    let mut pieces: Vec<&str> = filename.split('.').collect();
+    while pieces.last() == Some(&"") {
+        pieces.pop();
+    }
+    if pieces.len() < 2 {
+        return Err(Fallback("discussion_entry#add_entry attachment filename without extension"));
+    }
+    let display_name = file_store::truncate_filename(&original, 255);
+    // `detect_mimetype`
+    let content_type = match file.content_type.as_deref().map(str::trim) {
+        Some(ct) if !ct.is_empty() && ct != "application/octet-stream" => ct.to_string(),
+        _ => file_store::mimetype(&original).to_string(),
+    };
+    if content_type == "unknown/unknown" || content_type == "application/x-unknown" || content_type.contains("ERROR") {
+        return Err(Fallback("discussion_entry#add_entry attachment content type"));
+    }
+    // thumbnails (`create_thumbnail_size`) and media objects
+    if content_type.starts_with("image") || content_type.starts_with("video") || content_type.starts_with("audio") || content_type == "application/x-flash-video" {
+        return Err(Fallback("discussion_entry#add_entry attachment image or media"));
+    }
+    let store = LocalStore::from_env(call.ctx.app.test_mode)?;
+    Ok(UploadPlan { file, store, filename, display_name, content_type })
+}
+
+/// `AttachmentFu#sanitize_filename`: strip, drop any path, then every
+/// character but ASCII word characters, `.` and `-` becomes `_`.
+fn sanitize_upload_filename(name: &str) -> String {
+    let name = name.trim();
+    let leaf = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    leaf.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-') { c } else { '_' }).collect()
+}
+
+/// `create_attachment` then the second `@entry.save`: a user file in
+/// `my files/unfiled` (linked to an existing root with the same md5, else
+/// written to the store), renamed past duplicates, set on the entry.
+async fn attach_upload(
+    call: &Call,
+    plan: UploadPlan,
+    entry_id: i64,
+    topic_ids: &[i64],
+    me: i64,
+    now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let root_account = call.ctx.domain_root_account.id;
+    let namespace = format!("account_{root_account}");
+    let md5 = file_store::md5_hex(&plan.file.bytes);
+    let mut root = None;
+    for (id, filename) in du::md5_root_candidates(pool, &md5, &namespace, &plan.content_type).await? {
+        if plan.store.exists(id, &filename) {
+            root = Some((id, filename));
+            break;
+        }
+    }
+    let (folder, _) = du::user_unfiled_folder(pool, me, now).await?;
+    let uuid = file_store::generate_uuid();
+    let att = fdb::insert_attachment(
+        pool,
+        &fdb::NewAttachment {
+            context_type: "User",
+            context_id: me,
+            root_account_id: root_account,
+            folder_id: Some(folder.id),
+            user_id: None,
+            filename: root.as_ref().map_or(plan.filename.as_str(), |(_, f)| f.as_str()),
+            display_name: &plan.display_name,
+            content_type: &plan.content_type,
+            uuid: &uuid,
+            locked: false,
+            file_state: "available",
+            workflow_state: "processed",
+            category: "uncategorized",
+            namespace: Some(&namespace),
+            size: Some(plan.file.bytes.len() as i64),
+            md5: Some(&md5),
+            now,
+        },
+    )
+    .await?;
+    match &root {
+        Some((root_id, _)) => du::set_root_attachment(pool, att.id, *root_id).await?,
+        None => {
+            plan.store
+                .write(att.id, &plan.filename, &plan.file.bytes)
+                .map_err(|_| Fallback("discussion_entry#add_entry attachment store write"))?;
+            // `run_after_attachment_saved`
+            if plan.content_type.contains("text") {
+                let default_shard_id = canvas_db::default_shard_id(pool).await?;
+                let job = canvas_jobs::ruby::RubyJob::PerformableMethod(canvas_jobs::ruby::PerformableMethod::on_record(
+                    "Attachment",
+                    att.id,
+                    "infer_encoding",
+                )
+                // `delay.infer_encoding` from the attachment itself
+                .sender(canvas_jobs::ruby::Sender::SelfObject));
+                let opts = canvas_jobs::ruby::RubyOptions {
+                    shard_id: canvas_jobs::ruby::shard_id_from_default(default_shard_id),
+                    ..canvas_jobs::ruby::RubyOptions::default()
+                };
+                let mut conn = pool.acquire().await?;
+                canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
+                    .await
+                    .map_err(|_| Fallback("infer_encoding job enqueue"))?;
+            }
+        }
+    }
+    let att = file_store::handle_duplicates(pool, &att, "rename", None, now).await?;
+    du::touch_user(pool, me, now).await?;
+    du::attach_to_entry(pool, entry_id, att.id, topic_ids, now).await?;
+    Ok(())
 }
 
 /// `DiscussionTopic#ensure_particular_submission` for a student's first entry:
