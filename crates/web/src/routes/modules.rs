@@ -117,6 +117,7 @@ pub fn routes() -> Router<AppState> {
                 get(web_actions::show_module)
                     .post(web_actions::module_post)
                     .put(web_actions::update_module)
+                    .patch(web_actions::update_module)
                     .delete(web_actions::destroy_module),
             ),
         )

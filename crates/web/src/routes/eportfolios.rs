@@ -43,7 +43,7 @@ pub fn routes() -> Router<AppState> {
         // EportfoliosController
         .route("/dashboard/eportfolios", ported(get(html_user_index)))
         .route("/eportfolios", ported(post(web_create)))
-        .route("/eportfolios/{id}", ported(get(web_show).put(web_update).delete(web_destroy).post(web_method_override)))
+        .route("/eportfolios/{id}", ported(get(web_show).put(web_update).patch(web_update).delete(web_destroy).post(web_method_override)))
         .route("/eportfolios/{eportfolio_id}/recent_submissions", ported(get(web_recent_submissions)))
         .route("/eportfolios/{eportfolio_id}/export", ported(get(web_export)))
         // EportfolioCategoriesController

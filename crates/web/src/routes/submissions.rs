@@ -400,7 +400,12 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/courses/{course_id}/assignments/{assignment_id}/submissions/{submission_id}",
-            ported(get(previews::preview_show).put(updates::web_update).post(updates::web_update_override)),
+            ported(
+                get(previews::preview_show)
+                    .put(updates::web_update)
+                    .patch(updates::web_update)
+                    .post(updates::web_update_override),
+            ),
         )
         .route(
             "/courses/{course_id}/assignments/{assignment_id}/anonymous_submissions/{anonymous_id}",
