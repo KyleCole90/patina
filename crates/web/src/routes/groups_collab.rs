@@ -14,6 +14,7 @@ mod groups;
 mod inflect;
 mod memberships;
 pub(crate) mod pages;
+mod web_extra;
 
 use std::collections::HashMap;
 
@@ -138,6 +139,51 @@ pub fn routes() -> Router<AppState> {
             "/api/v1/group_categories/{group_category_id}/export.csv",
             ported(get(categories::export)),
         )
+        .route(
+            "/api/v1/group_categories/{group_category_id}/import",
+            ported(post(categories::import)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/group_categories/import_tags",
+            ported(post(categories::import_tags)),
+        )
+        .route(
+            "/group_categories",
+            ported(get(categories::web_index).post(categories::web_root_create)),
+        )
+        .route(
+            "/group_categories/{id}",
+            ported(
+                get(categories::web_show)
+                    .put(categories::web_update)
+                    .patch(categories::web_update)
+                    .delete(categories::web_destroy),
+            ),
+        )
+        .route(
+            "/courses/{course_id}/group_categories",
+            ported(post(categories::web_course_create)),
+        )
+        .route(
+            "/courses/{course_id}/group_categories/{id}",
+            ported(
+                axum::routing::put(categories::web_ctx_update)
+                    .patch(categories::web_ctx_update)
+                    .delete(categories::web_ctx_destroy),
+            ),
+        )
+        .route(
+            "/accounts/{account_id}/group_categories",
+            ported(post(categories::web_account_create)),
+        )
+        .route(
+            "/accounts/{account_id}/group_categories/{id}",
+            ported(
+                axum::routing::put(categories::web_ctx_update)
+                    .patch(categories::web_ctx_update)
+                    .delete(categories::web_ctx_destroy),
+            ),
+        )
         .route("/group_categories/{id}/clone_with_name", ported(post(categories::clone_with_name)))
         // --- Group Memberships API ---
         .route(
@@ -220,13 +266,55 @@ pub fn routes() -> Router<AppState> {
         )
         // --- HTML / Web routes ---
         .route("/courses/{course_id}/groups", ported(get(pages::course_groups_html).post(groups::web_course_create)))
-        .route("/accounts/{account_id}/groups", ported(get(pages::account_groups_html)))
+        .route("/accounts/{account_id}/groups", ported(get(pages::account_groups_html).post(groups::web_account_create)))
         // Rails routes a trailing slash the same (groups_admin_spec sends one)
         .route("/accounts/{account_id}/groups/", ported(get(pages::account_groups_html)))
-        .route("/groups", ported(get(pages::groups_index_html)))
-        .route("/groups/{id}", ported(get(pages::group_show_html)))
-        .route("/courses/{course_id}/groups/{id}", ported(get(pages::context_group_show_html)))
-        .route("/accounts/{account_id}/groups/{id}", ported(get(pages::context_group_show_html)))
+        .route("/groups", ported(get(pages::groups_index_html).post(groups::web_root_create)))
+        .route("/groups/new", ported(get(web_extra::root_new_html)))
+        .route("/courses/{course_id}/groups/new", ported(get(web_extra::course_new_html)))
+        .route("/accounts/{account_id}/groups/new", ported(get(web_extra::account_new_html)))
+        .route("/groups/{group_id}/members", ported(get(web_extra::context_group_members)))
+        .route(
+            "/courses/{course_id}/group_unassigned_members",
+            ported(get(web_extra::course_unassigned_members)),
+        )
+        .route(
+            "/accounts/{account_id}/group_unassigned_members",
+            ported(get(web_extra::account_unassigned_members)),
+        )
+        .route(
+            "/groups/{group_id}/accept_invitation/{uuid}",
+            ported(get(web_extra::accept_invitation)),
+        )
+        .route(
+            "/groups/{id}",
+            ported(
+                get(pages::group_show_html)
+                    .put(groups::web_update)
+                    .patch(groups::web_update)
+                    .delete(groups::web_destroy),
+            ),
+        )
+        .route(
+            "/courses/{course_id}/groups/{id}",
+            ported(
+                get(pages::context_group_show_html)
+                    .put(groups::web_course_update)
+                    .patch(groups::web_course_update)
+                    .delete(groups::web_course_destroy),
+            ),
+        )
+        .route(
+            "/accounts/{account_id}/groups/{id}",
+            ported(
+                get(pages::context_group_show_html)
+                    .put(groups::web_account_update)
+                    .patch(groups::web_account_update)
+                    .delete(groups::web_account_destroy),
+            ),
+        )
+        .route("/groups/{group_id}/add_user", ported(post(groups::web_add_user)))
+        .route("/groups/{group_id}/remove_user/{user_id}", ported(axum::routing::delete(groups::web_remove_user)))
         .route(
             "/courses/{course_id}/collaborations",
             ported(get(collab_conf_html::course_collaborations_html).post(collab_writes::create)),

@@ -738,7 +738,7 @@ async fn destroy_bulk_action(call: Call, raw_group: String, lang: Option<String>
 /// `GroupMembership#update_cached_due_dates` for a collaborative course group:
 /// the assignments it recomputes (empty when it does nothing). The parts the
 /// port doesn't cover hand the request to Rails.
-async fn due_date_assignments(pool: &canvas_db::PgPool, group: &gdb::GroupRow) -> Result<Vec<i64>, Fallback> {
+pub(crate) async fn due_date_assignments(pool: &canvas_db::PgPool, group: &gdb::GroupRow) -> Result<Vec<i64>, Fallback> {
     let Some(cat_id) = group.group_category_id.filter(|_| group.context_type == "Course" && !group.non_collaborative)
     else {
         return Ok(Vec::new());

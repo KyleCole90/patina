@@ -1,7 +1,62 @@
 //! Lookups for the context-scoped group web routes
 //! (`/courses/:course_id/groups/:id`, `/accounts/:account_id/groups/:id`).
 
+use chrono::NaiveDateTime;
 use sqlx::PgPool;
+
+/// Inserts a `group_and_membership_importers` row (`workflow_state = 'active'`).
+pub async fn insert_group_importer(
+    pool: &PgPool,
+    group_category_id: Option<i64>,
+    course_id: Option<i64>,
+    now: NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO public.group_and_membership_importers
+            (group_category_id, course_id, workflow_state, created_at, updated_at)
+         VALUES ($1, $2, 'active', $3, $3)
+         RETURNING id",
+    )
+    .bind(group_category_id)
+    .bind(course_id)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
+
+/// Sets `completion` on a newly inserted `progresses` row.
+pub async fn set_progress_completion(
+    conn: &mut sqlx::PgConnection,
+    id: i64,
+    completion: f64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.progresses SET completion = $2 WHERE id = $1")
+        .bind(id)
+        .bind(completion)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Sets `attachment_id` on a `group_and_membership_importers` row.
+pub async fn set_group_importer_attachment(
+    pool: &PgPool,
+    id: i64,
+    attachment_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.group_and_membership_importers
+         SET attachment_id = $2, updated_at = $3
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(attachment_id)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
 
 /// `(context_type, context_id)` of a group, any workflow state.
 pub async fn group_context(pool: &PgPool, group_id: i64) -> Result<Option<(String, i64)>, sqlx::Error> {
@@ -51,5 +106,148 @@ pub async fn account_membership(pool: &PgPool, account_id: i64, user_id: i64) ->
     .bind(account_id)
     .bind(user_id)
     .fetch_one(pool)
+    .await
+}
+
+/// Non-deleted users with a non-deleted membership in `group_id` (`Group#users`).
+pub async fn group_member_rows(
+    pool: &PgPool,
+    group_id: i64,
+) -> Result<Vec<(i64, Option<String>, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT u.id, u.sortable_name, COALESCE(NULLIF(u.short_name, ''), u.name)
+         FROM public.users u
+         JOIN public.group_memberships gm ON gm.user_id = u.id
+         WHERE gm.group_id = $1 AND gm.workflow_state <> 'deleted'
+           AND u.workflow_state <> 'deleted'
+         ORDER BY gm.id ASC",
+    )
+    .bind(group_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Active student enrollments' sections for `user_ids` in `course_id` (`User#sections_for_course`).
+pub async fn student_sections_for_course_users(
+    pool: &PgPool,
+    course_id: i64,
+    user_ids: &[i64],
+) -> Result<Vec<(i64, i64, Option<String>)>, sqlx::Error> {
+    if user_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as(
+        "SELECT e.user_id, cs.id, cs.name
+         FROM public.enrollments e
+         JOIN public.course_sections cs ON cs.id = e.course_section_id
+         WHERE e.course_id = $1 AND e.user_id = ANY($2)
+           AND e.type = 'StudentEnrollment' AND e.workflow_state = 'active'
+         ORDER BY e.id ASC",
+    )
+    .bind(course_id)
+    .bind(user_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// Whether `user_id` has any section-limited enrollment in `course_id`.
+pub async fn user_has_section_restrictions(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT 1 FROM public.enrollments
+            WHERE course_id = $1 AND user_id = $2
+              AND workflow_state IN ('active', 'invited', 'creation_pending')
+              AND limit_privileges_to_course_section = true
+         )",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// Active groups in a `group_category_id`.
+pub async fn active_group_ids_in_category(pool: &PgPool, category_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM public.groups WHERE group_category_id = $1 AND workflow_state = 'available'",
+    )
+    .bind(category_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `Course#users_not_in_groups` ordered by `LOWER(users.sortable_name)`.
+pub async fn course_unassigned_members(
+    pool: &PgPool,
+    course_id: i64,
+    group_ids: &[i64],
+) -> Result<Vec<(i64, Option<String>, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT DISTINCT u.id, u.sortable_name, COALESCE(NULLIF(u.short_name, ''), u.name), LOWER(COALESCE(u.sortable_name, '')) AS sort_key
+         FROM public.users u
+         JOIN public.enrollments e ON e.user_id = u.id
+         LEFT JOIN public.enrollment_states es ON es.enrollment_id = e.id
+         WHERE e.course_id = $1 AND e.type = 'StudentEnrollment'
+           AND e.workflow_state IN ('active', 'invited', 'creation_pending')
+           AND (es.state IS NULL OR es.state NOT IN ('completed', 'deleted', 'inactive', 'rejected'))
+           AND (cardinality($2::bigint[]) = 0 OR NOT EXISTS (
+               SELECT 1 FROM public.group_memberships gm
+               WHERE gm.user_id = u.id AND gm.workflow_state <> 'deleted' AND gm.group_id = ANY($2)
+           ))
+         ORDER BY sort_key ASC, u.id ASC",
+    )
+    .bind(course_id)
+    .bind(group_ids)
+    .fetch_all(pool)
+    .await
+    .map(|rows: Vec<(i64, Option<String>, Option<String>, String)>| {
+        rows.into_iter().map(|(id, sn, sh, _)| (id, sn, sh)).collect()
+    })
+}
+
+/// Whether `Account#users_not_in_groups` has any matching user.
+pub async fn account_has_unassigned_members(
+    pool: &PgPool,
+    account_id: i64,
+    group_ids: &[i64],
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT 1 FROM public.users u
+            JOIN public.user_account_associations uaa ON uaa.user_id = u.id
+            WHERE u.workflow_state NOT IN ('deleted')
+              AND uaa.account_id = $1
+              AND (cardinality($2::bigint[]) = 0 OR NOT EXISTS (
+                  SELECT 1 FROM public.group_memberships gm
+                  WHERE gm.user_id = u.id AND gm.workflow_state <> 'deleted' AND gm.group_id = ANY($2)
+              ))
+         )",
+    )
+    .bind(account_id)
+    .bind(group_ids)
+    .fetch_one(pool)
+    .await
+}
+
+/// Find a non-deleted `group_memberships` row by `group_id` and `uuid`.
+pub async fn find_group_membership_by_uuid(
+    pool: &PgPool,
+    group_id: i64,
+    uuid: &str,
+) -> Result<Option<crate::groups_collab_store::GroupMembershipRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, group_id, workflow_state, created_at, updated_at, user_id, uuid,
+                sis_batch_id, moderator, root_account_id
+         FROM public.group_memberships
+         WHERE group_id = $1 AND uuid = $2 AND workflow_state <> 'deleted'
+         LIMIT 1",
+    )
+    .bind(group_id)
+    .bind(uuid)
+    .fetch_optional(pool)
     .await
 }

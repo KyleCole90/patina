@@ -407,6 +407,96 @@ async fn users_action(call: Call, raw_id: String, lang: Option<String>) -> Outco
     Ok(api::with_link(call.json(Value::Array(body)), &link))
 }
 
+fn req_wants_json(req: &Request) -> bool {
+    let accept = req
+        .headers()
+        .get(axum::http::header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    req.uri().path().ends_with(".json") || accept.contains("application/json") || req_is_xhr(req)
+}
+
+fn req_is_xhr(req: &Request) -> bool {
+    req.headers()
+        .get("x-requested-with")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"))
+}
+
+fn finish_web_resp(res: Response, xhr: bool) -> Response {
+    if xhr {
+        res
+    } else {
+        crate::routes::auth::login_redirect::no_cache(res)
+    }
+}
+
+pub async fn web_index(State(app): State<AppState>, req: Request) -> Response {
+    let json_fmt = req_wants_json(&req);
+    let xhr = req_is_xhr(&req);
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| async move {
+        if !json_fmt {
+            return Err(Fallback("group_categories web index non-JSON"));
+        }
+        if call.ctx.login.is_none() && !xhr {
+            return Err(Fallback("group_categories web index without a login"));
+        }
+        if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
+            return Ok(res);
+        }
+        let ctx = if let Some(cid) = call.params.get("course_id").filter(|s| !s.is_empty()) {
+            match find_course(&call, cid).await? {
+                Ok(c) => ContextObj::Course(c),
+                Err(_) => return Err(Fallback("group_categories web index context not found")),
+            }
+        } else if let Some(aid) = call.params.get("account_id").filter(|s| !s.is_empty()) {
+            match find_account(&call, aid).await? {
+                Ok(a) => ContextObj::Account(a),
+                Err(_) => return Err(Fallback("group_categories web index context not found")),
+            }
+        } else {
+            return Err(Fallback("group_categories web index without context"));
+        };
+        let me = viewer_id(&call).expect("require_user");
+        let mut perm = Perm::load(&call, &ctx.scope(Some(me))).await?;
+        let allowed = perm
+            .ask(|p| {
+                let u = Some(UserId(me));
+                ctx.grants_any(p, u, super::GRANULAR_MANAGE_GROUPS)
+                    || ctx.grants_any(p, u, super::GRANULAR_MANAGE_TAGS)
+            })
+            .await?;
+        if !allowed {
+            return Ok(finish_web_resp(unauthorized(&call), xhr));
+        }
+        // Authorized GET /group_categories?course_id=... hits UrlGenerationError in Rails
+        Err(Fallback("group_categories web index url generation"))
+    })
+    .await
+}
+
+pub async fn web_show(
+    State(app): State<AppState>,
+    Path(cat_id): Path<String>,
+    req: Request,
+) -> Response {
+    let json_fmt = req_wants_json(&req);
+    let xhr = req_is_xhr(&req);
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| async move {
+        if !json_fmt {
+            return Err(Fallback("group_categories#show non-JSON"));
+        }
+        if call.ctx.login.is_none() && !xhr {
+            return Err(Fallback("group_categories web show without a login"));
+        }
+        let res = show_action(call, cat_id, lang).await?;
+        Ok(finish_web_resp(res, xhr))
+    })
+    .await
+}
+
 pub async fn course_create(
     State(app): State<AppState>,
     Path(course_id): Path<String>,
@@ -414,7 +504,7 @@ pub async fn course_create(
 ) -> Response {
     let lang = accept_language(&req);
     api::serve_json(app, req, move |call| {
-        create_action(call, ContextInput::Course(course_id), lang)
+        create_action(call, ContextInput::Course(course_id), lang, None)
     })
     .await
 }
@@ -426,7 +516,51 @@ pub async fn account_create(
 ) -> Response {
     let lang = accept_language(&req);
     api::serve_json(app, req, move |call| {
-        create_action(call, ContextInput::Account(account_id), lang)
+        create_action(call, ContextInput::Account(account_id), lang, None)
+    })
+    .await
+}
+
+pub async fn web_course_create(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    let json_fmt = req_wants_json(&req);
+    let xhr = req_is_xhr(&req);
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        create_action(call, ContextInput::Course(course_id), lang, Some((json_fmt, xhr)))
+    })
+    .await
+}
+
+pub async fn web_account_create(
+    State(app): State<AppState>,
+    Path(account_id): Path<String>,
+    req: Request,
+) -> Response {
+    let json_fmt = req_wants_json(&req);
+    let xhr = req_is_xhr(&req);
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        create_action(call, ContextInput::Account(account_id), lang, Some((json_fmt, xhr)))
+    })
+    .await
+}
+
+pub async fn web_root_create(State(app): State<AppState>, req: Request) -> Response {
+    let json_fmt = req_wants_json(&req);
+    let xhr = req_is_xhr(&req);
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| async move {
+        if let Some(cid) = call.params.get("course_id").filter(|s| !s.is_empty()).map(str::to_string) {
+            create_action(call, ContextInput::Course(cid), lang, Some((json_fmt, xhr))).await
+        } else if let Some(aid) = call.params.get("account_id").filter(|s| !s.is_empty()).map(str::to_string) {
+            create_action(call, ContextInput::Account(aid), lang, Some((json_fmt, xhr))).await
+        } else {
+            Err(Fallback("POST /group_categories without context"))
+        }
     })
     .await
 }
@@ -445,23 +579,44 @@ struct ParsedCatParams {
     needs_fallback: Option<&'static str>,
 }
 
-fn parse_cat_params(call: &Call, is_course: bool, deadline_enabled: bool) -> Result<ParsedCatParams, Fallback> {
+fn parse_cat_params(call: &Call, is_course: bool, deadline_enabled: bool, is_web: bool) -> Result<ParsedCatParams, Fallback> {
     let p = &call.params;
-    let name = p.get("name").map(str::to_string);
+    let pget = |k: &str| -> Option<&str> {
+        if is_web {
+            p.get(&format!("category[{k}]"))
+        } else {
+            p.get(k)
+        }
+    };
+    let phas = |k: &str| -> bool {
+        if is_web {
+            p.has(&format!("category[{k}]"))
+        } else {
+            p.has(k)
+        }
+    };
+    let pbool = |k: &str| -> bool {
+        if is_web {
+            p.boolean(&format!("category[{k}]"))
+        } else {
+            p.boolean(k)
+        }
+    };
+    let name = pget("name").map(str::to_string);
     let non_collaborative = if is_course {
-        p.boolean("non_collaborative")
+        pbool("non_collaborative")
     } else {
         false
     };
 
     // self_signup
-    let raw_ss = p.get("self_signup").map(str::to_ascii_lowercase);
+    let raw_ss = pget("self_signup").map(str::to_ascii_lowercase);
     let self_signup = match raw_ss.as_deref() {
         Some("enabled") => Some("enabled".to_string()),
         Some("restricted") => Some("restricted".to_string()),
         _ => {
-            if p.boolean("enable_self_signup") {
-                if p.boolean("restrict_self_signup") {
+            if pbool("enable_self_signup") {
+                if pbool("restrict_self_signup") {
                     Some("restricted".to_string())
                 } else {
                     Some("enabled".to_string())
@@ -474,7 +629,7 @@ fn parse_cat_params(call: &Call, is_course: bool, deadline_enabled: bool) -> Res
 
     // self_signup_end_at
     let self_signup_end_at = if is_course && deadline_enabled && self_signup.as_deref() == Some("enabled") {
-        match p.get("self_signup_end_at").filter(|s| !s.is_empty()) {
+        match pget("self_signup_end_at").filter(|s| !s.is_empty()) {
             Some(raw) => {
                 let dt = DateTime::parse_from_rfc3339(raw)
                     .map(|d| d.with_timezone(&Utc).naive_utc())
@@ -488,33 +643,33 @@ fn parse_cat_params(call: &Call, is_course: bool, deadline_enabled: bool) -> Res
     };
 
     // auto_leader
-    let auto_leader = if p.has("enable_auto_leader") && !p.boolean("enable_auto_leader") {
+    let auto_leader = if phas("enable_auto_leader") && !pbool("enable_auto_leader") {
         None
-    } else if p.boolean("enable_auto_leader") {
-        match p.get("auto_leader_type").map(str::to_ascii_lowercase).as_deref() {
+    } else if pbool("enable_auto_leader") {
+        match pget("auto_leader_type").map(str::to_ascii_lowercase).as_deref() {
             Some("first") => Some("first".to_string()),
             Some("random") => Some("random".to_string()),
             _ => return Err(Fallback("invalid auto_leader_type")),
         }
     } else {
-        match p.get("auto_leader").map(str::to_ascii_lowercase).as_deref() {
+        match pget("auto_leader").map(str::to_ascii_lowercase).as_deref() {
             Some("first") => Some("first".to_string()),
             Some("random") => Some("random".to_string()),
             _ => None,
         }
     };
 
-    let group_limit = match p.get("group_limit").filter(|s| !s.is_empty()) {
+    let group_limit = match pget("group_limit").filter(|s| !s.is_empty()) {
         Some(s) => Some(api::paginate::ruby_to_i(s) as i32),
         None => None,
     };
 
-    let split_enabled = p.get("split_groups") != Some("0");
-    let split_by_member = p.get("split_groups") == Some("2");
-    let split_by_group = p.get("split_groups") == Some("1");
-    let raw_create_count = p.get("create_group_count").map(api::paginate::ruby_to_i).unwrap_or(0);
-    let raw_split_count = p.get("split_group_count").map(api::paginate::ruby_to_i);
-    let raw_member_count = p.get("create_group_member_count").map(api::paginate::ruby_to_i).unwrap_or(0);
+    let split_enabled = pget("split_groups") != Some("0");
+    let split_by_member = pget("split_groups") == Some("2");
+    let split_by_group = pget("split_groups") == Some("1");
+    let raw_create_count = pget("create_group_count").map(api::paginate::ruby_to_i).unwrap_or(0);
+    let raw_split_count = pget("split_group_count").map(api::paginate::ruby_to_i);
+    let raw_member_count = pget("create_group_member_count").map(api::paginate::ruby_to_i).unwrap_or(0);
 
     let create_group_count = if !is_course {
         None
@@ -533,7 +688,7 @@ fn parse_cat_params(call: &Call, is_course: bool, deadline_enabled: bool) -> Res
         (raw_member_count > 0).then_some(raw_member_count)
     };
 
-    let assign_async = p.boolean("assign_async");
+    let assign_async = pbool("assign_async");
     let assign_unassigned = is_course
         && !assign_async
         && self_signup.is_none()
@@ -544,7 +699,7 @@ fn parse_cat_params(call: &Call, is_course: bool, deadline_enabled: bool) -> Res
         Some("group_category create_group_member_count")
     } else if create_group_count.is_some_and(|c| c > 200) {
         Some("group_category create_group_count over max_groups_in_new_category")
-    } else if p.boolean("group_by_section") {
+    } else if pbool("group_by_section") {
         Some("group_category group_by_section")
     } else {
         None
@@ -719,18 +874,40 @@ fn name_fits(name: &str, count: Option<i64>) -> bool {
     name.chars().count() <= max
 }
 
-async fn create_action(call: Call, input: ContextInput, lang: Option<String>) -> Outcome {
+async fn create_action(
+    call: Call,
+    input: ContextInput,
+    lang: Option<String>,
+    web_mode: Option<(bool, bool)>,
+) -> Outcome {
+    if let Some((json_fmt, xhr)) = web_mode
+        && call.ctx.login.is_none()
+        && !json_fmt
+        && !xhr
+    {
+        return Err(Fallback("web group_category create without a login"));
+    }
     if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
         return Ok(res);
     }
     let ctx = match input {
         ContextInput::Course(raw) => match find_course(&call, &raw).await? {
             Ok(c) => ContextObj::Course(c),
-            Err(res) => return Ok(res),
+            Err(res) => {
+                if web_mode.is_some_and(|(j, x)| !j && !x) {
+                    return Err(Fallback("web group_category create context not found HTML"));
+                }
+                return Ok(res);
+            }
         },
         ContextInput::Account(raw) => match find_account(&call, &raw).await? {
             Ok(a) => ContextObj::Account(a),
-            Err(res) => return Ok(res),
+            Err(res) => {
+                if web_mode.is_some_and(|(j, x)| !j && !x) {
+                    return Err(Fallback("web group_category create context not found HTML"));
+                }
+                return Ok(res);
+            }
         },
     };
     check_context_english(&call, &ctx).await?;
@@ -753,6 +930,12 @@ async fn create_action(call: Call, input: ContextInput, lang: Option<String>) ->
         })
         .await?;
     if !allowed {
+        if let Some((json_fmt, xhr)) = web_mode {
+            if !json_fmt && !xhr {
+                return Err(Fallback("web group_category create unauthorized HTML"));
+            }
+            return Ok(finish_web_resp(unauthorized(&call), xhr));
+        }
         return Ok(unauthorized(&call));
     }
 
@@ -760,9 +943,12 @@ async fn create_action(call: Call, input: ContextInput, lang: Option<String>) ->
         ContextObj::Course(c) => feature_enabled(&call, ContextRef::Account(c.account_id), "self_signup_deadline").await?,
         ContextObj::Account(_) => false,
     };
-    let parsed = parse_cat_params(&call, ctx.as_course().is_some(), deadline_enabled)?;
+    let parsed = parse_cat_params(&call, ctx.as_course().is_some(), deadline_enabled, web_mode.is_some())?;
     if let Some(why) = parsed.needs_fallback {
         return Err(Fallback(why));
+    }
+    if web_mode.is_some() && parsed.create_group_count.is_some() {
+        return Err(Fallback("web group_category create with create_group_count"));
     }
     require_distributable(&call, &parsed, &ctx, None).await?;
 
@@ -829,6 +1015,10 @@ async fn create_action(call: Call, input: ContextInput, lang: Option<String>) ->
     }
     tx.commit().await?;
 
+    if let Some((_json_fmt, xhr)) = web_mode {
+        let body = json!([{ "group_category": category_attributes_json(&cat) }, []]);
+        return Ok(finish_web_resp(call.json(body), xhr));
+    }
     let mut includes = vec![
         "unassigned_users_count".to_string(),
         "groups_count".to_string(),
@@ -844,24 +1034,68 @@ pub async fn update(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
-    api::serve_json(app, req, move |call| update_action(call, cat_id, lang)).await
+    api::serve_json(app, req, move |call| update_action(call, cat_id, lang, None)).await
 }
 
-async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outcome {
+pub async fn web_update(
+    State(app): State<AppState>,
+    Path(cat_id): Path<String>,
+    req: Request,
+) -> Response {
+    let json_fmt = req_wants_json(&req);
+    let xhr = req_is_xhr(&req);
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        update_action(call, cat_id, lang, Some((json_fmt, xhr)))
+    })
+    .await
+}
+
+pub async fn web_ctx_update(
+    State(app): State<AppState>,
+    Path((_ctx_id, cat_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let json_fmt = req_wants_json(&req);
+    let xhr = req_is_xhr(&req);
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        update_action(call, cat_id, lang, Some((json_fmt, xhr)))
+    })
+    .await
+}
+
+async fn update_action(
+    call: Call,
+    raw_id: String,
+    lang: Option<String>,
+    web_mode: Option<(bool, bool)>,
+) -> Outcome {
+    if let Some((json_fmt, xhr)) = web_mode
+        && call.ctx.login.is_none()
+        && !json_fmt
+        && !xhr
+    {
+        return Err(Fallback("web group_category update without a login"));
+    }
     if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
         return Ok(res);
     }
-    // `params[:sis_group_category_id]` is saved after the response renders
-    let sis_update = match call.params.value("sis_group_category_id") {
-        None => None,
-        Some(p) => match p.text() {
-            Some(t) if !t.is_empty() => Some(t.to_string()),
-            _ => return Err(Fallback("group_category update with sis_group_category_id")),
-        },
+    // `params[:sis_group_category_id]` is saved after the response renders (API only)
+    let sis_update = if web_mode.is_some() {
+        None
+    } else {
+        match call.params.value("sis_group_category_id") {
+            None => None,
+            Some(p) => match p.text() {
+                Some(t) if !t.is_empty() => Some(t.to_string()),
+                _ => return Err(Fallback("group_category update with sis_group_category_id")),
+            },
+        }
     };
     let cat = match find_group_category(&call, &raw_id).await? {
         Ok(c) => c,
-        Err(res) => return Ok(res),
+        Err(res) => return Ok(if let Some((_, xhr)) = web_mode { finish_web_resp(res, xhr) } else { res }),
     };
     let (Some(ct), Some(cid)) = (cat.context_type.as_deref(), cat.context_id) else {
         return Err(Fallback("group category without context"));
@@ -883,7 +1117,22 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
         })
         .await?;
     if !allowed {
+        if let Some((json_fmt, xhr)) = web_mode {
+            if !json_fmt && !xhr {
+                return Err(Fallback("web group_category update unauthorized HTML"));
+            }
+            return Ok(finish_web_resp(unauthorized(&call), xhr));
+        }
         return Ok(unauthorized(&call));
+    }
+    if web_mode.is_some()
+        && cat.role.as_deref().is_some_and(|r| !r.is_empty() && r != "imported")
+    {
+        let res = call.error(ApiError::Json(
+            StatusCode::UNAUTHORIZED,
+            json!({"status": "unauthorized"}),
+        ));
+        return Ok(finish_web_resp(res, web_mode.unwrap().1));
     }
     if let Some(sis) = &sis_update {
         // without manage_sis Rails renders twice (a 500); a taken id makes `save!` raise
@@ -896,7 +1145,7 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
         ContextObj::Course(c) => feature_enabled(&call, ContextRef::Account(c.account_id), "self_signup_deadline").await?,
         ContextObj::Account(_) => false,
     };
-    let parsed = parse_cat_params(&call, ctx.as_course().is_some(), deadline_enabled)?;
+    let parsed = parse_cat_params(&call, ctx.as_course().is_some(), deadline_enabled, web_mode.is_some())?;
     if let Some(why) = parsed.needs_fallback {
         return Err(Fallback(why));
     }
@@ -979,6 +1228,12 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
     }
     tx.commit().await?;
 
+    if let Some((_, xhr)) = web_mode {
+        return Ok(finish_web_resp(
+            call.json(json!({ "group_category": category_attributes_json(&updated) })),
+            xhr,
+        ));
+    }
     let mut includes = vec!["progress_url".to_string()];
     includes.extend(params_array(&call, "includes"));
     let mut rendered = render_categories_json(&call, &[updated], &includes).await?;
@@ -995,16 +1250,56 @@ pub async fn destroy(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
-    api::serve(app, req, move |call| destroy_action(call, cat_id, lang)).await
+    api::serve(app, req, move |call| destroy_action(call, cat_id, lang, None)).await
 }
 
-async fn destroy_action(call: Call, raw_id: String, lang: Option<String>) -> Outcome {
+pub async fn web_destroy(
+    State(app): State<AppState>,
+    Path(cat_id): Path<String>,
+    req: Request,
+) -> Response {
+    let json_fmt = req_wants_json(&req);
+    let xhr = req_is_xhr(&req);
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        destroy_action(call, cat_id, lang, Some((json_fmt, xhr)))
+    })
+    .await
+}
+
+pub async fn web_ctx_destroy(
+    State(app): State<AppState>,
+    Path((_ctx_id, cat_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let json_fmt = req_wants_json(&req);
+    let xhr = req_is_xhr(&req);
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        destroy_action(call, cat_id, lang, Some((json_fmt, xhr)))
+    })
+    .await
+}
+
+async fn destroy_action(
+    call: Call,
+    raw_id: String,
+    lang: Option<String>,
+    web_mode: Option<(bool, bool)>,
+) -> Outcome {
+    if let Some((json_fmt, xhr)) = web_mode
+        && call.ctx.login.is_none()
+        && !json_fmt
+        && !xhr
+    {
+        return Err(Fallback("web group_category destroy without a login"));
+    }
     if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
         return Ok(res);
     }
     let cat = match find_group_category(&call, &raw_id).await? {
         Ok(c) => c,
-        Err(res) => return Ok(res),
+        Err(res) => return Ok(if let Some((_, xhr)) = web_mode { finish_web_resp(res, xhr) } else { res }),
     };
     let (Some(ct), Some(cid)) = (cat.context_type.as_deref(), cat.context_id) else {
         return Err(Fallback("group category without context"));
@@ -1021,6 +1316,12 @@ async fn destroy_action(call: Call, raw_id: String, lang: Option<String>) -> Out
         .ask(|p| ctx.grants_any(p, Some(UserId(me)), ActionCat::Delete.rights(cat.non_collaborative)))
         .await?;
     if !allowed {
+        if let Some((json_fmt, xhr)) = web_mode {
+            if !json_fmt && !xhr {
+                return Err(Fallback("web group_category destroy unauthorized HTML"));
+            }
+            return Ok(finish_web_resp(unauthorized(&call), xhr));
+        }
         return Ok(unauthorized(&call));
     }
 
@@ -1029,10 +1330,11 @@ async fn destroy_action(call: Call, raw_id: String, lang: Option<String>) -> Out
         .as_deref()
         .is_some_and(|r| !r.is_empty() && r != "imported");
     if protected {
-        return Ok(call.error(ApiError::Json(
+        let res = call.error(ApiError::Json(
             StatusCode::UNAUTHORIZED,
             json!({"status": "unauthorized"}),
-        )));
+        ));
+        return Ok(if let Some((_, xhr)) = web_mode { finish_web_resp(res, xhr) } else { res });
     }
 
     if cat.non_collaborative {
@@ -1050,6 +1352,9 @@ async fn destroy_action(call: Call, raw_id: String, lang: Option<String>) -> Out
     gdb::touch_context(&mut tx, ctx.kind(), ctx.id(), now).await?;
     tx.commit().await?;
 
+    if let Some((_, xhr)) = web_mode {
+        return Ok(finish_web_resp(call.json(json!({ "deleted": true })), xhr));
+    }
     let mut rendered = render_categories_json(&call, &[deleted], &[]).await?;
     Ok(call.json(Value::Object(rendered.pop().unwrap())))
 }
@@ -2028,6 +2333,287 @@ fn csv_response(body: String, filename: &str) -> Response {
         res.headers_mut().insert(header::CONTENT_DISPOSITION, v);
     }
     res
+}
+
+pub async fn import(
+    State(app): State<AppState>,
+    Path(cat_id): Path<String>,
+    req: Request,
+) -> Response {
+    serve_import(app, req, ImportTarget::Category(cat_id)).await
+}
+
+pub async fn import_tags(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    serve_import(app, req, ImportTarget::CourseTags(course_id)).await
+}
+
+enum ImportTarget {
+    Category(String),
+    CourseTags(String),
+}
+
+async fn serve_import(app: AppState, req: Request, target: ImportTarget) -> Response {
+    let lang = accept_language(&req);
+    let content_type_hdr = req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let is_multipart = content_type_hdr
+        .to_ascii_lowercase()
+        .starts_with("multipart/form-data");
+    if is_multipart {
+        api::serve_json_upload(app, req, "attachment", move |call, upload| {
+            import_action(call, target, lang, upload, None, content_type_hdr)
+        })
+        .await
+    } else {
+        let (parts, body) = req.into_parts();
+        let Ok(bytes) = axum::body::to_bytes(body, 1 << 20).await else {
+            return crate::proxy::forward_parts(
+                &app,
+                parts,
+                axum::body::Body::empty(),
+                "body too large",
+            )
+            .await;
+        };
+        let raw_bytes = bytes.clone();
+        // Hand empty body to serve_json so CSV bytes aren't parsed as form-urlencoded
+        let req = Request::from_parts(parts, axum::body::Body::empty());
+        api::serve(app, req, move |call| {
+            import_action(call, target, lang, None, Some(raw_bytes), content_type_hdr)
+        })
+        .await
+    }
+}
+
+async fn import_action(
+    call: Call,
+    target: ImportTarget,
+    lang: Option<String>,
+    upload: Option<crate::file_store::UploadedFile>,
+    raw_body: Option<axum::body::Bytes>,
+    content_type_hdr: String,
+) -> Outcome {
+    if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
+        return Ok(res);
+    }
+    let pool = call.ctx.app.db.default_pool();
+    let me = viewer_id(&call).expect("require_user");
+
+    let (is_tag_import, ctx, cat_opt, strand_ctx_id) = match target {
+        ImportTarget::Category(raw_id) => {
+            let cat = match find_group_category(&call, &raw_id).await? {
+                Ok(c) => c,
+                Err(res) => return Ok(res),
+            };
+            let (Some(ct), Some(cid)) = (cat.context_type.as_deref(), cat.context_id) else {
+                return Err(Fallback("group category without context"));
+            };
+            let Some(ctx) = load_context_obj(&call, ct, cid).await? else {
+                return Ok(call.error(ApiError::NotFound));
+            };
+            check_context_english(&call, &ctx).await?;
+            let mut perm = Perm::load(&call, &ctx.scope(Some(me))).await?;
+            let allowed = perm
+                .ask(|p| ctx.grants_any(p, Some(UserId(me)), ActionCat::Add.rights(cat.non_collaborative)))
+                .await?;
+            if !allowed {
+                return Ok(unauthorized(&call));
+            }
+            let protected = cat
+                .role
+                .as_deref()
+                .is_some_and(|r| !r.is_empty() && r != "imported");
+            let student_organized = cat.role.as_deref() == Some("student_organized");
+            if protected && !student_organized {
+                return Ok(call.error(ApiError::Json(
+                    StatusCode::UNAUTHORIZED,
+                    json!({"status": "unauthorized"}),
+                )));
+            }
+            let strand_id = ctx.id();
+            (false, ctx, Some(cat), strand_id)
+        }
+        ImportTarget::CourseTags(raw_course) => {
+            let course = match find_course(&call, &raw_course).await? {
+                Ok(c) => c,
+                Err(res) => return Ok(res),
+            };
+            let ctx = ContextObj::Course(course.clone());
+            check_context_english(&call, &ctx).await?;
+            let mut perm = Perm::load(&call, &ctx.scope(Some(me))).await?;
+            let allowed = perm
+                .ask(|p| ctx.grants_any(p, Some(UserId(me)), ActionCat::Add.rights(true)))
+                .await?;
+            if !allowed {
+                return Ok(unauthorized(&call));
+            }
+            if !account_allows_diff_tags(&call, course.account_id).await? {
+                return Ok(call.error(ApiError::Json(
+                    StatusCode::UNAUTHORIZED,
+                    json!({"status": "unauthorized"}),
+                )));
+            }
+            let strand_id = course.id;
+            (true, ctx, None, strand_id)
+        }
+    };
+
+    // Determine attachment bytes, filename, and content_type
+    let (file_bytes, raw_filename, mime): (Vec<u8>, String, String) = if let Some(u) = upload {
+        let fname = u
+            .filename
+            .unwrap_or_else(|| "course_group_import.csv".to_string());
+        let ct = u.content_type.unwrap_or_else(|| "text/csv".to_string());
+        (u.bytes, fname, ct)
+    } else if let Some(raw) = raw_body {
+        if let Some(ext) = call.params.get("extension").filter(|s| !s.is_empty()) {
+            let fname = format!("course_group_import.{ext}");
+            let ct = match ext.to_ascii_lowercase().as_str() {
+                "csv" => "text/csv",
+                "txt" => "text/plain",
+                _ => return Err(Fallback("group_category import non-csv extension")),
+            };
+            (raw.to_vec(), fname, ct.to_string())
+        } else {
+            let mut parts = content_type_hdr.split(';');
+            let media = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+            for p in parts {
+                if let Some((k, v)) = p.trim().split_once('=')
+                    && k.trim().eq_ignore_ascii_case("charset")
+                {
+                    let cs = v.trim().trim_matches('"');
+                    if !cs.is_empty() && !cs.eq_ignore_ascii_case("utf-8") {
+                        return Err(Fallback("group_category import non-utf8 charset"));
+                    }
+                }
+            }
+            let ct = if media.is_empty() {
+                "text/csv".to_string()
+            } else {
+                media
+            };
+            (raw.to_vec(), "course_group_import.csv".to_string(), ct)
+        }
+    } else {
+        return Err(Fallback("group_category import missing file"));
+    };
+
+    let store = crate::file_store::LocalStore::from_env(call.ctx.app.test_mode)?;
+    let now = call.ctx.clock.now_naive();
+    let root_account_id = ctx.root_account_id();
+
+    let import_id = canvas_db::groups_web_rows::insert_group_importer(
+        pool,
+        cat_opt.as_ref().map(|c| c.id),
+        is_tag_import.then_some(ctx.id()),
+        now,
+    )
+    .await?;
+
+    let display_name = if is_tag_import {
+        format!("diff_tag_import_{import_id}.csv")
+    } else {
+        format!("category_import_{import_id}.csv")
+    };
+    let sanitized = crate::file_store::sanitize_filename(&raw_filename);
+    let uuid = crate::file_store::generate_uuid();
+    let md5 = crate::file_store::md5_hex(&file_bytes);
+    let ns = format!("account_{root_account_id}");
+    let att = canvas_db::files_store::insert_attachment(
+        pool,
+        &canvas_db::files_store::NewAttachment {
+            context_type: "GroupAndMembershipImporter",
+            context_id: import_id,
+            root_account_id,
+            folder_id: None,
+            user_id: None,
+            filename: &sanitized,
+            display_name: &display_name,
+            content_type: &mime,
+            uuid: &uuid,
+            locked: false,
+            file_state: "available",
+            workflow_state: "processed",
+            category: "uncategorized",
+            namespace: Some(&ns),
+            size: Some(file_bytes.len() as i64),
+            md5: Some(&md5),
+            now,
+        },
+    )
+    .await?;
+    store
+        .write(att.id, &sanitized, &file_bytes)
+        .map_err(|_| Fallback("group_category import local store write"))?;
+
+    let default_shard = canvas_db::default_shard_id(pool).await?;
+    let shard_opt = canvas_jobs::ruby::shard_id_from_default(default_shard);
+    let mut tx = pool.begin().await?;
+    let infer_job = canvas_jobs::ruby::RubyJob::PerformableMethod(
+        canvas_jobs::ruby::PerformableMethod::on_record("Attachment", att.id, "infer_encoding")
+            .sender(canvas_jobs::ruby::Sender::SelfObject),
+    );
+    let infer_opts = canvas_jobs::ruby::RubyOptions {
+        shard_id: shard_opt,
+        ..Default::default()
+    };
+    canvas_jobs::ruby::enqueue(&mut tx, &infer_job, &infer_opts, now)
+        .await
+        .map_err(|_| Fallback("enqueue infer_encoding"))?;
+    tx.commit().await?;
+
+    canvas_db::groups_web_rows::set_group_importer_attachment(pool, import_id, att.id, now).await?;
+
+    let (prog_ctx_type, prog_ctx_id) = match &cat_opt {
+        Some(c) => ("GroupCategory", c.id),
+        None => ("Course", ctx.id()),
+    };
+    let mut tx = pool.begin().await?;
+    let mut progress = canvas_jobs::progress::create(
+        &mut tx,
+        "course_group_import",
+        prog_ctx_type,
+        prog_ctx_id,
+        None,
+        now,
+    )
+    .await
+    .map_err(|_| Fallback("create import progress"))?;
+    canvas_db::groups_web_rows::set_progress_completion(&mut tx, progress.id, 0.0).await?;
+    progress.completion = Some(0.0);
+    let strand = format!(r#"["import_groups_from_attachment", {strand_ctx_id}]"#);
+    let job_opts = canvas_jobs::ruby::RubyOptions {
+        strand: canvas_jobs::queue::Strand::One(strand),
+        shard_id: shard_opt,
+        ..Default::default()
+    };
+    canvas_jobs::ruby::progress_process_job(
+        &mut tx,
+        &progress,
+        canvas_jobs::ruby::Target::ActiveRecord {
+            class: "GroupAndMembershipImporter".into(),
+            id: import_id,
+        },
+        "import_groups_from_attachment",
+        Vec::new(),
+        Vec::new(),
+        job_opts,
+        false,
+        now,
+    )
+    .await
+    .map_err(|_| Fallback("enqueue import_groups_from_attachment"))?;
+    tx.commit().await?;
+
+    Ok(call.json(progress.json(None, &call.origin)))
 }
 
 #[cfg(test)]

@@ -14,7 +14,7 @@ use serde_json::{Map, Value, json};
 use super::{
     ActionCat, ContextObj, Outcome, api_prologue, check_context_english, find_account, find_course,
     find_group, generate_uuid, load_context_obj, local_id, paginate_slice, params_array,
-    proxy_with_reason, render_groups_json, render_memberships_json, render_users_with_extras, strip_ext, viewer_id,
+    render_groups_json, render_memberships_json, render_users_with_extras, strip_ext, viewer_id,
 };
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Param};
@@ -562,7 +562,7 @@ pub async fn create_in_category(
 ) -> Response {
     let lang = accept_language(&req);
     api::serve_json(app, req, move |call| {
-        create_action(call, CreateSource::Category(cat_id), lang)
+        create_action(call, CreateSource::Category(cat_id), lang, None)
     })
     .await
 }
@@ -570,9 +570,33 @@ pub async fn create_in_category(
 pub async fn create_community(State(app): State<AppState>, req: Request) -> Response {
     let lang = accept_language(&req);
     api::serve_json(app, req, move |call| {
-        create_action(call, CreateSource::Community, lang)
+        create_action(call, CreateSource::Community, lang, None)
     })
     .await
+}
+
+fn req_wants_json(req: &Request) -> bool {
+    let accept = req
+        .headers()
+        .get(axum::http::header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    req.uri().path().ends_with(".json") || accept.contains("application/json") || req_is_xhr(req)
+}
+
+fn req_is_xhr(req: &Request) -> bool {
+    req.headers()
+        .get("x-requested-with")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"))
+}
+
+fn finish_web_resp(res: Response, xhr: bool) -> Response {
+    if xhr {
+        res
+    } else {
+        crate::routes::auth::login_redirect::no_cache(res)
+    }
 }
 
 pub async fn web_course_create(
@@ -580,19 +604,35 @@ pub async fn web_course_create(
     Path(course_id): Path<String>,
     req: Request,
 ) -> Response {
-    // Only handle JSON/XHR requests (HTML form submissions redirect with flash)
-    let accept = req
-        .headers()
-        .get(axum::http::header::ACCEPT)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    let wants_json = req.uri().path().ends_with(".json") || accept.contains("application/json");
-    if !wants_json {
-        return proxy_with_reason(app, req, "web group create HTML redirect").await;
-    }
+    let json_fmt = req_wants_json(&req);
+    let xhr = req_is_xhr(&req);
     let lang = accept_language(&req);
     api::serve_json(app, req, move |call| {
-        create_action(call, CreateSource::WebCourse(course_id), lang)
+        create_action(call, CreateSource::WebCourse(course_id), lang, Some((json_fmt, xhr)))
+    })
+    .await
+}
+
+pub async fn web_account_create(
+    State(app): State<AppState>,
+    Path(account_id): Path<String>,
+    req: Request,
+) -> Response {
+    let json_fmt = req_wants_json(&req);
+    let xhr = req_is_xhr(&req);
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        create_action(call, CreateSource::WebAccount(account_id), lang, Some((json_fmt, xhr)))
+    })
+    .await
+}
+
+pub async fn web_root_create(State(app): State<AppState>, req: Request) -> Response {
+    let json_fmt = req_wants_json(&req);
+    let xhr = req_is_xhr(&req);
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        create_action(call, CreateSource::WebRoot, lang, Some((json_fmt, xhr)))
     })
     .await
 }
@@ -601,9 +641,23 @@ enum CreateSource {
     Category(String),
     Community,
     WebCourse(String),
+    WebAccount(String),
+    WebRoot,
 }
 
-async fn create_action(call: Call, src: CreateSource, lang: Option<String>) -> Outcome {
+async fn create_action(
+    call: Call,
+    src: CreateSource,
+    lang: Option<String>,
+    web_mode: Option<(bool, bool)>,
+) -> Outcome {
+    if let Some((json_fmt, xhr)) = web_mode
+        && call.ctx.login.is_none()
+        && !json_fmt
+        && !xhr
+    {
+        return Err(Fallback("web group create without a login"));
+    }
     if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
         return Ok(res);
     }
@@ -674,19 +728,53 @@ async fn create_action(call: Call, src: CreateSource, lang: Option<String>) -> O
             .await?;
             (true, ContextObj::Account(root), Some(cat))
         }
-        CreateSource::WebCourse(raw_course) => {
-            let course = match find_course(&call, &raw_course).await? {
-                Ok(c) => c,
-                Err(res) => return Ok(res),
+        CreateSource::WebCourse(_) | CreateSource::WebAccount(_) | CreateSource::WebRoot => {
+            if !call.params.has("group") {
+                return Err(Fallback("web group create missing group param"));
+            }
+            let ctx = match src {
+                CreateSource::WebCourse(raw_course) => match find_course(&call, &raw_course).await? {
+                    Ok(c) => ContextObj::Course(c),
+                    Err(res) => {
+                        if web_mode.is_some_and(|(j, x)| !j && !x) {
+                            return Err(Fallback("web group create context not found HTML"));
+                        }
+                        return Ok(res);
+                    }
+                },
+                CreateSource::WebAccount(raw_account) => match find_account(&call, &raw_account).await? {
+                    Ok(a) => ContextObj::Account(a),
+                    Err(res) => {
+                        if web_mode.is_some_and(|(j, x)| !j && !x) {
+                            return Err(Fallback("web group create context not found HTML"));
+                        }
+                        return Ok(res);
+                    }
+                },
+                CreateSource::WebRoot => {
+                    if let Some(cid) = call.params.get("course_id").filter(|s| !s.is_empty()) {
+                        match find_course(&call, cid).await? {
+                            Ok(c) => ContextObj::Course(c),
+                            Err(_) => return Err(Fallback("web group create context not found")),
+                        }
+                    } else if let Some(aid) = call.params.get("account_id").filter(|s| !s.is_empty()) {
+                        match find_account(&call, aid).await? {
+                            Ok(a) => ContextObj::Account(a),
+                            Err(_) => return Err(Fallback("web group create context not found")),
+                        }
+                    } else {
+                        return Err(Fallback("POST /groups without context"));
+                    }
+                }
+                _ => unreachable!(),
             };
-            let ctx = ContextObj::Course(course);
             let mut cat_opt = None;
             if let Some(raw_cid) = call.params.get("group[group_category_id]").filter(|s| !s.is_empty()) {
                 let cid = local_id(raw_cid)?;
                 let Some(cat) = gdb::find_active_group_category(pool, cid).await? else {
                     return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!({}))));
                 };
-                if cat.context_type.as_deref() != Some("Course") || cat.context_id != Some(ctx.id()) {
+                if cat.context_type.as_deref() != Some(ctx.kind()) || cat.context_id != Some(ctx.id()) {
                     return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!({}))));
                 }
                 let mut perm = Perm::load(&call, &ctx.scope(Some(me))).await?;
@@ -778,6 +866,12 @@ async fn create_action(call: Call, src: CreateSource, lang: Option<String>) -> O
         .await?;
 
     if !can_create {
+        if let Some((json_fmt, xhr)) = web_mode {
+            if !json_fmt && !xhr {
+                return Err(Fallback("web group create unauthorized HTML"));
+            }
+            return Ok(finish_web_resp(unauthorized(&call), xhr));
+        }
         return Ok(unauthorized(&call));
     }
 
@@ -983,6 +1077,22 @@ async fn create_action(call: Call, src: CreateSource, lang: Option<String>) -> O
         // reloads the group) never wrote back: still the leader it was saved with.
         group.leader_id = None;
     }
+    if let Some((json_fmt, xhr)) = web_mode {
+        if !json_fmt {
+            let loc = format!("{}/groups/{}", call.origin, group.id);
+            return Ok(crate::routes::auth::login_redirect::no_cache(
+                crate::redirect::found(&loc),
+            ));
+        }
+        let includes = vec![
+            "users".to_string(),
+            "group_category".to_string(),
+            "permissions".to_string(),
+        ];
+        let mut rendered =
+            render_groups_json(&call, &[group], &includes, false, ctx.as_course().map(|c| c.id)).await?;
+        return Ok(finish_web_resp(call.json(Value::Object(rendered.pop().unwrap())), xhr));
+    }
     let includes = vec![
         "users".to_string(),
         "group_category".to_string(),
@@ -993,22 +1103,148 @@ async fn create_action(call: Call, src: CreateSource, lang: Option<String>) -> O
     Ok(call.json(Value::Object(rendered.pop().unwrap())))
 }
 
+enum WebGroupCtx {
+    Course(String),
+    Account(String),
+}
+
 pub async fn update(
     State(app): State<AppState>,
     Path(group_id): Path<String>,
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
-    api::serve_json(app, req, move |call| update_action(call, group_id, lang)).await
+    api::serve_json(app, req, move |call| update_action(call, group_id, lang, None, None)).await
 }
 
-async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outcome {
+pub async fn web_update(
+    State(app): State<AppState>,
+    Path(group_id): Path<String>,
+    req: Request,
+) -> Response {
+    let json_fmt = req_wants_json(&req);
+    let xhr = req_is_xhr(&req);
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        update_action(call, group_id, lang, None, Some((json_fmt, xhr)))
+    })
+    .await
+}
+
+pub async fn web_course_update(
+    State(app): State<AppState>,
+    Path((course_id, group_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let json_fmt = req_wants_json(&req);
+    let xhr = req_is_xhr(&req);
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        update_action(
+            call,
+            group_id,
+            lang,
+            Some(WebGroupCtx::Course(course_id)),
+            Some((json_fmt, xhr)),
+        )
+    })
+    .await
+}
+
+pub async fn web_account_update(
+    State(app): State<AppState>,
+    Path((account_id, group_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let json_fmt = req_wants_json(&req);
+    let xhr = req_is_xhr(&req);
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        update_action(
+            call,
+            group_id,
+            lang,
+            Some(WebGroupCtx::Account(account_id)),
+            Some((json_fmt, xhr)),
+        )
+    })
+    .await
+}
+
+async fn update_action(
+    call: Call,
+    raw_id: String,
+    lang: Option<String>,
+    web_ctx: Option<WebGroupCtx>,
+    web_mode: Option<(bool, bool)>,
+) -> Outcome {
+    if let Some((json_fmt, xhr)) = web_mode
+        && call.ctx.login.is_none()
+        && !json_fmt
+        && !xhr
+    {
+        return Err(Fallback("web group update without a login"));
+    }
     if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
         return Ok(res);
     }
+    if let Some(ref wctx) = web_ctx {
+        match wctx {
+            WebGroupCtx::Course(cid) => {
+                if find_course(&call, cid).await?.is_err() {
+                    return Err(Fallback("web group update context not found"));
+                }
+            }
+            WebGroupCtx::Account(aid) => {
+                if find_account(&call, aid).await?.is_err() {
+                    return Err(Fallback("web group update context not found"));
+                }
+            }
+        }
+    }
+    let is_web = web_mode.is_some();
+    if is_web && !call.params.has("group") {
+        return Err(Fallback("web group update missing group param"));
+    }
+    if is_web && call.params.get("group[group_category_id]").is_some_and(|s| !s.is_empty()) {
+        return Err(Fallback("web group update with group_category_id"));
+    }
     let group = match find_group(&call, &raw_id).await? {
         Ok(g) => g,
-        Err(res) => return Ok(res),
+        Err(res) => {
+            if web_mode.is_some_and(|(j, x)| !j && !x) {
+                return Err(Fallback("web group update not found HTML"));
+            }
+            return Ok(res);
+        }
+    };
+    let pget = |k: &str| -> Option<&str> {
+        if is_web {
+            call.params.get(&format!("group[{k}]"))
+        } else {
+            call.params.get(k)
+        }
+    };
+    let phas = |k: &str| -> bool {
+        if is_web {
+            call.params.has(&format!("group[{k}]"))
+        } else {
+            call.params.has(k)
+        }
+    };
+    let pval = |k: &str| -> Option<&Param> {
+        if is_web {
+            call.params.value(&format!("group[{k}]"))
+        } else {
+            call.params.value(k)
+        }
+    };
+    let pbool = |k: &str| -> bool {
+        if is_web {
+            call.params.boolean(&format!("group[{k}]"))
+        } else {
+            call.params.boolean(k)
+        }
     };
     let pool = call.ctx.app.db.default_pool();
     let me = viewer_id(&call).expect("require_user");
@@ -1037,8 +1273,8 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
         .await?;
 
     // Validate leader / avatar before auth check (matches Rails lines 789-796)
-    let leader_update: Option<Option<i64>> = if call.params.has("leader") {
-        match call.params.value("leader") {
+    let leader_update: Option<Option<i64>> = if phas("leader") {
+        match pval("leader") {
             None | Some(Param::Null) => Some(None),
             Some(Param::Str(s)) if s.trim().is_empty() => Some(None),
             Some(Param::Hash(h)) => {
@@ -1060,7 +1296,7 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
         None
     };
 
-    let avatar_update: Option<Option<i64>> = if let Some(raw_aid) = call.params.get("avatar_id").filter(|s| !s.is_empty()) {
+    let avatar_update: Option<Option<i64>> = if let Some(raw_aid) = pget("avatar_id").filter(|s| !s.is_empty()) {
         let aid = api::paginate::ruby_to_i(raw_aid);
         let img = gdb::find_active_group_image(pool, group.id, aid).await?;
         Some(img.map(|i| i.id))
@@ -1069,6 +1305,12 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
     };
 
     if !can_update {
+        if let Some((json_fmt, xhr)) = web_mode {
+            if !json_fmt && !xhr {
+                return Err(Fallback("web group update unauthorized HTML"));
+            }
+            return Ok(finish_web_resp(unauthorized(&call), xhr));
+        }
         return Ok(unauthorized(&call));
     }
 
@@ -1087,25 +1329,25 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
         None
     };
 
-    let name_update = call.params.get("name");
+    let name_update = pget("name");
     if let Some(n) = name_update {
         if n.trim().is_empty() || n.chars().count() > 255 {
             return Err(Fallback("group update name validation error"));
         }
     }
 
-    let description_update = if call.params.has("description") {
-        Some(call.params.get("description"))
+    let description_update = if phas("description") {
+        Some(pget("description"))
     } else {
         None
     };
-    let join_level_update = if call.params.has("join_level") {
-        Some(call.params.get("join_level"))
+    let join_level_update = if phas("join_level") {
+        Some(pget("join_level"))
     } else {
         None
     };
-    let is_public_update = if call.params.has("is_public") {
-        let want = call.params.boolean("is_public");
+    let is_public_update = if phas("is_public") {
+        let want = pbool("is_public");
         if group.is_public == Some(true) && !want {
             // `validates_allowed_transitions :is_public, false => true`
             return Ok(super::validation_error(
@@ -1127,8 +1369,8 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
         return Err(Fallback("non-collaborative group cannot have leader"));
     }
 
-    let max_membership_update = if call.params.has("max_membership") {
-        match call.params.get("max_membership") {
+    let max_membership_update = if phas("max_membership") {
+        match pget("max_membership") {
             None | Some("") => Some(None),
             Some(s) => {
                 let n = api::paginate::ruby_to_i(s) as i32;
@@ -1142,8 +1384,8 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
         None
     };
 
-    let storage_quota_update = if can_quota && call.params.has("storage_quota_mb") {
-        match call.params.get("storage_quota_mb") {
+    let storage_quota_update = if can_quota && phas("storage_quota_mb") {
+        match pget("storage_quota_mb") {
             None | Some("") => Some(None),
             Some(s) => Some(Some(api::paginate::ruby_to_i(s) * DECIMAL_MEGABYTE)),
         }
@@ -1163,10 +1405,13 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
     {
         return Err(Fallback("group update with members or sis stickiness"));
     }
-    let members = match call.params.value("members") {
+    let members = match pval("members") {
         None => None,
         Some(p) => Some(plan_members(&call, &group, p).await?),
     };
+    if web_mode.is_some_and(|(j, _)| !j) && call.params.get("return_to").is_some_and(|s| !s.is_empty()) {
+        return Err(Fallback("web group update with return_to"));
+    }
 
     let mut tx = pool.begin().await?;
     let updated = gdb::update_group(
@@ -1195,6 +1440,26 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
     tx.commit().await?;
     let updated = if members.is_some() { gdb::find_group(pool, group.id).await?.unwrap_or(updated) } else { updated };
 
+    if let Some((json_fmt, xhr)) = web_mode {
+        if !json_fmt {
+            let loc = format!("{}/groups/{}", call.origin, updated.id);
+            return Ok(crate::routes::auth::login_redirect::no_cache(
+                crate::redirect::found(&loc),
+            ));
+        }
+        let includes = vec![
+            "users".to_string(),
+            "group_category".to_string(),
+            "permissions".to_string(),
+        ];
+        let course_ctx = match (&web_ctx, updated.context_type.as_str()) {
+            (Some(WebGroupCtx::Course(_)), "Course") => Some(updated.context_id),
+            _ => None,
+        };
+        let mut rendered = render_groups_json(&call, &[updated], &includes, false, course_ctx).await?;
+        return Ok(finish_web_resp(call.json(Value::Object(rendered.pop().unwrap())), xhr));
+    }
+
     let includes = vec![
         "users".to_string(),
         "group_category".to_string(),
@@ -1211,7 +1476,61 @@ pub async fn destroy(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
-    api::serve(app, req, move |call| destroy_action(call, group_id, lang)).await
+    api::serve(app, req, move |call| destroy_action(call, group_id, lang, None, None)).await
+}
+
+pub async fn web_destroy(
+    State(app): State<AppState>,
+    Path(group_id): Path<String>,
+    req: Request,
+) -> Response {
+    let json_fmt = req_wants_json(&req);
+    let xhr = req_is_xhr(&req);
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        destroy_action(call, group_id, lang, None, Some((json_fmt, xhr)))
+    })
+    .await
+}
+
+pub async fn web_course_destroy(
+    State(app): State<AppState>,
+    Path((course_id, group_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let json_fmt = req_wants_json(&req);
+    let xhr = req_is_xhr(&req);
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        destroy_action(
+            call,
+            group_id,
+            lang,
+            Some(WebGroupCtx::Course(course_id)),
+            Some((json_fmt, xhr)),
+        )
+    })
+    .await
+}
+
+pub async fn web_account_destroy(
+    State(app): State<AppState>,
+    Path((account_id, group_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let json_fmt = req_wants_json(&req);
+    let xhr = req_is_xhr(&req);
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        destroy_action(
+            call,
+            group_id,
+            lang,
+            Some(WebGroupCtx::Account(account_id)),
+            Some((json_fmt, xhr)),
+        )
+    })
+    .await
 }
 
 pub async fn method_override(
@@ -1232,21 +1551,53 @@ pub async fn method_override(
             .map(str::to_ascii_lowercase)
             .or(hdr_method);
         match method.as_deref() {
-            Some("put") | Some("patch") => update_action(call, group_id, lang).await,
-            Some("delete") => destroy_action(call, group_id, lang).await,
+            Some("put") | Some("patch") => update_action(call, group_id, lang, None, None).await,
+            Some("delete") => destroy_action(call, group_id, lang, None, None).await,
             _ => Err(Fallback("groups POST without _method override")),
         }
     })
     .await
 }
 
-async fn destroy_action(call: Call, raw_id: String, lang: Option<String>) -> Outcome {
+async fn destroy_action(
+    call: Call,
+    raw_id: String,
+    lang: Option<String>,
+    web_ctx: Option<WebGroupCtx>,
+    web_mode: Option<(bool, bool)>,
+) -> Outcome {
+    if let Some((json_fmt, xhr)) = web_mode
+        && call.ctx.login.is_none()
+        && !json_fmt
+        && !xhr
+    {
+        return Err(Fallback("web group destroy without a login"));
+    }
     if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
         return Ok(res);
     }
+    if let Some(ref wctx) = web_ctx {
+        match wctx {
+            WebGroupCtx::Course(cid) => {
+                if find_course(&call, cid).await?.is_err() {
+                    return Err(Fallback("web group destroy context not found"));
+                }
+            }
+            WebGroupCtx::Account(aid) => {
+                if find_account(&call, aid).await?.is_err() {
+                    return Err(Fallback("web group destroy context not found"));
+                }
+            }
+        }
+    }
     let group = match find_group(&call, &raw_id).await? {
         Ok(g) => g,
-        Err(res) => return Ok(res),
+        Err(res) => {
+            if web_mode.is_some_and(|(j, x)| !j && !x) {
+                return Err(Fallback("web group destroy not found HTML"));
+            }
+            return Ok(res);
+        }
     };
     let me = viewer_id(&call).expect("require_user");
     let scope = GroupScope {
@@ -1265,6 +1616,12 @@ async fn destroy_action(call: Call, raw_id: String, lang: Option<String>) -> Out
         })
         .await?;
     if !can_delete {
+        if let Some((json_fmt, xhr)) = web_mode {
+            if !json_fmt && !xhr {
+                return Err(Fallback("web group destroy unauthorized HTML"));
+            }
+            return Ok(finish_web_resp(unauthorized(&call), xhr));
+        }
         return Ok(unauthorized(&call));
     }
 
@@ -1279,8 +1636,223 @@ async fn destroy_action(call: Call, raw_id: String, lang: Option<String>) -> Out
     gdb::touch_context(&mut tx, &deleted.context_type, deleted.context_id, now).await?;
     tx.commit().await?;
 
+    if let Some((json_fmt, xhr)) = web_mode {
+        if !json_fmt {
+            let loc = format!("{}/", call.origin);
+            return Ok(crate::routes::auth::login_redirect::no_cache(
+                crate::redirect::found(&loc),
+            ));
+        }
+        let mut rendered = render_groups_json(&call, &[deleted], &[], false, None).await?;
+        return Ok(finish_web_resp(call.json(Value::Object(rendered.pop().unwrap())), xhr));
+    }
+
     let mut rendered = render_groups_json(&call, &[deleted], &[], false, None).await?;
     Ok(call.json(Value::Object(rendered.pop().unwrap())))
+}
+
+fn group_membership_as_json(m: &gdb::GroupMembershipRow) -> Value {
+    let ts = |dt: chrono::NaiveDateTime| dt.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    json!({
+        "group_membership": {
+            "id": m.id,
+            "group_id": m.group_id,
+            "workflow_state": m.workflow_state,
+            "created_at": ts(m.created_at),
+            "updated_at": ts(m.updated_at),
+            "user_id": m.user_id,
+            "sis_batch_id": Value::Null,
+            "moderator": m.moderator.unwrap_or(false),
+            "root_account_id": m.root_account_id,
+        }
+    })
+}
+
+pub async fn web_add_user(
+    State(app): State<AppState>,
+    Path(group_id): Path<String>,
+    req: Request,
+) -> Response {
+    let json_fmt = req_wants_json(&req);
+    let xhr = req_is_xhr(&req);
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        web_add_user_action(call, group_id, lang, json_fmt, xhr)
+    })
+    .await
+}
+
+async fn web_add_user_action(
+    call: Call,
+    raw_group: String,
+    lang: Option<String>,
+    json_fmt: bool,
+    xhr: bool,
+) -> Outcome {
+    if call.ctx.login.is_none() && !json_fmt && !xhr {
+        return Err(Fallback("web group add_user without a login"));
+    }
+    if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
+        return Ok(res);
+    }
+    let group = match find_group(&call, &raw_group).await? {
+        Ok(g) => g,
+        Err(res) => {
+            if !json_fmt && !xhr {
+                return Err(Fallback("web group add_user group not found HTML"));
+            }
+            return Ok(res);
+        }
+    };
+    let me = viewer_id(&call).expect("require_user");
+    let raw_uid = call
+        .params
+        .get("user_id")
+        .filter(|s| !s.is_empty())
+        .ok_or(Fallback("web group add_user missing user_id"))?;
+    let target_uid = local_id(raw_uid)?;
+    let pool = call.ctx.app.db.default_pool();
+
+    let scope = GroupScope {
+        users: vec![UserId(me), UserId(target_uid)],
+        groups: vec![group.id],
+        ..Default::default()
+    };
+    let mut perm = Perm::load(&call, &scope).await?;
+    let can_manage = perm
+        .ask(|p| {
+            p.facts
+                .group_facts
+                .groups
+                .get(&group.id)
+                .is_some_and(|g| p.grants(g, Some(UserId(me)), "manage"))
+        })
+        .await?;
+    if !can_manage {
+        if !json_fmt && !xhr {
+            return Err(Fallback("web group add_user unauthorized HTML"));
+        }
+        return Ok(finish_web_resp(unauthorized(&call), xhr));
+    }
+    if !gdb::user_exists(pool, target_uid).await? {
+        if !json_fmt && !xhr {
+            return Err(Fallback("web group add_user user not found HTML"));
+        }
+        return Ok(finish_web_resp(call.error(ApiError::NotFound), xhr));
+    }
+    let (membership, _just_created) =
+        match super::memberships::add_user(&call, &group, &mut perm, target_uid, None).await? {
+            Ok(m) => m,
+            Err(res) => return Ok(finish_web_resp(res, xhr)),
+        };
+    let now = call.ctx.clock.now_naive();
+    let mut tx = pool.begin().await?;
+    gdb::touch_groups(&mut tx, &[group.id], now).await?;
+    tx.commit().await?;
+    Ok(finish_web_resp(call.json(group_membership_as_json(&membership)), xhr))
+}
+
+pub async fn web_remove_user(
+    State(app): State<AppState>,
+    Path((group_id, user_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let json_fmt = req_wants_json(&req);
+    let xhr = req_is_xhr(&req);
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        web_remove_user_action(call, group_id, user_id, lang, json_fmt, xhr)
+    })
+    .await
+}
+
+async fn web_remove_user_action(
+    call: Call,
+    raw_group: String,
+    raw_uid: String,
+    lang: Option<String>,
+    json_fmt: bool,
+    xhr: bool,
+) -> Outcome {
+    if call.ctx.login.is_none() && !json_fmt && !xhr {
+        return Err(Fallback("web group remove_user without a login"));
+    }
+    if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
+        return Ok(res);
+    }
+    let group = match find_group(&call, &raw_group).await? {
+        Ok(g) => g,
+        Err(res) => {
+            if !json_fmt && !xhr {
+                return Err(Fallback("web group remove_user group not found HTML"));
+            }
+            return Ok(res);
+        }
+    };
+    let me = viewer_id(&call).expect("require_user");
+    let scope = GroupScope {
+        users: vec![UserId(me)],
+        groups: vec![group.id],
+        ..Default::default()
+    };
+    let mut perm = Perm::load(&call, &scope).await?;
+    let can_manage = perm
+        .ask(|p| {
+            p.facts
+                .group_facts
+                .groups
+                .get(&group.id)
+                .is_some_and(|g| p.grants(g, Some(UserId(me)), "manage"))
+        })
+        .await?;
+    if !can_manage {
+        if !json_fmt && !xhr {
+            return Err(Fallback("web group remove_user unauthorized HTML"));
+        }
+        return Ok(finish_web_resp(unauthorized(&call), xhr));
+    }
+    let target_uid = local_id(&raw_uid)?;
+    let pool = call.ctx.app.db.default_pool();
+    let Some(mem) = gdb::find_group_membership_by_user(pool, group.id, target_uid).await? else {
+        // Rails calls `nil.destroy` -> 500
+        return Err(Fallback("web group remove_user membership not found"));
+    };
+    if group.context_type == "Course"
+        && group.non_collaborative
+        && gdb::active_group_overrides_exist(pool, group.id).await?
+    {
+        return Err(Fallback("web group remove_user triggers diff tag override recompute"));
+    }
+    let due_date_assignments = super::memberships::due_date_assignments(pool, &group).await?;
+    let cat = match group.group_category_id {
+        Some(cid) => gdb::find_active_group_category(pool, cid).await?,
+        None => None,
+    };
+    let now = call.ctx.clock.now_naive();
+    let mut tx = pool.begin().await?;
+    let deleted = gdb::update_group_membership(&mut tx, mem.id, "deleted", mem.moderator, now).await?;
+    gdb::touch_groups(&mut tx, &[group.id], now).await?;
+    gdb::sync_group_leadership(
+        &mut tx,
+        group.id,
+        cat.as_ref().and_then(|c| c.auto_leader.as_deref()),
+        super::random_u64(),
+        now,
+    )
+    .await?;
+    tx.commit().await?;
+    if mem.workflow_state != "deleted" {
+        canvas_db::gradebook_rows::membership_recompute_due_dates(
+            pool,
+            group.context_id,
+            group.root_account_id,
+            &due_date_assignments,
+            mem.user_id,
+            now,
+        )
+        .await?;
+    }
+    Ok(finish_web_resp(call.json(group_membership_as_json(&deleted)), xhr))
 }
 
 pub async fn permissions(
