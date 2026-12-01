@@ -514,9 +514,10 @@ async fn settings_page(req: Req, account_raw: String) -> Result<Response, Fallba
 
     // Guard complex sub-sections only when non-empty / active
     let extras = edb::account_settings_extras(pool, account_id, root_id).await?;
-    if extras.has_ext_keys {
-        return Err(Fallback("accounts#settings external_integration_keys"));
-    }
+    // `_external_integration_keys` shows the keys the user may read or write.
+    // Rights come from `ExternalIntegrationKey.key_type` registrations, and
+    // nothing in this app registers one (only specs, in their own process),
+    // so stored keys grant nothing and the fieldset never renders.
     if extras.has_nav_links {
         return Err(Fallback("accounts#settings nav_menu_links"));
     }
