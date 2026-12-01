@@ -82,6 +82,7 @@ pub mod gradebook_rows;
 pub mod gradebook_rubrics_rows;
 pub mod grade_calculator;
 pub mod lti13_resource_links;
+pub mod lti13_sourcedid;
 pub mod lti_rows;
 pub mod migrations_rows;
 pub mod quizzes_store;

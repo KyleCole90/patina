@@ -1591,3 +1591,133 @@ pub fn check_and_store_nonce_redis(
     r.set_nx_ex(&key, &val, ttl)
         .ok_or(Fallback("redis error storing lti nonce"))
 }
+
+/// `PUT /api/v1/accounts/:account_id/tool_proxies/:tool_proxy_id/update`
+/// (`lti/tool_proxy#accept_update`).
+pub async fn account_tool_proxy_accept_update(
+    State(app): State<AppState>,
+    Path((account_id, tool_proxy_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let snap = parts_snapshot(&req);
+    api::serve_json(app, req, move |call| async move {
+        if let Some(err) = require_user(&call) {
+            return Ok(err);
+        }
+        let e = Env::new(&call).await?;
+        let tpid = e.local_id(path_id(&tool_proxy_id)?)?;
+        let Some(acc) = e.find_account(path_id(&account_id)?).await? else {
+            return e.render(ApiError::NotFound);
+        };
+        accept_update(&e, &snap, ContextKind::Account(acc), tpid).await
+    })
+    .await
+}
+
+/// `PUT /api/v1/courses/:course_id/tool_proxies/:tool_proxy_id/update`
+pub async fn course_tool_proxy_accept_update(
+    State(app): State<AppState>,
+    Path((course_id, tool_proxy_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let snap = parts_snapshot(&req);
+    api::serve_json(app, req, move |call| async move {
+        if let Some(err) = require_user(&call) {
+            return Ok(err);
+        }
+        let e = Env::new(&call).await?;
+        let cid = e.local_id(path_id(&course_id)?)?;
+        let tpid = e.local_id(path_id(&tool_proxy_id)?)?;
+        let Some(c) = db::find_course(e.pool, cid).await? else {
+            return e.render(ApiError::NotFound);
+        };
+        if c.workflow_state == "deleted" {
+            return e.render(ApiError::NotFound);
+        }
+        accept_update(&e, &snap, ContextKind::Course(c), tpid).await
+    })
+    .await
+}
+
+/// The request line and headers, for the ErrorReport a raise writes.
+fn parts_snapshot(req: &Request) -> Parts {
+    let mut b = Request::builder().method(req.method().clone()).uri(req.uri().clone()).version(req.version());
+    if let Some(h) = b.headers_mut() {
+        *h = req.headers().clone();
+    }
+    let (mut parts, ()) = b.body(()).expect("request parts").into_parts();
+    if let Some(ci) = req.extensions().get::<axum::extract::ConnectInfo<std::net::SocketAddr>>() {
+        parts.extensions.insert(*ci);
+    }
+    parts
+}
+
+async fn accept_update(e: &Env<'_>, parts: &Parts, ctx: ContextKind, tpid: i64) -> Outcome {
+    let Some(tp) = db::find_tool_proxy_by_id(e.pool, tpid).await? else {
+        return e.render(ApiError::NotFound);
+    };
+    if !e.grants_context(&ctx, "update").await? {
+        return e.render(ApiError::Unauthorized);
+    }
+    let raw = |status: StatusCode, body: &'static str| {
+        let mut res = (status, body).into_response();
+        res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json; charset=utf-8"));
+        res
+    };
+    // `@tool_proxy.update?`
+    let payload = match tp.update_payload.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None => return Ok(raw(StatusCode::FAILED_DEPENDENCY, r#"{"status": "Failed"}"#)),
+        Some(text) => yaml::decode(text).map_err(|_| Fallback("accept_update unparseable update_payload"))?,
+    };
+    if payload.as_hash().is_none_or(|h| h.is_empty()) {
+        return Ok(raw(StatusCode::FAILED_DEPENDENCY, r#"{"status": "Failed"}"#));
+    }
+    // `update_payload[:payload]`: a symbol key on a plain Hash
+    let json = match &payload {
+        yaml::Value::Hash(h) => h.iter().find_map(|(key, val)| matches!(key, yaml::Value::Symbol(s) if s == "payload").then_some(val)),
+        _ => None,
+    };
+    let Some(json) = json else {
+        return Err(Fallback("accept_update payload key"));
+    };
+    // `ToolProxyService#process_tool_proxy_json`: a payload without a
+    // `tool_consumer_profile` URL reaches `URI.parse(nil)` in
+    // `ToolConsumerProfileCreator.new`, before any write
+    let tcp = match json {
+        yaml::Value::Hash(h) => h.iter().find_map(|(k, v)| matches!(k, yaml::Value::Str(s) if s == "tool_consumer_profile").then_some(v)),
+        _ => return Err(Fallback("accept_update non-hash payload")),
+    };
+    if !matches!(tcp, None | Some(yaml::Value::Nil)) {
+        return Err(Fallback("accept_update ToolProxyService and acknowledgement call"));
+    }
+    // `request.path_parameters`, the path's raw segments
+    let segs: Vec<&str> = parts.uri.path().split('/').collect();
+    let (ctx_key, ctx_type, ctx_id) = match &ctx {
+        ContextKind::Course(c) => ("course_id", "Course", c.id),
+        _ => ("account_id", "Account", ctx.id()),
+    };
+    let path_params = [
+        ("format", "json"),
+        ("controller", "lti/tool_proxy"),
+        ("action", "accept_update"),
+        (ctx_key, segs.get(4).copied().unwrap_or_default()),
+        ("tool_proxy_id", segs.get(6).copied().unwrap_or_default()),
+    ];
+    let meta_headers = format!("o=lti/tool_proxy;n=accept_update;t={ctx_type};i={ctx_id};");
+    let request_parameters = api::error_report::inspect_form(&[]);
+    let raised = api::error_report::Raised {
+        class: "URI::InvalidURIError",
+        // `Canvas::Errors` appends the cause
+        message: "bad URI (is not URI?): nil caused by undefined method 'to_str' for nil",
+        response_code: 500,
+        meta_headers: &meta_headers,
+        path_parameters: &path_params,
+        request_parameters: &request_parameters,
+        json: true,
+    };
+    let id = api::error_report::log(&e.call.ctx, parts, &raised, &api::error_report::request_context_id()).await?;
+    Ok(e.call.enc.render(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        json!({ "errors": [{ "message": "An error occurred.", "error_code": "internal_server_error" }], "error_report_id": id }),
+    ))
+}

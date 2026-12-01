@@ -202,10 +202,92 @@ async fn turnitin_action(call: ServiceCall, raw_tool_id: String) -> Outcome {
     if let Err(res) = verify_tool_oauth(&call, &tool, false)? {
         return Ok(res);
     }
-    // `BasicLTI::BasicOutcomes.decode_source_id` uses `BasicLTI::Sourcedid` encrypted JWT
-    // (which specs stub with `allow(BasicLTI::Sourcedid).to receive(...)`) and enqueues
-    // `Turnitin::OutcomeResponseProcessor`. After verifying OAuth, fall back to Rails.
-    Err(Fallback("turnitin_outcomes_placement sourcedid + processor"))
+    // `BasicLTI::BasicOutcomes.decode_source_id`, all reads before any write
+    let raw = call.params.get("lis_result_sourcedid").unwrap_or_default();
+    let (course_id, assignment_id, user_id) = load_legacy_sourcedid(&call, &tool, raw).await?;
+    let found = canvas_db::lti13_sourcedid::load(&call.pool, course_id, assignment_id, user_id).await?;
+    let (true, true, Some(turnitin_enabled), Some(tag_url)) = (found.course, found.student, found.assignment_turnitin, found.tag_url) else {
+        return Err(Fallback("turnitin_outcomes_placement invalid sourcedid"));
+    };
+    // `validate!`: the tag still points at the tool
+    let tag_url = tag_url.unwrap_or_default();
+    let matches = tool.url.as_deref() == Some(tag_url.as_str()) || super::settings::tool_matches_domain(&tool, &tag_url);
+    if !matches || tool.workflow_state == "deleted" {
+        return Err(Fallback("turnitin_outcomes_placement tool mismatch"));
+    }
+    let body: serde_json::Value =
+        serde_json::from_slice(&call.raw_body).map_err(|_| Fallback("turnitin_outcomes_placement non-JSON body"))?;
+    let now = call.now().naive_utc();
+    if turnitin_enabled {
+        // `update_attribute` saves the record: updated_at and a version
+        canvas_db::lti13_sourcedid::disable_turnitin(&call.pool, assignment_id, now).await?;
+        let post = canvas_db::assignment_versions::load_attrs(&call.pool, assignment_id)
+            .await
+            .map_err(|_| Fallback("turnitin_outcomes_placement version yaml"))?;
+        let mut tx = call.pool.begin().await?;
+        // the lazy attribute set lists attributes in the order this path read them
+        let read_first = ["context_id", "turnitin_enabled", "context_type", "title", "points_possible", "workflow_state", "id"];
+        canvas_db::assignment_versions::insert_version(&mut tx, assignment_id, &post.version_yaml(&read_first), now).await?;
+        tx.commit().await?;
+    }
+    // `Turnitin::OutcomeResponseProcessor.new(...).delay(max_attempts:, priority: LOW).process`
+    use canvas_jobs::ruby::{PerformableMethod, RubyJob, RubyOptions, RubyValue as R};
+    let ar = |class: &str, id: i64| R::ActiveRecord { class: class.into(), id };
+    let ivars = vec![
+        (R::Str("tool".into()), ar("ContextExternalTool", tool.id)),
+        (R::Str("assignment".into()), ar("Assignment", assignment_id)),
+        (R::Str("user".into()), ar("User", user_id)),
+        (R::Str("outcomes_response_json".into()), ruby_json(&body)),
+    ];
+    let job = RubyJob::PerformableMethod(PerformableMethod::on_object("Turnitin::OutcomeResponseProcessor", ivars, "process")
+        // `delay` from the controller, outside production
+        .sender(canvas_jobs::ruby::Sender::Other));
+    let shard = canvas_db::default_shard_id(&call.pool).await?;
+    let opts = RubyOptions {
+        priority: canvas_jobs::queue::priority::LOW,
+        max_attempts: 14,
+        shard_id: canvas_jobs::ruby::shard_id_from_default(shard),
+        ..RubyOptions::default()
+    };
+    let mut conn = call.pool.acquire().await?;
+    canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
+        .await
+        .map_err(|_| Fallback("turnitin_outcomes_placement enqueue"))?;
+    Ok(call.json(StatusCode::OK, json!({})))
+}
+
+/// `JSON.parse` as Ruby holds it.
+fn ruby_json(v: &serde_json::Value) -> canvas_jobs::ruby::RubyValue {
+    use canvas_jobs::ruby::RubyValue as R;
+    use serde_json::Value as V;
+    match v {
+        V::Null => R::Nil,
+        V::Bool(b) => R::Bool(*b),
+        V::Number(n) => n.as_i64().map(R::Int).unwrap_or_else(|| R::Float(n.as_f64().unwrap_or_default())),
+        V::String(s) => R::Str(s.clone()),
+        V::Array(a) => R::Array(a.iter().map(ruby_json).collect()),
+        V::Object(o) => R::Hash(o.iter().map(|(k, v)| (R::Str(k.clone()), ruby_json(v))).collect()),
+    }
+}
+
+/// `Sourcedid.load_from_legacy_sourcedid!`: `tool-course-assignment-user-hmac`,
+/// signed with any of the encryption keys, from the tool in the path
+/// (`decode_source_id` refuses another). Returns course, assignment and user ids.
+async fn load_legacy_sourcedid(call: &ServiceCall, tool: &db::ExternalToolRow, raw: &str) -> Result<(i64, i64, i64), Fallback> {
+    const FB: Fallback = Fallback("turnitin_outcomes_placement non-legacy sourcedid");
+    let parts: Vec<&str> = raw.split('-').collect();
+    let [t, c, a, u, sig] = parts.as_slice() else { return Err(FB) };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if ![t, c, a, u].iter().all(|s| digits(s)) || sig.is_empty() || !sig.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return Err(FB);
+    }
+    let payload = format!("{t}-{c}-{a}-{u}");
+    let signed = call.app.encryption_keys.iter().any(|k| super::crypto::hmac_sha1_hex(&payload, k) == *sig);
+    let parse = |s: &str| s.parse::<i64>().map_err(|_| FB);
+    if !signed || parse(t)? != tool.id {
+        return Err(Fallback("turnitin_outcomes_placement invalid sourcedid"));
+    }
+    Ok((parse(c)?, parse(a)?, parse(u)?))
 }
 
 async fn log_analytics_page_view(
