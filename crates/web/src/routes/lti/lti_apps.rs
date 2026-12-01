@@ -174,21 +174,16 @@ enum LaunchItem {
 }
 
 impl LaunchItem {
-    fn sort_key(&self) -> (String, i64) {
+    fn merge_entry(&self) -> (usize, i64, &str) {
         match self {
-            LaunchItem::ExternalTool(t) => (t.name.to_lowercase(), t.id),
-            LaunchItem::MessageHandler(mh) => (mh.resource_name.to_lowercase(), mh.id),
+            LaunchItem::ExternalTool(t) => (0, t.id, &t.name),
+            LaunchItem::MessageHandler(mh) => (1, mh.id, &mh.resource_name),
         }
     }
 }
 
 async fn launch_definitions_action(e: &Env<'_>, ctx: ContextKind) -> Outcome {
-    // Bookmark pagination (`page=bookmark:...`) falls back to Rails for exact opaque bookmark compatibility.
-    if let Some(page) = e.call.params.get("page") {
-        if !page.is_empty() && page != "first" {
-            return Err(Fallback("lti_apps bookmarked pagination page"));
-        }
-    }
+    let bookmark = parse_merge_page(&e.call.params)?;
 
     let placements: Vec<String> = match e.call.params.value("placements") {
         None | Some(api::Param::Null) => vec![],
@@ -342,23 +337,16 @@ async fn launch_definitions_action(e: &Env<'_>, ctx: ContextKind) -> Outcome {
         mh_placements.entry(mid).or_default().push(p);
     }
 
-    // Merge items sorted by (name, id) as BookmarkedCollection.merge does
     let mut items: Vec<LaunchItem> = Vec::with_capacity(candidate_tools.len() + message_handlers.len());
     items.extend(candidate_tools.into_iter().map(LaunchItem::ExternalTool));
     items.extend(message_handlers.into_iter().map(LaunchItem::MessageHandler));
-    items.sort_by_key(|item| item.sort_key());
-
     let per_page = e
         .call
         .params
         .get("per_page")
         .map_or(10i64, ruby_to_i)
         .clamp(1, 100) as usize;
-
-    // If there's a next page, fall back to Rails so the exact opaque bookmark token in the Link header matches.
-    if items.len() > per_page {
-        return Err(Fallback("lti_apps multi-page bookmarked Link"));
-    }
+    let (mut items, next) = merge_page(items, LaunchItem::merge_entry, bookmark.as_ref(), per_page)?;
 
     // Filter out Quizzes 2 if new quizzes feature is disabled on a Course
     if let ContextKind::Course(ref course) = ctx {
@@ -430,7 +418,7 @@ async fn launch_definitions_action(e: &Env<'_>, ctx: ContextKind) -> Outcome {
         ctx.url_segment(),
         ctx.id()
     );
-    let link = bookmarked_single_page_link(&base_url, &e.call.params, per_page as i64);
+    let link = merge_page_link(&base_url, &e.call.params, per_page as i64, bookmark.as_ref(), next.as_ref());
 
     let mut res = api::with_link(e.call.json(Value::Array(out)), &link);
     // `cancel_cache_buster; expires_in 10.minutes`
@@ -622,10 +610,10 @@ enum AppItem {
 }
 
 impl AppItem {
-    fn sort_key(&self) -> (String, i64) {
+    fn merge_entry(&self) -> (usize, i64, &str) {
         match self {
-            AppItem::ExternalTool(t) => (t.name.to_lowercase(), t.id),
-            AppItem::ToolProxy(tp) => (tp.name.as_deref().unwrap_or("").to_lowercase(), tp.id),
+            AppItem::ExternalTool(t) => (0, t.id, &t.name),
+            AppItem::ToolProxy(tp) => (1, tp.id, tp.name.as_deref().unwrap_or("")),
         }
     }
 }
@@ -693,14 +681,10 @@ async fn master_course_restriction_data(
 }
 
 async fn lti_apps_index_action(e: &Env<'_>, ctx: ContextKind) -> Outcome {
-    if let Some(page) = e.call.params.get("page") {
-        if !page.is_empty() && page != "first" {
-            return Err(Fallback("lti_apps index bookmarked pagination page"));
-        }
-    }
     if !e.grants_context(&ctx, "read_as_admin").await? {
         return e.render(ApiError::Unauthorized);
     }
+    let bookmark = parse_merge_page(&e.call.params)?;
 
     let account_chain = db::account_chain(e.pool, ctx.account_id()).await?;
     let account_ids: Vec<i64> = account_chain.iter().map(|a| a.id).collect();
@@ -729,17 +713,13 @@ async fn lti_apps_index_action(e: &Env<'_>, ctx: ContextKind) -> Outcome {
     let mut items: Vec<AppItem> = Vec::with_capacity(tools.len() + proxies.len());
     items.extend(tools.into_iter().map(AppItem::ExternalTool));
     items.extend(proxies.into_iter().map(AppItem::ToolProxy));
-    items.sort_by_key(|it| it.sort_key());
-
     let per_page = e
         .call
         .params
         .get("per_page")
         .map_or(10i64, ruby_to_i)
         .clamp(1, 100) as usize;
-    if items.len() > per_page {
-        return Err(Fallback("lti_apps index multi-page bookmarked Link"));
-    }
+    let (items, next) = merge_page(items, AppItem::merge_entry, bookmark.as_ref(), per_page)?;
 
     let placement_rows = db::placements_for_tools(e.pool, &tool_ids).await?;
     let mut tool_placements: HashMap<i64, Vec<String>> = HashMap::new();
@@ -881,21 +861,145 @@ async fn lti_apps_index_action(e: &Env<'_>, ctx: ContextKind) -> Outcome {
         ctx.url_segment(),
         ctx.id()
     );
-    let link = bookmarked_single_page_link(&base_url, &e.call.params, per_page as i64);
+    let link = merge_page_link(&base_url, &e.call.params, per_page as i64, bookmark.as_ref(), next.as_ref());
     Ok(api::with_link(e.call.json(Value::Array(out)), &link))
 }
 
-fn bookmarked_single_page_link(base_url: &str, params: &api::Params, per_page: i64) -> String {
+// ============================================================================
+// `BookmarkedCollection.merge(["external_tools", ..], ["message_handlers", ..])`
+// with `NameBookmarkerBase` leaves: items in `[collation_key(name), id, name]`
+// order, then collection index; a page's bookmark is the last item's
+// `[collection name, [collation_key, id, name]]`.
+// ============================================================================
+
+const MERGE_COLLECTIONS: [&str; 2] = ["external_tools", "message_handlers"];
+
+/// A merged collection's bookmark.
+struct MergeBookmark {
+    coll: usize,
+    key: Vec<u8>,
+    id: i64,
+    name: String,
+}
+
+/// `page`: `first` (or none) or a `bookmark:` token. Tokens this port can't
+/// read go to Rails.
+fn parse_merge_page(params: &api::Params) -> Result<Option<MergeBookmark>, Fallback> {
+    use base64::Engine as _;
+    let page = match params.get("page") {
+        None | Some("") | Some("first") => return Ok(None),
+        Some(p) => p,
+    };
+    let unusual = || Fallback("lti_apps unusual bookmark page");
+    let token = page.strip_prefix("bookmark:").ok_or_else(unusual)?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(token).map_err(|_| unusual())?;
+    let v: Value = serde_json::from_slice(&bytes).map_err(|_| unusual())?;
+    let (Some(coll), Some(leaf)) = (v.get(0).and_then(Value::as_str), v.get(1).and_then(Value::as_array)) else {
+        return Err(unusual());
+    };
+    let coll = MERGE_COLLECTIONS.iter().position(|c| *c == coll).ok_or_else(unusual)?;
+    let (Some(bin), Some(id), Some(name), 3) = (
+        leaf.first().and_then(|b| b.get("_binary")).and_then(Value::as_str),
+        leaf.get(1).and_then(Value::as_i64),
+        leaf.get(2).and_then(Value::as_str),
+        leaf.len(),
+    ) else {
+        return Err(unusual());
+    };
+    let key = base64::engine::general_purpose::STANDARD
+        .decode(bin.replace('\n', ""))
+        .map_err(|_| unusual())?;
+    if v.as_array().map(Vec::len) != Some(2) {
+        return Err(unusual());
+    }
+    Ok(Some(MergeBookmark { coll, key, id, name: name.to_string() }))
+}
+
+/// One page of the merged collection, and the next page's bookmark. Each
+/// leaf restricts by `(name, id) > bookmark` (`>=` for leaves after the
+/// bookmark's collection) in its ICU collation.
+fn merge_page<T>(
+    items: Vec<T>,
+    entry: impl Fn(&T) -> (usize, i64, &str),
+    after: Option<&MergeBookmark>,
+    per_page: usize,
+) -> Result<(Vec<T>, Option<MergeBookmark>), Fallback> {
+    let key = |name: &str| {
+        canvas_core::icu_collation::collation_key(name).ok_or(Fallback("lti_apps name outside ICU table"))
+    };
+    let after = match after {
+        Some(b) => Some((b.coll, key(&b.name)?, b.id)),
+        None => None,
+    };
+    let mut keyed = Vec::with_capacity(items.len());
+    for it in items {
+        let (coll, id, name) = entry(&it);
+        let (k, name) = (key(name)?, name.to_string());
+        if let Some((bcoll, bkey, bid)) = &after {
+            let ord = (&k, id).cmp(&(bkey, *bid));
+            if ord.is_lt() || (ord.is_eq() && coll <= *bcoll) {
+                continue;
+            }
+        }
+        keyed.push((k, id, name, coll, it));
+    }
+    keyed.sort_by(|a, b| (&a.0, a.1, &a.2, a.3).cmp(&(&b.0, b.1, &b.2, b.3)));
+    let more = keyed.len() > per_page;
+    keyed.truncate(per_page);
+    let next = if more {
+        keyed.last().map(|(k, id, name, coll, _)| MergeBookmark { coll: *coll, key: k.clone(), id: *id, name: name.clone() })
+    } else {
+        None
+    };
+    Ok((keyed.into_iter().map(|e| e.4).collect(), next))
+}
+
+/// `JSONToken.encode`: `{"_binary" => Base64.encode64(key)}`, Rails' JSON,
+/// then URL-safe base64 without padding.
+fn merge_page_token(b: &MergeBookmark) -> String {
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&b.key);
+    let mut encode64 = String::new();
+    for chunk in b64.as_bytes().chunks(60) {
+        encode64.push_str(std::str::from_utf8(chunk).unwrap_or_default());
+        encode64.push('\n');
+    }
+    let json = json!([MERGE_COLLECTIONS[b.coll], [{ "_binary": encode64 }, b.id, b.name]]).to_string();
+    // ActiveSupport escapes these in JSON strings
+    let json = json
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('&', "\\u0026")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029");
+    format!("bookmark:{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json))
+}
+
+/// `Api.paginate`'s Link for a bookmarked collection: current, next, first,
+/// and last only when there is no next page.
+fn merge_page_link(
+    base_url: &str,
+    params: &api::Params,
+    per_page: i64,
+    current: Option<&MergeBookmark>,
+    next: Option<&MergeBookmark>,
+) -> String {
     let query = params.to_query(&["page", "per_page", "access_token", "api_key"]);
     let prefix = if query.is_empty() {
         format!("{base_url}?")
     } else {
         format!("{base_url}?{query}&")
     };
-    let current = format!("<{prefix}page=first&per_page={per_page}>; rel=\"current\"");
-    let first = format!("<{prefix}page=first&per_page={per_page}>; rel=\"first\"");
-    let last = format!("<{prefix}page=first&per_page={per_page}>; rel=\"last\"");
-    format!("{current},{first},{last}")
+    let current = current.map_or_else(|| "first".to_string(), merge_page_token);
+    let mut links = vec![format!("<{prefix}page={current}&per_page={per_page}>; rel=\"current\"")];
+    if let Some(n) = next {
+        links.push(format!("<{prefix}page={}&per_page={per_page}>; rel=\"next\"", merge_page_token(n)));
+    }
+    links.push(format!("<{prefix}page=first&per_page={per_page}>; rel=\"first\""));
+    if next.is_none() {
+        links.push(format!("<{prefix}page={current}&per_page={per_page}>; rel=\"last\""));
+    }
+    links.join(",")
 }
 
 // ============================================================================
