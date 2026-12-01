@@ -438,6 +438,34 @@ pub async fn external_tools_display_hashes(
     display_hashes(pool, base_url, placement, context, account_chain_ids, custom_settings, can_right, None).await
 }
 
+/// [`external_tools_display_hashes`], with the context root account's
+/// `lti_registrations_next` when the caller knows it (see
+/// `filter_by_unavailable_context_controls` below).
+#[allow(clippy::too_many_arguments)]
+pub async fn external_tools_display_hashes_lti_next(
+    pool: &PgPool,
+    base_url: &str,
+    placement: &str,
+    context: ToolContext,
+    account_chain_ids: &[i64],
+    custom_settings: &[&str],
+    can_right: impl Fn(&str) -> Option<bool>,
+    lti_registrations_next: bool,
+) -> Result<Vec<Value>, Fallback> {
+    display_hashes_inner(
+        pool,
+        base_url,
+        placement,
+        context,
+        account_chain_ids,
+        custom_settings,
+        can_right,
+        None,
+        Some(lti_registrations_next),
+    )
+    .await
+}
+
 /// [`external_tools_display_hashes`], with the admin analytics tool's
 /// `feature_flag_enabled?` when the caller knows it.
 #[allow(clippy::too_many_arguments)]
@@ -450,6 +478,22 @@ pub async fn display_hashes(
     custom_settings: &[&str],
     can_right: impl Fn(&str) -> Option<bool>,
     admin_analytics: Option<bool>,
+) -> Result<Vec<Value>, Fallback> {
+    display_hashes_inner(pool, base_url, placement, context, account_chain_ids, custom_settings, can_right, admin_analytics, None)
+        .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn display_hashes_inner(
+    pool: &PgPool,
+    base_url: &str,
+    placement: &str,
+    context: ToolContext,
+    account_chain_ids: &[i64],
+    custom_settings: &[&str],
+    can_right: impl Fn(&str) -> Option<bool>,
+    admin_analytics: Option<bool>,
+    lti_registrations_next: Option<bool>,
 ) -> Result<Vec<Value>, Fallback> {
     if matches!(context, ToolContext::Group(_)) {
         return Ok(vec![]);
@@ -476,7 +520,8 @@ pub async fn display_hashes(
     let mut available: Option<Vec<i64>> = None;
     let mut out = Vec::with_capacity(tools.len());
     for tool in &tools {
-        if tool.lti_version != "1.1" {
+        // without the flag, Rails returns the scope unfiltered
+        if tool.lti_version != "1.1" && lti_registrations_next != Some(false) {
             if available.is_none() {
                 // `Lti::ContextControl.calculate_path`: the account chain,
                 // root first, then the course
@@ -499,6 +544,9 @@ pub async fn display_hashes(
                 available = Some(canvas_db::nav_tabs::available_deployment_ids(pool, &paths).await?);
             }
             if !available.as_ref().is_some_and(|d| d.contains(&tool.id)) {
+                if lti_registrations_next == Some(true) {
+                    continue;
+                }
                 return Err(Fallback("LTI 1.3 display tool without an available context control"));
             }
         }
