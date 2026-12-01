@@ -16,7 +16,8 @@
 //!
 //! LTI Advantage service routes (controllers with `LtiServices`) all go to
 //! Rails, whose middleware buckets them by the token's client id; Rust
-//! doesn't reserve or judge them. InstAccess service tokens aren't read.
+//! doesn't reserve or judge them. InstAccess service tokens get their own
+//! `service_user_key:<client_id>` bucket and `jti` blocklist check.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -78,7 +79,7 @@ async fn settings(app: &AppState, reset: bool) -> Arc<Settings> {
         cpu_cost_weight: ruby_to_f(&get("cpu_cost_weight", "1.0")),
         db_cost_weight: ruby_to_f(&get("db_cost_weight", "1.0")),
         canvas_http_cost_weight: ruby_to_f(&canvas_db::settings::get(app.db.default_pool(), "canvas_http_cost_weight").await.ok().flatten().unwrap_or_else(|| "1.0".into())),
-        up_front_cost_by_path: up_front_cost_by_path(app.test_mode),
+        up_front_cost_by_path: up_front_cost_by_path(app).await,
         send_429: get("send_429_response", "false") == "true",
         use_custom_overrides: get("use_custom_overrides", "false") == "true",
         blocklist: list_from_setting(&get("blocklist", "")),
@@ -155,9 +156,10 @@ async fn client_identifiers(
     headers: &HeaderMap,
     peer: Option<std::net::IpAddr>,
     now: i64,
+    token: Option<&str>,
+    inst_tok: Option<&crate::inst_access::InstAccessToken>,
 ) -> Option<Vec<String>> {
     let path = uri.path();
-    let token = access_token(headers, uri.query());
     if token.is_some() && lti_services_route(method, path) {
         return None;
     }
@@ -165,12 +167,20 @@ async fn client_identifiers(
     // `site_admin_service_user_key`: an `inst-*` service with a site admin
     // developer key's token
     let service = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).is_some_and(service_user_agent);
-    if let (true, Some(t)) = (service, &token)
+    if let (true, Some(t)) = (service, token)
         && let Some(dk) = site_admin_developer_key(app, t, now).await
     {
         ids.push(format!("service_user_key:{dk}"));
     }
-    if let (Some(t), Some(key)) = (&token, app.encryption_keys.first()) {
+    // `inst_access_token_authentication&.tag_identifier`
+    if service
+        && let Some(t) = inst_tok
+        && t.instructure_service
+        && let Some(cid) = t.client_id.as_deref().filter(|s| !s.is_empty())
+    {
+        ids.push(format!("service_user_key:{cid}"));
+    }
+    if let (Some(t), Some(key)) = (token, app.encryption_keys.first()) {
         ids.push(format!("token:{}", canvas_core::token::hashed(t, key)));
     }
     let raw = headers
@@ -491,15 +501,39 @@ pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) ->
     let clock = crate::ctx::request_clock(&app, req.headers());
     let now = clock.now();
     let reset = app.test_mode && req.headers().contains_key("x-canvas-test-reset");
+    if reset {
+        crate::dynamic_settings::reset_cache();
+        crate::inst_access::reset_cache();
+    }
     let s = settings(&app, reset).await;
     let peer = crate::remote_ip::peer(&req);
     let (method, uri, headers) = (req.method().clone(), req.uri().clone(), req.headers().clone());
-    let Some(ids) = client_identifiers(&app, &method, &uri, &headers, peer, now.timestamp()).await else {
+    let token = access_token(&headers, uri.query());
+    let inst_tok = match token.as_deref() {
+        Some(t) => crate::inst_access::verify_for_throttle(&app, t, now.timestamp()).await,
+        None => None,
+    };
+    let Some(ids) = client_identifiers(
+        &app,
+        &method,
+        &uri,
+        &headers,
+        peer,
+        now.timestamp(),
+        token.as_deref(),
+        inst_tok.as_ref(),
+    )
+    .await
+    else {
         // an LTI Advantage service route: Rails' middleware buckets it
         return next.run(req).await;
     };
     let approved = ids.iter().any(|i| s.approvelist.contains(i));
-    let blocked = ids.iter().any(|i| s.blocklist.contains(i));
+    let inst_blocked = inst_tok
+        .as_ref()
+        .and_then(|t| t.jti.as_deref())
+        .is_some_and(|j| !j.is_empty() && s.blocklist.iter().any(|b| b == j));
+    let blocked = inst_blocked || ids.iter().any(|i| s.blocklist.contains(i));
     let id = ids.first().cloned();
     let l = limits(&app, &s, &ids).await;
     let up_front = s
@@ -532,7 +566,16 @@ pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) ->
     // `allowed?`
     let throttled = !approved && (blocked || (s.enabled && count >= l.hwm));
     let (res, used) = if throttled {
-        (rate_limit_exceeded(s.send_429), Used::default())
+        let res = rate_limit_exceeded(s.send_429);
+        let req_id = rc.as_ref().map(|r| r.id()).unwrap_or_default();
+        tracing::info!(
+            served = "rust",
+            method = %method,
+            path = %uri.path(),
+            status = res.status().as_u16(),
+            request_id = %req_id,
+        );
+        (res, Used::default())
     } else {
         Used::measure(next.run(req)).await
     };
@@ -660,18 +703,17 @@ fn thread_times() -> (f64, f64) {
 }
 
 /// `LeakyBucket.up_front_cost_by_path_regex`: `request_throttle.yml` in the
-/// private dynamic settings, which without Consul come from
-/// `config/dynamic_settings.yml` (none in test). A bad entry empties the map,
-/// as Rails logs and clears it.
-fn up_front_cost_by_path(test_mode: bool) -> Vec<(regex::Regex, f64)> {
-    let root = std::path::PathBuf::from(std::env::var("CANVAS_ROOT").unwrap_or_else(|_| ".".into()));
-    let env = if test_mode { "test".to_string() } else { std::env::var("RAILS_ENV").unwrap_or_else(|_| "production".into()) };
-    let Ok(yml) = std::fs::read_to_string(root.join("config/dynamic_settings.yml")) else { return vec![] };
-    let Some(doc) = yaml_rust2::YamlLoader::load_from_str(&yml).ok().and_then(|d| d.into_iter().next()) else {
+/// private dynamic settings (Consul when configured, else `config/dynamic_settings.yml`).
+/// A bad entry empties the map, as Rails logs and clears it.
+async fn up_front_cost_by_path(app: &AppState) -> Vec<(regex::Regex, f64)> {
+    let Some(inner) = crate::dynamic_settings::find(None)
+        .tree("private")
+        .get_failsafe(Some(app.db.default_pool()), app.test_mode, "request_throttle.yml")
+        .await
+    else {
         return vec![];
     };
-    let Some(inner) = doc[env.as_str()]["private"]["canvas"]["request_throttle.yml"].as_str() else { return vec![] };
-    let Some(conf) = yaml_rust2::YamlLoader::load_from_str(inner).ok().and_then(|d| d.into_iter().next()) else {
+    let Some(conf) = yaml_rust2::YamlLoader::load_from_str(&inner).ok().and_then(|d| d.into_iter().next()) else {
         return vec![];
     };
     let Some(map) = conf["up_front_cost_by_path_regex"].as_hash() else { return vec![] };

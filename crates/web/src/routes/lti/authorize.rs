@@ -29,29 +29,13 @@ pub async fn authorize(State(app): State<AppState>, req: Request) -> Response {
     api::serve(app, req, move |call| async move { authorize_action(call, parts).await }).await
 }
 
-/// `Lti::KeyStorage.present_key` would be found: consul configured for the
-/// environment, or a `jwk-present.json` in the fallback data or its
-/// `dynamic_settings:` Setting override.
-async fn present_key_configured(pool: &canvas_db::PgPool) -> Result<bool, Fallback> {
-    let env = api::outgoing_mail::rails_env();
-    let root = std::env::var("CANVAS_ROOT").unwrap_or_else(|_| ".".into());
-    let load = |name: &str| -> Option<yaml_rust2::Yaml> {
-        let text = std::fs::read_to_string(std::path::Path::new(&root).join(format!("config/{name}.yml"))).ok()?;
-        let doc = yaml_rust2::YamlLoader::load_from_str(&text).ok()?.into_iter().next()?;
-        let section = doc[env.as_str()].clone();
-        (!section.is_badvalue() && !section.is_null()).then_some(section)
-    };
-    if load("consul").is_some() {
-        return Ok(true);
-    }
-    if let Some(section) = load("dynamic_settings") {
-        let key = &section["store"]["canvas"]["lti-keys"]["jwk-present.json"];
-        if !key.is_badvalue() && !key.is_null() && key.as_str() != Some("") {
-            return Ok(true);
-        }
-    }
-    let over = canvas_db::settings::get(pool, "dynamic_settings:store/canvas/lti-keys/jwk-present.json").await?;
-    Ok(over.is_some_and(|v| !v.is_empty()))
+/// `Lti::KeyStorage.present_key` via `DynamicSettings.find("lti-keys", tree: :store)["jwk-present.json"]`.
+async fn present_key_configured(pool: &canvas_db::PgPool, test_mode: bool) -> bool {
+    crate::dynamic_settings::find(Some("lti-keys"))
+        .tree("store")
+        .get_failsafe(Some(pool), test_mode, "jwk-present.json")
+        .await
+        .is_some_and(|v| !v.is_empty())
 }
 
 async fn authorize_action(call: Call, parts: Parts) -> Outcome {
@@ -126,7 +110,7 @@ async fn authorize_action(call: Call, parts: Parts) -> Outcome {
     if !usable {
         return Err(Fallback("authorize unauthorized_client error page"));
     }
-    if present_key_configured(pool).await? {
+    if present_key_configured(pool, call.ctx.app.test_mode).await {
         return Err(Fallback("authorize RS256 id_token signing"));
     }
     // `validate_launch_eligibility!` → `cached_launch_with_nonce`

@@ -434,7 +434,7 @@ impl Ctx {
                 account_id: domain_root_account.id,
                 developer_key_id: match &l.source {
                     Source::Token(t) => Some(t.developer_key_id),
-                    Source::Session => None,
+                    Source::Session | Source::InstAccess => None,
                 },
                 session_id: session_id.clone().unwrap_or_default(),
                 api,

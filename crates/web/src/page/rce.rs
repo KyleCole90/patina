@@ -107,9 +107,14 @@ pub async fn rce_js_env_base(inputs: &RceInputs<'_>) -> Result<Map<String, Value
     if db::has_dynamic_settings_override(inputs.pool, "config/canvas/rich-content-service").await? {
         return Err(Fallback("rich-content-service dynamic setting override"));
     }
+    let app_host = crate::dynamic_settings::find(Some("rich-content-service"))
+        .get_failsafe(Some(inputs.pool), inputs.test_mode, "app-host")
+        .await;
     let mut map = Map::new();
-    // In test mode config/dynamic_settings.yml has no `test:` section -> nil.
-    map.insert("RICH_CONTENT_APP_HOST".into(), Value::Null);
+    map.insert(
+        "RICH_CONTENT_APP_HOST".into(),
+        app_host.map_or(Value::Null, Value::String),
+    );
     if inputs.has_user && !inputs.domain.is_empty() {
         // config/credentials.test.yml lacks canvas_security.{signing,encryption}_secret
         // -> CanvasSecurity::InvalidJwtKey -> "InvalidJwtKey".

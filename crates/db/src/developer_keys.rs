@@ -19,6 +19,30 @@ pub async fn find(pool: &PgPool, id: i64) -> Result<Option<DeveloperKey>, sqlx::
     .await
 }
 
+#[derive(Clone, Debug, FromRow, PartialEq, Eq)]
+pub struct InstAccessKey {
+    pub id: i64,
+    pub account_id: Option<i64>,
+    pub workflow_state: String,
+    pub test_cluster_only: bool,
+    pub is_lti_key: bool,
+    pub lti_registration_id: Option<i64>,
+}
+
+pub async fn find_for_inst_access(
+    pool: &PgPool,
+    id: i64,
+) -> Result<Option<InstAccessKey>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, account_id, workflow_state, COALESCE(test_cluster_only, false) AS test_cluster_only,
+                COALESCE(is_lti_key, false) AS is_lti_key, lti_registration_id
+         FROM public.developer_keys WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
 /// The `workflow_state` of the binding `DeveloperKey#account_binding_for`
 /// picks, for an account chain given root first. A site admin binding that
 /// isn't `allow` wins for a global key; then the first explicit (not `allow`)

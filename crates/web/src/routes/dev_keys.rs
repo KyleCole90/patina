@@ -539,16 +539,13 @@ async fn destroy_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
     e.key_json(key.id, &ac).await
 }
 
-/// `config/dynamic_settings.yml` names `learn_platform_global_api`.
-fn learn_platform_configured() -> bool {
-    static CONFIGURED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *CONFIGURED.get_or_init(|| {
-        let root = std::env::var("CANVAS_ROOT").unwrap_or_else(|_| ".".into());
-        std::fs::read_to_string(format!("{root}/config/dynamic_settings.yml"))
-            .unwrap_or_default()
-            .lines()
-            .any(|l| !l.trim_start().starts_with('#') && l.contains("learn_platform_global_api"))
-    })
+/// `LearnPlatform::GlobalApi.endpoint.present?` via `DynamicSettings`.
+async fn learn_platform_configured(pool: &canvas_db::PgPool, test_mode: bool) -> bool {
+    crate::dynamic_settings::find(Some("learn_platform_global_api"))
+        .service("canvas")
+        .get_failsafe(Some(pool), test_mode, "url")
+        .await
+        .is_some_and(|v| !v.is_empty())
 }
 
 async fn lookup_utids_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
@@ -567,7 +564,7 @@ async fn lookup_utids_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outc
         return e.render(ApiError::Json(StatusCode::BAD_REQUEST, body));
     }
     // `LearnPlatform::GlobalApi.enabled?` is false without its dynamic setting
-    if learn_platform_configured() {
+    if learn_platform_configured(e.pool, e.call.ctx.app.test_mode).await {
         return Err(Fallback("LearnPlatform::GlobalApi"));
     }
     Ok(e.call.json(json!({"api_registrations": []})))

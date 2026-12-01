@@ -1,6 +1,6 @@
 //! `AuthenticationMethods#load_user` (`lib/authentication_methods.rb`):
-//! access token first for API requests, then the session, then masquerading.
-//! JWT and InstAccess tokens are service-to-service and not ported.
+//! InstAccess JWT first, then OAuth access token for API requests, then the
+//! session, then masquerading.
 
 use canvas_core::token;
 use canvas_db::PgPool;
@@ -40,6 +40,8 @@ pub enum Source {
     /// The session cookie, or `X-Canvas-Test-Pseudonym` in test mode.
     Session,
     Token(AccessToken),
+    /// Verified `InstAccess::Token` (`@authenticated_with_jwt = true`).
+    InstAccess,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -100,7 +102,10 @@ pub async fn load_user(
 ) -> Result<Option<Login>, CtxError> {
     let pool = app.db.default_pool();
     let mut login = match req.access_token().filter(|_| req.api) {
-        Some(tok) => Some(token_login(app, pool, clock, root, &tok, req).await?),
+        Some(tok) => match crate::inst_access::load_login(app, clock, root, &tok).await? {
+            Some(l) => Some(l),
+            None => Some(token_login(app, pool, clock, root, &tok, req).await?),
+        },
         None => session_login(pool, clock, root, session, req.test_pseudonym, req.allow_voided).await?,
     };
     if login.as_ref().is_some_and(|l| l.user.unavailable()) {

@@ -25,6 +25,19 @@ pub async fn find(pool: &PgPool, id: i64) -> Result<Option<User>, sqlx::Error> {
     .await
 }
 
+/// `AuthenticationMethods::InstAccessToken.find_user_by_uuid_prefer_local`:
+/// `User.active.where(uuid:).order(:id).first`.
+pub async fn find_active_by_uuid(pool: &PgPool, uuid: &str) -> Result<Option<User>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, name, workflow_state, last_logged_out FROM public.users
+         WHERE workflow_state <> 'deleted' AND uuid = $1
+         ORDER BY id ASC LIMIT 1",
+    )
+    .bind(uuid)
+    .fetch_optional(pool)
+    .await
+}
+
 /// The columns the page layout reads (`js_env`, the global nav, the avatar).
 #[derive(Clone, Debug, FromRow, PartialEq, Eq)]
 pub struct Profile {

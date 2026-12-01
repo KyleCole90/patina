@@ -78,23 +78,27 @@ macro_rules! authed {
     };
 }
 
-/// `ReleaseNote.enabled?`: a `release_notes.yml` key in the private dynamic
-/// settings. With none, every user's note list is empty.
-fn release_notes_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        let root = std::env::var("CANVAS_ROOT").unwrap_or_else(|_| ".".into());
-        std::fs::read_to_string(format!("{root}/config/dynamic_settings.yml"))
-            .unwrap_or_default()
-            .lines()
-            .any(|l| !l.trim_start().starts_with('#') && l.contains("release_notes.yml"))
-    })
+/// `ReleaseNote.enabled?`: `release_notes.yml` in the private dynamic settings
+/// (`ddb_table_name` present). With none, every user's note list is empty.
+async fn release_notes_enabled(call: &Call) -> bool {
+    let Some(raw) = crate::dynamic_settings::find(None)
+        .tree("private")
+        .get_failsafe(Some(call.ctx.app.db.default_pool()), call.ctx.app.test_mode, "release_notes.yml")
+        .await
+    else {
+        return false;
+    };
+    let Some(doc) = yaml_rust2::YamlLoader::load_from_str(&raw).ok().and_then(|d| d.into_iter().next()) else {
+        return false;
+    };
+    let tbl = &doc["ddb_table_name"];
+    !tbl.is_badvalue() && !tbl.is_null()
 }
 
 pub async fn release_notes_unread_count(State(app): State<AppState>, req: Request) -> Response {
     api::serve(app, req, |call| async move {
         authed!(call);
-        if release_notes_enabled() {
+        if release_notes_enabled(&call).await {
             return Err(Fallback("ReleaseNote.enabled?"));
         }
         Ok(call.json(json!({ "unread_count": 0 })))
@@ -105,7 +109,7 @@ pub async fn release_notes_unread_count(State(app): State<AppState>, req: Reques
 pub async fn release_notes_latest(State(app): State<AppState>, req: Request) -> Response {
     api::serve(app, req, |call| async move {
         authed!(call);
-        if release_notes_enabled() {
+        if release_notes_enabled(&call).await {
             return Err(Fallback("ReleaseNote.enabled?"));
         }
         Ok(call.json(json!([])))
