@@ -215,13 +215,37 @@ pub async fn invite_users(
     api::serve_json(app, req, move |call| invite_users_action(call, course_id)).await
 }
 
+/// `MediaSourceFetcher.new(CanvasKaltura::ClientV3.new)` runs first: with no
+/// Kaltura plugin settings, `ClientV3#initialize` raises `NoMethodError` on
+/// the nil config, so Rails writes an `ErrorReport` and renders its 500.
 pub async fn media_download(
     State(app): State<AppState>,
-    Path(_user_id): Path<String>,
+    Path(user_id): Path<String>,
     req: Request,
 ) -> Response {
-    api::serve(app, req, move |_call| async move {
-        Err(Fallback("users#media_download Kaltura client"))
+    let (parts, body) = req.into_parts();
+    let facts = crate::rescue::RequestFacts::new(&parts);
+    crate::page::serve(app, Request::from_parts(parts, body), move |r| async move {
+        let pool = r.ctx.app.db.default_pool();
+        if canvas_db::media_services_rows::plugin_setting_exists(pool, "kaltura").await? {
+            return Err(Fallback("users#media_download Kaltura client"));
+        }
+        let shell = match r.ctx.login {
+            Some(_) => crate::page::Shell::load(&r).await?,
+            None => crate::page::Shell::load_anonymous(&r).await?,
+        };
+        let act = crate::rescue::Action {
+            controller: "users",
+            action: "media_download",
+            path_params: &[("user_id", &user_id)],
+            format_json: false,
+            context: None,
+        };
+        let raised = crate::rescue::Raised {
+            class: "NoMethodError",
+            message: "undefined method '[]' for nil",
+        };
+        crate::rescue::server_error(&r, &shell, &facts, &act, &raised, crate::page::Page::default()).await
     })
     .await
 }
