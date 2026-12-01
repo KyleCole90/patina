@@ -5210,7 +5210,8 @@ async fn render_classic_edit_or_new(
 
     let tool_ctx = ToolContext::Course(course_id);
     let can_right = |r: &str| ctx.try_can(r);
-    let sub_type_tools = external_tools_display_hashes(
+    let lti_next = fenv.feature_enabled(&root_target, "lti_registrations_next").await?;
+    let sub_type_tools = crate::page::rce::external_tools_display_hashes_lti_next(
         pool,
         &shell.base_url,
         "submission_type_selection",
@@ -5218,6 +5219,7 @@ async fn render_classic_edit_or_new(
         &account_ids,
         &["base_title", "external_url", "selection_width", "selection_height"],
         can_right,
+        lti_next,
     )
     .await?;
 
