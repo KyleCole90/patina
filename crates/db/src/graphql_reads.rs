@@ -1124,3 +1124,27 @@ pub async fn icu_order(pool: &PgPool, values: &[String]) -> Result<Vec<String>, 
         .fetch_all(pool)
         .await
 }
+
+#[derive(Clone, Debug, FromRow)]
+pub struct MessageableUserBrief {
+    pub id: i64,
+    pub name: Option<String>,
+    pub short_name: Option<String>,
+}
+
+/// `MessageableUser.where(id: ids)`'s first page as Rails reads it (no ORDER
+/// BY, `LIMIT 20 OFFSET 0`), the ids inlined as ActiveRecord inlines them.
+pub async fn messageable_users_page(pool: &PgPool, ids: &[i64]) -> Result<Vec<MessageableUserBrief>, sqlx::Error> {
+    use sqlx::Row;
+    let cond = match ids {
+        [one] => format!("\"users\".\"id\" = {one}"),
+        _ => format!("\"users\".\"id\" IN ({})", ids.iter().map(i64::to_string).collect::<Vec<_>>().join(", ")),
+    };
+    let sql = format!("SELECT \"users\".* FROM \"public\".\"users\" WHERE {cond} LIMIT 20 OFFSET 0");
+    sqlx::query(&sql)
+        .fetch_all(pool)
+        .await?
+        .iter()
+        .map(|r| Ok(MessageableUserBrief { id: r.try_get("id")?, name: r.try_get("name")?, short_name: r.try_get("short_name")? }))
+        .collect()
+}
