@@ -28,7 +28,9 @@ use super::ported;
 
 mod canvadoc_session;
 mod file_session;
+mod media_objects;
 mod media_player;
+mod media_tracks;
 mod rce_linked;
 mod smart_search;
 mod safe_domain;
@@ -54,6 +56,125 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/media_attachments_iframe/{attachment_id}", ported(get(media_player::iframe)))
         .route("/media_attachments/{attachment_id}/info", ported(get(media_player::info)))
+        // ---- Media Objects ----
+        .route(
+            "/api/v1/media_objects",
+            ported(get(media_objects::user_index).post(media_objects::create_media_object)),
+        )
+        .route(
+            "/api/v1/media_objects.json",
+            ported(get(media_objects::user_index).post(media_objects::create_media_object)),
+        )
+        .route(
+            "/api/v1/media_attachments",
+            ported(get(media_objects::user_index).post(media_objects::create_media_object)),
+        )
+        .route(
+            "/api/v1/media_attachments.json",
+            ported(get(media_objects::user_index).post(media_objects::create_media_object)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/media_objects",
+            ported(get(media_objects::course_index)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/media_objects.json",
+            ported(get(media_objects::course_index)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/media_attachments",
+            ported(get(media_objects::course_index)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/media_attachments.json",
+            ported(get(media_objects::course_index)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/media_objects",
+            ported(get(media_objects::group_index)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/media_objects.json",
+            ported(get(media_objects::group_index)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/media_attachments",
+            ported(get(media_objects::group_index)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/media_attachments.json",
+            ported(get(media_objects::group_index)),
+        )
+        .route("/media_objects", ported(post(media_objects::create_media_object)))
+        .route("/media_attachments", ported(post(media_objects::create_media_object)))
+        .route(
+            "/api/v1/media_objects/{media_object_id}",
+            ported(put(media_objects::update_by_media_object)),
+        )
+        .route(
+            "/api/v1/media_attachments/{attachment_id}",
+            ported(put(media_objects::update_by_attachment)),
+        )
+        .route("/media_objects/{media_object_id}/info", ported(get(media_objects::media_object_info)))
+        .route(
+            "/media_objects_iframe/{media_object_id}",
+            ported(get(media_objects::media_object_iframe)),
+        )
+        .route("/media_objects_iframe", ported(get(media_objects::media_object_iframe_bare)))
+        .route("/media_objects/{id}", ported(get(media_objects::media_object_inline)))
+        .route(
+            "/media_objects/{media_object_id}/redirect",
+            ported(get(media_objects::redirect_by_media_object)),
+        )
+        .route(
+            "/media_attachments/{attachment_id}/redirect",
+            ported(get(media_objects::redirect_by_attachment)),
+        )
+        .route(
+            "/media_objects/{media_object_id}/thumbnail",
+            ported(get(media_objects::thumbnail_by_media_object)),
+        )
+        .route(
+            "/media_attachments/{attachment_id}/thumbnail",
+            ported(get(media_objects::thumbnail_by_attachment)),
+        )
+        .route(
+            "/media_attachments/{attachment_id}/immersive_view",
+            ported(get(media_objects::immersive_view)),
+        )
+        // ---- Media Tracks ----
+        .route(
+            "/api/v1/media_objects/{media_object_id}/media_tracks",
+            ported(get(media_tracks::index_by_media_object).put(media_tracks::update_by_media_object)),
+        )
+        .route(
+            "/api/v1/media_attachments/{attachment_id}/media_tracks",
+            ported(get(media_tracks::index_by_attachment).put(media_tracks::update_by_attachment)),
+        )
+        .route(
+            "/media_objects/{media_object_id}/media_tracks",
+            ported(post(media_tracks::create_by_media_object)),
+        )
+        .route(
+            "/media_attachments/{attachment_id}/media_tracks",
+            ported(post(media_tracks::create_by_attachment)),
+        )
+        .route(
+            "/media_objects/{media_object_id}/media_tracks/{id}",
+            ported(get(media_tracks::show_by_media_object).delete(media_tracks::destroy_by_media_object)),
+        )
+        .route(
+            "/media_attachments/{attachment_id}/media_tracks/{id}",
+            ported(get(media_tracks::show_by_attachment).delete(media_tracks::destroy_by_attachment)),
+        )
+        .route(
+            "/api/v1/media_objects/{media_object_id}/asr",
+            ported(post(media_tracks::create_asr_by_media_object)),
+        )
+        .route(
+            "/api/v1/media_attachments/{attachment_id}/asr",
+            ported(post(media_tracks::create_asr_by_attachment)),
+        )
         .route("/api/v1/canvadoc_session", ported(axum::routing::post(canvadoc_session::create)))
         // ---- Folders ----
         .route(

@@ -23,7 +23,6 @@ use crate::page::{self, Page, Req, Shell, assets};
 use crate::redirect::html_escape;
 
 mod feeds;
-mod media;
 mod plugins;
 mod public;
 
@@ -37,7 +36,6 @@ pub fn routes() -> Router<AppState> {
         .route("/feeds/groups/{feed_code}", ported(get(feeds::groups_feed)))
         .route("/feeds/conversations/{feed_code}", ported(get(feeds::conversations_feed)))
         .route("/plugins/{id}", ported(get(plugins::show)))
-        .route("/api/v1/media_objects", ported(axum::routing::post(media::create)))
 }
 
 /// What `confirm` decided before its `register` branch, for the one case
