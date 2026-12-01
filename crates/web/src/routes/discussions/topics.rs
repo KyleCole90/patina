@@ -1153,6 +1153,7 @@ pub(crate) async fn update(
     ctx_param: ContextParam,
     topic_raw: String,
     lang: Option<String>,
+    raw: Option<crate::routes::raw_request::RawRequest>,
 ) -> Outcome {
     // a user time zone only enters through dates without a zone of their own
     let zone_ok = super::zoned_dates_absolute(&call, &["delayed_post_at", "todo_date", "unlock_at"]);
@@ -1262,7 +1263,7 @@ pub(crate) async fn update(
             }
             if ["delayed_post_at", "lock_at", "unlock_at", "specific_sections", "group_category_id"]
                 .iter()
-                .any(|k| call.params.has(k))
+                .any(|k| date_param(k))
             {
                 return Err(Fallback("discussion_topic#update graded dates or sections"));
             }
@@ -1654,9 +1655,23 @@ pub(crate) async fn update(
                             Some((due_at, false)) => due_at.is_none_or(|d| d <= now),
                             _ => false,
                         };
-                        // `LockBeforeDueDate` is a 500 with an ErrorReport
-                        if asg_params || !can_lock {
+                        if asg_params {
                             return Err(Fallback("discussion_topic#update lock graded topic"));
+                        }
+                        // `LockBeforeDueDate` rolls the update's transaction back: a 500
+                        // and an ErrorReport, before anything is written
+                        if !can_lock {
+                            let Some(raw) = &raw else {
+                                return Err(Fallback("discussion_topic#update lock graded topic"));
+                            };
+                            let class = "DiscussionTopic::Errors::LockBeforeDueDate";
+                            let ctx_tag = match &ctx {
+                                ResolvedContext::Course(c) => ("Course", c.id),
+                                ResolvedContext::Group(g) => ("Group", g.id),
+                            };
+                            return raw
+                                .raised(&call, "vice", class, class, axum::http::StatusCode::INTERNAL_SERVER_ERROR, "internal_server_error", Some(ctx_tag))
+                                .await;
                         }
                     }
                     new_locked = true;

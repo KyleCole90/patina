@@ -570,8 +570,12 @@ async fn course_topic_update(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
+    let (req, raw) = match crate::routes::raw_request::RawRequest::split(req).await {
+        Ok(x) => x,
+        Err(res) => return res,
+    };
     api::serve_json(app, req, move |call| {
-        topics::update(call, ContextParam::Course(course_id), topic_id, lang)
+        topics::update(call, ContextParam::Course(course_id), topic_id, lang, Some(raw))
     })
     .await
 }
@@ -593,7 +597,7 @@ async fn course_topic_method_override(
             Some("put") | Some("patch") => {
                 // routed already, so `check_no_method_override` must not see it
                 call.params.remove("_method");
-                topics::update(call, ContextParam::Course(course_id), topic_id, lang).await
+                topics::update(call, ContextParam::Course(course_id), topic_id, lang, None).await
             }
             _ => Err(Fallback("POST discussion topic without _method override")),
         }
@@ -608,7 +612,7 @@ async fn group_topic_update(
 ) -> Response {
     let lang = accept_language(&req);
     api::serve_json(app, req, move |call| {
-        topics::update(call, ContextParam::Group(group_id), topic_id, lang)
+        topics::update(call, ContextParam::Group(group_id), topic_id, lang, None)
     })
     .await
 }
