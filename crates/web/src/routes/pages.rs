@@ -151,6 +151,17 @@ pub fn routes() -> Router<AppState> {
         // --- wiki_pages (HTML & redirects) ---
         .route("/courses/{course_id}/wiki", ported(get(html::course_front_page)))
         .route("/courses/{course_id}/wiki/{id}", ported(get(html::course_show_redirect)))
+        .route("/courses/{course_id}/wiki/{id}/revisions", ported(get(html::course_revisions_redirect)))
+        .route(
+            "/courses/{course_id}/wiki/{id}/revisions/{revision_id}",
+            ported(get(html::course_revision_redirect)),
+        )
+        .route("/groups/{group_id}/wiki/{id}", ported(get(html::group_show_redirect)))
+        .route("/groups/{group_id}/wiki/{id}/revisions", ported(get(html::group_revisions_redirect)))
+        .route(
+            "/groups/{group_id}/wiki/{id}/revisions/{revision_id}",
+            ported(get(html::group_revision_redirect)),
+        )
         .route("/courses/{course_id}/pages", ported(get(html::course_index)))
         .route("/courses/{course_id}/pages/", ported(get(html::course_index)))
         .route("/courses/{course_id}/pages/{id}", ported(get(html::course_show)))

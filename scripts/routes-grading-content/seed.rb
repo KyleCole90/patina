@@ -25,14 +25,15 @@ sub = root.sub_accounts.create!(name: "Sub")
 def make_user(root, dev_key, name)
   u = User.create!(name:, sortable_name: name, short_name: name, workflow_state: "registered")
   u.pseudonyms.create!(account: root, unique_id: "#{name.downcase.tr(" ", "")}@example.com", password: "password123", password_confirmation: "password123", workflow_state: "active")
-  [u, u.access_tokens.create!(purpose: "rgc", root_account: root, developer_key: dev_key).full_token]
+  pseudonym = u.pseudonyms.first
+  [u, u.access_tokens.create!(purpose: "rgc", root_account: root, developer_key: dev_key).full_token, pseudonym.id]
 end
 
-admin, admin_tok = make_user(root, dev_key, "Admin")
+admin, admin_tok, admin_pseudonym = make_user(root, dev_key, "Admin")
 root.account_users.create!(user: admin)
-teacher, teacher_tok = make_user(root, dev_key, "Teacher")
-student, student_tok = make_user(root, dev_key, "Student")
-outsider, outsider_tok = make_user(root, dev_key, "Outsider")
+teacher, teacher_tok, teacher_pseudonym = make_user(root, dev_key, "Teacher")
+student, student_tok, student_pseudonym = make_user(root, dev_key, "Student")
+outsider, outsider_tok, outsider_pseudonym = make_user(root, dev_key, "Outsider")
 
 term = root.enrollment_terms.create!(name: "T", workflow_state: "active")
 c1 = sub.courses.create!(name: "C1", workflow_state: "available", enrollment_term: term, root_account: root)
@@ -62,5 +63,6 @@ puts({
   p1_url: p1.url, p1_id: p1.id, g1: g1.id, g2: g2.id, gp_url: gp.url, gp_id: gp.id,
   root_id: root.id, sub_id: sub.id, c1: c1.id, c2: c2.id,
   bd1: @bd1.id, bd2: @bd2.id, bd3: @bd3.id, bda: @bda.id, bds: @bds.id,
+  admin_pseudonym:, teacher_pseudonym:, student_pseudonym:, outsider_pseudonym:,
   admin_token: admin_tok, teacher_token: teacher_tok, student_token: student_tok, outsider_token: outsider_tok
 }.to_json)

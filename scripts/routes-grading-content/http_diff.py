@@ -6,7 +6,7 @@ import json, subprocess, sys, urllib.error, urllib.request, urllib.parse
 from importlib import import_module
 
 rails, rust, seed_cmd, db, group = sys.argv[1:6]
-HEADERS = ["content-type", "location", "cache-control", "www-authenticate"]
+HEADERS = ["content-type", "location", "cache-control", "pragma", "www-authenticate"]
 cases_mod = import_module(f"cases_{group}")
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -22,7 +22,8 @@ def req(base, s, c):
     h = {"Host": "www.example.com", "X-Canvas-Test-Reset": "1",
          "X-Canvas-Test-Now": "2026-05-04T12:00:00.000000Z", "X-Canvas-Test-Time-Frozen": "1",
          "X-Canvas-Test-Domain-Root-Account": str(s["root_id"]), "X-Canvas-Test-Forgery": "0"}
-    if who: h["Authorization"] = "Bearer " + s[who + "_token"]
+    if who and who.endswith("_session"): h["X-Canvas-Test-Pseudonym"] = str(s[who[:-8] + "_pseudonym"])
+    elif who: h["Authorization"] = "Bearer " + s[who + "_token"]
     data = None
     if isinstance(body, dict):
         data = json.dumps(body).encode(); h["Content-Type"] = "application/json"
@@ -53,10 +54,18 @@ for (c, ra), (_, rb) in zip(a, b):
     probs += [f"{h}: {ra[1].get(h)!r} vs {rb[1].get(h)!r}" for h in HEADERS if ra[1].get(h) != rb[1].get(h)]
     if ra[2] != rb[2]:
         try: ja, jb = json.loads(ra[2]), json.loads(rb[2])
-        except ValueError: ja, jb = ra[2][:300], rb[2][:300]
+        except ValueError: ja, jb = ra[2], rb[2]
         ja = cases_mod.mask(ja) if hasattr(cases_mod, "mask") else ja
         jb = cases_mod.mask(jb) if hasattr(cases_mod, "mask") else jb
-        if json.dumps(ja) != json.dumps(jb): probs.append(f"body\n  rails {str(ja)[:700]}\n  rust  {str(jb)[:700]}")
+        if repr(ja) != repr(jb):
+            if isinstance(ja, (str, bytes)) and isinstance(jb, (str, bytes)):
+                import difflib
+                ta = ja.decode(errors="replace") if isinstance(ja, bytes) else ja
+                tb = jb.decode(errors="replace") if isinstance(jb, bytes) else jb
+                d = list(difflib.unified_diff(ta.splitlines(), tb.splitlines(), "rails", "rust", n=0, lineterm=""))
+                probs.append("body\n    " + "\n    ".join(x[:300] for x in d[:40]))
+            else:
+                probs.append(f"body\n  rails {str(ja)[:700]}\n  rust  {str(jb)[:700]}")
     tag = f"{c[0]} {c[1]} {c[2]} {str(c[3])[:80]}"
     if probs: print(f"DIFF {tag} -> {ra[0]}: " + "; ".join(probs))
     else: same += 1

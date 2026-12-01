@@ -88,32 +88,106 @@ pub(crate) async fn course_show_redirect(
     page::serve(app, req, move |req| show_redirect_inner(req, course, id)).await
 }
 
-async fn show_redirect_inner(
+/// `GET /groups/:group_id/wiki/:id` (`wiki_pages#show_redirect`, 301).
+pub(crate) async fn group_show_redirect(
+    State(app): State<AppState>,
+    Path((group, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    page::serve(app, req, move |req| redirect_inner(req, RedirectCtx::Group, group, id, false)).await
+}
+
+/// `GET /courses/:course_id/wiki/:id/revisions` (`wiki_pages#revisions_redirect`, 301).
+pub(crate) async fn course_revisions_redirect(
+    State(app): State<AppState>,
+    Path((course, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    crate::routes::auth::login_redirect::serve_user(app, req, move |req| redirect_inner(req, RedirectCtx::Course, course, id, true)).await
+}
+
+/// `GET /courses/:course_id/wiki/:id/revisions/:revision_id` (`wiki_pages#revisions_redirect`, 301).
+pub(crate) async fn course_revision_redirect(
+    State(app): State<AppState>,
+    Path((course, id, _rev)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    crate::routes::auth::login_redirect::serve_user(app, req, move |req| redirect_inner(req, RedirectCtx::Course, course, id, true)).await
+}
+
+/// `GET /groups/:group_id/wiki/:id/revisions` (`wiki_pages#revisions_redirect`, 301).
+pub(crate) async fn group_revisions_redirect(
+    State(app): State<AppState>,
+    Path((group, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    crate::routes::auth::login_redirect::serve_user(app, req, move |req| redirect_inner(req, RedirectCtx::Group, group, id, true)).await
+}
+
+/// `GET /groups/:group_id/wiki/:id/revisions/:revision_id` (`wiki_pages#revisions_redirect`, 301).
+pub(crate) async fn group_revision_redirect(
+    State(app): State<AppState>,
+    Path((group, id, _rev)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    crate::routes::auth::login_redirect::serve_user(app, req, move |req| redirect_inner(req, RedirectCtx::Group, group, id, true)).await
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum RedirectCtx {
+    Course,
+    Group,
+}
+
+async fn show_redirect_inner(req: Req, raw_course: String, raw_id: String) -> Result<Response, Fallback> {
+    redirect_inner(req, RedirectCtx::Course, raw_course, raw_id, false).await
+}
+
+/// `show_redirect` (301 to the page, keeping `titleize` and `module_item_id`)
+/// and `revisions_redirect` (301 to the page's revisions). Neither authorizes.
+async fn redirect_inner(
     req: Req,
-    raw_course: String,
+    kind: RedirectCtx,
+    raw_context: String,
     raw_id: String,
+    revisions: bool,
 ) -> Result<Response, Fallback> {
-    let cid = parse_id(&raw_course)?;
+    let cid = parse_id(&raw_context)?;
     let pool = req.ctx.app.db.default_pool();
-    let Some(course) = db::find_course(pool, cid).await? else {
-        return Err(Fallback("course not found"));
-    };
-    if course.workflow_state == "deleted" {
-        return Err(Fallback("deleted course"));
-    }
-    let wiki_id = match course.wiki_id {
-        Some(w) => w,
-        None => {
-            db::ensure_wiki_for_context(
-                pool,
-                "Course",
-                course.id,
-                course.name.as_deref().unwrap_or(""),
-                course.root_account_id,
-                req.ctx.clock.now_naive(),
-            )
-            .await?
-            .id
+    let (segment, context_id, wiki_id) = match kind {
+        RedirectCtx::Course => {
+            let Some(course) = db::find_course(pool, cid).await? else {
+                return Err(Fallback("course not found"));
+            };
+            if course.workflow_state == "deleted" {
+                return Err(Fallback("deleted course"));
+            }
+            let wiki_id = match course.wiki_id {
+                Some(w) => w,
+                None => {
+                    db::ensure_wiki_for_context(
+                        pool,
+                        "Course",
+                        course.id,
+                        course.name.as_deref().unwrap_or(""),
+                        course.root_account_id,
+                        req.ctx.clock.now_naive(),
+                    )
+                    .await?
+                    .id
+                }
+            };
+            ("courses", course.id, wiki_id)
+        }
+        RedirectCtx::Group => {
+            let Some(group) = db::find_group(pool, cid).await? else {
+                return Err(Fallback("group not found"));
+            };
+            if group.workflow_state == "deleted" {
+                return Err(Fallback("deleted group"));
+            }
+            let wiki_id = group.wiki_id.ok_or(Fallback("group without a wiki"))?;
+            ("groups", group.id, wiki_id)
         }
     };
     let site_admin = canvas_db::accounts::special(pool, "site_admin")
@@ -133,23 +207,36 @@ async fn show_redirect_inner(
             .await?
             .filter(|s| !s.is_empty())
             .unwrap_or(raw_id),
-        None => raw_id,
+        None if revisions => return Err(Fallback("revisions_redirect for a missing page")),
+        // `get_wiki_page` builds an unsaved page; its URL is the index.
+        None => String::new(),
     };
 
-    let mut query_parts = Vec::new();
-    if let Some(m) = req.params.get("module_item_id") {
-        query_parts.push(format!("module_item_id={}", api::params::cgi_escape(m)));
+    let mut loc = format!("{}/{}/{}/pages", req.base_url(), segment, context_id);
+    if !slug.is_empty() {
+        loc.push('/');
+        loc.push_str(&slug);
     }
-    if let Some(t) = req.params.get("titleize") {
-        query_parts.push(format!("titleize={}", api::params::cgi_escape(t)));
-    }
-    let mut loc = format!("{}/courses/{}/pages/{}", req.base_url(), course.id, slug);
-    if !query_parts.is_empty() {
-        loc.push('?');
-        loc.push_str(&query_parts.join("&"));
+    if revisions {
+        loc.push_str("/revisions");
+    } else {
+        let mut query_parts = Vec::new();
+        if let Some(m) = req.params.get("module_item_id") {
+            query_parts.push(format!("module_item_id={}", api::params::cgi_escape(m)));
+        }
+        if let Some(t) = req.params.get("titleize") {
+            query_parts.push(format!("titleize={}", api::params::cgi_escape(t)));
+        }
+        if !query_parts.is_empty() {
+            loc.push('?');
+            loc.push_str(&query_parts.join("&"));
+        }
     }
     let mut res = crate::redirect::found(&loc);
     *res.status_mut() = StatusCode::MOVED_PERMANENTLY;
+    // `cache_buster`
+    res.headers_mut().insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok(res)
 }
 
