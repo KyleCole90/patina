@@ -24,6 +24,7 @@ use super::settings::{
 };
 use super::{ContextKind, Env, Outcome, path_id, require_user};
 
+mod deep_linking;
 mod eula;
 mod report_review;
 pub(crate) use report_review::launch_report;
@@ -770,6 +771,19 @@ pub async fn course_resource_selection_html(
     .await
 }
 
+/// `POST` to the same action: `resource_selection` skips the authenticity
+/// token check.
+pub async fn course_resource_selection_post(
+    State(app): State<AppState>,
+    Path((course_id, tool_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    page::serve_csrf_exempt(app, req, move |req| async move {
+        resource_selection_action(req, course_id, tool_id).await
+    })
+    .await
+}
+
 /// `ExternalToolsController#resource_selection` for LTI 1.1 tools without
 /// assignment, secure_params, or content-item launches.
 async fn resource_selection_action(
@@ -780,9 +794,11 @@ async fn resource_selection_action(
     let shard = canvas_db::default_shard_id(req.ctx.app.db.default_pool()).await?;
     let cid = parse_local_id(&raw_course_id, shard)?;
     let tid = parse_local_id(&raw_tool_id, shard)?;
+    // `secure_params` only feeds a 1.3 deep linking launch here
+    let secure_params = req.params.get("secure_params").map(str::to_string);
     for complex in [
         "student_id",
-        "secure_params",
+        "context_module_id",
         "resource_link_lookup_id",
         "resource_link_lookup_uuid",
         "resource_link_id",
@@ -808,10 +824,11 @@ async fn resource_selection_action(
         selection_type = "homework_submission".into();
     }
     let selection_type = selection_type.as_str();
-    if !matches!(
+    let lti1_placement = matches!(
         selection_type,
         "resource_selection" | "editor_button" | "migration_selection" | "homework_submission"
-    ) {
+    );
+    if !lti1_placement && !deep_linking::supported_placement(selection_type) {
         return Err(Fallback("resource_selection placement"));
     }
     // `assignment_from_assignment_id` only feeds the 1.1 payload for
@@ -840,7 +857,10 @@ async fn resource_selection_action(
         return Err(Fallback("external tool not found redirect"));
     };
     if tool.lti_version == "1.3" {
-        return Err(Fallback("lti 1.3 html launch"));
+        return lti13_resource_selection(&req, &shell, cshell, &course, &tool, &chain, selection_type, secure_params.as_deref(), assignment_param.is_some()).await;
+    }
+    if !lti1_placement || secure_params.is_some() {
+        return Err(Fallback("resource_selection complex param"));
     }
     // `lis_person_contact_email_primary` is `user.email`, plus `user_image` and
     // the `HostUrl.context_host` api domain: not modeled here.
@@ -1054,7 +1074,7 @@ async fn resource_selection_action(
     let form_submit_delay = canvas_db::settings::get(pool, &delay_key).await?;
     let html = render_lti_message_html(
         &resource_url,
-        &signed,
+        oauth_body_order(&signed),
         Some(&tool_form_id),
         &post_message_token,
         "self",
@@ -1077,12 +1097,126 @@ async fn resource_selection_action(
     }
     let mut page = cshell.page(page);
     page.borderless_lti = true;
+    // `resource_selection` sets `@headers = false`
+    page.no_headers = true;
     page.env.insert("LTI_TOOL_FORM_ID".into(), json!(tool_form_id));
     if let Some(delay) = form_submit_delay.filter(|s| !s.is_empty()) {
         page.env.insert("LTI_FORM_SUBMIT_DELAY".into(), json!(delay));
     }
     page.content = html;
     page::render(&req, &shell, page).await
+}
+
+/// `generate_params_deprecated`'s body order: the OAuth header params, the
+/// rest sorted, then the signature.
+fn oauth_body_order(signed: &BTreeMap<String, String>) -> Vec<(&str, &str)> {
+    const HEAD: [&str; 5] = ["oauth_consumer_key", "oauth_signature_method", "oauth_timestamp", "oauth_nonce", "oauth_version"];
+    let mut ordered: Vec<(&str, &str)> = HEAD.iter().filter_map(|k| signed.get(*k).map(|v| (*k, v.as_str()))).collect();
+    ordered.extend(
+        signed
+            .iter()
+            .filter(|(k, _)| !HEAD.contains(&k.as_str()) && k.as_str() != "oauth_signature")
+            .map(|(k, v)| (k.as_str(), v.as_str())),
+    );
+    if let Some(sig) = signed.get("oauth_signature") {
+        ordered.push(("oauth_signature", sig.as_str()));
+    }
+    ordered
+}
+
+/// `resource_selection` for a 1.3 tool: `find_tool`'s placement and context
+/// control checks, then the deep linking launch on the borderless page.
+#[allow(clippy::too_many_arguments)]
+async fn lti13_resource_selection(
+    req: &page::Req,
+    shell: &Shell,
+    cshell: CourseShell,
+    course: &db::CourseRow,
+    tool: &ExternalToolRow,
+    chain: &[db::AccountRow],
+    selection_type: &str,
+    secure_params: Option<&str>,
+    has_assignment_param: bool,
+) -> Result<Response, Fallback> {
+    let pool = req.ctx.app.db.default_pool();
+    if has_assignment_param {
+        return Err(Fallback("resource_selection complex param"));
+    }
+    // `ToolFinder.from_id(placement:)`: a 1.3 tool needs the placement row
+    let placements: Vec<String> = db::placements_for_tools(pool, &[tool.id]).await?.into_iter().map(|(_, p)| p).collect();
+    if !placements.iter().any(|p| p == selection_type) {
+        return Err(Fallback("external tool not found redirect"));
+    }
+    // `filter_by_unavailable_context_controls`
+    if page_flag_enabled(req, shell, canvas_db::feature_flags::ContextRef::Account(course.root_account_id), "lti_registrations_next").await? {
+        let ids: Vec<i64> = chain.iter().map(|a| a.id).collect();
+        let paths = super::lti_apps::context_control_paths(&ids, Some(course.id));
+        if !db::context_control_available_deployment_ids(pool, &paths).await?.contains(&tool.id) {
+            return Err(Fallback("external tool not found redirect"));
+        }
+    }
+    let settings = parse_settings(tool.settings.as_deref())?;
+    if extension_setting_prop(tool, &settings, selection_type, "message_type").as_str() != Some("LtiDeepLinkingRequest") {
+        return Err(Fallback("lti 1.3 html launch"));
+    }
+    if extension_setting_prop(tool, &settings, selection_type, "required_permissions")
+        .as_str()
+        .is_some_and(|s| !s.is_empty())
+    {
+        return Err(Fallback("lti required_permissions"));
+    }
+    let (login_url, params) =
+        deep_linking::resource_selection_login(req, shell, course, tool, &settings, selection_type, secure_params).await?;
+    if let Some(login) = req.ctx.login.as_ref() {
+        let _ = db::log_asset_user_access(
+            pool,
+            login.user.id,
+            course.id,
+            course.root_account_id,
+            &format!("context_external_tool_{}", tool.id),
+            "external_tools",
+            "external_tools",
+            req.ctx.clock.now_naive(),
+        )
+        .await;
+    }
+    let label = label_for(tool, &settings, Some(selection_type), "en");
+    let tool_form_id = (u32::from_str_radix(&random_hex(4), 16).unwrap_or(0) % 1000).to_string();
+    let analytics_id = tool.tool_id.clone().unwrap_or_else(|| host_of_url(&login_url).unwrap_or_else(|| "unknown".into()));
+    let html = render_lti_message_html(
+        &login_url,
+        params.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+        Some(&tool_form_id),
+        &random_uuid_v4(),
+        "self",
+        &analytics_id,
+        &path_of_url(&login_url),
+        "tool_launch",
+        &label,
+        "100%",
+        "100%",
+    );
+    let mut page = Page::default();
+    page.title = Some(label);
+    page.js_bundles.push("external_tools_show");
+    let enhanced_rubrics_assignments =
+        page_flag_enabled(req, shell, canvas_db::feature_flags::ContextRef::Account(shell.site_admin), "enhanced_rubrics_assignments").await?
+            && page_flag_enabled(req, shell, canvas_db::feature_flags::ContextRef::Course(course.id), "enhanced_rubrics").await?;
+    if !enhanced_rubrics_assignments {
+        page.js_bundles.push("edit_rubric");
+    }
+    let delay_key = format!("interop_8200_delay_form_submit_{}", shell.global_id(shell.root.id));
+    let form_submit_delay = canvas_db::settings::get(pool, &delay_key).await?;
+    let mut page = cshell.page(page);
+    page.borderless_lti = true;
+    // `resource_selection` sets `@headers = false`
+    page.no_headers = true;
+    page.env.insert("LTI_TOOL_FORM_ID".into(), json!(tool_form_id));
+    if let Some(delay) = form_submit_delay.filter(|s| !s.is_empty()) {
+        page.env.insert("LTI_FORM_SUBMIT_DELAY".into(), json!(delay));
+    }
+    page.content = html;
+    page::render(req, shell, page).await
 }
 
 // ============================================================================

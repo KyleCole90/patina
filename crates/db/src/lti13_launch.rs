@@ -255,3 +255,17 @@ pub async fn assignment_first_module_tag_id(pool: &PgPool, assignment_id: i64) -
     .fetch_optional(pool)
     .await
 }
+
+/// `Assignment.find_by(lti_context_id:)`: (id, context_type, context_id,
+/// workflow_state, title).
+pub async fn assignment_by_lti_context_id(
+    pool: &PgPool,
+    lti_context_id: &str,
+) -> Result<Option<(i64, String, i64, String, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, context_type, context_id, workflow_state, title FROM public.assignments WHERE lti_context_id = $1 LIMIT 1",
+    )
+    .bind(lti_context_id)
+    .fetch_optional(pool)
+    .await
+}
