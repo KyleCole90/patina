@@ -1552,12 +1552,10 @@ fn friendly_datetime_html(dt: NaiveDateTime, now: NaiveDateTime) -> String {
     format!("<time data-html-tooltip-title=\"\" data-tooltip=\"top\">{text}</time>")
 }
 
-fn pluralize_enrollment(count: i64, kind: &str) -> String {
-    if count == 1 {
-        format!("1 {kind} Enrollment")
-    } else {
-        format!("{count} {kind} Enrollments")
-    }
+/// `t('<kind>_enrollment', {one: '1 <Kind> Enrollment', other: '%{count} <Kind> Enrollments'}, count:)`.
+fn pluralize_enrollment(locale: &str, count: i64, kind: &str) -> String {
+    let key = format!("sections.show.{}_enrollment", kind.to_ascii_lowercase());
+    crate::i18n::t_count(locale, &key, &format!("1 {kind} Enrollment"), &format!("%{{count}} {kind} Enrollments"), count, &[])
 }
 
 pub async fn web_show_html(req: Req, raw_course: String, raw_id: String) -> Result<Response, Fallback> {
@@ -1567,8 +1565,17 @@ pub async fn web_show_html(req: Req, raw_course: String, raw_id: String) -> Resu
     let course_id: i64 = raw_course.parse().map_err(|_| Fallback("sections#show non-numeric course_id"))?;
     let section_id: i64 = raw_id.parse().map_err(|_| Fallback("sections#show non-numeric section_id"))?;
 
+    let mut req = req;
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load(&req, &shell, course_id, SECTION_SHOW_RIGHTS).await?;
+    // `sections/show` in the page's locale (scope `sections.show`)
+    let l = shell.locale.as_str();
+    let t = |key: &str, default: &str| html_escape(&crate::i18n::t(l, &format!("sections.show.{key}"), default, &[]));
+    let ti = |default: &str| html_escape(&crate::i18n::t_inferred(l, default, &[]));
+    let label = |key: &str, default: &str| {
+        html_escape(&crate::i18n::before_label(l, &crate::i18n::t(l, &format!("sections.show.labels.{key}"), default, &[])))
+    };
     let pool = req.ctx.app.db.default_pool();
     let now = req.ctx.clock.now_naive();
     let me = shell.user.id;
@@ -1658,7 +1665,7 @@ pub async fn web_show_html(req: Req, raw_course: String, raw_id: String) -> Resu
     let mut right_side = String::new();
     if can_update {
         right_side.push_str(
-            "<a href=\"#\" class=\"btn button-sidebar-wide edit_section_link\"><i class=\"icon-edit\"></i> Edit Section</a>\n",
+            &format!("<a href=\"#\" class=\"btn button-sidebar-wide edit_section_link\"><i class=\"icon-edit\"></i> {}</a>\n", t("buttons.edit_section", "Edit Section")),
         );
         if let Some(ref nc) = nonxlist_course {
             if can_manage_nonxlist {
@@ -1691,8 +1698,9 @@ pub async fn web_show_html(req: Req, raw_course: String, raw_id: String) -> Resu
         ));
     }
     right_side.push_str(&format!(
-        "<a href=\"/courses/{}/settings\" class=\"btn button-sidebar-wide\"><i class=\"icon-settings\"></i> Back to Course Settings</a>\n",
-        course.id
+        "<a href=\"/courses/{}/settings\" class=\"btn button-sidebar-wide\"><i class=\"icon-settings\"></i> {}</a>\n",
+        course.id,
+        t("buttons.back_to_course", "Back to Course Settings")
     ));
 
     // Build main content (`app/views/sections/show.html.erb`)
@@ -1740,7 +1748,10 @@ pub async fn web_show_html(req: Req, raw_course: String, raw_id: String) -> Resu
     ));
     if show_sis {
         let sis_esc = html_escape(section.sis_source_id.as_deref().unwrap_or(""));
-        content.push_str("  <tr>\n    <td><label for=\"course_section_sis_source_id\">SIS ID:</label></td>\n    <td><span class=\"course_form\">");
+        content.push_str(&format!(
+            "  <tr>\n    <td><label for=\"course_section_sis_source_id\">{}</label></td>\n    <td><span class=\"course_form\">",
+            label("sis_source_id", "SIS ID")
+        ));
         if can_manage_sis {
             content.push_str(&format!(
                 "<input style=\"width: 50px;\" title=\"SIS ID\" value=\"{sis_esc}\" type=\"text\" name=\"course_section[sis_source_id]\" id=\"course_section_sis_source_id\" />"
@@ -1753,12 +1764,12 @@ pub async fn web_show_html(req: Req, raw_course: String, raw_id: String) -> Resu
     content.push_str(&format!(
         "  <tr>\n\
              <td></td>\n\
-             <td><div style=\"font-size: 0.8em;\">Changing section dates may override course and term availability settings and placement in the Courses page and Dashboard. Please confirm term and course dates before modifying section dates.</div></td>\n\
+             <td><div style=\"font-size: 0.8em;\">{changing}</div></td>\n\
            </tr>\n\
            <tr>\n\
              <td>\n\
-               <label for=\"course_section_start_at\">Starts:</label>\n\
-               <label class=\"screenreader-only\" id=\"section_starts_at_label\">Section starts at Format Like YYYY-MM-DD hh:mm</label>\n\
+               <label for=\"course_section_start_at\">{starts}</label>\n\
+               <label class=\"screenreader-only\" id=\"section_starts_at_label\">{starts_at} {prompt}</label>\n\
              </td>\n\
              <td>\n\
                <input type=\"hidden\" name=\"start_datetime_value\" id=\"start_datetime_value\" value=\"{start_iso}\" autocomplete=\"off\" />\n\
@@ -1767,8 +1778,8 @@ pub async fn web_show_html(req: Req, raw_course: String, raw_id: String) -> Resu
            </tr>\n\
            <tr>\n\
              <td>\n\
-               <label for=\"course_section_end_at\">Ends:</label>\n\
-               <label class=\"screenreader-only\" id=\"section_ends_at_label\">Section ends at Format Like YYYY-MM-DD hh:mm</label>\n\
+               <label for=\"course_section_end_at\">{ends}</label>\n\
+               <label class=\"screenreader-only\" id=\"section_ends_at_label\">{ends_at} {prompt}</label>\n\
              </td>\n\
              <td>\n\
                <input type=\"hidden\" name=\"end_datetime_value\" id=\"end_datetime_value\" value=\"{end_iso}\" autocomplete=\"off\" />\n\
@@ -1780,15 +1791,15 @@ pub async fn web_show_html(req: Req, raw_course: String, raw_id: String) -> Resu
              <td>\n\
                <input name=\"course_section[restrict_enrollments_to_section_dates]\" type=\"hidden\" value=\"0\" autocomplete=\"off\" />\
                <input aria-describedby=\"restrict-enrollments-description\" type=\"checkbox\" value=\"1\"{checked_attr} name=\"course_section[restrict_enrollments_to_section_dates]\" id=\"course_section_restrict_enrollments_to_section_dates\" />\n\
-               <label for=\"course_section_restrict_enrollments_to_section_dates\">Students can only participate in the course between these dates</label>\n\
-               <div style=\"font-size: 0.8em;\" id=\"restrict-enrollments-description\">When selected, the course section is in a read-only state outside these dates.</div>\n\
+               <label for=\"course_section_restrict_enrollments_to_section_dates\">{restrict}</label>\n\
+               <div style=\"font-size: 0.8em;\" id=\"restrict-enrollments-description\">{read_only}</div>\n\
              </td>\n\
            </tr>\n\
            <tr>\n\
              <td colspan=\"2\">\n\
                <div class=\"form-actions\">\n\
-                 <button type=\"button\" class=\"btn cancel_button button-secondary\">Cancel</button>\n\
-                 <button type=\"submit\" class=\"btn btn-primary submit_button\">Update Section</button>\n\
+                 <button type=\"button\" class=\"btn cancel_button button-secondary\">{cancel}</button>\n\
+                 <button type=\"submit\" class=\"btn btn-primary submit_button\">{update}</button>\n\
                </div>\n\
              </td>\n\
            </tr>\n\
@@ -1797,34 +1808,49 @@ pub async fn web_show_html(req: Req, raw_course: String, raw_id: String) -> Resu
          <h2 id=\"section_name\">{sec_name_esc}</h2>\n\
          <div style=\"margin-bottom: 20px;\">\n\
            <div id=\"enrollments_div\">\n\
-             <table id=\"enrollment_table\">\n"
+             <table id=\"enrollment_table\">\n",
+        changing = ti("Changing section dates may override course and term availability settings and placement in the Courses page and Dashboard. Please confirm term and course dates before modifying section dates."),
+        starts = label("start_at", "Starts"),
+        starts_at = ti("Section starts at"),
+        ends = label("end_at", "Ends"),
+        ends_at = ti("Section ends at"),
+        prompt = html_escape(&crate::i18n::datepicker_screenreader_prompt(l)),
+        restrict = ti("Students can only participate in the course between these dates"),
+        read_only = ti("When selected, the course section is in a read-only state outside these dates."),
+        cancel = t("buttons.cancel", "Cancel"),
+        update = t("buttons.update_section", "Update Section"),
     ));
     if pending_cnt > 0 {
         content.push_str(&format!(
             "<tr><td class=\"pending_enrollments\">{}</td></tr>\n",
-            pluralize_enrollment(pending_cnt, "Pending")
+            html_escape(&pluralize_enrollment(l, pending_cnt, "Pending"))
         ));
     }
     if active_cnt > 0 {
         content.push_str(&format!(
             "<tr><td class=\"active_enrollments\">{}</td></tr>\n",
-            pluralize_enrollment(active_cnt, "Active")
+            html_escape(&pluralize_enrollment(l, active_cnt, "Active"))
         ));
     }
     if completed_cnt > 0 {
         content.push_str(&format!(
             "<tr><td class=\"completed_enrollments\">{}</td></tr>\n",
-            pluralize_enrollment(completed_cnt, "Completed")
+            html_escape(&pluralize_enrollment(l, completed_cnt, "Completed"))
         ));
     }
     content.push_str("    </table>\n  </div>\n");
     if show_sis {
         let sis_esc = html_escape(section.sis_source_id.as_deref().unwrap_or(""));
         content.push_str(&format!(
-            "  <div>SIS ID: <span class=\"sis_source_id\">{sis_esc}</span></div>\n"
+            "  <div>{} <span class=\"sis_source_id\">{sis_esc}</span></div>\n",
+            label("sis_id", "SIS ID")
         ));
     }
     if section.start_at.is_some() || section.end_at.is_some() {
+        if l != "en" {
+            // `friendly_datetime` in the locale's date and time formats
+            return Err(Fallback("section dates in a locale"));
+        }
         content.push_str("  <div>\n");
         match (section.start_at, section.end_at) {
             (Some(s), Some(e)) => {
@@ -1847,24 +1873,26 @@ pub async fn web_show_html(req: Req, raw_course: String, raw_id: String) -> Resu
         }
         content.push_str("  </div>\n  <div style=\"margin-left: 10px; font-size: 0.8em;\">");
         if section.restrict_enrollments_to_section_dates.unwrap_or(false) {
-            content.push_str("Students can only participate in the course between these dates");
+            content.push_str(&ti("Students can only participate in the course between these dates"));
         }
         content.push_str("</div>\n");
     }
     content.push_str("</div>\n");
     if can_roster {
-        content.push_str(
+        content.push_str(&format!(
             "<div class=\"enrollments-lists\">\n\
-               <h3>Current Enrollments</h3>\n\
+               <h3>{current}</h3>\n\
                <div class=\"user-list-wrapper\" id=\"current-enrollment-list\">\n\
                  <ul class=\"user_list\"></ul>\n\
                </div>\n\
-               <h3>Completed Enrollments</h3>\n\
+               <h3>{completed}</h3>\n\
                <div class=\"user-list-wrapper\" id=\"completed-enrollment-list\">\n\
                  <ul class=\"user_list\"></ul>\n\
                </div>\n\
              </div>\n",
-        );
+            current = t("titles.current_enrollments", "Current Enrollments"),
+            completed = t("titles.completed_enrollments", "Completed Enrollments"),
+        ));
     }
 
     let page_spec = ctx.page(HtmlPage {
