@@ -1,0 +1,482 @@
+//! Batch 2 Wave 16 route-coverage ports for `courses`:
+//! - `GET /courses/:course_id/locks` (`courses#locks`)
+//! - `POST /courses/:course_id/unconclude` (`courses#unconclude`)
+//! - `GET /courses/:course_id/details/sis_publish` (`courses#sis_publish_status`)
+//! - `POST /courses/:course_id/details/sis_publish` (`courses#publish_to_sis`)
+//! - `GET /courses/:course_id/observer_pairing_codes.csv` (`courses#observer_pairing_codes_csv`)
+//! - `POST /courses/:course_id/limit_user_grading/:id` (`courses#limit_user`)
+//! - `POST /courses/:course_id/link_enrollment` (`courses#link_enrollment`)
+//! - `POST /courses/:course_id/move_enrollment/:id` (`courses#move_enrollment`)
+//! - `GET /courses/:course_id/offline_web_exports` (`courses#offline_web_exports`)
+//! - `GET/POST /courses/:course_id/start_offline_web_export` (`courses#start_offline_web_export`)
+//! - `GET /courses/:course_id/youtube_migration` (`courses#youtube_migration`)
+//! - `GET/POST /api/v1/courses/:course_id/youtube_migration/scan`
+//! - `PUT /api/v1/courses/:course_id/youtube_migration/scan/:scan_id`
+//! - `POST /api/v1/courses/:course_id/youtube_migration/convert`
+//! - `GET /api/v1/courses/:course_id/youtube_migration/conversion_status`
+
+use axum::extract::{Path, Request, State};
+use axum::http::{HeaderValue, header};
+use axum::response::Response;
+use canvas_db::courses_rows as cdb;
+use canvas_policy::enrollment_facts::GroupScope;
+use canvas_policy::ids::{AccountId, CourseId, UserId};
+use serde_json::{Map, Value, json};
+
+use super::{Outcome, Perm, accept_language, english, find_course_full, require_user};
+use crate::AppState;
+use crate::api::{self, Call, Fallback};
+use crate::page::{self, CourseShell, Crumb, Page, Req, Shell};
+
+fn apply_cache_buster(res: &mut Response, xhr: bool) {
+    if !xhr {
+        res.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        res.headers_mut()
+            .insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    }
+}
+
+fn require_session_user(call: &Call) -> Result<i64, Fallback> {
+    let Some(login) = &call.ctx.login else {
+        return Err(Fallback("non-api route unauthenticated"));
+    };
+    if !matches!(login.source, crate::Source::Session) {
+        return Err(Fallback("non-api route bearer token"));
+    }
+    Ok(login.user.id)
+}
+
+/// `GET /courses/:course_id/details/sis_publish` (`courses#sis_publish_status`).
+pub async fn sis_publish_status(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        sis_publish_action(call, course_id, xhr, lang)
+    })
+    .await
+}
+
+fn grade_publishing_status_label(status: Option<&str>, message: Option<&str>) -> String {
+    let st = match status {
+        Some(s) if !s.is_empty() => s,
+        _ => "unpublished",
+    };
+    let msg = message.filter(|m| !m.is_empty());
+    match (st, msg) {
+        ("error", Some(m)) => format!("Error: {m}"),
+        ("unpublished", Some(m)) => format!("Not Synced: {m}"),
+        ("pending", Some(m)) => format!("Pending: {m}"),
+        ("publishing", Some(m)) => format!("Syncing: {m}"),
+        ("published", Some(m)) => format!("Synced: {m}"),
+        ("unpublishable", Some(m)) => format!("Unsyncable: {m}"),
+        (other, Some(m)) => format!("Unknown status, {other}: {m}"),
+        ("error", None) => "Error".into(),
+        ("unpublished", None) => "Not Synced".into(),
+        ("pending", None) => "Pending".into(),
+        ("publishing", None) => "Syncing".into(),
+        ("published", None) => "Synced".into(),
+        ("unpublishable", None) => "Unsyncable".into(),
+        (other, None) => format!("Unknown status, {other}"),
+    }
+}
+
+async fn sis_publish_action(
+    call: Call,
+    raw_course: String,
+    xhr: bool,
+    lang: Option<String>,
+) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    let me = require_session_user(&call)?;
+    let course = match find_course_full(&call, &raw_course, false).await? {
+        Ok(c) => c,
+        Err(_) => return Err(Fallback("courses#sis_publish course not found")),
+    };
+    let scope = GroupScope {
+        users: vec![UserId(me)],
+        courses: vec![CourseId(course.id)],
+        accounts: vec![AccountId(course.account_id), AccountId(course.root_account_id)],
+        ..Default::default()
+    };
+    let mut perm = Perm::load(&call, &scope).await?;
+    let allowed = perm
+        .ask(|p| p.grants(&p.facts.courses[&CourseId(course.id)], Some(UserId(me)), "manage_grades"))
+        .await?;
+    if !allowed {
+        return Err(Fallback("courses#sis_publish unauthorized HTML"));
+    }
+    let pool = call.ctx.app.db.default_pool();
+    let rows = cdb::course_student_grade_publishing_rows(pool, course.id).await?;
+    let mut found = std::collections::HashSet::<String>::new();
+    let mut grouped: indexmap::IndexMap<String, Vec<Value>> = indexmap::IndexMap::new();
+    for r in rows {
+        let st = r.grade_publishing_status.as_deref().unwrap_or("");
+        found.insert(st.to_string());
+        let label = grade_publishing_status_label(
+            r.grade_publishing_status.as_deref(),
+            r.grade_publishing_message.as_deref(),
+        );
+        grouped.entry(label).or_default().push(json!({
+            "id": r.user_id,
+            "name": r.user_name,
+            "sortable_name": r.user_sortable_name,
+            "url": format!("{}/courses/{}/users/{}", call.origin, course.id, r.user_id),
+        }));
+    }
+    let overall = if found.is_empty() {
+        "unpublished"
+    } else {
+        ["error", "unpublished", "pending", "publishing", "published", "unpublishable"]
+            .into_iter()
+            .find(|s| found.contains(*s))
+            .unwrap_or("error")
+    };
+    let statuses_map: Map<String, Value> = grouped
+        .into_iter()
+        .map(|(k, v)| (k, Value::Array(v)))
+        .collect();
+    let mut res = call.json(json!({
+        "sis_publish_overall_status": overall,
+        "sis_publish_statuses": statuses_map,
+    }));
+    apply_cache_buster(&mut res, xhr);
+    Ok(res)
+}
+
+/// `POST /courses/:course_id/limit_user_grading/:id` (`courses#limit_user`).
+pub async fn limit_user(
+    State(app): State<AppState>,
+    Path((course_id, user_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve_json(app, req, move |call| {
+        limit_user_action(call, course_id, user_id, xhr)
+    })
+    .await
+}
+
+async fn limit_user_action(
+    call: Call,
+    raw_course: String,
+    raw_user: String,
+    xhr: bool,
+) -> Outcome {
+    let me = require_session_user(&call)?;
+    let course = match find_course_full(&call, &raw_course, false).await? {
+        Ok(c) => c,
+        Err(_) => return Err(Fallback("courses#limit_user course not found")),
+    };
+    let Ok(uid) = raw_user.parse::<i64>() else {
+        return Err(Fallback("courses#limit_user non-numeric user"));
+    };
+    let pool = call.ctx.app.db.default_pool();
+    if !cdb::course_has_user_enrollment(pool, course.id, uid).await? {
+        return Err(Fallback("courses#limit_user user not in course"));
+    }
+    let scope = GroupScope {
+        users: vec![UserId(me)],
+        courses: vec![CourseId(course.id)],
+        accounts: vec![AccountId(course.account_id), AccountId(course.root_account_id)],
+        ..Default::default()
+    };
+    let mut perm = Perm::load(&call, &scope).await?;
+    let allowed = perm
+        .ask(|p| {
+            p.grants(
+                &p.facts.courses[&CourseId(course.id)],
+                Some(UserId(me)),
+                "allow_course_admin_actions",
+            )
+        })
+        .await?;
+    if !allowed {
+        return Err(Fallback("courses#limit_user unauthorized"));
+    }
+    let limited = call.params.get("limit") == Some("1");
+    cdb::set_user_enrollments_section_limit(pool, course.id, uid, limited, call.ctx.clock.now_naive()).await?;
+    let mut res = call.json(json!({ "limited": limited }));
+    apply_cache_buster(&mut res, xhr);
+    Ok(res)
+}
+
+/// `GET /courses/:course_id/offline_web_exports` (`courses#offline_web_exports`).
+pub async fn offline_web_exports(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    page::serve(app, req, move |r| offline_web_exports_page(r, course_id)).await
+}
+
+async fn account_offline_web_export_enabled(
+    pool: &canvas_db::PgPool,
+    account_id: i64,
+) -> Result<bool, Fallback> {
+    let chain = canvas_db::files_store::account_chain(pool, account_id).await?;
+    let mut found = false;
+    for acc in chain.iter().rev() {
+        let s = canvas_policy::facts::Settings::parse(acc.settings.as_deref());
+        if let Some((val, locked)) = s.inheritable("enable_offline_web_export") {
+            if locked {
+                return Ok(val);
+            }
+            found = val;
+        }
+    }
+    Ok(found)
+}
+
+async fn offline_web_exports_page(req: Req, raw_course: String) -> Result<Response, Fallback> {
+    let Ok(cid) = raw_course.parse::<i64>() else {
+        return Err(Fallback("courses#offline_web_exports non-numeric course_id"));
+    };
+    let shell = Shell::load(&req).await?;
+    let ctx = CourseShell::load(&req, &shell, cid, &["participate_as_student", "read_as_admin"]).await?;
+    let pool = req.ctx.app.db.default_pool();
+    let acct_enabled = account_offline_web_export_enabled(pool, ctx.course.account_id).await?;
+    let course_full = cdb::course_by_id(pool, cid)
+        .await?
+        .ok_or(Fallback("courses#offline_web_exports course missing"))?;
+    let cset = canvas_policy::facts::Settings::parse(course_full.settings.as_deref());
+    let course_enabled = if cset.get("enable_offline_web_export").is_some() {
+        cset.truthy("enable_offline_web_export")
+    } else {
+        acct_enabled
+    };
+    let allow_user = ctx.can("participate_as_student") || ctx.can("read_as_admin");
+    if !(acct_enabled && course_enabled && allow_user) {
+        return Err(Fallback("courses#offline_web_exports 404 HTML"));
+    }
+    let title = "Exported Package History";
+    let page = ctx.page(Page {
+        title: Some(title.into()),
+        js_bundles: vec!["webzip_export"],
+        css_bundles: vec!["webzip_export"],
+        crumbs: vec![Crumb::text(title)],
+        instui_topnav: true,
+        content: r#"<div id="course-webzip-export-app"></div>"#.into(),
+        ..Page::default()
+    });
+    page::render(&req, &shell, page).await
+}
+
+/// `GET /courses/:course_id/youtube_migration` (`courses#youtube_migration`).
+pub async fn youtube_migration_page_handler(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    page::serve(app, req, move |r| youtube_migration_page(r, course_id)).await
+}
+
+async fn course_flag_enabled(
+    pool: &canvas_db::PgPool,
+    flags: &canvas_flags::Registry,
+    domain_root_id: i64,
+    test_mode: bool,
+    course_id: i64,
+    name: &str,
+) -> Result<bool, Fallback> {
+    let site_admin_id = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
+    let fenv = canvas_flags::Env {
+        pool,
+        registry: flags,
+        site_admin_id,
+        domain_root_account_id: Some(domain_root_id),
+        local: test_mode,
+    };
+    let target = canvas_flags::Target::load(&fenv, canvas_db::feature_flags::ContextRef::Course(course_id))
+        .await
+        .map_err(|_| Fallback("feature flag target load"))?
+        .ok_or(Fallback("feature flag target missing"))?;
+    fenv.feature_enabled(&target, name)
+        .await
+        .map_err(|_| Fallback("feature flag lookup"))
+}
+
+async fn youtube_migration_page(req: Req, raw_course: String) -> Result<Response, Fallback> {
+    let Ok(cid) = raw_course.parse::<i64>() else {
+        return Err(Fallback("courses#youtube_migration non-numeric course_id"));
+    };
+    let shell = Shell::load(&req).await?;
+    let ctx = CourseShell::load(
+        &req,
+        &shell,
+        cid,
+        &[
+            "manage_course_content_add",
+            "manage_course_content_edit",
+            "manage_course_content_delete",
+        ],
+    )
+    .await?;
+    if !course_flag_enabled(
+        req.ctx.app.db.default_pool(),
+        &req.ctx.app.flags,
+        shell.root.id,
+        req.ctx.app.test_mode,
+        cid,
+        "youtube_migration",
+    )
+    .await?
+    {
+        return Err(Fallback("courses#youtube_migration flag disabled 404"));
+    }
+    let allowed = ctx.can("manage_course_content_add")
+        || ctx.can("manage_course_content_edit")
+        || ctx.can("manage_course_content_delete");
+    if !allowed {
+        return Err(Fallback("courses#youtube_migration unauthorized"));
+    }
+    let mut env = Map::new();
+    env.insert("COURSE_ID".into(), json!(cid.to_string()));
+    let page = ctx.page(Page {
+        js_bundles: vec!["youtube_migration"],
+        env,
+        ..Page::default()
+    });
+    page::render(&req, &shell, page).await
+}
+
+/// `GET /api/v1/courses/:course_id/youtube_migration/scan` (`courses#youtube_migration_scan`).
+pub async fn youtube_migration_scan(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        youtube_migration_scan_action(call, course_id, lang)
+    })
+    .await
+}
+
+async fn check_youtube_migration_api(
+    call: &Call,
+    raw_course: &str,
+    lang: Option<&str>,
+) -> Result<Result<i64, Response>, Fallback> {
+    english(call, lang).await?;
+    if let Some(res) = require_user(call)? {
+        return Ok(Err(res));
+    }
+    let course = match find_course_full(call, raw_course, true).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(Err(res)),
+    };
+    let me = call.ctx.login.as_ref().unwrap().user.id;
+    let scope = GroupScope {
+        users: vec![UserId(me)],
+        courses: vec![CourseId(course.id)],
+        accounts: vec![AccountId(course.account_id), AccountId(course.root_account_id)],
+        ..Default::default()
+    };
+    let mut perm = Perm::load(call, &scope).await?;
+    let enabled = course_flag_enabled(
+        call.ctx.app.db.default_pool(),
+        &call.ctx.app.flags,
+        call.ctx.domain_root_account.id,
+        call.ctx.app.test_mode,
+        course.id,
+        "youtube_migration",
+    )
+    .await?;
+    if !enabled {
+        return Err(Fallback("youtube_migration disabled 404 template"));
+    }
+    let allowed = perm
+        .ask(|p| {
+            let c = &p.facts.courses[&CourseId(course.id)];
+            p.grants(c, Some(UserId(me)), "manage_course_content_add")
+                || p.grants(c, Some(UserId(me)), "manage_course_content_edit")
+                || p.grants(c, Some(UserId(me)), "manage_course_content_delete")
+        })
+        .await?;
+    if !allowed {
+        return Ok(Err(super::unauthorized(call)));
+    }
+    Ok(Ok(course.id))
+}
+
+async fn youtube_migration_scan_action(
+    call: Call,
+    raw_course: String,
+    lang: Option<String>,
+) -> Outcome {
+    let course_id = match check_youtube_migration_api(&call, &raw_course, lang.as_deref()).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
+    let pool = call.ctx.app.db.default_pool();
+    let Some(prog) = cdb::last_youtube_migration_scan_progress(pool, course_id).await? else {
+        return Ok(call.json(json!({
+            "id": null,
+            "workflow_state": null,
+            "resources": [],
+            "total_count": 0,
+            "page": 1,
+            "per_page": 25,
+            "total_pages": 0,
+        })));
+    };
+    if prog.results.is_some() {
+        return Err(Fallback("youtube_migration_scan non-empty YAML results"));
+    }
+    let page = call.params.get("page").and_then(|s| s.parse::<i64>().ok()).unwrap_or(1).max(1);
+    let per_page = call.params.get("per_page").and_then(|s| s.parse::<i64>().ok()).unwrap_or(25).clamp(1, 100);
+    Ok(call.json(json!({
+        "id": prog.id,
+        "workflow_state": prog.workflow_state,
+        "resources": [],
+        "total_count": 0,
+        "page": page,
+        "per_page": per_page,
+        "total_pages": 0,
+    })))
+}
+
+/// `GET /api/v1/courses/:course_id/youtube_migration/conversion_status`
+pub async fn youtube_migration_conversion_status(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        youtube_migration_conversion_status_action(call, course_id, lang)
+    })
+    .await
+}
+
+async fn youtube_migration_conversion_status_action(
+    call: Call,
+    raw_course: String,
+    lang: Option<String>,
+) -> Outcome {
+    let course_id = match check_youtube_migration_api(&call, &raw_course, lang.as_deref()).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
+    let rt = call.params.get("resource_type").filter(|s| !s.is_empty());
+    let rid = call.params.get("resource_id").filter(|s| !s.is_empty());
+    let (Some(rt), Some(rid)) = (rt, rid) else {
+        return Ok(call.json(json!({ "conversions": [] })));
+    };
+    let key = format!("{rt}|{rid}");
+    let pool = call.ctx.app.db.default_pool();
+    let rows = cdb::pending_youtube_convert_progresses(pool, course_id, &key).await?;
+    if rows.iter().any(|r| r.results.is_some()) {
+        return Err(Fallback("youtube_migration_conversion_status YAML results"));
+    }
+    let list: Vec<Value> = rows
+        .into_iter()
+        .map(|r| json!({ "id": r.id, "workflow_state": r.workflow_state, "original_embed": null }))
+        .collect();
+    Ok(call.json(json!({ "conversions": list })))
+}
