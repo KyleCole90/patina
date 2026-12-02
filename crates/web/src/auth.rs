@@ -483,7 +483,7 @@ pub async fn can_masquerade(
     .map_err(|e| match e {
         CtxError::Db(_) => crate::api::Fallback("db error"),
         CtxError::Unsupported(why) => crate::api::Fallback(why),
-        _ => crate::api::Fallback("masquerade auth error"),
+        _ => crate::api::Fallback("auth error"),
     })?;
     Ok(allowed)
 }
