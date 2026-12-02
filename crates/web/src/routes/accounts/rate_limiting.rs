@@ -144,8 +144,10 @@ pub async fn destroy(
     api::serve(app, req, move |call| destroy_action(call, account_id, id, lang)).await
 }
 
-async fn index_html_page(req: Req, account_id_raw: String) -> Result<Response, Fallback> {
+async fn index_html_page(mut req: Req, account_id_raw: String) -> Result<Response, Fallback> {
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
+    let l = shell.locale.as_str();
     let pool = req.ctx.app.db.default_pool();
     let account_id = if account_id_raw == "self" {
         req.ctx.domain_root_account.id
@@ -193,17 +195,27 @@ async fn index_html_page(req: Req, account_id_raw: String) -> Result<Response, F
         })
         .await?;
     if !can_manage_acct {
-        let mut res = page::render(
-            &req,
-            &shell,
-            HtmlPage {
-                title: Some("Unauthorized".into()),
-                body_classes: vec!["full-width"],
-                content: "<div id=\"unauthorized_message\" class=\"ic-Error-page\">\n<h1>Access Denied</h1>\n<p>You don&#39;t have access to view this resource.</p>\n</div>".into(),
-                ..HtmlPage::default()
-            },
-        )
-        .await?;
+        let title = crate::i18n::t(l, "shared.unauthorized.titles.unauthorized_action", "Unauthorized", &[]);
+        let h1 = crate::redirect::html_escape(&crate::i18n::t_inferred(l, "Access Denied", &[]));
+        let msg = crate::redirect::html_escape(&crate::i18n::t_inferred(l, "You don't have access to view this resource.", &[]));
+        let acct_shell = AccountShell::load(&req, &shell, account.id, &[]).await?;
+        let mut p = acct_shell.page(HtmlPage {
+            title: Some(title),
+            body_classes: vec!["full-width"],
+            js_env_from_view: true,
+            content: format!(
+                "<div id=\"unauthorized_message\" class=\"ic-Error-page\">\n\
+                 <img class=\"ic-Error-img\" role=\"presentation\" alt=\"\" aria-hidden=\"true\" src=\"/images/401_permissions.svg\">\n\
+                 <h1>{h1}</h1>\n\
+                 <p>{msg}</p>\n\
+                 </div>"
+            ),
+            ..HtmlPage::default()
+        });
+        p.crumbs.clear();
+        p.crumb_ids.clear();
+        p.tabs = None;
+        let mut res = page::render(&req, &shell, p).await?;
         *res.status_mut() = StatusCode::UNAUTHORIZED;
         res.headers_mut().insert(
             axum::http::header::CACHE_CONTROL,
@@ -230,13 +242,21 @@ async fn index_html_page(req: Req, account_id_raw: String) -> Result<Response, F
             "root_account": is_root_account,
         }),
     );
+    let page_title = crate::i18n::t(l, "rate_limiting_settings.index.page_title", "Rate Limiting", &[]);
+    let crumb_lbl = crate::i18n::t(l, "crumbs.rate_limiting", "Rate Limiting", &[]);
+    let h1 = crate::redirect::html_escape(&crate::i18n::t(
+        l,
+        "rate_limiting_settings.index.page_header_title",
+        "Rate Limiting Settings",
+        &[],
+    ));
     let page = account_shell.page(HtmlPage {
-        title: Some("Rate Limiting".into()),
+        title: Some(page_title),
         active_tab: Some("rate_limiting"),
-        crumbs: vec![Crumb::text("Rate Limiting")],
+        crumbs: vec![Crumb::text(crumb_lbl)],
         js_bundles: vec!["rate_limiting_settings"],
         env,
-        content: "<h1 class='screenreader-only'>Rate Limiting Settings</h1>\n\n<div id=\"rate_limiting_settings_mount\"></div>".into(),
+        content: format!("<h1 class='screenreader-only'>{h1}</h1>\n\n<div id=\"rate_limiting_settings_mount\"></div>"),
         ..HtmlPage::default()
     });
     page::render(&req, &shell, page).await

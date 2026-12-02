@@ -330,8 +330,9 @@ async fn modal_launch_definitions(
 // GET /courses/:course_id/modules/progressions (HTML view — 19 reqs)
 // ============================================================================
 
-async fn progressions_page(req: Req, raw_course: String) -> Result<Response, Fallback> {
+async fn progressions_page(mut req: Req, raw_course: String) -> Result<Response, Fallback> {
     let cid = parse_id(&raw_course, "non-numeric course_id")?;
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     if shell.fake_student() {
         return Err(Fallback("student view user"));
@@ -364,10 +365,17 @@ async fn progressions_page(req: Req, raw_course: String) -> Result<Response, Fal
         env.insert("VISIBLE_STUDENTS".into(), Value::Array(visible_students));
     }
 
+    let l = shell.locale.as_str();
+    let prog_title = crate::i18n::t(
+        l,
+        "context_modules.progressions.titles.student_progression",
+        "Module Progression by Student",
+        &[],
+    );
     let title = if course_name.is_empty() {
-        "Module Progression by Student".to_string()
+        prog_title
     } else {
-        format!("Module Progression by Student: {course_name}")
+        crate::i18n::join_title(l, &[&prog_title, &course_name])
     };
     let page = ctx.page(Page {
         title: Some(title),
@@ -375,14 +383,23 @@ async fn progressions_page(req: Req, raw_course: String) -> Result<Response, Fal
         css_bundles: vec!["context_module_progressions"],
         env,
         crumbs: vec![
-            Crumb::link("Modules", format!("/courses/{cid}/modules")),
             Crumb::link(
-                "Student Progress",
+                crate::i18n::t(l, "crumbs.modules", "Modules", &[]),
+                format!("/courses/{cid}/modules"),
+            ),
+            Crumb::link(
+                crate::i18n::t(
+                    l,
+                    "context_modules.progressions.titles.student_progress",
+                    "Student Progress",
+                    &[],
+                ),
                 format!("/courses/{cid}/modules/progressions"),
             ),
         ],
         active_tab: Some("modules"),
         context_in_env: true,
+        js_env_from_view: true,
         content: String::new(),
         student_view_button: None,
         ..Page::default()
@@ -2157,12 +2174,13 @@ const URL_SHOW_RIGHTS: &[&str] = &["read", "read_as_admin", "participate_as_stud
 /// `ContextModulesController#item_redirect` -> `content_tag_redirect` for `ExternalUrl`:
 /// renders `context_modules/url_show`.
 pub(super) async fn external_url_page(
-    req: Req,
+    mut req: Req,
     raw_course: String,
     raw_id: String,
 ) -> Result<Response, Fallback> {
     let cid = parse_id(&raw_course, "non-numeric course_id")?;
     let tag_id = parse_id(&raw_id, "non-numeric item id")?;
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let pool = req.ctx.app.db.default_pool();
     let ctx = CourseShell::load(&req, &shell, cid, URL_SHOW_RIGHTS).await?;
@@ -2266,21 +2284,42 @@ pub(super) async fn external_url_page(
     )
     .await?;
 
+    let l = shell.locale.as_str();
     let h = crate::redirect::html_escape;
     let (t, u) = (h(&title), h(&url));
     let new_tab = tag.new_tab == Some(true);
     let mut content = format!("<h1 class=\"screenreader-only\">{t}</h1>\n");
     if new_tab {
-        let open = h(&format!("Open {title} in a new window"));
+        let open = h(&crate::i18n::t_inferred(l, "Open %{title} in a new window", &[("title", &title)]));
+        let opened_msg = h(&crate::i18n::t(
+            l,
+            "context_modules.url_show.new_tab",
+            "This site was opened in a new browser window.",
+            &[],
+        ));
+        let fallback_msg = h(&crate::i18n::t(
+            l,
+            "context_modules.url_show.new_tab_fallback",
+            "If it didn't open automatically, select the button below.",
+            &[],
+        ));
         content.push_str(&format!(
-            "This site was opened in a new browser window.\n<div>\nIf it didn't open automatically, select the button below.\n</div>\n<div style=\"margin-top: 1em;\">\n<a id=\"open_url_button\" target=\"_blank\" class=\"btn external\" href=\"{u}\" title=\"{open}\" aria-label=\"{open}\" rel=\"noopener noreferrer\">\n{open}\n</a>\n</div>\n"
+            "{opened_msg}\n<div>\n{fallback_msg}\n</div>\n<div style=\"margin-top: 1em;\">\n<a id=\"open_url_button\" target=\"_blank\" class=\"btn external\" href=\"{u}\" title=\"{open}\" aria-label=\"{open}\" rel=\"noopener noreferrer\">\n{open}\n</a>\n</div>\n"
         ));
     } else {
         if url.starts_with("http://") {
-            content.push_str("<div class=\"alert alert-error\" id=\"insecure_content_msg\">\n<p>\nYou are trying to launch insecure content from within a secure site (canvas).\n            Some web browsers may prevent this content from loading.\n</p>\n</div>\n");
+            let insec = h(&crate::i18n::t_inferred(
+                l,
+                "You are trying to launch insecure content from within a secure site (canvas).\n            Some web browsers may prevent this content from loading.",
+                &[],
+            ));
+            content.push_str(&format!(
+                "<div class=\"alert alert-error\" id=\"insecure_content_msg\">\n<p>\n{insec}\n</p>\n</div>\n"
+            ));
         }
+        let left = crate::i18n::direction(l, "left");
         content.push_str(&format!(
-            "<ul style=\"margin-top:0\" class=\"ui-listview ui-listview-no-rounded-bottom\">\n<li class=\"active\">\n<span style=\"font-size:18px; text-align: center; padding: .2em\" class=\"ui-listview-text\">\n<a href=\"{u}\">{t}</a>\n</span>\n</li>\n<li>\n<span style=\"padding:0\" class=\"ui-listview-text\">\n<iframe src=\"{u}\" id=\"file_content\" title=\"{t}\" style=\"width:100%; height: 400px; float:left;\"></iframe>\n<div class=\"clear\"></div>\n</span>\n</li>\n</ul>\n"
+            "<ul style=\"margin-top:0\" class=\"ui-listview ui-listview-no-rounded-bottom\">\n<li class=\"active\">\n<span style=\"font-size:18px; text-align: center; padding: .2em\" class=\"ui-listview-text\">\n<a href=\"{u}\">{t}</a>\n</span>\n</li>\n<li>\n<span style=\"padding:0\" class=\"ui-listview-text\">\n<iframe src=\"{u}\" id=\"file_content\" title=\"{t}\" style=\"width:100%; height: 400px; float:{left};\"></iframe>\n<div class=\"clear\"></div>\n</span>\n</li>\n</ul>\n"
         ));
     }
     content.push_str(&footer);
@@ -2294,7 +2333,10 @@ pub(super) async fn external_url_page(
         css_bundles: if new_tab { vec![] } else { vec!["ui_listview"] },
         // `content_tag_redirect` adds the Modules crumb; `url_show` adds the module's.
         crumbs: vec![
-            Crumb::link("Modules", format!("/courses/{cid}/modules")),
+            Crumb::link(
+                crate::i18n::t(l, "crumbs.modules", "Modules", &[]),
+                format!("/courses/{cid}/modules"),
+            ),
             Crumb::link(cm.name.clone().unwrap_or_default(), format!("/courses/{cid}/modules/{}", cm.id)),
             Crumb::text(title),
         ],
@@ -2320,6 +2362,9 @@ pub(super) async fn lock_explanation_page(
     footer: &str,
     now: chrono::NaiveDateTime,
 ) -> Result<Response, Fallback> {
+    if shell.locale != "en" {
+        return Err(Fallback("lock_explanation in non-English locale"));
+    }
     // `context_modules/lock_explanation`
     let info = canvas_serializers::locked_for::LockInfo {
         asset_string: format!("content_tag_{}", tag_id),

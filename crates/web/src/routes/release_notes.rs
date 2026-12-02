@@ -46,7 +46,7 @@ async fn manage(
     .await
 }
 
-async fn manage_page(req: Req, account_id_raw: String) -> Result<Response, Fallback> {
+async fn manage_page(mut req: Req, account_id_raw: String) -> Result<Response, Fallback> {
     let pool = req.ctx.app.db.default_pool();
     let me = req.ctx.login.as_ref().map(|l| l.user.id);
     let site_admin_id = canvas_db::accounts::special(pool, "site_admin")
@@ -88,20 +88,27 @@ async fn manage_page(req: Req, account_id_raw: String) -> Result<Response, Fallb
         return Ok(redirect::found(&format!("{}/", req.base_url())));
     }
 
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
+    let l = shell.locale.as_str();
     if account_id != site_admin_id {
-        let mut res = page::render(
-            &req,
-            &shell,
-            Page {
-                title: Some("Page Not Found".into()),
-                js_bundles: vec!["not_found_index"],
-                css_bundles: vec!["not_found_index"],
-                content: "<div>\n  <div id=\"not_found_root\"></div>\n\n<div class=\"ic-Error-page\">\n  <h1>Page Not Found</h1>\n</div>\n</div>\n".into(),
-                ..Page::default()
-            },
-        )
-        .await?;
+        let nf_title = crate::i18n::t(l, "shared.errors.404_message.title", "Page Not Found", &[]);
+        let nf_h1 = redirect::html_escape(&crate::i18n::t(l, "shared.errors.404_message.headings.page", "Page Not Found", &[]));
+        let mut env = Map::new();
+        env.insert("SENTRY_BOOT_MESSAGE".into(), json!("Invalid authenticity token on post"));
+        let acct_shell = AccountShell::load(&req, &shell, account_id, &[]).await?;
+        let mut p = acct_shell.page(Page {
+            title: Some(nf_title),
+            js_bundles: vec!["not_found_index"],
+            css_bundles: vec!["not_found_index"],
+            env,
+            skip_translation_preload: true,
+            content: format!("<div>\n  <div id=\"not_found_root\"></div>\n\n<div class=\"ic-Error-page\">\n  <h1>{nf_h1}</h1>\n</div>\n</div>\n"),
+            ..Page::default()
+        });
+        p.crumbs.clear();
+        p.crumb_ids.clear();
+        let mut res = page::render(&req, &shell, p).await?;
         *res.status_mut() = StatusCode::NOT_FOUND;
         return Ok(res);
     }
@@ -130,9 +137,9 @@ async fn manage_page(req: Req, account_id_raw: String) -> Result<Response, Fallb
     env.insert("release_notes_envs".into(), json!(envs));
 
     let page = account_shell.page(Page {
-        title: Some("Canvas Release Notes".into()),
+        title: Some(crate::i18n::t_inferred(l, "Canvas Release Notes", &[])),
         active_tab: Some("release_notes"),
-        crumbs: vec![Crumb::text("Release Notes")],
+        crumbs: vec![Crumb::text(crate::i18n::t_inferred(l, "Release Notes", &[]))],
         env,
         content: String::new(),
         ..Page::default()

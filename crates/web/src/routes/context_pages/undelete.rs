@@ -65,50 +65,8 @@ pub async fn group_undelete_index(
     .await
 }
 
-const UNDELETE_STYLE: &str = r#"
-<style>
-#deleted_items_list {
-  max-width: 600px;
-}
-#deleted_items_list li {
-  padding: 5px;
-}
-#deleted_items_list li:hover {
-  background-color: #eee;
-  -moz-border-radius: 5px;
-}
-#deleted_items_list li .links {
-  float: right;
-}
-#deleted_items_list li .name {
-  font-weight: bold;
-  font-side: 1.1em;
-}
-#deleted_items_list li .type {
-  margin-left: 20px;
-  font-style: italic;
-}
-#deleted_items_list li .details {
-  font-size: 0.8em;
-  margin: 5px 20px;
-}
-#deleted_items_list li .dates {
-  font-size: 0.8em;
-  margin: 5px 30px;
-  font-style: italic;
-}
-#deleted_items_list li .dates td {
-  padding-right: 5px;
-}
-
-</style>
-
-<h2>Restore Deleted Items</h2>
-Keep in mind that some items may have lost some of their associated data when they were deleted.  Make sure you confirm the results of any restores you perform.
-<ul id="deleted_items_list" class="unstyled_list">
-"#;
-
 fn render_undelete_html(
+    l: &str,
     _base_url: &str,
     ctx_prefix: &str,
     items: &[DeletedItemRow],
@@ -118,7 +76,67 @@ fn render_undelete_html(
     if !items.is_empty() && !matches!(tz, "UTC" | "Etc/UTC" | "") {
         return Err(Fallback("undelete_index non-UTC timestamps"));
     }
-    let mut out = String::from(UNDELETE_STYLE);
+    let left = crate::i18n::direction(l, "left");
+    let right = crate::i18n::direction(l, "right");
+    let heading = html_escape(&crate::i18n::t(
+        l,
+        "context.undelete_index.headings.restore__items",
+        "Restore Deleted Items",
+        &[],
+    ));
+    let help = html_escape(&crate::i18n::t(
+        l,
+        "context.undelete_index.help.restore_items",
+        "Keep in mind that some items may have lost some of their associated data when they were deleted.  Make sure you confirm the results of any restores you perform.",
+        &[],
+    ));
+    let mut out = format!(
+        r#"
+<style>
+#deleted_items_list {{
+  max-width: 600px;
+}}
+#deleted_items_list li {{
+  padding: 5px;
+}}
+#deleted_items_list li:hover {{
+  background-color: #eee;
+  -moz-border-radius: 5px;
+}}
+#deleted_items_list li .links {{
+  float: {right};
+}}
+#deleted_items_list li .name {{
+  font-weight: bold;
+  font-side: 1.1em;
+}}
+#deleted_items_list li .type {{
+  margin-{left}: 20px;
+  font-style: italic;
+}}
+#deleted_items_list li .details {{
+  font-size: 0.8em;
+  margin: 5px 20px;
+}}
+#deleted_items_list li .dates {{
+  font-size: 0.8em;
+  margin: 5px 30px;
+  font-style: italic;
+}}
+#deleted_items_list li .dates td {{
+  padding-{right}: 5px;
+}}
+
+</style>
+
+<h2>{heading}</h2>
+{help}
+<ul id="deleted_items_list" class="unstyled_list">
+"#
+    );
+    let restore_lbl = html_escape(&crate::i18n::t(l, "context.deleted_item.links.restore", "restore", &[]));
+    let created_lbl = html_escape(&crate::i18n::t(l, "context.deleted_item.created", "created", &[]));
+    let updated_lbl = html_escape(&crate::i18n::t(l, "context.deleted_item.last_updated", "last updated", &[]));
     for item in items {
         if item.kind == "enrollment" {
             return Err(Fallback("undelete_index enrollment item"));
@@ -137,16 +155,10 @@ fn render_undelete_html(
             None => format!("{}:{}", item.class_name, item.id),
         };
         let details = item.details.as_deref().map(html_escape).unwrap_or_default();
-        let created_s = html_escape(&canvas_serializers::locked_for::datetime_string_event(
-            item.created_at,
-            now,
-        ));
-        let updated_s = html_escape(&canvas_serializers::locked_for::datetime_string_event(
-            item.updated_at,
-            now,
-        ));
+        let created_s = html_escape(&crate::i18n::datetime_string_event(l, item.created_at, now));
+        let updated_s = html_escape(&crate::i18n::datetime_string_event(l, item.updated_at, now));
         out.push_str(&format!(
-            "<li class=\"item\">\n  <div class=\"links\">\n    <a class=\"restore_link btn\" href=\"{href}\">restore</a>\n  </div>\n  <div class=\"name\">\n      {name}\n  </div>\n  <div class=\"type\">\n    {}\n  </div>\n  <div class=\"details\">\n      {details}\n  </div>\n  <table class=\"dates\">\n    <tr>\n      <td>created</td>\n      <td>{created_s}</td>\n    </tr><tr>\n      <td>last updated</td>\n      <td>{updated_s}</td>\n    </tr>\n  </table>\n</li>\n",
+            "<li class=\"item\">\n  <div class=\"links\">\n    <a class=\"restore_link btn\" href=\"{href}\">{restore_lbl}</a>\n  </div>\n  <div class=\"name\">\n      {name}\n  </div>\n  <div class=\"type\">\n    {}\n  </div>\n  <div class=\"details\">\n      {details}\n  </div>\n  <table class=\"dates\">\n    <tr>\n      <td>{created_lbl}</td>\n      <td>{created_s}</td>\n    </tr><tr>\n      <td>{updated_lbl}</td>\n      <td>{updated_s}</td>\n    </tr>\n  </table>\n</li>\n",
             item.class_name
         ));
     }
@@ -155,11 +167,12 @@ fn render_undelete_html(
 }
 
 async fn course_undelete_page(
-    req: Req,
+    mut req: Req,
     raw_course: String,
     headers: HeaderMap,
 ) -> Result<Response, Fallback> {
     let cid = parse_id(&raw_course)?;
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let extra = &[
         "manage_course_content_add",
@@ -191,6 +204,7 @@ async fn course_undelete_page(
     )
     .await?;
     let content = render_undelete_html(
+        shell.locale.as_str(),
         &shell.base_url,
         &format!("/courses/{cid}"),
         &items,
@@ -210,11 +224,12 @@ async fn course_undelete_page(
 }
 
 async fn group_undelete_page(
-    req: Req,
+    mut req: Req,
     raw_group: String,
     headers: HeaderMap,
 ) -> Result<Response, Fallback> {
     let gid = parse_id(&raw_group)?;
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let extra = &[
         "manage_course_content_add",
@@ -249,6 +264,7 @@ async fn group_undelete_page(
     let pool = req.ctx.app.db.default_pool();
     let items = udb::group_deleted_items(pool, gid).await?;
     let content = render_undelete_html(
+        shell.locale.as_str(),
         &shell.base_url,
         &format!("/groups/{gid}"),
         &items,

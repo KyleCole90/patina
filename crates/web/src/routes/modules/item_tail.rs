@@ -36,7 +36,7 @@ pub(crate) async fn choose_mastery_path(
 }
 
 async fn choose_mastery_path_page(
-    req: Req,
+    mut req: Req,
     raw_course: String,
     raw_item: String,
 ) -> Result<Response, Fallback> {
@@ -45,6 +45,7 @@ async fn choose_mastery_path_page(
     }
     let cid: i64 = raw_course.parse().map_err(|_| Fallback("non-numeric course_id"))?;
     let tid: i64 = raw_item.parse().map_err(|_| Fallback("non-numeric item_id"))?;
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load_any_root(&req, &shell, cid, &["participate_as_student"]).await?;
     if !ctx.can("participate_as_student") {
@@ -159,9 +160,11 @@ async fn choose_mastery_path_page(
             "itemId": raw_item,
         }),
     );
+    let l = shell.locale.as_str();
     let course_name = ctx.course.name.clone().unwrap_or_default();
+    let choose_lbl = crate::i18n::t_inferred(l, "Choose Assignment Set", &[]);
     let page = ctx.page(Page {
-        title: Some(format!("Choose Assignment Set: {course_name}")),
+        title: Some(crate::i18n::join_title(l, &[&choose_lbl, &course_name])),
         css_bundles: vec!["choose_mastery_path"],
         js_bundles: vec!["choose_mastery_path"],
         env,

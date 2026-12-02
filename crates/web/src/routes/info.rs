@@ -595,26 +595,36 @@ async fn test_error(State(app): State<AppState>, req: Request) -> Response {
 }
 
 async fn render_404(app: AppState, req: Request, with_msg: bool, no_cache: bool) -> Response {
-    page::serve(app, req, move |req| async move {
+    page::serve(app, req, move |mut req| async move {
+        req.ctx.localized = true;
         let shell = match req.ctx.login {
             Some(_) => Shell::load(&req).await?,
             None => Shell::load_anonymous(&req).await?,
         };
+        let l = shell.locale.as_str();
         let extra = if with_msg {
             "\n  <p>(test_error message details)</p>"
         } else {
             ""
         };
+        let title = crate::i18n::t(l, "shared.errors.404_message.title", "Page Not Found", &[]);
+        let h1 = crate::redirect::html_escape(&crate::i18n::t(
+            l,
+            "shared.errors.404_message.headings.page",
+            "Page Not Found",
+            &[],
+        ));
         let content = format!(
-            "<div>\n  <div id=\"not_found_root\"></div>\n\n<div class=\"ic-Error-page\">\n  <h1>Page Not Found</h1>{extra}\n</div>\n</div>\n"
+            "<div>\n  <div id=\"not_found_root\"></div>\n\n<div class=\"ic-Error-page\">\n  <h1>{h1}</h1>{extra}\n</div>\n</div>\n"
         );
         let mut res = page::render(
             &req,
             &shell,
             Page {
-                title: Some("Page Not Found".into()),
+                title: Some(title),
                 js_bundles: vec!["not_found_index"],
                 css_bundles: vec!["not_found_index"],
+                js_env_from_view: true,
                 content,
                 ..Page::default()
             },

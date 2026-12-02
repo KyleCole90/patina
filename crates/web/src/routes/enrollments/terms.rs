@@ -825,8 +825,26 @@ fn term_datetime_string(dt: NaiveDateTime, now: NaiveDateTime) -> String {
     format!("{date_str} at {time_str}")
 }
 
+fn render_bold_md(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 16);
+    let mut bold = false;
+    for part in raw.split("**") {
+        if bold {
+            out.push_str("<strong>");
+            out.push_str(&html_escape(part));
+            out.push_str("</strong>");
+        } else {
+            out.push_str(&html_escape(part));
+        }
+        bold = !bold;
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_timespan(
     out: &mut String,
+    l: &str,
     start_at: Option<NaiveDateTime>,
     end_at: Option<NaiveDateTime>,
     now: NaiveDateTime,
@@ -837,16 +855,25 @@ fn render_timespan(
     whenever_start: bool,
     whenever_end: bool,
 ) {
+    let unspec = crate::i18n::t(l, "terms_api.timespan.date.unspecified", "whenever", &[]);
+    let term_start_lbl = crate::i18n::t(l, "terms_api.timespan.date.term_start", "term start", &[]);
+    let term_end_lbl = crate::i18n::t(l, "terms_api.timespan.date.term_end", "term end", &[]);
     let start_full = start_at
-        .map(|d| term_datetime_string(d, now))
-        .unwrap_or_else(|| if whenever_start { "whenever" } else { "term start" }.to_string());
-    let start_long = start_at.map(|d| term_datetime_string(d, now)).unwrap_or_default();
+        .map(|d| crate::i18n::datetime_string_event(l, d, now))
+        .unwrap_or_else(|| if whenever_start { unspec.clone() } else { term_start_lbl });
+    let start_long = start_at
+        .map(|d| crate::i18n::datetime_string_event(l, d, now))
+        .unwrap_or_default();
     let end_full = end_at
-        .map(|d| term_datetime_string(d, now))
-        .unwrap_or_else(|| if whenever_end { "whenever" } else { "term end" }.to_string());
-    let end_long = end_at.map(|d| term_datetime_string(d, now)).unwrap_or_default();
+        .map(|d| crate::i18n::datetime_string_event(l, d, now))
+        .unwrap_or_else(|| if whenever_end { unspec } else { term_end_lbl });
+    let end_long = end_at
+        .map(|d| crate::i18n::datetime_string_event(l, d, now))
+        .unwrap_or_default();
+    let sr_prompt = html_escape(&crate::i18n::datepicker_screenreader_prompt(l));
+    let fmt_title = html_escape(&crate::i18n::t(l, "helpers.accessible_date_format", "YYYY-MM-DD hh:mm", &[]));
 
-    out.push_str(&format!(
+    let start_td = format!(
         "    <td class=\"start_date\">\n\
            <div class=\"show_term\">\n\
              <span class=\"{date_class_prefix}start_at\">{}</span>\n\
@@ -854,37 +881,14 @@ fn render_timespan(
            <div class=\"edit_term\">\n\
              <div class=\"date_field_container\">\n\
                <label class=\"screenreader-only\">\n\
-                 {} Format Like YYYY-MM-DD hh:mm\n\
+                 {} {sr_prompt}\n\
                </label>\n\
                <input type=\"text\"\n\
                  name=\"enrollment_term{key}[start_at]\"\n\
                  value=\"{}\"\n\
                  class=\"date_field\"\n\
                  style=\"width: 120px;\"\n\
-                 title=\"YYYY-MM-DD hh:mm\"\n\
-                 data-tooltip />\n\
-             </div>\n\
-           </div>\n\
-         </td>\n\
-         <td>\n\
-           &nbsp;to&nbsp;\n\
-         </td>\n\
-         <td class=\"end_date\">\n\
-           <div class=\"show_term\">\n\
-             <span class=\"{date_class_prefix}end_at\">{}</span>\n\
-           </div>\n\
-           <div class=\"edit_term\">\n\
-             <div class=\"date_field_container\">\n\
-               <label class=\"screenreader-only\">\n\
-                 {} Format Like YYYY-MM-DD hh:mm\n\
-               </label>\n\
-               <input\n\
-                 type=\"text\"\n\
-                 name=\"enrollment_term{key}[end_at]\"\n\
-                 value=\"{}\"\n\
-                 class=\"date_field\"\n\
-                 style=\"width: 120px;\"\n\
-                 title=\"YYYY-MM-DD hh:mm\"\n\
+                 title=\"{fmt_title}\"\n\
                  data-tooltip />\n\
              </div>\n\
            </div>\n\
@@ -892,15 +896,55 @@ fn render_timespan(
         html_escape(&start_full),
         html_escape(start_tooltip),
         html_escape(&start_long),
+    );
+    let end_td = format!(
+        "    <td class=\"end_date\">\n\
+           <div class=\"show_term\">\n\
+             <span class=\"{date_class_prefix}end_at\">{}</span>\n\
+           </div>\n\
+           <div class=\"edit_term\">\n\
+             <div class=\"date_field_container\">\n\
+               <label class=\"screenreader-only\">\n\
+                 {} {sr_prompt}\n\
+               </label>\n\
+               <input\n\
+                 type=\"text\"\n\
+                 name=\"enrollment_term{key}[end_at]\"\n\
+                 value=\"{}\"\n\
+                 class=\"date_field\"\n\
+                 style=\"width: 120px;\"\n\
+                 title=\"{fmt_title}\"\n\
+                 data-tooltip />\n\
+             </div>\n\
+           </div>\n\
+         </td>\n",
         html_escape(&end_full),
         html_escape(end_tooltip),
         html_escape(&end_long),
-    ));
+    );
+    let raw_ts = crate::i18n::t(l, "terms_api.timespan.timespan", "%{start_at} *to* %{end_at}", &[]);
+    let mut wrapped = String::with_capacity(raw_ts.len() + 32);
+    let mut in_star = false;
+    for part in raw_ts.split('*') {
+        if in_star {
+            wrapped.push_str("<td>\n  &nbsp;");
+            wrapped.push_str(&html_escape(part));
+            wrapped.push_str("&nbsp;\n</td>\n");
+        } else {
+            wrapped.push_str(&html_escape(part));
+        }
+        in_star = !in_star;
+    }
+    let rendered = wrapped
+        .replace("%{start_at}", &start_td)
+        .replace("%{end_at}", &end_td);
+    out.push_str(&rendered);
 }
 
 #[allow(clippy::too_many_arguments)]
 fn render_term_row(
     out: &mut String,
+    l: &str,
     account_id: i64,
     account_name: &str,
     term: Option<&TermRow>,
@@ -917,7 +961,15 @@ fn render_term_row(
     let style = if term.is_some() { "" } else { "display: none;" };
     out.push_str(&format!("<tr class=\"term\" id=\"term_{tr_id}\" style=\"{style}\">\n"));
     out.push_str("  <td class=\"header\">\n");
-    let display_name_html = match term.and_then(|t| t.name.as_deref()) {
+    let default_term_name = crate::i18n::t(l, "account.default_term_name", "Default Term", &[]);
+    let resolved_name = term.and_then(|t| t.name.as_deref()).map(|n| {
+        if n == "Default Term" {
+            default_term_name.as_str()
+        } else {
+            n
+        }
+    });
+    let display_name_html = match resolved_name {
         Some(n) => html_escape(n),
         None => "&nbsp;".to_string(),
     };
@@ -928,9 +980,13 @@ fn render_term_row(
     let sis_opt = term.and_then(|t| t.sis_source_id.as_deref());
     if (sis_opt.is_some() && read_sis) || manage_sis {
         let sis_esc = html_escape(sis_opt.unwrap_or(""));
+        let sis_lbl = html_escape(&crate::i18n::before_label(
+            l,
+            &crate::i18n::t(l, "terms_api.term.labels.sis_id", "SIS ID", &[]),
+        ));
         out.push_str(&format!(
             "      <div style=\"font-size: 0.8em;\">\n\
-                     SIS ID: <span class=\"sis_source_id\">{sis_esc}</span>\n\
+                     {sis_lbl} <span class=\"sis_source_id\">{sis_esc}</span>\n\
                    </div>\n"
         ));
     }
@@ -939,11 +995,19 @@ fn render_term_row(
             if let Some(title_opt) = gpg_titles.get(&gid) {
                 let title_text = match title_opt.as_deref() {
                     Some(s) if !s.trim().is_empty() => s.to_string(),
-                    _ => format!("Grading Period Set for {account_name}"),
+                    _ => crate::i18n::t_inferred(
+                        l,
+                        "Grading Period Set for %{account_name}",
+                        &[("account_name", account_name)],
+                    ),
                 };
+                let gps_lbl = html_escape(&crate::i18n::before_label(
+                    l,
+                    &crate::i18n::t(l, "terms_api.term.labels.grading_period_set_title", "Grading Period Set", &[]),
+                ));
                 out.push_str(&format!(
                     "      <div style=\"font-size: 0.8em;\">\n\
-                             Grading Period Set:\n\
+                             {gps_lbl}\n\
                              <span class=\"grading_period_set_title\">\n\
                                <a href=\"/accounts/{account_id}/grading_standards\">{}</a>\n\
                              </span>\n\
@@ -958,11 +1022,14 @@ fn render_term_row(
         Some(t) => format!("/accounts/{account_id}?enrollment_term_id={}", t.id),
         None => format!("/accounts/{account_id}"),
     };
-    let count_label = if course_count == 1 {
-        "1 Course".to_string()
-    } else {
-        format!("{course_count} Courses")
-    };
+    let count_label = html_escape(&crate::i18n::t_count(
+        l,
+        "terms_api.term.course_count",
+        "1 Course",
+        "%{count} Courses",
+        course_count,
+        &[],
+    ));
     out.push_str(&format!(
         "      <a id=\"filter_link_{filter_suffix}\" class=\"filter_link\" target=\"_blank\" href=\"{filter_href}\">\n\
                  {count_label}\n\
@@ -984,8 +1051,7 @@ fn render_term_row(
     };
     let is_default = term.is_some() && term.map(|t| t.id) == default_term_id;
     let disabled_attr = if is_default { " disabled=\"disabled\"" } else { "" };
-    let name_val_attr = term
-        .and_then(|t| t.name.as_deref())
+    let name_val_attr = resolved_name
         .map(|n| format!(" value=\"{}\"", html_escape(n)))
         .unwrap_or_default();
     let csrf_input = if csrf.is_empty() {
@@ -996,12 +1062,13 @@ fn render_term_row(
             html_escape(csrf)
         )
     };
+    let term_name_lbl = html_escape(&crate::i18n::t(l, "terms_api.term.name", "Term Name:", &[]));
     out.push_str(&format!(
         "    <form class=\"enrollment_term_form\" id=\"{form_id}\" action=\"{form_action}\" accept-charset=\"UTF-8\" method=\"post\">\
              <input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" />\
              {method_input}{csrf_input}\n\
                <div class=\"control-group edit_term\">\n\
-                 <label class=\"control-label\" for=enrollment_term_name_{filter_suffix}>Term Name:</label>\n\
+                 <label class=\"control-label\" for=enrollment_term_name_{filter_suffix}>{term_name_lbl}</label>\n\
                  <div class=\"controls\">\n\
                    <input id=\"enrollment_term_name_{filter_suffix}\" class=\"input-large\"{disabled_attr} type=\"text\"{name_val_attr} name=\"enrollment_term[name]\" />\n\
                  </div>\n\
@@ -1011,65 +1078,89 @@ fn render_term_row(
         let sis_val_attr = sis_opt
             .map(|s| format!(" value=\"{}\"", html_escape(s)))
             .unwrap_or_default();
+        let sis_id_lbl = html_escape(&crate::i18n::t(l, "terms_api.term.sis_source_id", "SIS ID:", &[]));
         out.push_str(&format!(
             "      <div class=\"control-group edit_term\">\n\
-                     <label class=\"control-label\" for=enrollment_term_sis_source_id_{filter_suffix}>SIS ID:</label>\n\
+                     <label class=\"control-label\" for=enrollment_term_sis_source_id_{filter_suffix}>{sis_id_lbl}</label>\n\
                      <div class=\"controls\">\n\
                        <input id=\"enrollment_term_sis_source_id_{filter_suffix}\" class=\"input-large\" type=\"text\"{sis_val_attr} name=\"enrollment_term[sis_source_id]\" />\n\
                      </div>\n\
                    </div>\n"
         ));
     }
-    out.push_str("    </form>\n  </td>\n  <td class=\"permissions\">\n    <table>\n      <tr class=\"general_dates\">\n        <td>\n          <strong>Term Runs</strong> from&nbsp;\n        </td>\n");
+    let runs_from = render_bold_md(&crate::i18n::t(
+        l,
+        "terms_api.term.term_runs_from",
+        "**Term Runs** from",
+        &[],
+    ));
+    let term_starts_tip = crate::i18n::t(l, "terms_api.term.titles.term_starts", "Term starts", &[]);
+    let term_ends_tip = crate::i18n::t(l, "terms_api.term.titles.term_ends", "Term ends", &[]);
+    out.push_str(&format!(
+        "    </form>\n  </td>\n  <td class=\"permissions\">\n    <table>\n      <tr class=\"general_dates\">\n        <td>\n          {runs_from}&nbsp;\n        </td>\n"
+    ));
     render_timespan(
         out,
+        l,
         term.and_then(|t| t.start_at),
         term.and_then(|t| t.end_at),
         now,
         "",
-        "Term starts",
-        "Term ends",
+        &term_starts_tip,
+        &term_ends_tip,
         "",
         true,
         true,
     );
     out.push_str("      </tr>\n");
 
-    let types: &[(&str, &str, &str, &str, &str, bool)] = &[
+    let types: &[(&str, &str, &str, &str, &str, &str, &str, &str, bool)] = &[
         (
             "StudentEnrollment",
             "student_enrollment",
+            "terms_api.term.tooltips.term_starts_students",
             "For students the term starts",
+            "terms_api.term.tooltips.term_ends_students",
             "For students the term ends",
-            "<strong>Students</strong> can access from",
+            "terms_api.term.labels.students_can_access_from",
+            "**Students** can access from",
             false,
         ),
         (
             "TeacherEnrollment",
             "teacher_enrollment",
+            "terms_api.term.tooltips.term_starts_teachers",
             "For teachers the term starts",
+            "terms_api.term.tooltips.term_ends_teachers",
             "For teachers the term ends",
-            "<strong>Teachers</strong> can access from",
+            "terms_api.term.labels.teachers_can_access_from",
+            "**Teachers** can access from",
             true,
         ),
         (
             "TaEnrollment",
             "ta_enrollment",
+            "terms_api.term.tooltips.term_starts_tas",
             "For TAs the term starts",
+            "terms_api.term.tooltips.term_ends_tas",
             "For TAs the term ends",
-            "<strong>TAs</strong> can access from",
+            "terms_api.term.labels.tas_can_access_from",
+            "**TAs** can access from",
             true,
         ),
         (
             "DesignerEnrollment",
             "designer_enrollment",
+            "terms_api.term.tooltips.term_starts_designers",
             "For designers the term starts",
+            "terms_api.term.tooltips.term_ends_designers",
             "For designers the term ends",
-            "<strong>Designers</strong> can access from",
+            "terms_api.term.labels.designers_can_access_from",
+            "**Designers** can access from",
             true,
         ),
     ];
-    for &(et_class, et_under, start_tip, end_tip, label, start_whenever) in types {
+    for &(et_class, et_under, sk, sd, ek, ed, lk, ld, start_whenever) in types {
         let ov = if term.is_some() {
             overrides.iter().find(|o| {
                 o.context_type.as_deref() == Some("Account")
@@ -1079,17 +1170,21 @@ fn render_term_row(
         } else {
             None
         };
+        let label = render_bold_md(&crate::i18n::t(l, lk, ld, &[]));
+        let start_tip = crate::i18n::t(l, sk, sd, &[]);
+        let end_tip = crate::i18n::t(l, ek, ed, &[]);
         out.push_str(&format!(
             "      <tr class=\"{et_under}_dates\">\n        <td>\n          {label}\n          &nbsp;\n        </td>\n"
         ));
         render_timespan(
             out,
+            l,
             ov.and_then(|o| o.start_at),
             ov.and_then(|o| o.end_at),
             now,
             &format!("[overrides][{et_under}]"),
-            start_tip,
-            end_tip,
+            &start_tip,
+            &end_tip,
             &format!("{et_under}_"),
             start_whenever,
             false,
@@ -1097,25 +1192,33 @@ fn render_term_row(
         out.push_str("      </tr>\n");
     }
 
-    let submit_label = if term.is_some() { "Update Term" } else { "Add Term" };
+    let cancel_lbl = html_escape(&crate::i18n::t(l, "buttons.cancel", "Cancel", &[]));
+    let submit_label = html_escape(&if term.is_some() {
+        crate::i18n::t(l, "terms_api.term.buttons.update", "Update Term", &[])
+    } else {
+        crate::i18n::t(l, "terms_api.term.buttons.add", "Add Term", &[])
+    });
     out.push_str(&format!(
         "      <tr class=\"edit-buttons\">\n\
                  <td></td>\n\
                  <td></td>\n\
                  <td></td>\n\
                  <td class=\"edit_term edit_term_buttons\">\n\
-                   <button class=\"btn button-secondary cancel_button\" type=\"button\">Cancel</button>\n\
+                   <button class=\"btn button-secondary cancel_button\" type=\"button\">{cancel_lbl}</button>\n\
                    <button class=\"btn btn-primary submit_button\" type=\"button\">{submit_label}</button>\n"
     ));
     if term.is_some() {
-        out.push_str(
-            "          <div>Changing the course participation will republish all course pacing with any new dates using term participation.</div>\n",
-        );
+        let pacing_note = html_escape(&crate::i18n::t_inferred(
+            l,
+            "Changing the course participation will republish all course pacing with any new dates using term participation.",
+            &[],
+        ));
+        out.push_str(&format!("          <div>{pacing_note}</div>\n"));
     }
     out.push_str("        </td>\n      </tr>\n    </table>\n  </td>\n  <td class=\"links\">\n");
-    let raw_name = term.and_then(|t| t.name.as_deref()).unwrap_or("");
-    let edit_title = html_escape(&format!("Edit Term {raw_name}"));
-    let del_title = html_escape(&format!("Delete Term {raw_name}"));
+    let raw_name = resolved_name.unwrap_or("");
+    let edit_title = html_escape(&crate::i18n::t_inferred(l, "Edit Term %{name}", &[("name", raw_name)]));
+    let del_title = html_escape(&crate::i18n::t_inferred(l, "Delete Term %{name}", &[("name", raw_name)]));
     out.push_str(&format!(
         "    <button class=\"edit_term_link Button--icon-action\" title=\"{edit_title}\"><i class=\"icon-edit\"></i></button>\n"
     ));
@@ -1131,7 +1234,7 @@ fn render_term_row(
     out.push_str("  </td>\n</tr>\n");
 }
 
-pub async fn web_index_html(req: Req, raw_account: String) -> Result<Response, Fallback> {
+pub async fn web_index_html(mut req: Req, raw_account: String) -> Result<Response, Fallback> {
     if raw_account.contains('.') {
         return Err(Fallback("terms_api#index format suffix"));
     }
@@ -1142,6 +1245,7 @@ pub async fn web_index_html(req: Req, raw_account: String) -> Result<Response, F
         }
     }
 
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let ctx = AccountShell::load(
         &req,
@@ -1209,49 +1313,60 @@ pub async fn web_index_html(req: Req, raw_account: String) -> Result<Response, F
     };
     let now = req.ctx.clock.now_naive();
 
+    let l = shell.locale.as_str();
+    let h1 = html_escape(&crate::i18n::t(l, "terms_api.index.titles.term_details", "Term Details", &[]));
+    let search_lbl = html_escape(&crate::i18n::t(l, "terms_api.index.terms_search_name", "Search by term name", &[]));
+    let search_btn = html_escape(&crate::i18n::t(l, "buttons.search", "Search", &[]));
+    let view_all = html_escape(&crate::i18n::t(l, "terms_api.index.terms_view_all", "View all terms", &[]));
+    let add_new = html_escape(&crate::i18n::t(l, "terms_api.index.terms_add_new", "Add New Term", &[]));
+
     let mut content = String::with_capacity(8192);
     let term_name_val = html_escape(term_name.unwrap_or(""));
     content.push_str(&format!(
-        "<h1>Term Details</h1>\n\n\
+        "<h1>{h1}</h1>\n\n\
          <div class=\"terms-controls\">\n\
            <form class=\"edit_account\" id=\"edit_account_{account_id}\" action=\"/accounts/{account_id}/terms\" accept-charset=\"UTF-8\" method=\"get\">\
              <input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" />\n\
              <label for=\"term_search\">\n\
-               Search by term name\n\
+               {search_lbl}\n\
              </label>\n\
              <input id=\"term_search\"\n\
                     type=\"text\"\n\
                     name=\"term_name\"\n\
                     maxlength=\"50\"\n\
-                    placeholder=\"Search by term name …\"\n\
+                    placeholder=\"{search_lbl} …\"\n\
                     value=\"{term_name_val}\">\n\
              <button type=\"submit\" class=\"btn\">\n\
-               Search\n\
+               {search_btn}\n\
              </button>\n"
     ));
     if term_name.is_some() {
         content.push_str(&format!(
             "    <a id=\"view_all_terms\" href=\"/accounts/{account_id}/terms\">\n\
-                   View all terms\n\
+                   {view_all}\n\
                  </a>\n"
         ));
     }
-    content.push_str(
+    content.push_str(&format!(
         "  </form>\n\
            <button type=\"button\" class=\"btn button-secondary add_term_link\">\n\
-             Add New Term\n\
+             {add_new}\n\
            </button>\n\
          </div>\n\n\
-         <div class=\"terms-wrapper\">\n",
-    );
+         <div class=\"terms-wrapper\">\n"
+    ));
     if terms.is_empty() {
         if let Some(tn) = term_name {
-            content.push_str(&format!(
-                "  <p>\n    No terms found with name “{}”\n  </p>\n",
-                html_escape(tn)
+            let msg = html_escape(&crate::i18n::t(
+                l,
+                "terms_api.index.terms_no_results_name",
+                "No terms found with name “%{name}”",
+                &[("name", tn)],
             ));
+            content.push_str(&format!("  <p>\n    {msg}\n  </p>\n"));
         } else {
-            content.push_str("  <p>\n    No terms found\n  </p>\n");
+            let msg = html_escape(&crate::i18n::t(l, "terms_api.index.terms_no_results", "No terms found", &[]));
+            content.push_str(&format!("  <p>\n    {msg}\n  </p>\n"));
         }
     }
     content.push_str("  <table id=\"terms\">\n");
@@ -1260,6 +1375,7 @@ pub async fn web_index_html(req: Req, raw_account: String) -> Result<Response, F
         let cnt = course_counts.get(&t.id).copied().unwrap_or(0);
         render_term_row(
             &mut content,
+            l,
             account_id,
             &account_name,
             Some(t),
@@ -1275,6 +1391,7 @@ pub async fn web_index_html(req: Req, raw_account: String) -> Result<Response, F
     }
     render_term_row(
         &mut content,
+        l,
         account_id,
         &account_name,
         None,
@@ -1297,12 +1414,18 @@ pub async fn web_index_html(req: Req, raw_account: String) -> Result<Response, F
     ));
 
     let page_spec = ctx.page(HtmlPage {
-        title: Some(format!("{account_name} Terms")),
+        title: Some(crate::i18n::t(
+            l,
+            "terms_api.index.page_title",
+            "%{account} Terms",
+            &[("account", &account_name)],
+        )),
         js_bundles: vec!["terms_index"],
         css_bundles: vec!["terms"],
-        crumbs: vec![Crumb::text("Terms")],
+        crumbs: vec![Crumb::text(crate::i18n::t_inferred(l, "Terms", &[]))],
         active_tab: Some("terms"),
         instui_topnav: true,
+        js_env_from_view: true,
         content,
         ..Default::default()
     });

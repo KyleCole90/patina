@@ -671,7 +671,8 @@ async fn check_site_admin_view_jobs_html(
     Ok(Ok((shell, ctx)))
 }
 
-async fn jobs_redirect_page(req: crate::page::Req) -> Result<Response, Fallback> {
+async fn jobs_redirect_page(mut req: crate::page::Req) -> Result<Response, Fallback> {
+    req.ctx.localized = true;
     let (shell, _ctx) = match check_site_admin_view_jobs_html(&req).await? {
         Ok(pair) => pair,
         Err(res) => return Ok(res),
@@ -699,11 +700,13 @@ async fn jobs_redirect_page(req: crate::page::Req) -> Result<Response, Fallback>
     Ok(crate::redirect::found(&dest))
 }
 
-async fn jobs_v2_index_page(req: crate::page::Req) -> Result<Response, Fallback> {
+async fn jobs_v2_index_page(mut req: crate::page::Req) -> Result<Response, Fallback> {
+    req.ctx.localized = true;
     let (shell, ctx) = match check_site_admin_view_jobs_html(&req).await? {
         Ok(pair) => pair,
         Err(res) => return Ok(res),
     };
+    let l = shell.locale.as_str();
     let pool = req.ctx.app.db.default_pool();
     let shard_meta = canvas_db::auth_admin_rows::default_shard_meta(pool).await?;
     let shard_name = shard_meta
@@ -720,48 +723,67 @@ async fn jobs_v2_index_page(req: crate::page::Req) -> Result<Response, Fallback>
     filter.insert(
         "jobs_server".into(),
         match cluster_db {
-            Some(srv) => Value::String(format!("Server: {srv}")),
-            None => Value::String("All Jobs".into()),
+            Some(srv) => Value::String(crate::i18n::t_inferred(l, "Server: %{server}", &[("server", srv)])),
+            None => Value::String(crate::i18n::t_inferred(l, "All Jobs", &[])),
         },
     );
     if let Some(c) = cluster_db {
-        filter.insert("cluster".into(), Value::String(format!("Cluster: {c}")));
+        filter.insert(
+            "cluster".into(),
+            Value::String(crate::i18n::t_inferred(l, "Cluster: %{cluster}", &[("cluster", c)])),
+        );
     }
-    filter.insert("shard".into(), Value::String(format!("Shard: {shard_name}")));
-    filter.insert("account".into(), Value::String(format!("Account: {acct_name}")));
+    filter.insert(
+        "shard".into(),
+        Value::String(crate::i18n::t_inferred(l, "Shard: %{shard}", &[("shard", shard_name)])),
+    );
+    filter.insert(
+        "account".into(),
+        Value::String(crate::i18n::t_inferred(l, "Account: %{account}", &[("account", acct_name)])),
+    );
 
     let mut env = Map::new();
     env.insert("manage_jobs".into(), Value::Bool(ctx.can("manage_jobs")));
     env.insert("jobs_scope_filter".into(), Value::Object(filter));
 
-    let page = ctx.page(crate::page::Page {
-        title: Some("Jobs Control Panel v2".into()),
+    let mut page = ctx.page(crate::page::Page {
+        title: Some(crate::i18n::t_inferred(l, "Jobs Control Panel v2", &[])),
         css_bundles: vec!["jobs_v2"],
         deferred_js_bundles: vec!["jobs_v2"],
         active_tab: Some("jobs"),
-        crumbs: vec![crate::page::Crumb::text("Jobs")],
+        crumbs: vec![crate::page::Crumb::text(crate::i18n::t(l, "crumbs.jobs", "Jobs", &[]))],
         env,
         content: String::new(),
         ..crate::page::Page::default()
     });
+    if let Some(first) = page.crumbs.first_mut() {
+        first.name = crate::i18n::t(l, "crumbs.site_admin", "Site Admin", &[]);
+        first.url = Some(format!("{}/accounts/site_admin", req.base_url()));
+    }
     crate::page::render(&req, &shell, page).await
 }
 
-async fn job_stats_page(req: crate::page::Req) -> Result<Response, Fallback> {
+async fn job_stats_page(mut req: crate::page::Req) -> Result<Response, Fallback> {
+    req.ctx.localized = true;
     let (shell, ctx) = match check_site_admin_view_jobs_html(&req).await? {
         Ok(pair) => pair,
         Err(res) => return Ok(res),
     };
+    let l = shell.locale.as_str();
     let mut env = Map::new();
     env.insert("manage_jobs".into(), Value::Bool(ctx.can("manage_jobs")));
-    let page = ctx.page(crate::page::Page {
-        title: Some("Jobs Stats by Cluster".into()),
+    let mut page = ctx.page(crate::page::Page {
+        title: Some(crate::i18n::t_inferred(l, "Jobs Stats by Cluster", &[])),
         deferred_js_bundles: vec!["job_stats"],
         active_tab: Some("jobs"),
-        crumbs: vec![crate::page::Crumb::text("Job Stats by Cluster")],
+        crumbs: vec![crate::page::Crumb::text(crate::i18n::t_inferred(l, "Job Stats by Cluster", &[]))],
         env,
         content: String::new(),
         ..crate::page::Page::default()
     });
+    if let Some(first) = page.crumbs.first_mut() {
+        first.name = crate::i18n::t(l, "crumbs.site_admin", "Site Admin", &[]);
+        first.url = Some(format!("{}/accounts/site_admin", req.base_url()));
+    }
     crate::page::render(&req, &shell, page).await
 }

@@ -16,8 +16,10 @@ pub(super) async fn user_index_html(State(app): State<AppState>, req: Request) -
     page::serve(app, req, user_index_page).await
 }
 
-async fn user_index_page(req: Req) -> Result<Response, Fallback> {
+async fn user_index_page(mut req: Req) -> Result<Response, Fallback> {
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
+    let l = shell.locale.as_str();
     let pool = req.ctx.app.db.default_pool();
     let me = shell.user.id;
 
@@ -40,7 +42,8 @@ async fn user_index_page(req: Req) -> Result<Response, Fallback> {
         let _ = getrandom::fill(&mut pad);
         Some(canvas_core::csrf::mask(&req.ctx.csrf.token, pad))
     };
-    let content = render(has_subs, expire_days, csrf.as_deref());
+    let title = crate::i18n::t(l, "content_exports.index.user_data_exports", "Download Submissions", &[]);
+    let content = render(l, &title, has_subs, expire_days, csrf.as_deref());
     let mut env = Map::new();
     env.insert(
         "current_context".into(),
@@ -52,8 +55,8 @@ async fn user_index_page(req: Req) -> Result<Response, Fallback> {
         }),
     );
     let page = Page {
-        title: Some("Download Submissions".into()),
-        crumbs: vec![Crumb::text("Download Submissions")],
+        title: Some(title.clone()),
+        crumbs: vec![Crumb::text(title)],
         tabs: None,
         active_tab: Some("settings"),
         js_bundles: vec!["content_exports"],
@@ -71,21 +74,32 @@ async fn user_index_page(req: Req) -> Result<Response, Fallback> {
     page::render(&req, &shell, page).await
 }
 
-fn render(has_subs: bool, expire_days: i64, csrf: Option<&str>) -> String {
-    let mut o = String::from(
-        "\n\n\n\n\n\n<div>\n  <h1>Download Submissions</h1>\n\n    \
-         <p>Creating a Submission Export will allow you to download a zip file of all your assignment submissions in all of your present and past courses. This could be a big file, so it may take a while. You can navigate away from the page and come back later.</p>\n\n\n  \
+fn render(l: &str, title: &str, has_subs: bool, expire_days: i64, csrf: Option<&str>) -> String {
+    let esc = crate::redirect::html_escape;
+    let h1 = esc(title);
+    let friendly = esc(&crate::i18n::t_inferred(
+        l,
+        "Creating a Submission Export will allow you to download a zip file of all your assignment submissions in all of your present and past courses. This could be a big file, so it may take a while. You can navigate away from the page and come back later.",
+        &[],
+    ));
+    let mut o = format!(
+        "\n\n\n\n\n\n<div>\n  <h1>{h1}</h1>\n\n    \
+         <p>{friendly}</p>\n\n\n  \
          <div class=\"export_messages\" style=\"display: none;\">\n    <div class=\"alert-error error_message\"></div>\n  </div>\n\n  \
          <hr aria-hidden=\"true\"/>\n\n  <div id=\"export_files\">\n  </div>\n\n",
     );
     if expire_days > 0 {
-        let _ = write!(
-            o,
-            "    <p><em>Content export files cannot be downloaded after {expire_days} days.</em></p>\n"
-        );
+        let days_s = expire_days.to_string();
+        let exp_msg = esc(&crate::i18n::t_inferred(
+            l,
+            "Content export files cannot be downloaded after %{days} days.",
+            &[("days", &days_s)],
+        ));
+        let _ = write!(o, "    <p><em>{exp_msg}</em></p>\n");
     }
     o.push_str("\n  <hr aria-hidden=\"true\"/>\n\n  <div class=\"form\" style=\"\">\n");
     if has_subs {
+        let btn = esc(&crate::i18n::t(l, "content_exports.index.buttons.create_export", "Create Export", &[]));
         o.push_str(
             "        <form id=\"exporter_form\" action=\"/dashboard/data_exports\" accept-charset=\"UTF-8\" method=\"post\">\
              <input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" />",
@@ -96,13 +110,20 @@ fn render(has_subs: bool, expire_days: i64, csrf: Option<&str>) -> String {
                 "<input type=\"hidden\" name=\"authenticity_token\" value=\"{tok}\" autocomplete=\"off\" />"
             );
         }
-        o.push_str(
+        let _ = write!(
+            o,
             "\n          <div>\n            \
-             <button type=\"submit\" class=\"submit_button btn btn-primary\">Create Export</button>\n          </div>\n          \
-             <div class=\"clear\"></div>\n</form>",
+             <button type=\"submit\" class=\"submit_button btn btn-primary\">{btn}</button>\n          </div>\n          \
+             <div class=\"clear\"></div>\n</form>"
         );
     } else {
-        o.push_str("        You currently have no submissions to export.\n");
+        let no_subs = esc(&crate::i18n::t(
+            l,
+            "content_exports.index.no_submissions",
+            "You currently have no submissions to export.",
+            &[],
+        ));
+        let _ = write!(o, "        {no_subs}\n");
     }
     o.push_str(
         "  </div>\n\n  <div class=\"progress_bar_holder\" style=\"display: none; margin-top: 10px;\">\n      \

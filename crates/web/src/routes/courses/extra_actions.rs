@@ -332,14 +332,16 @@ async fn course_statistics_json_action(
     Ok(call.json(Value::Null))
 }
 
-async fn course_statistics_page(req: Req, raw_course: String) -> Result<Response, Fallback> {
+async fn course_statistics_page(mut req: Req, raw_course: String) -> Result<Response, Fallback> {
     if raw_course.contains('.') {
         return Err(Fallback("statistics format suffix"));
     }
     let cid: i64 = raw_course
         .parse()
         .map_err(|_| Fallback("non-numeric course_id"))?;
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
+    let l = shell.locale.as_str();
     if shell.fake_student() {
         return Err(Fallback("student view user"));
     }
@@ -358,15 +360,17 @@ async fn course_statistics_page(req: Req, raw_course: String) -> Result<Response
     }
 
     let course_name = course.name.as_deref().unwrap_or("");
-    let esc_name = escape_html(course_name);
     let quota_bytes = course.storage_quota.unwrap_or(524_288_000);
     let allotted = format_size_mb(quota_bytes);
     let uploaded = format_size_mb(stats.files_size);
-    let files_label = if stats.file_count == 1 {
-        "1 file".to_string()
-    } else {
-        format!("{} files", stats.file_count)
-    };
+    let files_label = escape_html(&crate::i18n::t_count(
+        l,
+        "courses.statistics.file_count",
+        "1 file",
+        "%{count} files",
+        stats.file_count,
+        &[],
+    ));
 
     let mut env = Map::new();
     env.insert(
@@ -374,63 +378,105 @@ async fn course_statistics_page(req: Req, raw_course: String) -> Result<Response
         json!(format!("{}/api/v1/courses/{cid}/recent_students", req.base_url())),
     );
 
+    let ti = |s: &str| escape_html(&crate::i18n::t_inferred(l, s, &[]));
+    let h1 = escape_html(&crate::i18n::t_inferred(l, "Statistics for %{course}", &[("course", course_name)]));
+    let t_totals = ti("Totals");
+    let t_asgs = ti("Assignments");
+    let t_students = ti("Students");
+    let t_storage = ti("File Storage");
+    let h_running = ti("Running Totals");
+    let t_disc = ti("Discussions");
+    let t_disc_posts = ti("Discussion Posts");
+    let t_asg_groups = ti("Assignment Groups");
+    let t_course_rub = ti("Course Rubrics");
+    let t_all_rub = ti("All Rubrics");
+    let t_active_stu = ti("Active Students");
+    let t_unacc_stu = ti("Unaccepted Students");
+    let t_quizzes = ti("Quizzes");
+    let t_q_qs = ti("Quiz Questions");
+    let t_q_subs = ti("Quiz Submissions");
+    let h_asg_usage = ti("Assignments Usage Report");
+    let th_sub_type = ti("Submission Type");
+    let th_num_asgs = ti("# Assignments");
+    let th_num_subs = ti("# Submissions");
+    let th_all_asgs = ti("All Assignments");
+    let t_upload = ti("File Upload");
+    let t_text = ti("Text Entry");
+    let t_url = ti("Website URL");
+    let t_quiz = ti("Quiz");
+    let t_disc_topic = ti("Discussion Topic");
+    let t_stu_annot = ti("Student Annotation");
+    let h_recent = escape_html(&crate::i18n::t(
+        l,
+        "courses.statistics.headings.students",
+        "Recently Logged-In Users",
+        &[],
+    ));
+    let lbl_allotted = escape_html(&crate::i18n::before_label(
+        l,
+        &crate::i18n::t(l, "courses.statistics.labels.allotted_storage", "Allotted Storage", &[]),
+    ));
+    let lbl_uploaded = escape_html(&crate::i18n::before_label(
+        l,
+        &crate::i18n::t(l, "courses.statistics.labels.uploaded_files", "Uploaded Files", &[]),
+    ));
+    let left = crate::i18n::direction(l, "left");
+    let right = crate::i18n::direction(l, "right");
+
     let content = format!(
-        concat!(
-            "<div style=\"padding: 0 20px;\" id=\"stats\">\n",
-            "  <h1>Statistics for {esc_name}</h1>\n",
-            "  <div id=\"reports-tabs\" style=\"display:none;\">\n",
-            "    <ul>\n",
-            "      <li><a href=\"#tab-totals\">Totals</a></li>\n",
-            "      <li><a href=\"#tab-assignments\">Assignments</a></li>\n",
-            "      <li><a href=\"#tab-students\" id=\"students_stats_tab\">Students</a></li>\n",
-            "      <li><a href=\"#tab-files\">File Storage</a></li>\n",
-            "    </ul>\n",
-            "    <div class=\"stats\" id=\"tab-totals\">\n",
-            "      <h2>Running Totals</h2>\n",
-            "      <table>\n",
-            "        <tr><td>Discussions</td><td>{topics}</td></tr>\n",
-            "        <tr><td class=\"indent\">Discussion Posts</td><td class=\"indent\">{entries}</td></tr>\n",
-            "        <tr><td>Assignments</td><td>{assignments_total}</td></tr>\n",
-            "        <tr><td class=\"indent\">Assignment Groups</td><td class=\"indent\">{assignment_groups}</td></tr>\n",
-            "        <tr><td class=\"indent\">Course Rubrics</td><td class=\"indent\">{course_rubrics}</td></tr>\n",
-            "        <tr><td class=\"indent\">All Rubrics</td><td class=\"indent\">{all_rubrics}</td></tr>\n",
-            "        <tr><td>Active Students</td><td>{active_students}</td></tr>\n",
-            "        <tr><td class=\"indent\">Unaccepted Students</td><td class=\"indent\">{inactive_students}</td></tr>\n",
-            "        <tr><td>Quizzes</td><td class=\"quiz_count\">0</td></tr>\n",
-            "        <tr><td class=\"indent\">Quiz Questions</td><td class=\"indent quiz_question_count\">0</td></tr>\n",
-            "        <tr><td class=\"indent\">Quiz Submissions</td><td class=\"indent quiz_submission_count\">0</td></tr>\n",
-            "      </table>\n",
-            "    </div>\n",
-            "    <div class=\"stats\" id=\"tab-assignments\">\n",
-            "      <h2>Assignments Usage Report</h2>\n",
-            "      <table>\n",
-            "        <thead><tr><th>Submission Type</th><th># Assignments</th><th># Submissions</th></tr></thead>\n",
-            "        <tfoot><tr><th>All Assignments</th><th>{submittable_assignments}</th><th>{total_submissions}</th></tr></tfoot>\n",
-            "        <tbody>\n",
-            "          <tr><td>File Upload</td><td>{a_upload}</td><td>{s_upload}</td></tr>\n",
-            "          <tr><td>Text Entry</td><td>{a_text}</td><td>{s_text}</td></tr>\n",
-            "          <tr><td>Website URL</td><td>{a_url}</td><td>{s_url}</td></tr>\n",
-            "          <tr><td>Quiz</td><td>{a_quiz}</td><td>{s_quiz}</td></tr>\n",
-            "          <tr><td>Discussion Topic</td><td>{a_disc}</td><td>{s_disc}</td></tr>\n",
-            "          <tr><td>Student Annotation</td><td id=\"student-annotation-assignment-count\">{a_annot}</td><td id=\"student-annotation-submission-count\">{s_annot}</td></tr>\n",
-            "        </tbody>\n",
-            "      </table>\n",
-            "    </div>\n",
-            "    <div id=\"tab-students\">\n",
-            "      <h2>Recently Logged-In Users</h2>\n",
-            "      <ul class=\"item_list\"></ul>\n",
-            "    </div>\n",
-            "    <div class=\"stats\" id=\"tab-files\">\n",
-            "      <h2>File Storage</h2>\n",
-            "      <table>\n",
-            "        <tr><td>Allotted Storage:</td><td style=\"padding-left: 10px; text-align: right;\">{allotted}</td><td></td></tr>\n",
-            "        <tr><td>Uploaded Files:</td><td style=\"padding-left: 10px; text-align: right;\">{uploaded}</td><td style=\"padding-left: 10px; text-align: right;\">{files_label}</td></tr>\n",
-            "      </table>\n",
-            "    </div>\n",
-            "  </div>\n",
-            "</div>"
-        ),
-        esc_name = esc_name,
+        "<div style=\"padding: 0 20px;\" id=\"stats\">\n\
+  <h1>{h1}</h1>\n\
+  <div id=\"reports-tabs\" style=\"display:none;\">\n\
+    <ul>\n\
+      <li><a href=\"#tab-totals\">{t_totals}</a></li>\n\
+      <li><a href=\"#tab-assignments\">{t_asgs}</a></li>\n\
+      <li><a href=\"#tab-students\" id=\"students_stats_tab\">{t_students}</a></li>\n\
+      <li><a href=\"#tab-files\">{t_storage}</a></li>\n\
+    </ul>\n\
+    <div class=\"stats\" id=\"tab-totals\">\n\
+      <h2>{h_running}</h2>\n\
+      <table>\n\
+        <tr><td>{t_disc}</td><td>{topics}</td></tr>\n\
+        <tr><td class=\"indent\">{t_disc_posts}</td><td class=\"indent\">{entries}</td></tr>\n\
+        <tr><td>{t_asgs}</td><td>{assignments_total}</td></tr>\n\
+        <tr><td class=\"indent\">{t_asg_groups}</td><td class=\"indent\">{assignment_groups}</td></tr>\n\
+        <tr><td class=\"indent\">{t_course_rub}</td><td class=\"indent\">{course_rubrics}</td></tr>\n\
+        <tr><td class=\"indent\">{t_all_rub}</td><td class=\"indent\">{all_rubrics}</td></tr>\n\
+        <tr><td>{t_active_stu}</td><td>{active_students}</td></tr>\n\
+        <tr><td class=\"indent\">{t_unacc_stu}</td><td class=\"indent\">{inactive_students}</td></tr>\n\
+        <tr><td>{t_quizzes}</td><td class=\"quiz_count\">0</td></tr>\n\
+        <tr><td class=\"indent\">{t_q_qs}</td><td class=\"indent quiz_question_count\">0</td></tr>\n\
+        <tr><td class=\"indent\">{t_q_subs}</td><td class=\"indent quiz_submission_count\">0</td></tr>\n\
+      </table>\n\
+    </div>\n\
+    <div class=\"stats\" id=\"tab-assignments\">\n\
+      <h2>{h_asg_usage}</h2>\n\
+      <table>\n\
+        <thead><tr><th>{th_sub_type}</th><th>{th_num_asgs}</th><th>{th_num_subs}</th></tr></thead>\n\
+        <tfoot><tr><th>{th_all_asgs}</th><th>{submittable_assignments}</th><th>{total_submissions}</th></tr></tfoot>\n\
+        <tbody>\n\
+          <tr><td>{t_upload}</td><td>{a_upload}</td><td>{s_upload}</td></tr>\n\
+          <tr><td>{t_text}</td><td>{a_text}</td><td>{s_text}</td></tr>\n\
+          <tr><td>{t_url}</td><td>{a_url}</td><td>{s_url}</td></tr>\n\
+          <tr><td>{t_quiz}</td><td>{a_quiz}</td><td>{s_quiz}</td></tr>\n\
+          <tr><td>{t_disc_topic}</td><td>{a_disc}</td><td>{s_disc}</td></tr>\n\
+          <tr><td>{t_stu_annot}</td><td id=\"student-annotation-assignment-count\">{a_annot}</td><td id=\"student-annotation-submission-count\">{s_annot}</td></tr>\n\
+        </tbody>\n\
+      </table>\n\
+    </div>\n\
+    <div id=\"tab-students\">\n\
+      <h2>{h_recent}</h2>\n\
+      <ul class=\"item_list\"></ul>\n\
+    </div>\n\
+    <div class=\"stats\" id=\"tab-files\">\n\
+      <h2>{t_storage}</h2>\n\
+      <table>\n\
+        <tr><td>{lbl_allotted}</td><td style=\"padding-{left}: 10px; text-align: {right};\">{allotted}</td><td></td></tr>\n\
+        <tr><td>{lbl_uploaded}</td><td style=\"padding-{left}: 10px; text-align: {right};\">{uploaded}</td><td style=\"padding-{left}: 10px; text-align: {right};\">{files_label}</td></tr>\n\
+      </table>\n\
+    </div>\n\
+  </div>\n\
+</div>",
         topics = stats.total_topics,
         entries = stats.total_entries,
         assignments_total = stats.assignments_total,
@@ -458,12 +504,13 @@ async fn course_statistics_page(req: Req, raw_course: String) -> Result<Response
         files_label = files_label,
     );
 
+    let stats_title = crate::i18n::t(l, "courses.statistics.page_title", "Course Statistics", &[]);
     let page = ctx.page(Page {
-        title: Some(format!("Course Statistics: {course_name}")),
+        title: Some(crate::i18n::join_title(l, &[&stats_title, course_name])),
         js_bundles: vec!["course_statistics"],
         css_bundles: vec!["statistics"],
         env,
-        crumbs: vec![Crumb::text("Statistics")],
+        crumbs: vec![Crumb::text(crate::i18n::t(l, "crumbs.stats", "Statistics", &[]))],
         active_tab: Some("settings"),
         content,
         ..Page::default()
@@ -491,13 +538,14 @@ fn format_size_mb(bytes: i64) -> String {
 // GET / POST /courses/:course_id/copy (`courses#copy` & `courses#copy_course`)
 // ============================================================================
 
-async fn course_copy_page(req: Req, raw_course: String) -> Result<Response, Fallback> {
+async fn course_copy_page(mut req: Req, raw_course: String) -> Result<Response, Fallback> {
     if raw_course.contains('.') {
         return Err(Fallback("courses#copy format suffix"));
     }
     let cid: i64 = raw_course
         .parse()
         .map_err(|_| Fallback("non-numeric course_id"))?;
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load_any_root(&req, &shell, cid, COPY_RIGHTS).await?;
     if !ctx.can("read_as_admin") {
@@ -622,18 +670,27 @@ async fn course_copy_page(req: Req, raw_course: String) -> Result<Response, Fall
     let nq_unattached_bank =
         quizzes_next_enabled_flag && new_quizzes_migration_flag && bank_migrations_flag && unattached_bank_flag;
 
+    let l = shell.locale.as_str();
     let (course_gs_inactive, asg_gs_inactive) =
         sdb::course_export_warning_flags(pool, cid, course.grading_standard_id).await?;
-    let mut warnings: Vec<&'static str> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
     if course_gs_inactive {
-        warnings.push("The course is associated with an archived or deleted grading scheme and the grading scheme may not be exported.");
+        warnings.push(crate::i18n::t_inferred(
+            l,
+            "The course is associated with an archived or deleted grading scheme and the grading scheme may not be exported.",
+            &[],
+        ));
     }
     if asg_gs_inactive {
-        warnings.push("Some assignments are associated with an archived or deleted grading scheme and the grading scheme may not be exported.");
+        warnings.push(crate::i18n::t_inferred(
+            l,
+            "Some assignments are associated with an archived or deleted grading scheme and the grading scheme may not be exported.",
+            &[],
+        ));
     }
 
-    let old_start = course.start_at.map(copy_verbose_datetime);
-    let old_end = course.conclude_at.map(copy_verbose_datetime);
+    let old_start = course.start_at.map(|d| crate::i18n::datetime_string_verbose(l, d));
+    let old_end = course.conclude_at.map(|d| crate::i18n::datetime_string_verbose(l, d));
 
     let mut env = Map::new();
     if !warnings.is_empty() {
@@ -672,69 +729,104 @@ async fn course_copy_page(req: Req, raw_course: String) -> Result<Response, Fall
             String::new()
         };
         let mut html = String::with_capacity(4096);
+        let h1 = escape_html(&crate::i18n::t(l, "courses.copy.headings.copy_course", "Copy %{course}", &[("course", course_name)]));
+        let details = escape_html(&crate::i18n::t(l, "courses.copy.details", "Please enter the details for the new course.", &[]));
+        let lbl_name = escape_html(&crate::i18n::t(l, "courses.copy.name", "Name", &[]));
+        let lbl_code = escape_html(&crate::i18n::t(l, "courses.copy.course_code", "Course Code", &[]));
+        let lbl_start = escape_html(&crate::i18n::t(l, "courses.copy.start_at", "Start Date", &[]));
+        let sr_starts = escape_html(&crate::i18n::t_inferred(l, "Course starts at", &[]));
+        let lbl_end = escape_html(&crate::i18n::t(l, "courses.copy.conclude_at", "End Date", &[]));
+        let sr_ends = escape_html(&crate::i18n::t_inferred(l, "Course ends at", &[]));
+        let prompt = escape_html(&crate::i18n::datepicker_screenreader_prompt(l));
+        let date_fmt = escape_html(&crate::i18n::t(l, "helpers.accessible_date_format", "YYYY-MM-DD hh:mm", &[]));
         html.push_str("<div id=\"warning_messages_modal_container\"></div>\n\n\n");
-        html.push_str(&format!("<h1>Copy {}</h1>\n", escape_html(course_name)));
-        html.push_str("<p>\n  Please enter the details for the new course.\n</p>\n");
+        html.push_str(&format!("<h1>{h1}</h1>\n"));
+        html.push_str(&format!("<p>\n  {details}\n</p>\n"));
         html.push_str(&format!(
             "<form id=\"copy_course_form\" class=\"form-horizontal\" action=\"{base_url}/courses/{cid}/copy\" accept-charset=\"UTF-8\" method=\"post\"><input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" />{csrf_input}\n\n"
         ));
         html.push_str(&format!(
-            "  <div class=\"control-group\">\n    <label class=\"control-label\"><strong>Name</strong></label>\n    <div class=\"controls\"><input value=\"{}\" type=\"text\" name=\"course[name]\" id=\"course_name\" /></div>\n  </div>\n\n",
+            "  <div class=\"control-group\">\n    <label class=\"control-label\"><strong>{lbl_name}</strong></label>\n    <div class=\"controls\"><input value=\"{}\" type=\"text\" name=\"course[name]\" id=\"course_name\" /></div>\n  </div>\n\n",
             escape_html(course_name)
         ));
         html.push_str(&format!(
-            "  <div class=\"control-group\">\n    <label class=\"control-label\"><strong>Course Code</strong></label>\n    <div class=\"controls\"><input value=\"{}\" type=\"text\" name=\"course[course_code]\" id=\"course_course_code\" /></div>\n  </div>\n",
+            "  <div class=\"control-group\">\n    <label class=\"control-label\"><strong>{lbl_code}</strong></label>\n    <div class=\"controls\"><input value=\"{}\" type=\"text\" name=\"course[course_code]\" id=\"course_course_code\" /></div>\n  </div>\n",
             escape_html(course_code)
         ));
         let start_val = old_start.as_deref().unwrap_or("");
         let end_val = old_end.as_deref().unwrap_or("");
-        let prompt = "The date format is a 3 letter month, a day of the month, a 4 digit year, the word at, and a time (e.g. Jan 1, 2000 at 12:00am)";
         html.push_str(&format!(
-            "  <div class=\"control-group\">\n    <label class=\"control-label\">\n      <strong>Start Date</strong>\n    </label>\n    <label class=\"screenreader-only\" id=\"course_starts_at_label\">\n      Course starts at\n      {prompt}\n    </label>\n    <div class=\"controls\">\n      <input class=\"datetime_field\" style=\"width: 165px;\" value=\"{}\" aria-labelledby=\"course_starts_at_label\" data-tooltip=\"\" title=\"Example: Jan 1, 2000 at 12:00am\" type=\"text\" name=\"course[start_at]\" id=\"course_start_at\" />\n    </div>\n  </div>\n",
+            "  <div class=\"control-group\">\n    <label class=\"control-label\">\n      <strong>{lbl_start}</strong>\n    </label>\n    <label class=\"screenreader-only\" id=\"course_starts_at_label\">\n      {sr_starts}\n      {prompt}\n    </label>\n    <div class=\"controls\">\n      <input class=\"datetime_field\" style=\"width: 165px;\" value=\"{}\" aria-labelledby=\"course_starts_at_label\" data-tooltip=\"\" title=\"{date_fmt}\" type=\"text\" name=\"course[start_at]\" id=\"course_start_at\" />\n    </div>\n  </div>\n",
             escape_html(start_val)
         ));
         html.push_str(&format!(
-            "  <div class=\"control-group\">\n    <label class=\"control-label\">\n      <strong>End Date</strong>\n    </label>\n    <label class=\"screenreader-only\" id=\"course_ends_at_label\">\n      Course ends at\n      {prompt}\n    </label>\n    <div class=\"controls\">\n      <input class=\"datetime_field\" style=\"width: 165px;\" value=\"{}\" aria-labelledby=\"course_ends_at_label\" data-tooltip=\"\" title=\"Example: Jan 1, 2000 at 12:00am\" type=\"text\" name=\"course[conclude_at]\" id=\"course_conclude_at\" />\n    </div>\n  </div>\n",
+            "  <div class=\"control-group\">\n    <label class=\"control-label\">\n      <strong>{lbl_end}</strong>\n    </label>\n    <label class=\"screenreader-only\" id=\"course_ends_at_label\">\n      {sr_ends}\n      {prompt}\n    </label>\n    <div class=\"controls\">\n      <input class=\"datetime_field\" style=\"width: 165px;\" value=\"{}\" aria-labelledby=\"course_ends_at_label\" data-tooltip=\"\" title=\"{date_fmt}\" type=\"text\" name=\"course[conclude_at]\" id=\"course_conclude_at\" />\n    </div>\n  </div>\n",
             escape_html(end_val)
         ));
         if can_manage_courses_admin {
             let mut terms = cdb::root_account_active_terms(pool, course.root_account_id).await?;
             terms.sort_by_key(|t| (t.2.is_some(), t.2, t.0));
-            html.push_str("  <div class=\"control-group\">\n    <label class=\"control-label\"><strong>Term</strong></label>\n\n    <div class=\"controls\">\n      <select name=\"course[enrollment_term_id]\" id=\"course_enrollment_term_id\">\n");
+            let lbl_term = escape_html(&crate::i18n::t(l, "courses.copy.enrollment_term_id", "Term", &[]));
+            let default_term = crate::i18n::t(l, "account.default_term_name", "Default Term", &[]);
+            html.push_str(&format!("  <div class=\"control-group\">\n    <label class=\"control-label\"><strong>{lbl_term}</strong></label>\n\n    <div class=\"controls\">\n      <select name=\"course[enrollment_term_id]\" id=\"course_enrollment_term_id\">\n"));
             for (tid, tname, _) in &terms {
                 let sel = if *tid == course.enrollment_term_id { " selected" } else { "" };
+                let shown = if tname == "Default Term" { default_term.as_str() } else { tname.as_str() };
                 html.push_str(&format!(
                     "        <option value=\"{}\"{}>{}</option>\n",
                     tid,
                     sel,
-                    escape_html(tname)
+                    escape_html(shown)
                 ));
             }
             html.push_str("      </select>\n    </div>\n  </div>\n");
         }
-        html.push_str(
-            "  <div class=\"control-group\">\n    <div class=\"control-label\">\n      <strong>Content</strong>\n    </div>\n\n    <div class=\"controls\">\n      <div class=\"radio\">\n        <label>\n          <input type=\"radio\" name=\"selective_import\" checked value=false>\n          All content\n          <br />\n          The following content types will be imported: Course Settings, Syllabus Body, Modules, Assignments, Quizzes, Question Banks, Discussion Topics, Pages, Announcements, Rubrics, Files, and Calendar Events.\n          <br />\n          Feature Options aren&#39;t imported and must be enabled manually in the new course&#39;s Settings.\n        </label>\n      </div>\n\n",
-        );
+        let lbl_content = escape_html(&crate::i18n::t(l, "courses.copy.content_label", "Content", &[]));
+        let lbl_all = escape_html(&crate::i18n::t(l, "courses.copy.select_all_content", "All content", &[]));
+        let sub1 = escape_html(&crate::i18n::t(
+            l,
+            "courses.copy.select_all_content_subtext",
+            "The following content types will be imported: Course Settings, Syllabus Body, Modules, Assignments, Quizzes, Question Banks, Discussion Topics, Pages, Announcements, Rubrics, Files, and Calendar Events.",
+            &[],
+        ));
+        let sub2 = escape_html(&crate::i18n::t(
+            l,
+            "courses.copy.select_all_content_subtext_continued",
+            "Feature Options aren't imported and must be enabled manually in the new course's Settings.",
+            &[],
+        ));
+        html.push_str(&format!(
+            "  <div class=\"control-group\">\n    <div class=\"control-label\">\n      <strong>{lbl_content}</strong>\n    </div>\n\n    <div class=\"controls\">\n      <div class=\"radio\">\n        <label>\n          <input type=\"radio\" name=\"selective_import\" checked value=false>\n          {lbl_all}\n          <br />\n          {sub1}\n          <br />\n          {sub2}\n        </label>\n      </div>\n\n"
+        ));
         if !cdb::master_course_ids(pool, &[cid]).await?.is_empty() {
-            html.push_str(
-                "      <div class=\"controls import-blueprint-settings\" style=\"margin-left: 2em; padding-bottom: 0.75em;\">\n        <label class=\"checkbox\">\n          <input type=\"checkbox\" name=\"settings[import_blueprint_settings]\">\n          Copy Blueprint Course settings\n        </label>\n      </div>\n",
-            );
+            let bp_lbl = escape_html(&crate::i18n::t_inferred(l, "Copy Blueprint Course settings", &[]));
+            html.push_str(&format!(
+                "      <div class=\"controls import-blueprint-settings\" style=\"margin-left: 2em; padding-bottom: 0.75em;\">\n        <label class=\"checkbox\">\n          <input type=\"checkbox\" name=\"settings[import_blueprint_settings]\">\n          {bp_lbl}\n        </label>\n      </div>\n"
+            ));
         }
-        html.push_str(
-            "      <div class=\"radio\">\n        <label>\n          <input type=\"radio\" name=\"selective_import\" value=true>\n          Select specific content\n        </label>\n      </div>\n    </div>\n  </div>\n\n  <div class=\"control-group\">\n",
-        );
+        let lbl_sel = escape_html(&crate::i18n::t(
+            l,
+            "courses.copy.select_specific_content",
+            "Select specific content",
+            &[],
+        ));
+        html.push_str(&format!(
+            "      <div class=\"radio\">\n        <label>\n          <input type=\"radio\" name=\"selective_import\" value=true>\n          {lbl_sel}\n        </label>\n      </div>\n    </div>\n  </div>\n\n  <div class=\"control-group\">\n"
+        ));
         if nq_migration {
             html.push_str("    <div class=\"controls\">\n      <div id=\"new_quizzes_migrate\"></div>\n    </div>\n");
         }
+        let cancel_btn = escape_html(&crate::i18n::t(l, "buttons.cancel", "Cancel", &[]));
+        let create_btn = escape_html(&crate::i18n::t(l, "courses.copy.buttons.create_course", "Create Course", &[]));
         html.push_str(&format!(
-            "    <div id=\"date_shift\"></div>\n  </div>\n\n  <div class='form-actions'>\n    <a href=\"{base_url}/courses/{cid}/settings\" class=\"btn button-secondary\">Cancel</a>\n    <button type=\"submit\" class=\"btn btn-primary\">Create Course</button>\n  </div>\n\n</form>\n"
+            "    <div id=\"date_shift\"></div>\n  </div>\n\n  <div class='form-actions'>\n    <a href=\"{base_url}/courses/{cid}/settings\" class=\"btn button-secondary\">{cancel_btn}</a>\n    <button type=\"submit\" class=\"btn btn-primary\">{create_btn}</button>\n  </div>\n\n</form>\n"
         ));
         (html, vec!["copy_warnings_modal", "copy_course"])
     };
 
     let page = ctx.page(Page {
-        title: Some("Copy Course".into()),
-        crumbs: vec![Crumb::text("Copy Course")],
+        title: Some(crate::i18n::t(l, "courses.copy.titles.copy_course", "Copy Course", &[])),
+        crumbs: vec![Crumb::text(crate::i18n::t(l, "crumbs.copy_course", "Copy Course", &[]))],
         js_bundles,
         env,
         context_in_env: true,
@@ -2060,13 +2152,14 @@ async fn enrollment_invitation_action(
 // ============================================================================
 
 
-async fn group_user_services_page(req: Req, raw_group: String) -> Result<Response, Fallback> {
+async fn group_user_services_page(mut req: Req, raw_group: String) -> Result<Response, Fallback> {
     if raw_group.contains('.') {
         return Err(Fallback("group user_services format suffix"));
     }
     let gid: i64 = raw_group
         .parse()
         .map_err(|_| Fallback("non-numeric group_id"))?;
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let pool = req.ctx.app.db.default_pool();
     if cdb::group_by_id(pool, gid).await?.is_none() {
@@ -2082,8 +2175,93 @@ async fn group_user_services_page(req: Req, raw_group: String) -> Result<Respons
     if canvas_db::groups_collab_store::group_has_user_services(pool, gid, shell.user.id).await? {
         return Err(Fallback("roster_user_services non-empty"));
     }
-    let page = ctx.page(super::home_html::user_services_page(&format!("/groups/{gid}")));
+    let page = ctx.page(user_services_page_in(shell.locale.as_str(), &format!("/groups/{gid}")));
     page::render(&req, &shell, page).await
+}
+
+pub(super) fn user_services_page_in(l: &str, prefix: &str) -> Page {
+    let left = crate::i18n::direction(l, "left");
+    let right = crate::i18n::direction(l, "right");
+    let back_lbl = escape_html(&crate::i18n::t(
+        l,
+        "context.roster_user_services.links.back_to_roster",
+        "Back to Roster",
+        &[],
+    ));
+    let svc_types_h = escape_html(&crate::i18n::t(
+        l,
+        "context.roster_user_services.headings.service_types",
+        "Service Types",
+        &[],
+    ));
+    let right_html = format!(
+        "<div class=\"rs-margin-bottom\">\n  <a class=\"btn button-sidebar-wide\" href=\"{prefix}/users\"><i class=\"icon-arrow-left\"></i> {back_lbl}</a>\n</div>\n<h2>{svc_types_h}</h2>\n<div>\n  <ul class=\"service_types\">\n  </ul>\n</div>"
+    );
+    let h1 = escape_html(&crate::i18n::t(
+        l,
+        "context.roster_user_services.headings.registered_services",
+        "Registered Services",
+        &[],
+    ));
+    let p1 = escape_html(&crate::i18n::t(
+        l,
+        "context.roster_user_services.help.user_services",
+        "If other members choose, they can let you see which outside services they've linked to their Canvas account.  This can make it easier to coordinate group projects and also link up outside of class.",
+        &[],
+    ));
+    let p2 = escape_html(&crate::i18n::t(
+        l,
+        "context.roster_user_services.help.no_services",
+        "You haven't linked your user profile to any external services.  You can link your Canvas account to services like X.com.",
+        &[],
+    ));
+    let link_btn = escape_html(&crate::i18n::t(
+        l,
+        "context.roster_user_services.links.link_service",
+        "Link web services to my account",
+        &[],
+    ));
+    let content = format!(
+        "<style>\n\
+.service_types {{ font-size: 1.2em; font-weight: bold; }}\n\
+.service_types li {{ line-height: 2.2em; }}\n\
+.service_types li img {{ vertical-align: middle; }}\n\
+.user_list {{ padding-{left}: 30px; margin-top: 10px; margin-bottom: 20px; }}\n\
+.user_list li {{ font-size: 1.1em; line-height: 1.5em; }}\n\
+.service_count {{ font-size: 0.8em; color: #888; }}\n\
+.user_list .current_user {{ font-weight: bold; }}\n\
+.service_type {{ margin-bottom: 0; }}\n\
+.short_description {{ padding-{left}: 30px; font-size: 0.8em; max-width: 500px; }}\n\
+.service_type img {{ vertical-align: middle; padding-{right}: 5px; }}\n\
+</style>\n\
+<h1>{h1}</h1>\n\
+<a href=\"/profile/settings\" class=\"profile_url\" style=\"display: none;\">&nbsp;</a>\n\
+<p>{p1}</p>\n\
+<p>{p2}</p>\n\
+<p><a href=\"/profile/settings#registered_web_services\" class=\"btn btn-primary\"><i class=\"icon-link\"></i> {link_btn}</a></p>"
+    );
+    Page {
+        title: Some(crate::i18n::t(
+            l,
+            "context.roster_user_services.titles.registered_services",
+            "Registered Services",
+            &[],
+        )),
+        js_bundles: vec!["context_roster_user_services"],
+        crumbs: vec![
+            Crumb::link(crate::i18n::t(l, "crumbs.people", "People", &[]), format!("{prefix}/users")),
+            Crumb::link(
+                crate::i18n::t(l, "crumbs.registered_services", "Registered Services", &[]),
+                format!("{prefix}/user_services"),
+            ),
+        ],
+        active_tab: Some("people"),
+        instui_topnav: true,
+        js_env_from_view: true,
+        content,
+        right_side: Some(right_html),
+        ..Page::default()
+    }
 }
 
 fn escape_html(s: &str) -> String {

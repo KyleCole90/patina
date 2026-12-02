@@ -177,16 +177,29 @@ async fn blank_submission(State(app): State<AppState>, Path(course): Path<String
     page::serve(app, req, move |req| blank_submission_page(req, course)).await
 }
 
-async fn blank_submission_page(req: Req, raw_course: String) -> Result<Response, Fallback> {
+async fn blank_submission_page(mut req: Req, raw_course: String) -> Result<Response, Fallback> {
     let course_id: i64 = raw_course.parse().map_err(|_| Fallback("non-numeric course id"))?;
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
+    let l = shell.locale.as_str();
     let ctx = CourseShell::load_any_root(&req, &shell, course_id, &[]).await?;
-    let content = "\n<div style=\"margin: 20px auto; width: 200px; height: 50px; font-size: 1.5em;  font-weight: bold;\">\n  No Submission\n</div>\n".to_string();
+    let no_sub = crate::redirect::html_escape(&crate::i18n::t(
+        l,
+        "gradebooks.blank_submission.no_submission",
+        "No Submission",
+        &[],
+    ));
+    let content = format!(
+        "\n<div style=\"margin: 20px auto; width: 200px; height: 50px; font-size: 1.5em;  font-weight: bold;\">\n  {no_sub}\n</div>\n"
+    );
     let mut page = ctx.page(Page {
         no_headers: true,
         content,
         active_tab: Some("grades"),
-        crumbs: vec![Crumb::link("Grades", format!("/courses/{course_id}/grades"))],
+        crumbs: vec![Crumb::link(
+            crate::i18n::t(l, "crumbs.grades", "Grades", &[]),
+            format!("/courses/{course_id}/grades"),
+        )],
         // the action calls no `js_env`, so the view sees a nil `@js_env`
         js_env_from_view: true,
         ..Page::default()
