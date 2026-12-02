@@ -61,6 +61,8 @@ pub struct ServiceCall {
     pub raw_body: Vec<u8>,
     pub params: Params,
     pub domain_root_account_id: Option<i64>,
+    /// `RequestContextGenerator.request_id` (the page view slot's id)
+    pub request_id: Option<String>,
 }
 
 impl ServiceCall {
@@ -225,6 +227,7 @@ fn build_service_call(app: &AppState, parts: &Parts, raw_body: Vec<u8>) -> Resul
         raw_body,
         params,
         domain_root_account_id,
+        request_id: parts.extensions.get::<crate::page_view::Slot>().map(|s| s.request_id()),
     })
 }
 
