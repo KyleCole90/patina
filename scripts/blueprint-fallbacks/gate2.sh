@@ -73,5 +73,5 @@ fi
 
 if [[ "$MODE" == both || "$MODE" == rust ]]; then
   echo "=== GATE 3 ==="
-  sed -r 's/\x1b\[[0-9;]*m//g' "$OUT/rust-server.log" | grep -E "path=\"(${ROUTE_RE:-.*})" | grep -oE 'served="(rust|proxy)"|reason="[^"]*"' | sort | uniq -c || true
+  sed -r 's/\x1b\[[0-9;]*m//g' "$OUT/rust-server.log" | grep -E "path=\"[^\"]*(${ROUTE_RE:-.*})" | grep -oE 'served="(rust|proxy)"|fallback="[^"]*"' | sort | uniq -c || true
 fi
