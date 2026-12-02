@@ -198,6 +198,16 @@ pub(super) async fn annotation_notification(
     .await
 }
 
+pub(super) async fn web_submissions_index_action_pub(
+    call: Call,
+    course_id: String,
+    assignment_id: String,
+    lang: Option<String>,
+    wants_json: bool,
+) -> Outcome {
+    web_submissions_index_action(call, course_id, assignment_id, lang, wants_json).await
+}
+
 pub(super) async fn web_submissions_index(
     State(app): State<AppState>,
     Path((course_id, assignment_id)): Path<(String, String)>,
@@ -228,6 +238,16 @@ pub(super) async fn web_redo_submission_override(
         web_redo_submission_action(call, course_id, assignment_id, submission_id, lang).await
     })
     .await
+}
+
+pub(super) async fn web_redo_submission_action_pub(
+    call: Call,
+    course_id: String,
+    assignment_id: String,
+    submission_id: String,
+    lang: Option<String>,
+) -> Outcome {
+    web_redo_submission_action(call, course_id, assignment_id, submission_id, lang).await
 }
 
 pub(super) async fn web_redo_submission(

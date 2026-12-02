@@ -285,8 +285,7 @@ async fn for_students_action(
             let view_all = p.grants(c, me, "view_all_grades");
             let read_g = p.grants(c, me, "read_grades");
             let read_admin = p.grants(c, me, "read_as_admin");
-            let acct_admin = p.grants(p.account(c.account), me, "read_as_admin")
-                || p.grants(p.account(c.account), me, "manage_admin_users");
+            let acct_admin = p.grants(p.account(c.account), me, "read_as_admin");
             let sis = p.grants(c, me, "read_sis") || p.grants(c, me, "manage_sis");
             (manage || view_all, read_g, read_admin, manage, acct_admin, sis)
         })
@@ -792,8 +791,7 @@ async fn index_action(
             let c = &p.facts.courses[&CourseId(ctx.course.id)];
             let me = Some(UserId(viewer));
             let ok = p.grants(c, me, "manage_grades") || p.grants(c, me, "view_all_grades");
-            let adm = p.grants(p.account(c.account), me, "read_as_admin")
-                || p.grants(p.account(c.account), me, "manage_admin_users");
+            let adm = p.grants(p.account(c.account), me, "read_as_admin");
             (ok, adm)
         })
         .await?;
@@ -1332,8 +1330,7 @@ async fn gradeable_students_action(
             let me = Some(UserId(viewer));
             (
                 p.grants(c, me, "manage_grades") || p.grants(c, me, "view_all_grades"),
-                p.grants(p.account(c.account), me, "read_as_admin")
-                    || p.grants(p.account(c.account), me, "manage_admin_users"),
+                p.grants(p.account(c.account), me, "read_as_admin"),
             )
         })
         .await?;
@@ -1727,8 +1724,7 @@ async fn multiple_gradeable_students_action(
             let me = Some(UserId(viewer));
             (
                 p.grants(c, me, "manage_grades") || p.grants(c, me, "view_all_grades"),
-                p.grants(p.account(c.account), me, "read_as_admin")
-                    || p.grants(p.account(c.account), me, "manage_admin_users"),
+                p.grants(p.account(c.account), me, "read_as_admin"),
             )
         })
         .await?;
@@ -1870,8 +1866,7 @@ async fn submission_summary_action(
             let me = Some(UserId(viewer));
             (
                 p.grants(c, me, "manage_grades") || p.grants(c, me, "view_all_grades"),
-                p.grants(p.account(c.account), me, "read_as_admin")
-                    || p.grants(p.account(c.account), me, "manage_admin_users"),
+                p.grants(p.account(c.account), me, "read_as_admin"),
             )
         })
         .await?;

@@ -12,6 +12,7 @@ pub(crate) mod checkpoints;
 mod checkpoint_dates;
 mod date_details;
 mod duplicate;
+mod group_web;
 mod groups_api;
 mod index_page;
 mod moderation;
@@ -80,6 +81,16 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/api/v1/courses/{course_id}/assignment_groups/{assignment_group_id}",
             ported(get(groups_api::show).put(groups_api::update).delete(groups_api::destroy)),
+        )
+        .route(
+            "/courses/{course_id}/assignment_groups/{id}",
+            ported(
+                get(group_web::web_show)
+                    .put(group_web::web_update)
+                    .patch(group_web::web_update)
+                    .delete(group_web::web_destroy)
+                    .post(group_web::web_post_override),
+            ),
         )
         .route(
             "/api/v1/courses/{course_id}/assignment_groups/{assignment_group_id}/assignments",

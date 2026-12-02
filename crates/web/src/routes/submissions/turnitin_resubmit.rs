@@ -317,3 +317,97 @@ async fn enqueue_plagiarism_job(
     enqueue(&mut conn, &job, &opts, now).await.map_err(|_| Fallback("enqueue plagiarism job"))?;
     Ok(())
 }
+
+/// `Submission#resubmit_to_vericite`: reset VeriCite assets, set `:provider => :vericite`
+/// when non-empty, save, and enqueue `submit_to_vericite` when `vericiteable?`.
+pub(super) async fn resubmit_vericite(
+    call: &Call,
+    course_id: i64,
+    assignment_id: i64,
+    submission_id: i64,
+) -> Result<(), Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let sub = tdb::submission(pool, submission_id)
+        .await?
+        .ok_or(Fallback("resubmit_to_vericite submission"))?;
+    let submission_type = sub.submission_type.as_deref().unwrap_or("");
+    let vericite_enabled = tdb::assignment_vericite_enabled(pool, assignment_id).await?;
+    if tdb::grading_ignores_exist(pool, assignment_id).await? {
+        return Err(Fallback("submissions#resubmit_to_vericite grading ignores"));
+    }
+
+    let mut data: Vec<(R, R)> = match sub.turnitin_data.as_deref().filter(|d| !d.trim().is_empty()) {
+        None => vec![],
+        Some(raw) => match yaml::decode(raw).map(R::from).map_err(|_| Fallback("vericite_data YAML"))? {
+            R::Hash(h) => h,
+            R::Nil => vec![],
+            _ => return Err(Fallback("vericite_data shape")),
+        },
+    };
+
+    let asset_keys: Vec<String> = match submission_type {
+        "online_text_entry" => vec![format!("submission_{}", sub.id)],
+        "online_upload" => {
+            let mut ids: Vec<i64> = sub
+                .attachment_ids
+                .as_deref()
+                .unwrap_or("")
+                .split(',')
+                .filter_map(|s| s.trim().parse::<i64>().ok())
+                .collect();
+            if let Some(aid) = sub.attachment_id {
+                if !ids.contains(&aid) {
+                    ids.push(aid);
+                }
+            }
+            let atts = tdb::submission_attachments(pool, sub.id, &ids).await?;
+            atts.into_iter()
+                .filter(|(_, ct)| ct.as_deref().is_some_and(|c| TURNITINABLE_MIME_TYPES.contains(&c)))
+                .map(|(id, _)| format!("attachment_{id}"))
+                .collect()
+        }
+        _ => vec![],
+    };
+
+    // `reset_vericite_assets`
+    data.retain(|(k, _)| !matches!(k, R::Symbol(s) if matches!(s.as_str(), "status" | "assignment_error" | "student_error")));
+    let mut forced = false;
+    for asset_str in &asset_keys {
+        let key = R::Str(asset_str.clone());
+        let mut asset: Vec<(R, R)> = match hash_get(&data, &key) {
+            Some(R::Hash(h)) => h.clone(),
+            None | Some(R::Nil) => vec![],
+            Some(_) => return Err(Fallback("vericite_data asset shape")),
+        };
+        match asset.iter_mut().find(|(k, _)| *k == sym("status")) {
+            Some(e) => e.1 = R::Str("pending".into()),
+            None => asset.push((sym("status"), R::Str("pending".into()))),
+        }
+        asset.retain(|(k, _)| !matches!(k, R::Symbol(s) if matches!(s.as_str(), "error_code" | "error_message" | "public_error_message")));
+        match data.iter_mut().find(|(k, _)| *k == key) {
+            Some(e) => e.1 = R::Hash(asset),
+            None => data.push((key, R::Hash(asset))),
+        }
+        forced = true;
+    }
+    if !data.is_empty() {
+        match data.iter_mut().find(|(k, _)| *k == sym("provider")) {
+            Some(e) => e.1 = sym("vericite"),
+            None => data.push((sym("provider"), sym("vericite"))),
+        }
+    }
+
+    let encoded = yaml::encode_ruby(&R::Hash(data));
+    let changed = forced || sub.turnitin_data.as_deref().map(str::trim_end) != Some(encoded.trim_end());
+    let now = call.ctx.clock.now_naive();
+    tdb::save(pool, sub.id, changed.then_some(encoded.as_str()), sub.user_id, assignment_id, now).await?;
+    super::updates::enqueue_submission_save_jobs(pool, course_id, &[sub.id], now).await?;
+
+    let can_submit = vericite_enabled && matches!(submission_type, "online_upload" | "online_text_entry");
+    if can_submit {
+        let default_shard = canvas_db::default_shard_id(pool).await?;
+        let shard_id = shard_id_from_default(default_shard);
+        enqueue_plagiarism_job(pool, Service::VeriCite, sub.id, shard_id, now).await?;
+    }
+    Ok(())
+}

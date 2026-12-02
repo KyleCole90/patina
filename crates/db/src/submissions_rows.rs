@@ -2175,8 +2175,8 @@ pub async fn insert_submission_comment(
         "INSERT INTO public.submission_comments ( \
            submission_id, context_id, context_type, root_account_id, \
            author_id, author_name, comment, hidden, draft, \
-           created_at, updated_at, anonymous, cached_attachments \
-         ) VALUES ($1, $2, 'Course', $3, $4, $5, $6, $7, false, $8, $8, $9, E'--- []\\n') \
+           created_at, updated_at, anonymous, attachment_ids, cached_attachments \
+         ) VALUES ($1, $2, 'Course', $3, $4, $5, $6, $7, false, $8, $8, $9, '', E'--- []\\n') \
          RETURNING id",
     )
     .bind(submission_id)
@@ -3874,6 +3874,200 @@ pub async fn completed_quiz_submission_ids(pool: &PgPool, ids: &[i64]) -> Result
         "SELECT id FROM public.quiz_submissions WHERE id = ANY($1) AND workflow_state IN ('complete', 'pending_review')",
     )
     .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
+// ============================================================================
+// Submission audit events, comments PDF, and plagiarism originality reports
+// ============================================================================
+
+#[derive(Clone, Debug, FromRow)]
+pub struct AuditSubmissionMeta {
+    pub id: i64,
+    pub assignment_id: i64,
+    pub user_id: i64,
+    pub account_id: i64,
+    pub moderated_grading: bool,
+    pub final_grader_id: Option<i64>,
+}
+
+pub async fn find_audit_submission_meta(
+    pool: &PgPool,
+    submission_id: i64,
+) -> Result<Option<AuditSubmissionMeta>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT s.id, s.assignment_id, s.user_id, c.account_id,
+                COALESCE(a.moderated_grading, false) AS moderated_grading,
+                a.final_grader_id
+         FROM public.submissions s
+         JOIN public.assignments a ON a.id = s.assignment_id
+         JOIN public.courses c ON c.id = a.context_id AND a.context_type = 'Course'
+         WHERE s.id = $1",
+    )
+    .bind(submission_id)
+    .fetch_optional(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct AuditEventRow {
+    pub id: i64,
+    pub assignment_id: i64,
+    pub user_id: Option<i64>,
+    pub submission_id: Option<i64>,
+    pub canvadoc_id: Option<i64>,
+    pub event_type: String,
+    pub payload: String,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+    pub context_external_tool_id: Option<i64>,
+    pub quiz_id: Option<i64>,
+}
+
+pub async fn audit_events_for_submission(
+    pool: &PgPool,
+    assignment_id: i64,
+    submission_id: i64,
+) -> Result<Vec<AuditEventRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, assignment_id, user_id, submission_id, canvadoc_id, event_type,
+                payload::text AS payload, created_at, updated_at, context_external_tool_id, quiz_id
+         FROM public.anonymous_or_moderation_events
+         WHERE assignment_id = $1 AND (submission_id IS NULL OR submission_id = $2)
+         ORDER BY created_at ASC",
+    )
+    .bind(assignment_id)
+    .bind(submission_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn audit_event_users(pool: &PgPool, ids: &[i64]) -> Result<Vec<(i64, Option<String>)>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as("SELECT id, name FROM public.users WHERE id = ANY($1) ORDER BY id")
+        .bind(ids)
+        .fetch_all(pool)
+        .await
+}
+
+pub async fn audit_event_tools(pool: &PgPool, ids: &[i64]) -> Result<Vec<(i64, Option<String>)>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as("SELECT id, name FROM public.context_external_tools WHERE id = ANY($1) ORDER BY id")
+        .bind(ids)
+        .fetch_all(pool)
+        .await
+}
+
+pub async fn audit_event_quizzes(pool: &PgPool, ids: &[i64]) -> Result<Vec<(i64, Option<String>)>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as("SELECT id, title FROM public.quizzes WHERE id = ANY($1) ORDER BY id")
+        .bind(ids)
+        .fetch_all(pool)
+        .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct SubmissionCommentsPdfInfo {
+    pub id: i64,
+    pub course_id: i64,
+    pub score: Option<f64>,
+    pub anonymize_students: bool,
+    pub assignment_title: Option<String>,
+    pub course_name: Option<String>,
+    pub student_name: Option<String>,
+    pub account_name: Option<String>,
+}
+
+pub async fn find_submission_comments_pdf_info(
+    pool: &PgPool,
+    submission_id: i64,
+) -> Result<Option<SubmissionCommentsPdfInfo>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT s.id,
+                a.context_id AS course_id,
+                s.score::float8 AS score,
+                COALESCE(a.anonymous_grading, false) AS anonymize_students,
+                a.title AS assignment_title,
+                c.name AS course_name,
+                u.name AS student_name,
+                acc.name AS account_name
+         FROM public.submissions s
+         JOIN public.assignments a ON a.id = s.assignment_id AND a.context_type = 'Course'
+         JOIN public.courses c ON c.id = a.context_id
+         LEFT JOIN public.users u ON u.id = s.user_id
+         LEFT JOIN public.accounts acc ON acc.id = c.account_id
+         WHERE s.id = $1",
+    )
+    .bind(submission_id)
+    .fetch_optional(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct PdfCommentRow {
+    pub id: i64,
+    pub author_id: Option<i64>,
+    pub author_name: Option<String>,
+    pub comment: Option<String>,
+    pub draft: bool,
+    pub created_at: NaiveDateTime,
+}
+
+pub async fn list_submission_comments_for_pdf(
+    pool: &PgPool,
+    submission_id: i64,
+) -> Result<Vec<PdfCommentRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT sc.id, sc.author_id,
+                COALESCE(u.name, sc.author_name) AS author_name,
+                sc.comment,
+                COALESCE(sc.draft, false) AS draft,
+                sc.created_at
+         FROM public.submission_comments sc
+         LEFT JOIN public.users u ON u.id = sc.author_id
+         WHERE sc.submission_id = $1
+           AND sc.workflow_state <> 'deleted'
+           AND sc.provisional_grade_id IS NULL
+         ORDER BY sc.created_at ASC, sc.id ASC",
+    )
+    .bind(submission_id)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct OriginalityReportWithLinkRow {
+    pub id: i64,
+    pub submission_id: i64,
+    pub attachment_id: Option<i64>,
+    pub workflow_state: String,
+    pub originality_report_url: Option<String>,
+    pub updated_at: NaiveDateTime,
+    pub lti_link_resource_link_id: Option<String>,
+}
+
+pub async fn originality_reports_with_lti_link(
+    pool: &PgPool,
+    submission_id: i64,
+) -> Result<Vec<OriginalityReportWithLinkRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT o.id, o.submission_id, o.attachment_id, o.workflow_state,
+                o.originality_report_url, o.updated_at,
+                (SELECT l.resource_link_id FROM public.lti_links l
+                 WHERE l.linkable_type = 'OriginalityReport' AND l.linkable_id = o.id
+                 ORDER BY l.id ASC LIMIT 1) AS lti_link_resource_link_id
+         FROM public.originality_reports o
+         WHERE o.submission_id = $1 AND o.workflow_state <> 'deleted'
+         ORDER BY o.id ASC",
+    )
+    .bind(submission_id)
     .fetch_all(pool)
     .await
 }

@@ -13,11 +13,14 @@
 //!   `destroy`, plus named-reason fallback for `annotation_notification`.
 //! - `submissions#create`: named-reason fallback for `submit_homework`.
 
+mod audit_and_aliases;
 mod canvadoc_links;
 mod checkpoints;
+mod comments_pdf;
 mod files_and_comments;
 mod peer_reviews;
 mod pending;
+mod plagiarism;
 pub(crate) mod previews;
 pub(crate) mod read_state;
 mod reads;
@@ -409,7 +412,19 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/courses/{course_id}/assignments/{assignment_id}/anonymous_submissions/{anonymous_id}",
-            ported(get(previews::anonymous_preview_show)),
+            ported(
+                get(previews::anonymous_preview_show)
+                    .put(audit_and_aliases::anonymous_web_update)
+                    .patch(audit_and_aliases::anonymous_web_update)
+                    .post(audit_and_aliases::anonymous_web_update_override),
+            ),
+        )
+        .route(
+            "/courses/{course_id}/assignments/{assignment_id}/anonymous_submissions/{anonymous_id}/reassign",
+            ported(
+                put(audit_and_aliases::anonymous_web_redo)
+                    .post(audit_and_aliases::anonymous_web_redo_override),
+            ),
         )
         .route(
             "/courses/{course_id}/assignments/{assignment_id}/submissions/{submission_id}/reassign",
@@ -418,6 +433,81 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/courses/{course_id}/assignments/{assignment_id}/submissions/{submission_id}/turnitin/resubmit",
             ported(post(files_and_comments::web_resubmit_to_turnitin)),
+        )
+        .route(
+            "/courses/{course_id}/assignments/{assignment_id}/submissions/{submission_id}/vericite/resubmit",
+            ported(post(plagiarism::sub_resubmit_vericite)),
+        )
+        .route(
+            "/courses/{course_id}/assignments/{assignment_id}/submissions/{submission_id}/originality_report/{asset_string}",
+            ported(get(plagiarism::sub_originality_report)),
+        )
+        .route(
+            "/courses/{course_id}/assignments/{assignment_id}/submissions/{submission_id}/turnitin/{asset_string}",
+            ported(get(plagiarism::sub_turnitin_report)),
+        )
+        .route(
+            "/courses/{course_id}/assignments/{assignment_id}/submissions/{submission_id}/vericite/{asset_string}",
+            ported(get(plagiarism::sub_vericite_report)),
+        )
+        .route(
+            "/courses/{course_id}/assignments/{assignment_id}/anonymous_submissions/{anonymous_id}/originality_report/{asset_string}",
+            ported(get(plagiarism::anon_originality_report)),
+        )
+        .route(
+            "/courses/{course_id}/assignments/{assignment_id}/anonymous_submissions/{anonymous_id}/turnitin/{asset_string}",
+            ported(get(plagiarism::anon_turnitin_report)),
+        )
+        .route(
+            "/courses/{course_id}/assignments/{assignment_id}/anonymous_submissions/{anonymous_id}/vericite/{asset_string}",
+            ported(get(plagiarism::anon_vericite_report)),
+        )
+        .route(
+            "/courses/{course_id}/assignments/{assignment_id}/anonymous_submissions/{anonymous_id}/turnitin/resubmit",
+            ported(post(plagiarism::anon_resubmit_turnitin)),
+        )
+        .route(
+            "/courses/{course_id}/assignments/{assignment_id}/anonymous_submissions/{anonymous_id}/vericite/resubmit",
+            ported(post(plagiarism::anon_resubmit_vericite)),
+        )
+        .route(
+            "/courses/{course_id}/assignments/{assignment_id}/submissions/{submission_id}/audit_events",
+            ported(get(audit_and_aliases::audit_events)),
+        )
+        .route(
+            "/courses/{course_id}/submissions",
+            ported(
+                get(audit_and_aliases::course_submissions_index)
+                    .post(audit_and_aliases::course_submissions_create),
+            ),
+        )
+        .route(
+            "/courses/{course_id}/submissions/{id}",
+            ported(
+                get(audit_and_aliases::course_submissions_show)
+                    .put(audit_and_aliases::course_submissions_update)
+                    .patch(audit_and_aliases::course_submissions_update)
+                    .post(audit_and_aliases::course_submissions_update_override),
+            ),
+        )
+        .route(
+            "/accounts/{account_id}/submissions",
+            ported(
+                get(audit_and_aliases::account_submissions_index)
+                    .post(audit_and_aliases::account_submissions_create),
+            ),
+        )
+        .route(
+            "/accounts/{account_id}/submissions/{id}",
+            ported(
+                get(audit_and_aliases::account_submissions_show)
+                    .put(audit_and_aliases::account_submissions_update)
+                    .patch(audit_and_aliases::account_submissions_update),
+            ),
+        )
+        .route(
+            "/submissions/{submission_id}/comments",
+            ported(get(comments_pdf::index_pdf)),
         )
 }
 

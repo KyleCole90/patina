@@ -338,6 +338,30 @@ pub async fn post_with_headers(
     Ok(HttpFullResponse { status, headers: resp_headers, body: resp_body })
 }
 
+/// An HTTP/HTTPS GET with caller-supplied headers, returning status, response
+/// headers, and body.
+pub async fn get_with_headers(
+    url: &str,
+    headers: &[(&str, &str)],
+) -> Result<HttpFullResponse, HttpError> {
+    const TIMEOUT: Duration = Duration::from_secs(30);
+    let u = parse(url, None).ok_or(HttpError::Url)?;
+    let addrs: Vec<std::net::SocketAddr> =
+        tokio::net::lookup_host((u.host.as_str(), u.port)).await.map_err(|_| HttpError::Unresolvable)?.collect();
+    if addrs.is_empty() {
+        return Err(HttpError::Unresolvable);
+    }
+    let mut head = format!("GET {} HTTP/1.1\r\nAccept-Encoding: identity\r\n", u.path);
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("host") || k.eq_ignore_ascii_case("connection") {
+            continue;
+        }
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    let (status, _, resp_headers, resp_body) = send(&u, &addrs, head, &[], TIMEOUT, TIMEOUT).await?;
+    Ok(HttpFullResponse { status, headers: resp_headers, body: resp_body })
+}
+
 /// `Addressable::URI.form_encode`'s escaping: unreserved characters stay,
 /// a space is `+`, everything else is `%XX`.
 fn form_escape(s: &str) -> String {

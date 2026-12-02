@@ -303,8 +303,7 @@ async fn create_action(
                 .assignments
                 .get(&asg.id)
                 .is_some_and(|pa| p.grants(pa, me, "grade"));
-            let adm = p.grants(p.account(c.account), me, "read_as_admin")
-                || p.grants(p.account(c.account), me, "manage_admin_users");
+            let adm = p.grants(p.account(c.account), me, "read_as_admin");
             (g, adm)
         })
         .await?;
@@ -550,8 +549,7 @@ async fn destroy_action(
                 .assignments
                 .get(&asg.id)
                 .is_some_and(|pa| p.grants(pa, me, "grade"));
-            let adm = p.grants(p.account(c.account), me, "read_as_admin")
-                || p.grants(p.account(c.account), me, "manage_admin_users");
+            let adm = p.grants(p.account(c.account), me, "read_as_admin");
             (g, adm)
         })
         .await?;

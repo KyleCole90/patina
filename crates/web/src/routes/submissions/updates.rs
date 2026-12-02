@@ -127,6 +127,30 @@ pub(super) async fn section_api_create(
     .await
 }
 
+pub(super) async fn web_create_action_pub(
+    call: Call,
+    course_id: String,
+    assignment_id: String,
+    wants_json: bool,
+    lang: Option<String>,
+) -> Outcome {
+    create_submission_action(call, Some(course_id), None, assignment_id, false, wants_json, lang).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn web_update_action_pub(
+    call: Call,
+    course_id: String,
+    assignment_id: String,
+    user_id: String,
+    lang: Option<String>,
+    json: bool,
+    upload: Option<crate::file_store::UploadedFile>,
+    text: bool,
+) -> Outcome {
+    web_update_action(call, course_id, assignment_id, user_id, lang, json, upload, text).await
+}
+
 pub(super) async fn web_create(
     State(app): State<AppState>,
     Path((course_id, assignment_id)): Path<(String, String)>,
@@ -1421,21 +1445,15 @@ async fn api_update_action(
                 if attempt.is_some() {
                     sdb::set_submission_comment_attempt(pool, cid, attempt).await?;
                 }
-                if att_ids_csv.is_some()
-                    || comment_media_id.is_some()
-                    || comment_media_type.is_some()
-                    || provisional_grade_id.is_some()
-                {
-                    sg::update_submission_comment_extras(
-                        pool,
-                        cid,
-                        att_ids_csv.as_deref(),
-                        comment_media_id,
-                        comment_media_type,
-                        provisional_grade_id,
-                    )
-                    .await?;
-                }
+                sg::update_submission_comment_extras(
+                    pool,
+                    cid,
+                    Some(att_ids_csv.as_deref().unwrap_or("")),
+                    comment_media_id,
+                    comment_media_type,
+                    provisional_grade_id,
+                )
+                .await?;
                 if effective_provisional {
                     canvas_db::speedgrader_rows::touch_submissions(pool, &[sub.id], now).await?;
                     let payload = json!({
