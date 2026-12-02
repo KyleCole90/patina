@@ -32,6 +32,7 @@ const COURSE_OUTCOMES_RIGHTS: &[&str] = &[
     "read",
     "manage",
     "read_as_admin",
+    "use_student_view",
     "manage_files_add",
     "manage_files_edit",
     "manage_outcomes",
@@ -315,7 +316,7 @@ pub(crate) async fn insert_mastery_scales_js_env(
     Ok(())
 }
 
-fn outcomes_index_content(improved: bool, mastery_scales: bool) -> (Vec<&'static str>, Vec<&'static str>, String) {
+fn outcomes_index_content(locale: &str, improved: bool, mastery_scales: bool) -> (Vec<&'static str>, Vec<&'static str>, String) {
     let mut css = vec!["tinymce"];
     let mut js = Vec::new();
     if improved {
@@ -324,18 +325,20 @@ fn outcomes_index_content(improved: bool, mastery_scales: bool) -> (Vec<&'static
         css.push("learning_outcomes");
         js.push("learning_outcomes");
     }
+    let h1 = crate::page::nav::esc(&crate::i18n::t(locale, "titles.learning_outcomes", "Learning Outcomes", &[]));
     let body = if improved || mastery_scales {
         css.push("proficiency_table");
         js.push("outcome_management");
-        "<h1 class=\"screenreader-only\">Learning Outcomes</h1>\n\n\n\n    <div id=\"outcome_management\"></div>\n    <div id=\"outcomes\" style=\"display: none;\"></div>\n".to_string()
+        format!("<h1 class=\"screenreader-only\">{h1}</h1>\n\n\n\n    <div id=\"outcome_management\"></div>\n    <div id=\"outcomes\" style=\"display: none;\"></div>\n")
     } else {
-        "<h1 class=\"screenreader-only\">Learning Outcomes</h1>\n\n\n\n  <div id=\"outcomes\"></div>\n".to_string()
+        format!("<h1 class=\"screenreader-only\">{h1}</h1>\n\n\n\n  <div id=\"outcomes\"></div>\n")
     };
     (css, js, body)
 }
 
-async fn course_outcomes_page(req: Req, raw_course: String) -> Result<Response, Fallback> {
+async fn course_outcomes_page(mut req: Req, raw_course: String) -> Result<Response, Fallback> {
     let course_id: i64 = raw_course.parse().map_err(|_| Fallback("non-numeric id"))?;
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load(&req, &shell, course_id, COURSE_OUTCOMES_RIGHTS).await?;
     if !ctx.can("read") {
@@ -443,15 +446,22 @@ async fn course_outcomes_page(req: Req, raw_course: String) -> Result<Response, 
 
     env.insert("IMPROVED_OUTCOMES_MANAGEMENT".into(), json!(improved));
 
-    let (css_bundles, js_bundles, content) = outcomes_index_content(improved, mastery_scales);
+    let l = shell.locale.as_str();
+    let (css_bundles, js_bundles, content) = outcomes_index_content(l, improved, mastery_scales);
 
+    let student_view_button = (ctx.can("use_student_view") && !ctx.tab_hidden(nav::TAB_OUTCOMES))
+        .then(|| format!("/courses/{course_id}/student_view/1"));
     let page_spec = ctx.page(Page {
-        title: Some("Learning Outcomes".into()),
+        title: Some(crate::i18n::t(l, "titles.learning_outcomes", "Learning Outcomes", &[])),
         js_bundles,
         css_bundles,
         env,
-        crumbs: vec![Crumb::link("Outcomes", format!("/courses/{course_id}/outcomes"))],
+        crumbs: vec![Crumb::link(
+            crate::i18n::t(l, "crumbs.outcomes", "Outcomes", &[]),
+            format!("/courses/{course_id}/outcomes"),
+        )],
         active_tab: Some("outcomes"),
+        student_view_button,
         context_in_env: true,
         content,
         ..Page::default()
@@ -459,8 +469,9 @@ async fn course_outcomes_page(req: Req, raw_course: String) -> Result<Response, 
     page::render(&req, &shell, page_spec).await
 }
 
-async fn account_outcomes_page(req: Req, raw_account: String) -> Result<Response, Fallback> {
+async fn account_outcomes_page(mut req: Req, raw_account: String) -> Result<Response, Fallback> {
     let account_id = page::account_id_param(&req, &raw_account).await?;
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let ctx = AccountShell::load(&req, &shell, account_id, ACCOUNT_OUTCOMES_RIGHTS).await?;
     if !ctx.can("read") {
@@ -593,14 +604,18 @@ async fn account_outcomes_page(req: Req, raw_account: String) -> Result<Response
     let improved = flag_on_target(&fenv, &root_t, "improved_outcomes_management").await?;
     env.insert("IMPROVED_OUTCOMES_MANAGEMENT".into(), json!(improved));
 
-    let (css_bundles, js_bundles, content) = outcomes_index_content(improved, mastery_scales);
+    let l = shell.locale.as_str();
+    let (css_bundles, js_bundles, content) = outcomes_index_content(l, improved, mastery_scales);
 
     let page_spec = ctx.page(Page {
-        title: Some("Learning Outcomes".into()),
+        title: Some(crate::i18n::t(l, "titles.learning_outcomes", "Learning Outcomes", &[])),
         js_bundles,
         css_bundles,
         env,
-        crumbs: vec![Crumb::link("Outcomes", format!("/accounts/{account_id}/outcomes"))],
+        crumbs: vec![Crumb::link(
+            crate::i18n::t(l, "crumbs.outcomes", "Outcomes", &[]),
+            format!("/accounts/{account_id}/outcomes"),
+        )],
         active_tab: Some("outcomes"),
         context_in_env: true,
         content,
@@ -610,12 +625,13 @@ async fn account_outcomes_page(req: Req, raw_account: String) -> Result<Response
 }
 
 async fn course_rubrics_page(
-    req: Req,
+    mut req: Req,
     raw_course: String,
     rubric_id_opt: Option<String>,
 ) -> Result<Response, Fallback> {
     let course_id: i64 = raw_course.parse().map_err(|_| Fallback("non-numeric id"))?;
     let is_show = rubric_id_opt.is_some();
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load(&req, &shell, course_id, COURSE_OUTCOMES_RIGHTS).await?;
     if !ctx.can("manage_rubrics") && !ctx.can("read_rubrics") {
@@ -682,6 +698,9 @@ async fn course_rubrics_page(
     }
 
     if !enhanced {
+        if shell.locale != "en" {
+            return Err(Fallback("legacy rubrics HTML in non-English locale"));
+        }
         let legacy = build_legacy_rubrics_page(
             &req,
             pool,
@@ -708,11 +727,12 @@ async fn course_rubrics_page(
         .filter(|s| !s.is_empty())
         .unwrap_or(ctx.course.name.as_deref().unwrap_or(""));
     let rubrics_url = format!("/courses/{course_id}/rubrics");
+    let rubrics_label = crate::i18n::t_inferred(shell.locale.as_str(), "Rubrics", &[]);
     env.insert(
         "breadcrumbs".into(),
         json!([
             { "name": course_crumb_name, "url": format!("/courses/{course_id}") },
-            { "name": "Rubrics", "url": rubrics_url },
+            { "name": rubrics_label, "url": rubrics_url },
         ]),
     );
     env.insert("enhanced_rubrics_enabled".into(), json!(true));
@@ -732,12 +752,13 @@ async fn course_rubrics_page(
 }
 
 async fn account_rubrics_page(
-    req: Req,
+    mut req: Req,
     raw_account: String,
     rubric_id_opt: Option<String>,
 ) -> Result<Response, Fallback> {
     let account_id: i64 = raw_account.parse().map_err(|_| Fallback("non-numeric id"))?;
     let is_show = rubric_id_opt.is_some();
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let ctx = AccountShell::load(&req, &shell, account_id, ACCOUNT_OUTCOMES_RIGHTS).await?;
     if !ctx.can("manage_rubrics") && !ctx.can("read_rubrics") {
@@ -798,6 +819,9 @@ async fn account_rubrics_page(
     }
 
     if !enhanced {
+        if shell.locale != "en" {
+            return Err(Fallback("legacy rubrics HTML in non-English locale"));
+        }
         let legacy = build_legacy_rubrics_page(
             &req,
             pool,
@@ -818,11 +842,12 @@ async fn account_rubrics_page(
     }
 
     let rubrics_url = format!("/accounts/{account_id}/rubrics");
+    let rubrics_label = crate::i18n::t_inferred(shell.locale.as_str(), "Rubrics", &[]);
     env.insert(
         "breadcrumbs".into(),
         json!([
             { "name": ctx.account.name, "url": format!("/accounts/{account_id}") },
-            { "name": "Rubrics", "url": rubrics_url },
+            { "name": rubrics_label, "url": rubrics_url },
         ]),
     );
     env.insert("enhanced_rubrics_enabled".into(), json!(true));

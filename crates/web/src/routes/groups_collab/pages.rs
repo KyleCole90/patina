@@ -37,7 +37,7 @@ pub async fn course_groups_html(
     page::serve(app, req, move |req| course_groups_page(req, course_id, headers)).await
 }
 
-async fn course_groups_page(req: Req, raw_course: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
+async fn course_groups_page(mut req: Req, raw_course: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     let course_id: i64 = raw_course.parse().map_err(|_| Fallback("non-numeric id"))?;
     if req.params.has("collaboration_state")
         || req.params.has("filter")
@@ -47,6 +47,7 @@ async fn course_groups_page(req: Req, raw_course: String, headers: axum::http::H
         return Err(Fallback("groups HTML with query filters"));
     }
 
+    req.ctx.localized = true;
     let shell = Shell::load_k5(&req).await?;
     let extra = &[
         "read_roster",
@@ -97,12 +98,24 @@ async fn course_groups_page(req: Req, raw_course: String, headers: axum::http::H
         env.insert("student_context_card_tools".into(), json!([]));
     }
 
+    let l = shell.locale.as_str();
     let crumbs = vec![
-        Crumb::link("People", format!("/courses/{course_id}/users")),
-        Crumb::link("Groups", format!("/courses/{course_id}/groups")),
+        Crumb::link(
+            crate::i18n::t(l, "crumbs.people", "People", &[]),
+            format!("/courses/{course_id}/users"),
+        ),
+        Crumb::link(
+            crate::i18n::t(l, "crumbs.groups", "Groups", &[]),
+            format!("/courses/{course_id}/groups"),
+        ),
     ];
 
-    let title = format!("Course Groups: {course_name}");
+    let title_prefix = if can_manage_any {
+        crate::i18n::t(l, "groups.context_manage_groups.page_title", "Course Groups", &[])
+    } else {
+        crate::i18n::t(l, "groups.context_groups.page_title", "Course Groups", &[])
+    };
+    let title = crate::i18n::join_title(l, &[&title_prefix, &course_name]);
     let k5_nick = if ctx.elementary_subject() {
         let friendly = canvas_policy::facts::Settings::parse(course.settings.as_deref())
             .str("alt_name")
@@ -205,8 +218,9 @@ pub async fn account_groups_html(
     page::serve(app, req, move |req| account_groups_page(req, account_id)).await
 }
 
-async fn account_groups_page(req: Req, raw_account: String) -> Result<Response, Fallback> {
+async fn account_groups_page(mut req: Req, raw_account: String) -> Result<Response, Fallback> {
     let account_id: i64 = raw_account.parse().map_err(|_| Fallback("non-numeric id"))?;
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let extra = &[
         "read_roster",
@@ -259,14 +273,22 @@ async fn account_groups_page(req: Req, raw_account: String) -> Result<Response, 
     env.insert("permissions".into(), Value::Object(js_perms));
     env.insert("IS_LARGE_ROSTER".into(), json!(true));
 
+    let l = shell.locale.as_str();
     let acc_name = acc.name.unwrap_or_default();
+    let title_prefix = crate::i18n::t(l, "groups.context_manage_groups.page_title_accounts", "Account Groups", &[]);
     let page_spec = ctx.page(Page {
-        title: Some(format!("Account Groups: {acc_name}")),
+        title: Some(crate::i18n::join_title(l, &[&title_prefix, &acc_name])),
         js_bundles: vec!["manage_groups"],
         env,
         crumbs: vec![
-            Crumb::link("Users", format!("/accounts/{account_id}/users")),
-            Crumb::link("Groups", format!("/accounts/{account_id}/groups")),
+            Crumb::link(
+                crate::i18n::t(l, "crumbs.users", "Users", &[]),
+                format!("/accounts/{account_id}/users"),
+            ),
+            Crumb::link(
+                crate::i18n::t(l, "crumbs.groups", "Groups", &[]),
+                format!("/accounts/{account_id}/groups"),
+            ),
         ],
         active_tab: Some("users"),
         instui_topnav: true,
@@ -420,11 +442,12 @@ pub async fn groups_index_html(State(app): State<AppState>, req: Request) -> Res
 }
 
 /// `GroupsController#index` without a context (`groups/index.html.erb`).
-async fn groups_index_page(req: Req) -> Result<Response, Fallback> {
+async fn groups_index_page(mut req: Req) -> Result<Response, Fallback> {
     use canvas_policy::ids::{CourseId, UserId};
     if req.params.has("context_type") || req.path != "/groups" {
         return Err(Fallback("groups/index HTML view"));
     }
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let pool = req.ctx.app.db.default_pool();
     let me = shell.user.id;
@@ -507,19 +530,31 @@ async fn groups_index_page(req: Req) -> Result<Response, Fallback> {
         r.term_name.as_deref().filter(|n| r.context_type == "Course" && *n != "Default Term").unwrap_or("").to_string()
     };
 
+    let l = shell.locale.as_str();
     let instui_nav = shell.flag(Owner::Root, "instui_nav");
-    let mut html = String::from("<span class=\"screenreader-only\">\n  <h1>Groups</h1>\n</span>\n");
+    let sr_h1 = esc(&crate::i18n::t(l, "groups.index.no_groupsheading", "Groups", &[]));
+    let cur_h = esc(&crate::i18n::t(l, "groups.index.heading_current_groups", "Current Groups", &[]));
+    let prev_h = esc(&crate::i18n::t(l, "groups.index.heading_previous_groups", "Previous Groups", &[]));
+    let no_groups = esc(&crate::i18n::t(l, "groups.index.no_groups", "No Groups", &[]));
+    let col_group = esc(&crate::i18n::t_inferred(l, "Group", &[]));
+    let col_course = esc(&crate::i18n::t_inferred(l, "Course", &[]));
+    let col_term = esc(&crate::i18n::t_inferred(l, "Term", &[]));
+    let mut html = format!("<span class=\"screenreader-only\">\n  <h1>{sr_h1}</h1>\n</span>\n");
     if instui_nav {
-        html.push_str("    <div id=\"react-instui-topnav\"></div>\n    <div class=\"page_header_container\">\n      <h1 class=\"page_header\">Current Groups</h1>\n    </div>\n");
+        html.push_str(&format!(
+            "    <div id=\"react-instui-topnav\"></div>\n    <div class=\"page_header_container\">\n      <h1 class=\"page_header\">{cur_h}</h1>\n    </div>\n"
+        ));
     } else {
-        html.push_str("    <h2>Current Groups</h2>\n");
+        html.push_str(&format!("    <h2>{cur_h}</h2>\n"));
     }
-    let head = "      <thead>\n        <tr>\n          <th scope=\"col\" class=\"course-list-group-column\">Group</th>\n          <th scope=\"col\" class=\"course-list-course-title-column course-list-no-left-border\">Course</th>\n          <th scope=\"col\" class=\"course-list-term-column course-list-no-left-border\">Term</th>\n        </tr>\n      </thead>\n";
+    let head = format!(
+        "      <thead>\n        <tr>\n          <th scope=\"col\" class=\"course-list-group-column\">{col_group}</th>\n          <th scope=\"col\" class=\"course-list-course-title-column course-list-no-left-border\">{col_course}</th>\n          <th scope=\"col\" class=\"course-list-term-column course-list-no-left-border\">{col_term}</th>\n        </tr>\n      </thead>\n"
+    );
     if current.is_empty() {
-        html.push_str("    No Groups\n");
+        html.push_str(&format!("    {no_groups}\n"));
     } else {
         html.push_str("    <table id=\"current_groups_table\" class=\"ic-Table ic-Table--bordered\">\n");
-        html.push_str(head);
+        html.push_str(&head);
         html.push_str("      <tbody>\n");
         for r in &current {
             let t = term(r);
@@ -534,12 +569,12 @@ async fn groups_index_page(req: Req) -> Result<Response, Fallback> {
         }
         html.push_str("      </tbody>\n    </table>\n");
     }
-    html.push_str("\n  <h2>Previous Groups</h2>\n");
+    html.push_str(&format!("\n  <h2>{prev_h}</h2>\n"));
     if previous.is_empty() {
-        html.push_str("    No Groups\n");
+        html.push_str(&format!("    {no_groups}\n"));
     } else {
         html.push_str("    <table id=\"previous_groups_table\" class=\"ic-Table ic-Table--bordered\">\n");
-        html.push_str(head);
+        html.push_str(&head);
         for r in &previous {
             let name = esc(r.name.as_deref().unwrap_or(""));
             let link = if rights.get(&r.context_id).is_some_and(|(_, roster)| *roster) {
@@ -560,12 +595,14 @@ async fn groups_index_page(req: Req) -> Result<Response, Fallback> {
         }
         html.push_str("    </table>\n");
     }
+    let groups_crumb = crate::i18n::t(l, "crumbs.groups", "Groups", &[]);
     let page = Page {
-        title: Some("Groups".into()),
-        crumbs: vec![Crumb::text("Groups")],
+        title: Some(groups_crumb.clone()),
+        crumbs: vec![Crumb::text(groups_crumb)],
         js_bundles: vec!["current_groups"],
         css_bundles: vec!["course_list"],
         instui_topnav: true,
+        js_env_from_view: true,
         content: html,
         ..Page::default()
     };
@@ -628,7 +665,7 @@ pub async fn context_group_show_html(
 
 /// `membership_feed` is `@context_membership.feed_code` when `get_context` found one.
 async fn group_show_page(
-    req: Req,
+    mut req: Req,
     raw_id: String,
     headers: axum::http::HeaderMap,
     membership_feed: Option<String>,
@@ -642,6 +679,7 @@ async fn group_show_page(
         return Err(Fallback("groups#show join/leave"));
     }
 
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let extra = &["update", "create_forum", "read_announcements", "moderate_forum"];
     let ctx = GroupShell::load(&req, &shell, gid, extra).await?;
@@ -778,6 +816,19 @@ async fn group_show_page(
         None
     };
 
+    let l = shell.locale.as_str();
+    if l != "en" && (show_welcome || show_cc_prefs || stream_html.is_some()) {
+        return Err(Fallback("groups#show welcome/stream in non-English locale"));
+    }
+    let info_lbl = esc(&crate::i18n::t(l, "global_message_icons.information", "information", &[]));
+    let recent_in = esc(&crate::i18n::t(
+        l,
+        "shared.recent_activity.recent_activity_in_course",
+        "Recent Activity in %{course_or_group}",
+        &[("course_or_group", &gname)],
+    ));
+    let edit_grp = esc(&crate::i18n::t(l, "groups.show.edit_group", "Edit Group", &[]));
+    let new_ann = esc(&crate::i18n::t(l, "groups.show.new_announcement", "Announcement", &[]));
     let mut content = String::with_capacity(2048);
     content.push_str("<div id=\"group_messages\">\n<div id='announcementWrapper'>\n</div>\n");
     if show_welcome {
@@ -787,7 +838,7 @@ async fn group_show_page(
             "You don't have any courses, so this page won't be very exciting for now.\nOnce you've created or signed up for courses, you'll start to see\nconversations from all of your classes."
         };
         content.push_str(&format!(
-            "<div class=\"ic-notification\">\n  <div class=\"ic-notification__icon\" role=\"presentation\">\n    <i class=\"icon-info\"></i>\n    <span class=\"screenreader-only\">\n      information\n    </span>\n  </div>\n  <div class=\"ic-notification__content\">\n    <div class=\"ic-notification__message\">\n      <h4 class=\"ic-notification__title\">\n        Welcome to Canvas!\n      </h4>\n      <span class=\"notification_message\">\n        {msg}\n      <span>\n    </div>\n  </div>\n</div>\n"
+            "<div class=\"ic-notification\">\n  <div class=\"ic-notification__icon\" role=\"presentation\">\n    <i class=\"icon-info\"></i>\n    <span class=\"screenreader-only\">\n      {info_lbl}\n    </span>\n  </div>\n  <div class=\"ic-notification__content\">\n    <div class=\"ic-notification__message\">\n      <h4 class=\"ic-notification__title\">\n        Welcome to Canvas!\n      </h4>\n      <span class=\"notification_message\">\n        {msg}\n      <span>\n    </div>\n  </div>\n</div>\n"
         ));
     }
     if show_cc_prefs {
@@ -798,58 +849,70 @@ async fn group_show_page(
     if let Some(h) = &stream_html {
         content.push_str(h);
     } else if instui_nav {
+        let _ = esc_name;
         content.push_str(&format!(
-            "<div class=\"page_header_container\">\n  <h1 class=\"page_header\">\n    Recent Activity in {esc_name}\n  </h1>\n  <div class=\"actions_buttons-container\">\n"
+            "<div class=\"page_header_container\">\n  <h1 class=\"page_header\">\n    {recent_in}\n  </h1>\n  <div class=\"actions_buttons-container\">\n"
         ));
         if can_create_ann {
             content.push_str(&format!(
-                "    <a href=\"/groups/{gid}/announcements#new\" title=\"Add Announcement\" id=\"add-announcement\" class=\"Button button-sidebar-wide hide-on-mobile\">\n      <i class=\"icon-plus\" role=\"presentation\"></i>\n      Announcement\n    </a>\n"
+                "    <a href=\"/groups/{gid}/announcements#new\" title=\"Add Announcement\" id=\"add-announcement\" class=\"Button button-sidebar-wide hide-on-mobile\">\n      <i class=\"icon-plus\" role=\"presentation\"></i>\n      {new_ann}\n    </a>\n"
             ));
         }
         if can_update {
-            content.push_str(
-                "    <a href=\"#\" id=\"edit_group\" title=\"Edit Group\" class=\"Button Button--primary button-sidebar-wide\">\n      <i class=\"icon-edit\" role=\"presentation\"></i>\n      Edit Group\n    </a>\n    <div id=\"student-group-dialog-mount-point\"></div>\n",
-            );
+            content.push_str(&format!(
+                "    <a href=\"#\" id=\"edit_group\" title=\"Edit Group\" class=\"Button Button--primary button-sidebar-wide\">\n      <i class=\"icon-edit\" role=\"presentation\"></i>\n      {edit_grp}\n    </a>\n    <div id=\"student-group-dialog-mount-point\"></div>\n"
+            ));
         }
         if can_create_ann {
             content.push_str(&format!(
-                "    <a href=\"/groups/{gid}/announcements#new\" title=\"Add Announcement\" id=\"add-announcement\" class=\"Button button-sidebar-wide show-only-on-mobile\">\n      <i class=\"icon-plus\" role=\"presentation\"></i>\n      Announcement\n    </a>\n"
+                "    <a href=\"/groups/{gid}/announcements#new\" title=\"Add Announcement\" id=\"add-announcement\" class=\"Button button-sidebar-wide show-only-on-mobile\">\n      <i class=\"icon-plus\" role=\"presentation\"></i>\n      {new_ann}\n    </a>\n"
             ));
         }
         content.push_str("  </div>\n</div>\n");
     } else {
+        let _ = esc_name;
         content.push_str(&format!(
-            "<div class=\"page_header_container\">\n    <h2 class=\"recent-activity-header\">\n        Recent Activity in {esc_name}\n    </h2>\n</div>\n"
+            "<div class=\"page_header_container\">\n    <h2 class=\"recent-activity-header\">\n        {recent_in}\n    </h2>\n</div>\n"
         ));
     }
     if stream_html.is_none() {
         content.push_str("<ul class=\"recent_activity unstyled_list\">\n</ul>\n");
     }
     if stream_html.is_none() && !show_welcome {
-        content.push_str(
-            "<div class=\"ic-notification\">\n  <div class=\"ic-notification__icon\" role=\"presentation\">\n    <i class=\"icon-info\"></i>\n    <span class=\"screenreader-only\">\n      information\n    </span>\n  </div>\n  <div class=\"ic-notification__content\">\n    <div class=\"ic-notification__message\">\n      <div class=\"ic-notification__title no_recent_messages\">\n        No Recent Messages\n      </div>\n      <span class=\"notification_message\">\n      You don&#39;t have any messages to show in your stream yet.  Once you\nbegin participating in your courses you&#39;ll see this stream fill up\nwith messages from discussions, grading updates, private messages between\nyou and other users, etc.\n      </span>\n    </div>\n  </div>\n</div>\n",
-        );
+        let no_msgs = esc(&crate::i18n::t(l, "shared.no_recent_activity.no_recent_messages", "No Recent Messages", &[]));
+        let empty_msg = esc(&crate::i18n::t(
+            l,
+            "shared.no_recent_activity.empty_stream_message",
+            "You don't have any messages to show in your stream yet.  Once you\nbegin participating in your courses you'll see this stream fill up\nwith messages from discussions, grading updates, private messages between\nyou and other users, etc.\n",
+            &[],
+        ));
+        let empty_msg = empty_msg.trim_end_matches('\n');
+        content.push_str(&format!(
+            "<div class=\"ic-notification\">\n  <div class=\"ic-notification__icon\" role=\"presentation\">\n    <i class=\"icon-info\"></i>\n    <span class=\"screenreader-only\">\n      {info_lbl}\n    </span>\n  </div>\n  <div class=\"ic-notification__content\">\n    <div class=\"ic-notification__message\">\n      <div class=\"ic-notification__title no_recent_messages\">\n        {no_msgs}\n      </div>\n      <span class=\"notification_message\">\n      {empty_msg}\n      </span>\n    </div>\n  </div>\n</div>\n"
+        ));
     }
     content.push_str("</div>\n");
 
     let mut right_side = String::with_capacity(1024);
     if !instui_nav {
         if can_update {
-            right_side.push_str(
-                "<div>\n  <a href=\"#\" id=\"edit_group\" title=\"Edit Group\" class=\"Button button-sidebar-wide\">\n    <i class=\"icon-edit\" role=\"presentation\"></i>\n    Edit Group\n  </a>\n</div>\n<div id=\"student-group-dialog-mount-point\"></div>\n",
-            );
+            right_side.push_str(&format!(
+                "<div>\n  <a href=\"#\" id=\"edit_group\" title=\"Edit Group\" class=\"Button button-sidebar-wide\">\n    <i class=\"icon-edit\" role=\"presentation\"></i>\n    {edit_grp}\n  </a>\n</div>\n<div id=\"student-group-dialog-mount-point\"></div>\n"
+            ));
         }
         if can_create_ann {
             right_side.push_str(&format!(
-                "<div>\n  <a href=\"/groups/{gid}/announcements#new\" title=\"Add Announcement\" id=\"add-announcement\" class=\"Button button-sidebar-wide\">\n    <i class=\"icon-plus\" role=\"presentation\"></i>\n    Announcement\n  </a>\n</div>\n"
+                "<div>\n  <a href=\"/groups/{gid}/announcements#new\" title=\"Add Announcement\" id=\"add-announcement\" class=\"Button button-sidebar-wide\">\n    <i class=\"icon-plus\" role=\"presentation\"></i>\n    {new_ann}\n  </a>\n</div>\n"
             ));
         }
     }
+    let coming_up = esc(&crate::i18n::t(l, "groups.show.coming_up", "Coming Up", &[]));
+    let view_cal = esc(&crate::i18n::t(l, "shared.event_list.links.view_calendar", "View Calendar", &[]));
     right_side.push_str(&format!(
-        "<div class=\"events_list\n  coming_up\"\n>\n  <div class=\"h2 shared-space\">\n    <h2>Coming Up</h2>\n      <a\n        class='event-list-view-calendar icon-calendar-day standalone-icon element_toggler_inst_focus_ring'\n        href='{}/calendar?include_contexts=group_{gid}'\n      >\n        View Calendar\n      </a>\n  </div>\n  <ul class=\"right-side-list events\">\n",
+        "<div class=\"events_list\n  coming_up\"\n>\n  <div class=\"h2 shared-space\">\n    <h2>{coming_up}</h2>\n      <a\n        class='event-list-view-calendar icon-calendar-day standalone-icon element_toggler_inst_focus_ring'\n        href='{}/calendar?include_contexts=group_{gid}'\n      >\n        {view_cal}\n      </a>\n  </div>\n  <ul class=\"right-side-list events\">\n",
         shell.base_url
     ));
-    right_side.push_str(&upcoming_events_html(&upcoming, &shell.base_url, now));
+    right_side.push_str(&upcoming_events_html(l, &upcoming, &shell.base_url, now));
     right_side.push_str("  </ul>\n</div>\n");
 
     let full_name = if let Some(pc) = &ctx.parent_course {
@@ -864,16 +927,17 @@ async fn group_show_page(
     } else {
         format!("{gname}: ")
     };
-    let title = format!("{gname}: {full_name}");
+    let title = crate::i18n::join_title(l, &[&gname, &full_name]);
 
     let feed = match membership_feed {
         Some(code) => Some(code),
         None if grow.workflow_state == "available" => Some(format!("group_{}", grow.uuid)),
         None => None,
     };
+    let feed_title = esc(&crate::i18n::t(l, "groups.group_atom_feed", "Group Atom Feed", &[]));
     let head_extra = feed.map_or(String::new(), |code| {
         format!(
-            "<link rel=\"alternate\" type=\"application/atom+xml\" title=\"Group Atom Feed\" href=\"{}/feeds/groups/{code}.atom\" />",
+            "<link rel=\"alternate\" type=\"application/atom+xml\" title=\"{feed_title}\" href=\"{}/feeds/groups/{code}.atom\" />",
             shell.base_url
         )
     });
@@ -956,7 +1020,7 @@ fn group_as_json_for_show(g: &gdb::GroupShowRow) -> Value {
 /// `GET /groups/:group_id/users` (`ContextController#roster` for `Group`).
 /// With the request headers, a refused viewer gets the 401 page.
 pub(crate) async fn group_roster_page_with_headers(
-    req: Req,
+    mut req: Req,
     raw_group: String,
     headers: Option<axum::http::HeaderMap>,
 ) -> Result<Response, Fallback> {
@@ -966,6 +1030,7 @@ pub(crate) async fn group_roster_page_with_headers(
     let gid: i64 = raw_group
         .parse()
         .map_err(|_| Fallback("non-numeric group_id"))?;
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     if shell.avatars_enabled {
         return Err(Fallback("group roster with avatars enabled"));
@@ -1019,14 +1084,35 @@ pub(crate) async fn group_roster_page_with_headers(
     )
     .await;
 
+    let l = shell.locale.as_str();
     let is_teacher = ctx.can("manage_students");
     let gname = ctx.group.name.clone().unwrap_or_default();
+    let people_lbl = crate::i18n::t_inferred(l, "People", &[]);
+    let people_esc = esc(&people_lbl);
+    let view_services = esc(&crate::i18n::t(
+        l,
+        "context.roster_right_side.links.view_services",
+        "View Registered Services",
+        &[],
+    ));
+    let grp_members = esc(&crate::i18n::t(
+        l,
+        "context.roster.group_members",
+        "Group Members",
+        &[],
+    ));
+    let teachers_tas = esc(&crate::i18n::t(
+        l,
+        "context.roster.teachers_and_tas",
+        "Teachers & TAs",
+        &[],
+    ));
 
     let mut content = String::with_capacity(2048);
     content.push_str(&format!(
         "<div class=\"ic-Action-header\">\n\
            <div class=\"ic-Action-header__Primary\">\n\
-             <h1 class=\"screenreader-only\">People</h1>\n\
+             <h1 class=\"screenreader-only\">{people_esc}</h1>\n\
            </div>\n\
            <div class=\"ic-Action-header__Secondary\">\n\
              <div id=\"people-options\" class=\"al-dropdown__container\" style=\"position: relative;\">\n\
@@ -1036,7 +1122,7 @@ pub(crate) async fn group_roster_page_with_headers(
                </button>\n\
                <ul class=\"al-options\" role=\"menu\" tabindex=\"0\" aria-hidden=\"true\">\n\
                  <li role=\"presentation\">\n\
-                   <a href=\"/groups/{gid}/user_services\"><i class=\"icon-link\"></i>View Registered Services</a>\n\
+                   <a href=\"/groups/{gid}/user_services\"><i class=\"icon-link\"></i>{view_services}</a>\n\
                  </li>\n\
                </ul>\n\
              </div>\n\
@@ -1044,7 +1130,7 @@ pub(crate) async fn group_roster_page_with_headers(
          </div>\n\
          <div class=\"roster-container\">\n\
            <div class=\"roster roster-column student_roster\">\n\
-             <h2>Group Members</h2>\n\
+             <h2>{grp_members}</h2>\n\
              <ul class=\"user-list\">\n"
     ));
 
@@ -1078,11 +1164,11 @@ pub(crate) async fn group_roster_page_with_headers(
     content.push_str("    </ul>\n  </div>\n");
 
     if let Some(pc) = &ctx.parent_course {
-        content.push_str(
+        content.push_str(&format!(
             "  <div class=\"roster roster-column teacher_roster\">\n\
-               <h2>Teachers &amp; TAs</h2>\n\
-               <ul class=\"user-list\">\n",
-        );
+               <h2>{teachers_tas}</h2>\n\
+               <ul class=\"user-list\">\n"
+        ));
         for t in &instructors {
             let name = t.name.as_deref().unwrap_or("");
             let short = t.short_name.as_deref().unwrap_or(name);
@@ -1114,13 +1200,15 @@ pub(crate) async fn group_roster_page_with_headers(
     }
     content.push_str("</div>\n");
 
+    let grp_roster = crate::i18n::t_inferred(l, "Group Roster", &[]);
     let page = ctx.page(Page {
-        title: Some(format!("Group Roster: {gname}")),
+        title: Some(crate::i18n::join_title(l, &[&grp_roster, &gname])),
         js_bundles: vec!["context_roster_groups"],
         css_bundles: vec!["roster", "addpeople"],
-        crumbs: vec![Crumb::link("People", format!("/groups/{gid}/users"))],
+        crumbs: vec![Crumb::link(people_lbl, format!("/groups/{gid}/users"))],
         active_tab: Some("people"),
         instui_topnav: true,
+        js_env_from_view: true,
         content,
         ..Page::default()
     });
@@ -1292,33 +1380,47 @@ fn redirect_with_flash(
 /// `shared/_event_list` (`upcoming: true`, `period: :one_week`) items: the first three shown
 /// (four when there are exactly four), the rest hidden behind "N more in the next week".
 fn upcoming_events_html(
+    l: &str,
     events: &[(i64, Option<String>, Option<chrono::NaiveDateTime>)],
     base_url: &str,
     now: chrono::NaiveDateTime,
 ) -> String {
     use chrono::Datelike;
     if events.is_empty() {
-        return "    <li>\n      <small>\n          Nothing for the next week\n      </small>\n    </li>\n".to_string();
+        let nothing = esc(&crate::i18n::t(
+            l,
+            "shared.event_list.nothing_one_week",
+            "Nothing for the next week",
+            &[],
+        ));
+        return format!("    <li>\n      <small>\n          {nothing}\n      </small>\n    </li>\n");
     }
     let mut sorted: Vec<_> = events.iter().collect();
     sorted.sort_by_key(|(_, title, start)| (start.is_none(), *start, title.as_deref().unwrap_or("").to_lowercase()));
     let shown = if sorted.len() == 4 { 4 } else { 3 };
+    let ev_aria = esc(&crate::i18n::t_inferred(l, "Event", &[]));
     let mut out = String::new();
     for (i, (_, title, start)) in sorted.iter().enumerate() {
         let style = if i >= shown { "display: none;" } else { "" };
         let (month, year, when) = match start {
-            Some(t) => (t.month(), t.year(), canvas_serializers::locked_for::datetime_string_event(*t, now)),
+            Some(t) => (t.month(), t.year(), crate::i18n::datetime_string_event(l, *t, now)),
             None => (now.month(), now.year(), String::new()),
         };
         out.push_str(&format!(
-            "      \n<li style=\"{style}\" class=\"event\">\n\n\n  <a\n    data-track-category=\"dashboard\"\n    data-track-label=\"recent event\"\n    href=\"{base_url}/calendar?month={month}&amp;year={year}\"\n  >\n    <i class=\"icon-calendar-day\" aria-label=\"Event\"></i>\n    <div class=\"event-details\">\n      <b class=\"event-details__title\">{}</b>\n      <p>\n          {when}\n      </p>\n    </div>\n  </a>\n\n\n</li>\n\n",
+            "      \n<li style=\"{style}\" class=\"event\">\n\n\n  <a\n    data-track-category=\"dashboard\"\n    data-track-label=\"recent event\"\n    href=\"{base_url}/calendar?month={month}&amp;year={year}\"\n  >\n    <i class=\"icon-calendar-day\" aria-label=\"{ev_aria}\"></i>\n    <div class=\"event-details\">\n      <b class=\"event-details__title\">{}</b>\n      <p>\n          {when}\n      </p>\n    </div>\n  </a>\n\n\n</li>\n\n",
             esc(title.as_deref().unwrap_or(""))
         ));
     }
     if sorted.len() > shown {
+        let n_str = (sorted.len() - shown).to_string();
+        let more = esc(&crate::i18n::t(
+            l,
+            "shared.event_list.more_events_one_week_future",
+            "%{count_of_events} more in the next week",
+            &[("count_of_events", &n_str)],
+        ));
         out.push_str(&format!(
-            "    <li>\n      <a href=\"#\" class=\"more_link\">\n            {} more in the next week\n        &hellip;</a>\n    </li>\n",
-            sorted.len() - shown
+            "    <li>\n      <a href=\"#\" class=\"more_link\">\n            {more}\n        &hellip;</a>\n    </li>\n"
         ));
     }
     out

@@ -500,7 +500,7 @@ const GROUP_ANN_RIGHTS: &[&'static str] = &[
 ];
 
 async fn group_announcements_index_inner(
-    req: Req,
+    mut req: Req,
     raw_group: String,
     headers: header::HeaderMap,
 ) -> Result<Response, Fallback> {
@@ -508,6 +508,7 @@ async fn group_announcements_index_inner(
         return Err(Fallback("announcements#index format suffix"));
     }
     let group_id = parse_local_id(&raw_group, "group_id")?;
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let ctx = page::GroupShell::load(&req, &shell, group_id, GROUP_ANN_RIGHTS).await?;
     // for the access log, which runs after `ctx.page` takes `ctx`
@@ -567,28 +568,35 @@ async fn group_announcements_index_inner(
     } else {
         None
     };
+    let l = shell.locale.as_str();
     let mut head_extra = String::new();
     if let Some(fk) = feed_key {
         head_extra.push_str(&auto_discovery_link(
             "atom",
             &format!("/feeds/announcements/{fk}.atom"),
-            "Group Announcements Atom Feed",
+            &crate::i18n::t(l, "announcements.feed_title_group", "Group Announcements Atom Feed", &[]),
         ));
         head_extra.push_str("  ");
         head_extra.push_str(&auto_discovery_link(
             "rss",
             &format!("/feeds/announcements/{fk}.rss"),
-            "Group Announcements Podcast Feed",
+            &crate::i18n::t(l, "announcements.podcast_title_group", "Group Announcements Podcast Feed", &[]),
         ));
     }
 
     let group_name = ctx.group.name.clone().unwrap_or_default();
+    let ann_title = crate::i18n::t(l, "titles.announcements", "Announcements", &[]);
     let page = ctx.page(Page {
-        title: Some(format!("Announcements: {group_name}")),
+        title: Some(crate::i18n::join_title(l, &[&ann_title, &group_name])),
         js_bundles: vec!["announcements"],
         css_bundles: vec!["announcements_index"],
         env,
-        crumbs: vec![Crumb::text("Announcements")],
+        crumbs: vec![Crumb::text(crate::i18n::t(
+            l,
+            "announcements.announcements_crumb",
+            "Announcements",
+            &[],
+        ))],
         active_tab: Some("announcements"),
         context_in_env: true,
         instui_topnav: true,
@@ -616,7 +624,7 @@ async fn group_announcements_index_inner(
 }
 
 async fn course_announcements_index_inner(
-    req: Req,
+    mut req: Req,
     raw_course: String,
     headers: header::HeaderMap,
 ) -> Result<Response, Fallback> {
@@ -624,6 +632,7 @@ async fn course_announcements_index_inner(
         return Err(Fallback("announcements#index format suffix"));
     }
     let course_id = parse_local_id(&raw_course, "course_id")?;
+    req.ctx.localized = true;
     let shell = Shell::load_k5(&req).await?;
     let ctx = CourseShell::load_k5(&req, &shell, course_id, EXTRA_RIGHTS).await?;
     if !ctx.can("read") {
@@ -708,31 +717,38 @@ async fn course_announcements_index_inner(
     } else {
         None
     };
+    let l = shell.locale.as_str();
     if let Some(fk) = feed_key {
         head_extra.push_str(&auto_discovery_link(
             "atom",
             &format!("/feeds/announcements/{fk}.atom"),
-            "Course Announcements Atom Feed",
+            &crate::i18n::t(l, "announcements.feed_title_course", "Course Announcements Atom Feed", &[]),
         ));
         head_extra.push_str("  ");
         head_extra.push_str(&auto_discovery_link(
             "rss",
             &format!("/feeds/announcements/{fk}.rss"),
-            "Course Announcements Podcast Feed",
+            &crate::i18n::t(l, "announcements.podcast_title_course", "Course Announcements Podcast Feed", &[]),
         ));
     }
 
     let course_name = ctx.course.name.clone().unwrap_or_default();
+    let ann_title = crate::i18n::t(l, "titles.announcements", "Announcements", &[]);
     let student_view_button = student_view_button(&ctx, Some(page::nav::TAB_ANNOUNCEMENTS));
     let page = ctx.page_k5_mode(
         &shell,
         Page {
-            title: Some(format!("Announcements: {course_name}")),
+            title: Some(crate::i18n::join_title(l, &[&ann_title, &course_name])),
             student_view_button,
             js_bundles: vec!["announcements"],
             css_bundles: vec!["announcements_index"],
             env,
-            crumbs: vec![Crumb::text("Announcements")],
+            crumbs: vec![Crumb::text(crate::i18n::t(
+                l,
+                "announcements.announcements_crumb",
+                "Announcements",
+                &[],
+            ))],
             active_tab: Some("announcements"),
             context_in_env: true,
             instui_topnav: true,
@@ -864,7 +880,7 @@ fn topic_lock_can_view(
 }
 
 async fn group_topics_index_inner(
-    req: Req,
+    mut req: Req,
     raw_group: String,
     headers: header::HeaderMap,
 ) -> Result<Response, Fallback> {
@@ -883,6 +899,7 @@ async fn group_topics_index_inner(
         return Err(Fallback("discussion_topics#index filtered HTML params"));
     }
     let group_id = parse_local_id(&raw_group, "group_id")?;
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     if !is_utc_zone(&shell.time_zone) {
         return Err(Fallback("non-UTC user time zone"));
@@ -1138,19 +1155,26 @@ async fn group_topics_index_inner(
             &url,
         ));
     }
+    let l = shell.locale.as_str();
     let head_extra = auto_discovery_link(
         "atom",
         &format!("/feeds/forums/group_{}.atom", ctx.group.uuid),
-        "Course Discussions Atom Feed",
+        &crate::i18n::t(
+            l,
+            "discussion_topics.course_discussions_atom_feed_title",
+            "Course Discussions Atom Feed",
+            &[],
+        ),
     );
     let group_name = ctx.group.name.clone().unwrap_or_default();
+    let disc_title = crate::i18n::t(l, "titles.discussions", "Discussions", &[]);
     let page = ctx.page(Page {
-        title: Some(format!("Discussions: {group_name}")),
+        title: Some(crate::i18n::join_title(l, &[&disc_title, &group_name])),
         js_bundles: vec!["discussion_topics_index"],
         css_bundles: vec!["discussions_index"],
         env,
         crumbs: vec![Crumb::link(
-            "Discussions",
+            crate::i18n::t(l, "crumbs.discussions", "Discussions", &[]),
             format!("/groups/{group_id}/discussion_topics"),
         )],
         active_tab: Some("discussions"),
@@ -1182,7 +1206,7 @@ async fn group_topics_index_inner(
 }
 
 async fn course_topics_index_inner(
-    req: Req,
+    mut req: Req,
     raw_course: String,
     headers: header::HeaderMap,
 ) -> Result<Response, Fallback> {
@@ -1198,6 +1222,7 @@ async fn course_topics_index_inner(
         return Err(Fallback("discussion_topics#index filtered HTML params"));
     }
     let course_id = parse_local_id(&raw_course, "course_id")?;
+    req.ctx.localized = true;
     let shell = Shell::load_k5(&req).await?;
     let ctx = CourseShell::load_k5(&req, &shell, course_id, EXTRA_RIGHTS).await?;
     if !ctx.can("read") {
@@ -1498,24 +1523,31 @@ async fn course_topics_index_inner(
     let course_uuid = ddb::course_feed_uuid(pool, course_id)
         .await?
         .ok_or(Fallback("discussion_topics#index missing course uuid"))?;
+    let l = shell.locale.as_str();
     let head_extra = auto_discovery_link(
         "atom",
         &format!("/feeds/forums/course_{course_uuid}.atom"),
-        "Course Discussions Atom Feed",
+        &crate::i18n::t(
+            l,
+            "discussion_topics.course_discussions_atom_feed_title",
+            "Course Discussions Atom Feed",
+            &[],
+        ),
     );
 
     let course_name = ctx.course.name.clone().unwrap_or_default();
+    let disc_title = crate::i18n::t(l, "titles.discussions", "Discussions", &[]);
     let student_view_button = student_view_button(&ctx, Some(page::nav::TAB_DISCUSSIONS));
     let page = ctx.page_k5_mode(
         &shell,
         Page {
-            title: Some(format!("Discussions: {course_name}")),
+            title: Some(crate::i18n::join_title(l, &[&disc_title, &course_name])),
             student_view_button,
             js_bundles: vec!["discussion_topics_index"],
             css_bundles: vec!["discussions_index"],
             env,
             crumbs: vec![Crumb::link(
-                "Discussions",
+                crate::i18n::t(l, "crumbs.discussions", "Discussions", &[]),
                 format!("/courses/{course_id}/discussion_topics"),
             )],
             active_tab: Some("discussions"),
@@ -1679,7 +1711,7 @@ async fn anonymous_topic_show(req: &Req, cookie: Option<&str>, course_id: i64, t
 }
 
 async fn course_topic_show_inner(
-    req: Req,
+    mut req: Req,
     raw_course: String,
     raw_id: String,
     headers: header::HeaderMap,
@@ -1695,6 +1727,7 @@ async fn course_topic_show_inner(
         let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
         return anonymous_topic_show(&req, cookie, course_id, topic_id).await;
     }
+    req.ctx.localized = true;
     let shell = if is_mobile_embed {
         Shell::load_allow_embed(&req).await?
     } else {
@@ -2284,18 +2317,19 @@ async fn course_topic_show_inner(
             .map(|u| format!("course_{u}")),
         None => None,
     };
+    let l = shell.locale.as_str();
     if let Some(fc) = rss_feed_code {
         head_extra.push_str(&auto_discovery_link(
             "atom",
             &format!("/feeds/topics/{}/{fc}.atom", topic.id),
-            "Discussion Atom Feed",
+            &crate::i18n::t(l, "discussion_topics.discussion_atom_feed_title", "Discussion Atom Feed", &[]),
         ));
         if topic.podcast_enabled {
             head_extra.push('\n');
             head_extra.push_str(&auto_discovery_link(
                 "rss",
                 &format!("/feeds/topics/{}/{fc}.rss", topic.id),
-                "Discussion Podcast Feed",
+                &crate::i18n::t(l, "discussion_topics.discussion_podcast_feed_title", "Discussion Podcast Feed", &[]),
             ));
         }
     }
@@ -2305,7 +2339,7 @@ async fn course_topic_show_inner(
         (
             "announcements",
             Crumb::link(
-                "Announcements",
+                crate::i18n::t(l, "crumbs.announcements", "Announcements", &[]),
                 format!("/courses/{course_id}/announcements"),
             ),
         )
@@ -2313,7 +2347,7 @@ async fn course_topic_show_inner(
         (
             "discussions",
             Crumb::link(
-                "Discussions",
+                crate::i18n::t(l, "crumbs.discussions", "Discussions", &[]),
                 format!("/courses/{course_id}/discussion_topics"),
             ),
         )
@@ -2323,11 +2357,12 @@ async fn course_topic_show_inner(
         format!("/courses/{course_id}/discussion_topics/{}", topic.id),
     );
 
+    let topic_prefix = crate::i18n::t(l, "titles.topic", "Topic", &[]);
     let student_view_button = student_view_button(&ctx, None);
     let page = ctx.page_k5_mode(
         &shell,
         Page {
-            title: Some(format!("Topic: {topic_title}")),
+            title: Some(crate::i18n::join_title(l, &[&topic_prefix, &topic_title])),
             student_view_button,
             js_bundles: vec!["discussion_topics_post"],
             css_bundles: vec!["discussions_index", "learning_outcomes", "enhanced_rubrics"],
@@ -2383,13 +2418,14 @@ pub(crate) async fn course_topic_insights(
 }
 
 async fn course_topic_insights_inner(
-    req: Req,
+    mut req: Req,
     raw_course: String,
     raw_id: String,
     headers: header::HeaderMap,
 ) -> Result<Response, Fallback> {
     let course_id = parse_local_id(&raw_course, "course_id")?;
     let topic_id = parse_local_id(&raw_id, "topic_id")?;
+    req.ctx.localized = true;
     let shell = Shell::load_k5(&req).await?;
     let ctx = CourseShell::load_k5(&req, &shell, course_id, EXTRA_RIGHTS).await?;
     if !ctx.can("read") {
@@ -2496,27 +2532,30 @@ async fn course_topic_insights_inner(
     env.insert("discussion_ai_survey_link".into(), json!(survey_link));
     env.insert("SPEEDGRADER_URL_TEMPLATE".into(), speedgrader_url);
 
+    let l = shell.locale.as_str();
     let topic_title = topic.title.clone().unwrap_or_default();
     let page = ctx.page_k5_mode(
         &shell,
         Page {
-            title: Some(format!("Discussion Insights: {topic_title}")),
+            title: Some(crate::i18n::join_title(l, &["Discussion Insights", &topic_title])),
             js_bundles: vec!["discussion_topic_insights"],
             css_bundles: vec![],
             env,
             crumbs: vec![
                 Crumb::link(
-                    "Discussions",
-                    format!("{}/courses/{course_id}/discussion_topics", shell.base_url),
+                    crate::i18n::t(l, "crumbs.discussions", "Discussions", &[]),
+                    format!("/courses/{course_id}/discussion_topics"),
                 ),
                 Crumb::link(
                     topic_title,
-                    format!(
-                        "{}/courses/{course_id}/discussion_topics/{}",
-                        shell.base_url, topic.id
-                    ),
+                    format!("/courses/{course_id}/discussion_topics/{}", topic.id),
                 ),
-                Crumb::text("Discussion Insights"),
+                Crumb::text(crate::i18n::t(
+                    l,
+                    "discussion_topics.insights_crumb",
+                    "Discussion Insights",
+                    &[],
+                )),
             ],
             active_tab: Some("discussions"),
             context_in_env: true,
@@ -2540,13 +2579,14 @@ pub(crate) async fn group_topic_insights(
 }
 
 async fn group_topic_insights_inner(
-    req: Req,
+    mut req: Req,
     raw_group: String,
     raw_id: String,
     headers: header::HeaderMap,
 ) -> Result<Response, Fallback> {
     let group_id = parse_local_id(&raw_group, "group_id")?;
     let topic_id = parse_local_id(&raw_id, "topic_id")?;
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let ctx = crate::page::GroupShell::load(&req, &shell, group_id, &["read", "manage_files_add", "manage_files_edit"]).await?;
     if !ctx.can("read") {
@@ -2655,22 +2695,28 @@ async fn group_topic_insights_inner(
     env.insert("discussion_ai_survey_link".into(), json!(survey_link));
     env.insert("SPEEDGRADER_URL_TEMPLATE".into(), speedgrader_url);
 
+    let l = shell.locale.as_str();
     let topic_title = topic.title.clone().unwrap_or_default();
     let page = ctx.page(Page {
-        title: Some(format!("Discussion Insights: {topic_title}")),
+        title: Some(crate::i18n::join_title(l, &["Discussion Insights", &topic_title])),
         js_bundles: vec!["discussion_topic_insights"],
         css_bundles: vec![],
         env,
         crumbs: vec![
             Crumb::link(
-                "Discussions",
+                crate::i18n::t(l, "crumbs.discussions", "Discussions", &[]),
                 format!("/groups/{group_id}/discussion_topics"),
             ),
             Crumb::link(
                 topic_title,
                 format!("/groups/{group_id}/discussion_topics/{}", topic.id),
             ),
-            Crumb::text("Discussion Insights"),
+            Crumb::text(crate::i18n::t(
+                l,
+                "discussion_topics.insights_crumb",
+                "Discussion Insights",
+                &[],
+            )),
         ],
         active_tab: Some("discussions"),
         context_in_env: true,

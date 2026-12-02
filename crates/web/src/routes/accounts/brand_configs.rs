@@ -195,7 +195,8 @@ pub(super) fn config_json(raw: &str) -> Result<Value, Fallback> {
 }
 
 /// `index`: the Themes page, for an account with no branded parent.
-async fn index_page(req: Req, raw: String) -> Result<Response, Fallback> {
+async fn index_page(mut req: Req, raw: String) -> Result<Response, Fallback> {
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let (ctx, account) = page_gate(&req, &shell, &raw).await?;
     let pool = req.ctx.app.db.default_pool();
@@ -239,10 +240,12 @@ async fn index_page(req: Req, raw: String) -> Result<Response, Fallback> {
             "activeBrandConfig": active,
         }),
     );
-    let title = format!("Themes: {}", account.name.as_deref().unwrap_or(""));
+    let l = shell.locale.as_str();
+    let themes = crate::i18n::t_inferred(l, "Themes", &[]);
+    let title = crate::i18n::join_title(l, &[&themes, account.name.as_deref().unwrap_or("")]);
     let page = ctx.page(Page {
         title: Some(title),
-        crumbs: vec![page::Crumb::text("Themes")],
+        crumbs: vec![page::Crumb::text(themes)],
         css_bundles: vec!["brand_config_index"],
         js_bundles: vec!["brand_configs"],
         active_tab: Some("brand_configs"),

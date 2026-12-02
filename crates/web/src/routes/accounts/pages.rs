@@ -136,7 +136,8 @@ fn parse_account_id(raw: &str, shell: &Shell) -> Result<i64, Fallback> {
     Ok(gid.0)
 }
 
-async fn admin_tools_page(req: Req, account_raw: String) -> Result<Response, Fallback> {
+async fn admin_tools_page(mut req: Req, account_raw: String) -> Result<Response, Fallback> {
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let account_id = parse_account_id(&account_raw, &shell)?;
     if account_id == shell.site_admin {
@@ -287,22 +288,30 @@ async fn admin_tools_page(req: Req, account_raw: String) -> Result<Response, Fal
         json!(ctx.can("view_bounced_emails")),
     );
 
-    let title = format!("Admin Tools for {}", ctx.account.name.as_deref().unwrap_or(""));
+    let l = shell.locale.as_str();
+    let title = crate::i18n::t(
+        l,
+        "accounts.admin_tools.page_title",
+        "Admin Tools for %{account}",
+        &[("account", ctx.account.name.as_deref().unwrap_or(""))],
+    );
+    let h1 = html_esc(&crate::i18n::t(l, "accounts.admin_tools.admin_tools_title", "Admin Tools", &[]));
     let page = ctx.page(Page {
         title: Some(title),
         js_bundles: vec!["account_admin_tools"],
         css_bundles: vec!["account_admin_tools"],
         env,
-        crumbs: vec![Crumb::text("Admin tools")],
+        crumbs: vec![Crumb::text(crate::i18n::t_inferred(l, "Admin tools", &[]))],
         active_tab: Some("admin_tools"),
         instui_topnav: true,
-        content: "<h1>Admin Tools</h1>\n\n<div id=\"admin-tools-app\">\n</div>".into(),
+        content: format!("<h1>{h1}</h1>\n\n<div id=\"admin-tools-app\">\n</div>"),
         ..Page::default()
     });
     page::render(&req, &shell, page).await
 }
 
-async fn calendar_settings_page(req: Req, account_raw: String) -> Result<Response, Fallback> {
+async fn calendar_settings_page(mut req: Req, account_raw: String) -> Result<Response, Fallback> {
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let account_id = parse_account_id(&account_raw, &shell)?;
     let ctx =
@@ -406,12 +415,13 @@ async fn calendar_settings_page(req: Req, account_raw: String) -> Result<Respons
 
     let mut env = Map::new();
     env.insert("current_user_visited_tabs".into(), json!(visited_tabs));
+    let cal_title = crate::i18n::t_inferred(shell.locale.as_str(), "Account Calendars", &[]);
     let page = ctx.page(Page {
-        title: Some("Account Calendars".into()),
+        title: Some(cal_title.clone()),
         js_bundles: vec!["account_calendar_settings"],
         css_bundles: vec!["account_calendar_settings"],
         env,
-        crumbs: vec![Crumb::text("Account Calendars")],
+        crumbs: vec![Crumb::text(cal_title)],
         active_tab: Some("account_calendars"),
         content: r#"<div id="account-calendar-settings-container"></div>"#.into(),
         ..Page::default()
@@ -422,13 +432,14 @@ async fn calendar_settings_page(req: Req, account_raw: String) -> Result<Respons
 /// `AccountsController#show` (HTML) and `AccountsController#users` (HTML, without `?term=`)
 /// both render `course_user_search` (`render html: "", layout: true`).
 async fn course_user_search_page(
-    req: Req,
+    mut req: Req,
     account_raw: String,
     is_users: bool,
 ) -> Result<Response, Fallback> {
     if is_users && req.params.has("term") {
         return Err(Fallback("accounts#users json term search"));
     }
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let account_id = parse_account_id(&account_raw, &shell)?;
     if account_id == shell.site_admin {
@@ -558,7 +569,8 @@ async fn course_user_search_page(
             EvalError::Db(_) => Fallback("database error"),
         })?;
 
-    let course_roles = course_roles_json(pool, root_id, account_id, &ctx).await?;
+    let l = shell.locale.as_str();
+    let course_roles = course_roles_json_in(pool, root_id, account_id, &ctx, l).await?;
 
     let first_auth = canvas_db::accounts_ext_rows::first_active_auth_provider_type(pool, root_id)
         .await?;
@@ -566,7 +578,7 @@ async fn course_user_search_page(
     let root_settings = canvas_policy::facts::Settings::parse(root_row.settings.as_deref());
     let custom_login_handle: Value = match root_settings.str("login_handle_name").filter(|s| !s.is_empty()) {
         Some(s) => Value::String(s.to_string()),
-        None if delegated_auth => Value::String("Login ID".into()),
+        None if delegated_auth => Value::String(crate::i18n::t_inferred(l, "Login ID", &[])),
         None => Value::Null,
     };
 
@@ -645,7 +657,7 @@ async fn course_user_search_page(
 
     let instui = shell.flag(Owner::Root, "instui_nav");
     let crumbs = if instui {
-        vec![Crumb::text(if is_users { "People" } else { "Courses" })]
+        vec![Crumb::text(crate::i18n::t_inferred(l, if is_users { "People" } else { "Courses" }, &[]))]
     } else {
         vec![Crumb::link("", "?")]
     };
@@ -723,10 +735,11 @@ async fn permissions_page(req: Req, account_raw: String) -> Result<Response, Fal
 }
 
 /// `SubAccountsController#index` (`GET /accounts/:account_id/sub_accounts`).
-async fn sub_accounts_page(req: Req, account_raw: String) -> Result<Response, Fallback> {
+async fn sub_accounts_page(mut req: Req, account_raw: String) -> Result<Response, Fallback> {
     if req.params.has("term") || req.params.value("account").is_some() {
         return Err(Fallback("sub_accounts#index query search"));
     }
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let account_id = parse_account_id(&account_raw, &shell)?;
     if account_id == shell.site_admin {
@@ -736,11 +749,15 @@ async fn sub_accounts_page(req: Req, account_raw: String) -> Result<Response, Fa
     if !ctx.can("manage_account_settings") {
         return Err(Fallback("not authorized for sub_accounts"));
     }
+    let l = shell.locale.as_str();
+    let title = crate::i18n::t(l, "sub_accounts.index.titles.sub_accounts", "Sub-Accounts", &[]);
+    let crumb = crate::i18n::t(l, "sub_accounts.titles.sub_accounts", "Sub-Accounts", &[]);
     let page = ctx.page(Page {
-        title: Some("Sub-Accounts".into()),
-        crumbs: vec![Crumb::text("Sub-Accounts")],
+        title: Some(title),
+        crumbs: vec![Crumb::text(crumb)],
         active_tab: Some("sub_accounts"),
         instui_topnav: true,
+        js_env_from_view: true,
         content: r#"<div id="sub_account_mount">"#.into(),
         ..Page::default()
     });
@@ -766,16 +783,31 @@ fn fmt_avatar_count(n: i64) -> String {
     if n > 99 { "99+".into() } else { n.to_string() }
 }
 
-fn fmt_avatar_link_label(base: &str, count: i64) -> String {
+fn fmt_avatar_link_label_in(locale: &str, key: &str, base: &str, count: i64) -> String {
     if count == 0 {
-        base.to_string()
+        crate::i18n::t(locale, &format!("accounts.avatars.{key}.zero"), base, &[])
+    } else if count > 99 {
+        crate::i18n::t(
+            locale,
+            &format!("accounts.avatars.{key}.other"),
+            &format!("{base} %{{count}}"),
+            &[("count", "99+")],
+        )
     } else {
-        format!("{base} {}", fmt_avatar_count(count))
+        crate::i18n::t_count(
+            locale,
+            &format!("accounts.avatars.{key}"),
+            &format!("{base} %{{count}}"),
+            &format!("{base} %{{count}}"),
+            count,
+            &[],
+        )
     }
 }
 
 /// `AccountsController#avatars` (`GET /accounts/:account_id/avatars`).
-async fn avatars_page(req: Req, account_raw: String) -> Result<Response, Fallback> {
+async fn avatars_page(mut req: Req, account_raw: String) -> Result<Response, Fallback> {
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let account_id = parse_account_id(&account_raw, &shell)?;
     if account_id == shell.site_admin {
@@ -833,35 +865,42 @@ async fn avatars_page(req: Req, account_raw: String) -> Result<Response, Fallbac
         on
     };
 
+    let l = shell.locale.as_str();
+    let dir_right = crate::i18n::direction(l, "right");
+    let h1 = html_esc(&crate::i18n::t(l, "accounts.avatars.title", "Profile Pictures", &[]));
+    let show_lbl = html_esc(&crate::i18n::before_label(
+        l,
+        &crate::i18n::t(l, "accounts.avatars.labels.show", "Show", &[]),
+    ));
     let mut content = String::with_capacity(2048);
-    content.push_str(
+    content.push_str(&format!(
         r#"<style>
-.views .selected {
+.views .selected {{
   font-weight: bold;
   font-size: 1.1em;
-}
-#avatars {
+}}
+#avatars {{
   width: 100%;
   border-collapse: collapse;
   margin-top: 10px;
-}
-#avatars tr .avatar_state {
+}}
+#avatars tr .avatar_state {{
   width: 50px;
-}
-#avatars td {
+}}
+#avatars td {{
   border-bottom: 1px dotted #ddd;
   padding: 2px 0;
-}
-#avatars td.link_holder {
-  text-align: right;
-}
+}}
+#avatars td.link_holder {{
+  text-align: {dir_right};
+}}
 </style>
 
-<h1>Profile Pictures</h1>
+<h1>{h1}</h1>
 <div class="views">
-  <span style="padding-right: 10px; font-weight: bold;">Show: </span>
-"#,
-    );
+  <span style="padding-{dir_right}: 10px; font-weight: bold;">{show_lbl} </span>
+"#
+    ));
     let sel = |s: &str| if avatar_state == s { "selected" } else { "" };
     content.push_str(&format!(
         r#"  <a href="?avatar_state=submitted" id="submitted_profile"  class="{}">{}</a> |
@@ -871,19 +910,28 @@ async fn avatars_page(req: Req, account_raw: String) -> Result<Response, Fallbac
 </div>
 "#,
         sel("submitted"),
-        fmt_avatar_link_label("Submitted", counts.submitted),
+        html_esc(&fmt_avatar_link_label_in(l, "submitted_link", "Submitted", counts.submitted)),
         sel("reported"),
-        fmt_avatar_link_label("Reported", counts.reported),
+        html_esc(&fmt_avatar_link_label_in(l, "reported_link", "Reported", counts.reported)),
         sel("re_reported"),
-        fmt_avatar_link_label("Approved, Re-Reported", counts.re_reported),
+        html_esc(&fmt_avatar_link_label_in(l, "re_reported_link", "Approved, Re-Reported", counts.re_reported)),
         sel("any"),
-        fmt_avatar_link_label("All", counts.all),
+        html_esc(&fmt_avatar_link_label_in(l, "all_link", "All", counts.all)),
     ));
     if users.is_empty() {
-        content.push_str(
-            "\n  <h2 style=\"padding-top: 20px;\">No Profile Pics to Show</h2>\n",
-        );
+        let no_pics = html_esc(&crate::i18n::t(
+            l,
+            "accounts.avatars.no_avatars_message",
+            "No Profile Pics to Show",
+            &[],
+        ));
+        content.push_str(&format!("\n  <h2 style=\"padding-top: 20px;\">{no_pics}</h2>\n"));
     }
+    let approve_lbl = html_esc(&crate::i18n::t(l, "accounts.avatars.approve_link", "approve", &[]));
+    let lock_lbl = html_esc(&crate::i18n::t(l, "accounts.avatars.lock_link", "lock", &[]));
+    let unlock_lbl = html_esc(&crate::i18n::t(l, "accounts.avatars.unlock_link", "unlock", &[]));
+    let delete_lbl = html_esc(&crate::i18n::t(l, "accounts.avatars.delete_link", "delete", &[]));
+    let saving_lbl = html_esc(&crate::i18n::t(l, "accounts.avatars.saving", "Saving...", &[]));
     content.push_str("<table id=\"avatars\">\n");
     for u in &users {
         let st = u.avatar_state.as_deref().unwrap_or("");
@@ -920,19 +968,23 @@ async fn avatars_page(req: Req, account_raw: String) -> Result<Response, Fallbac
         };
 
         let icon_html = match st {
-            "reported" => {
-                r#"<span class="screenreader-only">Reported</span><i class="icon-warning" aria-hidden="true"></i>"#
-            }
-            "re_reported" => {
-                r#"<span class="screenreader-only">Re-Reported</span><i class="icon-warning" aria-hidden="true"></i>"#
-            }
-            "locked" => {
-                r#"<span class="screenreader-only">Locked</span><i class="icon-lock" aria-hidden="true"></i>"#
-            }
-            "approved" => {
-                r#"<span class="screenreader-only">Approved</span><i class="icon-check" aria-hidden="true"></i>"#
-            }
-            _ => "",
+            "reported" => format!(
+                r#"<span class="screenreader-only">{}</span><i class="icon-warning" aria-hidden="true"></i>"#,
+                html_esc(&crate::i18n::t_inferred(l, "Reported", &[]))
+            ),
+            "re_reported" => format!(
+                r#"<span class="screenreader-only">{}</span><i class="icon-warning" aria-hidden="true"></i>"#,
+                html_esc(&crate::i18n::t_inferred(l, "Re-Reported", &[]))
+            ),
+            "locked" => format!(
+                r#"<span class="screenreader-only">{}</span><i class="icon-lock" aria-hidden="true"></i>"#,
+                html_esc(&crate::i18n::t_inferred(l, "Locked", &[]))
+            ),
+            "approved" => format!(
+                r#"<span class="screenreader-only">{}</span><i class="icon-check" aria-hidden="true"></i>"#,
+                html_esc(&crate::i18n::t_inferred(l, "Approved", &[]))
+            ),
+            _ => String::new(),
         };
 
         let hide_approve = if approvable { "" } else { "display: none;" };
@@ -953,16 +1005,16 @@ async fn avatars_page(req: Req, account_raw: String) -> Result<Response, Fallbac
     </td>
     <td class="link_holder">
       <div class="links">
-        <a href="#" class="update_avatar_link approve_avatar_link" data-state="approved" style="{hide_approve}">approve</a>
-        <a href="#" class="update_avatar_link lock_avatar_link" data-state="locked" style="{hide_lock}">lock</a>
-        <a href="#" class="update_avatar_link unlock_avatar_link" data-state="approved" style="{hide_unlock}">unlock</a>
-        <a href="#" class="update_avatar_link reject_avatar_link" data-state="none">delete</a>
+        <a href="#" class="update_avatar_link approve_avatar_link" data-state="approved" style="{hide_approve}">{approve_lbl}</a>
+        <a href="#" class="update_avatar_link lock_avatar_link" data-state="locked" style="{hide_lock}">{lock_lbl}</a>
+        <a href="#" class="update_avatar_link unlock_avatar_link" data-state="approved" style="{hide_unlock}">{unlock_lbl}</a>
+        <a href="#" class="update_avatar_link reject_avatar_link" data-state="none">{delete_lbl}</a>
         <div style="display: none;">
           <a href="{base_url}/images/users/{uid}" class="user_avatar_url">&nbsp;</a>
         </div>
       </div>
       <div class="progress" style="visibility: hidden;">
-        Saving...
+        {saving_lbl}
       </div>
     </td>
   </tr>
@@ -975,10 +1027,12 @@ async fn avatars_page(req: Req, account_raw: String) -> Result<Response, Fallbac
     }
     content.push_str("</table>\n");
 
+    let page_title = crate::i18n::t(l, "accounts.avatars.page_title", "Profile Pictures", &[]);
     let page = ctx.page(Page {
-        title: Some("Profile Pictures".into()),
+        title: Some(page_title.clone()),
         js_bundles: vec!["manage_avatars"],
-        crumbs: vec![Crumb::text("Profile Pictures")],
+        crumbs: vec![Crumb::text(page_title)],
+        js_env_from_view: true,
         content,
         ..Page::default()
     });
@@ -986,9 +1040,9 @@ async fn avatars_page(req: Req, account_raw: String) -> Result<Response, Fallbac
 }
 
 /// `AccountsController#statistics` (`accounts/statistics.html.erb`).
-async fn statistics_page(req: Req, account_raw: String) -> Result<Response, Fallback> {
+async fn statistics_page(mut req: Req, account_raw: String) -> Result<Response, Fallback> {
     use canvas_db::accounts_ext_rows as xdb;
-    use canvas_serializers::locked_for::datetime_string_event as dt_s;
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let account_id = parse_account_id(&account_raw, &shell)?;
     if account_id == shell.site_admin {
@@ -1003,9 +1057,12 @@ async fn statistics_page(req: Req, account_raw: String) -> Result<Response, Fall
     if xdb::account_has_detailed_snapshot(pool, account_id).await? {
         return Err(Fallback("statistics counts_report snapshot"));
     }
+    let l = shell.locale.as_str();
     let now = chrono::Utc::now().naive_utc();
-    let none_li = "\n    <li>None to show</li>\n";
-    let mut c = String::from("\n<h1>Account Statistics</h1>\n\n");
+    let none_text = html_esc(&crate::i18n::t(l, "accounts.statistics.none_message", "None to show", &[]));
+    let none_li = format!("\n    <li>{none_text}</li>\n");
+    let h1 = html_esc(&crate::i18n::t(l, "accounts.statistics.page_header_title", "Account Statistics", &[]));
+    let mut c = format!("\n<h1>{h1}</h1>\n\n");
     if ctx.can("read_course_list") {
         let is_root = ctx.account.root_account_id.filter(|&r| r != 0).is_none();
         let mut lists = Vec::new();
@@ -1022,22 +1079,40 @@ async fn statistics_page(req: Req, account_raw: String) -> Result<Response, Fall
             lists.push(rows);
         }
         let titles = [
-            ("Recently Created Courses", "recently_created_item_list"),
-            ("Recently Started Courses", "recently_started_item_list"),
-            ("Recently Ended Courses", "recently_ended_item_list"),
+            (
+                crate::i18n::t(l, "accounts.statistics.recently_created_courses_title", "Recently Created Courses", &[]),
+                "recently_created_item_list",
+            ),
+            (
+                crate::i18n::t(l, "accounts.statistics.recently_started_courses_title", "Recently Started Courses", &[]),
+                "recently_started_item_list",
+            ),
+            (
+                crate::i18n::t(l, "accounts.statistics.recently_ended_courses_title", "Recently Ended Courses", &[]),
+                "recently_ended_item_list",
+            ),
         ];
         for (i, rows) in lists.iter().enumerate() {
-            let (title, id) = titles[i];
+            let (title, id) = &titles[i];
             if i > 0 {
                 c.push_str("\n\n");
             }
-            c.push_str(&format!("<h2>{title}</h2>\n<ul id=\"{id}\" class=\"item_list\">\n"));
+            c.push_str(&format!("<h2>{}</h2>\n<ul id=\"{id}\" class=\"item_list\">\n", html_esc(title)));
             for r in rows {
                 let sub = match i {
                     // the erb if/else leaves whitespace around this one
-                    0 => format!("\n          created {}\n        ", dt_s(r.created_at, now)),
-                    1 => format!("started {}", r.start_at.map(|d| dt_s(d, now)).unwrap_or_default()),
-                    _ => format!("concluded {}", r.conclude_at.map(|d| dt_s(d, now)).unwrap_or_default()),
+                    0 => {
+                        let at = crate::i18n::datetime_string_event(l, r.created_at, now);
+                        format!("\n          {}\n        ", crate::i18n::t(l, "accounts.statistics.created_at", "created %{at}", &[("at", &at)]))
+                    }
+                    1 => {
+                        let at = r.start_at.map(|d| crate::i18n::datetime_string_event(l, d, now)).unwrap_or_default();
+                        crate::i18n::t(l, "accounts.statistics.started_at", "started %{at}", &[("at", &at)])
+                    }
+                    _ => {
+                        let at = r.conclude_at.map(|d| crate::i18n::datetime_string_event(l, d, now)).unwrap_or_default();
+                        crate::i18n::t(l, "accounts.statistics.concluded_at", "concluded %{at}", &[("at", &at)])
+                    }
                 };
                 c.push_str(&format!(
                     "    <li>\n      <a href=\"/courses/{}\" class=\"header\">{}</a>\n      <div class=\"sub_header\">{}</div>\n    </li>\n",
@@ -1047,7 +1122,7 @@ async fn statistics_page(req: Req, account_raw: String) -> Result<Response, Fall
                 ));
             }
             if rows.is_empty() {
-                c.push_str(none_li);
+                c.push_str(&none_li);
             }
             c.push_str("</ul>\n");
         }
@@ -1061,28 +1136,37 @@ async fn statistics_page(req: Req, account_raw: String) -> Result<Response, Fall
         if rows.windows(2).any(|w| w[0].current_login_at == w[1].current_login_at) {
             return Err(Fallback("statistics login order ties"));
         }
-        c.push_str("\n<h2>Recently Logged-In Users</h2>\n<ul id=\"recently_logged_in_item_list\" class=\"item_list\">\n");
+        let logins_h = html_esc(&crate::i18n::t(
+            l,
+            "accounts.statistics.recently_logged_in_users_title",
+            "Recently Logged-In Users",
+            &[],
+        ));
+        c.push_str(&format!("\n<h2>{logins_h}</h2>\n<ul id=\"recently_logged_in_item_list\" class=\"item_list\">\n"));
         for r in &rows {
-            let at = r.last_login_at.map_or(r.current_login_at, |l| l.max(r.current_login_at));
+            let at_dt = r.last_login_at.map_or(r.current_login_at, |la| la.max(r.current_login_at));
+            let at = crate::i18n::datetime_string_event(l, at_dt, now);
+            let sub = crate::i18n::t(l, "accounts.statistics.last_logged_in_at", "last logged in %{at}", &[("at", &at)]);
             c.push_str(&format!(
                 "    <li>\n      <a href=\"/users/{}\" class=\"header\">{}</a>\n      <div class=\"sub_header\">{}</div>\n    </li>\n",
                 r.id,
                 html_esc(r.name.as_deref().unwrap_or("")),
-                html_esc(&format!("last logged in {}", dt_s(at, now)))
+                html_esc(&sub)
             ));
         }
         if rows.is_empty() {
-            c.push_str(none_li);
+            c.push_str(&none_li);
         }
         c.push_str("</ul>\n");
     }
     c.push_str("<div id=\"over-time-modal\"></div>\n\n<script type=\"text/javascript\" src=\"//www.google.com/jsapi\"></script>\n<script> google.load('visualization', '1', {'packages':['annotatedtimeline']}); </script>\n");
     let name = ctx.account.name.clone().unwrap_or_default();
     let page = ctx.page(Page {
-        title: Some(format!("Statistics for {name}")),
-        crumbs: vec![Crumb::text("Statistics")],
+        title: Some(crate::i18n::t(l, "accounts.statistics.page_title", "Statistics for %{account}", &[("account", &name)])),
+        crumbs: vec![Crumb::text(crate::i18n::t(l, "accounts.crumb_statistics", "Statistics", &[]))],
         active_tab: Some("statistics"),
         instui_topnav: true,
+        js_env_from_view: true,
         css_bundles: vec!["statistics"],
         content: c,
         ..Page::default()
@@ -1098,43 +1182,63 @@ pub(crate) async fn course_roles_json(
     account_id: i64,
     ctx: &AccountShell,
 ) -> Result<Vec<Value>, Fallback> {
+    course_roles_json_in(pool, root_id, account_id, ctx, "en").await
+}
+
+pub(crate) async fn course_roles_json_in(
+    pool: &canvas_db::PgPool,
+    root_id: i64,
+    account_id: i64,
+    ctx: &AccountShell,
+    locale: &str,
+) -> Result<Vec<Value>, Fallback> {
     let built_in = rdb::built_in_roles(pool, root_id).await?;
     let chain = canvas_db::accounts_rows::account_chain(pool, account_id).await?;
     let chain_ids: Vec<i64> = chain.iter().map(|a| a.id).collect();
     let custom_roles = rdb::custom_roles_in_accounts(pool, &chain_ids, &["active"]).await?;
 
-    let role_defs: &[(&str, &str, &str, bool, bool)] = &[
+    let role_defs: &[(&str, &str, &str, &str, &str, bool, bool)] = &[
         (
             "StudentEnrollment",
+            "roles.student",
             "Student",
+            "roles.students",
             "Students",
             ctx.can("add_student_to_course"),
             ctx.can("remove_student_from_course"),
         ),
         (
             "TeacherEnrollment",
+            "roles.teacher",
             "Teacher",
+            "roles.teachers",
             "Teachers",
             ctx.can("add_teacher_to_course"),
             ctx.can("remove_teacher_from_course"),
         ),
         (
             "TaEnrollment",
+            "roles.ta",
             "TA",
+            "roles.tas",
             "TAs",
             ctx.can("add_ta_to_course"),
             ctx.can("remove_ta_from_course"),
         ),
         (
             "DesignerEnrollment",
+            "roles.designer",
             "Designer",
+            "roles.designers",
             "Designers",
             ctx.can("add_designer_to_course"),
             ctx.can("remove_designer_from_course"),
         ),
         (
             "ObserverEnrollment",
+            "roles.observer",
             "Observer",
+            "roles.observers",
             "Observers",
             ctx.can("add_observer_to_course"),
             ctx.can("remove_observer_from_course"),
@@ -1142,10 +1246,12 @@ pub(crate) async fn course_roles_json(
     ];
 
     let mut course_roles = Vec::new();
-    for &(base_name, label, plural, addable, deleteable) in role_defs {
+    for &(base_name, label_k, label_d, plural_k, plural_d, addable, deleteable) in role_defs {
         let Some(bi) = built_in.iter().find(|r| r.name == base_name) else {
             return Err(Fallback("missing built-in course role"));
         };
+        let label = crate::i18n::t(locale, label_k, label_d, &[]);
+        let plural = crate::i18n::t(locale, plural_k, plural_d, &[]);
         course_roles.push(json!({
             "base_role_name": base_name,
             "name": base_name,
@@ -1486,9 +1592,38 @@ pub(super) fn report_partials(report: &str) -> (Option<&'static str>, Option<&'s
     (desc, params)
 }
 
+fn render_inline_md_link(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 32);
+    let mut s = raw;
+    while let Some(open) = s.find('[') {
+        let before = &s[..open];
+        out.push_str(&html_esc(before).replace("  \n", "<br/>\n"));
+        let rest = &s[open + 1..];
+        if let Some(mid) = rest.find("](") {
+            let text = &rest[..mid];
+            let after_mid = &rest[mid + 2..];
+            if let Some(close) = after_mid.find(')') {
+                let url = &after_mid[..close];
+                out.push_str("<a href=\"");
+                out.push_str(&html_esc(url));
+                out.push_str("\">");
+                out.push_str(&html_esc(text));
+                out.push_str("</a>");
+                s = &after_mid[close + 1..];
+                continue;
+            }
+        }
+        out.push('[');
+        s = rest;
+    }
+    out.push_str(&html_esc(s).replace("  \n", "<br/>\n"));
+    out
+}
+
 /// `accounts#sis_import` (HTML) for an account with no SIS batches yet.
-async fn sis_import_page(req: Req, account_raw: String) -> Result<Response, Fallback> {
+async fn sis_import_page(mut req: Req, account_raw: String) -> Result<Response, Fallback> {
     use canvas_db::accounts_ext_rows as xdb;
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let account_id = parse_account_id(&account_raw, &shell)?;
     if account_id == shell.site_admin {
@@ -1526,17 +1661,52 @@ async fn sis_import_page(req: Req, account_raw: String) -> Result<Response, Fall
     env.insert("SHOW_SITE_ADMIN_CONFIRMATION".into(), json!(false));
     env.insert("INSTITUTIONAL_TAGS_ENABLED".into(), json!(inst_tags));
 
-    let mut c = String::from("\n\n<div>\n  <h1>SIS Import</h1>\n");
+    let l = shell.locale.as_str();
+    let h1 = html_esc(&crate::i18n::t(l, "accounts.sis_import.title", "SIS Import", &[]));
+    let mut c = format!("\n\n<div>\n  <h1>{h1}</h1>\n");
     if ctx.can("import_sis") {
+        let try_again = html_esc(&crate::i18n::t(
+            l,
+            "accounts.sis_import.try_import_again_link",
+            "Try import again",
+            &[],
+        ));
+        let instr_md = crate::i18n::t(
+            l,
+            "accounts.sis_import.select_file_instructions",
+            "Select the CSV or zip file that you want imported.  \nFor a description of how to generate these files, [please see this documentation](%{url}).",
+            &[("url", "/doc/api/file.sis_csv.html")],
+        );
+        let instr = render_inline_md_link(&instr_md);
         c.push_str(&format!(
-            "    <div class=\"sis_messages\" style=\"display: none;\">\n      <div class=\"ui-state-error sis_error_message\" style=\"padding: 0.5em 1em\"></div>\n      <a href=\"/accounts/{account_id}/sis_import\">Try import again</a>\n    </div>\n\n    <div class=\"form\" style=\"\">\n      <p class=\"instruction\">Select the CSV or zip file that you want imported.<br/>\nFor a description of how to generate these files, <a href=\"/doc/api/file.sis_csv.html\">please see this documentation</a>.</p>\n      <div id=\"attachment_mount\"></div>\n    </div>\n"
+            "    <div class=\"sis_messages\" style=\"display: none;\">\n      <div class=\"ui-state-error sis_error_message\" style=\"padding: 0.5em 1em\"></div>\n      <a href=\"/accounts/{account_id}/sis_import\">{try_again}</a>\n    </div>\n\n    <div class=\"form\" style=\"\">\n      <p class=\"instruction\">{instr}</p>\n      <div id=\"attachment_mount\"></div>\n    </div>\n"
         ));
     }
-    c.push_str("\n  <div id=\"sis_importer\"></div>\n  <div class=\"progress_bar_holder\" style=\"display: none; margin-top: 10px;\">\n    <div class=\"copy_progress\"></div>\n    <div class=\"progress_message\">The import process has started! This can take a while if there is a lot to import. You can leave the page and come back.</div>\n  </div>\n\n  <div id=\"import_log_holder\" style=\"display: none;\">\n    <h2>Import Progress Log</h2>\n    <div id=\"import_log\"></div>\n  </div>\n\n\n</div>\n\n");
+    let started_msg = html_esc(&crate::i18n::t(
+        l,
+        "accounts.sis_import.import_started_message",
+        "The import process has started! This can take a while if there is a lot to import. You can leave the page and come back.",
+        &[],
+    ));
+    let log_title = html_esc(&crate::i18n::t(
+        l,
+        "accounts.sis_import.import_log_title",
+        "Import Progress Log",
+        &[],
+    ));
+    c.push_str(&format!(
+        "\n  <div id=\"sis_importer\"></div>\n  <div class=\"progress_bar_holder\" style=\"display: none; margin-top: 10px;\">\n    <div class=\"copy_progress\"></div>\n    <div class=\"progress_message\">{started_msg}</div>\n  </div>\n\n  <div id=\"import_log_holder\" style=\"display: none;\">\n    <h2>{log_title}</h2>\n    <div id=\"import_log\"></div>\n  </div>\n\n\n</div>\n\n"
+    ));
+    let page_title = crate::i18n::t(l, "accounts.sis_import.page_title", "SIS Import", &[]);
     let page = ctx.page(Page {
         // the erb `provide` block keeps its newline
-        title: Some("SIS Import\n".into()),
-        crumbs: vec![Crumb::text("SIS Import")],
+        title: Some(format!("{page_title}\n")),
+        crumbs: vec![Crumb::text(crate::i18n::t(
+            l,
+            "accounts.sis_import.sis_import_crumb",
+            "SIS Import",
+            &[],
+        ))],
         active_tab: Some("sis_import"),
         js_bundles: vec!["sis_import"],
         env,
@@ -1675,18 +1845,27 @@ fn regex_lite_browser_like(accept: &str) -> bool {
 
 pub(crate) async fn render_unauthorized_html(req: &Req, shell: &Shell) -> Result<Response, Fallback> {
     use axum::http::{HeaderValue, StatusCode, header};
-    let content = "<div id=\"unauthorized_message\" class=\"ic-Error-page\">\n\
+    let l = shell.locale.as_str();
+    let heading = html_esc(&crate::i18n::t_inferred(l, "Access Denied", &[]));
+    let body_msg = html_esc(&crate::i18n::t_inferred(
+        l,
+        "You don't have access to view this resource.",
+        &[],
+    ));
+    let content = format!(
+        "<div id=\"unauthorized_message\" class=\"ic-Error-page\">\n\
       <img class=\"ic-Error-img\" role=\"presentation\" alt=\"\" aria-hidden=\"true\" src=\"/images/401_permissions.svg\">\n\
-      <h1>Access Denied</h1>\n\
-      <p>You don&#39;t have access to view this resource.</p>\n\
-    </div>";
+      <h1>{heading}</h1>\n\
+      <p>{body_msg}</p>\n\
+    </div>"
+    );
     let mut res = page::render(
         req,
         shell,
         Page {
-            title: Some("Unauthorized".into()),
+            title: Some(crate::i18n::t(l, "shared.unauthorized.titles.unauthorized_action", "Unauthorized", &[])),
             body_classes: vec!["full-width"],
-            content: content.into(),
+            content,
             ..Page::default()
         },
     )

@@ -50,7 +50,7 @@ pub async fn show(
 }
 
 async fn handle_show(
-    req: Req,
+    mut req: Req,
     raw_course_id: String,
     referer: Option<String>,
 ) -> Result<Response, Fallback> {
@@ -58,6 +58,7 @@ async fn handle_show(
         return Err(Fallback("gradebook_uploads#show format suffix"));
     }
     let course_id = parse_id(&raw_course_id).ok_or(Fallback("invalid course_id"))?;
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load(&req, &shell, course_id, &["manage_grades"]).await?;
     if !ctx.can("manage_grades") {
@@ -365,8 +366,11 @@ async fn render_show(
     );
     env.insert("custom_grade_statuses".into(), Value::Array(custom_statuses));
 
+    let l = shell.locale.as_str();
+    let dir_left = crate::i18n::direction(l, "left");
     let course_name = ctx.course.name.as_deref().unwrap_or("");
-    let title = format!("Upload Gradebook: {course_name}");
+    let upload_gb = crate::i18n::t_inferred(l, "Upload Gradebook", &[]);
+    let title = crate::i18n::join_title(l, &[&upload_gb, course_name]);
     let title_esc = html_escape(&title);
     let csrf_input = if req.ctx.csrf.protect {
         format!(
@@ -379,6 +383,32 @@ async fn render_show(
     let gb_url = html_escape(&format!("{}/courses/{course_id}/gradebook", shell.base_url));
     let form_action = html_escape(&req.path);
     let cancel_href = html_escape(referer.unwrap_or("javascript:history.back()"));
+    let t = |k: &str, d: &str| html_escape(&crate::i18n::t(l, k, d, &[]));
+    let ti = |d: &str| html_escape(&crate::i18n::t_inferred(l, d, &[]));
+    let h_import_err = t("gradebook_uploads.show.headers.import_error", "There was some stuff I couldn't figure out with the data that you uploaded:");
+    let h_missing_stu = t("gradebook_uploads.show.headers.missing_student", "You uploaded rows for the following students, I couldn't decide which student in your class they are.  Please tell me which student they are.");
+    let th_stu_q = t("gradebook_uploads.show.student_question", "Student in question");
+    let th_stu_a = t("gradebook_uploads.show.student_answer", "This person is really");
+    let th_stu_ex = t("gradebook_uploads.show.student_example", "Some Guy");
+    let opt_choose_stu = ti("-- Choose student --");
+    let opt_ignore_stu = t("gradebook_uploads.show.ignore_student_option", "Not in my class, Ignore this row.");
+    let h_missing_asg = t("gradebook_uploads.show.headers.missing_assignment", "You uploaded some assignments that don't appear to be in your gradebook before now.  Please tell me if it is a new assignment, or if it represents an existing assignment.");
+    let th_asg_q = t("gradebook_uploads.show.assignment_question", "Assignment in question");
+    let th_asg_a = t("gradebook_uploads.show.assignment_answer", "This Assignment is");
+    let th_asg_ex = t("gradebook_uploads.show.assignment_example", "Equity Indices Quiz");
+    let opt_choose_asg = ti("-- Choose assignment --");
+    let opt_new_asg = t("gradebook_uploads.show.new_assignment_option", "A new assignment");
+    let opt_ignore_asg = t("gradebook_uploads.show.ignore_assignment_option", "Bogus, ignore it");
+    let lbl_pts = ti("Points Possible");
+    let btn_continue = crate::i18n::t(l, "gradebook_uploads.show.buttons.continue", "Continue %{icon}", &[("icon", "&rarr;")]);
+    let h_no_changes = t("gradebook_uploads.show.headers.no_changes", "There were no changes detected in the gradebook you uploaded.");
+    let lnk_back = t("gradebook_uploads.show.links.back", "Go back to Gradebook");
+    let btn_save = t("gradebook_uploads.show.buttons.save_changes", "Save Changes");
+    let btn_cancel = t("buttons.cancel", "Cancel");
+    let note_unchanged = t("gradebook_uploads.show.notices.unchanged", "Note: You uploaded some assignments that had no grade changes detected. They have been hidden.");
+    let msg_closed = ti("Some assignments could not be created because they would fall in a closed grading period.");
+    let msg_ungradeable = ti("Some submissions are not gradeable; grade changes for those submissions have been ignored.");
+    let msg_readonly = ti("Some custom columns could not be changed because they were read only; changes for those columns have been ignored.");
 
     let content = format!(
         r#"<h1>{title_esc}</h1>
@@ -386,23 +416,23 @@ async fn render_show(
 <div id="spinner" style="height:250px"></div>
 
 <form id="gradebook_importer_resolution_section" style="display:none;">
-  <h3>There was some stuff I couldn&#39;t figure out with the data that you uploaded:</h3>
+  <h3>{h_import_err}</h3>
   <div class="student_section" style="display:none;">
-    <h4>You uploaded rows for the following students, I couldn&#39;t decide which student in your class they are.  Please tell me which student they are.</h4>
+    <h4>{h_missing_stu}</h4>
     <table cellspacing="0" class="ui-widget ui-widget-content">
       <thead>
         <tr>
-          <th class="ui-widget-header">Student in question</th>
-          <th class="ui-widget-header">This person is really</th>
+          <th class="ui-widget-header">{th_stu_q}</th>
+          <th class="ui-widget-header">{th_stu_a}</th>
         </tr>
       </thead>
       <tbody>
         <tr id="student_resolution_template" style="display:none">
-          <th class='name'>Some Guy</th>
+          <th class='name'>{th_stu_ex}</th>
           <td>
             <select name="student_-iterator-">
-              <option value="">-- Choose student --</option>
-              <option value="ignore" class="ignore">Not in my class, Ignore this row.</option>
+              <option value="">{opt_choose_stu}</option>
+              <option value="ignore" class="ignore">{opt_ignore_stu}</option>
             </select>
           </td>
         </tr>
@@ -410,25 +440,25 @@ async fn render_show(
     </table>
   </div>
   <div class="assignment_section" style="display:none">
-    <h4>You uploaded some assignments that don&#39;t appear to be in your gradebook before now.  Please tell me if it is a new assignment, or if it represents an existing assignment.</h4>
+    <h4>{h_missing_asg}</h4>
     <table cellspacing="0" class="ui-widget ui-widget-content">
       <thead>
         <tr>
-          <th class="ui-widget-header">Assignment in question</th>
-          <th class="ui-widget-header">This Assignment is</th>
+          <th class="ui-widget-header">{th_asg_q}</th>
+          <th class="ui-widget-header">{th_asg_a}</th>
         </tr>
       </thead>
       <tbody>
         <tr id="assignment_resolution_template" style="display:none;">
-          <th class='title'>Equity Indices Quiz</th>
+          <th class='title'>{th_asg_ex}</th>
           <td>
             <select name="assignment_-iterator-">
-              <option value="">-- Choose assignment --</option>
-              <option value="new" class="new">A new assignment</option>
-              <option value="ignore" class="ignore">Bogus, ignore it</option>
+              <option value="">{opt_choose_asg}</option>
+              <option value="new" class="new">{opt_new_asg}</option>
+              <option value="ignore" class="ignore">{opt_ignore_asg}</option>
             </select>
             <span class="points_possible_section">
-              <label for="points_possible">Points Possible</label>
+              <label for="points_possible">{lbl_pts}</label>
               <input id="points_possible" type="text" class="points_possible" />
             </span>
           </td>
@@ -437,14 +467,14 @@ async fn render_show(
     </table>
   </div>
   <div class="button-container">
-    <button type="submit" class="btn">Continue &rarr;</button>
+    <button type="submit" class="btn">{btn_continue}</button>
   </div>
 </form>
 
 <div id="no_changes_detected" style="display:none;">
-  <h2>There were no changes detected in the gradebook you uploaded.</h2>
+  <h2>{h_no_changes}</h2>
   <p>
-  <a href="{gb_url}">Go back to Gradebook</a>
+  <a href="{gb_url}">{lnk_back}</a>
   </p>
 
 </div>
@@ -457,22 +487,22 @@ async fn render_show(
     </div>
   </div>
   <input type="hidden" name="json_data_to_submit" value="" />
-  <div class="button-container" style="padding-left:7px;">
-    <button type="submit" class="btn">Save Changes</button>
-    <a class="btn btn button-secondary" href="{cancel_href}">Cancel</a>
-    <span id="assignments_without_changes_alert" style="display:none; margin-left: 50px;">Note: You uploaded some assignments that had no grade changes detected. They have been hidden.</span>
+  <div class="button-container" style="padding-{dir_left}:7px;">
+    <button type="submit" class="btn">{btn_save}</button>
+    <a class="btn btn button-secondary" href="{cancel_href}">{btn_cancel}</a>
+    <span id="assignments_without_changes_alert" style="display:none; margin-{dir_left}: 50px;">{note_unchanged}</span>
   </div>
 </form>
 <div id="prevented-new-assignment-in-closed-period" style="display:none;">
-  <h4>Some assignments could not be created because they would fall in a closed grading period.</h4>
+  <h4>{msg_closed}</h4>
 </div>
 
 <div id="prevented-grading-ungradeable-submission" style="display:none;">
-  <h4>Some submissions are not gradeable; grade changes for those submissions have been ignored.</h4>
+  <h4>{msg_ungradeable}</h4>
 </div>
 
 <div id="prevented_changing_read_only_column" style="display:none;">
-  <h4>Some custom columns could not be changed because they were read only; changes for those columns have been ignored.</h4>
+  <h4>{msg_readonly}</h4>
 </div>
 
 <style>
@@ -498,20 +528,29 @@ async fn render_new_with_error(
     ctx: CourseShell,
     no_file_message: &str,
 ) -> Result<Response, Fallback> {
+    let l = shell.locale.as_str();
     let course_id = ctx.course.id;
     let course_name = ctx.course.name.as_deref().unwrap_or("");
-    let title = format!("Upload Gradebook: {course_name}");
+    let upload_gb = crate::i18n::t_inferred(l, "Upload Gradebook", &[]);
+    let title = crate::i18n::join_title(l, &[&upload_gb, course_name]);
+    let import_lbl = crate::i18n::t_inferred(l, "Import", &[]);
     let instui_nav = shell.flag(Owner::Root, "instui_nav");
     let crumbs = if instui_nav {
         vec![
-            Crumb::link("Grades", format!("/courses/{course_id}/grades")),
-            Crumb::text("Import"),
+            Crumb::link(
+                crate::i18n::t_inferred(l, "Grades", &[]),
+                format!("/courses/{course_id}/grades"),
+            ),
+            Crumb::text(import_lbl.clone()),
         ]
     } else {
         vec![]
     };
     let heading = if instui_nav {
-        "<h1 class=\"ic-Action-header__Heading ic-Action-header-title\">Import</h1>".to_string()
+        format!(
+            "<h1 class=\"ic-Action-header__Heading ic-Action-header-title\">{}</h1>",
+            html_escape(&import_lbl)
+        )
     } else {
         format!(
             "<h1 class=\"ic-Action-header__Heading\">{}</h1>",
@@ -526,6 +565,10 @@ async fn render_new_with_error(
     } else {
         String::new()
     };
+    let choose_csv = html_escape(&crate::i18n::t_inferred(l, "Choose a CSV file to upload:", &[]));
+    let guide_url = html_escape(super::pages::instructor_import_grades_url(l));
+    let csv_help = html_escape(&crate::i18n::t_inferred(l, "What should the CSV file look like?", &[]));
+    let upload_data = html_escape(&crate::i18n::t_inferred(l, "Upload Data", &[]));
     let msg_esc = html_escape(no_file_message);
     let content = format!(
         r#"<div class="grid-row">
@@ -537,12 +580,12 @@ async fn render_new_with_error(
       </div>
     </div>
 
-    <form class="ic-Form-group" id="new_gradebook_upload" title="Choose a CSV file to upload:" enctype="multipart/form-data" action="/courses/{course_id}/gradebook_uploads" accept-charset="UTF-8" method="post"><input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" />{csrf_input}
+    <form class="ic-Form-group" id="new_gradebook_upload" title="{choose_csv}" enctype="multipart/form-data" action="/courses/{course_id}/gradebook_uploads" accept-charset="UTF-8" method="post"><input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" />{csrf_input}
       <p style="margin-top: 0">
-        <a class="icon-question" target="_blank" href="https://community.canvaslms.com/t5/Instructor-Guide/How-do-I-import-grades-in-the-Gradebook/ta-p/807">What should the CSV file look like?</a>
+        <a class="icon-question" target="_blank" href="{guide_url}">{csv_help}</a>
       </p>
       <div class="ic-Form-control">
-        <label class="ic-Label" for="gradebook_upload_uploaded_data">Choose a CSV file to upload:</label>
+        <label class="ic-Label" for="gradebook_upload_uploaded_data">{choose_csv}</label>
         <input class="ic-Input" type="file" name="gradebook_upload[uploaded_data]" id="gradebook_upload_uploaded_data" />
       </div>
 
@@ -557,7 +600,7 @@ async fn render_new_with_error(
       </p>
 
       <div class="ic-Form-actions">
-        <input type="submit" name="commit" value="Upload Data" class="Button Button--primary" data-disable-with="Upload Data" />
+        <input type="submit" name="commit" value="{upload_data}" class="Button Button--primary" data-disable-with="{upload_data}" />
       </div>
 </form>  </div>
 </div>"#

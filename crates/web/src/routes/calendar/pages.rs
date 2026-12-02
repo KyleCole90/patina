@@ -47,7 +47,8 @@ pub async fn calendars_show(State(app): State<AppState>, req: Request) -> Respon
     page::serve(app, req, calendars_show_page).await
 }
 
-async fn calendars_show_page(req: Req) -> Result<Response, Fallback> {
+async fn calendars_show_page(mut req: Req) -> Result<Response, Fallback> {
+    req.ctx.localized = true;
     let shell = Shell::load_k5_tz(&req).await?;
     let pool = req.ctx.app.db.default_pool();
     if cdb::multiple_shards(pool).await? {
@@ -300,6 +301,9 @@ async fn calendars_show_page(req: Req) -> Result<Response, Fallback> {
         .collect();
     for c in &courses {
         if !has_any_ag.contains(&c.id) {
+            if shell.locale != "en" {
+                return Err(Fallback("calendars#show default assignment group in locale"));
+            }
             cdb::create_default_assignment_group(pool, c.id, c.root_account_id, now).await?;
         }
     }
@@ -941,17 +945,34 @@ async fn calendars_show_page(req: Req) -> Result<Response, Fallback> {
         js_env.insert("CONTEXT_TIMEZONE".into(), json!(shell.time_zone));
     }
 
+    let l = shell.locale.as_str();
     let escaped_feed = html_escape(&feed_url);
-    let head_extra = format!(
-        r#"<link rel="alternate" type="application/atom+xml" title="Course Calendar Atom Feed" href="{escaped_feed}.atom" />"#
+    let feed_title = html_escape(&crate::i18n::t(l, "calendars.feed_title", "Course Calendar Atom Feed", &[]));
+    let mut head_extra = format!(
+        r#"<link rel="alternate" type="application/atom+xml" title="{feed_title}" href="{escaped_feed}.atom" />"#
     );
+    if l != "en" && req.html_format {
+        let locales = crate::i18n::js_locales(l);
+        if let Ok(a) = crate::page::assets::get()
+            && let Some(file) = a.url_for(&format!("javascripts/translations/{}.json", locales[0]))
+        {
+            head_extra.push_str(&format!(
+                "\n  <link rel=\"preload\" href=\"{file}\" as=\"fetch\" type=\"application/json\" crossorigin=\"anonymous\">"
+            ));
+        }
+    }
 
     let other_cals_html = if show_account_calendars {
         let new_pill = if matches!(account_calendar_events_seen, Value::Null | Value::Bool(false)) {
-            "\n          <div class=\"new-feature-pill\">New</div>"
+            format!(
+                "\n          <div class=\"new-feature-pill\">{}</div>",
+                html_escape(&crate::i18n::t_inferred(l, "New", &[]))
+            )
         } else {
-            ""
+            String::new()
         };
+        let other_aria = html_escape(&crate::i18n::t_inferred(l, "Other Calendars toggle list visibility", &[]));
+        let other_label = html_escape(&crate::i18n::t(l, "calendars.show.other_calendars", "Other Calendars", &[]));
         format!(
             r#"
     <div id="select-other-calendars-component" class="rs-section"></div>
@@ -959,8 +980,8 @@ async fn calendars_show_page(req: Req) -> Result<Response, Fallback> {
       <div id="other-calendars-section-header">
         <h2 tabindex="-1" id="other-calendar-actions-row">
           <span role="button" id="other-calendars-toggle-button"   class="element_toggler" aria-controls="other-calendars-list-holder"   aria-expanded="true"
-            aria-label="Other Calendars toggle list visibility" tabindex="0">
-            <i class="icon-mini-arrow-down auto_rotate"></i> Other Calendars
+            aria-label="{other_aria}" tabindex="0">
+            <i class="icon-mini-arrow-down auto_rotate"></i> {other_label}
           </span>{new_pill}
         </h2>
         <div id="manage-accounts-btn" ></div>
@@ -972,6 +993,11 @@ async fn calendars_show_page(req: Req) -> Result<Response, Fallback> {
         String::new()
     };
 
+    let cals_aria = html_escape(&crate::i18n::t_inferred(l, "Calendars toggle list visibility", &[]));
+    let cals_label = html_escape(&crate::i18n::t(l, "calendars.show.calendars", "Calendars", &[]));
+    let undated_aria = html_escape(&crate::i18n::t_inferred(l, "Undated items toggle list visibility", &[]));
+    let undated_label = html_escape(&crate::i18n::t(l, "calendars.show.undated_items", "Undated", &[]));
+    let cal_feed = html_escape(&crate::i18n::t(l, "calendars.show.calendar_feed", "Calendar Feed", &[]));
     let right_side = format!(
         r##"
   <div class="rs-section hidden-phone">
@@ -981,8 +1007,8 @@ async fn calendars_show_page(req: Req) -> Result<Response, Fallback> {
   <div class="rs-section">
     <h2 tabindex="-1">
       <span role="button" id="calendar-toggle-button"   class="element_toggler" aria-controls="calendar-list-holder"   aria-expanded="true"
-          aria-label="Calendars toggle list visibility" tabindex="0">
-          <i class="icon-mini-arrow-down auto_rotate"></i> Calendars
+          aria-label="{cals_aria}" tabindex="0">
+          <i class="icon-mini-arrow-down auto_rotate"></i> {cals_label}
       </span>
     </h2>
     <div id="calendar-list-holder"></div>
@@ -990,31 +1016,41 @@ async fn calendars_show_page(req: Req) -> Result<Response, Fallback> {
   <div class="rs-section" id="undated-events-section">
     <h2 tabindex="-1">
       <span href="#" role="button" id="undated-events-button" class="element_toggler" aria-controls="undated-events" aria-expanded="false"
-          aria-label="Undated items toggle list visibility" tabindex="0">
-        <i class="icon-mini-arrow-right auto_rotate"></i> Undated
+          aria-label="{undated_aria}" tabindex="0">
+        <i class="icon-mini-arrow-right auto_rotate"></i> {undated_label}
       </span>
     </h2>
     <div id="undated-events"></div>
   </div>
   <div class="rs-section" id="calendar-feed">
     <button id="calendar-feed-button" class="Button Button--link" data-dialog-opts='{{"resizable":false, "width": 400}}'>
-      <i class="icon-calendar-days"></i> Calendar Feed
+      <i class="icon-calendar-days"></i> {cal_feed}
     </button>
   </div>
 "##
     );
 
+    let h1 = html_escape(&crate::i18n::t(l, "calendars.show.page_title_header", "Calendar", &[]));
+    let feed_dialog = html_escape(&crate::i18n::t(l, "calendars.show.feed_dialog_title", "Calendar Feed", &[]));
+    let feed_instr = html_escape(&crate::i18n::t(
+        l,
+        "calendars.show.calendar_feed_instructions",
+        "Copy the link below and paste it into any calendar app that takes iCal feeds (Google Calendar, iCal, Outlook, etc.)",
+        &[],
+    ));
+    let feed_url_lbl = html_escape(&crate::i18n::t_inferred(l, "Calendar Feed Url", &[]));
+    let click_view = html_escape(&crate::i18n::t_inferred(l, "Click to view Calendar Feed", &[]));
     let content = format!(
-        r#"<h1 class="screenreader-only">Calendar</h1>
+        r#"<h1 class="screenreader-only">{h1}</h1>
 
-<div style="display: none" id="calendar_feed_box" title="Calendar Feed">
+<div style="display: none" id="calendar_feed_box" title="{feed_dialog}">
   <p id="calendar-feed-message">
-    Copy the link below and paste it into any calendar app that takes iCal feeds (Google Calendar, iCal, Outlook, etc.)
+    {feed_instr}
   </p>
   <p id="calendar-feed-box-lower">
-    <label for="calendar-feed-url-input" class="screenreader-only">Calendar Feed Url</label>
+    <label for="calendar-feed-url-input" class="screenreader-only">{feed_url_lbl}</label>
     <input id="calendar-feed-url-input" value="{escaped_feed}.ics"><br>
-    <a href="{escaped_feed}.ics">Click to view Calendar Feed</a>
+    <a href="{escaped_feed}.ics">{click_view}</a>
   </p>
 </div>
 
@@ -1039,6 +1075,7 @@ async fn calendars_show_page(req: Req) -> Result<Response, Fallback> {
         content,
         right_side: Some(right_side),
         head_extra,
+        skip_translation_preload: true,
         ..Page::default()
     };
     page::render(&req, &shell, page).await
@@ -1107,8 +1144,9 @@ pub async fn appointment_group_edit(
     page::serve(app, req, move |req| appointment_group_edit_page(req, raw_id)).await
 }
 
-async fn appointment_group_edit_page(req: Req, raw_id: String) -> Result<Response, Fallback> {
+async fn appointment_group_edit_page(mut req: Req, raw_id: String) -> Result<Response, Fallback> {
     let id = parse_id(&raw_id)?;
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let pool = req.ctx.app.db.default_pool();
     if cdb::multiple_shards(pool).await? {
@@ -1157,7 +1195,11 @@ async fn appointment_group_edit_page(req: Req, raw_id: String) -> Result<Respons
         "CALENDAR".into(),
         json!({ "MAX_GROUP_CONVERSATION_SIZE": 100 }),
     );
-    let title = format!("Edit {}", ag.title.as_deref().unwrap_or(""));
+    let title = crate::i18n::t_inferred(
+        shell.locale.as_str(),
+        "Edit %{title}",
+        &[("title", ag.title.as_deref().unwrap_or(""))],
+    );
     let page = Page {
         title: Some(title),
         js_bundles: vec!["calendar_appointment_group_edit"],
@@ -1243,7 +1285,7 @@ fn has_nonempty_form_web_conference(params: &crate::api::Params) -> bool {
 /// course or user context. Other contexts, conferences and unauthorized users go
 /// to Rails.
 async fn calendar_event_form_page(
-    req: Req,
+    mut req: Req,
     path: HashMap<String, String>,
     edit: bool,
 ) -> Result<Response, Fallback> {
@@ -1261,7 +1303,12 @@ async fn calendar_event_form_page(
     };
     // CalendarEventsController has no K5Mode: a K-5 user gets the classic
     // page, with only the layout's own `k5_user?` changes.
+    req.ctx.localized = true;
     let shell = Shell::load_k5_tz(&req).await?;
+    let l = shell.locale.as_str();
+    let cal_events_crumb = crate::i18n::t(l, "crumbs.calendar_events", "Calendar Events", &[]);
+    let new_event_crumb = crate::i18n::t(l, "calendar_events.crumbs.new", "New Calendar Event", &[]);
+    let new_event_title = crate::i18n::t(l, "calendar_events.new.page_title", "New Calendar Event", &[]);
     let pool = req.ctx.app.db.default_pool();
     // add_conference_types_to_js_env: no conference plugin or LTI
     // conference tool means an empty conference_types list.
@@ -1379,13 +1426,13 @@ async fn calendar_event_form_page(
         let mut crumbs = vec![
             user_crumb,
             page::nav::Crumb::link(
-                "Calendar Events",
+                cal_events_crumb.clone(),
                 format!("{base}/calendar?include_contexts=user_{uid}"),
             ),
         ];
         if event_id.is_none() {
             crumbs.push(page::nav::Crumb::link(
-                "New Calendar Event",
+                new_event_crumb.clone(),
                 format!("/users/{uid}/calendar_events/new"),
             ));
         }
@@ -1401,7 +1448,7 @@ async fn calendar_event_form_page(
             );
         }
         let page = Page {
-            title: Some(title.unwrap_or_else(|| "New Calendar Event".into())),
+            title: Some(title.unwrap_or(new_event_title)),
             js_bundles: vec!["edit_calendar_event"],
             css_bundles: vec!["tinymce", "edit_calendar_event_full"],
             env,
@@ -1477,17 +1524,17 @@ async fn calendar_event_form_page(
         env.insert("CALENDAR".into(), json!({}));
         env.insert("K5_ACCOUNT".into(), json!(false));
         let mut crumbs = vec![page::nav::Crumb::link(
-            "Calendar Events",
+            cal_events_crumb.clone(),
             format!("{base}/calendar?include_contexts=group_{gid}"),
         )];
         if event_id.is_none() {
             crumbs.push(page::nav::Crumb::link(
-                "New Calendar Event",
+                new_event_crumb.clone(),
                 format!("/groups/{gid}/calendar_events/new"),
             ));
         }
         let page = ctx.page(Page {
-            title: Some(title.unwrap_or_else(|| "New Calendar Event".into())),
+            title: Some(title.unwrap_or(new_event_title)),
             js_bundles: vec!["edit_calendar_event"],
             css_bundles: vec!["tinymce", "edit_calendar_event_full"],
             env,
@@ -1568,17 +1615,17 @@ async fn calendar_event_form_page(
         env.insert("CALENDAR".into(), json!({}));
         env.insert("K5_ACCOUNT".into(), json!(k5_account));
         let mut crumbs = vec![page::nav::Crumb::link(
-            "Calendar Events",
+            cal_events_crumb.clone(),
             format!("{base}/calendar?include_contexts=account_{aid}"),
         )];
         if event_id.is_none() {
             crumbs.push(page::nav::Crumb::link(
-                "New Calendar Event",
+                new_event_crumb.clone(),
                 format!("/accounts/{aid}/calendar_events/new"),
             ));
         }
         let page = ctx.page(Page {
-            title: Some(title.unwrap_or_else(|| "New Calendar Event".into())),
+            title: Some(title.unwrap_or(new_event_title)),
             js_bundles: vec!["edit_calendar_event"],
             css_bundles: vec!["tinymce", "edit_calendar_event_full"],
             env,
@@ -1666,19 +1713,19 @@ async fn calendar_event_form_page(
     env.insert("CALENDAR".into(), json!({}));
     env.insert("K5_ACCOUNT".into(), json!(false));
     let mut crumbs = vec![page::nav::Crumb::link(
-        "Calendar Events",
+        cal_events_crumb,
         format!("{base}/calendar?include_contexts=course_{cid}"),
     )];
     if event_id.is_none() {
         crumbs.push(page::nav::Crumb::link(
-            "New Calendar Event",
+            new_event_crumb,
             format!("/courses/{cid}/calendar_events/new"),
         ));
     }
     // the layout's own `elementary_subject_course?` header (no K5Mode here)
     let k5_subject_header = ctx.elementary_subject().then(|| (cid, ctx.k5_display_name().to_string()));
     let mut page = ctx.page(Page {
-        title: Some(title.unwrap_or_else(|| "New Calendar Event".into())),
+        title: Some(title.unwrap_or(new_event_title)),
         js_bundles: vec!["edit_calendar_event"],
         css_bundles: vec!["tinymce", "edit_calendar_event_full"],
         env,

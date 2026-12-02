@@ -69,7 +69,8 @@ pub async fn register_from_website(State(app): State<AppState>, req: Request) ->
     page::serve(app, req, register_from_website_page).await
 }
 
-async fn content_shares_page(req: Req) -> Result<Response, Fallback> {
+async fn content_shares_page(mut req: Req) -> Result<Response, Fallback> {
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     if shell.fake_student() {
         return Err(Fallback("student view user"));
@@ -95,15 +96,19 @@ async fn content_shares_page(req: Req) -> Result<Response, Fallback> {
 
     let mut env = Map::new();
     env.insert("COMMON_CARTRIDGE_VIEWER_URL".into(), Value::Null);
+    let l = shell.locale.as_str();
     let short_name = shell.user.short_name().to_string();
     let page = Page {
-        title: Some("Shared Content".into()),
+        title: Some(crate::i18n::t(l, "profile.content_shares.page_title", "Shared Content", &[])),
         css_bundles: vec!["content_shares"],
         js_bundles: vec!["content_shares"],
         env,
         crumbs: vec![
             Crumb::link(short_name, format!("/about/{}", shell.user.id)),
-            Crumb::link("Shared Content", "/profile/content_shares"),
+            Crumb::link(
+                crate::i18n::t_inferred(l, "Shared Content", &[]),
+                "/profile/content_shares",
+            ),
         ],
         tabs: Some(nav::profile_tabs(&shell)),
         active_tab: Some("content_shares"),
@@ -114,7 +119,8 @@ async fn content_shares_page(req: Req) -> Result<Response, Fallback> {
     page::render(&req, &shell, page).await
 }
 
-async fn admin_merge_page(req: Req, user_id_raw: String) -> Result<Response, Fallback> {
+async fn admin_merge_page(mut req: Req, user_id_raw: String) -> Result<Response, Fallback> {
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let target_id = parse_local_id(&user_id_raw)?;
     let pool = req.ctx.app.db.default_pool();
@@ -197,20 +203,18 @@ async fn admin_merge_page(req: Req, user_id_raw: String) -> Result<Response, Fal
                 .collect(),
         ),
     );
-    let page = acc_shell.page(Page {
-        title: Some("Merge Users".into()),
-        crumbs: vec![
-            Crumb::link(
-                shell.root.name.clone().unwrap_or_default(),
-                format!("{}/accounts/{root_id}", req.base_url()),
-            ),
-            Crumb::text("Merge Users"),
-        ],
+    let merge_title = crate::i18n::t_inferred(shell.locale.as_str(), "Merge Users", &[]);
+    let mut page = acc_shell.page(Page {
+        title: Some(merge_title.clone()),
+        crumbs: vec![Crumb::text(merge_title)],
         instui_topnav: true,
         env,
         content: "<div id=\"admin_merge_mount_point\"></div>".into(),
         ..Page::default()
     });
+    if let Some(first) = page.crumbs.first_mut() {
+        first.url = Some(format!("{}/accounts/{root_id}", req.base_url()));
+    }
     page::render(&req, &shell, page).await
 }
 
@@ -317,15 +321,30 @@ async fn account_manages(
         .map_err(|_| Fallback("account manage policy eval"))
 }
 
+fn format_grade_percent_in(locale: &str, score: f64) -> String {
+    let s = format_grade_percent(score);
+    if locale == "en" {
+        return s;
+    }
+    let sep = crate::i18n::t(locale, "number.format.separator", ".", &[]);
+    let num = s.trim_end_matches('%').replace('.', &sep);
+    crate::i18n::t(locale, "number.percentage.format.format", "%n%", &[]).replace("%n", &num)
+}
+
 /// `shared/_grading_periods_selector`.
-fn gp_dropdown(gp: &CourseGradingPeriods, enrollment_gid: i64) -> String {
+fn gp_dropdown(locale: &str, gp: &CourseGradingPeriods, enrollment_gid: i64) -> String {
     let mut dropdown_html = String::new();
+    let label = if gp.display_all {
+        crate::i18n::t_inferred(locale, "All Grading Periods", &[])
+    } else {
+        crate::i18n::t_inferred(locale, "Select a Grading Period...", &[])
+    };
     let _ = write!(
         dropdown_html,
         "\n          <select class=\"grading_periods_selector content-box\"\n  data-enrollment-id=\"{enrollment_gid}\">\n  <option\n    value=\"0\"\n    {}\n    {} >\n    {}\n  </option>\n",
         if gp.selected_period_id == 0 { "selected=selected" } else { "" },
         if gp.display_all { "" } else { "disabled=true" },
-        if gp.display_all { "All Grading Periods" } else { "Select a Grading Period..." },
+        html_escape(&label),
     );
     for period in &gp.periods {
         let sel = if gp.selected_period_id == period.id {
@@ -345,10 +364,11 @@ fn gp_dropdown(gp: &CourseGradingPeriods, enrollment_gid: i64) -> String {
 }
 
 /// `GET /grades` (`users#grades`, 38 check-suite reqs).
-async fn grades_page(req: Req, cookie: Option<String>) -> Result<Response, Fallback> {
+async fn grades_page(mut req: Req, cookie: Option<String>) -> Result<Response, Fallback> {
     if req.params.get("user_id").is_some_and(|s| !s.is_empty()) {
         return Err(Fallback("grades query user_id"));
     }
+    req.ctx.localized = true;
     let query_course_id: Option<i64> = req
         .params
         .get("course_id")
@@ -548,9 +568,25 @@ async fn grades_page(req: Req, cookie: Option<String>) -> Result<Response, Fallb
         .url_for("images/email.png")
         .ok_or(Fallback("email.png asset"))?;
 
-    let mut content = String::from("<h1 class='screenreader-only'>Grades</h1>\n");
+    let l = shell.locale.as_str();
+    let h1 = html_escape(&crate::i18n::t(l, "users.grades.page_title", "Grades", &[]));
+    let send_msg_title = html_escape(&crate::i18n::t(
+        l,
+        "users.grades.send_teacher_message",
+        "Send a Message to the Teacher",
+        &[],
+    ));
+    let send_msg_alt = html_escape(&crate::i18n::t_inferred(l, "Send a Message to the Teacher", &[]));
+    let no_grade_lbl = html_escape(&crate::i18n::t(l, "users.grades.no_grade", "no grade", &[]));
+    let mut content = format!("<h1 class='screenreader-only'>{h1}</h1>\n");
     if !student_by_course.is_empty() {
-        content.push_str("<h2>Courses I&#39;m Taking</h2>\n<table class=\"course_details student_grades\">\n");
+        let taking_h = html_escape(&crate::i18n::t(
+            l,
+            "users.grades.titles.current_student_courses",
+            "Courses I'm Taking",
+            &[],
+        ));
+        content.push_str(&format!("<h2>{taking_h}</h2>\n<table class=\"course_details student_grades\">\n"));
         for e in &student_by_course {
             let cset = Settings::parse(e.course_settings.as_deref());
             let hide_final = cset.truthy("hide_final_grade");
@@ -584,14 +620,14 @@ async fn grades_page(req: Req, cookie: Option<String>) -> Result<Response, Fallb
                 };
                 html_escape(&g)
             } else if let Some(s) = score {
-                format_grade_percent(s)
+                format_grade_percent_in(l, s)
             } else {
-                "no grade".to_string()
+                no_grade_lbl.clone()
             };
             let cname = html_escape(e.course_name.as_deref().unwrap_or(""));
-            let dropdown_html = gp_opt.map(|gp| gp_dropdown(gp, shell.shard * 10_000_000_000_000 + e.id)).unwrap_or_default();
+            let dropdown_html = gp_opt.map(|gp| gp_dropdown(l, gp, shell.shard * 10_000_000_000_000 + e.id)).unwrap_or_default();
             content.push_str(&format!(
-                "  <tr>\n    <td class=\"course\"><a href=\"/courses/{}/grades/{}\">{cname}</a></td>\n    <td class=\"percent\">\n      {grade_str}\n    </td>\n    <td style=\"display: none;\"><a href=\"#\" title=\"Send a Message to the Teacher\" class=\"no-hover\"><img alt=\"Send a Message to the Teacher\" src=\"{email_img}\" /></a></td>\n    <td class=\"grading_period_dropdown\">{dropdown_html}    </td>\n  </tr>\n",
+                "  <tr>\n    <td class=\"course\"><a href=\"/courses/{}/grades/{}\">{cname}</a></td>\n    <td class=\"percent\">\n      {grade_str}\n    </td>\n    <td style=\"display: none;\"><a href=\"#\" title=\"{send_msg_title}\" class=\"no-hover\"><img alt=\"{send_msg_alt}\" src=\"{email_img}\" /></a></td>\n    <td class=\"grading_period_dropdown\">{dropdown_html}    </td>\n  </tr>\n",
                 e.course_id, e.user_id
             ));
         }
@@ -599,7 +635,13 @@ async fn grades_page(req: Req, cookie: Option<String>) -> Result<Response, Fallb
     }
 
     if !observed.is_empty() {
-        content.push_str("<h2 style=\"margin-top: 20px;\">Linked Student Accounts</h2>\n<table class=\"course_details observer_grades\">\n");
+        let obs_h = html_escape(&crate::i18n::t(
+            l,
+            "users.grades.linked_student_accounts",
+            "Linked Student Accounts",
+            &[],
+        ));
+        content.push_str(&format!("<h2 style=\"margin-top: 20px;\">{obs_h}</h2>\n<table class=\"course_details observer_grades\">\n"));
         for e in &observed {
             let cset = Settings::parse(e.course_settings.as_deref());
             let gp_opt = course_gps.get(&e.course_id);
@@ -618,16 +660,16 @@ async fn grades_page(req: Req, cookie: Option<String>) -> Result<Response, Fallb
                 (true, _, _) => "--".to_string(),
                 (false, Some(s), Some(gs)) => html_escape(&gs.score_to_grade(s)),
                 (false, Some(s), None) => format!("{}%", ruby_float(s)),
-                (false, None, _) => "no grade".to_string(),
+                (false, None, _) => no_grade_lbl.clone(),
             };
             // `User#pronouns` is nil unless the domain root `can_add_pronouns?`
             let (who, pronouns) = db::context_user_name(pool, e.user_id).await?.unwrap_or_default();
             if pronouns.is_some() && shell.root_settings.truthy("can_add_pronouns") {
                 return Err(Fallback("grades observed student pronouns"));
             }
-            let dropdown_html = gp_opt.map(|gp| gp_dropdown(gp, shell.shard * 10_000_000_000_000 + e.id)).unwrap_or_default();
+            let dropdown_html = gp_opt.map(|gp| gp_dropdown(l, gp, shell.shard * 10_000_000_000_000 + e.id)).unwrap_or_default();
             content.push_str(&format!(
-                "  <tr>\n    <td class=\"course\"><a href=\"/courses/{}/grades/{}\">{}, {}</a></td>\n    <td class=\"percent\">\n      {grade_str}\n    </td>\n    <td style=\"display: none;\"><a href=\"#\" title=\"Send a Message to the Teacher\" class=\"no-hover\"><img alt=\"Send a Message to the Teacher\" src=\"{email_img}\" /></a></td>\n    <td class=\"grading_period_dropdown\">{dropdown_html}    </td>\n  </tr>\n",
+                "  <tr>\n    <td class=\"course\"><a href=\"/courses/{}/grades/{}\">{}, {}</a></td>\n    <td class=\"percent\">\n      {grade_str}\n    </td>\n    <td style=\"display: none;\"><a href=\"#\" title=\"{send_msg_title}\" class=\"no-hover\"><img alt=\"{send_msg_alt}\" src=\"{email_img}\" /></a></td>\n    <td class=\"grading_period_dropdown\">{dropdown_html}    </td>\n  </tr>\n",
                 e.course_id,
                 e.user_id,
                 html_escape(&who),
@@ -644,27 +686,46 @@ async fn grades_page(req: Req, cookie: Option<String>) -> Result<Response, Fallb
             .into_iter()
             .map(|r| (r.course_id, (r.average, r.count.unwrap_or(0))))
             .collect();
-        content.push_str("<h2 style=\"margin-top: 20px;\">Courses I&#39;m Teaching</h2>\n<table class=\"course_details teacher_grades\">\n");
+        let teaching_h = html_escape(&crate::i18n::t(
+            l,
+            "users.grades.current_teacher_courses",
+            "Courses I'm Teaching",
+            &[],
+        ));
+        let no_grades_lbl = html_escape(&crate::i18n::t(l, "users.grades.no_grades", "no grades", &[]));
+        let report_lbl = html_escape(&crate::i18n::t(
+            l,
+            "users.grades.links.teacher_activity",
+            "Student Interactions Report",
+            &[],
+        ));
+        let sep = crate::i18n::t(l, "number.format.separator", ".", &[]);
+        let pct_fmt = crate::i18n::t(l, "number.percentage.format.format", "%n%", &[]);
+        content.push_str(&format!("<h2 style=\"margin-top: 20px;\">{teaching_h}</h2>\n<table class=\"course_details teacher_grades\">\n"));
         for e in &teacher_by_course {
             let cname = html_escape(e.course_name.as_deref().unwrap_or(""));
             let (avg, cnt) = stats.get(&e.course_id).copied().unwrap_or((None, 0));
             let percent_html = if let Some(a) = avg {
-                let label = if cnt == 1 {
-                    "average for 1 student".to_string()
-                } else {
-                    format!("average for {cnt} students")
-                };
+                let label = html_escape(&crate::i18n::t_count(
+                    l,
+                    "users.grades.average_grades",
+                    "average for 1 student",
+                    "average for %{count} students",
+                    cnt as i64,
+                    &[],
+                ));
                 let shown = match rqd_standard.get(&e.course_id) {
                     Some(gs) => html_escape(&gs.score_to_grade(a)),
-                    None => format!("{a:.2}%"),
+                    None if l == "en" => format!("{a:.2}%"),
+                    None => pct_fmt.replace("%n", &format!("{a:.2}").replace('.', &sep)),
                 };
                 format!("{shown}\n        <div style=\"font-size: 0.6em; font-weight: normal;\">{label}</div>")
             } else {
-                "<span style=\"font-weight: normal; font-size: 0.9em;\">no grades</span>".to_string()
+                format!("<span style=\"font-weight: normal; font-size: 0.9em;\">{no_grades_lbl}</span>")
             };
             let report_html = if cnt > 0 {
                 format!(
-                    "<a href=\"{}/users/{me}/teacher_activity/course/{}\">Student Interactions Report</a>",
+                    "<a href=\"{}/users/{me}/teacher_activity/course/{}\">{report_lbl}</a>",
                     req.base_url(),
                     e.course_id
                 )
@@ -672,7 +733,7 @@ async fn grades_page(req: Req, cookie: Option<String>) -> Result<Response, Fallb
                 String::new()
             };
             content.push_str(&format!(
-                "  <tr>\n    <td class=\"course\" style=\"vertical-align: middle;\"><a href=\"/courses/{}/grades\">{cname}</a></td>\n    <td class=\"percent\">\n      {percent_html}\n    </td>\n    <td style=\"display: none;\"><a href=\"#\" title=\"Send a Message to the Teacher\" class=\"no-hover\"><img alt=\"Send a Message to the Teacher\" src=\"{email_img}\" /></a></td>\n    <td class=\"report\">\n      {report_html}\n    </td>\n  </tr>\n",
+                "  <tr>\n    <td class=\"course\" style=\"vertical-align: middle;\"><a href=\"/courses/{}/grades\">{cname}</a></td>\n    <td class=\"percent\">\n      {percent_html}\n    </td>\n    <td style=\"display: none;\"><a href=\"#\" title=\"{send_msg_title}\" class=\"no-hover\"><img alt=\"{send_msg_alt}\" src=\"{email_img}\" /></a></td>\n    <td class=\"report\">\n      {report_html}\n    </td>\n  </tr>\n",
                 e.course_id
             ));
         }
@@ -681,7 +742,7 @@ async fn grades_page(req: Req, cookie: Option<String>) -> Result<Response, Fallb
 
     let short_name = shell.user.short_name().to_string();
     let user_crumb = if can_view_stats {
-        Crumb::link(short_name, format!("{}/users/{me}", req.base_url()))
+        Crumb::link(short_name, format!("{}/about/{me}", req.base_url()))
     } else {
         Crumb::text(short_name)
     };
@@ -691,11 +752,14 @@ async fn grades_page(req: Req, cookie: Option<String>) -> Result<Response, Fallb
         json!(format!("{}/grades_for_student", req.base_url())),
     );
     let page = Page {
-        title: Some("Grades".into()),
+        title: Some(crate::i18n::t(l, "users.page_title", "Grades", &[])),
         js_bundles: vec!["user_grades"],
         css_bundles: vec!["user_grades"],
         env,
-        crumbs: vec![user_crumb, Crumb::link("Grades", "/grades")],
+        crumbs: vec![
+            user_crumb,
+            Crumb::link(crate::i18n::t(l, "users.crumbs.grades", "Grades", &[]), "/grades"),
+        ],
         content,
         right_side: Some(String::new()),
         ..Page::default()
@@ -704,7 +768,8 @@ async fn grades_page(req: Req, cookie: Option<String>) -> Result<Response, Fallb
 }
 
 /// `GET /users/:user_id/messages` (`messages#index`, 11 check-suite reqs).
-async fn user_messages_page(req: Req, user_id_raw: String) -> Result<Response, Fallback> {
+async fn user_messages_page(mut req: Req, user_id_raw: String) -> Result<Response, Fallback> {
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let target_id = parse_local_id(&user_id_raw)?;
     let pool = req.ctx.app.db.default_pool();
@@ -749,30 +814,34 @@ async fn user_messages_page(req: Req, user_id_raw: String) -> Result<Response, F
     if messages.windows(2).any(|w| w[0].created_at == w[1].created_at) {
         return Err(Fallback("messages#index created_at ties"));
     }
+    let l = shell.locale.as_str();
     let user_name = html_escape(target.name.as_deref().unwrap_or(""));
     let mut content = format!(
         "<div id=\"messages_mount_point\" data-user-name=\"{user_name}\"></div>\n\n"
     );
     for m in &messages {
-        content.push_str(&message_partial(&req, m)?);
+        content.push_str(&message_partial(&req, l, m)?);
     }
     // `get_context` makes the user the context: its crumb and `current_context`
     let target_name = target.name.clone().unwrap_or_default();
     let mut env = Map::new();
+    let user_about_url = format!("{}/about/{target_id}", req.base_url());
     env.insert(
         "current_context".into(),
         json!({
             "id": target_id.to_string(),
             "name": target_name,
             "type": "User",
-            "url": format!("{}/users/{target_id}", req.base_url()),
+            "url": user_about_url,
         }),
     );
+    let msgs_title = crate::i18n::t_inferred(l, "Messages", &[]);
     let page = Page {
-        title: Some("Messages".into()),
+        title: Some(msgs_title.clone()),
         css_bundles: vec!["messages"],
-        crumbs: vec![Crumb::link(target_name.clone(), format!("/users/{target_id}")), Crumb::text("Messages")],
+        crumbs: vec![Crumb::link(target_name.clone(), user_about_url), Crumb::text(msgs_title)],
         instui_topnav: true,
+        js_env_from_view: true,
         context_asset: Some(format!("user_{target_id}")),
         context_in_env: true,
         env,
@@ -822,8 +891,10 @@ async fn register_from_website_page(req: Req) -> Result<Response, Fallback> {
 }
 
 /// `users/new.html.erb` on the bare layout, for nobody logged in.
-async fn registration_form(req: Req, root_id: i64) -> Result<Response, Fallback> {
+async fn registration_form(mut req: Req, root_id: i64) -> Result<Response, Fallback> {
+    req.ctx.localized = true;
     let shell = Shell::load_anonymous(&req).await?;
+    let l = shell.locale.as_str();
     let pool = req.ctx.app.db.default_pool();
     let root = canvas_db::accounts_rows::find_account(pool, root_id)
         .await?
@@ -843,8 +914,8 @@ async fn registration_form(req: Req, root_id: i64) -> Result<Response, Fallback>
         Some(_) => return Err(Fallback("users#new custom login handle")),
         None => {
             match canvas_db::accounts_ext_rows::first_active_auth_provider_type(pool, root_id).await?.as_deref() {
-                Some(t) if t != "canvas" => "Login",
-                _ => "Email",
+                Some(t) if t != "canvas" => crate::i18n::t_inferred(l, "Login", &[]),
+                _ => crate::i18n::t(l, "authentication_provider.default_login_handle_name", "Email", &[]),
             }
         }
     };
@@ -889,14 +960,17 @@ async fn registration_form(req: Req, root_id: i64) -> Result<Response, Fallback>
     );
     env.insert("PASSWORD_POLICY".into(), json!({ "minimum_character_length": "8", "maximum_login_attempts": "10" }));
     let year = req.ctx.clock.now().format("%Y");
+    let parent_title = html_escape(&crate::i18n::t_inferred(l, "Parent Signup", &[]));
+    let parent_link = html_escape(&crate::i18n::t_inferred(l, "Parents sign up here", &[]));
+    let privacy_lbl = html_escape(&crate::i18n::t(l, "users.new.privacy_policy", "Privacy Policy", &[]));
     let content = format!(
-        "\n\n<div id=\"main\">\n  <div id=\"registration_header\">\n    <div class=\"registration-content\">\n      <h1><a href=\"http://www.instructure.com\">Instructure</a></h1>\n      <a id=\"registration_login\" href=\"/login\">Login</a>\n    </div>\n  </div>\n\n  <div id=\"registration_content\">\n    <div class=\"registration-content\">\n      <div id=\"registration_options\">\n        <h2>Sign up now, it's free!</h2>\n          <a href=\"#\" id=\"signup_teacher\" class=\"signup_link\" data-template=\"teacherDialog\" title=\"Teacher Signup\">I'm a Teacher</a>\n        <a href=\"#\" id=\"signup_student\" class=\"signup_link\" data-template=\"studentDialog\" title=\"Student Signup\">I'm a Student</a>\n        <a id=\"signup_parent\" class=\"signup_link\" data-template=\"newParentDialog\" data-path=\"/users\" title=\"Parent Signup\" href=\"#\">Parents sign up here</a>\n      </div>\n    </div>\n  </div>\n\n  <div id=\"registration_footer\">\n    <div class=\"registration-content\">\n      <div class=\"left\">&copy; {year} <a href=\"http://www.instructure.com\">Instructure</a></div>\n      <div class=\"right\">\n        <span href=\"#\" class=\"terms_of_service_link\" id=\"terms_of_service_link\"></span>\n        <a href=\"{}\">Privacy Policy</a>\n      </div>\n    </div>\n  </div>\n</div>\n",
+        "\n\n<div id=\"main\">\n  <div id=\"registration_header\">\n    <div class=\"registration-content\">\n      <h1><a href=\"http://www.instructure.com\">Instructure</a></h1>\n      <a id=\"registration_login\" href=\"/login\">Login</a>\n    </div>\n  </div>\n\n  <div id=\"registration_content\">\n    <div class=\"registration-content\">\n      <div id=\"registration_options\">\n        <h2>Sign up now, it's free!</h2>\n          <a href=\"#\" id=\"signup_teacher\" class=\"signup_link\" data-template=\"teacherDialog\" title=\"Teacher Signup\">I'm a Teacher</a>\n        <a href=\"#\" id=\"signup_student\" class=\"signup_link\" data-template=\"studentDialog\" title=\"Student Signup\">I'm a Student</a>\n        <a id=\"signup_parent\" class=\"signup_link\" data-template=\"newParentDialog\" data-path=\"/users\" title=\"{parent_title}\" href=\"#\">{parent_link}</a>\n      </div>\n    </div>\n  </div>\n\n  <div id=\"registration_footer\">\n    <div class=\"registration-content\">\n      <div class=\"left\">&copy; {year} <a href=\"http://www.instructure.com\">Instructure</a></div>\n      <div class=\"right\">\n        <span href=\"#\" class=\"terms_of_service_link\" id=\"terms_of_service_link\"></span>\n        <a href=\"{}\">{privacy_lbl}</a>\n      </div>\n    </div>\n  </div>\n</div>\n",
         html_escape(&privacy)
     );
     let common = assets::get().map_err(Fallback)?.css_url("common", &shell.css_variant(false)).map_err(Fallback)?;
     let ctx = AccountShell::load(&req, &shell, root_id, &[]).await?;
     let page = Page {
-        title: Some("Create a Canvas Account".into()),
+        title: Some(crate::i18n::t(l, "users.new.create_a_canvas_account", "Create a Canvas Account", &[])),
         js_bundles: vec!["terms_of_service_modal", "registration"],
         css_bundles: vec!["registration"],
         head_before_css: format!("<link rel=\"stylesheet\" href=\"{common}\" media=\"all\" />\n  "),
@@ -914,7 +988,7 @@ fn ruby_time_utc(t: NaiveDateTime) -> String {
 }
 
 /// `messages/_message.html.erb`.
-fn message_partial(req: &Req, m: &db::UserMessageRow) -> Result<String, Fallback> {
+fn message_partial(req: &Req, l: &str, m: &db::UserMessageRow) -> Result<String, Fallback> {
     if m.context_type.as_deref() == Some("ErrorReport") {
         return Err(Fallback("messages#index ErrorReport reply address"));
     }
@@ -939,6 +1013,19 @@ fn message_partial(req: &Req, m: &db::UserMessageRow) -> Result<String, Fallback
     } else {
         String::new()
     };
+    let t = |k: &str, d: &str| html_escape(&crate::i18n::t(l, k, d, &[]));
+    let id_lbl = html_escape(&crate::i18n::t_inferred(l, "id", &[]));
+    let subj_lbl = t("messages.message.titles.subject", "Subject");
+    let to_lbl = t("messages.message.titles.to", "To");
+    let from_lbl = t("messages.message.titles.from_name", "From Name");
+    let reply_to_lbl = t("messages.message.titles.reply_to", "Reply to");
+    let reply_lbl = t("messages.message.actions.reply", "Reply");
+    let created_lbl = t("messages.message.titles.created_at", "Created at");
+    let sent_lbl = t("messages.message.titles.sent_at", "Sent at");
+    let delay_lbl = t("messages.message.titles.delay_for", "Delay for");
+    let path_lbl = t("messages.message.titles.path_type", "Path type");
+    let notif_lbl = t("messages.message.titles.notification_name", "Notification Name");
+    let body_title = html_escape(&crate::i18n::t_inferred(l, "Message Body", &[]));
     Ok(format!(
         r##"<div
   style="display: none;"
@@ -953,44 +1040,44 @@ fn message_partial(req: &Req, m: &db::UserMessageRow) -> Result<String, Fallback
         <table class="ic-Table ic-Table--condensed grid">
             <tbody>
             <tr>
-                <td class="td-label"><div>id</div></td>
+                <td class="td-label"><div>{id_lbl}</div></td>
                 <td>{id}</td>
             </tr>
             <tr>
-                <td class="td-label"><div>Subject</div></td>
+                <td class="td-label"><div>{subj_lbl}</div></td>
                 <td>{subject}</td>
             </tr>
             <tr>
-                <td class="td-label"><div>To</div></td>
+                <td class="td-label"><div>{to_lbl}</div></td>
                 <td class="message-to">{to}</td>
             </tr>
             <tr>
-                <td class="td-label"><div>From Name</div></td>
+                <td class="td-label"><div>{from_lbl}</div></td>
                 <td>{from_name}</td>
             </tr>
             <tr>
-                <td class="td-label"><div>Reply to</div></td>
+                <td class="td-label"><div>{reply_to_lbl}</div></td>
                 <td><span class="message-reply">{address}</span>
-                    (<a class="reply-button" href="#" role="button">Reply</a>)</td>
+                    (<a class="reply-button" href="#" role="button">{reply_lbl}</a>)</td>
             </tr>
             <tr>
-                <td class="td-label"><div>Created at</div></td>
+                <td class="td-label"><div>{created_lbl}</div></td>
                 <td>{created}</td>
             </tr>
             <tr>
-                <td class="td-label"><div>Sent at</div></td>
+                <td class="td-label"><div>{sent_lbl}</div></td>
                 <td>{sent}</td>
             </tr>
             <tr>
-                <td class="td-label"><div>Delay for</div></td>
+                <td class="td-label"><div>{delay_lbl}</div></td>
                 <td>{delay}</td>
             </tr>
             <tr>
-                <td class="td-label"><div>Path type</div></td>
+                <td class="td-label"><div>{path_lbl}</div></td>
                 <td>{path_type}</td>
             </tr>
             <tr>
-                <td class="td-label"><div>Notification Name</div></td>
+                <td class="td-label"><div>{notif_lbl}</div></td>
                 <td>{notification}</td>
             </tr>
             </tbody>
@@ -1001,7 +1088,7 @@ fn message_partial(req: &Req, m: &db::UserMessageRow) -> Result<String, Fallback
     </div>
     <div class="message-html">
         <div>
-            <iframe class="message-html-body" src="{html_url}" title="Message Body"></iframe>{open_link}
+            <iframe class="message-html-body" src="{html_url}" title="{body_title}"></iframe>{open_link}
         </div>
     </div>
 </div>
@@ -1030,7 +1117,8 @@ pub async fn teacher_activity_course(
 }
 
 /// `users#teacher_activity` for `course_id` (`users/teacher_activity.html.erb`).
-async fn teacher_activity_page(req: Req, raw_user: String, raw_course: String) -> Result<Response, Fallback> {
+async fn teacher_activity_page(mut req: Req, raw_user: String, raw_course: String) -> Result<Response, Fallback> {
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let teacher_id = parse_local_id(&raw_user)?;
     let course_id = parse_local_id(&raw_course)?;
@@ -1111,28 +1199,84 @@ async fn teacher_activity_page(req: Req, raw_user: String, raw_course: String) -
         list.push((aid, title, at));
     }
 
+    let l = shell.locale.as_str();
+    let dir_left = crate::i18n::direction(l, "left");
     let days = |t: NaiveDateTime| ((now - t).num_seconds() as f64 / 60.0 / 1440.0).abs() as i64;
-    let ago = |n: i64, what: &str| match n {
-        0 => format!("{what}less than 1 day ago"),
-        1 => format!("{what}1 day ago"),
-        n => format!("{what}{n} days ago"),
+    let ago = |n: i64, key: &str, zero_d: &str, one_d: &str, other_d: &str| {
+        if n == 0 {
+            crate::i18n::t(l, &format!("users.teacher_activity.{key}.zero"), zero_d, &[])
+        } else {
+            crate::i18n::t_count(l, &format!("users.teacher_activity.{key}"), one_d, other_d, n, &[])
+        }
     };
-    let pct = |v: Option<f64>| v.map(|v| format!("{:.1}%", (v * 10.0).round() / 10.0)).unwrap_or_default();
+    let sep = crate::i18n::t(l, "number.format.separator", ".", &[]);
+    let pct_fmt = crate::i18n::t(l, "number.percentage.format.format", "%n%", &[]);
+    let pct = |v: Option<f64>| {
+        v.map(|v| {
+            let s = format!("{:.1}", (v * 10.0).round() / 10.0);
+            if l == "en" {
+                format!("{s}%")
+            } else {
+                pct_fmt.replace("%n", &s.replace('.', &sep))
+            }
+        })
+        .unwrap_or_default()
+    };
     let base = req.base_url();
     let mut o = String::from("\n<style type=\"text/css\" media=\"screen\">\n  a.view_full_link {\n    font-size: 85%;\n  }\n  table.report td {\n    vertical-align: top;\n  }\n</style>\n\n");
-    let _ = write!(o, "<h1>Teacher Activity Report for {}</h1>\n\n", html_escape(teacher.name.as_deref().unwrap_or("")));
+    let h1 = crate::i18n::t(
+        l,
+        "users.teacher_activity.headings.teacher_activity",
+        "Teacher Activity Report for %{teacher}",
+        &[("teacher", teacher.name.as_deref().unwrap_or(""))],
+    );
+    let _ = write!(o, "<h1>{}</h1>\n\n", html_escape(&h1));
     let _ = write!(o, "  <h2>{}</h2>\n", html_escape(&course_name));
     if students.is_empty() {
-        o.push_str("    There are no students to report on.\n");
+        let no_stu = html_escape(&crate::i18n::t(
+            l,
+            "users.teacher_activity.no_students",
+            "There are no students to report on.",
+            &[],
+        ));
+        let _ = writeln!(o, "    {no_stu}");
     } else {
-        o.push_str("  <table class='report sortable'>\n    <thead>\n      <tr>\n        <th>Student</th>\n        <th>Last Student Interaction</th>\n        <th>Current Score</th>\n        <th>Final Score</th>\n        <th>Ungraded Assignments</th>\n");
+        let h_stu = html_escape(&crate::i18n::t(l, "users.teacher_activity.headings.student_name", "Student", &[]));
+        let h_last = html_escape(&crate::i18n::t(
+            l,
+            "users.teacher_activity.headings.last_interaction",
+            "Last Student Interaction",
+            &[],
+        ));
+        let h_cur = html_escape(&crate::i18n::t(l, "users.teacher_activity.headings.current_score", "Current Score", &[]));
+        let h_fin = html_escape(&crate::i18n::t(l, "users.teacher_activity.headings.final_score", "Final Score", &[]));
+        let h_ung = html_escape(&crate::i18n::t(
+            l,
+            "users.teacher_activity.headings.ungraded",
+            "Ungraded Assignments",
+            &[],
+        ));
+        let _ = write!(
+            o,
+            "  <table class='report sortable'>\n    <thead>\n      <tr>\n        <th>{h_stu}</th>\n        <th>{h_last}</th>\n        <th>{h_cur}</th>\n        <th>{h_fin}</th>\n        <th>{h_ung}</th>\n"
+        );
         if me_instructor {
             o.push_str("          <th>&nbsp;</th>\n");
         }
         o.push_str("      </tr>\n    </thead>\n    <tbody>\n");
+        let never_lbl = html_escape(&crate::i18n::t(l, "users.teacher_activity.last_time_never", "never", &[]));
+        let msg_stu_title = html_escape(&crate::i18n::t(
+            l,
+            "users.teacher_activity.message_student",
+            "Message this student",
+            &[],
+        ));
         for (idx, st) in students.iter().enumerate() {
             let name = st.name.clone().unwrap_or_default();
-            let last_s = last.get(&st.user_id).map_or_else(|| "never".to_string(), |t| ago(days(*t), ""));
+            let last_s = last.get(&st.user_id).map_or_else(
+                || never_lbl.clone(),
+                |t| html_escape(&ago(days(*t), "last_time", "less than 1 day ago", "1 day ago", "%{count} days ago")),
+            );
             let subs = ungraded.get(&st.user_id).map(Vec::as_slice).unwrap_or(&[]);
             let min_at = subs.iter().filter_map(|s| s.2).min().unwrap_or(now + chrono::Duration::days(1));
             let _ = write!(
@@ -1147,17 +1291,29 @@ async fn teacher_activity_page(req: Req, raw_user: String, raw_course: String) -
             for (aid, title, at) in subs {
                 let _ = write!(
                     o,
-                    "              <a href=\"/courses/{course_id}/gradebook/speed_grader?assignment_id={aid}&amp;student_id={}\">{}</a><br/>\n              <div style=\"padding-bottom: 5px; margin-top: -2px; padding-left: 20px; font-size: 0.8em; color: #888;\">\n{}              </div>\n",
+                    "              <a href=\"/courses/{course_id}/gradebook/speed_grader?assignment_id={aid}&amp;student_id={}\">{}</a><br/>\n              <div style=\"padding-bottom: 5px; margin-top: -2px; padding-{dir_left}: 20px; font-size: 0.8em; color: #888;\">\n{}              </div>\n",
                     st.user_id,
                     html_escape(title.as_deref().unwrap_or("")),
-                    at.map(|t| format!("                  {}\n", ago(days(t), "submitted "))).unwrap_or_default()
+                    at.map(|t| {
+                        format!(
+                            "                  {}\n",
+                            html_escape(&ago(
+                                days(t),
+                                "submitted_time",
+                                "submitted less than 1 day ago",
+                                "submitted 1 day ago",
+                                "submitted %{count} days ago"
+                            ))
+                        )
+                    })
+                    .unwrap_or_default()
                 );
             }
             o.push_str("          </td>\n");
             if me_instructor {
                 let _ = write!(
                     o,
-                    "          <td>\n            <a href=\"{}\" class=\"message_student_link\" title=\"Message this student\"><i class=\"icon-email\"></i></a>\n          </td>\n",
+                    "          <td>\n            <a href=\"{}\" class=\"message_student_link\" title=\"{msg_stu_title}\"><i class=\"icon-email\"></i></a>\n          </td>\n",
                     html_escape(&format!("/conversations?context_id=course_{course_id}&user_id={}&user_name={name}", st.user_id))
                 );
             }
@@ -1167,10 +1323,16 @@ async fn teacher_activity_page(req: Req, raw_user: String, raw_course: String) -
     }
     o.push_str("  <br/>\n");
     let page = Page {
-        title: Some("Teacher Activity Report".into()),
+        title: Some(crate::i18n::t(l, "users.teacher_activity.title", "Teacher Activity Report", &[])),
         js_bundles: vec!["teacher_activity_report"],
         css_bundles: vec!["reports"],
-        crumbs: vec![Crumb::text("Student Interactions Report")],
+        js_env_from_view: true,
+        crumbs: vec![Crumb::text(crate::i18n::t(
+            l,
+            "users.teacher_activity.crumbs.interaction_report",
+            "Student Interactions Report",
+            &[],
+        ))],
         content: o,
         ..Page::default()
     };

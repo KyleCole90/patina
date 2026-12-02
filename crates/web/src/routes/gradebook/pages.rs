@@ -321,7 +321,7 @@ pub(crate) async fn restrict_quantitative_data(
 }
 
 async fn handle_gradebook_show(
-    req: Req,
+    mut req: Req,
     raw_course_id: String,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
@@ -329,6 +329,7 @@ async fn handle_gradebook_show(
         return Err(Fallback("gradebooks#show format suffix"));
     }
     let course_id = parse_id(&raw_course_id).ok_or(Fallback("invalid course_id"))?;
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load(&req, &shell, course_id, SHOW_RIGHTS).await?;
     if !(ctx.can("manage_grades") || ctx.can("view_all_grades")) {
@@ -890,19 +891,28 @@ async fn handle_gradebook_show(
         ));
     }
 
+    let l = shell.locale.as_str();
     let instui_nav = shell.flag(Owner::Root, "instui_nav");
     let no_kb = shell.flag(Owner::User, "disable_keyboard_shortcuts");
-    let csrf = masked_csrf(&req.ctx.csrf.token);
-    let content = render_gradebook_body(base, cid, instui_nav, no_kb, msg_observers, &csrf)?;
+    let csrf = if req.ctx.csrf.protect {
+        masked_csrf(&req.ctx.csrf.token)
+    } else {
+        String::new()
+    };
+    let content = render_gradebook_body(l, base, cid, instui_nav, no_kb, msg_observers, &csrf)?;
 
     let course_name = course.name.as_deref().unwrap_or("");
+    let title = crate::i18n::t_inferred(l, "Gradebook - %{context_name}", &[("context_name", course_name)]);
     let mut page = Page {
-        title: Some(format!("Gradebook - {course_name}")),
+        title: Some(title),
         js_bundles: vec!["gradebook", "submission_download"],
         css_bundles: vec!["slickgrid", "gradebook"],
         env,
         body_classes: vec!["gradebook", "full-width"],
-        crumbs: vec![Crumb::link("Grades", format!("/courses/{cid}/grades"))],
+        crumbs: vec![Crumb::link(
+            crate::i18n::t(l, "crumbs.grades", "Grades", &[]),
+            format!("/courses/{cid}/grades"),
+        )],
         active_tab: Some("grades"),
         context_in_env: true,
         content,
@@ -1253,7 +1263,9 @@ async fn render_learning_mastery(
         json!(new_decay),
     );
 
+    let l = shell.locale.as_str();
     let instui_nav = shell.flag(Owner::Root, "instui_nav");
+    let h1 = html_escape(&crate::i18n::t_inferred(l, "Learning Mastery", &[]));
     let (js_bundles, content) = if improved_lmgb {
         (
             vec!["learning_mastery_v2"],
@@ -1265,7 +1277,7 @@ async fn render_learning_mastery(
             vec!["learning_mastery"],
             format!(
                 r#"<div id="gradebook_wrapper">
-    <h1 class="screenreader-only">Learning Mastery</h1>
+    <h1 class="screenreader-only">{h1}</h1>
     <div class="outcome-gradebook-container">
       <nav style="display: flex; justify-content: space-between; padding: {pad};">
         <span
@@ -1285,13 +1297,17 @@ async fn render_learning_mastery(
     };
 
     let course_name = course.name.as_deref().unwrap_or("");
+    let title = crate::i18n::t_inferred(l, "Learning Mastery - %{context_name}", &[("context_name", course_name)]);
     let page = ctx.page(Page {
-        title: Some(format!("Learning Mastery - {course_name}")),
+        title: Some(title),
         js_bundles,
         css_bundles: vec!["slickgrid", "learning_mastery"],
         env,
         body_classes: vec!["gradebook", "full-width"],
-        crumbs: vec![Crumb::link("Grades", format!("/courses/{cid}/grades"))],
+        crumbs: vec![Crumb::link(
+            crate::i18n::t(l, "crumbs.grades", "Grades", &[]),
+            format!("/courses/{cid}/grades"),
+        )],
         active_tab: Some("grades"),
         context_in_env: true,
         content,
@@ -1492,13 +1508,17 @@ async fn render_enhanced_individual_gradebook(
     }
     prefetches.push_str("<script>\n//<![CDATA[\n(window.deferredBundles || (window.deferredBundles = [])).push('enhanced_individual_gradebook');\n//]]>\n</script>");
 
+    let l = shell.locale.as_str();
     let page = ctx.page(Page {
-        title: Some("Gradebook: Individual View".into()),
+        title: Some(crate::i18n::t_inferred(l, "Gradebook: Individual View", &[])),
         js_bundles: vec![],
         css_bundles: vec!["enhanced_individual_gradebook"],
         env,
         body_classes: vec![],
-        crumbs: vec![Crumb::link("Grades", format!("/courses/{cid}/grades"))],
+        crumbs: vec![Crumb::link(
+            crate::i18n::t(l, "crumbs.grades", "Grades", &[]),
+            format!("/courses/{cid}/grades"),
+        )],
         active_tab: Some("grades"),
         context_in_env: true,
         content: String::new(),
@@ -1509,7 +1529,24 @@ async fn render_enhanced_individual_gradebook(
     page::render(req, shell, page).await
 }
 
+fn render_bold_md(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 16);
+    let mut bold = false;
+    for part in raw.split("**") {
+        if bold {
+            out.push_str("<strong>");
+            out.push_str(&html_escape(part));
+            out.push_str("</strong>");
+        } else {
+            out.push_str(&html_escape(part));
+        }
+        bold = !bold;
+    }
+    out
+}
+
 fn render_gradebook_body(
+    l: &str,
     base: &str,
     cid: i64,
     instui_nav: bool,
@@ -1533,23 +1570,66 @@ fn render_gradebook_body(
         "<div id=\"keyboard_navigation\"></div>\n"
     };
     let kb_btn = if !instui_nav && !no_keyboard_shortcuts {
-        "<button id=\"keyboard-shortcuts\" class=\"Button--icon-action Button--active\" type=\"button\" style=\"margin-right: 12px\">\n  <span class=\"screenreader-only\">Keyboard Shortcuts</span>\n  <i class=\"icon-keyboard-shortcuts\"></i>\n</button>\n"
+        let kb_txt = html_escape(&crate::i18n::t_inferred(l, "Keyboard Shortcuts", &[]));
+        format!(
+            "<button id=\"keyboard-shortcuts\" class=\"Button--icon-action Button--active\" type=\"button\" style=\"margin-right: 12px\">\n  <span class=\"screenreader-only\">{kb_txt}</span>\n  <i class=\"icon-keyboard-shortcuts\"></i>\n</button>\n"
+        )
     } else {
-        ""
+        String::new()
     };
     let msg_observers_span = if show_msg_observers {
         "\n  <span data-component=\"MessageStudentsWithObserversModal\"></span>"
     } else {
         ""
     };
-    let csrf_esc = html_escape(csrf_token);
+    let csrf_input = if csrf_token.is_empty() {
+        "<input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" />".to_string()
+    } else {
+        format!(
+            "<input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" /><input type=\"hidden\" name=\"authenticity_token\" value=\"{}\" autocomplete=\"off\" />",
+            html_escape(csrf_token)
+        )
+    };
+    let h1 = html_escape(&crate::i18n::t_inferred(l, "Gradebook", &[]));
+    let a11y_warn = html_escape(&crate::i18n::t_inferred(
+        l,
+        "Warning: For improved accessibility, please click here to use the Individual View Gradebook.",
+        &[],
+    ));
+    let msg_who = html_escape(&crate::i18n::t_inferred(l, "Message students who...", &[]));
+    let for_title = crate::i18n::t_inferred(l, "for %{title}", &[("title", "<span class=\"asset_title\">&nbsp;</span>")]);
+    let msg_type = html_escape(&crate::i18n::t_inferred(l, "Message Type", &[]));
+    let cutoff_lbl = html_escape(&crate::i18n::t_inferred(l, "cutoff score", &[]));
+    let out_of = crate::i18n::t_inferred(
+        l,
+        "out of %{points_possible}",
+        &[("points_possible", "<span class=\"points_possible\">&nbsp;</span>")],
+    );
+    let subj_lbl = html_escape(&crate::i18n::before_label(
+        l,
+        &crate::i18n::t(l, "shared.message_students.labels.subject", "Subject", &[]),
+    ));
+    let body_lbl = html_escape(&crate::i18n::before_label(
+        l,
+        &crate::i18n::t(l, "shared.message_students.labels.body", "Message", &[]),
+    ));
+    let cancel_btn = html_escape(&crate::i18n::t_inferred(l, "Cancel", &[]));
+    let send_btn = html_escape(&crate::i18n::t_inferred(l, "Send Message", &[]));
+    let dl_msg = render_bold_md(&crate::i18n::t(
+        l,
+        "submissions.submission_download.download_message",
+        "**Your student submissions are being gathered** and compressed into a zip file. This may take some time, depending on the size and number of submission files.",
+        &[],
+    ));
+    let loading_alt = html_escape(&crate::i18n::t_inferred(l, "Loading", &[]));
+    let gathering = html_escape(&crate::i18n::t_inferred(l, "Gathering Files...", &[]));
     Ok(format!(
         r#"{kb_div}<div id="gradebook_wrapper">
-  <h1 class="screenreader-only">Gradebook</h1>
+  <h1 class="screenreader-only">{h1}</h1>
 
   <div class="assignment-gradebook-container">
     <div class="accessibility_warning">
-      <a id="accessibility_warning" class="screenreader-only" href="{base}/courses/{cid}/gradebook/change_gradebook_version?version=srgb">Warning: For improved accessibility, please click here to use the Individual View Gradebook.</a>
+      <a id="accessibility_warning" class="screenreader-only" href="/courses/{cid}/gradebook/change_gradebook_version?version=srgb">{a11y_warn}</a>
     </div>
 
     <div id="{toolbar_id}" class="{toolbar_class}">
@@ -1580,23 +1660,23 @@ fn render_gradebook_body(
     </div>
     <div style="display:none;">
       <div id="message_students_dialog" style="display: none;">
-  <form id="message_assignment_recipients" action="{base}/conversations" accept-charset="UTF-8" method="post"><input type="hidden" name="authenticity_token" value="{csrf_esc}" autocomplete="off" />
+  <form id="message_assignment_recipients" action="{base}/conversations" accept-charset="UTF-8" method="post">{csrf_input}
     <input type="hidden" name="recipients" id="recipients" value="" class="recipient_ids" autocomplete="off" />
     <input type="hidden" name="group_conversation" id="group_conversation" value="true" autocomplete="off" />
     <input type="hidden" name="bulk_message" id="bulk_message" value="true" autocomplete="off" />
     <input type="hidden" name="context_code" id="context_code" value="" autocomplete="off" />
     <input type="hidden" name="mode" id="mode" value="async" autocomplete="off" />
-    <h2>Message students who...</h2>
+    <h2>{msg_who}</h2>
     <div style="margin-bottom: 15px;">
-      for <span class="asset_title">&nbsp;</span>
+      {for_title}
     </div>
     <div style="margin-bottom: 10px;">
-      <select class="message_types" aria-label="Message Type">
+      <select class="message_types" aria-label="{msg_type}">
       </select>
       <span class="cutoff_holder">
-        <input type="text" class="cutoff_score" style="width: 3em;" aria-label="cutoff score" aria-describedby="out_of" />
+        <input type="text" class="cutoff_score" style="width: 3em;" aria-label="{cutoff_lbl}" aria-describedby="out_of" />
         <span class="out_of" id="out_of">
-          out of <span class="points_possible">&nbsp;</span>
+          {out_of}
         </span>
       </span>
     </div>
@@ -1611,28 +1691,28 @@ fn render_gradebook_body(
     <table class="formtable" style="width: 100%;">
       <tr>
         <td style="font-weight: bold;" colspan="2">
-          <label for="subject">Subject:</label>
+          <label for="subject">{subj_lbl}</label>
           <input type="text" name="subject" id="subject" value="" style="width: 90%;" />
         </td>
       </tr>
       <tr>
         <td style="font-weight: bold;" colspan="2">
-          <label for="body">Message:</label>
+          <label for="body">{body_lbl}</label>
           <textarea name="body" id="body" style="width: 90%; height: 100px;"></textarea>
         </td>
       </tr>
     </table>
     <div class="button-container">
-      <button class="Button cancel_button">Cancel</button>
-      <button type="submit" class="Button Button--primary send_button">Send Message</button>
+      <button class="Button cancel_button">{cancel_btn}</button>
+      <button type="submit" class="Button Button--primary send_button">{send_btn}</button>
     </div>
 </form></div>
       <div id="download_submissions_dialog" style="display: none;">
-  <i class="icon-download" aria-hidden="true"></i> <strong>Your student submissions are being gathered</strong> and compressed into a zip file. This may take some time, depending on the size and number of submission files.
+  <i class="icon-download" aria-hidden="true"></i> {dl_msg}
   <div class="progress" style="margin: 10px 5px;">
   </div>
   <div class="status_box" style="text-align: center;">
-    <img style="visibility: hidden;" class="status_loader" alt="Loading" src="{loader_img}" />&nbsp;<span class="status">Gathering Files...</span>
+    <img style="visibility: hidden;" class="status_loader" alt="{loading_alt}" src="{loader_img}" />&nbsp;<span class="status">{gathering}</span>
   </div>
 </div>
     </div>
@@ -1665,11 +1745,12 @@ pub async fn gradebook_history_page(
     .await
 }
 
-async fn handle_gradebook_history_page(req: Req, raw_course_id: String) -> Result<Response, Fallback> {
+async fn handle_gradebook_history_page(mut req: Req, raw_course_id: String) -> Result<Response, Fallback> {
     if raw_course_id.contains('.') {
         return Err(Fallback("gradebooks#history format suffix"));
     }
     let course_id = parse_id(&raw_course_id).ok_or(Fallback("invalid course_id"))?;
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load(&req, &shell, course_id, &["manage_grades", "view_all_grades"]).await?;
     if !(ctx.can("manage_grades") || ctx.can("view_all_grades")) {
@@ -1701,15 +1782,25 @@ async fn handle_gradebook_history_page(req: Req, raw_course_id: String) -> Resul
     env.insert("OUTCOME_GRADEBOOK_ENABLED".into(), json!(outcome_gb));
     env.insert("OVERRIDE_GRADES_ENABLED".into(), json!(override_enabled));
 
+    let l = shell.locale.as_str();
+    let hist_title = crate::i18n::t_inferred(l, "Gradebook History", &[]);
+    let grades_lbl = crate::i18n::t(l, "crumbs.grades", "Grades", &[]);
+    // Rails `gradebooks#history` runs `crumbs.delete_if { |c| c[0] == "Grades" }`,
+    // which only strips the English crumb and leaves translated Grades crumbs intact.
+    let mut crumbs = Vec::new();
+    if grades_lbl != "Grades" {
+        crumbs.push(Crumb::link(grades_lbl, format!("/courses/{}/grades", course.id)));
+    }
+    crumbs.push(Crumb::link(
+        hist_title.clone(),
+        format!("/courses/{}/gradebook/history", course.id),
+    ));
     let page = ctx.page(Page {
-        title: Some("Gradebook History".into()),
+        title: Some(hist_title),
         js_bundles: vec!["gradebook_history"],
         env,
         body_classes: vec!["full-width", "padless-content"],
-        crumbs: vec![Crumb::link(
-            "Gradebook History",
-            format!("/courses/{}/gradebook/history", course.id),
-        )],
+        crumbs,
         active_tab: Some("grades"),
         context_in_env: true,
         content: String::new(),
@@ -1731,13 +1822,14 @@ pub async fn gradebook_uploads_new(
 }
 
 async fn handle_gradebook_uploads_new(
-    req: Req,
+    mut req: Req,
     raw_course_id: String,
 ) -> Result<Response, Fallback> {
     if raw_course_id.contains('.') {
         return Err(Fallback("gradebook_uploads#new format suffix"));
     }
     let course_id = parse_id(&raw_course_id).ok_or(Fallback("invalid course_id"))?;
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load(&req, &shell, course_id, &["manage_grades"]).await?;
     if !ctx.can("manage_grades") {
@@ -1763,19 +1855,28 @@ async fn handle_gradebook_uploads_new(
         }
     }
 
+    let l = shell.locale.as_str();
     let course_name = ctx.course.name.as_deref().unwrap_or("");
-    let title = format!("Upload Gradebook: {course_name}");
+    let upload_gb = crate::i18n::t_inferred(l, "Upload Gradebook", &[]);
+    let title = crate::i18n::join_title(l, &[&upload_gb, course_name]);
+    let import_lbl = crate::i18n::t_inferred(l, "Import", &[]);
     let instui_nav = shell.flag(Owner::Root, "instui_nav");
     let crumbs = if instui_nav {
         vec![
-            Crumb::link("Grades", format!("/courses/{course_id}/grades")),
-            Crumb::text("Import"),
+            Crumb::link(
+                crate::i18n::t_inferred(l, "Grades", &[]),
+                format!("/courses/{course_id}/grades"),
+            ),
+            Crumb::text(import_lbl.clone()),
         ]
     } else {
         vec![]
     };
     let heading = if instui_nav {
-        "<h1 class=\"ic-Action-header__Heading ic-Action-header-title\">Import</h1>".to_string()
+        format!(
+            "<h1 class=\"ic-Action-header__Heading ic-Action-header-title\">{}</h1>",
+            html_escape(&import_lbl)
+        )
     } else {
         format!(
             "<h1 class=\"ic-Action-header__Heading\">{}</h1>",
@@ -1790,6 +1891,10 @@ async fn handle_gradebook_uploads_new(
     } else {
         String::new()
     };
+    let choose_csv = html_escape(&crate::i18n::t_inferred(l, "Choose a CSV file to upload:", &[]));
+    let guide_url = html_escape(instructor_import_grades_url(l));
+    let csv_help = html_escape(&crate::i18n::t_inferred(l, "What should the CSV file look like?", &[]));
+    let upload_data = html_escape(&crate::i18n::t_inferred(l, "Upload Data", &[]));
     let content = format!(
         r#"<div class="grid-row">
   <div class="col-xs-12 col-md-8">
@@ -1800,17 +1905,17 @@ async fn handle_gradebook_uploads_new(
       </div>
     </div>
 
-    <form class="ic-Form-group" id="new_gradebook_upload" title="Choose a CSV file to upload:" enctype="multipart/form-data" action="/courses/{course_id}/gradebook_uploads" accept-charset="UTF-8" method="post"><input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" />{csrf_input}
+    <form class="ic-Form-group" id="new_gradebook_upload" title="{choose_csv}" enctype="multipart/form-data" action="/courses/{course_id}/gradebook_uploads" accept-charset="UTF-8" method="post"><input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" />{csrf_input}
       <p style="margin-top: 0">
-        <a class="icon-question" target="_blank" href="https://community.canvaslms.com/t5/Instructor-Guide/How-do-I-import-grades-in-the-Gradebook/ta-p/807">What should the CSV file look like?</a>
+        <a class="icon-question" target="_blank" href="{guide_url}">{csv_help}</a>
       </p>
       <div class="ic-Form-control">
-        <label class="ic-Label" for="gradebook_upload_uploaded_data">Choose a CSV file to upload:</label>
+        <label class="ic-Label" for="gradebook_upload_uploaded_data">{choose_csv}</label>
         <input class="ic-Input" type="file" name="gradebook_upload[uploaded_data]" id="gradebook_upload_uploaded_data" />
       </div>
 
       <div class="ic-Form-actions">
-        <input type="submit" name="commit" value="Upload Data" class="Button Button--primary" data-disable-with="Upload Data" />
+        <input type="submit" name="commit" value="{upload_data}" class="Button Button--primary" data-disable-with="{upload_data}" />
       </div>
 </form>  </div>
 </div>"#
@@ -2008,13 +2113,14 @@ fn yaml_text(v: Option<&Yaml>) -> Result<String, Fallback> {
 /// `GradebooksController#show_submissions_upload` with the
 /// `show_submissions_upload.html.erb` view and `Submission::UploadPresenter`.
 async fn handle_show_submissions_upload(
-    req: Req,
+    mut req: Req,
     raw_course_id: String,
     raw_assignment_id: String,
 ) -> Result<Response, Fallback> {
     use std::fmt::Write as _;
     let course_id = parse_id(&raw_course_id).ok_or(Fallback("invalid course_id"))?;
     let assignment_id = parse_id(&raw_assignment_id).ok_or(Fallback("invalid assignment_id"))?;
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load(&req, &shell, course_id, &["manage_grades"]).await?;
     if !ctx.can("manage_grades") {
@@ -2044,7 +2150,12 @@ async fn handle_show_submissions_upload(
         return Err(Fallback("show_submissions_upload anonymous presenter"));
     }
 
-    let title = format!("{}: Submissions Uploaded", asg.title.as_deref().unwrap_or(""));
+    let l = shell.locale.as_str();
+    let title = crate::i18n::t_inferred(
+        l,
+        "%{assignment}: Submissions Uploaded",
+        &[("assignment", asg.title.as_deref().unwrap_or(""))],
+    );
     let title_esc = html_escape(&title);
     let progress = db::latest_submission_reupload_progress(pool, assignment_id).await?;
     let state = progress.as_ref().map(|p| p.0.as_str());
@@ -2086,31 +2197,72 @@ async fn handle_show_submissions_upload(
         }
     }
 
+    let back_asg = html_escape(&crate::i18n::t_inferred(l, "Back to Assignment", &[]));
+    let gb_lbl = html_escape(&crate::i18n::t_inferred(l, "Gradebook", &[]));
     let mut html = String::new();
     let _ = write!(
         html,
-        "\n<div class=\"TopLinks\">\n  <a href=\"/courses/{course_id}/assignments/{assignment_id}\" class=\"btn\">\n    <i class=\"icon-arrow-left\"></i>\n    Back to Assignment\n  </a>\n\n  <a href=\"/courses/{course_id}/gradebook\" class=\"btn\">\n    Gradebook\n  </a>\n</div>\n\n"
+        "\n<div class=\"TopLinks\">\n  <a href=\"/courses/{course_id}/assignments/{assignment_id}\" class=\"btn\">\n    <i class=\"icon-arrow-left\"></i>\n    {back_asg}\n  </a>\n\n  <a href=\"/courses/{course_id}/gradebook\" class=\"btn\">\n    {gb_lbl}\n  </a>\n</div>\n\n"
     );
     if progress.is_none() {
-        html.push_str("  <div class=\"NoUploads\">\n    <div class=\"NoUploads__svg\"></div>\n\n    <h2 class=\"Heading\">No Submissions Have Been Uploaded</h2>\n\n    <p>To upload some submissions for this assignment, click on the &quot;Back to Assignment&quot; button above.</p>\n  </div>\n");
+        let no_up = html_escape(&crate::i18n::t_inferred(l, "No Submissions Have Been Uploaded", &[]));
+        let no_up_p = html_escape(&crate::i18n::t_inferred(
+            l,
+            "To upload some submissions for this assignment, click on the \"Back to Assignment\" button above.",
+            &[],
+        ));
+        let _ = write!(
+            html,
+            "  <div class=\"NoUploads\">\n    <div class=\"NoUploads__svg\"></div>\n\n    <h2 class=\"Heading\">{no_up}</h2>\n\n    <p>{no_up_p}</p>\n  </div>\n"
+        );
     } else {
         let _ = write!(html, "  <h2 class=\"Heading\">{title_esc}</h2>\n");
     }
     if pending {
-        html.push_str("  <div class=\"Alert ic-flash-info\">\n    <div class=\"ic-flash__icon\" aria-hidden=\"true\">\n      <i class=\"icon-info\"></i>\n    </div>\n\n    <p>We are currently processing your files. This may take a while depending on the file size of the submissions.\nYou may navigate away from this screen and check back later by clicking on the &quot;View Upload Status&quot; link on\nthe assignment page, or refresh this page to see the status.</p>\n  </div>\n");
+        let pend_msg = html_escape(&crate::i18n::t_inferred(
+            l,
+            "We are currently processing your files. This may take a while depending on the file size of the submissions.\nYou may navigate away from this screen and check back later by clicking on the \"View Upload Status\" link on\nthe assignment page, or refresh this page to see the status.\n",
+            &[],
+        ));
+        let _ = write!(
+            html,
+            "  <div class=\"Alert ic-flash-info\">\n    <div class=\"ic-flash__icon\" aria-hidden=\"true\">\n      <i class=\"icon-info\"></i>\n    </div>\n\n    <p>{}</p>\n  </div>\n",
+            pend_msg.trim_end_matches('\n')
+        );
     } else if failed {
-        html.push_str("  <div class=\"Alert ic-flash-error\">\n    <div class=\"ic-flash__icon\" aria-hidden=\"true\">\n      <i class=\"icon-no\"></i>\n    </div>\n\n    <p>Oops, there was a problem re-uploading submissions. Check the zip file for issues and try again.</p>\n  </div>\n");
+        let fail_msg = html_escape(&crate::i18n::t_inferred(
+            l,
+            "Oops, there was a problem re-uploading submissions. Check the zip file for issues and try again.",
+            &[],
+        ));
+        let _ = write!(
+            html,
+            "  <div class=\"Alert ic-flash-error\">\n    <div class=\"ic-flash__icon\" aria-hidden=\"true\">\n      <i class=\"icon-no\"></i>\n    </div>\n\n    <p>{fail_msg}</p>\n  </div>\n"
+        );
     } else if finished {
-        html.push_str("  <div class=\"Alert ic-flash-success\">\n    <div class=\"ic-flash__icon\" aria-hidden=\"true\">\n      <i class=\"icon-check\"></i>\n    </div>\n\n    <p>Done! We took the files you uploaded and attached them with a short comment\nto each user&#39;s submission page for this assignment. The students will get a\nnotification that a new comment was added.</p>\n  </div>\n");
+        let done_msg = html_escape(&crate::i18n::t_inferred(
+            l,
+            "Done! We took the files you uploaded and attached them with a short comment\nto each user's submission page for this assignment. The students will get a\nnotification that a new comment was added.\n",
+            &[],
+        ));
+        let _ = write!(
+            html,
+            "  <div class=\"Alert ic-flash-success\">\n    <div class=\"ic-flash__icon\" aria-hidden=\"true\">\n      <i class=\"icon-check\"></i>\n    </div>\n\n    <p>{}</p>\n  </div>\n",
+            done_msg.trim_end_matches('\n')
+        );
         if !comments.is_empty() {
-            let heading = if comments.len() == 1 {
-                "(1) file was attached to the following user submission".to_string()
-            } else {
-                format!("({}) files were attached to the following user submissions", comments.len())
-            };
+            let heading = html_escape(&crate::i18n::t_count_inferred(
+                l,
+                "(1) file was attached to the following user submission",
+                "(%{count}) files were attached to the following user submissions",
+                comments.len() as i64,
+                &[],
+            ));
+            let stu_col = html_escape(&crate::i18n::t_inferred(l, "Student", &[]));
+            let file_col = html_escape(&crate::i18n::t_inferred(l, "File", &[]));
             let _ = write!(
                 html,
-                "\n    <h3 class=\"Heading\">{heading}</h3>\n\n    <table class=\"ic-Table\" id=\"student-files\">\n      <thead>\n        <tr>\n          <th scope=\"col\">Student</th>\n          <th scope=\"col\">File</th>\n        </tr>\n      </thead>\n\n      <tbody>\n"
+                "\n    <h3 class=\"Heading\">{heading}</h3>\n\n    <table class=\"ic-Table\" id=\"student-files\">\n      <thead>\n        <tr>\n          <th scope=\"col\">{stu_col}</th>\n          <th scope=\"col\">{file_col}</th>\n        </tr>\n      </thead>\n\n      <tbody>\n"
             );
             for (uid, name, files, cid) in &comments {
                 let sub_href = format!("/courses/{course_id}/assignments/{assignment_id}/submissions/{uid}");
@@ -2130,7 +2282,12 @@ async fn handle_show_submissions_upload(
                     );
                     if renamed {
                         let comma2 = if i == last { "" } else { "," };
-                        let _ = write!(html, "                  <small>(renamed from {})</small>{comma2}\n", html_escape(filename));
+                        let ren = html_escape(&crate::i18n::t_inferred(
+                            l,
+                            "renamed from %{filename}",
+                            &[("filename", filename)],
+                        ));
+                        let _ = write!(html, "                  <small>({ren})</small>{comma2}\n");
                     }
                 }
                 html.push_str("            </td>\n          </tr>\n");
@@ -2138,14 +2295,22 @@ async fn handle_show_submissions_upload(
             html.push_str("      </tbody>\n    </table>\n");
         }
         if !ignored.is_empty() {
-            let heading = if ignored.len() == 1 {
-                "(1) file was ignored".to_string()
-            } else {
-                format!("({}) files were ignored", ignored.len())
-            };
+            let heading = html_escape(&crate::i18n::t_count_inferred(
+                l,
+                "(1) file was ignored",
+                "(%{count}) files were ignored",
+                ignored.len() as i64,
+                &[],
+            ));
+            let ign_msg = html_escape(&crate::i18n::t_inferred(
+                l,
+                "There were some files we didn't know what to do with. They have not been\nadded to anyone's submission page.\n",
+                &[],
+            ));
             let _ = write!(
                 html,
-                "\n    <h3 class=\"Heading\">{heading}</h3>\n\n    <p>There were some files we didn&#39;t know what to do with. They have not been\nadded to anyone&#39;s submission page.</p>\n\n    <ul id=\"ignored-files\">\n"
+                "\n    <h3 class=\"Heading\">{heading}</h3>\n\n    <p>{}</p>\n\n    <ul id=\"ignored-files\">\n",
+                ign_msg.trim_end_matches('\n')
             );
             for f in &ignored {
                 // `ignored_file.match(/\/([^\/]*)\z/)[1]`
@@ -2161,11 +2326,35 @@ async fn handle_show_submissions_upload(
     let page = ctx.page(Page {
         title: Some(title),
         css_bundles: vec!["show_submissions_upload"],
-        crumbs: vec![Crumb::link("Grades", format!("/courses/{course_id}/grades"))],
+        crumbs: vec![Crumb::link(
+            crate::i18n::t(l, "crumbs.grades", "Grades", &[]),
+            format!("/courses/{course_id}/grades"),
+        )],
         active_tab: Some("grades"),
         context_in_env: true,
+        js_env_from_view: true,
         content: html,
         ..Default::default()
     });
     page::render(&req, &shell, page).await
+}
+
+/// Exact URL from `config/locales/community.csv` (`instructor_import_grades`),
+/// which Rails loads into `I18n.load_path` overriding `config/locales/*.yml`.
+pub(super) fn instructor_import_grades_url(locale: &str) -> &'static str {
+    let base = locale.split('-').next().unwrap_or(locale);
+    match locale {
+        "pt-BR" => "https://community.canvaslms.com/t5/Guia-do-Instrutor/Como-importar-notas-no-Boletim/ta-p/2662",
+        "zh-Hans" => "https://community.canvaslms.com/t5/%E6%8C%87%E5%8D%97%E4%B8%AD%E6%96%87%E7%89%88-%E8%AE%B2%E5%B8%88%E6%8C%87%E5%8D%97-instructor/%E6%88%91%E5%A6%82%E4%BD%95%E5%9C%A8%E8%AF%84%E5%88%86%E5%86%8C-Gradebook-%E4%B8%AD%E5%AF%BC%E5%85%A5%E8%AF%84%E5%88%86/ta-p/440592",
+        _ => match base {
+            "da" => "https://community.canvaslms.com/t5/Dansk-Instrukt%C3%B8r-Guide/Hvordan-importerer-jeg-karakterer-i-Karakteroversigten/ta-p/440166",
+            "es" => "https://community.canvaslms.com/t5/Gu%C3%ADa-del-Instructor/C%C3%B3mo-importo-las-calificaciones-del-Libro-de-calificaciones/ta-p/2268",
+            "fr" => "https://community.canvaslms.com/t5/Francais-Guide-de-l-instructeur/Comment-importer-les-notes-dans-le-relev%C3%A9-de-notes/ta-p/439272",
+            "nl" => "https://community.canvaslms.com/t5/Nederlands-Instructeur-Gids/Hoe-importeer-ik-cijfers-in-de-Cijferlijst/ta-p/439903",
+            "no" | "nb" => "https://community.canvaslms.com/t5/Norsk-Instrukt%C3%B8r-Guiden/Hvordan-importerer-jeg-karakterer-i-karakteroversikten/ta-p/441149",
+            "sv" => "https://community.canvaslms.com/t5/Svenska-Instrukt%C3%B6r-Guide/Hur-importerar-jag-omd%C3%B6men-i-bed%C3%B6mnings%C3%B6versikten/ta-p/441990",
+            "cy" => "https://community.canvaslms.com/t5/Gymraeg-Canllaw-Addysgwyr/Sut-ydw-i-n-mewngludo-graddau-yn-y-Llyfr-Graddau/ta-p/441792",
+            _ => "https://community.canvaslms.com/t5/Instructor-Guide/How-do-I-import-grades-in-the-Gradebook/ta-p/807",
+        },
+    }
 }
