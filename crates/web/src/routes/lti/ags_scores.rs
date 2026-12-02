@@ -344,12 +344,6 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, ho
     if result_score.is_some() && result_maximum.is_none() {
         return Err(Fallback("AGS scores result_maximum missing (RecordInvalid)"));
     }
-    // the grade writes (`submit_homework`, `grade_student`) differ from Rails
-    // here: the submission's stream item, score statistics, user touch and
-    // version YAML (`submissions_grading` has no tool-grader save path yet)
-    if is_assignment_li {
-        return Err(Fallback("AGS scores on an assignment's line item (grade writes)"));
-    }
     if is_assignment_li && (preserve || reset_score) {
         return Err(Fallback("AGS scores reset or preserve the submission score"));
     }
@@ -392,8 +386,8 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, ho
     let checkpoints = flags.feature_enabled(&account, "discussion_checkpoints").await?;
     let ek = call.app.encryption_keys.first().cloned().ok_or(Fallback("encryption_key missing"))?;
     let post_manually = asg.post_manually.unwrap_or(false);
-    // `RequestContextGenerator.request_id`: a fresh uuid per request
-    let request_id = crate::routes::assignments::random_uuid_v4()?;
+    // the auditor record's `request_id`: this request's context id
+    let request_id = call.request_id.clone().unwrap_or_else(|| "MISSING".to_string());
     let grade_err = |e: sg::GradeError| match e {
         sg::GradeError::Fallback(why) => Fallback(why),
         sg::GradeError::Db(e) => Fallback::from(e),
