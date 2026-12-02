@@ -259,6 +259,11 @@ fn rubric_assessment_json(
     Ok(Value::Object(m))
 }
 
+pub(super) fn rubric_json_simple(r: &RubricRow) -> Result<Value, Fallback> {
+    let empty = std::collections::HashMap::new();
+    rubric_json(r, None, None, None, &empty)
+}
+
 fn rubric_json(
     r: &RubricRow,
     assessments: Option<&[RubricAssessmentRow]>,

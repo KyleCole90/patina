@@ -792,19 +792,219 @@ pub async fn unarchive(call: &Call, meta: &Meta, ctx: &Context, raw: &str) -> Ou
     Ok(finish(call, meta, call.json(body)))
 }
 
-/// `GradingSchemesJsonController#update_account_default_grading_scheme`, up
-/// to the write: the write recomputes every assignment using the default, so
-/// it goes to Rails before anything is written.
+/// `GradingSchemesJsonController#update_account_default_grading_scheme`:
+/// updates `accounts.grading_standard_id` and recomputes affected assignments
+/// (inline in test mode, via delayed job in production, matching `delay_if_production`).
 pub async fn set_account_default(call: &Call, meta: &Meta, ctx: &Context) -> Outcome {
     let mut perms = Perms::load(call, ctx).await?;
     if !perms.site_admin_flag("default_account_grading_scheme").await? {
         // the action returns without rendering
         return Ok(finish(call, meta, super::standards::no_content()));
     }
+    let Kind::Account(ref acct) = ctx.kind else {
+        return Ok(finish(call, meta, super::standards::no_content()));
+    };
     if !perms.grants(on_context(ctx), "manage").await? {
         return Ok(finish(call, meta, unauthorized(call)));
     }
-    Err(Fallback("account default scheme write recomputes assignments"))
+
+    let pool = call.ctx.app.db.default_pool();
+    let gs_opt: Option<Std> = match call.params.value("id") {
+        None | Some(Param::Null) => None,
+        Some(p) => {
+            let Some(id_str) = p.text() else {
+                return not_found(call);
+            };
+            if id_str.trim().is_empty() {
+                None
+            } else {
+                let Ok(gs_id) = id_str.trim().parse::<i64>() else {
+                    return not_found(call);
+                };
+                let Some(row) = rows::standard(pool, gs_id).await? else {
+                    return not_found(call);
+                };
+                Some(Std::read(row)?)
+            }
+        }
+    };
+
+    // Rails builds `response` before `@context.save` and `recompute_assignments_using_account_default`.
+    let body = match &gs_opt {
+        None => Value::Null,
+        Some(s) => {
+            let mut r = Render::new(call, &mut perms, ctx).await?;
+            r.scheme_json(s).await?
+        }
+    };
+
+    let gs_id = gs_opt.as_ref().map(|s| s.row.id);
+    let now = call.ctx.clock.now_naive();
+    canvas_db::rubrics_upload_tail::update_account_grading_standard(pool, acct.id, gs_id, now)
+        .await?;
+
+    if call.ctx.app.test_mode {
+        recompute_account_default_inline(pool, acct.id, gs_opt.as_ref(), now).await?;
+    } else {
+        use canvas_jobs::queue::{Strand, priority};
+        use canvas_jobs::ruby::{
+            PerformableMethod, RubyJob, RubyOptions, RubyValue,
+            enqueue as enqueue_ruby_job, shard_id_from_default,
+        };
+        let default_shard = canvas_db::default_shard_id(pool).await?;
+        let shard_id = shard_id_from_default(default_shard);
+        let acct_gid = default_shard * 10_000_000_000_000 + acct.id;
+        let arg = match gs_id {
+            Some(id) => RubyValue::Int(id),
+            None => RubyValue::Nil,
+        };
+        let job = RubyJob::PerformableMethod(
+            PerformableMethod::on_record(
+                "Account",
+                acct.id,
+                "recompute_assignments_using_account_default",
+            )
+            .arg(arg),
+        );
+        let opts = RubyOptions {
+            priority: priority::LOW,
+            strand: Strand::One(format!("recompute_account_default/{acct_gid}")),
+            shard_id,
+            ..RubyOptions::default()
+        };
+        let mut conn = pool.acquire().await?;
+        enqueue_ruby_job(&mut conn, &job, &opts, now)
+            .await
+            .map_err(|_| Fallback("recompute_account_default enqueue"))?;
+        drop(conn);
+    }
+
+    Ok(finish(call, meta, call.json(body)))
+}
+
+async fn recompute_account_default_inline(
+    pool: &canvas_db::PgPool,
+    root_acct_id: i64,
+    gs_opt: Option<&Std>,
+    now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+    use canvas_core::yaml::{self, Value as Y};
+    use canvas_db::rubrics_upload_tail as rdb;
+
+    let (scheme, points_based, scaling_factor): (Vec<(String, f64)>, bool, f64) = match gs_opt {
+        Some(s) => (
+            s.data.iter().map(|(n, v)| (n.clone(), v.v)).collect(),
+            s.row.points_based,
+            s.row.scaling_factor,
+        ),
+        None => (
+            DEFAULT_SCHEME.iter().map(|(n, v)| ((*n).to_string(), *v)).collect(),
+            false,
+            1.0,
+        ),
+    };
+
+    let mut queue = vec![root_acct_id];
+    let mut visited = std::collections::HashSet::new();
+    while let Some(aid) = queue.pop() {
+        if !visited.insert(aid) {
+            continue;
+        }
+        let courses = rdb::courses_using_account_default_grading(pool, aid).await?;
+        for cid in courses {
+            let asg_ids = rdb::affected_assignment_ids_for_course(pool, cid).await?;
+            if asg_ids.is_empty() {
+                continue;
+            }
+            let subs = rdb::graded_submissions_for_assignments(pool, &asg_ids).await?;
+            let mut sub_updates: Vec<(i64, String)> = Vec::new();
+            for sub in &subs {
+                let pp = sub.points_possible.unwrap_or(0.0);
+                if pp <= 0.0 {
+                    continue;
+                }
+                let pct = (sub.score.unwrap_or(0.0) / pp) * 100.0;
+                let Some(new_grade) = rows::score_to_grade(&scheme, points_based, scaling_factor, pct) else {
+                    continue;
+                };
+                if sub.grade.as_deref() != Some(new_grade.as_str())
+                    || sub.published_grade.as_deref() != Some(new_grade.as_str())
+                {
+                    sub_updates.push((sub.id, new_grade));
+                }
+            }
+            rdb::update_submission_grades_bulk(pool, &sub_updates, now).await?;
+
+            let versions = rdb::latest_submission_versions_for_assignments(pool, &asg_ids).await?;
+            for ver in &versions {
+                let pp = ver.points_possible.unwrap_or(0.0);
+                if pp <= 0.0 {
+                    continue;
+                }
+                let Some(raw_yaml) = ver.yaml.as_deref() else {
+                    continue;
+                };
+                let Ok(mut doc) = yaml::decode(raw_yaml) else {
+                    continue;
+                };
+                let Y::Hash(ref mut pairs) = doc else {
+                    continue;
+                };
+                let get_str = |ps: &[(Y, Y)], key: &str| -> Option<String> {
+                    ps.iter().find_map(|(k, v)| {
+                        let km = matches!(k, Y::Str(s) | Y::Symbol(s) if s == key);
+                        if !km {
+                            return None;
+                        }
+                        match v {
+                            Y::Str(s) => Some(s.clone()),
+                            _ => None,
+                        }
+                    })
+                };
+                let get_f64 = |ps: &[(Y, Y)], key: &str| -> Option<f64> {
+                    ps.iter().find_map(|(k, v)| {
+                        let km = matches!(k, Y::Str(s) | Y::Symbol(s) if s == key);
+                        if !km {
+                            return None;
+                        }
+                        match v {
+                            Y::Float(f) => Some(*f),
+                            Y::Int(i) => Some(*i as f64),
+                            Y::BigDecimal(s) => yaml::parse_bigdecimal(s).ok(),
+                            Y::Str(s) => s.parse::<f64>().ok(),
+                            _ => None,
+                        }
+                    })
+                };
+                let cur_grade = get_str(pairs, "grade");
+                if cur_grade.as_deref().is_none_or(|s| s.is_empty()) {
+                    continue;
+                }
+                let cur_pub = get_str(pairs, "published_grade");
+                let sc = get_f64(pairs, "score").unwrap_or(0.0);
+                let pct = (sc / pp) * 100.0;
+                let Some(new_grade) = rows::score_to_grade(&scheme, points_based, scaling_factor, pct) else {
+                    continue;
+                };
+                if cur_grade.as_deref() == Some(new_grade.as_str())
+                    && cur_pub.as_deref() == Some(new_grade.as_str())
+                {
+                    continue;
+                }
+                for (k, v) in pairs.iter_mut() {
+                    if matches!(k, Y::Str(s) | Y::Symbol(s) if s == "grade" || s == "published_grade") {
+                        *v = Y::Str(new_grade.clone());
+                    }
+                }
+                let updated_yaml = yaml::encode(&doc);
+                rdb::update_version_yaml(pool, ver.id, &updated_yaml).await?;
+            }
+        }
+        let subs = rdb::sub_accounts_without_grading_standard(pool, aid).await?;
+        queue.extend(subs);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

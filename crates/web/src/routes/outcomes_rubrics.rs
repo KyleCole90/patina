@@ -24,6 +24,7 @@ mod outcome_results;
 mod outcomes_api;
 mod outcomes_html_extra;
 mod rubrics_api;
+mod rubrics_upload_tail;
 pub(crate) mod rubrics_writes;
 
 use axum::Router;
@@ -42,6 +43,7 @@ pub fn routes() -> Router<AppState> {
     use outcomes_api as oa;
     use outcomes_html_extra as ohe;
     use rubrics_api as ra;
+    use rubrics_upload_tail as rut;
     use rubrics_writes as rw;
 
     Router::new()
@@ -162,8 +164,39 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/accounts/{account_id}/rubrics/{id}/used_locations", ported(get(ra::account_used_locations)))
         .route("/api/v1/courses/{course_id}/rubrics/upload/{id}", ported(get(ra::course_upload_status)))
         .route("/api/v1/accounts/{account_id}/rubrics/upload/{id}", ported(get(ra::account_upload_status)))
+        .route(
+            "/api/v1/courses/{course_id}/rubrics/upload/{id}/rubrics",
+            ported(get(rut::course_rubrics_by_import_id)),
+        )
+        .route(
+            "/api/v1/accounts/{account_id}/rubrics/upload/{id}/rubrics",
+            ported(get(rut::account_rubrics_by_import_id)),
+        )
+        .route("/api/v1/courses/{course_id}/rubrics/upload", ported(post(rut::course_upload)))
+        .route("/api/v1/accounts/{account_id}/rubrics/upload", ported(post(rut::account_upload)))
+        .route("/api/v1/rubrics/upload_template", ported(get(rut::upload_template)))
         .route("/api/v1/courses/{course_id}/rubrics/download_rubrics", ported(post(ra::course_download_rubrics)))
         .route("/api/v1/accounts/{account_id}/rubrics/download_rubrics", ported(post(ra::account_download_rubrics)))
+        .route(
+            "/courses/{course_id}/question_banks/{question_bank_id}/reorder",
+            ported(post(rut::course_question_bank_reorder)),
+        )
+        .route(
+            "/accounts/{account_id}/question_banks/{question_bank_id}/reorder",
+            ported(post(rut::account_question_bank_reorder)),
+        )
+        .route(
+            "/assessment_questions",
+            ported(post(rut::root_assessment_questions_no_context)),
+        )
+        .route(
+            "/assessment_questions/{id}",
+            ported(
+                put(rut::root_assessment_questions_no_context)
+                    .patch(rut::root_assessment_questions_no_context)
+                    .delete(rut::root_assessment_questions_no_context),
+            ),
+        )
         .route("/api/v1/courses/{course_id}/rubric_associations", ported(post(rw::course_api_assoc_create)))
         .route("/courses/{course_id}/rubric_associations", ported(post(rw::course_assoc_create)))
         .route("/accounts/{account_id}/rubric_associations", ported(post(rw::account_assoc_create)))
