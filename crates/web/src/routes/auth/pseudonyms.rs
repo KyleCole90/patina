@@ -576,7 +576,11 @@ async fn create_login(call: &Call, raw_account_id: Option<String>, web_user_id: 
     Ok(call.json(pseudonym_json(&created, sis_allowed)))
 }
 
-async fn update_api_action(call: Call, _raw_account_id: String, raw_id: String) -> Outcome {
+async fn update_api_action(call: Call, raw_account_id: String, raw_id: String) -> Outcome {
+    update_login(&call, Some(raw_account_id), None, raw_id).await
+}
+
+async fn update_login(call: &Call, _raw_account_id: Option<String>, web_user_id: Option<String>, raw_id: String) -> Outcome {
     let Some(login) = &call.ctx.login else {
         return Ok(call.error(ApiError::Unauthenticated));
     };
@@ -598,6 +602,14 @@ async fn update_api_action(call: Call, _raw_account_id: String, raw_id: String) 
     else {
         return Ok(call.error(ApiError::NotFound));
     };
+    if let Some(ref wuid) = web_user_id {
+        let Some(target_uid) = resolve_user_id(pool, wuid, actor_id).await? else {
+            return Ok(call.error(ApiError::NotFound));
+        };
+        if ps.user_id != target_uid {
+            return Ok(call.error(ApiError::NotFound));
+        }
+    }
     let Some(_) = db::find_user(pool, ps.user_id)
         .await
         .map_err(|_| Fallback("db error"))?
@@ -611,7 +623,8 @@ async fn update_api_action(call: Call, _raw_account_id: String, raw_id: String) 
         return Ok(call.error(ApiError::NotFound));
     };
 
-    let login_map = match call.params.value("login") {
+    let param_key = if web_user_id.is_some() { "pseudonym" } else { "login" };
+    let login_map = match call.params.value(param_key) {
         Some(Param::Hash(h)) => h,
         _ => {
             return Ok(call.error(ApiError::Json(
@@ -621,6 +634,9 @@ async fn update_api_action(call: Call, _raw_account_id: String, raw_id: String) 
         }
     };
 
+    if web_user_id.is_some() && login_map.get("password").and_then(Param::text).is_some() {
+        return Err(Fallback("pseudonyms#update web password change"));
+    }
     // Self-password change requires valid `login[old_password]`
     if login_map.get("password").and_then(Param::text).is_some() && ps.user_id == actor_id {
         match login_map.get("old_password").and_then(Param::text) {
@@ -936,6 +952,10 @@ async fn update_api_action(call: Call, _raw_account_id: String, raw_id: String) 
 }
 
 async fn destroy_api_action(call: Call, raw_user_id: String, raw_id: String) -> Outcome {
+    destroy_login(&call, raw_user_id, raw_id, true).await
+}
+
+async fn destroy_login(call: &Call, raw_user_id: String, raw_id: String, is_api: bool) -> Outcome {
     let Some(login) = &call.ctx.login else {
         return Ok(call.error(ApiError::Unauthenticated));
     };
@@ -1024,6 +1044,39 @@ async fn destroy_api_action(call: Call, raw_user_id: String, raw_id: String) -> 
         .await
         .map_err(|_| Fallback("db delete pseudonym error"))?;
 
+    if !is_api {
+        let raw = canvas_db::users_rows::row_json(pool, "pseudonyms", deleted.id)
+            .await
+            .map_err(|_| Fallback("pseudonyms#destroy model json"))?
+            .ok_or(Fallback("pseudonyms#destroy missing row"))?;
+        let Value::Object(mut m) = serde_json::from_str::<Value>(&raw)
+            .map_err(|_| Fallback("pseudonyms#destroy parse json"))?
+        else {
+            return Err(Fallback("pseudonyms#destroy non-object"));
+        };
+        for k in ["crypted_password", "password_salt", "persistence_token", "single_access_token", "perishable_token", "reset_password_token", "sis_ssha"] {
+            m.shift_remove(k);
+        }
+        let stuck: Vec<String> = match m.get("stuck_sis_fields") {
+            Some(Value::String(s)) => s.split(',').filter(|f| !f.is_empty()).map(str::to_string).collect(),
+            _ => vec![],
+        };
+        m.insert("stuck_sis_fields".into(), json!(stuck));
+        if let Some(Value::String(s)) = m.get("unique_ids") {
+            if let Ok(v) = serde_json::from_str::<Value>(s) {
+                m.insert("unique_ids".into(), v);
+            }
+        }
+        for v in m.values_mut() {
+            if let Value::String(s) = v {
+                let b = s.as_bytes();
+                if b.len() >= 19 && b[4] == b'-' && b[7] == b'-' && b[10] == b'T' && b[13] == b':' && b[16] == b':' {
+                    *s = format!("{}Z", &s[..19]);
+                }
+            }
+        }
+        return Ok(call.json(json!({ "pseudonym": m })));
+    }
     let sis_allowed = can_read_or_manage_sis(&call.ctx, deleted.account_id, actor_id).await?;
     Ok(call.json(pseudonym_json(&deleted, sis_allowed)))
 }
@@ -1475,3 +1528,137 @@ fn model_errors_json(errors: Vec<(&'static str, String, Option<&'static str>)>) 
 fn model_errors(call: &Call, errors: Vec<(&'static str, String, Option<&'static str>)>) -> Response {
     call.error(ApiError::Json(StatusCode::BAD_REQUEST, model_errors_json(errors)))
 }
+
+pub async fn create_profile_web(
+    State(app): State<AppState>,
+    headers: axum::http::HeaderMap,
+    req: Request,
+) -> Response {
+    create_web(State(app), Path("self".to_string()), headers, req).await
+}
+
+pub async fn update_profile_web(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+    req: Request,
+) -> Response {
+    update_web_inner(app, "self".to_string(), id, headers, req).await
+}
+
+pub async fn update_user_web(
+    State(app): State<AppState>,
+    Path((user_id, id)): Path<(String, String)>,
+    headers: axum::http::HeaderMap,
+    req: Request,
+) -> Response {
+    update_web_inner(app, user_id, id, headers, req).await
+}
+
+async fn update_web_inner(
+    app: AppState,
+    user_id: String,
+    id: String,
+    headers: axum::http::HeaderMap,
+    req: Request,
+) -> Response {
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve_json(app, req, move |call| async move {
+        if !headers
+            .get(axum::http::header::ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|a| a.contains("application/json"))
+        {
+            return Err(Fallback("pseudonyms#update HTML format"));
+        }
+        if !matches!(call.ctx.login.as_ref().map(|l| &l.source), Some(crate::auth::Source::Session)) {
+            return Err(Fallback("pseudonyms#update non-session"));
+        }
+        if let Some(key) = call.ctx.app.cookie_key.as_ref() {
+            let sess = crate::routes::auth::session_cookie::SessionHash::from_headers(
+                key,
+                &headers,
+                call.ctx.clock.now().timestamp(),
+            );
+            if sess.get("flash").is_some() {
+                return Err(Fallback("pseudonyms#update with a flash in the session"));
+            }
+        }
+        let mut res = update_login(&call, None, Some(user_id), id).await?;
+        if res.status() == StatusCode::OK {
+            crate::routes::accounts::reports_misc::add_flash_cookie(
+                &call,
+                &headers,
+                &mut res,
+                "notice",
+                "Account updated!",
+            );
+        }
+        if !xhr {
+            res.headers_mut().insert(
+                axum::http::header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("no-store"),
+            );
+            res.headers_mut().insert(
+                axum::http::header::PRAGMA,
+                axum::http::HeaderValue::from_static("no-cache"),
+            );
+        }
+        Ok(res)
+    })
+    .await
+}
+
+pub async fn destroy_profile_web(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Response {
+    destroy_web_inner(app, "self".to_string(), id, req).await
+}
+
+pub async fn destroy_user_web(
+    State(app): State<AppState>,
+    Path((user_id, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    destroy_web_inner(app, user_id, id, req).await
+}
+
+async fn destroy_web_inner(
+    app: AppState,
+    user_id: String,
+    id: String,
+    req: Request,
+) -> Response {
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    let wants_json = req
+        .headers()
+        .get(axum::http::header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|a| a.contains("application/json"));
+    api::serve_json(app, req, move |call| async move {
+        if !matches!(call.ctx.login.as_ref().map(|l| &l.source), Some(crate::auth::Source::Session)) {
+            return Err(Fallback("pseudonyms#destroy non-session"));
+        }
+        let mut res = destroy_login(&call, user_id, id, false).await?;
+        if res.status() == StatusCode::NOT_FOUND
+            || (!wants_json && !res.status().is_success() && res.status() != StatusCode::BAD_REQUEST)
+        {
+            return Err(Fallback("pseudonyms#destroy web error"));
+        }
+        if !xhr {
+            res.headers_mut().insert(
+                axum::http::header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("no-store"),
+            );
+            res.headers_mut().insert(
+                axum::http::header::PRAGMA,
+                axum::http::HeaderValue::from_static("no-cache"),
+            );
+        }
+        Ok(res)
+    })
+    .await
+}
+

@@ -183,7 +183,24 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/forgot_password",
-            ported(post(pseudonyms::forgot_password_web)),
+            ported(get(pseudonyms::forgot_password_web).post(pseudonyms::forgot_password_web)),
+        )
+        .route("/profile/pseudonyms", ported(post(pseudonyms::create_profile_web)))
+        .route(
+            "/profile/pseudonyms/{id}",
+            ported(
+                put(pseudonyms::update_profile_web)
+                    .patch(pseudonyms::update_profile_web)
+                    .delete(pseudonyms::destroy_profile_web),
+            ),
+        )
+        .route(
+            "/users/{user_id}/pseudonyms/{id}",
+            ported(
+                put(pseudonyms::update_user_web)
+                    .patch(pseudonyms::update_user_web)
+                    .delete(pseudonyms::destroy_user_web),
+            ),
         )
         // ---- LoginController & Login::CanvasController ----
         .route("/accounts/{account_id}/test_ldap_connections", ported(get(providers::test_ldap_connections)))
