@@ -935,8 +935,11 @@ async fn handle_grade_summary(
     }
 
     let stats_rows = db::grade_summary_stats(pool, &raw_aids).await?;
+    // an old row without a median: Rails refreshes the statistics (inline,
+    // as `delay_if_production` does outside production) and renders the
+    // rows it already read
     if stats_rows.iter().any(|st| st.median.is_none()) {
-        return Err(Fallback("gradebooks#grade_summary stale score_statistics"));
+        canvas_db::score_statistics::update(pool, course.id, now).await?;
     }
     // Rails `Assignment#can_view_score_statistics?`
     let stats_visible_to_all = ctx.can("read_as_admin");
