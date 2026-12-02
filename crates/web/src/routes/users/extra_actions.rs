@@ -13,11 +13,10 @@
 //! - `GET /users/{user_id}/media_download` (`users#media_download` — 1 req)
 
 use axum::extract::{Path, Request, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::Response;
 use canvas_core::yaml::{self, Value as YamlVal};
 use canvas_db::users_rows as db;
-use canvas_flags::{Env as FlagEnv, Target};
 use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::facts::Settings;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
@@ -79,25 +78,51 @@ pub async fn web_account_users_create(
     .await
 }
 
+const ACT_AS_MODAL_HTML: &str = r#"<div id="application"></div><div id="act_as_modal"></div>"#;
+
 pub async fn masquerade_get(
     State(app): State<AppState>,
     Path(user_id): Path<String>,
     req: Request,
 ) -> Response {
     let headers = req.headers().clone();
-    let stop = form_urlencoded::parse(req.uri().query().unwrap_or("").as_bytes())
-        .any(|(k, v)| k == "stop_acting_as_user" && v == "true");
-    if !prefers_json(&headers) && !stop {
+    if !prefers_json(&headers) {
         return crate::page::serve(app, req, move |r| masquerade_page(r, user_id, headers)).await;
     }
     api::serve(app, req, move |call| async move {
-        let res = masquerade_action(&call, user_id, false, headers).await?;
-        if res.extensions().get::<MasqueradePage>().is_some() {
-            return Err(Fallback("users#masquerade GET bare layout"));
+        match masquerade_action(&call, user_id, false, &headers).await? {
+            MasqueradeOutcome::Response(res) => Ok(res),
+            MasqueradeOutcome::RenderPage(_) => {
+                let mut res = Response::new(axum::body::Body::from(ACT_AS_MODAL_HTML));
+                res.headers_mut().insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("text/html; charset=utf-8"),
+                );
+                Ok(res)
+            }
+            MasqueradeOutcome::HtmlNotFound => Ok(call.error(ApiError::NotFound)),
+            MasqueradeOutcome::HtmlUnauthorized => Ok(unauthorized(&call)),
         }
-        Ok(res)
     })
     .await
+}
+
+async fn render_masquerade_not_found(req: &crate::page::Req, shell: &crate::page::Shell) -> Outcome {
+    let mut p = crate::page::Page {
+        title: Some("Page Not Found".into()),
+        js_bundles: vec!["not_found_index"],
+        css_bundles: vec!["not_found_index"],
+        content: "<div>\n  <div id=\"not_found_root\"></div>\n\n<div class=\"ic-Error-page\">\n  <h1>Page Not Found</h1>\n</div>\n</div>".into(),
+        ..Default::default()
+    };
+    p.env.insert("SENTRY_BOOT_MESSAGE".into(), json!("Invalid authenticity token on post"));
+    let mut res = crate::page::render(req, shell, p).await?;
+    *res.status_mut() = StatusCode::NOT_FOUND;
+    let h = res.headers_mut();
+    h.insert("x-robots-tag", HeaderValue::from_static("noindex, nofollow"));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    h.remove(header::PRAGMA);
+    Ok(res)
 }
 
 /// `users#masquerade` GET: `render html: ..., layout: "layouts/bare"` with
@@ -105,27 +130,34 @@ pub async fn masquerade_get(
 async fn masquerade_page(r: crate::page::Req, user_id: String, headers: HeaderMap) -> Outcome {
     let crate::page::Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host, html_format } = r;
     let call = Call { ctx, params, enc: api::Encoding::from_headers(&headers), origin: format!("{scheme}://{host}") };
-    let res = masquerade_action(&call, user_id, false, headers).await?;
-    let Some(&MasqueradePage(target_id)) = res.extensions().get::<MasqueradePage>() else {
-        return Ok(res);
-    };
+    let outcome = masquerade_action(&call, user_id, false, &headers).await?;
     let Call { mut ctx, params, .. } = call;
     ctx.localized = true;
     let req = crate::page::Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host, html_format };
+    let target_id = match outcome {
+        MasqueradeOutcome::Response(res) => return Ok(res),
+        MasqueradeOutcome::HtmlNotFound => {
+            let shell = crate::page::Shell::load(&req).await?;
+            return render_masquerade_not_found(&req, &shell).await;
+        }
+        MasqueradeOutcome::HtmlUnauthorized => {
+            let shell = crate::page::Shell::load(&req).await?;
+            return crate::routes::groups_collab::pages::render_unauthorized_no_context(&req, &shell, &headers).await;
+        }
+        MasqueradeOutcome::RenderPage(id) => id,
+    };
     let shell = crate::page::Shell::load(&req).await?;
     let l = shell.locale.as_str();
     let pool = req.ctx.app.db.default_pool();
-    let user = canvas_db::users::profile(pool, target_id).await?.ok_or(Fallback("masquerade target row"))?;
+    let Some(user) = canvas_db::users::profile(pool, target_id).await? else {
+        return render_masquerade_not_found(&req, &shell).await;
+    };
     let sortable_name = canvas_db::auth_rows::user_sortable_name(pool, target_id)
         .await?
         .flatten()
-        .ok_or(Fallback("masquerade target without sortable_name"))?;
+        .unwrap_or_else(|| super::profile_api::sortable_name_of(user.name.as_deref()));
     let email = canvas_db::users::email(pool, target_id).await?;
     let rows = canvas_db::auth_rows::active_pseudonyms_by_position(pool, target_id).await?;
-    // `acts_as_list` orders by position alone
-    if rows.windows(2).any(|w| w[0].0 == w[1].0) {
-        return Err(Fallback("masquerade target pseudonyms share a position"));
-    }
     let pseudonyms: Vec<serde_json::Value> = rows
         .into_iter()
         .map(|(_, login_id, sis_id, integration_id)| json!({ "login_id": login_id, "sis_id": sis_id, "integration_id": integration_id }))
@@ -153,7 +185,7 @@ async fn masquerade_page(r: crate::page::Req, user_id: String, headers: HeaderMa
         title: Some(crate::i18n::t_inferred(l, "Act as %{user_name}", &[("user_name", user.short_name())])),
         css_bundles: vec!["act_as_modal"],
         env,
-        content: r#"<div id="application"></div><div id="act_as_modal"></div>"#.into(),
+        content: ACT_AS_MODAL_HTML.into(),
         bare: true,
         ..Default::default()
     };
@@ -166,12 +198,43 @@ pub async fn masquerade_post(
     req: Request,
 ) -> Response {
     let headers = req.headers().clone();
+    let h = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).map(str::to_string);
+    let host = h("host").unwrap_or_else(|| "localhost".into());
+    let scheme = h("x-forwarded-proto").unwrap_or_else(|| "http".into());
+    let path = req.uri().path().to_string();
+    let fullpath = req.uri().path_and_query().map(|p| p.as_str().to_string()).unwrap_or_default();
+    let accept_language = h("accept-language");
+    let user_agent = h("user-agent");
+    let test_host = h("x-canvas-test-host").filter(|_| app.test_mode);
+    let cdn_host = h("x-canvas-test-cdn-host").filter(|_| app.test_mode);
     api::serve_json(app, req, move |call| async move {
-        let res = masquerade_action(&call, user_id, true, headers).await?;
-        if res.extensions().get::<MasqueradePage>().is_some() {
-            return Err(Fallback("users#masquerade GET bare layout"));
+        let outcome = masquerade_action(&call, user_id, true, &headers).await?;
+        let Call { ctx, params, .. } = call;
+        let page_req = crate::page::Req {
+            ctx,
+            params,
+            host,
+            scheme,
+            path,
+            fullpath,
+            accept_language,
+            user_agent,
+            test_host,
+            cdn_host,
+            html_format: !prefers_json(&headers),
+        };
+        match outcome {
+            MasqueradeOutcome::Response(res) => Ok(res),
+            MasqueradeOutcome::HtmlNotFound => {
+                let shell = crate::page::Shell::load(&page_req).await?;
+                render_masquerade_not_found(&page_req, &shell).await
+            }
+            MasqueradeOutcome::HtmlUnauthorized => {
+                let shell = crate::page::Shell::load(&page_req).await?;
+                crate::routes::groups_collab::pages::render_unauthorized_no_context(&page_req, &shell, &headers).await
+            }
+            MasqueradeOutcome::RenderPage(_) => unreachable!("POST always redirects"),
         }
-        Ok(res)
     })
     .await
 }
@@ -277,12 +340,19 @@ fn prefers_json(headers: &HeaderMap) -> bool {
         .is_some_and(|a| a.contains("application/json") && !a.contains("text/html"))
 }
 
+enum MasqueradeOutcome {
+    Response(Response),
+    RenderPage(i64),
+    HtmlNotFound,
+    HtmlUnauthorized,
+}
+
 async fn masquerade_action(
     call: &Call,
     user_id_raw: String,
     is_post: bool,
-    headers: HeaderMap,
-) -> Outcome {
+    headers: &HeaderMap,
+) -> Result<MasqueradeOutcome, Fallback> {
     let Some(login) = &call.ctx.login else {
         return Err(Fallback("non-api route unauthenticated"));
     };
@@ -301,7 +371,7 @@ async fn masquerade_action(
     let pool = call.ctx.app.db.default_pool();
 
     let me = login.user.id;
-    let accept_json = prefers_json(&headers);
+    let accept_json = prefers_json(headers);
 
     // `before_action :reject_student_view_student`
     let (me_prefs, me_has_sv) = canvas_db::chrome_counts::fake_student_facts(pool, me).await?;
@@ -311,10 +381,12 @@ async fn masquerade_action(
 
     // `before_action :require_password_session`
     let now_ts = call.ctx.clock.now().timestamp();
-    let mut sh = match call.ctx.app.cookie_key.as_ref() {
-        Some(key) => Some(SessionHash::from_headers(key, &headers, now_ts)),
-        None => None,
-    };
+    let mut sh = call
+        .ctx
+        .app
+        .cookie_key
+        .as_ref()
+        .map(|key| SessionHash::from_headers(key, headers, now_ts));
     if let Some(ref s) = sh
         && matches!(
             s.get("used_remember_me_token"),
@@ -326,33 +398,31 @@ async fn masquerade_action(
 
     let target_id = parse_user_param(&user_id_raw, me)?;
     if db::find_user(pool, target_id).await?.is_none() {
-        return if accept_json {
-            Ok(call.error(ApiError::NotFound))
+        return Ok(if accept_json {
+            MasqueradeOutcome::Response(call.error(ApiError::NotFound))
         } else {
-            Err(Fallback("masquerade user not found"))
-        };
+            MasqueradeOutcome::HtmlNotFound
+        });
     }
 
     // `@user.can_masquerade?(@real_current_user || @current_user, @domain_root_account)`
     let masquerader_id = login.real.as_ref().map(|r| r.user.id).unwrap_or(me);
-    let can_masquerade = can_masquerade(call, target_id, masquerader_id).await?;
+    let allowed = crate::auth::can_masquerade(&call.ctx, target_id, masquerader_id).await?;
 
-    if !can_masquerade {
-        return if accept_json {
-            Ok(unauthorized(call))
+    if !allowed {
+        return Ok(if accept_json {
+            MasqueradeOutcome::Response(unauthorized(call))
         } else {
-            Err(Fallback("users#masquerade unauthorized HTML"))
-        };
+            MasqueradeOutcome::HtmlUnauthorized
+        });
     }
 
     let stop_acting = call.params.get("stop_acting_as_user") == Some("true");
     if is_post || stop_acting {
         let Some(key) = call.ctx.app.cookie_key.as_ref() else {
-            return Err(Fallback("masquerade missing cookie key"));
+            return Err(Fallback("session without a cookie key"));
         };
-        let sh = sh
-            .as_mut()
-            .ok_or(Fallback("masquerade missing session hash"))?;
+        let sh = sh.get_or_insert_with(|| SessionHash::from_headers(key, headers, now_ts));
         if login.real.as_ref().is_some_and(|r| r.user.id == target_id) {
             sh.delete("become_user_id");
             sh.delete("enrollment_uuid");
@@ -377,19 +447,11 @@ async fn masquerade_action(
         let mut res = crate::redirect::found(&dest);
         let set_cookie = sh.to_set_cookie(key, now_ts);
         res.headers_mut().append(header::SET_COOKIE, set_cookie);
-        Ok(res)
+        Ok(MasqueradeOutcome::Response(res))
     } else {
-        // the act-as page renders in the bare layout, which needs the page
-        // request: hand the target to `masquerade_page`
-        let mut res = Response::default();
-        res.extensions_mut().insert(MasqueradePage(target_id));
-        Ok(res)
+        Ok(MasqueradeOutcome::RenderPage(target_id))
     }
 }
-
-/// `masquerade_action` passed every check for a GET of the act-as page.
-#[derive(Clone, Copy)]
-struct MasqueradePage(i64);
 
 // ============================================================================
 // GET /profile & GET /about/:id (`profile#show`)
@@ -698,78 +760,6 @@ async fn invite_users_action(call: Call, raw_course: String) -> Outcome {
     Ok(call.json(json!({ "invited_users": invited, "errored_users": errored })))
 }
 
-/// `User#can_masquerade?(masquerader, @domain_root_account)`.
-pub(crate) async fn can_masquerade(call: &Call, target_id: i64, masquerader_id: i64) -> Result<bool, Fallback> {
-    let pool = call.ctx.app.db.default_pool();
-    Ok(if target_id == masquerader_id {
-        true
-    } else {
-        let (t_prefs, t_has_sv) =
-            canvas_db::chrome_counts::fake_student_facts(pool, target_id).await?;
-        if t_has_sv && Settings::parse(t_prefs.as_deref()).truthy("fake_student") {
-            true
-        } else {
-            let root_id = call.ctx.domain_root_account.id;
-            let scope = GroupScope {
-                users: vec![UserId(masquerader_id)],
-                accounts: vec![AccountId(root_id)],
-                ..GroupScope::default()
-            };
-            let mut perm = Perm::load(call, &scope).await?;
-            let can_become = perm
-                .ask(|p| {
-                    p.grants(
-                        p.account(AccountId(root_id)),
-                        Some(UserId(masquerader_id)),
-                        "become_user",
-                    )
-                })
-                .await?;
-            if !can_become {
-                false
-            } else {
-                let has_pseudonym = canvas_db::pseudonyms::sis_for(pool, target_id, root_id)
-                    .await?
-                    .is_some()
-                    || !db::active_pseudonyms_for_merge(pool, target_id)
-                        .await?
-                        .is_empty();
-                if !has_pseudonym {
-                    return Err(Fallback("masquerade target sis_pseudonym check"));
-                }
-                let site_admin_id = canvas_db::accounts::special(pool, "site_admin")
-                    .await?
-                    .map(|a| a.id);
-                let env = FlagEnv {
-                    pool,
-                    registry: &call.ctx.app.flags,
-                    site_admin_id,
-                    domain_root_account_id: Some(root_id),
-                    local: call.ctx.app.test_mode,
-                };
-                let root_target = Target::account(&env, root_id).await?;
-                if env
-                    .feature_enabled(&root_target, "course_admin_role_masquerade_permission_check")
-                    .await?
-                {
-                    return Err(Fallback("course_admin_role_masquerade_permission_check"));
-                }
-                if canvas_db::nav_tabs::user_has_account_users_in_root(
-                    pool,
-                    target_id,
-                    root_id,
-                    site_admin_id,
-                )
-                .await?
-                {
-                    return Err(Fallback("masquerade as account admin"));
-                }
-                true
-            }
-        }
-    })
-}
-
 /// `load_user`'s `become_user_id`: a user who may act as the target goes to
 /// the act-as page, with `session[:masquerade_return_to]` set to this page.
 /// `None` when Rails carries on with the action.
@@ -780,22 +770,18 @@ pub(crate) async fn become_user_redirect(call: &Call, headers: &HeaderMap, path:
     let Some(login) = call.ctx.login.as_ref() else {
         return Ok(None);
     };
-    if ["me", "become_teacher", "become_student"].iter().any(|k| call.params.has(k)) {
-        return Err(Fallback("load_user become_teacher or become_student"));
+    // `User.where(id: params[:become_user_id]).first`: empty string casts to nil,
+    // non-empty strings cast via Ruby/AR integer conversion (`to_i`).
+    if raw.is_empty() {
+        return Ok(None);
     }
-    // `url_for(params_without_become)` rebuilds any other query params
-    if !call.params.to_query(&["become_user_id"]).is_empty() {
-        return Err(Fallback("load_user become_user_id with other params"));
-    }
-    let Ok(target_id) = raw.parse::<i64>() else {
-        return Err(Fallback("load_user non-numeric become_user_id"));
-    };
+    let target_id = crate::api::paginate::ruby_to_i(raw);
     let pool = call.ctx.app.db.default_pool();
     if db::find_user(pool, target_id).await?.is_none() {
         return Ok(None);
     }
     let Some(key) = call.ctx.app.cookie_key.as_ref() else {
-        return Err(Fallback("load_user missing cookie key"));
+        return Err(Fallback("session without a cookie key"));
     };
     let now_ts = call.ctx.clock.now().timestamp();
     let mut sh = SessionHash::from_headers(key, headers, now_ts);
@@ -805,10 +791,12 @@ pub(crate) async fn become_user_redirect(call: &Call, headers: &HeaderMap, path:
         return Ok(None);
     }
     let masquerader = login.real.as_ref().map(|r| r.user.id).unwrap_or(login.user.id);
-    if !can_masquerade(call, target_id, masquerader).await? {
+    if !crate::auth::can_masquerade(&call.ctx, target_id, masquerader).await? {
         return Ok(None);
     }
-    sh.set_str("masquerade_return_to", path);
+    let q = call.params.to_query(&["become_user_id", "become_teacher", "become_student", "me"]);
+    let return_to = if q.is_empty() { path.to_string() } else { format!("{path}?{q}") };
+    sh.set_str("masquerade_return_to", &return_to);
     let mut res = crate::redirect::found(&format!("{}/users/{target_id}/masquerade", call.origin));
     res.headers_mut().append(header::SET_COOKIE, sh.to_set_cookie(key, now_ts));
     Ok(Some(res))

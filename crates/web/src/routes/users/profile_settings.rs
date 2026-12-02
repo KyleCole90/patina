@@ -997,16 +997,12 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response
         if tokens.iter().any(|t| t.workflow_state == "pending") {
             return Err(Fallback("profile#settings pending access_token"));
         }
-        if req.ctx.login.as_ref().is_some_and(|l| l.real.is_some()) {
-            return Err(Fallback("profile#settings access_tokens while masquerading"));
-        }
         let utc = |tz: Option<&str>| tz.is_none_or(|t| t == "UTC" || t == "Etc/UTC");
         if !utc(shell.user.time_zone.as_deref()) || !utc(shell.root.default_time_zone.as_deref()) {
             return Err(Fallback("profile#settings access_tokens in a non-UTC zone"));
         }
     }
     let now_naive = req.ctx.clock.now_naive();
-    let token_rows: String = tokens.iter().map(|t| access_token_row(t, &req.base_url(), now_naive, l)).collect();
 
     let is_registered = user.workflow_state == "registered";
     let real_user_id = req
@@ -1094,6 +1090,7 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response
         sa_can_read,
         sa_can_self_token,
         can_create_tokens_admin,
+        can_delete_tokens,
         pseudonym_can_delete,
     ) = pflags
         .settle(&fenv, |flags| {
@@ -1117,6 +1114,14 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response
             );
             // `self.user.check_accounts_right?(logged_in_user, :create_access_tokens)`
             let acc_create_tok = p.grants(r, Some(UserId(logged_in_user_id)), "create_access_tokens");
+            // `access_token.grants_right?(logged_in_user, :delete)`
+            let del_tok = logged_in_user_id == me
+                || crate::routes::auth::user_check_accounts_right(
+                    &p,
+                    me,
+                    logged_in_user_id,
+                    "delete_access_tokens",
+                );
             let p_del: Vec<bool> = pseudonyms
                 .iter()
                 .map(|ps| {
@@ -1140,6 +1145,7 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response
                 sa_read,
                 sa_self_tok,
                 acc_create_tok,
+                del_tok,
                 p_del,
             )
         })
@@ -1148,6 +1154,11 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response
             EvalError::Unported(w) => Fallback(w),
             EvalError::Db(_) => Fallback("database error"),
         })?;
+
+    let token_rows: String = tokens
+        .iter()
+        .map(|t| access_token_row(t, &req.base_url(), now_naive, l, can_delete_tokens))
+        .collect();
 
     // `AccessToken` create/update permission for `logged_in_user` on `@current_user`'s temp_record
     let can_manage_own_tokens = !(sa_can_read && !sa_can_self_token);
@@ -2795,12 +2806,13 @@ pub(crate) async fn profile_core_json(c: ProfileCore<'_>) -> Result<Map<String, 
     Ok(profile_json)
 }
 
-/// One `profile/_access_token` row (not masquerading, so the owner may delete it).
+/// One `profile/_access_token` row.
 fn access_token_row(
     t: &canvas_db::users_profile_form::SettingsToken,
     origin: &str,
     now: chrono::NaiveDateTime,
     locale: &str,
+    can_delete: bool,
 ) -> String {
     let app_raw = t.app_name.as_deref().unwrap_or("No App");
     let app = html_esc(app_raw);
@@ -2842,15 +2854,22 @@ fn access_token_row(
     ));
     let details_aria = html_esc(&crate::i18n::t_inferred(locale, "%{appName} Details", &[("appName", app_raw)]));
     let details_link = html_esc(&crate::i18n::t(locale, "profile.access_token.links.token_details", "details", &[]));
-    let delete_aria = html_esc(&crate::i18n::t_inferred(locale, "Delete %{appName} Token", &[("appName", app_raw)]));
-    let delete_title = html_esc(&crate::i18n::t(
-        locale,
-        "profile.access_token.titles.delete_this_token",
-        "Delete this Token",
-        &[],
-    ));
+    let delete_link = if can_delete {
+        let delete_aria = html_esc(&crate::i18n::t_inferred(locale, "Delete %{appName} Token", &[("appName", app_raw)]));
+        let delete_title = html_esc(&crate::i18n::t(
+            locale,
+            "profile.access_token.titles.delete_this_token",
+            "Delete this Token",
+            &[],
+        ));
+        format!(
+            "      <a href=\"#\" aria-label=\"{delete_aria}\" class=\"delete_key_link\" rel=\"{origin}/api/v1/users/self/tokens/{hint}\" title=\"{delete_title}\"><i class=\"icon-trash\" role=\"presentation\"></i></a>\n"
+        )
+    } else {
+        String::new()
+    };
     row.push_str(&format!(
-        "  </td>\n  <td class=\"purpose\">{purpose}</td>\n  <td class=\"dates\">\n    <table class=\"subtable\" role=\"presentation\">\n      <tr>\n        <td>{expires_label}</td>\n        <td class=\"expires nobr\">{}</td>\n      </tr><tr>\n        <td class=\"nobr\">{last_used_label}</td>\n        <td class=\"used nobr\">{}</td>\n      </tr>\n    </table>\n  </td>\n  <td>\n    <a href=\"#\" aria-label=\"{details_aria}\" rel=\"{origin}/api/v1/users/self/tokens/{id}\" class=\"show_token_link\">{details_link}</a>\n  </td>\n  <td class=\"links\">\n      <a href=\"#\" aria-label=\"{delete_aria}\" class=\"delete_key_link\" rel=\"{origin}/api/v1/users/self/tokens/{hint}\" title=\"{delete_title}\"><i class=\"icon-trash\" role=\"presentation\"></i></a>\n  </td>\n</tr>\n        ",
+        "  </td>\n  <td class=\"purpose\">{purpose}</td>\n  <td class=\"dates\">\n    <table class=\"subtable\" role=\"presentation\">\n      <tr>\n        <td>{expires_label}</td>\n        <td class=\"expires nobr\">{}</td>\n      </tr><tr>\n        <td class=\"nobr\">{last_used_label}</td>\n        <td class=\"used nobr\">{}</td>\n      </tr>\n    </table>\n  </td>\n  <td>\n    <a href=\"#\" aria-label=\"{details_aria}\" rel=\"{origin}/api/v1/users/self/tokens/{id}\" class=\"show_token_link\">{details_link}</a>\n  </td>\n  <td class=\"links\">\n{delete_link}  </td>\n</tr>\n        ",
         html_esc(&expires),
         html_esc(&used),
         id = t.id,

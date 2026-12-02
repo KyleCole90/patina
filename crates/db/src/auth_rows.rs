@@ -1880,7 +1880,7 @@ pub async fn active_pseudonyms_by_position(
 ) -> Result<Vec<(Option<i32>, String, Option<String>, Option<String>)>, sqlx::Error> {
     sqlx::query_as(
         "SELECT position, unique_id, sis_user_id, integration_id FROM public.pseudonyms
-         WHERE user_id = $1 AND workflow_state <> 'deleted' ORDER BY position, id",
+         WHERE user_id = $1 AND workflow_state <> 'deleted' ORDER BY position",
     )
     .bind(user_id)
     .fetch_all(pool)

@@ -69,10 +69,6 @@ fn text<'a>(h: &'a IndexMap<String, Param>, k: &str) -> Option<&'a str> {
 
 async fn update(call: Call, headers: HeaderMap, json_format: bool, xhr: bool) -> Outcome {
     let me = super::require_session_user(&call).await?;
-    let login = call.ctx.login.as_ref().ok_or(Fallback("profile#update without a login"))?;
-    if login.real.is_some() {
-        return Err(Fallback("profile#update masquerading"));
-    }
     let pool = call.ctx.app.db.default_pool();
     let Some(user) = db::find_user(pool, me).await? else {
         return Err(Fallback("profile#update user missing"));

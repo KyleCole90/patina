@@ -224,10 +224,8 @@ pub(super) async fn effective_locale(call: &Call) -> Result<String, Fallback> {
     if let Some(l) = crate::api::locale::settled_locale(call, None).await? {
         return Ok(l);
     }
-    if call.ctx.login.as_ref().is_some_and(|l| l.real.is_some())
-        || call.ctx.session.as_ref().is_some_and(|s| s.has_locale)
-    {
-        return Err(Fallback("profile locale from masquerade or session"));
+    if call.ctx.session.as_ref().is_some_and(|s| s.has_locale) {
+        return Err(Fallback("profile locale from session"));
     }
     if let Some(hdr) = call.ctx.accept_language.as_deref() {
         if let Some(l) = crate::page::locale::infer_browser_locale(hdr)? {
@@ -238,7 +236,17 @@ pub(super) async fn effective_locale(call: &Call) -> Result<String, Fallback> {
     }
     if let Some(login) = call.ctx.login.as_ref() {
         let pool = call.ctx.app.db.default_pool();
-        if let Some(u) = canvas_db::users::profile(pool, login.user.id).await? {
+        let locale_user_id = if let Some(real) = login.real.as_ref() {
+            let (prefs, has_sv) = canvas_db::chrome_counts::fake_student_facts(pool, login.user.id).await?;
+            if has_sv && canvas_policy::facts::Settings::parse(prefs.as_deref()).truthy("fake_student") {
+                real.user.id
+            } else {
+                login.user.id
+            }
+        } else {
+            login.user.id
+        };
+        if let Some(u) = canvas_db::users::profile(pool, locale_user_id).await? {
             if u.browser_locale.as_deref().is_some_and(|b| b != "en") {
                 return Err(Fallback("profile non-en saved browser_locale"));
             }
@@ -949,7 +957,13 @@ async fn api_update_action(call: Call, id_raw: String, headers: axum::http::Head
     if can_rename {
         managed.extend(["name", "short_name", "sortable_name"]);
     }
-    if target_id == me {
+    let logged_in_user_id = call
+        .ctx
+        .login
+        .as_ref()
+        .and_then(|l| l.real.as_ref().map(|r| r.user.id))
+        .unwrap_or(me);
+    if target_id == logged_in_user_id {
         managed.insert("terms_of_use");
     }
     if root_settings.truthy("enable_profiles") {

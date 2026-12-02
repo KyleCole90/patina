@@ -114,9 +114,6 @@ pub(super) async fn create(call: Call, headers: HeaderMap, target: Target) -> Ou
     let init_type = text(user_p, "initial_enrollment_type");
 
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
-    if call.ctx.login.as_ref().is_some_and(|l| l.real.is_some()) {
-        return Err(Fallback("users#create while masquerading"));
-    }
     let site_admin = site_admin_id;
     let (manage_user_logins, manage_sis, can_manage_students) = match me {
         Some(uid) => {
