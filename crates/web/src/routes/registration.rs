@@ -23,6 +23,7 @@ use crate::page::{self, Page, Req, Shell, assets};
 use crate::redirect::html_escape;
 
 mod feeds;
+mod public_feeds_w16;
 mod plugins;
 mod public;
 
@@ -33,6 +34,11 @@ pub fn routes() -> Router<AppState> {
         .route("/simple_response.json", ported(get(public::simple_response)))
         .route("/graphiql", ported(get(public::graphiql)))
         .route("/feeds/announcements/{feed_code}", ported(get(feeds::announcements_feed)))
+        .route("/feeds/courses/{feed_code}", ported(get(public_feeds_w16::courses_feed)))
+        .route("/feeds/enrollments/{feed_code}", ported(get(public_feeds_w16::courses_feed)))
+        .route("/feeds/forums/{feed_code}", ported(get(public_feeds_w16::forums_feed)))
+        .route("/feeds/topics/{discussion_topic_id}/{feed_code}", ported(get(public_feeds_w16::topic_entries_feed)))
+        .route("/feeds/users/{feed_code}", ported(get(public_feeds_w16::users_feed)))
         .route("/feeds/groups/{feed_code}", ported(get(feeds::groups_feed)))
         .route("/feeds/conversations/{feed_code}", ported(get(feeds::conversations_feed)))
         .route("/plugins/{id}", ported(get(plugins::show)))

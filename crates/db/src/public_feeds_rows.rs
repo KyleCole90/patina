@@ -480,3 +480,172 @@ pub async fn user_feed_context_names(
     };
     Ok((courses, groups))
 }
+
+// --- Wave 16 Batch 3: courses, forums, topics, and users Atom public feeds ---
+
+#[derive(Debug, Clone, FromRow)]
+pub struct FeedGroupMembership {
+    pub user_id: i64,
+    pub group_id: i64,
+    pub group_name: Option<String>,
+    pub group_workflow_state: String,
+}
+
+pub async fn group_membership_by_uuid(
+    pool: &PgPool,
+    uuid: &str,
+) -> Result<Option<FeedGroupMembership>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT gm.user_id, gm.group_id, g.name AS group_name, g.workflow_state AS group_workflow_state
+         FROM public.group_memberships gm
+         JOIN public.groups g ON g.id = gm.group_id
+         WHERE gm.uuid = $1 AND gm.workflow_state = 'accepted' LIMIT 1",
+    )
+    .bind(uuid)
+    .fetch_optional(pool)
+    .await
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct FeedUserRow {
+    pub id: i64,
+    pub name: Option<String>,
+}
+
+pub async fn user_by_feed_uuid(pool: &PgPool, uuid: &str) -> Result<Option<FeedUserRow>, sqlx::Error> {
+    sqlx::query_as("SELECT u.id, u.name FROM public.users u WHERE u.uuid = $1 LIMIT 1")
+        .bind(uuid)
+        .fetch_optional(pool)
+        .await
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct FeedTopicRow {
+    pub id: i64,
+    pub title: Option<String>,
+    pub message: Option<String>,
+    pub author_name: Option<String>,
+    pub author_exists: bool,
+    pub is_announcement: bool,
+    pub is_section_specific: Option<bool>,
+    pub assignment_id: Option<i64>,
+    pub require_initial_post: Option<bool>,
+    pub unlock_at: Option<NaiveDateTime>,
+    pub lock_at: Option<NaiveDateTime>,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+}
+
+pub async fn context_feed_topics(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+    only_published: bool,
+) -> Result<Vec<FeedTopicRow>, sqlx::Error> {
+    let ws = if only_published { "t.workflow_state = 'active'" } else { "t.workflow_state <> 'deleted'" };
+    sqlx::query_as(&format!(
+        "SELECT t.id, t.title, t.message, u.name AS author_name, (u.id IS NOT NULL) AS author_exists,
+                COALESCE(t.type = 'Announcement', false) AS is_announcement, t.is_section_specific,
+                t.assignment_id, t.require_initial_post, t.unlock_at, t.lock_at, t.created_at, t.updated_at
+         FROM public.discussion_topics t LEFT JOIN public.users u ON u.id = t.user_id
+         WHERE t.context_type = $1 AND t.context_id = $2 AND {ws}
+         ORDER BY t.updated_at ASC, t.id ASC"
+    ))
+    .bind(context_type)
+    .bind(context_id)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct FeedEntryRow {
+    pub id: i64,
+    pub discussion_topic_id: i64,
+    pub topic_title: Option<String>,
+    pub parent_id: Option<i64>,
+    pub message: Option<String>,
+    pub author_name: Option<String>,
+    pub author_exists: bool,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+}
+
+pub async fn context_feed_entries(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+    topic_id: Option<i64>,
+) -> Result<Vec<FeedEntryRow>, sqlx::Error> {
+    if let Some(tid) = topic_id {
+        sqlx::query_as(
+            "SELECT de.id, de.discussion_topic_id, dt.title AS topic_title, de.parent_id, de.message,
+                    u.name AS author_name, (u.id IS NOT NULL) AS author_exists, de.created_at, de.updated_at
+             FROM public.discussion_entries de
+             JOIN public.discussion_topics dt ON dt.id = de.discussion_topic_id
+             LEFT JOIN public.users u ON u.id = de.user_id
+             WHERE dt.context_type = $1 AND dt.context_id = $2 AND de.discussion_topic_id = $3
+               AND de.workflow_state = 'active'
+             ORDER BY de.updated_at ASC, de.id ASC",
+        )
+        .bind(context_type)
+        .bind(context_id)
+        .bind(tid)
+        .fetch_all(pool)
+        .await
+    } else {
+        sqlx::query_as(
+            "SELECT de.id, de.discussion_topic_id, dt.title AS topic_title, de.parent_id, de.message,
+                    u.name AS author_name, (u.id IS NOT NULL) AS author_exists, de.created_at, de.updated_at
+             FROM public.discussion_entries de
+             JOIN public.discussion_topics dt ON dt.id = de.discussion_topic_id
+             LEFT JOIN public.users u ON u.id = de.user_id
+             WHERE dt.context_type = $1 AND dt.context_id = $2
+               AND de.workflow_state = 'active'
+             ORDER BY de.updated_at ASC, de.id ASC",
+        )
+        .bind(context_type)
+        .bind(context_id)
+        .fetch_all(pool)
+        .await
+    }
+}
+
+pub async fn course_has_non_topic_feed_items(
+    pool: &PgPool,
+    course_id: i64,
+    cutoff: Option<NaiveDateTime>,
+) -> Result<bool, sqlx::Error> {
+    if let Some(since) = cutoff {
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM public.assignments WHERE context_type = 'Course' AND context_id = $1 AND workflow_state = 'published' AND updated_at > $2)
+                 OR EXISTS(SELECT 1 FROM public.calendar_events WHERE context_type = 'Course' AND context_id = $1 AND workflow_state = 'active' AND updated_at > $2)
+                 OR EXISTS(SELECT 1 FROM public.wiki_pages wp JOIN public.courses c ON c.wiki_id = wp.wiki_id WHERE c.id = $1 AND wp.workflow_state = 'active' AND wp.updated_at > $2)",
+        )
+        .bind(course_id)
+        .bind(since)
+        .fetch_one(pool)
+        .await
+    } else {
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM public.assignments WHERE context_type = 'Course' AND context_id = $1 AND workflow_state = 'published')
+                 OR EXISTS(SELECT 1 FROM public.calendar_events WHERE context_type = 'Course' AND context_id = $1 AND workflow_state = 'active')
+                 OR EXISTS(SELECT 1 FROM public.wiki_pages wp JOIN public.courses c ON c.wiki_id = wp.wiki_id WHERE c.id = $1 AND wp.workflow_state = 'active')",
+        )
+        .bind(course_id)
+        .fetch_one(pool)
+        .await
+    }
+}
+
+pub async fn user_feed_courses(pool: &PgPool, user_id: i64) -> Result<Vec<(i64, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT DISTINCT c.id, COALESCE(c.name, '')
+         FROM public.courses c
+         JOIN public.enrollments e ON e.course_id = c.id
+         WHERE e.user_id = $1 AND e.workflow_state = 'active' AND c.workflow_state = 'available'
+         ORDER BY c.id",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
