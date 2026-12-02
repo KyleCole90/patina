@@ -112,3 +112,36 @@ pub async fn default_database_server_id(pool: &PgPool) -> Result<Option<String>,
         .await?
         .flatten())
 }
+
+#[derive(Clone, Debug, FromRow)]
+pub struct ResultRow {
+    pub id: i64,
+    pub lti_line_item_id: i64,
+    pub user_lti_id: Option<String>,
+    pub result_score: Option<f64>,
+    pub result_maximum: Option<f64>,
+    pub comment: Option<String>,
+    /// jsonb as text
+    pub extensions: Option<String>,
+}
+
+const RESULT_COLUMNS: &str = "r.id, r.lti_line_item_id, u.lti_id AS user_lti_id, r.result_score, r.result_maximum, r.comment,
+    r.extensions::text AS extensions FROM public.lti_results r LEFT JOIN public.users u ON u.id = r.user_id";
+
+/// `Lti::Result.active.where(line_item:)`, `ORDER BY id` (`Api.paginate`).
+pub async fn results(pool: &PgPool, line_item_id: i64) -> Result<Vec<ResultRow>, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "SELECT {RESULT_COLUMNS} WHERE r.lti_line_item_id = $1 AND r.workflow_state = 'active' ORDER BY r.id ASC"
+    ))
+    .bind(line_item_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `Lti::Result.active.find(id)`
+pub async fn active_result(pool: &PgPool, id: i64) -> Result<Option<ResultRow>, sqlx::Error> {
+    sqlx::query_as(&format!("SELECT {RESULT_COLUMNS} WHERE r.id = $1 AND r.workflow_state = 'active'"))
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+}

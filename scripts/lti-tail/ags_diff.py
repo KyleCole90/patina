@@ -1,5 +1,5 @@
-"""Gate 1: LTI Advantage line items (GET /api/lti/courses/:id/line_items
-and /line_items/:id) with Advantage access tokens. Each server has its own
+"""Gate 1: LTI Advantage line items and results (GET
+/api/lti/courses/:id/line_items[/:id[/results[/:id]]]) with Advantage access tokens. Each server has its own
 registration, course and line items. Compared: status, content type,
 Cache-Control, Link and the body, with per-server ids named. The bad-token
 cases fall back (Rails writes an ErrorReport for them outside production)
@@ -18,6 +18,7 @@ def get(base, path, tok):
     return r.status, r.headers.get("Content-Type"), r.headers.get("Cache-Control"), r.headers.get("Link"), r.read().decode()
 def names(t, side):
     w = S[side]
+    t = t.replace(f"/results/{w['res']}", "/results/RES")
     for k in sorted((k for k in w if isinstance(w[k], int)), key=lambda k: -len(str(w[k]))):
         t = re.sub(rf"(?<![\d.]){w[k]}(?!\d)", k.upper(), t) if w[k] >= 100 else t
     return re.sub(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", "UUID", t)
@@ -27,6 +28,9 @@ cases = [("index", L, "tok"), ("index read-only scope", L + "?limit=1", "ro"), (
          ("show", L + "/{li}", "tok"), ("show launch_url", L + "/{extra}?include[]=launch_url", "tok"),
          ("show other course", "/api/lti/courses/{course}/line_items/999999999", "tok"),
          ("show wrong resourceLinkId", L + "/{li}?resourceLinkId=nope", "tok"),
+         ("results", L + "/{li}/results", "tok"), ("results page", L + "/{li}/results?limit=1&page=1", "tok"),
+         ("result show", L + "/{li}/results/{res}", "tok"), ("result in other line item", L + "/{extra}/results/{res}", "tok"),
+         ("results read-only lineitem scope", L + "/{li}/results", "ro"),
          ("no token", L, None), ("inactive binding key", L, "off"), ("missing course", "/api/lti/courses/999999999/line_items", "tok"),
          ("gibberish (fallback)", L, "gibberish"), ("expired (fallback)", L, "expired"), ("wrong aud (fallback)", L, "aud")]
 same = 0

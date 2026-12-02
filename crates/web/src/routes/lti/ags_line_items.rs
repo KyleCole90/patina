@@ -21,7 +21,7 @@ const CONTAINER_MIME_TYPE: &str = "application/vnd.ims.lis.v2.lineitemcontainer+
 const LAUNCH_URL_EXT: &str = "https://canvas.instructure.com/lti/launch_url";
 
 /// `HostUrl.default_host` (`X-Canvas-Test-Host` in the test env).
-fn default_host(app: &AppState, req: &Request) -> String {
+pub(super) fn default_host(app: &AppState, req: &Request) -> String {
     req.headers()
         .get("x-canvas-test-host")
         .and_then(|v| v.to_str().ok())
@@ -32,7 +32,7 @@ fn default_host(app: &AppState, req: &Request) -> String {
 
 /// A rendered response's cache header: Rack's `no-cache` for an error,
 /// `ETag`'s `max-age=0` for a 200.
-fn cache_headers(mut res: Response) -> Response {
+pub(super) fn cache_headers(mut res: Response) -> Response {
     if res.extensions().get::<crate::proxy::Proxied>().is_none() {
         let v = if res.status().is_success() { "max-age=0, private, must-revalidate" } else { "no-cache" };
         res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static(v));
@@ -52,7 +52,7 @@ pub async fn show(State(app): State<AppState>, Path((course_id, id)): Path<(Stri
 
 /// `verify_course_not_concluded_for_user` with no user param:
 /// `course.completed? || course.soft_concluded_for_all?(teacher/TA types)`.
-async fn concluded(call: &ServiceCall, course_id: i64) -> Result<Option<Response>, Fallback> {
+pub(super) async fn concluded(call: &ServiceCall, course_id: i64) -> Result<Option<Response>, Fallback> {
     if call.params.get("userId").is_some() || call.params.get("user_id").is_some() {
         return Err(Fallback("AGS line items user param"));
     }
@@ -113,7 +113,7 @@ async fn serialize(call: &ServiceCall, li: &LineItem, host: &str, raw_course_id:
     Ok(Value::Object(h))
 }
 
-fn json_with(status: StatusCode, body: &Value, content_type: &'static str) -> Response {
+pub(super) fn json_with(status: StatusCode, body: &Value, content_type: &'static str) -> Response {
     let mut res = axum::response::IntoResponse::into_response((status, body.to_string()));
     res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
     res

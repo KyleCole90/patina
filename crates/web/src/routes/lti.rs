@@ -11,6 +11,7 @@
 
 pub(crate) mod advantage;
 mod ags_line_items;
+mod ags_results;
 mod authorize;
 pub mod crypto;
 mod external_tools;
@@ -185,6 +186,8 @@ pub fn routes() -> Router<AppState> {
         .route("/api/lti/authorize", ported(get(authorize::authorize)))
         .route("/api/lti/courses/{course_id}/line_items", ported(get(ags_line_items::index)))
         .route("/api/lti/courses/{course_id}/line_items/{line_item_id}", ported(get(ags_line_items::show)))
+        .route("/api/lti/courses/{course_id}/line_items/{line_item_id}/results", ported(get(ags_results::index)))
+        .route("/api/lti/courses/{course_id}/line_items/{line_item_id}/results/{id}", ported(get(ags_results::show)))
         .route("/api/lti/courses/{course_id}/jwt_token", ported(get(launches::course_jwt_token)))
         .route(
             "/api/v1/accounts/{account_id}/lti_registrations",

@@ -2,7 +2,7 @@
 # items): per server, a registration from Lti::CreateRegistrationService
 # (deployed and available in the default account, bound on), a course, an
 # assignment launching its tool (so it has a line item),
-# an extra line item with a tag, and Advantage access tokens as
+# a result, an extra line item with a tag, and Advantage access tokens as
 # Lti::IMS::AuthorizationController mints them: valid, read-only scope,
 # expired, wrong audience, missing claims, and for an inactive key.
 require "json"
@@ -34,9 +34,13 @@ out = {}
   a = course.assignments.create!(title: "AGS a", points_possible: 10, submission_types: "external_tool",
                                  external_tool_tag_attributes: { url: tool.url, content: tool }, workflow_state: "published")
   li = a.line_items.first
+  sub = a.find_or_create_submission(student)
+  result = Lti::Result.find_by(line_item: li, user: student) ||
+           Lti::Result.new(line_item: li, user: student, submission: sub, created_at: Time.zone.now, updated_at: Time.zone.now)
+  result.update!(result_score: 7, result_maximum: 10, comment: "good", extensions: { "https://canvas.instructure.com/lti/submission" => { "x" => 1 } })
   extra = a.line_items.create!(label: "extra", score_maximum: 5, tag: "t1", resource_id: "r1", client_id: dk.global_id, coupled: false)
   off = DeveloperKey.create!(account: Account.default, is_lti_key: true, public_jwk_url: "http://ags.example.com/jwks", scopes: all, name: "AGS off #{side}")
-  out[side] = { course: course.id, dk: dk.global_id, tool: tool.id, a: a.id, li: li.id, extra: extra.id, us: student.id,
+  out[side] = { course: course.id, dk: dk.global_id, tool: tool.id, a: a.id, li: li.id, extra: extra.id, us: student.id, res: result.id,
                 tok: mint.call(dk, all), ro: mint.call(dk, ro), expired: mint.call(dk, all, iat: now - 7200, exp: now - 3600),
                 aud: mint.call(dk, all, aud: "https://wont/match"), noiss: mint.call(dk, all, iss: nil),
                 off: mint.call(off, all) }
