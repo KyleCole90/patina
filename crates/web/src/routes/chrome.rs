@@ -535,7 +535,7 @@ fn is_ruby_blank(v: Option<&Value>) -> bool {
     }
 }
 
-fn default_help_links(ada: bool, feedback: bool) -> Vec<Map<String, Value>> {
+pub(crate) fn default_help_links(ada: bool, feedback: bool) -> Vec<Map<String, Value>> {
     let everyone = json!(["user", "student", "teacher", "admin", "observer", "unenrolled"]);
     let mk = |available_to: Value, text: &str, subtext: &str, url: &str, id: &str, featured: bool, headline: &str| {
         let mut m = Map::new();

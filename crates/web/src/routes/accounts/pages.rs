@@ -29,7 +29,10 @@ pub async fn show(
     Path(account_id): Path<String>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| course_user_search_page(req, account_id, false)).await
+    crate::routes::auth::login_redirect::serve_user(app, req, move |req| {
+        course_user_search_page(req, account_id, false)
+    })
+    .await
 }
 
 pub async fn users(
@@ -37,7 +40,10 @@ pub async fn users(
     Path(account_id): Path<String>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| course_user_search_page(req, account_id, true)).await
+    crate::routes::auth::login_redirect::serve_user(app, req, move |req| {
+        course_user_search_page(req, account_id, true)
+    })
+    .await
 }
 
 pub async fn permissions(
@@ -459,7 +465,7 @@ async fn course_user_search_page(
     ];
     let ctx = AccountShell::load_any_root(&req, &shell, account_id, EXTRA_RIGHTS).await?;
     if !ctx.can("read") {
-        return Err(Fallback("course_user_search unauthorized"));
+        return render_unauthorized_html(&req, &shell).await;
     }
     let can_read_course_list = ctx.can("read_course_list");
     let can_read_roster = ctx.can("read_roster");
@@ -471,7 +477,7 @@ async fn course_user_search_page(
                 account_id
             )));
         }
-        return Err(Fallback("course_user_search unauthorized"));
+        return render_unauthorized_html(&req, &shell).await;
     }
 
     let pool = req.ctx.app.db.default_pool();

@@ -91,6 +91,8 @@ pub struct Shell {
     /// `external_tools/_global_nav_menu_items`: the root account's
     /// `global_navigation` tools this user sees.
     pub global_nav_tools: Vec<GlobalNavTool>,
+    /// `User#get_preference(:visited_tabs)` (`ENV.current_user_visited_tabs`).
+    pub visited_tabs: Option<Vec<String>>,
 }
 
 /// One entry of `external_tools/_global_nav_menu_items`, its strings
@@ -203,7 +205,7 @@ const KNOWN_PREFERENCES: &[&str] = &[
     "split_screen_view_deeply_nested_alert", "send_scores_in_emails_override",
     "unread_submission_annotations", "unread_rubric_comments", "manual_mark_as_read",
     // read only by the modules dialog and the tutorial API, which resolve them
-    "module_links_default_new_tab", "new_user_tutorial_statuses",
+    "module_links_default_new_tab", "new_user_tutorial_statuses", "visited_tabs",
 ];
 
 /// `params` that switch layout modes the port doesn't render.
@@ -443,6 +445,7 @@ impl Shell {
             prefs = replace_external_pref(user.preferences.as_deref(), "files_ui_version", ext.as_deref())
                 .ok_or(Fallback("external files_ui_version yaml"))?;
         }
+        let visited_tabs = resolve_visited_tabs(pool, me, user.preferences.as_deref()).await?;
         for key in ["dashboard_url", "horizon_account_ids"] {
             if root_settings.truthy(key) {
                 return Err(Fallback("root account setting"));
@@ -666,6 +669,7 @@ impl Shell {
             masquerade,
             anonymous: false,
             global_nav_tools: vec![],
+            visited_tabs,
         };
         shell.global_nav_tools = global_nav_tools(req, &shell).await?;
         let roles = shell.roles();
@@ -842,6 +846,7 @@ impl Shell {
             masquerade: None,
             anonymous: true,
             global_nav_tools: vec![],
+            visited_tabs: None,
         })
     }
 
@@ -1409,6 +1414,51 @@ fn root_services_supported(allowed_services: Option<&str>) -> bool {
         && root_service_enabled(allowed_services, "google_docs_previews")
         && root_service_enabled(allowed_services, "diigo")
         && !root_service_enabled(allowed_services, "account_survey_notifications")
+}
+
+async fn resolve_visited_tabs(
+    pool: &canvas_db::PgPool,
+    user_id: i64,
+    raw_prefs: Option<&str>,
+) -> Result<Option<Vec<String>>, Fallback> {
+    let Some(raw) = raw_prefs else {
+        return Ok(None);
+    };
+    let Ok(val) = canvas_core::yaml::decode(raw) else {
+        return Ok(None);
+    };
+    let Some(entry) = val.get("visited_tabs") else {
+        return Ok(None);
+    };
+    let extract = |v: &canvas_core::yaml::Value| -> Option<Vec<String>> {
+        match v {
+            canvas_core::yaml::Value::Array(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for it in items {
+                    match it {
+                        canvas_core::yaml::Value::Str(s) | canvas_core::yaml::Value::Symbol(s) => {
+                            out.push(s.clone());
+                        }
+                        _ => return None,
+                    }
+                }
+                Some(out)
+            }
+            _ => None,
+        }
+    };
+    match entry {
+        canvas_core::yaml::Value::Symbol(s) if s == "external" => {
+            let Some(ext) = unported::preference_value(pool, user_id, "visited_tabs").await? else {
+                return Ok(None);
+            };
+            let Ok(ev) = canvas_core::yaml::decode(&ext) else {
+                return Ok(None);
+            };
+            Ok(extract(&ev))
+        }
+        other => Ok(extract(other)),
+    }
 }
 
 #[cfg(test)]

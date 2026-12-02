@@ -9,6 +9,7 @@
 //! `GET` without `.fallback(...)` to avoid an axum route-merge panic.
 
 mod accounts_api;
+mod accounts_extra;
 pub(crate) mod admins;
 mod alerts;
 mod apps_page;
@@ -56,6 +57,32 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/accounts/{account_id}/courses.json", get(courses_api::index))
         // ---- Accounts API ----
         .route("/api/v1/accounts", ported(get(accounts_api::index)))
+        .route("/api/v1/course_creation_accounts", ported(get(accounts_extra::course_creation_accounts)))
+        .route("/api/v1/course_creation_accounts.json", ported(get(accounts_extra::course_creation_accounts)))
+        .route("/api/v1/accounts/{account_id}/help_links", ported(get(accounts_extra::help_links)))
+        .route("/api/v1/accounts/{account_id}/help_links.json", ported(get(accounts_extra::help_links)))
+        .route("/api/v1/accounts/{account_id}/quiz_ip_filters", ported(get(accounts_extra::quiz_ip_filters)))
+        .route("/api/v1/accounts/{account_id}/quiz_ip_filters.json", ported(get(accounts_extra::quiz_ip_filters)))
+        .route("/api/v1/accounts/{account_id}/terms_of_service", ported(get(accounts_extra::terms_of_service)))
+        .route("/api/v1/accounts/{account_id}/terms_of_service.json", ported(get(accounts_extra::terms_of_service)))
+        // DELETE on /api/v1/accounts/{account_id}/users (GET/POST + fallback owned by users.rs)
+        .route("/api/v1/accounts/{account_id}/users", delete(accounts_extra::remove_users))
+        .route("/api/v1/accounts/{account_id}/users/bulk_update", ported(put(accounts_extra::update_users)))
+        .route("/api/v1/accounts/{account_id}/users/{user_id}/restore", ported(put(accounts_extra::restore_user)))
+        .route("/acceptable_use_policy", ported(get(accounts_extra::acceptable_use_policy_web)))
+        .route("/acceptable_use_policy.json", ported(get(accounts_extra::acceptable_use_policy_web)))
+        .route("/accounts", ported(get(accounts_extra::accounts_index)))
+        .route("/accounts.json", ported(get(accounts_extra::accounts_index)))
+        .route("/accounts/{account_id}/courses/{id}", ported(get(accounts_extra::courses_redirect)))
+        .route("/accounts/{account_id}/search", ported(get(pages::show)))
+        .route("/accounts/{account_id}/search/{tab}", ported(get(accounts_extra::search_tab)))
+        .route("/accounts/{account_id}/eportfolio_moderation", ported(get(accounts_extra::eportfolio_moderation)))
+        .route("/accounts/{account_id}/reports", ported(get(accounts_extra::reports)))
+        .route("/accounts/{account_id}/turnitin_confirmation", ported(get(accounts_extra::turnitin_confirmation)))
+        .route("/accounts/{account_id}/statistics/over_time/{attribute}", ported(get(accounts_extra::statistics_graph)))
+        // DELETE on /accounts/{account_id}/users/{id} (GET + fallback owned by users.rs)
+        .route("/accounts/{account_id}/users/{id}", delete(reports_misc::remove_user_web))
+        .route("/accounts/{account_id}/users/{id}/delete", ported(get(accounts_extra::confirm_delete_user)))
         .route("/api/v1/accounts.json", ported(get(accounts_api::index)))
         .route("/api/v1/horizon_accounts", ported(get(accounts_api::horizon_accounts)))
         .route("/api/v1/horizon_accounts.json", ported(get(accounts_api::horizon_accounts)))

@@ -177,3 +177,18 @@ pub fn rack_unescape(value: &str) -> Option<String> {
     }
     String::from_utf8(out).ok()
 }
+
+/// Raw RFC 1951 deflate (no zlib header/checksum), for SAML HTTP-Redirect binding.
+pub fn raw_deflate(input: &[u8]) -> Vec<u8> {
+    let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+    let _ = enc.write_all(input);
+    enc.finish().unwrap_or_default()
+}
+
+/// Raw RFC 1951 inflate (no zlib header/checksum), for SAML HTTP-Redirect binding.
+pub fn raw_inflate(input: &[u8]) -> Result<Vec<u8>, std::io::Error> {
+    let mut dec = flate2::read::DeflateDecoder::new(input);
+    let mut out = Vec::new();
+    dec.read_to_end(&mut out)?;
+    Ok(out)
+}

@@ -124,7 +124,7 @@ const USER_PREFERENCE_VALUES_SQL: &str = "SELECT EXISTS (
                 'educator_dashboard_config', 'custom_colors', 'dashboard_positions',
                 'split_screen_view_deeply_nested_alert', 'send_scores_in_emails_override',
                 'unread_submission_annotations', 'unread_rubric_comments',
-                'module_links_default_new_tab', 'new_user_tutorial_statuses'
+                'module_links_default_new_tab', 'new_user_tutorial_statuses', 'visited_tabs'
               )
         )";
 

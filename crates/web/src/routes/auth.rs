@@ -13,6 +13,7 @@ mod cas;
 mod cc_extra;
 mod communication_channels;
 pub mod crypto;
+mod ldap_wire;
 mod login;
 pub(crate) use login::{LoginError, audit_login_registry, check_require_acceptance_of_terms};
 pub(crate) mod login_redirect;
@@ -24,6 +25,7 @@ mod providers;
 mod pseudonyms;
 pub(crate) use pseudonyms::validate_password_policy;
 pub mod redis_client;
+mod saml;
 pub mod session_cookie;
 mod tokens;
 
@@ -185,6 +187,17 @@ pub fn routes() -> Router<AppState> {
         )
         // ---- LoginController & Login::CanvasController ----
         .route("/accounts/{account_id}/test_ldap_connections", ported(get(providers::test_ldap_connections)))
+        .route("/accounts/{account_id}/test_ldap_binds", ported(get(providers::test_ldap_binds)))
+        .route("/accounts/{account_id}/test_ldap_searches", ported(get(providers::test_ldap_searches)))
+        .route("/accounts/{account_id}/test_ldap_logins", ported(get(providers::test_ldap_logins).post(providers::test_ldap_logins)))
+        // ---- Login::SamlController ----
+        .route("/saml2", ported(get(saml::metadata)))
+        .route("/login/saml", ported(get(saml::new_no_id).post(saml::create)))
+        .route("/login/saml/logout", ported(get(saml::destroy).post(saml::destroy)))
+        .route("/login/saml/{id}", ported(get(saml::new_with_id)))
+        .route("/saml_consume", ported(post(saml::create)))
+        .route("/saml_logout", ported(get(saml::destroy)))
+        .route("/saml_observee", ported(get(saml::observee_validation)))
         .route("/login", ported(get(login::login_new)))
         .route(
             "/login/canvas",
@@ -233,6 +246,10 @@ pub fn routes() -> Router<AppState> {
             ),
         )
         .route(
+            "/api/v1/accounts/{account_id}/authentication_providers/{id}/restore",
+            ported(put(providers::restore)),
+        )
+        .route(
             "/api/v1/accounts/{account_id}/sso_settings",
             ported(
                 get(providers::api_show_sso_settings).put(providers::api_update_sso_settings),
@@ -255,11 +272,16 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/accounts/{account_id}/authentication_providers/{id}",
             ported(
-                post(providers::web_post_member)
+                get(providers::api_show)
+                    .post(providers::web_post_member)
                     .put(providers::web_update)
                     .patch(providers::web_update)
                     .delete(providers::web_destroy),
             ),
+        )
+        .route(
+            "/accounts/{account_id}/authentication_providers/{id}/refresh_metadata",
+            ported(get(providers::refresh_metadata)),
         )
         .route(
             "/accounts/{account_id}/authentication_providers/{id}/debugging",

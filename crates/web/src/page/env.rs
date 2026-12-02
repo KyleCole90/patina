@@ -172,7 +172,10 @@ pub fn base(i: &Inputs) -> Result<Map<String, Value>, &'static str> {
     put("current_user_is_student", json!(cx.is_some_and(|c| c.is_student)));
     put("current_user_types", json!(s.account_user_types()));
     put("current_user_disabled_inbox", json!(s.prefs.truthy("disable_inbox")));
-    put("current_user_visited_tabs", Value::Null);
+    put(
+        "current_user_visited_tabs",
+        s.visited_tabs.as_ref().map_or(Value::Null, |v| json!(v)),
+    );
     put("discussions_reporting", json!(s.flag(Owner::Root, "discussions_reporting")));
     put("files_domain", json!(s.default_host));
     put(

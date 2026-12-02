@@ -19,7 +19,7 @@ mod notifications;
 mod observers;
 mod pages;
 mod prefs;
-mod profile_api;
+pub(crate) mod profile_api;
 mod profile_settings;
 pub(crate) use profile_settings::{other_profile_form, own_profile_main};
 pub(crate) use extra_actions::become_user_redirect;

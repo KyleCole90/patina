@@ -355,3 +355,282 @@ pub async fn soft_delete_oauth_client_config(
     .await?;
     Ok(())
 }
+
+
+// ---- Batch 3: accounts_extra.rs, providers_extra.rs, saml.rs ----
+
+pub async fn enrolled_course_accounts_for_creation(
+    pool: &PgPool,
+    user_id: i64,
+) -> Result<Vec<(i64, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT DISTINCT c.account_id, e.type
+         FROM enrollments e
+         JOIN courses c ON c.id = e.course_id
+         WHERE e.user_id = $1
+           AND e.workflow_state = 'active'
+           AND e.type IN ('StudentEnrollment', 'TeacherEnrollment')
+           AND c.workflow_state <> 'deleted'",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn root_settings_for_account_ids(
+    pool: &PgPool,
+    account_ids: &[i64],
+) -> Result<Vec<Option<String>>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT r.settings
+         FROM accounts a
+         JOIN accounts r ON r.id = COALESCE(a.root_account_id, a.id)
+         WHERE a.id = ANY($1)",
+    )
+    .bind(account_ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn course_account_id_by_uuid(
+    pool: &PgPool,
+    uuid: &str,
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar("SELECT account_id FROM courses WHERE uuid = $1 LIMIT 1")
+        .bind(uuid)
+        .fetch_optional(pool)
+        .await
+}
+
+pub async fn canvas_auth_self_registration(
+    pool: &PgPool,
+    account_id: i64,
+) -> Result<Option<(Option<bool>, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT jit_provisioning, auth_filter
+         FROM authentication_providers
+         WHERE account_id = $1 AND auth_type = 'canvas' AND workflow_state <> 'deleted'
+         ORDER BY position ASC NULLS LAST, id ASC
+         LIMIT 1",
+    )
+    .bind(account_id)
+    .fetch_optional(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct ModEpRow {
+    pub id: i64,
+    pub user_id: i64,
+    pub user_short_name: Option<String>,
+    pub name: Option<String>,
+    pub uuid: Option<String>,
+    pub public: Option<bool>,
+    pub spam_status: Option<String>,
+}
+
+pub async fn list_moderation_eportfolios(
+    pool: &PgPool,
+    account_id: i64,
+    limit: i64,
+    offset: i64,
+) -> Result<Vec<ModEpRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT e.id, e.user_id, u.short_name AS user_short_name, e.name, e.uuid, e.public, e.spam_status
+         FROM eportfolios e
+         JOIN users u ON u.id = e.user_id AND u.workflow_state NOT IN ('deleted')
+         JOIN user_account_associations uaa ON uaa.user_id = e.user_id AND uaa.account_id = $1
+         WHERE e.workflow_state = 'active'
+           AND e.spam_status IN ('flagged_as_possible_spam', 'marked_as_spam', 'marked_as_safe')
+           AND EXISTS (
+             SELECT 1 FROM eportfolios e2
+             WHERE e2.user_id = u.id
+               AND e2.spam_status IN ('flagged_as_possible_spam', 'marked_as_spam')
+           )
+         ORDER BY
+           CASE e.spam_status
+             WHEN 'flagged_as_possible_spam' THEN 0
+             WHEN 'marked_as_spam' THEN 1
+             WHEN 'marked_as_safe' THEN 2
+             ELSE 3
+           END,
+           e.public DESC NULLS LAST,
+           e.updated_at DESC
+         LIMIT $2 OFFSET $3",
+    )
+    .bind(account_id)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn latest_progressive_report_snapshot(
+    pool: &PgPool,
+    account_id: i64,
+) -> Result<Option<Option<String>>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT data FROM report_snapshots
+         WHERE account_id = $1 AND report_type = 'counts_progressive_detailed'
+         ORDER BY id DESC LIMIT 1",
+    )
+    .bind(account_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn user_restore_state(
+    pool: &PgPool,
+    user_id: i64,
+) -> Result<Option<(String, Option<bool>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT workflow_state, (deleted_at IS NOT NULL AND workflow_state = 'deleted' AND name = 'Deleted User') FROM users WHERE id = $1",
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn pseudonym_for_restoration(
+    pool: &PgPool,
+    user_id: i64,
+    account_id: i64,
+) -> Result<Option<(i64, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, workflow_state FROM pseudonyms
+         WHERE user_id = $1 AND account_id = $2
+         ORDER BY CASE WHEN workflow_state = 'deleted' THEN 0 ELSE 1 END, updated_at DESC, id DESC
+         LIMIT 1",
+    )
+    .bind(user_id)
+    .bind(account_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn has_active_pseudonym_in_account(
+    pool: &PgPool,
+    account_id: i64,
+    user_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pseudonyms WHERE account_id = $1 AND user_id = $2 AND workflow_state = 'active')",
+    )
+    .bind(account_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn restore_user_and_pseudonym(
+    pool: &PgPool,
+    target_uid: i64,
+    pseudonym_id: i64,
+    account_id: i64,
+    restore_user_row: bool,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    if restore_user_row {
+        sqlx::query("UPDATE users SET workflow_state = 'registered', updated_at = $2 WHERE id = $1")
+            .bind(target_uid)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+    }
+    sqlx::query("UPDATE pseudonyms SET workflow_state = 'active', deleted_at = NULL, updated_at = $2 WHERE id = $1")
+        .bind(pseudonym_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO user_account_associations (user_id, account_id, root_account_id, depth, created_at, updated_at)
+         VALUES ($1, $2, $2, 0, $3, $3)
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(target_uid)
+    .bind(account_id)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+pub async fn find_auth_provider_any_state(
+    pool: &PgPool,
+    account_id: i64,
+    ap_id: i64,
+) -> Result<Option<crate::auth_rows::AuthProviderRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, account_id, auth_type, workflow_state, position, auth_port, auth_host, auth_base,
+                auth_username, auth_crypted_password, auth_password_salt, auth_over_tls, log_in_url,
+                log_out_url, identifier_format, certificate_fingerprint, entity_id, auth_filter,
+                requested_authn_context, login_attribute, idp_entity_id, parent_registration,
+                jit_provisioning, metadata_uri, settings::text AS settings, internal_ca,
+                verify_tls_cert_opt_in, created_at, updated_at
+         FROM public.authentication_providers
+         WHERE account_id = $1 AND id = $2
+         LIMIT 1",
+    )
+    .bind(account_id)
+    .bind(ap_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn restore_auth_provider(
+    pool: &PgPool,
+    account_id: i64,
+    ap_id: i64,
+    now: NaiveDateTime,
+) -> Result<crate::auth_rows::AuthProviderRow, sqlx::Error> {
+    let next_pos: i32 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(position), 0) + 1 FROM public.authentication_providers
+         WHERE account_id = $1 AND workflow_state = 'active'",
+    )
+    .bind(account_id)
+    .fetch_one(pool)
+    .await
+    .unwrap_or(1);
+    sqlx::query_as(
+        "UPDATE public.authentication_providers
+         SET workflow_state = 'active', position = $3, updated_at = $4
+         WHERE id = $1 AND account_id = $2
+         RETURNING id, account_id, auth_type, workflow_state, position, auth_port, auth_host, auth_base,
+                   auth_username, auth_crypted_password, auth_password_salt, auth_over_tls, log_in_url,
+                   log_out_url, identifier_format, certificate_fingerprint, entity_id, auth_filter,
+                   requested_authn_context, login_attribute, idp_entity_id, parent_registration,
+                   jit_provisioning, metadata_uri, settings::text AS settings, internal_ca,
+                   verify_tls_cert_opt_in, created_at, updated_at",
+    )
+    .bind(ap_id)
+    .bind(account_id)
+    .bind(next_pos)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn active_account_domain_hosts(pool: &PgPool, root_id: i64) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT host FROM account_domains WHERE account_id = $1 AND workflow_state = 'active' ORDER BY id ASC",
+    )
+    .bind(root_id)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default()
+}
+
+pub async fn update_account_settings_raw(
+    pool: &PgPool,
+    account_id: i64,
+    encoded: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE accounts SET settings = $1 WHERE id = $2")
+        .bind(encoded)
+        .bind(account_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}

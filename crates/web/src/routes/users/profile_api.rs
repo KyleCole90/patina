@@ -773,7 +773,7 @@ pub(super) async fn render_user_json_by_id(
 }
 
 /// [`render_user_json_by_id`]'s body; `None` for a missing user.
-pub(super) async fn user_json_value_by_id(
+pub(crate) async fn user_json_value_by_id(
     call: &Call,
     me: i64,
     uid: i64,

@@ -134,7 +134,22 @@ pub async fn remove_user(
 ) -> Response {
     let al = accept_language(&req);
     let headers = req.headers().clone();
-    api::serve(app, req, move |call| remove_user_inner(call, account_id, user_id, al, headers)).await
+    api::serve(app, req, move |call| remove_user_inner(call, account_id, user_id, al, headers, false)).await
+}
+
+pub async fn remove_user_web(
+    State(app): State<AppState>,
+    Path((account_id, user_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let al = accept_language(&req);
+    let headers = req.headers().clone();
+    let wants_json = req.uri().path().ends_with(".json")
+        || headers
+            .get(axum::http::header::ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|a| a.contains("application/json") && !a.contains("text/html"));
+    api::serve(app, req, move |call| remove_user_inner(call, account_id, user_id, al, headers, !wants_json)).await
 }
 
 // ===========================================================================
@@ -1078,6 +1093,7 @@ async fn remove_user_inner(
     user_id_raw: String,
     al: Option<String>,
     headers: axum::http::HeaderMap,
+    web_html: bool,
 ) -> Outcome {
     english(&call, al.as_deref()).await?;
 
@@ -1087,6 +1103,13 @@ async fn remove_user_inner(
     };
     if !account.is_root() {
         return Ok(call.error(ApiError::NotFound));
+    }
+    if call.ctx.login.is_none() {
+        return Ok(if web_html {
+            crate::redirect::found(&format!("{}/login", call.origin))
+        } else {
+            call.error(ApiError::Unauthenticated)
+        });
     }
     if let Some(r) = require_user(&call)? {
         return Ok(r);
@@ -1144,6 +1167,18 @@ async fn remove_user_inner(
     let delete = if check.sis_user_id.is_some() { manage_sis } else { update };
     let allowed = delete && (manage_sis || !edb::has_active_sis_pseudonym(pool, account.id, me).await?);
     if !allowed {
+        if web_html {
+            let mut res = axum::response::IntoResponse::into_response((
+                StatusCode::UNAUTHORIZED,
+                [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                "<h1>Access Denied</h1>",
+            ));
+            res.headers_mut().insert(
+                axum::http::header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("no-store"),
+            );
+            return Ok(res);
+        }
         return Ok(unauthorized(&call));
     }
 
@@ -1205,8 +1240,12 @@ async fn remove_user_inner(
     }
 
     let row = edb::user_json_row(pool, target_uid).await?.ok_or(Fallback("removed user row"))?;
-    let body = json!({ "user": user_to_json(&row, now)? });
-    let mut res = call.json(body);
+    let mut res = if web_html {
+        crate::redirect::found(&format!("{}/accounts/{}/users", call.origin, account.id))
+    } else {
+        let body = json!({ "user": user_to_json(&row, now)? });
+        call.json(body)
+    };
     if let (Some(name), crate::auth::Source::Session) =
         (row.name.as_deref(), &call.ctx.login.as_ref().unwrap().source)
     {

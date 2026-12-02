@@ -171,7 +171,7 @@ pub async fn destroy_sub_account_web(
 // Helper: render a list of accounts via `account_json`
 // ============================================================================
 
-async fn render_accounts_list(
+pub(super) async fn render_accounts_list(
     call: &Call,
     ids: &[i64],
     includes: &[String],

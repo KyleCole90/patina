@@ -2195,3 +2195,340 @@ async fn ldap_connect_error(host: &str, port: i32, timeout_secs: u64) -> Result<
         Err(_) => Ok(Some("Timeout when connecting".to_string())),
     }
 }
+
+// Additions to `rust/crates/web/src/routes/auth/providers.rs`:
+// - `restore`: `PUT /api/v1/accounts/{account_id}/authentication_providers/{id}/restore`
+// - `refresh_metadata`: `GET /accounts/{account_id}/authentication_providers/{id}/refresh_metadata`
+// - `test_ldap_binds`: `GET /accounts/{account_id}/test_ldap_binds`
+// - `test_ldap_searches`: `GET /accounts/{account_id}/test_ldap_searches`
+// - `test_ldap_logins`: `GET/POST /accounts/{account_id}/test_ldap_logins`
+
+pub async fn restore(
+    State(app): State<AppState>,
+    Path((account_id, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = crate::routes::courses::accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        restore_action(call, account_id, id, lang)
+    })
+    .await
+}
+
+async fn restore_action(
+    call: Call,
+    account_id_raw: String,
+    id_raw: String,
+    lang: Option<String>,
+) -> Outcome {
+    crate::routes::courses::english(&call, lang.as_deref()).await?;
+    let Some(account) = resolve_account(&call.ctx, &account_id_raw).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    if let Some(resp) = check_root_account_management(&call, &account, true).await? {
+        return Ok(resp);
+    }
+    let clean_id = strip_json_ext(&id_raw);
+    let Ok(ap_id) = clean_id.parse::<i64>() else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let pool = call.ctx.app.db.default_pool();
+    let ap_opt = canvas_db::auth_admin_rows::find_auth_provider_any_state(pool, account.id, ap_id)
+        .await
+        .map_err(|_| Fallback("auth_provider restore db"))?;
+    let Some(ap) = ap_opt else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    if ap.workflow_state != "deleted" {
+        return Ok(call.enc.render(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "There was an error restoring the authentication provider" }),
+        ));
+    }
+    let now = call.ctx.clock.now_naive();
+    let restored = canvas_db::auth_admin_rows::restore_auth_provider(pool, account.id, ap.id, now)
+        .await
+        .map_err(|_| Fallback("auth_provider restore update"))?;
+    Ok(call.json(aac_json(&restored, &account, false, false)))
+}
+
+pub async fn refresh_metadata(
+    State(app): State<AppState>,
+    Path((account_id, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let wants_json = req.uri().path().ends_with(".json")
+        || req
+            .headers()
+            .get(axum::http::header::ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|a| a.contains("application/json") && !a.contains("text/html"));
+    let lang = crate::routes::courses::accept_language(&req);
+    api::serve(app, req, move |call| {
+        refresh_metadata_action(call, account_id, id, wants_json, lang)
+    })
+    .await
+}
+
+async fn refresh_metadata_action(
+    call: Call,
+    account_id_raw: String,
+    id_raw: String,
+    wants_json: bool,
+    lang: Option<String>,
+) -> Outcome {
+    crate::routes::courses::english(&call, lang.as_deref()).await?;
+    let Some(account) = resolve_account(&call.ctx, &account_id_raw).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    if let Some(resp) = check_root_account_management(&call, &account, wants_json).await? {
+        return Ok(resp);
+    }
+    let clean_id = strip_json_ext(&id_raw);
+    let Ok(ap_id) = clean_id.parse::<i64>() else {
+        return Ok(call.enc.render(
+            StatusCode::NOT_FOUND,
+            json!({ "message": format!("Couldn't find AuthenticationProvider with 'id'={clean_id}") }),
+        ));
+    };
+    let pool = call.ctx.app.db.default_pool();
+    let aps = db::list_active_auth_providers(pool, account.id)
+        .await
+        .map_err(|_| Fallback("refresh_metadata db"))?;
+    let Some(ap) = aps.into_iter().find(|a| a.id == ap_id) else {
+        return Ok(call.enc.render(
+            StatusCode::NOT_FOUND,
+            json!({ "message": format!("Couldn't find AuthenticationProvider with 'id'={ap_id}") }),
+        ));
+    };
+    if ap.auth_type.as_deref() != Some("saml") {
+        if wants_json {
+            return Ok(call.enc.render(
+                StatusCode::BAD_REQUEST,
+                json!({ "errors": ["Unsupported authentication type"] }),
+            ));
+        }
+        return Ok(redirect::found(&format!(
+            "{}/accounts/{}/authentication_providers",
+            call.origin, account.id
+        )));
+    }
+    if ap.metadata_uri.as_deref().is_none_or(|s| s.trim().is_empty()) {
+        if wants_json {
+            return Ok(call.enc.render(
+                StatusCode::BAD_REQUEST,
+                json!({ "errors": ["A valid metadata URI is required"] }),
+            ));
+        }
+        return Ok(redirect::found(&format!(
+            "{}/accounts/{}/authentication_providers",
+            call.origin, account.id
+        )));
+    }
+    // Live metadata URI HTTP fetch stays on Rails before any write
+    Err(Fallback("refresh_metadata live http fetch"))
+}
+
+pub async fn test_ldap_binds(
+    State(app): State<AppState>,
+    Path(account): Path<String>,
+    req: Request,
+) -> Response {
+    let wants_json = req
+        .headers()
+        .get(axum::http::header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|a| a.contains("application/json"));
+    let lang = crate::routes::courses::accept_language(&req);
+    api::serve(app, req, move |call| async move {
+        crate::routes::courses::english(&call, lang.as_deref()).await?;
+        let Some(account) = resolve_account(&call.ctx, &account).await? else {
+            return Err(Fallback("test_ldap_binds account not found"));
+        };
+        if let Some(resp) = check_root_account_management(&call, &account, true).await? {
+            if !wants_json {
+                return Err(Fallback("test_ldap_binds refused HTML"));
+            }
+            return Ok(resp);
+        }
+        let pool = call.ctx.app.db.default_pool();
+        let timeout = canvas_db::settings::get(pool, "test_ldap_connection_timeout")
+            .await
+            .map_err(|_| Fallback("db error"))?
+            .map(|v| v.trim().parse::<u64>().unwrap_or(0))
+            .unwrap_or(5);
+        let providers = db::list_active_auth_providers(pool, account.id)
+            .await
+            .map_err(|_| Fallback("db error"))?;
+        let mut results = Vec::new();
+        for p in providers.iter().filter(|p| p.auth_type.as_deref() == Some("ldap")) {
+            if p.auth_over_tls.is_some() || p.auth_crypted_password.is_some() {
+                return Err(Fallback("test_ldap_binds tls or encrypted password"));
+            }
+            let (Some(host), Some(port)) = (p.auth_host.as_deref(), p.auth_port) else {
+                return Err(Fallback("ldap provider without host or port"));
+            };
+            let port_u16 = u16::try_from(port).map_err(|_| Fallback("ldap port"))?;
+            let dn = p.auth_username.as_deref().unwrap_or("");
+            match super::ldap_wire::ldap_bind(host, port_u16, dn, "", timeout).await {
+                Ok(()) => results.push(json!({
+                    "account_authorization_config_id": p.id,
+                    "ldap_bind_test": true,
+                    "errors": [],
+                })),
+                Err(e) => results.push(json!({
+                    "account_authorization_config_id": p.id,
+                    "ldap_bind_test": false,
+                    "errors": [{ "ldap_bind_test": format!("{e:?}") }],
+                })),
+            }
+        }
+        Ok(call.json(Value::Array(results)))
+    })
+    .await
+}
+
+pub async fn test_ldap_searches(
+    State(app): State<AppState>,
+    Path(account): Path<String>,
+    req: Request,
+) -> Response {
+    let wants_json = req
+        .headers()
+        .get(axum::http::header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|a| a.contains("application/json"));
+    let lang = crate::routes::courses::accept_language(&req);
+    api::serve(app, req, move |call| async move {
+        crate::routes::courses::english(&call, lang.as_deref()).await?;
+        let Some(account) = resolve_account(&call.ctx, &account).await? else {
+            return Err(Fallback("test_ldap_searches account not found"));
+        };
+        if let Some(resp) = check_root_account_management(&call, &account, true).await? {
+            if !wants_json {
+                return Err(Fallback("test_ldap_searches refused HTML"));
+            }
+            return Ok(resp);
+        }
+        let pool = call.ctx.app.db.default_pool();
+        let timeout = canvas_db::settings::get(pool, "test_ldap_connection_timeout")
+            .await
+            .map_err(|_| Fallback("db error"))?
+            .map(|v| v.trim().parse::<u64>().unwrap_or(0))
+            .unwrap_or(5);
+        let providers = db::list_active_auth_providers(pool, account.id)
+            .await
+            .map_err(|_| Fallback("db error"))?;
+        let mut results = Vec::new();
+        for p in providers.iter().filter(|p| p.auth_type.as_deref() == Some("ldap")) {
+            if p.auth_over_tls.is_some() || p.auth_crypted_password.is_some() {
+                return Err(Fallback("test_ldap_searches tls or encrypted password"));
+            }
+            let (Some(host), Some(port)) = (p.auth_host.as_deref(), p.auth_port) else {
+                return Err(Fallback("ldap provider without host or port"));
+            };
+            let port_u16 = u16::try_from(port).map_err(|_| Fallback("ldap port"))?;
+            let dn = p.auth_username.as_deref().unwrap_or("");
+            let base = p.auth_base.as_deref().unwrap_or("");
+            let filter = p
+                .auth_filter
+                .as_deref()
+                .unwrap_or("(objectClass=*)")
+                .replace("{{login}}", "*");
+            match super::ldap_wire::ldap_search_one(host, port_u16, dn, "", base, &filter, timeout).await {
+                Ok(found) => results.push(json!({
+                    "account_authorization_config_id": p.id,
+                    "ldap_search_test": found.is_some(),
+                    "errors": [],
+                })),
+                Err(e) => results.push(json!({
+                    "account_authorization_config_id": p.id,
+                    "ldap_search_test": false,
+                    "errors": [{ "ldap_search_test": format!("{e:?}") }],
+                })),
+            }
+        }
+        Ok(call.json(Value::Array(results)))
+    })
+    .await
+}
+
+pub async fn test_ldap_logins(
+    State(app): State<AppState>,
+    Path(account): Path<String>,
+    req: Request,
+) -> Response {
+    let wants_json = req
+        .headers()
+        .get(axum::http::header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|a| a.contains("application/json"));
+    let lang = crate::routes::courses::accept_language(&req);
+    api::serve_json(app, req, move |call| async move {
+        crate::routes::courses::english(&call, lang.as_deref()).await?;
+        let Some(account) = resolve_account(&call.ctx, &account).await? else {
+            return Err(Fallback("test_ldap_logins account not found"));
+        };
+        if let Some(resp) = check_root_account_management(&call, &account, true).await? {
+            if !wants_json {
+                return Err(Fallback("test_ldap_logins refused HTML"));
+            }
+            return Ok(resp);
+        }
+        // NOTE: Rails uses `render json: ..., status_code: 400` (not `status:`),
+        // which Rails sends as HTTP 200 OK!
+        let Some(username) = call.params.get("username") else {
+            return Ok(call.json(json!({ "errors": { "login": "must be supplied" } })));
+        };
+        let Some(password) = call.params.get("password") else {
+            return Ok(call.json(json!({ "errors": { "password": "must be supplied" } })));
+        };
+        let pool = call.ctx.app.db.default_pool();
+        let timeout = canvas_db::settings::get(pool, "test_ldap_connection_timeout")
+            .await
+            .map_err(|_| Fallback("db error"))?
+            .map(|v| v.trim().parse::<u64>().unwrap_or(0))
+            .unwrap_or(5);
+        let providers = db::list_active_auth_providers(pool, account.id)
+            .await
+            .map_err(|_| Fallback("db error"))?;
+        let ldap_aps: Vec<&AuthProviderRow> = providers
+            .iter()
+            .filter(|p| p.auth_type.as_deref() == Some("ldap"))
+            .collect();
+        if ldap_aps.is_empty() {
+            return Ok(call.json(json!({ "errors": { "account": "must be LDAP-authenticated" } })));
+        }
+        let mut results = Vec::new();
+        for p in ldap_aps {
+            if p.auth_over_tls.is_some() || p.auth_crypted_password.is_some() {
+                return Err(Fallback("test_ldap_logins tls or encrypted password"));
+            }
+            let (Some(host), Some(port)) = (p.auth_host.as_deref(), p.auth_port) else {
+                return Err(Fallback("ldap provider without host or port"));
+            };
+            let port_u16 = u16::try_from(port).map_err(|_| Fallback("ldap port"))?;
+            let dn = p.auth_username.as_deref().unwrap_or("");
+            let base = p.auth_base.as_deref().unwrap_or("");
+            let filter = p
+                .auth_filter
+                .as_deref()
+                .unwrap_or("(uid={{login}})")
+                .replace("{{login}}", username);
+            match super::ldap_wire::ldap_bind_as(host, port_u16, dn, "", base, &filter, password, timeout).await {
+                Ok(ok) => results.push(json!({
+                    "account_authorization_config_id": p.id,
+                    "ldap_login_test": ok,
+                    "errors": [],
+                })),
+                Err(e) => results.push(json!({
+                    "account_authorization_config_id": p.id,
+                    "ldap_login_test": false,
+                    "errors": [{ "ldap_login_test": format!("{e:?}") }],
+                })),
+            }
+        }
+        Ok(call.json(Value::Array(results)))
+    })
+    .await
+}

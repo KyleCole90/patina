@@ -236,7 +236,7 @@ pub async fn logout_landing(State(app): State<AppState>, req: Request) -> Respon
     run_web(app, req, logout_landing_action).await
 }
 
-async fn run_web<F, Fut>(app: AppState, req: Request, handler: F) -> Response
+pub(super) async fn run_web<F, Fut>(app: AppState, req: Request, handler: F) -> Response
 where
     F: FnOnce(Ctx, axum::http::request::Parts, Params, String) -> Fut,
     Fut: std::future::Future<Output = Outcome>,
