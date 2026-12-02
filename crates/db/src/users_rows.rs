@@ -5052,3 +5052,45 @@ pub async fn invite_unconfirmed_exists(pool: &PgPool, root_id: i64, email_lower:
 pub async fn user_uuid(pool: &PgPool, user_id: i64) -> Result<Option<String>, sqlx::Error> {
     sqlx::query_scalar("SELECT uuid FROM public.users WHERE id = $1").bind(user_id).fetch_optional(pool).await.map(Option::flatten)
 }
+
+/// `@domain_root_account.pseudonym_users.find(user_id)` check (`users#expire_mobile_sessions`).
+pub async fn user_has_pseudonym_in_account(pool: &PgPool, root_account_id: i64, user_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.pseudonyms WHERE account_id = $1 AND user_id = $2 AND workflow_state <> 'deleted')",
+    )
+    .bind(root_account_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// `@current_user.user_services.where(type: "BookmarkService", service: ...).first` check.
+pub async fn user_has_bookmark_service(pool: &PgPool, user_id: i64, service: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.user_services WHERE user_id = $1 AND type = 'BookmarkService' AND service = $2)",
+    )
+    .bind(user_id)
+    .bind(service)
+    .fetch_one(pool)
+    .await
+}
+
+/// `AccountNotification.find(id)` existence check (`users#close_notification`).
+pub async fn account_notification_exists(pool: &PgPool, id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM public.account_notifications WHERE id = $1)")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+}
+
+/// `@current_user.email_channel.try(:id)` (`profile#toggle_disable_inbox`).
+pub async fn user_active_email_channel_id(pool: &PgPool, user_id: i64) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM public.communication_channels \
+         WHERE user_id = $1 AND path_type = 'email' AND workflow_state IN ('active', 'unconfirmed') \
+         ORDER BY position ASC, id ASC LIMIT 1",
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+}

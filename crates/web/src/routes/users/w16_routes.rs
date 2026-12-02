@@ -1,0 +1,296 @@
+//! Wave 16 route-coverage ports for `users` and `profile` controllers:
+//! - `GET /profile/observees` (`profile#observees`)
+//! - `GET /profile/qr_mobile_login` (`profile#qr_mobile_login`)
+//! - `POST /profile/toggle_disable_inbox` (`profile#toggle_disable_inbox`)
+//! - `POST /users/toggle_hide_dashcard_color_overlays` (`users#toggle_hide_dashcard_color_overlays`)
+//! - `GET /search/bookmarks` (`users#bookmark_search`)
+//! - `GET /{courses,groups,accounts}/:id/media_download` (`users#media_download`)
+//! - `GET /users/new`, `GET /accounts/:account_id/users/new` (`users#new`)
+
+use axum::extract::{Path, Request, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use canvas_core::yaml::Value as Yaml;
+use canvas_db::users_rows as db;
+use canvas_policy::enrollment_facts::GroupScope;
+use canvas_policy::ids::{AccountId, UserId};
+use serde_json::{Value, json};
+
+use super::{
+    Perm, decode_prefs_hash, extra_actions, param_to_bool, pref_hash_get, pref_hash_set, yaml_truthy,
+};
+use crate::AppState;
+use crate::api::{self, Call, Fallback};
+use crate::page::{self, Crumb, Page, Req, Shell, nav};
+
+fn apply_cache_buster(res: &mut Response, xhr: bool) {
+    if !xhr {
+        res.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        res.headers_mut()
+            .insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    }
+}
+
+fn require_session_user(call: &Call) -> Result<i64, Fallback> {
+    let Some(login) = &call.ctx.login else {
+        return Err(Fallback("non-api route unauthenticated"));
+    };
+    if !matches!(login.source, crate::Source::Session) {
+        return Err(Fallback("non-api route bearer token"));
+    }
+    Ok(login.user.id)
+}
+
+/// `GET /profile/observees` (`profile#observees`).
+pub async fn profile_observees(State(app): State<AppState>, req: Request) -> Response {
+    page::serve(app, req, profile_observees_page).await
+}
+
+async fn profile_observees_page(req: Req) -> Result<Response, Fallback> {
+    let shell = Shell::load(&req).await?;
+    let pool = req.ctx.app.db.default_pool();
+    if db::find_user(pool, shell.user.id).await?.is_none_or(|u| u.workflow_state != "registered") {
+        return Err(Fallback("profile#observees unregistered user"));
+    }
+    if shell.fake_student() {
+        return Err(Fallback("student view user"));
+    }
+    let short_name = shell.user.short_name().to_string();
+    let page = Page {
+        title: None,
+        js_bundles: vec!["user_observees"],
+        js_env_from_view: true,
+        crumbs: vec![Crumb::link(short_name, "/profile"), Crumb::text("Observing")],
+        tabs: Some(nav::profile_tabs(&shell)),
+        active_tab: Some("observees"),
+        context_asset: Some(format!("user_{}", shell.user.id)),
+        context_in_env: true,
+        ..Page::default()
+    };
+    page::render(&req, &shell, page).await
+}
+
+/// `GET /profile/qr_mobile_login` (`profile#qr_mobile_login`).
+pub async fn profile_qr_mobile_login(State(app): State<AppState>, req: Request) -> Response {
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve(app, req, move |call| async move {
+        let me = require_session_user(&call)?;
+        let pool = call.ctx.app.db.default_pool();
+        if db::find_user(pool, me).await?.is_none_or(|u| u.workflow_state != "registered") {
+            return Err(Fallback("profile#qr_mobile_login unregistered"));
+        }
+        let scope = GroupScope {
+            users: vec![UserId(me)],
+            ..GroupScope::default()
+        };
+        let mut perm = Perm::load(&call, &scope).await?;
+        if perm.ask(|p| p.fake_student(UserId(me))).await? {
+            return Err(Fallback("student view user"));
+        }
+        // `instructure_misc_plugin_available? && @domain_root_account&.mobile_qr_login_is_enabled?`
+        // Canvas OSS does not ship instructure_misc_plugin, so this returns `head :not_found`.
+        let mut res = StatusCode::NOT_FOUND.into_response();
+        res.headers_mut()
+            .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html"));
+        apply_cache_buster(&mut res, xhr);
+        Ok(res)
+    })
+    .await
+}
+
+/// `POST /profile/toggle_disable_inbox` (`profile#toggle_disable_inbox`).
+pub async fn profile_toggle_disable_inbox(State(app): State<AppState>, req: Request) -> Response {
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve_json(app, req, move |call| async move {
+        let me = require_session_user(&call)?;
+        let pool = call.ctx.app.db.default_pool();
+        let Some(user) = db::find_user(pool, me).await? else {
+            return Err(Fallback("profile#toggle_disable_inbox missing user"));
+        };
+        if user.workflow_state != "registered" {
+            return Err(Fallback("profile#toggle_disable_inbox unregistered"));
+        }
+        let scope = GroupScope {
+            users: vec![UserId(me)],
+            ..GroupScope::default()
+        };
+        let mut perm = Perm::load(&call, &scope).await?;
+        if perm.ask(|p| p.fake_student(UserId(me))).await? {
+            return Err(Fallback("student view user"));
+        }
+        let Some(crate::api::Param::Hash(user_hash)) = call.params.value("user") else {
+            return Err(Fallback("profile#toggle_disable_inbox missing user param"));
+        };
+        let disable_inbox = user_hash.get("disable_inbox").is_some_and(param_to_bool);
+        if disable_inbox && db::user_active_email_channel_id(pool, me).await?.is_some() {
+            // Rails calls `NotificationPolicy.setup_for` for 2 categories when enabling with an email channel.
+            return Err(Fallback("profile#toggle_disable_inbox email notification policy setup"));
+        }
+        let mut prefs = decode_prefs_hash(user.preferences.as_deref())?;
+        pref_hash_set(&mut prefs, "disable_inbox", Yaml::Bool(disable_inbox));
+        let encoded = canvas_core::yaml::encode(&Yaml::Hash(prefs));
+        db::update_user_preferences(pool, me, &encoded, call.ctx.clock.now_naive()).await?;
+        let mut res = call.json(json!({}));
+        apply_cache_buster(&mut res, xhr);
+        Ok(res)
+    })
+    .await
+}
+
+/// `POST /users/toggle_hide_dashcard_color_overlays` (`users#toggle_hide_dashcard_color_overlays`).
+pub async fn toggle_hide_dashcard_color_overlays(
+    State(app): State<AppState>,
+    req: Request,
+) -> Response {
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve_json(app, req, move |call| async move {
+        let me = require_session_user(&call)?;
+        let pool = call.ctx.app.db.default_pool();
+        let Some(user) = db::find_user(pool, me).await? else {
+            return Err(Fallback("toggle_hide_dashcard_color_overlays missing user"));
+        };
+        let mut prefs = decode_prefs_hash(user.preferences.as_deref())?;
+        let cur = yaml_truthy(pref_hash_get(&prefs, "hide_dashcard_color_overlays"));
+        pref_hash_set(&mut prefs, "hide_dashcard_color_overlays", Yaml::Bool(!cur));
+        let encoded = canvas_core::yaml::encode(&Yaml::Hash(prefs));
+        db::update_user_preferences(pool, me, &encoded, call.ctx.clock.now_naive()).await?;
+        let mut res = call.json(json!({}));
+        apply_cache_buster(&mut res, xhr);
+        Ok(res)
+    })
+    .await
+}
+
+/// `GET /search/bookmarks` (`users#bookmark_search`).
+pub async fn bookmark_search(State(app): State<AppState>, req: Request) -> Response {
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve(app, req, move |call| async move {
+        let me = require_session_user(&call)?;
+        let pool = call.ctx.app.db.default_pool();
+        let service_type = call.params.get("service_type").unwrap_or("");
+        if db::user_has_bookmark_service(pool, me, service_type).await? {
+            return Err(Fallback("users#bookmark_search external service"));
+        }
+        let mut res = call.json(Value::Null);
+        apply_cache_buster(&mut res, xhr);
+        Ok(res)
+    })
+    .await
+}
+
+/// `GET /courses/:course_id/media_download` (`users#media_download`).
+pub async fn course_media_download(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    extra_actions::media_download_for(app, "course_id", course_id, req).await
+}
+
+/// `GET /groups/:group_id/media_download` (`users#media_download`).
+pub async fn group_media_download(
+    State(app): State<AppState>,
+    Path(group_id): Path<String>,
+    req: Request,
+) -> Response {
+    extra_actions::media_download_for(app, "group_id", group_id, req).await
+}
+
+/// `GET /accounts/:account_id/media_download` (`users#media_download`).
+pub async fn account_media_download(
+    State(app): State<AppState>,
+    Path(account_id): Path<String>,
+    req: Request,
+) -> Response {
+    extra_actions::media_download_for(app, "account_id", account_id, req).await
+}
+
+/// `GET /users/new` (`users#new`).
+pub async fn users_new(State(app): State<AppState>, req: Request) -> Response {
+    users_new_inner(app, None, req).await
+}
+
+/// `GET /accounts/:account_id/users/new` (`users#new`).
+pub async fn account_users_new(
+    State(app): State<AppState>,
+    Path(account_id): Path<String>,
+    req: Request,
+) -> Response {
+    users_new_inner(app, Some(account_id), req).await
+}
+
+async fn users_new_inner(app: AppState, account_raw: Option<String>, req: Request) -> Response {
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    let wants_json = crate::routes::inbox::wants_json(&req);
+    api::serve(app, req, move |call| async move {
+        let root_id = match &account_raw {
+            Some(raw) => {
+                let Ok(aid) = raw.parse::<i64>() else {
+                    return Err(Fallback("users#new non-numeric account_id"));
+                };
+                let pool = call.ctx.app.db.default_pool();
+                let Some(acct) = canvas_db::accounts::find(pool, aid).await? else {
+                    return Err(Fallback("users#new account not found"));
+                };
+                match acct.root_account_id {
+                    Some(r) if r % 10_000_000_000_000 != 0 => r,
+                    _ => acct.id,
+                }
+            }
+            None => call.ctx.domain_root_account.id,
+        };
+        let viewer = call.ctx.login.as_ref().and_then(|l| match l.source {
+            crate::Source::Session => Some(l.user.id),
+            _ => None,
+        });
+        let scope = GroupScope {
+            users: viewer.into_iter().map(UserId).collect(),
+            accounts: vec![AccountId(root_id)],
+            ..GroupScope::default()
+        };
+        let mut perm = Perm::load(&call, &scope).await?;
+        let can_manage = perm
+            .ask(|p| p.grants(p.account(AccountId(root_id)), viewer.map(UserId), "manage_user_logins"))
+            .await?;
+        let self_reg = perm
+            .ask(|p| {
+                let acct = p.account(AccountId(root_id));
+                let v = acct.settings.str("self_registration").unwrap_or("none");
+                !matches!(v, "" | "none" | "false")
+            })
+            .await?;
+        if !can_manage && !self_reg {
+            if wants_json {
+                let mut res = call.enc.render(StatusCode::FORBIDDEN, json!({}));
+                res.headers_mut()
+                    .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+                return Ok(res);
+            }
+            // HTML path sets `flash[:error]` before redirecting to root_url.
+            return Err(Fallback("users#new no self registration flash redirect"));
+        }
+        if viewer.is_some() {
+            let mut res = crate::redirect::found(&format!("{}/", call.origin));
+            apply_cache_buster(&mut res, xhr);
+            return Ok(res);
+        }
+        let target = canvas_flags::Target::load(
+            &perm.env,
+            canvas_db::feature_flags::ContextRef::Account(root_id),
+        )
+        .await?
+        .ok_or(Fallback("users#new account target"))?;
+        if perm
+            .env
+            .feature_enabled(&target, "login_registration_ui_identity")
+            .await?
+        {
+            let mut res = crate::redirect::found(&format!("{}/register", call.origin));
+            apply_cache_buster(&mut res, xhr);
+            return Ok(res);
+        }
+        Err(Fallback("users#new bare registration HTML"))
+    })
+    .await
+}

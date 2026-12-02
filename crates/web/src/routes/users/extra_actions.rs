@@ -223,6 +223,15 @@ pub async fn media_download(
     Path(user_id): Path<String>,
     req: Request,
 ) -> Response {
+    media_download_for(app, "user_id", user_id, req).await
+}
+
+pub(super) async fn media_download_for(
+    app: AppState,
+    param_name: &'static str,
+    param_val: String,
+    req: Request,
+) -> Response {
     let (parts, body) = req.into_parts();
     let facts = crate::rescue::RequestFacts::new(&parts);
     crate::page::serve(app, Request::from_parts(parts, body), move |r| async move {
@@ -237,7 +246,7 @@ pub async fn media_download(
         let act = crate::rescue::Action {
             controller: "users",
             action: "media_download",
-            path_params: &[("user_id", &user_id)],
+            path_params: &[(param_name, &param_val)],
             format_json: false,
             context: None,
         };

@@ -103,7 +103,15 @@ pub async fn terminate_sessions(
 }
 
 pub async fn expire_mobile_sessions(State(app): State<AppState>, req: Request) -> Response {
-    api::serve_json(app, req, expire_mobile_sessions_action).await
+    api::serve_json(app, req, |call| expire_mobile_sessions_action(call, None)).await
+}
+
+pub async fn expire_mobile_sessions_for_user(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, move |call| expire_mobile_sessions_action(call, Some(id))).await
 }
 
 pub async fn pandata_events_token(State(app): State<AppState>, req: Request) -> Response {
@@ -2025,6 +2033,67 @@ async fn user_profile_action(call: Call, user_id_raw: String) -> Outcome {
 // GET /api/v1/users/:user_id/avatars (`profile#profile_pics`)
 // ============================================================================
 
+pub(super) async fn profile_pics_web(State(app): State<AppState>, req: Request) -> Response {
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve(app, req, move |call| async move {
+        let Some(login) = &call.ctx.login else {
+            return Err(Fallback("profile#profile_pics unauthenticated"));
+        };
+        if !matches!(login.source, crate::Source::Session) {
+            return Err(Fallback("profile#profile_pics non-session"));
+        }
+        let me = login.user.id;
+        let pool = call.ctx.app.db.default_pool();
+        if db::find_user(pool, me).await?.is_none_or(|u| u.workflow_state != "registered") {
+            return Err(Fallback("profile#profile_pics unregistered"));
+        }
+        let scope = GroupScope {
+            users: vec![UserId(me)],
+            ..GroupScope::default()
+        };
+        let mut perm = Perm::load(&call, &scope).await?;
+        if perm.ask(|p| p.fake_student(UserId(me))).await? {
+            return Err(Fallback("student view user"));
+        }
+        let allowed = perm
+            .ask(|p| p.grants(&p.facts.users[&UserId(me)], Some(UserId(me)), "update_avatar"))
+            .await?;
+        if !allowed {
+            return Err(Fallback("profile#profile_pics unauthorized"));
+        }
+        if db::user_has_profile_pic_attachments(pool, me).await? {
+            return Err(Fallback("avatar attachment_json"));
+        }
+        let key = call
+            .ctx
+            .app
+            .encryption_keys
+            .first()
+            .map(String::as_str)
+            .ok_or(Fallback("no encryption key"))?;
+        let email = canvas_db::users::email(pool, me).await?;
+        let grav = gravatar_url(email.as_deref(), 50, Some("/images/dotted_pic.png"), &call.origin);
+        let no_pic = avatar_fallback_url(Some("/images/dotted_pic.png"), &call.origin);
+        let avatars = vec![
+            Value::Object(avatar_url_json(me, grav, "gravatar", "gravatar pic", None, false, key)),
+            Value::Object(avatar_url_json(me, no_pic, "no_pic", "no pic", None, false, key)),
+        ];
+        let mut res = call.json(Value::Array(avatars));
+        if !xhr {
+            res.headers_mut().insert(
+                axum::http::header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("no-store"),
+            );
+            res.headers_mut().insert(
+                axum::http::header::PRAGMA,
+                axum::http::HeaderValue::from_static("no-cache"),
+            );
+        }
+        Ok(res)
+    })
+    .await
+}
+
 async fn profile_pics_action(call: Call, user_id_raw: String) -> Outcome {
     let me = match require_user(&call).await? {
         Ok(u) => u,
@@ -2703,7 +2772,7 @@ async fn terminate_sessions_action(call: Call, id_raw: String) -> Outcome {
     Ok(call.json(json!({ "message": "All sessions terminated" })))
 }
 
-async fn expire_mobile_sessions_action(call: Call) -> Outcome {
+async fn expire_mobile_sessions_action(call: Call, path_id: Option<String>) -> Outcome {
     let me = match require_user(&call).await? {
         Ok(u) => u,
         Err(res) => return Ok(res),
@@ -2722,9 +2791,16 @@ async fn expire_mobile_sessions_action(call: Call) -> Outcome {
         return Ok(unauthorized(&call));
     }
     let pool = call.ctx.app.db.default_pool();
-    let target_user_id: Option<i64> = match call.params.get("id").filter(|s| !s.is_empty()) {
+    let raw_id_opt = path_id.as_deref().or_else(|| call.params.get("id").filter(|s| !s.is_empty()));
+    let target_user_id: Option<i64> = match raw_id_opt {
         None => None,
-        Some(raw) => Some(parse_local_id(raw)?),
+        Some(raw) => {
+            let uid = parse_user_param(raw, me)?;
+            if !db::user_has_pseudonym_in_account(pool, root_id, uid).await? {
+                return Ok(call.error(ApiError::NotFound));
+            }
+            Some(uid)
+        }
     };
     let skip_admins = call.params.boolean("skip_admins");
     if call.ctx.app.test_mode {

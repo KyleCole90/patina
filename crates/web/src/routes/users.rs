@@ -27,6 +27,7 @@ mod profile_update;
 mod show_page;
 pub(crate) mod user_list_v1;
 pub(crate) use profile_api::user_list_v1_preferred as profile_api_user_list_preferred;
+mod w16_routes;
 
 use axum::Router;
 use axum::response::Response;
@@ -102,6 +103,10 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/api/v1/users/{id}/split/", ported(post(extra_actions::split_user)))
         .route("/api/v1/users/mobile_sessions", ported(delete(profile_api::expire_mobile_sessions)))
+        .route(
+            "/api/v1/users/{id}/mobile_sessions",
+            ported(delete(profile_api::expire_mobile_sessions_for_user)),
+        )
         .route(
             "/api/v1/users/self/pandata_events_token",
             ported(post(profile_api::pandata_events_token)),
@@ -249,6 +254,7 @@ pub fn routes() -> Router<AppState> {
         .route("/confirmations/{user_id}/re_send", ported(post(confirmations::re_send)))
         .route("/confirmations/{user_id}/re_send/{id}", ported(post(confirmations::re_send_id)))
         .route("/grades", ported(get(pages::grades)))
+        .route("/users/{user_id}/grades", ported(get(pages::user_grades)))
         .route("/users/{user_id}/messages", ported(get(pages::user_messages)))
         .route("/register", ported(get(pages::register_from_website)))
         .route("/register_from_website", ported(get(pages::register_from_website)))
@@ -257,18 +263,40 @@ pub fn routes() -> Router<AppState> {
             ported(
                 get(profile_settings::profile_show_self)
                     .put(profile_update::profile_update)
+                    .patch(profile_update::profile_update)
                     .post(profile_update::profile_method_override),
             ),
         )
         .route("/profile/settings", ported(get(profile_settings::settings)))
+        .route("/profile/observees", ported(get(w16_routes::profile_observees)))
+        .route("/profile/profile_pictures", ported(get(profile_api::profile_pics_web)))
+        .route("/profile/qr_mobile_login", ported(get(w16_routes::profile_qr_mobile_login)))
+        .route(
+            "/profile/toggle_disable_inbox",
+            ported(post(w16_routes::profile_toggle_disable_inbox)),
+        )
         .route("/profile/{segment}", ported(get(profile_no_route)))
         .route("/about/{id}", ported(get(profile_settings::profile_show_about)))
+        .route("/search/bookmarks", ported(get(w16_routes::bookmark_search)))
+        .route(
+            "/users/toggle_hide_dashcard_color_overlays",
+            ported(post(w16_routes::toggle_hide_dashcard_color_overlays)),
+        )
         .route("/users", ported(post(extra_actions::web_users_create)))
+        .route("/users/new", ported(get(w16_routes::users_new)))
         .route(
             "/accounts/{account_id}/users",
             ported(post(extra_actions::web_account_users_create)),
         )
-        .route("/users/{id}", ported(get(show_page::show).patch(profile_api::api_update)))
+        .route("/accounts/{account_id}/users/new", ported(get(w16_routes::account_users_new)))
+        .route(
+            "/users/{id}",
+            ported(
+                get(show_page::show)
+                    .put(profile_api::api_update)
+                    .patch(profile_api::api_update),
+            ),
+        )
         .route("/accounts/{account_id}/users/{id}", ported(get(show_page::show_in_account)))
         .route(
             "/users/{user_id}/masquerade",
@@ -283,6 +311,18 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/users/{user_id}/media_download",
             ported(get(extra_actions::media_download)),
+        )
+        .route(
+            "/courses/{course_id}/media_download",
+            ported(get(w16_routes::course_media_download)),
+        )
+        .route(
+            "/groups/{group_id}/media_download",
+            ported(get(w16_routes::group_media_download)),
+        )
+        .route(
+            "/accounts/{account_id}/media_download",
+            ported(get(w16_routes::account_media_download)),
         )
         .route(
             "/courses/{course_id}/invite_users",

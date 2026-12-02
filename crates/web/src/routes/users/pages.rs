@@ -40,6 +40,23 @@ pub async fn grades(State(app): State<AppState>, req: Request) -> Response {
     crate::routes::auth::login_redirect::serve_user(app, req, move |r| grades_page(r, cookie)).await
 }
 
+pub async fn user_grades(
+    State(app): State<AppState>,
+    Path(user_id): Path<String>,
+    req: Request,
+) -> Response {
+    let cookie = req.headers().get(axum::http::header::COOKIE).and_then(|v| v.to_str().ok()).map(str::to_string);
+    crate::routes::auth::login_redirect::serve_user(app, req, move |r| async move {
+        let me = r.ctx.login.as_ref().ok_or(Fallback("users#grades unauthenticated"))?.user.id;
+        let is_self = user_id == "self" || user_id.parse::<i64>().ok() == Some(me);
+        if !is_self {
+            return Err(Fallback("users#grades other user"));
+        }
+        grades_page(r, cookie).await
+    })
+    .await
+}
+
 pub async fn user_messages(
     State(app): State<AppState>,
     Path(user_id): Path<String>,
@@ -413,10 +430,19 @@ async fn grades_page(req: Req, cookie: Option<String>) -> Result<Response, Fallb
             .or(observed.first())
             .unwrap()
             .course_id;
-        return Ok(crate::redirect::found(&format!(
+        let mut res = crate::redirect::found(&format!(
             "{}/courses/{single_cid}/grades",
             req.base_url()
-        )));
+        ));
+        res.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-store"),
+        );
+        res.headers_mut().insert(
+            axum::http::header::PRAGMA,
+            axum::http::HeaderValue::from_static("no-cache"),
+        );
+        return Ok(res);
     }
 
     // Collect grading periods for student courses (`collected_grading_periods_for_presenter`)
