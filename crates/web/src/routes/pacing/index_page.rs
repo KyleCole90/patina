@@ -479,113 +479,47 @@ async fn master_course_data(
     (is_master, is_child): (bool, bool),
     pace: Option<&CoursePaceRow>,
 ) -> Result<Value, Fallback> {
-    use canvas_db::discussions_store as mc;
     if !(is_master || is_child) || !ctx.can("read_as_admin") {
         return Ok(Value::Null);
     }
-    let mut hash = Map::new();
-    if is_master {
-        // `full_template_for(@context).default_restrictions_for` raises on nil
-        let tpl = mc::find_full_master_template(pool, course_id)
-            .await?
-            .ok_or(Fallback("blueprint course without full template"))?;
-        // preloaded: `{}` when the pace has no tag
-        let restrictions = match pace {
-            Some(p) => match mc::master_content_tag_restrictions_by_content(pool, tpl.id, "CoursePace", &[p.id])
-                .await?
-                .into_iter()
-                .next()
-            {
-                Some((_, raw)) => restriction_hash(raw.as_deref())?,
-                None => Map::new(),
-            },
-            None => Map::new(),
-        };
-        let is_restricted = restrictions.values().any(truthy);
-        hash.insert("is_master_course_master_content".into(), json!(true));
-        hash.insert("restricted_by_master_course".into(), json!(is_restricted));
-        if is_restricted {
-            hash.insert("master_course_restrictions".into(), Value::Object(restrictions));
-        }
-        let defaults = if tpl.use_default_restrictions_by_type {
-            let by_type = restriction_hash_raw(tpl.default_restrictions_by_type.as_deref())?;
-            match by_type.get("CoursePace") {
-                None | Some(Value::Null) => Map::new(),
-                Some(Value::Object(m)) => m.clone(),
-                Some(_) => return Err(Fallback("blueprint default_restrictions_by_type shape")),
+    let status = if is_master {
+        canvas_db::master_courses::BlueprintStatus::Master
+    } else {
+        canvas_db::master_courses::BlueprintStatus::Child
+    };
+    let Some(p) = pace else {
+        let mut hash = Map::new();
+        if is_master {
+            if let Some(tpl) = canvas_db::master_courses::full_template_for(pool, course_id).await? {
+                let defaults = tpl.default_restrictions_for("CoursePace");
+                hash.insert("is_master_course_master_content".into(), json!(true));
+                hash.insert("restricted_by_master_course".into(), json!(false));
+                hash.insert(
+                    "default_restrictions".into(),
+                    Value::Object(crate::master_courses::restrictions_to_json(&defaults)),
+                );
             }
-        } else {
-            restriction_hash(tpl.default_restrictions.as_deref())?
-        };
-        hash.insert("default_restrictions".into(), Value::Object(defaults));
-    } else if let Some(mid) = pace
-        .and_then(|p| p.migration_id.as_deref())
-        .filter(|m| m.starts_with("mastercourse_"))
-    {
-        let restrictions = match mc::child_content_restrictions_by_migration_ids(pool, &[mid.to_string()])
-            .await?
-            .into_iter()
-            .next()
-        {
-            Some((_, raw)) => restriction_hash(raw.as_deref())?,
-            None => Map::new(),
-        };
-        // `editing_restricted?(:any)` over CoursePace's restrict_columns
-        let is_restricted = !restrictions.is_empty()
-            && (restrictions.get("all").is_some_and(truthy)
-                || ["content", "state", "settings"]
-                    .iter()
-                    .any(|k| restrictions.get(*k).is_some_and(truthy)));
-        hash.insert("is_master_course_child_content".into(), json!(true));
-        hash.insert("restricted_by_master_course".into(), json!(is_restricted));
-        if is_restricted {
-            hash.insert("master_course_restrictions".into(), Value::Object(restrictions));
+        }
+        return Ok(Value::Object(hash));
+    };
+    let mut hash = crate::master_courses::load_api_restriction_data(
+        pool,
+        course_id,
+        status,
+        "CoursePace",
+        p.id,
+        p.migration_id.as_deref(),
+        canvas_db::master_courses::RestrictedModel::CoursePace,
+    )
+    .await?;
+    if is_master {
+        if let Some(tpl) = canvas_db::master_courses::full_template_for(pool, course_id).await? {
+            let defaults = tpl.default_restrictions_for("CoursePace");
+            hash.insert(
+                "default_restrictions".into(),
+                Value::Object(crate::master_courses::restrictions_to_json(&defaults)),
+            );
         }
     }
     Ok(Value::Object(hash))
-}
-
-fn truthy(v: &Value) -> bool {
-    !matches!(v, Value::Null | Value::Bool(false))
-}
-
-/// A serialized restrictions hash of scalar values.
-fn restriction_hash(raw: Option<&str>) -> Result<Map<String, Value>, Fallback> {
-    let m = restriction_hash_raw(raw)?;
-    if m.values().any(|v| v.is_object()) {
-        return Err(Fallback("blueprint restrictions shape"));
-    }
-    Ok(m)
-}
-
-fn restriction_hash_raw(raw: Option<&str>) -> Result<Map<String, Value>, Fallback> {
-    use canvas_core::yaml::Value as Y;
-    fn conv(v: Y) -> Result<Value, Fallback> {
-        Ok(match v {
-            Y::Nil => Value::Null,
-            Y::Bool(b) => Value::Bool(b),
-            Y::Int(i) => json!(i),
-            Y::Str(s) | Y::Symbol(s) => Value::String(s),
-            Y::Hash(e) | Y::HashWithIndifferentAccess(e) => Value::Object(entries(e)?),
-            _ => return Err(Fallback("blueprint restrictions value")),
-        })
-    }
-    fn entries(e: Vec<(Y, Y)>) -> Result<Map<String, Value>, Fallback> {
-        let mut out = Map::new();
-        for (k, v) in e {
-            let (Y::Str(k) | Y::Symbol(k)) = k else {
-                return Err(Fallback("blueprint restrictions key"));
-            };
-            out.insert(k, conv(v)?);
-        }
-        Ok(out)
-    }
-    let Some(raw) = raw.filter(|s| !s.trim().is_empty()) else {
-        return Ok(Map::new());
-    };
-    match canvas_core::yaml::decode(raw).map_err(|_| Fallback("blueprint restrictions yaml"))? {
-        Y::Nil => Ok(Map::new()),
-        Y::Hash(e) | Y::HashWithIndifferentAccess(e) => entries(e),
-        _ => Err(Fallback("blueprint restrictions yaml")),
-    }
 }

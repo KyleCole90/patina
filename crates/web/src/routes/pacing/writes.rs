@@ -534,9 +534,6 @@ pub async fn update_course_pace(call: Call, raw_course: String, raw_id: String) 
     if let Some(res) = authorize_course(&call, &course, &["manage_course_content_edit"]).await? {
         return Ok(res);
     }
-    if existing.migration_id.as_deref().is_some_and(|m| m.starts_with("mc_")) {
-        return Err(Fallback("master course child pace update"));
-    }
     let chain = db::account_chain(pool, course.account_id).await?;
     ensure_utc_course(&call, &course, &chain)?;
 
@@ -630,10 +627,67 @@ pub async fn update_course_pace(call: Call, raw_course: String, raw_id: String) 
         },
     };
 
+    let mut mc_changed: Vec<&'static str> = Vec::new();
+    if write_input.workflow_state != existing.workflow_state {
+        mc_changed.push("workflow_state");
+    }
+    if write_input.exclude_weekends != existing.exclude_weekends {
+        mc_changed.push("exclude_weekends");
+    }
+    if write_input.selected_days_to_skip != existing.selected_days_to_skip {
+        mc_changed.push("selected_days_to_skip");
+    }
+    if write_input.hard_end_dates != existing.hard_end_dates {
+        mc_changed.push("hard_end_dates");
+    }
+    if let Some(msg) = crate::master_courses::check_child_write_restrictions(
+        pool,
+        existing.migration_id.as_deref(),
+        canvas_db::master_courses::RestrictedModel::CoursePace,
+        &mc_changed,
+    )
+    .await?
+    {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            crate::master_courses::locked_error_full_messages_json(&msg),
+        )));
+    }
+    let existing_items_before = if item_inputs.is_some()
+        && canvas_db::master_courses::is_child_content(existing.migration_id.as_deref())
+    {
+        db::pace_module_items(pool, existing.id).await?
+    } else {
+        Vec::new()
+    };
+    let duration_changed = item_inputs.as_ref().is_some_and(|ins| {
+        ins.iter().any(|inp| {
+            inp.id.is_some_and(|iid| {
+                existing_items_before
+                    .iter()
+                    .any(|old| old.id == iid && old.duration != inp.duration)
+            })
+        })
+    });
+
     let Some(updated) = db::update_course_pace(pool, existing.id, &write_input, item_inputs.as_deref(), now).await?
     else {
         return Ok(call.error(ApiError::NotFound));
     };
+    if duration_changed {
+        mc_changed.push("duration");
+    }
+    crate::master_courses::mark_downstream_if_child(
+        pool,
+        "CoursePace",
+        existing.id,
+        existing.migration_id.as_deref(),
+        canvas_db::master_courses::RestrictedModel::CoursePace,
+        &mc_changed,
+        false,
+        now,
+    )
+    .await?;
     let progress_val = if will_publish {
         let p = enqueue_course_pace_publish(pool, updated.id, None, now, now).await?;
         p.json(None, &call.origin)
@@ -681,9 +735,6 @@ pub async fn destroy_course_pace(call: Call, raw_course: String, raw_id: String)
     if let Some(res) = authorize_course(&call, &course, &["manage_course_content_delete"]).await? {
         return Ok(res);
     }
-    if existing.migration_id.as_deref().is_some_and(|m| m.starts_with("mc_")) {
-        return Err(Fallback("master course child pace destroy"));
-    }
     let chain = db::account_chain(pool, course.account_id).await?;
     ensure_utc_course(&call, &course, &chain)?;
 
@@ -698,14 +749,42 @@ pub async fn destroy_course_pace(call: Call, raw_course: String, raw_id: String)
         )));
     }
 
+    if existing.workflow_state != "deleted" {
+        if let Some(msg) = crate::master_courses::check_child_write_restrictions(
+            pool,
+            existing.migration_id.as_deref(),
+            canvas_db::master_courses::RestrictedModel::CoursePace,
+            &["workflow_state"],
+        )
+        .await?
+        {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                crate::master_courses::locked_error_reporter_json(&msg),
+            )));
+        }
+    }
+
     let all_paces = db::course_paces_not_deleted(pool, course.id).await?;
     let now = call.ctx.clock.now_naive();
     let deleted = if existing.workflow_state == "deleted" {
         existing.clone()
     } else {
-        db::soft_delete_course_pace(pool, existing.id, now)
+        let row = db::soft_delete_course_pace(pool, existing.id, now)
             .await?
-            .ok_or(Fallback("deleted course_pace row"))?
+            .ok_or(Fallback("deleted course_pace row"))?;
+        crate::master_courses::mark_downstream_if_child(
+            pool,
+            "CoursePace",
+            existing.id,
+            existing.migration_id.as_deref(),
+            canvas_db::master_courses::RestrictedModel::CoursePace,
+            &["workflow_state"],
+            true,
+            now,
+        )
+        .await?;
+        row
     };
 
     let remaining_paces = db::course_paces_not_deleted(pool, course.id).await?;
