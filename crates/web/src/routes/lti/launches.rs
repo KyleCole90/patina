@@ -1849,6 +1849,25 @@ pub(crate) async fn assignment_launch(
     shell: &Shell,
     a: &AssignmentLaunchArgs<'_>,
 ) -> Result<AssignmentLaunch, Fallback> {
+    assignment_launch_inner(req, shell, a, false).await
+}
+
+/// Like [`assignment_launch`], rendered with `lti/unframed_launch` for
+/// `display=borderless` (`assignments#tool_launch`).
+pub(crate) async fn assignment_launch_borderless(
+    req: &page::Req,
+    shell: &Shell,
+    a: &AssignmentLaunchArgs<'_>,
+) -> Result<AssignmentLaunch, Fallback> {
+    assignment_launch_inner(req, shell, a, true).await
+}
+
+async fn assignment_launch_inner(
+    req: &page::Req,
+    shell: &Shell,
+    a: &AssignmentLaunchArgs<'_>,
+    borderless: bool,
+) -> Result<AssignmentLaunch, Fallback> {
     let pool = req.ctx.app.db.default_pool();
     let Some(tag) = db::find_assignment_external_tool_tag(pool, a.assignment_id).await? else {
         return Err(Fallback("assignments#show external_tool without tag"));
@@ -1869,7 +1888,7 @@ pub(crate) async fn assignment_launch(
         title: a.title,
         tab: "assignments",
     };
-    tag_launch(req, shell, &tag, Some(a)).await
+    tag_launch_inner(req, shell, &tag, Some(a), borderless).await
 }
 
 /// A content tag `content_tag_redirect` launches: an assignment's tool tag,
@@ -1894,6 +1913,16 @@ pub(crate) async fn tag_launch(
     tag: &TagLaunch<'_>,
     assignment: Option<&AssignmentLaunchArgs<'_>>,
 ) -> Result<AssignmentLaunch, Fallback> {
+    tag_launch_inner(req, shell, tag, assignment, false).await
+}
+
+async fn tag_launch_inner(
+    req: &page::Req,
+    shell: &Shell,
+    tag: &TagLaunch<'_>,
+    assignment: Option<&AssignmentLaunchArgs<'_>>,
+    borderless: bool,
+) -> Result<AssignmentLaunch, Fallback> {
     let pool = req.ctx.app.db.default_pool();
     let (url, new_tab) = (tag.url.to_string(), tag.new_tab);
     let Some(course) = db::find_course(pool, tag.course_id).await? else {
@@ -1908,6 +1937,9 @@ pub(crate) async fn tag_launch(
         return Err(Fallback("assignments#show external_tool no matching tool"));
     };
     if tool.lti_version == "1.3" {
+        if borderless {
+            return Err(Fallback("lti 1.3 borderless assignment launch"));
+        }
         return lti13_tag_launch(req, shell, &course, &tool, tag, assignment).await;
     }
     // `@tool.quiz_lti?` (the native-experience redirect, the student view
@@ -2052,19 +2084,42 @@ pub(crate) async fn tag_launch(
         .tool_id
         .clone()
         .unwrap_or_else(|| host_of_url(&url).unwrap_or_else(|| "unknown".into()));
-    let html = render_launch_iframe_html(
-        &url,
-        ordered,
-        Some(&tool_form_id),
-        &random_uuid_v4(),
-        if new_tab { "window" } else { "" },
-        &analytics_id,
-        &path_of_url(&url),
-        "tool_launch",
-        tag.title,
-        "100%",
-        "100%",
-    );
+    let launch_type_attr = if new_tab {
+        "window"
+    } else if borderless {
+        "self"
+    } else {
+        ""
+    };
+    let html = if borderless {
+        render_lti_message_html(
+            &url,
+            ordered,
+            Some(&tool_form_id),
+            &random_uuid_v4(),
+            launch_type_attr,
+            &analytics_id,
+            &path_of_url(&url),
+            "tool_launch",
+            tag.title,
+            "100%",
+            "100%",
+        )
+    } else {
+        render_launch_iframe_html(
+            &url,
+            ordered,
+            Some(&tool_form_id),
+            &random_uuid_v4(),
+            launch_type_attr,
+            &analytics_id,
+            &path_of_url(&url),
+            "tool_launch",
+            tag.title,
+            "100%",
+            "100%",
+        )
+    };
     let delay_key = format!("interop_8200_delay_form_submit_{}", shell.global_id(shell.root.id));
     let form_submit_delay = canvas_db::settings::get(pool, &delay_key).await?.filter(|s| !s.is_empty());
     Ok(AssignmentLaunch {
