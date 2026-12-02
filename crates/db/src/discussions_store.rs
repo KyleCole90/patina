@@ -2267,7 +2267,8 @@ pub async fn update_entry_message(
     now: NaiveDateTime,
 ) -> Result<EntryRow, sqlx::Error> {
     let mut tx = pool.begin().await?;
-    let message_changed = old_message != new_message;
+    // `message` is only assigned when the param came in
+    let message_changed = new_message.is_some_and(|m| old_message != Some(m));
 
     let sql = format!(
         "UPDATE discussion_entries \
