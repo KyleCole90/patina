@@ -391,6 +391,7 @@ async fn create_action(call: Call, target: MediaTarget, lang: Option<String>) ->
     let webvtt = convert_srt_to_wvtt(content);
     let save_att_id = att.as_ref().map(|a| a.id).or(mo.attachment_id);
     let now = call.ctx.clock.now_naive();
+    let was_new = existing.is_none();
     let saved = mdb::upsert_media_track(
         pool,
         existing.map(|t| t.id),
@@ -404,6 +405,23 @@ async fn create_action(call: Call, target: MediaTarget, lang: Option<String>) ->
         now,
     )
     .await?;
+    if let Some(aid) = save_att_id {
+        let att_mid = match &att {
+            Some(a) if a.id == aid => a.migration_id.clone(),
+            _ => canvas_db::master_courses::attachment_migration_id(pool, aid).await?,
+        };
+        crate::master_courses::mark_collection_downstream_if_child(
+            pool,
+            "Attachment",
+            aid,
+            att_mid.as_deref(),
+            canvas_db::master_courses::RestrictedModel::MediaTrack,
+            &["attachment_id", "content", "locale", "media_object_id", "webvtt_content"],
+            was_new,
+            now,
+        )
+        .await?;
+    }
 
     if att.is_some() {
         Ok(call.json(media_track_api_json(&saved, &[])))
@@ -475,13 +493,37 @@ async fn destroy_action(
     if att.is_none() {
         return Err(Fallback("media_tracks destroy media_object_api_json Kaltura"));
     }
-    if let Some(tid) = track.attachment_id {
-        if mdb::is_master_course_child_attachment(pool, tid).await? {
-            return Err(Fallback("media_tracks destroy master course child"));
+    let track_att_mid = if let Some(tid) = track.attachment_id {
+        let mid = canvas_db::master_courses::attachment_migration_id(pool, tid).await?;
+        if crate::master_courses::is_editing_restricted(
+            pool,
+            mid.as_deref(),
+            canvas_db::master_courses::RestrictedModel::Attachment,
+            canvas_db::master_courses::EditType::Only(canvas_db::master_courses::LockType::Content),
+        )
+        .await?
+        {
+            return Ok(unauthorized(&call));
         }
-    }
+        Some((tid, mid))
+    } else {
+        None
+    };
     let now = call.ctx.clock.now_naive();
     mdb::delete_media_track(pool, track.id, track.media_object_id, now).await?;
+    if let Some((tid, mid)) = track_att_mid {
+        crate::master_courses::mark_collection_downstream_if_child(
+            pool,
+            "Attachment",
+            tid,
+            mid.as_deref(),
+            canvas_db::master_courses::RestrictedModel::MediaTrack,
+            &[],
+            true,
+            now,
+        )
+        .await?;
+    }
     Ok(call.json(media_track_api_json(&track, &[])))
 }
 
@@ -580,12 +622,22 @@ async fn update_action(
         .filter(|t| t.locale.as_deref().is_none_or(|loc| !new_locales.iter().any(|n| n == loc)))
         .map(|t| t.id)
         .collect();
+    let mut removed_att_mids: Vec<(i64, Option<String>)> = Vec::new();
     for t in &existing {
         if to_remove.contains(&t.id) {
             if let Some(tid) = t.attachment_id {
-                if mdb::is_master_course_child_attachment(pool, tid).await? {
-                    return Err(Fallback("media_tracks update master course child"));
+                let mid = canvas_db::master_courses::attachment_migration_id(pool, tid).await?;
+                if crate::master_courses::is_editing_restricted(
+                    pool,
+                    mid.as_deref(),
+                    canvas_db::master_courses::RestrictedModel::Attachment,
+                    canvas_db::master_courses::EditType::Only(canvas_db::master_courses::LockType::Content),
+                )
+                .await?
+                {
+                    return Ok(unauthorized(&call));
                 }
+                removed_att_mids.push((tid, mid));
             }
         }
     }
@@ -594,13 +646,34 @@ async fn update_action(
     for tid in to_remove {
         mdb::delete_media_track(pool, tid, mo.id, now).await?;
     }
+    for (aid, mid) in removed_att_mids {
+        crate::master_courses::mark_collection_downstream_if_child(
+            pool,
+            "Attachment",
+            aid,
+            mid.as_deref(),
+            canvas_db::master_courses::RestrictedModel::MediaTrack,
+            &[],
+            true,
+            now,
+        )
+        .await?;
+    }
     let save_att_id = att.as_ref().map(|a| a.id).or(mo.attachment_id);
+    let save_att_mid = match save_att_id {
+        Some(aid) => match &att {
+            Some(a) if a.id == aid => a.migration_id.clone(),
+            _ => canvas_db::master_courses::attachment_migration_id(pool, aid).await?,
+        },
+        None => None,
+    };
     for (locale, kind, content) in to_upsert {
         let cur = if let Some(ref a) = att {
             mdb::find_track_for_attachment(pool, a.id, mo.id, &locale).await?
         } else {
             mdb::find_track_for_media_object(pool, mo.id, me, &locale, mo.attachment_id).await?
         };
+        let was_new = cur.is_none();
         let webvtt = convert_srt_to_wvtt(&content);
         mdb::upsert_media_track(
             pool,
@@ -615,6 +688,19 @@ async fn update_action(
             now,
         )
         .await?;
+        if let Some(aid) = save_att_id {
+            crate::master_courses::mark_collection_downstream_if_child(
+                pool,
+                "Attachment",
+                aid,
+                save_att_mid.as_deref(),
+                canvas_db::master_courses::RestrictedModel::MediaTrack,
+                &["attachment_id", "content", "locale", "media_object_id", "webvtt_content"],
+                was_new,
+                now,
+            )
+            .await?;
+        }
     }
 
     // `index`

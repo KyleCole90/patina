@@ -219,8 +219,16 @@ pub(super) async fn check_attachment_media_perm(
     let viewer = viewer_id(call);
     let now = call.ctx.clock.now_naive();
     let domain_root = AccountId(call.ctx.domain_root_account.id);
-    if access_type == "update" && mdb::is_master_course_child_attachment(pool, att.id).await? {
-        return Err(Fallback("master course child attachment restrictions"));
+    if access_type == "update"
+        && crate::master_courses::is_editing_restricted(
+            pool,
+            att.migration_id.as_deref(),
+            canvas_db::master_courses::RestrictedModel::Attachment,
+            canvas_db::master_courses::EditType::Only(canvas_db::master_courses::LockType::Content),
+        )
+        .await?
+    {
+        return Ok(Err(unauthorized(call)));
     }
     let mut perm = FilePerm::load(call, FilesScope { attachments: vec![att.id], ..FilesScope::default() }).await?;
     let allowed = check_attachment_access(pool, &mut perm, &att, viewer, None, None, access_type, domain_root, now).await?;

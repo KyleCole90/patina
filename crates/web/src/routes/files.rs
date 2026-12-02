@@ -885,17 +885,7 @@ async fn render_folder_list(
 /// `MasterCourses::FolderHelper.locked_folder_ids_for_course` (the test cache
 /// is a null store, so it is computed every time).
 async fn locked_folder_ids_for_course(pool: &canvas_db::PgPool, course_id: i64) -> Result<std::collections::HashSet<i64>, Fallback> {
-    let mut locked = vec![];
-    for (folder_id, restrictions) in fdb::child_course_folder_restrictions(pool, course_id).await? {
-        let r = canvas_serializers::attachment::parse_restrictions(restrictions.as_deref())
-            .ok_or(Fallback("blueprint child course folder lock"))?;
-        if let (Some(f), false) = (folder_id, r.is_empty()) {
-            locked.push(f);
-        }
-    }
-    locked.sort_unstable();
-    locked.dedup();
-    Ok(fdb::folders_with_ancestors(pool, &locked).await?.into_iter().collect())
+    Ok(canvas_db::master_courses::locked_folder_ids_for_course(pool, course_id).await?)
 }
 
 async fn render_folder_list_locked(
@@ -1356,16 +1346,7 @@ async fn folder_list_folders_and_files(
         let can_view_hidden = perm
             .ask(|p| p.can_view_hidden_files(ctx, viewer.map(UserId)))
             .await?;
-        let bp_course = if can_view_hidden && folder.context_type == "Course" {
-            if fdb::course_blueprint_status(pool, folder.context_id).await?
-                != fdb::BlueprintStatus::None
-            {
-                return Err(Fallback("blueprint course folders_and_files"));
-            }
-            Some(folder.context_id)
-        } else {
-            None
-        };
+        let bp_course = (can_view_hidden && folder.context_type == "Course").then_some(folder.context_id);
         let base_url = format!("{}/api/v1/folders/{}/all", call.origin, folder.id);
         render_combined_folders_and_files(
             &call,
@@ -1430,12 +1411,7 @@ async fn list_all_folders_and_files_ctx(
     let can_view_hidden = perm
         .ask(|p| p.can_view_hidden_files(rctx.file_context(), viewer.map(UserId)))
         .await?;
-    let pool = call.ctx.app.db.default_pool();
-    if can_view_hidden && rctx.context_type == "Course" {
-        if fdb::course_blueprint_status(pool, rctx.context_id).await? != fdb::BlueprintStatus::None {
-            return Err(Fallback("blueprint course folders_and_files"));
-        }
-    }
+    let bp_course = (can_view_hidden && rctx.context_type == "Course").then_some(rctx.context_id);
     let base_url = format!(
         "{}/api/v1/{}/{}/folders_and_files",
         call.origin,
@@ -1447,7 +1423,7 @@ async fn list_all_folders_and_files_ctx(
         None,
         Some(&rctx),
         can_view_hidden,
-        (rctx.context_type == "Course").then_some(rctx.context_id),
+        bp_course,
         &base_url,
     )
     .await
@@ -1634,8 +1610,17 @@ async fn render_combined_folders_and_files(
 
     let mut items = Vec::with_capacity(page_folders.len() + page_files.len());
     if !page_folders.is_empty() {
+        let locked = match bp_course {
+            Some(cid)
+                if canvas_db::master_courses::course_blueprint_status(pool, cid).await?
+                    == canvas_db::master_courses::BlueprintStatus::Child =>
+            {
+                Some(locked_folder_ids_for_course(pool, cid).await?)
+            }
+            _ => None,
+        };
         if let Value::Array(arr) =
-            render_folder_list(call, page_folders, Some(can_view_hidden)).await?
+            render_folder_list_locked(call, page_folders, Some(can_view_hidden), locked).await?
         {
             items.extend(arr);
         }
@@ -2495,11 +2480,16 @@ async fn folder_api_destroy_inner(call: Call, raw_id: String) -> Outcome {
                 json!({ "message": "Can't delete the root folder" }),
             )));
         }
-        if folder.context_type == "Course"
-            && fdb::course_blueprint_status(pool, folder.context_id).await?
-                == fdb::BlueprintStatus::Child
+        let is_bp_child = folder.context_type == "Course"
+            && canvas_db::master_courses::course_blueprint_status(pool, folder.context_id).await?
+                == canvas_db::master_courses::BlueprintStatus::Child;
+        if is_bp_child
+            && locked_folder_ids_for_course(pool, folder.context_id).await?.contains(&folder.id)
         {
-            return Err(Fallback("blueprint child folder destroy"));
+            return Ok(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({ "message": "Can't delete folder containing files locked by Blueprint Course" }),
+            )));
         }
         if fdb::folder_has_contents(pool, folder.id).await?
             && call.params.get("force") != Some("true")
@@ -2509,8 +2499,23 @@ async fn folder_api_destroy_inner(call: Call, raw_id: String) -> Outcome {
                 json!({ "message": "Can't delete a folder with content" }),
             )));
         }
+        let child_att_ids = if is_bp_child {
+            canvas_db::master_courses::folder_tree_child_attachment_ids(pool, folder.id).await?
+        } else {
+            Vec::new()
+        };
         let now = call.ctx.clock.now_naive();
         fdb::soft_delete_folder_tree(pool, folder.id, now).await?;
+        if !child_att_ids.is_empty() {
+            canvas_db::master_courses::mark_downstream_raw_batch(
+                pool,
+                "Attachment",
+                &child_att_ids,
+                &["manually_deleted", "deleted_at", "updated_at", "modified_at"],
+                now,
+            )
+            .await?;
+        }
         render_single_folder(&call, folder.id, None).await
 }
 
@@ -3851,15 +3856,28 @@ async fn files_destroy_inner(call: Call, raw_id: String) -> Outcome {
                 json!({ "message": "Unauthorized to delete this file" }),
             )));
         }
-        if let Some(ref mid) = att.migration_id {
-            if mid.starts_with("mc_") {
-                if fdb::attachment_master_restrictions(pool, mid).await?.is_some() {
-                    return Err(Fallback("blueprint restricted file destroy"));
-                }
-            }
+        if crate::master_courses::is_editing_restricted(
+            pool,
+            att.migration_id.as_deref(),
+            canvas_db::master_courses::RestrictedModel::Attachment,
+            canvas_db::master_courses::EditType::Any,
+        )
+        .await?
+        {
+            return Ok(unauthorized(&call));
         }
         let now = call.ctx.clock.now_naive();
         fdb::soft_delete_attachment(pool, att.id, now).await?;
+        if canvas_db::master_courses::is_child_content(att.migration_id.as_deref()) {
+            canvas_db::master_courses::mark_downstream_raw(
+                pool,
+                "Attachment",
+                att.id,
+                &["manually_deleted", "deleted_at", "updated_at", "modified_at"],
+                now,
+            )
+            .await?;
+        }
         render_single_attachment(&call, att.id, None, None, &[], true, false, None).await
 }
 
@@ -5505,15 +5523,14 @@ async fn media_preview_page(req: crate::page::Req, kind: &'static str, raw_cid: 
         return Err(Fallback("file_preview rendered template"));
     }
     // `attachment_locked?`: a blueprint child's restricted file
-    if fdb::attachment_has_child_content_tag(pool, att.id).await? {
-        return Err(Fallback("file_preview blueprint child file"));
-    }
+    let bp_locked = canvas_db::master_courses::attachment_locked_for_preview(pool, att.id).await?;
     let shell = Shell::load(&req).await?;
     let prefix = if kind == "Course" { "courses" } else { "users" };
     // `media_preview_attributes`: `data-#{attr}=#{val} `, unquoted
     let mut attrs = format!(
-        "data-attachment_id={} data-bp_locked_attachment=false data-type={} data-download_url=/{prefix}/{}/files/{}/download ",
+        "data-attachment_id={} data-bp_locked_attachment={} data-type={} data-download_url=/{prefix}/{}/files/{}/download ",
         att.id,
+        bp_locked,
         if ct.contains("video") { "video" } else { "audio" },
         rctx.context_id,
         att.id
