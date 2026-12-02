@@ -12,6 +12,7 @@ pub mod dynamic_settings;
 pub mod file_store;
 pub mod i18n;
 pub mod inst_access;
+pub mod master_courses;
 pub mod page;
 pub mod page_view;
 mod policy_flags;
