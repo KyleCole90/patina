@@ -5673,3 +5673,59 @@ pub async fn insert_topic_a11y_issue(
     .fetch_one(conn)
     .await
 }
+
+// --- Wave 16 Batch 2 (discussions_store.rs) ---
+pub async fn find_entry_in_context(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+    entry_id: i64,
+) -> Result<Option<EntryRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT de.id, de.message, de.discussion_topic_id, de.user_id, de.parent_id,
+                de.created_at, de.updated_at, de.attachment_id, de.workflow_state,
+                de.deleted_at, de.editor_id, de.root_entry_id, de.depth,
+                de.rating_count, de.rating_sum, de.root_account_id,
+                de.is_anonymous_author, de.edited_at
+         FROM public.discussion_entries de
+         JOIN public.discussion_topics dt ON dt.id = de.discussion_topic_id
+         WHERE de.id = $1 AND dt.context_type = $2 AND dt.context_id = $3",
+    )
+    .bind(entry_id)
+    .bind(context_type)
+    .bind(context_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn entry_is_read_by_user(
+    pool: &PgPool,
+    entry_id: i64,
+    user_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM public.discussion_entry_participants
+            WHERE discussion_entry_id = $1 AND user_id = $2 AND workflow_state = 'read'
+         )",
+    )
+    .bind(entry_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+
+pub async fn entry_row_json(pool: &PgPool, id: i64) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT row_to_json(t)::text FROM public.discussion_entries t WHERE id = $1")
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+}
+
+pub async fn topic_row_json(pool: &PgPool, id: i64) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT row_to_json(t)::text FROM public.discussion_topics t WHERE id = $1")
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+}

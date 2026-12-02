@@ -17,6 +17,7 @@ pub(crate) mod entries;
 mod external_feeds;
 pub(crate) mod pages;
 mod state;
+mod w16_b2;
 mod topics;
 pub(crate) use topics::{duplicate_topic_rows, schedule_copy_delayed_post};
 
@@ -127,7 +128,7 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/courses/{course_id}/discussion_topics/{id}",
-            ported(get(pages::course_topic_show)),
+            ported(get(pages::course_topic_show).delete(course_web_topic_destroy)),
         )
         .route(
             "/courses/{course_id}/discussion_topics/{id}/",
@@ -135,7 +136,15 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/groups/{group_id}/discussion_topics/{id}",
-            ported(get(pages::group_topic_show)),
+            ported(get(pages::group_topic_show).delete(group_web_topic_destroy)),
+        )
+        .route(
+            "/courses/{course_id}/discussion_entries/{id}",
+            ported(get(course_web_entry_show).delete(course_web_entry_destroy)),
+        )
+        .route(
+            "/groups/{group_id}/discussion_entries/{id}",
+            ported(get(group_web_entry_show).delete(group_web_entry_destroy)),
         )
         .route(
             "/courses/{course_id}/discussion_topics/{id}/edit",
@@ -1994,4 +2003,38 @@ pub(crate) fn page_with_default_per_page(
         page.per_page = default_per_page.clamp(1, MAX_PER_PAGE);
     }
     Some(page)
+}
+
+// ---- Wave 16 Batch 2 web discussion entry/topic handlers ----
+async fn course_web_entry_show(State(app): State<AppState>, Path((cid, id)): Path<(String, String)>, req: Request) -> Response {
+    let wants_json = crate::routes::inbox::wants_json(&req);
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve(app, req, move |call| w16_b2::web_entry_show(call, ContextParam::Course(cid), id, wants_json, xhr)).await
+}
+async fn group_web_entry_show(State(app): State<AppState>, Path((gid, id)): Path<(String, String)>, req: Request) -> Response {
+    let wants_json = crate::routes::inbox::wants_json(&req);
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve(app, req, move |call| w16_b2::web_entry_show(call, ContextParam::Group(gid), id, wants_json, xhr)).await
+}
+async fn course_web_entry_destroy(State(app): State<AppState>, Path((cid, id)): Path<(String, String)>, req: Request) -> Response {
+    let wants_json = crate::routes::inbox::wants_json(&req);
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve_json(app, req, move |call| w16_b2::web_entry_destroy(call, ContextParam::Course(cid), id, wants_json, xhr)).await
+}
+async fn group_web_entry_destroy(State(app): State<AppState>, Path((gid, id)): Path<(String, String)>, req: Request) -> Response {
+    let wants_json = crate::routes::inbox::wants_json(&req);
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve_json(app, req, move |call| w16_b2::web_entry_destroy(call, ContextParam::Group(gid), id, wants_json, xhr)).await
+}
+async fn course_web_topic_destroy(State(app): State<AppState>, Path((cid, id)): Path<(String, String)>, req: Request) -> Response {
+    let wants_json = crate::routes::inbox::wants_json(&req);
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    let headers = req.headers().clone();
+    api::serve_json(app, req, move |call| w16_b2::web_topic_destroy(call, ContextParam::Course(cid), id, headers, wants_json, xhr)).await
+}
+async fn group_web_topic_destroy(State(app): State<AppState>, Path((gid, id)): Path<(String, String)>, req: Request) -> Response {
+    let wants_json = crate::routes::inbox::wants_json(&req);
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    let headers = req.headers().clone();
+    api::serve_json(app, req, move |call| w16_b2::web_topic_destroy(call, ContextParam::Group(gid), id, headers, wants_json, xhr)).await
 }
