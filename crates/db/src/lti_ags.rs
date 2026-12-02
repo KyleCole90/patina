@@ -439,3 +439,387 @@ pub async fn insert_error_report(
 pub async fn touch_course(pool: &PgPool, course_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE public.courses SET updated_at = $2 WHERE id = $1").bind(course_id).bind(now).execute(pool).await.map(drop)
 }
+
+/// `course.active_users.order(:id).select(:id)`: users with an active
+/// enrollment in the course.
+pub async fn nrps_user_ids(pool: &PgPool, course_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT u.id FROM public.users u JOIN public.enrollments e ON e.user_id = u.id
+         WHERE e.course_id = $1 AND e.workflow_state = 'active' ORDER BY u.id",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `course.participating_enrollments.where(user_id:).order(:user_id)`:
+/// (user id, enrollment type).
+pub async fn nrps_enrollments(pool: &PgPool, course_id: i64, user_ids: &[i64]) -> Result<Vec<(i64, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT user_id, type FROM public.enrollments
+         WHERE course_id = $1 AND workflow_state = 'active' AND user_id = ANY($2) ORDER BY user_id, id",
+    )
+    .bind(course_id)
+    .bind(user_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// A member's `users` columns for NRPS.
+#[derive(Clone, Debug, FromRow)]
+pub struct NrpsUser {
+    pub id: i64,
+    pub name: Option<String>,
+    pub sortable_name: Option<String>,
+    pub lti_id: Option<String>,
+    pub lti_context_id: Option<String>,
+    pub avatar_image_url: Option<String>,
+    pub avatar_image_source: Option<String>,
+}
+
+pub async fn nrps_users(pool: &PgPool, ids: &[i64]) -> Result<Vec<NrpsUser>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, name, sortable_name, lti_id, lti_context_id, avatar_image_url, avatar_image_source
+         FROM public.users WHERE id = ANY($1) ORDER BY id",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// `Course.not_completed.exists?(id)`: not completed, not past its own
+/// conclude date, nor (without one) its term's end.
+pub async fn course_not_completed(pool: &PgPool, course_id: i64, now: NaiveDateTime) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.courses c JOIN public.enrollment_terms t ON t.id = c.enrollment_term_id
+         WHERE c.id = $1 AND c.workflow_state <> 'completed'
+           AND (c.conclude_at IS NULL OR c.conclude_at >= $2)
+           AND (c.conclude_at IS NOT NULL OR t.end_at IS NULL OR t.end_at >= $2))",
+    )
+    .bind(course_id)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
+
+/// An active `lti_notice_handlers` row: (notice type, url, max batch size).
+pub async fn notice_handlers(pool: &PgPool, tool_id: i64) -> Result<Vec<(String, String, Option<i32>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT notice_type, url, max_batch_size FROM public.lti_notice_handlers
+         WHERE context_external_tool_id = $1 AND workflow_state = 'active' ORDER BY id",
+    )
+    .bind(tool_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `tool.lti_notice_handlers.active.where(notice_type:).destroy_all`
+/// (soft delete, one row at a time in id order).
+pub async fn delete_notice_handlers(pool: &PgPool, tool_id: i64, notice_type: &str, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM public.lti_notice_handlers
+         WHERE context_external_tool_id = $1 AND workflow_state = 'active' AND notice_type = $2 ORDER BY id",
+    )
+    .bind(tool_id)
+    .bind(notice_type)
+    .fetch_all(pool)
+    .await?;
+    for id in ids {
+        sqlx::query("UPDATE public.lti_notice_handlers SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1")
+            .bind(id)
+            .bind(now)
+            .execute(pool)
+            .await?;
+    }
+    Ok(())
+}
+
+pub async fn insert_notice_handler(
+    pool: &PgPool,
+    tool_id: i64,
+    account_id: i64,
+    root_account_id: i64,
+    notice_type: &str,
+    url: &str,
+    max_batch_size: Option<i32>,
+    now: NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO public.lti_notice_handlers
+           (account_id, notice_type, url, workflow_state, root_account_id, context_external_tool_id, created_at, updated_at, max_batch_size)
+         VALUES ($1, $2, $3, 'active', $4, $5, $6, $6, $7) RETURNING id",
+    )
+    .bind(account_id)
+    .bind(notice_type)
+    .bind(url)
+    .bind(root_account_id)
+    .bind(tool_id)
+    .bind(now)
+    .bind(max_batch_size)
+    .fetch_one(pool)
+    .await
+}
+
+/// `User.active.find_by(lti_id:)`: (id, root_account_ids).
+pub async fn active_user_by_lti_id(pool: &PgPool, lti_id: &str) -> Result<Option<(i64, Vec<i64>)>, sqlx::Error> {
+    sqlx::query_as("SELECT id, root_account_ids FROM public.users WHERE lti_id = $1 AND workflow_state <> 'deleted' LIMIT 1")
+        .bind(lti_id)
+        .fetch_optional(pool)
+        .await
+}
+
+/// `user_eulas_scope.where(timestamp: from..).exists?`
+pub async fn eula_acceptance_since(pool: &PgPool, user_id: i64, tool_id: i64, from: NaiveDateTime) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.lti_asset_processor_eula_acceptances
+         WHERE user_id = $1 AND context_external_tool_id = $2 AND workflow_state = 'active' AND timestamp >= $3)",
+    )
+    .bind(user_id)
+    .bind(tool_id)
+    .bind(from)
+    .fetch_one(pool)
+    .await
+}
+
+/// `destroy_all` on a tool's acceptances (all of them, or one user's
+/// active ones): soft deletes, one row at a time in id order.
+pub async fn delete_eula_acceptances(pool: &PgPool, tool_id: i64, user_id: Option<i64>, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM public.lti_asset_processor_eula_acceptances
+         WHERE context_external_tool_id = $1 AND workflow_state = 'active' AND ($2::bigint IS NULL OR user_id = $2) ORDER BY id",
+    )
+    .bind(tool_id)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?;
+    for id in ids {
+        sqlx::query("UPDATE public.lti_asset_processor_eula_acceptances SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1")
+            .bind(id)
+            .bind(now)
+            .execute(pool)
+            .await?;
+    }
+    Ok(())
+}
+
+pub async fn insert_eula_acceptance(
+    pool: &PgPool,
+    user_id: i64,
+    tool_id: i64,
+    root_account_id: i64,
+    accepted: bool,
+    timestamp: NaiveDateTime,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO public.lti_asset_processor_eula_acceptances
+           (user_id, accepted, timestamp, context_external_tool_id, workflow_state, created_at, updated_at, root_account_id)
+         VALUES ($1, $2, $3, $4, 'active', $5, $5, $6)",
+    )
+    .bind(user_id)
+    .bind(accepted)
+    .bind(timestamp)
+    .bind(tool_id)
+    .bind(now)
+    .bind(root_account_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// The columns `account_json(read_only: true)` reads.
+#[derive(Clone, Debug, FromRow)]
+pub struct LookupAccount {
+    pub id: i64,
+    pub name: Option<String>,
+    pub parent_account_id: Option<i64>,
+    pub root_account_id: Option<i64>,
+    pub workflow_state: String,
+    pub uuid: Option<String>,
+    pub default_time_zone: Option<String>,
+}
+
+pub async fn lookup_account(pool: &PgPool, id: i64) -> Result<Option<LookupAccount>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, name, parent_account_id, root_account_id, workflow_state, uuid, default_time_zone
+         FROM public.accounts WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `context_type.find_by(lti_context_id:)`: the id of the course or
+/// account with this opaque id.
+pub async fn context_by_lti_context_id(pool: &PgPool, table: &str, lti_context_id: &str) -> Result<Option<i64>, sqlx::Error> {
+    let sql = match table {
+        "courses" => "SELECT id FROM public.courses WHERE lti_context_id = $1 LIMIT 1",
+        _ => "SELECT id FROM public.accounts WHERE lti_context_id = $1 LIMIT 1",
+    };
+    sqlx::query_scalar(sql).bind(lti_context_id).fetch_optional(pool).await
+}
+
+/// A `feature_flags` row as `as_json` renders it (columns in table order).
+#[derive(Clone, Debug, FromRow)]
+pub struct FeatureFlagJson {
+    pub id: i64,
+    pub context_id: i64,
+    pub context_type: String,
+    pub feature: String,
+    pub state: String,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+    pub root_account_ids: Vec<i64>,
+}
+
+pub async fn feature_flag_json(pool: &PgPool, id: i64) -> Result<Option<FeatureFlagJson>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, context_id, context_type, feature, state, created_at, updated_at, root_account_ids
+         FROM public.feature_flags WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// An active `lti_asset_processors` row with its assignment's course.
+#[derive(Clone, Debug, FromRow)]
+pub struct AssetProcessor {
+    pub id: i64,
+    pub assignment_id: i64,
+    pub context_external_tool_id: i64,
+    pub root_account_id: i64,
+    pub course_id: i64,
+}
+
+pub async fn active_asset_processor(pool: &PgPool, id: i64) -> Result<Option<AssetProcessor>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT p.id, p.assignment_id, p.context_external_tool_id, p.root_account_id, a.context_id AS course_id
+         FROM public.lti_asset_processors p JOIN public.assignments a ON a.id = p.assignment_id
+         WHERE p.id = $1 AND p.workflow_state = 'active' AND a.context_type = 'Course'",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// An `lti_assets` row by uuid, with its submission's assignment, attempt and body.
+#[derive(Clone, Debug, FromRow)]
+pub struct Asset {
+    pub id: i64,
+    pub attachment_id: Option<i64>,
+    pub discussion_entry_version_id: Option<i64>,
+    pub submission_attempt: Option<i32>,
+    pub assignment_id: Option<i64>,
+    pub attempt: Option<i32>,
+    pub body: Option<String>,
+}
+
+pub async fn asset_by_uuid(pool: &PgPool, uuid: &str) -> Result<Option<Asset>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT x.id, x.attachment_id, x.discussion_entry_version_id, x.submission_attempt,
+                s.assignment_id, s.attempt, s.body
+         FROM public.lti_assets x LEFT JOIN public.submissions s ON s.id = x.submission_id
+         WHERE x.uuid::text = $1 LIMIT 1",
+    )
+    .bind(uuid)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `reports_scope.where("timestamp > ?", ts).exists?` (any state).
+pub async fn newer_asset_report(pool: &PgPool, processor_id: i64, asset_id: i64, report_type: &str, ts: NaiveDateTime) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.lti_asset_reports
+         WHERE lti_asset_processor_id = $1 AND lti_asset_id = $2 AND report_type = $3 AND timestamp > $4)",
+    )
+    .bind(processor_id)
+    .bind(asset_id)
+    .bind(report_type)
+    .bind(ts)
+    .fetch_one(pool)
+    .await
+}
+
+/// `reports_scope.where(timestamp: ..ts).destroy_all`: soft deletes, one row
+/// at a time in id order (rows already deleted don't change).
+pub async fn delete_asset_reports_upto(pool: &PgPool, processor_id: i64, asset_id: i64, report_type: &str, ts: NaiveDateTime, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM public.lti_asset_reports
+         WHERE lti_asset_processor_id = $1 AND lti_asset_id = $2 AND report_type = $3 AND timestamp <= $4
+           AND workflow_state <> 'deleted' ORDER BY id",
+    )
+    .bind(processor_id)
+    .bind(asset_id)
+    .bind(report_type)
+    .bind(ts)
+    .fetch_all(pool)
+    .await?;
+    for id in ids {
+        sqlx::query("UPDATE public.lti_asset_reports SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1")
+            .bind(id)
+            .bind(now)
+            .execute(pool)
+            .await?;
+    }
+    Ok(())
+}
+
+/// The columns `create_report` sets.
+pub struct NewAssetReport<'a> {
+    pub report_type: &'a str,
+    pub timestamp: NaiveDateTime,
+    pub title: Option<&'a str>,
+    pub comment: Option<&'a str>,
+    pub indication_color: Option<&'a str>,
+    pub indication_alt: Option<&'a str>,
+    pub processing_progress: &'a str,
+    pub error_code: Option<&'a str>,
+    pub priority: i32,
+    pub extensions: &'a str,
+    pub asset_id: i64,
+    pub processor_id: i64,
+    pub root_account_id: i64,
+    pub result: Option<&'a str>,
+    pub visible_to_owner: bool,
+}
+
+pub async fn insert_asset_report(pool: &PgPool, r: &NewAssetReport<'_>, now: NaiveDateTime) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO public.lti_asset_reports
+           (report_type, timestamp, title, comment, indication_color, indication_alt, processing_progress, error_code,
+            priority, extensions, lti_asset_id, lti_asset_processor_id, workflow_state, created_at, updated_at,
+            root_account_id, result, visible_to_owner)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, 'active', $13, $13, $14, $15, $16) RETURNING id",
+    )
+    .bind(r.report_type)
+    .bind(r.timestamp)
+    .bind(r.title)
+    .bind(r.comment)
+    .bind(r.indication_color)
+    .bind(r.indication_alt)
+    .bind(r.processing_progress)
+    .bind(r.error_code)
+    .bind(r.priority)
+    .bind(r.extensions)
+    .bind(r.asset_id)
+    .bind(r.processor_id)
+    .bind(now)
+    .bind(r.root_account_id)
+    .bind(r.result)
+    .bind(r.visible_to_owner)
+    .fetch_one(pool)
+    .await
+}
+
+/// `developer_key.update!(public_jwk:)`: the jsonb column and `set_require_scopes`.
+pub async fn update_public_jwk(pool: &PgPool, id: i64, jwk: Option<&str>, require_scopes: bool, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.developer_keys SET public_jwk = $2::jsonb, require_scopes = $3, updated_at = $4 WHERE id = $1")
+        .bind(id)
+        .bind(jwk)
+        .bind(require_scopes)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    Ok(())
+}

@@ -73,7 +73,7 @@ pub fn stringify_ids(value: &mut Value) {
 /// `escape_html_entities_in_json`: `<`, `>`, `&`, U+2028 and U+2029 become
 /// `\uXXXX`. None of them is JSON syntax, so escaping the encoded text is
 /// the same as escaping each string.
-fn escape_html_entities(json: &str) -> String {
+pub(crate) fn escape_html_entities(json: &str) -> String {
     let mut out = String::with_capacity(json.len());
     for c in json.chars() {
         match c {

@@ -345,7 +345,8 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, ho
         return Err(Fallback("AGS scores result_maximum missing (RecordInvalid)"));
     }
     // the grade writes (`submit_homework`, `grade_student`) differ from Rails
-    // here: the submission's stream item, score statistics, version order
+    // here: the submission's stream item, score statistics, user touch and
+    // version YAML (`submissions_grading` has no tool-grader save path yet)
     if is_assignment_li {
         return Err(Fallback("AGS scores on an assignment's line item (grade writes)"));
     }
@@ -391,6 +392,8 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, ho
     let checkpoints = flags.feature_enabled(&account, "discussion_checkpoints").await?;
     let ek = call.app.encryption_keys.first().cloned().ok_or(Fallback("encryption_key missing"))?;
     let post_manually = asg.post_manually.unwrap_or(false);
+    // `RequestContextGenerator.request_id`: a fresh uuid per request
+    let request_id = crate::routes::assignments::random_uuid_v4()?;
     let grade_err = |e: sg::GradeError| match e {
         sg::GradeError::Fallback(why) => Fallback(why),
         sg::GradeError::Db(e) => Fallback::from(e),
@@ -417,7 +420,7 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, ho
             post_manually,
             discussion_checkpoints_enabled: checkpoints,
             encryption_key: &ek,
-            request_id: "MISSING",
+            request_id: &request_id,
         };
         // a human grade a late policy could change would update the result
         if existing_sub.as_ref().is_some_and(|s| s.score.is_some() && !s.grader_id.is_some_and(|g| g < 0)) {
@@ -447,7 +450,7 @@ async fn create_action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, ho
             post_manually,
             discussion_checkpoints_enabled: checkpoints,
             grader_is_account_admin: false,
-            request_id: "MISSING",
+            request_id: &request_id,
         };
         // `rescue Assignment::GradeError => e`: 422 with its message
         let ids = match sg::grade_student(pool, asg.id, user, &opts, now).await {

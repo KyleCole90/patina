@@ -162,15 +162,17 @@ pub(crate) struct Advantage {
     pub site_admin: Option<i64>,
 }
 
-/// `before_action :verify_access_token, :verify_developer_key,
-/// :verify_access_scope, :verify_active_in_account, :verify_context,
-/// :verify_tool` for a course's service. `Err(response)` is the error Rails
-/// renders.
-pub(crate) async fn authorize(
+/// `verify_access_token`, `verify_developer_key` and `verify_access_scope`
+/// (`LtiServices`): the token's developer key.
+pub(crate) struct AuthedKey {
+    pub dk_global: i64,
+    pub key: canvas_db::dev_keys_store::Key,
+}
+
+pub(crate) async fn authenticate(
     call: &ServiceCall,
-    raw_course_id: &str,
     scopes_ok: impl Fn(&[String]) -> bool,
-) -> Result<Result<Advantage, Response>, Fallback> {
+) -> Result<Result<AuthedKey, Response>, Fallback> {
     let pool = &call.pool;
     let Some(raw) = raw_token(call.authorization.as_deref(), call.params.get("access_token")) else {
         return Ok(Err(render_error(StatusCode::UNAUTHORIZED, "unauthorized", "Missing access token")));
@@ -206,6 +208,54 @@ pub(crate) async fn authorize(
     if !scopes_ok(&token.scopes) {
         return Ok(Err(render_error(StatusCode::UNAUTHORIZED, "unauthorized", "Insufficient permissions")));
     }
+    Ok(Ok(AuthedKey { dk_global, key }))
+}
+
+/// `developer_key.usable_in_context?(context)` for a context in
+/// `account_id`'s chain under `root_account_id`.
+pub(crate) async fn usable_in(call: &ServiceCall, key: &canvas_db::dev_keys_store::Key, account_id: i64, root_account_id: i64) -> Result<bool, Fallback> {
+    let pool = &call.pool;
+    let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
+    let flags = FlagEnv {
+        pool,
+        registry: &call.app.flags,
+        site_admin_id: site_admin,
+        domain_root_account_id: call.domain_root_account_id.or(Some(root_account_id)),
+        local: call.app.test_mode,
+    };
+    let root_target = Target::account(&flags, root_account_id).await?;
+    if canvas_db::settings::get(pool, "dev_key_test_cluster_checks_enabled").await?.is_some_and(|v| !v.trim().is_empty())
+        && key.test_cluster_only
+    {
+        return Err(Fallback("advantage test cluster key"));
+    }
+    Ok(if key.is_lti_key && flags.feature_enabled(&root_target, "lti_deactivate_registrations").await? {
+        match key.lti_registration_id {
+            Some(id) => canvas_db::dev_keys_lti::registration(pool, id).await?.is_some_and(|r| r.workflow_state == "active"),
+            None => false,
+        }
+    } else {
+        let chain = db::account_chain(pool, account_id).await?;
+        let root_first: Vec<i64> = chain.iter().rev().map(|a| a.id).collect();
+        let binding = canvas_db::dev_keys_store::binding_for(pool, key, site_admin.unwrap_or(0), &root_first).await?;
+        binding.is_some_and(|b| b.workflow_state == "on")
+    })
+}
+
+/// `before_action :verify_access_token, :verify_developer_key,
+/// :verify_access_scope, :verify_active_in_account, :verify_context,
+/// :verify_tool` for a course's service. `Err(response)` is the error Rails
+/// renders.
+pub(crate) async fn authorize(
+    call: &ServiceCall,
+    raw_course_id: &str,
+    scopes_ok: impl Fn(&[String]) -> bool,
+) -> Result<Result<Advantage, Response>, Fallback> {
+    let pool = &call.pool;
+    let AuthedKey { dk_global, key } = match authenticate(call, scopes_ok).await? {
+        Ok(k) => k,
+        Err(res) => return Ok(Err(res)),
+    };
     // `Course.find(params[:course_id])`
     let Some(course_id) = raw_course_id.parse::<i64>().ok().map(|id| id % canvas_core::id::IDS_PER_SHARD) else {
         return Err(Fallback("advantage non-numeric course id"));
@@ -213,57 +263,110 @@ pub(crate) async fn authorize(
     let Some(course) = db::find_course(pool, course_id).await? else {
         return Ok(Err(not_found()));
     };
-    // `developer_key.usable_in_context?(context)`
     let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
-    let flags = FlagEnv {
-        pool,
-        registry: &call.app.flags,
-        site_admin_id: site_admin,
-        domain_root_account_id: call.domain_root_account_id.or(Some(course.root_account_id)),
-        local: call.app.test_mode,
-    };
-    let root_target = Target::account(&flags, course.root_account_id).await?;
-    if canvas_db::settings::get(pool, "dev_key_test_cluster_checks_enabled").await?.is_some_and(|v| !v.trim().is_empty())
-        && key.test_cluster_only
-    {
-        return Err(Fallback("advantage test cluster key"));
-    }
-    let usable = if key.is_lti_key && flags.feature_enabled(&root_target, "lti_deactivate_registrations").await? {
-        match key.lti_registration_id {
-            Some(id) => canvas_db::dev_keys_lti::registration(pool, id).await?.is_some_and(|r| r.workflow_state == "active"),
-            None => false,
-        }
-    } else {
-        let chain = db::account_chain(pool, course.account_id).await?;
-        let root_first: Vec<i64> = chain.iter().rev().map(|a| a.id).collect();
-        let binding = canvas_db::dev_keys_store::binding_for(pool, &key, site_admin.unwrap_or(0), &root_first).await?;
-        binding.is_some_and(|b| b.workflow_state == "on")
-    };
-    if !usable {
+    if !usable_in(call, &key, course.account_id, course.root_account_id).await? {
         return Ok(Err(render_error(StatusCode::UNAUTHORIZED, "unauthorized", "Invalid Developer Key")));
     }
     if course.workflow_state == "deleted" {
         return Ok(Err(render_error(StatusCode::NOT_FOUND, "not_found", "Context is deleted or not found")));
     }
-    // `Lti::ContextToolFinder.new(context, base_scope: order(:id).where(developer_key:)).all_tools_scope_union.take`
-    let chain = db::account_chain(pool, course.account_id).await?;
+    let tool = match find_tool(call, key.id, Some(course.id), course.account_id, course.root_account_id).await? {
+        Ok(t) => t,
+        Err(res) => return Ok(Err(res)),
+    };
+    Ok(Ok(Advantage { dk_global, course, tool, site_admin }))
+}
+
+/// `verify_tool`: `Lti::ContextToolFinder.new(context, base_scope:
+/// order(:id).where(developer_key:)).all_tools_scope_union.take` for a
+/// course (`course_id`) or an account context in `account_id`'s chain.
+pub(crate) async fn find_tool(
+    call: &ServiceCall,
+    key_id: i64,
+    course_id: Option<i64>,
+    account_id: i64,
+    root_account_id: i64,
+) -> Result<Result<ExternalToolRow, Response>, Fallback> {
+    let pool = &call.pool;
+    let chain = db::account_chain(pool, account_id).await?;
     let account_ids: Vec<i64> = chain.iter().map(|a| a.id).collect();
-    let mut tools: Vec<ExternalToolRow> = db::list_active_tools_for_contexts(pool, &[course.id], &account_ids, &[])
+    let courses: Vec<i64> = course_id.into_iter().collect();
+    let mut tools: Vec<ExternalToolRow> = db::list_active_tools_for_contexts(pool, &courses, &account_ids, &[])
         .await?
         .into_iter()
-        .filter(|t| t.developer_key_id == Some(key.id))
+        .filter(|t| t.developer_key_id == Some(key_id))
         .collect();
-    if flags.feature_enabled(&root_target, "lti_registrations_next").await? {
-        let paths = super::lti_apps::context_control_paths(&account_ids, Some(course.id));
+    if root_flag(call, root_account_id, "lti_registrations_next").await? {
+        let paths = super::lti_apps::context_control_paths(&account_ids, course_id);
         let available = db::context_control_available_deployment_ids(pool, &paths).await?;
         tools.retain(|t| t.lti_version == "1.1" || available.contains(&t.id));
     }
-    let tool = match tools.len() {
-        0 => return Ok(Err(render_error(StatusCode::UNAUTHORIZED, "unauthorized", "Access Token not linked to a Tool associated with this Context"))),
-        1 => tools.remove(0),
+    Ok(match tools.len() {
+        0 => Err(render_error(StatusCode::UNAUTHORIZED, "unauthorized", "Access Token not linked to a Tool associated with this Context")),
+        1 => Ok(tools.remove(0)),
         _ => return Err(Fallback("advantage several tools for the key")),
+    })
+}
+
+/// A tool found by its id param (`ContextExternalTool.active`) and its
+/// own context, which tool-scoped services use as theirs.
+pub(crate) struct ToolContext {
+    pub tool: ExternalToolRow,
+    /// `related_account`: the account, or the course's account
+    pub account_id: i64,
+    pub root_account_id: i64,
+    pub deleted: bool,
+    pub lti_context_id: Option<String>,
+}
+
+pub(crate) async fn tool_context(call: &ServiceCall, raw_tool_id: &str) -> Result<Option<ToolContext>, Fallback> {
+    let pool = &call.pool;
+    let shard = call.default_shard().await?;
+    let Ok(tool_id) = call.local_id(raw_tool_id, shard) else {
+        return Err(Fallback("advantage non-numeric tool id"));
     };
-    Ok(Ok(Advantage { dk_global, course, tool, site_admin }))
+    let Some(tool) = db::find_external_tool(pool, tool_id).await?.filter(|t| !matches!(t.workflow_state.as_str(), "deleted" | "disabled")) else {
+        return Ok(None);
+    };
+    let (account_id, root_account_id, deleted, lti_context_id) = match (tool.context_type.as_deref(), tool.context_id) {
+        (Some("Course"), Some(id)) => {
+            let c = db::find_course(pool, id).await?.ok_or(Fallback("advantage tool course"))?;
+            (c.account_id, c.root_account_id, c.workflow_state == "deleted", c.lti_context_id)
+        }
+        (Some("Account"), Some(id)) => {
+            let a = db::find_account(pool, id).await?.ok_or(Fallback("advantage tool account"))?;
+            let root = if a.is_root() { a.id } else { a.root_account_id.unwrap_or(a.id) };
+            (a.id, root, a.workflow_state == "deleted", a.lti_context_id)
+        }
+        _ => return Err(Fallback("advantage tool context")),
+    };
+    Ok(Some(ToolContext { tool, account_id, root_account_id, deleted, lti_context_id }))
+}
+
+/// `verify_active_in_account` and `verify_context` for a tool's context.
+pub(crate) async fn verify_tool_context(call: &ServiceCall, key: &AuthedKey, t: &ToolContext) -> Result<Option<Response>, Fallback> {
+    if !usable_in(call, &key.key, t.account_id, t.root_account_id).await? {
+        return Ok(Some(render_error(StatusCode::UNAUTHORIZED, "unauthorized", "Invalid Developer Key")));
+    }
+    if t.deleted {
+        return Ok(Some(render_error(StatusCode::NOT_FOUND, "not_found", "Context is deleted or not found")));
+    }
+    Ok(None)
+}
+
+/// `root_account.feature_enabled?(flag)`
+pub(crate) async fn root_flag(call: &ServiceCall, root_account_id: i64, flag: &str) -> Result<bool, Fallback> {
+    let pool = &call.pool;
+    let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
+    let flags = FlagEnv {
+        pool,
+        registry: &call.app.flags,
+        site_admin_id: site_admin,
+        domain_root_account_id: call.domain_root_account_id.or(Some(root_account_id)),
+        local: call.app.test_mode,
+    };
+    let target = Target::account(&flags, root_account_id).await?;
+    Ok(flags.feature_enabled(&target, flag).await?)
 }
 
 /// `any_of(*scopes)`

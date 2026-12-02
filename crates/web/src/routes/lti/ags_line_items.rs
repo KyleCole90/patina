@@ -119,7 +119,7 @@ pub(super) async fn serialize(call: &ServiceCall, li: &LineItem, host: &str, raw
 }
 
 pub(super) fn json_with(status: StatusCode, body: &Value, content_type: &'static str) -> Response {
-    let mut res = axum::response::IntoResponse::into_response((status, body.to_string()));
+    let mut res = axum::response::IntoResponse::into_response((status, crate::api::json::escape_html_entities(&body.to_string())));
     res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
     res
 }
