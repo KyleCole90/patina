@@ -1245,6 +1245,30 @@ pub(crate) async fn render_unauthorized_no_context(
     unauthorized_page_inner(req, shell, headers, Box::new(|p| p), None, None, false, false).await
 }
 
+/// The unauthorized page when `@context` is the current user (the implicit
+/// context of bare `/files/:id` routes, on the files tab).
+pub(crate) async fn render_unauthorized_user_context(
+    req: &Req,
+    shell: &Shell,
+    headers: &axum::http::HeaderMap,
+    me: i64,
+) -> Result<Response, Fallback> {
+    let current_context = serde_json::json!({
+        "id": me.to_string(),
+        "name": shell.user.short_name(),
+        "type": "User",
+        "url": format!("{}://{}/about/{me}", req.scheme, req.host),
+    });
+    let wrap = Box::new(move |mut p: Page| {
+        p.user_current_context = Some(current_context);
+        p.context_asset = Some(format!("user_{me}"));
+        // the message shows, yet the js_env still comes from the view
+        p.js_env_from_view = true;
+        p
+    });
+    unauthorized_page_inner(req, shell, headers, wrap, None, Some("files"), false, true).await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn unauthorized_page_inner(
     req: &Req,
