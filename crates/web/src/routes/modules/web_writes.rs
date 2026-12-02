@@ -675,9 +675,6 @@ pub(crate) async fn update_module_action(
     if course_has_course_paces_setting(&course) {
         return Err(Fallback("context_modules#update with course_paces"));
     }
-    if mdb::is_child_course(pool, course.id).await? {
-        return Err(Fallback("context_modules#update blueprint child restrictions"));
-    }
     let p = |k: &str| call.params.value(&format!("context_module[{k}]"));
 
     let name: Option<String> = match p("name") {
@@ -877,6 +874,34 @@ pub(crate) async fn update_module_action(
         || new_prereqs != old_prereqs
         || new_reqs != old_reqs;
     let now = call.ctx.clock.now_naive();
+    let cm_mid = canvas_db::master_courses::content_migration_id(pool, "ContextModule", cm.id).await?;
+    let mut mc_changed: Vec<&'static str> = Vec::new();
+    if new_prereqs != old_prereqs {
+        mc_changed.push("prerequisites");
+    }
+    if new_reqs != old_reqs {
+        mc_changed.push("completion_requirements");
+    }
+    if requirement_count != cm.requirement_count {
+        mc_changed.push("requirement_count");
+    }
+    if require_seq != cm.require_sequential_progress {
+        mc_changed.push("require_sequential_progress");
+    }
+    if let Some(msg) = crate::master_courses::check_child_write_restrictions(
+        pool,
+        cm_mid.as_deref(),
+        canvas_db::master_courses::RestrictedModel::ContextModule,
+        &mc_changed,
+    )
+    .await?
+    {
+        return Ok(super::web_status_json(
+            &call,
+            axum::http::StatusCode::BAD_REQUEST,
+            crate::master_courses::locked_error_active_model_json(&msg),
+        ));
+    }
     if changed {
         mdb::update_context_module_settings(
             pool,
@@ -888,6 +913,17 @@ pub(crate) async fn update_module_action(
             &mdb::dump_completion_requirements(&new_reqs),
             completion_events.as_deref(),
             requirement_count,
+            now,
+        )
+        .await?;
+        crate::master_courses::mark_downstream_if_child(
+            pool,
+            "ContextModule",
+            cm.id,
+            cm_mid.as_deref(),
+            canvas_db::master_courses::RestrictedModel::ContextModule,
+            &mc_changed,
+            false,
             now,
         )
         .await?;
@@ -921,8 +957,11 @@ pub(crate) async fn update_module_action(
             || new_reqs.iter().any(|r| !old_reqs.contains(r))
             || new_prereqs.iter().any(|r| !old_prereqs.contains(r)));
     let mut body = module_with_tags_and_perms(&call, &course, &cm, me).await?;
-    if relock {
-        if let Some(inner) = body.get_mut("context_module").and_then(Value::as_object_mut) {
+    if let Some(inner) = body.get_mut("context_module").and_then(Value::as_object_mut) {
+        if let Some(ref mid) = cm_mid {
+            inner.insert("migration_id".into(), Value::String(mid.clone()));
+        }
+        if relock {
             inner.insert("relock_warning".into(), Value::Bool(true));
         }
     }

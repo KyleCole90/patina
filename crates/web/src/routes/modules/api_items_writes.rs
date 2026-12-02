@@ -720,9 +720,6 @@ pub(super) async fn update_action(
     if course_has_course_paces_setting(&course) {
         return Err(Fallback("module_items_api update with course_paces"));
     }
-    if mdb::is_child_course(pool, course.id).await? {
-        return Err(Fallback("module_items_api update blueprint child"));
-    }
 
     let ct = tag.content_type_str();
     let title_param: Option<&str> = match mi.get("title") {
@@ -883,6 +880,48 @@ pub(super) async fn update_action(
         | PublishPlan::WikiPage { target_state, .. } => (*target_state).to_string(),
     };
 
+    let tag_mid = canvas_db::master_courses::content_migration_id(pool, "ContentTag", tag.id).await?;
+    let mut tag_mc_changed: Vec<&'static str> = Vec::new();
+    if new_wf_state != tag.workflow_state {
+        tag_mc_changed.push("workflow_state");
+    }
+    if reassociated_tool.is_some() && reassociated_tool != tag.content_id {
+        tag_mc_changed.push("content_id");
+    }
+    if new_url != tag.url {
+        tag_mc_changed.push("url");
+    }
+    if new_tab != tag.new_tab {
+        tag_mc_changed.push("new_tab");
+    }
+    if let Some(msg) = crate::master_courses::check_child_write_restrictions(
+        pool,
+        tag_mid.as_deref(),
+        canvas_db::master_courses::RestrictedModel::ContentTag,
+        &tag_mc_changed,
+    )
+    .await?
+    {
+        return Ok(call.enc.render(
+            axum::http::StatusCode::BAD_REQUEST,
+            crate::master_courses::locked_error_active_model_json(&msg),
+        ));
+    }
+    if new_title != tag.title
+        && crate::master_courses::content_tag_title_locked(
+            pool,
+            tag.content_type.as_deref(),
+            tag.content_id,
+        )
+        .await?
+    {
+        let msg = "cannot change title - associated content locked by Master Course";
+        return Ok(call.enc.render(
+            axum::http::StatusCode::BAD_REQUEST,
+            json!({ "errors": { "title": [{ "attribute": "title", "message": msg, "type": msg }] } }),
+        ));
+    }
+
     let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
     if moving_module {
         mdb::tag_remove_from_list(&mut tx, old_cm_id, tag.id, cur_position, now).await?;
@@ -986,6 +1025,18 @@ pub(super) async fn update_action(
     }
 
     tx.commit().await?;
+
+    crate::master_courses::mark_downstream_if_child(
+        pool,
+        "ContentTag",
+        tag.id,
+        tag_mid.as_deref(),
+        canvas_db::master_courses::RestrictedModel::ContentTag,
+        &tag_mc_changed,
+        false,
+        now,
+    )
+    .await?;
 
     if invalid_req {
         // `@tag.save && set_position && set_completion_requirement` fails on the last step:

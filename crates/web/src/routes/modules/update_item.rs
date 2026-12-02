@@ -163,11 +163,6 @@ pub(crate) async fn update_item_action(
     if course_has_course_paces_setting(&course) {
         return Err(Fallback("context_modules#update_item with course_paces"));
     }
-    if mdb::is_child_course(pool, course.id).await? {
-        return Err(Fallback(
-            "context_modules#update_item blueprint child restrictions",
-        ));
-    }
 
     let is_horizon = is_horizon_course(&perm, &course).await?;
     let ct = tag.content_type_str();
@@ -291,8 +286,45 @@ pub(crate) async fn update_item_action(
         || new_url != tag.url
         || new_indent != tag.indent
         || new_tab != tag.new_tab;
+    let tag_mid = canvas_db::master_courses::content_migration_id(pool, "ContentTag", tag.id).await?;
+    let mut tag_mc_changed: Vec<&'static str> = Vec::new();
+    if new_url != tag.url {
+        tag_mc_changed.push("url");
+    }
+    if new_tab != tag.new_tab {
+        tag_mc_changed.push("new_tab");
+    }
+    if let Some(msg) = crate::master_courses::check_child_write_restrictions(
+        pool,
+        tag_mid.as_deref(),
+        canvas_db::master_courses::RestrictedModel::ContentTag,
+        &tag_mc_changed,
+    )
+    .await?
+    {
+        return Ok(super::web_status_json(
+            &call,
+            axum::http::StatusCode::BAD_REQUEST,
+            crate::master_courses::locked_error_active_model_json(&msg),
+        ));
+    }
+    if new_title != tag.title
+        && crate::master_courses::content_tag_title_locked(
+            pool,
+            tag.content_type.as_deref(),
+            tag.content_id,
+        )
+        .await?
+    {
+        let msg = "cannot change title - associated content locked by Master Course";
+        return Ok(super::web_status_json(
+            &call,
+            axum::http::StatusCode::BAD_REQUEST,
+            serde_json::json!({ "errors": { "title": [{ "attribute": "title", "message": msg, "type": msg }] } }),
+        ));
+    }
     let saved_tag = if tag_changed {
-        mdb::update_content_tag_fields(
+        let saved = mdb::update_content_tag_fields(
             pool,
             tag.id,
             new_title.as_deref(),
@@ -301,7 +333,19 @@ pub(crate) async fn update_item_action(
             new_tab,
             now,
         )
-        .await?
+        .await?;
+        crate::master_courses::mark_downstream_if_child(
+            pool,
+            "ContentTag",
+            tag.id,
+            tag_mid.as_deref(),
+            canvas_db::master_courses::RestrictedModel::ContentTag,
+            &tag_mc_changed,
+            false,
+            now,
+        )
+        .await?;
+        saved
     } else {
         tag.clone()
     };
@@ -511,6 +555,8 @@ pub(super) async fn apply_asset_rename(
         AssetRenamePlan::None => Ok(()),
         AssetRenamePlan::Assignment { id, title } => {
             mdb::update_assignment_title(pool, id, &title, now).await?;
+            let mid = canvas_db::master_courses::content_migration_id(pool, "Assignment", id).await?;
+            crate::master_courses::mark_downstream_if_child(pool, "Assignment", id, mid.as_deref(), canvas_db::master_courses::RestrictedModel::Assignment, &["title"], false, now).await?;
             let mod_ids = mdb::sync_content_tags_title(pool, "Assignment", id, &title, now).await?;
             mdb::touch_context_modules(pool, &mod_ids, now).await?;
             mdb::touch_course(pool, course.id, now).await?;
@@ -522,6 +568,8 @@ pub(super) async fn apply_asset_rename(
             sync_assignment_id,
         } => {
             mdb::update_quiz_title(pool, id, &title, now).await?;
+            let mid = canvas_db::master_courses::content_migration_id(pool, "Quizzes::Quiz", id).await?;
+            crate::master_courses::mark_downstream_if_child(pool, "Quizzes::Quiz", id, mid.as_deref(), canvas_db::master_courses::RestrictedModel::Quiz, &["title"], false, now).await?;
             let mut mod_ids =
                 mdb::sync_content_tags_title(pool, "Quizzes::Quiz", id, &title, now).await?;
             if let Some(aid) = sync_assignment_id {
@@ -539,6 +587,8 @@ pub(super) async fn apply_asset_rename(
             sync_assignment_id,
         } => {
             mdb::update_discussion_topic_title(pool, id, &title, now).await?;
+            let mid = canvas_db::master_courses::content_migration_id(pool, "DiscussionTopic", id).await?;
+            crate::master_courses::mark_downstream_if_child(pool, "DiscussionTopic", id, mid.as_deref(), canvas_db::master_courses::RestrictedModel::DiscussionTopic, &["title"], false, now).await?;
             let mut mod_ids =
                 mdb::sync_content_tags_title(pool, "DiscussionTopic", id, &title, now).await?;
             if let Some(aid) = sync_assignment_id {
@@ -603,6 +653,22 @@ pub(super) async fn apply_asset_rename(
             pdb::insert_version(&mut tx, saved.id, &yaml, now).await?;
             pdb::touch_wiki_and_context(&mut tx, saved.wiki_id, "Course", course.id, now).await?;
             tx.commit().await?;
+            let mid = canvas_db::master_courses::content_migration_id(pool, "WikiPage", saved.id).await?;
+            let mut wp_cols: Vec<&'static str> = vec!["title"];
+            if page.url.as_deref() != Some(final_url.as_str()) {
+                wp_cols.push("url");
+            }
+            crate::master_courses::mark_downstream_if_child(
+                pool,
+                "WikiPage",
+                saved.id,
+                mid.as_deref(),
+                canvas_db::master_courses::RestrictedModel::WikiPage,
+                &wp_cols,
+                false,
+                now,
+            )
+            .await?;
 
             let mod_ids =
                 mdb::sync_content_tags_title(pool, "WikiPage", saved.id, &title, now).await?;

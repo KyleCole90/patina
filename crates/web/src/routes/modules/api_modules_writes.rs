@@ -325,9 +325,6 @@ pub(super) async fn update_action(
     if course_has_course_paces_setting(&course) {
         return Err(Fallback("context_modules_api update with course_paces"));
     }
-    if mdb::is_child_course(pool, course.id).await? {
-        return Err(Fallback("context_modules_api update blueprint child"));
-    }
 
     let name = match m.get("name") {
         None => cm.name.clone(),
@@ -471,6 +468,34 @@ pub(super) async fn update_action(
     }
 
     let now = call.ctx.clock.now_naive();
+    let cm_mid = canvas_db::master_courses::content_migration_id(pool, "ContextModule", cm.id).await?;
+    let mut mc_changed: Vec<&'static str> = Vec::new();
+    if new_wf_state != cm.workflow_state {
+        mc_changed.push("workflow_state");
+    }
+    if new_prereqs != old_prereqs {
+        mc_changed.push("prerequisites");
+    }
+    if requirement_count != cm.requirement_count {
+        mc_changed.push("requirement_count");
+    }
+    if require_seq != cm.require_sequential_progress {
+        mc_changed.push("require_sequential_progress");
+    }
+    if let Some(msg) = crate::master_courses::check_child_write_restrictions(
+        pool,
+        cm_mid.as_deref(),
+        canvas_db::master_courses::RestrictedModel::ContextModule,
+        &mc_changed,
+    )
+    .await?
+    {
+        return Ok(call.enc.render(
+            axum::http::StatusCode::BAD_REQUEST,
+            crate::master_courses::locked_error_active_model_json(&msg),
+        ));
+    }
+
     let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
 
     // 1. Apply module workflow_state + tag/asset publish/unpublish (Rails runs this before @module.update)
@@ -579,6 +604,18 @@ pub(super) async fn update_action(
     }
     mdb::touch_course_conn(&mut tx, course.id, now).await?;
     tx.commit().await?;
+
+    crate::master_courses::mark_downstream_if_child(
+        pool,
+        "ContextModule",
+        cm.id,
+        cm_mid.as_deref(),
+        canvas_db::master_courses::RestrictedModel::ContextModule,
+        &mc_changed,
+        false,
+        now,
+    )
+    .await?;
 
     // 3. Position change (`set_position`)
     if let Some(pos) = explicit_pos {

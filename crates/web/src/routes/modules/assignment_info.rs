@@ -1581,34 +1581,8 @@ async fn master_course_info_action(
 }
 
 fn parse_restrictions_yaml(raw: Option<&str>) -> Result<Value, Fallback> {
-    let Some(text) = raw.filter(|s| !s.trim().is_empty()) else {
-        return Ok(Value::Object(Map::new()));
-    };
-    let val = canvas_core::yaml::decode(text)
-        .map_err(|_| Fallback("master_course restrictions yaml"))?;
-    match val {
-        canvas_core::yaml::Value::Nil => Ok(Value::Object(Map::new())),
-        canvas_core::yaml::Value::Hash(pairs)
-        | canvas_core::yaml::Value::HashWithIndifferentAccess(pairs) => {
-            let mut m = Map::new();
-            for (k, v) in pairs {
-                let ks = match k {
-                    canvas_core::yaml::Value::Symbol(s) | canvas_core::yaml::Value::Str(s) => s,
-                    _ => return Err(Fallback("master_course restriction non-string key")),
-                };
-                let jv = match v {
-                    canvas_core::yaml::Value::Bool(b) => Value::Bool(b),
-                    canvas_core::yaml::Value::Nil => Value::Null,
-                    canvas_core::yaml::Value::Str(s) => Value::String(s),
-                    canvas_core::yaml::Value::Int(n) => Value::from(n),
-                    _ => return Err(Fallback("master_course restriction value type")),
-                };
-                m.insert(ks, jv);
-            }
-            Ok(Value::Object(m))
-        }
-        _ => Err(Fallback("master_course restrictions not a hash")),
-    }
+    let parsed = canvas_db::master_courses::Restrictions::parse_or_empty(raw);
+    Ok(Value::Object(crate::master_courses::restrictions_to_json(&parsed)))
 }
 
 /// `ContextModulesController#content_tag_prerequisites_needing_finishing` (14 reqs).
