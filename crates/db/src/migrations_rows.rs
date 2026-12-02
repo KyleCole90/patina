@@ -4860,3 +4860,23 @@ pub async fn course_active_quiz_titles(pool: &PgPool, course_id: i64) -> Result<
     .fetch_all(pool)
     .await
 }
+
+/// Whether a user has any `content_exports` row (`context_type = 'User'`).
+pub async fn user_has_content_exports(pool: &PgPool, user_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.content_exports WHERE context_type = 'User' AND context_id = $1)",
+    )
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// Whether a user has any non-deleted `submissions` row (`@current_user.submissions.exists?`).
+pub async fn user_has_submissions(pool: &PgPool, user_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.submissions WHERE user_id = $1 AND workflow_state <> 'deleted')",
+    )
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}

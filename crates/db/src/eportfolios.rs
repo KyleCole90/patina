@@ -733,3 +733,98 @@ pub async fn owner_submission_assignment(
     .fetch_optional(pool)
     .await
 }
+
+/// Reorder `eportfolio_categories` for an ePortfolio (`update_order`), returning `(id, position)` pairs.
+pub async fn reorder_categories(
+    pool: &PgPool,
+    eportfolio_id: i64,
+    ordered_ids: &[i64],
+    _now: NaiveDateTime,
+) -> Result<Vec<(i64, i32)>, Error> {
+    let mut tx = pool.begin().await?;
+    let existing: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM eportfolio_categories WHERE eportfolio_id = $1 ORDER BY position ASC, id ASC",
+    )
+    .bind(eportfolio_id)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let mut final_order: Vec<i64> = Vec::with_capacity(existing.len());
+    for &id in ordered_ids {
+        if existing.contains(&id) && !final_order.contains(&id) {
+            final_order.push(id);
+        }
+    }
+    for id in existing {
+        if !final_order.contains(&id) {
+            final_order.push(id);
+        }
+    }
+    for (idx, id) in final_order.iter().enumerate() {
+        sqlx::query("UPDATE eportfolio_categories SET position = $1 WHERE id = $2 AND eportfolio_id = $3")
+            .bind((idx + 1) as i32)
+            .bind(id)
+            .bind(eportfolio_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    let rows: Vec<(i64, i32)> = sqlx::query_as(
+        "SELECT id, COALESCE(position, 0) FROM eportfolio_categories WHERE eportfolio_id = $1 ORDER BY position ASC, id ASC",
+    )
+    .bind(eportfolio_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(rows)
+}
+
+/// Reorder `eportfolio_entries` for a category (`update_order`), returning `(id, position)` pairs.
+pub async fn reorder_entries(
+    pool: &PgPool,
+    eportfolio_id: i64,
+    category_id: i64,
+    ordered_ids: &[i64],
+    _now: NaiveDateTime,
+) -> Result<Vec<(i64, i32)>, Error> {
+    let mut tx = pool.begin().await?;
+    let existing: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM eportfolio_entries WHERE eportfolio_id = $1 AND eportfolio_category_id = $2 ORDER BY position ASC, id ASC",
+    )
+    .bind(eportfolio_id)
+    .bind(category_id)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let mut final_order: Vec<i64> = Vec::with_capacity(existing.len());
+    for &id in ordered_ids {
+        if existing.contains(&id) && !final_order.contains(&id) {
+            final_order.push(id);
+        }
+    }
+    for id in existing {
+        if !final_order.contains(&id) {
+            final_order.push(id);
+        }
+    }
+    for (idx, id) in final_order.iter().enumerate() {
+        sqlx::query(
+            "UPDATE eportfolio_entries SET position = $1 \
+             WHERE id = $2 AND eportfolio_id = $3 AND eportfolio_category_id = $4",
+        )
+        .bind((idx + 1) as i32)
+        .bind(id)
+        .bind(eportfolio_id)
+        .bind(category_id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    let rows: Vec<(i64, i32)> = sqlx::query_as(
+        "SELECT id, COALESCE(position, 0) FROM eportfolio_entries \
+         WHERE eportfolio_id = $1 ORDER BY id ASC",
+    )
+    .bind(eportfolio_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(rows)
+}

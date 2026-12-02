@@ -8,7 +8,7 @@
 use axum::extract::{Path, Request, State};
 use axum::response::Response;
 use canvas_db::eportfolios::{self as store, OwnerFile};
-use serde_json::{Map, Value, json};
+use serde_json::{Map, json};
 
 use super::{Env, EportfolioRow};
 use crate::AppState;
@@ -47,11 +47,23 @@ pub(super) async fn html_named(
     page::serve(app, req, move |r| show_page(r, raw, pick, headers)).await
 }
 
+/// `eportfolio_entries#show` (`/eportfolios/:eportfolio_id/entries/:id`):
+/// the same `eportfolios/show` page on the entry selected by numeric id.
+pub(super) async fn html_entry_show(
+    State(app): State<AppState>,
+    Path((eportfolio_id, entry_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let headers = req.headers().clone();
+    page::serve(app, req, move |r| show_page(r, eportfolio_id, Pick::EntryId(entry_id), headers)).await
+}
+
 /// Which category and page the show page opens on.
 enum Pick {
     First,
     Category(String),
     Entry(String, String),
+    EntryId(String),
 }
 
 /// What the view needs, read while `Env` borrows the request as a [`Call`].
@@ -95,6 +107,9 @@ async fn load(call: &Call, raw: &str, pick: &Pick, headers: &axum::http::HeaderM
     if matches!(e.root_settings.get("enable_eportfolios"), Some(yaml_rust2::Yaml::Boolean(true))) {
         return Err(Fallback("eportfolio deprecation notice flag"));
     }
+    if matches!(pick, Pick::EntryId(_)) && e.me().is_none() {
+        return Err(Fallback("eportfolio_entries#show require_user"));
+    }
     let id = e.local_id(raw)?;
     let Some(ep) = store::find_active_eportfolio(e.pool, id).await? else {
         return Err(Fallback("non-API 404 error page"));
@@ -131,7 +146,9 @@ async fn load(call: &Call, raw: &str, pick: &Pick, headers: &axum::http::HeaderM
     }
     let manage = e.ep_grants(&facts, &ep, "manage").await?;
     let update = e.ep_grants(&facts, &ep, "update").await?;
-    e.ensure_defaults(&ep).await?;
+    if !matches!(pick, Pick::EntryId(_)) {
+        e.ensure_defaults(&ep).await?;
+    }
     let me = e.me();
     // ENV `owner_view`; only `eportfolios#show` also sets `@owner_view` for the template
     let env_owner_view = me == Some(ep.user_id) && call.params.get("view") != Some("preview");
@@ -192,6 +209,23 @@ async fn load(call: &Call, raw: &str, pick: &Pick, headers: &axum::http::HeaderM
             }
             (cat, (*one).clone())
         }
+        Pick::EntryId(raw_entry_id) => {
+            let eid = e.local_id(raw_entry_id)?;
+            let mut found = None;
+            for (cat, entries) in &structure {
+                if let Some(one) = entries.iter().find(|en| en.id == eid) {
+                    found = Some((cat, one.clone()));
+                    break;
+                }
+            }
+            let Some((cat, one)) = found else {
+                return Err(Fallback("eportfolio entry by id missing"));
+            };
+            if one.content.as_deref().is_some_and(|c| c.contains("equation")) {
+                return Err(Fallback("eportfolio entry by id legacy math content"));
+            }
+            (cat, one)
+        }
     };
     let (mut sections, textarea) = parse_sections(page.content.as_deref())?;
     // a submission section's preview iframe, for the owner's own submission
@@ -236,7 +270,7 @@ async fn load(call: &Call, raw: &str, pick: &Pick, headers: &axum::http::HeaderM
         owner_view,
         env_owner_view,
         first_pick: matches!(pick, Pick::First),
-        entry_pick: matches!(pick, Pick::Entry(..)),
+        entry_pick: matches!(pick, Pick::Entry(..) | Pick::EntryId(..)),
         manage,
         update,
         templates,
@@ -396,7 +430,9 @@ async fn render(req: &Req, mut v: View) -> Result<Response, Fallback> {
         }
     }
     let uuid = ep.uuid.clone().unwrap_or_default();
-    let head_extra = if v.update {
+    let head_extra = if v.entry_pick {
+        String::new()
+    } else if v.update {
         format!(
             "<link rel=\"alternate\" type=\"application/atom+xml\" title=\"Eportfolio Atom Feed\" href=\"/feeds/eportfolios/{}.atom?verifier={}\" />",
             ep.id,
@@ -434,7 +470,11 @@ async fn render(req: &Req, mut v: View) -> Result<Response, Fallback> {
         title: Some(format!("{}: {}: {}", page_name, v.cat_name, ep_name)),
         js_bundles: vec!["eportfolio", "eportfolios_wizard_box"],
         deferred_js_bundles: vec!["eportfolios_wizard_box"],
-        css_bundles: vec!["tinymce"],
+        css_bundles: if v.entry_pick {
+            vec!["instructure_eportfolio", "tinymce"]
+        } else {
+            vec!["tinymce"]
+        },
         env,
         crumbs,
         content,

@@ -105,7 +105,10 @@ pub fn routes() -> Router<AppState> {
             ported(get(web_course_show).delete(web_course_destroy)),
         )
         // The same actions through `resource :dashboard`: the context is the current user
-        .route("/dashboard/data_exports", ported(post(web_user_create)))
+        .route(
+            "/dashboard/data_exports",
+            ported(post(web_user_create).get(super::user_exports_page::user_index_html)),
+        )
         .route("/dashboard/data_exports/{id}", ported(get(web_user_show).delete(web_user_destroy)))
 }
 
@@ -693,7 +696,7 @@ async fn export_quizzes_next(
     let Some(root_account_id) = db::course_root_account_id(pool, course_id).await? else {
         return Ok(());
     };
-    let mut perm = Perm::load(call, &GroupScope::default()).await?;
+    let perm = Perm::load(call, &GroupScope::default()).await?;
     if !perm.feature_enabled(ContextRef::Account(root_account_id), "newquizzes_on_quiz_page").await? {
         return Ok(());
     }

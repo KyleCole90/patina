@@ -9,7 +9,7 @@ use axum::Router;
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
-use axum::routing::{get, patch, post, put};
+use axum::routing::{get, post, put};
 use canvas_core::id::GlobalId;
 use canvas_db::PgPool;
 use canvas_db::eportfolios::{self as store, EportfolioCategoryRow, EportfolioEntryRow, EportfolioRow};
@@ -26,6 +26,7 @@ use super::ported;
 
 mod show_html;
 mod submission_html;
+mod tail;
 mod user_index_html;
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Page};
@@ -46,6 +47,8 @@ pub fn routes() -> Router<AppState> {
         .route("/eportfolios/{id}", ported(get(web_show).put(web_update).patch(web_update).delete(web_destroy).post(web_method_override)))
         .route("/eportfolios/{eportfolio_id}/recent_submissions", ported(get(web_recent_submissions)))
         .route("/eportfolios/{eportfolio_id}/export", ported(get(web_export)))
+        .route("/eportfolios/{eportfolio_id}/reorder_categories", ported(post(tail::reorder_categories)))
+        .route("/feeds/eportfolios/{eportfolio_id}", ported(get(tail::public_feed)))
         // EportfolioCategoriesController
         .route("/eportfolios/{eportfolio_id}/categories", ported(get(cat_index).post(cat_create)))
         .route(
@@ -60,11 +63,25 @@ pub fn routes() -> Router<AppState> {
         .route("/eportfolios/{eportfolio_id}/entries", ported(post(entry_create)))
         .route(
             "/eportfolios/{eportfolio_id}/entries/{id}",
-            ported(patch(entry_update).put(entry_update).delete(entry_destroy).post(entry_method_override)),
+            ported(
+                get(show_html::html_entry_show)
+                    .patch(entry_update)
+                    .put(entry_update)
+                    .delete(entry_destroy)
+                    .post(entry_method_override),
+            ),
+        )
+        .route(
+            "/eportfolios/{eportfolio_id}/entries/{entry_id}/files/{attachment_id}",
+            ported(get(tail::entry_attachment)),
         )
         .route(
             "/eportfolios/{eportfolio_id}/entries/{entry_id}/submissions/{submission_id}",
             ported(get(submission_html::html_submission)),
+        )
+        .route(
+            "/eportfolios/{eportfolio_id}/{category_name}/reorder_entries",
+            ported(post(tail::reorder_entries)),
         )
         // Named HTML routes (fall back to Rails with named reasons)
         .route("/eportfolios/{eportfolio_id}/{category_name}", ported(get(html_named_category)))

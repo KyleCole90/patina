@@ -15,6 +15,7 @@ mod exports_page;
 mod import_page;
 mod master_courses;
 mod migration_issues;
+mod user_exports_page;
 
 use std::collections::BTreeSet;
 
