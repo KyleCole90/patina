@@ -1253,20 +1253,49 @@ pub(crate) async fn render_unauthorized_user_context(
     headers: &axum::http::HeaderMap,
     me: i64,
 ) -> Result<Response, Fallback> {
-    let current_context = serde_json::json!({
-        "id": me.to_string(),
-        "name": shell.user.short_name(),
-        "type": "User",
-        "url": format!("{}://{}/about/{me}", req.scheme, req.host),
+    render_unauthorized_in_user(req, shell, headers, me, shell.user.short_name(), Some("files")).await
+}
+
+/// The unauthorized page when `@context` is user `uid` (named
+/// `short_name`); `ENV.current_context` only names the viewer.
+pub(crate) async fn render_unauthorized_in_user(
+    req: &Req,
+    shell: &Shell,
+    headers: &axum::http::HeaderMap,
+    uid: i64,
+    short_name: &str,
+    active_tab: Option<&'static str>,
+) -> Result<Response, Fallback> {
+    let current_context = (uid == shell.user.id).then(|| {
+        serde_json::json!({
+            "id": uid.to_string(),
+            "name": short_name,
+            "type": "User",
+            "url": format!("{}://{}/about/{uid}", req.scheme, req.host),
+        })
     });
     let wrap = Box::new(move |mut p: Page| {
-        p.user_current_context = Some(current_context);
-        p.context_asset = Some(format!("user_{me}"));
+        p.user_current_context = current_context;
+        p.context_features = Some([false, false]);
+        p.context_asset = Some(format!("user_{uid}"));
         // the message shows, yet the js_env still comes from the view
         p.js_env_from_view = true;
         p
     });
-    unauthorized_page_inner(req, shell, headers, wrap, None, Some("files"), false, true).await
+    unauthorized_page_inner(req, shell, headers, wrap, None, active_tab, false, true).await
+}
+
+/// The unauthorized page when `@context` is an account.
+pub(crate) async fn render_unauthorized_in_account(
+    req: &Req,
+    shell: &Shell,
+    headers: &axum::http::HeaderMap,
+    account_id: i64,
+    active_tab: Option<&'static str>,
+) -> Result<Response, Fallback> {
+    let account = AccountShell::load(req, shell, account_id, &[]).await?;
+    let wrap = Box::new(move |p: Page| Page { js_env_from_view: true, ..account.page(p) });
+    unauthorized_page_inner(req, shell, headers, wrap, None, active_tab, false, true).await
 }
 
 #[allow(clippy::too_many_arguments)]

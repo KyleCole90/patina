@@ -118,6 +118,9 @@ pub struct Page {
     /// A user as `@context` (no [`ContextEnv`]): its `current_context`, and
     /// `@context.feature_enabled?` false for the context flags.
     pub user_current_context: Option<Value>,
+    /// `FEATURES.canvas_k6_theme` and `lti_asset_processor_course` for a
+    /// user or account `@context` without a [`ContextEnv`].
+    pub context_features: Option<[bool; 2]>,
     /// Extra classes added via `add_body_class` in the view (before layout classes).
     pub body_classes: Vec<&'static str>,
     /// `provide :keyboard_navigation, ...`.

@@ -280,10 +280,13 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     })
     .map_err(Fallback)?;
     if let Some(cc) = page.user_current_context.take() {
-        for k in ["canvas_k6_theme", "lti_asset_processor_course"] {
-            js_env["FEATURES"][k] = json!(false);
-        }
+        page.context_features.get_or_insert([false, false]);
         js_env.insert("current_context".into(), cc);
+    }
+    if let Some(on) = page.context_features {
+        for (k, v) in ["canvas_k6_theme", "lti_asset_processor_course"].into_iter().zip(on) {
+            js_env["FEATURES"][k] = json!(v);
+        }
     }
     let instui_topnav = page.instui_topnav && shell.flag(Owner::Root, "instui_nav");
     if instui_topnav {
