@@ -13,3 +13,24 @@ pub async fn endpoint_exists(pool: &PgPool, access_token_id: i64, token: &str) -
     .fetch_one(pool)
     .await
 }
+
+/// `@access_token.notification_endpoints.create!(token:)` after its
+/// `before_create` set `arn`.
+pub async fn insert_endpoint(
+    pool: &PgPool,
+    access_token_id: i64,
+    token: &str,
+    arn: &str,
+    now: chrono::NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO public.notification_endpoints (access_token_id, token, arn, workflow_state, created_at, updated_at)
+         VALUES ($1, $2, $3, 'active', $4, $4) RETURNING id",
+    )
+    .bind(access_token_id)
+    .bind(token)
+    .bind(arn)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}

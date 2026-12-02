@@ -103,6 +103,12 @@ fn load_yaml_file(path: &std::path::Path) -> Option<Yaml> {
 /// Loads `Rails.application.credentials.inst_access_signature`:
 /// `config/credentials.<env>.yml` (in test) merged with `Canvas::Vault.read("<kv_mount>/data/secrets")[:data]`.
 fn load_credentials_section(test_mode: bool) -> Option<Yaml> {
+    credentials_section("inst_access_signature", test_mode)
+}
+
+/// `Rails.application.credentials.<key>` from the sources this port reads:
+/// `config/credentials.<env>.yml` (in test) and a file-backed Vault.
+pub(crate) fn credentials_section(key: &str, test_mode: bool) -> Option<Yaml> {
     let root = canvas_root();
     let env = dynamic_settings::rails_env(test_mode);
     let mut conf: Option<Yaml> = None;
@@ -110,7 +116,7 @@ fn load_credentials_section(test_mode: bool) -> Option<Yaml> {
     if env == "test"
         && let Some(doc) = load_yaml_file(&root.join(format!("config/credentials.{env}.yml")))
     {
-        let sec = &doc["inst_access_signature"];
+        let sec = &doc[key];
         if !sec.is_badvalue() && !sec.is_null() {
             conf = Some(sec.clone());
         }
@@ -140,7 +146,7 @@ fn load_credentials_section(test_mode: bool) -> Option<Yaml> {
         let key_path = format!("{kv_mount}/data/secrets");
         if let Some(vc) = load_yaml_file(&root.join("config/vault_contents.yml")) {
             let env_sec = &vc[env.as_str()];
-            let vault_sec = &env_sec[key_path.as_str()]["data"]["inst_access_signature"];
+            let vault_sec = &env_sec[key_path.as_str()]["data"][key];
             if !vault_sec.is_badvalue() && !vault_sec.is_null() {
                 conf = Some(vault_sec.clone());
             }
