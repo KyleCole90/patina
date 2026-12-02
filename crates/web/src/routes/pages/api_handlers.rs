@@ -608,9 +608,6 @@ pub(crate) async fn update(
         if let Some(res) = check_da_single(&call, &ctx, pg, &mut perm).await? {
             return Ok(res);
         }
-        if pg.migration_id.as_deref().is_some_and(|m| m.starts_with("mastercourse_")) {
-            return Err(Fallback("master course child content restrictions"));
-        }
         if db::page_has_attachment_associations(pool, pg.id).await? {
             return Err(Fallback("versioned attachment_associations"));
         }
@@ -1060,6 +1057,7 @@ async fn perform_save(
     } else {
         None
     };
+    let mut mc_changed_cols: Vec<&'static str> = Vec::new();
     let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
 
     // `ensure_unique_title` (when permanent_page_links is OFF)
@@ -1115,6 +1113,44 @@ async fn perform_save(
     } else {
         base_url
     };
+
+    if let Some(pg) = existing {
+        if pg.title.as_deref() != Some(final_title.as_str()) {
+            mc_changed_cols.push("title");
+        }
+        if pg.body.as_deref() != new_body.as_deref() {
+            mc_changed_cols.push("body");
+        }
+        if pg.url.as_deref() != Some(final_url.as_str()) {
+            mc_changed_cols.push("url");
+        }
+        if pg.editing_roles.as_deref() != new_roles.as_deref() {
+            mc_changed_cols.push("editing_roles");
+        }
+        if pg.workflow_state != new_ws {
+            mc_changed_cols.push("workflow_state");
+        }
+        if pg.todo_date != new_todo_date {
+            mc_changed_cols.push("todo_date");
+        }
+        if pg.publish_at != new_publish_at {
+            mc_changed_cols.push("publish_at");
+        }
+        if let Some(msg) = crate::master_courses::check_child_write_restrictions(
+            pool,
+            pg.migration_id.as_deref(),
+            canvas_db::master_courses::RestrictedModel::WikiPage,
+            &mc_changed_cols,
+        )
+        .await?
+        {
+            tx.rollback().await.ok();
+            return Ok(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                crate::master_courses::locked_error_active_model_json(&msg),
+            )));
+        }
+    }
 
     // Determine `revised_at` and whether to create a `versions` row
     let (mut saved, should_version, title_changed) = match existing {
@@ -1257,6 +1293,19 @@ async fn perform_save(
     }
 
     tx.commit().await?;
+    if let Some(pg) = existing {
+        crate::master_courses::mark_downstream_if_child(
+            pool,
+            "WikiPage",
+            saved.id,
+            pg.migration_id.as_deref(),
+            canvas_db::master_courses::RestrictedModel::WikiPage,
+            &mc_changed_cols,
+            false,
+            now,
+        )
+        .await?;
+    }
     if let Some(a) = &associations {
         a.apply(&ucreq, saved.id).await?;
     }
@@ -1383,9 +1432,6 @@ pub(crate) async fn destroy(
     if let Some(res) = check_da_single(&call, &ctx, &page, &mut perm).await? {
         return Ok(res);
     }
-    if page.migration_id.as_deref().is_some_and(|m| m.starts_with("mastercourse_")) {
-        return Err(Fallback("master course child content delete"));
-    }
 
     let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
     let mut perm = WikiPerm::load(&call, &ctx, wiki.id, &[page.id]).await?;
@@ -1393,6 +1439,16 @@ pub(crate) async fn destroy(
         .ask(|p| p.grants(p.wiki_page(page.id), me, "delete"))
         .await?;
     if !can_delete {
+        return Ok(unauthorized(&call));
+    }
+    if crate::master_courses::is_editing_restricted(
+        pool,
+        page.migration_id.as_deref(),
+        canvas_db::master_courses::RestrictedModel::WikiPage,
+        canvas_db::master_courses::EditType::Any,
+    )
+    .await?
+    {
         return Ok(unauthorized(&call));
     }
 
@@ -1435,6 +1491,17 @@ pub(crate) async fn destroy(
     db::insert_version(&mut tx, deleted.id, &yaml, now).await?;
     db::touch_wiki_and_context(&mut tx, wiki.id, ctx.context_type(), ctx.id(), now).await?;
     tx.commit().await?;
+    crate::master_courses::mark_downstream_if_child(
+        pool,
+        "WikiPage",
+        deleted.id,
+        page.migration_id.as_deref(),
+        canvas_db::master_courses::RestrictedModel::WikiPage,
+        &["workflow_state"],
+        true,
+        now,
+    )
+    .await?;
 
     let mut perm = WikiPerm::load(&call, &ctx, wiki.id, &[deleted.id]).await?;
     render_single_page(&call, &ctx, &wiki, &deleted, &mut perm, false).await
@@ -1831,9 +1898,6 @@ pub(crate) async fn revert(
     if let Some(res) = check_da_single(&call, &ctx, &page, &mut perm).await? {
         return Ok(res);
     }
-    if page.migration_id.as_deref().is_some_and(|m| m.starts_with("mastercourse_")) {
-        return Err(Fallback("master course child content revert"));
-    }
 
     let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
     let mut perm = WikiPerm::load(&call, &ctx, wiki.id, &[page.id]).await?;
@@ -1856,6 +1920,29 @@ pub(crate) async fn revert(
     let rev_title = rev_model.title.as_deref().unwrap_or("");
     let rev_url = url_for_title(rev_title).ok_or(Fallback("non-trivial Stringex to_url"))?;
     let me_id = call.ctx.login.as_ref().map(|l| l.user.id);
+
+    let title_changed = page.title.as_deref() != Some(rev_title);
+    let body_changed = page.body.as_deref() != rev_model.body.as_deref();
+    let mut rev_changed_cols: Vec<&'static str> = Vec::new();
+    if body_changed {
+        rev_changed_cols.push("body");
+    }
+    if title_changed {
+        rev_changed_cols.push("title");
+    }
+    if let Some(msg) = crate::master_courses::check_child_write_restrictions(
+        pool,
+        page.migration_id.as_deref(),
+        canvas_db::master_courses::RestrictedModel::WikiPage,
+        &rev_changed_cols,
+    )
+    .await?
+    {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            crate::master_courses::locked_error_active_model_json(&msg),
+        )));
+    }
 
     let now = call.ctx.clock.now_naive();
     let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
@@ -1930,6 +2017,17 @@ pub(crate) async fn revert(
 
     db::touch_wiki_and_context(&mut tx, wiki.id, ctx.context_type(), ctx.id(), now).await?;
     tx.commit().await?;
+    crate::master_courses::mark_downstream_if_child(
+        pool,
+        "WikiPage",
+        saved.id,
+        page.migration_id.as_deref(),
+        canvas_db::master_courses::RestrictedModel::WikiPage,
+        &rev_changed_cols,
+        false,
+        now,
+    )
+    .await?;
 
     let raw = new_ver.yaml.as_deref().ok_or(Fallback("empty version yaml"))?;
     let model = decode_version_yaml(raw)?;
