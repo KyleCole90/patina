@@ -22,6 +22,7 @@ mod outcome_imports;
 mod outcome_proficiency;
 mod outcome_results;
 mod outcomes_api;
+mod outcomes_html_extra;
 mod rubrics_api;
 pub(crate) mod rubrics_writes;
 
@@ -39,6 +40,7 @@ pub fn routes() -> Router<AppState> {
     use outcome_proficiency as op;
     use outcome_results as or;
     use outcomes_api as oa;
+    use outcomes_html_extra as ohe;
     use rubrics_api as ra;
     use rubrics_writes as rw;
 
@@ -51,6 +53,10 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/courses/{course_id}/outcome_results", ported(get(or::index)))
         .route("/api/v1/courses/{course_id}/outcomes/{outcome_id}/contributing_scores", ported(get(or::contributing_scores)))
         .route("/api/v1/courses/{course_id}/assign_outcome_order", ported(post(or::outcome_order)))
+        .route(
+            "/api/v1/enqueue_outcome_rollup_calculation",
+            ported(post(ohe::enqueue_outcome_rollup_calculation)),
+        )
         // OutcomeGroupsApiController (28 actions, 183 reqs)
         .route("/api/v1/courses/{course_id}/root_outcome_group", ported(get(og::course_redirect)))
         .route("/api/v1/accounts/{account_id}/root_outcome_group", ported(get(og::account_redirect)))
@@ -60,6 +66,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/courses/{course_id}/outcome_group_links", ported(get(og::course_link_index)))
         .route("/api/v1/courses/{course_id}/outcome_groups/account_chain", ported(get(og::course_account_chain)))
         .route("/api/v1/accounts/{account_id}/outcome_groups/account_chain", ported(get(og::account_account_chain)))
+        .route("/api/v1/global/outcome_groups/account_chain", ported(get(ohe::global_account_chain)))
         .route("/api/v1/accounts/{account_id}/outcome_group_links", ported(get(og::account_link_index)))
         .route(
             "/api/v1/courses/{course_id}/outcome_groups/{id}",
@@ -209,11 +216,80 @@ pub fn routes() -> Router<AppState> {
             "/api/v1/courses/{course_id}/live_assessments/{assessment_id}/results",
             ported(get(la::results_index).post(la::results_create)),
         )
-        // HTML pages & web writes: OutcomesController & RubricsController
-        .route("/courses/{course_id}/outcomes", ported(get(html::course_outcomes_index)))
-        .route("/accounts/{account_id}/outcomes", ported(get(html::account_outcomes_index)))
+        // HTML pages & web writes: OutcomesController, OutcomeGroupsController & RubricsController
+        .route("/courses/{course_id}/outcome_groups", ported(post(ohe::course_og_create)))
+        .route("/accounts/{account_id}/outcome_groups", ported(post(ohe::account_og_create)))
+        .route(
+            "/courses/{course_id}/outcome_groups/{id}",
+            ported(
+                put(ohe::course_og_update)
+                    .patch(ohe::course_og_update)
+                    .delete(ohe::course_og_destroy),
+            ),
+        )
+        .route(
+            "/accounts/{account_id}/outcome_groups/{id}",
+            ported(
+                put(ohe::account_og_update)
+                    .patch(ohe::account_og_update)
+                    .delete(ohe::account_og_destroy),
+            ),
+        )
+        .route(
+            "/courses/{course_id}/outcomes",
+            ported(get(html::course_outcomes_index).post(ohe::course_outcome_create)),
+        )
+        .route(
+            "/accounts/{account_id}/outcomes",
+            ported(get(html::account_outcomes_index).post(ohe::account_outcome_create)),
+        )
+        .route("/courses/{course_id}/outcomes/list", ported(get(ohe::course_outcome_list)))
+        .route("/accounts/{account_id}/outcomes/list", ported(get(ohe::account_outcome_list)))
+        .route("/courses/{course_id}/outcomes/add_outcome", ported(post(ohe::course_add_outcome)))
+        .route("/accounts/{account_id}/outcomes/add_outcome", ported(post(ohe::account_add_outcome)))
         .route("/courses/{course_id}/outcomes/users/{user_id}", ported(get(html::course_user_outcome_results)))
-        .route("/courses/{course_id}/outcomes/{id}", ported(get(html::course_outcomes_show)))
+        .route("/accounts/{account_id}/outcomes/users/{user_id}", ported(get(ohe::account_user_outcome_results)))
+        .route("/users/{user_id}/outcomes", ported(get(ohe::user_outcomes)))
+        .route(
+            "/courses/{course_id}/outcomes/{id}",
+            ported(
+                get(html::course_outcomes_show)
+                    .put(ohe::course_outcome_update)
+                    .patch(ohe::course_outcome_update)
+                    .delete(ohe::course_outcome_destroy),
+            ),
+        )
+        .route(
+            "/accounts/{account_id}/outcomes/{id}",
+            ported(
+                get(ohe::account_outcomes_show)
+                    .put(ohe::account_outcome_update)
+                    .patch(ohe::account_outcome_update)
+                    .delete(ohe::account_outcome_destroy),
+            ),
+        )
+        .route("/courses/{course_id}/outcomes/{outcome_id}/details", ported(get(ohe::course_outcome_details)))
+        .route("/accounts/{account_id}/outcomes/{outcome_id}/details", ported(get(ohe::account_outcome_details)))
+        .route("/courses/{course_id}/outcomes/{outcome_id}/results", ported(get(ohe::course_outcome_results)))
+        .route("/accounts/{account_id}/outcomes/{outcome_id}/results", ported(get(ohe::account_outcome_results)))
+        .route(
+            "/courses/{course_id}/outcomes/{outcome_id}/results/{id}",
+            ported(get(ohe::course_outcome_result_redirect)),
+        )
+        .route(
+            "/accounts/{account_id}/outcomes/{outcome_id}/results/{id}",
+            ported(get(ohe::account_outcome_result_redirect)),
+        )
+        .route("/courses/{course_id}/outcomes/{outcome_id}/alignments", ported(post(ohe::course_outcome_align)))
+        .route("/accounts/{account_id}/outcomes/{outcome_id}/alignments", ported(post(ohe::account_outcome_align)))
+        .route(
+            "/courses/{course_id}/outcomes/{outcome_id}/alignments/{id}",
+            ported(get(ohe::course_alignment_redirect).delete(ohe::course_remove_alignment)),
+        )
+        .route(
+            "/accounts/{account_id}/outcomes/{outcome_id}/alignments/{id}",
+            ported(get(ohe::account_alignment_redirect).delete(ohe::account_remove_alignment)),
+        )
         .route(
             "/courses/{course_id}/rubrics",
             ported(get(html::course_rubrics_index).post(rw::course_create)),
