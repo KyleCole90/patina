@@ -30,8 +30,8 @@ pub(super) async fn clear_file_session(State(app): State<AppState>, mut req: Req
         if stale && call.ctx.login.is_none() && !voided {
             return Err(Fallback("file_session invalidated session"));
         }
-        if call.ctx.login.as_ref().is_some_and(|l| l.real.is_some() || !matches!(l.source, crate::Source::Session)) {
-            return Err(Fallback("file_session masquerade or token"));
+        if call.ctx.login.as_ref().is_some_and(|l| !matches!(l.source, crate::Source::Session)) {
+            return Err(Fallback("file_session token"));
         }
         if call.ctx.api || !call.ctx.app.test_mode {
             return Err(Fallback("file_session outside test mode"));

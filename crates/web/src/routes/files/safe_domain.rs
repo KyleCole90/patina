@@ -100,13 +100,16 @@ pub(super) async fn safe_domain_file_url(call: &Call, u: SafeUrl<'_>) -> Result<
 
     let mut claims = Map::new();
     if let Some(login) = &call.ctx.login {
-        if login.real.is_some() {
-            return Err(Fallback("safe files verifier while masquerading"));
-        }
         if !matches!(login.source, Source::Session) {
             return Err(Fallback("safe files verifier with a token"));
         }
-        claims.insert("user_id".into(), json!(login.user.id.to_string()));
+        let base = crate::session_sync::global_base(pool).await?;
+        claims.insert("user_id".into(), json!((base + login.user.id).to_string()));
+        if let Some(real) = &login.real
+            && real.user.id != login.user.id
+        {
+            claims.insert("real_user_id".into(), json!((base + real.user.id).to_string()));
+        }
     }
     claims.insert("attachment_id".into(), json!(u.att.id.to_string()));
     claims.insert("permission".into(), json!(u.permission));

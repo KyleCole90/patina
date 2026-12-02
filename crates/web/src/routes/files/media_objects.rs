@@ -404,9 +404,6 @@ async fn create_media_object_action(call: Call) -> Result<Response, Fallback> {
     let Some(login) = call.ctx.login.as_ref() else {
         return Ok(unauthorized(&call));
     };
-    if login.real.is_some() {
-        return Err(Fallback("media_objects create masquerading"));
-    }
     let me = login.user.id;
     let pool = call.ctx.app.db.default_pool();
 

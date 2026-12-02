@@ -3730,36 +3730,10 @@ async fn files_destroy_inner(call: Call, raw_id: String) -> Outcome {
             };
             let can_replace = match ctx {
                 // `User#can_masquerade?(@current_user, @domain_root_account)`
-                FileContext::User(uid) if viewer.map(UserId) == Some(uid) => true,
-                FileContext::User(uid) => {
-                    if fdb::user_has_account_users(pool, uid.0).await? {
-                        return Err(Fallback("file replace masquerade admin target"));
-                    }
-                    let has_pseudonym = fdb::user_has_active_pseudonym_on(pool, uid.0, domain_root.0).await?;
-                    let (fake, can_become, flag) = perm
-                        .ask(|p| {
-                            (
-                                p.fake_student(uid),
-                                p.facts
-                                    .accounts
-                                    .get(&domain_root)
-                                    .is_some_and(|a| p.grants(a, viewer.map(UserId), "become_user")),
-                                p.feature_enabled(domain_root, "course_admin_role_masquerade_permission_check"),
-                            )
-                        })
-                        .await?;
-                    if fake {
-                        true
-                    } else if !can_become {
-                        false
-                    } else if !has_pseudonym {
-                        return Err(Fallback("file replace masquerade sis pseudonym"));
-                    } else if flag {
-                        return Err(Fallback("file replace course admin masquerade check"));
-                    } else {
-                        true
-                    }
-                }
+                FileContext::User(uid) => match viewer {
+                    Some(v) => crate::auth::can_masquerade(&call.ctx, uid.0, v).await?,
+                    None => false,
+                },
                 FileContext::Course(_) | FileContext::Group(_) | FileContext::Account(_) => {
                     perm.ask(|p| {
                         p.file_context_grants_any(
@@ -4906,7 +4880,10 @@ async fn files_reset_verifier(
         .await?;
         let ctx = FileContext::parse(att.context_type.as_deref(), att.context_id);
         let can_replace = match ctx {
-            FileContext::User(_) => return Err(Fallback("reset_verifier user masquerade check")),
+            FileContext::User(uid) => match viewer {
+                Some(v) => crate::auth::can_masquerade(&call.ctx, uid.0, v).await?,
+                None => false,
+            },
             FileContext::Course(_) | FileContext::Account(_) | FileContext::Group(_) => {
                 perm.ask(|p| {
                     let u = viewer.map(UserId);
