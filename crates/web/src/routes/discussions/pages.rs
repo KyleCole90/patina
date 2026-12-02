@@ -378,6 +378,20 @@ pub(crate) async fn render_course_unauthorized(
         res.headers_mut()
             .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
         res.headers_mut().remove(header::PRAGMA);
+        // a halted chain skips `after_action :set_response_headers`, so only
+        // the render callback's `add_csp_for_root` part of the CSP remains
+        let frame = format!("frame-ancestors 'self' {};", shell.default_host);
+        let csp = res.headers().get(header::CONTENT_SECURITY_POLICY).and_then(|v| v.to_str().ok());
+        if let Some(rest) = csp.and_then(|v| v.strip_suffix(frame.as_str())).map(str::to_owned) {
+            if rest.is_empty() {
+                res.headers_mut().remove(header::CONTENT_SECURITY_POLICY);
+            } else {
+                res.headers_mut().insert(
+                    header::CONTENT_SECURITY_POLICY,
+                    HeaderValue::from_str(&rest).map_err(|_| Fallback("csp header"))?,
+                );
+            }
+        }
     }
     res.headers_mut().append(header::SET_COOKIE, set_cookie);
     res.extensions_mut().insert(page::FlashSwept);
