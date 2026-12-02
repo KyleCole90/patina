@@ -3174,6 +3174,53 @@ pub async fn unported_tab_sources_for_courses_tabs(pool: &PgPool) -> Result<bool
     .await
 }
 
+/// Whether any live external tool anywhere has the Studio domain. With none,
+/// `Course#has_studio_integration?` is false for every course.
+pub async fn any_studio_tool(pool: &PgPool) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.context_external_tools
+                        WHERE domain = 'arc.instructure.com' AND workflow_state <> 'deleted')",
+    )
+    .fetch_one(pool)
+    .await
+}
+
+/// For `courses#update_youtube_migration_scan`: whether scan `scan_id`
+/// exists for the course (`YoutubeMigrationService.find_scan`), and whether
+/// a scan waits on an external tool (`reset_scan_status` would write).
+pub async fn youtube_scan_state(pool: &PgPool, course_id: i64, scan_id: i64) -> Result<(bool, bool), sqlx::Error> {
+    sqlx::query_as(
+        "SELECT EXISTS (SELECT 1 FROM public.progresses WHERE tag = 'youtube_embed_scan'
+                          AND context_type = 'Course' AND context_id = $1 AND id = $2),
+                EXISTS (SELECT 1 FROM public.progresses WHERE tag = 'youtube_embed_scan'
+                          AND context_type = 'Course' AND context_id = $1
+                          AND workflow_state = 'waiting_for_external_tool')",
+    )
+    .bind(course_id)
+    .bind(scan_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// `course.assignments.active.where(id:)` (`ORDER BY created_at`):
+/// `(id, created_at)`.
+pub async fn course_active_assignments_by_created(
+    pool: &PgPool,
+    course_id: i64,
+    ids: &[i64],
+) -> Result<Vec<(i64, chrono::NaiveDateTime)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, created_at FROM public.assignments
+         WHERE context_id = $1 AND context_type = 'Course' AND type = 'Assignment'
+           AND workflow_state <> 'deleted' AND id = ANY($2)
+         ORDER BY created_at",
+    )
+    .bind(course_id)
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
 /// `Account#get_course_role_by_name(name)` -> role id if it is a course role.
 pub async fn course_role_id_by_name(
     pool: &PgPool,

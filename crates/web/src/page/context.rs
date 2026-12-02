@@ -307,8 +307,13 @@ impl CourseShell {
             return Err(Fallback("horizon or homeroom course"));
         }
         for (c, f) in [(ctx, "smart_search"), (ctx, "youtube_migration"), (ctx, "new_quizzes_native_experience"), (ctx, "canvas_k6_theme"), (root, "ams_root_account_integration"), (root, "allow_limited_access_for_students")] {
-            // `smart_search_available?` also needs `SmartSearch.bedrock_client`.
-            if flags.get(c, f).await? && (f != "smart_search" || bedrock_client_present()?) {
+            // `smart_search_available?` also needs `SmartSearch.bedrock_client`,
+            // and the YouTube Migration tab `has_studio_integration?`.
+            let pool = req.ctx.app.db.default_pool();
+            if flags.get(c, f).await?
+                && (f != "smart_search" || bedrock_client_present()?)
+                && (f != "youtube_migration" || canvas_db::courses_rows::any_studio_tool(pool).await?)
+            {
                 return Err(Fallback("course navigation flag"));
             }
         }

@@ -653,7 +653,6 @@ pub(crate) async fn compute_course_tabs(
     let root = ContextRef::Account(course.root_account_id);
     for (c, f) in [
         (ctx, "smart_search"),
-        (ctx, "youtube_migration"),
         (ctx, "new_quizzes_native_experience"),
         (ctx, "canvas_k6_theme"),
         (ctx, "a11y_checker_eap"),
@@ -663,6 +662,11 @@ pub(crate) async fn compute_course_tabs(
         if flag_enabled(call, c, f).await? {
             return Err(Fallback("course navigation flag"));
         }
+    }
+
+    // the YouTube Migration tab also needs `has_studio_integration?`
+    if flag_enabled(call, ctx, "youtube_migration").await? && cdb::any_studio_tool(pool).await? {
+        return Err(Fallback("course navigation flag"));
     }
 
     let chain = cdb::account_chain(pool, course.account_id).await?;
