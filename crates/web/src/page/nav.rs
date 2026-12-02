@@ -139,7 +139,9 @@ impl Tab {
         if locale == "en" || !matches!(self.id, TabId::Builtin(_)) {
             return Ok(self.clone());
         }
-        if self.css_class == "conferences" && self.href.starts_with("/courses/") {
+        if self.css_class == "conferences"
+            && (self.href.starts_with("/courses/") || self.href.starts_with("/groups/"))
+        {
             // `WebConference.conference_tab_name`: the plugins' names, or
             // `#tabs.conferences`
             let names: Option<Vec<String>> = self

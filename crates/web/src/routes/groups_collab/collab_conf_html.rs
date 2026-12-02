@@ -226,8 +226,9 @@ pub(crate) struct CollabContextInfo<'a> {
     pub wrap_page: Box<dyn FnOnce(Page) -> Page + Send + 'a>,
 }
 
-async fn course_collaborations_page(req: Req, raw_course: String) -> Result<Response, Fallback> {
+async fn course_collaborations_page(mut req: Req, raw_course: String) -> Result<Response, Fallback> {
     let cid: i64 = raw_course.parse().map_err(|_| Fallback("non-numeric id"))?;
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     if shell.fake_student() {
         return Err(Fallback("collaborations student view"));
@@ -274,11 +275,12 @@ async fn course_collaborations_page(req: Req, raw_course: String) -> Result<Resp
 }
 
 async fn course_lti_collaborations_page(
-    req: Req,
+    mut req: Req,
     raw_course: String,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, Fallback> {
     let cid: i64 = raw_course.parse().map_err(|_| Fallback("non-numeric id"))?;
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     if shell.fake_student() {
         return Err(Fallback("collaborations student view"));
@@ -363,11 +365,12 @@ pub(crate) async fn render_lti_collaborations_page(
     };
     insert_tutorial_js_env(&mut env, pool, &fenv, shell, true, can_manage_content).await?;
 
-    base_page.title = Some("External Collaborations".into());
+    let l = shell.locale.as_str();
+    base_page.title = Some(crate::i18n::t(l, "collaborations.lti_collaborations", "External Collaborations", &[]));
     base_page.body_classes = vec!["full-width", "padless-content"];
     base_page.js_bundles = vec!["lti_collaborations"];
     base_page.css_bundles = vec!["react_collaborations"];
-    base_page.crumbs.push(Crumb::link("Collaborations", crumb_href));
+    base_page.crumbs.push(Crumb::link(crate::i18n::t(l, "crumbs.collaborations", "Collaborations", &[]), crumb_href));
     base_page.active_tab = Some("collaborations");
     base_page.env = env;
     base_page.content = String::new();
@@ -493,18 +496,23 @@ pub(crate) async fn render_collaborations_index(
     };
 
     // Build HTML body matching `app/views/collaborations/index.html.erb`
+    let l = shell.locale.as_str();
     let mut html = String::with_capacity(4096);
     html.push_str("<a href=\"#\" class=\"external_link\" target=\"_blank\" style=\"display: none;\">&nbsp;</a>\n");
     if instui_nav {
-        html.push_str("<div class=\"page_header_container\">\n  <h1 class=\"collab-page_header\">Current Collaborations</h1>\n  <div class=\"actions_buttons-container\">\n");
+        let h1 = esc(&crate::i18n::t(l, "collaborations.index.titles.collaborations", "Current Collaborations", &[]));
+        html.push_str(&format!("<div class=\"page_header_container\">\n  <h1 class=\"collab-page_header\">{h1}</h1>\n  <div class=\"actions_buttons-container\">\n"));
         if show_create_ui {
-            html.push_str("    <a role=\"button\" class=\"Button Button--primary add_collaboration_link\" href=\"#\">\n      <i class=\"icon-add\" aria-hidden=\"true\"></i>\n      Add Collaboration\n    </a>\n");
+            let add_lbl = esc(&crate::i18n::t(l, "collaborations.index.links.add_collaboration", "Add Collaboration", &[]));
+            html.push_str(&format!("    <a role=\"button\" class=\"Button Button--primary add_collaboration_link\" href=\"#\">\n      <i class=\"icon-add\" aria-hidden=\"true\"></i>\n      {add_lbl}\n    </a>\n"));
         }
         html.push_str("  </div>\n</div>\n");
     } else {
-        html.push_str("<header class=\"collaborations-header clearfix\">\n  <h1>Current Collaborations</h1>\n");
+        let h1 = esc(&crate::i18n::t(l, "collaborations.index.titles.current", "Current Collaborations", &[]));
+        html.push_str(&format!("<header class=\"collaborations-header clearfix\">\n  <h1>{h1}</h1>\n"));
         if show_create_ui {
-            html.push_str("  <a role=\"button\" href=\"#\" class=\"btn add_collaboration_link\">\n    <i class=\"icon-add\" aria-hidden=\"true\"></i>\n    Start a new collaboration\n  </a>\n");
+            let new_lbl = esc(&crate::i18n::t(l, "collaborations.index.links.new", "Start a new collaboration", &[]));
+            html.push_str(&format!("  <a role=\"button\" href=\"#\" class=\"btn add_collaboration_link\">\n    <i class=\"icon-add\" aria-hidden=\"true\"></i>\n    {new_lbl}\n  </a>\n"));
         }
         html.push_str("</header>\n");
     }
@@ -512,48 +520,86 @@ pub(crate) async fn render_collaborations_index(
     let hidden_style = if visible_collabs.is_empty() { "" } else { "display: none;" };
     html.push_str(&format!("<div id=\"no_collaborations_message\" style=\"{hidden_style}\">\n"));
     if info.can_manage_content_add || info.can_manage_content_edit || info.can_manage_content_delete {
-        html.push_str("  <p><strong>What do we mean by collaborations?</strong> We're talking\n      about web-based tools that students are already familiar with. Students can use\n      online web tools to work collaboratively on tasks like group papers or note-taking.\n      This page gives teachers and students an easy place to keep track of those\n      collaborations, and also to set them up without having to swap emails.</p>\n");
+        let desc = crate::i18n::mt(
+            l,
+            "collaborations.index.description_teacher",
+            "**What do we mean by collaborations?** We're talking\n        about web-based tools that students are already familiar with. Students can use\n        online web tools to work collaboratively on tasks like group papers or note-taking.\n        This page gives teachers and students an easy place to keep track of those\n        collaborations, and also to set them up without having to swap emails.",
+            &[],
+        );
+        html.push_str(&format!("  <p>{desc}</p>\n"));
     } else {
-        html.push_str("  <p><strong>What do we mean by collaborations?</strong>  We're talking about web-based tools for\n      working together on a shared document.\n      You can use online web tools to work collaboratively on tasks like group papers or note-taking.  This page is\n      an easy place to keep track of those collaborations, and also to set them\n      up without having to swap emails.</p>\n");
+        let desc = crate::i18n::mt(
+            l,
+            "collaborations.index.description_student",
+            "**What do we mean by collaborations?**  We're talking about web-based tools for\n        working together on a shared document.\n        You can use online web tools to work collaboratively on tasks like group papers or note-taking.  This page is\n        an easy place to keep track of those collaborations, and also to set them\n        up without having to swap emails.",
+            &[],
+        );
+        html.push_str(&format!("  <p>{desc}</p>\n"));
     }
     if show_create_ui {
-        html.push_str("  <p>To find out more about a particular type of collaboration, click &quot;Start a New Collaboration&quot; and then choose that type in the dropdown list.</p>\n");
+        let how_to = esc(&crate::i18n::t(
+            l,
+            "collaborations.index.how_to_start_a_new_collaboration",
+            "To find out more about a particular type of collaboration, click \"Start a New Collaboration\" and then choose that type in the dropdown list.",
+            &[],
+        ));
+        html.push_str(&format!("  <p>{how_to}</p>\n"));
     }
     html.push_str("</div>\n<div id=\"collaborations\">\n");
 
     let user_url_prefix = format!("{}/users", info.path_prefix);
+    let unknown_user = crate::i18n::t(l, "unknown_user", "Unknown User", &[]);
+    let edit_title = esc(&crate::i18n::t(l, "collaborations.edit_button.links.edit", "Edit this Collaboration", &[]));
+    let edit_alt = esc(&crate::i18n::t_inferred(l, "Edit this Collaboration", &[]));
+    let del_title = esc(&crate::i18n::t(l, "collaborations.delete_button.links.delete", "Delete this Collaboration", &[]));
+    let del_alt = esc(&crate::i18n::t_inferred(l, "Delete this Collaboration", &[]));
     for c in &visible_collabs {
         let is_gdocs = c.kind.as_deref() == Some("GoogleDocsCollaboration");
         let style_class = match c.kind.as_deref() {
             Some("GoogleDocsCollaboration") => "google_docs",
             Some("EtherpadCollaboration") => "etherpad",
-            _ => "collaboration",
+            _ => "",
         };
-        let dt_str = datetime_string_event(c.created_at, now);
+        let dt_str = crate::i18n::datetime_string_event(l, c.created_at, now);
         let author_name = c
             .user_short_name
             .as_deref()
             .filter(|s| !s.is_empty())
             .or(c.user_name.as_deref())
-            .unwrap_or("Unknown User");
+            .unwrap_or(&unknown_user);
         let author_href = match c.user_id {
             Some(uid) => format!("{user_url_prefix}/{uid}"),
             None => format!("{user_url_prefix}/"),
         };
+        let started_raw = crate::i18n::t(
+            l,
+            "collaborations.collaboration_footer.started_by",
+            "Started by *%{user}*, %{at}",
+            &[("user", author_name), ("at", &dt_str)],
+        );
+        let started = crate::i18n::wrap_html_first(
+            &started_raw,
+            &format!("<a href=\"{}\" class=\"collaborator_link\">", esc(&author_href)),
+            "</a>",
+        );
         let footer = format!(
-            "<small data-tooltip data-html-tooltip-title=\"{dt}\">\n  Started by <a href=\"{href}\" class=\"collaborator_link\">{author}</a>, {dt}\n</small>",
+            "<small data-tooltip data-html-tooltip-title=\"{dt}\">\n  {started}\n</small>",
             dt = esc(&dt_str),
-            href = esc(&author_href),
-            author = esc(author_name),
         );
 
         if is_gdocs && !user_has_google_drive {
             let auth_href = oauth_return_url(&full_url);
+            let upgrade_desc = esc(&crate::i18n::t(
+                l,
+                "collaborations.auth_google_drive.google.drive.upgrade.description",
+                "To access this collaboration you must authorize Canvas to access your Google Drive account",
+                &[],
+            ));
             html.push_str(&format!(
                 "<div class=\"collaboration {style_class} collaboration_{id}\" data-id=\"{id}\">\n\
                   <h3>{title}</h3>\n\
                   <div style=\"margin-bottom: 5px;\" class=\"description\">\n\
-                    <a href=\"{auth_href}\">To access this collaboration you must authorize Canvas to access your Google Drive account</a>\n\
+                    <a href=\"{auth_href}\">{upgrade_desc}</a>\n\
                   </div>\n\
                   {footer}\n\
                 </div>",
@@ -567,23 +613,23 @@ pub(crate) async fn render_collaborations_index(
             let can_update = info.can_manage_content_edit || (is_owner && info.can_create);
             let can_delete = info.can_manage_content_delete || (is_owner && info.can_create);
             let links_html = if can_update || can_delete {
-                let mut l = String::from("<div class=\"links\">\n");
+                let mut l_html = String::from("<div class=\"links\">\n");
                 if can_update {
-                    l.push_str(&format!(
-                        " <a class=\"edit_collaboration_link no-hover\" role=\"button\" href=\"{href}\" title=\"Edit this Collaboration\"><img alt=\"Edit this Collaboration\" src=\"{img}\" /></a>\n",
+                    l_html.push_str(&format!(
+                        " <a class=\"edit_collaboration_link no-hover\" role=\"button\" href=\"{href}\" title=\"{edit_title}\"><img alt=\"{edit_alt}\" src=\"{img}\" /></a>\n",
                         href = esc(&collab_href),
                         img = esc(&edit_img),
                     ));
                 }
                 if can_delete {
-                    l.push_str(&format!(
-                        " <a class=\"delete_collaboration_link no-hover\" role=\"button\" href=\"{href}\" title=\"Delete this Collaboration\"><img alt=\"Delete this Collaboration\" src=\"{img}\" /></a>\n",
+                    l_html.push_str(&format!(
+                        " <a class=\"delete_collaboration_link no-hover\" role=\"button\" href=\"{href}\" title=\"{del_title}\"><img alt=\"{del_alt}\" src=\"{img}\" /></a>\n",
                         href = esc(&collab_href),
                         img = esc(&delete_img),
                     ));
                 }
-                l.push_str("</div>");
-                l
+                l_html.push_str("</div>");
+                l_html
             } else {
                 String::new()
             };
@@ -617,12 +663,14 @@ pub(crate) async fn render_collaborations_index(
             let csrf = canvas_core::csrf::mask(&req.ctx.csrf.token, pad);
             format!("<input type=\"hidden\" name=\"authenticity_token\" value=\"{}\" autocomplete=\"off\" />", esc(&csrf))
         };
+        let new_h2 = esc(&crate::i18n::t(l, "collaborations.forms.titles.new", "Start a New Collaboration", &[]));
+        let collab_using = esc(&crate::i18n::t(l, "collaborations.forms.labels.collaboration_type", "Collaborate using", &[]));
         html.push_str(&format!(
             "<form class=\"new_collaboration\" id=\"new_collaboration\" target=\"_blank\" style=\"display: none;\" action=\"{action}\" accept-charset=\"UTF-8\" method=\"post\">\
             <input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" />{csrf_input}\n\
-            <h2 tabindex=\"-1\">Start a New Collaboration</h2>\n\
+            <h2 tabindex=\"-1\">{new_h2}</h2>\n\
             <div class=\"ic-Form-control\">\n\
-              <label class=\"ic-Label\" for=\"collaboration_collaboration_type\">Collaborate using</label>\n\
+              <label class=\"ic-Label\" for=\"collaboration_collaboration_type\">{collab_using}</label>\n\
               <select id=\"collaboration_collaboration_type\" name=\"collaboration[collaboration_type]\" class=\"ic-Input labeled-error\">\n",
             action = esc(&form_action),
         ));
@@ -644,67 +692,110 @@ pub(crate) async fn render_collaborations_index(
             ));
         }
         let unauth_class = if user_has_google_drive { "" } else { "unauthorized" };
+        let gdocs_desc = crate::i18n::mt(
+            l,
+            "collaborations.forms.descriptions.google_docs",
+            "**Warning:** you (and all your collaborators) will need accounts from the supported web tool in order to participate in any collaborations.\n           Free online web tools are an excellent place for students to work on group projects or papers, take shared notes, etc.\n           Teachers or students can set up group collaborations.",
+            &[],
+        );
+        let etherpad_desc = crate::i18n::mt(
+            l,
+            "collaborations.forms.descriptions.etherpad",
+            "  EtherPad is an open source project that lets you quickly set up shared documents.  It's fast enough that you can see what others are typing as they're typing it. On the other hand, \"pads\" aren't protected by a password so anyone with a link to them can edit them. EtherPad is better suited than Google Docs if you want to support anonymity and/or allowing people without Google accounts to participate.  \n  \n**Warning**: be sure you are familiar with [EtherPad's deletion policy](%{etherpad_deletion_policy_url}) to ensure your work is preserved.",
+            &[("etherpad_deletion_policy_url", "http://titanpad.com/ep/pro-help/#deletionpolicy")],
+        );
+        let doc_name_lbl = esc(&crate::i18n::t(l, "collaborations.forms.labels.document_name", "Document name", &[]));
+        let is_req_lbl = esc(&crate::i18n::t(l, "collaborations.forms.is_required", "This field is required", &[]));
+        let desc_lbl = esc(&crate::i18n::t(l, "collaborations.forms.labels.description", "Description", &[]));
+        let cancel_lbl = esc(&crate::i18n::t(l, "buttons.cancel", "Cancel", &[]));
+        let start_btn = esc(&crate::i18n::t(l, "collaborations.forms.buttons.start_collaborating", "Start Collaborating", &[]));
         html.push_str(&format!(
             "  </select>\n</div>\n\
             <div class=\"collaboration_type_descriptions\">\n\
               <div id=\"google_docs_description\" style=\"display: none;\" class=\"collaboration_type {unauth_class}\">\n\
-                <strong>Warning:</strong> you (and all your collaborators) will need accounts from the supported web tool in order to participate in any collaborations.\n\
-                 Free online web tools are an excellent place for students to work on group projects or papers, take shared notes, etc.\n\
-                 Teachers or students can set up group collaborations.\n\
+                {gdocs_desc}\n\
               </div>\n\
               <div id=\"etherpad_description\" style=\"display: none;\" class=\"collaboration_type\">\n\
-                <p>EtherPad is an open source project that lets you quickly set up shared documents.  It's fast enough that you can see what others are typing as they're typing it. On the other hand, &quot;pads&quot; aren't protected by a password so anyone with a link to them can edit them. EtherPad is better suited than Google Docs if you want to support anonymity and/or allowing people without Google accounts to participate.</p>\n\
-                <p><strong>Warning</strong>: be sure you are familiar with <a href=\"http://titanpad.com/ep/pro-help/#deletionpolicy\">EtherPad's deletion policy</a> to ensure your work is preserved.</p>\n\
+                {etherpad_desc}\n\
               </div>\n\
             </div>\n\
             <div class=\"collaborate_data\">\n\
               <div class=\"ic-Form-control\">\n\
                 <label class=\"ic-Label\" for=\"collaboration_title\">\n\
-                  Document name\n\
-                  <span aria-hidden=\"true\" title=\"This field is required\" class=\"required_symbol\"> *</span>\n\
+                  {doc_name_lbl}\n\
+                  <span aria-hidden=\"true\" title=\"{is_req_lbl}\" class=\"required_symbol\"> *</span>\n\
                 </label>\n\
                 <input class=\"ic-Input labeled-error\" type=\"text\" name=\"collaboration[title]\" id=\"collaboration_title\" />\n\
               </div>\n\
               <div class=\"ic-Form-control\">\n\
-                <label class=\"ic-Label\" for=\"collaboration_description\">Description</label>\n\
+                <label class=\"ic-Label\" for=\"collaboration_description\">{desc_lbl}</label>\n\
                 <textarea class=\"ic-Input labeled-error\" name=\"collaboration[description]\" id=\"collaboration_description\"></textarea>\n\
               </div>\n\
               <div class=\"collaborator_list\"></div>\n\
               <div class=\"collaboration-actions form-actions\">\n\
-                <button type=\"button\" class=\"btn cancel_button\">Cancel</button>\n\
-                <button type=\"submit\" class=\"btn btn-primary\">Start Collaborating</button>\n\
+                <button type=\"button\" class=\"btn cancel_button\">{cancel_lbl}</button>\n\
+                <button type=\"submit\" class=\"btn btn-primary\">{start_btn}</button>\n\
               </div>\n\
             </div>\n\
             <div id=\"collaborate_authorize_google_docs\" class=\"collaboration_authorization\" style=\"display: none;\">\n"
         ));
         if !user_has_google_drive {
             let auth_href = oauth_return_url(&format!("{}#add_collaboration", full_url.trim_end_matches('/')));
+            let auth_inst = esc(&crate::i18n::t(
+                l,
+                "instructions.authorize_google_drive",
+                "Before you can collaborate on documents, you need to authorize Canvas\n              to access your Google Drive account:",
+                &[],
+            ));
+            let auth_btn = esc(&crate::i18n::t(l, "buttons.authorize_google_drive", "Authorize Google Drive Access", &[]));
             html.push_str(&format!(
-                "  Before you can collaborate on documents, you need to authorize Canvas\n\
-                  to access your Google Drive account:\n\
+                "  {auth_inst}\n\
                   <div class=\"button-container\">\n\
-                    <a class=\"btn button-default-action\" href=\"{href}\">Authorize Google Drive Access</a>\n\
-                    <button type=\"button\" class=\"btn button-secondary cancel_button\">Cancel</button>\n\
+                    <a class=\"btn button-default-action\" href=\"{href}\">{auth_btn}</a>\n\
+                    <button type=\"button\" class=\"btn button-secondary cancel_button\">{cancel_lbl}</button>\n\
                   </div>\n",
                 href = esc(&auth_href),
             ));
         }
+        let del_dialog_msg = esc(&crate::i18n::t(
+            l,
+            "collaborations.forms.messages.delete_google_doc_as_well",
+            "This collaboration is being stored as a Google Doc.  Did you want to delete it just\n  from Canvas, or remove it from Google Docs as well?",
+            &[],
+        ));
+        let del_canvas = crate::i18n::mt(
+            l,
+            "collaborations.forms.buttons.delete_from_canvas",
+            "Just Delete  \nfrom Canvas",
+            &[],
+        );
+        let del_gdocs = crate::i18n::mt(
+            l,
+            "collaborations.forms.buttons.delete_from_google_docs",
+            "Also Delete From  \nGoogle Docs",
+            &[],
+        );
         html.push_str(&format!(
             "</div>\n\
             <iframe class=\"tool_launch\" id=\"lti_new_collaboration_iframe\" allow=\"{FRAME_ALLOWANCES_JOINED}\" data-lti-launch=\"true\"></iframe>\n\
             </form>\n\
             <div id=\"delete_collaboration_dialog\" style=\"display: none;\">\n\
-              This collaboration is being stored as a Google Doc.  Did you want to delete it just\n\
-              from Canvas, or remove it from Google Docs as well?\n\
+              {del_dialog_msg}\n\
               <div style=\"margin-top: 15px;\">\n\
-              <button type=\"button\" class=\"btn delete_button\">Just Delete<br />from Canvas</button>\n\
-              <button type=\"button\" class=\"btn delete_button delete_document_button\">Also Delete From<br />Google Docs</button>\n\
+              <button type=\"button\" class=\"btn delete_button\">{del_canvas}</button>\n\
+              <button type=\"button\" class=\"btn delete_button delete_document_button\">{del_gdocs}</button>\n\
               </div>\n\
             </div>\n"
         ));
     }
 
-    let right_side = "<p>Free online web tools are an excellent place for students to work on group projects or papers, take shared notes, etc.\nTeachers or students can set up group collaborations.</p>".to_string();
+    let expl = esc(&crate::i18n::t(
+        l,
+        "collaborations.index.collaborations.explanation",
+        "Free online web tools are an excellent place for students to work on group projects or papers, take shared notes, etc.\nTeachers or students can set up group collaborations.",
+        &[],
+    ));
+    let right_side = format!("<p>{expl}</p>");
 
     let collab_types_json: Vec<Value> = collab_types
         .iter()
@@ -741,11 +832,18 @@ pub(crate) async fn render_collaborations_index(
         _ => None,
     };
 
+    let page_title = crate::i18n::join_title(
+        l,
+        &[&crate::i18n::t(l, "collaborations.index.page_title", "Collaboration", &[]), &info.name],
+    );
     let page = (info.wrap_page)(Page {
-        title: Some(format!("Collaboration: {}", info.name)),
+        title: Some(page_title),
         js_bundles: vec!["collaborations"],
         env,
-        crumbs: vec![Crumb::link("Collaborations", format!("{}/collaborations", info.path_prefix))],
+        crumbs: vec![Crumb::link(
+            crate::i18n::t(l, "crumbs.collaborations", "Collaborations", &[]),
+            format!("{}/collaborations", info.path_prefix),
+        )],
         active_tab: Some("collaborations"),
         instui_topnav: true,
         content: html,
@@ -792,7 +890,7 @@ pub async fn course_conference_show(
 }
 
 async fn course_conference_show_inner(
-    req: Req,
+    mut req: Req,
     raw_course: String,
     raw_conf: String,
 ) -> Result<Response, Fallback> {
@@ -801,6 +899,7 @@ async fn course_conference_show_inner(
     }
     let cid: i64 = raw_course.parse().map_err(|_| Fallback("non-numeric id"))?;
     let conf_id: i64 = raw_conf.parse().map_err(|_| Fallback("non-numeric id"))?;
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     if shell.fake_student() {
         return Err(Fallback("conferences student view"));
@@ -856,8 +955,9 @@ pub(crate) struct ConfContextInfo<'a> {
     pub wrap_page: Box<dyn FnOnce(Page) -> Page + Send + 'a>,
 }
 
-async fn course_conferences_page(req: Req, raw_course: String) -> Result<Response, Fallback> {
+async fn course_conferences_page(mut req: Req, raw_course: String) -> Result<Response, Fallback> {
     let cid: i64 = raw_course.parse().map_err(|_| Fallback("non-numeric id"))?;
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     if shell.fake_student() {
         return Err(Fallback("conferences student view"));
@@ -899,8 +999,9 @@ async fn course_conferences_page(req: Req, raw_course: String) -> Result<Respons
     render_conferences_index(&req, &shell, info).await
 }
 
-async fn group_collaborations_page(req: Req, raw_group: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
+async fn group_collaborations_page(mut req: Req, raw_group: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     let gid: i64 = raw_group.parse().map_err(|_| Fallback("non-numeric id"))?;
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     if shell.fake_student() {
         return Err(Fallback("collaborations student view"));
@@ -940,8 +1041,9 @@ async fn group_collaborations_page(req: Req, raw_group: String, headers: axum::h
     render_collaborations_index(&req, &shell, info).await
 }
 
-async fn group_lti_collaborations_page(req: Req, raw_group: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
+async fn group_lti_collaborations_page(mut req: Req, raw_group: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     let gid: i64 = raw_group.parse().map_err(|_| Fallback("non-numeric id"))?;
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     if shell.fake_student() {
         return Err(Fallback("collaborations student view"));
@@ -985,8 +1087,9 @@ async fn group_lti_collaborations_page(req: Req, raw_group: String, headers: axu
     page::render(&req, &shell, page).await
 }
 
-async fn group_conferences_page(req: Req, raw_group: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
+async fn group_conferences_page(mut req: Req, raw_group: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     let gid: i64 = raw_group.parse().map_err(|_| Fallback("non-numeric id"))?;
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     if shell.fake_student() {
         return Err(Fallback("conferences student view"));
@@ -1357,6 +1460,7 @@ pub(crate) async fn render_conferences_index(
         .map(|p| yaml_get_bool(p.settings.as_deref(), "recording_enabled"))
         .unwrap_or(false);
 
+    let l = shell.locale.as_str();
     let mut all_replace_with_alt = true;
     let mut conference_type_details = Vec::new();
     if let Some(p) = bbb {
@@ -1367,8 +1471,8 @@ pub(crate) async fn render_conferences_index(
         let mut settings_fields = Vec::new();
         if bbb_recording_enabled {
             settings_fields.push(json!({
-                "name": "Recording",
-                "description": "Enable recording for this conference",
+                "name": crate::i18n::t(l, "big_blue_button_conference.recording_setting", "Recording", &[]),
+                "description": crate::i18n::t(l, "big_blue_button_conference.recording_setting_enabled_description", "Enable recording for this conference", &[]),
                 "type": "boolean",
                 "default": false,
                 "field": "record",
@@ -1404,12 +1508,18 @@ pub(crate) async fn render_conferences_index(
 
     // `default_conference_json`: built unsaved `WebConference` (`has_advanced_settings: 0`, `user_settings: {}`)
     let default_context_code = format!("{}_{}", info.context_type.to_ascii_lowercase(), info.context_id);
+    let default_conf_title = crate::i18n::t(
+        l,
+        "default_conference_title",
+        "%{course_name} Conference",
+        &[("course_name", &info.name)],
+    );
     let default_conference = json!({
         "id": null,
-        "title": format!("{} Conference", info.name),
+        "title": default_conf_title,
         "description": null,
         "conference_type": null,
-        "duration": 60,
+        "duration": 60.0,
         "started_at": null,
         "ended_at": null,
         "start_at": null,
@@ -1512,70 +1622,78 @@ pub(crate) async fn render_conferences_index(
 
     // Build HTML body matching `app/views/conferences/index.html.erb`
     let instui_nav = shell.flag(Owner::Root, "instui_nav");
+    let sr_h1 = esc(&crate::i18n::t(l, "conferences.index.conference_header", "Conferences", &[]));
+    let conf_h1 = esc(&crate::i18n::t(l, "conferences.index.conferences", "Conferences", &[]));
+    let add_conf = esc(&crate::i18n::t(l, "conferences.index.add_conference", "Add Conference", &[]));
+    let new_conf = esc(&crate::i18n::t(l, "conferences.index.new_conference", "New Conference", &[]));
+    let new_confs_aria = esc(&crate::i18n::t_inferred(l, "New Conferences", &[]));
+    let new_confs = esc(&crate::i18n::t(l, "conferences.index.new_conferences", "New Conferences", &[]));
+    let concl_confs_aria = esc(&crate::i18n::t_inferred(l, "Concluded Conferences", &[]));
+    let concl_confs = esc(&crate::i18n::t(l, "conferences.index.concluded_conferences", "Concluded Conferences", &[]));
     let mut html = String::with_capacity(2048);
-    html.push_str(
-        "<h1 class=\"screenreader-only\">Conferences</h1>\n\
+    html.push_str(&format!(
+        "<h1 class=\"screenreader-only\">{sr_h1}</h1>\n\
          <div id=\"big-blue-button-message-container\"></div>\n\
          <div id=\"conference-alternatives-container\"></div>\n\
-         <div id=\"react-conference-modal-container\"></div>\n",
-    );
+         <div id=\"react-conference-modal-container\"></div>\n"
+    ));
     if !render_alternatives && info.can_create {
         if instui_nav {
-            html.push_str(
+            html.push_str(&format!(
                 "<div class=\"page_header_container\">\n\
-                   <h1 class=\"page_header\">Conferences</h1>\n\
+                   <h1 class=\"page_header\">{conf_h1}</h1>\n\
                    <div class=\"actions_buttons-container\">\n\
                      <button type=\"button\" id=\"new-conference\" title=\"Create Conference\" class=\"btn btn-primary new-conference-btn\">\n\
                        <i class=\"icon-plus\" role=\"presentation\"></i>\n\
-                       Add Conference\n\
+                       {add_conf}\n\
                      </button>\n\
                    </div>\n\
-                 </div>\n",
-            );
+                 </div>\n"
+            ));
         } else {
-            html.push_str(
+            html.push_str(&format!(
                 "<div class=\"ic-Action-header ic-Action-header--before-item-groups\">\n\
                    <div class=\"ic-Action-header__Secondary\">\n\
-                     <button type=\"button\" class=\"btn btn-primary new-conference-btn\" title=\"New Conference\" aria-label=\"New Conference\">\n\
+                     <button type=\"button\" class=\"btn btn-primary new-conference-btn\" title=\"{new_conf}\" aria-label=\"{new_conf}\">\n\
                        <i class=\"icon-plus\"></i>\n\
-                       Add Conference\n\
+                       {add_conf}\n\
                      </button>\n\
                    </div>\n\
-                 </div>\n",
-            );
+                 </div>\n"
+            ));
         }
     }
     html.push_str("<div class=\"item-group-container item-box\">\n");
     if !render_alternatives {
-        html.push_str(
+        html.push_str(&format!(
             "  <div class=\"item-group-condensed\">\n\
                  <div class=\"ig-header\">\n\
                    <h2 class=\"ig-header-title\">\n\
-                     <a class=\"element_toggler accessible-toggler\" href=\"#\" aria-label=\"New Conferences\" aria-controls=\"new-conference-list\" aria-expanded=\"true\">\n\
+                     <a class=\"element_toggler accessible-toggler\" href=\"#\" aria-label= \"{new_confs_aria}\" aria-controls=\"new-conference-list\" aria-expanded=\"true\">\n\
                        <i class=\"icon-mini-arrow-down auto_rotate\"></i>\n\
-                       New Conferences\n\
+                       {new_confs}\n\
                      </a>\n\
                    </h2>\n\
                  </div>\n\
                  <div class=\"item-group-expandable\" id=\"new-conference-list\"></div>\n\
-               </div>\n",
-        );
+               </div>\n"
+        ));
     }
-    html.push_str(
+    html.push_str(&format!(
         "  <div class=\"item-group-condensed\">\n\
              <div class=\"ig-header\">\n\
                <h2 class=\"ig-header-title\">\n\
-                 <a class=\"element_toggler accessible-toggler\" href=\"#\" aria-label=\"Concluded Conferences\" aria-controls=\"concluded-conference-list\" aria-expanded=\"true\">\n\
+                 <a class=\"element_toggler accessible-toggler\" href=\"#\" aria-label= \"{concl_confs_aria}\" aria-controls=\"concluded-conference-list\" aria-expanded=\"true\">\n\
                    <i class=\"icon-mini-arrow-down auto_rotate\"></i>\n\
-                   Concluded Conferences\n\
+                   {concl_confs}\n\
                  </a>\n\
                </h2>\n\
              </div>\n\
              <div class=\"item-group-expandable\" id=\"concluded-conference-list\"></div>\n\
            </div>\n\
          </div>\n\
-         <div id=\"add_conference_form\"></div>\n",
-    );
+         <div id=\"add_conference_form\"></div>\n"
+    ));
 
     let mut env = Map::new();
     env.insert("current_conferences".into(), Value::Array(current_conferences));
@@ -1615,12 +1733,19 @@ pub(crate) async fn render_conferences_index(
         _ => None,
     };
 
+    let conf_page_title = crate::i18n::join_title(
+        l,
+        &[&crate::i18n::t(l, "conferences.index.page_title", "Web Conferences", &[]), &info.name],
+    );
     let page = (info.wrap_page)(Page {
-        title: Some(format!("Web Conferences: {}", info.name)),
+        title: Some(conf_page_title),
         js_bundles: vec!["conferences"],
         css_bundles: vec!["conferences"],
         env,
-        crumbs: vec![Crumb::link("Conferences", format!("{}/conferences", info.path_prefix))],
+        crumbs: vec![Crumb::link(
+            crate::i18n::t(l, "crumbs.conferences", "Conferences", &[]),
+            format!("{}/conferences", info.path_prefix),
+        )],
         active_tab: Some("conferences"),
         instui_topnav: true,
         content: html,

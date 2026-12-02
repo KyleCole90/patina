@@ -347,14 +347,32 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
         }
     }
 
-    // bundles: the action's (deferred first, then normal), then the layout's
-    let mut bundles: Vec<(&str, &str)> = vec![];
-    for (b, container) in page
+    // bundles: the action's, then the layout's.
+    // Normally `deferred_js_bundles` precede `js_bundles` (e.g. controller
+    // `deferred_js_bundle` before view `js_bundle`), unless a bundle appears
+    // in both (e.g. `eportfolios` controller `js_bundle` + view `deferred_js_bundle`).
+    let deferred_after = page
         .deferred_js_bundles
         .iter()
-        .copied()
-        .map(|b| (b, "window.deferredBundles"))
-        .chain(page.js_bundles.iter().copied().map(|b| (b, "window.bundles")))
+        .any(|b| page.js_bundles.contains(b));
+    let mut bundles: Vec<(&str, &str)> = vec![];
+    let action_bundles: Vec<(&str, &str)> = if deferred_after {
+        page.js_bundles
+            .iter()
+            .copied()
+            .map(|b| (b, "window.bundles"))
+            .chain(page.deferred_js_bundles.iter().copied().map(|b| (b, "window.deferredBundles")))
+            .collect()
+    } else {
+        page.deferred_js_bundles
+            .iter()
+            .copied()
+            .map(|b| (b, "window.deferredBundles"))
+            .chain(page.js_bundles.iter().copied().map(|b| (b, "window.bundles")))
+            .collect()
+    };
+    for (b, container) in action_bundles
+        .into_iter()
         .chain((!page.no_headers).then_some(("navigation_header", "window.bundles")))
         .chain((top_nav && !minimal_layout).then_some(("top_navigation_tools", "window.bundles")))
         .chain(blueprint.map(|bp| {
@@ -364,16 +382,19 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
             )
         }))
     {
-        if !bundles.iter().any(|(name, _)| *name == b) {
+        if !bundles.iter().any(|(name, c)| *name == b && *c == container) {
             bundles.push((b, container));
         }
     }
     let entries = a.entries();
-    let preloads: Vec<String> = bundles
-        .iter()
-        .flat_map(|(b, _)| a.scripts_for(b))
-        .filter(|p| !entries.contains(p))
-        .collect();
+    let mut preloads: Vec<String> = vec![];
+    for (b, _) in &bundles {
+        for p in a.scripts_for(b) {
+            if !entries.contains(&p) && !preloads.contains(&p) {
+                preloads.push(p);
+            }
+        }
+    }
     // `_new_nav_header` adds nav_tourpoints after the head's
     // include_js_bundles ran, so `_foot`'s second call emits it.
     let foot_bundles: Vec<&str> =

@@ -94,7 +94,8 @@ struct View {
 }
 
 async fn show_page(req: Req, raw: String, pick: Pick, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
-    let Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host, html_format } = req;
+    let Req { mut ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host, html_format } = req;
+    ctx.localized = true;
     let call = Call { origin: format!("{scheme}://{host}"), ctx, params, enc: Encoding::default() };
     let view = load(&call, &raw, &pick, &headers).await;
     let Call { ctx, params, .. } = call;
@@ -153,13 +154,7 @@ async fn load(call: &Call, raw: &str, pick: &Pick, headers: &axum::http::HeaderM
     // ENV `owner_view`; only `eportfolios#show` also sets `@owner_view` for the template
     let env_owner_view = me == Some(ep.user_id) && call.params.get("view") != Some("preview");
     let owner_view = env_owner_view && matches!(pick, Pick::First);
-    let mut templates = Templates::default();
-    // only the page view renders the editing templates
-    if manage && !owner_view {
-        // `@files`, `@folders` and `@recent_submissions` for the editing templates
-        let me = me.ok_or(Fallback("manage without a user"))?;
-        templates = editing_templates(e.pool, me, &call.ctx.clock.now_naive(), ep.id).await?;
-    }
+    let templates = Templates::default();
     let cats = store::list_categories(e.pool, ep.id).await?;
     // `eportfolio_categories#show` on an empty category: an updater gets a
     // fresh "New Page" (`@portfolio.eportfolio_entries.create`)
@@ -234,11 +229,7 @@ async fn load(call: &Call, raw: &str, pick: &Pick, headers: &axum::http::HeaderM
             && let Some((_, sid)) = r.submission
             && let Some(title) = store::owner_submission_assignment_title(e.pool, ep.user_id, sid).await?
         {
-            let title = h(&format!("{} preview", title.unwrap_or_default()));
-            r.body = format!(
-                "<iframe class=\"submission_preview\" src=\"/eportfolios/{}/entries/{}/submissions/{sid}\" style=\"border: 1px solid #aaa; width: 100%; height: 300px; display: block; margin-left: auto; margin-right: auto;\" title=\"{title}\">\n          </iframe>",
-                ep.id, page.id
-            );
+            r.submission_assignment_title = Some(title.unwrap_or_default());
         }
     }
     if !owner_view {
@@ -292,7 +283,16 @@ struct Templates {
     submissions: Option<String>,
 }
 
-async fn editing_templates(pool: &canvas_db::PgPool, me: i64, now: &chrono::NaiveDateTime, ep_id: i64) -> Result<Templates, Fallback> {
+async fn editing_templates(
+    pool: &canvas_db::PgPool,
+    me: i64,
+    now: &chrono::NaiveDateTime,
+    ep_id: i64,
+    l: &str,
+    rtl: bool,
+) -> Result<Templates, Fallback> {
+    let left = if rtl { "right" } else { "left" };
+    let right = if rtl { "left" } else { "right" };
     // `@current_user.attachments.to_a` has no order
     let files = store::user_attachments(pool, me).await?;
     if files.len() > 1 {
@@ -304,7 +304,8 @@ async fn editing_templates(pool: &canvas_db::PgPool, me: i64, now: &chrono::Naiv
     }
     let active: Vec<_> = files.iter().filter(|f| f.2.as_deref() == Some("available")).collect();
     if active.is_empty() {
-        t.file_list = "<b>No Files Uploaded</b>".into();
+        let no_files = h(&crate::i18n::t(l, "eportfolios.show.no_files", "No Files Uploaded", &[]));
+        t.file_list = format!("<b>{no_files}</b>");
     } else {
         let folders = store::user_active_folders(pool, me).await?;
         if folders.iter().any(|f| f.3 == Some(true) || f.4.is_some() || f.5.is_some()) {
@@ -359,18 +360,19 @@ async fn editing_templates(pool: &canvas_db::PgPool, me: i64, now: &chrono::Naiv
         return Err(Fallback("eportfolio recent submission attachments"));
     }
     if !subs.is_empty() {
+        let click_to_select = h(&crate::i18n::t_inferred(l, "click to select", &[]));
         let mut out = String::new();
         for (sid, title, course, submitted, updated, _, _) in &subs {
             let label = format!("{}, {}", h(title.as_deref().unwrap_or("")), h(course.as_deref().unwrap_or("")));
             out += &format!(
                 "<li class=\"submission \" id=\"submission_{sid}\">
   <a href=\"/eportfolios/{ep_id}/entries/{{PAGE}}/submissions/{sid}\" style=\"display: none;\" class=\"submission_info\">{label}</a>
-  <span role=\"button\" class=\"Button Button--link\" style=\"font-size: 1.2em;\" tabindex=\"0\">{label}<span class=\"screenreader-only\">click to select</span></span>
-  <div style=\"float: right; font-size: 0.8em; color: #aaa; margin-right: 20px; margin-top: 0.5em;\">{}</div>
-  <div style=\"font-size: 0.8em; color #aaa; margin-left: 20px;\"></div>
+  <span role=\"button\" class=\"Button Button--link\" style=\"font-size: 1.2em;\" tabindex=\"0\">{label}<span class=\"screenreader-only\">{click_to_select}</span></span>
+  <div style=\"float: {right}; font-size: 0.8em; color: #aaa; margin-{right}: 20px; margin-top: 0.5em;\">{}</div>
+  <div style=\"font-size: 0.8em; color #aaa; margin-{left}: 20px;\"></div>
   <div class=\"clear\"></div>
 </li>\n",
-                super::user_index_html::datetime_string(submitted.unwrap_or(*updated), *now),
+                crate::i18n::datetime_string_event(l, submitted.unwrap_or(*updated), *now),
             );
         }
         t.submissions = Some(out);
@@ -381,8 +383,16 @@ async fn editing_templates(pool: &canvas_db::PgPool, me: i64, now: &chrono::Naiv
 async fn render(req: &Req, mut v: View) -> Result<Response, Fallback> {
     let session_cookie = v.session_cookie.take();
     let shell = if req.ctx.login.is_some() { Shell::load(req).await? } else { Shell::load_anonymous(req).await? };
+    let l = shell.locale.as_str();
+    let rtl = crate::i18n::rtl(l);
     let pool = req.ctx.app.db.default_pool();
     let now = req.ctx.clock.now_naive();
+    if v.manage && !v.owner_view {
+        if req.ctx.login.is_none() {
+            return Err(Fallback("manage without a user"));
+        }
+        v.templates = editing_templates(pool, shell.user.id, &now, v.ep.id, l, rtl).await?;
+    }
     let assets = page::assets::get().map_err(Fallback)?;
     let img = |p: &str| assets.url_for(p).ok_or(Fallback("eportfolio image asset"));
     let (move_png, delete_png, loader_gif) =
@@ -422,7 +432,7 @@ async fn render(req: &Req, mut v: View) -> Result<Response, Fallback> {
 
     let mut crumbs = vec![Crumb::link(ep_name.clone(), format!("/eportfolios/{}", ep.id))];
     if v.owner_view {
-        crumbs.push(Crumb::text("Welcome to Your ePortfolio"));
+        crumbs.push(Crumb::text(crate::i18n::t(l, "crumbs.eportfolio_welcome", "Welcome to Your ePortfolio", &[])));
     } else if let Some(cs) = &v.cat_slug {
         crumbs.push(Crumb::link(v.cat_name.clone(), format!("/eportfolios/{}/{cs}", ep.id)));
         if let Some(ps) = v.page.slug.as_deref().filter(|s| !s.is_empty()) {
@@ -430,17 +440,18 @@ async fn render(req: &Req, mut v: View) -> Result<Response, Fallback> {
         }
     }
     let uuid = ep.uuid.clone().unwrap_or_default();
+    let feed_title = h(&crate::i18n::t(l, "eportfolios.titles.feed", "Eportfolio Atom Feed", &[]));
     let head_extra = if v.entry_pick {
         String::new()
     } else if v.update {
         format!(
-            "<link rel=\"alternate\" type=\"application/atom+xml\" title=\"Eportfolio Atom Feed\" href=\"/feeds/eportfolios/{}.atom?verifier={}\" />",
+            "<link rel=\"alternate\" type=\"application/atom+xml\" title=\"{feed_title}\" href=\"/feeds/eportfolios/{}.atom?verifier={}\" />",
             ep.id,
             h(&uuid)
         )
     } else if ep.public == Some(true) {
         format!(
-            "<link rel=\"alternate\" type=\"application/atom+xml\" title=\"Eportfolio Atom Feed\" href=\"/feeds/eportfolios/{}.atom\" />",
+            "<link rel=\"alternate\" type=\"application/atom+xml\" title=\"{feed_title}\" href=\"/feeds/eportfolios/{}.atom\" />",
             ep.id
         )
     } else {
@@ -457,30 +468,26 @@ async fn render(req: &Req, mut v: View) -> Result<Response, Fallback> {
         String::new()
     };
     let content = if v.owner_view {
-        owner_content(&v, &origin, &uuid, &csrf)
+        owner_content(&v, &origin, &uuid, &csrf, l, rtl)
     } else {
         let quota = canvas_db::files_store::get_quota(pool, "User", shell.user.id, Some(shell.site_admin)).await?.0;
-        page_content(&v, &origin, &move_png, &loader_gif, quota, &csrf)
+        page_content(&v, &origin, &move_png, &loader_gif, quota, &csrf, l, rtl)
     };
-    let content = format!("<div id=\"eportfolio_portal_mount\"></div>\n{content}{}", footer(&v));
+    let content = format!("<div id=\"eportfolio_portal_mount\"></div>\n{content}{}", footer(&v, l));
 
     let page = Page {
         // `use_new_math_equation_handling?` is false in `eportfolio_entries`
         legacy_math: v.entry_pick,
-        title: Some(format!("{}: {}: {}", page_name, v.cat_name, ep_name)),
+        title: Some(crate::i18n::join_title(l, &[&page_name, &v.cat_name, &ep_name])),
         js_bundles: vec!["eportfolio", "eportfolios_wizard_box"],
         deferred_js_bundles: vec!["eportfolios_wizard_box"],
-        css_bundles: if v.entry_pick {
-            vec!["instructure_eportfolio", "tinymce"]
-        } else {
-            vec!["tinymce"]
-        },
+        css_bundles: vec!["tinymce", "instructure_eportfolio"],
         env,
         crumbs,
         content,
         left_side: Some("<div id='section_list_mount'></div>".into()),
-        right_side: Some(right_side(&v)),
-        wizard_box: Some(wizard_box(v.owner_view, ep.id, &delete_png)),
+        right_side: Some(right_side(&v, l)),
+        wizard_box: Some(wizard_box(v.owner_view, ep.id, &delete_png, l)),
         head_extra,
         ..Page::default()
     };
@@ -492,30 +499,45 @@ async fn render(req: &Req, mut v: View) -> Result<Response, Fallback> {
     Ok(res)
 }
 
-const EDIT_LINK_TEXT: &str = "<i class=\"icon-edit\"></i> Edit This Page";
-const HELP_LINK_TEXT: &str = "<i class=\"icon-question\"></i> How Do I...?";
+fn edit_link_text(l: &str) -> String {
+    let raw = crate::i18n::t(l, "eportfolios.edit_link_text", "%{edit_icon} Edit This Page", &[("edit_icon", "\x01")]);
+    h(&raw).replace('\x01', "<i class=\"icon-edit\"></i>")
+}
 
-fn right_side(v: &View) -> String {
+fn help_link_text(l: &str) -> String {
+    let raw = crate::i18n::t(l, "eportfolios.help_link_text", "%{help_icon} How Do I...?", &[("help_icon", "\x01")]);
+    h(&raw).replace('\x01', "<i class=\"icon-question\"></i>")
+}
+
+fn right_side(v: &View, l: &str) -> String {
     let editing = v.manage && !v.owner_view;
     let mut s = String::from("<div id=\"page_sidebar\">\n");
     if editing {
-        s += &format!("<div class=\"rs-margin-bottom\"><a href=\"#\" class=\"wizard_popup_link\">{HELP_LINK_TEXT}</a></div>\n");
+        let help = help_link_text(l);
+        s += &format!("<div class=\"rs-margin-bottom\"><a href=\"#\" class=\"wizard_popup_link\">{help}</a></div>\n");
     }
     s += "<div id=\"section_pages\"><div id='page_list_mount'></div></div>\n";
     if editing {
+        let edit = edit_link_text(l);
+        let back = h(&crate::i18n::t(l, "eportfolios.show.links.back", "Back to Portfolio Dashboard", &[]));
+        let add_content = h(&crate::i18n::t(l, "eportfolios.show.headers.add_content", "Add Content", &[]));
+        let rich = h(&crate::i18n::t(l, "eportfolios.show.links.rich_content", "Rich Text Content", &[]));
+        let html_c = h(&crate::i18n::t(l, "eportfolios.show.links.html_content", "HTML/Embedded Content", &[]));
+        let sub = h(&crate::i18n::t(l, "eportfolios.show.links.choose_submission", "Course Submission", &[]));
+        let file = h(&crate::i18n::t(l, "eportfolios.show.links.file_uload", "Image/File Upload", &[]));
         s += &format!(
             "<div class=\"edit_content_link_holder\">
-  <a href=\"#\" class=\"edit_content_link btn button-sidebar-wide\">{EDIT_LINK_TEXT}</a>
-  <a href=\"/eportfolios/{}\" class=\"icon-arrow-left\">Back to Portfolio Dashboard</a>
+  <a href=\"#\" class=\"edit_content_link btn button-sidebar-wide\">{edit}</a>
+  <a href=\"/eportfolios/{}\" class=\"icon-arrow-left\">{back}</a>
 </div>
 <div id=\"edit_page_sidebar\">
-  <h2 class=\"header\">Add Content</h2>
+  <h2 class=\"header\">{add_content}</h2>
   <div>
     <ul>
-      <li><a class=\"add_content_link add_rich_content_link\" href=\"#\">Rich Text Content</a></li>
-      <li><a class=\"add_content_link add_html_link\" href=\"#\">HTML/Embedded Content</a></li>
-      <li><a class=\"add_content_link add_submission_link\" href=\"#\">Course Submission</a></li>
-      <li><a class=\"add_content_link add_file_link\" href=\"#\">Image/File Upload</a></li>
+      <li><a class=\"add_content_link add_rich_content_link\" href=\"#\">{rich}</a></li>
+      <li><a class=\"add_content_link add_html_link\" href=\"#\">{html_c}</a></li>
+      <li><a class=\"add_content_link add_submission_link\" href=\"#\">{sub}</a></li>
+      <li><a class=\"add_content_link add_file_link\" href=\"#\">{file}</a></li>
     </ul>
     <div id=\"side_button_mount\"></div>
   </div>
@@ -526,40 +548,64 @@ fn right_side(v: &View) -> String {
     s + "</div>"
 }
 
-fn owner_content(v: &View, origin: &str, uuid: &str, csrf: &str) -> String {
+fn owner_content(v: &View, origin: &str, uuid: &str, csrf: &str, l: &str, rtl: bool) -> String {
+    let left = if rtl { "right" } else { "left" };
     let id = v.ep.id;
-    let mut s = String::from(
-        "<h2>Welcome to Your ePortfolio</h2>
-<p>If this is your first time here, you may want to pop up the wizard and see
-    how best to get started. Otherwise you can quickly add recent submissions
-    or just jump straight to the portfolio.</p>
-<ul class=\"unstyled_list\" style=\"padding-left: 20px; margin-bottom: 20px; line-height: 1.8em; font-size: 1.2em;\">
-  <li><a href=\"?view=wizard_box\" class=\"wizard_popup_link icon-question\">Getting Started Wizard</a></li>
-  <li><a href=\"?view=preview\" class=\"icon-arrow-right\">Go to the Actual ePortfolio</a></li>
-</ul>\n",
+    let h_welcome = h(&crate::i18n::t(l, "eportfolios.show.headers.welcome", "Welcome to Your ePortfolio", &[]));
+    let p_welcome = h(&crate::i18n::t(
+        l,
+        "eportfolios.show.welcome",
+        "    If this is your first time here, you may want to pop up the wizard and see\n    how best to get started. Otherwise you can quickly add recent submissions\n    or just jump straight to the portfolio.\n",
+        &[],
+    ));
+    let l_wizard = h(&crate::i18n::t(l, "eportfolios.show.links.wizard", "Getting Started Wizard", &[]));
+    let l_port = h(&crate::i18n::t(l, "eportfolios.show.links.portfolio", "Go to the Actual ePortfolio", &[]));
+    let mut s = format!(
+        "<h2>{h_welcome}</h2>
+<p>{p_welcome}</p>
+<ul class=\"unstyled_list\" style=\"padding-{left}: 20px; margin-bottom: 20px; line-height: 1.8em; font-size: 1.2em;\">
+  <li><a href=\"?view=wizard_box\" class=\"wizard_popup_link icon-question\">{l_wizard}</a></li>
+  <li><a href=\"?view=preview\" class=\"icon-arrow-right\">{l_port}</a></li>
+</ul>\n"
     );
     if v.ep.public == Some(true) {
-        s += "<h3>Your ePortfolio is Public</h3>
-<p>That means anyone who knows the address of your portfolio can view it.
-      You can make your portfolio private by *changing your portfolio
-      settings*.</p>\n";
+        let h_pub = h(&crate::i18n::t(l, "eportfolios.show.headers.public_eportfolio", "Your ePortfolio is Public", &[]));
+        let p_pub_raw = crate::i18n::t(
+            l,
+            "eportfolios.show.public_eportfolio",
+            "      That means anyone who knows the address of your portfolio can view it.\n      You can make your portfolio private by *changing your portfolio\n      settings*.\n",
+            &[],
+        );
+        let p_pub = crate::i18n::wrap_html_first(&p_pub_raw, "<a href=\"#\" class=\"portfolio_settings_link\"><b>", "</b></a>");
+        s += &format!("<h3>{h_pub}</h3>\n<p>{p_pub}</p>\n");
     } else {
         let u = h(uuid);
+        let h_priv = h(&crate::i18n::t(l, "eportfolios.show.headers.private_eportfolio", "Your ePortfolio is Private", &[]));
+        let p_priv = h(&crate::i18n::t(
+            l,
+            "eportfolios.show.private_eportfolio",
+            "      That means people can't find it or even view it without permission. You\n      can see it since it's your portfolio, but if you want to let anybody else\n      see it, you'll need to copy and share the following special link so\n      they can access your portfolio:\n",
+            &[],
+        ));
+        let l_share = h(&crate::i18n::t(
+            l,
+            "eportfolios.show.links.share",
+            "Copy and share this link to give others access to your private ePortfolio:",
+            &[],
+        ));
         s += &format!(
-            "<h3>Your ePortfolio is Private</h3>
-<p>That means people can&#39;t find it or even view it without permission. You
-      can see it since it&#39;s your portfolio, but if you want to let anybody else
-      see it, you&#39;ll need to copy and share the following special link so
-      they can access your portfolio:</p>
+            "<h3>{h_priv}</h3>
+<p>{p_priv}</p>
 <p>
-Copy and share this link to give others access to your private ePortfolio:<br />
+{l_share}<br />
   <a href=\"/eportfolios/{id}?verifier={u}\" id=\"eportfolio_share_link\" style=\"overflow-wrap: break-word;\">
     {origin}/eportfolios/{id}?verifier={u}
   </a>
 </p>\n"
         );
     }
-    s += "<h3>Recent Submissions</h3>\n<div id=\"recent_submission_mount\"></div>\n<ul id=\"eportfolio_structure\" style=\"display: none;\">\n";
+    let h_recent = h(&crate::i18n::t(l, "eportfolios.show.headers.recent_submissions", "Recent Submissions", &[]));
+    s += &format!("<h3>{h_recent}</h3>\n<div id=\"recent_submission_mount\"></div>\n<ul id=\"eportfolio_structure\" style=\"display: none;\">\n");
     for (c, entries) in &v.structure {
         s += &format!("<li id=\"structure_category_{}\" class=\"category\">\n<ul class=\"entry_list\">\n", c.id);
         for e in entries {
@@ -574,41 +620,73 @@ Copy and share this link to give others access to your private ePortfolio:<br />
     s += "<li id=\"structure_category_blank\" class=\"category\"><ul class=\"entry_list\"></ul><span class=\"name\">&nbsp;</span></li>
 <li id=\"structure_entry_blank\" class=\"entry\"><span class=\"name\">&nbsp;</span></li>
 </ul>\n";
-    let pages = if v.entry_count == 1 {
-        "You currently have 1 page in this ePortfolio. Are you sure you want to delete the entire ePortfolio?".to_string()
-    } else {
-        format!(
-            "You currently have {} pages in this ePortfolio. Are you sure you want to delete the entire ePortfolio?",
-            v.entry_count
-        )
-    };
+    let pages = h(&crate::i18n::t_count(
+        l,
+        "eportfolios.show.delete_confirm",
+        "You currently have 1 page in this ePortfolio. Are you sure you want to delete the entire ePortfolio?",
+        "You currently have %{count} pages in this ePortfolio. Are you sure you want to delete the entire ePortfolio?",
+        v.entry_count as i64,
+        &[],
+    ));
+    let l_dl = h(&crate::i18n::t(l, "eportfolios.show.links.download_eportfolio", "Download the contents of this ePortfolio as a zip file", &[]));
+    let collecting = h(&crate::i18n::t_inferred(
+        l,
+        "Collecting ePortfolio resources. This may take a while if you have a lot of files in your ePortfolio.",
+        &[],
+    ));
+    let l_del = h(&crate::i18n::t(l, "eportfolios.show.links.delete", "Delete this ePortfolio", &[]));
+    let b_del = h(&crate::i18n::t(l, "eportfolios.show.buttons.delete", "Delete ePortfolio", &[]));
+    let b_cancel = h(&crate::i18n::t(l, "buttons.cancel", "Cancel", &[]));
     s += &format!(
-        "<div style=\"text-align: left; font-size: 1.2em; margin: 30px 10px 0;\">
-  <a href=\"/eportfolios/{id}/export\" class=\"download_eportfolio_link icon-zipped\">Download the contents of this ePortfolio as a zip file</a>
+        "<div style=\"text-align: {left}; font-size: 1.2em; margin: 30px 10px 0;\">
+  <a href=\"/eportfolios/{id}/export\" class=\"download_eportfolio_link icon-zipped\">{l_dl}</a>
   <div style=\"display: none; font-size: 1.2em;\" id=\"downloading_eportfolio_message\">
-    <span class=\"message\">Collecting ePortfolio resources. This may take a while if you have a lot of files in your ePortfolio.</span>
+    <span class=\"message\">{collecting}</span>
     <div style=\"margin: 20px 10px;\"><div id=\"export_progress\"></div></div>
   </div>
 </div>
-<div style=\"text-align: left; font-size: 1.2em; margin: 30px 10px 0;\">
-  <a href=\"{origin}/eportfolios/{id}\" class=\"delete_eportfolio_link icon-trash\">Delete this ePortfolio</a>
+<div style=\"text-align: {left}; font-size: 1.2em; margin: 30px 10px 0;\">
+  <a href=\"{origin}/eportfolios/{id}\" class=\"delete_eportfolio_link icon-trash\">{l_del}</a>
 </div>
-<form id=\"delete_eportfolio_form\" style=\"margin-top: 20px; margin-left: 20px; display: none;\" action=\"{origin}/eportfolios/{id}\" accept-charset=\"UTF-8\" method=\"post\"><input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" /><input type=\"hidden\" name=\"_method\" value=\"delete\" autocomplete=\"off\" />{csrf}
+<form id=\"delete_eportfolio_form\" style=\"margin-top: 20px; margin-{left}: 20px; display: none;\" action=\"{origin}/eportfolios/{id}\" accept-charset=\"UTF-8\" method=\"post\"><input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" /><input type=\"hidden\" name=\"_method\" value=\"delete\" autocomplete=\"off\" />{csrf}
   {pages}
   <div class=\"button-container\">
-    <button type=\"submit\" class=\"btn\">Delete ePortfolio</button>
-    <button type=\"button\" class=\"btn button-secondary delete_eportfolio_link\">Cancel</button>
+    <button type=\"submit\" class=\"btn\">{b_del}</button>
+    <button type=\"button\" class=\"btn button-secondary delete_eportfolio_link\">{b_cancel}</button>
   </div>
 </form>"
     );
     s
 }
 
-fn section_html(idx: &str, section: Option<&Section>, move_png: &str) -> String {
+fn section_html(idx: &str, section: Option<&Section>, move_png: &str, ep_id: i64, page_id: i64, l: &str, rtl: bool) -> String {
+    let left = if rtl { "right" } else { "left" };
+    let right = if rtl { "left" } else { "right" };
+    let default_body = h(&crate::i18n::t(l, "eportfolios.page_section.rich_text.default_content", "Nothing Entered Yet", &[]));
     let (type_name, body) = match section {
-        None => ("Rich Text Content", String::new()),
-        Some(Section::Text(_)) => ("", "Nothing Entered Yet".to_string()),
-        Some(Section::Rich(r)) => (r.type_name, r.body.clone()),
+        None => (
+            h(&crate::i18n::t(l, "eportfolios.page_section.section_types.rich_text", "Rich Text Content", &[])),
+            String::new(),
+        ),
+        Some(Section::Text(_)) => (String::new(), default_body),
+        Some(Section::Rich(r)) => {
+            let tn = match r.type_kind {
+                "" => String::new(),
+                "rich_text" => h(&crate::i18n::t(l, "eportfolios.page_section.section_types.rich_text", "Rich Text Content", &[])),
+                "html" => h(&crate::i18n::t(l, "eportfolios.page_section.section_types.html", "HTML/Embedded Content", &[])),
+                "submission" => h(&crate::i18n::t(l, "eportfolios.page_section.section_types.submission", "Course Submission", &[])),
+                _ => String::new(),
+            };
+            let b = if let (Some((_, sid)), Some(asg_title)) = (&r.submission, &r.submission_assignment_title) {
+                let title = h(&crate::i18n::t_inferred(l, "%{assignment} preview", &[("assignment", asg_title)]));
+                format!(
+                    "<iframe class=\"submission_preview\" src=\"/eportfolios/{ep_id}/entries/{page_id}/submissions/{sid}\" style=\"border: 1px solid #aaa; width: 100%; height: 300px; display: block; margin-{left}: auto; margin-{right}: auto;\" title=\"{title}\">\n          </iframe>"
+                )
+            } else {
+                r.body.clone().unwrap_or(default_body)
+            };
+            (tn, b)
+        }
     };
     let stype = match section {
         Some(Section::Rich(r)) => r.stype.as_str(),
@@ -618,12 +696,15 @@ fn section_html(idx: &str, section: Option<&Section>, move_png: &str) -> String 
         Some(Section::Rich(RichSection { submission: Some((raw, _)), .. })) => ("read_only", h(raw)),
         _ => ("", "&nbsp;".to_string()),
     };
+    let move_title = h(&crate::i18n::t(l, "eportfolios.page_section.titles.move_section", "Drag to rearrange sections", &[]));
+    let move_alt = h(&crate::i18n::t_inferred(l, "Drag to rearrange sections", &[]));
+    let del_title = h(&crate::i18n::t(l, "eportfolios.page_section.titles.delete_section", "Delete this section", &[]));
     format!(
         "<div class=\"section {read_only}\" id=\"page_section_{idx}\">
-  <a href=\"#\" class=\"move_link no-hover\" title=\"Drag to rearrange sections\"><img alt=\"Drag to rearrange sections\" src=\"{move_png}\" /></a>
+  <a href=\"#\" class=\"move_link no-hover\" title=\"{move_title}\"><img alt=\"{move_alt}\" src=\"{move_png}\" /></a>
   <div class=\"section_type_name\">{type_name}</div>
   <div class=\"links\">
-    <a href=\"#\" class=\"delete_page_section_link no-hover\" title=\"Delete this section\"><i class=\"icon-trash standalone-icon\"></i></a>
+    <a href=\"#\" class=\"delete_page_section_link no-hover\" title=\"{del_title}\"><i class=\"icon-trash standalone-icon\"></i></a>
   </div>
   <div class=\"section_content\">{body}</div>
   <div style=\"display: none;\">
@@ -635,12 +716,16 @@ fn section_html(idx: &str, section: Option<&Section>, move_png: &str) -> String 
     )
 }
 
-fn page_content(v: &View, origin: &str, move_png: &str, loader_gif: &str, quota: i64, csrf: &str) -> String {
+#[allow(clippy::too_many_arguments)]
+fn page_content(v: &View, origin: &str, move_png: &str, loader_gif: &str, quota: i64, csrf: &str, l: &str, rtl: bool) -> String {
+    let left = if rtl { "right" } else { "left" };
+    let right = if rtl { "left" } else { "right" };
     let (id, pid) = (v.ep.id, v.page.id);
     let mut s = String::new();
     if v.manage {
+        let edit = edit_link_text(l);
         s += &format!(
-            "<div style=\"float: right; display: none;\"><a href=\"#\" class=\"edit_content_link icon-edit\">{EDIT_LINK_TEXT}</a></div>\n"
+            "<div style=\"float: {right}; display: none;\"><a href=\"#\" class=\"edit_content_link icon-edit\">{edit}</a></div>\n"
         );
     }
     let name = h(v.page.name.as_deref().unwrap_or(""));
@@ -654,29 +739,33 @@ fn page_content(v: &View, origin: &str, move_png: &str, loader_gif: &str, quota:
 <div id=\"page_content\">\n"
     );
     for (i, sec) in v.sections.iter().enumerate() {
-        s += &section_html(&i.to_string(), Some(sec), move_png);
+        s += &section_html(&i.to_string(), Some(sec), move_png, id, pid, l, rtl);
     }
     let allow = v.page.allow_comments == Some(true);
     let show = v.page.show_comments == Some(true);
     let checked = |b: bool| if b { " checked=\"checked\"" } else { "" };
     let textarea = h(&v.textarea);
+    let lbl_allow = h(&crate::i18n::t(l, "eportfolios.show.labels.allow_comments", "Allow Comments on this Page", &[]));
+    let lbl_show = h(&crate::i18n::t(l, "eportfolios.show.labels.show_comments", "Make Comments Public", &[]));
+    let sw_html = crate::i18n::t(l, "editor.switch_editor_html", "HTML Editor", &[]);
+    let sw_rce = h(&crate::i18n::t(l, "editor.switch_editor_rich_text", "Rich Content Editor", &[]));
     s += &format!(
         "</div>
 <div class=\"form_content\">
   <input name=\"eportfolio_entry[allow_comments]\" type=\"hidden\" value=\"0\" autocomplete=\"off\" /><input class=\"allow_comments\" type=\"checkbox\" value=\"1\"{} name=\"eportfolio_entry[allow_comments]\" id=\"eportfolio_entry_allow_comments\" />
-  <label for=\"eportfolio_entry_allow_comments\">Allow Comments on this Page</label>
-  <div style=\"margin-left: 40px;\" class=\"show_comments_box {}\">
+  <label for=\"eportfolio_entry_allow_comments\">{lbl_allow}</label>
+  <div style=\"margin-{left}: 40px;\" class=\"show_comments_box {}\">
     <input name=\"eportfolio_entry[show_comments]\" type=\"hidden\" value=\"0\" autocomplete=\"off\" /><input class=\"show_comments\" type=\"checkbox\" value=\"1\"{} name=\"eportfolio_entry[show_comments]\" id=\"eportfolio_entry_show_comments\" />
-    <label for=\"eportfolio_entry_show_comments\">Make Comments Public</label>
+    <label for=\"eportfolio_entry_show_comments\">{lbl_show}</label>
   </div>
 </div>
 <div id=\"page_button_mount\"></div>
 <table class=\"formtable\" style=\"width: 100%; display: none;\">
   <tr>
     <td colspan=\"2\">
-      <div style=\"text-align: right; margin-right: 5%; font-size: 0.8em;\">
-        <a href=\"#\" class=\"switch_views_link\">HTML Editor</a>
-        <a href=\"#\" class=\"switch_views_link\" style=\"display:none;\">Rich Content Editor</a>
+      <div style=\"text-align: {right}; margin-{right}: 5%; font-size: 0.8em;\">
+        <a href=\"#\" class=\"switch_views_link\">{sw_html}</a>
+        <a href=\"#\" class=\"switch_views_link\" style=\"display:none;\">{sw_rce}</a>
       </div>
       <textarea id=\"edit_page_content\" style=\"width: 98%; height: 300px;\" name=\"eportfolio_entry[content]\">\n{textarea}</textarea>
     </td>
@@ -688,51 +777,63 @@ fn page_content(v: &View, origin: &str, move_png: &str, loader_gif: &str, quota:
         if allow { "" } else { "disabled" },
         checked(show),
     );
-    s += &section_html("blank", None, move_png);
+    s += &section_html("blank", None, move_png, id, pid, l, rtl);
     if v.manage {
-        let quota = crate::file_store::number_to_human_size(quota);
+        let quota_str = crate::i18n::number_to_human_size(l, quota);
+        let bl_html = h(&crate::i18n::before_label(l, &crate::i18n::t(l, "eportfolios.show.labels.html_content", "Copy and paste your HTML code into the box below", &[])));
+        let bl_sub = h(&crate::i18n::before_label(l, &crate::i18n::t(l, "eportfolios.show.labels.choose_submission", "Select an assignment submission to embed in this page", &[])));
+        let b_cancel = h(&crate::i18n::t(l, "buttons.cancel", "Cancel", &[]));
+        let b_sel_sub = h(&crate::i18n::t(l, "eportfolios.show.buttons.select_submission", "Select Submission", &[]));
+        let bl_file = h(&crate::i18n::before_label(l, &crate::i18n::t(l, "eportfolios.show.labels.file_select", "Select a file to include on this page", &[])));
+        let bl_upload = h(&crate::i18n::before_label(l, &crate::i18n::t(l, "eportfolios.show.labels.file_upload", "Or upload a new file", &[])));
+        let quota_msg = h(&crate::i18n::t_inferred(l, "%{file_size_limit} user file quota applies", &[("file_size_limit", &quota_str)]));
+        let b_up_file = h(&crate::i18n::t(l, "eportfolios.show.buttons.upload_file", "Select/Upload File", &[]));
+        let bl_load_sub = h(&crate::i18n::before_label(l, &crate::i18n::t(l, "eportfolios.show.labels.loading_submission", "Loading Submission", &[])));
+        let bl_up = h(&crate::i18n::before_label(l, &crate::i18n::t(l, "eportfolios.show.labels.uploading_file", "Uploading", &[])));
+        let preview_title = h(&crate::i18n::t_inferred(l, "Preview", &[]));
+        let no_subs = h(&crate::i18n::t(l, "eportfolios.show.no_submissions", "No Submissions Found", &[]));
         s += &format!(
             "<div id=\"edit_content_templates\" style=\"display: none;\">
   <div class=\"edit_rich_text_content form_content\" style=\"display: none;\">
-    <textarea class=\"edit_section\" id=\"edit_section_blank\" style=\"width: 95%; margin-left: auto; margin-right: auto; height: 200px;\"></textarea>
+    <textarea class=\"edit_section\" id=\"edit_section_blank\" style=\"width: 95%; margin-{left}: auto; margin-{right}: auto; height: 200px;\"></textarea>
   </div>
   <div class=\"edit_html_content form_content\" style=\"display: none;\">
-    Copy and paste your HTML code into the box below:<br/>
-    <textarea class=\"edit_section\" id=\"edit_html_section_blank\" style=\"width: 95%; margin-left: auto; margin-right: auto; height: 150px;\"></textarea>
+    {bl_html}<br/>
+    <textarea class=\"edit_section\" id=\"edit_html_section_blank\" style=\"width: 95%; margin-{left}: auto; margin-{right}: auto; height: 150px;\"></textarea>
   </div>
   <div class=\"edit_submission_content form_content\" style=\"display: none;\">
-    Select an assignment submission to embed in this page:<br/>
+    {bl_sub}<br/>
 {submissions}
     <div class='button-container button-container-right-aligned clearfix'>
-      <button type=\"button\" class=\"cancel_content_button btn button-secondary btn-small\">Cancel</button>
-      <button type=\"button\" class=\"select_submission_button btn btn-primary btn-small\">Select Submission</button>
+      <button type=\"button\" class=\"cancel_content_button btn button-secondary btn-small\">{b_cancel}</button>
+      <button type=\"button\" class=\"select_submission_button btn btn-primary btn-small\">{b_sel_sub}</button>
     </div>
   </div>
   <div class=\"edit_attachment_content form_content\" style=\"display: none;\">
-    <div style=\"width: 400px; margin: 0 auto; text-align: left;\">
-      Select a file to include on this page:<br/>
-      <div class=\"file_list\" style=\"margin-left: 50px; max-height: 200px; overflow: auto;\">
+    <div style=\"width: 400px; margin: 0 auto; text-align: {left};\">
+      {bl_file}<br/>
+      <div class=\"file_list\" style=\"margin-{left}: 50px; max-height: 200px; overflow: auto;\">
         {file_list}
       </div><br/>
-      Or upload a new file:<br/>
-      <input class=\"file_upload\" style=\"padding-left: 50px;\" type=\"file\" name=\"attachment[uploaded_data]\" id=\"attachment_uploaded_data\" />
-      <div style=\"font-size: 0.8em; margin-left: 20px;\">{quota} user file quota applies</div>
+      {bl_upload}<br/>
+      <input class=\"file_upload\" style=\"padding-{left}: 50px;\" type=\"file\" name=\"attachment[uploaded_data]\" id=\"attachment_uploaded_data\" />
+      <div style=\"font-size: 0.8em; margin-{left}: 20px;\">{quota_msg}</div>
     </div>
     <div class='button-container button-container-right-aligned'>
-      <button type=\"button\" class=\"upload_file_button btn btn-small\">Select/Upload File</button>
-      <button type=\"button\" class=\"cancel_content_button btn btn-small\">Cancel</button>
+      <button type=\"button\" class=\"upload_file_button btn btn-small\">{b_up_file}</button>
+      <button type=\"button\" class=\"cancel_content_button btn btn-small\">{b_cancel}</button>
     </div>
   </div>
   <div class=\"loading_submission\" style=\"text-align: center;\">
     <img alt=\"\" src=\"{loader_gif}\" /><br/>
-    Loading Submission:<span class=\"submission_name\">&nbsp;</span>...
+    {bl_load_sub}<span class=\"submission_name\">&nbsp;</span>...
   </div>
   <div class=\"uploading_file\" style=\"text-align: center;\">
     <img alt=\"\" src=\"{loader_gif}\" /><br/>
-    Uploading:<span class=\"file_name\">&nbsp;</span>...
+    {bl_up}<span class=\"file_name\">&nbsp;</span>...
   </div>
   <form id=\"upload_file_form\" action=\"#\" accept-charset=\"UTF-8\" method=\"post\"><input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" />{csrf}
-</form>  <iframe class=\"submission_preview\" style=\"border: 1px solid #aaa; width: 95%; height: 300px; display: block; margin-left: auto; margin-right: auto;\" src=\"about:blank\" title=\"Preview\">
+</form>  <iframe class=\"submission_preview\" style=\"border: 1px solid #aaa; width: 95%; height: 300px; display: block; margin-{left}: auto; margin-{right}: auto;\" src=\"about:blank\" title=\"{preview_title}\">
   </iframe>
 </div>
 <div style=\"display: none;\">
@@ -740,16 +841,18 @@ fn page_content(v: &View, origin: &str, move_png: &str, loader_gif: &str, quota:
             file_list = v.templates.file_list,
             file_uuids = v.templates.file_uuids,
             submissions = match &v.templates.submissions {
-                None => "<div style=\"margin: 5px 20px;\">No Submissions Found</div>\n<ul class=\"submission_list\">\n</ul>".to_string(),
+                None => format!("<div style=\"margin: 5px 20px;\">{no_subs}</div>\n<ul class=\"submission_list\">\n</ul>"),
                 Some(items) => format!("<ul class=\"submission_list\">\n{}</ul>", items.replace("{PAGE}", &pid.to_string())),
             },
         );
     }
     // `#page_comments_holder`
     let heading_style = if show || allow || v.update { "" } else { "display: none;" };
+    let h_comments = h(&crate::i18n::t(l, "eportfolios.show.headings.page_comments", "Page Comments", &[]));
     s += &format!(
-        "<div id=\"page_comments_holder\" style=\"margin-top: 50px;\">\n<h2 style=\"{heading_style}\">Page Comments</h2>\n"
+        "<div id=\"page_comments_holder\" style=\"margin-top: 50px;\">\n<h2 style=\"{heading_style}\">{h_comments}</h2>\n"
     );
+    let anon_lbl = crate::i18n::t(l, "anonymous", "Anonymous", &[]);
     let comment_html = |c: Option<&(i64, Option<String>, Option<String>, chrono::NaiveDateTime)>| {
         let delete = if v.update {
             let target = c.map_or("%7B%7B%20id%20%7D%7D".to_string(), |c| c.0.to_string());
@@ -761,8 +864,8 @@ fn page_content(v: &View, origin: &str, move_png: &str, loader_gif: &str, quota:
             Some((cid, msg, name, at)) => (
                 cid.to_string(),
                 "",
-                h(name.as_deref().unwrap_or("Anonymous")),
-                super::user_index_html::datetime_string(*at, v.now),
+                h(name.as_deref().unwrap_or(&anon_lbl)),
+                crate::i18n::datetime_string_event(l, *at, v.now),
                 h(msg.as_deref().unwrap_or("")),
             ),
             None => ("{{ blank }}".to_string(), "display: none;", "&nbsp;".into(), "&nbsp;".into(), "&nbsp;".into()),
@@ -770,7 +873,7 @@ fn page_content(v: &View, origin: &str, move_png: &str, loader_gif: &str, quota:
         format!(
             "<div class=\"comment\" id=\"comment_{cid}\" style=\"{style} border: 0px solid #aaa; margin-bottom: 10px;\">
   <div class=\"user_name pull-left\">{name}</div>
-  <div style=\"float: right;\">
+  <div style=\"float: {right};\">
     <span class=\"created_at\" style=\"color: #888; font-size: 0.8em;\">{at}</span>
     {delete}
   </div>
@@ -781,12 +884,19 @@ fn page_content(v: &View, origin: &str, move_png: &str, loader_gif: &str, quota:
     };
     if show || v.update {
         if !v.comments.is_empty() && !show {
-            s += "<p>Right now only you can see the comments for this page. You can make the
-        comments public if you like by <a href=\"#\" class=\"edit_content_link\"><b>changing the settings for this page</b></a>.</p>\n";
+            let priv_c_raw = crate::i18n::t(
+                l,
+                "eportfolios.show.private_comments",
+                "        Right now only you can see the comments for this page. You can make the\n        comments public if you like by *changing the settings for this page*.\n",
+                &[],
+            );
+            let priv_c = crate::i18n::wrap_html_first(&priv_c_raw, "<a href=\"#\" class=\"edit_content_link\"><b>", "</b></a>");
+            s += &format!("<p>{priv_c}</p>\n");
         }
         s += "<div id=\"page_comments\" style=\"padding: 5px 20px;\">\n";
         if v.comments.is_empty() {
-            s += "No Comments\n";
+            let no_c = h(&crate::i18n::t(l, "eportfolios.show.no_comments", "No Comments", &[]));
+            s += &format!("{no_c}\n");
         }
         for c in &v.comments {
             s += &comment_html(Some(c));
@@ -794,16 +904,23 @@ fn page_content(v: &View, origin: &str, move_png: &str, loader_gif: &str, quota:
         s += "</div>\n";
         s += &comment_html(None);
     } else if allow {
-        s += "<p>Comments for this page are private. You can make comments, but only the
-      portfolio&#39;s owner will be able to see them.</p>\n";
+        let wo_c = h(&crate::i18n::t(
+            l,
+            "eportfolios.show.write_only_comments",
+            "      Comments for this page are private. You can make comments, but only the\n      portfolio's owner will be able to see them.\n",
+            &[],
+        ));
+        s += &format!("<p>{wo_c}</p>\n");
     }
     if allow {
+        let bl_add_c = h(&crate::i18n::before_label(l, &crate::i18n::t(l, "eportfolios.show.labels.add_comment", "Add a New Comment", &[])));
+        let b_add_c = h(&crate::i18n::t(l, "eportfolios.show.buttons.add_comment", "Add Comment", &[]));
         s += &format!(
             "<form id=\"add_page_comment_form\" style=\"margin-top: 20px;\" action=\"/eportfolios/{id}/entries/{pid}/comments\" accept-charset=\"UTF-8\" method=\"post\"><input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" />{csrf}
-<h3>Add a New Comment:</h3>
+<h3>{bl_add_c}</h3>
 <textarea style=\"width: 400px; height: 75px;\" name=\"page_comment[message]\" id=\"page_comment_message\">\n</textarea>
 <div class=\"button-container\">
-  <button type=\"submit\" class=\"btn btn-primary\"><i class=\"icon-discussion\"></i> Add Comment</button>
+  <button type=\"submit\" class=\"btn btn-primary\"><i class=\"icon-discussion\"></i> {b_add_c}</button>
 </div>
 </form>"
         );
@@ -811,16 +928,19 @@ fn page_content(v: &View, origin: &str, move_png: &str, loader_gif: &str, quota:
     s + "</div>\n"
 }
 
-fn footer(v: &View) -> String {
+fn footer(v: &View, l: &str) -> String {
+    let view_orig = h(&crate::i18n::t(l, "eportfolios.show.links.view_original", "View the Original File", &[]));
+    let dl_file_raw = crate::i18n::t(l, "eportfolios.show.links.download_file", "Click here to download %{filename}", &[("filename", "\x01")]);
+    let dl_file = h(&dl_file_raw).replace('\x01', "<span class=\"filename\">&nbsp;</span>");
     format!(
         "<div style=\"display: none;\">
   <a href=\"/eportfolios/{}/entries/{}/files/%7B%7B%20uuid%20%7D%7D\" class=\"eportfolio_download_url\">&nbsp;</a>
   <div id=\"eportfolio_category_id\">{}</div>
   <div id=\"eportfolio_view_image\" style=\"text-align: center;\">
-    <a href=\"#\" class=\"eportfolio_download\" title=\"View the Original File\"><img src=\"data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=\" class=\"eportfolio_image\"/><a/>
+    <a href=\"#\" class=\"eportfolio_download\" title=\"{view_orig}\"><img src=\"data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=\" class=\"eportfolio_image\"/><a/>
   </div>
   <div id=\"eportfolio_download_file\" style=\"text-align: center;\">
-    <a href=\"#\" class=\"eportfolio_download\">Click here to download <span class=\"filename\">&nbsp;</span></a>
+    <a href=\"#\" class=\"eportfolio_download\">{dl_file}</a>
   </div>
 </div>\n",
         v.ep.id, v.page.id, v.cat_id
@@ -828,145 +948,209 @@ fn footer(v: &View) -> String {
 }
 
 /// `eportfolios/_wizard_box.html.erb`.
-fn wizard_box(owner_view: bool, ep_id: i64, delete_png: &str) -> String {
-    let show_me = |c: &str| format!("<a href=\"#\" class=\"{c}\"><b>show me</b></a>");
+fn wizard_box(owner_view: bool, ep_id: i64, delete_png: &str, l: &str) -> String {
+    let show_me_lbl = h(&crate::i18n::t(l, "eportfolios.show_me", "show me", &[]));
+    let show_me = |c: &str| format!("<a href=\"#\" class=\"{c}\"><b>{show_me_lbl}</b></a>");
+    let t_html = |key: &str, def: &str, subs: &[(&str, &str)]| -> String {
+        let mut placeholders = Vec::with_capacity(subs.len());
+        let mut repls = Vec::with_capacity(subs.len());
+        for (i, &(k, v)) in subs.iter().enumerate() {
+            let tok = format!("\x01{i}\x02");
+            placeholders.push((k, tok.clone()));
+            repls.push((tok, v));
+        }
+        let pairs: Vec<(&str, &str)> = placeholders.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let mut out = h(&crate::i18n::t(l, key, def, &pairs));
+        for (tok, v) in repls {
+            out = out.replace(&tok, v);
+        }
+        out
+    };
     let mut s = String::from("<div class=\"wizard_options\" >\n");
-    s += if owner_view { "<h3>Getting Started</h3>\n" } else { "<h3>Using an ePortfolio</h3>\n" };
+    if owner_view {
+        let hdr = h(&crate::i18n::t(l, "eportfolios.wizard_box.headers.getting_started", "Getting Started", &[]));
+        s += &format!("<h3>{hdr}</h3>\n");
+    } else {
+        let hdr = h(&crate::i18n::t(l, "eportfolios.wizard_box.headers.instructions", "Using an ePortfolio", &[]));
+        s += &format!("<h3>{hdr}</h3>\n");
+    }
     s += "<ul class=\"wizard_options_list\">\n";
+    let h_intro = h(&crate::i18n::t(l, "eportfolios.wizard_box.headers.introduction", "Introduction", &[]));
+    let intro_body = t_html(
+        "eportfolios.wizard_box.introduction.body",
+        "            ePortfolios are a place to demonstrate your work. They are made of\n            sections and pages. The list of sections are along the left side of\n            the window (%{showme1}). Each section can have multiple pages,\n            shown on the right side of the window (%{showme2}).\n",
+        &[("showme1", &show_me("sections_list_hover")), ("showme2", &show_me("pages_list_hover"))],
+    );
+    let h_secs = h(&crate::i18n::t(l, "eportfolios.wizard_box.headers.sections", "Portfolio Sections", &[]));
+    let secs_b1 = t_html(
+        "eportfolios.wizard_box.sections.body1",
+        "              Sections are listed along the left side of the window\n              (%{showme1}). Each section can have multiple pages inside of it.\n              To organize or edit a section, click the %{manage_sections}.\n",
+        &[("showme1", &show_me("sections_list_hover")), ("manage_sections", "<i class=\"icon-more\"></i>")],
+    );
+    let secs_b2 = h(&crate::i18n::t(
+        l,
+        "eportfolios.wizard_box.sections.body2",
+        "              You can rename any section by clicking \"Rename\", rearrange sections by clicking \"Move To...\",\n              or delete sections by clicking \"Delete\" in the popup menu.\n",
+        &[],
+    ));
+    let h_pages = h(&crate::i18n::t(l, "eportfolios.wizard_box.headers.pages", "Section Pages", &[]));
+    let pages_b1 = t_html(
+        "eportfolios.wizard_box.pages.body1",
+        "              Sections have multiple pages. You can see the list of pages for\n              the current section on the right side of the window (%{showme1}).\n              To organize or edit a page, click the %{manage_pages}.\n",
+        &[("showme1", &show_me("pages_list_hover")), ("manage_pages", "<i class=\"icon-more\"></i>")],
+    );
+    let pages_b2 = h(&crate::i18n::t(
+        l,
+        "eportfolios.wizard_box.pages.body2",
+        "              You can rename any section by clicking \"Rename\", rearrange sections by clicking \"Move To...\",\n              or delete sections by clicking \"Delete\" in the popup menu.\n",
+        &[],
+    ));
     s += &format!(
         "<li class=\"option information_step\">
-  <a href=\"#\" class=\"header icon-info\">Introduction</a>
+  <a href=\"#\" class=\"header icon-info\">{h_intro}</a>
   <div class=\"details\" style=\"display: none;\">
-    ePortfolios are a place to demonstrate your work. They are made of
-            sections and pages. The list of sections are along the left side of
-            the window ({}). Each section can have multiple pages,
-            shown on the right side of the window ({}).
+    {intro_body}
   </div>
 </li>
 <li class=\"option content_step portfolio_step\">
-  <a href=\"#\" class=\"header icon-document\">Portfolio Sections</a>
+  <a href=\"#\" class=\"header icon-document\">{h_secs}</a>
   <div class=\"details\" style=\"display: none;\">
     <div style=\"font-size: 0.8em;\">
-      <p>Sections are listed along the left side of the window
-              ({}). Each section can have multiple pages inside of it.
-              To organize or edit a section, click the <i class=\"icon-more\"></i>.</p>
-      <p>You can rename any section by clicking &quot;Rename&quot;, rearrange sections by clicking &quot;Move To...&quot;,
-              or delete sections by clicking &quot;Delete&quot; in the popup menu.</p>
+      <p>{secs_b1}</p>
+      <p>{secs_b2}</p>
     </div>
   </div>
 </li>
 <li class=\"option content_step section_step\">
-  <a href=\"#\" class=\"header icon-document\">Section Pages</a>
+  <a href=\"#\" class=\"header icon-document\">{h_pages}</a>
   <div class=\"details\" style=\"display: none;\">
     <div style=\"font-size: 0.8em;\">
-      <p>Sections have multiple pages. You can see the list of pages for
-              the current section on the right side of the window ({}).
-              To organize or edit a page, click the <i class=\"icon-more\"></i>.</p>
-      <p>You can rename any section by clicking &quot;Rename&quot;, rearrange sections by clicking &quot;Move To...&quot;,
-              or delete sections by clicking &quot;Delete&quot; in the popup menu.</p>
+      <p>{pages_b1}</p>
+      <p>{pages_b2}</p>
     </div>
   </div>
-</li>\n",
-        show_me("sections_list_hover"),
-        show_me("pages_list_hover"),
-        show_me("sections_list_hover"),
-        show_me("pages_list_hover"),
+</li>\n"
     );
     if !owner_view {
+        let h_pc = h(&crate::i18n::t(l, "eportfolios.wizard_box.headers.page_content", "Page Content", &[]));
+        let edit_txt = edit_link_text(l);
+        let del_alt = h(&crate::i18n::t_inferred(l, "Delete", &[]));
+        let del_icon = format!("<img alt=\"{del_alt}\" src=\"{delete_png}\" />");
+        let pc_b1 = t_html(
+            "eportfolios.wizard_box.page_content.body1",
+            "              The content you see on a page is the same content any visitors\n              will see. To edit this content, click the \"%{edit_link_text}\"\n              link (%{showme}) and the page will change to editing mode.\n",
+            &[("edit_link_text", &edit_txt), ("showme", &show_me("edit_content_hover"))],
+        );
+        let pc_b2 = t_html(
+            "eportfolios.wizard_box.page_content.body2",
+            "                Now you're editing! Rename the page or change commenting\n                options (%{showme1}) if you like. You can save, preview or\n                cancel your changes at any time by clicking the button on the\n                right side (%{showme2}).\n",
+            &[("showme1", &show_me("page_settings_hover")), ("showme2", &show_me("page_buttons_hover"))],
+        );
+        let pc_b3 = t_html(
+            "eportfolios.wizard_box.page_content.body3",
+            "                Content is divided into subsections, which each have a dotted\n                border. You can delete or edit the contents of a subsection by\n                clicking the %{edit_icon} or %{delete_icon} icons at the top\n                right corner of the subsection.\n",
+            &[("edit_icon", "<i class=\"icon-edit\"></i>"), ("delete_icon", &del_icon)],
+        );
+        let pc_b4 = t_html(
+            "eportfolios.wizard_box.page_content.body4",
+            "                To add new subsections, find and click the type of content you\n                want to add in the options list on the right side of the page\n                (%{showme}).\n",
+            &[("showme", &show_me("page_add_subsection_hover"))],
+        );
         s += &format!(
             "<li class=\"option edit_step\">
-  <a href=\"#\" class=\"header\">Page Content</a>
+  <a href=\"#\" class=\"header\">{h_pc}</a>
   <div class=\"details\" style=\"display: none;\">
-    The content you see on a page is the same content any visitors
-              will see. To edit this content, click the &quot;{EDIT_LINK_TEXT}&quot;
-              link ({}) and the page will change to editing mode.
+    {pc_b1}
   </div>
 </li>
 <li class=\"option editing_mode\" style=\"display: none;\">
-  <a href=\"#\" class=\"header\">Page Content</a>
+  <a href=\"#\" class=\"header\">{h_pc}</a>
   <div class=\"details\" style=\"display: none;\">
     <div style=\"font-size: 0.8em;\">
-      <p>Now you&#39;re editing! Rename the page or change commenting
-                options ({}) if you like. You can save, preview or
-                cancel your changes at any time by clicking the button on the
-                right side ({}).</p>
-      <p>Content is divided into subsections, which each have a dotted
-                border. You can delete or edit the contents of a subsection by
-                clicking the <i class=\"icon-edit\"></i> or <img alt=\"Delete\" src=\"{delete_png}\" /> icons at the top
-                right corner of the subsection.</p>
-      <p>To add new subsections, find and click the type of content you
-                want to add in the options list on the right side of the page
-                ({}).</p>
+      <p>{pc_b2}</p>
+      <p>{pc_b3}</p>
+      <p>{pc_b4}</p>
     </div>
   </div>
-</li>\n",
-            show_me("edit_content_hover"),
-            show_me("page_settings_hover"),
-            show_me("page_buttons_hover"),
-            show_me("page_add_subsection_hover"),
+</li>\n"
         );
     } else {
+        let h_subs = h(&crate::i18n::t(l, "eportfolios.wizard_box.headers.submissions", "Adding Submissions", &[]));
+        let subs_b1 = t_html(
+            "eportfolios.wizard_box.submissions.body1",
+            "              You may have noticed at the bottom of this page is a list of\n              recent submissions from your classes (%{showme}). You can quickly\n              add submissions to new pages in your portfolio from this page.\n              Just click the submission you want to add and a simple dialog\n              will pop up.\n",
+            &[("showme", &show_me("recent_submissions_hover"))],
+        );
+        let subs_b2 = h(&crate::i18n::t(
+            l,
+            "eportfolios.wizard_box.submissions.body2",
+            "              Great! Now to finish adding the submission, you need to choose\n              which section you'd like to add it to and give the page a name.\n              After you click \"Add Page\" you'll be taken to the new page so you\n              can edit it in more detail if you like.\n",
+            &[],
+        ));
         s += &format!(
             "<li class=\"option add_step adding_submissions\">
-  <a href=\"#\" class=\"header icon-add\">Adding Submissions</a>
+  <a href=\"#\" class=\"header icon-add\">{h_subs}</a>
   <div class=\"details\" style=\"display: none;\">
-    You may have noticed at the bottom of this page is a list of
-              recent submissions from your classes ({}). You can quickly
-              add submissions to new pages in your portfolio from this page.
-              Just click the submission you want to add and a simple dialog
-              will pop up.
+    {subs_b1}
   </div>
 </li>
 <li class=\"option adding_submissions_dialog\" style=\"display: none;\">
-  <a href=\"#\" class=\"header icon-add\">Adding Submissions</a>
+  <a href=\"#\" class=\"header icon-add\">{h_subs}</a>
   <div class=\"details\" style=\"display: none;\">
-    Great! Now to finish adding the submission, you need to choose
-              which section you&#39;d like to add it to and give the page a name.
-              After you click &quot;Add Page&quot; you&#39;ll be taken to the new page so you
-              can edit it in more detail if you like.
+    {subs_b2}
   </div>
-</li>\n",
-            show_me("recent_submissions_hover"),
+</li>\n"
         );
     }
+    let h_settings = h(&crate::i18n::t(l, "eportfolios.wizard_box.headers.settings", "ePortfolio Settings", &[]));
+    let settings_body = t_html(
+        "eportfolios.wizard_box.settings.body",
+        "            To change the settings for your ePortfolio, click the \"ePortfolio\n            Settings\" link (%{showme}). You can rename the portfolio and also\n            change whether it is public or private. Private portfolios are only\n            visible to those to whom you grant access.\n",
+        &[("showme", &show_me("eportfolio_settings_hover"))],
+    );
     s += &format!(
         "<li class=\"option edit_step\">
-  <a href=\"#\" class=\"header icon-settings\">ePortfolio Settings</a>
+  <a href=\"#\" class=\"header icon-settings\">{h_settings}</a>
   <div class=\"details\" style=\"display: none;\">
-    To change the settings for your ePortfolio, click the &quot;ePortfolio
-            Settings&quot; link ({}). You can rename the portfolio and also
-            change whether it is public or private. Private portfolios are only
-            visible to those to whom you grant access.
+    {settings_body}
   </div>
-</li>\n",
-        show_me("eportfolio_settings_hover")
+</li>\n"
     );
     if owner_view {
+        let h_finish = h(&crate::i18n::t(l, "eportfolios.wizard_box.headers.finish", "Let's Do It", &[]));
+        let help_txt = help_link_text(l);
+        let finish_body = t_html(
+            "eportfolios.wizard_box.finish.body",
+            "              Ready to get started? You can always get back to this wizard from\n              any page by clicking the \"%{help_link_text}\" link you'll\n              see there.\n",
+            &[("help_link_text", &help_txt)],
+        );
+        let view_port = h(&crate::i18n::t(l, "eportfolios.wizard_box.links.portfolio", "View the Portfolio", &[]));
         s += &format!(
             "<li class=\"option publish_step\">
-  <a href=\"#\" class=\"header icon-arrow-right\">Let&#39;s Do It</a>
+  <a href=\"#\" class=\"header icon-arrow-right\">{h_finish}</a>
   <div class=\"details\" style=\"display: none;\">
-    Ready to get started? You can always get back to this wizard from
-              any page by clicking the &quot;{HELP_LINK_TEXT}&quot; link you&#39;ll
-              see there.
+    {finish_body}
     <div style=\"text-align: center; font-size: 1.2em;\">
-      <b><a href=\"/eportfolios/{ep_id}?view=preview\">View the Portfolio</a></b>
+      <b><a href=\"/eportfolios/{ep_id}?view=preview\">{view_port}</a></b>
     </div>
   </div>
 </li>\n"
         );
     }
-    s + "</ul>
+    let step_lbl = h(&crate::i18n::t(l, "step", "Step", &[]));
+    s + &format!(
+        "</ul>
 </div>
 <div class=\"wizard_details\">
   <div>
-    <h3 class=\"header\" style=\"display: none;\">Step</h3>
+    <h3 class=\"header\" style=\"display: none;\">{step_lbl}</h3>
     <div style=\"text-align: center; font-size: 1.5em; margin-top: 5px;\">
       <a class=\"link\">&nbsp;</a>
     </div>
   </div>
 </div>
 <div class=\"clear\"></div>\n"
+    )
 }
 
 /// One of `EportfolioEntry#content_sections`.
@@ -979,10 +1163,11 @@ enum Section {
 
 struct RichSection {
     stype: String,
-    type_name: &'static str,
-    body: String,
+    type_kind: &'static str,
+    body: Option<String>,
     /// A submission section's `submission_id` as stored and as an id.
     submission: Option<(String, i64)>,
+    submission_assignment_title: Option<String>,
 }
 
 /// Ruby's `String#inspect` for the characters Rust renders; `None` otherwise.
@@ -1066,28 +1251,30 @@ fn parse_sections(raw: Option<&str>) -> Result<(Vec<Section>, String), Fallback>
                             let id = sub.parse::<i64>().map_err(|_| Fallback("eportfolio page section HTML"))?;
                             sections.push(Section::Rich(RichSection {
                                 stype: "submission".into(),
-                                type_name: "Course Submission",
-                                body: String::new(),
+                                type_kind: "submission",
+                                body: Some(String::new()),
                                 submission: Some((sub, id)),
+                                submission_assignment_title: None,
                             }));
                             continue;
                         }
-                        let type_name = match stype.as_deref() {
+                        let type_kind = match stype.as_deref() {
                             // `page_section["section_type"] == "rich_text"`; a hash without one names nothing
                             None => "",
-                            Some("rich_text") => "Rich Text Content",
-                            Some("html") => "HTML/Embedded Content",
+                            Some("rich_text") => "rich_text",
+                            Some("html") => "html",
                             _ => return Err(Fallback("eportfolio page section HTML")),
                         };
                         let body = match get("content") {
-                            Some(c) => canvas_a11y::sanitize::clean_canvas(&c).map_err(|_| Fallback("eportfolio page section HTML"))?,
-                            None => "Nothing Entered Yet".to_string(),
+                            Some(c) => Some(canvas_a11y::sanitize::clean_canvas(&c).map_err(|_| Fallback("eportfolio page section HTML"))?),
+                            None => None,
                         };
                         sections.push(Section::Rich(RichSection {
                             stype: stype.unwrap_or_else(|| "rich_text".into()),
-                            type_name,
+                            type_kind,
                             body,
                             submission: None,
+                            submission_assignment_title: None,
                         }));
                     }
                     _ => return Err(Fallback("eportfolio page section HTML")),

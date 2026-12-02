@@ -359,10 +359,17 @@ async fn oob_page(ctx: Ctx, parts: &axum::http::request::Parts) -> Outcome {
     if ctx.session.as_ref().is_some_and(|s| s.flash.is_some() || s.page_state_besides_flash || s.require_terms) {
         return Err(Fallback("oauth2 oob page with session state"));
     }
-    let req = crate::page::Req::from_parts(ctx, parts);
+    let mut req = crate::page::Req::from_parts(ctx, parts);
+    req.ctx.localized = true;
     let shell = crate::page::Shell::load(&req).await?;
+    let msg = crate::redirect::html_escape(&crate::i18n::t(
+        &shell.locale,
+        "oauth2_provider.auth.oauth2_complete",
+        "The application has finished the login workflow, and should reactivate shortly.",
+        &[],
+    ));
     let page = crate::page::Page {
-        content: "\nThe application has finished the login workflow, and should reactivate shortly.\n".into(),
+        content: format!("\n{msg}\n"),
         js_env_from_view: true,
         ..Default::default()
     };

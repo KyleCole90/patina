@@ -474,6 +474,126 @@ pub fn wrap(escaped: &str, wrappers: &[&str]) -> String {
     out
 }
 
+/// HTML-escapes `raw` and wraps `*...*` runs with `open`..`close`.
+pub fn wrap_html_first(raw: &str, open: &str, close: &str) -> String {
+    let escaped = crate::redirect::html_escape(raw);
+    let wrapper = format!("{open}\\1{close}");
+    wrap(&escaped, &[&wrapper])
+}
+
+/// Renders a subset of Canvas's `mt` (Markdown-translated string):
+/// `**bold**`, `[text](url)`, `  \n` -> `<br />\n`, and multi-paragraph `<p>` blocks.
+pub fn mt(locale: &str, key: &str, default: &str, vars: &[(&str, &str)]) -> String {
+    let raw = t(locale, key, default, vars).replace("\\*", "*");
+    let render_inline = |s: &str| -> String {
+        let mut out = String::with_capacity(s.len());
+        let bytes = s.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            // Backslash-quote (`\"`): ERB::Util.h escapes `"` to `&quot;`, then Redcarpet turns `\&` into `&amp;`.
+            if bytes[i..].starts_with(b"\\\"") {
+                out.push_str("&amp;quot;");
+                i += 2;
+                continue;
+            }
+            // Hard break: 2+ spaces followed by `\n`
+            if bytes[i] == b' ' {
+                let mut j = i;
+                while j < bytes.len() && bytes[j] == b' ' {
+                    j += 1;
+                }
+                if j - i >= 2 && j < bytes.len() && bytes[j] == b'\n' {
+                    out.push_str("<br />");
+                    i = j + 1;
+                    continue;
+                }
+            }
+            // `**bold**` (non-empty)
+            if bytes[i..].starts_with(b"**") {
+                if let Some(end) = s[i + 2..].find("**") {
+                    if end > 0 && !s[i + 2..i + 2 + end].contains('\n') {
+                        out.push_str("<strong>");
+                        out.push_str(&crate::redirect::html_escape(&s[i + 2..i + 2 + end]));
+                        out.push_str("</strong>");
+                        i += 4 + end;
+                        continue;
+                    }
+                }
+            }
+            // `*em*` (single asterisk, non-empty, not `**`)
+            if bytes[i] == b'*' && !bytes[i..].starts_with(b"**") {
+                if let Some(end) = s[i + 1..].find('*') {
+                    if end > 0 && !s[i + 1..i + 1 + end].contains('\n') {
+                        out.push_str("<em>");
+                        let inner = &s[i + 1..i + 1 + end];
+                        out.push_str(&crate::redirect::html_escape(&inner.replace("\\\"", "\x01")).replace('\x01', "&amp;quot;"));
+                        out.push_str("</em>");
+                        i += 2 + end;
+                        continue;
+                    }
+                }
+            }
+            // `[label](url)`
+            if bytes[i] == b'[' {
+                if let Some(close_br) = s[i + 1..].find("](") {
+                    let url_start = i + 1 + close_br + 2;
+                    if let Some(close_p) = s[url_start..].find(')') {
+                        let label = &s[i + 1..i + 1 + close_br];
+                        let url = &s[url_start..url_start + close_p];
+                        if !label.contains('\n') && !url.contains('\n') {
+                            out.push_str("<a href=\"");
+                            out.push_str(&crate::redirect::html_escape(url));
+                            out.push_str("\">");
+                            out.push_str(&crate::redirect::html_escape(label));
+                            out.push_str("</a>");
+                            i = url_start + close_p + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+            let ch = s[i..].chars().next().unwrap();
+            match ch {
+                '&' => out.push_str("&amp;"),
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
+                '"' => out.push_str("&quot;"),
+                '\'' => out.push_str("&#39;"),
+                _ => out.push(ch),
+            }
+            i += ch.len_utf8();
+        }
+        out
+    };
+    // Split on blank lines (`\n\s*\n`)
+    let mut paras: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for line in raw.lines() {
+        if line.trim().is_empty() {
+            if !cur.trim().is_empty() {
+                paras.push(std::mem::take(&mut cur));
+            }
+        } else {
+            if !cur.is_empty() {
+                cur.push('\n');
+            }
+            cur.push_str(line);
+        }
+    }
+    if !cur.trim().is_empty() {
+        paras.push(cur);
+    }
+    if paras.len() <= 1 {
+        paras.into_iter().next().map(|p| render_inline(p.trim())).unwrap_or_default()
+    } else {
+        paras
+            .into_iter()
+            .map(|p| format!("<p>{}</p>", render_inline(p.trim())))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
 /// A translatable run in rendered HTML is `⟦key⟧text⟦/⟧` ([`resolve`]):
 /// `key` is absolute, or empty for the key i18nliner infers from the text,
 /// and the text is the English default, already HTML-escaped. A key

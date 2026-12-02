@@ -47,8 +47,10 @@ pub async fn profile_observees(State(app): State<AppState>, req: Request) -> Res
     page::serve(app, req, profile_observees_page).await
 }
 
-async fn profile_observees_page(req: Req) -> Result<Response, Fallback> {
+async fn profile_observees_page(mut req: Req) -> Result<Response, Fallback> {
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
+    let l = shell.locale.as_str();
     let pool = req.ctx.app.db.default_pool();
     if db::find_user(pool, shell.user.id).await?.is_none_or(|u| u.workflow_state != "registered") {
         return Err(Fallback("profile#observees unregistered user"));
@@ -61,7 +63,10 @@ async fn profile_observees_page(req: Req) -> Result<Response, Fallback> {
         title: None,
         js_bundles: vec!["user_observees"],
         js_env_from_view: true,
-        crumbs: vec![Crumb::link(short_name, "/profile"), Crumb::text("Observing")],
+        crumbs: vec![
+            Crumb::link(short_name, "/profile"),
+            Crumb::text(crate::i18n::t(l, "profile.crumbs.observees", "Observing", &[])),
+        ],
         tabs: Some(nav::profile_tabs(&shell)),
         active_tab: Some("observees"),
         context_asset: Some(format!("user_{}", shell.user.id)),

@@ -1074,7 +1074,7 @@ pub(super) async fn immersive_view(
 }
 
 async fn immersive_view_action(
-    req: Req,
+    mut req: Req,
     raw_att: String,
     headers: HeaderMap,
     json_req: bool,
@@ -1098,6 +1098,7 @@ async fn immersive_view_action(
             if req.ctx.login.is_none() {
                 return Err(Fallback("immersive_view unauth logged out"));
             }
+            req.ctx.localized = true;
             let shell = Shell::load(&req).await?;
             let mut r = crate::routes::groups_collab::pages::render_unauthorized_no_context(&req, &shell, &headers).await?;
             let hd = r.headers_mut();
@@ -1125,12 +1126,23 @@ async fn immersive_view_action(
         if req.ctx.login.is_none() {
             return Err(Fallback("immersive_view 404 logged out"));
         }
-        let shell = Shell::load(&req).await?;
+        req.ctx.localized = true;
+        let mut shell = Shell::load(&req).await?;
+        // `not_found` raises `ActionController::RoutingError`, rescued outside
+        // `around_action :set_locale`, so Rails renders it in English.
+        shell.locale = "en".into();
+        if shell.root_settings.get("help_link_name").is_none() {
+            shell.help_link_name = "Help".into();
+        }
+        let l = shell.locale.as_str();
+        let nf_title = crate::i18n::t(l, "shared.errors.404_message.title", "Page Not Found", &[]);
+        let nf_h1 = crate::redirect::html_escape(&crate::i18n::t(l, "shared.errors.404_message.headings.page", "Page Not Found", &[]));
         let mut p = Page {
-            title: Some("Page Not Found".into()),
+            title: Some(nf_title),
             js_bundles: vec!["not_found_index"],
             css_bundles: vec!["not_found_index"],
-            content: "<div>\n  <div id=\"not_found_root\"></div>\n\n<div class=\"ic-Error-page\">\n  <h1>Page Not Found</h1>\n</div>\n</div>".into(),
+            skip_translation_preload: true,
+            content: format!("<div>\n  <div id=\"not_found_root\"></div>\n\n<div class=\"ic-Error-page\">\n  <h1>{nf_h1}</h1>\n</div>\n</div>"),
             ..Default::default()
         };
         p.env.insert("SENTRY_BOOT_MESSAGE".into(), json!("Invalid authenticity token on post"));

@@ -1340,25 +1340,30 @@ pub(super) async fn not_found_page(ctx: Ctx, parts: &axum::http::request::Parts)
         Some(_) => SessionHash::from_headers_with_expiry(key, &parts.headers, now_ts, ctx.session_expire_after),
         None => SessionHash::default(),
     };
-    let req = crate::page::Req::from_parts(ctx, parts);
+    let mut req = crate::page::Req::from_parts(ctx, parts);
+    req.ctx.localized = true;
     let shell = if req.ctx.login.is_some() {
         crate::page::Shell::load(&req).await?
     } else {
         crate::page::Shell::load_anonymous(&req).await?
     };
+    let l = shell.locale.as_str();
     // `/login/:id(.:format)` or a non-HTML Accept: the request isn't HTML
     // until `render_rescue_action` sets it, so its `js_env` call does nothing
     let mut env = Map::new();
     if html_format {
         env.insert("SENTRY_BOOT_MESSAGE".into(), json!("Invalid authenticity token on post"));
     }
+    let nf_title = crate::i18n::t(l, "shared.errors.404_message.title", "Page Not Found", &[]);
+    let nf_h1 = crate::redirect::html_escape(&crate::i18n::t(l, "shared.errors.404_message.headings.page", "Page Not Found", &[]));
     let page = crate::page::Page {
-        title: Some("Page Not Found".into()),
+        title: Some(nf_title),
         js_bundles: vec!["not_found_index"],
         css_bundles: vec!["not_found_index"],
         env,
         js_env_from_view: !html_format,
-        content: "<div>\n  <div id=\"not_found_root\"></div>\n\n<div class=\"ic-Error-page\">\n  <h1>Page Not Found</h1>\n</div>\n</div>\n".into(),
+        skip_translation_preload: html_format,
+        content: format!("<div>\n  <div id=\"not_found_root\"></div>\n\n<div class=\"ic-Error-page\">\n  <h1>{nf_h1}</h1>\n</div>\n</div>\n"),
         ..Default::default()
     };
     let mut res = crate::page::render(&req, &shell, page).await?;
@@ -1381,18 +1386,27 @@ async fn logout_confirm_page(ctx: Ctx, parts: &axum::http::request::Parts) -> Ou
     if !(accept.contains("text/html") || accept.starts_with("*/*")) {
         return Err(Fallback("logout_confirm non-HTML format"));
     }
-    let req = crate::page::Req::from_parts(ctx, parts);
+    let mut req = crate::page::Req::from_parts(ctx, parts);
+    req.ctx.localized = true;
     let shell = crate::page::Shell::load(&req).await?;
+    let l = shell.locale.as_str();
+    let esc = crate::page::nav::esc;
     let a = crate::page::assets::get().map_err(Fallback)?;
     let logo = a.url_for("images/login/canvas-logo.svg").ok_or(Fallback("asset login logo"))?;
     let csrf_input = if req.ctx.csrf.protect {
         let mut pad = [0u8; canvas_core::csrf::TOKEN_LEN];
         getrandom::fill(&mut pad).map_err(|_| Fallback("csrf pad"))?;
         let token = canvas_core::csrf::mask(&req.ctx.csrf.token, pad);
-        format!(r#"<input type="hidden" name="authenticity_token" value="{}" autocomplete="off" />"#, crate::page::nav::esc(&token))
+        format!(r#"<input type="hidden" name="authenticity_token" value="{}" autocomplete="off" />"#, esc(&token))
     } else {
         String::new()
     };
+    let logo_alt = esc(&crate::i18n::t_inferred(l, "Canvas by Instructure", &[]));
+    let page_title = crate::i18n::t(l, "login.logout_confirm.page_title", "Log Out", &[]);
+    let h1 = esc(&crate::i18n::t(l, "login.logout_confirm.log_out", "Log Out", &[]));
+    let body_text = esc(&crate::i18n::t(l, "login.logout_confirm.details.log_out", "Are you sure you want to log out of Canvas?", &[]));
+    let cancel_lbl = esc(&crate::i18n::t_inferred(l, "Cancel", &[]));
+    let logout_btn = esc(&crate::i18n::t_inferred(l, "Log Out", &[]));
     let content = format!(
         r#"<div class="ic-Login">
   <div class="ic-Login__container">
@@ -1400,27 +1414,27 @@ async fn logout_confirm_page(ctx: Ctx, parts: &axum::http::request::Parts) -> Ou
       <div class="ic-Login__innerContent">
         <div class="ic-Login__header">
           <div class="ic-Login-header__logo">
-    <img alt="Canvas by Instructure" src="{logo}" />
+    <img alt="{logo_alt}" src="{logo}" />
 </div>
         </div>
         <div class="ic-Login__body">
           <h1 class="ic-Login__title">
-            Log Out
+            {h1}
           </h1>
           <p class="ic-Login__text">
-            Are you sure you want to log out of Canvas?
+            {body_text}
           </p>
           <form action="/logout" accept-charset="UTF-8" method="post"><input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" /><input type="hidden" name="_method" value="delete" autocomplete="off" />{csrf_input}
             <div class="ic-Form-control ic-Form-control--login">
               <div class="ic-Login__actions">
                 <div class="ic-Login__actions--left">
                   <button type="button" onclick="window.location.href='/'" class="ic-Login__link ic-Login__link--button">
-                    Cancel
+                    {cancel_lbl}
                   </button>
                 </div> <!-- end ic-Login__actions--left -->
                 <div class="ic-Login__actions--right">
                   <button type="submit" class="Button Button--login" id="Button--logout-confirm">
-                    Log Out
+                    {logout_btn}
                   </button>
                 </div> <!-- end ic-Login__actions--right -->
               </div> <!-- end ic-Login__actions -->
@@ -1432,7 +1446,7 @@ async fn logout_confirm_page(ctx: Ctx, parts: &axum::http::request::Parts) -> Ou
 </div> <!-- end ic-Login__container -->"#
     );
     let page = crate::page::Page {
-        title: Some("Log Out".into()),
+        title: Some(page_title),
         css_bundles: vec!["login"],
         no_headers: true,
         body_classes: vec!["full-width", "ic-Login-Body"],

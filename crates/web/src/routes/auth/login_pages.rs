@@ -1575,11 +1575,13 @@ async fn render_classic_login_content(
 // ============================================================================
 
 async fn oauth2_confirm_page(
-    req: Req,
+    mut req: Req,
     cookie_hdr: Option<HeaderValue>,
 ) -> Result<Response, Fallback> {
     // `before_action :require_user`
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
+    let l = shell.locale.as_str();
     let Some(cookie_key) = req.ctx.app.cookie_key.as_ref() else {
         return Err(Fallback("no session cookie key"));
     };
@@ -1653,6 +1655,9 @@ async fn oauth2_confirm_page(
     // `special_confirm_message`: the Commons key's data residency notice
     let special_message = match canvas_db::settings::get(pool, "commons_developer_key_id").await? {
         Some(commons_id) if !commons_id.is_empty() && commons_id == shell.global_id(key.id).to_string() => {
+            if l != "en" {
+                return Err(Fallback("oauth2 confirm commons residency in locale"));
+            }
             Some(commons_residency_message(&redirect_uri))
         }
         _ => None,
@@ -1685,7 +1690,8 @@ async fn oauth2_confirm_page(
         p.feature_enabled(AccountId(shell.root.id), "oauth2_deny_post")
     })
     .await?;
-    let app_name = html_escape(&key.app_name());
+    let app_name_raw = key.app_name();
+    let app_name = html_escape(&app_name_raw);
     let short_name = html_escape(shell.user.short_name());
     let profile_url = format!("{}/about/{}", req.base_url(), shell.user.id);
     let logo_src = assets::get()
@@ -1693,11 +1699,40 @@ async fn oauth2_confirm_page(
         .and_then(|a| a.url_for("images/login/canvas-logo@2x.png"))
         .unwrap_or_else(|| "/images/login/canvas-logo@2x.png".to_string());
 
+    let logo_alt = html_escape(&crate::i18n::t_inferred(l, "Canvas by Instructure", &[]));
+    let icon_alt = html_escape(&crate::i18n::t_inferred(l, "Provider icon", &[]));
+    let allow_app = crate::i18n::mt(
+        l,
+        "oauth2_provider.confirm_form.details.allow_application",
+        "%{app_name} is requesting access to your account.",
+        &[("app_name", &app_name_raw)],
+    );
+    let user_link = format!(
+        "<a popup=\"true\" target=\"_blank\" href=\"{}\">{short_name}</a>",
+        html_escape(&profile_url)
+    );
+    let login_name = crate::i18n::mt(
+        l,
+        "oauth2_provider.confirm_form.details.login_name",
+        "You are authorizing this app as %{user_name}.",
+        &[("user_name", "\x01")],
+    )
+    .replace('\x01', &user_link);
+    let cancel_lbl = html_escape(&crate::i18n::t(l, "oauth2_provider.confirm_form.cancel", "Cancel", &[]));
+    let auth_lbl = html_escape(&crate::i18n::t_inferred(l, "Authorize", &[]));
+    let wait_lbl = html_escape(&crate::i18n::t_inferred(l, "Please wait...", &[]));
+    let remember_lbl = html_escape(&crate::i18n::t(
+        l,
+        "oauth2_provider.confirm_form.labels.remember_access",
+        "Remember my authorization for this service",
+        &[],
+    ));
+
     let mut content = String::with_capacity(2048);
     content.push_str("<div id=\"modal-box\" class=\"ic-Login-confirmation\">\n");
     content.push_str("  <header class=\"ic-Login-confirmation__header\">\n");
     content.push_str(&format!(
-        "    <img class=\"ic-Login-confirmation__logo\" alt=\"Canvas by Instructure\" src=\"{}\" />\n",
+        "    <img class=\"ic-Login-confirmation__logo\" alt=\"{logo_alt}\" src=\"{}\" />\n",
         html_escape(&logo_src)
     ));
     content.push_str("  </header>\n  <div class=\"ic-Login-confirmation__content\">\n");
@@ -1706,25 +1741,29 @@ async fn oauth2_confirm_page(
         && !icon_url.is_empty()
     {
         content.push_str(&format!(
-            "      <img alt=\"Provider icon\" class=\"ic-Login-confirmation__auth-icon\" src=\"{}\" />\n",
+            "      <img alt=\"{icon_alt}\" class=\"ic-Login-confirmation__auth-icon\" src=\"{}\" />\n",
             html_escape(icon_url)
         ));
     }
     content.push_str(&format!("      {app_name}\n    </h2>\n"));
     content.push_str(&format!(
-        "    <p><strong>{app_name} is requesting access to your account.</strong></p>\n"
+        "    <p><strong>{allow_app}</strong></p>\n"
     ));
     content.push_str(&format!(
-        "    <p>\n      You are authorizing this app as <a popup=\"true\" target=\"_blank\" href=\"{}\">{short_name}</a>.\n",
-        html_escape(&profile_url)
+        "    <p>\n      {login_name}\n",
     ));
     if let Some(ref email) = shell.email
         && !email.is_empty()
         && email != shell.user.short_name()
     {
+        let email_msg = html_escape(&crate::i18n::t(
+            l,
+            "oauth2_provider.confirm_form.details.email",
+            "Your email address is %{email}.",
+            &[("email", email)],
+        ));
         content.push_str(&format!(
-            "      <br/>\n      Your email address is {}.\n",
-            html_escape(email)
+            "      <br/>\n      {email_msg}\n",
         ));
     }
     content.push_str("    </p>\n");
@@ -1755,26 +1794,26 @@ async fn oauth2_confirm_page(
     ));
     content.push_str("      <div class=\"button_box ic-Login-confirmation__actions\">\n");
     if deny_post {
-        content.push_str(
-            "        <button type=\"submit\" form=\"oauth2_deny_form\" class=\"Button Button--block\">Cancel</button>\n",
-        );
+        content.push_str(&format!(
+            "        <button type=\"submit\" form=\"oauth2_deny_form\" class=\"Button Button--block\">{cancel_lbl}</button>\n"
+        ));
     } else {
-        content.push_str(
-            "        <a class=\"Button Button--block\" href=\"/login/oauth2/deny\">Cancel</a>\n",
-        );
+        content.push_str(&format!(
+            "        <a class=\"Button Button--block\" href=\"/login/oauth2/deny\">{cancel_lbl}</a>\n"
+        ));
     }
-    content.push_str(
-        "        <input type=\"submit\" name=\"commit\" value=\"Authorize\" class=\"Button Button--primary Button--block\" data-disable-with=\"Please wait...\" />\n      </div>\n",
-    );
+    content.push_str(&format!(
+        "        <input type=\"submit\" name=\"commit\" value=\"{auth_lbl}\" class=\"Button Button--primary Button--block\" data-disable-with=\"{wait_lbl}\" />\n      </div>\n"
+    ));
     if scopes.len() == 1 && scopes[0] == "/auth/userinfo" {
-        content.push_str(
-            "      <div class=\"control-group\">\n        <input type=\"checkbox\" name=\"remember_access\" id=\"remember_access\" value=\"1\" class=\"checkbox\" />\n        <label class=\"checkbox\" for=\"remember_access\">Remember my authorization for this service</label>\n      </div>\n",
-        );
+        content.push_str(&format!(
+            "      <div class=\"control-group\">\n        <input type=\"checkbox\" name=\"remember_access\" id=\"remember_access\" value=\"1\" class=\"checkbox\" />\n        <label class=\"checkbox\" for=\"remember_access\">{remember_lbl}</label>\n      </div>\n"
+        ));
     }
     content.push_str("    </form>\n  </div>\n</div>\n");
 
     let page = Page {
-        title: Some("App Login".into()),
+        title: Some(crate::i18n::t(l, "oauth2_provider.confirm.page_title", "App Login", &[])),
         css_bundles: vec!["login_confirm"],
         js_bundles: vec!["oauth2_confirm"],
         no_headers: true,

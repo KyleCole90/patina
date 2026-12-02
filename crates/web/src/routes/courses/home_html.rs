@@ -2282,23 +2282,23 @@ async fn course_show_page(
 // ============================================================================
 
 
-fn readable_role_name(e: &cdb::CourseIndexEnrollmentRow) -> String {
+fn readable_role_name(l: &str, e: &cdb::CourseIndexEnrollmentRow) -> String {
     if let Some(rn) = e.role_name.as_deref() {
         match rn {
-            "StudentEnrollment" => return "Student".into(),
-            "TeacherEnrollment" => return "Teacher".into(),
-            "TaEnrollment" => return "TA".into(),
-            "DesignerEnrollment" => return "Designer".into(),
-            "ObserverEnrollment" => return "Observer".into(),
+            "StudentEnrollment" => return crate::i18n::t(l, "enrollment.roles.student", "Student", &[]),
+            "TeacherEnrollment" => return crate::i18n::t(l, "enrollment.roles.teacher", "Teacher", &[]),
+            "TaEnrollment" => return crate::i18n::t(l, "enrollment.roles.ta", "TA", &[]),
+            "DesignerEnrollment" => return crate::i18n::t(l, "enrollment.roles.designer", "Designer", &[]),
+            "ObserverEnrollment" => return crate::i18n::t(l, "enrollment.roles.observer", "Observer", &[]),
             other => return other.to_string(),
         }
     }
     match e.r#type.as_str() {
-        "StudentEnrollment" => "Student".into(),
-        "TeacherEnrollment" => "Teacher".into(),
-        "TaEnrollment" => "TA".into(),
-        "DesignerEnrollment" => "Designer".into(),
-        "ObserverEnrollment" => "Observer".into(),
+        "StudentEnrollment" => crate::i18n::t(l, "enrollment.roles.student", "Student", &[]),
+        "TeacherEnrollment" => crate::i18n::t(l, "enrollment.roles.teacher", "Teacher", &[]),
+        "TaEnrollment" => crate::i18n::t(l, "enrollment.roles.ta", "TA", &[]),
+        "DesignerEnrollment" => crate::i18n::t(l, "enrollment.roles.designer", "Designer", &[]),
+        "ObserverEnrollment" => crate::i18n::t(l, "enrollment.roles.observer", "Observer", &[]),
         other => other.to_string(),
     }
 }
@@ -2373,7 +2373,7 @@ fn sortable_th(
     )
 }
 
-async fn courses_index_page(req: Req) -> Result<Response, Fallback> {
+async fn courses_index_page(mut req: Req) -> Result<Response, Fallback> {
     if let Some((_, qs)) = req.fullpath.split_once('?') {
         for pair in qs.split('&').filter(|s| !s.is_empty()) {
             let key = pair.split('=').next().unwrap_or("");
@@ -2391,7 +2391,9 @@ async fn courses_index_page(req: Req) -> Result<Response, Fallback> {
         }
     }
     // `set_k5_mode(require_k5_theme: true)` and the K-5 titles are ported
+    req.ctx.localized = true;
     let shell = Shell::load_k5_nicknames(&req).await?;
+    let l = shell.locale.as_str();
     let pool = req.ctx.app.db.default_pool();
     let me = shell.user.id;
     let now = req.ctx.clock.now_naive();
@@ -2636,7 +2638,7 @@ async fn courses_index_page(req: Req) -> Result<Response, Fallback> {
                 });
             }
             Some("enrolled_as") => {
-                rows.sort_by(|a, b| readable_role_name(a).cmp(&readable_role_name(b)));
+                rows.sort_by(|a, b| readable_role_name(l, a).cmp(&readable_role_name(l, b)));
             }
             _ => {
                 rows.sort_by(|a, b| {
@@ -2676,7 +2678,7 @@ async fn courses_index_page(req: Req) -> Result<Response, Fallback> {
             let unpub = matches!(e.course_workflow_state.as_str(), "created" | "claimed");
             let unpub_row = unpub && is_current;
             if e.workflow_state == "invited" && eff[&e.id] != "inactive" {
-                out.push_str(&invitation_row(e, &states[&e.id], unpub_row, invite_email.as_deref(), previews, &req.ctx.csrf));
+                out.push_str(&invitation_row(l, e, &states[&e.id], unpub_row, invite_email.as_deref(), previews, &req.ctx.csrf));
                 continue;
             }
             let is_admin_enr = matches!(
@@ -2686,7 +2688,8 @@ async fn courses_index_page(req: Req) -> Result<Response, Fallback> {
             // `_current_enrollment.html.erb`: state_based_on_date in
             // active/invited/accepted/completed; past rows are :completed.
             let show_link = matches!(eff[&e.id].as_str(), "active" | "invited" | "accepted" | "completed") && (!unpub || is_admin_enr);
-            let cname = html_escape(e.course_name.as_deref().unwrap_or(""));
+            let cname_raw = e.course_name.as_deref().unwrap_or("");
+            let cname = html_escape(cname_raw);
             let row_cls = if unpub_row { "course-list-unpublished-course-row" } else { "" };
             out.push_str(&format!("<tr class=\"course-list-table-row {row_cls}\">\n"));
             if show_star {
@@ -2694,15 +2697,34 @@ async fn courses_index_page(req: Req) -> Result<Response, Fallback> {
                 let is_fav = fav_ids.contains(&e.course_id);
                 if allows_favoriting(e) && !(is_past && !is_fav) {
                     let fav_past = is_past && is_fav;
-                    let tooltip = if !show_link {
-                        format!("{cname} cannot be added to the courses menu unless the course is active.")
+                    let tooltip = html_escape(&if !show_link {
+                        crate::i18n::t_inferred(
+                            l,
+                            "%{course_name} cannot be added to the courses menu unless the course is active.",
+                            &[("course_name", cname_raw)],
+                        )
                     } else if fav_past {
-                        format!("{cname} is in the courses menu.")
+                        crate::i18n::t(
+                            l,
+                            "shared.current_enrollment.favorited_past_tooltip",
+                            "%{course_name} is in the courses menu.",
+                            &[("course_name", cname_raw)],
+                        )
                     } else if is_fav {
-                        format!("Click to remove {cname} from the courses menu.")
+                        crate::i18n::t(
+                            l,
+                            "shared.current_enrollment.favorited_tooltip",
+                            "Click to remove %{course_name} from the courses menu.",
+                            &[("course_name", cname_raw)],
+                        )
                     } else {
-                        format!("Click to add {cname} to the courses menu.")
-                    };
+                        crate::i18n::t(
+                            l,
+                            "shared.current_enrollment.nonfavorited_tooltip",
+                            "Click to add %{course_name} to the courses menu.",
+                            &[("course_name", cname_raw)],
+                        )
+                    });
                     let cls = format!(
                         "{} {} {}",
                         if is_fav { "course-list-favorite-course" } else { "" },
@@ -2746,7 +2768,11 @@ async fn courses_index_page(req: Req) -> Result<Response, Fallback> {
             out.push_str(&format!(
                 "  <td class=\"course-list-no-left-border course-list-nickname-column\">{nick}</td>\n"
             ));
-            let tname = html_escape(e.term_name.as_deref().unwrap_or("Default Term"));
+            let tname = if e.is_default_term {
+                html_escape(&crate::i18n::t(l, "account.default_term_name", "Default Term", &[]))
+            } else {
+                html_escape(e.term_name.as_deref().unwrap_or("Default Term"))
+            };
             if e.is_default_term {
                 out.push_str(&format!(
                     "  <td class=\"course-list-no-left-border course-list-term-column\"><span class=\"screenreader-only\">{tname}</span></td>\n"
@@ -2756,20 +2782,32 @@ async fn courses_index_page(req: Req) -> Result<Response, Fallback> {
                     "  <td class=\"course-list-no-left-border course-list-term-column\">{tname}</td>\n"
                 ));
             }
-            let role = html_escape(&readable_role_name(e));
+            let role = html_escape(&readable_role_name(l, e));
             out.push_str(&format!(
                 "  <td class=\"course-list-no-left-border course-list-enrolled-as-column\">{role}</td>\n"
             ));
             if unpub {
-                let tip = "This course has not been published. Students should contact the course instructor for access.";
+                let tip = html_escape(&crate::i18n::t(
+                    l,
+                    "shared.current_enrollment.unpublished_course_tooltip",
+                    "This course has not been published. Students should contact the course instructor for access.",
+                    &[],
+                ));
+                let no_lbl = html_escape(&crate::i18n::t(l, "shared.current_enrollment.unpublished_course", "No", &[]));
                 let ucls = if unpub_row { "course-list-unpublished-course" } else { "" };
                 out.push_str(&format!(
-                    "  <td class=\"course-list-no-left-border course-list-published-column \"><span class=\"{ucls}\" data-tooltip title=\"{tip}\">No</span><span class=\"screenreader-only\">{tip}</span></td>\n"
+                    "  <td class=\"course-list-no-left-border course-list-published-column \"><span class=\"{ucls}\" data-tooltip title=\"{tip}\">{no_lbl}</span><span class=\"screenreader-only\">{tip}</span></td>\n"
                 ));
             } else {
-                let tip = "This course has been published.";
+                let tip = html_escape(&crate::i18n::t(
+                    l,
+                    "shared.current_enrollment.published_course_tooltip",
+                    "This course has been published.",
+                    &[],
+                ));
+                let yes_lbl = html_escape(&crate::i18n::t(l, "shared.current_enrollment.published_course", "Yes", &[]));
                 out.push_str(&format!(
-                    "  <td class=\"course-list-no-left-border course-list-published-column \"><span data-tooltip title=\"{tip}\">Yes</span><span class=\"screenreader-only\">{tip}</span></td>\n"
+                    "  <td class=\"course-list-no-left-border course-list-published-column \"><span data-tooltip title=\"{tip}\">{yes_lbl}</span><span class=\"screenreader-only\">{tip}</span></td>\n"
                 ));
             }
             out.push_str("</tr>\n");
@@ -2777,7 +2815,16 @@ async fn courses_index_page(req: Req) -> Result<Response, Fallback> {
         out
     };
 
-    let course_label = if shell.k5_user { "Subject" } else { "Course" };
+    let course_label = if shell.k5_user {
+        crate::i18n::t_inferred(l, "Subject", &[])
+    } else {
+        crate::i18n::t_inferred(l, "Course", &[])
+    };
+    let fav_label = crate::i18n::t_inferred(l, "Favorite", &[]);
+    let nick_label = crate::i18n::t_inferred(l, "Nickname", &[]);
+    let term_label = crate::i18n::t_inferred(l, "Term", &[]);
+    let enrolled_as_label = crate::i18n::t_inferred(l, "Enrolled as", &[]);
+    let published_label = crate::i18n::t_inferred(l, "Published", &[]);
     let render_table = |id: &str, prefix: &str, rows: &[&cdb::CourseIndexEnrollmentRow], is_current: bool, is_past: bool| -> String {
         let show_star = rows.iter().any(|e| allows_favoriting(e));
         // the future table has no `table-overflow-container`
@@ -2787,13 +2834,13 @@ async fn courses_index_page(req: Req) -> Result<Response, Fallback> {
             if wrap { "<div class=\"table-overflow-container\">\n" } else { "" }
         );
         if show_star {
-            t.push_str(&sortable_th(prefix, "favorite", "Favorite", "course-list-star-column course-list-column-header course-list-no-left-border", &req.params));
+            t.push_str(&sortable_th(prefix, "favorite", &fav_label, "course-list-star-column course-list-column-header course-list-no-left-border", &req.params));
         }
-        t.push_str(&sortable_th(prefix, "course", course_label, "course-list-course-title-column course-list-column-header course-list-no-left-border", &req.params));
-        t.push_str(&sortable_th(prefix, "nickname", "Nickname", "course-list-nickname-column course-list-column-header course-list-no-left-border", &req.params));
-        t.push_str(&sortable_th(prefix, "term", "Term", "course-list-term-column course-list-column-header course-list-no-left-border", &req.params));
-        t.push_str(&sortable_th(prefix, "enrolled_as", "Enrolled as", "course-list-enrolled-as-column course-list-column-header course-list-no-left-border", &req.params));
-        t.push_str(&sortable_th(prefix, "published", "Published", "course-list-published-column course-list-column-header course-list-no-left-border", &req.params));
+        t.push_str(&sortable_th(prefix, "course", &course_label, "course-list-course-title-column course-list-column-header course-list-no-left-border", &req.params));
+        t.push_str(&sortable_th(prefix, "nickname", &nick_label, "course-list-nickname-column course-list-column-header course-list-no-left-border", &req.params));
+        t.push_str(&sortable_th(prefix, "term", &term_label, "course-list-term-column course-list-column-header course-list-no-left-border", &req.params));
+        t.push_str(&sortable_th(prefix, "enrolled_as", &enrolled_as_label, "course-list-enrolled-as-column course-list-column-header course-list-no-left-border", &req.params));
+        t.push_str(&sortable_th(prefix, "published", &published_label, "course-list-published-column course-list-column-header course-list-no-left-border", &req.params));
         t.push_str("</tr></thead>\n<tbody>\n");
         t.push_str(&render_rows(rows, is_current, is_past, show_star));
         t.push_str(if wrap { "</tbody></table></div>\n" } else { "</tbody></table>\n" });
@@ -2801,41 +2848,64 @@ async fn courses_index_page(req: Req) -> Result<Response, Fallback> {
     };
 
     let (all_title, title, add_course_aria_label) = if shell.k5_user {
-        ("All Subjects", "Subjects", "Add a Subject")
+        (
+            crate::i18n::t_inferred(l, "All Subjects", &[]),
+            crate::i18n::t_inferred(l, "Subjects", &[]),
+            crate::i18n::t_inferred(l, "Add a Subject", &[]),
+        )
     } else {
-        ("All Courses", "Courses", "Add a Course")
+        (
+            crate::i18n::t(l, "courses.index.headings.my_courses", "All Courses", &[]),
+            crate::i18n::t(l, "courses.index.titles.courses", "Courses", &[]),
+            crate::i18n::t_inferred(l, "Add a Course", &[]),
+        )
     };
     let create_btn_html = if show_create_btn {
         // `shared/_new_course_form` unless K-5 or the subaccount picker
         let holder = if shell.k5_user || subacct_picker {
             "    <div id=\"create_subject_modal_container\"></div>\n".to_string()
         } else {
+            if l != "en" {
+                return Err(Fallback("courses#index new course form in locale"));
+            }
             crate::routes::dashboard::page_views::render_new_course_form(&req.ctx.csrf.token, manage_vis)
         };
         format!(
-            "    <button type=\"button\" id=\"start_new_course\" class=\"Button element_toggler\" aria-controls=\"new_course_form\" aria-label=\"{add_course_aria_label}\"><i class=\"icon-plus\"></i> {course_label}</button>\n{holder}"
+            "    <button type=\"button\" id=\"start_new_course\" class=\"Button element_toggler\" aria-controls=\"new_course_form\" aria-label=\"{}\"><i class=\"icon-plus\"></i> {}</button>\n{holder}",
+            html_escape(&add_course_aria_label),
+            html_escape(&course_label),
         )
     } else {
         String::new()
     };
     let mut content = format!(
-        "<div class=\"header-bar\">\n  <h1>{all_title}</h1>\n</div>\n<div class=\"ic-Action-header content--hasMarginTop\">\n  <div class=\"ic-Action-header__Secondary\">\n{create_btn_html}  </div>\n</div>\n",
+        "<div class=\"header-bar\">\n  <h1>{}</h1>\n</div>\n<div class=\"ic-Action-header content--hasMarginTop\">\n  <div class=\"ic-Action-header__Secondary\">\n{create_btn_html}  </div>\n</div>\n",
+        html_escape(&all_title),
     );
     if current.is_empty() {
-        content.push_str("You are not enrolled in any courses.\n");
+        let not_enr = html_escape(&crate::i18n::t_inferred(l, "You are not enrolled in any courses.", &[]));
+        content.push_str(&format!("{not_enr}\n"));
     } else {
         content.push_str(&render_table("my_courses_table", "cc", &current, true, false));
     }
     if !past.is_empty() {
-        content.push_str("<div class=\"content--hasMarginTop\">\n  <h2>Past Enrollments</h2>\n</div>\n");
+        let past_h2 = html_escape(&crate::i18n::t(l, "courses.index.headings.past_enrollments", "Past Enrollments", &[]));
+        content.push_str(&format!("<div class=\"content--hasMarginTop\">\n  <h2>{past_h2}</h2>\n</div>\n"));
         content.push_str(&render_table("past_enrollments_table", "pc", &past, false, true));
     }
     if !future.is_empty() {
-        content.push_str("<div class=\"content--hasMarginTop\">\n  <h2>Future Enrollments</h2>\n</div>\n");
+        let fut_h2 = html_escape(&crate::i18n::t(l, "courses.index.headings.future_enrollments", "Future Enrollments", &[]));
+        content.push_str(&format!("<div class=\"content--hasMarginTop\">\n  <h2>{fut_h2}</h2>\n</div>\n"));
         content.push_str(&render_table("future_enrollments_table", "fc", &future, false, false));
     }
     if !visible_groups.is_empty() {
-        content.push_str("  <div class=\"content--hasMarginTop\">\n    <h2>My Groups</h2>\n  </div>\n  <table\n    id=\"my_groups_table\"\n    class=\"ic-Table ic-Table--bordered course-list-table\"\n  >\n    <thead>\n      <tr>\n        <th scope=\"col\" class=\"course-list-group-column\">Group</th>\n        <th\n          scope=\"col\"\n          class=\"course-list-course-title-column course-list-no-left-border\"\n        >Course</th>\n        <th scope=\"col\" class=\"course-list-term-column course-list-no-left-border\">Term</th>\n      </tr>\n    </thead>\n    <tbody>\n");
+        let my_groups = html_escape(&crate::i18n::t(l, "courses.index.headings.my_groups", "My Groups", &[]));
+        let grp_col = html_escape(&crate::i18n::t_inferred(l, "Group", &[]));
+        let crs_col = html_escape(&crate::i18n::t_inferred(l, "Course", &[]));
+        let trm_col = html_escape(&term_label);
+        content.push_str(&format!(
+            "  <div class=\"content--hasMarginTop\">\n    <h2>{my_groups}</h2>\n  </div>\n  <table\n    id=\"my_groups_table\"\n    class=\"ic-Table ic-Table--bordered course-list-table\"\n  >\n    <thead>\n      <tr>\n        <th scope=\"col\" class=\"course-list-group-column\">{grp_col}</th>\n        <th\n          scope=\"col\"\n          class=\"course-list-course-title-column course-list-no-left-border\"\n        >{crs_col}</th>\n        <th scope=\"col\" class=\"course-list-term-column course-list-no-left-border\">{trm_col}</th>\n      </tr>\n    </thead>\n    <tbody>\n"
+        ));
         for (gid, name, ctx_name, term) in &visible_groups {
             let name = html_escape(name.as_deref().unwrap_or_default());
             content.push_str(&format!(
@@ -2857,9 +2927,15 @@ async fn courses_index_page(req: Req) -> Result<Response, Fallback> {
         }),
     );
 
+    let feed_title = html_escape(&crate::i18n::t(
+        l,
+        "courses.titles.rss.course_announcements",
+        "Course Announcements Atom Feed",
+        &[],
+    ));
     let head_extra = match cdb::user_feed_uuid(pool, me).await? {
         Some(u) => format!(
-            "<link rel=\"alternate\" type=\"application/atom+xml\" title=\"Course Announcements Atom Feed\" href=\"/feeds/users/user_{u}.atom\" />"
+            "<link rel=\"alternate\" type=\"application/atom+xml\" title=\"{feed_title}\" href=\"/feeds/users/user_{u}.atom\" />"
         ),
         None => String::new(),
     };
@@ -2873,7 +2949,7 @@ async fn courses_index_page(req: Req) -> Result<Response, Fallback> {
         }
     }
     let page = Page {
-        title: Some(title.into()),
+        title: Some(title),
         js_bundles: vec!["course_list", "courses"],
         css_bundles,
         env,
@@ -2889,9 +2965,26 @@ async fn courses_index_page(req: Req) -> Result<Response, Fallback> {
 // GET /courses/:course_id/confirm_action (`courses#confirm_action`, 1 req)
 // ============================================================================
 
-async fn confirm_action_page(req: Req, raw_course: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
+fn instructor_change_course_dates_url(locale: &str) -> &'static str {
+    match locale {
+        "da" => "https://community.canvaslms.com/t5/Dansk-Instrukt%C3%B8r-Guide/Hvordan-%C3%A6ndrer-jeg-start-og-slutdatoer-for-et-fag-ved-hj%C3%A6lp-af/ta-p/440167",
+        "es" => "https://community.canvaslms.com/t5/Gu%C3%ADa-del-Instructor/C%C3%B3mo-cambio-las-fechas-de-inicio-y-finalizaci%C3%B3n-de-un-curso/ta-p/2300",
+        "fr" => "https://community.canvaslms.com/t5/Francais-Guide-de-l-instructeur/Comment-modifier-les-dates-de-d%C3%A9but-et-de-fin-d-un-cours-%C3%A0-l/ta-p/439326",
+        "nl" => "https://community.canvaslms.com/t5/Nederlands-Instructeur-Gids/Hoe-kan-ik-de-start-en-einddatum-van-een-cursus-wijzigen-met/ta-p/439967",
+        "no" | "nb" => "https://community.canvaslms.com/t5/Norsk-Instrukt%C3%B8r-Guiden/Hvordan-kan-jeg-endre-start-og-sluttdatoer-for-et-emne-ved-hjelp/ta-p/441196",
+        "pt-BR" => "https://community.canvaslms.com/t5/Guia-do-Instrutor/Como-fa%C3%A7o-para-alterar-as-datas-de-in%C3%ADcio-e-fim-para-um-curso/ta-p/2665",
+        "sv" => "https://community.canvaslms.com/t5/Svenska-Instrukt%C3%B6r-Guide/Hur-%C3%A4ndrar-jag-start-och-slutdatum-f%C3%B6r-en-kurs-i/ta-p/442026",
+        "zh-Hans" => "https://community.canvaslms.com/t5/%E6%8C%87%E5%8D%97%E4%B8%AD%E6%96%87%E7%89%88-%E8%AE%B2%E5%B8%88%E6%8C%87%E5%8D%97-instructor/%E5%A6%82%E4%BD%95%E4%BD%BF%E7%94%A8%E7%BB%8F%E5%85%B8%E8%AF%BE%E7%A8%8B%E5%8F%AF%E7%94%A8%E6%80%A7-UI-%E6%9D%A5%E6%9B%B4%E6%94%B9%E8%AF%BE%E7%A8%8B%E7%9A%84%E5%BC%80%E5%A7%8B%E6%97%A5%E6%9C%9F%E5%92%8C%E7%BB%93%E6%9D%9F%E6%97%A5%E6%9C%9F/ta-p/440660",
+        "cy" => "https://community.canvaslms.com/t5/Gymraeg-Canllaw-Addysgwyr/Sut-ydw-i-n-newid-dyddiadau-dechrau-a-gorffen-cwrs-gan/ta-p/441852",
+        _ => "https://community.canvaslms.com/t5/Instructor-Guide/How-do-I-change-the-start-and-end-dates-for-a-course/ta-p/452354",
+    }
+}
+
+async fn confirm_action_page(mut req: Req, raw_course: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     let cid = parse_course_id(&raw_course)?;
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
+    let l = shell.locale.as_str();
     if shell.fake_student() {
         return Err(Fallback("student view user"));
     }
@@ -2916,24 +3009,64 @@ async fn confirm_action_page(req: Req, raw_course: String, headers: axum::http::
         // `render_unauthorized_action`
         let public = course.is_public.unwrap_or(false).then(|| course.name.clone().unwrap_or_default());
         return crate::routes::groups_collab::pages::render_unauthorized_page(
-            &req, &shell, &headers, Box::new(move |p| ctx.page(p)), public.as_deref(), None, false,
+            &req,
+            &shell,
+            &headers,
+            Box::new(move |p| ctx.page(Page { js_env_from_view: true, ..p })),
+            public.as_deref(),
+            None,
+            false,
         )
         .await;
     }
 
     let base_url = req.base_url();
+    let cancel_lbl = html_escape(&crate::i18n::t(l, "buttons.cancel", "Cancel", &[]));
     let content = if event == "delete" {
+        let h1 = html_escape(&crate::i18n::t(l, "courses.confirm_action.headings.confirm_delete", "Confirm Course Deletion", &[]));
+        let d1_raw = crate::i18n::t(
+            l,
+            "courses.confirm_action.details.confirm_delete",
+            "Are you sure you want to delete this course? Once it is deleted, students and teachers will no longer have access to it. If you just want to remove it from the course drop-down menu, you should *conclude the course instead*.",
+            &[],
+        );
+        let d1 = crate::i18n::wrap_html_first(&d1_raw, &format!("<a href=\"/courses/{cid}/confirm_action?event=conclude\">"), "</a>");
+        let d2_raw = crate::i18n::t(
+            l,
+            "courses.confirm_action.details.confirm_delete_addendum",
+            "If you do not have permission to conclude the course, you can *change the course end date*, or ask your administrator to conclude the course. ",
+            &[],
+        );
+        let d2 = crate::i18n::wrap_html_first(&d2_raw, &format!("<a href=\"{base_url}/courses/{cid}/settings\">"), "</a>");
+        let del_btn = html_escape(&crate::i18n::t(l, "courses.confirm_action.buttons.delete_course", "Delete Course", &[]));
         format!(
-            "<div style=\"margin: 10px auto; width: 600px;\">\n  <h1>Confirm Course Deletion</h1>\n  Are you sure you want to delete this course? Once it is deleted, students and teachers will no longer have access to it. If you just want to remove it from the course drop-down menu, you should <a href=\"/courses/{cid}/confirm_action?event=conclude\">conclude the course instead</a>.\n  If you do not have permission to conclude the course, you can <a href=\"{base_url}/courses/{cid}/settings\">change the course end date</a>, or ask your administrator to conclude the course. \n  <form action=\"/courses/{cid}\" accept-charset=\"UTF-8\" method=\"post\"><input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" /><input type=\"hidden\" name=\"_method\" value=\"delete\" autocomplete=\"off\" />\n    <input type=\"hidden\" name=\"event\" value=\"delete\"/>\n    <div class=\"form-actions\">\n      <a href=\"{base_url}/courses/{cid}/settings\" class=\"btn\">Cancel</a>\n      <button class=\"btn btn-danger\" type=\"submit\">Delete Course</button>\n    </div>\n  </form>\n</div>"
+            "<div style=\"margin: 10px auto; width: 600px;\">\n  <h1>{h1}</h1>\n  {d1}\n  {d2}\n  <form action=\"/courses/{cid}\" accept-charset=\"UTF-8\" method=\"post\"><input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" /><input type=\"hidden\" name=\"_method\" value=\"delete\" autocomplete=\"off\" />\n    <input type=\"hidden\" name=\"event\" value=\"delete\"/>\n    <div class=\"form-actions\">\n      <a href=\"{base_url}/courses/{cid}/settings\" class=\"btn\">{cancel_lbl}</a>\n      <button class=\"btn btn-danger\" type=\"submit\">{del_btn}</button>\n    </div>\n  </form>\n</div>"
         )
     } else {
+        let h1 = html_escape(&crate::i18n::t(l, "courses.confirm_action.headings.confirm_conclude", "Confirm Conclude Course", &[]));
+        let d1 = html_escape(&crate::i18n::t(
+            l,
+            "courses.confirm_action.details.confirm_conclude",
+            "Warning: Concluding the course will archive all course content and prevent you from modifying grades.",
+            &[],
+        ));
+        let guide_url = instructor_change_course_dates_url(l);
+        let d2_raw = crate::i18n::t(
+            l,
+            "courses.confirm_action.details.conclude_alt_text",
+            "If you would like to retain the ability to change grades while limiting student access to the course, please utilize the course dates settings. You can learn about course date settings in our guides *here*.",
+            &[],
+        );
+        let d2 = crate::i18n::wrap_html_first(&d2_raw, &format!("<a href=\"{guide_url}\">"), "</a>");
+        let conc_btn = html_escape(&crate::i18n::t(l, "courses.confirm_action.buttons.conclude_course", "Conclude Course", &[]));
         format!(
-            "<div style=\"margin: 10px auto; width: 600px;\">\n  <h1>Confirm Conclude Course</h1>\n  <p>Warning: Concluding the course will archive all course content and prevent you from modifying grades.</p>\n  <form action=\"/courses/{cid}\" accept-charset=\"UTF-8\" method=\"post\"><input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" /><input type=\"hidden\" name=\"_method\" value=\"delete\" autocomplete=\"off\" />\n    <input type=\"hidden\" name=\"event\" value=\"conclude\"/>\n    <div class=\"form-actions\">\n      <a href=\"{base_url}/courses/{cid}/settings\" class=\"btn\">Cancel</a>\n      <button class=\"btn btn-primary\" type=\"submit\">Conclude Course</button>\n    </div>\n  </form>\n</div>"
+            "<div style=\"margin: 10px auto; width: 600px;\">\n  <h1>{h1}</h1>\n  <p>{d1}</p>\n  <p>{d2}</p>\n  <form action=\"/courses/{cid}\" accept-charset=\"UTF-8\" method=\"post\"><input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" /><input type=\"hidden\" name=\"_method\" value=\"delete\" autocomplete=\"off\" />\n    <input type=\"hidden\" name=\"event\" value=\"conclude\"/>\n    <div class=\"form-actions\">\n      <a href=\"{base_url}/courses/{cid}/settings\" class=\"btn\">{cancel_lbl}</a>\n      <button class=\"btn btn-primary\" type=\"submit\">{conc_btn}</button>\n    </div>\n  </form>\n</div>"
         )
     };
     let page = ctx.page(Page {
-        title: Some("Confirm Action".into()),
-        crumbs: vec![Crumb::text("Confirmation")],
+        title: Some(crate::i18n::t(l, "courses.confirm_action.titles.confirm", "Confirm Action", &[])),
+        crumbs: vec![Crumb::text(crate::i18n::t(l, "crumbs.confirmation", "Confirmation", &[]))],
+        js_env_from_view: true,
         content,
         ..Page::default()
     });
@@ -2944,9 +3077,11 @@ async fn confirm_action_page(req: Req, raw_course: String, headers: axum::http::
 // GET /courses/:course_id/users/prior (`context#prior_users`, 1 req)
 // ============================================================================
 
-async fn prior_users_page(req: Req, raw_course: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
+async fn prior_users_page(mut req: Req, raw_course: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     let cid = parse_course_id(&raw_course)?;
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
+    let l = shell.locale.as_str();
     if shell.fake_student() {
         return Err(Fallback("student view user"));
     }
@@ -2982,13 +3117,13 @@ async fn prior_users_page(req: Req, raw_course: String, headers: axum::http::Hea
     for u in &users {
         let esc = crate::redirect::html_escape;
         let email = canvas_db::users::email(pool, u.id).await?.unwrap_or_default();
-        let readable = match u.enrollment_type.as_str() {
-            "TeacherEnrollment" => "Teacher",
-            "TaEnrollment" => "TA",
-            "DesignerEnrollment" => "Designer",
-            "ObserverEnrollment" => "Observer",
-            _ => "Student",
-        };
+        let readable = esc(&match u.enrollment_type.as_str() {
+            "TeacherEnrollment" => crate::i18n::t(l, "enrollment.roles.teacher", "Teacher", &[]),
+            "TaEnrollment" => crate::i18n::t(l, "enrollment.roles.ta", "TA", &[]),
+            "DesignerEnrollment" => crate::i18n::t(l, "enrollment.roles.designer", "Designer", &[]),
+            "ObserverEnrollment" => crate::i18n::t(l, "enrollment.roles.observer", "Observer", &[]),
+            _ => crate::i18n::t(l, "enrollment.roles.student", "Student", &[]),
+        });
         let score = if u.enrollment_type == "StudentEnrollment" {
             let text = u.final_score.map_or_else(|| "--".to_string(), ruby_float);
             format!("<a href=\"/courses/{cid}/grades/{}\">{}</a>", u.id, esc(&text))
@@ -3003,19 +3138,24 @@ async fn prior_users_page(req: Req, raw_course: String, headers: axum::http::Hea
         ));
     }
 
+    let h1 = html_escape(&crate::i18n::t(l, "context.prior_users.headings.prior_users", "Prior Users", &[]));
+    let th_name = html_escape(&crate::i18n::t(l, "table_headings.name", "Name", &[]));
+    let th_type = html_escape(&crate::i18n::t(l, "table_headings.type", "Type", &[]));
+    let th_total = html_escape(&crate::i18n::t(l, "table_headings.total", "Total", &[]));
+    let back_lbl = html_escape(&crate::i18n::t(l, "context.prior_users.links.back_to_people", "Back to People", &[]));
     let content = format!(
-        "<h1>Prior Users</h1>\n<table id=\"users\">\n  <thead>\n    <tr>\n      <th scope=\"col\">Name</th>\n      <th scope=\"col\">Type</th>\n      <th scope=\"col\">Total</th>\n    </tr>\n  </thead>\n  <tbody>\n{rows}  </tbody>\n</table>"
+        "<h1>{h1}</h1>\n<table id=\"users\">\n  <thead>\n    <tr>\n      <th scope=\"col\">{th_name}</th>\n      <th scope=\"col\">{th_type}</th>\n      <th scope=\"col\">{th_total}</th>\n    </tr>\n  </thead>\n  <tbody>\n{rows}  </tbody>\n</table>"
     );
     let right = format!(
-        "<a href=\"/courses/{cid}/users\" class=\"btn button-sidebar-wide\">\n  <i class=\"icon-arrow-left\"></i>\n  Back to People\n</a>"
+        "<a href=\"/courses/{cid}/users\" class=\"btn button-sidebar-wide\">\n  <i class=\"icon-arrow-left\"></i>\n  {back_lbl}\n</a>"
     );
     let page = ctx.page(Page {
-        title: Some("Prior Users".into()),
+        title: Some(crate::i18n::t(l, "context.prior_users.titles.prior_users", "Prior Users", &[])),
         js_bundles: vec!["context_prior_users"],
         css_bundles: vec!["prior_users"],
         crumbs: vec![
-            Crumb::link("People", format!("/courses/{cid}/users")),
-            Crumb::text("Prior Users"),
+            Crumb::link(crate::i18n::t(l, "crumbs.people", "People", &[]), format!("/courses/{cid}/users")),
+            Crumb::text(crate::i18n::t(l, "crumbs.prior_users", "Prior Users", &[])),
         ],
         active_tab: Some("people"),
         instui_topnav: true,
@@ -3036,8 +3176,9 @@ fn ruby_float(f: f64) -> String {
 // GET /courses/:course_id/user_services (`context#roster_user_services`, 1 req)
 // ============================================================================
 
-async fn course_user_services_page(req: Req, raw_course: String) -> Result<Response, Fallback> {
+async fn course_user_services_page(mut req: Req, raw_course: String) -> Result<Response, Fallback> {
     let cid = parse_course_id(&raw_course)?;
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     if shell.fake_student() {
         return Err(Fallback("student view user"));
@@ -3051,7 +3192,7 @@ async fn course_user_services_page(req: Req, raw_course: String) -> Result<Respo
         return Err(Fallback("roster_user_services non-empty"));
     }
 
-    let page = ctx.page(user_services_page(&format!("/courses/{cid}")));
+    let page = ctx.page(super::extra_actions::user_services_page_in(&shell.locale, &format!("/courses/{cid}")));
     page::render(&req, &shell, page).await
 }
 
@@ -3673,6 +3814,7 @@ pub(super) fn user_services_page(prefix: &str) -> Page {
 /// `shared/_current_enrollment` for an invitation: the reminder with
 /// `shared/_invitation` (accept or reject).
 fn invitation_row(
+    l: &str,
     e: &cdb::CourseIndexEnrollmentRow,
     st: &canvas_db::courses_self_enroll::IndexEnrollmentState,
     unpub_row: bool,
@@ -3689,23 +3831,50 @@ fn invitation_row(
     let name = html_escape(&long_name);
     let uuid = html_escape(&e.uuid);
     let cid = e.course_id;
-    let role = match e.r#type.as_str() {
-        "TeacherEnrollment" => "teacher",
-        "TaEnrollment" => "TA",
-        "ObserverEnrollment" => "observer",
-        "DesignerEnrollment" => "designer",
-        _ => "student",
+    let (body_key, body_def) = match e.r#type.as_str() {
+        "TeacherEnrollment" => (
+            "shared.invitation.body_teacher",
+            "You've been invited to join %{course} as a **teacher** for the user account **%{email_address}**.",
+        ),
+        "TaEnrollment" => (
+            "shared.invitation.body_ta",
+            "You've been invited to join %{course} as a **TA** for the user account **%{email_address}**.",
+        ),
+        "ObserverEnrollment" => (
+            "shared.invitation.body_observer",
+            "You've been invited to join %{course} as an **observer** for the user account **%{email_address}**.",
+        ),
+        "DesignerEnrollment" => (
+            "shared.invitation.body_designer",
+            "You've been invited to join %{course} as a **designer** for the user account **%{email_address}**.",
+        ),
+        _ => (
+            "shared.invitation.body_student",
+            "You've been invited to join %{course} as a **student** for the user account **%{email_address}**.",
+        ),
     };
-    // `**%{email_address}**` with no email is just the asterisks
-    let account = match email.filter(|m| !m.is_empty()) {
-        Some(m) => format!("<strong>{}</strong>", html_escape(m)),
-        None => "****".to_string(),
-    };
+    let email_str = email.unwrap_or("");
+    let body_html = crate::i18n::mt(l, body_key, body_def, &[("course", long_name.as_str()), ("email_address", email_str)]);
     let preview = if previews {
-        format!("Feel free to <a href=\"/courses/{cid}?invitation={uuid}\">wander around</a> and see what it&#39;s like.\n")
+        let link = format!("/courses/{cid}?invitation={uuid}");
+        let p = crate::i18n::mt(
+            l,
+            "shared.invitation.wander_around_dont_get_lost",
+            "Feel free to [wander around](%{link_to_course}) and see what it's like.",
+            &[("link_to_course", &link)],
+        );
+        format!("{p}\n")
     } else {
         String::new()
     };
+    let accept_or_reject = html_escape(&crate::i18n::t(
+        l,
+        "shared.invitation.accept_or_reject",
+        "When you're ready, you can either accept or reject the invitation.",
+        &[],
+    ));
+    let accept_btn = html_escape(&crate::i18n::t(l, "shared.invitation.buttons.accept", "Accept Invitation", &[]));
+    let reject_btn = html_escape(&crate::i18n::t(l, "shared.invitation.buttons.reject", "Reject Invitation", &[]));
     let token = if csrf.protect {
         let mut pad = [0u8; canvas_core::csrf::TOKEN_LEN];
         let _ = getrandom::fill(&mut pad);
@@ -3717,7 +3886,7 @@ fn invitation_row(
         String::new()
     };
     format!(
-        "<tr class=\"course-list-table-row {}\">\n<div class=\"reminder\">\n<h2><a href=\"/courses/{cid}?invitation={uuid}\">{name}</a></h2>\n<div class=\"body\">\nYou&#39;ve been invited to join {name} as a <strong>{role}</strong> for the user account {account}.\n{preview}When you&#39;re ready, you can either accept or reject the invitation.\n<div class=\"button-container\">\n<form action=\"/courses/{cid}/enrollment_invitation\" accept-charset=\"UTF-8\" method=\"post\"><input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" />{token}\n<input type=\"hidden\" name=\"invitation\" value=\"{uuid}\" />\n<button type=\"submit\" name=\"accept\" class=\"btn btn-small positive btn-primary\">Accept Invitation</button>\n<button type=\"submit\" name=\"reject\" class=\"btn btn-small reject_button\">Reject Invitation</button>\n</form></div>\n</div>\n</div>\n</tr>\n",
+        "<tr class=\"course-list-table-row {}\">\n<div class=\"reminder\">\n<h2><a href=\"/courses/{cid}?invitation={uuid}\">{name}</a></h2>\n<div class=\"body\">\n{body_html}\n{preview}{accept_or_reject}\n<div class=\"button-container\">\n<form action=\"/courses/{cid}/enrollment_invitation\" accept-charset=\"UTF-8\" method=\"post\"><input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" />{token}\n<input type=\"hidden\" name=\"invitation\" value=\"{uuid}\" />\n<button type=\"submit\" name=\"accept\" class=\"btn btn-small positive btn-primary\">{accept_btn}</button>\n<button type=\"submit\" name=\"reject\" class=\"btn btn-small reject_button\">{reject_btn}</button>\n</form></div>\n</div>\n</div>\n</tr>\n",
         if unpub_row { "course-list-unpublished-course-row" } else { "" }
     )
 }
