@@ -41,9 +41,6 @@ async fn user_tz(call: &Call, user_id: i64) -> Result<CalTz, Fallback> {
 /// Checks `require_user` can't refuse and that the page is a plain GET.
 fn viewer(call: &Call) -> Result<i64, Fallback> {
     let login = call.ctx.login.as_ref().ok_or(Fallback("page without a login"))?;
-    if login.real.is_some() {
-        return Err(Fallback("masquerading"));
-    }
     if login.pseudonym.is_none() {
         return Err(Fallback("require_user without a pseudonym"));
     }

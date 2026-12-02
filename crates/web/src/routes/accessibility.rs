@@ -886,9 +886,6 @@ async fn show_account_issue_summary(call: Call, raw_account: String) -> Outcome 
     if login.pseudonym.is_none() {
         return Err(Fallback("require_user without a pseudonym"));
     }
-    if login.real.is_some() {
-        return Err(Fallback("masquerading"));
-    }
     let me = login.user.id;
     let pool = call.ctx.app.db.default_pool();
     let site_admin_id = canvas_db::accounts::special(pool, "site_admin")

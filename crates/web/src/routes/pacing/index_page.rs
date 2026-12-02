@@ -308,7 +308,16 @@ pub async fn course_pacing_page(mut req: Req, raw_course: String) -> Result<Resp
     let master_course_data =
         master_course_data(pool, &ctx, course_id, blueprint, primary_row.as_ref()).await?;
     env.insert("MASTER_COURSE_DATA".into(), master_course_data);
-    env.insert("IS_MASQUERADING".into(), Value::Null);
+    let is_masquerading = match req
+        .ctx
+        .login
+        .as_ref()
+        .and_then(|l| l.real.as_ref().map(|r| r.user.id != l.user.id))
+    {
+        Some(b) => Value::Bool(b),
+        None => Value::Null,
+    };
+    env.insert("IS_MASQUERADING".into(), is_masquerading);
     env.insert("PACES_PUBLISHING".into(), Value::Array(paces_publishing));
     env.insert("CONTEXT_URL_ROOT".into(), json!(format!("/courses/{course_id}")));
 

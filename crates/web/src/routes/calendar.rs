@@ -276,18 +276,9 @@ pub(crate) async fn ensure_single_shard(call: &Call) -> Result<(), Fallback> {
 pub(crate) fn require_user(call: &Call) -> Result<Result<i64, Response>, Fallback> {
     match &call.ctx.login {
         None => Ok(Err(call.error(ApiError::Unauthenticated))),
-        Some(l) if l.real.is_some() => Err(Fallback("masquerading")),
         Some(l) if l.pseudonym.is_none() => Err(Fallback("require_user without pseudonym")),
         Some(l) => Ok(Ok(l.user.id)),
     }
-}
-
-/// Rejects masquerading on actions that allow anonymous users.
-pub(crate) fn check_not_masquerading(call: &Call) -> Result<(), Fallback> {
-    if call.ctx.login.as_ref().is_some_and(|l| l.real.is_some()) {
-        return Err(Fallback("masquerading"));
-    }
-    Ok(())
 }
 
 pub(crate) fn unauthorized(call: &Call) -> Response {

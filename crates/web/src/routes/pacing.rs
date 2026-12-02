@@ -90,9 +90,6 @@ async fn blackout_dates(
 ) -> Response {
     let lang = accept_language(&req);
     api::serve_json(app, req, move |call| async move {
-        if call.ctx.login.as_ref().is_some_and(|l| l.real.is_some()) {
-            return Err(Fallback("masquerading"));
-        }
         english(&call, lang.as_deref()).await?;
         blackout_dates::run(call, kind, context, id, action).await
     })
@@ -137,9 +134,6 @@ async fn html_index(State(app): State<AppState>, Path(course): Path<String>, req
 async fn pace_contexts_index(State(app): State<AppState>, Path(course): Path<String>, req: Request) -> Response {
     let lang = accept_language(&req);
     api::serve(app, req, move |call| async move {
-        if call.ctx.login.as_ref().is_some_and(|l| l.real.is_some()) {
-            return Err(Fallback("masquerading"));
-        }
         english(&call, lang.as_deref()).await?;
         pace_contexts_action(call, course).await
     })
@@ -149,9 +143,6 @@ async fn pace_contexts_index(State(app): State<AppState>, Path(course): Path<Str
 async fn course_pacing_new(State(app): State<AppState>, Path(course): Path<String>, req: Request) -> Response {
     let lang = accept_language(&req);
     api::serve(app, req, move |call| async move {
-        if call.ctx.login.as_ref().is_some_and(|l| l.real.is_some()) {
-            return Err(Fallback("masquerading"));
-        }
         english(&call, lang.as_deref()).await?;
         new_action(call, course).await
     })
@@ -161,9 +152,6 @@ async fn course_pacing_new(State(app): State<AppState>, Path(course): Path<Strin
 async fn course_pacing_compress(State(app): State<AppState>, Path(course): Path<String>, req: Request) -> Response {
     let lang = accept_language(&req);
     api::serve_json(app, req, move |call| async move {
-        if call.ctx.login.as_ref().is_some_and(|l| l.real.is_some()) {
-            return Err(Fallback("masquerading"));
-        }
         english(&call, lang.as_deref()).await?;
         writes::compress_dates(call, course).await
     })
@@ -173,9 +161,6 @@ async fn course_pacing_compress(State(app): State<AppState>, Path(course): Path<
 async fn course_pacing_create(State(app): State<AppState>, Path(course): Path<String>, req: Request) -> Response {
     let lang = accept_language(&req);
     api::serve_json(app, req, move |call| async move {
-        if call.ctx.login.as_ref().is_some_and(|l| l.real.is_some()) {
-            return Err(Fallback("masquerading"));
-        }
         english(&call, lang.as_deref()).await?;
         writes::create_course_pace(call, course).await
     })
@@ -189,9 +174,6 @@ async fn course_pacing_show(
 ) -> Response {
     let lang = accept_language(&req);
     api::serve(app, req, move |call| async move {
-        if call.ctx.login.as_ref().is_some_and(|l| l.real.is_some()) {
-            return Err(Fallback("masquerading"));
-        }
         english(&call, lang.as_deref()).await?;
         show_action(call, course, id).await
     })
@@ -205,9 +187,6 @@ async fn course_pacing_update(
 ) -> Response {
     let lang = accept_language(&req);
     api::serve_json(app, req, move |call| async move {
-        if call.ctx.login.as_ref().is_some_and(|l| l.real.is_some()) {
-            return Err(Fallback("masquerading"));
-        }
         english(&call, lang.as_deref()).await?;
         writes::update_course_pace(call, course, id).await
     })
@@ -221,9 +200,6 @@ async fn course_pacing_destroy(
 ) -> Response {
     let lang = accept_language(&req);
     api::serve_json(app, req, move |call| async move {
-        if call.ctx.login.as_ref().is_some_and(|l| l.real.is_some()) {
-            return Err(Fallback("masquerading"));
-        }
         english(&call, lang.as_deref()).await?;
         writes::destroy_course_pace(call, course, id).await
     })
@@ -233,9 +209,6 @@ async fn course_pacing_destroy(
 async fn blackout_dates_bulk_update(State(app): State<AppState>, Path(course): Path<String>, req: Request) -> Response {
     let lang = accept_language(&req);
     api::serve_json(app, req, move |call| async move {
-        if call.ctx.login.as_ref().is_some_and(|l| l.real.is_some()) {
-            return Err(Fallback("masquerading"));
-        }
         english(&call, lang.as_deref()).await?;
         writes::blackout_dates_bulk_update(call, course).await
     })

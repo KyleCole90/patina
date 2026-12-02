@@ -83,9 +83,6 @@ struct Env<'a> {
 
 impl<'a> Env<'a> {
     async fn new(call: &'a Call) -> Result<Env<'a>, Fallback> {
-        if call.ctx.login.as_ref().is_some_and(|l| l.real.is_some()) {
-            return Err(Fallback("masquerading"));
-        }
         let pool = call.ctx.app.db.default_pool();
         let site_admin = canvas_db::accounts::special(pool, "site_admin")
             .await?

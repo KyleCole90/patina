@@ -48,9 +48,6 @@ impl<'a> Env<'a> {
         let Some(login) = &call.ctx.login else {
             return Ok(Err(crate::api::ApiError::Unauthenticated));
         };
-        if login.real.is_some() {
-            return Err(Fallback("masquerading"));
-        }
         let pool = call.ctx.app.db.default_pool();
         let site_admin = canvas_db::accounts::special(pool, "site_admin")
             .await?

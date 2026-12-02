@@ -29,7 +29,7 @@ use super::tz::CalTz;
 use super::{
     CalPerm, ContextRef, Outcome, ag_eligible_group, ag_eligible_user, ag_participant_type,
     ag_rights, ascii_collation_key, calendar_event_grants, check_limited_access,
-    check_not_masquerading, check_restricted_file_access, context_grants, course_concluded,
+    check_restricted_file_access, context_grants, course_concluded,
     course_friendly_name, course_is_public_for_calendar, course_section_visibility,
     ensure_single_shard, get_enabled_account_calendar_ids, get_selected_calendar_contexts,
     get_user_course_nicknames, get_user_custom_colors, html_needs_ruby_rewrite, invalid_page,
@@ -646,7 +646,6 @@ pub(crate) async fn load_render_data<'a>(
 
 async fn index_action(call: Call, lang: Option<String>) -> Outcome {
     english(&call, lang.as_deref()).await?;
-    check_not_masquerading(&call)?;
     ensure_single_shard(&call).await?;
     if let Some(res) = check_limited_access(&call, None).await? {
         return Ok(res);

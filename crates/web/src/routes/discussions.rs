@@ -1666,13 +1666,6 @@ pub(crate) fn parse_local_id(raw: &str, what: &'static str) -> Result<i64, Fallb
     Ok(id.0)
 }
 
-pub(crate) fn check_not_masquerading(call: &Call) -> Result<(), Fallback> {
-    if call.params.has("as_user_id") {
-        return Err(Fallback("masquerading as_user_id"));
-    }
-    Ok(())
-}
-
 pub(crate) fn check_no_method_override(call: &Call) -> Result<(), Fallback> {
     // `Rack::MethodOverride` only reroutes a POST to another verb; `$.ajaxJSON` also
     // sends `_method=POST`, which changes nothing.
@@ -1950,7 +1943,6 @@ pub(crate) async fn check_prereqs(call: &Call, lang: Option<&str>) -> Result<Opt
 
 /// `check_prereqs` for a handler that is zone-safe when `user_zone_ok`.
 pub(crate) async fn check_prereqs_with(call: &Call, lang: Option<&str>, user_zone_ok: bool) -> Result<Option<Response>, Fallback> {
-    check_not_masquerading(call)?;
     check_no_method_override(call)?;
     english(call, lang).await?;
     check_utc_user_and_root_with(call, user_zone_ok).await?;

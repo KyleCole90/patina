@@ -323,9 +323,6 @@ async fn undelete_item_action(
     let Some(login) = &call.ctx.login else {
         return Ok(call.error(ApiError::Unauthenticated));
     };
-    if login.real.is_some() {
-        return Err(Fallback("masquerading"));
-    }
     let me = login.user.id;
     let ctx_id = parse_id(&raw_ctx)?;
     let pool = call.ctx.app.db.default_pool();

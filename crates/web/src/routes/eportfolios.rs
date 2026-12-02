@@ -659,9 +659,6 @@ struct Env<'a> {
 
 impl<'a> Env<'a> {
     async fn new(call: &'a Call, check_verified: bool, xhr: bool) -> Result<Env<'a>, Fallback> {
-        if call.ctx.login.as_ref().is_some_and(|l| l.real.is_some()) {
-            return Err(Fallback("masquerading"));
-        }
         let pool = call.ctx.app.db.default_pool();
         // Match Rails' `before_action :verified_user_check` up front before any
         // resource lookup, failing closed if the root account row is missing.

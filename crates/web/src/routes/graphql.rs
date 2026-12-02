@@ -167,9 +167,6 @@ async fn execute_action(call: Call, accept_json: bool, raw: LoginRedirectHeaders
     if matches!(login.source, Source::Token(_)) {
         return Err(Fallback("graphql: access token scope check"));
     }
-    if login.real.is_some() {
-        return Err(Fallback("graphql: masquerading"));
-    }
     let user_id = login.user.id;
 
     // 2. Extract query text, operationName, and variables.
