@@ -1123,7 +1123,7 @@ async fn queue_migration_action(call: Call, cid: String, tid: String) -> Outcome
     let mut conn = pool.acquire().await?;
     ruby_jobs::enqueue(&mut conn, &job, &opts, now)
         .await
-        .map_err(|_| Fallback("master_migration enqueue error"))?;
+        .map_err(|_| Fallback("delayed_jobs enqueue error"))?;
 
     let users = user_display_map(&call, &mut perm, vec![me_id]).await?;
     let val = serialize_master_migration(pool, &mut mm, now, &users, None, None).await?;
@@ -1583,10 +1583,10 @@ async fn imports_index_action(call: Call, cid: String, sid: String) -> Outcome {
     let mut uids = Vec::new();
     for cm in cms {
         let Some(mm_id) = master_migration_id_from_cm(&cm) else {
-            return Err(Fallback("blueprint import missing master_migration_id"));
+            return Ok(not_found(&call));
         };
         let Some(mm) = db::find_master_migration_by_id(pool, mm_id).await? else {
-            return Err(Fallback("blueprint import missing master_migration"));
+            return Ok(not_found(&call));
         };
         if let Some(u) = mm.user_id {
             uids.push(u);
@@ -1624,7 +1624,7 @@ async fn imports_show_action(call: Call, cid: String, sid: String, id_raw: Strin
         return Ok(not_found(&call));
     };
     let Some(mm_id) = master_migration_id_from_cm(&cm) else {
-        return Err(Fallback("blueprint import missing master_migration_id"));
+        return Ok(not_found(&call));
     };
     let Some(mut mm) = db::find_master_migration_by_id(pool, mm_id).await? else {
         return Ok(not_found(&call));
@@ -1649,7 +1649,7 @@ async fn import_details_action(call: Call, cid: String, sid: String, id_raw: Str
         return Ok(not_found(&call));
     };
     let Some(mm_id) = master_migration_id_from_cm(&cm) else {
-        return Err(Fallback("blueprint import missing master_migration_id"));
+        return Ok(not_found(&call));
     };
     let Some(mm) = db::find_master_migration_by_id(pool, mm_id).await? else {
         return Ok(not_found(&call));

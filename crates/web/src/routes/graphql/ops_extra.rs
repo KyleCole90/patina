@@ -1348,13 +1348,9 @@ async fn get_module_items(req: &GqlRequest) -> Outcome {
         return Err(Fallback("graphql: GetModuleItemsQuery non-UTC user tz"));
     }
 
-    // Master/child blueprint courses populate `masterCourseRestrictions` and `isLockedByMasterCourse`.
-    if gdb::course_is_master_or_child(pool, course.id)
+    let bp_status = canvas_db::master_courses::course_blueprint_status(pool, course.id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?
-    {
-        return Err(Fallback("graphql: GetModuleItemsQuery master/child course"));
-    }
+        .map_err(|_| Fallback("graphql: db error"))?;
 
     let scope = GroupScope {
         users: vec![UserId(req.user_id)],
@@ -1504,9 +1500,77 @@ async fn get_module_items(req: &GqlRequest) -> Outcome {
         }
     }
 
+    let mc_restrictions_map: std::collections::HashMap<i64, canvas_db::master_courses::Restrictions> =
+        if !matches!(bp_status, canvas_db::master_courses::BlueprintStatus::None) {
+            let valid_tag_ids: Vec<i64> = page
+                .edges
+                .iter()
+                .filter(|(_, t)| {
+                    matches!(
+                        t.content_type.as_deref(),
+                        Some("Assignment" | "Attachment" | "DiscussionTopic" | "Quizzes::Quiz" | "WikiPage")
+                    )
+                })
+                .map(|(_, t)| t.id)
+                .collect();
+            if valid_tag_ids.is_empty() {
+                std::collections::HashMap::new()
+            } else {
+                let rows = match bp_status {
+                    canvas_db::master_courses::BlueprintStatus::Master => {
+                        canvas_db::modules_rows::fetch_module_item_restrictions_for_master(
+                            pool,
+                            &valid_tag_ids,
+                        )
+                        .await
+                        .map_err(|_| Fallback("graphql: db error"))?
+                    }
+                    canvas_db::master_courses::BlueprintStatus::Child => {
+                        canvas_db::modules_rows::fetch_module_item_restrictions_for_child(
+                            pool,
+                            &valid_tag_ids,
+                        )
+                        .await
+                        .map_err(|_| Fallback("graphql: db error"))?
+                    }
+                    canvas_db::master_courses::BlueprintStatus::None => Vec::new(),
+                };
+                rows.into_iter()
+                    .map(|(tid, raw)| {
+                        (
+                            tid,
+                            canvas_db::master_courses::Restrictions::parse_or_empty(raw.as_deref()),
+                        )
+                    })
+                    .collect()
+            }
+        } else {
+            std::collections::HashMap::new()
+        };
+
     let origin = &req.call.origin;
     let mut edges = Vec::with_capacity(page.edges.len());
     for (idx, t) in page.edges {
+        let item_mc_r = mc_restrictions_map.get(&t.id);
+        let item_locked = item_mc_r.is_some_and(|r| r.any_truthy());
+        let item_mc_json = match item_mc_r {
+            Some(r) => {
+                let opt_b = |k: &str| {
+                    r.get(k)
+                        .map(|v| Value::Bool(v.is_truthy()))
+                        .unwrap_or(Value::Null)
+                };
+                let mut rm = Map::new();
+                rm.insert("content".into(), opt_b("content"));
+                rm.insert("points".into(), opt_b("points"));
+                rm.insert("availabilityDates".into(), opt_b("availability_dates"));
+                rm.insert("settings".into(), opt_b("settings"));
+                rm.insert("dueDates".into(), opt_b("due_dates"));
+                rm.insert("all".into(), opt_b("all"));
+                Value::Object(rm)
+            }
+            None => Value::Null,
+        };
         let content_val = match t.content_type.as_deref() {
             Some("ContextModuleSubHeader") => {
                 let mut m = Map::new();
@@ -1556,7 +1620,7 @@ async fn get_module_items(req: &GqlRequest) -> Outcome {
                 );
                 m.insert("canUnpublish".into(), Value::Bool(true));
                 m.insert("type".into(), Value::String("Page".into()));
-                m.insert("isLockedByMasterCourse".into(), Value::Bool(false));
+                m.insert("isLockedByMasterCourse".into(), Value::Bool(item_locked));
                 m.insert("canDuplicate".into(), Value::Bool(true));
                 m.insert(
                     "canManageAssignTo".into(),
@@ -1597,7 +1661,7 @@ async fn get_module_items(req: &GqlRequest) -> Outcome {
                 m.insert("unlockAt".into(), opt_iso8601_utc(a.unlock_at));
                 m.insert("isNewQuiz".into(), Value::Bool(is_new_quiz));
                 m.insert("canUnpublish".into(), Value::Bool(true));
-                m.insert("isLockedByMasterCourse".into(), Value::Bool(false));
+                m.insert("isLockedByMasterCourse".into(), Value::Bool(item_locked));
                 m.insert(
                     "canDuplicate".into(),
                     Value::Bool(a.submission_types.as_deref() != Some("online_quiz")),
@@ -1637,7 +1701,7 @@ async fn get_module_items(req: &GqlRequest) -> Outcome {
                         .unwrap_or(Value::Null),
                 );
                 m.insert("canUnpublish".into(), Value::Bool(true));
-                m.insert("isLockedByMasterCourse".into(), Value::Bool(false));
+                m.insert("isLockedByMasterCourse".into(), Value::Bool(item_locked));
                 m.insert("canDuplicate".into(), Value::Bool(true));
                 m.insert("canManageAssignTo".into(), Value::Bool(can_manage_at));
                 m.insert("graded".into(), Value::Bool(false));
@@ -1678,7 +1742,7 @@ async fn get_module_items(req: &GqlRequest) -> Outcome {
                         .unwrap_or(Value::Null),
                 );
                 m.insert("canUnpublish".into(), Value::Bool(true));
-                m.insert("isLockedByMasterCourse".into(), Value::Bool(false));
+                m.insert("isLockedByMasterCourse".into(), Value::Bool(item_locked));
                 m.insert("canDuplicate".into(), Value::Bool(false));
                 m.insert(
                     "canManageAssignTo".into(),
@@ -1725,7 +1789,7 @@ async fn get_module_items(req: &GqlRequest) -> Outcome {
                 .map(|p| Value::Number(p.into()))
                 .unwrap_or(Value::Null),
         );
-        n.insert("masterCourseRestrictions".into(), Value::Null);
+        n.insert("masterCourseRestrictions".into(), item_mc_json);
         n.insert("content".into(), content_val);
 
         let mut e = Map::new();

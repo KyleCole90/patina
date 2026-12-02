@@ -909,6 +909,28 @@ async fn delete_links(req: &GqlRequest) -> Outcome {
         }
         if destroy_outcome {
             guard_outcome_destroy(req, &perm, &ctx, &outcome).await?;
+            let out_mid =
+                canvas_db::master_courses::content_migration_id(pool, "LearningOutcome", outcome.id)
+                    .await
+                    .map_err(db_err)?;
+            if let Some(msg) = crate::master_courses::check_child_write_restrictions(
+                pool,
+                out_mid.as_deref(),
+                canvas_db::master_courses::RestrictedModel::LearningOutcome,
+                &["workflow_state"],
+            )
+            .await
+            .map_err(db_err)?
+            {
+                let body = json!({
+                    "errors": [{
+                        "field": Value::Null,
+                        "message": msg,
+                        "error_code": msg,
+                    }]
+                });
+                return Ok(req.call.enc.render(axum::http::StatusCode::UNPROCESSABLE_ENTITY, body));
+            }
         }
         wdb::delete_link(pool, link.id, now).await.map_err(db_err)?;
         wdb::touch_context(pool, &link.context_type, link.context_id, now)
@@ -919,6 +941,22 @@ async fn delete_links(req: &GqlRequest) -> Outcome {
             .map_err(db_err)?;
         if destroy_outcome {
             wdb::destroy_outcome(pool, outcome.id, now).await.map_err(db_err)?;
+            let out_mid =
+                canvas_db::master_courses::content_migration_id(pool, "LearningOutcome", outcome.id)
+                    .await
+                    .map_err(db_err)?;
+            crate::master_courses::mark_downstream_if_child(
+                pool,
+                "LearningOutcome",
+                outcome.id,
+                out_mid.as_deref(),
+                canvas_db::master_courses::RestrictedModel::LearningOutcome,
+                &["workflow_state"],
+                true,
+                now,
+            )
+            .await
+            .map_err(db_err)?;
         }
         deleted.push(link.id);
     }
@@ -939,7 +977,6 @@ async fn guard_outcome_destroy(
     ctx: &ContextObj,
     o: &LearningOutcomeRow,
 ) -> Result<(), Fallback> {
-    let pool = req.call.ctx.app.db.default_pool();
     let new_decaying = perm
         .account_feature_enabled(root_id(req, ctx), "outcomes_new_decaying_average_calculation")
         .await?;
@@ -963,9 +1000,6 @@ async fn guard_outcome_destroy(
     }
     if perm.site_admin_feature_enabled("outcomes_rollup_propagation").await? {
         return Err(Fallback("graphql: DeleteOutcomeLinks rollup_calculation"));
-    }
-    if wdb::outcome_is_blueprint_content(pool, o.id).await.map_err(db_err)? {
-        return Err(Fallback("graphql: DeleteOutcomeLinks blueprint outcome"));
     }
     Ok(())
 }
