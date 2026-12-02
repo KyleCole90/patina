@@ -2064,7 +2064,7 @@ pub async fn can_grade_submission_in_rust(
     if submission.quiz_submission_id.is_some() || submission.workflow_state == "deleted" {
         return Ok(false);
     }
-    if any_notifications_exist(pool).await? {
+    if any_submission_notifications_exist(pool).await? {
         return Ok(false);
     }
     let audit_part = crate::auditors::partition("auditor_grade_change_records", now);
@@ -2647,6 +2647,32 @@ pub async fn any_notifications_exist(pool: &PgPool) -> Result<bool, sqlx::Error>
     sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM public.notifications LIMIT 1)")
         .fetch_one(pool)
         .await
+}
+
+/// Notifications dispatched by `Submission`'s `set_broadcast_policy`.
+/// Unrelated notifications (e.g., `Rubric Assessment Submission Reminder`) do not
+/// fire on submission grading.
+pub async fn any_submission_notifications_exist(pool: &PgPool) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(
+             SELECT 1 FROM public.notifications
+             WHERE name = ANY($1)
+             LIMIT 1
+         )",
+    )
+    .bind(&[
+        "Assignment Submitted Late",
+        "Assignment Submitted",
+        "Assignment Resubmitted",
+        "Group Assignment Submitted Late",
+        "Submission Graded",
+        "Submission Grade Changed",
+        "Submission Posted",
+        "Submission Comment",
+        "Submission Comment For Teacher",
+    ][..])
+    .fetch_one(pool)
+    .await
 }
 
 pub async fn has_complex_grade_side_effects(

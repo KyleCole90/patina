@@ -531,14 +531,21 @@ pub async fn recompute_final_score(
             .map(|a| a.id)
             .collect();
         if !anon_ids.is_empty() {
+            // Matches `AbstractAssignment.preload_unposted_anonymous_submissions`:
+            // any active unposted submission for an active non-test StudentEnrollment.
             let unposted_anon: HashSet<i64> = sqlx::query_scalar::<_, i64>(
-                "SELECT DISTINCT assignment_id FROM public.submissions
-                 WHERE assignment_id = ANY($1)
-                   AND workflow_state <> 'deleted'
-                   AND posted_at IS NULL
-                   AND (score IS NOT NULL OR grade IS NOT NULL OR excused = TRUE)",
+                "SELECT DISTINCT s.assignment_id
+                 FROM public.submissions s
+                 INNER JOIN public.enrollments e
+                   ON e.user_id = s.user_id AND e.course_id = $2
+                 WHERE s.assignment_id = ANY($1)
+                   AND s.workflow_state <> 'deleted'
+                   AND s.posted_at IS NULL
+                   AND e.type = 'StudentEnrollment'
+                   AND e.workflow_state = 'active'",
             )
             .bind(&anon_ids)
+            .bind(course_id)
             .fetch_all(pool)
             .await?
             .into_iter()

@@ -597,3 +597,42 @@ pub(crate) fn web_conference_invitation(base: &str, course_id: i64, course_name:
         from_name: Some(course_name.to_string()),
     }
 }
+
+/// `rubric_assessment_submission_reminder.email.erb` and `.email.html.erb`.
+pub(crate) fn rubric_assessment_submission_reminder(
+    base: &str,
+    course_id: i64,
+    course_name: &str,
+    assignment_id: i64,
+    assignment_title: &str,
+    submission_user_id: i64,
+    anonymous_peer_reviews: bool,
+    anonymous_id: Option<&str>,
+) -> Rendered {
+    let link = if anonymous_peer_reviews {
+        format!(
+            "{base}/courses/{course_id}/assignments/{assignment_id}/anonymous_submissions/{}",
+            anonymous_id.unwrap_or("")
+        )
+    } else {
+        format!(
+            "{base}/courses/{course_id}/assignments/{assignment_id}/submissions/{submission_user_id}"
+        )
+    };
+    let body = format!(
+        "\nYou've been reminded to assess: {assignment_title}, {course_name}:\n\nYou can review the assessment and submit your entry here:\n{link}\n"
+    );
+    let sentence = format!("You've been reminded to assess {assignment_title}, {course_name}:");
+    let inner = format!("\n<p>{}</p>\n", html_escape(&sentence));
+    let footer = format!(
+        "<a href=\"{}\">\n    Click here to review the assessment and submit your entry\n  </a>",
+        html_escape(&link)
+    );
+    Rendered {
+        subject: format!("Reminder to Assess: {assignment_title}, {course_name}"),
+        body: with_footer(base, &body),
+        html_body: layout(base, &inner, Some(&footer)),
+        url: Some(link),
+        from_name: Some(course_name.to_string()),
+    }
+}

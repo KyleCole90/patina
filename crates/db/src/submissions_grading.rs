@@ -1186,7 +1186,7 @@ async fn check_write_guards(
     user_ids: &[i64],
     now: NaiveDateTime,
 ) -> Result<(), GradeError> {
-    if sdb::any_notifications_exist(pool).await? {
+    if crate::speedgrader_rows::any_submission_notifications_exist(pool).await? {
         return Err(GradeError::Fallback("grade_student notifications exist"));
     }
     let audit_part = auditors::partition("auditor_grade_change_records", now);
@@ -1940,6 +1940,7 @@ struct SaveOpts<'a> {
     graded_anonymously_set: bool,
     post_manually: bool,
     discussion_checkpoints_enabled: bool,
+    ignore_unposted_anonymous: bool,
     suspend_delete_submission_drafts: bool,
     request_id: &'a str,
     /// a record loaded and then saved: version yaml with these keys first
@@ -2356,6 +2357,7 @@ async fn save_submission_with_callbacks(
             now,
             RecomputeOptions {
                 grading_period_id: sub.grading_period_id,
+                ignore_unposted_anonymous: opts.ignore_unposted_anonymous,
                 ..RecomputeOptions::default()
             },
         )
@@ -2558,6 +2560,7 @@ pub async fn save_provisional_grade_submission_as(
             graded_anonymously_set: false,
             post_manually,
             discussion_checkpoints_enabled: false,
+            ignore_unposted_anonymous: false,
             suspend_delete_submission_drafts: false,
             request_id,
             loaded_version_leading: None,
@@ -2654,6 +2657,40 @@ pub async fn grade_student_as(
     original_student_id: i64,
     opts: &GradeStudentOpts<'_>,
     grader: Option<i64>,
+    now: NaiveDateTime,
+) -> Result<Vec<i64>, GradeError> {
+    grade_student_full(pool, assignment_id, original_student_id, opts, grader, false, now).await
+}
+
+/// [`grade_student`] with explicit `ignore_unposted_anonymous` flag for `GradeCalculator`.
+pub async fn grade_student_with_flags(
+    pool: &PgPool,
+    assignment_id: i64,
+    original_student_id: i64,
+    opts: &GradeStudentOpts<'_>,
+    ignore_unposted_anonymous: bool,
+    now: NaiveDateTime,
+) -> Result<Vec<i64>, GradeError> {
+    grade_student_full(
+        pool,
+        assignment_id,
+        original_student_id,
+        opts,
+        Some(opts.grader_id),
+        ignore_unposted_anonymous,
+        now,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn grade_student_full(
+    pool: &PgPool,
+    assignment_id: i64,
+    original_student_id: i64,
+    opts: &GradeStudentOpts<'_>,
+    grader: Option<i64>,
+    ignore_unposted_anonymous: bool,
     now: NaiveDateTime,
 ) -> Result<Vec<i64>, GradeError> {
     let asg = load_grading_assignment(pool, assignment_id)
@@ -2854,6 +2891,7 @@ pub async fn grade_student_as(
                 graded_anonymously_set: false,
                 post_manually: opts.post_manually,
                 discussion_checkpoints_enabled: opts.discussion_checkpoints_enabled,
+                ignore_unposted_anonymous,
                 suspend_delete_submission_drafts: false,
                 request_id: opts.request_id,
                 loaded_version_leading: None,
@@ -2978,6 +3016,7 @@ pub async fn save_quiz_submission_grade(
             graded_anonymously_set: false,
             post_manually: f.post_manually,
             discussion_checkpoints_enabled: false,
+            ignore_unposted_anonymous: false,
             suspend_delete_submission_drafts: false,
             request_id: f.request_id,
             loaded_version_leading: None,
@@ -3206,6 +3245,7 @@ pub async fn apply_status_and_sticker(
                 graded_anonymously_set: false,
                 post_manually: opts.post_manually,
                 discussion_checkpoints_enabled: opts.discussion_checkpoints_enabled,
+                ignore_unposted_anonymous: false,
                 suspend_delete_submission_drafts: false,
                 request_id: opts.request_id,
                 loaded_version_leading: None,
@@ -4275,6 +4315,7 @@ pub async fn submit_homework(
             graded_anonymously_set: false,
             post_manually: opts.post_manually,
             discussion_checkpoints_enabled: opts.discussion_checkpoints_enabled,
+            ignore_unposted_anonymous: false,
             suspend_delete_submission_drafts: group_id.is_some(),
             request_id: opts.request_id,
             loaded_version_leading: None,
