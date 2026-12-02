@@ -1,0 +1,237 @@
+//! `Lti::IMS::Concerns::LtiServices` and `AdvantageServices`: the LTI
+//! Advantage access token (`AdvantageAccessToken`, validated as
+//! `AdvantageAccessTokenRequestHelper.token_info` does), then the developer
+//! key, scope, account binding, context and tool checks, in the
+//! controllers' `before_action` order.
+
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::Response;
+use canvas_db::lti_rows::{self as db, CourseRow, ExternalToolRow};
+use canvas_flags::{Env as FlagEnv, Target};
+use chrono::{DateTime, Utc};
+use serde_json::{Value, json};
+
+use super::crypto::{JwtError, decode_canvas_jwt, json_timestamp};
+use super::ims_services::ServiceCall;
+use crate::api::Fallback;
+
+/// A validated `AdvantageAccessToken`.
+pub(crate) struct AdvantageToken {
+    /// `claim("sub")`: the developer key's global id.
+    pub client_id: Value,
+    pub scopes: Vec<String>,
+}
+
+/// `AuthenticationMethods.access_token(request)`: the Bearer header, else
+/// the `access_token` param.
+pub(crate) fn raw_token<'a>(authorization: Option<&'a str>, param: Option<&'a str>) -> Option<&'a str> {
+    match authorization.and_then(|a| a.split_once(' ')) {
+        Some(("Bearer", t)) => Some(t),
+        _ => param.filter(|p| !p.is_empty()),
+    }
+}
+
+/// `AdvantageAccessTokenRequestHelper.expected_audience`: the token
+/// endpoint on the request's host and the universal grant hosts.
+fn expected_audience(scheme: &str, host_with_port: &str) -> Vec<String> {
+    let mut hosts = vec![host_with_port];
+    for h in ["canvas.instructure.com", "sso.canvaslms.com"] {
+        if !hosts.contains(&h) {
+            hosts.push(h);
+        }
+    }
+    hosts.iter().map(|h| format!("{scheme}://{h}/login/oauth2/token")).collect()
+}
+
+/// `AdvantageAccessToken#validate!`: `Err` holds the `api_message` of the
+/// `AdvantageClientError` Rails raises (all of them 401).
+pub(crate) fn validate(raw: &str, scheme: &str, host_with_port: &str, now: DateTime<Utc>) -> Result<AdvantageToken, String> {
+    let jwt = decode_canvas_jwt(raw, now, false).map_err(|e| {
+        match e {
+            JwtError::InvalidFormat => "Invalid access token format",
+            JwtError::UnexpectedAlgorithm => "Access token signature algorithm not allowed",
+            JwtError::VerificationFailed => "Invalid access token signature",
+            JwtError::TokenExpired => "Access token expired",
+            JwtError::InvalidToken(_) => "Access token invalid - signature likely incorrect",
+        }
+        .to_string()
+    })?;
+    // `Canvas::Security::JwtValidator` (require_iss, no jti check, 60 minute iat age)
+    let mut errors: Vec<String> = Vec::new();
+    let mut missing: Vec<&str> = ["sub", "aud", "exp", "iat", "jti"].into_iter().filter(|k| !jwt.contains_key(*k)).collect();
+    if !jwt.contains_key("iss") {
+        missing.push("iss");
+    }
+    if !missing.is_empty() {
+        errors.push(format!("the following assertions are missing: {}", missing.join(",")));
+    }
+    if errors.is_empty() {
+        let expected = expected_audience(scheme, host_with_port);
+        let aud: Vec<&str> = match jwt.get("aud") {
+            Some(Value::String(s)) => vec![s.as_str()],
+            Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).collect(),
+            _ => vec![],
+        };
+        if !aud.iter().any(|a| expected.iter().any(|e| e == a)) {
+            errors.push("the 'aud' is invalid".into());
+        }
+    }
+    let numeric = |k: &str| jwt.get(k).is_none_or(|v| v.is_number() || v.is_null());
+    if !numeric("exp") {
+        errors.push("the 'exp' must be a number".into());
+    }
+    if errors.is_empty() && jwt.get("exp").and_then(json_timestamp).is_some_and(|e| e < now.timestamp()) {
+        errors.push("the JWT has expired".into());
+    }
+    if !numeric("iat") {
+        errors.push("the 'iat' must be a number".into());
+    }
+    if errors.is_empty()
+        && let Some(iat) = jwt.get("iat").and_then(json_timestamp)
+    {
+        if iat < now.timestamp() - 3600 {
+            errors.push("the 'iat' must be less than 3600 seconds old".into());
+        }
+        if iat > now.timestamp() + 30 {
+            errors.push("the 'iat' must not be in the future".into());
+        }
+    }
+    if !errors.is_empty() {
+        return Err(format!("Invalid access token field/s: {}", errors.join(" | ")));
+    }
+    let scopes = match jwt.get("scopes") {
+        Some(Value::String(s)) => s.split_whitespace().map(str::to_string).collect(),
+        _ => vec![],
+    };
+    Ok(AdvantageToken { client_id: jwt.get("sub").cloned().unwrap_or(Value::Null), scopes })
+}
+
+/// `render_error(message, status)`
+pub(crate) fn render_error(status: StatusCode, kind: &str, message: &str) -> Response {
+    let body = json!({ "errors": { "type": kind, "message": message } });
+    let mut res = axum::response::IntoResponse::into_response((status, body.to_string()));
+    res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json; charset=utf-8"));
+    res
+}
+
+/// `ActiveRecord::RecordNotFound` rescued for the API.
+pub(crate) fn not_found() -> Response {
+    let mut res = axum::response::IntoResponse::into_response((
+        StatusCode::NOT_FOUND,
+        json!({ "errors": [{ "message": "The specified resource does not exist." }] }).to_string(),
+    ));
+    res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json; charset=utf-8"));
+    res
+}
+
+/// What the checks found, for the action.
+pub(crate) struct Advantage {
+    pub dk_global: i64,
+    pub course: CourseRow,
+    pub tool: ExternalToolRow,
+    pub site_admin: Option<i64>,
+}
+
+/// `before_action :verify_access_token, :verify_developer_key,
+/// :verify_access_scope, :verify_active_in_account, :verify_context,
+/// :verify_tool` for a course's service. `Err(response)` is the error Rails
+/// renders.
+pub(crate) async fn authorize(
+    call: &ServiceCall,
+    raw_course_id: &str,
+    scopes_ok: impl Fn(&[String]) -> bool,
+) -> Result<Result<Advantage, Response>, Fallback> {
+    let pool = &call.pool;
+    let Some(raw) = raw_token(call.authorization.as_deref(), call.params.get("access_token")) else {
+        return Ok(Err(render_error(StatusCode::UNAUTHORIZED, "unauthorized", "Missing access token")));
+    };
+    // `handled_error` writes an ErrorReport for a bad token outside production
+    let token = validate(raw, &call.scheme, &call.host_with_port, call.clock.now())
+        .map_err(|_| Fallback("advantage token error (ErrorReport)"))?;
+    let shard = canvas_db::default_shard_id(pool).await?;
+    // `DeveloperKey.find_cached(access_token.client_id)`, `active?`
+    let dk_global = match &token.client_id {
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) => s.parse().ok(),
+        _ => None,
+    };
+    let key = match dk_global {
+        Some(g) => canvas_db::dev_keys_store::find(pool, g % canvas_core::id::IDS_PER_SHARD).await?,
+        None => None,
+    };
+    let Some(key) = key.filter(|k| k.workflow_state == "active") else {
+        return Ok(Err(render_error(StatusCode::UNAUTHORIZED, "unauthorized", "Unknown or inactive Developer Key")));
+    };
+    let dk_global = shard * canvas_core::id::IDS_PER_SHARD + key.id;
+    if !scopes_ok(&token.scopes) {
+        return Ok(Err(render_error(StatusCode::UNAUTHORIZED, "unauthorized", "Insufficient permissions")));
+    }
+    // `Course.find(params[:course_id])`
+    let Some(course_id) = raw_course_id.parse::<i64>().ok().map(|id| id % canvas_core::id::IDS_PER_SHARD) else {
+        return Err(Fallback("advantage non-numeric course id"));
+    };
+    let Some(course) = db::find_course(pool, course_id).await? else {
+        return Ok(Err(not_found()));
+    };
+    // `developer_key.usable_in_context?(context)`
+    let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
+    let flags = FlagEnv {
+        pool,
+        registry: &call.app.flags,
+        site_admin_id: site_admin,
+        domain_root_account_id: call.domain_root_account_id.or(Some(course.root_account_id)),
+        local: call.app.test_mode,
+    };
+    let root_target = Target::account(&flags, course.root_account_id).await?;
+    if canvas_db::settings::get(pool, "dev_key_test_cluster_checks_enabled").await?.is_some_and(|v| !v.trim().is_empty())
+        && key.test_cluster_only
+    {
+        return Err(Fallback("advantage test cluster key"));
+    }
+    let usable = if key.is_lti_key && flags.feature_enabled(&root_target, "lti_deactivate_registrations").await? {
+        match key.lti_registration_id {
+            Some(id) => canvas_db::dev_keys_lti::registration(pool, id).await?.is_some_and(|r| r.workflow_state == "active"),
+            None => false,
+        }
+    } else {
+        let chain = db::account_chain(pool, course.account_id).await?;
+        let root_first: Vec<i64> = chain.iter().rev().map(|a| a.id).collect();
+        let binding = canvas_db::dev_keys_store::binding_for(pool, &key, site_admin.unwrap_or(0), &root_first).await?;
+        binding.is_some_and(|b| b.workflow_state == "on")
+    };
+    if !usable {
+        return Ok(Err(render_error(StatusCode::UNAUTHORIZED, "unauthorized", "Invalid Developer Key")));
+    }
+    if course.workflow_state == "deleted" {
+        return Ok(Err(render_error(StatusCode::NOT_FOUND, "not_found", "Context is deleted or not found")));
+    }
+    // `Lti::ContextToolFinder.new(context, base_scope: order(:id).where(developer_key:)).all_tools_scope_union.take`
+    let chain = db::account_chain(pool, course.account_id).await?;
+    let account_ids: Vec<i64> = chain.iter().map(|a| a.id).collect();
+    let mut tools: Vec<ExternalToolRow> = db::list_active_tools_for_contexts(pool, &[course.id], &account_ids, &[])
+        .await?
+        .into_iter()
+        .filter(|t| t.developer_key_id == Some(key.id))
+        .collect();
+    if flags.feature_enabled(&root_target, "lti_registrations_next").await? {
+        let paths = super::lti_apps::context_control_paths(&account_ids, Some(course.id));
+        let available = db::context_control_available_deployment_ids(pool, &paths).await?;
+        tools.retain(|t| t.lti_version == "1.1" || available.contains(&t.id));
+    }
+    let tool = match tools.len() {
+        0 => return Ok(Err(render_error(StatusCode::UNAUTHORIZED, "unauthorized", "Access Token not linked to a Tool associated with this Context"))),
+        1 => tools.remove(0),
+        _ => return Err(Fallback("advantage several tools for the key")),
+    };
+    Ok(Ok(Advantage { dk_global, course, tool, site_admin }))
+}
+
+/// `any_of(*scopes)`
+pub(crate) fn any_of<'a>(wanted: &'a [&'a str]) -> impl Fn(&[String]) -> bool + 'a {
+    move |have| wanted.iter().any(|w| have.iter().any(|h| h == w))
+}
+
+/// `all_of(*scopes)`
+pub(crate) fn all_of<'a>(wanted: &'a [&'a str]) -> impl Fn(&[String]) -> bool + 'a {
+    move |have| wanted.iter().all(|w| have.iter().any(|h| h == w))
+}

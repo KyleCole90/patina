@@ -1,0 +1,197 @@
+//! `Lti::IMS::LineItemsController#index` and `#show` (LTI Advantage
+//! Assignment and Grade Services): the Advantage checks, then the
+//! `GradebookServices` ones, then `LineItemsSerializer`.
+
+use axum::extract::{Path, Request, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::Response;
+use canvas_db::lti_ags::{self as rows, LineItem};
+use chrono::{TimeZone, Utc};
+use serde_json::{Map, Value, json};
+
+use super::advantage::{self, any_of, not_found, render_error};
+use super::ims_services::{ServiceCall, serve_lti_service};
+use crate::AppState;
+use crate::api::{Fallback, Page, Param, paginate::ruby_to_i};
+
+const LINE_ITEM: &str = "https://purl.imsglobal.org/spec/lti-ags/scope/lineitem";
+const LINE_ITEM_READ_ONLY: &str = "https://purl.imsglobal.org/spec/lti-ags/scope/lineitem.readonly";
+const MIME_TYPE: &str = "application/vnd.ims.lis.v2.lineitem+json; charset=utf-8";
+const CONTAINER_MIME_TYPE: &str = "application/vnd.ims.lis.v2.lineitemcontainer+json; charset=utf-8";
+const LAUNCH_URL_EXT: &str = "https://canvas.instructure.com/lti/launch_url";
+
+/// `HostUrl.default_host` (`X-Canvas-Test-Host` in the test env).
+fn default_host(app: &AppState, req: &Request) -> String {
+    req.headers()
+        .get("x-canvas-test-host")
+        .and_then(|v| v.to_str().ok())
+        .filter(|_| app.test_mode)
+        .unwrap_or("localhost")
+        .to_string()
+}
+
+/// A rendered response's cache header: Rack's `no-cache` for an error,
+/// `ETag`'s `max-age=0` for a 200.
+fn cache_headers(mut res: Response) -> Response {
+    if res.extensions().get::<crate::proxy::Proxied>().is_none() {
+        let v = if res.status().is_success() { "max-age=0, private, must-revalidate" } else { "no-cache" };
+        res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static(v));
+    }
+    res
+}
+
+pub async fn index(State(app): State<AppState>, Path(course_id): Path<String>, req: Request) -> Response {
+    let host = default_host(&app, &req);
+    cache_headers(serve_lti_service(app, req, move |call| async move { index_action(&call, &course_id, &host).await }).await)
+}
+
+pub async fn show(State(app): State<AppState>, Path((course_id, id)): Path<(String, String)>, req: Request) -> Response {
+    let host = default_host(&app, &req);
+    cache_headers(serve_lti_service(app, req, move |call| async move { show_action(&call, &course_id, &id, &host).await }).await)
+}
+
+/// `verify_course_not_concluded_for_user` with no user param:
+/// `course.completed? || course.soft_concluded_for_all?(teacher/TA types)`.
+async fn concluded(call: &ServiceCall, course_id: i64) -> Result<Option<Response>, Fallback> {
+    if call.params.get("userId").is_some() || call.params.get("user_id").is_some() {
+        return Err(Fallback("AGS line items user param"));
+    }
+    let c = rows::conclusion(&call.pool, course_id, &["TeacherEnrollment", "TaEnrollment"])
+        .await?
+        .ok_or(Fallback("AGS course row"))?;
+    let now = call.clock.now().naive_utc();
+    let soft = match (c.conclude_at, c.restrict_enrollments_to_course_dates) {
+        (Some(end), Some(true)) => end < now,
+        _ => [c.term_end_at, c.override_end_at].into_iter().flatten().max().is_some_and(|e| e < now),
+    };
+    Ok((c.workflow_state == "completed" || soft).then(|| {
+        render_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "unprocessable_entity",
+            "This course has concluded. AGS requests will no longer be accepted for this course.",
+        )
+    }))
+}
+
+/// `params[:include]&.include?("launch_url")`: an array's element, or a
+/// string's substring.
+fn include_launch_url(call: &ServiceCall) -> bool {
+    match call.params.value("include") {
+        Some(Param::Str(s)) => s.contains("launch_url"),
+        Some(Param::List(items)) => items.iter().any(|p| p.text() == Some("launch_url")),
+        _ => false,
+    }
+}
+
+/// `LineItemsSerializer#as_json`
+async fn serialize(call: &ServiceCall, li: &LineItem, host: &str, raw_course_id: &str, launch_url: bool) -> Result<Value, Fallback> {
+    let at = |t: Option<chrono::NaiveDateTime>| t.map_or(Value::Null, |t| json!(crate::api::json::time(Utc.from_utc_datetime(&t))));
+    let mut h = Map::new();
+    h.insert("id".into(), json!(format!("http://{host}/api/lti/courses/{raw_course_id}/line_items/{}", li.id)));
+    h.insert("scoreMaximum".into(), json!(li.score_maximum));
+    h.insert("label".into(), json!(li.label));
+    h.insert("resourceId".into(), json!(li.resource_id));
+    h.insert("tag".into(), json!(li.tag));
+    h.insert("startDateTime".into(), at(li.start_date_time));
+    h.insert("endDateTime".into(), at(li.end_date_time));
+    h.insert("resourceLinkId".into(), json!(li.resource_link_uuid));
+    match li.extensions.as_deref().map(serde_json::from_str::<Value>) {
+        None => {}
+        Some(Ok(Value::Object(ext))) => {
+            for (k, v) in ext {
+                h.insert(k, v);
+            }
+        }
+        Some(Ok(Value::Null)) => {}
+        Some(_) => return Err(Fallback("AGS line item extensions")),
+    }
+    if launch_url {
+        let url = rows::assignment_tool_tag_url(&call.pool, li.assignment_id).await?.flatten();
+        h.insert(LAUNCH_URL_EXT.into(), json!(url));
+    }
+    h.retain(|_, v| !v.is_null());
+    Ok(Value::Object(h))
+}
+
+fn json_with(status: StatusCode, body: &Value, content_type: &'static str) -> Response {
+    let mut res = axum::response::IntoResponse::into_response((status, body.to_string()));
+    res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    res
+}
+
+async fn index_action(call: &ServiceCall, raw_course_id: &str, host: &str) -> Result<Response, Fallback> {
+    let adv = match advantage::authorize(call, raw_course_id, any_of(&[LINE_ITEM, LINE_ITEM_READ_ONLY])).await? {
+        Ok(a) => a,
+        Err(res) => return Ok(res),
+    };
+    if let Some(res) = concluded(call, adv.course.id).await? {
+        return Ok(res);
+    }
+    let text = |k: &str| match call.params.value(k) {
+        None => Ok(None),
+        Some(Param::Str(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(Fallback("AGS line items non-string filter")),
+    };
+    // `rlid.present?`; `tag` and `resource_id` only drop nil
+    let rlid = text("resource_link_id")?.filter(|s| !s.trim().is_empty());
+    let (tag, resource_id) = (text("tag")?, text("resource_id")?);
+    let items = rows::index(&call.pool, adv.course.id, adv.dk_global, rlid.as_deref(), tag.as_deref(), resource_id.as_deref()).await?;
+    // `pagination_args`: `limit` is the per_page as given, unclamped
+    let Some(mut page) = Page::from_params(&call.params, items.len()) else {
+        return Ok(not_found());
+    };
+    if let Some(limit) = call.params.get("limit") {
+        if call.params.get("per_page").is_some() || !limit.bytes().all(|b| b.is_ascii_digit()) || ruby_to_i(limit) < 1 {
+            return Err(Fallback("AGS line items limit param"));
+        }
+        page.per_page = ruby_to_i(limit);
+    }
+    let launch = include_launch_url(call);
+    let mut out = Vec::new();
+    for li in page.slice(&items) {
+        out.push(serialize(call, li, host, raw_course_id, launch).await?);
+    }
+    let base = format!("{}/api/lti/courses/{}/line_items", call.origin, adv.course.id);
+    let mut res = json_with(StatusCode::OK, &Value::Array(out), CONTAINER_MIME_TYPE);
+    let link = page.link_header(&base, &call.params);
+    res.headers_mut().insert(header::LINK, HeaderValue::from_str(&link).map_err(|_| Fallback("link header"))?);
+    Ok(res)
+}
+
+async fn show_action(call: &ServiceCall, raw_course_id: &str, raw_id: &str, host: &str) -> Result<Response, Fallback> {
+    let adv = match advantage::authorize(call, raw_course_id, any_of(&[LINE_ITEM, LINE_ITEM_READ_ONLY])).await? {
+        Ok(a) => a,
+        Err(res) => return Ok(res),
+    };
+    if let Some(res) = concluded(call, adv.course.id).await? {
+        return Ok(res);
+    }
+    // `verify_line_item_client_id_connection`
+    let Some(id) = raw_id.parse::<i64>().ok() else {
+        return Err(Fallback("AGS non-numeric line item id"));
+    };
+    let Some(li) = rows::active(&call.pool, id).await? else {
+        return Ok(not_found());
+    };
+    if li.client_id != Some(adv.dk_global) {
+        return Ok(render_error(StatusCode::PRECONDITION_FAILED, "precondition_failed", "Tool does not have permission to view line_item"));
+    }
+    // `verify_line_item_in_context`
+    if Some(li.assignment_context_id) != raw_course_id.parse::<i64>().ok() {
+        return Ok(not_found());
+    }
+    if let Some(rl) = call.params.get("resourceLinkId").filter(|s| !s.trim().is_empty())
+        && li.resource_link_uuid.as_deref() != Some(rl)
+    {
+        return Ok(render_error(
+            StatusCode::PRECONDITION_FAILED,
+            "precondition_failed",
+            "The specified LTI link ID is not associated with the line item.",
+        ));
+    }
+    if li.assignment_workflow_state == "deleted" {
+        return Err(Fallback("AGS line item of a deleted assignment (head 404)"));
+    }
+    let body = serialize(call, &li, host, raw_course_id, include_launch_url(call)).await?;
+    Ok(json_with(StatusCode::OK, &body, MIME_TYPE))
+}

@@ -9,6 +9,8 @@
 //! - `external_tools`: `external_tools` JSON API (`index`, `show`, `create`, `update`,
 //!   `destroy`, `all_visible_nav_tools`, `visible_course_nav_tools`, `mark/unmark_rce_favorite`).
 
+pub(crate) mod advantage;
+mod ags_line_items;
 mod authorize;
 pub mod crypto;
 mod external_tools;
@@ -181,6 +183,8 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/test/mock_lti/login", ported(post(launches::mock_lti_login)))
         .route("/api/lti/authorize", ported(get(authorize::authorize)))
+        .route("/api/lti/courses/{course_id}/line_items", ported(get(ags_line_items::index)))
+        .route("/api/lti/courses/{course_id}/line_items/{line_item_id}", ported(get(ags_line_items::show)))
         .route("/api/lti/courses/{course_id}/jwt_token", ported(get(launches::course_jwt_token)))
         .route(
             "/api/v1/accounts/{account_id}/lti_registrations",
