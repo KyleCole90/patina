@@ -39,6 +39,9 @@ mod show_html;
 mod show_json;
 mod user_files_html;
 mod w16_routes;
+mod w16_b2;
+mod w16_b2_folders;
+mod w16_b2_more;
 use crate::api::{self, ApiError, Call, Fallback, Page, Param, Params};
 use crate::file_store::{self, LocalStore, PreflightOpts};
 use crate::policy_flags::PolicyFlags;
@@ -439,7 +442,7 @@ pub fn routes() -> Router<AppState> {
         .route("/courses/{course_id}/search", ported(get(smart_search::show)))
         .route(
             "/courses/{course_id}/files/{file_id}",
-            ported(get(show_html::course_file_show_html)),
+            ported(get(show_html::course_file_show_html).put(web_course_file_update).patch(web_course_file_update).delete(web_course_file_destroy)),
         )
         .route(
             "/api/v1/rce_linked_file_instfs_ids",
@@ -447,6 +450,33 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/files/{file_id}/download", ported(get(file_download)))
         .route("/files/{id}/public_url", ported(get(web_files_public_url)))
+        .route("/files/{file_id}", ported(put(web_bare_file_update).patch(web_bare_file_update).delete(web_bare_file_destroy)))
+        .route("/groups/{group_id}/files/{file_id}", ported(put(web_group_file_update).patch(web_group_file_update).delete(web_group_file_destroy)))
+        .route("/accounts/{account_id}/files/{file_id}", ported(put(web_account_file_update).patch(web_account_file_update).delete(web_account_file_destroy)))
+        .route("/images/thumbnails/{id}", ported(get(w16_b2::image_thumbnail)))
+        .route("/images/thumbnails/{id}/{uuid}", ported(get(w16_b2::image_thumbnail_uuid)))
+        .route("/images/thumbnails/show/{id}", ported(get(w16_b2::show_thumbnail)))
+        .route("/images/thumbnails/show/{id}/{uuid}", ported(get(w16_b2::show_thumbnail_uuid)))
+        .route("/courses/{course_id}/files/{file_id}/inline_view", ported(post(web_course_inline_view)))
+        .route("/groups/{group_id}/files/{file_id}/inline_view", ported(post(web_group_inline_view)))
+        .route("/users/{user_id}/files/{file_id}/inline_view", ported(post(web_user_inline_view)))
+        .route("/accounts/{account_id}/files/{file_id}/inline_view", ported(post(web_account_inline_view)))
+        .route("/courses/{course_id}/files/{file_id}/preview", ported(get(course_file_download)))
+        .route("/groups/{group_id}/files/{file_id}/preview", ported(get(group_file_download)))
+        .route("/users/{user_id}/files/{file_id}/preview", ported(get(user_file_download)))
+        .route("/accounts/{account_id}/files/{file_id}/preview", ported(get(account_file_download)))
+        .route("/courses/{course_id}/images", ported(get(web_course_images)))
+        .route("/groups/{group_id}/images", ported(get(web_group_images)))
+        .route("/users/{user_id}/images", ported(get(web_user_images)))
+        .route("/accounts/{account_id}/images", ported(get(web_account_images)))
+        .route("/courses/{course_id}/folders", ported(get(web_course_folders_index).post(web_course_folders_create)))
+        .route("/groups/{group_id}/folders", ported(get(web_group_folders_index).post(web_group_folders_create)))
+        .route("/users/{user_id}/folders", ported(get(web_user_folders_index).post(web_user_folders_create)))
+        .route("/accounts/{account_id}/folders", ported(get(web_account_folders_index).post(web_account_folders_create)))
+        .route("/courses/{course_id}/folders/{id}", ported(get(web_course_folder_show).put(web_course_folder_update).patch(web_course_folder_update).delete(web_course_folder_destroy)))
+        .route("/groups/{group_id}/folders/{id}", ported(get(web_group_folder_show).put(web_group_folder_update).patch(web_group_folder_update).delete(web_group_folder_destroy)))
+        .route("/users/{user_id}/folders/{id}", ported(get(web_user_folder_show).put(web_user_folder_update).patch(web_user_folder_update).delete(web_user_folder_destroy)))
+        .route("/accounts/{account_id}/folders/{id}", ported(get(web_account_folder_show).put(web_account_folder_update).patch(web_account_folder_update).delete(web_account_folder_destroy)))
         .route(
             "/courses/{course_id}/files/quota",
             ported(get(web_course_files_quota)),
@@ -490,7 +520,7 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/users/{user_id}/files/{file_id}",
-            ported(get(show_json::user_file_show)),
+            ported(get(show_json::user_file_show).put(web_user_file_update).patch(web_user_file_update).delete(web_user_file_destroy)),
         )
         .route(
             "/users/{user_id}/files/{file_id}/download",
@@ -6163,4 +6193,184 @@ async fn image_jpg_not_found(state: axum::extract::State<AppState>, mut req: axu
 fn browser_like_accept(accept: &str) -> bool {
     let compact: String = accept.chars().filter(|c| !c.is_whitespace()).collect();
     compact.contains(",*/*") || compact.contains("*/*,")
+}
+
+// ---- Wave 16 Batch 2 thin wrappers (files & folders web routes) ----
+async fn web_course_inline_view(State(app): State<AppState>, Path((cid, fid)): Path<(String, String)>, req: Request) -> Response {
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    let origin = req.headers().get(header::ORIGIN).cloned();
+    api::serve_json(app, req, move |call| w16_b2::context_inline_view(call, "Course", cid, fid, xhr, origin)).await
+}
+async fn web_group_inline_view(State(app): State<AppState>, Path((cid, fid)): Path<(String, String)>, req: Request) -> Response {
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    let origin = req.headers().get(header::ORIGIN).cloned();
+    api::serve_json(app, req, move |call| w16_b2::context_inline_view(call, "Group", cid, fid, xhr, origin)).await
+}
+async fn web_user_inline_view(State(app): State<AppState>, Path((cid, fid)): Path<(String, String)>, req: Request) -> Response {
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    let origin = req.headers().get(header::ORIGIN).cloned();
+    api::serve_json(app, req, move |call| w16_b2::context_inline_view(call, "User", cid, fid, xhr, origin)).await
+}
+async fn web_account_inline_view(State(app): State<AppState>, Path((cid, fid)): Path<(String, String)>, req: Request) -> Response {
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    let origin = req.headers().get(header::ORIGIN).cloned();
+    api::serve_json(app, req, move |call| w16_b2::context_inline_view(call, "Account", cid, fid, xhr, origin)).await
+}
+async fn web_course_images(State(app): State<AppState>, Path(cid): Path<String>, req: Request) -> Response {
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve(app, req, move |call| w16_b2_more::web_files_images(call, "Course", cid, xhr)).await
+}
+async fn web_group_images(State(app): State<AppState>, Path(cid): Path<String>, req: Request) -> Response {
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve(app, req, move |call| w16_b2_more::web_files_images(call, "Group", cid, xhr)).await
+}
+async fn web_user_images(State(app): State<AppState>, Path(cid): Path<String>, req: Request) -> Response {
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve(app, req, move |call| w16_b2_more::web_files_images(call, "User", cid, xhr)).await
+}
+async fn web_account_images(State(app): State<AppState>, Path(cid): Path<String>, req: Request) -> Response {
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve(app, req, move |call| w16_b2_more::web_files_images(call, "Account", cid, xhr)).await
+}
+async fn web_bare_file_update(State(app): State<AppState>, Path(fid): Path<String>, req: Request) -> Response {
+    let wants_json = crate::routes::inbox::wants_json(&req);
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve_json(app, req, move |call| w16_b2_more::web_file_update(call, None, fid, wants_json, xhr)).await
+}
+async fn web_course_file_update(State(app): State<AppState>, Path((cid, fid)): Path<(String, String)>, req: Request) -> Response {
+    let wants_json = crate::routes::inbox::wants_json(&req);
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve_json(app, req, move |call| w16_b2_more::web_file_update(call, Some(("Course", cid)), fid, wants_json, xhr)).await
+}
+async fn web_group_file_update(State(app): State<AppState>, Path((cid, fid)): Path<(String, String)>, req: Request) -> Response {
+    let wants_json = crate::routes::inbox::wants_json(&req);
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve_json(app, req, move |call| w16_b2_more::web_file_update(call, Some(("Group", cid)), fid, wants_json, xhr)).await
+}
+async fn web_user_file_update(State(app): State<AppState>, Path((cid, fid)): Path<(String, String)>, req: Request) -> Response {
+    let wants_json = crate::routes::inbox::wants_json(&req);
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve_json(app, req, move |call| w16_b2_more::web_file_update(call, Some(("User", cid)), fid, wants_json, xhr)).await
+}
+async fn web_account_file_update(State(app): State<AppState>, Path((cid, fid)): Path<(String, String)>, req: Request) -> Response {
+    let wants_json = crate::routes::inbox::wants_json(&req);
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve_json(app, req, move |call| w16_b2_more::web_file_update(call, Some(("Account", cid)), fid, wants_json, xhr)).await
+}
+async fn web_bare_file_destroy(State(app): State<AppState>, Path(fid): Path<String>, req: Request) -> Response {
+    let wants_json = crate::routes::inbox::wants_json(&req);
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve_json(app, req, move |call| w16_b2_more::web_file_destroy(call, None, fid, wants_json, xhr)).await
+}
+async fn web_course_file_destroy(State(app): State<AppState>, Path((cid, fid)): Path<(String, String)>, req: Request) -> Response {
+    let wants_json = crate::routes::inbox::wants_json(&req);
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve_json(app, req, move |call| w16_b2_more::web_file_destroy(call, Some(("Course", cid)), fid, wants_json, xhr)).await
+}
+async fn web_group_file_destroy(State(app): State<AppState>, Path((cid, fid)): Path<(String, String)>, req: Request) -> Response {
+    let wants_json = crate::routes::inbox::wants_json(&req);
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve_json(app, req, move |call| w16_b2_more::web_file_destroy(call, Some(("Group", cid)), fid, wants_json, xhr)).await
+}
+async fn web_user_file_destroy(State(app): State<AppState>, Path((cid, fid)): Path<(String, String)>, req: Request) -> Response {
+    let wants_json = crate::routes::inbox::wants_json(&req);
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve_json(app, req, move |call| w16_b2_more::web_file_destroy(call, Some(("User", cid)), fid, wants_json, xhr)).await
+}
+async fn web_account_file_destroy(State(app): State<AppState>, Path((cid, fid)): Path<(String, String)>, req: Request) -> Response {
+    let wants_json = crate::routes::inbox::wants_json(&req);
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve_json(app, req, move |call| w16_b2_more::web_file_destroy(call, Some(("Account", cid)), fid, wants_json, xhr)).await
+}
+async fn web_course_folders_index(State(app): State<AppState>, Path(cid): Path<String>, req: Request) -> Response {
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve(app, req, move |call| w16_b2_folders::web_folders_index(call, "Course", cid, xhr)).await
+}
+async fn web_group_folders_index(State(app): State<AppState>, Path(cid): Path<String>, req: Request) -> Response {
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve(app, req, move |call| w16_b2_folders::web_folders_index(call, "Group", cid, xhr)).await
+}
+async fn web_user_folders_index(State(app): State<AppState>, Path(cid): Path<String>, req: Request) -> Response {
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve(app, req, move |call| w16_b2_folders::web_folders_index(call, "User", cid, xhr)).await
+}
+async fn web_account_folders_index(State(app): State<AppState>, Path(cid): Path<String>, req: Request) -> Response {
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve(app, req, move |call| w16_b2_folders::web_folders_index(call, "Account", cid, xhr)).await
+}
+async fn web_course_folders_create(State(app): State<AppState>, Path(cid): Path<String>, req: Request) -> Response {
+    let wants_json = crate::routes::inbox::wants_json(&req);
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve_json(app, req, move |call| w16_b2_folders::web_folder_create(call, "Course", cid, wants_json, xhr)).await
+}
+async fn web_group_folders_create(State(app): State<AppState>, Path(cid): Path<String>, req: Request) -> Response {
+    let wants_json = crate::routes::inbox::wants_json(&req);
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve_json(app, req, move |call| w16_b2_folders::web_folder_create(call, "Group", cid, wants_json, xhr)).await
+}
+async fn web_user_folders_create(State(app): State<AppState>, Path(cid): Path<String>, req: Request) -> Response {
+    let wants_json = crate::routes::inbox::wants_json(&req);
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve_json(app, req, move |call| w16_b2_folders::web_folder_create(call, "User", cid, wants_json, xhr)).await
+}
+async fn web_account_folders_create(State(app): State<AppState>, Path(cid): Path<String>, req: Request) -> Response {
+    let wants_json = crate::routes::inbox::wants_json(&req);
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve_json(app, req, move |call| w16_b2_folders::web_folder_create(call, "Account", cid, wants_json, xhr)).await
+}
+async fn web_course_folder_show(State(app): State<AppState>, Path((cid, fid)): Path<(String, String)>, req: Request) -> Response {
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve(app, req, move |call| w16_b2::web_folder_show_html_redirect(call, "Course", cid, fid, xhr)).await
+}
+async fn web_group_folder_show(State(app): State<AppState>, Path((cid, fid)): Path<(String, String)>, req: Request) -> Response {
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve(app, req, move |call| w16_b2::web_folder_show_html_redirect(call, "Group", cid, fid, xhr)).await
+}
+async fn web_user_folder_show(State(app): State<AppState>, Path((cid, fid)): Path<(String, String)>, req: Request) -> Response {
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve(app, req, move |call| w16_b2::web_folder_show_html_redirect(call, "User", cid, fid, xhr)).await
+}
+async fn web_account_folder_show(State(app): State<AppState>, Path((cid, fid)): Path<(String, String)>, req: Request) -> Response {
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve(app, req, move |call| w16_b2::web_folder_show_html_redirect(call, "Account", cid, fid, xhr)).await
+}
+async fn web_course_folder_update(State(app): State<AppState>, Path((cid, fid)): Path<(String, String)>, req: Request) -> Response {
+    let wants_json = crate::routes::inbox::wants_json(&req);
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve_json(app, req, move |call| w16_b2_folders::web_folder_update(call, "Course", cid, fid, wants_json, xhr)).await
+}
+async fn web_group_folder_update(State(app): State<AppState>, Path((cid, fid)): Path<(String, String)>, req: Request) -> Response {
+    let wants_json = crate::routes::inbox::wants_json(&req);
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve_json(app, req, move |call| w16_b2_folders::web_folder_update(call, "Group", cid, fid, wants_json, xhr)).await
+}
+async fn web_user_folder_update(State(app): State<AppState>, Path((cid, fid)): Path<(String, String)>, req: Request) -> Response {
+    let wants_json = crate::routes::inbox::wants_json(&req);
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve_json(app, req, move |call| w16_b2_folders::web_folder_update(call, "User", cid, fid, wants_json, xhr)).await
+}
+async fn web_account_folder_update(State(app): State<AppState>, Path((cid, fid)): Path<(String, String)>, req: Request) -> Response {
+    let wants_json = crate::routes::inbox::wants_json(&req);
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve_json(app, req, move |call| w16_b2_folders::web_folder_update(call, "Account", cid, fid, wants_json, xhr)).await
+}
+async fn web_course_folder_destroy(State(app): State<AppState>, Path((cid, fid)): Path<(String, String)>, req: Request) -> Response {
+    let wants_json = crate::routes::inbox::wants_json(&req);
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve_json(app, req, move |call| w16_b2_folders::web_folder_destroy(call, "Course", cid, fid, wants_json, xhr)).await
+}
+async fn web_group_folder_destroy(State(app): State<AppState>, Path((cid, fid)): Path<(String, String)>, req: Request) -> Response {
+    let wants_json = crate::routes::inbox::wants_json(&req);
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve_json(app, req, move |call| w16_b2_folders::web_folder_destroy(call, "Group", cid, fid, wants_json, xhr)).await
+}
+async fn web_user_folder_destroy(State(app): State<AppState>, Path((cid, fid)): Path<(String, String)>, req: Request) -> Response {
+    let wants_json = crate::routes::inbox::wants_json(&req);
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve_json(app, req, move |call| w16_b2_folders::web_folder_destroy(call, "User", cid, fid, wants_json, xhr)).await
+}
+async fn web_account_folder_destroy(State(app): State<AppState>, Path((cid, fid)): Path<(String, String)>, req: Request) -> Response {
+    let wants_json = crate::routes::inbox::wants_json(&req);
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve_json(app, req, move |call| w16_b2_folders::web_folder_destroy(call, "Account", cid, fid, wants_json, xhr)).await
 }

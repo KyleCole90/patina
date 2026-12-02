@@ -1196,7 +1196,7 @@ pub async fn soft_delete_attachment(
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "UPDATE public.attachments
-         SET file_state = 'deleted', deleted_at = $1, updated_at = $1
+         SET file_state = 'deleted', deleted_at = $1, updated_at = $1, modified_at = $1
          WHERE id = $2",
     )
     .bind(now)
@@ -2952,3 +2952,180 @@ pub async fn visible_folder_attachment_ids(
     .fetch_all(pool)
     .await
 }
+
+// --- Wave 16 Batch 2 (files_store.rs) ---
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ThumbnailRow {
+    pub id: i64,
+    pub parent_id: Option<i64>,
+    pub content_type: String,
+    pub filename: String,
+    pub thumbnail: Option<String>,
+    pub uuid: Option<String>,
+}
+
+pub async fn find_thumbnail_by_id(
+    pool: &PgPool,
+    id: i64,
+) -> Result<Option<ThumbnailRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, parent_id, content_type, filename, thumbnail, uuid
+         FROM public.thumbnails WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn find_thumbnail_by_parent_and_size(
+    pool: &PgPool,
+    parent_id: i64,
+    size: &str,
+) -> Result<Option<ThumbnailRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, parent_id, content_type, filename, thumbnail, uuid
+         FROM public.thumbnails
+         WHERE parent_id = $1 AND thumbnail = $2
+         ORDER BY id ASC LIMIT 1",
+    )
+    .bind(parent_id)
+    .bind(size)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn root_folders_in_context(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+) -> Result<Vec<FolderRow>, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "SELECT {FOLDER_COLS} FROM public.folders
+         WHERE context_type = $1 AND context_id = $2
+           AND parent_folder_id IS NULL AND workflow_state <> 'deleted'
+         ORDER BY position ASC NULLS LAST, id ASC"
+    ))
+    .bind(context_type)
+    .bind(context_id)
+    .fetch_all(pool)
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn insert_web_folder(
+    pool: &PgPool,
+    name: &str,
+    full_name: &str,
+    context_type: &str,
+    context_id: i64,
+    parent_folder_id: i64,
+    workflow_state: &str,
+    locked: Option<bool>,
+    lock_at: Option<NaiveDateTime>,
+    unlock_at: Option<NaiveDateTime>,
+    position: i32,
+    root_account_id: i64,
+    now: NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO public.folders
+            (name, full_name, context_type, context_id, parent_folder_id,
+             workflow_state, locked, lock_at, unlock_at, position,
+             root_account_id, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12)
+         RETURNING id",
+    )
+    .bind(name)
+    .bind(full_name)
+    .bind(context_type)
+    .bind(context_id)
+    .bind(parent_folder_id)
+    .bind(workflow_state)
+    .bind(locked)
+    .bind(lock_at)
+    .bind(unlock_at)
+    .bind(position)
+    .bind(root_account_id)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn update_web_folder(
+    pool: &PgPool,
+    folder_id: i64,
+    name: &str,
+    full_name: &str,
+    parent_folder_id: Option<i64>,
+    workflow_state: &str,
+    locked: Option<bool>,
+    lock_at: Option<NaiveDateTime>,
+    unlock_at: Option<NaiveDateTime>,
+    position: Option<i32>,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.folders
+         SET name = $2, full_name = $3, parent_folder_id = $4, workflow_state = $5,
+             locked = $6, lock_at = $7, unlock_at = $8, position = $9, updated_at = $10
+         WHERE id = $1",
+    )
+    .bind(folder_id)
+    .bind(name)
+    .bind(full_name)
+    .bind(parent_folder_id)
+    .bind(workflow_state)
+    .bind(locked)
+    .bind(lock_at)
+    .bind(unlock_at)
+    .bind(position)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+
+pub async fn active_context_images(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+    include_hidden_locked: bool,
+) -> Result<Vec<AttachmentRow>, sqlx::Error> {
+    if include_hidden_locked {
+        sqlx::query_as(&format!(
+            "SELECT {ATTACHMENT_COLS} FROM public.attachments
+             WHERE context_type = $1 AND context_id = $2
+               AND file_state <> 'deleted' AND content_type LIKE 'image%'
+             ORDER BY display_name ASC, id ASC"
+        ))
+        .bind(context_type)
+        .bind(context_id)
+        .fetch_all(pool)
+        .await
+    } else {
+        sqlx::query_as(&format!(
+            "SELECT a.* FROM public.attachments a
+             JOIN public.folders f ON f.id = a.folder_id
+             WHERE a.context_type = $1 AND a.context_id = $2
+               AND a.file_state = 'available' AND a.content_type LIKE 'image%'
+               AND a.locked IS NOT TRUE
+               AND f.workflow_state = 'visible' AND f.locked IS NOT TRUE
+             ORDER BY a.display_name ASC, a.id ASC"
+        ))
+        .bind(context_type)
+        .bind(context_id)
+        .fetch_all(pool)
+        .await
+    }
+}
+
+
+pub async fn attachment_row_json(pool: &PgPool, id: i64) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT row_to_json(t)::text FROM public.attachments t WHERE id = $1")
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+}
+

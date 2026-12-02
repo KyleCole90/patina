@@ -1,0 +1,414 @@
+//! Additional Batch 2 `files` web handlers:
+//! - `GET /{courses,groups,users,accounts}/:id/images` (`files#images`)
+//! - `DELETE /files/:id`, `DELETE /{courses,groups,users,accounts}/:id/files/:id` (`files#destroy`)
+//! - `POST /{courses,groups,users,accounts}/:id/files/reorder` (`files#reorder`)
+
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use canvas_db::files_store as fdb;
+use canvas_policy::files_facts::FilesScope;
+use canvas_policy::ids::{AccountId, CourseId, UserId};
+use serde_json::{Value, json};
+
+use super::{FilePerm, FileContext, parse_numeric_id};
+use crate::api::{Call, Fallback};
+
+fn apply_cache_buster(res: &mut Response, xhr: bool) {
+    if !xhr {
+        res.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        res.headers_mut()
+            .insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    }
+}
+
+fn fix_pg_timestamps(v: &mut Value) {
+    if let Some(obj) = v.as_object_mut() {
+        for k in ["uuid", "namespace"] {
+            obj.shift_remove(k);
+        }
+        for val in obj.values_mut() {
+            if let Value::String(s) = val {
+                let b = s.as_bytes();
+                if b.len() >= 19 && b[4] == b'-' && b[7] == b'-' && b[10] == b'T' && b[13] == b':' && b[16] == b':' {
+                    *s = format!("{}Z", &s[..19]);
+                }
+            }
+        }
+    }
+}
+
+fn esc_html(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+/// `GET /{courses,groups,users,accounts}/:id/images` (`files#images`).
+pub(super) async fn web_files_images(
+    call: Call,
+    ctx_type: &'static str,
+    raw_cid: String,
+    xhr: bool,
+) -> Result<Response, Fallback> {
+    let cid = parse_numeric_id(&raw_cid)?;
+    let viewer = call.ctx.login.as_ref().and_then(|l| match l.source {
+        crate::Source::Session => Some(l.user.id),
+        _ => None,
+    });
+    let pool = call.ctx.app.db.default_pool();
+    let domain_root = AccountId(call.ctx.domain_root_account.id);
+    let mut scope = FilesScope::default();
+    if let Some(u) = viewer {
+        scope.users.push(UserId(u));
+    }
+    let fctx = match ctx_type {
+        "Course" => {
+            scope.courses.push(CourseId(cid));
+            FileContext::Course(CourseId(cid))
+        }
+        "Group" => {
+            scope.groups.push(cid);
+            FileContext::Group(cid)
+        }
+        "User" => {
+            scope.users.push(UserId(cid));
+            FileContext::User(UserId(cid))
+        }
+        "Account" => {
+            scope.accounts.push(AccountId(cid));
+            FileContext::Account(AccountId(cid))
+        }
+        _ => return Err(Fallback("files#images ctx")),
+    };
+    let mut perm = FilePerm::load(&call, scope).await?;
+    let (can_read, has_granular, faa) = perm
+        .ask(|p| {
+            let u = viewer.map(UserId);
+            (
+                p.file_context_grants_any(fctx, u, &["read_files", "manage_files_add", "manage_files_edit", "manage_files_delete"]),
+                p.file_context_grants_any(fctx, u, &["manage_files_add", "manage_files_edit", "manage_files_delete"]),
+                p.feature_enabled(domain_root, "file_association_access"),
+            )
+        })
+        .await?;
+    if !can_read {
+        return Err(Fallback("files#images unauthorized HTML"));
+    }
+    let roots = fdb::root_folders_in_context(pool, ctx_type, cid).await?;
+    let can_read_root = if let Some(root) = roots.first() {
+        let mut fperm = FilePerm::load(
+            &call,
+            FilesScope {
+                folders: vec![root.id],
+                ..FilesScope::default()
+            },
+        )
+        .await?;
+        fperm
+            .ask(|p| p.grants(&p.facts.files.folders[&root.id], viewer.map(UserId), "read_contents"))
+            .await?
+    } else {
+        false
+    };
+    let page = call
+        .params
+        .get("page")
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(1)
+        .max(1);
+    let per_page: i64 = 30;
+    let (images, total_pages) = if can_read_root {
+        let all = fdb::active_context_images(pool, ctx_type, cid, has_granular).await?;
+        let total = all.len() as i64;
+        let tp = if total == 0 { 1 } else { (total + per_page - 1) / per_page };
+        let start = ((page - 1) * per_page) as usize;
+        let slice = if start < all.len() {
+            all[start..(start + per_page as usize).min(all.len())].to_vec()
+        } else {
+            vec![]
+        };
+        (slice, tp)
+    } else {
+        (vec![], 1)
+    };
+    let prefix = match ctx_type {
+        "Course" => format!("/courses/{cid}"),
+        "Group" => format!("/groups/{cid}"),
+        "User" => format!("/users/{cid}"),
+        "Account" => format!("/accounts/{cid}"),
+        _ => String::new(),
+    };
+    let mut html = String::new();
+    for img in &images {
+        let preview_url = format!("{prefix}/files/{}/preview", img.id);
+        let thumb_url = if faa {
+            format!("{}/images/thumbnails/{}", call.origin, img.id)
+        } else {
+            format!(
+                "{}/images/thumbnails/{}/{}",
+                call.origin,
+                img.id,
+                img.uuid.as_deref().unwrap_or("")
+            )
+        };
+        let dn = esc_html(img.display_name.as_deref().unwrap_or(""));
+        html.push_str(&format!(
+            "\n<a href=\"#\" style=\"text-align: center \" class=\"img_link\" title=\"Click to embed image\">\n  <div class=\"img_holder\">\n    <img class=\"img\" data-url=\"{preview_url}\" src=\"{thumb_url}\" alt=\"{dn}\" title=\"Click to embed {dn}\">\n  </div>\n  <div class=\"display_name\">{dn}</div>\n</a>"
+        ));
+    }
+    if !html.is_empty() {
+        html.push('\n');
+    }
+    let mut res = (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8")),
+            (
+                header::HeaderName::from_static("x-total-pages"),
+                HeaderValue::from_str(&total_pages.to_string()).unwrap_or_else(|_| HeaderValue::from_static("1")),
+            ),
+        ],
+        html,
+    )
+        .into_response();
+    apply_cache_buster(&mut res, xhr);
+    Ok(res)
+}
+
+/// `DELETE /files/:id`, `DELETE /{courses,groups,users,accounts}/:id/files/:id` (`files#destroy`).
+pub(super) async fn web_file_destroy(
+    call: Call,
+    ctx_spec: Option<(&'static str, String)>,
+    raw_id: String,
+    wants_json: bool,
+    xhr: bool,
+) -> Result<Response, Fallback> {
+    let me = match &call.ctx.login {
+        Some(l) if matches!(l.source, crate::Source::Session) => l.user.id,
+        _ => return Err(Fallback("files#destroy unauthenticated")),
+    };
+    if call.params.boolean("replace") {
+        return Err(Fallback("files#destroy replace=true"));
+    }
+    let id = parse_numeric_id(&raw_id)?;
+    let pool = call.ctx.app.db.default_pool();
+    let Some(att) = fdb::attachment_by_id(pool, id).await? else {
+        return Err(Fallback("files#destroy not found HTML"));
+    };
+    if let Some((k, ref raw_c)) = ctx_spec {
+        let cid = parse_numeric_id(raw_c)?;
+        if att.context_type.as_deref() != Some(k) || att.context_id != Some(cid) {
+            return Err(Fallback("files#destroy wrong context"));
+        }
+    }
+    let mut perm = FilePerm::load(
+        &call,
+        FilesScope {
+            attachments: vec![att.id],
+            ..FilesScope::default()
+        },
+    )
+    .await?;
+    let can_del = perm
+        .ask(|p| p.grants(&p.facts.files.attachments[&att.id], Some(UserId(me)), "delete"))
+        .await?;
+    if !can_del {
+        if !fdb::submission_ids_for_attachment(pool, att.id).await?.is_empty() {
+            let mut res = call.enc.render(
+                StatusCode::FORBIDDEN,
+                json!({ "message": "Cannot delete a file that has been submitted as part of an assignment" }),
+            );
+            apply_cache_buster(&mut res, xhr);
+            return Ok(res);
+        }
+        let mut res = call.enc.render(
+            StatusCode::UNAUTHORIZED,
+            json!({ "message": "Unauthorized to delete this file" }),
+        );
+        apply_cache_buster(&mut res, xhr);
+        return Ok(res);
+    }
+    if att.context_type.as_deref() == Some("Course")
+        && att.context_id.is_some()
+        && matches!(fdb::course_blueprint_status(pool, att.context_id.unwrap()).await?, fdb::BlueprintStatus::Child)
+    {
+        return Err(Fallback("files#destroy blueprint child"));
+    }
+    let now = call.ctx.clock.now_naive();
+    fdb::soft_delete_attachment(pool, att.id, now).await?;
+    let mut res = if wants_json {
+        let raw = fdb::attachment_row_json(pool, att.id)
+            .await?
+            .ok_or(Fallback("files#destroy row"))?;
+        let mut val: Value = serde_json::from_str(&raw).map_err(|_| Fallback("att json"))?;
+        fix_pg_timestamps(&mut val);
+        if let Some(obj) = val.as_object_mut() {
+            let currently_locked = att.locked.unwrap_or(false)
+                || att.lock_at.is_some_and(|d| d <= now)
+                || att.unlock_at.is_some_and(|d| d > now);
+            obj.insert(
+                "mime_class".into(),
+                json!(canvas_serializers::attachment::mime_class(att.content_type.as_deref())),
+            );
+            obj.insert("currently_locked".into(), json!(currently_locked));
+        }
+        call.json(json!({ "attachment": val }))
+    } else {
+        let (ct, cid) = match ctx_spec {
+            Some((k, ref raw_c)) => (k, parse_numeric_id(raw_c)?),
+            None => (
+                att.context_type.as_deref().ok_or(Fallback("files#destroy bare no ctx"))?,
+                att.context_id.ok_or(Fallback("files#destroy bare no cid"))?,
+            ),
+        };
+        let prefix = match ct {
+            "Course" => format!("/courses/{cid}"),
+            "Group" => format!("/groups/{cid}"),
+            "User" => format!("/users/{cid}"),
+            "Account" => format!("/accounts/{cid}"),
+            _ => return Err(Fallback("files#destroy redirect ctx")),
+        };
+        crate::redirect::found(&format!("{}{prefix}/files", call.origin))
+    };
+    apply_cache_buster(&mut res, xhr);
+    Ok(res)
+}
+
+/// `PUT/PATCH /files/:id`, `PUT/PATCH /{courses,groups,users,accounts}/:id/files/:id` (`files#update`).
+pub(super) async fn web_file_update(
+    call: Call,
+    ctx_spec: Option<(&'static str, String)>,
+    raw_id: String,
+    wants_json: bool,
+    xhr: bool,
+) -> Result<Response, Fallback> {
+    let me = match &call.ctx.login {
+        Some(l) if matches!(l.source, crate::Source::Session) => l.user.id,
+        _ => return Err(Fallback("files#update unauthenticated")),
+    };
+    let id = parse_numeric_id(&raw_id)?;
+    let pool = call.ctx.app.db.default_pool();
+    let Some(att) = fdb::attachment_by_id(pool, id).await? else {
+        return Err(Fallback("files#update not found"));
+    };
+    let (ct, cid) = match &ctx_spec {
+        Some((k, raw_c)) => {
+            let cid = parse_numeric_id(raw_c)?;
+            if att.context_type.as_deref() != Some(*k) || att.context_id != Some(cid) {
+                return Err(Fallback("files#update wrong context"));
+            }
+            (*k, cid)
+        }
+        None => (
+            att.context_type.as_deref().ok_or(Fallback("files#update bare no ctx"))?,
+            att.context_id.ok_or(Fallback("files#update bare no cid"))?,
+        ),
+    };
+    let aparams = match call.params.value("attachment") {
+        Some(crate::api::Param::Hash(h)) => h,
+        _ => return Err(Fallback("files#update missing attachment param")),
+    };
+    let ptext = |k: &str| aparams.get(k).and_then(|v| v.text());
+    if ptext("uploaded_data").is_some() || ptext("lock_at").is_some() || ptext("unlock_at").is_some() {
+        return Err(Fallback("files#update upload or lock dates"));
+    }
+    let mut new_folder_id = att.folder_id;
+    if let Some(fid_raw) = ptext("folder_id").filter(|s| !s.is_empty()) {
+        let fid = parse_numeric_id(fid_raw)?;
+        if let Some(f) = fdb::active_folder_in_context(pool, ct, cid, fid).await? {
+            let mut fperm = FilePerm::load(&call, FilesScope { folders: vec![f.id], ..FilesScope::default() }).await?;
+            if !fperm.ask(|p| p.grants(&p.facts.files.folders[&f.id], Some(UserId(me)), "manage_contents")).await? {
+                return Err(Fallback("files#update folder unauthorized"));
+            }
+            new_folder_id = Some(f.id);
+        }
+    }
+    let mut perm = FilePerm::load(&call, FilesScope { attachments: vec![att.id], ..FilesScope::default() }).await?;
+    if !perm.ask(|p| p.grants(&p.facts.files.attachments[&att.id], Some(UserId(me)), "update")).await? {
+        return Err(Fallback("files#update unauthorized"));
+    }
+    let new_dn = ptext("display_name")
+        .map(str::to_string)
+        .unwrap_or_else(|| att.display_name.clone().unwrap_or_default());
+    let mut locked = att.locked.unwrap_or(false);
+    let mut file_state = att.file_state.clone().unwrap_or_else(|| "available".into());
+    if ptext("just_hide") == Some("1") {
+        locked = false;
+        file_state = "hidden".into();
+    } else {
+        if let Some(v) = ptext("locked") {
+            locked = matches!(v, "1" | "true" | "t");
+        }
+        if let Some(v) = ptext("hidden") {
+            file_state = if v.is_empty() || v == "0" || v == "false" {
+                "available".into()
+            } else {
+                "hidden".into()
+            };
+        }
+    }
+    let now = call.ctx.clock.now_naive();
+    let vis = ptext("visibility_level").unwrap_or(att.visibility_level.as_str());
+    let _ = fdb::update_attachment_metadata(
+        pool,
+        att.id,
+        new_folder_id,
+        &new_dn,
+        att.lock_at,
+        att.unlock_at,
+        locked,
+        &file_state,
+        vis,
+        now,
+    )
+    .await?;
+    let mut res = if wants_json {
+        let raw = fdb::attachment_row_json(pool, att.id)
+            .await?
+            .ok_or(Fallback("files#update row"))?;
+        let mut val: Value = serde_json::from_str(&raw).map_err(|_| Fallback("att json"))?;
+        fix_pg_timestamps(&mut val);
+        let rights = [
+            "read", "update", "delete", "create", "download", "read_as_admin",
+            "attach_to_submission_comment", "manage_assign_to", "add_captions", "delete_captions",
+        ];
+        let perms_vec: Vec<(&'static str, bool)> = perm
+            .ask(|p| {
+                let a = &p.facts.files.attachments[&att.id];
+                rights.iter().map(|&r| (r, p.grants(a, Some(UserId(me)), r))).collect()
+            })
+            .await?;
+        let mut perms_map = serde_json::Map::new();
+        for (k, v) in perms_vec {
+            perms_map.insert(k.into(), json!(v));
+        }
+        if let Some(obj) = val.as_object_mut() {
+            let currently_locked = locked
+                || att.lock_at.is_some_and(|d| d <= now)
+                || att.unlock_at.is_some_and(|d| d > now);
+            let readable = crate::file_store::number_to_human_size(att.size.unwrap_or(0));
+            obj.insert("readable_size".into(), json!(readable));
+            obj.insert(
+                "mime_class".into(),
+                json!(canvas_serializers::attachment::mime_class(att.content_type.as_deref())),
+            );
+            obj.insert("currently_locked".into(), json!(currently_locked));
+            obj.insert("permissions".into(), Value::Object(perms_map));
+        }
+        call.json(json!({ "attachment": val }))
+    } else {
+        let prefix = match ct {
+            "Course" => format!("/courses/{cid}"),
+            "Group" => format!("/groups/{cid}"),
+            "User" => format!("/users/{cid}"),
+            "Account" => format!("/accounts/{cid}"),
+            _ => return Err(Fallback("files#update redirect ctx")),
+        };
+        crate::redirect::found(&format!("{}{prefix}/files", call.origin))
+    };
+    apply_cache_buster(&mut res, xhr);
+    Ok(res)
+}

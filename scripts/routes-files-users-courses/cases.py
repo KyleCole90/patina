@@ -274,3 +274,18 @@ SETS = {
     "files": files,
     "courses": courses,
 }
+
+import cases_b2 as _b2
+SETS.update({
+    "folders_web": _b2.folders_web,
+    "files_web_b2": _b2.files_web_b2,
+    "discussions_web_b2": _b2.discussions_web_b2,
+    "users_b2": _b2.users_b2,
+    "courses_b2": _b2.courses_b2,
+    "pseudonyms_b2": _b2.pseudonyms_b2,
+})
+try:
+    import cases_b3 as _b3
+    SETS["public_feeds_b3"] = _b3.public_feeds_b3
+except ImportError:
+    pass

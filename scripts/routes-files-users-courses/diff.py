@@ -23,9 +23,18 @@ HEADERS = [
 ]
 
 def seed():
+    global RAILS, RUST
     out = subprocess.check_output(SEED_CMD, shell=True, text=True, stderr=subprocess.DEVNULL)
     s = json.loads([l for l in out.splitlines() if l.startswith("{")][-1])
+    same = RAILS == RUST
     subprocess.run(["docker", "restart", RAILS_C], stdout=subprocess.DEVNULL, check=True)
+    ip = subprocess.check_output(
+        ["docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", RAILS_C],
+        text=True,
+    ).strip()
+    RAILS = f"http://{ip}:3000"
+    if same:
+        RUST = RAILS
     for _ in range(100):
         try:
             urllib.request.urlopen(RAILS + "/health_check", timeout=5)
@@ -173,6 +182,10 @@ def norm(b):
     b = re.sub(r'Unexpected error, ID: \d+', 'Unexpected error, ID: N', b)
     b = re.sub(r'"error_report_id":\s*\d+', '"error_report_id":N', b)
     b = re.sub(r'"lti_id":"[0-9a-f-]{36}"', '"lti_id":"UUID"', b)
+    b = re.sub(r'""[0-9A-Za-z]{6}""', '""CODE""', b)
+    if b.startswith("Last Name,First Name,SIS ID,Pairing Code,Expires At\n"):
+        lines = b.splitlines()
+        b = "\n".join([lines[0]] + sorted(lines[1:])) + "\n"
     b = re.sub(r'while\(1\);', '', b)
     return re.sub(r'\s+', ' ', b).strip()
 
