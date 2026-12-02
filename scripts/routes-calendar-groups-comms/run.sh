@@ -3,7 +3,8 @@
 # Starts slot SLOT's Rails and Rust servers, then diff.py seeds the DB
 # (SEED, default seed.rb) and sends CASESET's requests to both.
 set -euo pipefail
-cd "$(dirname "$0")/../../.."
+script_dir="$(cd "$(dirname "$0")" && pwd)"
+cd "$(git rev-parse --path-format=absolute --git-common-dir)/.."
 SLOT=${SLOT:-2}
 slot_env="-e PARALLEL_INDEX=$((SLOT + 1)) -e CANVAS_DATABASE_TEST=canvas_test_$SLOT"
 export CANVAS_TEST_SERVER_NAME="canvas-test-server-$SLOT"
@@ -15,6 +16,5 @@ export CANVAS_RUST_BIN=${CANVAS_RUST_BIN:-rust/target/w16-rcgc/canvas-server}
 rust/scripts/rails-test-server.sh >/dev/null
 rust/scripts/rust-test-server.sh >/dev/null
 ip() { docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$1"; }
-d=rust/scripts/routes-calendar-groups-comms
-seed="docker exec -e DISABLE_SPRING=1 $CANVAS_TEST_SERVER_NAME bundle exec rails runner $d/${2:-seed.rb}"
-python3 $d/diff.py "$1" "http://$(ip "$CANVAS_TEST_SERVER_NAME"):3000" "http://$(ip "$CANVAS_RUST_SERVER_NAME"):3000" "$seed" "canvas_test_$SLOT" "$CANVAS_TEST_SERVER_NAME"
+seed="docker exec -i -e DISABLE_SPRING=1 $CANVAS_TEST_SERVER_NAME bundle exec rails runner - < $script_dir/${2:-seed.rb}"
+python3 "$script_dir/diff.py" "$1" "http://$(ip "$CANVAS_TEST_SERVER_NAME"):3000" "http://$(ip "$CANVAS_RUST_SERVER_NAME"):3000" "$seed" "canvas_test_$SLOT" "$CANVAS_TEST_SERVER_NAME"

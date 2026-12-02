@@ -1,11 +1,14 @@
 //! Pages built on the course and account shells (`page::CourseShell`,
-//! `page::AccountShell`): `DeveloperKeysController#index` as HTML and
-//! `AccessibilityController#index`.
+//! `page::AccountShell`): `DeveloperKeysController#index` as HTML,
+//! `AccessibilityController#index`, and `ContextController#undelete_*`.
+
+mod extra;
+mod undelete;
 
 use axum::Router;
 use axum::extract::{Path, Request, State};
 use axum::response::Response;
-use axum::routing::get;
+use axum::routing::{get, post};
 use serde_json::{Map, Value, json};
 
 use super::ported;
@@ -17,6 +20,29 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/accounts/{account_id}/developer_keys", ported(get(developer_keys)))
         .route("/courses/{course_id}/accessibility", ported(get(accessibility)))
+        .route("/courses/{course_id}/undelete", ported(get(undelete::course_undelete_index)))
+        .route("/groups/{group_id}/undelete", ported(get(undelete::group_undelete_index)))
+        .route(
+            "/courses/{course_id}/undelete/{asset_string}",
+            ported(post(undelete::course_undelete_item)),
+        )
+        .route(
+            "/groups/{group_id}/undelete/{asset_string}",
+            ported(post(undelete::group_undelete_item)),
+        )
+        .route("/object_snippet", ported(post(extra::object_snippet)))
+        .route(
+            "/groups/{group_id}/users/{id}",
+            ported(get(extra::group_roster_user)),
+        )
+        .route(
+            "/courses/{course_id}/users/{user_id}/usage",
+            ported(get(extra::course_roster_user_usage)),
+        )
+        .route(
+            "/groups/{group_id}/users/{user_id}/usage",
+            ported(get(extra::group_roster_user_usage)),
+        )
 }
 
 fn id(raw: &str) -> Result<i64, Fallback> {

@@ -1,0 +1,794 @@
+//! Remaining `ContextController` actions:
+//! - `POST /object_snippet` (`context#object_snippet`)
+//! - `GET  /groups/:group_id/users/:id` (`context#roster_user`, Group branch)
+//! - `GET  /courses/:course_id/users/:user_id/usage` (`context#roster_user_usage`)
+//! - `GET  /groups/:group_id/users/:user_id/usage` (`context#roster_user_usage`)
+
+use axum::extract::{Path, Request, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use base64::Engine;
+use canvas_db::courses_rows as cdb;
+use canvas_db::undelete_rows::{self as udb, AssetUserAccessRow};
+use canvas_flags::Env as FlagEnv;
+use canvas_policy::Policy;
+use canvas_policy::enrollment_facts::GroupScope;
+use canvas_policy::facts::Settings;
+use canvas_policy::ids::{AccountId, CourseId, UserId};
+use canvas_policy::load::{Scope, load};
+use chrono::{Datelike, NaiveDateTime};
+use serde_json::{Map, Value, json};
+
+use crate::AppState;
+use crate::api::{self, Call, Fallback, Page as ApiPage};
+use crate::page::nav::Crumb;
+use crate::page::{self, CourseShell, GroupShell, Page, Req, Shell};
+use crate::policy_flags::PolicyFlags;
+use crate::redirect::html_escape;
+use crate::routes::auth::login_redirect::no_cache;
+use crate::routes::lti::crypto::hmac_sha1_hex;
+use crate::routes::courses::{Perm, accept_language, english, unauthorized};
+
+fn is_xhr(req: &Request) -> bool {
+    req.headers()
+        .get("x-requested-with")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"))
+}
+
+fn wants_json(req: &Request) -> bool {
+    req.uri().path().ends_with(".json")
+        || req
+            .headers()
+            .get(header::ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|a| a.contains("application/json"))
+        || is_xhr(req)
+}
+
+fn finish_web(res: Response, xhr: bool) -> Response {
+    if xhr { res } else { no_cache(res) }
+}
+
+fn parse_id(raw: &str) -> Result<i64, Fallback> {
+    raw.parse().map_err(|_| Fallback("non-numeric id"))
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+// ============================================================================
+// POST /object_snippet (`ContextController#object_snippet`)
+// ============================================================================
+
+pub async fn object_snippet(State(app): State<AppState>, req: Request) -> Response {
+    api::serve(app, req, object_snippet_action).await
+}
+
+async fn object_snippet_action(call: Call) -> Result<Response, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    if canvas_db::settings::get(pool, "file_host")
+        .await?
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        return Err(Fallback("object_snippet custom file_host"));
+    }
+    let snippet_raw = call.params.get("object_data").unwrap_or("");
+    let sig = call.params.get("s").unwrap_or("");
+    let keys = &call.ctx.app.encryption_keys;
+    if keys.is_empty() {
+        return Err(Fallback("object_snippet missing encryption keys"));
+    }
+    let valid = !sig.is_empty()
+        && keys
+            .iter()
+            .any(|k| constant_time_eq(sig.as_bytes(), hmac_sha1_hex(snippet_raw, k).as_bytes()));
+    if !valid {
+        let mut res = (StatusCode::BAD_REQUEST, "").into_response();
+        res.headers_mut()
+            .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html"));
+        return Ok(no_cache(res));
+    }
+    let compact: String = snippet_raw
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    let decoded_bytes = base64::engine::general_purpose::STANDARD
+        .decode(compact.as_bytes())
+        .map_err(|_| Fallback("object_snippet non-standard base64"))?;
+    let decoded =
+        String::from_utf8(decoded_bytes).map_err(|_| Fallback("object_snippet non-utf8 payload"))?;
+    let body = format!(
+        "\n<!DOCTYPE html>\n<html>\n<head>\n</head>\n<body style=\"margin:0;padding:0;\">\n{decoded}\n</body>\n</html>\n"
+    );
+    let mut res = (StatusCode::OK, body).into_response();
+    res.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    res.headers_mut()
+        .insert("x-xss-protection", HeaderValue::from_static("0"));
+    Ok(no_cache(res))
+}
+
+// ============================================================================
+// GET /groups/:group_id/users/:id (`ContextController#roster_user`, Group branch)
+// ============================================================================
+
+pub async fn group_roster_user(
+    State(app): State<AppState>,
+    Path((group_id, user_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| {
+        group_roster_user_page(req, group_id, user_id, headers)
+    })
+    .await
+}
+
+fn redirect_with_flash(
+    req: &Req,
+    headers: &HeaderMap,
+    loc: &str,
+    msg: &str,
+) -> Result<Response, Fallback> {
+    use crate::routes::auth::session_cookie::{SessionHash, SessionVal, marshal_hash};
+    if !req.ctx.app.test_mode {
+        return Err(Fallback("roster_user flash redirect outside test mode"));
+    }
+    let Some(key) = req.ctx.app.cookie_key.as_ref() else {
+        return Err(Fallback("roster_user flash redirect without cookie key"));
+    };
+    let now = req.ctx.clock.now().timestamp();
+    let mut sess = SessionHash::from_headers(key, headers, now);
+    let val = SessionVal::Str(msg.as_bytes().to_vec(), canvas_core::marshal::Encoding::Utf8);
+    sess.set(
+        "flash",
+        marshal_hash(vec![
+            ("discard", SessionVal::Array(Vec::new())),
+            ("flashes", marshal_hash(vec![("error", val)])),
+        ]),
+    );
+    let cookie = sess.to_set_cookie(key, now);
+    let mut res = crate::routes::modules::redirect_302(loc, true)?;
+    res.headers_mut().append(header::SET_COOKIE, cookie);
+    Ok(res)
+}
+
+async fn group_roster_user_page(
+    req: Req,
+    raw_group: String,
+    raw_user: String,
+    headers: HeaderMap,
+) -> Result<Response, Fallback> {
+    let gid = parse_id(&raw_group)?;
+    let target = parse_id(&raw_user)?;
+    let shell = Shell::load(&req).await?;
+    let ctx = GroupShell::load(
+        &req,
+        &shell,
+        gid,
+        &["read_roster", "send_messages", "read_reports"],
+    )
+    .await?;
+    if !ctx.can("read_roster") {
+        let public = ctx
+            .group
+            .is_public
+            .unwrap_or(false)
+            .then(|| ctx.group.name.clone().unwrap_or_default());
+        let wrap = Box::new(move |p| Page {
+            js_env_from_view: true,
+            ..ctx.page(p)
+        });
+        return crate::routes::groups_collab::pages::render_unauthorized_page(
+            &req,
+            &shell,
+            &headers,
+            wrap,
+            public.as_deref(),
+            None,
+            false,
+        )
+        .await;
+    }
+
+    let pool = req.ctx.app.db.default_pool();
+    let me = shell.user.id;
+    let base = req.base_url();
+    let root_settings = Settings::parse(shell.root.settings.as_deref());
+    if root_settings.truthy("enable_profiles") {
+        return Err(Fallback("group roster_user enable_profiles"));
+    }
+    if !shell.time_zone.is_empty() && !matches!(shell.time_zone.as_str(), "Etc/UTC" | "UTC") {
+        return Err(Fallback("group roster_user viewer time zone"));
+    }
+
+    let Some(_membership_id) = udb::group_active_membership_id(pool, gid, target).await? else {
+        return redirect_with_flash(
+            &req,
+            &headers,
+            &format!("{base}/groups/{gid}/users"),
+            "That user does not exist or is not currently a member of this group",
+        );
+    };
+    let facts = udb::group_roster_user_facts(pool, gid, me, target, shell.root.id).await?;
+    if facts.viewer_is_account_user || facts.any_user_services || facts.target_has_entries {
+        return Err(Fallback("group roster_user admin/services/entries"));
+    }
+    let mut user = cdb::roster_user_row(pool, target)
+        .await?
+        .ok_or(Fallback("group roster_user target row"))?;
+    if root_settings.truthy("can_add_pronouns") {
+        if user.pronouns.as_deref().is_some_and(|p| !p.is_empty()) {
+            return Err(Fallback("group roster_user pronouns"));
+        }
+    } else {
+        user.pronouns = None;
+    }
+    if user.time_zone.as_deref().is_some_and(|z| !z.is_empty()) {
+        return Err(Fallback("group roster_user target time zone"));
+    }
+
+    // Target user rights
+    let p_facts = load(
+        pool,
+        &Scope {
+            users: vec![UserId(me), UserId(target)],
+            accounts: vec![AccountId(shell.root.id), AccountId(shell.site_admin)],
+            courses: vec![],
+        },
+    )
+    .await?;
+    let Some(tu) = p_facts.users.get(&UserId(target)) else {
+        return Err(Fallback("group roster_user target facts"));
+    };
+    let fenv = FlagEnv {
+        pool,
+        registry: &req.ctx.app.flags,
+        site_admin_id: Some(shell.site_admin),
+        domain_root_account_id: Some(shell.root.id),
+        local: req.ctx.app.test_mode,
+    };
+    let now = req.ctx.clock.now_naive();
+    let [read_profile, remove_avatar, view_stats, gen_pairing, view_tokens] =
+        PolicyFlags::new(&req.ctx.app.flags)
+            .settle(&fenv, |flags| {
+                let p = Policy::new(&p_facts, flags, now);
+                let g = |r: &str| p.grants(tu, Some(UserId(me)), r);
+                [
+                    g("read_profile"),
+                    g("remove_avatar"),
+                    g("view_statistics"),
+                    g("generate_observer_pairing_code"),
+                    g("view_user_generated_access_tokens"),
+                ]
+            })
+            .await?;
+    if view_stats {
+        return Err(Fallback("group roster_user view_statistics"));
+    }
+    if shell.avatars_enabled {
+        return Err(Fallback("group roster_user avatars enabled"));
+    }
+    let _ = remove_avatar;
+
+    let name = user.name.clone().unwrap_or_default();
+    let short_name = user.short_name.clone().or(user.name.clone()).unwrap_or_default();
+    let gname = ctx.group.name.clone().unwrap_or_default();
+    let msg_ctx = match &ctx.parent_course {
+        Some(pc) => format!("course_{}", pc.id),
+        None => format!("group_{gid}"),
+    };
+    let pairing = gen_pairing && facts.target_has_student_enrollment && facts.root_self_registration;
+
+    let mut right = String::from(
+        "<h2>More About This User</h2>\n<div class=\"page-action-list rs-margin-bottom\" id=\"right_nav\">\n",
+    );
+    if ctx.can("send_messages") {
+        right.push_str(&format!(
+            "<a href=\"/conversations?context_id={msg_ctx}&amp;user_id={target}&amp;user_name={}\">\n<i class=\"icon-email\" aria-hidden=\"true\"></i>\nSend Message\n</a>\n",
+            html_escape(&name)
+        ));
+    }
+    if ctx.can("read_reports") {
+        right.push_str(&format!(
+            "<a href=\"/groups/{gid}/users/{target}/usage\">\n<i class=\"icon-clock\" aria-hidden=\"true\"></i>\nAccess Report\n</a>\n"
+        ));
+    }
+    if pairing {
+        right.push_str("<div id=\"pairing-code\"></div>\n");
+    }
+    right.push_str(&format!(
+        "</div>\n<a href=\"/about/{me}\" class=\"profile_url\" style=\"display: none;\">&nbsp;</a>\n<h2>Registered Web Services</h2>\n<div>\n<p>\n{} hasn&#39;t linked any external services to their account yet.\n</p>\n",
+        html_escape(&short_name)
+    ));
+    if me == target {
+        right.push_str(&format!(
+            "<p>\nYou haven&#39;t linked your user profile to any external services. You can link your Canvas account to services like X.com. This will make it easier for fellow course and group members to link up with you outside of class.\n</p>\n<p>\n<a href=\"/about/{me}#registered_web_services\" class=\"btn btn-primary\"><i class=\"icon-link\"></i> Link web services to my account</a>\n</p>\n"
+        ));
+    }
+    right.push_str("</div>\n");
+
+    let mut content = format!("<h1>{} </h1>\n", html_escape(&name));
+    if view_tokens {
+        content.push_str("<fieldset id=\"access_tokens\">\n<legend>Access Tokens</legend>\n<div id=\"user_access_tokens_react_mount_point\"></div>\n</fieldset>\n");
+    }
+    if read_profile {
+        content.push_str("<h2>Recent Messages</h2>\nNo Messages\n");
+    }
+
+    let mut env = Map::new();
+    env.insert("USER_ID".into(), json!(target));
+    env.insert(
+        "PERMISSIONS".into(),
+        json!({ "can_view_user_generated_access_tokens": view_tokens }),
+    );
+    env.insert("CONTEXT_USER_DISPLAY_NAME".into(), json!(short_name));
+
+    let page = ctx.page(Page {
+        title: Some(format!("{short_name}: {gname}")),
+        js_bundles: vec!["user_name", "context_roster_user"],
+        css_bundles: vec!["roster_user", "pairing_code"],
+        env,
+        content,
+        right_side: Some(right),
+        crumbs: vec![
+            Crumb::link("People", format!("/groups/{gid}/users")),
+            Crumb::link(&short_name, format!("/groups/{gid}/users/{target}")),
+        ],
+        active_tab: Some("people"),
+        ..Page::default()
+    });
+    page::render(&req, &shell, page).await
+}
+
+// ============================================================================
+// GET /{courses,groups}/:id/users/:user_id/usage (`ContextController#roster_user_usage`)
+// ============================================================================
+
+fn aua_icon(cat: Option<&str>) -> &'static str {
+    match cat.unwrap_or("") {
+        "announcements" => "icon-announcement",
+        "assignments" => "icon-assignment",
+        "calendar" => "icon-calendar-month",
+        "collaborations" => "icon-document",
+        "conferences" => "icon-group",
+        "external_tools" => "icon-link",
+        "files" => "icon-download",
+        "grades" => "icon-gradebook",
+        "home" => "icon-home",
+        "inbox" => "icon-message",
+        "modules" => "icon-module",
+        "outcomes" => "icon-outcomes",
+        "pages" | "wiki" => "icon-document",
+        "quizzes" => "icon-quiz",
+        "roster" => "icon-user",
+        "syllabus" => "icon-syllabus",
+        "topics" => "icon-discussion",
+        _ => "icon-question",
+    }
+}
+
+fn aua_class_name(asset_code: Option<&str>) -> Option<&'static str> {
+    let raw = asset_code?;
+    let tail = raw.rsplit(':').next().unwrap_or(raw);
+    let prefix = tail.rsplit_once('_')?.0;
+    match prefix {
+        "calendar_event" => Some("calendar_event"),
+        "assignment" => Some("assignment"),
+        "discussion_topic" => Some("discussion_topic"),
+        "announcement" => Some("discussion_topic"),
+        "attachment" => Some("attachment"),
+        "wiki_page" => Some("wiki_page"),
+        "context_module" => Some("context_module"),
+        "enrollment" => Some("enrollment"),
+        "course" => Some("course"),
+        "group" => Some("group"),
+        "user" => Some("user"),
+        "collaboration" => Some("collaboration"),
+        "web_conference" => Some("web_conference"),
+        "context_external_tool" => Some("context_external_tool"),
+        "quiz" | "quizzes/quiz" => Some("Quiz"),
+        _ => None,
+    }
+}
+
+async fn aua_readable_name(
+    pool: &canvas_db::PgPool,
+    row: &AssetUserAccessRow,
+) -> Result<String, Fallback> {
+    let Some(code) = row.asset_code.as_deref() else {
+        return Ok(row.display_name.clone().unwrap_or_default());
+    };
+    if let Some((left, right)) = code.split_once(':') {
+        if right.starts_with("course_") {
+            let s = match left {
+                "announcements" => "Course Announcements",
+                "assignments" => "Course Assignments",
+                "calendar_feed" => "Course Calendar",
+                "collaborations" => "Course Collaborations",
+                "conferences" => "Course Conferences",
+                "files" => "Course Files",
+                "grades" => "Course Grades",
+                "home" => "Course Home",
+                "modules" => "Course Modules",
+                "outcomes" => "Course Outcomes",
+                "pages" => "Course Pages",
+                "quizzes" => "Course Quizzes",
+                "roster" => "Course People",
+                "speed_grader" => "SpeedGrader",
+                "syllabus" => "Course Syllabus",
+                "topics" => "Course Discussions",
+                _ => return Err(Fallback("aua titleize unknown course code")),
+            };
+            return Ok(s.to_string());
+        } else if let Some(rest) = right.strip_prefix("group_")
+            && let Ok(gid) = rest.parse::<i64>()
+            && let Some(gname) = udb::group_name_by_id(pool, gid).await?
+        {
+            let suffix = match left {
+                "announcements" => "Group Announcements",
+                "calendar_feed" => "Group Calendar",
+                "collaborations" => "Group Collaborations",
+                "conferences" => "Group Conferences",
+                "files" => "Group Files",
+                "home" => "Group Home",
+                "pages" => "Group Pages",
+                "roster" => "Group People",
+                "topics" => "Group Discussions",
+                _ => return Err(Fallback("aua titleize unknown group code")),
+            };
+            return Ok(format!("{gname} - {suffix}"));
+        } else if right.starts_with("user_") && left == "files" {
+            return Ok("User Files".to_string());
+        }
+        return Ok(row.display_name.clone().unwrap_or_default());
+    }
+    let dn = row.display_name.as_deref().unwrap_or("");
+    let prefix = format!("{code} - ");
+    Ok(dn.replace(&prefix, ""))
+}
+
+fn fmt_ts(dt: NaiveDateTime) -> String {
+    dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()
+}
+
+fn round_if_whole(v: f64) -> String {
+    if (v - v.trunc()).abs() < f64::EPSILON {
+        format!("{}", v as i64)
+    } else {
+        format!("{v}")
+    }
+}
+
+pub async fn course_roster_user_usage(
+    State(app): State<AppState>,
+    Path((course_id, user_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let xhr = is_xhr(&req);
+    let json_fmt = wants_json(&req);
+    if json_fmt {
+        let lang = accept_language(&req);
+        return api::serve(app, req, move |call| {
+            course_usage_json(call, course_id, user_id, xhr, lang)
+        })
+        .await;
+    }
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| {
+        course_usage_html(req, course_id, user_id, headers)
+    })
+    .await
+}
+
+async fn course_usage_json(
+    call: Call,
+    raw_course: String,
+    raw_user: String,
+    xhr: bool,
+    lang: Option<String>,
+) -> Result<Response, Fallback> {
+    english(&call, lang.as_deref()).await?;
+    let Some(login) = call.ctx.login.as_ref() else {
+        return Ok(call.error(crate::api::ApiError::Unauthorized));
+    };
+    let me = login.user.id;
+    let cid = parse_id(&raw_course)?;
+    let uid = parse_id(&raw_user)?;
+    let pool = call.ctx.app.db.default_pool();
+    let scope = GroupScope {
+        users: vec![UserId(me)],
+        courses: vec![CourseId(cid)],
+        ..GroupScope::default()
+    };
+    let mut perm = Perm::load(&call, &scope).await?;
+    let can_read = perm
+        .ask(|p| {
+            p.facts
+                .courses
+                .get(&CourseId(cid))
+                .is_some_and(|c| p.grants(c, Some(UserId(me)), "read_reports"))
+        })
+        .await?;
+    if !can_read {
+        return Ok(finish_web(unauthorized(&call), xhr));
+    }
+    if udb::find_course_user(pool, cid, uid).await?.is_none() {
+        return Err(Fallback("course usage user not found"));
+    }
+    let all = udb::course_user_usage_rows(pool, cid, uid).await?;
+    let mut page = ApiPage::from_params(&call.params, all.len())
+        .ok_or(Fallback("course usage invalid pagination"))?;
+    if call.params.get("per_page").is_none() {
+        page.per_page = 50;
+    }
+    let slice = page.slice(&all);
+    let mut out = Vec::with_capacity(slice.len());
+    for r in slice {
+        let readable = aua_readable_name(pool, r).await?;
+        let cls = match aua_class_name(r.asset_code.as_deref()) {
+            Some(c) => Some(c),
+            None if r.asset_code.is_some() => return Err(Fallback("course usage unknown asset_class_name")),
+            None => None,
+        };
+        let icon = aua_icon(r.asset_category.as_deref());
+        let mut m = Map::new();
+        m.insert("id".into(), json!(r.id));
+        m.insert("asset_code".into(), json!(r.asset_code));
+        m.insert("asset_group_code".into(), json!(r.asset_group_code));
+        m.insert("user_id".into(), json!(r.user_id));
+        m.insert("context_id".into(), json!(r.context_id));
+        m.insert("context_type".into(), json!(r.context_type));
+        m.insert("last_access".into(), r.last_access.map_or(Value::Null, |t| json!(fmt_ts(t))));
+        m.insert("created_at".into(), json!(fmt_ts(r.created_at)));
+        m.insert("updated_at".into(), json!(fmt_ts(r.updated_at)));
+        m.insert("asset_category".into(), json!(r.asset_category));
+        m.insert("view_score".into(), json!(r.view_score));
+        m.insert("participate_score".into(), json!(r.participate_score));
+        m.insert("action_level".into(), json!(r.action_level));
+        m.insert("display_name".into(), json!(r.display_name));
+        m.insert("membership_type".into(), json!(r.membership_type));
+        m.insert("root_account_id".into(), json!(r.root_account_id));
+        m.insert("readable_name".into(), json!(readable));
+        m.insert("asset_class_name".into(), json!(cls));
+        m.insert("icon".into(), json!(icon));
+        out.push(json!({ "asset_user_access": Value::Object(m) }));
+    }
+    let base_url = format!("{}/courses/{cid}/users/{uid}/usage", call.origin);
+    let mut res = call.json(Value::Array(out));
+    let link = page.link_header(&base_url, &call.params);
+    if !link.is_empty()
+        && let Ok(hv) = HeaderValue::from_str(&link)
+    {
+        res.headers_mut().insert(header::LINK, hv);
+    }
+    Ok(finish_web(res, xhr))
+}
+
+async fn course_usage_html(
+    req: Req,
+    raw_course: String,
+    raw_user: String,
+    headers: HeaderMap,
+) -> Result<Response, Fallback> {
+    let cid = parse_id(&raw_course)?;
+    let uid = parse_id(&raw_user)?;
+    let shell = Shell::load(&req).await?;
+    let ctx = CourseShell::load(&req, &shell, cid, &["read_reports"]).await?;
+    if !ctx.can("read_reports") {
+        let opts = crate::routes::discussions::pages::CourseUnauthOpts {
+            js_env_from_view: true,
+            ..Default::default()
+        };
+        return crate::routes::discussions::pages::render_course_unauthorized(
+            &req, &shell, ctx, &headers, opts,
+        )
+        .await;
+    }
+    if !shell.time_zone.is_empty() && !matches!(shell.time_zone.as_str(), "Etc/UTC" | "UTC") {
+        return Err(Fallback("course usage non-UTC time zone"));
+    }
+    let pool = req.ctx.app.db.default_pool();
+    let Some(user) = udb::find_course_user(pool, cid, uid).await? else {
+        return Err(Fallback("course usage user not found"));
+    };
+    let all = udb::course_user_usage_rows(pool, cid, uid).await?;
+    let total_pages = all.len().div_ceil(50).max(1);
+    if total_pages > 1 {
+        return Err(Fallback("course usage multi-page will_paginate"));
+    }
+    let last_activity = udb::course_user_last_activity_at(pool, cid, uid).await?;
+    let now = req.ctx.clock.now_naive();
+    let exp_date = now
+        .date()
+        .with_year(now.date().year() - 2)
+        .ok_or(Fallback("course usage leap year expiration"))?;
+    let exp_str = exp_date.format("%b %-d, %Y").to_string();
+
+    let name = user.name.clone().unwrap_or_default();
+    let short_name = user.short_name.clone().or(user.name.clone()).unwrap_or_default();
+
+    let mut content = format!("<h1>{} Access Report</h1>\n", html_escape(&name));
+    if let Some(la) = last_activity {
+        let dt_s = canvas_serializers::locked_for::datetime_string_event(la, now);
+        content.push_str(&format!(
+            "<p><em>\n  This user&#39;s last activity in the course was {}\n</em></p>\n",
+            html_escape(&dt_s)
+        ));
+    }
+    content.push_str(&format!(
+        "<p><em>\n  Items last accessed before {} may not be shown.\n</em></p>\n\
+         <div id=\"usage_report\">\n\
+         <table class=\"ic-Table\">\n  <thead>\n    <tr>\n      <th>Content</th>\n\
+         <th style=\"text-align: right;\">Times Viewed</th>\n\
+         <th style=\"text-align: right;\">Times Participated</th>\n\
+         <th>Last Viewed</th>\n    </tr>\n  </thead>\n  <tbody>\n",
+        html_escape(&exp_str)
+    ));
+    for r in &all {
+        let readable = aua_readable_name(pool, r).await?;
+        let cls = match aua_class_name(r.asset_code.as_deref()) {
+            Some(c) => c,
+            None if r.asset_code.is_some() => return Err(Fallback("course usage html unknown asset_class_name")),
+            None => "",
+        };
+        let icon = aua_icon(r.asset_category.as_deref());
+        let mut view = r.view_score.unwrap_or(0.0);
+        if r.asset_group_code.as_deref() == Some("quizzes") {
+            view -= r.participate_score.unwrap_or(0.0);
+        }
+        let part = r
+            .participate_score
+            .map(|p| format!("{p}"))
+            .unwrap_or_default();
+        let last_iso = r.last_access.map(fmt_ts).unwrap_or_default();
+        let last_str = r
+            .last_access
+            .map(|t| canvas_serializers::locked_for::datetime_string_event(t, now))
+            .unwrap_or_default();
+        content.push_str(&format!(
+            "    <tr class=\"access {cls}\">\n      <td class=\"name_holder\">\n        <i class=\"icon {icon}\" aria-hidden=\"true\"></i>\n        <span class=\"readable_name\">{}</span>\n      </td>\n      <td class=\"view_score\">{}</td>\n      <td class=\"participate_score\">{part}</td>\n      <td class=\"last_viewed time_ago_date\" data-timestamp=\"{last_iso}\">{}</td>\n    </tr>\n",
+            html_escape(&readable),
+            round_if_whole(view),
+            html_escape(&last_str),
+        ));
+    }
+    content.push_str(
+        "    <tr class=\"access blank\" style=\"display: none;\">\n      <td class=\"name_holder\">\n        <i class=\"icon\" aria-hidden=\"true\"></i>\n        <span class=\"readable_name\">&nbsp;</span>\n      </td>\n      <td class=\"view_score\">&nbsp;</td>\n      <td class=\"participate_score\">&nbsp;</td>\n      <td class=\"last_viewed time_ago_date\">&nbsp;</td>\n    </tr>\n  </tbody>\n</table>\n</div>\n",
+    );
+
+    let right = format!(
+        "<a class=\"btn button-sidebar-wide\" href=\"/courses/{cid}/users/{uid}\">\n  <i class=\"icon-arrow-left\"></i>\n  Back to User Page\n</a>\n"
+    );
+    let mut env = Map::new();
+    env.insert(
+        "context_url".into(),
+        json!(format!("/courses/{cid}/users/{uid}/usage.json")),
+    );
+    env.insert("accesses_total_pages".into(), json!(total_pages));
+
+    let page = ctx.page(Page {
+        title: Some("Access Report".into()),
+        css_bundles: vec!["roster_user_usage"],
+        env,
+        content,
+        right_side: Some(right),
+        crumbs: vec![
+            Crumb::link("People", format!("/courses/{cid}/users")),
+            Crumb::link(&short_name, format!("/courses/{cid}/users/{uid}")),
+            Crumb::text("Access Report"),
+        ],
+        active_tab: Some("people"),
+        ..Page::default()
+    });
+    page::render(&req, &shell, page).await
+}
+
+pub async fn group_roster_user_usage(
+    State(app): State<AppState>,
+    Path((group_id, user_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let xhr = is_xhr(&req);
+    let json_fmt = wants_json(&req);
+    if json_fmt {
+        let lang = accept_language(&req);
+        return api::serve(app, req, move |call| {
+            group_usage_json(call, group_id, user_id, xhr, lang)
+        })
+        .await;
+    }
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| {
+        group_usage_html(req, group_id, user_id, headers)
+    })
+    .await
+}
+
+async fn group_usage_json(
+    call: Call,
+    raw_group: String,
+    _raw_user: String,
+    xhr: bool,
+    lang: Option<String>,
+) -> Result<Response, Fallback> {
+    english(&call, lang.as_deref()).await?;
+    let Some(login) = call.ctx.login.as_ref() else {
+        return Ok(call.error(crate::api::ApiError::Unauthorized));
+    };
+    let me = login.user.id;
+    let gid = parse_id(&raw_group)?;
+    let pool = call.ctx.app.db.default_pool();
+    let Some(group) = canvas_db::groups_collab_store::find_group(pool, gid).await? else {
+        return Err(Fallback("group usage group not found"));
+    };
+    let scope = GroupScope {
+        users: vec![UserId(me)],
+        groups: vec![group.id],
+        accounts: vec![AccountId(group.account_id), AccountId(group.root_account_id)],
+        courses: if group.context_type == "Course" {
+            vec![CourseId(group.context_id)]
+        } else {
+            vec![]
+        },
+        ..GroupScope::default()
+    };
+    let mut perm = Perm::load(&call, &scope).await?;
+    let can_read = perm
+        .ask(|p| {
+            p.facts
+                .group_facts
+                .groups
+                .get(&group.id)
+                .is_some_and(|g| p.grants(g, Some(UserId(me)), "read_reports"))
+        })
+        .await?;
+    if !can_read {
+        return Ok(finish_web(unauthorized(&call), xhr));
+    }
+    Err(Fallback("group usage authorized"))
+}
+
+async fn group_usage_html(
+    req: Req,
+    raw_group: String,
+    _raw_user: String,
+    headers: HeaderMap,
+) -> Result<Response, Fallback> {
+    let gid = parse_id(&raw_group)?;
+    let shell = Shell::load(&req).await?;
+    let ctx = GroupShell::load(&req, &shell, gid, &["read_reports"]).await?;
+    if !ctx.can("read_reports") {
+        let public = ctx
+            .group
+            .is_public
+            .unwrap_or(false)
+            .then(|| ctx.group.name.clone().unwrap_or_default());
+        let wrap = Box::new(move |p| Page {
+            js_env_from_view: true,
+            ..ctx.page(p)
+        });
+        return crate::routes::groups_collab::pages::render_unauthorized_page(
+            &req,
+            &shell,
+            &headers,
+            wrap,
+            public.as_deref(),
+            None,
+            false,
+        )
+        .await;
+    }
+    Err(Fallback("group usage authorized html"))
+}

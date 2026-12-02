@@ -92,7 +92,7 @@ pub async fn limit_reached_with_id(
     .await
 }
 
-async fn reject_fake_student(call: &Call) -> Result<i64, Result<Response, Fallback>> {
+pub(super) async fn reject_fake_student(call: &Call) -> Result<i64, Result<Response, Fallback>> {
     let Some(login) = &call.ctx.login else {
         return Err(Ok(call.error(ApiError::Unauthenticated)));
     };
@@ -106,7 +106,7 @@ async fn reject_fake_student(call: &Call) -> Result<i64, Result<Response, Fallba
     Ok(login.user.id)
 }
 
-async fn can_read_bounce_details(ctx: &crate::Ctx, actor_id: i64) -> Result<bool, Fallback> {
+pub(super) async fn can_read_bounce_details(ctx: &crate::Ctx, actor_id: i64) -> Result<bool, Fallback> {
     let pool = ctx.app.db.default_pool();
     let Some(site_admin) = canvas_db::accounts::special(pool, "site_admin")
         .await
@@ -124,7 +124,7 @@ async fn can_read_bounce_details(ctx: &crate::Ctx, actor_id: i64) -> Result<bool
     .await
 }
 
-async fn can_manage_user_details(
+pub(super) async fn can_manage_user_details(
     ctx: &crate::Ctx,
     target_user_id: i64,
     actor_id: i64,
@@ -138,7 +138,7 @@ async fn can_manage_user_details(
     .await
 }
 
-async fn can_edit_own_comm_channels(
+pub(super) async fn can_edit_own_comm_channels(
     ctx: &crate::Ctx,
     target_user_id: i64,
     actor_id: i64,
@@ -609,7 +609,7 @@ pub fn communication_channel_json(cc: &AuthCommChannelRow, read_bounce_details: 
     Value::Object(m)
 }
 
-fn extract_bounce_summary(raw_yaml: Option<&str>) -> Value {
+pub(super) fn extract_bounce_summary(raw_yaml: Option<&str>) -> Value {
     let Some(raw) = raw_yaml else {
         return Value::Null;
     };

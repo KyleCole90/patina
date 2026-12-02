@@ -2,15 +2,17 @@
 """Gate 1 driver. Usage: diff.py CASESET RAILS_URL RUST_URL SEED_CMD DB RAILS_CONTAINER
 Each case set in cases.py is a function (seed) -> list of Case. Read cases run
 on one seed: Rails twice (to find fields that differ between Rails runs) and
-Rust once. A write case reseeds before each side and compares the rows its
-`rows` SQL selects."""
-import json, re, subprocess, sys, time, urllib.error, urllib.request
+Rust once. A write case snapshots the seeded DB once, restores it before each
+side (Rails and Rust), and compares the rows its `rows` SQL selects."""
+import json, os, re, subprocess, sys, tempfile, time, urllib.error, urllib.parse, urllib.request
 sys.path.insert(0, __file__.rsplit("/", 1)[0])
 import cases as C
 
 SEED_DAY = time.strftime('%Y-%m-%d', time.gmtime())
 caseset, RAILS, RUST, SEED_CMD, DB, RAILS_C = sys.argv[1:7]
 HEADERS = ["content-type", "location", "cache-control", "link", "pragma"]
+REDIS_DB = str(int(DB.rsplit("_", 1)[-1]) + 1) if DB.rsplit("_", 1)[-1].isdigit() else "3"
+SKIP_TABLES = {"schema_migrations", "ar_internal_metadata", "switchman_shards"}
 
 def seed():
     out = subprocess.check_output(SEED_CMD, shell=True, text=True, stderr=subprocess.DEVNULL)
@@ -22,6 +24,38 @@ def seed():
         except Exception: time.sleep(2)
     return s
 
+def dump_db():
+    raw = subprocess.check_output(
+        ["docker", "exec", "canvas-lms-postgres-1", "pg_dump", "-U", "postgres",
+         "--data-only", "--disable-triggers",
+         "--exclude-table=public.schema_migrations",
+         "--exclude-table=public.ar_internal_metadata",
+         "--exclude-table=public.switchman_shards", DB],
+        stderr=subprocess.DEVNULL,
+    )
+    return raw
+
+def restore_db(snap):
+    wipe = (
+        "SET session_replication_role = 'replica'; "
+        "DO $$ DECLARE r record; hit int; BEGIN "
+        "FOR r IN SELECT schemaname, tablename FROM pg_tables WHERE schemaname = 'public' "
+        "AND tablename NOT IN ('schema_migrations','ar_internal_metadata','switchman_shards') LOOP "
+        "EXECUTE format('SELECT 1 FROM %I.%I LIMIT 1', r.schemaname, r.tablename) INTO hit; "
+        "IF hit IS NOT NULL THEN "
+        "  EXECUTE format('DELETE FROM %I.%I', r.schemaname, r.tablename); "
+        "END IF; "
+        "END LOOP; "
+        "END $$; "
+        "SET session_replication_role = 'origin';"
+    )
+    subprocess.run(["docker", "exec", "canvas-lms-postgres-1", "psql", "-U", "postgres", "-d", DB, "-q", "-c", wipe],
+                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(["docker", "exec", "-i", "canvas-lms-postgres-1", "psql", "-U", "postgres", "-d", DB, "-q"],
+                   input=snap, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(["docker", "exec", "canvas-lms-redis-1", "redis-cli", "-n", REDIS_DB, "FLUSHDB"],
+                   check=True, stdout=subprocess.DEVNULL)
+
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *a, **k): return None
 opener = urllib.request.build_opener(NoRedirect)
@@ -32,7 +66,9 @@ def send(base, s, c):
     if c.who: h["X-Canvas-Test-Pseudonym"] = str(s[c.who + "_p"])
     h.update(c.headers)
     data = None
-    if c.form is not None:
+    if c.raw_body is not None:
+        data = c.raw_body.encode("utf-8") if isinstance(c.raw_body, str) else c.raw_body
+    elif c.form is not None:
         data = urllib.parse.urlencode(c.form, doseq=True).encode()
         h["Content-Type"] = "application/x-www-form-urlencoded"
     try: r = opener.open(urllib.request.Request(base + c.path, data=data, headers=h, method=c.method), timeout=120)
@@ -47,6 +83,15 @@ def norm(b):
     b = re.sub(r'Unexpected error, ID: \d+', 'Unexpected error, ID: N', b)
     return re.sub(r'\s+', ' ', b).strip()
 
+def norm_body(ct, b):
+    s = norm(b)
+    if ct and "application/json" in ct:
+        try:
+            return json.dumps(json.loads(s), sort_keys=True, separators=(",", ":"))
+        except Exception:
+            pass
+    return s
+
 def rows(sql):
     if not sql: return ""
     return norm(subprocess.check_output(["docker", "exec", "canvas-lms-postgres-1", "psql", "-U", "postgres", "-d", DB, "-At", "-c", sql], text=True))
@@ -55,28 +100,34 @@ def compare(name, a, b, a2=None):
     probs = []
     if a[0] != b[0]: probs.append(f"status {a[0]} vs {b[0]}")
     probs += [f"{h}: {a[1].get(h)!r} vs {b[1].get(h)!r}" for h in HEADERS if a[1].get(h) != b[1].get(h)]
-    x, y = norm(a[2]), norm(b[2])
+    x, y = norm_body(a[1].get("content-type"), a[2]), norm_body(b[1].get("content-type"), b[2])
     if x != y:
         i = next((i for i in range(min(len(x), len(y))) if x[i] != y[i]), min(len(x), len(y)))
         probs.append(f"body\n   R: {x[max(0, i - 200):i + 300]}\n   S: {y[max(0, i - 200):i + 300]}")
-    selfdiff = "" if a2 is None or (a2[0], norm(a2[2]), a2[1].get("location")) == (a[0], x, a[1].get("location")) else " (rails differs from itself)"
+    selfdiff = "" if a2 is None or (a2[0], norm_body(a2[1].get("content-type"), a2[2]), a2[1].get("location")) == (a[0], x, a[1].get("location")) else " (rails differs from itself)"
     print(("SAME " if not probs else "DIFF ") + name + f" [{a[0]} {a[1].get('location', '')}]" + selfdiff)
     for p in probs: print("   " + p)
     return not probs
 
 ok = total = 0
 s = seed()
-for c in C.SETS[caseset](s):
+cases = C.SETS[caseset](s)
+snap = dump_db() if any(c.write for c in cases) else None
+dirty = False
+for c in cases:
     total += 1
     if c.write:
-        s = seed(); ra = send(RAILS, s, c); da = rows(c.rows(s) if callable(c.rows) else c.rows)
-        s = seed(); rb = send(RUST, s, c); db = rows(c.rows(s) if callable(c.rows) else c.rows)
+        restore_db(snap); ra = send(RAILS, s, c); da = rows(c.rows(s) if callable(c.rows) else c.rows)
+        restore_db(snap); rb = send(RUST, s, c); db = rows(c.rows(s) if callable(c.rows) else c.rows)
         same = compare(c.name, ra, rb)
         if da != db:
             print(f"   rows differ\n   R: {da[:600]}\n   S: {db[:600]}"); same = False
         ok += same
-        s = seed()
+        dirty = True
     else:
+        if dirty:
+            restore_db(snap)
+            dirty = False
         ra, ra2, rb = send(RAILS, s, c), send(RAILS, s, c), send(RUST, s, c)
         ok += compare(c.name, ra, rb, ra2)
 print(f"{ok} of {total} identical")

@@ -10,6 +10,7 @@
 
 mod auth_providers_page;
 mod cas;
+mod cc_extra;
 mod communication_channels;
 pub mod crypto;
 mod login;
@@ -90,16 +91,51 @@ pub fn routes() -> Router<AppState> {
             ),
         )
         .route(
+            "/api/v1/users/self/communication_channels/push",
+            ported(delete(cc_extra::delete_push_token)),
+        )
+        .route(
             "/api/v1/users/{user_id}/communication_channels/{id}",
-            ported(delete(communication_channels::destroy_by_id)),
+            ported(
+                delete(communication_channels::destroy_by_id)
+                    .post(cc_extra::reset_bounce_count),
+            ),
         )
         .route(
             "/api/v1/users/{user_id}/communication_channels/{type}/{address}",
             ported(delete(communication_channels::destroy_by_type_address)),
         )
         .route(
+            "/api/v1/accounts/{account_id}/bounced_communication_channels",
+            ported(get(cc_extra::bouncing_report_json)),
+        )
+        .route(
+            "/api/v1/accounts/{account_id}/bounced_communication_channels.csv",
+            ported(get(cc_extra::bouncing_report_csv)),
+        )
+        .route(
+            "/api/v1/accounts/{account_id}/bounced_communication_channels/reset",
+            ported(post(cc_extra::bulk_reset_bounce_counts)),
+        )
+        .route(
+            "/api/v1/accounts/{account_id}/unconfirmed_communication_channels",
+            ported(get(cc_extra::unconfirmed_report_json)),
+        )
+        .route(
+            "/api/v1/accounts/{account_id}/unconfirmed_communication_channels.csv",
+            ported(get(cc_extra::unconfirmed_report_csv)),
+        )
+        .route(
+            "/api/v1/accounts/{account_id}/unconfirmed_communication_channels/confirm",
+            ported(post(cc_extra::bulk_confirm)),
+        )
+        .route(
             "/communication_channels",
-            ported(post(communication_channels::create_web)),
+            ported(get(cc_extra::index_web).post(communication_channels::create_web)),
+        )
+        .route(
+            "/communication_channels/{id}",
+            ported(delete(cc_extra::destroy_web)),
         )
         .route(
             "/confirmations/{user_id}/limit_reached",

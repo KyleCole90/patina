@@ -1,0 +1,673 @@
+//! Remaining `CommunicationChannelsController` write and report endpoints:
+//! - `DELETE /communication_channels/:id` (`destroy` web)
+//! - `DELETE /api/v1/users/self/communication_channels/push` (`delete_push_token`)
+//! - `POST   /api/v1/users/:user_id/communication_channels/:id` (`reset_bounce_count`)
+//! - `GET    /api/v1/accounts/:account_id/bounced_communication_channels[.csv]`
+//! - `GET    /api/v1/accounts/:account_id/unconfirmed_communication_channels[.csv]`
+//! - `POST   /api/v1/accounts/:account_id/bounced_communication_channels/reset`
+//! - `POST   /api/v1/accounts/:account_id/unconfirmed_communication_channels/confirm`
+
+use axum::extract::{Path, Request, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use canvas_db::auth_rows::{self as db, AuthCommChannelRow};
+use canvas_db::comm_channels_extra::{self as cdb, BulkFilter, BulkKind};
+use canvas_policy::ids::{AccountId, UserId};
+use chrono::{DateTime, NaiveDateTime, Utc};
+use serde_json::{Map, Value, json};
+
+use super::communication_channels::{
+    can_edit_own_comm_channels, can_manage_user_details, can_read_bounce_details,
+    communication_channel_json, extract_bounce_summary, reject_fake_student,
+};
+use super::{
+    Outcome, account_setting_bool, eval_policy, fmt_time, fmt_time_opt, parse_local_id,
+    resolve_user_id,
+};
+use crate::AppState;
+use crate::api::{self, ApiError, Call, Fallback};
+use crate::routes::auth::login_redirect::no_cache;
+
+fn is_xhr(req: &Request) -> bool {
+    req.headers()
+        .get("x-requested-with")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"))
+}
+
+fn wants_json(req: &Request) -> bool {
+    req.uri().path().ends_with(".json")
+        || req
+            .headers()
+            .get(header::ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|a| a.contains("application/json"))
+        || is_xhr(req)
+}
+
+fn finish_web(res: Response, xhr: bool) -> Response {
+    if xhr { res } else { no_cache(res) }
+}
+
+/// `CommunicationChannel#as_json` (excludes `:confirmation_code`).
+fn comm_channel_as_json(cc: &AuthCommChannelRow) -> Value {
+    let eff_type = if cc.path_type == "personal_email" {
+        "email"
+    } else {
+        cc.path_type.as_str()
+    };
+    let mut m = Map::new();
+    m.insert("id".into(), json!(cc.id));
+    m.insert("path".into(), json!(cc.path));
+    m.insert("path_type".into(), json!(eff_type));
+    m.insert("position".into(), json!(cc.position));
+    m.insert("user_id".into(), json!(cc.user_id));
+    m.insert("pseudonym_id".into(), json!(cc.pseudonym_id));
+    m.insert("bounce_count".into(), json!(cc.bounce_count));
+    m.insert("workflow_state".into(), json!(cc.workflow_state));
+    m.insert("created_at".into(), json!(fmt_time(cc.created_at)));
+    m.insert("updated_at".into(), json!(fmt_time(cc.updated_at)));
+    m.insert("build_pseudonym_on_confirm".into(), json!(cc.build_pseudonym_on_confirm));
+    m.insert("last_bounce_at".into(), fmt_time_opt(cc.last_bounce_at));
+    m.insert("last_bounce_details".into(), json!(cc.last_bounce_details));
+    m.insert("last_suppression_bounce_at".into(), fmt_time_opt(cc.last_suppression_bounce_at));
+    m.insert("last_transient_bounce_at".into(), fmt_time_opt(cc.last_transient_bounce_at));
+    m.insert("last_transient_bounce_details".into(), json!(cc.last_transient_bounce_details));
+    m.insert("confirmation_code_expires_at".into(), fmt_time_opt(cc.confirmation_code_expires_at));
+    m.insert("confirmation_sent_count".into(), json!(cc.confirmation_sent_count));
+    m.insert(
+        "root_account_ids".into(),
+        json!(cc.root_account_ids.as_deref().unwrap_or(&[])),
+    );
+    m.insert("confirmation_redirect".into(), json!(cc.confirmation_redirect));
+    json!({ "communication_channel": Value::Object(m) })
+}
+
+pub async fn index_web(State(app): State<AppState>, req: Request) -> Response {
+    let xhr = is_xhr(&req);
+    let json_fmt = wants_json(&req);
+    api::serve(app, req, move |call| index_web_action(call, json_fmt, xhr)).await
+}
+
+async fn index_web_action(call: Call, json_fmt: bool, xhr: bool) -> Outcome {
+    if call.ctx.login.is_none() && !json_fmt && !xhr {
+        return Err(Fallback("communication_channels web index without a login"));
+    }
+    let actor_id = match reject_fake_student(&call).await {
+        Ok(id) => id,
+        Err(res) => return res,
+    };
+    let Some(raw_uid) = call.params.get("user_id").filter(|s| !s.is_empty()) else {
+        return Err(Fallback("communication_channels web index missing user_id 404"));
+    };
+    let pool = call.ctx.app.db.default_pool();
+    let Some(target_user_id) = resolve_user_id(pool, raw_uid, actor_id).await? else {
+        return Err(Fallback("communication_channels web index user not found 404"));
+    };
+    let allowed = eval_policy(&call.ctx, &[actor_id, target_user_id], &[], |p| {
+        p.facts
+            .users
+            .get(&UserId(target_user_id))
+            .is_some_and(|u| p.grants(u, Some(UserId(actor_id)), "read"))
+    })
+    .await?;
+    if !allowed {
+        if !json_fmt && !xhr {
+            return Err(Fallback("communication_channels web index unauthorized HTML"));
+        }
+        return Ok(finish_web(
+            crate::routes::courses::unauthorized(&call),
+            xhr,
+        ));
+    }
+    // Rails calls `api_v1_communication_channels_url` without `:user_id` -> 500
+    Err(Fallback("communication_channels web index Rails UrlGenerationError 500"))
+}
+
+pub async fn destroy_web(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Response {
+    let xhr = is_xhr(&req);
+    let json_fmt = wants_json(&req);
+    api::serve(app, req, move |call| destroy_web_action(call, id, json_fmt, xhr)).await
+}
+
+async fn destroy_web_action(call: Call, raw_id: String, json_fmt: bool, xhr: bool) -> Outcome {
+    if call.ctx.login.is_none() && !json_fmt && !xhr {
+        return Err(Fallback("communication_channels web destroy without a login"));
+    }
+    let actor_id = match reject_fake_student(&call).await {
+        Ok(id) => id,
+        Err(res) => return res,
+    };
+    let pool = call.ctx.app.db.default_pool();
+    let Some(cc_id) = parse_local_id(&raw_id)? else {
+        return Err(Fallback("communication_channels web destroy not found"));
+    };
+    let Some(cc) = db::find_comm_channel_by_id_for_user(pool, actor_id, cc_id, true)
+        .await
+        .map_err(|_| Fallback("db error"))?
+    else {
+        return Err(Fallback("communication_channels web destroy not found"));
+    };
+
+    let manage_details = can_manage_user_details(&call.ctx, actor_id, actor_id).await?;
+    let allowed = if manage_details {
+        true
+    } else if can_edit_own_comm_channels(&call.ctx, actor_id, actor_id).await? {
+        let imported = db::comm_channel_is_imported(pool, cc.id)
+            .await
+            .map_err(|_| Fallback("db error"))?;
+        if !imported {
+            true
+        } else {
+            let root = db::find_account(pool, call.ctx.domain_root_account.id)
+                .await
+                .map_err(|_| Fallback("db error"))?;
+            account_setting_bool(
+                root.as_ref().and_then(|a| a.settings.as_deref()),
+                "edit_institution_email",
+                true,
+            )
+        }
+    } else {
+        false
+    };
+    if !allowed {
+        if !json_fmt && !xhr {
+            return Err(Fallback("communication_channels web destroy unauthorized HTML"));
+        }
+        return Ok(finish_web(call.error(ApiError::Unauthorized), xhr));
+    }
+
+    if cc.path_type == "sms"
+        && let Some(u) = db::find_user(pool, actor_id)
+            .await
+            .map_err(|_| Fallback("db error"))?
+        && u.otp_communication_channel_id == Some(cc.id)
+    {
+        let res = call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({ "workflow_state": ["Can't remove a user's SMS that is used for one time passwords"] }),
+        ));
+        return Ok(finish_web(res, xhr));
+    }
+
+    let now = call.ctx.clock.now_naive();
+    let retired = db::retire_comm_channel(pool, cc.id, now)
+        .await
+        .map_err(|_| Fallback("db retire communication_channel error"))?;
+    let _ = db::touch_user(pool, actor_id, now).await;
+
+    Ok(finish_web(call.json(comm_channel_as_json(&retired)), xhr))
+}
+
+pub async fn reset_bounce_count(
+    State(app): State<AppState>,
+    Path((user_id, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, move |call| reset_bounce_count_action(call, user_id, id)).await
+}
+
+async fn reset_bounce_count_action(call: Call, raw_user_id: String, raw_id: String) -> Outcome {
+    if call.ctx.login.as_ref().is_some_and(|l| l.real.is_some()) {
+        return Err(Fallback("masquerading"));
+    }
+    let actor_id = match reject_fake_student(&call).await {
+        Ok(id) => id,
+        Err(res) => return res,
+    };
+    let pool = call.ctx.app.db.default_pool();
+    let Some(target_user_id) = resolve_user_id(pool, &raw_user_id, actor_id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let Some(cc_id) = parse_local_id(&raw_id)? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let Some(cc) = db::find_comm_channel_by_id_for_user(pool, target_user_id, cc_id, true)
+        .await
+        .map_err(|_| Fallback("db error"))?
+    else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let allowed = can_read_bounce_details(&call.ctx, actor_id).await?;
+    if !allowed {
+        return Ok(call.error(ApiError::Unauthorized));
+    }
+    let now = call.ctx.clock.now_naive();
+    let updated = cdb::reset_comm_channel_bounce_count(pool, cc.id, now)
+        .await
+        .map_err(|_| Fallback("db reset_bounce_count error"))?;
+    Ok(call.json(communication_channel_json(&updated, true)))
+}
+
+pub async fn delete_push_token(State(app): State<AppState>, req: Request) -> Response {
+    api::serve_json(app, req, delete_push_token_action).await
+}
+
+async fn delete_push_token_action(call: Call) -> Outcome {
+    let actor_id = match reject_fake_student(&call).await {
+        Ok(id) => id,
+        Err(res) => return res,
+    };
+    let pool = call.ctx.app.db.default_pool();
+    let Some(_cc_id) = cdb::find_unretired_push_channel(pool, actor_id)
+        .await
+        .map_err(|_| Fallback("db error"))?
+    else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let Some(push_token) = call.params.get("push_token") else {
+        // Rails calls `nil.downcase` -> 500
+        return Err(Fallback("delete_push_token missing push_token"));
+    };
+    if cdb::user_has_notification_endpoint(pool, actor_id, push_token)
+        .await
+        .map_err(|_| Fallback("db error"))?
+    {
+        // `after_destroy :delete_platform_endpoint` calls AWS SNS
+        return Err(Fallback("delete_push_token SNS delete_platform_endpoint"));
+    }
+    let now = call.ctx.clock.now_naive();
+    let _ = db::touch_user(pool, actor_id, now).await;
+    Ok(call.json(json!({ "success": true })))
+}
+
+pub async fn bouncing_report_json(
+    State(app): State<AppState>,
+    Path(account_id): Path<String>,
+    req: Request,
+) -> Response {
+    let wants_csv = req
+        .headers()
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|a| a.contains("text/csv") && !a.contains("application/json"));
+    api::serve(app, req, move |call| {
+        bulk_report_action(call, account_id, BulkKind::Bounced, wants_csv)
+    })
+    .await
+}
+
+pub async fn bouncing_report_csv(
+    State(app): State<AppState>,
+    Path(account_id): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, move |call| {
+        bulk_report_action(call, account_id, BulkKind::Bounced, true)
+    })
+    .await
+}
+
+pub async fn unconfirmed_report_json(
+    State(app): State<AppState>,
+    Path(account_id): Path<String>,
+    req: Request,
+) -> Response {
+    let wants_csv = req
+        .headers()
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|a| a.contains("text/csv") && !a.contains("application/json"));
+    api::serve(app, req, move |call| {
+        bulk_report_action(call, account_id, BulkKind::Unconfirmed, wants_csv)
+    })
+    .await
+}
+
+pub async fn unconfirmed_report_csv(
+    State(app): State<AppState>,
+    Path(account_id): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, move |call| {
+        bulk_report_action(call, account_id, BulkKind::Unconfirmed, true)
+    })
+    .await
+}
+
+pub async fn bulk_reset_bounce_counts(
+    State(app): State<AppState>,
+    Path(account_id): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, move |call| {
+        bulk_action_perform(call, account_id, BulkKind::Bounced)
+    })
+    .await
+}
+
+pub async fn bulk_confirm(
+    State(app): State<AppState>,
+    Path(account_id): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, move |call| {
+        bulk_action_perform(call, account_id, BulkKind::Unconfirmed)
+    })
+    .await
+}
+
+async fn resolve_account_id(call: &Call, raw: &str) -> Result<Option<i64>, Fallback> {
+    if raw == "self" {
+        return Ok(Some(call.ctx.domain_root_account.id));
+    }
+    let Some(id) = parse_local_id(raw)? else {
+        return Ok(None);
+    };
+    let pool = call.ctx.app.db.default_pool();
+    let acct = db::find_account(pool, id)
+        .await
+        .map_err(|_| Fallback("db error"))?;
+    Ok(acct.map(|a| a.id))
+}
+
+fn parse_bulk_ts(raw: Option<&str>) -> Result<Option<NaiveDateTime>, Fallback> {
+    let Some(s) = raw.filter(|s| !s.trim().is_empty()) else {
+        return Ok(None);
+    };
+    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+        return Ok(Some(dt.with_timezone(&Utc).naive_utc()));
+    }
+    if let Ok(ndt) = NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S") {
+        return Ok(Some(ndt));
+    }
+    Err(Fallback("bulk communication_channels time parse"))
+}
+
+fn path_description<'a>(path_type: &str, path: &'a str) -> &'a str {
+    if path_type == "push" {
+        "For All Devices"
+    } else {
+        path
+    }
+}
+
+fn write_csv_row(out: &mut String, fields: &[&str]) {
+    for (i, field) in fields.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        if field.contains([',', '"', '\n', '\r']) {
+            out.push('"');
+            for ch in field.chars() {
+                if ch == '"' {
+                    out.push_str("\"\"");
+                } else {
+                    out.push(ch);
+                }
+            }
+            out.push('"');
+        } else {
+            out.push_str(field);
+        }
+    }
+    out.push('\n');
+}
+
+async fn bulk_report_action(
+    call: Call,
+    raw_account: String,
+    kind: BulkKind,
+    csv: bool,
+) -> Outcome {
+    let actor_id = match reject_fake_student(&call).await {
+        Ok(id) => id,
+        Err(res) => return res,
+    };
+    let Some(account_id) = resolve_account_id(&call, &raw_account).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let allowed = eval_policy(&call.ctx, &[actor_id], &[account_id], |p| {
+        p.grants(
+            p.account(AccountId(account_id)),
+            Some(UserId(actor_id)),
+            "view_bounced_emails",
+        )
+    })
+    .await?;
+    if !allowed {
+        return Ok(call.error(ApiError::Unauthorized));
+    }
+
+    let after = parse_bulk_ts(call.params.get("after"))?;
+    let before = parse_bulk_ts(call.params.get("before"))?;
+    let pattern_owned = call
+        .params
+        .get("pattern")
+        .filter(|s| !s.is_empty())
+        .map(|s| s.replace('*', "%"));
+    let path_type = call.params.get("path_type").filter(|s| !s.is_empty());
+    let with_invalid_paths = call.params.has("with_invalid_paths")
+        && call.params.get("with_invalid_paths").is_some_and(|v| !v.is_empty() && v != "false" && v != "0");
+    let desc = call
+        .params
+        .get("order")
+        .is_some_and(|o| o.eq_ignore_ascii_case("desc"));
+    let limit = match kind {
+        BulkKind::Bounced => 1000,
+        BulkKind::Unconfirmed => 10_000,
+    };
+
+    let pool = call.ctx.app.db.default_pool();
+    let rows = cdb::query_bulk_channels(
+        pool,
+        &BulkFilter {
+            account_id,
+            kind,
+            after,
+            before,
+            pattern: pattern_owned.as_deref(),
+            path_type,
+            with_invalid_paths,
+            desc,
+            limit,
+        },
+    )
+    .await
+    .map_err(|_| Fallback("db bulk comm channels query"))?;
+
+    let headers: Vec<&str> = match kind {
+        BulkKind::Bounced => vec![
+            "User ID",
+            "Name",
+            "Communication channel ID",
+            "Type",
+            "Path",
+            "Date of most recent bounce",
+            "Bounce reason",
+        ],
+        BulkKind::Unconfirmed => vec![
+            "User ID",
+            "Name",
+            "Communication channel ID",
+            "Type",
+            "Path",
+            "Created at",
+        ],
+    };
+
+    if csv {
+        let mut out = String::new();
+        write_csv_row(&mut out, &headers);
+        for r in &rows {
+            let eff_type = if r.path_type == "personal_email" {
+                "email"
+            } else {
+                r.path_type.as_str()
+            };
+            let uid = r.user_id.to_string();
+            let cid = r.id.to_string();
+            let uname = r.user_name.as_deref().unwrap_or("");
+            let pdesc = path_description(eff_type, &r.path);
+            match kind {
+                BulkKind::Bounced => {
+                    let bounce_at = r.last_bounce_at.map(fmt_time).unwrap_or_default();
+                    let summary = extract_bounce_summary(r.last_bounce_details.as_deref());
+                    let summary_s = summary.as_str().unwrap_or("");
+                    write_csv_row(&mut out, &[&uid, uname, &cid, eff_type, pdesc, &bounce_at, summary_s]);
+                }
+                BulkKind::Unconfirmed => {
+                    let created = fmt_time(r.created_at);
+                    write_csv_row(&mut out, &[&uid, uname, &cid, eff_type, pdesc, &created]);
+                }
+            }
+        }
+        let mut res = (StatusCode::OK, out).into_response();
+        res.headers_mut()
+            .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/csv"));
+        res.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("max-age=0, private, must-revalidate"),
+        );
+        Ok(res)
+    } else {
+        let mut data: Vec<Value> = Vec::with_capacity(rows.len() + 1);
+        data.push(json!(headers));
+        for r in &rows {
+            let eff_type = if r.path_type == "personal_email" {
+                "email"
+            } else {
+                r.path_type.as_str()
+            };
+            let pdesc = path_description(eff_type, &r.path);
+            let row_vals = match kind {
+                BulkKind::Bounced => {
+                    let bounce_at = fmt_time_opt(r.last_bounce_at);
+                    let summary = extract_bounce_summary(r.last_bounce_details.as_deref());
+                    json!([
+                        r.user_id.to_string(),
+                        r.user_name,
+                        r.id.to_string(),
+                        eff_type,
+                        pdesc,
+                        bounce_at,
+                        summary,
+                    ])
+                }
+                BulkKind::Unconfirmed => {
+                    json!([
+                        r.user_id.to_string(),
+                        r.user_name,
+                        r.id.to_string(),
+                        eff_type,
+                        pdesc,
+                        fmt_time(r.created_at),
+                    ])
+                }
+            };
+            data.push(row_vals);
+        }
+        let body = serde_json::to_string(&data).unwrap_or_else(|_| "[]".to_string());
+        let mut res = (StatusCode::OK, body).into_response();
+        res.headers_mut()
+            .insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        res.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("max-age=0, private, must-revalidate"),
+        );
+        Ok(res)
+    }
+}
+
+async fn bulk_action_perform(call: Call, raw_account: String, kind: BulkKind) -> Outcome {
+    let actor_id = match reject_fake_student(&call).await {
+        Ok(id) => id,
+        Err(res) => return res,
+    };
+    let allowed = can_read_bounce_details(&call.ctx, actor_id).await?;
+    if !allowed {
+        return Ok(call.error(ApiError::Unauthorized));
+    }
+    let Some(account_id) = resolve_account_id(&call, &raw_account).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    let after = parse_bulk_ts(call.params.get("after"))?;
+    let before = parse_bulk_ts(call.params.get("before"))?;
+    let raw_pattern = call.params.get("pattern").filter(|s| !s.is_empty());
+    let pattern_owned = raw_pattern.map(|s| s.replace('*', "%"));
+    let path_type = call.params.get("path_type").filter(|s| !s.is_empty());
+    let with_invalid_paths = call.params.has("with_invalid_paths")
+        && call.params.get("with_invalid_paths").is_some_and(|v| !v.is_empty() && v != "false" && v != "0");
+    let desc = call
+        .params
+        .get("order")
+        .is_some_and(|o| o.eq_ignore_ascii_case("desc"));
+
+    let pool = call.ctx.app.db.default_pool();
+    match kind {
+        BulkKind::Unconfirmed => {
+            let count = cdb::bulk_confirm_channels(
+                pool,
+                &BulkFilter {
+                    account_id,
+                    kind,
+                    after,
+                    before,
+                    pattern: pattern_owned.as_deref(),
+                    path_type,
+                    with_invalid_paths,
+                    desc,
+                    limit: 10_000,
+                },
+            )
+            .await
+            .map_err(|_| Fallback("db bulk_confirm error"))?;
+            Ok(call.json(json!({ "confirmed_count": count })))
+        }
+        BulkKind::Bounced => {
+            if after.is_some() || before.is_some() || raw_pattern.is_some() || path_type.is_some() {
+                return Err(Fallback("bulk_reset_bounce_counts with filter YAML"));
+            }
+            let count = cdb::count_bulk_channels(
+                pool,
+                &BulkFilter {
+                    account_id,
+                    kind,
+                    after,
+                    before,
+                    pattern: None,
+                    path_type: None,
+                    with_invalid_paths,
+                    desc,
+                    limit: 1000,
+                },
+            )
+            .await
+            .map_err(|_| Fallback("db bulk_reset count error"))?;
+            let order_sym = if desc { ":desc" } else { ":asc" };
+            let handler = format!(
+                "--- !ruby/struct:Delayed::PerformableMethod\n\
+object: !ruby/object:CommunicationChannel::BulkActions::ResetBounceCounts\n\
+  account: !ruby/ActiveRecord:Account {account_id}\n\
+  pattern: \n\
+  path_type: \n\
+  with_invalid_paths: {with_invalid_paths}\n\
+  order: {order_sym}\n\
+method: :reset_bounce_counts!\n\
+args: []\n\
+kwargs: {{}}\n\
+fail_cb: \n\
+permanent_fail_cb: \n\
+sender: \n\
+sender_is_object: true\n\
+sender_is_class: false\n"
+            );
+            let now = call.ctx.clock.now_naive();
+            cdb::enqueue_raw_delayed_job(
+                pool,
+                &handler,
+                "CommunicationChannel::BulkActions::ResetBounceCounts#reset_bounce_counts!",
+                now,
+            )
+            .await
+            .map_err(|_| Fallback("db bulk_reset enqueue error"))?;
+            Ok(call.json(json!({ "scheduled_reset_approximate_count": count })))
+        }
+    }
+}

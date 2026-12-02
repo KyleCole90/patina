@@ -1,0 +1,480 @@
+//! `ContextController#undelete_index` and `#undelete_item` for courses and groups:
+//! - `GET  /courses/:course_id/undelete`
+//! - `GET  /groups/:group_id/undelete`
+//! - `POST /courses/:course_id/undelete/:asset_string`
+//! - `POST /groups/:group_id/undelete/:asset_string`
+
+use axum::extract::{Path, Request, State};
+use axum::http::HeaderMap;
+use axum::response::Response;
+use canvas_db::undelete_rows::{self as udb, DeletedItemRow};
+use canvas_policy::enrollment_facts::GroupScope;
+use canvas_policy::ids::{CourseId, UserId};
+use chrono::NaiveDateTime;
+use serde_json::{Value, json};
+
+use crate::AppState;
+use crate::api::{self, ApiError, Call, Fallback};
+use crate::page::{self, CourseShell, GroupShell, Page, Req, Shell};
+use crate::redirect::html_escape;
+use crate::routes::auth::login_redirect::no_cache;
+use crate::routes::courses::{Perm, accept_language, english, unauthorized};
+
+fn is_xhr(req: &Request) -> bool {
+    req.headers()
+        .get("x-requested-with")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"))
+}
+
+fn wants_json(req: &Request) -> bool {
+    req.uri().path().ends_with(".json")
+        || req
+            .headers()
+            .get(axum::http::header::ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|a| a.contains("application/json"))
+        || is_xhr(req)
+}
+
+fn parse_id(raw: &str) -> Result<i64, Fallback> {
+    raw.parse().map_err(|_| Fallback("non-numeric id"))
+}
+
+pub async fn course_undelete_index(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| {
+        course_undelete_page(req, course_id, headers)
+    })
+    .await
+}
+
+pub async fn group_undelete_index(
+    State(app): State<AppState>,
+    Path(group_id): Path<String>,
+    req: Request,
+) -> Response {
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| {
+        group_undelete_page(req, group_id, headers)
+    })
+    .await
+}
+
+const UNDELETE_STYLE: &str = r#"
+<style>
+#deleted_items_list {
+  max-width: 600px;
+}
+#deleted_items_list li {
+  padding: 5px;
+}
+#deleted_items_list li:hover {
+  background-color: #eee;
+  -moz-border-radius: 5px;
+}
+#deleted_items_list li .links {
+  float: right;
+}
+#deleted_items_list li .name {
+  font-weight: bold;
+  font-side: 1.1em;
+}
+#deleted_items_list li .type {
+  margin-left: 20px;
+  font-style: italic;
+}
+#deleted_items_list li .details {
+  font-size: 0.8em;
+  margin: 5px 20px;
+}
+#deleted_items_list li .dates {
+  font-size: 0.8em;
+  margin: 5px 30px;
+  font-style: italic;
+}
+#deleted_items_list li .dates td {
+  padding-right: 5px;
+}
+
+</style>
+
+<h2>Restore Deleted Items</h2>
+Keep in mind that some items may have lost some of their associated data when they were deleted.  Make sure you confirm the results of any restores you perform.
+<ul id="deleted_items_list" class="unstyled_list">
+"#;
+
+fn render_undelete_html(
+    _base_url: &str,
+    ctx_prefix: &str,
+    items: &[DeletedItemRow],
+    tz: &str,
+    now: NaiveDateTime,
+) -> Result<String, Fallback> {
+    if !items.is_empty() && !matches!(tz, "UTC" | "Etc/UTC" | "") {
+        return Err(Fallback("undelete_index non-UTC timestamps"));
+    }
+    let mut out = String::from(UNDELETE_STYLE);
+    for item in items {
+        if item.kind == "enrollment" {
+            return Err(Fallback("undelete_index enrollment item"));
+        }
+        if item
+            .details
+            .as_deref()
+            .is_some_and(|d| !d.is_empty() && (d.contains('<') || d.contains('&') || d.chars().count() > 200))
+        {
+            return Err(Fallback("undelete_index html/long details"));
+        }
+        let asset_str = format!("{}_{}", item.asset_prefix, item.id);
+        let href = format!("{ctx_prefix}/undelete/{asset_str}");
+        let name = match item.display_name.as_deref() {
+            Some(n) => html_escape(n),
+            None => format!("{}:{}", item.class_name, item.id),
+        };
+        let details = item.details.as_deref().map(html_escape).unwrap_or_default();
+        let created_s = html_escape(&canvas_serializers::locked_for::datetime_string_event(
+            item.created_at,
+            now,
+        ));
+        let updated_s = html_escape(&canvas_serializers::locked_for::datetime_string_event(
+            item.updated_at,
+            now,
+        ));
+        out.push_str(&format!(
+            "<li class=\"item\">\n  <div class=\"links\">\n    <a class=\"restore_link btn\" href=\"{href}\">restore</a>\n  </div>\n  <div class=\"name\">\n      {name}\n  </div>\n  <div class=\"type\">\n    {}\n  </div>\n  <div class=\"details\">\n      {details}\n  </div>\n  <table class=\"dates\">\n    <tr>\n      <td>created</td>\n      <td>{created_s}</td>\n    </tr><tr>\n      <td>last updated</td>\n      <td>{updated_s}</td>\n    </tr>\n  </table>\n</li>\n",
+            item.class_name
+        ));
+    }
+    out.push_str("\n</ul>\n");
+    Ok(out)
+}
+
+async fn course_undelete_page(
+    req: Req,
+    raw_course: String,
+    headers: HeaderMap,
+) -> Result<Response, Fallback> {
+    let cid = parse_id(&raw_course)?;
+    let shell = Shell::load(&req).await?;
+    let extra = &[
+        "manage_course_content_add",
+        "manage_course_content_edit",
+        "manage_course_content_delete",
+        "manage_groups_delete",
+        "manage_tags_delete",
+    ];
+    let ctx = CourseShell::load(&req, &shell, cid, extra).await?;
+    let allowed = ctx.can("manage_course_content_add")
+        || ctx.can("manage_course_content_edit")
+        || ctx.can("manage_course_content_delete");
+    if !allowed {
+        let opts = crate::routes::discussions::pages::CourseUnauthOpts {
+            js_env_from_view: true,
+            ..Default::default()
+        };
+        return crate::routes::discussions::pages::render_course_unauthorized(
+            &req, &shell, ctx, &headers, opts,
+        )
+        .await;
+    }
+    let pool = req.ctx.app.db.default_pool();
+    let items = udb::course_deleted_items(
+        pool,
+        cid,
+        ctx.can("manage_groups_delete"),
+        ctx.can("manage_tags_delete"),
+    )
+    .await?;
+    let content = render_undelete_html(
+        &shell.base_url,
+        &format!("/courses/{cid}"),
+        &items,
+        &shell.time_zone,
+        req.ctx.clock.now_naive(),
+    )?;
+    let page = Page {
+        js_env_from_view: true,
+        ..ctx.page(Page {
+            title: None,
+            js_bundles: vec!["context_undelete_item"],
+            content,
+            ..Page::default()
+        })
+    };
+    page::render(&req, &shell, page).await
+}
+
+async fn group_undelete_page(
+    req: Req,
+    raw_group: String,
+    headers: HeaderMap,
+) -> Result<Response, Fallback> {
+    let gid = parse_id(&raw_group)?;
+    let shell = Shell::load(&req).await?;
+    let extra = &[
+        "manage_course_content_add",
+        "manage_course_content_edit",
+        "manage_course_content_delete",
+    ];
+    let ctx = GroupShell::load(&req, &shell, gid, extra).await?;
+    let allowed = ctx.can("manage_course_content_add")
+        || ctx.can("manage_course_content_edit")
+        || ctx.can("manage_course_content_delete");
+    if !allowed {
+        let public = ctx
+            .group
+            .is_public
+            .unwrap_or(false)
+            .then(|| ctx.group.name.clone().unwrap_or_default());
+        let wrap = Box::new(move |p| Page {
+            js_env_from_view: true,
+            ..ctx.page(p)
+        });
+        return crate::routes::groups_collab::pages::render_unauthorized_page(
+            &req,
+            &shell,
+            &headers,
+            wrap,
+            public.as_deref(),
+            None,
+            true,
+        )
+        .await;
+    }
+    let pool = req.ctx.app.db.default_pool();
+    let items = udb::group_deleted_items(pool, gid).await?;
+    let content = render_undelete_html(
+        &shell.base_url,
+        &format!("/groups/{gid}"),
+        &items,
+        &shell.time_zone,
+        req.ctx.clock.now_naive(),
+    )?;
+    let page = Page {
+        js_env_from_view: true,
+        ..ctx.page(Page {
+            title: None,
+            js_bundles: vec!["context_undelete_item"],
+            content,
+            ..Page::default()
+        })
+    };
+    page::render(&req, &shell, page).await
+}
+
+pub async fn course_undelete_item(
+    State(app): State<AppState>,
+    Path((course_id, asset_string)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let json_fmt = wants_json(&req);
+    let xhr = is_xhr(&req);
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        undelete_item_action(call, true, course_id, asset_string, json_fmt, xhr, lang)
+    })
+    .await
+}
+
+pub async fn group_undelete_item(
+    State(app): State<AppState>,
+    Path((group_id, asset_string)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let json_fmt = wants_json(&req);
+    let xhr = is_xhr(&req);
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        undelete_item_action(call, false, group_id, asset_string, json_fmt, xhr, lang)
+    })
+    .await
+}
+
+fn finish_web(res: Response, xhr: bool) -> Response {
+    if xhr { res } else { no_cache(res) }
+}
+
+fn fmt_ts(dt: NaiveDateTime) -> String {
+    dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()
+}
+
+fn fmt_ts_opt(dt: Option<NaiveDateTime>) -> Value {
+    dt.map_or(Value::Null, |d| json!(fmt_ts(d)))
+}
+
+async fn undelete_item_action(
+    call: Call,
+    is_course: bool,
+    raw_ctx: String,
+    asset_string: String,
+    json_fmt: bool,
+    xhr: bool,
+    lang: Option<String>,
+) -> Result<Response, Fallback> {
+    if call.ctx.login.is_none() && !json_fmt && !xhr {
+        return Err(Fallback("undelete_item without a login"));
+    }
+    english(&call, lang.as_deref()).await?;
+    let Some(login) = &call.ctx.login else {
+        return Ok(call.error(ApiError::Unauthenticated));
+    };
+    if login.real.is_some() {
+        return Err(Fallback("masquerading"));
+    }
+    let me = login.user.id;
+    let ctx_id = parse_id(&raw_ctx)?;
+    let pool = call.ctx.app.db.default_pool();
+
+    // Verify context exists and check `:manage_course_content_add`
+    let (can_add, can_del_gc, can_del_tags) = if is_course {
+        let Some(_course) = canvas_db::groups_collab_store::find_course(pool, ctx_id).await? else {
+            return Err(Fallback("undelete_item course not found"));
+        };
+        let scope = GroupScope {
+            users: vec![UserId(me)],
+            courses: vec![CourseId(ctx_id)],
+            ..Default::default()
+        };
+        let mut perm = Perm::load(&call, &scope).await?;
+        perm.ask(|p| {
+            let c = &p.facts.courses[&CourseId(ctx_id)];
+            let u = Some(UserId(me));
+            (
+                p.grants(c, u, "manage_course_content_add"),
+                p.grants(c, u, "manage_groups_delete"),
+                p.grants(c, u, "manage_tags_delete"),
+            )
+        })
+        .await?
+    } else {
+        let Some(_group) = canvas_db::groups_collab_store::find_group(pool, ctx_id).await? else {
+            return Err(Fallback("undelete_item group not found"));
+        };
+        let scope = GroupScope {
+            users: vec![UserId(me)],
+            groups: vec![ctx_id],
+            ..Default::default()
+        };
+        let mut perm = Perm::load(&call, &scope).await?;
+        let can_add = perm
+            .ask(|p| {
+                p.facts
+                    .group_facts
+                    .groups
+                    .get(&ctx_id)
+                    .is_some_and(|g| p.grants(g, Some(UserId(me)), "manage_course_content_add"))
+            })
+            .await?;
+        (can_add, false, false)
+    };
+
+    if !can_add {
+        if !json_fmt && !xhr {
+            return Err(Fallback("undelete_item unauthorized HTML"));
+        }
+        return Ok(finish_web(unauthorized(&call), xhr));
+    }
+
+    let Some((kind, raw_item_id)) = asset_string.rsplit_once('_') else {
+        return Err(Fallback("undelete_item invalid asset_string"));
+    };
+    let item_id: i64 = raw_item_id
+        .parse()
+        .map_err(|_| Fallback("undelete_item non-numeric item id"))?;
+    let now = call.ctx.clock.now_naive();
+
+    match (is_course, kind) {
+        (true, "group_category") => {
+            let Some(gc) = udb::find_group_category_any_state(pool, "Course", ctx_id, item_id).await? else {
+                if !json_fmt && !xhr {
+                    return Err(Fallback("undelete_item not found HTML"));
+                }
+                return Ok(finish_web(call.error(ApiError::NotFound), xhr));
+            };
+            let allowed = if gc.non_collaborative {
+                can_del_tags
+            } else {
+                can_del_gc
+            };
+            if !allowed {
+                if !json_fmt && !xhr {
+                    return Err(Fallback("undelete_item group_category unauthorized HTML"));
+                }
+                return Ok(finish_web(unauthorized(&call), xhr));
+            }
+            if udb::group_category_has_groups(pool, gc.id).await? {
+                return Err(Fallback("undelete_item group_category with groups"));
+            }
+            let restored = udb::restore_group_category(pool, gc.id, now).await?;
+            let body = json!({
+                "group_category": {
+                    "id": restored.id,
+                    "context_id": restored.context_id,
+                    "context_type": restored.context_type,
+                    "name": restored.name,
+                    "role": restored.role,
+                    "deleted_at": fmt_ts_opt(restored.deleted_at),
+                    "self_signup": restored.self_signup,
+                    "group_limit": restored.group_limit,
+                    "auto_leader": restored.auto_leader,
+                    "created_at": fmt_ts(restored.created_at),
+                    "updated_at": fmt_ts(restored.updated_at),
+                    "sis_source_id": restored.sis_source_id,
+                    "root_account_id": restored.root_account_id,
+                    "sis_batch_id": restored.sis_batch_id,
+                    "non_collaborative": restored.non_collaborative,
+                    "self_signup_end_at": fmt_ts_opt(restored.self_signup_end_at),
+                }
+            });
+            Ok(finish_web(call.json(body), xhr))
+        }
+        (true, "assignment_group") => {
+            let Some(ag) = udb::find_assignment_group_any_state(pool, ctx_id, item_id).await? else {
+                if !json_fmt && !xhr {
+                    return Err(Fallback("undelete_item not found HTML"));
+                }
+                return Ok(finish_web(call.error(ApiError::NotFound), xhr));
+            };
+            if udb::assignment_group_has_assignments(pool, ag.id).await? {
+                return Err(Fallback("undelete_item assignment_group with assignments"));
+            }
+            if ag
+                .integration_data
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty() && s.trim() != "--- {}")
+            {
+                return Err(Fallback("undelete_item assignment_group non-empty integration_data"));
+            }
+            let restored = udb::restore_assignment_group(pool, ag.id, now).await?;
+            let body = json!({
+                "assignment_group": {
+                    "id": restored.id,
+                    "name": restored.name,
+                    "context_id": restored.context_id,
+                    "context_type": restored.context_type,
+                    "position": restored.position,
+                    "assignment_weighting_scheme": restored.assignment_weighting_scheme,
+                    "created_at": fmt_ts(restored.created_at),
+                    "updated_at": fmt_ts(restored.updated_at),
+                    "workflow_state": restored.workflow_state,
+                    "group_weight": restored.group_weight,
+                    "cloned_item_id": restored.cloned_item_id,
+                    "context_code": restored.context_code,
+                    "sis_source_id": restored.sis_source_id,
+                    "rules": restored.rules,
+                    "migration_id": restored.migration_id,
+                    "default_assignment_name": restored.default_assignment_name,
+                    "integration_data": json!({}),
+                    "root_account_id": restored.root_account_id,
+                }
+            });
+            Ok(finish_web(call.json(body), xhr))
+        }
+        _ => Err(Fallback("undelete_item complex model restore")),
+    }
+}
