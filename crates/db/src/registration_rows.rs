@@ -188,3 +188,64 @@ pub async fn register(pool: &PgPool, r: &Registration<'_>) -> Result<i64, sqlx::
     tx.commit().await?;
     Ok(pseudonym_id)
 }
+
+/// `cc.confirm` and `@user.touch` in `User.transaction`, for a registered
+/// user confirming their own channel: `set_root_account_ids` from the user,
+/// then (the channel just went active) `NotificationPolicy.build_policies_for_channel`
+/// over `Notification.all` with each one's default frequency. `None` when the
+/// channel would also build a pseudonym (`build_pseudonym_on_confirm`).
+pub async fn confirm_registered_channel(
+    pool: &PgPool,
+    cc_id: i64,
+    user_id: i64,
+    frequency: impl Fn(Option<&str>) -> &'static str,
+    now: NaiveDateTime,
+) -> Result<Option<()>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let build: Option<bool> =
+        sqlx::query_scalar("SELECT build_pseudonym_on_confirm FROM public.communication_channels WHERE id = $1")
+            .bind(cc_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    if build == Some(true) {
+        return Ok(None);
+    }
+    sqlx::query(
+        "UPDATE public.communication_channels SET workflow_state = 'active', updated_at = $2,
+             root_account_ids = (SELECT root_account_ids FROM public.users WHERE id = $3)
+         WHERE id = $1",
+    )
+    .bind(cc_id)
+    .bind(now)
+    .bind(user_id)
+    .execute(&mut *tx)
+    .await?;
+    let has_policies: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM public.notification_policies WHERE communication_channel_id = $1)")
+            .bind(cc_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    if !has_policies {
+        let notifications: Vec<(i64, Option<String>)> =
+            sqlx::query_as("SELECT id, category FROM public.notifications").fetch_all(&mut *tx).await?;
+        for (id, category) in notifications {
+            sqlx::query(
+                "INSERT INTO public.notification_policies (notification_id, communication_channel_id, frequency, created_at, updated_at)
+                 VALUES ($1, $2, $3, $4, $4) ON CONFLICT DO NOTHING",
+            )
+            .bind(id)
+            .bind(cc_id)
+            .bind(frequency(category.as_deref()))
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+    sqlx::query("UPDATE public.users SET updated_at = $2 WHERE id = $1")
+        .bind(user_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(Some(()))
+}

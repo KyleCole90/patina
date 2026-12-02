@@ -131,7 +131,68 @@ fn plain_email(s: &str) -> bool {
 }
 
 async fn confirm_get(State(app): State<AppState>, Path(nonce): Path<String>, req: Request) -> Response {
-    page::serve(app, req, move |req| confirm_page(req, nonce)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| confirm_get_page(req, nonce, headers)).await
+}
+
+/// `confirm` for a logged-in user, else the registration form.
+async fn confirm_get_page(req: Req, nonce: String, headers: HeaderMap) -> Result<Response, Fallback> {
+    if req.ctx.login.is_some() && !req.fullpath.contains('?') {
+        return confirm_own_channel(&req, &nonce, &headers).await;
+    }
+    confirm_page(req, nonce).await
+}
+
+/// The `@user.registered? && cc.unconfirmed?` branch when `@current_user ==
+/// @user`: confirm the channel, touch the user, and redirect back with a
+/// flash (`redirect_back_or_default(user_profile_url(@current_user))`).
+async fn confirm_own_channel(req: &Req, nonce: &str, headers: &HeaderMap) -> Result<Response, Fallback> {
+    use super::auth::session_cookie::{SessionVal, marshal_hash};
+    let pool = req.ctx.app.db.default_pool();
+    let login = req.ctx.login.as_ref().ok_or(Fallback("confirm while logged in"))?;
+    let Some(cc) = db::channel_by_code(pool, nonce).await? else {
+        return Err(Fallback("confirm no channel"));
+    };
+    if cc.path_type != "email" || !plain_email(&cc.path) {
+        return Err(Fallback("confirm channel type or address"));
+    }
+    let user = canvas_db::auth_rows::find_user(pool, cc.user_id).await?.ok_or(Fallback("confirm user"))?;
+    if user.id != login.user.id || user.workflow_state != "registered" || cc.workflow_state != "unconfirmed" {
+        return Err(Fallback("confirm while logged in"));
+    }
+    // `infer_locale(user:, root_account:)` picks the flash's language
+    let root = canvas_db::auth_rows::find_account(pool, req.ctx.domain_root_account.id).await?;
+    let english = |l: Option<&str>| l.is_none_or(|l| l.is_empty() || l == "en");
+    if !english(user.locale.as_deref()) || !english(root.as_ref().and_then(|r| r.default_locale.as_deref())) {
+        return Err(Fallback("confirm while logged in, non-English"));
+    }
+    // an admin role's root account (`adminable_accounts`) would pick the locale
+    if root.is_none() || db::user_has_enrollments_or_admin(pool, user.id).await? {
+        return Err(Fallback("confirm while logged in, other root account"));
+    }
+    if user.preferences.as_deref().is_some_and(|p| p.contains("default_notifications_disabled")) {
+        return Err(Fallback("confirm default_notifications_disabled"));
+    }
+    let key = req.ctx.app.cookie_key.as_ref().ok_or(Fallback("confirm without a cookie key"))?;
+    let now_ts = req.ctx.clock.now().timestamp();
+    let mut sess = SessionHash::from_headers(key, headers, now_ts);
+    if sess.get("return_to").is_some() {
+        return Err(Fallback("confirm with return_to"));
+    }
+    let now = req.ctx.clock.now_naive();
+    db::confirm_registered_channel(pool, cc.id, user.id, |c| canvas_db::notify_store::default_frequency(c.unwrap_or("")), now)
+        .await?
+        .ok_or(Fallback("confirm build_pseudonym_on_confirm"))?;
+    sess.set(
+        "flash",
+        marshal_hash(vec![
+            ("discard", SessionVal::Array(Vec::new())),
+            ("flashes", marshal_hash(vec![("notice", SessionVal::str_utf8("Registration confirmed!"))])),
+        ]),
+    );
+    let mut res = super::modules::redirect_302(&format!("{}/about/{}", req.base_url(), user.id), true)?;
+    res.headers_mut().append(header::SET_COOKIE, sess.to_set_cookie(key, now_ts));
+    Ok(res)
 }
 
 async fn confirm_pseudonym_get(

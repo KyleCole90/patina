@@ -59,7 +59,7 @@ const FEED_TYPES: &[&str] = &[
 ];
 
 /// `Notification#default_frequency` for a user without `default_notifications_disabled`.
-fn default_frequency(category: &str) -> &'static str {
+pub fn default_frequency(category: &str) -> &'static str {
     match category {
         "All Submissions" | "Announcement Created By You" | "Announcement Reply" | "Calendar" | "Course Content"
         | "Conversation Created" | "Discussion" | "Files" | "Student Appointment Signups" | "TestNever" => "never",
