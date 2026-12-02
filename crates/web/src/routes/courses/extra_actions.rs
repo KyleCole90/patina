@@ -198,10 +198,11 @@ pub async fn student_view(
     Path(course_id): Path<String>,
     req: Request,
 ) -> Response {
+    let is_get = req.method() == axum::http::Method::GET;
     let lang = accept_language(&req);
     let headers = req.headers().clone();
     api::serve_json(app, req, move |call| {
-        student_view_action(call, course_id, None, headers, lang)
+        student_view_action(call, course_id, None, headers, lang, is_get)
     })
     .await
 }
@@ -211,10 +212,11 @@ pub async fn student_view_with_redirect(
     Path((course_id, redir)): Path<(String, String)>,
     req: Request,
 ) -> Response {
+    let is_get = req.method() == axum::http::Method::GET;
     let lang = accept_language(&req);
     let headers = req.headers().clone();
     api::serve_json(app, req, move |call| {
-        student_view_action(call, course_id, Some(redir), headers, lang)
+        student_view_action(call, course_id, Some(redir), headers, lang, is_get)
     })
     .await
 }
@@ -1782,6 +1784,7 @@ async fn student_view_action(
     redirect_to_referer_path: Option<String>,
     headers: HeaderMap,
     lang: Option<String>,
+    is_get: bool,
 ) -> Outcome {
     // Rack::MethodOverride: the masquerade bar's "Leave Student View" link
     // posts `_method=delete`, which Rails routes to leave_student_view,
@@ -1844,6 +1847,16 @@ async fn student_view_action(
     };
     let mut res = crate::redirect::found(&target);
     res.headers_mut().append(header::SET_COOKIE, sess_cookie);
+    if is_get {
+        res.headers_mut().insert(
+            header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-store"),
+        );
+        res.headers_mut().insert(
+            header::PRAGMA,
+            axum::http::HeaderValue::from_static("no-cache"),
+        );
+    }
     Ok(res)
 }
 

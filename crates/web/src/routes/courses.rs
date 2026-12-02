@@ -16,6 +16,7 @@ mod settings_html;
 pub(crate) use settings::new_quizzes_selection_update;
 mod show_index;
 pub(crate) mod tabs;
+mod w16_routes;
 mod writes;
 pub(crate) use writes::recalculate_course_enrollment_states_of;
 
@@ -300,15 +301,35 @@ pub fn routes() -> Router<AppState> {
             ported(post(extra_actions::enroll_users)),
         )
         .route(
+            "/api/v1/courses/{id}/dismiss_migration_limitation_message",
+            ported(post(w16_routes::dismiss_migration_limitation_msg)),
+        )
+        .route(
             "/courses/{course_id}/student_view",
             ported(
-                post(extra_actions::student_view)
+                get(extra_actions::student_view)
+                    .post(extra_actions::student_view)
                     .delete(extra_actions::leave_student_view),
             ),
         )
         .route(
             "/courses/{course_id}/student_view/{redirect_to_referer}",
-            ported(post(extra_actions::student_view_with_redirect)),
+            ported(
+                get(extra_actions::student_view_with_redirect)
+                    .post(extra_actions::student_view_with_redirect),
+            ),
+        )
+        .route(
+            "/courses/{course_id}/self_enrollment/{self_enrollment}",
+            ported(get(w16_routes::self_enrollment)),
+        )
+        .route(
+            "/courses/{course_id}/self_unenrollment/{self_unenrollment}",
+            ported(post(w16_routes::self_unenrollment)),
+        )
+        .route(
+            "/courses/{course_id}/re_send_invitations",
+            ported(post(w16_routes::re_send_invitations)),
         )
         .route("/courses/{course_id}/reset", ported(post(writes::web_reset_content)))
         .route(

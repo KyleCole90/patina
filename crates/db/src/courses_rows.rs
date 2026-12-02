@@ -5847,3 +5847,90 @@ pub async fn reset_test_student_destroy(pool: &PgPool, user_id: i64, now: NaiveD
     tx.commit().await?;
     Ok(pseudonym_id)
 }
+
+/// `course.quiz_migration_alert_for_user(user_id)&.destroy` (`courses#dismiss_migration_limitation_msg`).
+pub async fn delete_quiz_migration_alert(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<bool, sqlx::Error> {
+    let id: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM public.quiz_migration_alerts WHERE course_id = $1 AND user_id = $2 LIMIT 1",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some(id) = id else {
+        return Ok(false);
+    };
+    sqlx::query("DELETE FROM public.quiz_migration_alerts WHERE id = $1")
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(true)
+}
+
+/// `(self_enrollment_code, md5(uuid || '_for_' || id))` for `courses#self_enrollment`.
+pub async fn course_self_enrollment_codes(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<Option<(Option<String>, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT self_enrollment_code, md5(COALESCE(uuid, '') || '_for_' || id::text) \
+         FROM public.courses WHERE id = $1 AND workflow_state <> 'deleted' LIMIT 1",
+    )
+    .bind(course_id)
+    .fetch_optional(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct ContextEnrollmentRow {
+    pub id: i64,
+    pub user_id: i64,
+    pub root_account_id: i64,
+    pub workflow_state: String,
+    pub uuid: Option<String>,
+    pub self_enrolled: Option<bool>,
+    pub temporary_enrollment_source_user_id: Option<i64>,
+}
+
+/// `@context.enrollments.where(user_id:).joins(:enrollment_state).order(state_by_date_rank_sql, type_rank_sql).first`.
+pub async fn context_enrollment_for_user(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<Option<ContextEnrollmentRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT e.id, e.user_id, e.root_account_id, e.workflow_state, e.uuid, e.self_enrolled, \
+                e.temporary_enrollment_source_user_id \
+         FROM public.enrollments e \
+         JOIN public.enrollment_states es ON es.enrollment_id = e.id \
+         WHERE e.course_id = $1 AND e.user_id = $2 \
+         ORDER BY \
+           CASE es.state \
+             WHEN 'active' THEN 0 \
+             WHEN 'invited' THEN 1 \
+             WHEN 'creation_pending' THEN 2 \
+             WHEN 'completed' THEN 3 \
+             WHEN 'inactive' THEN 4 \
+             WHEN 'rejected' THEN 5 \
+             WHEN 'deleted' THEN 6 \
+             ELSE 7 END ASC, \
+           CASE e.type \
+             WHEN 'TeacherEnrollment' THEN 0 \
+             WHEN 'TaEnrollment' THEN 1 \
+             WHEN 'DesignerEnrollment' THEN 2 \
+             WHEN 'StudentEnrollment' THEN 3 \
+             WHEN 'StudentViewEnrollment' THEN 4 \
+             WHEN 'ObserverEnrollment' THEN 5 \
+             ELSE 6 END ASC, \
+           e.id ASC \
+         LIMIT 1",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+}
