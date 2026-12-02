@@ -1314,7 +1314,11 @@ pub async fn clear_syllabus_master_template_id(
     if entries.len() == before {
         return Ok(false);
     }
-    let encoded = yaml::encode(&yaml::Value::Hash(entries));
+    let encoded = if entries.is_empty() {
+        None
+    } else {
+        Some(yaml::encode(&yaml::Value::Hash(entries)))
+    };
     sqlx::query(
         "UPDATE public.courses SET settings = $2, updated_at = $3 WHERE id = $1",
     )
