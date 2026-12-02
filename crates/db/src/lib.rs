@@ -75,6 +75,7 @@ pub mod notifications;
 pub mod confirmations_store;
 pub mod outcomes_rubrics_rows;
 pub mod outcomes_rubrics_writes;
+pub mod rubric_assessments_extra;
 pub mod pages_store;
 pub mod user_content_store;
 pub mod page_env_store;

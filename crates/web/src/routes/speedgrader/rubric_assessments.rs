@@ -32,91 +32,140 @@ pub async fn create_rubric_assessment(
     req: Request,
 ) -> Response {
     api::serve_json(app, req, move |call| {
-        create_action(call, course_id, association_id)
+        upsert_course_action(call, course_id, Some(association_id), None)
     })
     .await
 }
 
-async fn create_action(
+pub(super) async fn upsert_course_action(
     call: Call,
     course_raw: String,
-    association_raw: String,
+    association_raw: Option<String>,
+    existing_id_raw: Option<String>,
 ) -> Outcome {
+    use canvas_db::rubric_assessments_extra as edb;
+
     let me = match require_user(&call) {
         Ok(u) => u,
         Err(res) => return Ok(res),
     };
     let Some(cid) = parse_id_or_404(&course_raw) else {
-        return Ok(not_found(&call));
+        return super::rubric_assessments_extra::ra_not_found(&call);
     };
-    let Some(assoc_id) = parse_id_or_404(&association_raw) else {
-        return Ok(not_found(&call));
+    let assoc_str = match association_raw.as_deref().or_else(|| call.params.get("rubric_association_id")) {
+        Some(s) if !s.is_empty() => s,
+        _ => return super::rubric_assessments_extra::ra_not_found(&call),
+    };
+    let Some(assoc_id) = parse_id_or_404(assoc_str) else {
+        return super::rubric_assessments_extra::ra_not_found(&call);
     };
     let pool = call.ctx.app.db.default_pool();
     let Some(course) = db::course_by_id(pool, cid).await? else {
-        return Ok(not_found(&call));
+        return super::rubric_assessments_extra::ra_not_found(&call);
     };
     let Some(assoc) = db::find_rubric_association_in_course(pool, course.id, assoc_id).await?
     else {
-        return Ok(not_found(&call));
-    };
-    if assoc.association_type != "Assignment" || assoc.purpose.as_deref() != Some("grading") {
-        return Err(Fallback("rubric_assessments#create non-assignment association"));
-    }
-    let Some(assignment) = db::assignment_by_id(pool, assoc.association_id).await? else {
-        return Ok(not_found(&call));
-    };
-    let Some(rubric) = db::find_rubric(pool, assoc.rubric_id).await? else {
-        return Ok(not_found(&call));
+        return super::rubric_assessments_extra::ra_not_found(&call);
     };
 
-    // If `id` param was passed on create (rare), fall back to Rails update flow
-    if call.params.get("id").is_some_and(|s| !s.is_empty()) {
-        return Err(Fallback("rubric_assessments#create with existing id"));
-    }
-
-    let Some(Param::Hash(ra_params)) = call.params.value("rubric_assessment") else {
-        return Ok(not_found(&call));
-    };
-
-    // Resolve `user_id` or `anonymous_id`
-    let target_user_id: i64 = if let Some(uid_p) = ra_params.get("user_id") {
-        match uid_p {
-            Param::Str(s) | Param::Num(s) => match parse_id_or_404(s) {
-                Some(id) => id,
-                None => return Ok(not_found(&call)),
-            },
-            _ => return Ok(not_found(&call)),
-        }
-    } else if let Some(anon_p) = ra_params.get("anonymous_id") {
-        let anon_str = match anon_p {
-            Param::Str(s) | Param::Num(s) if !s.is_empty() => s.as_str(),
-            _ => return Ok(not_found(&call)),
-        };
-        match db::find_submission_by_anonymous_id(pool, assignment.id, anon_str).await? {
-            Some(s) => s.user_id,
-            None => return Ok(not_found(&call)),
+    // `@assessment = @association.rubric_assessments.where(id: params[:id]).first`
+    let id_param = existing_id_raw
+        .as_deref()
+        .or_else(|| call.params.get("id"))
+        .filter(|s| !s.is_empty());
+    let existing_by_id = if let Some(raw) = id_param {
+        if let Some(ra_id) = parse_id_or_404(raw) {
+            edb::find_rubric_assessment_in_association(pool, assoc.id, ra_id).await?
+        } else {
+            None
         }
     } else {
-        return Ok(not_found(&call));
+        None
     };
 
-    let assessment_type = match ra_params.get("assessment_type") {
-        Some(Param::Str(s)) if !s.is_empty() => s.as_str(),
-        _ => return Err(Fallback("rubric_assessments#create missing assessment_type")),
-    };
-
-    if grade_as_group(&assignment) {
-        return Err(Fallback("rubric_assessments#create group assignment"));
+    if assoc.association_type != "Assignment" || assoc.purpose.as_deref() != Some("grading") {
+        return Err(Fallback("rubric_assessments#update non-assignment association"));
     }
+    let Some(assignment) = db::assignment_by_id(pool, assoc.association_id).await? else {
+        return super::rubric_assessments_extra::ra_not_found(&call);
+    };
+    let Some(rubric) = db::find_rubric(pool, assoc.rubric_id).await? else {
+        return super::rubric_assessments_extra::ra_not_found(&call);
+    };
 
+    let ra_params_opt = match call.params.value("rubric_assessment") {
+        Some(Param::Hash(h)) => Some(h),
+        _ => None,
+    };
+
+    // `user_id = @assessment.present? ? @assessment.user_id : resolve_user_id`
+    let target_user_id: i64 = if let Some(uid) = existing_by_id.as_ref().and_then(|ra| ra.user_id) {
+        uid
+    } else {
+        let Some(ra_params) = ra_params_opt else {
+            return super::rubric_assessments_extra::ra_not_found(&call);
+        };
+        if let Some(uid_p) = ra_params.get("user_id") {
+            match uid_p {
+                Param::Str(s) | Param::Num(s) => match parse_id_or_404(s) {
+                    Some(id) => id,
+                    None => return super::rubric_assessments_extra::ra_not_found(&call),
+                },
+                _ => return super::rubric_assessments_extra::ra_not_found(&call),
+            }
+        } else if let Some(anon_p) = ra_params.get("anonymous_id") {
+            let anon_str = match anon_p {
+                Param::Str(s) | Param::Num(s) if !s.is_empty() => s.as_str(),
+                _ => return super::rubric_assessments_extra::ra_not_found(&call),
+            };
+            match db::find_submission_by_anonymous_id(pool, assignment.id, anon_str).await? {
+                Some(s) => s.user_id,
+                None => return super::rubric_assessments_extra::ra_not_found(&call),
+            }
+        } else {
+            return super::rubric_assessments_extra::ra_not_found(&call);
+        }
+    };
+
+    let mut scope_users = vec![UserId(me)];
+    if let Some(ref ra) = existing_by_id {
+        if ra.assessor_id != me {
+            scope_users.push(UserId(ra.assessor_id));
+        }
+    }
     let scope = GroupScope {
-        users: vec![UserId(me)],
+        users: scope_users,
         accounts: vec![AccountId(course.account_id), AccountId(course.root_account_id)],
         courses: vec![CourseId(course.id)],
         ..Default::default()
     };
     let mut perm = SgPerm::load(&call, &scope).await?;
+
+    // `if @assessment && !authorized_action(@assessment, @current_user, :update)`
+    if let Some(ref ra) = existing_by_id {
+        let can_update = if ra.assessor_id == me {
+            true
+        } else {
+            let assessor_id = ra.assessor_id;
+            perm.ask(|p| {
+                course_grants(p, course.id, me, "manage_rubrics")
+                    && course_grants(p, course.id, assessor_id, "manage_rubrics")
+            })
+            .await?
+        };
+        if !can_update {
+            return Ok(unauthorized(&call));
+        }
+    }
+
+    let assessment_type_opt = ra_params_opt.and_then(|h| match h.get("assessment_type") {
+        Some(Param::Str(s)) if !s.is_empty() => Some(s.as_str()),
+        _ => None,
+    });
+
+    if grade_as_group(&assignment) {
+        return Err(Fallback("rubric_assessments#create group assignment"));
+    }
 
     let provisional = call
         .params
@@ -151,7 +200,7 @@ async fn create_action(
             db::incomplete_assessment_request_assessor_ids(pool, assoc.id, target_user_id).await?;
         if incomplete_assessors.contains(&me) {
             true
-        } else if assessment_type == "self_assessment"
+        } else if assessment_type_opt == Some("self_assessment")
             && assignment.rubric_self_assessment_enabled.unwrap_or(false)
             && me == target_user_id
         {
@@ -164,12 +213,12 @@ async fn create_action(
         return Ok(unauthorized(&call));
     }
 
-    if !matches!(
-        assessment_type,
-        "grading" | "provisional_grade" | "peer_review" | "self_assessment"
-    ) {
-        return Err(Fallback("rubric_assessments#create unknown assessment_type"));
-    }
+    let Some(assessment_type) = assessment_type_opt else {
+        return Err(Fallback("rubric_assessments#create missing assessment_type"));
+    };
+
+    let empty_hash = indexmap::IndexMap::new();
+    let ra_params = ra_params_opt.unwrap_or(&empty_hash);
 
     // Parse rubric criteria from `rubrics.data` YAML
     let criteria = parse_rubric_criteria(rubric.data.as_deref())?;
@@ -537,11 +586,15 @@ async fn create_action(
             request_id: "MISSING",
             ..GradeStudentOpts::default()
         };
-        let graded_sub_ids = submissions_grading::grade_student(
+        let ignore_unposted_anonymous = perm
+            .account_flag(course.root_account_id, "grade_calc_ignore_unposted_anonymous")
+            .await?;
+        let graded_sub_ids = submissions_grading::grade_student_with_flags(
             pool,
             assignment.id,
             target_user_id,
             &opts,
+            ignore_unposted_anonymous,
             now,
         )
         .await
@@ -928,6 +981,7 @@ struct CriterionRating {
 pub(super) struct Criterion {
     id: String,
     points: f64,
+    points_is_int: bool,
     learning_outcome_id: Option<i64>,
     ignore_for_scoring: bool,
     mastery_points: Option<f64>,
@@ -1011,7 +1065,9 @@ pub(super) fn parse_rubric_criteria(raw: Option<&str>) -> Result<Vec<Criterion>,
             .get("id")
             .and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_i64().map(|n| n.to_string())))
             .unwrap_or_default();
-        let points = m.get("points").and_then(Value::as_f64).unwrap_or(0.0);
+        let points_val = m.get("points");
+        let points_is_int = points_val.is_some_and(|v| v.is_i64() || v.is_u64());
+        let points = points_val.and_then(Value::as_f64).unwrap_or(0.0);
         let learning_outcome_id = m.get("learning_outcome_id").and_then(Value::as_i64);
         let ignore_for_scoring = m
             .get("ignore_for_scoring")
@@ -1045,6 +1101,7 @@ pub(super) fn parse_rubric_criteria(raw: Option<&str>) -> Result<Vec<Criterion>,
         out.push(Criterion {
             id,
             points,
+            points_is_int,
             learning_outcome_id,
             ignore_for_scoring,
             mastery_points,
@@ -1090,10 +1147,20 @@ fn build_ratings(
         replace_ratings = true;
         let points_str = param_str(data.get("points"));
         let has_score = points_str.is_some();
+        let mut points_as_int: Option<i64> = None;
         let points = points_str.map(|s| {
             let raw = s.trim().parse::<f64>().unwrap_or(0.0);
             if crit.learning_outcome_id.is_some() && !outcome_extra_credit {
-                raw.min(crit.points)
+                // Ruby `[criterion.points, data[:points].to_f].min` returns `criterion.points`
+                // (preserving Integer type) whenever `criterion.points <= raw`.
+                if crit.points <= raw {
+                    if crit.points_is_int {
+                        points_as_int = Some(crit.points as i64);
+                    }
+                    crit.points
+                } else {
+                    raw
+                }
             } else {
                 raw
             }
@@ -1152,9 +1219,14 @@ fn build_ratings(
         jmap.insert("id".into(), json!(rating_id));
 
         if has_score {
-            let pts = points.unwrap_or(0.0);
-            rhash.push((RubyValue::Symbol("points".into()), RubyValue::Float(pts)));
-            jmap.insert("points".into(), json_f64(pts));
+            if let Some(iv) = points_as_int {
+                rhash.push((RubyValue::Symbol("points".into()), RubyValue::Int(iv)));
+                jmap.insert("points".into(), json!(iv));
+            } else {
+                let pts = points.unwrap_or(0.0);
+                rhash.push((RubyValue::Symbol("points".into()), RubyValue::Float(pts)));
+                jmap.insert("points".into(), json_f64(pts));
+            }
         }
 
         rhash.push((RubyValue::Symbol("criterion_id".into()), RubyValue::Str(crit.id.clone())));
@@ -1509,7 +1581,7 @@ fn submission_full_as_json(
             }
         }
         if selected.is_empty() {
-            selected.push(parse_ver(&versions[0]));
+            selected.push(parse_ver(versions.last().unwrap()));
         }
         selected.sort_by_key(|v| v.submitted_at);
         selected

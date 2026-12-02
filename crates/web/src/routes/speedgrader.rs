@@ -11,6 +11,7 @@ pub(crate) mod json;
 mod moderation;
 pub(crate) mod page;
 mod rubric_assessments;
+mod rubric_assessments_extra;
 mod settings;
 
 // Legacy `Submission#as_json` pieces, shared with `submissions#update` (web).
@@ -39,10 +40,73 @@ pub fn routes() -> Router<AppState> {
             "/courses/{course_id}/gradebook/speed_grader_settings",
             ported(post(settings::speed_grader_settings)),
         )
-        // Rubric assessments
+        // Rubric assessments (all paths: course, API, assignment, account, user)
         .route(
             "/courses/{course_id}/rubric_associations/{rubric_association_id}/assessments",
             ported(post(rubric_assessments::create_rubric_assessment)),
+        )
+        .route(
+            "/courses/{course_id}/rubric_associations/{rubric_association_id}/assessments/{id}",
+            ported(
+                put(rubric_assessments_extra::update_rubric_assessment)
+                    .patch(rubric_assessments_extra::update_rubric_assessment)
+                    .delete(rubric_assessments_extra::destroy_rubric_assessment),
+            ),
+        )
+        .route(
+            "/courses/{course_id}/rubric_associations/{rubric_association_id}/remind/{assessment_request_id}",
+            ported(post(rubric_assessments_extra::remind_rubric_assessment)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/rubric_associations/{rubric_association_id}/rubric_assessments",
+            ported(post(rubric_assessments::create_rubric_assessment)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/rubric_associations/{rubric_association_id}/rubric_assessments/{id}",
+            ported(
+                put(rubric_assessments_extra::update_rubric_assessment)
+                    .delete(rubric_assessments_extra::destroy_rubric_assessment),
+            ),
+        )
+        .route(
+            "/courses/{course_id}/assignments/{assignment_id}/rubric/assessments",
+            ported(post(rubric_assessments_extra::assignment_create_rubric_assessment)),
+        )
+        .route(
+            "/courses/{course_id}/assignments/{assignment_id}/rubric/assessments/export",
+            ported(get(rubric_assessments_extra::export_rubric_assessments)),
+        )
+        .route(
+            "/courses/{course_id}/assignments/{assignment_id}/rubric/assessments/{id}",
+            ported(
+                put(rubric_assessments_extra::assignment_update_rubric_assessment)
+                    .patch(rubric_assessments_extra::assignment_update_rubric_assessment)
+                    .delete(rubric_assessments_extra::assignment_destroy_rubric_assessment),
+            ),
+        )
+        .route(
+            "/accounts/{account_id}/rubric_associations/{rubric_association_id}/assessments",
+            ported(post(rubric_assessments_extra::account_create_rubric_assessment)),
+        )
+        .route(
+            "/accounts/{account_id}/rubric_associations/{rubric_association_id}/assessments/{id}",
+            ported(
+                put(rubric_assessments_extra::account_update_rubric_assessment)
+                    .patch(rubric_assessments_extra::account_update_rubric_assessment)
+                    .delete(rubric_assessments_extra::account_destroy_rubric_assessment),
+            ),
+        )
+        .route(
+            "/users/{user_id}/rubric_associations/{rubric_association_id}/assessments",
+            ported(post(rubric_assessments_extra::user_create_rubric_assessment)),
+        )
+        .route(
+            "/users/{user_id}/rubric_associations/{rubric_association_id}/assessments/{id}",
+            ported(
+                put(rubric_assessments_extra::user_update_rubric_assessment)
+                    .patch(rubric_assessments_extra::user_update_rubric_assessment)
+                    .delete(rubric_assessments_extra::user_destroy_rubric_assessment),
+            ),
         )
         // Provisional Grades API
         .route(
