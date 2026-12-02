@@ -1567,7 +1567,7 @@ pub async fn get_quota(
             if let Some(first) = chain.first() {
                 if let Some(q) = first.storage_quota {
                     q
-                } else if first.root_account_id.is_none() {
+                } else if first.root_account_id.is_none_or(|r| r % 10_000_000_000_000 == 0) {
                     DEFAULT_COURSE_QUOTA
                 } else {
                     chain
@@ -1613,7 +1613,8 @@ pub async fn get_quota(
         }
         "Account" => {
             let is_root: bool = sqlx::query_scalar(
-                "SELECT root_account_id IS NULL FROM public.accounts WHERE id = $1",
+                "SELECT root_account_id IS NULL OR (root_account_id % 10000000000000) = 0
+                 FROM public.accounts WHERE id = $1",
             )
             .bind(context_id)
             .fetch_optional(pool)
@@ -2880,5 +2881,74 @@ pub async fn attachment_has_child_content_tag(pool: &PgPool, attachment_id: i64)
     )
     .bind(attachment_id)
     .fetch_one(pool)
+    .await
+}
+
+/// `Attachment.find(id).update!(word_count:)` (`files#update_word_count`).
+/// Returns `true` if the attachment row existed and was updated.
+pub async fn update_attachment_word_count(
+    pool: &PgPool,
+    id: i64,
+    word_count: i32,
+    now: NaiveDateTime,
+) -> Result<bool, sqlx::Error> {
+    let res = sqlx::query(
+        "UPDATE public.attachments SET word_count = $2, updated_at = $3 WHERE id = $1",
+    )
+    .bind(id)
+    .bind(word_count)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() > 0)
+}
+
+/// Active root folders in a context matching `name`.
+pub async fn root_folder_ids_by_name(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+    name: &str,
+) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM public.folders \
+         WHERE context_type = $1 AND context_id = $2 \
+           AND parent_folder_id IS NULL AND workflow_state <> 'deleted' \
+           AND name = $3",
+    )
+    .bind(context_type)
+    .bind(context_id)
+    .bind(name)
+    .fetch_all(pool)
+    .await
+}
+
+/// Active sub-folders of `parent_folder_id` matching `name`.
+pub async fn sub_folder_ids_by_name(
+    pool: &PgPool,
+    parent_folder_id: i64,
+    name: &str,
+) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM public.folders \
+         WHERE parent_folder_id = $1 AND workflow_state <> 'deleted' AND name = $2",
+    )
+    .bind(parent_folder_id)
+    .bind(name)
+    .fetch_all(pool)
+    .await
+}
+
+/// `Folder#visible_file_attachments` (`file_state IN ('available', 'public')`).
+pub async fn visible_folder_attachment_ids(
+    pool: &PgPool,
+    folder_id: i64,
+) -> Result<Vec<(i64, Option<String>, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, display_name, filename FROM public.attachments \
+         WHERE folder_id = $1 AND file_state IN ('available', 'public')",
+    )
+    .bind(folder_id)
+    .fetch_all(pool)
     .await
 }

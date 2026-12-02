@@ -38,6 +38,7 @@ mod services_api;
 mod show_html;
 mod show_json;
 mod user_files_html;
+mod w16_routes;
 use crate::api::{self, ApiError, Call, Fallback, Page, Param, Params};
 use crate::file_store::{self, LocalStore, PreflightOpts};
 use crate::policy_flags::PolicyFlags;
@@ -332,6 +333,10 @@ pub fn routes() -> Router<AppState> {
             ported(get(course_file_show)),
         )
         .route(
+            "/api/v1/groups/{group_id}/files/{id}",
+            ported(get(group_file_show)),
+        )
+        .route(
             "/api/v1/users/{user_id}/files/{id}",
             ported(get(user_file_show)),
         )
@@ -352,8 +357,16 @@ pub fn routes() -> Router<AppState> {
             ported(post(files_api_capture)),
         )
         .route(
+            "/api/v1/files/update_word_count",
+            ported(post(w16_routes::update_word_count)),
+        )
+        .route(
             "/api/v1/files/{id}/create_success",
-            ported(get(files_create_success).post(files_create_success)),
+            ported(
+                get(files_create_success)
+                    .post(files_create_success)
+                    .options(w16_routes::api_create_success_cors),
+            ),
         )
         .route(
             "/api/v1/files/{id}/public_url",
@@ -433,9 +446,47 @@ pub fn routes() -> Router<AppState> {
             ported(post(rce_linked::rce_linked_file_instfs_ids)),
         )
         .route("/files/{file_id}/download", ported(get(file_download)))
+        .route("/files/{id}/public_url", ported(get(web_files_public_url)))
+        .route(
+            "/courses/{course_id}/files/quota",
+            ported(get(web_course_files_quota)),
+        )
+        .route(
+            "/groups/{group_id}/files/quota",
+            ported(get(web_group_files_quota)),
+        )
+        .route(
+            "/users/{user_id}/files/quota",
+            ported(get(web_user_files_quota)),
+        )
+        .route(
+            "/accounts/{account_id}/files/quota",
+            ported(get(web_account_files_quota)),
+        )
+        .route("/users/{user_id}/files", ported(get(user_files_html::user_files_by_id)))
+        .route(
+            "/users/{user_id}/files/folder",
+            ported(get(user_files_html::user_files_by_id)),
+        )
+        .route(
+            "/users/{user_id}/files/folder/{*full_path}",
+            ported(get(user_files_html::user_files_by_id_path)),
+        )
+        .route(
+            "/users/{user_id}/files/search",
+            ported(get(user_files_html::user_files_by_id)),
+        )
         .route(
             "/courses/{course_id}/files/{file_id}/download",
             ported(get(course_file_download)),
+        )
+        .route(
+            "/groups/{group_id}/files/{file_id}/download",
+            ported(get(group_file_download)),
+        )
+        .route(
+            "/accounts/{account_id}/files/{file_id}/download",
+            ported(get(account_file_download)),
         )
         .route(
             "/users/{user_id}/files/{file_id}",
@@ -448,6 +499,26 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/courses/{course_id}/files/{file_id}/{*file_path}",
             ported(get(course_file_show_relative)),
+        )
+        .route(
+            "/courses/{course_id}/file_contents/{*file_path}",
+            ported(get(course_file_contents)),
+        )
+        .route(
+            "/groups/{group_id}/files/{file_id}/{*file_path}",
+            ported(get(group_file_show_relative)),
+        )
+        .route(
+            "/groups/{group_id}/file_contents/{*file_path}",
+            ported(get(group_file_contents)),
+        )
+        .route(
+            "/accounts/{account_id}/files/{file_id}/{*file_path}",
+            ported(get(account_file_show_relative)),
+        )
+        .route(
+            "/accounts/{account_id}/file_contents/{*file_path}",
+            ported(get(account_file_contents)),
         )
         .route(
             "/courses/{course_id}/files/{file_id}/file_preview",
@@ -3015,6 +3086,93 @@ async fn user_files_quota(
     api::serve(app, req, |call| files_api_quota(call, "User", uid)).await
 }
 
+async fn web_course_files_quota(
+    State(app): State<AppState>,
+    Path(cid): Path<String>,
+    req: Request,
+) -> Response {
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve(app, req, move |call| files_web_quota(call, "Course", cid, xhr)).await
+}
+
+async fn web_group_files_quota(
+    State(app): State<AppState>,
+    Path(gid): Path<String>,
+    req: Request,
+) -> Response {
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve(app, req, move |call| files_web_quota(call, "Group", gid, xhr)).await
+}
+
+async fn web_user_files_quota(
+    State(app): State<AppState>,
+    Path(uid): Path<String>,
+    req: Request,
+) -> Response {
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve(app, req, move |call| files_web_quota(call, "User", uid, xhr)).await
+}
+
+async fn web_account_files_quota(
+    State(app): State<AppState>,
+    Path(aid): Path<String>,
+    req: Request,
+) -> Response {
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve(app, req, move |call| files_web_quota(call, "Account", aid, xhr)).await
+}
+
+async fn files_web_quota(
+    call: Call,
+    kind: &'static str,
+    raw_cid: String,
+    xhr: bool,
+) -> Outcome {
+    let Some(login) = &call.ctx.login else {
+        return Err(Fallback("files#quota unauthenticated"));
+    };
+    if !matches!(login.source, Source::Session) {
+        return Err(Fallback("files#quota non-session"));
+    }
+    let rctx = match resolve_context(&call, kind, &raw_cid).await? {
+        Ok(c) => c,
+        Err(_) => return Err(Fallback("files#quota context not found")),
+    };
+    let viewer = viewer_id(&call);
+    let mut perm = FilePerm::load(&call, scope_for_ctx(&rctx)).await?;
+    let permitted = perm
+        .ask(|p| {
+            let u = viewer.map(UserId);
+            p.file_context_grants_any(
+                rctx.file_context(),
+                u,
+                &["manage_files_add", "manage_files_edit", "manage_files_delete"],
+            )
+        })
+        .await?;
+    if !permitted {
+        return Err(Fallback("files#quota unauthorized HTML"));
+    }
+    let pool = call.ctx.app.db.default_pool();
+    let site_admin = canvas_db::accounts::special(pool, "site_admin")
+        .await?
+        .map(|a| a.id);
+    let (quota, quota_used) =
+        fdb::get_quota(pool, rctx.context_type, rctx.context_id, site_admin).await?;
+    let mut res = call.json(json!({
+        "quota": w16_routes::number_to_human_size(quota),
+        "quota_used": w16_routes::number_to_human_size(quota_used),
+        "quota_full": quota_used >= quota,
+    }));
+    if !xhr {
+        res.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        res.headers_mut()
+            .insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    }
+    Ok(res)
+}
+
 async fn files_api_quota(call: Call, kind: &'static str, raw_cid: String) -> Outcome {
     if let Some(r) = require_user(&call)? {
         return Ok(r);
@@ -3074,6 +3232,15 @@ async fn course_file_show(
 ) -> Response {
     let referer = req.headers().contains_key(header::REFERER);
     api::serve(app, req, move |call| file_show_action(call, Some(("Course", cid)), id, referer)).await
+}
+
+async fn group_file_show(
+    State(app): State<AppState>,
+    Path((gid, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let referer = req.headers().contains_key(header::REFERER);
+    api::serve(app, req, move |call| file_show_action(call, Some(("Group", gid)), id, referer)).await
 }
 
 async fn user_file_show(
@@ -4478,82 +4645,132 @@ async fn files_public_url(
     Path(raw_id): Path<String>,
     req: Request,
 ) -> Response {
-    api::serve(app, req, |call| async move {
-        let id = parse_numeric_id(&raw_id)?;
-        let pool = call.ctx.app.db.default_pool();
-        let Some(att) = fdb::attachment_by_id(pool, id).await? else {
-            return Ok(call.error(ApiError::NotFound));
-        };
-        let viewer = viewer_id(&call);
-        let domain_root = AccountId(call.ctx.domain_root_account.id);
-        let now = call.ctx.clock.now_naive();
+    api::serve(app, req, move |call| files_public_url_inner(call, raw_id, true, false)).await
+}
 
-        let mut perm = if let Some(sub_raw) = call.params.get("submission_id").filter(|s| !s.is_empty()) {
-            let sub_id = parse_numeric_id(sub_raw)?;
-            let mut probe = Facts::default();
-            let cw_scope = canvas_policy::coursework_facts::CourseworkScope {
-                submissions: vec![sub_id],
-                ..Default::default()
-            };
-            canvas_policy::coursework_facts::load(pool, &mut probe, &cw_scope).await?;
-            let Some(sub) = probe.coursework.submissions.get(&sub_id) else {
-                return Ok(call.error(ApiError::NotFound));
-            };
-            if sub.workflow_state == "deleted" {
-                return Ok(call.error(ApiError::NotFound));
-            }
-            if !fdb::submission_includes_attachment(pool, sub_id, att.id).await? {
-                return Ok(unauthorized(&call));
-            }
-            let mut perm = FilePerm::load(
-                &call,
-                FilesScope {
-                    attachments: vec![att.id],
-                    courses: vec![sub.course_id],
-                    users: vec![sub.user_id],
-                    ..FilesScope::default()
-                },
-            )
-            .await?;
-            canvas_policy::coursework_facts::load(pool, &mut perm.facts, &cw_scope).await?;
-            let can_read_sub = perm
-                .ask(|p| p.grants(&p.facts.coursework.submissions[&sub_id], viewer.map(UserId), "read"))
-                .await?;
-            if !can_read_sub {
-                return Ok(unauthorized(&call));
-            }
-            perm
+async fn web_files_public_url(
+    State(app): State<AppState>,
+    Path(raw_id): Path<String>,
+    req: Request,
+) -> Response {
+    let xhr = crate::routes::inbox::is_xhr(&req);
+    api::serve(app, req, move |call| files_public_url_inner(call, raw_id, false, xhr)).await
+}
+
+async fn files_public_url_inner(call: Call, raw_id: String, is_api: bool, xhr: bool) -> Outcome {
+    if !is_api
+        && call
+            .ctx
+            .login
+            .as_ref()
+            .is_some_and(|l| !matches!(l.source, Source::Session))
+    {
+        return Err(Fallback("files#public_url non-session"));
+    }
+    let id = parse_numeric_id(&raw_id)?;
+    let pool = call.ctx.app.db.default_pool();
+    let Some(att) = fdb::attachment_by_id(pool, id).await? else {
+        return if is_api {
+            Ok(call.error(ApiError::NotFound))
         } else {
-            let mut perm = FilePerm::load(
-                &call,
-                FilesScope {
-                    attachments: vec![att.id],
-                    ..FilesScope::default()
-                },
-            )
-            .await?;
-            let allowed = check_attachment_access(
-                pool,
-                &mut perm,
-                &att,
-                viewer,
-                call.params.get("verifier"),
-                call.params.get("location"),
-                "download",
-                domain_root,
-                now,
-            )
-            .await?;
-            if !allowed {
-                return Ok(unauthorized(&call));
-            }
-            perm
+            Err(Fallback("files#public_url not found HTML"))
         };
+    };
+    let viewer = viewer_id(&call);
+    let domain_root = AccountId(call.ctx.domain_root_account.id);
+    let now = call.ctx.clock.now_naive();
 
-        let url = public_download_url(&call, &mut perm, &att).await?;
-        Ok(call.json(json!({ "public_url": url })))
-    })
-    .await
+    let mut perm = if let Some(sub_raw) = call.params.get("submission_id").filter(|s| !s.is_empty()) {
+        let sub_id = parse_numeric_id(sub_raw)?;
+        let mut probe = Facts::default();
+        let cw_scope = canvas_policy::coursework_facts::CourseworkScope {
+            submissions: vec![sub_id],
+            ..Default::default()
+        };
+        canvas_policy::coursework_facts::load(pool, &mut probe, &cw_scope).await?;
+        let Some(sub) = probe.coursework.submissions.get(&sub_id) else {
+            return if is_api {
+                Ok(call.error(ApiError::NotFound))
+            } else {
+                Err(Fallback("files#public_url sub not found HTML"))
+            };
+        };
+        if sub.workflow_state == "deleted" {
+            return if is_api {
+                Ok(call.error(ApiError::NotFound))
+            } else {
+                Err(Fallback("files#public_url sub deleted HTML"))
+            };
+        }
+        if !fdb::submission_includes_attachment(pool, sub_id, att.id).await? {
+            return if is_api {
+                Ok(unauthorized(&call))
+            } else {
+                Err(Fallback("files#public_url unauthorized HTML"))
+            };
+        }
+        let mut perm = FilePerm::load(
+            &call,
+            FilesScope {
+                attachments: vec![att.id],
+                courses: vec![sub.course_id],
+                users: vec![sub.user_id],
+                ..FilesScope::default()
+            },
+        )
+        .await?;
+        canvas_policy::coursework_facts::load(pool, &mut perm.facts, &cw_scope).await?;
+        let can_read_sub = perm
+            .ask(|p| p.grants(&p.facts.coursework.submissions[&sub_id], viewer.map(UserId), "read"))
+            .await?;
+        if !can_read_sub {
+            return if is_api {
+                Ok(unauthorized(&call))
+            } else {
+                Err(Fallback("files#public_url unauthorized HTML"))
+            };
+        }
+        perm
+    } else {
+        let mut perm = FilePerm::load(
+            &call,
+            FilesScope {
+                attachments: vec![att.id],
+                ..FilesScope::default()
+            },
+        )
+        .await?;
+        let allowed = check_attachment_access(
+            pool,
+            &mut perm,
+            &att,
+            viewer,
+            call.params.get("verifier"),
+            call.params.get("location"),
+            "download",
+            domain_root,
+            now,
+        )
+        .await?;
+        if !allowed {
+            return if is_api {
+                Ok(unauthorized(&call))
+            } else {
+                Err(Fallback("files#public_url unauthorized HTML"))
+            };
+        }
+        perm
+    };
+
+    let url = public_download_url(&call, &mut perm, &att).await?;
+    let mut res = call.json(json!({ "public_url": url }));
+    if !is_api && !xhr {
+        res.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        res.headers_mut()
+            .insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    }
+    Ok(res)
 }
 
 /// `Attachment#public_url` on local storage: the context's download URL
@@ -4762,13 +4979,41 @@ async fn files_icon_metadata(
 // 3. File Download (`GET /*/files/:file_id/download`)
 // ===========================================================================
 
+fn apply_limited_cors(headers: &mut axum::http::HeaderMap, origin: Option<&HeaderValue>) {
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        origin.cloned().unwrap_or_else(|| HeaderValue::from_static("")),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_CREDENTIALS,
+        HeaderValue::from_static("true"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET, HEAD"),
+    );
+}
+
+async fn file_download_with_cors(
+    call: Call,
+    ctx_spec: Option<(&'static str, String)>,
+    raw_id: Option<String>,
+    fullpath: String,
+    origin: Option<HeaderValue>,
+) -> Outcome {
+    let mut res = file_download_action(call, ctx_spec, raw_id, fullpath, None).await?;
+    apply_limited_cors(res.headers_mut(), origin.as_ref());
+    Ok(res)
+}
+
 async fn file_download(
     State(app): State<AppState>,
     Path(raw_id): Path<String>,
     req: Request,
 ) -> Response {
     let fullpath = full_path_of(&req);
-    api::serve(app, req, |call| file_download_action(call, None, raw_id, fullpath, None)).await
+    let origin = req.headers().get(header::ORIGIN).cloned();
+    api::serve(app, req, |call| file_download_with_cors(call, None, Some(raw_id), fullpath, origin)).await
 }
 
 async fn course_file_download(
@@ -4777,7 +5022,28 @@ async fn course_file_download(
     req: Request,
 ) -> Response {
     let fullpath = full_path_of(&req);
-    api::serve(app, req, |call| file_download_action(call, Some(("Course", cid)), fid, fullpath, None)).await
+    let origin = req.headers().get(header::ORIGIN).cloned();
+    api::serve(app, req, |call| file_download_with_cors(call, Some(("Course", cid)), Some(fid), fullpath, origin)).await
+}
+
+async fn group_file_download(
+    State(app): State<AppState>,
+    Path((gid, fid)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let fullpath = full_path_of(&req);
+    let origin = req.headers().get(header::ORIGIN).cloned();
+    api::serve(app, req, |call| file_download_with_cors(call, Some(("Group", gid)), Some(fid), fullpath, origin)).await
+}
+
+async fn account_file_download(
+    State(app): State<AppState>,
+    Path((aid, fid)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let fullpath = full_path_of(&req);
+    let origin = req.headers().get(header::ORIGIN).cloned();
+    api::serve(app, req, |call| file_download_with_cors(call, Some(("Account", aid)), Some(fid), fullpath, origin)).await
 }
 
 async fn user_file_download(
@@ -4786,7 +5052,8 @@ async fn user_file_download(
     req: Request,
 ) -> Response {
     let fullpath = full_path_of(&req);
-    api::serve(app, req, |call| file_download_action(call, Some(("User", uid)), fid, fullpath, None)).await
+    let origin = req.headers().get(header::ORIGIN).cloned();
+    api::serve(app, req, |call| file_download_with_cors(call, Some(("User", uid)), Some(fid), fullpath, origin)).await
 }
 
 /// `request.fullpath`.
@@ -4801,7 +5068,57 @@ async fn course_file_show_relative(
     req: Request,
 ) -> Response {
     let fullpath = full_path_of(&req);
-    api::serve(app, req, |call| file_download_action(call, Some(("Course", cid)), fid, fullpath, Some(file_path))).await
+    api::serve(app, req, |call| file_download_action(call, Some(("Course", cid)), Some(fid), fullpath, Some(file_path))).await
+}
+
+/// `GET /courses/:course_id/file_contents/*file_path` (`files#show_relative`).
+async fn course_file_contents(
+    State(app): State<AppState>,
+    Path((cid, file_path)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let fullpath = full_path_of(&req);
+    api::serve(app, req, |call| file_download_action(call, Some(("Course", cid)), None, fullpath, Some(file_path))).await
+}
+
+/// `GET /groups/:group_id/files/:file_id/*file_path` (`files#show_relative`).
+async fn group_file_show_relative(
+    State(app): State<AppState>,
+    Path((gid, fid, file_path)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let fullpath = full_path_of(&req);
+    api::serve(app, req, |call| file_download_action(call, Some(("Group", gid)), Some(fid), fullpath, Some(file_path))).await
+}
+
+/// `GET /groups/:group_id/file_contents/*file_path` (`files#show_relative`).
+async fn group_file_contents(
+    State(app): State<AppState>,
+    Path((gid, file_path)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let fullpath = full_path_of(&req);
+    api::serve(app, req, |call| file_download_action(call, Some(("Group", gid)), None, fullpath, Some(file_path))).await
+}
+
+/// `GET /accounts/:account_id/files/:file_id/*file_path` (`files#show_relative`).
+async fn account_file_show_relative(
+    State(app): State<AppState>,
+    Path((aid, fid, file_path)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let fullpath = full_path_of(&req);
+    api::serve(app, req, |call| file_download_action(call, Some(("Account", aid)), Some(fid), fullpath, Some(file_path))).await
+}
+
+/// `GET /accounts/:account_id/file_contents/*file_path` (`files#show_relative`).
+async fn account_file_contents(
+    State(app): State<AppState>,
+    Path((aid, file_path)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let fullpath = full_path_of(&req);
+    api::serve(app, req, |call| file_download_action(call, Some(("Account", aid)), None, fullpath, Some(file_path))).await
 }
 
 /// `GET /users/:user_id/files/:file_id/*file_path` (`files#show_relative`).
@@ -4811,20 +5128,19 @@ async fn user_file_show_relative(
     req: Request,
 ) -> Response {
     let fullpath = full_path_of(&req);
-    api::serve(app, req, |call| file_download_action(call, Some(("User", uid)), fid, fullpath, Some(file_path))).await
+    api::serve(app, req, |call| file_download_action(call, Some(("User", uid)), Some(fid), fullpath, Some(file_path))).await
 }
 
 async fn file_download_action(
     call: Call,
     ctx_spec: Option<(&'static str, String)>,
-    raw_id: String,
+    raw_id: Option<String>,
     fullpath: String,
     file_path: Option<String>,
 ) -> Outcome {
     safe_domain::check_sf_verifier(&call)?;
     let store = LocalStore::from_env(call.ctx.app.test_mode)?;
     let pool = call.ctx.app.db.default_pool();
-    let id = parse_numeric_id(&raw_id)?;
 
     let ctx_kind = ctx_spec.as_ref().map(|(k, _)| *k);
     let att = match ctx_spec {
@@ -4833,27 +5149,54 @@ async fn file_download_action(
                 Ok(c) => c,
                 Err(_) => return Err(Fallback("download context not found HTML")),
             };
-            // `show_relative`: the file id names the file only when its path matches
             if let Some(path) = &file_path {
-                let named = fdb::attachment_by_id(pool, id).await?.filter(|a| {
-                    a.context_type.as_deref() == Some(rctx.context_type) && a.context_id == Some(rctx.context_id)
-                });
-                let Some(named) = named else { return Err(Fallback("show_relative path lookup")) };
-                if !safe_domain::matches_path(pool, &named, path).await? {
-                    return Err(Fallback("show_relative path lookup"));
+                // `show_relative`: try file_id first when it matches the path, else path lookup
+                let mut found: Option<AttachmentRow> = None;
+                if let Some(rid) = raw_id.as_deref() {
+                    if let Ok(id) = parse_numeric_id(rid) {
+                        if let Some(named) = fdb::attachment_by_id(pool, id).await?.filter(|a| {
+                            a.context_type.as_deref() == Some(rctx.context_type)
+                                && a.context_id == Some(rctx.context_id)
+                        }) {
+                            if safe_domain::matches_path(pool, &named, path).await? {
+                                found = Some(named);
+                            }
+                        }
+                    }
+                }
+                if found.is_none() {
+                    if let Some(att_id) = w16_routes::find_attachment_in_context_with_path(
+                        pool,
+                        rctx.context_type,
+                        rctx.context_id,
+                        path,
+                    )
+                    .await?
+                    {
+                        found = fdb::attachment_by_id(pool, att_id).await?;
+                    }
+                }
+                match found {
+                    Some(a) => a,
+                    None => return Err(Fallback("show_relative file_not_found HTML")),
+                }
+            } else {
+                let id = parse_numeric_id(raw_id.as_deref().ok_or(Fallback("download missing id"))?)?;
+                match fdb::attachment_or_replacement(pool, rctx.context_type, rctx.context_id, id)
+                    .await?
+                {
+                    Some(a) => a,
+                    None => return Err(Fallback("download file not found HTML")),
                 }
             }
-            match fdb::attachment_or_replacement(pool, rctx.context_type, rctx.context_id, id)
-                .await?
-            {
+        }
+        None => {
+            let id = parse_numeric_id(raw_id.as_deref().ok_or(Fallback("download missing id"))?)?;
+            match fdb::attachment_by_id(pool, id).await? {
                 Some(a) => a,
                 None => return Err(Fallback("download file not found HTML")),
             }
         }
-        None => match fdb::attachment_by_id(pool, id).await? {
-            Some(a) => a,
-            None => return Err(Fallback("download file not found HTML")),
-        },
     };
 
     if att.file_state.as_deref() == Some("deleted") {
@@ -4942,6 +5285,8 @@ async fn file_download_action(
         }
         let relative = match (att.context_type.as_deref(), att.context_id, ctx_kind) {
             (Some("Course"), Some(id), Some("Course")) => Some(("courses", id)),
+            (Some("Group"), Some(id), Some("Group")) => Some(("groups", id)),
+            (Some("Account"), Some(id), Some("Account")) => Some(("accounts", id)),
             (Some("User"), Some(id), Some("User")) => Some(("users", id)),
             (Some("User"), Some(id), None) if viewer == Some(id) => Some(("users", id)),
             (_, _, Some(_)) => return Err(Fallback("safer files domain redirect")),

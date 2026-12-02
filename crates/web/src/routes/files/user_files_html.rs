@@ -23,6 +23,36 @@ pub(super) async fn user_files_html(State(app): State<AppState>, req: Request) -
     page::serve(app, req, user_files_page).await
 }
 
+pub(super) async fn user_files_by_id(
+    State(app): State<AppState>,
+    axum::extract::Path(user_id): axum::extract::Path<String>,
+    req: Request,
+) -> Response {
+    page::serve(app, req, move |r| async move {
+        let me = r.ctx.login.as_ref().ok_or(Fallback("users#files unauthenticated"))?.user.id;
+        if user_id != "self" && user_id.parse::<i64>().ok() != Some(me) {
+            return Err(Fallback("users#files other user"));
+        }
+        user_files_page(r).await
+    })
+    .await
+}
+
+pub(super) async fn user_files_by_id_path(
+    State(app): State<AppState>,
+    axum::extract::Path((user_id, _full_path)): axum::extract::Path<(String, String)>,
+    req: Request,
+) -> Response {
+    page::serve(app, req, move |r| async move {
+        let me = r.ctx.login.as_ref().ok_or(Fallback("users#files unauthenticated"))?.user.id;
+        if user_id != "self" && user_id.parse::<i64>().ok() != Some(me) {
+            return Err(Fallback("users#files other user"));
+        }
+        user_files_page(r).await
+    })
+    .await
+}
+
 /// `Folder.root_folders(context)` and its `read_contents` right.
 async fn root_folder(req: &Req, shell: &Shell, kind: &str, id: i64, root_account_id: i64) -> Result<(i64, bool), Fallback> {
     let pool = req.ctx.app.db.default_pool();
