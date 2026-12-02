@@ -236,6 +236,9 @@ pub(crate) async fn course_show_k5_subject(
     course: cdb::CourseFull,
     cookie_header: Option<String>,
 ) -> Result<Response, Fallback> {
+    if shell.locale != "en" {
+        return Err(Fallback("k5 subject embeds classic modules in a locale"));
+    }
     let pool = req.ctx.app.db.default_pool();
     if unported::account_notifications(pool).await? {
         return Err(Fallback("courses#show global announcements"));
@@ -1238,40 +1241,79 @@ pub(crate) async fn course_show_k5_homeroom(
     let unpublishable = !facts.has_unpublish_blocker;
     let a11y_scan_enabled = ctx.tab_enabled(page::nav::TAB_ACCESSIBILITY);
 
+    let l = shell.locale.as_str();
     let mut right = String::from("<div id=\"course_show_secondary\">\n");
     if can_publish && (unpublished || unpublishable) {
-        right.push_str(
-            "    <div id=\"course_status\">\n      <h3>\n        Course Status\n      </h3>\n      <div class=\"course_publish_button\" id=\"course_publish_button\"></div>\n    </div>\n",
-        );
+        let status_hdr = html_escape(&crate::i18n::t(
+            l,
+            "courses.course_show_secondary.headers.course_status",
+            "Course Status",
+            &[],
+        ));
+        right.push_str(&format!(
+            "    <div id=\"course_status\">\n      <h3>\n        {status_hdr}\n      </h3>\n      <div class=\"course_publish_button\" id=\"course_publish_button\"></div>\n    </div>\n"
+        ));
     }
     if can_content_add {
+        let import_lbl = html_escape(&crate::i18n::t(
+            l,
+            "courses.course_show_secondary.links.import",
+            "Import Existing Content",
+            &[],
+        ));
         right.push_str(&format!(
-            "  <a id=\"import_existing_content_btn\" class=\"btn button-sidebar-wide\" href=\"/courses/{cid}/content_migrations\">\n    <i class=\"icon-import\"></i>\n    Import Existing Content\n  </a>\n"
+            "  <a id=\"import_existing_content_btn\" class=\"btn button-sidebar-wide\" href=\"/courses/{cid}/content_migrations\">\n    <i class=\"icon-import\"></i>\n    {import_lbl}\n  </a>\n"
         ));
     }
     right.push_str("  <div class=\"course-options\">\n");
     if a11y_scan_enabled {
+        let a11y_lbl = html_escape(&crate::i18n::t(
+            l,
+            "courses.course_show_secondary.links.course_check_accessibility",
+            "Check Accessibility",
+            &[],
+        ));
         right.push_str(&format!(
-            "        <a id=\"course_check_accessibility_btn\" href=\"/courses/{cid}/accessibility\" class=\"btn button-sidebar-wide accessibility_link\">\n          <i class=\"icon-a11y\"></i> Check Accessibility\n        </a>\n"
+            "        <a id=\"course_check_accessibility_btn\" href=\"/courses/{cid}/accessibility\" class=\"btn button-sidebar-wide accessibility_link\">\n          <i class=\"icon-a11y\"></i> {a11y_lbl}\n        </a>\n"
         ));
     }
     right.push_str("    </div>\n");
     if enrollment_is_student {
+        let cal_lbl = html_escape(&crate::i18n::t(
+            l,
+            "courses.course_show_secondary.links.view_course_calendar",
+            "View Course Calendar",
+            &[],
+        ));
         right.push_str(&format!(
-            "    <a class=\"btn button-sidebar-wide\" href=\"{base_url}/calendar?include_contexts=course_{cid}\">\n      <i class=\"icon-calendar-day\"></i>\n      View Course Calendar\n    </a>\n"
+            "    <a class=\"btn button-sidebar-wide\" href=\"{base_url}/calendar?include_contexts=course_{cid}\">\n      <i class=\"icon-calendar-day\"></i>\n      {cal_lbl}\n    </a>\n"
         ));
     }
     if enrollment.is_some() {
         let icon = if notifications_enabled { "unmuted" } else { "muted" };
+        let notif_lbl = html_escape(&crate::i18n::t(
+            l,
+            "courses.course_show_secondary.links.view_course_notification_settings",
+            "View Course Notifications",
+            &[],
+        ));
         right.push_str(&format!(
-            "    <a id=\"view_course_notifications_btn\" class=\"btn button-sidebar-wide\" href=\"/courses/{cid}?view=notifications\">\n      <i class=\"icon-{icon}\"></i>\n      View Course Notifications\n    </a>\n"
+            "    <a id=\"view_course_notifications_btn\" class=\"btn button-sidebar-wide\" href=\"/courses/{cid}?view=notifications\">\n      <i class=\"icon-{icon}\"></i>\n      {notif_lbl}\n    </a>\n"
         ));
     }
     if enrollment_is_student {
         right.push_str("        <div class=\"todo-list Sidebar__TodoListContainer\"></div>\n");
     }
     if !user_groups.is_empty() {
-        right.push_str("  <h2>Course Groups</h2>\n  <ul class=\"unstyled_list group_list\">\n");
+        let groups_hdr = html_escape(&crate::i18n::t(
+            l,
+            "courses.group_list.headings.groups",
+            "Course Groups",
+            &[],
+        ));
+        right.push_str(&format!(
+            "  <h2>{groups_hdr}</h2>\n  <ul class=\"unstyled_list group_list\" %>\n"
+        ));
         for (gid, gname) in &user_groups {
             right.push_str(&format!(
                 "      <li><a href=\"/groups/{gid}\">{}</a></li>\n",
@@ -1290,9 +1332,12 @@ pub(crate) async fn course_show_k5_homeroom(
         None
     };
     let head_extra = match feed_code {
-        Some(fc) => format!(
-            "<link rel=\"alternate\" type=\"application/atom+xml\" title=\"Course Atom Feed\" href=\"/feeds/courses/{fc}.atom\" />"
-        ),
+        Some(fc) => {
+            let feed_title = html_escape(&crate::i18n::t_inferred(l, "Course Atom Feed", &[]));
+            format!(
+                "<link rel=\"alternate\" type=\"application/atom+xml\" title=\"{feed_title}\" href=\"/feeds/courses/{fc}.atom\" />"
+            )
+        }
         None => String::new(),
     };
 
@@ -1323,7 +1368,7 @@ pub(crate) async fn course_show_k5_homeroom(
             js_bundles,
             css_bundles,
             env,
-            crumbs: vec![page::nav::Crumb::text("Announcements")],
+            crumbs: vec![page::nav::Crumb::text(crate::i18n::t_inferred(l, "Announcements", &[]))],
             active_tab: Some("announcements"),
             content,
             right_side: Some(right),

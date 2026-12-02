@@ -213,11 +213,31 @@ async fn recent_feedback_html(
     me: i64,
     now: NaiveDateTime,
 ) -> Result<String, Fallback> {
-    let head = "<div class=\"events_list\n  recent_feedback\"\n>\n  <div class=\"h2 shared-space\">\n    <h2>Recent Feedback</h2>\n  </div>\n  <ul class=\"right-side-list events\">\n";
+    let l = shell.locale.as_str();
+    let heading = html_escape(&crate::i18n::t(
+        l,
+        "courses.show.titles.recent_feedback",
+        "Recent Feedback",
+        &[],
+    ));
+    let head = format!(
+        "<div class=\"events_list\n  recent_feedback\"\n>\n  <div class=\"h2 shared-space\">\n    <h2>{heading}</h2>\n  </div>\n  <ul class=\"right-side-list events\">\n"
+    );
     let pool = req.ctx.app.db.default_pool();
     let rows = canvas_db::dashboard_rows::recent_feedback_rows(pool, me, &[cid], now - chrono::Duration::days(28), 20).await?;
     if rows.is_empty() {
-        return Ok(format!("{head}    <li>\n      <small>\n          Nothing for now\n      </small>\n    </li>\n  </ul>\n</div>\n"));
+        let nothing = html_escape(&crate::i18n::t(
+            l,
+            "shared.event_list.nothing_for_now",
+            "Nothing for now",
+            &[],
+        ));
+        return Ok(format!(
+            "{head}    <li>\n      <small>\n          {nothing}\n      </small>\n    </li>\n  </ul>\n</div>\n"
+        ));
+    }
+    if l != "en" {
+        return Err(Fallback("courses#show recent feedback items in a locale"));
     }
     let rqd = flag_enabled_on(req, shell, ContextRef::Account(shell.root.id), "restrict_quantitative_data").await?;
     for r in &rows {
@@ -315,7 +335,7 @@ async fn flag_enabled_on(
 // ============================================================================
 
 async fn course_show_page(
-    req: Req,
+    mut req: Req,
     raw_id: String,
     cookie_header: Option<String>,
     headers: axum::http::HeaderMap,
@@ -332,6 +352,7 @@ async fn course_show_page(
     }
 
     let for_reload = req.params.get("for_reload").is_some();
+    req.ctx.localized = true;
     // nobody logged in: a public K-5 subject home renders on the anonymous shell
     if req.ctx.login.is_none() && !for_reload {
         let pool = req.ctx.app.db.default_pool();
@@ -409,16 +430,20 @@ async fn course_show_page(
     {
         return Err(Fallback("courses#show k5 subject course"));
     }
+    let l = shell.locale.as_str();
     // `@context.public_license?`: the banner above `#wizard_box`
     let license_html = match course.license.as_deref().filter(|l| !l.is_empty() && *l != "private") {
         None => String::new(),
-        Some(l) => {
-            let Some((readable, url)) = content_license(l) else {
+        Some(lic) => {
+            if l != "en" {
+                return Err(Fallback("courses#show public license in a locale"));
+            }
+            let Some((readable, url)) = content_license(lic) else {
                 return Err(Fallback("courses#show unknown license"));
             };
             let img = page::assets::get()
                 .ok()
-                .and_then(|a| a.url_for(&format!("images/cc/{l}.png")))
+                .and_then(|a| a.url_for(&format!("images/cc/{lic}.png")))
                 .ok_or(Fallback("courses#show license image"))?;
             format!(
                 "  <div class=\"public-license\" style=\"margin-top: 20px;\">\n\n    <a class=\"public-license-image-link\" href=\"{url}\"><img alt=\"{readable}\" src=\"{img}\" /></a>\n    <span class=\"public-license-text\">This course content is offered under a <b><a href=\"{url}\">{readable}</a></b> license.  Content in this course can be considered under this license unless otherwise noted.</span>\n    <div class=\"clear\"></div>\n  </div>\n"
@@ -427,6 +452,9 @@ async fn course_show_page(
     };
 
     let invite = check_invitation(&req, &course, cookie_header.as_deref()).await?;
+    if invite.is_some() && l != "en" {
+        return Err(Fallback("courses#show invitation in a locale"));
+    }
     if invite.is_some() && for_reload {
         return Err(Fallback("courses#show invitation with for_reload"));
     }
@@ -465,13 +493,27 @@ async fn course_show_page(
         }
         // `flash[:notice] = nil`, then `authorized_action(@context, @current_user, :read)`
         let public = course.is_public.unwrap_or(false).then(|| course.name.clone().unwrap_or_default());
+        let can_add_observee = shell.root_settings.get("self_registration").is_some_and(|v| {
+            matches!(v.as_str(), Some("all" | "observer"))
+        });
         return crate::routes::groups_collab::pages::render_unauthorized_page(
             &req,
             &shell,
             &headers,
             Box::new(move |mut p| {
                 p.flash_cleared.push("notice");
-                ctx.page(p)
+                p.env.insert(
+                    "OBSERVER_OPTIONS".into(),
+                    json!({
+                        "OBSERVED_USERS_LIST": [],
+                        "CAN_ADD_OBSERVEE": can_add_observee,
+                    }),
+                );
+                let mut p = ctx.page(p);
+                if let Some(c) = p.context.as_mut().and_then(|c| c.course.as_mut()) {
+                    c.badge = None;
+                }
+                p
             }),
             public.as_deref(),
             None,
@@ -536,6 +578,9 @@ async fn course_show_page(
         };
     let is_modules_home = is_modules_v2 || is_modules_classic;
     let is_non_feed = is_modules_home || is_wiki_home || is_syllabus_home || is_assignments_home;
+    if l != "en" && (is_modules_classic || is_syllabus_home) {
+        return Err(Fallback("courses#show classic modules or syllabus in a locale"));
+    }
 
     if flag_enabled_on(
         &req,
@@ -549,6 +594,9 @@ async fn course_show_page(
     }
     // `@current_conferences` (`shared/_dashboard_messages`), feed homes only
     let conference_html = if !is_non_feed && cdb::course_has_web_conferences(pool, cid).await? {
+        if l != "en" {
+            return Err(Fallback("courses#show conferences in a locale"));
+        }
         current_conferences_html(&req, &shell, &ctx, cid).await?
     } else {
         String::new()
@@ -645,6 +693,9 @@ async fn course_show_page(
     let todo_coming_up = if !enrollment_is_student
         && (facts.has_todo_items || (facts.has_upcoming_events && !is_syllabus_home && !is_assignments_home))
     {
+        if l != "en" {
+            return Err(Fallback("courses#show todo/coming up in a locale"));
+        }
         if is_assignments_home && !ctx.can("participate_as_student") && facts.has_upcoming_events {
             return Err(Fallback("courses#show upcoming assignments list"));
         }
@@ -684,6 +735,9 @@ async fn course_show_page(
     let email = cdb::user_primary_email(pool, me).await?;
     let user_groups = cdb::course_user_groups(pool, cid, me).await?;
     let stream_html = if feed_has_items {
+        if l != "en" {
+            return Err(Fallback("courses#show stream items in a locale"));
+        }
         let call = crate::api::Call {
             ctx: req.ctx.clone(),
             params: crate::api::Params::from_query(""),
@@ -1329,9 +1383,9 @@ async fn course_show_page(
             env.insert(
                 "CONTEXT_MODULES_HEADER_PROPS".into(),
                 json!({
-                    "title": "Modules",
+                    "title": crate::i18n::t_inferred(l, "Modules", &[]),
                     "viewProgress": {
-                        "label": "View Progress",
+                        "label": crate::i18n::t(l, "courses.links.student_progress", "View Progress", &[]),
                         "url": format!("/courses/{cid}/modules/progressions"),
                         "visible": can_view_grades,
                     },
@@ -1342,23 +1396,23 @@ async fn course_show_page(
                         "visible": can_edit,
                     },
                     "addModule": {
-                        "label": "Add Module",
+                        "label": crate::i18n::t_inferred(l, "Add Module", &[]),
                         "visible": can_add,
                     },
                     "moreMenu": {
-                        "label": "Modules Settings",
+                        "label": crate::i18n::t_inferred(l, "Modules Settings", &[]),
                         "menuTools": {
                             "items": [],
                             "visible": false,
                         },
                         "exportCourseContent": {
-                            "label": "Export Course Content",
+                            "label": crate::i18n::t_inferred(l, "Export Course Content", &[]),
                             "url": format!("/courses/{cid}/start_offline_web_export"),
                             "visible": serde_json::Value::Null,
                         },
                     },
                     "lastExport": {
-                        "label": "Last Export: ",
+                        "label": crate::i18n::t(l, "context_modules.last_export", "Last Export: ", &[]),
                         "url": format!("/courses/{cid}/offline_web_exports"),
                         "date": Value::Null,
                         "visible": false,
@@ -1904,40 +1958,86 @@ async fn course_show_page(
     } else {
         content.push_str(&format!("<div id=\"course_home_content\">\n{tag_conv_div}<div id='announcementWrapper'>\n</div>\n"));
         content.push_str(&conference_html);
+        let info_icon_txt = html_escape(&crate::i18n::t(
+            l,
+            "global_message_icons.information",
+            "information",
+            &[],
+        ));
         if show_welcome {
+            let welcome_title = html_escape(&crate::i18n::t(
+                l,
+                "users.welcome.welcome_to_happiness",
+                "Welcome to Canvas!",
+                &[],
+            ));
             let msg = if facts.has_user_future_enrollment {
-                "You've enrolled in one or more courses that have not started yet. Once\nthose courses are available, you will see information about them here\nand in the navigation on the left side. In the meantime, feel free to sign up for\nmore courses or set up your profile."
+                html_escape(&crate::i18n::t(
+                    l,
+                    "users.welcome.unpublished_courses_message",
+                    "You've enrolled in one or more courses that have not started yet. Once\nthose courses are available, you will see information about them here\nand in the navigation on the left side. In the meantime, feel free to sign up for\nmore courses or set up your profile.",
+                    &[],
+                ))
             } else {
-                "You don't have any courses, so this page won't be very exciting for now.\nOnce you've created or signed up for courses, you'll start to see\nconversations from all of your classes."
+                html_escape(&crate::i18n::t(
+                    l,
+                    "users.welcome.no_courses_message",
+                    "You don't have any courses, so this page won't be very exciting for now.\nOnce you've created or signed up for courses, you'll start to see\nconversations from all of your classes.",
+                    &[],
+                ))
             };
             content.push_str(&format!(
-                "<div class=\"ic-notification\">\n  <div class=\"ic-notification__icon\" role=\"presentation\">\n    <i class=\"icon-info\"></i>\n    <span class=\"screenreader-only\">\n      information\n    </span>\n  </div>\n  <div class=\"ic-notification__content\">\n    <div class=\"ic-notification__message\">\n      <h4 class=\"ic-notification__title\">\n        Welcome to Canvas!\n      </h4>\n      <span class=\"notification_message\">\n        {msg}\n      <span>\n    </div>\n  </div>\n</div>\n"
+                "<div class=\"ic-notification\">\n  <div class=\"ic-notification__icon\" role=\"presentation\">\n    <i class=\"icon-info\"></i>\n    <span class=\"screenreader-only\">\n      {info_icon_txt}\n    </span>\n  </div>\n  <div class=\"ic-notification__content\">\n    <div class=\"ic-notification__message\">\n      <h4 class=\"ic-notification__title\">\n        {welcome_title}\n      </h4>\n      <span class=\"notification_message\">\n        {msg}\n      <span>\n    </div>\n  </div>\n</div>\n"
             ));
         }
         if show_cc_prefs {
-            content.push_str(
-                "<div class=\"ic-notification\">\n  <div class=\"ic-notification__icon\" role=\"presentation\">\n    <i class=\"icon-info\"></i>\n    <span class=\"screenreader-only\">\n      information\n    </span>\n  </div>\n  <div class=\"ic-notification__content\">\n    <div class=\"ic-notification__message\">\n      <h4 class=\"ic-notification__title\">\n        Notifications.\n      </h4>\n      <span class=\"notification_message\">\n        Tell us how and when you would like to be notified of events in Canvas.\n      </span>\n    </div>\n    <div class=\"ic-notification__actions\">\n      <a class=\"Button Button--small Button--primary element_toggler_inst_focus_ring\" role=\"button\" href=\"/profile/communication\">Notification Preferences</a>\n    </div>\n  </div>\n</div>\n",
-            );
+            let notif_title = html_escape(&crate::i18n::t_inferred(l, "Notifications", &[]));
+            let notif_msg = html_escape(&crate::i18n::t_inferred(
+                l,
+                "Tell us how and when you would like to be notified of events in Canvas.",
+                &[],
+            ));
+            let notif_btn = html_escape(&crate::i18n::t_inferred(l, "Notification Preferences", &[]));
+            content.push_str(&format!(
+                "<div class=\"ic-notification\">\n  <div class=\"ic-notification__icon\" role=\"presentation\">\n    <i class=\"icon-info\"></i>\n    <span class=\"screenreader-only\">\n      {info_icon_txt}\n    </span>\n  </div>\n  <div class=\"ic-notification__content\">\n    <div class=\"ic-notification__message\">\n      <h4 class=\"ic-notification__title\">\n        {notif_title}.\n      </h4>\n      <span class=\"notification_message\">\n        {notif_msg}\n      </span>\n    </div>\n    <div class=\"ic-notification__actions\">\n      <a class=\"Button Button--small Button--primary element_toggler_inst_focus_ring\" role=\"button\" href=\"/profile/communication\">{notif_btn}</a>\n    </div>\n  </div>\n</div>\n"
+            ));
         }
         if let Some(h) = &stream_html {
             content.push_str(h);
         } else {
             let instui_nav = shell.flag(Owner::Root, "instui_nav");
-            let esc_short = html_escape(display_short);
+            let recent_hdr = html_escape(&crate::i18n::t(
+                l,
+                "shared.recent_activity.recent_activity_in_course",
+                "Recent Activity in %{course_or_group}",
+                &[("course_or_group", display_short)],
+            ));
             if instui_nav {
                 content.push_str(&format!(
-                    "<div class=\"page_header_container\">\n  <h1 class=\"page_header\">\n    Recent Activity in {esc_short}\n  </h1>\n</div>\n"
+                    "<div class=\"page_header_container\">\n  <h1 class=\"page_header\">\n    {recent_hdr}\n  </h1>\n</div>\n"
                 ));
             } else {
                 content.push_str(&format!(
-                    "<div class=\"page_header_container\">\n    <h2 class=\"recent-activity-header\">\n        Recent Activity in {esc_short}\n    </h2>\n</div>\n"
+                    "<div class=\"page_header_container\">\n    <h2 class=\"recent-activity-header\">\n        {recent_hdr}\n    </h2>\n</div>\n"
                 ));
             }
             content.push_str("<ul class=\"recent_activity unstyled_list\">\n</ul>\n");
             if !show_welcome {
-                content.push_str(
-                    "<div class=\"ic-notification\">\n  <div class=\"ic-notification__icon\" role=\"presentation\">\n    <i class=\"icon-info\"></i>\n    <span class=\"screenreader-only\">\n      information\n    </span>\n  </div>\n  <div class=\"ic-notification__content\">\n    <div class=\"ic-notification__message\">\n      <div class=\"ic-notification__title no_recent_messages\">\n        No Recent Messages\n      </div>\n      <span class=\"notification_message\">\n      You don&#39;t have any messages to show in your stream yet.  Once you\nbegin participating in your courses you&#39;ll see this stream fill up\nwith messages from discussions, grading updates, private messages between\nyou and other users, etc.\n      </span>\n    </div>\n  </div>\n</div>\n",
-                );
+                let no_recent = html_escape(&crate::i18n::t(
+                    l,
+                    "shared.no_recent_activity.no_recent_messages",
+                    "No Recent Messages",
+                    &[],
+                ));
+                let empty_msg = html_escape(&crate::i18n::t(
+                    l,
+                    "shared.no_recent_activity.empty_stream_message",
+                    "You don't have any messages to show in your stream yet.  Once you\nbegin participating in your courses you'll see this stream fill up\nwith messages from discussions, grading updates, private messages between\nyou and other users, etc.",
+                    &[],
+                ));
+                content.push_str(&format!(
+                    "<div class=\"ic-notification\">\n  <div class=\"ic-notification__icon\" role=\"presentation\">\n    <i class=\"icon-info\"></i>\n    <span class=\"screenreader-only\">\n      {info_icon_txt}\n    </span>\n  </div>\n  <div class=\"ic-notification__content\">\n    <div class=\"ic-notification__message\">\n      <div class=\"ic-notification__title no_recent_messages\">\n        {no_recent}\n      </div>\n      <span class=\"notification_message\">\n      {empty_msg}\n      </span>\n    </div>\n  </div>\n</div>\n"
+                ));
             }
         }
         content.push_str("</div>\n<div id=\"wizard_box\"></div>");
@@ -1958,13 +2058,25 @@ async fn course_show_page(
 
     let mut right = String::from("<div id=\"course_show_secondary\">\n");
     if can_publish && (unpublished || unpublishable) {
-        right.push_str(
-            "    <div id=\"course_status\">\n      <h3>\n        Course Status\n      </h3>\n      <div class=\"course_publish_button\" id=\"course_publish_button\"></div>\n    </div>\n",
-        );
+        let status_hdr = html_escape(&crate::i18n::t(
+            l,
+            "courses.course_show_secondary.headers.course_status",
+            "Course Status",
+            &[],
+        ));
+        right.push_str(&format!(
+            "    <div id=\"course_status\">\n      <h3>\n        {status_hdr}\n      </h3>\n      <div class=\"course_publish_button\" id=\"course_publish_button\"></div>\n    </div>\n"
+        ));
     }
     if can_content_add {
+        let import_lbl = html_escape(&crate::i18n::t(
+            l,
+            "courses.course_show_secondary.links.import",
+            "Import Existing Content",
+            &[],
+        ));
         right.push_str(&format!(
-            "  <a id=\"import_existing_content_btn\" class=\"btn button-sidebar-wide\" href=\"/courses/{cid}/content_migrations\">\n    <i class=\"icon-import\"></i>\n    Import Existing Content\n  </a>\n"
+            "  <a id=\"import_existing_content_btn\" class=\"btn button-sidebar-wide\" href=\"/courses/{cid}/content_migrations\">\n    <i class=\"icon-import\"></i>\n    {import_lbl}\n  </a>\n"
         ));
     }
     if can_manage || can_create_ann || is_non_feed || !sub_nav_links.is_empty() {
@@ -1974,8 +2086,14 @@ async fn course_show_page(
             right.push_str("    <div id=\"choose_home_page\"></div>\n    <div id=\"choose_home_page_not_modules\"></div>\n");
         }
         if is_non_feed {
+            let stream_lbl = html_escape(&crate::i18n::t(
+                l,
+                "courses.course_show_secondary.links.view_course_stream",
+                "View Course Stream",
+                &[],
+            ));
             right.push_str(&format!(
-                "    <a id=\"view_course_stream_btn\" class=\"btn button-sidebar-wide\" href=\"/courses/{cid}?view=feed\">\n      <i class=\"icon-stats\"></i>\n      View Course Stream\n    </a>\n"
+                "    <a id=\"view_course_stream_btn\" class=\"btn button-sidebar-wide\" href=\"/courses/{cid}?view=feed\">\n      <i class=\"icon-stats\"></i>\n      {stream_lbl}\n    </a>\n"
             ));
         }
         if show_course_wizard {
@@ -2012,18 +2130,36 @@ async fn course_show_page(
                 }
             });
             let auto_open = if unpublished { "auto_open" } else { "" };
+            let setup_lbl = html_escape(&crate::i18n::t(
+                l,
+                "courses.course_show_secondary.links.course_setup",
+                "Course Setup Checklist",
+                &[],
+            ));
             right.push_str(&format!(
-                "    <script>\n      Object.assign(\n        ENV,\n        {wizard_json}\n        )\n      </script>\n      <a id=\"course_setup_checklist_btn\" href=\"#\" class=\"btn button-sidebar-wide wizard_popup_link  {auto_open}\">\n        <i class=\"icon-question\"></i> Course Setup Checklist\n      </a>\n"
+                "    <script>\n      Object.assign(\n        ENV,\n        {wizard_json}\n        )\n      </script>\n      <a id=\"course_setup_checklist_btn\" href=\"#\" class=\"btn button-sidebar-wide wizard_popup_link  {auto_open}\">\n        <i class=\"icon-question\"></i> {setup_lbl}\n      </a>\n"
             ));
         }
         if a11y_scan_enabled {
+            let a11y_lbl = html_escape(&crate::i18n::t(
+                l,
+                "courses.course_show_secondary.links.course_check_accessibility",
+                "Check Accessibility",
+                &[],
+            ));
             right.push_str(&format!(
-                "        <a id=\"course_check_accessibility_btn\" href=\"/courses/{cid}/accessibility\" class=\"btn button-sidebar-wide accessibility_link\">\n          <i class=\"icon-a11y\"></i> Check Accessibility\n        </a>\n"
+                "        <a id=\"course_check_accessibility_btn\" href=\"/courses/{cid}/accessibility\" class=\"btn button-sidebar-wide accessibility_link\">\n          <i class=\"icon-a11y\"></i> {a11y_lbl}\n        </a>\n"
             ));
         }
         if can_create_ann {
+            let ann_lbl = html_escape(&crate::i18n::t(
+                l,
+                "courses.course_show_secondary.links.new_announcement",
+                "New Announcement",
+                &[],
+            ));
             right.push_str(&format!(
-                "      <a class=\"btn button-sidebar-wide\" href=\"/courses/{cid}/discussion_topics/new?is_announcement=true\"><i class=\"icon-announcement\"></i> New Announcement\n      </a>\n"
+                "      <a class=\"btn button-sidebar-wide\" href=\"/courses/{cid}/discussion_topics/new?is_announcement=true\"><i class=\"icon-announcement\"></i> {ann_lbl}\n      </a>\n"
             ));
         }
         right.push_str("    </div>\n");
@@ -2037,27 +2173,51 @@ async fn course_show_page(
         && active_enrollment.is_none()
     {
         let code = course.self_enrollment_code.as_deref().ok_or(Fallback("courses#show self enrollment without a code"))?;
+        let join_lbl = html_escape(&crate::i18n::t(
+            l,
+            "courses.course_show_secondary.links.join_course",
+            "Join this Course",
+            &[],
+        ));
         right.push_str(&format!(
-            "    <a href=\"{base_url}/enroll/{}\" class=\"btn button-sidebar-wide self_enrollment_link\">\n      <i class=\"icon-user-add\"></i>\n      Join this Course\n    </a>\n",
+            "    <a href=\"{base_url}/enroll/{}\" class=\"btn button-sidebar-wide self_enrollment_link\">\n      <i class=\"icon-user-add\"></i>\n      {join_lbl}\n    </a>\n",
             html_escape(code)
         ));
     } else if let Some(e) = active_enrollment
         && canvas_db::courses_self_enroll::enrollment_self_enrolled(pool, e.id).await?
     {
+        let drop_lbl = html_escape(&crate::i18n::t(
+            l,
+            "courses.course_show_secondary.links.drop_course",
+            "Drop this Course",
+            &[],
+        ));
         right.push_str(&format!(
-            "    <a href=\"#\" class=\"btn button-sidebar-wide self_unenrollment_link\">\n      <i class=\"icon-end\"></i>\n      Drop this Course\n    </a>\n    <div id=\"self_unenrollment_modal_mount_point\" data-api-url=\"/courses/{cid}/self_unenrollment/{}\"></div>\n",
+            "    <a href=\"#\" class=\"btn button-sidebar-wide self_unenrollment_link\">\n      <i class=\"icon-end\"></i>\n      {drop_lbl}\n    </a>\n    <div id=\"self_unenrollment_modal_mount_point\" data-api-url=\"/courses/{cid}/self_unenrollment/{}\"></div>\n",
             html_escape(&e.uuid)
         ));
     }
     if enrollment_is_student {
+        let cal_lbl = html_escape(&crate::i18n::t(
+            l,
+            "courses.course_show_secondary.links.view_course_calendar",
+            "View Course Calendar",
+            &[],
+        ));
         right.push_str(&format!(
-            "    <a class=\"btn button-sidebar-wide\" href=\"{base_url}/calendar?include_contexts=course_{cid}\">\n      <i class=\"icon-calendar-day\"></i>\n      View Course Calendar\n    </a>\n"
+            "    <a class=\"btn button-sidebar-wide\" href=\"{base_url}/calendar?include_contexts=course_{cid}\">\n      <i class=\"icon-calendar-day\"></i>\n      {cal_lbl}\n    </a>\n"
         ));
     }
     if enrollment.is_some() {
         let icon = if notifications_enabled { "unmuted" } else { "muted" };
+        let notif_lbl = html_escape(&crate::i18n::t(
+            l,
+            "courses.course_show_secondary.links.view_course_notification_settings",
+            "View Course Notifications",
+            &[],
+        ));
         right.push_str(&format!(
-            "    <a id=\"view_course_notifications_btn\" class=\"btn button-sidebar-wide\" href=\"/courses/{cid}?view=notifications\">\n      <i class=\"icon-{icon}\"></i>\n      View Course Notifications\n    </a>\n"
+            "    <a id=\"view_course_notifications_btn\" class=\"btn button-sidebar-wide\" href=\"/courses/{cid}?view=notifications\">\n      <i class=\"icon-{icon}\"></i>\n      {notif_lbl}\n    </a>\n"
         ));
     }
     if enrollment_is_student {
@@ -2066,7 +2226,15 @@ async fn course_show_page(
         right.push_str(&t.todo);
     }
     if !user_groups.is_empty() {
-        right.push_str("  <h2>Course Groups</h2>\n  <ul class=\"unstyled_list group_list\">\n");
+        let groups_hdr = html_escape(&crate::i18n::t(
+            l,
+            "courses.group_list.headings.groups",
+            "Course Groups",
+            &[],
+        ));
+        right.push_str(&format!(
+            "  <h2>{groups_hdr}</h2>\n  <ul class=\"unstyled_list group_list\" %>\n"
+        ));
         for (gid, gname) in &user_groups {
             right.push_str(&format!(
                 "      <li><a href=\"/groups/{gid}\">{}</a></li>\n",
@@ -2079,8 +2247,26 @@ async fn course_show_page(
 
     if is_assignments_home {
         if !ctx.can("participate_as_student") {
+            let up_title = html_escape(&crate::i18n::t(
+                l,
+                "assignments.assignments_list_right_side.titles.upcoming_assignments",
+                "Upcoming Assignments",
+                &[],
+            ));
+            let view_cal = html_escape(&crate::i18n::t(
+                l,
+                "shared.event_list.links.view_calendar",
+                "View Calendar",
+                &[],
+            ));
+            let nothing = html_escape(&crate::i18n::t(
+                l,
+                "shared.event_list.nothing_for_now",
+                "Nothing for now",
+                &[],
+            ));
             right.push_str(&format!(
-                "<div class=\"events_list\n  coming_up\"\n>\n  <div class=\"h2 shared-space\">\n    <h2>Upcoming Assignments</h2>\n      <a\n        class='event-list-view-calendar icon-calendar-day standalone-icon element_toggler_inst_focus_ring'\n        href='{base_url}/calendar?include_contexts=course_{cid}'\n      >\n        View Calendar\n      </a>\n  </div>\n  <ul class=\"right-side-list events\">\n    <li>\n      <small>\n          Nothing for now\n      </small>\n    </li>\n  </ul>\n</div>\n"
+                "<div class=\"events_list\n  coming_up\"\n>\n  <div class=\"h2 shared-space\">\n    <h2>{up_title}</h2>\n      <a\n        class='event-list-view-calendar icon-calendar-day standalone-icon element_toggler_inst_focus_ring'\n        href='{base_url}/calendar?include_contexts=course_{cid}'\n      >\n        {view_cal}\n      </a>\n  </div>\n  <ul class=\"right-side-list events\">\n    <li>\n      <small>\n          {nothing}\n      </small>\n    </li>\n  </ul>\n</div>\n"
             ));
         }
     } else if let Some(sr) = syllabus_right_html {
@@ -2088,8 +2274,21 @@ async fn course_show_page(
     } else if let Some(t) = todo_coming_up.as_ref().filter(|_| shows_coming_up) {
         right.push_str(&t.coming_up);
     } else if !enrollment_is_student {
+        let coming_title = html_escape(&crate::i18n::t_inferred(l, "Coming Up", &[]));
+        let view_cal = html_escape(&crate::i18n::t(
+            l,
+            "shared.event_list.links.view_calendar",
+            "View Calendar",
+            &[],
+        ));
+        let nothing_week = html_escape(&crate::i18n::t(
+            l,
+            "shared.event_list.nothing_one_week",
+            "Nothing for the next week",
+            &[],
+        ));
         right.push_str(&format!(
-            "<div class=\"events_list\n  coming_up\"\n>\n  <div class=\"h2 shared-space\">\n    <h2>Coming Up</h2>\n      <a\n        class='event-list-view-calendar icon-calendar-day standalone-icon element_toggler_inst_focus_ring'\n        href='{base_url}/calendar?include_contexts=course_{cid}'\n      >\n        View Calendar\n      </a>\n  </div>\n  <ul class=\"right-side-list events\">\n    <li>\n      <small>\n          Nothing for the next week\n      </small>\n    </li>\n  </ul>\n</div>\n"
+            "<div class=\"events_list\n  coming_up\"\n>\n  <div class=\"h2 shared-space\">\n    <h2>{coming_title}</h2>\n      <a\n        class='event-list-view-calendar icon-calendar-day standalone-icon element_toggler_inst_focus_ring'\n        href='{base_url}/calendar?include_contexts=course_{cid}'\n      >\n        {view_cal}\n      </a>\n  </div>\n  <ul class=\"right-side-list events\">\n    <li>\n      <small>\n          {nothing_week}\n      </small>\n    </li>\n  </ul>\n</div>\n"
         ));
     }
     if user_is_student {
@@ -2107,9 +2306,12 @@ async fn course_show_page(
         None
     };
     let head_extra = match feed_code {
-        Some(fc) => format!(
-            "<link rel=\"alternate\" type=\"application/atom+xml\" title=\"Course Atom Feed\" href=\"/feeds/courses/{fc}.atom\" />"
-        ),
+        Some(fc) => {
+            let feed_title = html_escape(&crate::i18n::t_inferred(l, "Course Atom Feed", &[]));
+            format!(
+                "<link rel=\"alternate\" type=\"application/atom+xml\" title=\"{feed_title}\" href=\"/feeds/courses/{fc}.atom\" />"
+            )
+        }
         None => String::new(),
     };
 
@@ -2208,11 +2410,11 @@ async fn course_show_page(
             vec![]
         },
         crumbs: if is_modules_home {
-            vec![Crumb::text("Modules")]
+            vec![Crumb::text(crate::i18n::t(l, "crumbs.modules", "Modules", &[]))]
         } else if is_assignments_home {
-            vec![Crumb::text("Assignments")]
+            vec![Crumb::text(crate::i18n::t(l, "crumbs.assignments", "Assignments", &[]))]
         } else if is_syllabus_home {
-            vec![Crumb::text("Syllabus")]
+            vec![Crumb::text(crate::i18n::t(l, "crumbs.syllabus", "Syllabus", &[]))]
         } else {
             vec![]
         },
@@ -2225,7 +2427,7 @@ async fn course_show_page(
         padless: is_wiki_home,
         student_view_button,
         flash_now: if for_reload {
-            vec![("notice", "Course was successfully updated.".to_string())]
+            vec![("notice", crate::i18n::t(l, "courses.notices.updated", "Course was successfully updated.", &[]))]
         } else if let Some(notice) = invite.as_ref().and_then(|i| i.notice.clone()) {
             vec![notice]
         } else {

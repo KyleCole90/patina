@@ -165,13 +165,14 @@ fn redirect_with_flash(
 }
 
 async fn group_roster_user_page(
-    req: Req,
+    mut req: Req,
     raw_group: String,
     raw_user: String,
     headers: HeaderMap,
 ) -> Result<Response, Fallback> {
     let gid = parse_id(&raw_group)?;
     let target = parse_id(&raw_user)?;
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let ctx = GroupShell::load(
         &req,
@@ -213,12 +214,19 @@ async fn group_roster_user_page(
         return Err(Fallback("group roster_user viewer time zone"));
     }
 
+    let l = shell.locale.as_str();
     let Some(_membership_id) = udb::group_active_membership_id(pool, gid, target).await? else {
+        let msg = crate::i18n::t(
+            l,
+            "context.no_user.group",
+            "That user does not exist or is not currently a member of this group",
+            &[],
+        );
         return redirect_with_flash(
             &req,
             &headers,
             &format!("{base}/groups/{gid}/users"),
-            "That user does not exist or is not currently a member of this group",
+            &msg,
         );
     };
     let facts = udb::group_roster_user_facts(pool, gid, me, target, shell.root.id).await?;
@@ -291,40 +299,101 @@ async fn group_roster_user_page(
     };
     let pairing = gen_pairing && facts.target_has_student_enrollment && facts.root_self_registration;
 
-    let mut right = String::from(
-        "<h2>More About This User</h2>\n<div class=\"page-action-list rs-margin-bottom\" id=\"right_nav\">\n",
+    let more_about = html_escape(&crate::i18n::t(
+        l,
+        "context.roster_user.links.more_about_this_user",
+        "More About This User",
+        &[],
+    ));
+    let mut right = format!(
+        "<h2>{more_about}</h2>\n<div class=\"page-action-list rs-margin-bottom\" id=\"right_nav\">\n"
     );
     if ctx.can("send_messages") {
+        let send_msg = html_escape(&crate::i18n::t(
+            l,
+            "context.roster_user.links.message_user",
+            "Send Message",
+            &[],
+        ));
         right.push_str(&format!(
-            "<a href=\"/conversations?context_id={msg_ctx}&amp;user_id={target}&amp;user_name={}\">\n<i class=\"icon-email\" aria-hidden=\"true\"></i>\nSend Message\n</a>\n",
+            "<a href=\"/conversations?context_id={msg_ctx}&amp;user_id={target}&amp;user_name={}\">\n<i class=\"icon-email\" aria-hidden=\"true\"></i>\n{send_msg}\n</a>\n",
             html_escape(&name)
         ));
     }
     if ctx.can("read_reports") {
+        let access_rep = html_escape(&crate::i18n::t(
+            l,
+            "context.roster_user.links.access_report",
+            "Access Report",
+            &[],
+        ));
         right.push_str(&format!(
-            "<a href=\"/groups/{gid}/users/{target}/usage\">\n<i class=\"icon-clock\" aria-hidden=\"true\"></i>\nAccess Report\n</a>\n"
+            "<a href=\"/groups/{gid}/users/{target}/usage\">\n<i class=\"icon-clock\" aria-hidden=\"true\"></i>\n{access_rep}\n</a>\n"
         ));
     }
     if pairing {
         right.push_str("<div id=\"pairing-code\"></div>\n");
     }
+    let reg_svc = html_escape(&crate::i18n::t(
+        l,
+        "context.roster_user.headings.user_services",
+        "Registered Web Services",
+        &[],
+    ));
+    let no_svc = html_escape(&crate::i18n::t(
+        l,
+        "context.roster_user.no_services",
+        "%{user} hasn't linked any external services to their account yet.",
+        &[("user", &short_name)],
+    ));
     right.push_str(&format!(
-        "</div>\n<a href=\"/about/{me}\" class=\"profile_url\" style=\"display: none;\">&nbsp;</a>\n<h2>Registered Web Services</h2>\n<div>\n<p>\n{} hasn&#39;t linked any external services to their account yet.\n</p>\n",
-        html_escape(&short_name)
+        "</div>\n<a href=\"/about/{me}\" class=\"profile_url\" style=\"display: none;\">&nbsp;</a>\n<h2>{reg_svc}</h2>\n<div>\n<p>\n{no_svc}\n</p>\n"
     ));
     if me == target {
+        let help_svc = html_escape(&crate::i18n::t(
+            l,
+            "context.roster_user.help.services",
+            "You haven't linked your user profile to any external services. You can link your Canvas account to services like X.com. This will make it easier for fellow course and group members to link up with you outside of class.",
+            &[],
+        ));
+        let link_svc = html_escape(&crate::i18n::t(
+            l,
+            "context.roster_user.links.link_services",
+            "Link web services to my account",
+            &[],
+        ));
         right.push_str(&format!(
-            "<p>\nYou haven&#39;t linked your user profile to any external services. You can link your Canvas account to services like X.com. This will make it easier for fellow course and group members to link up with you outside of class.\n</p>\n<p>\n<a href=\"/about/{me}#registered_web_services\" class=\"btn btn-primary\"><i class=\"icon-link\"></i> Link web services to my account</a>\n</p>\n"
+            "<p>\n{help_svc}\n</p>\n<p>\n<a href=\"/about/{me}#registered_web_services\" class=\"btn btn-primary\"><i class=\"icon-link\"></i> {link_svc}</a>\n</p>\n"
         ));
     }
     right.push_str("</div>\n");
 
     let mut content = format!("<h1>{} </h1>\n", html_escape(&name));
     if view_tokens {
-        content.push_str("<fieldset id=\"access_tokens\">\n<legend>Access Tokens</legend>\n<div id=\"user_access_tokens_react_mount_point\"></div>\n</fieldset>\n");
+        let tok_lbl = html_escape(&crate::i18n::t(
+            l,
+            "context.roster_user.access_tokens",
+            "Access Tokens",
+            &[],
+        ));
+        content.push_str(&format!(
+            "<fieldset id=\"access_tokens\">\n<legend>{tok_lbl}</legend>\n<div id=\"user_access_tokens_react_mount_point\"></div>\n</fieldset>\n"
+        ));
     }
     if read_profile {
-        content.push_str("<h2>Recent Messages</h2>\nNo Messages\n");
+        let recent_lbl = html_escape(&crate::i18n::t(
+            l,
+            "context.roster_user.headings.recent_messages",
+            "Recent Messages",
+            &[],
+        ));
+        let no_msgs = html_escape(&crate::i18n::t(
+            l,
+            "context.roster_user.no_messages",
+            "No Messages",
+            &[],
+        ));
+        content.push_str(&format!("<h2>{recent_lbl}</h2>\n{no_msgs}\n"));
     }
 
     let mut env = Map::new();
@@ -336,14 +405,17 @@ async fn group_roster_user_page(
     env.insert("CONTEXT_USER_DISPLAY_NAME".into(), json!(short_name));
 
     let page = ctx.page(Page {
-        title: Some(format!("{short_name}: {gname}")),
+        title: Some(crate::i18n::join_title(l, &[&short_name, &gname])),
         js_bundles: vec!["user_name", "context_roster_user"],
         css_bundles: vec!["roster_user", "pairing_code"],
         env,
         content,
         right_side: Some(right),
         crumbs: vec![
-            Crumb::link("People", format!("/groups/{gid}/users")),
+            Crumb::link(
+                crate::i18n::t(l, "crumbs.people", "People", &[]),
+                format!("/groups/{gid}/users"),
+            ),
             Crumb::link(&short_name, format!("/groups/{gid}/users/{target}")),
         ],
         active_tab: Some("people"),
@@ -392,9 +464,7 @@ fn aua_class_name(asset_code: Option<&str>) -> Option<&'static str> {
         "wiki_page" => Some("wiki_page"),
         "context_module" => Some("context_module"),
         "enrollment" => Some("enrollment"),
-        "course" => Some("course"),
-        "group" => Some("group"),
-        "user" => Some("user"),
+        "course" | "group" | "user" => Some(""),
         "collaboration" => Some("collaboration"),
         "web_conference" => Some("web_conference"),
         "context_external_tool" => Some("context_external_tool"),
@@ -406,6 +476,7 @@ fn aua_class_name(asset_code: Option<&str>) -> Option<&'static str> {
 async fn aua_readable_name(
     pool: &canvas_db::PgPool,
     row: &AssetUserAccessRow,
+    locale: &str,
 ) -> Result<String, Fallback> {
     let Some(code) = row.asset_code.as_deref() else {
         return Ok(row.display_name.clone().unwrap_or_default());
@@ -431,26 +502,26 @@ async fn aua_readable_name(
                 "topics" => "Course Discussions",
                 _ => return Err(Fallback("aua titleize unknown course code")),
             };
-            return Ok(s.to_string());
+            return Ok(crate::i18n::t_inferred(locale, s, &[]));
         } else if let Some(rest) = right.strip_prefix("group_")
             && let Ok(gid) = rest.parse::<i64>()
             && let Some(gname) = udb::group_name_by_id(pool, gid).await?
         {
-            let suffix = match left {
-                "announcements" => "Group Announcements",
-                "calendar_feed" => "Group Calendar",
-                "collaborations" => "Group Collaborations",
-                "conferences" => "Group Conferences",
-                "files" => "Group Files",
-                "home" => "Group Home",
-                "pages" => "Group Pages",
-                "roster" => "Group People",
-                "topics" => "Group Discussions",
+            let tmpl = match left {
+                "announcements" => "%{group_name} - Group Announcements",
+                "calendar_feed" => "%{group_name} - Group Calendar",
+                "collaborations" => "%{group_name} - Group Collaborations",
+                "conferences" => "%{group_name} - Group Conferences",
+                "files" => "%{group_name} - Group Files",
+                "home" => "%{group_name} - Group Home",
+                "pages" => "%{group_name} - Group Pages",
+                "roster" => "%{group_name} - Group People",
+                "topics" => "%{group_name} - Group Discussions",
                 _ => return Err(Fallback("aua titleize unknown group code")),
             };
-            return Ok(format!("{gname} - {suffix}"));
+            return Ok(crate::i18n::t_inferred(locale, tmpl, &[("group_name", &gname)]));
         } else if right.starts_with("user_") && left == "files" {
-            return Ok("User Files".to_string());
+            return Ok(crate::i18n::t_inferred(locale, "User Files", &[]));
         }
         return Ok(row.display_name.clone().unwrap_or_default());
     }
@@ -536,8 +607,9 @@ async fn course_usage_json(
     let slice = page.slice(&all);
     let mut out = Vec::with_capacity(slice.len());
     for r in slice {
-        let readable = aua_readable_name(pool, r).await?;
+        let readable = aua_readable_name(pool, r, "en").await?;
         let cls = match aua_class_name(r.asset_code.as_deref()) {
+            Some("") => None,
             Some(c) => Some(c),
             None if r.asset_code.is_some() => return Err(Fallback("course usage unknown asset_class_name")),
             None => None,
@@ -577,13 +649,14 @@ async fn course_usage_json(
 }
 
 async fn course_usage_html(
-    req: Req,
+    mut req: Req,
     raw_course: String,
     raw_user: String,
     headers: HeaderMap,
 ) -> Result<Response, Fallback> {
     let cid = parse_id(&raw_course)?;
     let uid = parse_id(&raw_user)?;
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load(&req, &shell, cid, &["read_reports"]).await?;
     if !ctx.can("read_reports") {
@@ -608,36 +681,77 @@ async fn course_usage_html(
     if total_pages > 1 {
         return Err(Fallback("course usage multi-page will_paginate"));
     }
+    let l = shell.locale.as_str();
     let last_activity = udb::course_user_last_activity_at(pool, cid, uid).await?;
     let now = req.ctx.clock.now_naive();
     let exp_date = now
         .date()
         .with_year(now.date().year() - 2)
         .ok_or(Fallback("course usage leap year expiration"))?;
-    let exp_str = exp_date.format("%b %-d, %Y").to_string();
+    let exp_dt = exp_date
+        .and_hms_opt(0, 0, 0)
+        .ok_or(Fallback("course usage expiration dt"))?;
+    let exp_str = crate::i18n::date_string(l, exp_dt, now);
 
     let name = user.name.clone().unwrap_or_default();
     let short_name = user.short_name.clone().or(user.name.clone()).unwrap_or_default();
 
-    let mut content = format!("<h1>{} Access Report</h1>\n", html_escape(&name));
+    let report_hdr = html_escape(&crate::i18n::t(
+        l,
+        "context.roster_user_usage.headings.user_access_report",
+        "%{user} Access Report",
+        &[("user", &name)],
+    ));
+    let mut content = format!("<h1>{report_hdr}</h1>\n");
     if let Some(la) = last_activity {
-        let dt_s = canvas_serializers::locked_for::datetime_string_event(la, now);
-        content.push_str(&format!(
-            "<p><em>\n  This user&#39;s last activity in the course was {}\n</em></p>\n",
-            html_escape(&dt_s)
+        let dt_s = crate::i18n::datetime_string_event(l, la, now);
+        let la_msg = html_escape(&crate::i18n::t_inferred(
+            l,
+            "This user's last activity in the course was %{datetime}",
+            &[("datetime", &dt_s)],
         ));
+        content.push_str(&format!("<p><em>\n  {la_msg}\n</em></p>\n"));
     }
+    let exp_msg = html_escape(&crate::i18n::t_inferred(
+        l,
+        "Items last accessed before %{date} may not be shown.",
+        &[("date", &exp_str)],
+    ));
+    let th_content = html_escape(&crate::i18n::t(
+        l,
+        "context.roster_user_usage.table_headings.content",
+        "Content",
+        &[],
+    ));
+    let th_viewed = html_escape(&crate::i18n::t(
+        l,
+        "context.roster_user_usage.table_headings.num_times_viewed",
+        "Times Viewed",
+        &[],
+    ));
+    let th_part = html_escape(&crate::i18n::t(
+        l,
+        "context.roster_user_usage.table_headings.num_times_participated",
+        "Times Participated",
+        &[],
+    ));
+    let th_last = html_escape(&crate::i18n::t(
+        l,
+        "context.roster_user_usage.table_headings.last_viewed_time",
+        "Last Viewed",
+        &[],
+    ));
+    let dir_right = crate::i18n::direction(l, "right");
     content.push_str(&format!(
-        "<p><em>\n  Items last accessed before {} may not be shown.\n</em></p>\n\
+        "<p><em>\n  {exp_msg}\n</em></p>\n\
          <div id=\"usage_report\">\n\
-         <table class=\"ic-Table\">\n  <thead>\n    <tr>\n      <th>Content</th>\n\
-         <th style=\"text-align: right;\">Times Viewed</th>\n\
-         <th style=\"text-align: right;\">Times Participated</th>\n\
-         <th>Last Viewed</th>\n    </tr>\n  </thead>\n  <tbody>\n",
-        html_escape(&exp_str)
+         <table class=\"ic-Table\">\n  <thead>\n    <tr>\n      <th>{th_content}</th>\n\
+         <th style=\"text-align: {dir_right};\">{th_viewed}</th>\n\
+         <th style=\"text-align: {dir_right};\">{th_part}</th>\n\
+         <th>{th_last}</th>\n    </tr>\n  </thead>\n  <tbody>\n"
     ));
     for r in &all {
-        let readable = aua_readable_name(pool, r).await?;
+        let readable = aua_readable_name(pool, r, l).await?;
         let cls = match aua_class_name(r.asset_code.as_deref()) {
             Some(c) => c,
             None if r.asset_code.is_some() => return Err(Fallback("course usage html unknown asset_class_name")),
@@ -655,7 +769,7 @@ async fn course_usage_html(
         let last_iso = r.last_access.map(fmt_ts).unwrap_or_default();
         let last_str = r
             .last_access
-            .map(|t| canvas_serializers::locked_for::datetime_string_event(t, now))
+            .map(|t| crate::i18n::datetime_string_event(l, t, now))
             .unwrap_or_default();
         content.push_str(&format!(
             "    <tr class=\"access {cls}\">\n      <td class=\"name_holder\">\n        <i class=\"icon {icon}\" aria-hidden=\"true\"></i>\n        <span class=\"readable_name\">{}</span>\n      </td>\n      <td class=\"view_score\">{}</td>\n      <td class=\"participate_score\">{part}</td>\n      <td class=\"last_viewed time_ago_date\" data-timestamp=\"{last_iso}\">{}</td>\n    </tr>\n",
@@ -668,8 +782,14 @@ async fn course_usage_html(
         "    <tr class=\"access blank\" style=\"display: none;\">\n      <td class=\"name_holder\">\n        <i class=\"icon\" aria-hidden=\"true\"></i>\n        <span class=\"readable_name\">&nbsp;</span>\n      </td>\n      <td class=\"view_score\">&nbsp;</td>\n      <td class=\"participate_score\">&nbsp;</td>\n      <td class=\"last_viewed time_ago_date\">&nbsp;</td>\n    </tr>\n  </tbody>\n</table>\n</div>\n",
     );
 
+    let back_lbl = html_escape(&crate::i18n::t(
+        l,
+        "context.roster_user_usage.links.back_to_user",
+        "Back to User Page",
+        &[],
+    ));
     let right = format!(
-        "<a class=\"btn button-sidebar-wide\" href=\"/courses/{cid}/users/{uid}\">\n  <i class=\"icon-arrow-left\"></i>\n  Back to User Page\n</a>\n"
+        "<a class=\"btn button-sidebar-wide\" href=\"/courses/{cid}/users/{uid}\">\n  <i class=\"icon-arrow-left\"></i>\n  {back_lbl}\n</a>\n"
     );
     let mut env = Map::new();
     env.insert(
@@ -679,15 +799,23 @@ async fn course_usage_html(
     env.insert("accesses_total_pages".into(), json!(total_pages));
 
     let page = ctx.page(Page {
-        title: Some("Access Report".into()),
+        title: Some(crate::i18n::t(
+            l,
+            "context.roster_user_usage.titles.access_report",
+            "Access Report",
+            &[],
+        )),
         css_bundles: vec!["roster_user_usage"],
         env,
         content,
         right_side: Some(right),
         crumbs: vec![
-            Crumb::link("People", format!("/courses/{cid}/users")),
+            Crumb::link(
+                crate::i18n::t(l, "crumbs.people", "People", &[]),
+                format!("/courses/{cid}/users"),
+            ),
             Crumb::link(&short_name, format!("/courses/{cid}/users/{uid}")),
-            Crumb::text("Access Report"),
+            Crumb::text(crate::i18n::t(l, "crumbs.access_report", "Access Report", &[])),
         ],
         active_tab: Some("people"),
         ..Page::default()
@@ -761,12 +889,13 @@ async fn group_usage_json(
 }
 
 async fn group_usage_html(
-    req: Req,
+    mut req: Req,
     raw_group: String,
     _raw_user: String,
     headers: HeaderMap,
 ) -> Result<Response, Fallback> {
     let gid = parse_id(&raw_group)?;
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let ctx = GroupShell::load(&req, &shell, gid, &["read_reports"]).await?;
     if !ctx.can("read_reports") {
