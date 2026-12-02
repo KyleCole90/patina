@@ -35,6 +35,9 @@ use super::{ContextKind, Env, Outcome, path_id, require_user};
 use crate::api::{self, ApiError, Encoding, Fallback, Page, Params};
 use crate::ctx::Clock;
 use crate::{AppState, canvas_http, proxy};
+use canvas_db::tool_proxy_update as tpu;
+
+mod ims_model;
 
 const MAX_BODY: usize = 1 << 20;
 
@@ -941,59 +944,7 @@ async fn tcp_show_action(
     );
     let endpoint_slug = format!("{}/", call.origin);
 
-    let mut services: Vec<Value> = vec![
-        rest_service(
-            &tcp_url,
-            "ToolProxy.collection",
-            &format!("{endpoint_slug}api/lti/accounts/{}/tool_proxy", account.id),
-            &["application/vnd.ims.lti.v2.toolproxy+json"],
-            &["POST"],
-        ),
-        rest_service(
-            &tcp_url,
-            "ToolProxy.item",
-            &format!("{endpoint_slug}api/lti/tool_proxy/{{tool_proxy_guid}}"),
-            &["application/vnd.ims.lti.v2.toolproxy+json"],
-            &["GET"],
-        ),
-        rest_service(
-            &tcp_url,
-            "vnd.Canvas.authorization",
-            &format!("{endpoint_slug}api/lti/accounts/{}/authorize", account.id),
-            &["application/json"],
-            &["POST"],
-        ),
-        rest_service(
-            &tcp_url,
-            "ToolProxySettings",
-            &format!("{endpoint_slug}api/lti/tool_settings/tool_proxy/{{tool_proxy_id}}"),
-            &[
-                "application/vnd.ims.lti.v2.toolsettings+json",
-                "application/vnd.ims.lti.v2.toolsettings.simple+json",
-            ],
-            &["GET", "PUT"],
-        ),
-        rest_service(
-            &tcp_url,
-            "ToolProxyBindingSettings",
-            &format!("{endpoint_slug}api/lti/tool_settings/bindings/{{binding_id}}"),
-            &[
-                "application/vnd.ims.lti.v2.toolsettings+json'",
-                "application/vnd.ims.lti.v2.toolsettings.simple+json",
-            ],
-            &["GET", "PUT"],
-        ),
-        rest_service(
-            &tcp_url,
-            "LtiLinkSettings",
-            &format!("{endpoint_slug}api/lti/tool_proxy/{{tool_proxy_guid}}/courses/{{course_id}}/resource_link_id/{{resource_link_id}}/tool_setting"),
-            &[
-                "application/vnd.ims.lti.v2.toolsettings+json",
-                "application/vnd.ims.lti.v2.toolsettings.simple+json",
-            ],
-            &["GET", "PUT"],
-        ),
-    ];
+    let mut services = default_tcp_services(&tcp_url, &endpoint_slug, account.id);
 
     if let Some(ref custom) = matched_tcp {
         if let Some(raw_svcs) = custom.services.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -1026,7 +977,107 @@ async fn tcp_show_action(
         }
     }
 
-    let mut capabilities: Vec<String> = vec![
+    let mut capabilities = default_tcp_capabilities();
+
+    if let Some(ref custom) = matched_tcp {
+        if let Some(raw_caps) = custom.capabilities.as_deref().filter(|s| !s.trim().is_empty()) {
+            let val = yaml::decode(raw_caps).map_err(|_| Fallback("tcp capabilities yaml"))?;
+            if let Value::Array(arr) = yaml_to_json(&val) {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        capabilities.push(s.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let site_admin = canvas_db::accounts::special(&call.pool, "site_admin")
+        .await?
+        .map(|a| a.id);
+    let flag_env = FlagEnv {
+        pool: &call.pool,
+        registry: &call.app.flags,
+        site_admin_id: site_admin,
+        domain_root_account_id: call.domain_root_account_id.or(Some(root_account.id)),
+        local: call.app.test_mode,
+    };
+    if let Ok(target) = Target::account(&flag_env, root_account.id).await {
+        if flag_env.feature_enabled(&target, "lti2_rereg").await.unwrap_or(false) {
+            capabilities.push("ToolProxyReregistrationRequest".into());
+        }
+    }
+
+    let profile_guid = tcp_uuid.as_str();
+
+    let profile = json!({
+        "@context": ["http://purl.imsglobal.org/ctx/lti/v2/ToolConsumerProfile"],
+        "@type": "ToolConsumerProfile",
+        "@id": tcp_url,
+        "lti_version": "LTI-2p0",
+        "guid": profile_guid,
+        "product_instance": {
+            "guid": root_account.lti_guid,
+            "product_info": {
+                "product_name": {
+                    "default_value": "Canvas by Instructure",
+                    "key": "product.name"
+                },
+                "product_version": "none",
+                "product_family": {
+                    "code": "canvas",
+                    "vendor": {
+                        "code": "https://instructure.com",
+                        "vendor_name": {
+                            "default_value": "Instructure",
+                            "key": "vendor.name"
+                        },
+                        "timestamp": "2008-03-27T06:00:00Z"
+                    }
+                }
+            },
+            "service_owner": {
+                "service_owner_name": {
+                    "default_value": root_account.name,
+                    "key": "service_owner.name"
+                },
+                "description": {
+                    "default_value": root_account.name,
+                    "key": "service_owner.description"
+                }
+            }
+        },
+        "capability_offered": capabilities,
+        "service_offered": services,
+        "security_profile": [
+            {
+                "security_profile_name": "lti_oauth_hash_message_security",
+                "digest_algorithm": ["HMAC-SHA1"]
+            },
+            {
+                "security_profile_name": "oauth2_access_token_ws_security"
+            },
+            {
+                "security_profile_name": "lti_jwt_ws_security",
+                "digest_algorithm": ["HS256"]
+            },
+            {
+                "security_profile_name": "lti_jwt_message_security",
+                "digest_algorithm": ["HS256"]
+            }
+        ]
+    });
+
+    Ok(call.json_ct(
+        StatusCode::OK,
+        profile,
+        "application/vnd.ims.lti.v2.toolconsumerprofile+json; charset=utf-8",
+    ))
+}
+
+/// `Lti::ToolConsumerProfile::DEFAULT_CAPABILITIES`
+fn default_tcp_capabilities() -> Vec<String> {
+    vec![
         "basic-lti-launch-request",
         "ToolProxyRegistrationRequest",
         "Canvas.placements.accountNavigation",
@@ -1217,102 +1268,64 @@ async fn tcp_show_action(
     ]
     .into_iter()
     .map(str::to_string)
-    .collect();
+    .collect()
+}
 
-    if let Some(ref custom) = matched_tcp {
-        if let Some(raw_caps) = custom.capabilities.as_deref().filter(|s| !s.trim().is_empty()) {
-            let val = yaml::decode(raw_caps).map_err(|_| Fallback("tcp capabilities yaml"))?;
-            if let Value::Array(arr) = yaml_to_json(&val) {
-                for item in arr {
-                    if let Some(s) = item.as_str() {
-                        capabilities.push(s.to_string());
-                    }
-                }
-            }
-        }
-    }
-
-    let site_admin = canvas_db::accounts::special(&call.pool, "site_admin")
-        .await?
-        .map(|a| a.id);
-    let flag_env = FlagEnv {
-        pool: &call.pool,
-        registry: &call.app.flags,
-        site_admin_id: site_admin,
-        domain_root_account_id: call.domain_root_account_id.or(Some(root_account.id)),
-        local: call.app.test_mode,
-    };
-    if let Ok(target) = Target::account(&flag_env, root_account.id).await {
-        if flag_env.feature_enabled(&target, "lti2_rereg").await.unwrap_or(false) {
-            capabilities.push("ToolProxyReregistrationRequest".into());
-        }
-    }
-
-    let profile_guid = tcp_uuid.as_str();
-
-    let profile = json!({
-        "@context": ["http://purl.imsglobal.org/ctx/lti/v2/ToolConsumerProfile"],
-        "@type": "ToolConsumerProfile",
-        "@id": tcp_url,
-        "lti_version": "LTI-2p0",
-        "guid": profile_guid,
-        "product_instance": {
-            "guid": root_account.lti_guid,
-            "product_info": {
-                "product_name": {
-                    "default_value": "Canvas by Instructure",
-                    "key": "product.name"
-                },
-                "product_version": "none",
-                "product_family": {
-                    "code": "canvas",
-                    "vendor": {
-                        "code": "https://instructure.com",
-                        "vendor_name": {
-                            "default_value": "Instructure",
-                            "key": "vendor.name"
-                        },
-                        "timestamp": "2008-03-27T06:00:00Z"
-                    }
-                }
-            },
-            "service_owner": {
-                "service_owner_name": {
-                    "default_value": root_account.name,
-                    "key": "service_owner.name"
-                },
-                "description": {
-                    "default_value": root_account.name,
-                    "key": "service_owner.description"
-                }
-            }
-        },
-        "capability_offered": capabilities,
-        "service_offered": services,
-        "security_profile": [
-            {
-                "security_profile_name": "lti_oauth_hash_message_security",
-                "digest_algorithm": ["HMAC-SHA1"]
-            },
-            {
-                "security_profile_name": "oauth2_access_token_ws_security"
-            },
-            {
-                "security_profile_name": "lti_jwt_ws_security",
-                "digest_algorithm": ["HS256"]
-            },
-            {
-                "security_profile_name": "lti_jwt_message_security",
-                "digest_algorithm": ["HS256"]
-            }
-        ]
-    });
-
-    Ok(call.json_ct(
-        StatusCode::OK,
-        profile,
-        "application/vnd.ims.lti.v2.toolconsumerprofile+json; charset=utf-8",
-    ))
+/// `Lti::ToolConsumerProfile::DEFAULT_SERVICES` as `RestService` JSON.
+fn default_tcp_services(tcp_url: &str, endpoint_slug: &str, account_id: i64) -> Vec<Value> {
+    vec![
+        rest_service(
+            &tcp_url,
+            "ToolProxy.collection",
+            &format!("{endpoint_slug}api/lti/accounts/{}/tool_proxy", account_id),
+            &["application/vnd.ims.lti.v2.toolproxy+json"],
+            &["POST"],
+        ),
+        rest_service(
+            &tcp_url,
+            "ToolProxy.item",
+            &format!("{endpoint_slug}api/lti/tool_proxy/{{tool_proxy_guid}}"),
+            &["application/vnd.ims.lti.v2.toolproxy+json"],
+            &["GET"],
+        ),
+        rest_service(
+            &tcp_url,
+            "vnd.Canvas.authorization",
+            &format!("{endpoint_slug}api/lti/accounts/{}/authorize", account_id),
+            &["application/json"],
+            &["POST"],
+        ),
+        rest_service(
+            &tcp_url,
+            "ToolProxySettings",
+            &format!("{endpoint_slug}api/lti/tool_settings/tool_proxy/{{tool_proxy_id}}"),
+            &[
+                "application/vnd.ims.lti.v2.toolsettings+json",
+                "application/vnd.ims.lti.v2.toolsettings.simple+json",
+            ],
+            &["GET", "PUT"],
+        ),
+        rest_service(
+            &tcp_url,
+            "ToolProxyBindingSettings",
+            &format!("{endpoint_slug}api/lti/tool_settings/bindings/{{binding_id}}"),
+            &[
+                "application/vnd.ims.lti.v2.toolsettings+json'",
+                "application/vnd.ims.lti.v2.toolsettings.simple+json",
+            ],
+            &["GET", "PUT"],
+        ),
+        rest_service(
+            &tcp_url,
+            "LtiLinkSettings",
+            &format!("{endpoint_slug}api/lti/tool_proxy/{{tool_proxy_guid}}/courses/{{course_id}}/resource_link_id/{{resource_link_id}}/tool_setting"),
+            &[
+                "application/vnd.ims.lti.v2.toolsettings+json",
+                "application/vnd.ims.lti.v2.toolsettings.simple+json",
+            ],
+            &["GET", "PUT"],
+        ),
+    ]
 }
 
 fn rest_service(
@@ -1680,26 +1693,309 @@ async fn accept_update(e: &Env<'_>, parts: &Parts, ctx: ContextKind, tpid: i64) 
     let Some(json) = json else {
         return Err(Fallback("accept_update payload key"));
     };
-    // `ToolProxyService#process_tool_proxy_json`: a payload without a
-    // `tool_consumer_profile` URL reaches `URI.parse(nil)` in
-    // `ToolConsumerProfileCreator.new`, before any write
-    let tcp = match json {
-        yaml::Value::Hash(h) => h.iter().find_map(|(k, v)| matches!(k, yaml::Value::Str(s) if s == "tool_consumer_profile").then_some(v)),
-        _ => return Err(Fallback("accept_update non-hash payload")),
-    };
-    if !matches!(tcp, None | Some(yaml::Value::Nil)) {
-        return Err(Fallback("accept_update ToolProxyService and acknowledgement call"));
+    // `ToolProxy.new.from_json(json)`, then `tp.tool_proxy_guid = guid`
+    if !matches!(json, yaml::Value::Hash(_) | yaml::Value::HashWithIndifferentAccess(_)) {
+        return Err(Fallback("accept_update non-hash payload"));
     }
-    // `Canvas::Errors` appends the cause
-    tool_proxy_raise(
-        e,
-        parts,
-        &ctx,
-        "accept_update",
-        "URI::InvalidURIError",
-        "bad URI (is not URI?): nil caused by undefined method 'to_str' for nil",
-    )
-    .await
+    let mut model = ims_model::Obj::from_json(&ims_model::TOOL_PROXY, &ims_model::json_roundtrip(json)?)?;
+    model.set_raw("tool_proxy_guid", yaml::Value::Str(tp.guid.clone()));
+    // a payload without a `tool_consumer_profile` URL reaches
+    // `URI.parse(nil)` in `ToolConsumerProfileCreator.new`, before any write
+    let tcp_url = match model.raw("tool_consumer_profile") {
+        None => {
+            // `Canvas::Errors` appends the cause
+            return tool_proxy_raise(
+                e,
+                parts,
+                &ctx,
+                "accept_update",
+                "URI::InvalidURIError",
+                "bad URI (is not URI?): nil caused by undefined method 'to_str' for nil",
+            )
+            .await;
+        }
+        Some(yaml::Value::Str(s)) if uri_parses(s) => s.clone(),
+        Some(_) => return Err(Fallback("accept_update tool_consumer_profile URI.parse shape")),
+    };
+    let sym = |name: &str| match &payload {
+        yaml::Value::Hash(h) => h.iter().find_map(|(k, v)| matches!(k, yaml::Value::Symbol(s) if s == name).then_some(v)),
+        _ => None,
+    };
+    let test_mode = e.call.ctx.app.test_mode;
+    // `CanvasHttp.put(ack_url)` must not raise before it sends
+    let ack_url = match sym("acknowledgement_url") {
+        Some(yaml::Value::Str(s)) if !s.trim().is_empty() => s.trim().to_string(),
+        _ => return Err(Fallback("accept_update acknowledgement_url shape")),
+    };
+    if !canvas_http::plain_absolute_url(&ack_url) || canvas_http::circuit_tripped(&ack_url, test_mode) {
+        return Err(Fallback("accept_update acknowledgement_url URI.parse shape or tripped breaker"));
+    }
+
+    // `Lti::ToolConsumerProfileCreator#create` + `Lti::ToolProxyValidator#validate!`
+    let mut capabilities = default_tcp_capabilities();
+    if e.account_flag(ctx.root_account_id(), "lti2_rereg").await? {
+        capabilities.push("ToolProxyUpdateRequest".into());
+    }
+    let services: Vec<(String, Vec<String>)> = default_tcp_services(&tcp_url, "", 0)
+        .iter()
+        .map(|s| {
+            let id = s["@id"].as_str().unwrap_or_default();
+            let id = id.rsplit('#').next().unwrap_or_default().trim().to_string();
+            let actions = s["action"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
+            (id, actions)
+        })
+        .collect();
+    if ims_model::invalid_tool_proxy(&model, &capabilities, &services)? && !ims_model::deprecated_split_secret(&model)? {
+        return Err(Fallback("accept_update Lti::Errors::InvalidToolProxyError"));
+    }
+
+    let update = tool_proxy_update_plan(e, &model, &tp, &ctx, sym("tc_half_shared_secret")).await?;
+    // `create_or_update_tool_settings`
+    let custom = model.raw("custom").filter(|c| ims_model::present(Some(c)));
+    let setting = match custom {
+        None => None,
+        Some(custom) => {
+            let found = tpu::first_tool_setting(e.pool, tp.id).await?;
+            let merged = merged_custom(found.as_ref().and_then(|f| f.1.as_deref()), custom)?;
+            Some((found, merged))
+        }
+    };
+
+    let mut tx = tpu::ToolProxyUpdateTx::begin(e.pool).await?;
+    tx.apply(&update).await?;
+    if let Some((found, merged)) = &setting {
+        if tx.first_tool_setting(tp.id).await? != *found {
+            return Err(Fallback("accept_update tool setting changed mid-request"));
+        }
+        match (found, merged) {
+            (None, Some(text)) => tx.create_tool_setting(tp.id, text, update.now).await?,
+            (Some((id, _)), Some(text)) => tx.update_tool_setting_custom(*id, text, update.now).await?,
+            _ => {}
+        }
+    }
+    match canvas_http::request("PUT", &ack_url, 3, test_mode).await {
+        Ok(res) if res.status == 200 => {
+            tx.commit().await?;
+            Ok(raw(StatusCode::OK, r#"{"status": "Success"}"#))
+        }
+        Ok(_) => {
+            tx.rollback().await?;
+            Ok(raw(StatusCode::FAILED_DEPENDENCY, r#"{"status": "Failed"}"#))
+        }
+        Err(err) => {
+            tx.rollback().await?;
+            let host = canvas_http::host(&ack_url).unwrap_or_default();
+            let (class, message) = ruby_http_error(&err, &host, &ack_url);
+            tool_proxy_raise(e, parts, &ctx, "accept_update", class, &message).await
+        }
+    }
+}
+
+/// Whether `URI.parse` takes `url` (RFC 3986 characters, valid escapes, one fragment).
+fn uri_parses(url: &str) -> bool {
+    let b = url.as_bytes();
+    b.iter().all(|c| c.is_ascii_alphanumeric() || b"-._~:/?#@!$&'()*+,;=%".contains(c))
+        && b.iter().filter(|c| **c == b'#').count() <= 1
+        && b.iter().enumerate().all(|(i, c)| *c != b'%' || (b.len() > i + 2 && b[i + 1].is_ascii_hexdigit() && b[i + 2].is_ascii_hexdigit()))
+}
+
+/// A `varchar(255)` value `save!` accepts: present (when required) and short enough.
+fn column(v: Option<&str>, required: bool) -> Result<Option<String>, Fallback> {
+    match v {
+        Some(s) if s.chars().count() > 255 => Err(Fallback("accept_update value over 255 characters")),
+        Some(s) if required && s.trim().is_empty() => Err(Fallback("accept_update blank required value")),
+        None if required => Err(Fallback("accept_update missing required value")),
+        _ => Ok(v.map(str::to_string)),
+    }
+}
+
+/// `ToolSetting#custom.merge(tp.custom)` as YAML; `None` when unchanged.
+fn merged_custom(existing: Option<&str>, custom: &yaml::Value) -> Result<Option<String>, Fallback> {
+    let yaml::Value::Hash(add) = custom else {
+        return Err(Fallback("accept_update custom not a Hash"));
+    };
+    let old = match existing.map(yaml::decode) {
+        None => yaml::Value::Hash(Vec::new()),
+        Some(Ok(yaml::Value::Nil)) => yaml::Value::Hash(Vec::new()),
+        Some(Ok(v @ yaml::Value::Hash(_))) => v,
+        Some(_) => return Err(Fallback("accept_update tool setting custom shape")),
+    };
+    let yaml::Value::Hash(mut merged) = old.clone() else { unreachable!() };
+    for (k, v) in add {
+        match merged.iter_mut().find(|(mk, _)| mk == k) {
+            Some(slot) => slot.1 = v.clone(),
+            None => merged.push((k.clone(), v.clone())),
+        }
+    }
+    let merged = yaml::Value::Hash(merged);
+    Ok((existing.is_none() || merged != old).then(|| yaml::encode(&merged)))
+}
+
+/// `create_product_family`, `create_tool_proxy` and `process_resources` as
+/// the rows they write, checked against every validation that would raise.
+async fn tool_proxy_update_plan(
+    e: &Env<'_>,
+    model: &ims_model::Obj,
+    tp: &ToolProxyRow,
+    ctx: &ContextKind,
+    tc_half: Option<&yaml::Value>,
+) -> Result<tpu::ToolProxyUpdate, Fallback> {
+    use ims_model::present;
+    use yaml::Value as Y;
+    let profile = model.need("tool_profile")?;
+    let info = profile.need("product_instance")?.need("product_info")?;
+    let pf = info.need("product_family")?;
+    let vendor = pf.need("vendor")?;
+    let vendor_code = column(vendor.string("code")?, true)?.unwrap_or_default();
+    let product_code = column(pf.string("code")?, true)?.unwrap_or_default();
+    // `developer_key_mismatch?` with no developer key
+    if tpu::vendor_has_developer_keys(e.pool, &vendor_code).await? {
+        return Err(Fallback("accept_update Developer key mismatch"));
+    }
+    let existing_family = tpu::find_product_family(e.pool, &vendor_code, &product_code).await?;
+    let family = tpu::FamilySpec {
+        vendor_name: column(vendor.localized("vendor_name")?, existing_family.is_none())?,
+        vendor_description: vendor.localized("description")?.map(str::to_string),
+        website: column(vendor.string("website")?, false)?,
+        vendor_email: match vendor.one("contact")? {
+            Some(c) => column(c.string("email")?, false)?,
+            None => None,
+        },
+        vendor_code,
+        product_code,
+        root_account_id: ctx.root_account_id(),
+    };
+
+    // `create_secret`
+    let contract = model.need("security_contract")?;
+    let enabled = model.splat("enabled_capability")?;
+    let split = enabled.iter().any(|c| matches!(c, Y::Str(s) if s == "OAuth.splitSecret" || s == "Security.splitSecret"));
+    let tp_half = contract.raw("tp_half_shared_secret");
+    let shared_secret = if split && present(tp_half) {
+        let Some(Y::Str(half)) = tp_half else {
+            return Err(Fallback("accept_update tp_half_shared_secret not a String"));
+        };
+        let tc = match tc_half {
+            None | Some(Y::Nil | Y::Bool(false)) => crypto::random_hex(64),
+            Some(Y::Str(s)) => s.clone(),
+            Some(_) => return Err(Fallback("accept_update tc_half_shared_secret not a String")),
+        };
+        format!("{tc}{half}")
+    } else {
+        match contract.raw("shared_secret") {
+            Some(Y::Str(s)) if present(Some(&Y::Str(s.clone()))) => s.clone(),
+            _ => return Err(Fallback("accept_update shared_secret presence")),
+        }
+    };
+
+    if !tp.guid.is_empty() && tpu::guid_taken(e.pool, &tp.guid, tp.id).await? {
+        return Err(Fallback("accept_update guid uniqueness"));
+    }
+    let raw_data = model.as_json();
+    // `after_save :manage_subscription`
+    let plagiarism = match raw_data.get("enabled_capability") {
+        Some(Y::Array(a)) => a.iter().any(|v| matches!(v, Y::Str(s) if s == "Canvas.placements.similarityDetection")),
+        Some(Y::Str(s)) => s.contains("Canvas.placements.similarityDetection"),
+        None | Some(Y::Nil) => false,
+        Some(_) => return Err(Fallback("accept_update enabled_capability include? shape")),
+    };
+    let subscribed = tp.subscription_id.as_deref().is_some_and(|s| !s.trim().is_empty());
+    if (!subscribed && tp.workflow_state == "active" && plagiarism) || (subscribed && tp.workflow_state != "active") {
+        return Err(Fallback("tool_proxy plagiarism subscription HTTP"));
+    }
+    let proxy = tpu::ProxySpec {
+        id: tp.id,
+        shared_secret,
+        product_version: column(info.string("product_version")?, true)?.unwrap_or_default(),
+        lti_version: column(profile.string("lti_version")?, true)?.unwrap_or_default(),
+        name: column(info.localized("product_name")?, false)?,
+        description: info.localized("description")?.map(str::to_string),
+        raw_data: yaml::encode(&raw_data),
+    };
+
+    // `process_resources`: the profile's handlers, then the default one
+    // carrying `tool_profile.messages`
+    let mut handlers: Vec<ims_model::Obj> = profile.many("resource_handler").into_iter().cloned().collect();
+    let messages = profile.many("message");
+    if !messages.is_empty() {
+        let name = match info.get("product_name") {
+            Some(v) => ims_model::support_json(&ims_model::val_json(v))?,
+            None => Y::Nil,
+        };
+        let json = Y::Hash(vec![
+            (Y::Str("resource_type".into()), Y::Hash(vec![(Y::Str("code".into()), Y::Str("instructure.com:default".into()))])),
+            (Y::Str("resource_name".into()), name),
+        ]);
+        let mut r = ims_model::Obj::from_json(&ims_model::RESOURCE_HANDLER, &json)?;
+        r.set("message", ims_model::Val::Many(messages.into_iter().cloned().collect()));
+        handlers.push(r);
+    }
+    let base = ims_model::base_message_url(profile)?;
+    let encode_opt = |v: Option<Y>| v.filter(|v| !matches!(v, Y::Nil)).map(|v| yaml::encode(&v));
+    let mut resources = Vec::new();
+    for rh in &handlers {
+        let mut msgs = Vec::new();
+        for mh in rh.many("message") {
+            let path = match mh.raw("path") {
+                None => String::new(),
+                Some(Y::Str(s)) => s.clone(),
+                Some(_) => return Err(Fallback("accept_update message path not a String")),
+            };
+            let lookup = |c: &Y| match c {
+                Y::Str(s) => match s.as_str() {
+                    "Canvas.placements.accountNavigation" => Some("account_navigation"),
+                    "Canvas.placements.assignmentEdit" => Some("assignment_edit"),
+                    "Canvas.placements.assignmentSelection" => Some("assignment_selection"),
+                    "Canvas.placements.assignmentView" => Some("assignment_view"),
+                    "Canvas.placements.courseNavigation" => Some("course_navigation"),
+                    "Canvas.placements.linkSelection" => Some("link_selection"),
+                    "Canvas.placements.postGrades" => Some("post_grades"),
+                    "Canvas.placements.similarityDetection" => Some("similarity_detection"),
+                    _ => None,
+                },
+                _ => None,
+            };
+            const LEGACY: [&str; 2] = ["assignment_selection", "link_selection"];
+            let placements = if mh.splat("enabled_capability")?.iter().any(|c| lookup(c).is_some()) {
+                let Some(Y::Array(caps)) = mh.raw("enabled_capability") else {
+                    return Err(Fallback("accept_update enabled_capability.map on a String"));
+                };
+                let mut create: Vec<String> = Vec::new();
+                for p in caps.iter().filter_map(lookup) {
+                    if !create.iter().any(|c| c == p) {
+                        create.push(p.to_string());
+                    }
+                }
+                let keep = LEGACY.iter().filter(|l| create.iter().any(|c| c == *l)).map(|l| l.to_string()).collect();
+                tpu::PlacementSpec { keep, create }
+            } else {
+                let legacy: Vec<String> = LEGACY.iter().map(|l| l.to_string()).collect();
+                tpu::PlacementSpec { keep: legacy.clone(), create: legacy }
+            };
+            msgs.push(tpu::MessageSpec {
+                message_type: column(mh.string("message_type")?, true)?.unwrap_or_default(),
+                launch_path: column(Some(format!("{base}{path}").as_str()), true)?.unwrap_or_default(),
+                capabilities: encode_opt(mh.raw("enabled_capability").map(ims_model::support_json).transpose()?),
+                parameters: encode_opt(mh.get("parameter").map(|v| ims_model::support_json(&ims_model::val_json(v))).transpose()?),
+                placements,
+            });
+        }
+        resources.push(tpu::ResourceSpec {
+            code: column(rh.need("resource_type")?.string("code")?, true)?.unwrap_or_default(),
+            name: column(rh.localized("resource_name")?, true)?.unwrap_or_default(),
+            description: rh.localized("description")?.map(str::to_string),
+            icon_info: encode_opt(rh.get("icon_info").map(ims_model::val_json)),
+            messages: msgs,
+        });
+    }
+    Ok(tpu::ToolProxyUpdate {
+        family,
+        proxy,
+        resources,
+        context_id: ctx.id(),
+        context_type: ctx.db_type(),
+        now: e.call.ctx.clock.now_naive(),
+    })
 }
 
 /// An exception raised in a `lti/tool_proxy` action: Rails' ErrorReport
