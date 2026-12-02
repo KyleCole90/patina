@@ -106,7 +106,7 @@ pub async fn load_user(
             Some(l) => Some(l),
             None => Some(token_login(app, pool, clock, root, &tok, req).await?),
         },
-        None => session_login(pool, clock, root, session, req.test_pseudonym, req.allow_voided).await?,
+        None => session_login(pool, clock, root, session, req.test_pseudonym).await?,
     };
     if login.as_ref().is_some_and(|l| l.user.unavailable()) {
         login = None;
@@ -310,7 +310,6 @@ async fn session_login(
     root: &Account,
     session: Option<&Session>,
     test_pseudonym: Option<i64>,
-    allow_voided: bool,
 ) -> Result<Option<Login>, CtxError> {
     let pseudonym = match (test_pseudonym, session.and_then(|s| s.credentials.as_ref())) {
         // the test header stands in for a logged-in session record, as the
@@ -351,16 +350,7 @@ async fn session_login(
             && let Some(refreshed) = chrono::DateTime::from_timestamp(session.refreshed_at, 0).map(|r| r.naive_utc())
             && refreshed < out
         {
-            // A session refreshed in the logout's own second is void too, but
-            // a request after a logout lands there only by timing: Rails'
-            // login pages take long enough to reach the next second before
-            // the browser's next request, Rust's don't. Outside the handlers
-            // that reset it, such a session stays valid, as before; one
-            // refreshed in an earlier second goes to Rails.
-            let same_second = refreshed.and_utc().timestamp() == out.and_utc().timestamp();
-            if allow_voided || !same_second {
-                return Err(CtxError::VoidedSession);
-            }
+            return Err(CtxError::VoidedSession);
         }
     }
     if pseudonym.suspended() {
