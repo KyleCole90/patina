@@ -160,10 +160,26 @@ async fn client_identifiers(
     inst_tok: Option<&crate::inst_access::InstAccessToken>,
 ) -> Option<Vec<String>> {
     let path = uri.path();
-    if token.is_some() && lti_services_route(method, path) {
-        return None;
-    }
     let mut ids = vec![];
+    // `lti_advantage_client_id_and_cluster`: a valid LTI Advantage token's
+    // client id and the domain root account's database server (an invalid
+    // token adds nothing)
+    if let Some(t) = token
+        && lti_services_route(method, path)
+    {
+        let h = |n: &str| headers.get(n).and_then(|v| v.to_str().ok());
+        let scheme = h("x-forwarded-proto").unwrap_or("http");
+        let host = h("host").unwrap_or("localhost");
+        let now_dt = chrono::DateTime::from_timestamp(now, 0)?;
+        if let Ok(tok) = crate::routes::lti::advantage::validate(t, scheme, host, now_dt) {
+            let client = match tok.client_id {
+                serde_json::Value::String(s) => s,
+                v => v.to_string(),
+            };
+            let cluster = canvas_db::lti_ags::default_database_server_id(app.db.default_pool()).await.ok().flatten().unwrap_or_default();
+            ids.push(format!("lti_advantage:{client}-{cluster}"));
+        }
+    }
     // `site_admin_service_user_key`: an `inst-*` service with a site admin
     // developer key's token
     let service = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).is_some_and(service_user_agent);
@@ -211,25 +227,55 @@ async fn client_identifiers(
 }
 
 /// `Lti::IMS::AdvantageAccessTokenRequestHelper.lti_advantage_route?`: a
-/// route whose controller includes `Lti::IMS::Concerns::LtiServices`.
+/// route whose controller includes `Lti::IMS::Concerns::LtiServices`
+/// (every such route in `config/routes.rb`; a `:param` is one segment
+/// without a dot, as Rails' default constraint).
 fn lti_services_route(method: &Method, path: &str) -> bool {
-    const LTI_SERVICES: &[&str] = &[
-        "lti/account_external_tools",
-        "lti/account_lookup",
-        "lti/data_services",
-        "lti/feature_flags",
-        "lti/ims/asset_processor",
-        "lti/ims/asset_processor_eula",
-        "lti/ims/line_items",
-        "lti/ims/names_and_roles",
-        "lti/ims/notice_handlers",
-        "lti/ims/progress",
-        "lti/ims/results",
-        "lti/ims/scores",
-        "lti/public_jwk",
+    const ROUTES: &[(&str, &str)] = &[
+        ("DELETE", "/api/lti/accounts/:account_id/data_services/:id"),
+        ("DELETE", "/api/lti/accounts/:account_id/external_tools/:external_tool_id"),
+        ("DELETE", "/api/lti/asset_processor_eulas/:context_external_tool_id/user"),
+        ("DELETE", "/api/lti/courses/:course_id/line_items/:id"),
+        ("GET", "/api/lti/accounts/:account_id/data_services/:id"),
+        ("GET", "/api/lti/accounts/:account_id/data_services"),
+        ("GET", "/api/lti/accounts/:account_id/external_tools/:external_tool_id"),
+        ("GET", "/api/lti/accounts/:account_id/external_tools"),
+        ("GET", "/api/lti/accounts/:account_id/feature_flags/:feature"),
+        ("GET", "/api/lti/accounts/:account_id"),
+        ("GET", "/api/lti/asset_processors/:asset_processor_id/assets/:asset_id"),
+        ("GET", "/api/lti/courses/:course_id/feature_flags/:feature"),
+        ("GET", "/api/lti/courses/:course_id/line_items/:id"),
+        ("GET", "/api/lti/courses/:course_id/line_items/:line_item_id/results/:id"),
+        ("GET", "/api/lti/courses/:course_id/line_items/:line_item_id/results"),
+        ("GET", "/api/lti/courses/:course_id/line_items"),
+        ("GET", "/api/lti/courses/:course_id/names_and_roles"),
+        ("GET", "/api/lti/courses/:course_id/progress/:id"),
+        ("GET", "/api/lti/groups/:group_id/names_and_roles"),
+        ("GET", "/api/lti/notice-handlers/:context_external_tool_id"),
+        ("POST", "/api/lti/accounts/:account_id/data_services"),
+        ("POST", "/api/lti/accounts/:account_id/external_tools"),
+        ("POST", "/api/lti/asset_processor_eulas/:context_external_tool_id/user"),
+        ("POST", "/api/lti/asset_processors/:asset_processor_id/reports"),
+        ("POST", "/api/lti/courses/:course_id/line_items/:line_item_id/scores"),
+        ("POST", "/api/lti/courses/:course_id/line_items"),
+        ("PUT", "/api/lti/accounts/:account_id/data_services/:id"),
+        ("PUT", "/api/lti/asset_processor_eulas/:context_external_tool_id/deployment"),
+        ("PUT", "/api/lti/courses/:course_id/line_items/:id"),
+        ("PUT", "/api/lti/developer_key/update_public_jwk"),
+        ("PUT", "/api/lti/notice-handlers/:context_external_tool_id"),
     ];
-    path.starts_with("/api/lti/")
-        && crate::route_actions::find(method.as_str(), path).is_some_and(|(c, _)| LTI_SERVICES.contains(&c))
+    if !path.starts_with("/api/lti/") {
+        return false;
+    }
+    let path = path.strip_suffix(".json").unwrap_or(path);
+    let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
+    ROUTES.iter().any(|(verb, pattern)| {
+        *verb == method.as_str() && {
+            let pat: Vec<&str> = pattern.trim_matches('/').split('/').collect();
+            pat.len() == segs.len()
+                && pat.iter().zip(&segs).all(|(p, s)| if p.starts_with(':') { !s.is_empty() && !s.contains('.') } else { p == s })
+        }
+    })
 }
 
 /// `AccessToken.site_admin?(token)`: a usable token's global developer key

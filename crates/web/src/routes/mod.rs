@@ -41,7 +41,7 @@ mod quizzes;
 mod registration;
 mod release_notes;
 mod migrations;
-mod lti;
+pub(crate) mod lti;
 mod gradebook;
 pub(crate) mod raw_request;
 mod microfrontends;
