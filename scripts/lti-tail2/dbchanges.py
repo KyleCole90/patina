@@ -97,7 +97,9 @@ def diff(a, b):
             out.append(f"{t}: {len(ra)} rows vs {len(rb)}")
             continue
         for x, y in zip(ra, rb):
-            for k in sorted(set(x) | set(y)):
+            # a row's own id is named by fixture key or insert order; a new id can
+            # equal an unrelated fixture id on one side, so only references compare
+            for k in sorted((set(x) | set(y)) - {"id"}):
                 if isinstance(x.get(k), str) and isinstance(y.get(k), str) and "\n" in x[k] and x[k] != y[k]:
                     out.append(f"{t}.{k}:")
                     out.extend("      " + l for l in difflib.unified_diff(x[k].splitlines(), y[k].splitlines(), lineterm="", n=1))

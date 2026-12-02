@@ -22,6 +22,8 @@ def mask_error_reports(ch):
     for r in ch.get("error_reports", []):
         if isinstance(r.get("data"), str):
             r["data"] = re.sub(r"(?m)^(hostname|pid): .*$", r"\1: X", r["data"])
+            # the Rust proxy adds X-Forwarded-For on the way to Rails
+            r["data"] = re.sub(r"(?m)^HTTP_X_FORWARDED_FOR: .*\n", "", r["data"])
 
 def request(base, method, path, body, tok, ctype):
     h = {"Host": "www.example.com", "Accept": "application/json"}
@@ -51,6 +53,9 @@ def namer(w):
                 t = re.sub(rf"(?<![\d.\w]){v}(?![\d])", ints[v], t)
         t = re.sub(r"/(line_items|results|progress)/(\d+)", lambda m: f"/{m[1]}/" + str(ints.get(int(m[2]), m[2])), t)
         t = re.sub(r"AGS (rails|rust)\b", "AGS SIDE", t)
+        t = re.sub(r'"error_report_id":\d+', '"error_report_id":ID', t)
+        # fixture rows' own timestamps (created on each side at setup)
+        t = re.sub(r'"(created_at|updated_at)":"[^"]*"', r'"\1":"TIME"', t)
         t = re.sub(r"(?m)^(lti_user_id|anonymous_id|lti_context_id|uuid): \S+$", r"\1: RANDOM", t)
         t = re.sub(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(\.\d+)? Z", "TIME", t)
         return re.sub(r"'UUID'", "UUID", UUIDISH.sub("UUID", t))
