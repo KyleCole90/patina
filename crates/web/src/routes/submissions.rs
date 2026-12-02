@@ -21,6 +21,7 @@ mod files_and_comments;
 mod peer_reviews;
 mod pending;
 mod plagiarism;
+mod show_vericite;
 pub(crate) mod previews;
 pub(crate) mod read_state;
 mod reads;

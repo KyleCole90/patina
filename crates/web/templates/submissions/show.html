@@ -134,7 +134,7 @@
         {% elif hide_grade_from_student %}
           <p style="width: 200px">Grades are unavailable because the instructor is working on them.</p>
         {% endif %}
-        {% if show_rubric_button %}
+{{ plagiarism_html|safe }}        {% if show_rubric_button %}
           <div class="submission-details-header__rubric {% if can_grade_assignment %}submission-details-header__rubric--can-grade{% endif %}">
             <a href="#" class="assess_submission_link Button Button--small Button--link" tabindex='0' title="{% if unread_rubric_comments %}There are unread rubric comments.{% endif %}">
               <i class="icon-rubric" aria-hidden="true"></i>Show Rubric

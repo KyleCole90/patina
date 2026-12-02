@@ -68,6 +68,7 @@ pub mod google_drive_rows;
 pub mod inbox_store;
 pub mod k5_rows;
 pub mod pg_raw;
+pub mod submission_plagiarism;
 pub mod master_courses;
 pub mod modules_rows;
 pub mod modules_html_rows;

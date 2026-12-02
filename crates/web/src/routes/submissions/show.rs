@@ -704,15 +704,6 @@ async fn submission_show_action(
         .await;
     }
 
-    // Check plagiarism reports (turnitin / vericite)
-    let has_turnitin_data = sub
-        .turnitin_data
-        .as_deref()
-        .is_some_and(|t| !t.trim().is_empty() && t.trim() != "{}" && t.trim() != "--- {}");
-    if has_turnitin_data || sdb::plugin_setting_enabled(pool, "vericite").await? {
-        return Err(Fallback("submissions#show plagiarism"));
-    }
-
     let course_root_target = Target::load(
         &env,
         canvas_db::feature_flags::ContextRef::Account(course.root_account_id),
@@ -888,6 +879,27 @@ async fn submission_show_action(
     } else {
         perms.can_read_grade_sub
     };
+
+    let updated_plagiarism_icons =
+        env.feature_enabled(&course_root_target, "new_gradebook_plagiarism_indicator").await?;
+    let plagiarism_html = crate::routes::submissions::show_vericite::header_html(
+        pool,
+        &crate::routes::submissions::show_vericite::Facts {
+            turnitin_data: sub.turnitin_data.as_deref(),
+            turnitin_settings: asg.turnitin_settings.as_deref(),
+            submission_id: sub.id,
+            submission_user_id: target_uid,
+            assignment_id: asg.id,
+            course_id: cid,
+            posted,
+            viewer,
+            read_grade_for_plagiarism: perms.asg_user_can_read_grades || viewer == target_uid || perms.can_read_grade_sub,
+            manage_or_view_all_grades: perms.can_manage_grades || perms.can_view_all_grades,
+            peer_reviews: asg.peer_reviews.unwrap_or(false),
+            updated_icons: updated_plagiarism_icons,
+        },
+    )
+    .await?;
 
     let grading_type = asg.grading_type.as_deref().unwrap_or("points");
     let points_deducted = sub.points_deducted.unwrap_or(0.0);
@@ -1569,6 +1581,7 @@ async fn submission_show_action(
                 is_excused,
                 entered_grade_display,
                 hide_grade_from_student,
+                plagiarism_html,
                 show_rubric_button,
                 unread_rubric_comments,
                 assignment_title,
