@@ -2682,7 +2682,10 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
     } else if notify_users && !topic.is_announcement() {
         // `notify_users` re-sends `new_discussion_topic`
         Some("graphql: UpdateDiscussionTopic notifyUsers")
-    } else if topic.workflow_state != "active" {
+    } else if topic.workflow_state == "unpublished" && vars.get("published") == Some(&Value::Bool(true)) {
+        // `publish!` sends the new topic's notifications
+        Some("graphql: UpdateDiscussionTopic publish")
+    } else if topic.workflow_state != "active" && topic.workflow_state != "unpublished" {
         Some("graphql: UpdateDiscussionTopic topic state: unpublished")
     } else if topic.root_topic_id.is_some() {
         Some("graphql: UpdateDiscussionTopic topic state: child topic")
@@ -2844,11 +2847,17 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
         return fb("graphql: UpdateDiscussionTopic broadcast notification");
     }
 
-    // published: only "still published" (`last_reply_at = Time.zone.now`).
+    // published: "still published" (`last_reply_at = Time.zone.now`), or
+    // `unpublish!` on a topic that already is (it only saves again)
+    let unpublished = topic.workflow_state == "unpublished";
     match vars.get("published") {
         None | Some(Value::Null) => {}
         Some(Value::Bool(true)) => {}
+        Some(Value::Bool(false)) if unpublished => {}
         Some(_) => return fb("graphql: UpdateDiscussionTopic publish change"),
+    }
+    if unpublished && (file_id.is_some() || topic.is_announcement()) {
+        return fb("graphql: UpdateDiscussionTopic unpublished file");
     }
     let last_reply_at = if vars.get("published") == Some(&Value::Bool(true)) {
         Some(now)
@@ -2955,7 +2964,8 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
     // `not_available_anymore?`: only admins get the stream item
     let admins_only = lock_at.is_some_and(|d| d < now);
     // `process_future_date_inputs`: a published topic posting later is post_delayed
-    let post_delayed = delayed_post_at.is_some_and(|d| d > now);
+    // only an active topic moves to post_delayed
+    let post_delayed = !unpublished && delayed_post_at.is_some_and(|d| d > now);
     let delayed_changed = delayed_post_at != cur_delayed;
     // `process_future_date_inputs` moves an active topic to post_delayed only
     // when a date changed; an unchanged future date keeps it active
@@ -3159,7 +3169,13 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
             unlock_at,
             lock_at,
             locked: false,
-            workflow_state: if post_delayed { "post_delayed" } else { "active" },
+            workflow_state: if unpublished {
+                "unpublished"
+            } else if post_delayed {
+                "post_delayed"
+            } else {
+                "active"
+            },
             last_reply_at,
             edited_at,
             editor_id: req.user_id,
@@ -3205,8 +3221,8 @@ async fn update_discussion_topic(req: &GqlRequest) -> Outcome {
         .await
         .map_err(db_err)?
         .ok_or(Fallback("graphql: UpdateDiscussionTopic topic vanished"))?;
-    // a post_delayed topic isn't sent to streams
-    if content_changed && !post_delayed {
+    // a post_delayed or unpublished topic isn't sent to streams
+    if content_changed && !post_delayed && !unpublished {
         let recips = if admins_only {
             gw12::active_course_admin_ids(pool, course.id, now).await.map_err(db_err)?
         } else {
