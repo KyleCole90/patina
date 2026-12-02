@@ -58,7 +58,11 @@ pub async fn account_users_index(
     Path(account_id): Path<String>,
     req: Request,
 ) -> Response {
-    api::serve(app, req, move |call| account_users_index_action(call, account_id)).await
+    let (req, raw) = match crate::routes::raw_request::RawRequest::split(req).await {
+        Ok(v) => v,
+        Err(res) => return res,
+    };
+    api::serve(app, req, move |call| account_users_index_action(call, account_id, raw)).await
 }
 
 pub async fn api_show(
@@ -1354,7 +1358,11 @@ async fn api_update_action(call: Call, id_raw: String, headers: axum::http::Head
 // GET /api/v1/accounts/:account_id/users (`users#api_index`)
 // ============================================================================
 
-async fn account_users_index_action(call: Call, account_id_raw: String) -> Outcome {
+async fn account_users_index_action(
+    call: Call,
+    account_id_raw: String,
+    raw: crate::routes::raw_request::RawRequest,
+) -> Outcome {
     let me = match require_user(&call).await? {
         Ok(u) => u,
         Err(res) => return Ok(res),
@@ -1441,7 +1449,17 @@ async fn account_users_index_action(call: Call, account_id_raw: String) -> Outco
     let bookmarked = sort == "id" && !in_app && !ui_invoked;
     let include_deleted = call.params.boolean("include_deleted_users");
     if include_deleted {
-        return Err(Fallback("account users include_deleted_users"));
+        let plain = search_term.is_none()
+            && role_filter_id.is_none()
+            && !temp_recipients
+            && !temp_providers
+            && sort.is_empty()
+            && ruby_array(&call.params, "uuids").is_empty()
+            && call.params.get("enrollment_type").is_none_or(str::is_empty);
+        if !plain {
+            return Err(Fallback("account users include_deleted_users"));
+        }
+        return include_deleted_users(&call, &raw, account_id).await;
     }
 
     // Validate `uuids`
@@ -3747,4 +3765,31 @@ fn plainly_valid_email(e: &str) -> bool {
             !l.is_empty() && !l.starts_with('-') && !l.ends_with('-') && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
         })
         && labels.last().is_some_and(|t| t.len() >= 2 && t.bytes().all(|b| b.is_ascii_alphabetic()))
+}
+
+/// `UserSearch` with `include_deleted_users`: the pagination count Rails
+/// runs first filters on `users.delete_me_frd`. Where Postgres rejects it,
+/// `ActiveRecord::StatementInvalid` is the 500 and its ErrorReport.
+async fn include_deleted_users(call: &Call, raw: &crate::routes::raw_request::RawRequest, account_id: i64) -> Outcome {
+    let sql = format!(
+        "WITH \"user_scope\" AS (WITH inner_user_scope AS MATERIALIZED ( SELECT \"user_account_associations\".\"user_id\" FROM \"public\".\"user_account_associations\" WHERE \"user_account_associations\".\"account_id\" = {account_id} UNION SELECT \"pseudonyms\".\"user_id\" FROM \"public\".\"pseudonyms\" WHERE \"pseudonyms\".\"account_id\" = {account_id} ) SELECT user_id FROM inner_user_scope) SELECT COUNT(*) FROM \"public\".\"users\" INNER JOIN user_scope ON users.id = user_scope.user_id WHERE \"users\".\"delete_me_frd\" != TRUE"
+    );
+    let pool = call.ctx.app.db.default_pool();
+    let Err(pg) = canvas_db::pg_raw::count(pool, &sql).await? else {
+        return Err(Fallback("account users include_deleted_users"));
+    };
+    let class = super::pg_error::pg_class(&pg.code).ok_or(Fallback("account users include_deleted_users"))?;
+    let severity = if pg.is_error { "ERROR" } else { "WARNING" };
+    let text = super::pg_error::libpq_message(severity, &pg.message, &sql, pg.position);
+    let message = format!("{class}: {text} caused by {text}");
+    raw.raised(
+        call,
+        "unknown",
+        "ActiveRecord::StatementInvalid",
+        &message,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "internal_server_error",
+        Some(("Account", account_id)),
+    )
+    .await
 }

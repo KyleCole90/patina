@@ -18,6 +18,7 @@ mod model_json;
 mod notifications;
 mod observers;
 mod pages;
+mod pg_error;
 mod prefs;
 pub(crate) mod profile_api;
 mod profile_settings;
