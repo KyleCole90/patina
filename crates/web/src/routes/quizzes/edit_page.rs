@@ -1595,12 +1595,12 @@ pub(super) fn render_move_handle(out: &mut String) {
     );
 }
 
-fn render_question_teaser_blank(out: &mut String, cid: i64, qid: i64) {
+pub(super) fn render_question_teaser_blank(out: &mut String, cid: i64, qid: i64) {
     render_question_teaser(out, cid, qid, None);
 }
 
 /// `_question_teaser` (past `QUIZ_QUESTIONS_DETAIL_LIMIT`, and the blank template).
-fn render_question_teaser(out: &mut String, cid: i64, qid: i64, question: Option<(&QuizQuestionRow, &Value)>) {
+pub(super) fn render_question_teaser(out: &mut String, cid: i64, qid: i64, question: Option<(&QuizQuestionRow, &Value)>) {
     let (dom_id, style) = match question {
         Some((q, _)) => (q.id.to_string(), ""),
         None => ("blank".to_string(), "display: none;"),
@@ -1662,7 +1662,7 @@ fn question_type_info(qtype: &str) -> (&'static str, &'static str, &'static str)
     }
 }
 
-fn render_display_question(
+pub(super) fn render_display_question(
     out: &mut String,
     cid: i64,
     qid: i64,
@@ -2398,7 +2398,7 @@ pub(super) fn render_display_answer(
     );
 }
 
-fn render_question_group(
+pub(super) fn render_question_group(
     out: &mut String,
     cid: i64,
     qid: i64,
@@ -2850,7 +2850,7 @@ Students will see the question followed by a small text box to type their answer
     );
 }
 
-fn render_find_question_from_bank(out: &mut String, cid: i64, qid: i64) {
+pub(super) fn render_find_question_from_bank(out: &mut String, cid: i64, qid: i64) {
     let _ = write!(
         out,
         "<div id=\"find_question_dialog\" style=\"display: none;\">\n\

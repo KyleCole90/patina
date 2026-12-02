@@ -1,0 +1,454 @@
+//! Remaining Classic Quiz web routes:
+//! - `GET /courses/{course_id}/quizzes/{quiz_id}/lockdown_browser_required`
+//! - `GET /courses/{course_id}/quizzes/{quiz_id}/read_only`
+//! - `GET /courses/{course_id}/quizzes/{quiz_id}/submission_html`
+//! - `GET /courses/{course_id}/quizzes/{quiz_id}/submissions` (`quiz_submissions#index`)
+
+use std::fmt::Write as _;
+
+use axum::extract::{Path, Request, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::Response;
+use canvas_db::page_env_store as penv;
+use canvas_db::quizzes_store as qdb;
+use serde_json::{Map, Value, json};
+
+use super::common::{eval_quiz_rights, parse_id, quiz_visible_to_user};
+use super::history_page::{
+    render_quiz_submission_results_html, results_visible_for_user, show_correct_answers_for_user,
+};
+use super::show_page::{course_perms_from_shell, html_escape, masked_csrf_token, quiz_display_title};
+use crate::AppState;
+use crate::api::Fallback;
+use crate::page::{self, CourseShell, Crumb, Page, Req, Shell};
+
+const TAIL_RIGHTS: &[&'static str] = &[
+    "read",
+    "read_as_admin",
+    "manage",
+    "manage_course_content_edit",
+    "manage_assignments_add",
+    "manage_assignments_edit",
+    "manage_assignments_delete",
+    "manage_grades",
+    "view_all_grades",
+    "participate_as_student",
+    "view_quiz_answer_audits",
+    "read_sis",
+    "manage_sis",
+    "read_question_banks",
+];
+
+// ---------------------------------------------------------------------------
+// 1. `GET /courses/{course_id}/quizzes/{quiz_id}/lockdown_browser_required`
+// ---------------------------------------------------------------------------
+
+pub async fn lockdown_browser_required(
+    State(app): State<AppState>,
+    Path((course_id, _quiz_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    page::serve(app, req, move |r| lockdown_browser_required_page(r, course_id)).await
+}
+
+async fn lockdown_browser_required_page(req: Req, raw_course: String) -> Result<Response, Fallback> {
+    if raw_course.contains('.') {
+        return Err(Fallback("lockdown_browser_required format suffix"));
+    }
+    let Some(course_id) = parse_id(&raw_course)? else {
+        return Err(Fallback("lockdown_browser_required non-numeric course_id"));
+    };
+    let shell = Shell::load(&req).await?;
+    let ctx = CourseShell::load_any_root(&req, &shell, course_id, TAIL_RIGHTS).await?;
+    let pool = req.ctx.app.db.default_pool();
+
+    let download_url: Option<String> = canvas_db::settings::plugin_setting(pool, "lockdown_browser")
+        .await
+        .ok()
+        .flatten()
+        .and_then(|(raw_settings, disabled)| {
+            if disabled.unwrap_or(false) {
+                return None;
+            }
+            let s = canvas_policy::facts::Settings::parse(raw_settings.as_deref());
+            s.get("download_url")
+                .and_then(|v| v.as_str())
+                .filter(|u| !u.trim().is_empty())
+                .map(str::to_string)
+        });
+
+    let mut content = String::from(
+        "\n<h1>\n  Respondus LockDown Browser Required\n</h1>\n\n\
+         <p>\n  This quiz requires Respondus LockDown Browser.  Please launch Respondus LockDown Browser to take this quiz or view your quiz results.\n</p>\n",
+    );
+    if let Some(url) = download_url {
+        let _ = write!(
+            content,
+            "\n  <p>\n    If you have not already installed the browser, please download it from here:\n    \
+             <a href=\"{}\">[Download Respondus LockDown Browser]</a>\n  </p>\n",
+            html_escape(&url)
+        );
+    }
+
+    let page = ctx.page(Page {
+        crumbs: vec![Crumb::link("Quizzes", format!("/courses/{course_id}/quizzes"))],
+        active_tab: Some("quizzes"),
+        js_env_from_view: true,
+        content,
+        ..Page::default()
+    });
+    page::render(&req, &shell, page).await
+}
+
+// ---------------------------------------------------------------------------
+// 2. `GET /courses/{course_id}/quizzes/{quiz_id}/read_only`
+// ---------------------------------------------------------------------------
+
+pub async fn read_only(
+    State(app): State<AppState>,
+    Path((course_id, quiz_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    page::serve(app, req, move |r| read_only_page(r, course_id, quiz_id)).await
+}
+
+async fn read_only_page(req: Req, raw_course: String, raw_quiz: String) -> Result<Response, Fallback> {
+    if raw_course.contains('.') || raw_quiz.contains('.') {
+        return Err(Fallback("quizzes#read_only format suffix"));
+    }
+    let Some(course_id) = parse_id(&raw_course)? else {
+        return Err(Fallback("quizzes#read_only non-numeric course_id"));
+    };
+    let Some(quiz_id) = parse_id(&raw_quiz)? else {
+        return Err(Fallback("quizzes#read_only non-numeric quiz_id"));
+    };
+    let shell = Shell::load(&req).await?;
+    let ctx = CourseShell::load_any_root(&req, &shell, course_id, TAIL_RIGHTS).await?;
+    let pool = req.ctx.app.db.default_pool();
+    let Some(quiz) = qdb::find_course_quiz(pool, course_id, quiz_id).await? else {
+        return Err(Fallback("quizzes#read_only quiz not found"));
+    };
+    if quiz.is_deleted() {
+        return Err(Fallback("quizzes#read_only quiz deleted"));
+    }
+    let course_env = penv::course_env(pool, course_id)
+        .await?
+        .ok_or(Fallback("quizzes#read_only course env"))?;
+    let course_row = canvas_db::serializer_rows::courses(pool, &[course_id])
+        .await?
+        .into_iter()
+        .next()
+        .ok_or(Fallback("quizzes#read_only course row"))?;
+    let me = shell.user.id;
+    let cp = course_perms_from_shell(pool, &ctx, course_id, course_env.is_public.unwrap_or(false), me).await?;
+    let now = req.ctx.clock.now_naive();
+    let aids: Vec<i64> = quiz.assignment_id.into_iter().collect();
+    let all_ovs = qdb::active_overrides_for_quizzes(pool, &[quiz.id], &aids).await?;
+    let ov_ids: Vec<i64> = all_ovs.iter().map(|o| o.id).collect();
+    let ov_students = qdb::override_student_ids(pool, &ov_ids).await?;
+    let q_ovs: Vec<&qdb::QuizOverrideRow> = all_ovs.iter().collect();
+    let student_secs = qdb::user_student_section_ids(pool, course_id, me).await?;
+    let has_gp = qdb::course_has_grading_periods(pool, course_id).await?;
+    let visible = quiz_visible_to_user(&quiz, &cp, Some(me), &q_ovs, &ov_students, &student_secs)?;
+    let rights = eval_quiz_rights(pool, &course_row, &quiz, &cp, Some(me), visible, has_gp, now).await?;
+    if !rights.read_statistics {
+        return Err(Fallback("quizzes#read_only unauthorized"));
+    }
+    let groups = qdb::list_quiz_groups(pool, quiz.id).await?;
+    let questions = qdb::list_active_quiz_questions(pool, quiz.id).await?;
+    let teasers = questions.len() > 25;
+    let mut decoded_questions: Vec<(qdb::QuizQuestionRow, Value)> = Vec::with_capacity(questions.len());
+    for q in questions {
+        let qd = super::common::decode_yaml_json(q.question_data.as_deref())?.unwrap_or_else(|| json!({}));
+        if qd.get("question_text").and_then(Value::as_str).is_some_and(|s| s.contains("/files/") || s.contains("$CANVAS_") || s.contains("equation_image")) {
+            return Err(Fallback("quizzes#read_only question user_content"));
+        }
+        decoded_questions.push((q, qd));
+    }
+
+    let title = quiz_display_title(&quiz, None);
+    let quiz_url = format!("{}/courses/{course_id}/quizzes/{}", shell.base_url, quiz.id);
+    let right_side = format!(
+        "\n  <a href=\"{}\" class=\"btn button-sidebar-wide\">\n    <i class=\"icon-arrow-left\"></i>\n    Back to Quiz Page\n  </a>\n",
+        html_escape(&quiz_url)
+    );
+    let desc = quiz.description.as_deref().unwrap_or("");
+    if desc.contains("/files/") || desc.contains("$CANVAS_") || desc.contains("equation_image") {
+        return Err(Fallback("quizzes#read_only user_content rewrite"));
+    }
+
+    enum RootEntry<'a> {
+        Group(&'a qdb::QuizGroupRow, Vec<(&'a qdb::QuizQuestionRow, &'a Value)>),
+        Question(&'a qdb::QuizQuestionRow, &'a Value),
+    }
+    let mut by_group: std::collections::HashMap<i64, Vec<(&qdb::QuizQuestionRow, &Value)>> = std::collections::HashMap::new();
+    let mut entries: Vec<RootEntry<'_>> = Vec::new();
+    for (q, qd) in &decoded_questions {
+        if let Some(gid) = q.quiz_group_id {
+            by_group.entry(gid).or_default().push((q, qd));
+        } else {
+            entries.push(RootEntry::Question(q, qd));
+        }
+    }
+    for g in &groups {
+        let mut gqs = by_group.remove(&g.id).unwrap_or_default();
+        gqs.sort_by_key(|(q, _)| (q.position.unwrap_or(i32::MAX), q.id));
+        entries.push(RootEntry::Group(g, gqs));
+    }
+    entries.sort_by_key(|e| match e {
+        RootEntry::Group(g, _) => (g.position.unwrap_or(i32::MAX), g.id),
+        RootEntry::Question(q, _) => (q.position.unwrap_or(i32::MAX), q.id),
+    });
+
+    let mut bank_ids: Vec<i64> = groups.iter().filter_map(|g| g.assessment_question_bank_id).collect();
+    bank_ids.sort_unstable();
+    bank_ids.dedup();
+    let banks = if bank_ids.is_empty() {
+        Vec::new()
+    } else {
+        qdb::quiz_group_banks(pool, &bank_ids).await?
+    };
+    let can_read_banks = ctx.can("read_question_banks");
+    let locks = super::edit_page::Locks::default();
+    let csrf = masked_csrf_token(&req);
+
+    let mut content = String::new();
+    let _ = write!(
+        content,
+        "\n\n\n\n<h2>Quiz Details</h2>\n\
+         <div style=\"display: none;\" id=\"quiz_urls\">\n  \
+         <a href=\"/courses/{course_id}/quizzes/{qid}\" class=\"update_quiz_url\">&nbsp;</a>\n  \
+         <a href=\"/courses/{course_id}/quizzes/{qid}/questions\" class=\"add_question_url\">&nbsp;</a>\n  \
+         <a href=\"/api/v1/courses/{course_id}/quizzes/{qid}/reorder\" class=\"reorder_questions_url\">&nbsp;</a>\n  \
+         <a href=\"/courses/{course_id}/quizzes/{qid}/groups\" class=\"add_group_url\">&nbsp;</a>\n\
+         </div>\n\n\n\
+         <div style=\"margin-bottom: 25px;\">\n  Quiz Instructions:\n  {desc}\n</div>\n\
+         <div style=\"margin-bottom: 5px;\">\n  <input type=\"checkbox\" id=\"show_question_details\"/> <label for=\"show_question_details\">Show Question Details</label>\n</div>\n\
+         <div id=\"questions\" class=\"brief\">\n",
+        qid = quiz.id,
+    );
+    for entry in &entries {
+        match entry {
+            RootEntry::Group(g, gqs) => {
+                let bank = g.assessment_question_bank_id.and_then(|b| banks.iter().find(|x| x.0 == b));
+                super::edit_page::render_question_group(
+                    &mut content,
+                    course_id,
+                    quiz.id,
+                    Some(g),
+                    gqs,
+                    can_read_banks,
+                    &csrf,
+                    locks,
+                    bank,
+                );
+            }
+            RootEntry::Question(q, qd) if teasers => {
+                super::edit_page::render_question_teaser(&mut content, course_id, quiz.id, Some((q, qd)));
+            }
+            RootEntry::Question(q, qd) => {
+                super::edit_page::render_display_question(&mut content, course_id, quiz.id, Some((q, qd)), false, None, locks);
+            }
+        }
+    }
+    content.push_str(
+        "</div>\n\n\
+         <style>\n\
+         #questions .question_holder .display_question .move {\n  display: none;\n}\n\
+         #questions .question_holder .display_question .links {\n  display: none;\n}\n\
+         #questions .group_top .quiz_group_form .links {\n  display: none;\n}\n\n\
+         </style>\n\n",
+    );
+    super::edit_page::render_question_teaser_blank(&mut content, course_id, quiz.id);
+    super::edit_page::render_display_question(&mut content, course_id, quiz.id, None, false, None, locks);
+    super::edit_page::render_display_answer(&mut content, None, None, "select_answer", "radio", false);
+    super::edit_page::render_form_answer_template(&mut content);
+    super::edit_page::render_form_question_template(&mut content, locks);
+    super::edit_page::render_question_group(&mut content, course_id, quiz.id, None, &[], can_read_banks, &csrf, locks, None);
+    super::edit_page::render_find_question_from_bank(&mut content, course_id, quiz.id);
+
+    let mut env = Map::new();
+    env.insert("QUIZZES".into(), json!({ "QUIZ": true }));
+    env.insert("quiz_max_combination_count".into(), json!(200));
+    let page = ctx.page(Page {
+        title: Some(title.clone()),
+        active_tab: Some("quizzes"),
+        css_bundles: vec!["side_tabs_table", "quizzes"],
+        js_bundles: vec!["quizzes"],
+        crumbs: vec![
+            Crumb::link("Quizzes", format!("/courses/{course_id}/quizzes")),
+            Crumb::link(title, format!("/courses/{course_id}/quizzes/{}", quiz.id)),
+        ],
+        content,
+        right_side: Some(right_side),
+        env,
+        ..Page::default()
+    });
+    page::render(&req, &shell, page).await
+}
+
+// ---------------------------------------------------------------------------
+// 3. `GET /courses/{course_id}/quizzes/{quiz_id}/submission_html`
+// ---------------------------------------------------------------------------
+
+pub async fn submission_html(
+    State(app): State<AppState>,
+    Path((course_id, quiz_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    page::serve(app, req, move |r| submission_html_inner(r, course_id, quiz_id)).await
+}
+
+async fn submission_html_inner(
+    req: Req,
+    raw_course: String,
+    raw_quiz: String,
+) -> Result<Response, Fallback> {
+    if raw_course.contains('.') || raw_quiz.contains('.') {
+        return Err(Fallback("quizzes#submission_html format suffix"));
+    }
+    if req.params.get("preview").is_some() {
+        return Err(Fallback("quizzes#submission_html preview"));
+    }
+    let Some(course_id) = parse_id(&raw_course)? else {
+        return Err(Fallback("quizzes#submission_html non-numeric course_id"));
+    };
+    let Some(quiz_id) = parse_id(&raw_quiz)? else {
+        return Err(Fallback("quizzes#submission_html non-numeric quiz_id"));
+    };
+    let shell = Shell::load(&req).await?;
+    let ctx = CourseShell::load_any_root(&req, &shell, course_id, TAIL_RIGHTS).await?;
+    let pool = req.ctx.app.db.default_pool();
+    let Some(quiz) = qdb::find_course_quiz(pool, course_id, quiz_id).await? else {
+        return Err(Fallback("quizzes#submission_html quiz not found"));
+    };
+    if quiz.is_deleted() {
+        return Err(Fallback("quizzes#submission_html quiz deleted"));
+    }
+
+    let me = shell.user.id;
+    let sub = qdb::find_quiz_submission_for_user(pool, quiz.id, me, false).await?;
+    let completed = sub.as_ref().is_some_and(|s| {
+        matches!(s.workflow_state.as_str(), "complete" | "pending_review")
+    });
+    if !completed {
+        // `head :ok` (empty body, 200 OK, text/html, cache_buster)
+        let mut res = Response::new(axum::body::Body::empty());
+        *res.status_mut() = StatusCode::OK;
+        let h = res.headers_mut();
+        h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html"));
+        h.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return Ok(res);
+    }
+
+    if quiz.one_time_results {
+        return Err(Fallback("quizzes#submission_html one_time_results lock"));
+    }
+    let sub = sub.unwrap();
+    let course_env = penv::course_env(pool, course_id)
+        .await?
+        .ok_or(Fallback("quizzes#submission_html course env"))?;
+    let course_row = canvas_db::serializer_rows::courses(pool, &[course_id])
+        .await?
+        .into_iter()
+        .next()
+        .ok_or(Fallback("quizzes#submission_html course row"))?;
+    let cp = course_perms_from_shell(pool, &ctx, course_id, course_env.is_public.unwrap_or(false), me).await?;
+    let now = req.ctx.clock.now_naive();
+    let aids: Vec<i64> = quiz.assignment_id.into_iter().collect();
+    let all_ovs = qdb::active_overrides_for_quizzes(pool, &[quiz.id], &aids).await?;
+    let ov_ids: Vec<i64> = all_ovs.iter().map(|o| o.id).collect();
+    let ov_students = qdb::override_student_ids(pool, &ov_ids).await?;
+    let q_ovs: Vec<&qdb::QuizOverrideRow> = all_ovs.iter().collect();
+    let student_secs = qdb::user_student_section_ids(pool, course_id, me).await?;
+    let has_gp = qdb::course_has_grading_periods(pool, course_id).await?;
+    let visible = quiz_visible_to_user(&quiz, &cp, Some(me), &q_ovs, &ov_students, &student_secs)?;
+    let rights = eval_quiz_rights(pool, &course_row, &quiz, &cp, Some(me), visible, has_gp, now).await?;
+
+    let current_quiz_ver = qdb::version_number(pool, "Quizzes::Quiz", quiz.id).await?;
+    let qs_attachments = qdb::quiz_submission_attachments(pool, sub.id).await?;
+    let results_visible = results_visible_for_user(&quiz, &sub, rights.review_grades);
+    let show_correct = show_correct_answers_for_user(&quiz, &sub, rights.grade, Some(me), now);
+    let html = render_quiz_submission_results_html(
+        &shell.base_url,
+        course_id,
+        &quiz,
+        &sub,
+        current_quiz_ver,
+        sub.attempt.unwrap_or(1),
+        true,
+        results_visible,
+        show_correct,
+        rights.grade,
+        rights.update,
+        rights.review_grades,
+        false,
+        false,
+        shell.user.name.as_deref().unwrap_or(""),
+        &qs_attachments,
+        false,
+        now,
+        None,
+    )?;
+
+    let mut res = Response::new(axum::body::Body::from(html));
+    *res.status_mut() = StatusCode::OK;
+    let h = res.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
+    h.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(res)
+}
+
+// ---------------------------------------------------------------------------
+// 4. `GET /courses/{course_id}/quizzes/{quiz_id}/submissions` (`quiz_submissions#index`)
+// ---------------------------------------------------------------------------
+
+pub async fn quiz_submissions_index(
+    State(app): State<AppState>,
+    Path((course_id, quiz_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    page::serve(app, req, move |r| quiz_submissions_index_inner(r, course_id, quiz_id)).await
+}
+
+async fn quiz_submissions_index_inner(
+    req: Req,
+    raw_course: String,
+    raw_quiz: String,
+) -> Result<Response, Fallback> {
+    if raw_course.contains('.') || raw_quiz.contains('.') {
+        return Err(Fallback("quiz_submissions#index format suffix"));
+    }
+    if req.params.get("zip").is_some_and(|v| !v.is_empty()) {
+        return Err(Fallback("quiz_submissions#index zip download"));
+    }
+    let Some(course_id) = parse_id(&raw_course)? else {
+        return Err(Fallback("quiz_submissions#index non-numeric course_id"));
+    };
+    let Some(quiz_id) = parse_id(&raw_quiz)? else {
+        return Err(Fallback("quiz_submissions#index non-numeric quiz_id"));
+    };
+    let shell = Shell::load(&req).await?;
+    let _ctx = CourseShell::load_any_root(&req, &shell, course_id, &["read"]).await?;
+    let pool = req.ctx.app.db.default_pool();
+    let Some(quiz) = qdb::find_course_quiz(pool, course_id, quiz_id).await? else {
+        return Err(Fallback("quiz_submissions#index quiz not found"));
+    };
+    if quiz.is_deleted() {
+        return Err(Fallback("quiz_submissions#index quiz deleted"));
+    }
+
+    let loc = format!("{}/courses/{course_id}/quizzes/{}", shell.base_url, quiz.id);
+    let mut res = crate::redirect::found(&loc);
+    let h = res.headers_mut();
+    h.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(res)
+}
+
+#[allow(dead_code)]
+fn _keep(_: Map<String, Value>, _: Value) {
+    let _ = json!(null);
+}

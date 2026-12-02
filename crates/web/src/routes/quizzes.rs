@@ -12,6 +12,7 @@ mod groups_questions_api;
 mod history_page;
 mod index_page;
 mod module_action;
+mod new_quizzes;
 mod overrides_api;
 pub(crate) use overrides_api::new_quiz_json_by_id;
 mod question_banks;
@@ -23,6 +24,7 @@ mod statistics;
 mod stats_reports_api;
 mod submissions_api;
 mod submit;
+mod tail_pages;
 mod take_page;
 mod web_mutations;
 
@@ -421,8 +423,20 @@ pub fn routes() -> Router<AppState> {
             ported(get(show_page::submission_versions)),
         )
         .route(
+            "/courses/{course_id}/quizzes/{id}/lockdown_browser_required",
+            ported(get(tail_pages::lockdown_browser_required)),
+        )
+        .route(
+            "/courses/{course_id}/quizzes/{id}/read_only",
+            ported(get(tail_pages::read_only)),
+        )
+        .route(
+            "/courses/{course_id}/quizzes/{id}/submission_html",
+            ported(get(tail_pages::submission_html)),
+        )
+        .route(
             "/courses/{course_id}/quizzes/{quiz_id}/submissions",
-            ported(post(submit::create_web)),
+            ported(post(submit::create_web).get(tail_pages::quiz_submissions_index)),
         )
         .route(
             "/courses/{course_id}/quizzes/{quiz_id}/submissions/backup",
@@ -536,6 +550,7 @@ pub fn routes() -> Router<AppState> {
                     .post(question_banks::account_aq_post_item),
             ),
         )
+        .merge(new_quizzes::routes())
 }
 
 /// `quizzes#index` through an AMS client route; `params[:path]` matters only

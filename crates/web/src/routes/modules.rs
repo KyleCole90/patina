@@ -16,6 +16,7 @@ pub(crate) mod duplicate_content;
 mod assignment_info;
 mod html_fragments;
 mod html_views;
+mod item_tail;
 mod mastery_paths;
 mod overrides_and_rules;
 pub(crate) mod progression;
@@ -102,6 +103,18 @@ pub fn routes() -> Router<AppState> {
                     .put(web_actions::update_item)
                     .delete(web_actions::remove_item),
             ),
+        )
+        .route(
+            "/courses/{course_id}/modules/items/{id}/choose",
+            ported(get(item_tail::choose_mastery_path)),
+        )
+        .route(
+            "/courses/{course_id}/modules/items/{id}/edit_mastery_paths",
+            ported(get(item_tail::item_redirect_mastery_paths)),
+        )
+        .route(
+            "/courses/{course_id}/modules/items/sequence/{id}",
+            ported(get(item_tail::item_details)),
         )
         .route(
             "/courses/{course_id}/modules",
