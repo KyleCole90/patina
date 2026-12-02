@@ -466,10 +466,6 @@ async fn update_action(call: Call, raw_course: String, raw_group: String, lang: 
         return Ok(call.enc.render(StatusCode::BAD_REQUEST, Value::String("Invalid integration data".into())));
     }
 
-    if store::is_master_course_child_content(pool, "AssignmentGroup", group_id).await? {
-        return Err(Fallback("assignment_group update master course restricted"));
-    }
-
     let active_count = store::group_active_assignment_count(pool, course.id, group_id).await?;
     let new_rules = if call.params.has("rules") {
         parse_and_validate_rules(call.params.value("rules"), active_count)?
@@ -575,6 +571,28 @@ async fn update_action(call: Call, raw_course: String, raw_group: String, lang: 
         _ => existing.integration_data.clone(),
     };
 
+    let ag_mid = canvas_db::master_courses::content_migration_id(pool, "AssignmentGroup", group_id).await?;
+    let mut mc_changed: Vec<&'static str> = Vec::new();
+    if weight_changed {
+        mc_changed.push("group_weight");
+    }
+    if rules_changed {
+        mc_changed.push("rules");
+    }
+    if let Some(msg) = crate::master_courses::check_child_write_restrictions(
+        pool,
+        ag_mid.as_deref(),
+        canvas_db::master_courses::RestrictedModel::AssignmentGroup,
+        &mc_changed,
+    )
+    .await?
+    {
+        return Ok(call.enc.render(
+            StatusCode::BAD_REQUEST,
+            crate::master_courses::locked_error_reporter_json(&msg),
+        ));
+    }
+
     let updated = store::update_assignment_group(
         pool,
         &store::UpdateAssignmentGroup {
@@ -589,6 +607,18 @@ async fn update_action(call: Call, raw_course: String, raw_group: String, lang: 
             integration_data: integration_data.as_deref(),
             now,
         },
+    )
+    .await?;
+
+    crate::master_courses::mark_downstream_if_child(
+        pool,
+        "AssignmentGroup",
+        group_id,
+        ag_mid.as_deref(),
+        canvas_db::master_courses::RestrictedModel::AssignmentGroup,
+        &mc_changed,
+        false,
+        now,
     )
     .await?;
 
@@ -779,22 +809,49 @@ async fn reorder_assignments_action(
     }
 
     let cmeta = store::course_write_meta(pool, course.id).await?;
-    let moving_across_groups = store::active_assignment_groups_for_ids(pool, course.id, &ids)
-        .await?
+    let prev_groups = store::active_assignment_groups_for_ids(pool, course.id, &ids).await?;
+    let moved_ids: Vec<i64> = prev_groups
         .iter()
-        .any(|(_, gid)| *gid != Some(group_id));
+        .filter(|(_, gid)| *gid != Some(group_id))
+        .map(|(aid, _)| *aid)
+        .collect();
+    let moving_across_groups = !moved_ids.is_empty();
 
     if moving_across_groups {
         if store::course_has_grading_periods(pool, course.id, cmeta.enrollment_term_id).await? {
             return Err(Fallback("reorder_assignments across groups with grading periods"));
         }
-        if store::any_blueprint_child_for_assignments(pool, &ids).await? {
-            return Err(Fallback("reorder_assignments blueprint child content"));
-        }
     }
     let has_students = store::course_has_student_enrollments(pool, course.id).await?;
 
     let new_order = store::reorder_group_assignments(pool, course.id, group_id, &ids, now).await?;
+    for aid in moved_ids {
+        canvas_db::master_courses::mark_downstream_changes(
+            pool,
+            "Assignment",
+            aid,
+            canvas_db::master_courses::RestrictedModel::Assignment,
+            &["assignment_group_id"],
+            false,
+            now,
+        )
+        .await?;
+        if let Some(("Quizzes::Quiz", qid)) =
+            canvas_db::master_courses::find_assignment_submittable(pool, aid, Some("online_quiz"))
+                .await?
+        {
+            canvas_db::master_courses::mark_downstream_changes(
+                pool,
+                "Quizzes::Quiz",
+                qid,
+                canvas_db::master_courses::RestrictedModel::Quiz,
+                &["assignment_group_id"],
+                false,
+                now,
+            )
+            .await?;
+        }
+    }
     if has_students {
         super::enqueue_course_score_recompute(pool, course.id, now).await?;
     }

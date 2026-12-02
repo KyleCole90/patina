@@ -2020,9 +2020,6 @@ async fn update_action_as(
     {
         return Err(Fallback("assignment update complex existing assignment"));
     }
-    if store::is_master_course_child_content(pool, "Assignment", asg_id).await? {
-        return Err(Fallback("assignment update master course child"));
-    }
     // a linked quiz or topic saves itself from the assignment (`update_submittable`)
     let linked = match (caller, existing.submission_types.as_deref()) {
         (UpdateCaller::Rest, Some(st))
@@ -2692,6 +2689,75 @@ async fn update_action_as(
         // `delay_if_production.update_submissions` is a job outside test mode
         return Err(Fallback("assignment update points re-save job"));
     }
+    let asg_mid = canvas_db::master_courses::content_migration_id(pool, "Assignment", asg_id).await?;
+    let mut mc_changed: Vec<&'static str> = Vec::new();
+    if new_title != existing.title.as_deref().unwrap_or("") {
+        mc_changed.push("title");
+    }
+    if new_description != existing.description {
+        mc_changed.push("description");
+    }
+    if new_group_id != existing.assignment_group_id {
+        mc_changed.push("assignment_group_id");
+    }
+    if new_grading_type != existing.grading_type.as_deref().unwrap_or("points") {
+        mc_changed.push("grading_type");
+    }
+    if new_omit != existing.omit_from_final_grade {
+        mc_changed.push("omit_from_final_grade");
+    }
+    if new_sub_types != existing.submission_types.as_deref().unwrap_or("none") {
+        mc_changed.push("submission_types");
+    }
+    if new_group_category_id != existing.group_category_id {
+        mc_changed.push("group_category_id");
+    }
+    if new_grade_group_indiv != existing.grade_group_students_individually {
+        mc_changed.push("grade_group_students_individually");
+    }
+    if new_peer_reviews != existing.peer_reviews {
+        mc_changed.push("peer_reviews");
+    }
+    if new_peer_reviews_due_at != existing.peer_reviews_due_at {
+        mc_changed.push("peer_reviews_due_at");
+    }
+    if effective_allowed_attempts != existing.allowed_attempts {
+        mc_changed.push("allowed_attempts");
+    }
+    if new_due != existing.due_at {
+        mc_changed.push("due_at");
+    }
+    if new_lock != existing.lock_at {
+        mc_changed.push("lock_at");
+    }
+    if new_unlock != existing.unlock_at {
+        mc_changed.push("unlock_at");
+    }
+    if new_points != existing.points_possible {
+        mc_changed.push("points_possible");
+    }
+    if new_workflow_state != existing.workflow_state {
+        mc_changed.push("workflow_state");
+    }
+    if let Some(msg) = crate::master_courses::check_child_write_restrictions(
+        pool,
+        asg_mid.as_deref(),
+        canvas_db::master_courses::RestrictedModel::Assignment,
+        &mc_changed,
+    )
+    .await?
+    {
+        let inv = format!("Validation failed: {msg}");
+        return Ok(call.enc.render(
+            StatusCode::BAD_REQUEST,
+            json!({
+                "errors": {
+                    "base": [{ "attribute": Value::Null, "message": msg, "type": msg }],
+                    "invalid_record": [{ "attribute": "invalid_record", "message": inv, "type": inv }]
+                }
+            }),
+        ));
+    }
     store::update_assignment(
         pool,
         &store::UpdateAssignmentRow {
@@ -2857,6 +2923,26 @@ async fn update_action_as(
 
     if new_workflow_state != existing.workflow_state && matches!(new_workflow_state.as_str(), "published" | "unpublished") {
         super::refresh_participation_counts(pool, course.id, 1, now).await?;
+    }
+    if canvas_db::master_courses::is_child_content(asg_mid.as_deref()) && !mc_changed.is_empty() {
+        let (target_type, target_id) =
+            canvas_db::master_courses::find_assignment_submittable(
+                pool,
+                asg_id,
+                Some(new_sub_types.as_str()),
+            )
+            .await?
+            .unwrap_or(("Assignment", asg_id));
+        canvas_db::master_courses::mark_downstream_changes(
+            pool,
+            target_type,
+            target_id,
+            canvas_db::master_courses::RestrictedModel::Assignment,
+            &mc_changed,
+            false,
+            now,
+        )
+        .await?;
     }
     write_update_versions(
         pool,
@@ -3161,6 +3247,17 @@ async fn destroy_action(
     if !can_delete {
         return Ok(unauthorized(&call));
     }
+    let asg_mid = canvas_db::master_courses::content_migration_id(pool, "Assignment", asg_id).await?;
+    if crate::master_courses::is_editing_restricted(
+        pool,
+        asg_mid.as_deref(),
+        canvas_db::master_courses::RestrictedModel::Assignment,
+        canvas_db::master_courses::EditType::Any,
+    )
+    .await?
+    {
+        return Ok(unauthorized(&call));
+    }
 
     destroy_cascade(&call, &course, &existing, asg_id, now).await?;
     let body = serialize_assignment(&call, course.id, asg_id, true, false).await?;
@@ -3178,9 +3275,6 @@ pub(super) async fn destroy_cascade(
     now: chrono::NaiveDateTime,
 ) -> Result<(), Fallback> {
     let pool = call.ctx.app.db.default_pool();
-    if store::is_master_course_child_content(pool, "Assignment", asg_id).await? {
-        return Err(Fallback("assignment destroy master course child"));
-    }
     // submissions stay (the lifecycle job removes them later); linked items,
     // the grading rubric association and Mastery Paths rows need their own destroys
     // `each_submission_type { |s| s.destroy }`: a lone plain graded topic is ported
@@ -3284,6 +3378,28 @@ pub(crate) async fn destroy_assignment_saves(
 
     // `destroy` saves the row deleted; its overrides stay as they are
     canvas_db::assignments_submittable::soft_delete_assignment_row(pool, asg_id, group_id, now).await?;
+    if let Some((asg_mid, asg_sub_types)) = store::assignment_blueprint_meta(pool, asg_id).await? {
+        if canvas_db::master_courses::is_child_content(asg_mid.as_deref()) {
+            let (target_type, target_id) =
+                canvas_db::master_courses::find_assignment_submittable(
+                    pool,
+                    asg_id,
+                    asg_sub_types.as_deref(),
+                )
+                .await?
+                .unwrap_or(("Assignment", asg_id));
+            canvas_db::master_courses::mark_downstream_changes(
+                pool,
+                target_type,
+                target_id,
+                canvas_db::master_courses::RestrictedModel::Assignment,
+                &["workflow_state"],
+                true,
+                now,
+            )
+            .await?;
+        }
+    }
     let post = av::load_attrs(pool, asg_id).await.map_err(|_| Fallback("assignment destroy version yaml"))?;
     let mut tx = pool.begin().await?;
     av::insert_version(&mut tx, asg_id, &post.version_yaml(version_lead), now).await?;

@@ -1317,6 +1317,67 @@ fn no_content_response() -> Response {
     res
 }
 
+/// `LearningObjectDatesController#update` blueprint date lock check.
+/// Returns `true` if the request updates a blueprint-locked date field on child content
+/// and Rails would respond with `render_unauthorized_action`.
+pub(super) async fn lod_blueprint_date_lock_blocks(
+    call: &Call,
+    pool: &canvas_db::PgPool,
+    model: canvas_db::master_courses::RestrictedModel,
+    content_type: &str,
+    content_id: i64,
+) -> Result<bool, Fallback> {
+    let mid = canvas_db::master_courses::content_migration_id(pool, content_type, content_id).await?;
+    if !canvas_db::master_courses::is_child_content(mid.as_deref()) {
+        return Ok(false);
+    }
+    let mut updating_due_dates = call.params.has("due_at")
+        || call.params.has("reply_to_topic_due_at")
+        || call.params.has("required_replies_due_at");
+    let mut updating_availability_dates =
+        call.params.has("unlock_at") || call.params.has("lock_at");
+    if let Some(Param::List(list)) = call.params.value("assignment_overrides") {
+        for item in list {
+            if let Param::Hash(h) = item {
+                if h.contains_key("due_at")
+                    || h.contains_key("reply_to_topic_due_at")
+                    || h.contains_key("required_replies_due_at")
+                {
+                    updating_due_dates = true;
+                }
+                if h.contains_key("unlock_at") || h.contains_key("lock_at") {
+                    updating_availability_dates = true;
+                }
+            }
+        }
+    }
+    if updating_due_dates
+        && crate::master_courses::is_editing_restricted(
+            pool,
+            mid.as_deref(),
+            model,
+            canvas_db::master_courses::EditType::Only(canvas_db::master_courses::LockType::DueDates),
+        )
+        .await?
+    {
+        return Ok(true);
+    }
+    if updating_availability_dates
+        && crate::master_courses::is_editing_restricted(
+            pool,
+            mid.as_deref(),
+            model,
+            canvas_db::master_courses::EditType::Only(
+                canvas_db::master_courses::LockType::AvailabilityDates,
+            ),
+        )
+        .await?
+    {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 async fn update_assignment_inner(
     call: &Call,
     course: &canvas_db::serializer_rows::Course,
@@ -1366,10 +1427,16 @@ async fn update_assignment_inner(
     if store::course_has_grading_periods(pool, course.id, cmeta.enrollment_term_id).await? {
         return Err(Fallback("learning_object_dates update assignment grading periods"));
     }
-    if store::course_is_blueprint_child(pool, course.id).await?
-        || store::is_master_course_child_content(pool, "Assignment", asg_id).await?
+    if lod_blueprint_date_lock_blocks(
+        call,
+        pool,
+        canvas_db::master_courses::RestrictedModel::Assignment,
+        "Assignment",
+        asg_id,
+    )
+    .await?
     {
-        return Err(Fallback("learning_object_dates update assignment blueprint"));
+        return Ok((unauthorized(call), None, None));
     }
     if store::any_notifications_exist(pool).await? {
         return Err(Fallback("learning_object_dates update assignment notifications"));
@@ -1558,6 +1625,41 @@ async fn update_assignment_inner(
     )
     .await?;
 
+    let mut mc_changed: Vec<&'static str> = Vec::new();
+    if new_due != existing.due_at {
+        mc_changed.push("due_at");
+    }
+    if new_unlock != existing.unlock_at {
+        mc_changed.push("unlock_at");
+    }
+    if new_lock != existing.lock_at {
+        mc_changed.push("lock_at");
+    }
+    if !mc_changed.is_empty() {
+        let asg_mid =
+            canvas_db::master_courses::content_migration_id(pool, "Assignment", asg_id).await?;
+        if canvas_db::master_courses::is_child_content(asg_mid.as_deref()) {
+            let (target_type, target_id) =
+                canvas_db::master_courses::find_assignment_submittable(
+                    pool,
+                    asg_id,
+                    existing.submission_types.as_deref(),
+                )
+                .await?
+                .unwrap_or(("Assignment", asg_id));
+            canvas_db::master_courses::mark_downstream_changes(
+                pool,
+                target_type,
+                target_id,
+                canvas_db::master_courses::RestrictedModel::Assignment,
+                &mc_changed,
+                false,
+                now,
+            )
+            .await?;
+        }
+    }
+
     if inline_slm {
         canvas_db::modules_rows::recompute_slm_for_module_assignments(
             pool,
@@ -1645,10 +1747,16 @@ async fn update_page_action(
             matches!(item, Param::Hash(h) if h.get("noop_id").and_then(Param::text).is_some_and(|s| !s.is_empty()))
         });
         if has_noop {
-            if store::course_is_blueprint_child(pool, course.id).await?
-                || store::is_master_course_child_content(pool, "WikiPage", page.id).await?
+            if lod_blueprint_date_lock_blocks(
+                &call,
+                pool,
+                canvas_db::master_courses::RestrictedModel::WikiPage,
+                "WikiPage",
+                page.id,
+            )
+            .await?
             {
-                return Err(Fallback("learning_object_dates update page mastery paths noop"));
+                return Ok(unauthorized(&call));
             }
             let prep = super::page_assignment::prepare(&call, &course, page.wiki_id, page.id).await?;
             let asg_id = super::page_assignment::create(&call, &course, &prep).await?;
@@ -1658,11 +1766,19 @@ async fn update_page_action(
     }
 
     let cmeta = store::course_write_meta(pool, course.id).await?;
-    if store::course_is_blueprint_child(pool, course.id).await?
-        || store::is_master_course_child_content(pool, "WikiPage", page.id).await?
-        || cmeta.time_zone.as_deref().is_some_and(|tz| tz != "UTC")
+    if cmeta.time_zone.as_deref().is_some_and(|tz| tz != "UTC") {
+        return Err(Fallback("learning_object_dates update page tz"));
+    }
+    if lod_blueprint_date_lock_blocks(
+        &call,
+        pool,
+        canvas_db::master_courses::RestrictedModel::WikiPage,
+        "WikiPage",
+        page.id,
+    )
+    .await?
     {
-        return Err(Fallback("learning_object_dates update page blueprint/tz"));
+        return Ok(unauthorized(&call));
     }
 
     let parse_dt = |key: &str, cur: Option<NaiveDateTime>| -> Result<Option<NaiveDateTime>, Fallback> {
@@ -1724,6 +1840,27 @@ async fn update_page_action(
     };
 
     store::update_wiki_page_dates(pool, page.id, new_unlock, new_lock, new_ov, now).await?;
+    let mut mc_changed: Vec<&'static str> = Vec::new();
+    if new_unlock != page.unlock_at {
+        mc_changed.push("unlock_at");
+    }
+    if new_lock != page.lock_at {
+        mc_changed.push("lock_at");
+    }
+    if !mc_changed.is_empty() {
+        let mid = canvas_db::master_courses::content_migration_id(pool, "WikiPage", page.id).await?;
+        crate::master_courses::mark_downstream_if_child(
+            pool,
+            "WikiPage",
+            page.id,
+            mid.as_deref(),
+            canvas_db::master_courses::RestrictedModel::WikiPage,
+            &mc_changed,
+            false,
+            now,
+        )
+        .await?;
+    }
     // `simply_versioned`'s `when`: a change beyond `user_id` and `updated_at`
     if new_unlock != page.unlock_at || new_lock != page.lock_at || new_ov != page.only_visible_to_overrides {
         let saved = canvas_db::pages_store::find_page_by_id(pool, page.wiki_id, page.id, true)
@@ -1817,11 +1954,19 @@ async fn update_discussion_action(
     }
 
     let cmeta = store::course_write_meta(pool, course.id).await?;
-    if store::course_is_blueprint_child(pool, course.id).await?
-        || store::is_master_course_child_content(pool, "DiscussionTopic", topic.id).await?
-        || cmeta.time_zone.as_deref().is_some_and(|tz| tz != "UTC")
+    if cmeta.time_zone.as_deref().is_some_and(|tz| tz != "UTC") {
+        return Err(Fallback("learning_object_dates update discussion tz"));
+    }
+    if lod_blueprint_date_lock_blocks(
+        &call,
+        pool,
+        canvas_db::master_courses::RestrictedModel::DiscussionTopic,
+        "DiscussionTopic",
+        topic.id,
+    )
+    .await?
     {
-        return Err(Fallback("learning_object_dates update discussion blueprint/tz"));
+        return Ok(unauthorized(&call));
     }
 
     let parse_dt = |key: &str, cur: Option<NaiveDateTime>| -> Result<Option<NaiveDateTime>, Fallback> {
@@ -1891,6 +2036,27 @@ async fn update_discussion_action(
     };
 
     store::update_discussion_topic_dates(pool, topic.id, new_unlock, new_lock, new_ov, now).await?;
+    let mut mc_changed: Vec<&'static str> = Vec::new();
+    if new_unlock != topic.unlock_at.or(topic.delayed_post_at) {
+        mc_changed.push("delayed_post_at");
+    }
+    if new_lock != topic.lock_at {
+        mc_changed.push("lock_at");
+    }
+    if !mc_changed.is_empty() {
+        let mid = canvas_db::master_courses::content_migration_id(pool, "DiscussionTopic", topic.id).await?;
+        crate::master_courses::mark_downstream_if_child(
+            pool,
+            "DiscussionTopic",
+            topic.id,
+            mid.as_deref(),
+            canvas_db::master_courses::RestrictedModel::DiscussionTopic,
+            &mc_changed,
+            false,
+            now,
+        )
+        .await?;
+    }
     if let Some(ref plan) = ov_plan {
         let (_, saves) = super::overrides::apply_sync_object_overrides(
             pool,
@@ -1956,12 +2122,21 @@ async fn update_quiz_action(
 
     let cmeta = store::course_write_meta(pool, course.id).await?;
     if store::course_has_grading_periods(pool, course.id, cmeta.enrollment_term_id).await?
-        || store::course_is_blueprint_child(pool, course.id).await?
-        || store::is_master_course_child_content(pool, "Quizzes::Quiz", quiz.id).await?
         || store::any_notifications_exist(pool).await?
         || cmeta.time_zone.as_deref().is_some_and(|tz| tz != "UTC")
     {
         return Err(Fallback("learning_object_dates update quiz complex"));
+    }
+    if lod_blueprint_date_lock_blocks(
+        &call,
+        pool,
+        canvas_db::master_courses::RestrictedModel::Quiz,
+        "Quizzes::Quiz",
+        quiz.id,
+    )
+    .await?
+    {
+        return Ok(unauthorized(&call));
     }
 
     let linked_asg = if let Some(aid) = quiz.assignment_id {
@@ -2066,6 +2241,30 @@ async fn update_quiz_action(
         now,
     )
     .await?;
+    let mut mc_changed: Vec<&'static str> = Vec::new();
+    if new_due != quiz.due_at {
+        mc_changed.push("due_at");
+    }
+    if new_unlock != quiz.unlock_at {
+        mc_changed.push("unlock_at");
+    }
+    if new_lock != quiz.lock_at {
+        mc_changed.push("lock_at");
+    }
+    if !mc_changed.is_empty() {
+        let mid = canvas_db::master_courses::content_migration_id(pool, "Quizzes::Quiz", quiz.id).await?;
+        crate::master_courses::mark_downstream_if_child(
+            pool,
+            "Quizzes::Quiz",
+            quiz.id,
+            mid.as_deref(),
+            canvas_db::master_courses::RestrictedModel::Quiz,
+            &mc_changed,
+            false,
+            now,
+        )
+        .await?;
+    }
 
     if let Some(ref plan) = ov_plan {
         // `default_values`: the quiz's version after `quiz.update!`

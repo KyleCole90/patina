@@ -1111,6 +1111,17 @@ async fn web_destroy_assignment_action(
     if !can_delete {
         return Ok(unauthorized(&call));
     }
+    let asg_mid = canvas_db::master_courses::content_migration_id(pool, "Assignment", asg_id).await?;
+    if crate::master_courses::is_editing_restricted(
+        pool,
+        asg_mid.as_deref(),
+        canvas_db::master_courses::RestrictedModel::Assignment,
+        canvas_db::master_courses::EditType::Any,
+    )
+    .await?
+    {
+        return Ok(unauthorized(&call));
+    }
 
     // `@assignment.destroy`, the API's cascade
     super::api_crud::destroy_cascade(&call, &course, &existing, asg_id, now).await?;

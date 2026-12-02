@@ -26,9 +26,9 @@ pub(super) async fn master_course_data(
     if matches!(status, BlueprintStatus::None) {
         return Ok(None);
     }
-    let (migration_id, submission_types) = store::assignment_blueprint_meta(pool, assignment_id)
-        .await?
-        .ok_or(Fallback("assignment blueprint meta row"))?;
+    let Some((migration_id, submission_types)) = store::assignment_blueprint_meta(pool, assignment_id).await? else {
+        return Ok(None);
+    };
     let mut m = Map::new();
     match status {
         BlueprintStatus::Master => {

@@ -13,7 +13,7 @@ use canvas_policy::ids::{AccountId, CourseId};
 use chrono::NaiveDateTime;
 
 use super::checkpoints::{self as cp, CheckpointInput, CheckpointOverride, REPLY_TO_ENTRY, REPLY_TO_TOPIC};
-use super::{CwPerm, parse_iso8601_utc};
+use super::{CwPerm, parse_iso8601_utc, unauthorized};
 use crate::api::{Call, Fallback, Param};
 
 type Dates = (Option<NaiveDateTime>, Option<NaiveDateTime>, Option<NaiveDateTime>);
@@ -36,10 +36,16 @@ pub(super) async fn update_checkpointed_topic(
     if cmeta.time_zone.as_deref().is_some_and(|tz| tz != "UTC") {
         return Err(Fallback("learning_object_dates update assignment time zone"));
     }
-    if store::course_is_blueprint_child(pool, course.id).await?
-        || store::is_master_course_child_content(pool, "DiscussionTopic", topic_id).await?
+    if super::date_details::lod_blueprint_date_lock_blocks(
+        call,
+        pool,
+        canvas_db::master_courses::RestrictedModel::Assignment,
+        "Assignment",
+        parent_id,
+    )
+    .await?
     {
-        return Err(Fallback("learning_object_dates update assignment blueprint"));
+        return Ok(unauthorized(call));
     }
     if store::course_has_grading_periods(pool, course.id, cmeta.enrollment_term_id).await? {
         return Err(Fallback("learning_object_dates update assignment grading periods"));
@@ -136,6 +142,29 @@ pub(super) async fn update_checkpointed_topic(
     cp::finish_checkpoint_overrides_slm(call, course.id, root_account_id, parent_id, &changed_override_cps, now).await?;
     cdb::aggregate_checkpoint_parent(pool, parent_id).await?;
     store::prefer_assignment_availability_dates_on_discussion(pool, topic_id, unlock_at.is_some(), lock_at.is_some(), now).await?;
+    let mut mc_changed: Vec<&'static str> = Vec::new();
+    if unlock_at != parent.unlock_at {
+        mc_changed.push("unlock_at");
+    }
+    if lock_at != parent.lock_at {
+        mc_changed.push("lock_at");
+    }
+    if !mc_changed.is_empty() {
+        let mid =
+            canvas_db::master_courses::content_migration_id(pool, "DiscussionTopic", topic_id)
+                .await?;
+        crate::master_courses::mark_downstream_if_child(
+            pool,
+            "DiscussionTopic",
+            topic_id,
+            mid.as_deref(),
+            canvas_db::master_courses::RestrictedModel::DiscussionTopic,
+            &mc_changed,
+            false,
+            now,
+        )
+        .await?;
+    }
     let mut res = Response::new(axum::body::Body::empty());
     *res.status_mut() = StatusCode::NO_CONTENT;
     Ok(res)
