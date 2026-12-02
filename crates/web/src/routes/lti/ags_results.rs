@@ -9,7 +9,7 @@ use canvas_db::lti_ags::{self as rows, ResultRow};
 use serde_json::{Map, Value, json};
 
 use super::advantage::{self, all_of, not_found, render_error};
-use super::ags_line_items::{cache_headers, concluded, default_host, json_with};
+use super::ags_line_items::{cache_headers, default_host, json_with};
 use super::ims_services::{ServiceCall, serve_lti_service};
 use crate::AppState;
 use crate::api::{Fallback, Page, paginate::ruby_to_i};
@@ -33,7 +33,13 @@ fn serialize(r: &ResultRow, li_url: &str) -> Result<Value, Fallback> {
     h.insert("id".into(), json!(format!("{li_url}/results/{}", r.id)));
     h.insert("scoreOf".into(), json!(li_url));
     h.insert("userId".into(), json!(r.user_lti_id));
-    h.insert("resultScore".into(), json!(r.result_score));
+    // `Lti::Result#result_score`: a human grader's score is rescaled to the result maximum
+    let score = match (r.result_score, r.submission_grader_id, r.result_maximum, r.points_possible) {
+        (Some(raw), Some(g), Some(max), Some(pp)) if g >= 0 && pp != 0.0 && max != 0.0 => Some(raw * max / pp),
+        (Some(raw), Some(g), Some(max), None) if g >= 0 && max != 0.0 => Some(raw),
+        (s, ..) => s,
+    };
+    h.insert("resultScore".into(), json!(score));
     h.insert("resultMaximum".into(), json!(r.result_maximum));
     h.insert("comment".into(), json!(r.comment));
     match r.extensions.as_deref().map(serde_json::from_str::<Value>) {
@@ -54,12 +60,16 @@ async fn action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, raw_id: O
         Ok(a) => a,
         Err(res) => return Ok(res),
     };
-    // `user_id` filters (and checks) a student: not ported
-    if call.params.get("user_id").is_some() || call.params.get("userId").is_some() {
-        return Err(Fallback("AGS results user param"));
-    }
-    if let Some(res) = concluded(call, adv.course.id).await? {
-        return Ok(res);
+    // `GradebookServices#user`, then `verify_course_not_concluded_for_user`
+    let user = super::ags_scores::gradebook_user(call, adv.course.id).await?;
+    if let Some(res) = super::ags_line_items::concluded_any(call, adv.course.id).await? {
+        match user {
+            None => return Ok(res),
+            Some(u) if !super::ags_scores::passback_enrollment(call, adv.course.id, u).await? => {
+                return Ok(super::ags_scores::concluded_for_student());
+            }
+            Some(_) => {}
+        }
     }
     let Some(li_id) = raw_li.parse::<i64>().ok() else {
         return Err(Fallback("AGS non-numeric line item id"));
@@ -96,7 +106,19 @@ async fn action(call: &ServiceCall, raw_course_id: &str, raw_li: &str, raw_id: O
         };
         return Ok(json_with(StatusCode::OK, &serialize(&r, &li_url)?, MIME_TYPE));
     }
-    let results = rows::results(&call.pool, li.id).await?;
+    // `user.present? && !context.user_is_student?(user)`: available course, active by date
+    if let Some(u) = user {
+        let student = adv.course.workflow_state == "available"
+            && rows::student_enrollment_in_states(&call.pool, adv.course.id, u, false, &["active"], false).await?;
+        if !student {
+            return Ok(json_with(StatusCode::OK, &Value::Array(vec![]), MIME_TYPE));
+        }
+    }
+    let mut results = rows::results(&call.pool, li.id).await?;
+    // `results.where(user:)` when `params.key?(:user_id)`
+    if call.params.value("user_id").is_some() {
+        results.retain(|r| Some(r.user_id) == user);
+    }
     let Some(mut page) = Page::from_params(&call.params, results.len()) else {
         return Ok(not_found());
     };

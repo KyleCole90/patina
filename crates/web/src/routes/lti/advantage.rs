@@ -43,18 +43,47 @@ fn expected_audience(scheme: &str, host_with_port: &str) -> Vec<String> {
     hosts.iter().map(|h| format!("{scheme}://{h}/login/oauth2/token")).collect()
 }
 
-/// `AdvantageAccessToken#validate!`: `Err` holds the `api_message` of the
-/// `AdvantageClientError` Rails raises (all of them 401).
-pub(crate) fn validate(raw: &str, scheme: &str, host_with_port: &str, now: DateTime<Utc>) -> Result<AdvantageToken, String> {
-    let jwt = decode_canvas_jwt(raw, now, false).map_err(|e| {
-        match e {
-            JwtError::InvalidFormat => "Invalid access token format",
-            JwtError::UnexpectedAlgorithm => "Access token signature algorithm not allowed",
-            JwtError::VerificationFailed => "Invalid access token signature",
-            JwtError::TokenExpired => "Access token expired",
-            JwtError::InvalidToken(_) => "Access token invalid - signature likely incorrect",
+/// The `AdvantageClientError` `AdvantageAccessToken#validate!` raises (all
+/// of them 401): its `api_message`, and the class and `to_s` (with its
+/// causes) `ErrorReport.log_exception` records, where modeled.
+pub(crate) struct TokenError {
+    pub api_message: String,
+    pub report: Option<(&'static str, String)>,
+}
+
+impl TokenError {
+    fn new(api: &str, report: Option<(&'static str, String)>) -> TokenError {
+        TokenError { api_message: api.to_string(), report }
+    }
+}
+
+const CLAIMS: &str = "Lti::IMS::AdvantageErrors::InvalidAccessTokenClaims";
+
+/// `AdvantageAccessToken#validate!`
+pub(crate) fn validate(raw: &str, scheme: &str, host_with_port: &str, now: DateTime<Utc>) -> Result<AdvantageToken, TokenError> {
+    let jwt = decode_canvas_jwt(raw, now, false).map_err(|e| match e {
+        // `JSON::JWT::InvalidFormat` for the segment count, wrapped in
+        // `CanvasSecurity::InvalidToken`, wrapped in `MalformedAccessToken`;
+        // json-jwt's other format errors read differently
+        JwtError::InvalidFormat => {
+            let segments = raw.split('.').count();
+            let report = (segments != 3 && segments != 5).then(|| {
+                let m = "Invalid JWT Format. JWT should include 3 or 5 segments.";
+                ("Lti::IMS::AdvantageErrors::MalformedAccessToken", format!("{m} caused by {m} caused by {m}"))
+            });
+            TokenError::new("Invalid access token format", report)
         }
-        .to_string()
+        JwtError::UnexpectedAlgorithm => TokenError::new("Access token signature algorithm not allowed", None),
+        // every key failed: a bare `CanvasSecurity::InvalidToken`, no cause
+        JwtError::VerificationFailed => TokenError::new(
+            "Access token invalid - signature likely incorrect",
+            Some(("Lti::IMS::AdvantageErrors::InvalidAccessToken", "CanvasSecurity::InvalidToken caused by CanvasSecurity::InvalidToken".into())),
+        ),
+        JwtError::TokenExpired => TokenError::new(
+            "Access token expired",
+            Some((CLAIMS, "CanvasSecurity::TokenExpired caused by CanvasSecurity::TokenExpired".into())),
+        ),
+        JwtError::InvalidToken(_) => TokenError::new("Access token invalid - signature likely incorrect", None),
     })?;
     // `Canvas::Security::JwtValidator` (require_iss, no jti check, 60 minute iat age)
     let mut errors: Vec<String> = Vec::new();
@@ -97,7 +126,8 @@ pub(crate) fn validate(raw: &str, scheme: &str, host_with_port: &str, now: DateT
         }
     }
     if !errors.is_empty() {
-        return Err(format!("Invalid access token field/s: {}", errors.join(" | ")));
+        // `InvalidAccessTokenClaims.new(nil, ...)`: its `to_s` is the class name
+        return Err(TokenError::new(&format!("Invalid access token field/s: {}", errors.join(" | ")), Some((CLAIMS, CLAIMS.into()))));
     }
     let scopes = match jwt.get("scopes") {
         Some(Value::String(s)) => s.split_whitespace().map(str::to_string).collect(),
@@ -145,9 +175,19 @@ pub(crate) async fn authorize(
     let Some(raw) = raw_token(call.authorization.as_deref(), call.params.get("access_token")) else {
         return Ok(Err(render_error(StatusCode::UNAUTHORIZED, "unauthorized", "Missing access token")));
     };
-    // `handled_error` writes an ErrorReport for a bad token outside production
-    let token = validate(raw, &call.scheme, &call.host_with_port, call.clock.now())
-        .map_err(|_| Fallback("advantage token error (ErrorReport)"))?;
+    let token = match validate(raw, &call.scheme, &call.host_with_port, call.clock.now()) {
+        Ok(t) => t,
+        Err(e) => {
+            // `handled_error`: `ErrorReport.log_exception(nil, e)` unless `Rails.env.production?`
+            if crate::dynamic_settings::rails_env(call.app.test_mode) != "production" {
+                let Some((category, message)) = &e.report else {
+                    return Err(Fallback("advantage token error message not modeled (ErrorReport)"));
+                };
+                log_exception(pool, category, message, call.clock.now().naive_utc()).await?;
+            }
+            return Ok(Err(render_error(StatusCode::UNAUTHORIZED, "unauthorized", &e.api_message)));
+        }
+    };
     let shard = canvas_db::default_shard_id(pool).await?;
     // `DeveloperKey.find_cached(access_token.client_id)`, `active?`
     let dk_global = match &token.client_id {
@@ -234,4 +274,18 @@ pub(crate) fn any_of<'a>(wanted: &'a [&'a str]) -> impl Fn(&[String]) -> bool + 
 /// `all_of(*scopes)`
 pub(crate) fn all_of<'a>(wanted: &'a [&'a str]) -> impl Fn(&[String]) -> bool + 'a {
     move |have| wanted.iter().all(|w| have.iter().any(|h| h == w))
+}
+
+/// `ErrorReport.log_exception(nil, e)` outside a request's error context:
+/// category, message, the `exception_message`/`hostname`/`pid` data, the
+/// unknown email. The backtrace is Ruby's and stays empty.
+async fn log_exception(pool: &canvas_db::PgPool, category: &str, message: &str, now: chrono::NaiveDateTime) -> Result<(), Fallback> {
+    use canvas_core::yaml::Value as Y;
+    let data = canvas_core::yaml::encode(&Y::Hash(vec![
+        (Y::Str("exception_message".into()), Y::Str(message.into())),
+        (Y::Str("hostname".into()), Y::Str(std::fs::read_to_string("/etc/hostname").map(|s| s.trim().to_string()).unwrap_or_default())),
+        (Y::Str("pid".into()), Y::Int(std::process::id().into())),
+    ]));
+    canvas_db::lti_ags::insert_error_report(pool, category, message, &crate::api::error_report::unknown_email(), &data, now).await?;
+    Ok(())
 }

@@ -14,9 +14,9 @@ use super::ims_services::{ServiceCall, serve_lti_service};
 use crate::AppState;
 use crate::api::{Fallback, Page, Param, paginate::ruby_to_i};
 
-const LINE_ITEM: &str = "https://purl.imsglobal.org/spec/lti-ags/scope/lineitem";
+pub(super) const LINE_ITEM: &str = "https://purl.imsglobal.org/spec/lti-ags/scope/lineitem";
 const LINE_ITEM_READ_ONLY: &str = "https://purl.imsglobal.org/spec/lti-ags/scope/lineitem.readonly";
-const MIME_TYPE: &str = "application/vnd.ims.lis.v2.lineitem+json; charset=utf-8";
+pub(super) const MIME_TYPE: &str = "application/vnd.ims.lis.v2.lineitem+json; charset=utf-8";
 const CONTAINER_MIME_TYPE: &str = "application/vnd.ims.lis.v2.lineitemcontainer+json; charset=utf-8";
 const LAUNCH_URL_EXT: &str = "https://canvas.instructure.com/lti/launch_url";
 
@@ -34,7 +34,7 @@ pub(super) fn default_host(app: &AppState, req: &Request) -> String {
 /// `ETag`'s `max-age=0` for a 200.
 pub(super) fn cache_headers(mut res: Response) -> Response {
     if res.extensions().get::<crate::proxy::Proxied>().is_none() {
-        let v = if res.status().is_success() { "max-age=0, private, must-revalidate" } else { "no-cache" };
+        let v = if res.status().is_success() && res.status() != StatusCode::NO_CONTENT { "max-age=0, private, must-revalidate" } else { "no-cache" };
         res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static(v));
     }
     res
@@ -56,6 +56,11 @@ pub(super) async fn concluded(call: &ServiceCall, course_id: i64) -> Result<Opti
     if call.params.get("userId").is_some() || call.params.get("user_id").is_some() {
         return Err(Fallback("AGS line items user param"));
     }
+    concluded_any(call, course_id).await
+}
+
+/// `verify_course_not_concluded`'s error when `course_concluded?(context)`.
+pub(super) async fn concluded_any(call: &ServiceCall, course_id: i64) -> Result<Option<Response>, Fallback> {
     let c = rows::conclusion(&call.pool, course_id, &["TeacherEnrollment", "TaEnrollment"])
         .await?
         .ok_or(Fallback("AGS course row"))?;
@@ -84,7 +89,7 @@ fn include_launch_url(call: &ServiceCall) -> bool {
 }
 
 /// `LineItemsSerializer#as_json`
-async fn serialize(call: &ServiceCall, li: &LineItem, host: &str, raw_course_id: &str, launch_url: bool) -> Result<Value, Fallback> {
+pub(super) async fn serialize(call: &ServiceCall, li: &LineItem, host: &str, raw_course_id: &str, launch_url: bool) -> Result<Value, Fallback> {
     let at = |t: Option<chrono::NaiveDateTime>| t.map_or(Value::Null, |t| json!(crate::api::json::time(Utc.from_utc_datetime(&t))));
     let mut h = Map::new();
     h.insert("id".into(), json!(format!("http://{host}/api/lti/courses/{raw_course_id}/line_items/{}", li.id)));

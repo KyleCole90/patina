@@ -1,0 +1,375 @@
+//! `Lti::IMS::LineItemsController#create`, `#update` and `#destroy` (LTI
+//! Advantage AGS line item writes): the Advantage checks, the
+//! `GradebookServices` ones, then the write and `LineItemsSerializer`.
+
+use axum::extract::{Path, Request, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use canvas_db::assignment_versions as av;
+use canvas_db::assignments_store as store;
+use canvas_db::lti_ags::{self as rows, LineItem, LineItemAttrs};
+use chrono::{DateTime, NaiveDateTime};
+
+use super::advantage::{self, Advantage, all_of, not_found, render_error};
+use super::ags_line_items::{LINE_ITEM, MIME_TYPE, cache_headers, concluded, default_host, json_with, serialize};
+use super::ims_services::{ServiceCall, serve_lti_service};
+use crate::AppState;
+use crate::api::{Fallback, Param};
+
+const EXT_SUBMISSION_TYPE: &str = "https://canvas.instructure.com/lti/submission_type";
+
+pub async fn create(State(app): State<AppState>, Path(course_id): Path<String>, req: Request) -> Response {
+    let host = default_host(&app, &req);
+    cache_headers(serve_lti_service(app, req, move |call| async move { create_action(&call, &course_id, &host).await }).await)
+}
+
+pub async fn update(State(app): State<AppState>, Path((course_id, id)): Path<(String, String)>, req: Request) -> Response {
+    let host = default_host(&app, &req);
+    cache_headers(serve_lti_service(app, req, move |call| async move { update_action(&call, &course_id, &id, &host).await }).await)
+}
+
+pub async fn destroy(State(app): State<AppState>, Path((course_id, id)): Path<(String, String)>, req: Request) -> Response {
+    cache_headers(serve_lti_service(app, req, move |call| async move { destroy_action(&call, &course_id, &id).await }).await)
+}
+
+/// One permitted attribute: absent, or given (maybe `nil`).
+type Given<T> = Option<Option<T>>;
+
+/// `line_item_params`, typed as the columns cast them. Anything ActiveRecord
+/// would cast in a way not modeled here falls back.
+struct LiParams {
+    score_maximum: Given<f64>,
+    label: Given<String>,
+    tag: Given<String>,
+    resource_id: Given<String>,
+    start_date_time: Given<NaiveDateTime>,
+    end_date_time: Given<NaiveDateTime>,
+}
+
+fn text_param(call: &ServiceCall, key: &str) -> Result<Given<String>, Fallback> {
+    match call.params.value(key) {
+        None => Ok(None),
+        Some(Param::Null) => Ok(Some(None)),
+        Some(Param::Str(s)) => Ok(Some(Some(s.clone()))),
+        Some(_) => Err(Fallback("AGS line item non-string param")),
+    }
+}
+
+fn time_param(call: &ServiceCall, key: &str) -> Result<Given<NaiveDateTime>, Fallback> {
+    match text_param(call, key)? {
+        None => Ok(None),
+        Some(None) => Ok(Some(None)),
+        Some(Some(s)) if s.trim().is_empty() => Ok(Some(None)),
+        Some(Some(s)) => DateTime::parse_from_rfc3339(s.trim())
+            .map(|t| Some(Some(t.naive_utc())))
+            .map_err(|_| Fallback("AGS line item non-ISO 8601 time")),
+    }
+}
+
+fn line_item_params(call: &ServiceCall) -> Result<LiParams, Fallback> {
+    if call.params.value(EXT_SUBMISSION_TYPE).is_some() {
+        return Err(Fallback("AGS line item submission_type extension"));
+    }
+    let score_maximum = match call.params.value("scoreMaximum") {
+        None => None,
+        Some(Param::Null) => Some(None),
+        Some(Param::Num(s)) => Some(Some(s.parse::<f64>().map_err(|_| Fallback("AGS line item scoreMaximum"))?)),
+        Some(Param::Str(s)) => {
+            let t = s.trim();
+            // a plain decimal casts and validates the same; anything else may not
+            if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit() || b == b'.' || b == b'-') {
+                return Err(Fallback("AGS line item non-numeric scoreMaximum"));
+            }
+            Some(Some(t.parse::<f64>().map_err(|_| Fallback("AGS line item scoreMaximum"))?))
+        }
+        Some(_) => return Err(Fallback("AGS line item scoreMaximum type")),
+    };
+    Ok(LiParams {
+        score_maximum,
+        label: text_param(call, "label")?,
+        tag: text_param(call, "tag")?,
+        resource_id: text_param(call, "resourceId")?,
+        start_date_time: time_param(call, "startDateTime")?,
+        end_date_time: time_param(call, "endDateTime")?,
+    })
+}
+
+impl LiParams {
+    /// The attributes after `assign_attributes`, from `base`.
+    fn apply(&self, base: LineItemAttrs) -> LineItemAttrs {
+        LineItemAttrs {
+            score_maximum: base.score_maximum,
+            label: self.label.clone().unwrap_or(base.label),
+            tag: self.tag.clone().unwrap_or(base.tag),
+            resource_id: self.resource_id.clone().unwrap_or(base.resource_id),
+            start_date_time: self.start_date_time.unwrap_or(base.start_date_time),
+            end_date_time: self.end_date_time.unwrap_or(base.end_date_time),
+        }
+    }
+
+    /// `validates :score_maximum, :label, presence`, `numericality`: an
+    /// invalid record raises `RecordInvalid`, which isn't modeled.
+    fn validated(&self, a: LineItemAttrs, score: Option<f64>) -> Result<LineItemAttrs, Fallback> {
+        let Some(score) = score.filter(|s| s.is_finite()) else {
+            return Err(Fallback("AGS line item invalid scoreMaximum"));
+        };
+        if a.label.as_deref().is_none_or(|l| l.trim().is_empty()) {
+            return Err(Fallback("AGS line item blank label"));
+        }
+        Ok(LineItemAttrs { score_maximum: score, ..a })
+    }
+}
+
+fn attrs_of(li: &LineItem) -> LineItemAttrs {
+    LineItemAttrs {
+        score_maximum: li.score_maximum,
+        label: li.label.clone(),
+        tag: li.tag.clone(),
+        resource_id: li.resource_id.clone(),
+        start_date_time: li.start_date_time,
+        end_date_time: li.end_date_time,
+    }
+}
+
+/// `verify_line_item_client_id_connection` and `verify_line_item_in_context`
+/// for update and destroy, after the Advantage and conclusion checks.
+async fn member(call: &ServiceCall, adv: &Advantage, raw_course_id: &str, raw_id: &str) -> Result<Result<LineItem, Response>, Fallback> {
+    let Some(id) = raw_id.parse::<i64>().ok() else {
+        return Err(Fallback("AGS non-numeric line item id"));
+    };
+    let Some(li) = rows::active(&call.pool, id).await? else {
+        return Ok(Err(not_found()));
+    };
+    if li.client_id != Some(adv.dk_global) {
+        return Ok(Err(render_error(StatusCode::PRECONDITION_FAILED, "precondition_failed", "Tool does not have permission to view line_item")));
+    }
+    if Some(li.assignment_context_id) != raw_course_id.parse::<i64>().ok() {
+        return Ok(Err(not_found()));
+    }
+    if let Some(rl) = call.params.get("resourceLinkId").filter(|s| !s.trim().is_empty()) {
+        if li.lti_resource_link_id.is_none() {
+            return Err(Fallback("AGS resourceLinkId on a line item without a link (nil error)"));
+        }
+        if li.resource_link_uuid.as_deref() != Some(rl) {
+            return Ok(Err(render_error(
+                StatusCode::PRECONDITION_FAILED,
+                "precondition_failed",
+                "The specified LTI link ID is not associated with the line item.",
+            )));
+        }
+    }
+    Ok(Ok(li))
+}
+
+async fn authorize_write(call: &ServiceCall, raw_course_id: &str) -> Result<Result<Advantage, Response>, Fallback> {
+    let adv = match advantage::authorize(call, raw_course_id, all_of(&[LINE_ITEM])).await? {
+        Ok(a) => a,
+        Err(res) => return Ok(Err(res)),
+    };
+    if let Some(res) = concluded(call, adv.course.id).await? {
+        return Ok(Err(res));
+    }
+    Ok(Ok(adv))
+}
+
+async fn update_action(call: &ServiceCall, raw_course_id: &str, raw_id: &str, host: &str) -> Result<Response, Fallback> {
+    let adv = match authorize_write(call, raw_course_id).await? {
+        Ok(a) => a,
+        Err(res) => return Ok(res),
+    };
+    let li = match member(call, &adv, raw_course_id, raw_id).await? {
+        Ok(li) => li,
+        Err(res) => return Ok(res),
+    };
+    let p = line_item_params(call)?;
+    let before = attrs_of(&li);
+    let score = p.score_maximum.unwrap_or(Some(before.score_maximum));
+    let after = p.validated(p.apply(before.clone()), score)?;
+    // `update_assignment!` saves the assignment when a mapped param is present
+    let mapped_present = p.label.as_ref().is_some_and(|v| v.as_ref().is_some_and(|s| !s.trim().is_empty()))
+        || p.score_maximum.is_some_and(|v| v.is_some())
+        || p.start_date_time.is_some_and(|v| v.is_some())
+        || p.end_date_time.is_some_and(|v| v.is_some());
+    if mapped_present && rows::first_line_item_id(&call.pool, li.assignment_id).await? == Some(li.id) {
+        return Err(Fallback("AGS line item update saves its assignment"));
+    }
+    if after != before {
+        rows::update_line_item(&call.pool, li.id, &after, call.clock.now().naive_utc()).await?;
+    }
+    let li = rows::active(&call.pool, li.id).await?.ok_or(Fallback("AGS line item row"))?;
+    let body = serialize(call, &li, host, raw_course_id, false).await?;
+    Ok(json_with(StatusCode::OK, &body, MIME_TYPE))
+}
+
+async fn destroy_action(call: &ServiceCall, raw_course_id: &str, raw_id: &str) -> Result<Response, Fallback> {
+    let adv = match authorize_write(call, raw_course_id).await? {
+        Ok(a) => a,
+        Err(res) => return Ok(res),
+    };
+    let li = match member(call, &adv, raw_course_id, raw_id).await? {
+        Ok(li) => li,
+        Err(res) => return Ok(res),
+    };
+    if li.coupled {
+        // `head :unauthorized` with the request's JSON format
+        let mut res = StatusCode::UNAUTHORIZED.into_response();
+        res.headers_mut().insert(axum::http::header::CONTENT_TYPE, axum::http::HeaderValue::from_static("application/json"));
+        return Ok(res);
+    }
+    if rows::first_line_item_id(&call.pool, li.assignment_id).await? == Some(li.id) {
+        return Err(Fallback("AGS line item destroy destroys its assignment"));
+    }
+    rows::soft_delete_line_item(&call.pool, li.id, call.clock.now().naive_utc()).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+async fn create_action(call: &ServiceCall, raw_course_id: &str, host: &str) -> Result<Response, Fallback> {
+    let adv = match authorize_write(call, raw_course_id).await? {
+        Ok(a) => a,
+        Err(res) => return Ok(res),
+    };
+    if call.params.value("resourceLinkId").is_some() {
+        return Err(Fallback("AGS line item create on a resource link"));
+    }
+    let p = line_item_params(call)?;
+    let empty = LineItemAttrs { score_maximum: 0.0, label: None, tag: None, resource_id: None, start_date_time: None, end_date_time: None };
+    let attrs = p.validated(p.apply(empty), p.score_maximum.flatten())?;
+    let asg = create_assignment(call, &adv, &attrs).await?;
+    let now = call.clock.now().naive_utc();
+    let id = rows::insert_line_item(&call.pool, asg, adv.course.root_account_id, adv.dk_global, &attrs, now).await?;
+    let li = rows::active(&call.pool, id).await?.ok_or(Fallback("AGS line item row"))?;
+    let body = serialize(call, &li, host, raw_course_id, false).await?;
+    Ok(json_with(StatusCode::CREATED, &body, MIME_TYPE))
+}
+
+/// `Assignment.create!(context:, name: label, points_possible:
+/// score_maximum, submission_types: "none", due_at: end_date_time,
+/// unlock_at: start_date_time)`: the column defaults (published), the
+/// `before_save`s and the `after_save`s a plain new assignment runs.
+async fn create_assignment(call: &ServiceCall, adv: &Advantage, a: &LineItemAttrs) -> Result<i64, Fallback> {
+    let pool = &call.pool;
+    let course = &adv.course;
+    let now = call.clock.now().naive_utc();
+    if course.locale.as_deref().is_some_and(|l| !l.is_empty() && l != "en") {
+        return Err(Fallback("AGS line item create in a non-English course"));
+    }
+    if course.settings.as_deref().is_some_and(|s| s.contains(":horizon_course: true")) {
+        return Err(Fallback("AGS line item create in a horizon course"));
+    }
+    // `set_time_zone`: no user, so the domain root account's zone
+    let root = call.domain_root_account_id.unwrap_or(course.root_account_id);
+    if canvas_db::accounts::layout(pool, root).await?.and_then(|l| l.default_time_zone).is_some_and(|z| z != "UTC" && z != "Etc/UTC") {
+        return Err(Fallback("AGS line item create non-UTC time zone"));
+    }
+    let title = a.label.as_deref().unwrap_or_default();
+    if title.chars().count() > 255 {
+        return Err(Fallback("AGS line item create name length validation"));
+    }
+    if !(0.0..=1_000_000_000.0).contains(&a.score_maximum) {
+        return Err(Fallback("AGS line item create points_possible validation"));
+    }
+    if let (Some(u), Some(d)) = (a.start_date_time, a.end_date_time)
+        && u > d
+    {
+        return Err(Fallback("AGS line item create date ordering validation"));
+    }
+    let cmeta = store::course_write_meta(pool, course.id).await?;
+    if store::course_has_grading_periods(pool, course.id, cmeta.enrollment_term_id).await? {
+        return Err(Fallback("AGS line item create grading periods"));
+    }
+    if store::assignment_created_may_dispatch(pool, &cmeta, true).await? {
+        return Err(Fallback("AGS line item create broadcast notifications"));
+    }
+    let acct_chain = canvas_db::serializer_rows::accounts_with_chain(pool, &[course.account_id]).await?;
+    if acct_chain.iter().filter_map(|a| a.settings.as_deref()).any(|s| s.contains("require_due_date") || s.contains("max_assignment_name_length")) {
+        return Err(Fallback("AGS line item create account due date/name setting"));
+    }
+    let has_students = store::course_has_student_enrollments(pool, course.id).await?;
+    let deprioritize = if has_students && call.app.test_mode {
+        if canvas_db::modules_rows::module_slm_blockers(pool, course.id, &[-1]).await? {
+            return Err(Fallback("AGS line item create test_mode sync SLM edge case"));
+        }
+        let flags = canvas_flags::Env {
+            pool,
+            registry: &call.app.flags,
+            site_admin_id: adv.site_admin,
+            domain_root_account_id: Some(root),
+            local: call.app.test_mode,
+        };
+        match adv.site_admin {
+            Some(sa) => {
+                let t = canvas_flags::Target::account(&flags, sa).await?;
+                flags.feature_enabled(&t, "deprioritize_section_overrides_for_nonactive_enrollments").await?
+            }
+            None => false,
+        }
+    } else {
+        false
+    };
+    let group = store::ensure_default_assignment_group_named(pool, course.id, Some(course.root_account_id), now, "Assignments", "Assignment")
+        .await?
+        .id;
+    let position = canvas_db::assignments_submittable::acts_as_list_bottom(pool, group).await? + 1;
+    let (all_day, all_day_date) = crate::routes::assignments::all_day_interpretation(a.end_date_time, None, false, None);
+    let lti_context_id = crate::routes::assignments::random_uuid_v4()?;
+    let id = store::create_assignment(
+        pool,
+        &store::NewAssignmentRow {
+            course_id: course.id,
+            root_account_id: Some(course.root_account_id),
+            assignment_group_id: group,
+            title,
+            description: None,
+            position,
+            points_possible: Some(a.score_maximum),
+            grading_type: "points",
+            grading_standard_id: None,
+            submission_types: "none",
+            workflow_state: "published",
+            due_at: a.end_date_time,
+            unlock_at: a.start_date_time,
+            lock_at: None,
+            all_day,
+            all_day_date,
+            only_visible_to_overrides: false,
+            omit_from_final_grade: false,
+            hide_in_gradebook: false,
+            post_to_sis: false,
+            peer_reviews: false,
+            automatic_peer_reviews: false,
+            peer_review_count: 0,
+            peer_reviews_due_at: None,
+            intra_group_peer_reviews: false,
+            anonymous_peer_reviews: false,
+            group_category_id: None,
+            grade_group_students_individually: false,
+            allowed_attempts: None,
+            allowed_extensions: None,
+            important_dates: false,
+            sis_source_id: None,
+            integration_id: None,
+            integration_data: None,
+            lti_context_id: &lti_context_id,
+            time_zone_edited: None,
+            muted: true,
+            now,
+        },
+    )
+    .await?;
+    // `touch_context`
+    canvas_db::lti_ags::touch_course(pool, course.id, now).await?;
+    store::mark_course_progressions_outdated(pool, course.id).await?;
+    let attrs = av::load_attrs(pool, id).await.map_err(|_| Fallback("AGS assignment version yaml"))?;
+    av::insert_version_now(pool, id, &attrs.new_record_version_yaml(), now).await?;
+    store::create_default_post_policy(pool, course.id, id, course.root_account_id, now).await?;
+    if canvas_db::quizzes_store::course_active_now(pool, course.id, now).await? {
+        canvas_db::quizzes_store::sync_due_date_smart_alert(pool, id, a.end_date_time, now).await?;
+    }
+    if has_students && call.app.test_mode {
+        canvas_db::modules_rows::recompute_slm_for_module_assignments(pool, course.id, course.root_account_id, &[id], deprioritize, now).await?;
+    } else if has_students {
+        crate::routes::assignments::enqueue_slm_recompute(pool, course.id, vec![id], false, None, "rust:lti/ims/line_items#create", now)
+            .await?;
+    }
+    Ok(id)
+}
