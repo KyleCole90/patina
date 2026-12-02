@@ -122,6 +122,7 @@ async fn update(call: Call, headers: HeaderMap, json_format: bool, xhr: bool) ->
     let root_settings = Settings::parse(
         canvas_db::accounts::layout(pool, call.ctx.domain_root_account.id).await?.and_then(|a| a.settings).as_deref(),
     );
+    let req_locale = super::profile_api::effective_locale(&call).await?;
     if let Some(p) = up.get("pronouns") {
         let s = p.text().ok_or(Fallback("profile#update non-text pronouns"))?;
         let allowed = if root_settings.not_false("can_change_pronouns") {
@@ -135,7 +136,7 @@ async fn update(call: Call, headers: HeaderMap, json_format: bool, xhr: bool) ->
         } else {
             false
         };
-        let valid = s.trim().is_empty() || account_pronouns(&root_settings).iter().any(|a| a == s.trim());
+        let valid = s.trim().is_empty() || account_pronouns(&root_settings, &req_locale).iter().any(|a| a == s.trim());
         if !allowed || !valid {
             up.shift_remove("pronouns");
         }
@@ -183,7 +184,7 @@ async fn update(call: Call, headers: HeaderMap, json_format: bool, xhr: bool) ->
     }
     if let Some(s) = text(&up, "pronouns") {
         // `clean_pronouns`: blank is nil
-        pronouns = (!s.trim().is_empty()).then(|| untranslate_pronoun(s.trim()));
+        pronouns = (!s.trim().is_empty()).then(|| untranslate_pronoun(s.trim(), &req_locale));
     }
     if let Some(s) = text(&up, "subscribe_to_emails") {
         // ActiveModel boolean cast
@@ -196,12 +197,10 @@ async fn update(call: Call, headers: HeaderMap, json_format: bool, xhr: bool) ->
     if [&name, &short_name, &sortable].iter().any(|v| v.as_deref().is_some_and(|s| s.chars().count() > 255)) {
         return Err(Fallback("profile#update name length validation"));
     }
-    // `infer_defaults`
+    // `infer_defaults`: `User#short_name` returns `super || name`, so
+    // `self.short_name ||= self.name` leaves a NULL column untouched.
     if short_name.as_deref() == Some("") {
         short_name = None;
-    }
-    if short_name.is_none() {
-        short_name = name.clone();
     }
     if sortable.as_deref() == Some("") {
         sortable = None;
@@ -373,7 +372,12 @@ async fn profile_json(call: &Call, me: i64, stuck_json: &[String]) -> Result<Val
     let root_settings = Settings::parse(
         canvas_db::accounts::layout(pool, call.ctx.domain_root_account.id).await?.and_then(|a| a.settings).as_deref(),
     );
-    let shown = user.pronouns.as_deref().filter(|_| root_settings.truthy("can_add_pronouns")).map(translate_pronoun);
+    let eff_locale = super::profile_api::effective_locale(call).await?;
+    let shown = user
+        .pronouns
+        .as_deref()
+        .filter(|_| root_settings.truthy("can_add_pronouns"))
+        .map(|p| crate::i18n::pronouns(&eff_locale, p));
     m.insert("pronouns".into(), json!(shown));
     // a nil has_one include is left out
     if let Some((id, path)) = form_db::primary_channel(pool, me).await? {
@@ -393,32 +397,29 @@ async fn user_can_edit_name(pool: &canvas_db::PgPool, me: i64) -> Result<bool, F
     Ok(settings.is_empty() || settings.iter().any(|s| Settings::parse(s.as_deref()).not_false("users_can_edit_name")))
 }
 
-/// `Account#pronouns` for a root that allows them.
-fn account_pronouns(s: &Settings) -> Vec<String> {
+/// `Account#pronouns`: empty unless the root allows pronouns.
+fn account_pronouns(s: &Settings, locale: &str) -> Vec<String> {
+    if !s.truthy("can_add_pronouns") {
+        return Vec::new();
+    }
     match s.get("pronouns") {
-        Some(yaml_rust2::Yaml::Array(arr)) => arr.iter().filter_map(|v| v.as_str().map(translate_pronoun)).collect(),
-        _ => ["She/Her", "He/Him", "They/Them"].map(str::to_string).to_vec(),
+        Some(yaml_rust2::Yaml::Array(arr)) => {
+            arr.iter().filter_map(|v| v.as_str().map(|p| crate::i18n::pronouns(locale, p))).collect()
+        }
+        _ => ["she_her", "he_him", "they_them"]
+            .into_iter()
+            .map(|p| crate::i18n::pronouns(locale, p))
+            .collect(),
     }
 }
 
-fn translate_pronoun(s: &str) -> String {
-    match s {
-        "she_her" => "She/Her",
-        "he_him" => "He/Him",
-        "they_them" => "They/Them",
-        other => other,
+fn untranslate_pronoun(s: &str, locale: &str) -> String {
+    for key in ["she_her", "he_him", "they_them"] {
+        if crate::i18n::pronouns(locale, key) == s {
+            return key.to_string();
+        }
     }
-    .to_string()
-}
-
-fn untranslate_pronoun(s: &str) -> String {
-    match s {
-        "She/Her" => "she_her",
-        "He/Him" => "he_him",
-        "They/Them" => "they_them",
-        other => other,
-    }
-    .to_string()
+    s.to_string()
 }
 
 struct PwChange {

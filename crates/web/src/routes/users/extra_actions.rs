@@ -109,9 +109,11 @@ async fn masquerade_page(r: crate::page::Req, user_id: String, headers: HeaderMa
     let Some(&MasqueradePage(target_id)) = res.extensions().get::<MasqueradePage>() else {
         return Ok(res);
     };
-    let Call { ctx, params, .. } = call;
+    let Call { mut ctx, params, .. } = call;
+    ctx.localized = true;
     let req = crate::page::Req { ctx, params, host, scheme, path, fullpath, accept_language, user_agent, test_host, cdn_host, html_format };
     let shell = crate::page::Shell::load(&req).await?;
+    let l = shell.locale.as_str();
     let pool = req.ctx.app.db.default_pool();
     let user = canvas_db::users::profile(pool, target_id).await?.ok_or(Fallback("masquerade target row"))?;
     let sortable_name = canvas_db::auth_rows::user_sortable_name(pool, target_id)
@@ -128,12 +130,17 @@ async fn masquerade_page(r: crate::page::Req, user_id: String, headers: HeaderMa
         .into_iter()
         .map(|(_, login_id, sis_id, integration_id)| json!({ "login_id": login_id, "sis_id": sis_id, "integration_id": integration_id }))
         .collect();
+    let pronouns = user
+        .pronouns
+        .as_deref()
+        .filter(|_| shell.root_settings.truthy("can_add_pronouns"))
+        .map(|p| crate::i18n::pronouns(l, p));
     let mut env = serde_json::Map::new();
     env.insert(
         "act_as_user_data".into(),
         json!({ "user": {
             "name": user.name,
-            "pronouns": user.pronouns,
+            "pronouns": pronouns,
             "short_name": user.short_name(),
             "id": user.id,
             "avatar_image_url": user.avatar_image_url,
@@ -143,7 +150,7 @@ async fn masquerade_page(r: crate::page::Req, user_id: String, headers: HeaderMa
         } }),
     );
     let page = crate::page::Page {
-        title: Some(format!("Act as {}", user.short_name())),
+        title: Some(crate::i18n::t_inferred(l, "Act as %{user_name}", &[("user_name", user.short_name())])),
         css_bundles: vec!["act_as_modal"],
         env,
         content: r#"<div id="application"></div><div id="act_as_modal"></div>"#.into(),

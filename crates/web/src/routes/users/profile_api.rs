@@ -207,8 +207,44 @@ async fn update_avatar_image_action(call: Call, user_id: String) -> Outcome {
     };
     db::apply_user_save_defaults(pool, target_id, &sortable, &random_uuid_v4(), &securish_uuid(), now)
         .await?;
-    let mut body = super::profile_settings::known_user_json(pool, target_id).await?;
-    Ok(axum::Json(body["user"].take()).into_response())
+    let root_settings = Settings::parse(
+        canvas_db::accounts::layout(pool, call.ctx.domain_root_account.id)
+            .await?
+            .and_then(|a| a.settings)
+            .as_deref(),
+    );
+    let can_add_pronouns = root_settings.truthy("can_add_pronouns");
+    let locale = effective_locale(&call).await?;
+    let mut body = super::profile_settings::known_user_json(pool, target_id, can_add_pronouns, &locale).await?;
+    Ok(call.json(body["user"].take()))
+}
+
+/// Viewer's effective locale (`infer_locale`) for JSON user/profile answers.
+pub(super) async fn effective_locale(call: &Call) -> Result<String, Fallback> {
+    if let Some(l) = crate::api::locale::settled_locale(call, None).await? {
+        return Ok(l);
+    }
+    if call.ctx.login.as_ref().is_some_and(|l| l.real.is_some())
+        || call.ctx.session.as_ref().is_some_and(|s| s.has_locale)
+    {
+        return Err(Fallback("profile locale from masquerade or session"));
+    }
+    if let Some(hdr) = call.ctx.accept_language.as_deref() {
+        if let Some(l) = crate::page::locale::infer_browser_locale(hdr)? {
+            if l != "en" {
+                return Err(Fallback("profile non-en browser locale"));
+            }
+        }
+    }
+    if let Some(login) = call.ctx.login.as_ref() {
+        let pool = call.ctx.app.db.default_pool();
+        if let Some(u) = canvas_db::users::profile(pool, login.user.id).await? {
+            if u.browser_locale.as_deref().is_some_and(|b| b != "en") {
+                return Err(Fallback("profile non-en saved browser_locale"));
+            }
+        }
+    }
+    Ok("en".to_string())
 }
 
 /// The name `User#infer_defaults` leaves on a save, when it leaves it
@@ -318,6 +354,7 @@ struct ExtraUserData {
     /// `avatar_location` returns attachment/external URLs unchanged: no
     /// associated root account has `file_association_access`.
     avatar_location_plain: bool,
+    viewer_locale: String,
 }
 
 fn has(list: &[String], name: &str) -> bool {
@@ -364,6 +401,15 @@ fn build_user_json_full(
     // sis_import_id, login_id, pronouns, merged_into_user_id.
     let mut json = view.user_json_in_account(user_id, context_account_id, &[], &[])?;
     let u = view.user(user_id);
+    if json.contains_key("pronouns") {
+        let can_add = view.rows.accounts[&view.domain_root].settings.truthy("can_add_pronouns");
+        let translated = u
+            .pronouns
+            .as_deref()
+            .filter(|_| can_add)
+            .map(|p| crate::i18n::pronouns(&extra.viewer_locale, p));
+        json.insert("pronouns".into(), json!(translated));
+    }
 
     // Check `user.account.service_enabled?(:avatars)`
     let user_account = view
@@ -443,10 +489,7 @@ fn build_user_json_full(
         json.insert("locale".into(), u.locale.clone().map_or(Value::Null, Value::String));
     }
     if has(includes, "effective_locale") && view.viewer == Some(u.id) {
-        if u.locale.is_some() {
-            return Err(Unported("user_json effective_locale with user locale"));
-        }
-        json.insert("effective_locale".into(), Value::String("en".into()));
+        json.insert("effective_locale".into(), Value::String(extra.viewer_locale.clone()));
     }
     if has(includes, "confirmation_url") {
         if let Some(url) = &extra.confirmation_url {
@@ -645,6 +688,7 @@ async fn load_extra_user_data(
         can_manage_user_details,
         can_read_email_in_context: can_read_email,
         avatar_location_plain: false,
+        viewer_locale: effective_locale(call).await?,
     })
 }
 
@@ -731,10 +775,6 @@ async fn api_show_action(call: Call, id_raw: String) -> Outcome {
             includes.push(inc);
         }
     }
-    if rows.accounts[&root_id].row.default_locale.is_some() {
-        return Err(Fallback("root account default_locale"));
-    }
-
     let extra = load_extra_user_data(&call, &mut perm, &rows, me, &user, root_id, &includes).await?;
     let origin = call.origin.as_str();
     let json = perm
@@ -904,7 +944,7 @@ async fn api_update_action(call: Call, id_raw: String, headers: axum::http::Head
 
     let root_settings = &rows.accounts[&root_id].settings;
     let can_add_pronouns = root_settings.truthy("can_add_pronouns");
-    let can_change_pronouns = root_settings.truthy("can_change_pronouns");
+    let can_change_pronouns = root_settings.not_false("can_change_pronouns");
     let mut managed: HashSet<&str> = HashSet::new();
     if can_rename {
         managed.extend(["name", "short_name", "sortable_name"]);
@@ -1000,33 +1040,22 @@ async fn api_update_action(call: Call, id_raw: String, headers: axum::http::Head
         if s.is_empty() {
             new_pronouns = None;
         } else if can_add_pronouns {
-            let allowed_pronouns: Vec<String> = match root_settings.get("pronouns") {
+            let req_locale = effective_locale(&call).await?;
+            let allowed_pronouns: Vec<(String, String)> = match root_settings.get("pronouns") {
                 Some(yaml_rust2::Yaml::Array(arr)) => arr
                     .iter()
                     .filter_map(|v| {
-                        v.as_str().map(|s| match s {
-                            "she_her" => "She/Her".to_string(),
-                            "he_him" => "He/Him".to_string(),
-                            "they_them" => "They/Them".to_string(),
-                            other => other.to_string(),
-                        })
+                        v.as_str().map(|raw| (crate::i18n::pronouns(&req_locale, raw), raw.to_string()))
                     })
                     .collect(),
-                _ => vec![
-                    "She/Her".to_string(),
-                    "He/Him".to_string(),
-                    "They/Them".to_string(),
-                ],
+                _ => ["she_her", "he_him", "they_them"]
+                    .into_iter()
+                    .map(|raw| (crate::i18n::pronouns(&req_locale, raw), raw.to_string()))
+                    .collect(),
             };
             let trimmed = s.trim();
-            if let Some(matched) = allowed_pronouns.iter().find(|a| a.eq_ignore_ascii_case(trimmed)) {
-                let stored = match matched.as_str() {
-                    "She/Her" => "she_her".to_string(),
-                    "He/Him" => "he_him".to_string(),
-                    "They/Them" => "they_them".to_string(),
-                    other => other.to_string(),
-                };
-                new_pronouns = Some(stored);
+            if let Some((_, stored)) = allowed_pronouns.iter().find(|(disp, _)| disp.eq_ignore_ascii_case(trimmed)) {
+                new_pronouns = Some(stored.clone());
             }
         }
     }
@@ -1662,6 +1691,7 @@ async fn account_users_index_action(call: Call, account_id_raw: String) -> Outco
         None
     };
     let default_tz = root_tz.as_deref().unwrap_or("UTC");
+    let viewer_locale = effective_locale(&call).await?;
     let origin = call.origin.as_str();
     let mut out = Vec::with_capacity(page_user_ids.len());
     for &uid in &page_user_ids {
@@ -1684,6 +1714,7 @@ async fn account_users_index_action(call: Call, account_id_raw: String) -> Outco
             can_manage_user_details: false,
             can_read_email_in_context: can_read_email,
             avatar_location_plain: false,
+            viewer_locale: viewer_locale.clone(),
         };
         let obj = perm2
             .ask(|p| {
@@ -1913,6 +1944,17 @@ async fn user_profile_action(call: Call, user_id_raw: String) -> Outcome {
         .await?
         .map_err(|u| Fallback(u.0))?;
 
+    let viewer_locale = effective_locale(&call).await?;
+    if json.contains_key("pronouns") {
+        let can_add = rows.accounts[&root_id].settings.truthy("can_add_pronouns");
+        let translated = user
+            .pronouns
+            .as_deref()
+            .filter(|_| can_add)
+            .map(|p| crate::i18n::pronouns(&viewer_locale, p));
+        json.insert("pronouns".into(), json!(translated));
+    }
+
     let profile_row = db::find_user_profile(pool, target_id).await?;
     json.insert("title".into(), profile_row.as_ref().and_then(|p| p.title.clone()).map_or(Value::Null, Value::String));
     json.insert("bio".into(), profile_row.as_ref().and_then(|p| p.bio.clone()).map_or(Value::Null, Value::String));
@@ -1954,14 +1996,7 @@ async fn user_profile_action(call: Call, user_id_raw: String) -> Outcome {
     json.insert("locale".into(), user.locale.clone().map_or(Value::Null, Value::String));
 
     if target_id == me {
-        // `infer_locale`: an available user locale wins before the session,
-        // account default and browser sources
-        let effective = match user.locale.as_deref() {
-            Some(l) if crate::api::locale::course_locale_wins(Some(l)) => l.to_string(),
-            None if rows.accounts[&root_id].row.default_locale.is_none() => "en".to_string(),
-            _ => return Err(Fallback("user_profile non-default locale")),
-        };
-        json.insert("effective_locale".into(), Value::String(effective));
+        json.insert("effective_locale".into(), Value::String(viewer_locale));
         let feed_code = user
             .uuid
             .as_deref()

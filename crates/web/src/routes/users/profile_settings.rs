@@ -378,6 +378,8 @@ pub(crate) async fn own_profile_main(req: &Req, shell: &Shell) -> Result<OwnProf
             EvalError::Db(_) => Fallback("database error"),
         })?;
     let ed = details_editable(&pseudonyms, user.avatar_state.as_deref());
+    let l = shell.locale.as_str();
+    let can_add_pronouns = shell.root_settings.truthy("can_add_pronouns");
     let mut profile = profile_core_json(ProfileCore {
         req,
         pflags: &mut pflags,
@@ -392,6 +394,10 @@ pub(crate) async fn own_profile_main(req: &Req, shell: &Shell) -> Result<OwnProf
         time_zone: user.time_zone.as_deref(),
         uuid: user.uuid.as_deref(),
         lti_context_id: user.lti_context_id.as_deref(),
+        locale: l,
+        user_locale: shell.user.locale.as_deref(),
+        can_add_pronouns,
+        pronouns: user.pronouns.as_deref(),
     })
     .await?;
     let profile_row = db::find_user_profile(pool, me).await?;
@@ -415,7 +421,7 @@ pub(crate) async fn own_profile_main(req: &Req, shell: &Shell) -> Result<OwnProf
     ] {
         profile.insert(k.into(), Value::Bool(v));
     }
-    profile.insert("known_user".into(), known_user_json(pool, me).await?);
+    profile.insert("known_user".into(), known_user_json(pool, me, can_add_pronouns, l).await?);
     profile.insert("common_contexts".into(), json!([]));
 
     let short_name = profile.get("short_name").and_then(Value::as_str).unwrap_or("").to_string();
@@ -1178,6 +1184,7 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response
     } = details_editable(&pseudonyms, user.avatar_state.as_deref());
 
     let origin = req.base_url();
+    let can_add_pronouns = shell.root_settings.truthy("can_add_pronouns");
     let mut profile_json = profile_core_json(ProfileCore {
         req: &req,
         pflags: &mut pflags,
@@ -1192,20 +1199,12 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response
         time_zone: user.time_zone.as_deref(),
         uuid: user.uuid.as_deref(),
         lti_context_id: user.lti_context_id.as_deref(),
+        locale: l,
+        user_locale: shell.user.locale.as_deref(),
+        can_add_pronouns,
+        pronouns: user.pronouns.as_deref(),
     })
     .await?;
-    // `json[:locale] = user.locale`, `json[:effective_locale] = I18n.locale`
-    profile_json.insert("locale".into(), json!(shell.user.locale));
-    profile_json.insert("effective_locale".into(), json!(l));
-    // `user_json`'s `pronouns` is `User#pronouns`, translated in the locale
-    if profile_json.contains_key("pronouns") {
-        let translated = user
-            .pronouns
-            .as_deref()
-            .filter(|_| shell.root_settings.truthy("can_add_pronouns"))
-            .map(|p| crate::i18n::pronouns(l, p));
-        profile_json.insert("pronouns".into(), json!(translated));
-    }
     // `profile_data` additions
     profile_json.insert("can_edit_name".into(), Value::Bool(can_edit_name));
     profile_json.insert("can_edit_bio".into(), Value::Bool(can_edit_bio));
@@ -1214,21 +1213,11 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response
     profile_json.insert("can_edit".into(), Value::Bool(can_edit_profile));
     profile_json.insert("can_edit_channels".into(), Value::Bool(can_edit_channels));
     profile_json.insert("can_edit_avatar".into(), Value::Bool(can_edit_avatar));
-    let mut known_user = known_user_json(pool, me).await?;
+    let mut known_user = known_user_json(pool, me, can_add_pronouns, l).await?;
     // `known_user` is read after the dismissal's save
     if let (Some(d), Some(user)) = (&dismissed_prefs, known_user.get_mut("user")) {
         let prefs = yaml::decode(d).map_err(|_| Fallback("profile#settings preferences yaml"))?;
         user["preferences"] = yaml_to_json_simple(&prefs)?;
-    }
-    // `as_json` reads `User#pronouns`: translated, nil unless the root allows them
-    if let Some(user) = known_user.get_mut("user").filter(|u| u.get("pronouns").is_some()) {
-        let translated = shell
-            .user
-            .pronouns
-            .as_deref()
-            .filter(|_| shell.root_settings.truthy("can_add_pronouns"))
-            .map(|p| crate::i18n::pronouns(l, p));
-        user["pronouns"] = json!(translated);
     }
     profile_json.insert("known_user".into(), known_user);
     profile_json.insert("common_contexts".into(), json!([]));
@@ -2477,8 +2466,18 @@ fn fmt_dt(t: Option<chrono::NaiveDateTime>) -> Value {
     })
 }
 
-pub(crate) async fn known_user_json(pool: &canvas_db::PgPool, user_id: i64) -> Result<Value, Fallback> {
+pub(crate) async fn known_user_json(
+    pool: &canvas_db::PgPool,
+    user_id: i64,
+    can_add_pronouns: bool,
+    locale: &str,
+) -> Result<Value, Fallback> {
     let row = db::find_known_user_row(pool, user_id).await?;
+    let pronouns = row
+        .pronouns
+        .as_deref()
+        .filter(|_| can_add_pronouns)
+        .map(|p| crate::i18n::pronouns(locale, p));
     let prefs_val = match row.preferences.as_deref().filter(|s| !s.trim().is_empty()) {
         Some(s) => match yaml::decode(s) {
             Ok(v) => yaml_to_json_simple(&v)?,
@@ -2546,7 +2545,7 @@ pub(crate) async fn known_user_json(pool: &canvas_db::PgPool, user_id: i64) -> R
             "lti_context_id": row.lti_context_id,
             "turnitin_id": row.turnitin_id,
             "lti_id": row.lti_id,
-            "pronouns": row.pronouns,
+            "pronouns": pronouns,
             "root_account_ids": row.root_account_ids,
             "merged_into_user_id": row.merged_into_user_id,
             "instructure_identity_id": row.instructure_identity_id,
@@ -2612,12 +2611,19 @@ pub(crate) struct ProfileCore<'a> {
     pub(crate) time_zone: Option<&'a str>,
     pub(crate) uuid: Option<&'a str>,
     pub(crate) lti_context_id: Option<&'a str>,
+    pub(crate) locale: &'a str,
+    pub(crate) user_locale: Option<&'a str>,
+    pub(crate) can_add_pronouns: bool,
+    pub(crate) pronouns: Option<&'a str>,
 }
 
 /// `user_profile_json(profile, viewer, session, [])` for the viewer's own
 /// profile, through `use_classic_font_in_k5`.
 pub(crate) async fn profile_core_json(c: ProfileCore<'_>) -> Result<Map<String, Value>, Fallback> {
-    let ProfileCore { req, pflags, fenv, facts, rows, me, root_id, now, can_read_sis, can_read_email, time_zone, uuid, lti_context_id } = c;
+    let ProfileCore {
+        req, pflags, fenv, facts, rows, me, root_id, now, can_read_sis, can_read_email,
+        time_zone, uuid, lti_context_id, locale, user_locale, can_add_pronouns, pronouns,
+    } = c;
     let pool = req.ctx.app.db.default_pool();
     let origin = req.base_url();
     let (mut profile_json, pseudo_unique_id, pseudo_sis_id, pseudo_integration_id) = pflags
@@ -2710,6 +2716,12 @@ pub(crate) async fn profile_core_json(c: ProfileCore<'_>) -> Result<Map<String, 
         })?
         .map_err(|u| Fallback(u.0))?;
 
+    if profile_json.contains_key("pronouns") {
+        let translated = pronouns
+            .filter(|_| can_add_pronouns)
+            .map(|p| crate::i18n::pronouns(locale, p));
+        profile_json.insert("pronouns".into(), json!(translated));
+    }
     let profile_row = db::find_user_profile(pool, me).await?;
     profile_json.insert(
         "title".into(),
@@ -2766,8 +2778,8 @@ pub(crate) async fn profile_core_json(c: ProfileCore<'_>) -> Result<Map<String, 
         .or(root_tz.as_deref())
         .unwrap_or("UTC");
     profile_json.insert("time_zone".into(), Value::String(tz_to_iana(raw_tz)?.to_string()));
-    profile_json.insert("locale".into(), Value::Null);
-    profile_json.insert("effective_locale".into(), Value::String("en".into()));
+    profile_json.insert("locale".into(), user_locale.map_or(Value::Null, |s| Value::String(s.to_string())));
+    profile_json.insert("effective_locale".into(), Value::String(locale.to_string()));
     let feed_code = uuid
         .map(|u| format!("user_{u}"))
         .ok_or(Fallback("profile#settings user without uuid"))?;
