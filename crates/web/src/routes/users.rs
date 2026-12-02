@@ -321,6 +321,10 @@ pub fn routes() -> Router<AppState> {
             ported(get(pages::teacher_activity_course)),
         )
         .route(
+            "/users/{user_id}/teacher_activity/student/{student_id}",
+            ported(get(pages::teacher_activity_student)),
+        )
+        .route(
             "/users/{user_id}/media_download",
             ported(get(extra_actions::media_download)),
         )

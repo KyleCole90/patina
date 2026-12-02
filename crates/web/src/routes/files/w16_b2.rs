@@ -322,7 +322,7 @@ pub(super) async fn web_folder_show_html_redirect(
         .ask(|p| p.grants(&p.facts.files.folders[&folder.id], viewer.map(UserId), "read_contents"))
         .await?
     {
-        return Err(Fallback("folders#show unauthorized HTML"));
+        return Ok(super::folder_unauthorized_page_marker(Some((ctx_type, cid))));
     }
     let prefix = match ctx_type {
         "Course" => format!("/courses/{cid}"),

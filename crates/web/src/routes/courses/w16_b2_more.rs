@@ -78,17 +78,37 @@ async fn observer_pairing_codes_csv_action(
     lang: Option<String>,
 ) -> Outcome {
     english(&call, lang.as_deref()).await?;
-    let Some(me) = require_session_user(&call)? else {
-        return Err(Fallback("non-api route unauthenticated"));
-    };
+    let me = require_session_user(&call)?;
     let course = match find_course_full(&call, &raw_course, false).await? {
         Ok(c) => c,
         Err(_) => return Err(Fallback("courses#observer_pairing_codes_csv course not found")),
     };
     let pool = call.ctx.app.db.default_pool();
+    // `render_unauthorized_action` for a csv request: `format.all`
+    // logged out it says "Unauthenticated", cached as `no-cache`
+    let plain_unauthorized = || {
+        let body = if me.is_some() { "Unauthorized" } else { "Unauthenticated" };
+        let mut res = (
+            axum::http::StatusCode::UNAUTHORIZED,
+            [(axum::http::header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            body,
+        )
+            .into_response();
+        let h = res.headers_mut();
+        if me.is_some() {
+            h.insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
+            h.insert(axum::http::header::PRAGMA, axum::http::HeaderValue::from_static("no-cache"));
+        } else {
+            h.insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-cache"));
+        }
+        res
+    };
     if !cdb::account_has_self_registration(pool, course.root_account_id).await? {
-        return Err(Fallback("courses#observer_pairing_codes_csv self_registration disabled"));
+        return Ok(plain_unauthorized());
     }
+    let Some(me) = me else {
+        return Ok(plain_unauthorized());
+    };
     let scope = GroupScope {
         users: vec![UserId(me)],
         courses: vec![CourseId(course.id)],
@@ -106,7 +126,7 @@ async fn observer_pairing_codes_csv_action(
         })
         .await?;
     if !allowed {
-        return Err(Fallback("courses#observer_pairing_codes_csv unauthorized"));
+        return Ok(plain_unauthorized());
     }
     let students = cdb::course_active_students_for_pairing(pool, course.id).await?;
     let now = call.ctx.clock.now_naive();

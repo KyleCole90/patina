@@ -219,10 +219,11 @@ pub async fn offline_web_exports(
     Path(course_id): Path<String>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |r| offline_web_exports_page(r, course_id)).await
+    let referer = req.headers().contains_key(header::REFERER);
+    page::serve(app, req, move |r| offline_web_exports_page(r, course_id, referer)).await
 }
 
-async fn account_offline_web_export_enabled(
+pub(super) async fn account_offline_web_export_enabled(
     pool: &canvas_db::PgPool,
     account_id: i64,
 ) -> Result<bool, Fallback> {
@@ -240,7 +241,7 @@ async fn account_offline_web_export_enabled(
     Ok(found)
 }
 
-async fn offline_web_exports_page(req: Req, raw_course: String) -> Result<Response, Fallback> {
+async fn offline_web_exports_page(req: Req, raw_course: String, referer: bool) -> Result<Response, Fallback> {
     let Ok(cid) = raw_course.parse::<i64>() else {
         return Err(Fallback("courses#offline_web_exports non-numeric course_id"));
     };
@@ -259,7 +260,7 @@ async fn offline_web_exports_page(req: Req, raw_course: String) -> Result<Respon
     };
     let allow_user = ctx.can("participate_as_student") || ctx.can("read_as_admin");
     if !(acct_enabled && course_enabled && allow_user) {
-        return Err(Fallback("courses#offline_web_exports 404 HTML"));
+        return super::fuc_tail::render_404_message(&req, &shell, ctx, referer).await;
     }
     let title = "Exported Package History";
     let page = ctx.page(Page {
@@ -268,6 +269,7 @@ async fn offline_web_exports_page(req: Req, raw_course: String) -> Result<Respon
         css_bundles: vec!["webzip_export"],
         crumbs: vec![Crumb::text(title)],
         instui_topnav: true,
+        js_env_from_view: true,
         content: r#"<div id="course-webzip-export-app"></div>"#.into(),
         ..Page::default()
     });

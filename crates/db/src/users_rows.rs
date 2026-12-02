@@ -2413,6 +2413,44 @@ pub async fn teacher_activity_students(pool: &PgPool, course_id: i64) -> Result<
     .await
 }
 
+/// `student.student_enrollments.active`: `(enrollment id, course id)` in
+/// Rails' order (no `ORDER BY`, so heap order like Rails).
+pub async fn active_student_enrollment_courses(pool: &PgPool, user_id: i64) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, course_id FROM public.enrollments
+         WHERE user_id = $1 AND type = 'StudentEnrollment' AND (workflow_state<>'deleted')",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// One enrollment as a `TeacherActivityStudent`, with its course name.
+pub async fn teacher_activity_enrollment(
+    pool: &PgPool,
+    enrollment_id: i64,
+) -> Result<Option<(String, TeacherActivityStudent)>, sqlx::Error> {
+    let row: Option<(String,)> = sqlx::query_as(
+        "SELECT COALESCE(c.name, '') FROM public.enrollments e JOIN public.courses c ON c.id = e.course_id WHERE e.id = $1",
+    )
+    .bind(enrollment_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some((name,)) = row else { return Ok(None) };
+    let st: Option<TeacherActivityStudent> = sqlx::query_as(
+        "SELECT e.id AS enrollment_id, e.user_id, u.name, u.sortable_name,
+                sc.current_score::float8 AS current_score, sc.final_score::float8 AS final_score
+         FROM public.enrollments e
+         JOIN public.users u ON u.id = e.user_id
+         LEFT JOIN public.scores sc ON sc.enrollment_id = e.id AND sc.course_score AND sc.workflow_state <> 'deleted'
+         WHERE e.id = $1",
+    )
+    .bind(enrollment_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(st.map(|st| (name, st)))
+}
+
 /// `(type, workflow_state, limit_privileges_to_course_section)` of a user's enrollments.
 pub async fn user_course_enrollment_kinds(
     pool: &PgPool,

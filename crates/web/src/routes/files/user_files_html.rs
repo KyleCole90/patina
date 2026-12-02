@@ -28,14 +28,7 @@ pub(super) async fn user_files_by_id(
     axum::extract::Path(user_id): axum::extract::Path<String>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |r| async move {
-        let me = r.ctx.login.as_ref().ok_or(Fallback("users#files unauthenticated"))?.user.id;
-        if user_id != "self" && user_id.parse::<i64>().ok() != Some(me) {
-            return Err(Fallback("users#files other user"));
-        }
-        user_files_page(r).await
-    })
-    .await
+    other_user_files(app, req, user_id).await
 }
 
 pub(super) async fn user_files_by_id_path(
@@ -43,12 +36,57 @@ pub(super) async fn user_files_by_id_path(
     axum::extract::Path((user_id, _full_path)): axum::extract::Path<(String, String)>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |r| async move {
-        let me = r.ctx.login.as_ref().ok_or(Fallback("users#files unauthenticated"))?.user.id;
-        if user_id != "self" && user_id.parse::<i64>().ok() != Some(me) {
+    other_user_files(app, req, user_id).await
+}
+
+/// `/users/:id/files...`: the viewer's own files page; for anyone else,
+/// `authorized_action(@context, @current_user, [:read_files, *GRANULAR_FILE_PERMISSIONS])`
+/// refuses (the login page, or the unauthorized page in that user's
+/// context). A granted other user goes to Rails.
+async fn other_user_files(app: AppState, req: Request, user_id: String) -> Response {
+    let headers = req.headers().clone();
+    let cookie = headers.get(axum::http::header::COOKIE).and_then(|v| v.to_str().ok()).map(str::to_string);
+    page::serve(app, req, move |mut r| async move {
+        use crate::routes::auth::login_redirect;
+        let me = r.ctx.login.as_ref().map(|l| l.user.id);
+        if user_id == "self" && me.is_some() || me.is_some() && user_id.parse::<i64>().ok() == me {
+            return user_files_page(r).await;
+        }
+        let uid = super::parse_numeric_id(&user_id)?;
+        let pool = r.ctx.app.db.default_pool();
+        let Some(user) = canvas_db::users::profile(pool, uid).await? else {
+            return Err(Fallback("users#files missing user"));
+        };
+        let Some(me) = me else {
+            return login_redirect::unauthorized_to_login(&r, cookie.as_deref()).map(login_redirect::no_cache);
+        };
+        r.ctx.localized = true;
+        let shell = Shell::load(&r).await?;
+        let mut scope = FilesScope::default();
+        scope.users.extend([UserId(me), UserId(uid)]);
+        let facts = load_files(pool, &scope).await?;
+        let now = r.ctx.clock.now_naive();
+        let fenv = Env {
+            pool,
+            registry: &r.ctx.app.flags,
+            site_admin_id: Some(shell.site_admin),
+            domain_root_account_id: Some(shell.root.id),
+            local: r.ctx.app.test_mode,
+        };
+        let granted = PolicyFlags::new(&r.ctx.app.flags)
+            .settle(&fenv, |f| {
+                let p = Policy::new(&facts, f, now);
+                p.file_context_grants_any(
+                    canvas_policy::files_facts::FileContext::User(UserId(uid)),
+                    Some(UserId(me)),
+                    &["read_files", "manage_files_add", "manage_files_edit", "manage_files_delete"],
+                )
+            })
+            .await?;
+        if granted {
             return Err(Fallback("users#files other user"));
         }
-        user_files_page(r).await
+        crate::routes::groups_collab::pages::render_unauthorized_in_user(&r, &shell, &headers, uid, user.short_name(), Some("files")).await
     })
     .await
 }

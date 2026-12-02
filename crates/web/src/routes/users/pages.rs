@@ -1175,7 +1175,44 @@ async fn teacher_activity_page(mut req: Req, raw_user: String, raw_course: Strin
     let me_instructor = me == teacher_id
         || db::user_course_enrollment_kinds(pool, course_id, me).await?.iter().any(|k| instructor(&k));
 
-    let mut students = db::teacher_activity_students(pool, course_id).await?;
+    let students = db::teacher_activity_students(pool, course_id).await?;
+    let report = teacher_activity_report(pool, course_id, teacher_id, students).await?;
+    let l = shell.locale.as_str();
+    let mut o = String::from("\n<style type=\"text/css\" media=\"screen\">\n  a.view_full_link {\n    font-size: 85%;\n  }\n  table.report td {\n    vertical-align: top;\n  }\n</style>\n\n");
+    let h1 = crate::i18n::t(
+        l,
+        "users.teacher_activity.headings.teacher_activity",
+        "Teacher Activity Report for %{teacher}",
+        &[("teacher", teacher.name.as_deref().unwrap_or(""))],
+    );
+    let _ = write!(o, "<h1>{}</h1>\n\n", html_escape(&h1));
+    let base = req.base_url();
+    teacher_activity_course_html(&mut o, l, now, &base, course_id, &course_name, me_instructor, &report, None);
+    let page = Page {
+        title: Some(crate::i18n::t(l, "users.teacher_activity.title", "Teacher Activity Report", &[])),
+        js_bundles: vec!["teacher_activity_report"],
+        css_bundles: vec!["reports"],
+        js_env_from_view: true,
+        crumbs: vec![Crumb::text(crate::i18n::t(
+            l,
+            "users.teacher_activity.crumbs.interaction_report",
+            "Student Interactions Report",
+            &[],
+        ))],
+        content: o,
+        ..Page::default()
+    };
+    page::render(&req, &shell, page).await
+}
+
+/// `teacher_activity_report(teacher, course, enrollments)`: students in
+/// sortable_name order, last interactions and ungraded submissions.
+async fn teacher_activity_report(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    teacher_id: i64,
+    mut students: Vec<db::TeacherActivityStudent>,
+) -> Result<TaReport, Fallback> {
     let ids: Vec<i64> = students.iter().map(|s| s.user_id).collect();
     if ids.len() != ids.iter().collect::<std::collections::HashSet<_>>().len() {
         return Err(Fallback("teacher_activity several enrollments per student"));
@@ -1199,7 +1236,29 @@ async fn teacher_activity_page(mut req: Req, raw_user: String, raw_course: Strin
         list.push((aid, title, at));
     }
 
-    let l = shell.locale.as_str();
+    Ok(TaReport { students, last, ungraded })
+}
+
+struct TaReport {
+    students: Vec<db::TeacherActivityStudent>,
+    last: HashMap<i64, NaiveDateTime>,
+    ungraded: HashMap<i64, Vec<(i64, Option<String>, Option<NaiveDateTime>)>>,
+}
+
+/// One course block of `users/teacher_activity.html.erb`.
+#[allow(clippy::too_many_arguments)]
+fn teacher_activity_course_html(
+    o: &mut String,
+    l: &str,
+    now: NaiveDateTime,
+    base: &str,
+    course_id: i64,
+    course_name: &str,
+    me_instructor: bool,
+    r: &TaReport,
+    full_link_teacher: Option<i64>,
+) {
+    let (students, last, ungraded) = (&r.students, &r.last, &r.ungraded);
     let dir_left = crate::i18n::direction(l, "left");
     let days = |t: NaiveDateTime| ((now - t).num_seconds() as f64 / 60.0 / 1440.0).abs() as i64;
     let ago = |n: i64, key: &str, zero_d: &str, one_d: &str, other_d: &str| {
@@ -1222,16 +1281,7 @@ async fn teacher_activity_page(mut req: Req, raw_user: String, raw_course: Strin
         })
         .unwrap_or_default()
     };
-    let base = req.base_url();
-    let mut o = String::from("\n<style type=\"text/css\" media=\"screen\">\n  a.view_full_link {\n    font-size: 85%;\n  }\n  table.report td {\n    vertical-align: top;\n  }\n</style>\n\n");
-    let h1 = crate::i18n::t(
-        l,
-        "users.teacher_activity.headings.teacher_activity",
-        "Teacher Activity Report for %{teacher}",
-        &[("teacher", teacher.name.as_deref().unwrap_or(""))],
-    );
-    let _ = write!(o, "<h1>{}</h1>\n\n", html_escape(&h1));
-    let _ = write!(o, "  <h2>{}</h2>\n", html_escape(&course_name));
+    let _ = write!(*o, "  <h2>{}</h2>\n", html_escape(course_name));
     if students.is_empty() {
         let no_stu = html_escape(&crate::i18n::t(
             l,
@@ -1321,7 +1371,133 @@ async fn teacher_activity_page(mut req: Req, raw_user: String, raw_course: Strin
         }
         o.push_str("    </tbody>\n  </table>\n");
     }
+    if let Some(t) = full_link_teacher {
+        let link = crate::i18n::t(
+            l,
+            "users.teacher_activity.links.view_full_course",
+            "View the full Student Interaction Report for %{course}",
+            &[("course", course_name)],
+        );
+        let _ = write!(
+            o,
+            "    <div>\n      <a class=\"view_full_link\" href=\"{base}/users/{t}/teacher_activity/course/{course_id}\">{}</a>\n    </div>\n",
+            html_escape(&link)
+        );
+    }
     o.push_str("  <br/>\n");
+}
+
+pub async fn teacher_activity_student(
+    State(app): State<AppState>,
+    Path((user_id, student_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    page::serve(app, req, move |req| teacher_activity_student_page(req, user_id, student_id)).await
+}
+
+/// `users#teacher_activity` for `student_id`: one block per active
+/// student enrollment in a course the teacher has taught and the viewer
+/// may report on.
+async fn teacher_activity_student_page(mut req: Req, raw_user: String, raw_student: String) -> Result<Response, Fallback> {
+    req.ctx.localized = true;
+    let shell = Shell::load(&req).await?;
+    let teacher_id = parse_local_id(&raw_user)?;
+    let student_id = parse_local_id(&raw_student)?;
+    let pool = req.ctx.app.db.default_pool();
+    let me = shell.user.id;
+    let now = req.ctx.clock.now_naive();
+    let Some(teacher) = db::find_user(pool, teacher_id).await? else {
+        return Err(Fallback("teacher_activity missing teacher"));
+    };
+    let teacher_ok = teacher_id == me || {
+        let scope = GroupScope { users: vec![UserId(me), UserId(teacher_id)], ..GroupScope::default() };
+        let facts = load_groups(pool, &scope).await?;
+        let fenv = canvas_flags::Env {
+            pool,
+            registry: &req.ctx.app.flags,
+            site_admin_id: Some(shell.site_admin),
+            domain_root_account_id: Some(shell.root.id),
+            local: req.ctx.app.test_mode,
+        };
+        PolicyFlags::new(&req.ctx.app.flags)
+            .settle(&fenv, |f| {
+                let p = Policy::new(&facts, f, now);
+                p.grants(&p.facts.users[&UserId(teacher_id)], Some(UserId(me)), "read_reports")
+            })
+            .await?
+    };
+    if !teacher_ok {
+        return Err(Fallback("teacher_activity unauthorized"));
+    }
+    if db::find_user(pool, student_id).await?.is_none() {
+        return Err(Fallback("teacher_activity missing student"));
+    }
+    let enrollments = db::active_student_enrollment_courses(pool, student_id).await?;
+    let course_ids: Vec<i64> = enrollments.iter().map(|e| e.1).collect();
+    if course_ids.len() != course_ids.iter().collect::<std::collections::HashSet<_>>().len() {
+        return Err(Fallback("teacher_activity several enrollments per course"));
+    }
+    let scope = GroupScope {
+        users: vec![UserId(me)],
+        courses: course_ids.iter().map(|c| CourseId(*c)).collect(),
+        ..GroupScope::default()
+    };
+    let facts = load_groups(pool, &scope).await?;
+    let fenv = canvas_flags::Env {
+        pool,
+        registry: &req.ctx.app.flags,
+        site_admin_id: Some(shell.site_admin),
+        domain_root_account_id: Some(shell.root.id),
+        local: req.ctx.app.test_mode,
+    };
+    let course_ok: Vec<Option<bool>> = PolicyFlags::new(&req.ctx.app.flags)
+        .settle(&fenv, |f| {
+            let p = Policy::new(&facts, f, now);
+            course_ids
+                .iter()
+                .map(|cid| {
+                    p.facts.courses.get(&CourseId(*cid)).map(|c| {
+                        p.grants(c, Some(UserId(me)), "read_reports") && p.grants(c, Some(UserId(me)), "view_all_grades")
+                    })
+                })
+                .collect()
+        })
+        .await?;
+    let l = shell.locale.as_str();
+    let base = req.base_url();
+    let mut o = String::from("\n<style type=\"text/css\" media=\"screen\">\n  a.view_full_link {\n    font-size: 85%;\n  }\n  table.report td {\n    vertical-align: top;\n  }\n</style>\n\n");
+    let h1 = crate::i18n::t(
+        l,
+        "users.teacher_activity.headings.teacher_activity",
+        "Teacher Activity Report for %{teacher}",
+        &[("teacher", teacher.name.as_deref().unwrap_or(""))],
+    );
+    let _ = write!(o, "<h1>{}</h1>\n\n", html_escape(&h1));
+    let mut any = false;
+    let instructor = |k: &(String, String, bool)| matches!(k.0.as_str(), "TeacherEnrollment" | "TaEnrollment");
+    for ((enrollment_id, course_id), ok) in enrollments.iter().zip(course_ok) {
+        let Some(ok) = ok else {
+            return Err(Fallback("teacher_activity course facts missing"));
+        };
+        let kinds = db::user_course_enrollment_kinds(pool, *course_id, teacher_id).await?;
+        if !kinds.iter().any(instructor) || !ok {
+            continue;
+        }
+        if !kinds.iter().all(|k| matches!(k.0.as_str(), "TeacherEnrollment" | "TaEnrollment" | "DesignerEnrollment") && !k.2) {
+            return Err(Fallback("teacher_activity section-limited visibility"));
+        }
+        let Some((course_name, st)) = db::teacher_activity_enrollment(pool, *enrollment_id).await? else {
+            return Err(Fallback("teacher_activity enrollment vanished"));
+        };
+        let me_instructor =
+            me == teacher_id || db::user_course_enrollment_kinds(pool, *course_id, me).await?.iter().any(instructor);
+        let report = teacher_activity_report(pool, *course_id, teacher_id, vec![st]).await?;
+        teacher_activity_course_html(&mut o, l, now, &base, *course_id, &course_name, me_instructor, &report, Some(teacher_id));
+        any = true;
+    }
+    if !any {
+        return Err(Fallback("teacher_activity no shared courses"));
+    }
     let page = Page {
         title: Some(crate::i18n::t(l, "users.teacher_activity.title", "Teacher Activity Report", &[])),
         js_bundles: vec!["teacher_activity_report"],

@@ -201,10 +201,13 @@ pub async fn student_view(
     let is_get = req.method() == axum::http::Method::GET;
     let lang = accept_language(&req);
     let headers = req.headers().clone();
-    api::serve_json(app, req, move |call| {
+    let (parts, body) = req.into_parts();
+    let again = parts.clone();
+    let res = api::serve_json(app.clone(), Request::from_parts(parts, body), move |call| {
         student_view_action(call, course_id, None, headers, lang, is_get)
     })
-    .await
+    .await;
+    crate::routes::files::render_unauthorized_marker(app, again, res).await
 }
 
 pub async fn student_view_with_redirect(
@@ -215,10 +218,13 @@ pub async fn student_view_with_redirect(
     let is_get = req.method() == axum::http::Method::GET;
     let lang = accept_language(&req);
     let headers = req.headers().clone();
-    api::serve_json(app, req, move |call| {
+    let (parts, body) = req.into_parts();
+    let again = parts.clone();
+    let res = api::serve_json(app.clone(), Request::from_parts(parts, body), move |call| {
         student_view_action(call, course_id, Some(redir), headers, lang, is_get)
     })
-    .await
+    .await;
+    crate::routes::files::render_unauthorized_marker(app, again, res).await
 }
 
 pub async fn leave_student_view(
@@ -1890,13 +1896,21 @@ async fn student_view_action(
         }
     }
     english(&call, lang.as_deref()).await?;
-    if call.ctx.login.is_none() {
-        return Err(Fallback("courses#student_view unauthenticated"));
-    }
+    let wants_json = {
+        let mut probe = Request::new(axum::body::Body::empty());
+        *probe.headers_mut() = headers.clone();
+        crate::routes::inbox::wants_json(&probe)
+    };
     let course = match find_course_full(&call, &raw_course, false).await? {
         Ok(c) => c,
         Err(res) => return Ok(res),
     };
+    if call.ctx.login.is_none() {
+        if wants_json || !is_get {
+            return Err(Fallback("courses#student_view unauthenticated"));
+        }
+        return Ok(crate::routes::files::unauthorized_page_marker_tab(Some(("Course", course.id)), None, false));
+    }
     let me = call.ctx.login.as_ref().unwrap().user.id;
     let scope = GroupScope {
         users: vec![UserId(me)],
@@ -1909,7 +1923,10 @@ async fn student_view_action(
         .ask(|p| p.grants(&p.facts.courses[&CourseId(course.id)], Some(UserId(me)), "use_student_view"))
         .await?;
     if !allowed {
-        return Err(Fallback("courses#student_view unauthorized html"));
+        if wants_json || !is_get {
+            return Err(Fallback("courses#student_view unauthorized html"));
+        }
+        return Ok(crate::routes::files::unauthorized_page_marker_tab(Some(("Course", course.id)), None, false));
     }
     let fake_id = ensure_test_student(&call, &course).await?;
     let Some(cookie_key) = call.ctx.app.cookie_key.as_ref() else {

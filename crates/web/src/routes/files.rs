@@ -5067,11 +5067,47 @@ fn apply_limited_cors(headers: &mut axum::http::HeaderMap, origin: Option<&Heade
 /// the response carries this, and [`serve_file`] serves the request again as
 /// a page (the login redirect, or the unauthorized page in its context).
 #[derive(Clone, Copy)]
-struct UnauthorizedPage(Option<(&'static str, i64)>);
+struct UnauthorizedPage {
+    ctx: Option<(&'static str, i64)>,
+    tab: Option<&'static str>,
+    /// The action never called `js_env` (no cookie consent script in `<head>`).
+    js_env_from_view: bool,
+    /// The login redirect keeps the controller's `no-store` (files).
+    login_no_store: bool,
+    /// The page itself is cached as `no-cache` (`discussion_entries#show`).
+    page_no_cache: bool,
+}
 
 fn unauthorized_page_marker(ctx: Option<(&'static str, i64)>) -> Response {
+    marker(UnauthorizedPage { ctx, tab: Some("files"), js_env_from_view: true, login_no_store: true, page_no_cache: false })
+}
+
+/// [`unauthorized_page_marker`] for `folders#show` (no active tab).
+fn folder_unauthorized_page_marker(ctx: Option<(&'static str, i64)>) -> Response {
+    marker(UnauthorizedPage { ctx, tab: None, js_env_from_view: true, login_no_store: true, page_no_cache: false })
+}
+
+/// [`unauthorized_page_marker`] for an action outside `files` that refuses
+/// before any `js_env`: the page with active tab `tab`; the login redirect
+/// keeps `no-store` when the controller set it.
+/// The request must be a GET: rendering the page can still fall back, and
+/// the body is gone by then.
+pub(crate) fn unauthorized_page_marker_tab(
+    ctx: Option<(&'static str, i64)>,
+    tab: Option<&'static str>,
+    login_no_store: bool,
+) -> Response {
+    marker(UnauthorizedPage { ctx, tab, js_env_from_view: true, login_no_store, page_no_cache: false })
+}
+
+/// [`unauthorized_page_marker_tab`] whose page is cached as `no-cache`.
+pub(crate) fn unauthorized_page_marker_no_cache(ctx: Option<(&'static str, i64)>) -> Response {
+    marker(UnauthorizedPage { ctx, tab: None, js_env_from_view: true, login_no_store: false, page_no_cache: true })
+}
+
+fn marker(page: UnauthorizedPage) -> Response {
     let mut res = Response::new(axum::body::Body::empty());
-    res.extensions_mut().insert(UnauthorizedPage(ctx));
+    res.extensions_mut().insert(page);
     res
 }
 
@@ -5084,10 +5120,20 @@ where
     let (parts, body) = req.into_parts();
     let again = parts.clone();
     let res = api::serve(app.clone(), Request::from_parts(parts, body), handler).await;
-    let Some(UnauthorizedPage(ctx)) = res.extensions().get::<UnauthorizedPage>().copied() else {
+    render_unauthorized_marker(app, again, res).await
+}
+
+/// Serves [`unauthorized_page_marker_tab`]'s page in place of `res`, if
+/// `res` carries one; `again` is the request's head.
+pub(crate) async fn render_unauthorized_marker(
+    app: AppState,
+    again: axum::http::request::Parts,
+    res: Response,
+) -> Response {
+    let Some(marked) = res.extensions().get::<UnauthorizedPage>().copied() else {
         return res;
     };
-    let mut page = unauthorized_html(app, again, ctx).await;
+    let mut page = unauthorized_html(app, again, marked).await;
     // headers a before_action set (`open_limited_cors`) stay
     for (k, v) in res.headers() {
         if k.as_str().starts_with("access-control-") {
@@ -5100,15 +5146,21 @@ where
 /// `render_unauthorized_action` as HTML: nobody logged in goes to the login
 /// page; anyone else gets `shared/unauthorized` in the course or group (or
 /// with no context). Account and user contexts go to Rails.
-async fn unauthorized_html(app: AppState, parts: axum::http::request::Parts, ctx: Option<(&'static str, i64)>) -> Response {
-    use crate::page::{CourseShell, Shell};
+async fn unauthorized_html(
+    app: AppState,
+    parts: axum::http::request::Parts,
+    marked: UnauthorizedPage,
+) -> Response {
+    let UnauthorizedPage { ctx, tab, js_env_from_view, login_no_store, page_no_cache } = marked;
+    use crate::page::{CourseShell, Page, Shell};
     use crate::routes::auth::login_redirect;
     let headers = parts.headers.clone();
     let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()).map(str::to_string);
     let req = Request::from_parts(parts, axum::body::Body::empty());
-    crate::page::serve(app, req, move |mut req| async move {
+    let mut res = crate::page::serve(app, req, move |mut req| async move {
         if req.ctx.login.is_none() {
-            return login_redirect::unauthorized_to_login(&req, cookie.as_deref()).map(login_redirect::no_cache);
+            let res = login_redirect::unauthorized_to_login(&req, cookie.as_deref());
+            return if login_no_store { res.map(login_redirect::no_cache) } else { res };
         }
         req.ctx.localized = true;
         let shell = Shell::load(&req).await?;
@@ -5120,13 +5172,44 @@ async fn unauthorized_html(app: AppState, parts: axum::http::request::Parts, ctx
             }
             Some(("Course", id)) => {
                 let course = CourseShell::load(&req, &shell, id, &[]).await?;
-                let opts = crate::routes::discussions::pages::CourseUnauthOpts { active_tab: Some("files"), ..Default::default() };
+                let opts = crate::routes::discussions::pages::CourseUnauthOpts { active_tab: tab, js_env_from_view, ..Default::default() };
                 crate::routes::discussions::pages::render_course_unauthorized(&req, &shell, course, &headers, opts).await
             }
-            Some(_) => Err(Fallback("files unauthorized page outside a course")),
+            Some(("Group", id)) => {
+                let group = crate::page::GroupShell::load(&req, &shell, id, &[]).await?;
+                let public = group.group.is_public.unwrap_or(false).then(|| group.group.name.clone().unwrap_or_default());
+                crate::routes::groups_collab::pages::render_unauthorized_page(
+                    &req,
+                    &shell,
+                    &headers,
+                    Box::new(move |p| Page { js_env_from_view, ..group.page(p) }),
+                    public.as_deref(),
+                    tab,
+                    false,
+                )
+                .await
+            }
+            Some(("User", id)) => {
+                let pool = req.ctx.app.db.default_pool();
+                let Some(user) = canvas_db::users::profile(pool, id).await? else {
+                    return Err(Fallback("files unauthorized page missing user"));
+                };
+                crate::routes::groups_collab::pages::render_unauthorized_in_user(&req, &shell, &headers, id, user.short_name(), tab)
+                    .await
+            }
+            Some(("Account", id)) => {
+                crate::routes::groups_collab::pages::render_unauthorized_in_account(&req, &shell, &headers, id, tab).await
+            }
+            Some(_) => Err(Fallback("files unauthorized page outside a known context")),
         }
     })
-    .await
+    .await;
+    if page_no_cache && res.status() == axum::http::StatusCode::UNAUTHORIZED {
+        let h = res.headers_mut();
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        h.remove(header::PRAGMA);
+    }
+    res
 }
 
 async fn file_download_with_cors(
@@ -5354,7 +5437,38 @@ async fn file_download_action(
                 }
                 match found {
                     Some(a) => a,
-                    None => return Err(Fallback("show_relative file_not_found HTML")),
+                    None => {
+                        // `authorized_action(@context, @current_user, :read)` before the
+                        // `file_not_found` page
+                        let (cid, ctx) = (rctx.context_id, rctx.context_type);
+                        let mut scope = FilesScope::default();
+                        let target = match ctx {
+                            "Course" => {
+                                scope.courses.push(CourseId(cid));
+                                canvas_policy::files_facts::FileContext::Course(CourseId(cid))
+                            }
+                            "Group" => {
+                                scope.groups.push(cid);
+                                canvas_policy::files_facts::FileContext::Group(cid)
+                            }
+                            "User" => {
+                                scope.users.push(UserId(cid));
+                                canvas_policy::files_facts::FileContext::User(UserId(cid))
+                            }
+                            "Account" => {
+                                scope.accounts.push(AccountId(cid));
+                                canvas_policy::files_facts::FileContext::Account(AccountId(cid))
+                            }
+                            _ => return Err(Fallback("show_relative file_not_found HTML")),
+                        };
+                        let viewer = viewer_id(&call);
+                        scope.users.extend(viewer.map(UserId));
+                        let mut perm = FilePerm::load(&call, scope).await?;
+                        if perm.ask(|p| p.file_context_grants(target, viewer.map(UserId), "read")).await? {
+                            return Err(Fallback("show_relative file_not_found HTML"));
+                        }
+                        return Ok(unauthorized_page_marker(ctx_spec_parsed));
+                    }
                 }
             } else {
                 let id = parse_numeric_id(raw_id.as_deref().ok_or(Fallback("download missing id"))?)?;
@@ -5410,11 +5524,7 @@ async fn file_download_action(
     )
     .await?;
     if !can_read {
-        let page_ctx = match ctx_spec_parsed {
-            Some(("Course", _)) | None => ctx_spec_parsed,
-            Some(_) => return Err(Fallback("download unauthorized HTML")),
-        };
-        return Ok(unauthorized_page_marker(page_ctx));
+        return Ok(unauthorized_page_marker(ctx_spec_parsed));
     }
     let can_download = check_attachment_access(
         pool,
@@ -6478,19 +6588,19 @@ async fn web_account_folders_create(State(app): State<AppState>, Path(cid): Path
 }
 async fn web_course_folder_show(State(app): State<AppState>, Path((cid, fid)): Path<(String, String)>, req: Request) -> Response {
     let xhr = crate::routes::inbox::is_xhr(&req);
-    api::serve(app, req, move |call| w16_b2::web_folder_show_html_redirect(call, "Course", cid, fid, xhr)).await
+    serve_file(app, req, move |call| w16_b2::web_folder_show_html_redirect(call, "Course", cid, fid, xhr)).await
 }
 async fn web_group_folder_show(State(app): State<AppState>, Path((cid, fid)): Path<(String, String)>, req: Request) -> Response {
     let xhr = crate::routes::inbox::is_xhr(&req);
-    api::serve(app, req, move |call| w16_b2::web_folder_show_html_redirect(call, "Group", cid, fid, xhr)).await
+    serve_file(app, req, move |call| w16_b2::web_folder_show_html_redirect(call, "Group", cid, fid, xhr)).await
 }
 async fn web_user_folder_show(State(app): State<AppState>, Path((cid, fid)): Path<(String, String)>, req: Request) -> Response {
     let xhr = crate::routes::inbox::is_xhr(&req);
-    api::serve(app, req, move |call| w16_b2::web_folder_show_html_redirect(call, "User", cid, fid, xhr)).await
+    serve_file(app, req, move |call| w16_b2::web_folder_show_html_redirect(call, "User", cid, fid, xhr)).await
 }
 async fn web_account_folder_show(State(app): State<AppState>, Path((cid, fid)): Path<(String, String)>, req: Request) -> Response {
     let xhr = crate::routes::inbox::is_xhr(&req);
-    api::serve(app, req, move |call| w16_b2::web_folder_show_html_redirect(call, "Account", cid, fid, xhr)).await
+    serve_file(app, req, move |call| w16_b2::web_folder_show_html_redirect(call, "Account", cid, fid, xhr)).await
 }
 async fn web_course_folder_update(State(app): State<AppState>, Path((cid, fid)): Path<(String, String)>, req: Request) -> Response {
     let wants_json = crate::routes::inbox::wants_json(&req);

@@ -45,6 +45,21 @@ fn refuse(call: &Call, wants_json: bool) -> Outcome {
     crate::routes::files::web_refuse(call, wants_json, "discussion web route unauthorized HTML")
 }
 
+/// [`refuse`] once the context is known, for a GET: an HTML request gets
+/// the login page or the unauthorized page in that context (the handler's
+/// route must go through `files::render_unauthorized_marker`). Other
+/// methods keep [`refuse`], whose fallback still has the request body.
+fn refuse_in(call: &Call, wants_json: bool, ctx: &super::ResolvedContext) -> Outcome {
+    if wants_json {
+        return refuse(call, wants_json);
+    }
+    let c = match ctx {
+        super::ResolvedContext::Course(c) => ("Course", c.id),
+        super::ResolvedContext::Group(g) => ("Group", g.id),
+    };
+    Ok(crate::routes::files::unauthorized_page_marker_no_cache(Some(c)))
+}
+
 fn topic_url(call: &Call, ctx: &super::ResolvedContext, topic_id: i64) -> String {
     match ctx {
         super::ResolvedContext::Course(c) => {
@@ -64,12 +79,13 @@ pub(crate) async fn web_entry_show(
     wants_json: bool,
     xhr: bool,
 ) -> Outcome {
-    let Some(me) = require_session_user(&call)? else {
-        return refuse(&call, wants_json);
-    };
+    let me = require_session_user(&call)?;
     let ctx = match resolve_context(&call, &ctx_param).await? {
         Ok(c) => c,
         Err(_) => return Err(Fallback("discussion_entries#show context not found")),
+    };
+    let Some(me) = me else {
+        return refuse_in(&call, wants_json, &ctx);
     };
     let entry_id = parse_local_id(&entry_raw, "non-numeric entry_id")?;
     let pool = call.ctx.app.db.default_pool();
@@ -85,7 +101,7 @@ pub(crate) async fn web_entry_show(
         .ask(|p| context_can(p, &ctx, Some(UserId(me)), "read"))
         .await?
     {
-        return refuse(&call, wants_json);
+        return refuse_in(&call, wants_json, &ctx);
     }
     let Some(entry) = ddb::find_entry_in_context(pool, ctx.context_type(), ctx.id(), entry_id).await? else {
         return Err(Fallback("discussion_entries#show entry not found"));
@@ -114,7 +130,7 @@ pub(crate) async fn web_entry_show(
         })
         .await?;
     if !can_read {
-        return refuse(&call, wants_json);
+        return refuse_in(&call, wants_json, &ctx);
     }
     if !wants_json {
         let mut res = crate::redirect::found(&topic_url(&call, &ctx, tid));
@@ -340,15 +356,16 @@ pub(crate) async fn web_entry_update(
     wants_json: bool,
     xhr: bool,
 ) -> Outcome {
-    let Some(me) = require_session_user(&call)? else {
-        return refuse(&call, wants_json);
-    };
+    let me = require_session_user(&call)?;
     if call.params.has("topic_id") || call.params.has("attachment") {
         return Err(Fallback("discussion_entries#update topic_id or attachment"));
     }
     let ctx = match resolve_context(&call, &ctx_param).await? {
         Ok(c) => c,
         Err(_) => return Err(Fallback("discussion_entries#update context not found")),
+    };
+    let Some(me) = me else {
+        return refuse(&call, wants_json);
     };
     let entry_id = parse_local_id(&entry_raw, "non-numeric entry_id")?;
     let pool = call.ctx.app.db.default_pool();
@@ -390,4 +407,38 @@ pub(crate) async fn web_entry_update(
     };
     apply_cache_buster(&mut res, xhr);
     Ok(res)
+}
+
+/// `POST /{courses,groups}/:id/discussion_entries` (`discussion_entries#create`):
+/// JSON refusals only (an HTML refusal goes to Rails with its body). A viewer the entry's `:create` policy may grant goes to
+/// Rails, which creates the entry.
+pub(crate) async fn web_entry_create(call: Call, ctx_param: ContextParam, wants_json: bool) -> Outcome {
+    let me = require_session_user(&call)?;
+    let ctx = match resolve_context(&call, &ctx_param).await? {
+        Ok(c) => c,
+        Err(_) => return Err(Fallback("discussion_entries#create context not found")),
+    };
+    let Some(crate::api::Param::Hash(h)) = call.params.value("discussion_entry") else {
+        return Err(Fallback("discussion_entries#create without discussion_entry"));
+    };
+    let Some(topic_id) = h.get("discussion_topic_id").and_then(crate::api::Param::text).and_then(|t| t.parse::<i64>().ok()) else {
+        return Err(Fallback("discussion_entries#create topic id"));
+    };
+    let pool = call.ctx.app.db.default_pool();
+    if ddb::find_topic(pool, ctx.context_type(), ctx.id(), topic_id, true).await?.is_none() {
+        return Err(Fallback("discussion_entries#create topic not found"));
+    }
+    // `can :create` needs `post_to_forum`, or `participate_as_student` on an announcement
+    let base_scope = context_base_scope(&ctx, me);
+    let mut perm = DiscPerm::load(&call, &base_scope, &CourseworkScope::default(), &FilesScope::default()).await?;
+    let maybe = perm
+        .ask(|p| {
+            let u = me.map(UserId);
+            context_can(p, &ctx, u, "post_to_forum") || context_can(p, &ctx, u, "participate_as_student")
+        })
+        .await?;
+    if maybe {
+        return Err(Fallback("discussion_entries#create"));
+    }
+    refuse(&call, wants_json)
 }

@@ -287,10 +287,11 @@ pub async fn admin_split(
     Path(user_id): Path<String>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |r| admin_split_page(r, user_id)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |r| admin_split_page(r, user_id, headers)).await
 }
 
-async fn admin_split_page(req: Req, user_id_raw: String) -> Result<Response, Fallback> {
+async fn admin_split_page(req: Req, user_id_raw: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     let shell = Shell::load(&req).await?;
     let target_id = parse_local_id(&user_id_raw)?;
     let pool = req.ctx.app.db.default_pool();
@@ -322,7 +323,8 @@ async fn admin_split_page(req: Req, user_id_raw: String) -> Result<Response, Fal
         .await
         .map_err(|_| Fallback("admin_split policy"))?;
     if !can_merge {
-        return Err(Fallback("admin_split unauthorized HTML"));
+        // no `@context`
+        return crate::routes::groups_collab::pages::render_unauthorized_no_context(&req, &shell, &headers).await;
     }
     let from_ids = db::list_splitable_merge_from_user_ids(pool, target_id).await?;
     if !from_ids.is_empty() {
