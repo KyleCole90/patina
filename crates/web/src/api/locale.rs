@@ -45,7 +45,18 @@ async fn crumb_pass(call: &super::Call) -> Result<(), super::Fallback> {
         return Ok(());
     };
     let pool = call.ctx.app.db.default_pool();
-    let Some(user) = canvas_db::users::profile(pool, login.user.id).await? else {
+    // `not_fake_student_user`: `@current_user.fake_student? ? logged_in_user : @current_user`
+    let locale_user_id = if let Some(real) = login.real.as_ref() {
+        let (prefs, has_sv) = canvas_db::chrome_counts::fake_student_facts(pool, login.user.id).await?;
+        if has_sv && canvas_policy::facts::Settings::parse(prefs.as_deref()).truthy("fake_student") {
+            real.user.id
+        } else {
+            login.user.id
+        }
+    } else {
+        login.user.id
+    };
+    let Some(user) = canvas_db::users::profile(pool, locale_user_id).await? else {
         return Ok(());
     };
     if user.locale.as_deref().is_some_and(available) {
@@ -72,11 +83,7 @@ async fn crumb_pass(call: &super::Call) -> Result<(), super::Fallback> {
     if user.browser_locale.as_deref() == Some(l) {
         return Ok(());
     }
-    // `not_fake_student_user` is another user while masquerading
-    if login.real.is_some() {
-        return Err(Fallback("browser_locale save while masquerading"));
-    }
-    if !canvas_db::users::set_browser_locale(pool, login.user.id, l, call.ctx.clock.now_naive()).await? {
+    if !canvas_db::users::set_browser_locale(pool, locale_user_id, l, call.ctx.clock.now_naive()).await? {
         return Err(Fallback("browser_locale save with callbacks"));
     }
     Ok(())

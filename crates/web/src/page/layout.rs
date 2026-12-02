@@ -171,14 +171,6 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     if ["ipod", "iphone", "ipad", "android"].iter().any(|m| ua.contains(m)) {
         return Err(Fallback("mobile_device?"));
     }
-    if let Some(m) = shell.acting_as() {
-        if page.borderless_lti || page.mobile_embed {
-            return Err(Fallback("masquerading outside the application layout"));
-        }
-        if m.student_view_course.is_none() && shell.avatars_enabled {
-            return Err(Fallback("masquerade bar avatar"));
-        }
-    }
     let dashboard_env = dashboard_env(shell)?;
     let pool = req.ctx.app.db.default_pool();
     if canvas_db::settings::get(pool, "deferred_js_bundles").await?.is_some_and(|v| !v.is_empty()) {
@@ -635,7 +627,15 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 foot_bundles,
                 foot_preloads,
                 prefetches => Tpl::from_safe_string(page.prefetches),
-                body_class => if bare { "bare-layout".to_string() } else { body.join(" ") },
+                body_class => if bare {
+                    if shell.acting_as().is_some() {
+                        "bare-layout is-masquerading-or-student-view".to_string()
+                    } else {
+                        "bare-layout".to_string()
+                    }
+                } else {
+                    body.join(" ")
+                },
                 top_nav,
                 immersive_reader,
                 tutorials_enabled,
@@ -678,6 +678,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 high_contrast => hc,
                 dashboard_url => format!("{}/", shell.base_url),
                 avatar_url => shell.avatar_url,
+                avatars_enabled => shell.avatars_enabled,
                 user_short_name => shell.user.short_name(),
                 adminable => shell.adminable(),
                 has_groups => shell.has_groups,

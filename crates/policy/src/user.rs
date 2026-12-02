@@ -1,6 +1,6 @@
 //! `User#set_policy` (app/models/user.rb).
 
-use crate::facts::{AccountUser, CourseState, Enrollment, EnrollmentType, Mfa, Pseudonym, User};
+use crate::facts::{AccountUser, CourseState, DateState, Enrollment, EnrollmentType, Mfa, Pseudonym, User};
 use crate::ids::{AccountId, UserId};
 use crate::registry::{AccountOnly, PERMISSIONS};
 use crate::rules::{Model, ObjKey, Rule};
@@ -325,6 +325,26 @@ impl<'a> Policy<'a> {
         user: Option<UserId>,
         account: AccountId,
     ) -> bool {
+        self.has_subset_of_account_permissions_opts(target, user, account, false)
+    }
+
+    /// `User#has_subset_of_account_permissions?(user, account, exclude_non_masquerading_permissions: true)`
+    pub fn has_subset_of_account_permissions_for_masquerade(
+        &self,
+        target: UserId,
+        user: Option<UserId>,
+        account: AccountId,
+    ) -> bool {
+        self.has_subset_of_account_permissions_opts(target, user, account, true)
+    }
+
+    fn has_subset_of_account_permissions_opts(
+        &self,
+        target: UserId,
+        user: Option<UserId>,
+        account: AccountId,
+        exclude_non_masquerading_permissions: bool,
+    ) -> bool {
         if user == Some(target) {
             return true;
         }
@@ -333,31 +353,86 @@ impl<'a> Policy<'a> {
         }
         self.all_account_users_for(account, target)
             .iter()
-            .all(|au| self.is_subset_of(au, user))
+            .all(|au| self.is_subset_of(au, user, exclude_non_masquerading_permissions))
+    }
+
+    /// `User#includes_subset_of_course_admin_permissions?(user, account)`
+    pub fn includes_subset_of_course_admin_permissions(
+        &self,
+        target: UserId,
+        user: Option<UserId>,
+        account: AccountId,
+    ) -> bool {
+        if user == Some(target) {
+            return true;
+        }
+        if !self.is_root(account) {
+            return false;
+        }
+        let mut seen_roles = Vec::new();
+        let mut admin_enrollments: Vec<&Enrollment> = Vec::new();
+        for e in self.enrollments_of(target) {
+            if e.kind.admin()
+                && e.date_state == DateState::Active
+                && !seen_roles.contains(&e.role)
+            {
+                seen_roles.push(e.role);
+                admin_enrollments.push(e);
+            }
+        }
+        if admin_enrollments.is_empty() {
+            return true;
+        }
+        let theirs: Vec<&AccountUser> =
+            user.map_or_else(Vec::new, |u| self.account_users_for(account, u));
+        PERMISSIONS.iter().all(|perm| {
+            let sought = admin_enrollments.iter().any(|e| {
+                self.enabled_for(PermContext::Course(e.course), perm, e.role, None)
+                    .self_
+            });
+            if !sought {
+                return true;
+            }
+            theirs.iter().any(|t| {
+                self.enabled_for(PermContext::Account(account), perm, t.role, Some(t.account))
+                    != Applies::NONE
+            })
+        })
     }
 
     /// `AccountUser#is_subset_of?(user)`: `user` holds every permission this
     /// admin row has on its account.
-    fn is_subset_of(&self, au: &AccountUser, user: Option<UserId>) -> bool {
+    fn is_subset_of(
+        &self,
+        au: &AccountUser,
+        user: Option<UserId>,
+        exclude_non_masquerading_permissions: bool,
+    ) -> bool {
         let account = au.account;
         let theirs: Vec<&AccountUser> =
             user.map_or_else(Vec::new, |u| self.account_users_for(account, u));
-        self.manageable_permissions(account).all(|perm| {
-            let needed =
-                self.enabled_for(PermContext::Account(account), perm, au.role, Some(account));
-            if needed == Applies::NONE {
-                return true;
-            }
-            let held = theirs.iter().fold(Applies::NONE, |acc, t| {
-                let a =
-                    self.enabled_for(PermContext::Account(account), perm, t.role, Some(t.account));
-                Applies {
-                    self_: acc.self_ || a.self_,
-                    descendants: acc.descendants || a.descendants,
+        self.manageable_permissions(account)
+            .filter(|perm| !exclude_non_masquerading_permissions || !perm.not_for_masquerading)
+            .all(|perm| {
+                let needed =
+                    self.enabled_for(PermContext::Account(account), perm, au.role, Some(account));
+                if needed == Applies::NONE {
+                    return true;
                 }
-            });
-            (!needed.self_ || held.self_) && (!needed.descendants || held.descendants)
-        })
+                let held = theirs.iter().fold(Applies::NONE, |acc, t| {
+                    let a = self.enabled_for(
+                        PermContext::Account(account),
+                        perm,
+                        t.role,
+                        Some(t.account),
+                    );
+                    Applies {
+                        self_: acc.self_ || a.self_,
+                        descendants: acc.descendants || a.descendants,
+                    }
+                });
+                (!needed.self_ || held.self_) && (!needed.descendants || held.descendants)
+            })
     }
 
     /// `RoleOverride.manageable_permissions(account)`

@@ -510,9 +510,6 @@ pub(crate) async fn initiate_session_from_token(
     if !token.valid(&req.ctx.app.encryption_keys, req.ctx.clock.now().timestamp()) {
         return Ok(None);
     }
-    if token.current_user_id.is_some() {
-        return Err(Fallback("session_token masquerade"));
-    }
     if token.consent_from_mobile.is_some() {
         return Err(Fallback("session_token mobile consent"));
     }
@@ -520,8 +517,13 @@ pub(crate) async fn initiate_session_from_token(
     let key = req.ctx.app.cookie_key.as_ref().ok_or(Fallback("session_token without a cookie key"))?;
     let now = req.ctx.clock.now().timestamp();
     let raw_cookie = raw_cookie.filter(|_| req.ctx.session.is_some());
+    let shard = canvas_db::default_shard_id(pool).await?;
+    let pseudo_gid = canvas_core::id::GlobalId(token.pseudonym_id);
+    if pseudo_gid.shard() != 0 && pseudo_gid.shard() != shard {
+        return Err(Fallback("session_token cross-shard pseudonym"));
+    }
     // `Pseudonym.active`; open-source `works_for_account?` is always true
-    let pseudonym = canvas_db::pseudonyms::find(pool, token.pseudonym_id)
+    let pseudonym = canvas_db::pseudonyms::find(pool, pseudo_gid.local())
         .await?
         .filter(|p| p.workflow_state != "deleted");
     let current = req.ctx.login.as_ref().and_then(|l| l.pseudonym.as_ref()).map(|c| c.id);
@@ -532,20 +534,58 @@ pub(crate) async fn initiate_session_from_token(
         Some(p) if current != Some(p.id) => Some(p),
         _ => None,
     };
+    let become_user = match (&pseudonym, token.current_user_id) {
+        (Some(p), Some(target_raw)) => {
+            let target_gid = canvas_core::id::GlobalId(target_raw);
+            if target_gid.shard() != 0 && target_gid.shard() != shard {
+                return Err(Fallback("session_token cross-shard target"));
+            }
+            let target = canvas_db::users::find(pool, target_gid.local())
+                .await?
+                .ok_or(Fallback("session_token target not found"))?;
+            crate::auth::can_masquerade(&req.ctx, target.id, p.user_id)
+                .await?
+                .then_some(target_raw)
+        }
+        _ => None,
+    };
     let (return_to, has_oauth2, cookie) = match login {
         Some(p) => {
             let mut sid = [0u8; 16];
             getrandom::fill(&mut sid).map_err(|_| Fallback("session id"))?;
             let mut iv = [0u8; 16];
             getrandom::fill(&mut iv).map_err(|_| Fallback("session iv"))?;
-            token_login_cookie(key, raw_cookie, now, req.ctx.session_expire_after, p, token.used_remember_me_token == Some(true), sid, iv)
-                .ok_or(Fallback("session_token session cookie"))?
+            token_login_cookie(
+                key,
+                raw_cookie,
+                now,
+                req.ctx.session_expire_after,
+                p,
+                token.used_remember_me_token == Some(true),
+                become_user,
+                sid,
+                iv,
+            )
+            .ok_or(Fallback("session_token session cookie"))?
         }
-        None => (
-            None,
-            raw_cookie.and_then(|c| read(key, c, now)).filter(|s| s.has_oauth2).map(|s| s.oauth2_oob),
-            None,
-        ),
+        None => {
+            let cookie = match become_user {
+                Some(uid) => {
+                    let mut iv = [0u8; 16];
+                    getrandom::fill(&mut iv).map_err(|_| Fallback("session iv"))?;
+                    Some(
+                        token_become_cookie(key, raw_cookie, now, req.ctx.session_expire_after, uid, iv)
+                            .ok_or(Fallback("session_token session cookie"))?,
+                    )
+                }
+                None => None,
+            };
+            (
+                None,
+                raw_cookie.and_then(|c| read(key, c, now)).filter(|s| s.has_oauth2).map(|s| s.oauth2_oob),
+                cookie,
+            )
+        }
     };
     let location = if let Some(rt) = return_to {
         if !(rt.starts_with('/') || rt.starts_with(&req.base_url())) {
@@ -621,6 +661,7 @@ fn token_login_cookie(
     expire_after: i64,
     p: &canvas_db::pseudonyms::Pseudonym,
     remember: bool,
+    become_user_id: Option<i64>,
     sid: [u8; 16],
     iv: [u8; 16],
 ) -> Option<(Option<String>, Option<bool>, Option<String>)> {
@@ -662,10 +703,45 @@ fn token_login_cookie(
     if remember {
         entries.push((text("used_remember_me_token"), Value::Bool(true)));
     }
+    if let Some(uid) = become_user_id {
+        entries.push((text("become_user_id"), Value::int(uid)));
+    }
     let plain = marshal::encode(&Value::Hash(std::rc::Rc::new(marshal::RHash { entries, default: None })));
     let sealed = key.seal(&plain, iv, u32::try_from(now).ok()?);
     let cookie = format!("{COOKIE}={}; path=/; HttpOnly; SameSite=Lax", canvas_core::cookie::rack_escape(&sealed));
     Some((return_to, has_oauth2, Some(cookie)))
+}
+
+/// Update `session[:become_user_id]` on an existing session when `session_token`
+/// matches the already logged-in pseudonym.
+fn token_become_cookie(
+    key: &CookieKey,
+    raw_cookie: Option<&str>,
+    now: i64,
+    expire_after: i64,
+    become_user_id: i64,
+    iv: [u8; 16],
+) -> Option<String> {
+    let mut entries: Vec<(Value, Value)> = match raw_cookie {
+        Some(raw) => {
+            let opened = key.open(&rack_unescape(raw)?).ok()?;
+            if opened.timestamp.is_none_or(|ts| now > i64::from(ts).saturating_add(expire_after)) {
+                vec![]
+            } else {
+                match marshal::decode(&opened.plain).ok()? {
+                    Value::Hash(h) => h.entries.clone(),
+                    _ => return None,
+                }
+            }
+        }
+        None => vec![],
+    };
+    let text = |s: &str| Value::Str(std::rc::Rc::new(marshal::RString { bytes: s.as_bytes().to_vec(), encoding: marshal::Encoding::Utf8 }));
+    entries.retain(|(k, _)| !matches!(k, Value::Str(s) if s.bytes == b"become_user_id"));
+    entries.push((text("become_user_id"), Value::int(become_user_id)));
+    let plain = marshal::encode(&Value::Hash(std::rc::Rc::new(marshal::RHash { entries, default: None })));
+    let sealed = key.seal(&plain, iv, u32::try_from(now).ok()?);
+    Some(format!("{COOKIE}={}; path=/; HttpOnly; SameSite=Lax", canvas_core::cookie::rack_escape(&sealed)))
 }
 
 #[cfg(test)]

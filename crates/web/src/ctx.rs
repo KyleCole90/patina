@@ -411,16 +411,19 @@ impl Ctx {
             });
         }
 
-        // `load_user`: `session[:user_id] = @current_user.global_id` for a
-        // cookie session, and `set_user_id_header`
+        // `load_user`: `session[:user_id] = @current_user.global_id` runs before
+        // masquerading, so the cookie keeps the real user's id while headers
+        // report both `@current_user` and `@real_current_user`.
         if let (Some(l), Some(slot)) = (&login, parts.extensions.get::<crate::session_sync::UserIdSlot>()) {
             let base = crate::session_sync::global_base(pool).await?;
             let gid = base + l.user.id;
+            let real_gid = l.real.as_ref().map(|r| base + r.user.id);
+            let session_gid = real_gid.unwrap_or(gid);
             let store = (matches!(l.source, Source::Session)
                 && test.pseudonym.is_none()
-                && session.as_ref().is_some_and(|s| s.user_id.as_deref() != Some(gid.to_string().as_str())))
-            .then_some(gid);
-            slot.set(store, gid, l.real.as_ref().map(|r| base + r.user.id));
+                && session.as_ref().is_some_and(|s| s.user_id.as_deref() != Some(session_gid.to_string().as_str())))
+            .then_some(session_gid);
+            slot.set(store, gid, real_gid);
         }
 
         // `set_page_view` reads the user `load_user` found
