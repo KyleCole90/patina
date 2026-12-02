@@ -213,9 +213,6 @@ pub async fn reset_bounce_count(
 }
 
 async fn reset_bounce_count_action(call: Call, raw_user_id: String, raw_id: String) -> Outcome {
-    if call.ctx.login.as_ref().is_some_and(|l| l.real.is_some()) {
-        return Err(Fallback("masquerading"));
-    }
     let actor_id = match reject_fake_student(&call).await {
         Ok(id) => id,
         Err(res) => return res,
@@ -233,15 +230,19 @@ async fn reset_bounce_count_action(call: Call, raw_user_id: String, raw_id: Stri
     else {
         return Ok(call.error(ApiError::NotFound));
     };
-    let allowed = can_read_bounce_details(&call.ctx, actor_id).await?;
-    if !allowed {
+    let can_current = can_read_bounce_details(&call.ctx, actor_id).await?;
+    let can_real = match call.ctx.login.as_ref().and_then(|l| l.real.as_ref()) {
+        Some(real) => can_read_bounce_details(&call.ctx, real.user.id).await?,
+        None => false,
+    };
+    if !can_current && !can_real {
         return Ok(call.error(ApiError::Unauthorized));
     }
     let now = call.ctx.clock.now_naive();
     let updated = cdb::reset_comm_channel_bounce_count(pool, cc.id, now)
         .await
         .map_err(|_| Fallback("db reset_bounce_count error"))?;
-    Ok(call.json(communication_channel_json(&updated, true)))
+    Ok(call.json(communication_channel_json(&updated, can_current)))
 }
 
 pub async fn delete_push_token(State(app): State<AppState>, req: Request) -> Response {

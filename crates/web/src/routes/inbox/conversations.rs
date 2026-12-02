@@ -42,9 +42,98 @@ struct ScopeSpec {
     scope: ConversationScope,
     filters: Vec<String>,
     filter_mode: FilterMode,
+    /// `Some(sorted_ids)` when masquerading as a non-site-admin: every comma-separated
+    /// root account ID in `conversation_participants.root_account_ids` must appear in
+    /// order as a subsequence of `sorted_ids` (`ConversationParticipant.for_masquerading_user`).
+    masquerade_roots: Option<Vec<i64>>,
 }
 
-fn infer_scope(call: &Call) -> Result<Result<ScopeSpec, Response>, Fallback> {
+/// `ConversationParticipant.for_masquerading_user(masquerading_user, user_being_viewed)`.
+async fn masquerade_allowed_roots(call: &Call) -> Result<Option<Vec<i64>>, Fallback> {
+    let Some(login) = call.ctx.login.as_ref() else {
+        return Ok(None);
+    };
+    let Some(real) = login.real.as_ref() else {
+        return Ok(None);
+    };
+    let pool = call.ctx.app.db.default_pool();
+    let real_id = real.user.id;
+    let me = login.user.id;
+    let scope = GroupScope {
+        users: vec![UserId(real_id), UserId(me)],
+        ..Default::default()
+    };
+    let facts = load_groups(pool, &scope).await?;
+    // Site admins can see everything
+    if facts
+        .account_users
+        .iter()
+        .any(|au| au.user == UserId(real_id) && au.active && au.account == facts.site_admin)
+    {
+        return Ok(None);
+    }
+    let fenv = Env {
+        pool,
+        registry: &call.ctx.app.flags,
+        site_admin_id: Some(facts.site_admin.0),
+        domain_root_account_id: Some(call.ctx.domain_root_account.id),
+        local: call.ctx.app.test_mode,
+    };
+    let mut pflags = PolicyFlags::new(&call.ctx.app.flags);
+    let now = call.ctx.clock.now_naive();
+    let mut candidate_roots: Vec<AccountId> = facts
+        .user_accounts
+        .iter()
+        .filter(|(u, _, _)| *u == UserId(real_id) || *u == UserId(me))
+        .filter_map(|(_, a, _)| {
+            let acct = facts.accounts.get(a)?;
+            (acct.parent.is_none() && acct.active).then_some(*a)
+        })
+        .collect();
+    candidate_roots.sort_unstable_by_key(|a| a.0);
+    candidate_roots.dedup();
+    let allowed_local: Vec<i64> = pflags
+        .settle(&fenv, |features| {
+            let p = Policy::new(&facts, features, now);
+            candidate_roots
+                .iter()
+                .filter_map(|&aid| {
+                    let acct = facts.accounts.get(&aid)?;
+                    p.grants(acct, Some(UserId(real_id)), "become_user")
+                        .then_some(aid.0)
+                })
+                .collect()
+        })
+        .await?;
+    let base = canvas_db::default_shard_id(pool).await? * 10_000_000_000_000i64;
+    let mut ids: Vec<i64> = Vec::with_capacity(allowed_local.len() * 2);
+    for id in allowed_local {
+        ids.push(id);
+        ids.push(base + id);
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(Some(ids))
+}
+
+fn matches_masquerade_roots(root_account_ids: Option<&str>, allowed: &[i64]) -> bool {
+    let Some(csv) = root_account_ids.filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let mut pos = 0usize;
+    for part in csv.split(',') {
+        let Ok(id) = part.parse::<i64>() else {
+            return false;
+        };
+        match allowed[pos..].iter().position(|&a| a == id) {
+            Some(idx) => pos += idx + 1,
+            None => return false,
+        }
+    }
+    true
+}
+
+async fn infer_scope(call: &Call) -> Result<Result<ScopeSpec, Response>, Fallback> {
     let filter_mode = match call.params.get("filter_mode") {
         None | Some("") | Some("or") => FilterMode::Or,
         Some("and") => FilterMode::And,
@@ -77,10 +166,12 @@ fn infer_scope(call: &Call) -> Result<Result<ScopeSpec, Response>, Fallback> {
             }
         }
     }
+    let masquerade_roots = masquerade_allowed_roots(call).await?;
     Ok(Ok(ScopeSpec {
         scope,
         filters: raw_filters,
         filter_mode,
+        masquerade_roots,
     }))
 }
 
@@ -93,7 +184,7 @@ async fn infer_visibility(
     if conversation_ids.is_empty() {
         return Ok(HashSet::new());
     }
-    let rows = inbox_store::list_conversation_participants(
+    let mut rows = inbox_store::list_conversation_participants(
         pool,
         user_id,
         spec.scope,
@@ -103,6 +194,9 @@ async fn infer_visibility(
         Some(conversation_ids),
     )
     .await?;
+    if let Some(allowed) = &spec.masquerade_roots {
+        rows.retain(|r| matches_masquerade_roots(r.root_account_ids.as_deref(), allowed));
+    }
     Ok(rows.into_iter().map(|r| r.conversation_id).collect())
 }
 
@@ -137,7 +231,7 @@ pub async fn index(call: Call, lang: Option<String>) -> Outcome {
         Ok(l) => l,
         Err(res) => return Ok(res),
     };
-    let spec = match infer_scope(&call)? {
+    let spec = match infer_scope(&call).await? {
         Ok(s) => s,
         Err(res) => return Ok(res),
     };
@@ -147,7 +241,7 @@ pub async fn index(call: Call, lang: Option<String>) -> Outcome {
         .await?
         .ok_or(Fallback("root account row"))?;
 
-    let all_cps = inbox_store::list_conversation_participants(
+    let mut all_cps = inbox_store::list_conversation_participants(
         pool,
         me,
         spec.scope,
@@ -157,6 +251,9 @@ pub async fn index(call: Call, lang: Option<String>) -> Outcome {
         None,
     )
     .await?;
+    if let Some(allowed) = &spec.masquerade_roots {
+        all_cps.retain(|r| matches_masquerade_roots(r.root_account_ids.as_deref(), allowed));
+    }
     let page = Page::from_params(&call.params, all_cps.len()).ok_or(Fallback("invalid page"))?;
     let slice = page.slice(&all_cps);
 
@@ -285,7 +382,7 @@ pub async fn show(
     let Some(mut cp) = inbox_store::find_participant(pool, me, conv_id, false).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
-    let spec = match infer_scope(&call)? {
+    let spec = match infer_scope(&call).await? {
         Ok(s) => s,
         Err(res) => return Ok(res),
     };
@@ -416,7 +513,7 @@ pub async fn create_with(call: Call, lang: Option<String>, graphql: bool) -> Out
         Ok(l) => l,
         Err(res) => return Ok(res),
     };
-    let spec = match infer_scope(&call)? {
+    let spec = match infer_scope(&call).await? {
         Ok(s) => s,
         Err(res) => return Ok(res),
     };
@@ -943,7 +1040,7 @@ pub async fn update(call: Call, raw_id: String, lang: Option<String>) -> Outcome
     let Some(mut cp) = inbox_store::find_participant(pool, me, conv_id, false).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
-    let spec = match infer_scope(&call)? {
+    let spec = match infer_scope(&call).await? {
         Ok(s) => s,
         Err(res) => return Ok(res),
     };
@@ -1067,6 +1164,7 @@ pub async fn destroy(call: Call, raw_id: String, lang: Option<String>) -> Outcom
         scope: ConversationScope::Inbox,
         filters: vec![],
         filter_mode: FilterMode::Or,
+        masquerade_roots: None,
     };
     render_single_cp(&call, pool, &cp, &conv, &spec, Some(false), None).await
 }
@@ -1080,7 +1178,7 @@ pub async fn add_message(call: Call, raw_id: String, lang: Option<String>) -> Ou
         Ok(l) => l,
         Err(res) => return Ok(res),
     };
-    let spec = match infer_scope(&call)? {
+    let spec = match infer_scope(&call).await? {
         Ok(s) => s,
         Err(res) => return Ok(res),
     };
@@ -1428,7 +1526,7 @@ pub async fn add_recipients(call: Call, raw_id: String, lang: Option<String>) ->
     let Some(cp) = inbox_store::find_participant(pool, me, conv_id, false).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
-    let spec = match infer_scope(&call)? {
+    let spec = match infer_scope(&call).await? {
         Ok(s) => s,
         Err(res) => return Ok(res),
     };
@@ -1586,7 +1684,7 @@ pub async fn remove_messages(call: Call, raw_id: String, lang: Option<String>) -
     let Some(mut cp) = inbox_store::find_participant(pool, me, conv_id, false).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
-    let spec = match infer_scope(&call)? {
+    let spec = match infer_scope(&call).await? {
         Ok(s) => s,
         Err(res) => return Ok(res),
     };

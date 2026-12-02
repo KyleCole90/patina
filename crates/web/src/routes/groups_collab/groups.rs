@@ -1968,7 +1968,6 @@ pub async fn preview_html(
 
 /// `GroupsController#preview_html`: `authorized_action(@context, @current_user, :read)`.
 async fn preview_html_action(call: Call, raw_id: String, lang: Option<String>) -> Outcome {
-    super::check_not_masquerading(&call)?;
     crate::routes::courses::english(&call, lang.as_deref()).await?;
     let Some(me) = viewer_id(&call) else {
         return Err(Fallback("group preview_html without a user"));

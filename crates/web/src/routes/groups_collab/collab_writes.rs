@@ -99,6 +99,8 @@ async fn serve(app: AppState, req: Request, kind: Kind, ctx: String, id: String,
         return proxy_with_reason(app, req, "collaborations web write HTML redirect").await;
     }
     let lang = accept_language(&req);
+    let headers = req.headers().clone();
+    let path = req.uri().path().to_string();
     let xhr = req
         .headers()
         .get("x-requested-with")
@@ -115,15 +117,24 @@ async fn serve(app: AppState, req: Request, kind: Kind, ctx: String, id: String,
         }
         let me = viewer_id(&call);
         let pool = call.ctx.app.db.default_pool().clone();
-        let res = destroy_action(call, kind, ctx, id, lang, xhr).await?;
+        let res = destroy_action(call, kind, ctx, id, lang, xhr, headers, path).await?;
         with_user_id(res, &pool, me).await
     })
     .await
 }
 
-async fn destroy_action(call: Call, kind: Kind, raw_ctx: String, raw_id: String, lang: Option<String>, xhr: bool) -> Outcome {
-    if call.params.has("become_user_id") {
-        return Err(Fallback("become_user_id masquerade confirmation"));
+async fn destroy_action(
+    call: Call,
+    kind: Kind,
+    raw_ctx: String,
+    raw_id: String,
+    lang: Option<String>,
+    xhr: bool,
+    headers: axum::http::HeaderMap,
+    path: String,
+) -> Outcome {
+    if let Some(res) = crate::routes::users::become_user_redirect(&call, &headers, &path).await? {
+        return Ok(res);
     }
     if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
         return Ok(res);

@@ -145,7 +145,9 @@ async fn serve_create(app: AppState, req: Request, kind: Kind, ctx: String) -> R
         return proxy_with_reason(app, req, "conferences web write / BBB plugin").await;
     }
     let lang = accept_language(&req);
-    api::serve_json(app, req, move |call| create_action(call, kind, ctx, lang)).await
+    let headers = req.headers().clone();
+    let path = req.uri().path().to_string();
+    api::serve_json(app, req, move |call| create_action(call, kind, ctx, lang, headers, path)).await
 }
 
 /// The conference's context, with what the policy and serializers need.
@@ -296,12 +298,19 @@ fn param_text<'a>(call: &'a Call, name: &str) -> Result<Option<&'a str>, Fallbac
     }
 }
 
-async fn create_action(call: Call, kind: Kind, raw_ctx: String, lang: Option<String>) -> Outcome {
-    if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
+async fn create_action(
+    call: Call,
+    kind: Kind,
+    raw_ctx: String,
+    lang: Option<String>,
+    headers: axum::http::HeaderMap,
+    path: String,
+) -> Outcome {
+    if let Some(res) = crate::routes::users::become_user_redirect(&call, &headers, &path).await? {
         return Ok(res);
     }
-    if call.params.has("become_user_id") {
-        return Err(Fallback("become_user_id masquerade confirmation"));
+    if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
+        return Ok(res);
     }
     let pool = call.ctx.app.db.default_pool();
     let me = viewer_id(&call).expect("require_user");

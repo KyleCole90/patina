@@ -823,7 +823,9 @@ pub async fn group_close(
 
 async fn serve_close(app: AppState, req: Request, kind: CtxKind, ctx: String, id: String) -> Response {
     let lang = accept_language(&req);
-    api::serve_json(app, req, move |call| close_action(call, kind, ctx, id, lang)).await
+    let headers = req.headers().clone();
+    let path = req.uri().path().to_string();
+    api::serve_json(app, req, move |call| close_action(call, kind, ctx, id, lang, headers, path)).await
 }
 
 async fn close_action(
@@ -832,9 +834,11 @@ async fn close_action(
     raw_ctx: String,
     raw_id: String,
     lang: Option<String>,
+    headers: axum::http::HeaderMap,
+    path: String,
 ) -> Outcome {
-    if call.params.has("become_user_id") {
-        return Err(Fallback("become_user_id masquerade confirmation"));
+    if let Some(res) = crate::routes::users::become_user_redirect(&call, &headers, &path).await? {
+        return Ok(res);
     }
     if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
         return Ok(res);

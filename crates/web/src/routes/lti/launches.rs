@@ -1447,7 +1447,12 @@ async fn maybe_session_token(e: &Env<'_>) -> Result<Option<String>, Fallback> {
             return Ok(None);
         }
     }
-    let Some(ref pseudo) = login.pseudonym else {
+    let Some(ref pseudo) = login
+        .real
+        .as_ref()
+        .and_then(|r| r.pseudonym.as_ref())
+        .or(login.pseudonym.as_ref())
+    else {
         return Ok(None);
     };
     let key = e
@@ -1459,12 +1464,17 @@ async fn maybe_session_token(e: &Env<'_>) -> Result<Option<String>, Fallback> {
         .ok_or(Fallback("missing encryption key"))?;
     let created_at = e.call.ctx.clock.now().timestamp();
     let pseudo_gid = e.shard * IDS_PER_SHARD + pseudo.id;
-    let sig_str = format!("{created_at}::{pseudo_gid}::::true");
+    let cur_gid = login
+        .real
+        .as_ref()
+        .map(|_| e.shard * IDS_PER_SHARD + login.user.id);
+    let cur_str = cur_gid.map(|id| id.to_string()).unwrap_or_default();
+    let sig_str = format!("{created_at}::{pseudo_gid}::{cur_str}::true");
     let sig = hmac_sha1_hex(&sig_str, key);
     let payload = json!({
         "created_at": created_at,
         "pseudonym_id": pseudo_gid,
-        "current_user_id": Value::Null,
+        "current_user_id": cur_gid,
         "used_remember_me_token": true,
         "consent_from_mobile": Value::Null,
         "signature": sig,

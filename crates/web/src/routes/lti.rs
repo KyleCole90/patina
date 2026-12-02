@@ -489,9 +489,6 @@ pub(crate) struct Env<'a> {
 
 impl<'a> Env<'a> {
     pub async fn new(call: &'a Call) -> Result<Env<'a>, Fallback> {
-        if call.ctx.login.as_ref().is_some_and(|l| l.real.is_some()) {
-            return Err(Fallback("masquerading"));
-        }
         Self::acting_as(call).await
     }
 

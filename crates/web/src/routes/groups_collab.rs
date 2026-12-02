@@ -604,13 +604,6 @@ pub(crate) fn random_u64() -> u64 {
     u64::from_le_bytes(bytes)
 }
 
-pub(crate) fn check_not_masquerading(call: &Call) -> Result<(), Fallback> {
-    if call.ctx.login.as_ref().is_some_and(|l| l.real.is_some()) {
-        return Err(Fallback("masquerading"));
-    }
-    Ok(())
-}
-
 pub(crate) fn viewer_id(call: &Call) -> Option<i64> {
     call.ctx.login.as_ref().map(|l| l.user.id)
 }
@@ -833,9 +826,8 @@ pub(crate) fn course_tab_hidden(course: &CourseContextRow, tab_id: &str) -> Resu
     Ok(false)
 }
 
-/// Standard API prologue: check masquerading, English locale, and `require_user`.
+/// Standard API prologue: English locale and `require_user`.
 pub(crate) async fn api_prologue(call: &Call, lang: Option<&str>) -> Result<Option<Response>, Fallback> {
-    check_not_masquerading(call)?;
     english(call, lang).await?;
     require_user(call)
 }

@@ -393,9 +393,6 @@ pub(crate) async fn require_inbox_user<'a>(
         english_only(lang, None)?;
         return Ok(Err(call.error(ApiError::Unauthenticated)));
     };
-    if login.real.is_some() {
-        return Err(Fallback("masquerading"));
-    }
     if login.pseudonym.is_none() {
         return Err(Fallback("require_user without a pseudonym"));
     }
