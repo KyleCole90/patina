@@ -1664,3 +1664,339 @@ pub(crate) async fn build_permissions_page_env(
         is_site_admin,
     })
 }
+
+// Additions to `rust/crates/web/src/routes/accounts/roles.rs`:
+// - `check_account_permission`: `GET /api/v1/accounts/{account_id}/permissions/{permission}`
+// - `web_create`: `POST /accounts/{account_id}/{permissions,role_overrides}`
+// - `web_add_role`: `POST /accounts/{account_id}/{permissions,role_overrides}/add_role`
+// - `web_remove_role`: `DELETE /accounts/{account_id}/{permissions,role_overrides}/remove_role`
+
+pub async fn check_account_permission(
+    State(app): State<AppState>,
+    Path((account_id, permission)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        check_account_permission_action(call, account_id, permission, lang)
+    })
+    .await
+}
+
+async fn check_account_permission_action(
+    call: Call,
+    raw_account: String,
+    raw_permission: String,
+    lang: Option<String>,
+) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let account = match resolve_account(&call, &raw_account).await? {
+        Ok(a) => a,
+        Err(res) => return Ok(res),
+    };
+    let perm_name = strip_json(&raw_permission);
+    if perm_name != "manage_catalog" {
+        return Ok(status_json(
+            &call,
+            StatusCode::BAD_REQUEST,
+            json!({ "message": "Permission not found" }),
+        ));
+    }
+    let me = call.ctx.login.as_ref().unwrap().user.id;
+    let scope = GroupScope {
+        users: vec![UserId(me)],
+        accounts: vec![AccountId(account.id)],
+        ..Default::default()
+    };
+    let mut perm = Perm::load(&call, &scope).await?;
+    let granted = perm
+        .ask(|p| p.grants(p.account(AccountId(account.id)), Some(UserId(me)), "manage_catalog"))
+        .await?;
+    Ok(call.json(json!({
+        "permission": perm_name,
+        "granted": granted,
+    })))
+}
+
+fn permissions_redirect_url(call: &Call, account_id: i64) -> String {
+    match call.params.get("account_roles").filter(|s| !s.is_empty()) {
+        Some(v) => format!("{}/accounts/{account_id}/permissions?account_roles={v}", call.origin),
+        None => format!("{}/accounts/{account_id}/permissions", call.origin),
+    }
+}
+
+fn web_wants_json(req: &Request) -> bool {
+    if req.uri().path().ends_with(".json") {
+        return true;
+    }
+    req.headers()
+        .get(axum::http::header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|a| a.contains("application/json") && !a.contains("text/html"))
+}
+
+pub async fn web_create(
+    State(app): State<AppState>,
+    Path(account_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    let json_req = web_wants_json(&req);
+    api::serve_json(app, req, move |call| {
+        web_create_action(call, account_id, lang, json_req)
+    })
+    .await
+}
+
+async fn web_create_action(
+    call: Call,
+    raw_account: String,
+    lang: Option<String>,
+    json_req: bool,
+) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    if call.ctx.login.is_none() {
+        return Ok(if json_req {
+            call.error(ApiError::Unauthenticated)
+        } else {
+            crate::redirect::found(&format!("{}/login", call.origin))
+        });
+    }
+    let account = match resolve_account(&call, &raw_account).await? {
+        Ok(a) => a,
+        Err(res) => return Ok(res),
+    };
+    english_account(&call, account.id).await?;
+    if !authorize_manage_roles(&call, &account).await? {
+        return Ok(if json_req {
+            unauthorized(&call)
+        } else {
+            // `authorized_action` on HTML renders 401 Access Denied
+            let mut res = axum::response::IntoResponse::into_response((
+                StatusCode::UNAUTHORIZED,
+                [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                "<h1>Access Denied</h1>",
+            ));
+            res.headers_mut().insert(
+                axum::http::header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("no-store"),
+            );
+            res
+        });
+    }
+
+    let pool = call.ctx.app.db.default_pool();
+    let root_id = account.resolved_root_account_id();
+    let site_admin_id = canvas_db::accounts::special(pool, "site_admin")
+        .await?
+        .map(|a| a.id);
+    let is_account_roles =
+        call.params.get("account_roles").is_some_and(|s| !s.is_empty()) || site_admin_id == Some(account.id);
+    let chain_ids: Vec<i64> = adb::account_chain(pool, account.id)
+        .await?
+        .into_iter()
+        .map(|a| a.id)
+        .collect();
+    let mut roles: Vec<RoleRow> = rdb::built_in_roles(pool, root_id)
+        .await?
+        .into_iter()
+        .filter(|r| r.is_account_role() == is_account_roles)
+        .collect();
+    let custom = rdb::custom_roles_in_accounts(pool, &chain_ids, &["active", "inactive"]).await?;
+    roles.extend(custom.into_iter().filter(|r| r.is_account_role() == is_account_roles));
+
+    if let Some(Param::Hash(perms_param)) = call.params.value("permissions") {
+        let now = call.ctx.clock.now_naive();
+        for pdef in PERMISSIONS {
+            let Some(Param::Hash(role_map)) = perms_param.get(pdef.name) else {
+                continue;
+            };
+            for role in &roles {
+                let rid_s = role.id.to_string();
+                let Some(Param::Hash(settings)) = role_map.get(&rid_s) else {
+                    continue;
+                };
+                let override_val = match settings.get("override").and_then(Param::text) {
+                    Some("checked") => Some(true),
+                    Some("unchecked") => Some(false),
+                    _ => None,
+                };
+                let locked = settings
+                    .get("locked")
+                    .and_then(Param::text)
+                    .map(|v| v == "true");
+                rdb::manage_role_override(
+                    pool,
+                    account.id,
+                    root_id,
+                    role.id,
+                    pdef.name,
+                    override_val,
+                    locked,
+                    None,
+                    None,
+                    now,
+                )
+                .await?;
+            }
+        }
+    }
+
+    Ok(crate::redirect::found(&permissions_redirect_url(&call, account.id)))
+}
+
+pub async fn web_add_role(
+    State(app): State<AppState>,
+    Path(account_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    let json_req = web_wants_json(&req);
+    api::serve_json(app, req, move |call| {
+        web_add_role_action(call, account_id, lang, json_req)
+    })
+    .await
+}
+
+async fn web_add_role_action(
+    call: Call,
+    raw_account: String,
+    lang: Option<String>,
+    json_req: bool,
+) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    if call.ctx.login.is_none() {
+        return Ok(if json_req {
+            call.error(ApiError::Unauthenticated)
+        } else {
+            crate::redirect::found(&format!("{}/login", call.origin))
+        });
+    }
+    let account = match resolve_account(&call, &raw_account).await? {
+        Ok(a) => a,
+        Err(res) => return Ok(res),
+    };
+    english_account(&call, account.id).await?;
+    if !authorize_manage_roles(&call, &account).await? {
+        return Ok(if json_req {
+            unauthorized(&call)
+        } else {
+            let mut res = axum::response::IntoResponse::into_response((
+                StatusCode::UNAUTHORIZED,
+                [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                "<h1>Access Denied</h1>",
+            ));
+            res.headers_mut().insert(
+                axum::http::header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("no-store"),
+            );
+            res
+        });
+    }
+
+    let pool = call.ctx.app.db.default_pool();
+    let name = call.params.get("role_type").unwrap_or("").trim();
+    let base_role_type = call
+        .params
+        .get("base_role_type")
+        .filter(|s| !s.is_empty())
+        .unwrap_or("AccountMembership");
+    let root_id = account.resolved_root_account_id();
+    let built_ins = rdb::built_in_roles(pool, root_id).await?;
+    let valid = !name.is_empty()
+        && BASE_TYPES.contains(&base_role_type)
+        && !KNOWN_TYPES.contains(&name)
+        && !built_ins.iter().any(|r| role_label(r) == name)
+        && !rdb::active_role_with_name_exists(pool, account.id, name, None).await?;
+    if valid {
+        let now = call.ctx.clock.now_naive();
+        let _ = rdb::create_role(pool, name, base_role_type, account.id, root_id, now).await?;
+    }
+    Ok(crate::redirect::found(&permissions_redirect_url(&call, account.id)))
+}
+
+pub async fn web_remove_role(
+    State(app): State<AppState>,
+    Path(account_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    let json_req = web_wants_json(&req);
+    api::serve(app, req, move |call| {
+        web_remove_role_action(call, account_id, lang, json_req)
+    })
+    .await
+}
+
+async fn web_remove_role_action(
+    call: Call,
+    raw_account: String,
+    lang: Option<String>,
+    json_req: bool,
+) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    if call.ctx.login.is_none() {
+        return Ok(if json_req {
+            call.error(ApiError::Unauthenticated)
+        } else {
+            crate::redirect::found(&format!("{}/login", call.origin))
+        });
+    }
+    let account = match resolve_account(&call, &raw_account).await? {
+        Ok(a) => a,
+        Err(res) => return Ok(res),
+    };
+    english_account(&call, account.id).await?;
+    let pool = call.ctx.app.db.default_pool();
+    let raw_id = call.params.get("id").unwrap_or("");
+    let Some(role) = find_context_role(pool, &account, raw_id).await? else {
+        return Ok(if json_req {
+            status_json(&call, StatusCode::NOT_FOUND, json!({ "message": "role not found" }))
+        } else {
+            crate::redirect::found(&permissions_redirect_url(&call, account.id))
+        });
+    };
+    if !authorize_manage_roles(&call, &account).await? {
+        return Ok(if json_req {
+            unauthorized(&call)
+        } else {
+            let mut res = axum::response::IntoResponse::into_response((
+                StatusCode::UNAUTHORIZED,
+                [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                "<h1>Access Denied</h1>",
+            ));
+            res.headers_mut().insert(
+                axum::http::header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("no-store"),
+            );
+            res
+        });
+    }
+    if role.workflow_state == "inactive" {
+        return Ok(status_json(
+            &call,
+            StatusCode::BAD_REQUEST,
+            json!({ "message": "Cannot deactivate an already inactive role" }),
+        ));
+    }
+    if role.is_built_in() {
+        return Ok(status_json(
+            &call,
+            StatusCode::BAD_REQUEST,
+            json!({ "message": "Cannot remove a built-in role" }),
+        ));
+    }
+    if role.account_id != Some(account.id) {
+        return Ok(call.error(ApiError::NotFound));
+    }
+    let updated = rdb::update_role_state(pool, role.id, "inactive", call.ctx.clock.now_naive()).await?;
+    if json_req {
+        let mut list = render_roles_json(&call, &account, &[updated], None).await?;
+        Ok(call.json(list.pop().unwrap_or(Value::Null)))
+    } else {
+        Ok(crate::redirect::found(&permissions_redirect_url(&call, account.id)))
+    }
+}

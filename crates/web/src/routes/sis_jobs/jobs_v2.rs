@@ -39,6 +39,15 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/jobs2/{bucket}/by_tag", ported(get(grouped_tag)))
         .route("/api/v1/jobs2/{bucket}/by_strand", ported(get(grouped_strand)))
         .route("/api/v1/jobs2/{bucket}/by_singleton", ported(get(grouped_singleton)))
+        .route("/api/v1/jobs2/clusters", ported(get(clusters)))
+        .route("/api/v1/jobs2/clusters.json", ported(get(clusters)))
+        .route("/api/v1/jobs2/stuck/strands", ported(get(stuck_strands)))
+        .route("/api/v1/jobs2/stuck/strands.json", ported(get(stuck_strands)))
+        .route("/api/v1/jobs2/stuck/singletons", ported(get(stuck_singletons)))
+        .route("/api/v1/jobs2/stuck/singletons.json", ported(get(stuck_singletons)))
+        .route("/jobs", ported(get(jobs_redirect)))
+        .route("/jobs_v2", ported(get(jobs_v2_index)))
+        .route("/job_stats", ported(get(job_stats_index)))
         .route("/api/v1/jobs2/{segment}", ported(get(list_or_lookup)))
 }
 
@@ -487,4 +496,272 @@ async fn throttle_action(call: Call) -> Outcome {
         "job_count": job_count,
         "new_strand": new_strand
     })))
+}
+
+// Additions to `rust/crates/web/src/routes/sis_jobs/jobs_v2.rs`:
+// Routes to add in `pub fn routes()`:
+//   .route("/api/v1/jobs2/clusters", ported(get(clusters)))
+//   .route("/api/v1/jobs2/clusters.json", ported(get(clusters)))
+//   .route("/api/v1/jobs2/stuck/strands", ported(get(stuck_strands)))
+//   .route("/api/v1/jobs2/stuck/strands.json", ported(get(stuck_strands)))
+//   .route("/api/v1/jobs2/stuck/singletons", ported(get(stuck_singletons)))
+//   .route("/api/v1/jobs2/stuck/singletons.json", ported(get(stuck_singletons)))
+//   .route("/jobs", ported(get(jobs_redirect)))
+//   .route("/jobs_v2", ported(get(jobs_v2_index)))
+//   .route("/job_stats", ported(get(job_stats_index)))
+
+async fn clusters(State(app): State<AppState>, req: Request) -> Response {
+    api::serve(app, req, clusters_action).await
+}
+
+async fn stuck_strands(State(app): State<AppState>, req: Request) -> Response {
+    api::serve(app, req, stuck_strands_action).await
+}
+
+async fn stuck_singletons(State(app): State<AppState>, req: Request) -> Response {
+    api::serve(app, req, stuck_singletons_action).await
+}
+
+async fn jobs_redirect(State(app): State<AppState>, req: Request) -> Response {
+    crate::routes::auth::login_redirect::serve_user(app, req, jobs_redirect_page).await
+}
+
+async fn jobs_v2_index(State(app): State<AppState>, req: Request) -> Response {
+    crate::routes::auth::login_redirect::serve_user(app, req, jobs_v2_index_page).await
+}
+
+async fn job_stats_index(State(app): State<AppState>, req: Request) -> Response {
+    crate::routes::auth::login_redirect::serve_user(app, req, job_stats_page).await
+}
+
+async fn clusters_action(call: Call) -> Outcome {
+    if let Some(res) = require_site_admin_permission(&call, "view_jobs").await? {
+        return Ok(res);
+    }
+    let pool = call.ctx.app.db.default_pool();
+    let filter_ids: Vec<i64> = ruby_array(&call.params, "job_shards")
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|s| s.trim().parse::<i64>().ok())
+        .collect();
+
+    let mut shards = canvas_db::auth_admin_rows::list_delayed_job_shards(pool).await?;
+    if !filter_ids.is_empty() {
+        shards.retain(|s| filter_ids.contains(&s.id));
+    }
+
+    // Default per_page is 1 (`Api.paginate(scope, self, api_v1_job_clusters_url, default_per_page: 1)`)
+    let total = shards.len();
+    let per_page = call
+        .params
+        .get("per_page")
+        .map(|s| api::paginate::ruby_to_i(s).clamp(1, 100))
+        .unwrap_or(1);
+    let current = match call.params.get("page") {
+        None | Some("") => 1usize,
+        Some(p) => {
+            let n = api::paginate::ruby_to_i(p);
+            if n < 1 {
+                return Ok(call.error(ApiError::Status(StatusCode::NOT_FOUND)));
+            }
+            n as usize
+        }
+    };
+    let page = Page {
+        current: current as i128,
+        per_page,
+        total: total as i64,
+    };
+    let slice = page.slice(&shards);
+    let now = call.ctx.clock.now_naive();
+    let default_shard = canvas_db::default_shard_id(pool).await?;
+
+    let mut out = Vec::with_capacity(slice.len());
+    for s in slice {
+        if default_shard != 0 && s.id != default_shard {
+            return Err(Fallback("jobs2 clusters non-default shard"));
+        }
+        let block_stranded = canvas_db::auth_admin_rows::shard_ids_block_stranded(pool, s.id).await?;
+        let jobs_held = canvas_db::auth_admin_rows::shard_ids_jobs_held(pool, s.id).await?;
+        let domain = canvas_db::auth_admin_rows::first_active_account_domain(pool).await;
+        let host = domain.unwrap_or_else(|| {
+            call.origin
+                .trim_start_matches("http://")
+                .trim_start_matches("https://")
+                .to_string()
+        });
+        let counts =
+            canvas_db::auth_admin_rows::delayed_job_cluster_counts(pool, now, db::ON_HOLD_LOCKED_BY)
+                .await?;
+
+        out.push(json!({
+            "id": s.id,
+            "database_server_id": s.database_server_id,
+            "block_stranded_shard_ids": block_stranded,
+            "jobs_held_shard_ids": jobs_held,
+            "domain": host,
+            "counts": {
+                "queued": counts.queued,
+                "running": counts.running,
+                "future": counts.future,
+                "blocked": counts.blocked,
+            },
+        }));
+    }
+
+    let link = page.link_header(&format!("{}/api/v1/jobs2/clusters", call.origin), &call.params);
+    Ok(api::with_link(call.json(Value::Array(out)), &link))
+}
+
+async fn stuck_strands_action(call: Call) -> Outcome {
+    if let Some(res) = require_site_admin_permission(&call, "view_jobs").await? {
+        return Ok(res);
+    }
+    if call.params.get("job_shard").is_some_and(|s| !s.trim().is_empty()) {
+        return Err(Fallback("jobs2 stuck_strands job_shard"));
+    }
+    let pool = call.ctx.app.db.default_pool();
+    let rows = canvas_db::auth_admin_rows::stuck_strands(pool).await?;
+    let Some(page) = Page::from_params(&call.params, rows.len()) else {
+        return Ok(call.error(ApiError::Status(StatusCode::NOT_FOUND)));
+    };
+    let slice = page.slice(&rows);
+    let out: Vec<Value> = slice
+        .iter()
+        .map(|(name, count)| json!({ "name": name, "count": count }))
+        .collect();
+    let link = page.link_header(&format!("{}/api/v1/jobs2/stuck/strands", call.origin), &call.params);
+    Ok(api::with_link(call.json(Value::Array(out)), &link))
+}
+
+async fn stuck_singletons_action(call: Call) -> Outcome {
+    if let Some(res) = require_site_admin_permission(&call, "view_jobs").await? {
+        return Ok(res);
+    }
+    if call.params.get("job_shard").is_some_and(|s| !s.trim().is_empty()) {
+        return Err(Fallback("jobs2 stuck_singletons job_shard"));
+    }
+    let pool = call.ctx.app.db.default_pool();
+    let rows = canvas_db::auth_admin_rows::stuck_singletons(pool).await?;
+    let Some(page) = Page::from_params(&call.params, rows.len()) else {
+        return Ok(call.error(ApiError::Status(StatusCode::NOT_FOUND)));
+    };
+    let slice = page.slice(&rows);
+    let out: Vec<Value> = slice
+        .iter()
+        .map(|(name, count)| json!({ "name": name, "count": count }))
+        .collect();
+    let link = page.link_header(
+        &format!("{}/api/v1/jobs2/stuck/singletons", call.origin),
+        &call.params,
+    );
+    Ok(api::with_link(call.json(Value::Array(out)), &link))
+}
+
+async fn check_site_admin_view_jobs_html(
+    req: &crate::page::Req,
+) -> Result<Result<(crate::page::Shell, crate::page::AccountShell), Response>, Fallback> {
+    let shell = crate::page::Shell::load(req).await?;
+    let ctx =
+        crate::page::AccountShell::load_site_admin(req, &shell, &["view_jobs", "manage_jobs"])
+            .await?;
+    if !ctx.can("view_jobs") {
+        return Ok(Err(crate::redirect::found(&format!("{}/", req.base_url()))));
+    }
+    Ok(Ok((shell, ctx)))
+}
+
+async fn jobs_redirect_page(req: crate::page::Req) -> Result<Response, Fallback> {
+    let (shell, _ctx) = match check_site_admin_view_jobs_html(&req).await? {
+        Ok(pair) => pair,
+        Err(res) => return Ok(res),
+    };
+    let pool = req.ctx.app.db.default_pool();
+    let env_flags = canvas_flags::Env {
+        pool,
+        registry: &req.ctx.app.flags,
+        site_admin_id: Some(shell.site_admin),
+        domain_root_account_id: Some(shell.root.id),
+        local: req.ctx.app.test_mode,
+    };
+    let sa_target = canvas_flags::Target::account(&env_flags, shell.site_admin)
+        .await
+        .map_err(|_| Fallback("jobs_redirect flag target"))?;
+    let v2 = env_flags
+        .feature_enabled(&sa_target, "jobs_v2")
+        .await
+        .map_err(|_| Fallback("jobs_redirect flag eval"))?;
+    let dest = if v2 {
+        format!("{}/jobs_v2", req.base_url())
+    } else {
+        format!("{}/jobs_v1", req.base_url())
+    };
+    Ok(crate::redirect::found(&dest))
+}
+
+async fn jobs_v2_index_page(req: crate::page::Req) -> Result<Response, Fallback> {
+    let (shell, ctx) = match check_site_admin_view_jobs_html(&req).await? {
+        Ok(pair) => pair,
+        Err(res) => return Ok(res),
+    };
+    let pool = req.ctx.app.db.default_pool();
+    let shard_meta = canvas_db::auth_admin_rows::default_shard_meta(pool).await?;
+    let shard_name = shard_meta
+        .as_ref()
+        .and_then(|(n, _)| n.as_deref())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("public");
+    let cluster_db = shard_meta
+        .as_ref()
+        .and_then(|(_, db)| db.as_deref())
+        .filter(|s| !s.is_empty());
+    let acct_name = shell.root.name.as_deref().unwrap_or("");
+    let mut filter = Map::new();
+    filter.insert(
+        "jobs_server".into(),
+        match cluster_db {
+            Some(srv) => Value::String(format!("Server: {srv}")),
+            None => Value::String("All Jobs".into()),
+        },
+    );
+    if let Some(c) = cluster_db {
+        filter.insert("cluster".into(), Value::String(format!("Cluster: {c}")));
+    }
+    filter.insert("shard".into(), Value::String(format!("Shard: {shard_name}")));
+    filter.insert("account".into(), Value::String(format!("Account: {acct_name}")));
+
+    let mut env = Map::new();
+    env.insert("manage_jobs".into(), Value::Bool(ctx.can("manage_jobs")));
+    env.insert("jobs_scope_filter".into(), Value::Object(filter));
+
+    let page = ctx.page(crate::page::Page {
+        title: Some("Jobs Control Panel v2".into()),
+        css_bundles: vec!["jobs_v2"],
+        deferred_js_bundles: vec!["jobs_v2"],
+        active_tab: Some("jobs"),
+        crumbs: vec![crate::page::Crumb::text("Jobs")],
+        env,
+        content: String::new(),
+        ..crate::page::Page::default()
+    });
+    crate::page::render(&req, &shell, page).await
+}
+
+async fn job_stats_page(req: crate::page::Req) -> Result<Response, Fallback> {
+    let (shell, ctx) = match check_site_admin_view_jobs_html(&req).await? {
+        Ok(pair) => pair,
+        Err(res) => return Ok(res),
+    };
+    let mut env = Map::new();
+    env.insert("manage_jobs".into(), Value::Bool(ctx.can("manage_jobs")));
+    let page = ctx.page(crate::page::Page {
+        title: Some("Jobs Stats by Cluster".into()),
+        deferred_js_bundles: vec!["job_stats"],
+        active_tab: Some("jobs"),
+        crumbs: vec![crate::page::Crumb::text("Job Stats by Cluster")],
+        env,
+        content: String::new(),
+        ..crate::page::Page::default()
+    });
+    crate::page::render(&req, &shell, page).await
 }

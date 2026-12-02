@@ -20,6 +20,7 @@ mod notifications;
 pub(crate) use notifications::notifications_for_user_and_account;
 pub(crate) mod pages;
 pub(crate) mod reports_misc;
+mod rate_limiting;
 mod roles;
 pub(crate) mod settings_data;
 mod settings_page;
@@ -339,7 +340,56 @@ pub fn routes() -> Router<AppState> {
         .route("/accounts/{account_id}/settings", ported(get(settings_page::settings)))
         // POST + fallback on `/accounts/{account_id}/users` is owned by `users.rs`
         .route("/accounts/{account_id}/users", get(pages::users))
-        .route("/accounts/{account_id}/permissions", ported(get(pages::permissions)))
+        .route(
+            "/accounts/{account_id}/permissions",
+            ported(get(pages::permissions).post(roles::web_create)),
+        )
+        .route(
+            "/accounts/{account_id}/permissions/add_role",
+            ported(post(roles::web_add_role)),
+        )
+        .route(
+            "/accounts/{account_id}/permissions/remove_role",
+            ported(delete(roles::web_remove_role)),
+        )
+        .route(
+            "/accounts/{account_id}/role_overrides",
+            ported(get(pages::permissions).post(roles::web_create)),
+        )
+        .route(
+            "/accounts/{account_id}/role_overrides/add_role",
+            ported(post(roles::web_add_role)),
+        )
+        .route(
+            "/accounts/{account_id}/role_overrides/remove_role",
+            ported(delete(roles::web_remove_role)),
+        )
+        .route(
+            "/api/v1/accounts/{account_id}/permissions/{permission}",
+            ported(get(roles::check_account_permission)),
+        )
+        // ---- RateLimitingSettingsController ----
+        .route(
+            "/accounts/{account_id}/rate_limiting",
+            ported(get(rate_limiting::index)),
+        )
+        .route(
+            "/accounts/{account_id}/rate_limiting_settings",
+            ported(get(rate_limiting::index).post(rate_limiting::create)),
+        )
+        .route(
+            "/accounts/{account_id}/rate_limiting_settings.json",
+            ported(get(rate_limiting::index).post(rate_limiting::create)),
+        )
+        .route(
+            "/accounts/{account_id}/rate_limiting_settings/{id}",
+            ported(
+                get(rate_limiting::show)
+                    .put(rate_limiting::update)
+                    .patch(rate_limiting::update)
+                    .delete(rate_limiting::destroy),
+            ),
+        )
         .route("/accounts/{account_id}/avatars", ported(get(pages::avatars)))
         .route("/accounts/{account_id}/statistics", ported(get(pages::statistics)))
         .route("/accounts/{account_id}/sis_import", ported(get(pages::sis_import)))

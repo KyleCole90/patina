@@ -22,6 +22,7 @@ mod graphql;
 mod groups_collab;
 mod health;
 mod inbox;
+mod info;
 mod jobs;
 mod k5_subject;
 mod modules;
@@ -38,6 +39,7 @@ mod submissions;
 mod users;
 mod quizzes;
 mod registration;
+mod release_notes;
 mod migrations;
 mod lti;
 mod gradebook;
@@ -77,6 +79,7 @@ pub fn table() -> Router<AppState> {
         .merge(discussions::routes())
         .merge(eportfolios::routes())
         .merge(inbox::routes())
+        .merge(info::routes())
         .merge(accessibility::routes())
         .merge(accounts::routes())
         .merge(assignments::routes())
@@ -98,6 +101,7 @@ pub fn table() -> Router<AppState> {
         .merge(users::routes())
         .merge(quizzes::routes())
         .merge(registration::routes())
+        .merge(release_notes::routes())
         .merge(migrations::routes())
         .merge(lti::routes())
         .merge(gradebook::routes())

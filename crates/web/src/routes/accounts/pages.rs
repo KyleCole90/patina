@@ -45,7 +45,10 @@ pub async fn permissions(
     Path(account_id): Path<String>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| permissions_page(req, account_id)).await
+    crate::routes::auth::login_redirect::serve_user(app, req, move |req| {
+        permissions_page(req, account_id)
+    })
+    .await
 }
 
 pub async fn sub_accounts(
@@ -663,7 +666,7 @@ async fn permissions_page(req: Req, account_raw: String) -> Result<Response, Fal
     }
     let ctx = AccountShell::load(&req, &shell, account_id, &["manage_role_overrides"]).await?;
     if !ctx.can("manage_role_overrides") {
-        return Err(Fallback("not authorized for permissions page"));
+        return render_unauthorized_html(&req, &shell).await;
     }
 
     let pool = req.ctx.app.db.default_pool();
@@ -1662,4 +1665,28 @@ fn regex_lite_browser_like(accept: &str) -> bool {
     accept.match_indices("*/*").any(|(i, _)| {
         accept[..i].trim_end().ends_with(',') || accept[i + 3..].trim_start().starts_with(',')
     })
+}
+
+pub(crate) async fn render_unauthorized_html(req: &Req, shell: &Shell) -> Result<Response, Fallback> {
+    use axum::http::{HeaderValue, StatusCode, header};
+    let content = "<div id=\"unauthorized_message\" class=\"ic-Error-page\">\n\
+      <img class=\"ic-Error-img\" role=\"presentation\" alt=\"\" aria-hidden=\"true\" src=\"/images/401_permissions.svg\">\n\
+      <h1>Access Denied</h1>\n\
+      <p>You don&#39;t have access to view this resource.</p>\n\
+    </div>";
+    let mut res = page::render(
+        req,
+        shell,
+        Page {
+            title: Some("Unauthorized".into()),
+            body_classes: vec!["full-width"],
+            content: content.into(),
+            ..Page::default()
+        },
+    )
+    .await?;
+    *res.status_mut() = StatusCode::UNAUTHORIZED;
+    res.headers_mut().insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(res)
 }
