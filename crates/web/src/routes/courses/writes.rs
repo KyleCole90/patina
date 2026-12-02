@@ -280,11 +280,6 @@ async fn run_course_update(
             if sb.contains('\0') || sb.to_ascii_lowercase().contains("media_attachments_iframe") {
                 return Err(Fallback("course update syllabus_body rewrite"));
             }
-            let pool = call.ctx.app.db.default_pool();
-            let bp = cdb::blueprint_facts(pool, course.id).await?;
-            if bp.is_child_course {
-                return Err(Fallback("course update syllabus_body blueprint child restrictions"));
-            }
 
             let ucreq = crate::user_content::Req::from(&call);
             let processed = crate::user_content::process_incoming(&ucreq, &sb).await?;
@@ -313,7 +308,10 @@ async fn run_course_update(
     }
 
     let pool = call.ctx.app.db.default_pool();
-    let blueprint = plan_blueprint(pool, &mut perm, &course, me, cm).await?;
+    let (blueprint, blueprint_errors) = match plan_blueprint(pool, &mut perm, &course, me, cm).await? {
+        BlueprintPlanResult::Unauthorized => return Ok(unauthorized(&call)),
+        BlueprintPlanResult::Ok { plan, errors } => (plan, errors),
+    };
     let chain = cdb::account_chain(pool, course.account_id).await?;
     let root_settings = Settings::parse(chain.last().and_then(|a| a.settings.as_deref()));
 
@@ -438,6 +436,8 @@ async fn run_course_update(
             // `update_syllabus_timestamp` (before_save, so not audited): `Time#to_s`
             let stamp = call.ctx.clock.now_naive().format("%Y-%m-%d %H:%M:%S UTC").to_string();
             set_yaml("syllabus_updated_at", Some(YamlVal::Str(stamp)));
+            // `handle_syllabus_master_template_tracking` (before_save): unlink syllabus_master_template_id
+            set_yaml("syllabus_master_template_id", None);
         }
     }
     if syllabus_changed {
@@ -507,6 +507,9 @@ async fn run_course_update(
             }
         }
     };
+    for (attr, msg) in &blueprint_errors {
+        add_err(&mut errors, attr, msg);
+    }
 
     if let Some(dv) = get_str("default_view") {
         let next = if dv.is_empty() { None } else { Some(dv.clone()) };
@@ -1303,9 +1306,6 @@ async fn run_course_update(
                     if !matches!(course.workflow_state.as_str(), "created" | "claimed") {
                         return Err(Fallback("offer from non-unpublished state"));
                     }
-                    if !cdb::master_course_ids(pool, &[course.id]).await?.is_empty() {
-                        return Err(Fallback("offer blueprint course"));
-                    }
                     // `do_offer` runs before the course saves
                     invite_uninvited_students(&call, course.id).await?;
                     fields.workflow_state = "available".to_string();
@@ -1356,7 +1356,11 @@ async fn run_course_update(
         }
     }
 
-    fields.settings_yaml = yaml::encode(&YamlVal::Hash(yaml_entries));
+    fields.settings_yaml = if course.settings.is_none() && yaml_entries.is_empty() {
+        String::new()
+    } else {
+        yaml::encode(&YamlVal::Hash(yaml_entries))
+    };
     // `assert_defaults` on save (after `changes` was taken, so not audited)
     fields.allow_student_wiki_edits =
         Some(fields.default_wiki_editing_roles.as_deref().unwrap_or("").split(',').any(|r| r == "students"));
@@ -1489,6 +1493,62 @@ async fn run_course_update(
         || fields.enrollment_term_id != course.enrollment_term_id
         || fields.workflow_state != course.workflow_state;
     tx.commit().await.map_err(|_| Fallback("db commit"))?;
+    if let Some(bp) = &blueprint {
+        if let Some(ref tpl) = bp.existing {
+            if bp.destroy_subscriptions {
+                let shard = canvas_db::master_courses::default_shard_label(pool).await?;
+                canvas_db::master_courses::destroy_subscriptions_for_template(
+                    pool, tpl.id, &shard, now,
+                )
+                .await?;
+            }
+            if bp.sync_default_restrictions {
+                let old_default =
+                    canvas_db::master_courses::Restrictions::parse_or_empty(tpl.default_restrictions.as_deref());
+                let new_default = canvas_db::master_courses::Restrictions::from_bools(bp.restrictions.clone());
+                let old_by_type = canvas_db::master_courses::parse_restrictions_by_type(
+                    tpl.default_restrictions_by_type.as_deref(),
+                )
+                .unwrap_or_default();
+                let new_by_type: Vec<(String, canvas_db::master_courses::Restrictions)> = match &bp.by_type {
+                    Some(v) => v
+                        .iter()
+                        .map(|(k, r)| {
+                            (
+                                k.clone(),
+                                canvas_db::master_courses::Restrictions::from_bools(r.clone()),
+                            )
+                        })
+                        .collect(),
+                    None => old_by_type.clone(),
+                };
+                canvas_db::master_courses::sync_default_restrictions(
+                    pool,
+                    tpl.id,
+                    bp.use_by_type,
+                    bp.use_by_type != tpl.use_default_restrictions_by_type,
+                    &old_default,
+                    &new_default,
+                    old_default != new_default,
+                    &old_by_type,
+                    &new_by_type,
+                    old_by_type != new_by_type,
+                    now,
+                )
+                .await?;
+            }
+        }
+    }
+    if syllabus_changed {
+        canvas_db::master_courses::mark_downstream_raw(
+            pool,
+            "Course",
+            course.id,
+            &["syllabus_body"],
+            now,
+        )
+        .await?;
+    }
     // `update_final_scores_on_weighting_scheme_change`: `recompute_student_scores`
     // runs inline outside production (`delay_if_production`)
     if fields.group_weighting_scheme != course.group_weighting_scheme {
@@ -1624,18 +1684,29 @@ struct BlueprintPlan {
     by_type: Option<Vec<(String, Restrictions)>>,
     /// false: a state change only, which leaves the stored columns alone
     restrictions_changed: bool,
+    destroy_subscriptions: bool,
+    sync_default_restrictions: bool,
 }
 
-fn restrictions_param(p: &Param) -> Result<Restrictions, Fallback> {
+enum BlueprintPlanResult {
+    Unauthorized,
+    Ok {
+        plan: Option<BlueprintPlan>,
+        errors: Vec<(&'static str, String)>,
+    },
+}
+
+fn restrictions_param(p: &Param) -> Result<Restrictions, ()> {
     let Param::Hash(h) = p else {
-        return Err(Fallback("course update blueprint restrictions shape"));
+        return Err(());
     };
     let mut out = Vec::new();
     for (k, v) in h {
         if !BLUEPRINT_LOCK_TYPES.contains(&k.as_str()) {
-            return Err(Fallback("course update blueprint invalid restriction"));
+            return Err(());
         }
-        out.push((k.clone(), param_to_bool(Some(v))?));
+        let b = param_to_bool(Some(v)).map_err(|_| ())?;
+        out.push((k.clone(), b));
     }
     Ok(out)
 }
@@ -1645,25 +1716,38 @@ fn restrictions_yaml(r: &Restrictions) -> YamlVal {
     YamlVal::Hash(r.iter().map(|(k, v)| (YamlVal::Symbol(k.clone()), YamlVal::Bool(*v))).collect())
 }
 
-fn parse_restrictions(raw: Option<&str>) -> Result<Restrictions, Fallback> {
-    let Some(raw) = raw.filter(|r| !r.trim().is_empty()) else {
-        return Ok(vec![]);
-    };
-    match yaml::decode(raw) {
-        Ok(YamlVal::Hash(entries)) => entries
-            .into_iter()
-            .map(|(k, v)| match (k, v) {
-                (YamlVal::Symbol(k) | YamlVal::Str(k), YamlVal::Bool(b)) => Ok((k, b)),
-                _ => Err(Fallback("course update blueprint stored restrictions")),
-            })
-            .collect(),
-        Ok(YamlVal::Nil) => Ok(vec![]),
-        _ => Err(Fallback("course update blueprint stored restrictions")),
-    }
+fn parse_restrictions(raw: Option<&str>) -> Restrictions {
+    let parsed = canvas_db::master_courses::Restrictions::parse_or_empty(raw);
+    parsed
+        .entries
+        .into_iter()
+        .map(|(k, v)| (k, v.is_truthy()))
+        .collect()
+}
+
+fn parse_stored_by_type(raw: Option<&str>) -> Vec<(String, Restrictions)> {
+    let parsed = canvas_db::master_courses::parse_restrictions_by_type(raw).unwrap_or_default();
+    parsed
+        .into_iter()
+        .map(|(k, r)| {
+            let v: Restrictions = r
+                .entries
+                .into_iter()
+                .map(|(rk, rv)| (rk, rv.is_truthy()))
+                .collect();
+            (k, v)
+        })
+        .collect()
 }
 
 fn same_restrictions(a: &Restrictions, b: &Restrictions) -> bool {
     a.len() == b.len() && a.iter().all(|x| b.contains(x))
+}
+
+fn same_by_type(a: &[(String, Restrictions)], b: &[(String, Restrictions)]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .all(|(k, ra)| b.iter().any(|(kb, rb)| kb == k && same_restrictions(ra, rb)))
 }
 
 async fn plan_blueprint(
@@ -1672,15 +1756,17 @@ async fn plan_blueprint(
     course: &cdb::CourseFull,
     me: i64,
     cm: &indexmap::IndexMap<String, Param>,
-) -> Result<Option<BlueprintPlan>, Fallback> {
+) -> Result<BlueprintPlanResult, Fallback> {
     let keys = ["blueprint_restrictions", "use_blueprint_restrictions_by_object_type", "blueprint_restrictions_by_object_type"];
     if !cm.contains_key("blueprint") && !keys.iter().any(|k| cm.contains_key(*k)) {
-        return Ok(None);
+        return Ok(BlueprintPlanResult::Ok { plan: None, errors: Vec::new() });
     }
     let existing = cdb::full_blueprint_template(pool, course.id).await?;
     let is_master = existing.as_ref().is_some_and(|t| t.workflow_state != "deleted");
     let mut active = is_master;
     let mut state_changed = false;
+    let mut destroy_subscriptions = false;
+    let mut errors: Vec<(&'static str, String)> = Vec::new();
     let account = course.account_id;
     let mut can_master: Option<bool> = None;
     if cm.contains_key("blueprint") {
@@ -1689,25 +1775,41 @@ async fn plan_blueprint(
             let ok = can_manage_master_courses(perm, account, me).await?;
             can_master = Some(ok);
             if !ok {
-                return Err(Fallback("course update blueprint unauthorized"));
+                return Ok(BlueprintPlanResult::Unauthorized);
             }
-            let facts = cdb::blueprint_facts(pool, course.id).await?;
-            if want && (facts.is_child_course || facts.has_real_students || facts.has_observers) {
-                return Err(Fallback("course update blueprint why_cant_i_enable_master_course"));
+            if want {
+                let facts = cdb::blueprint_facts(pool, course.id).await?;
+                if let Some(msg) = crate::master_courses::why_cant_i_enable_master_course(
+                    is_master,
+                    facts.is_child_course,
+                    facts.has_real_students,
+                    facts.has_observers,
+                ) {
+                    errors.push(("master_course", msg.to_string()));
+                } else {
+                    active = true;
+                    state_changed = true;
+                }
+            } else {
+                let facts = cdb::blueprint_facts(pool, course.id).await?;
+                destroy_subscriptions = facts.has_active_child_subscriptions;
+                active = false;
+                state_changed = true;
             }
-            if !want && facts.has_active_child_subscriptions {
-                return Err(Fallback("course update blueprint destroy subscriptions"));
-            }
-            active = want;
-            state_changed = true;
         }
     }
-    let stored = existing.as_ref().map(|t| parse_restrictions(t.default_restrictions.as_deref())).transpose()?;
+    let stored = existing.as_ref().map(|t| parse_restrictions(t.default_restrictions.as_deref()));
+    let stored_by_type = existing
+        .as_ref()
+        .map(|t| parse_stored_by_type(t.default_restrictions_by_type.as_deref()))
+        .unwrap_or_default();
     // `set_defaults`: a new template restricts content
     let mut restrictions = stored.clone().filter(|r| !r.is_empty()).unwrap_or_else(|| vec![("content".into(), true)]);
     let mut use_by_type = existing.as_ref().is_some_and(|t| t.use_default_restrictions_by_type);
     let mut by_type: Option<Vec<(String, Restrictions)>> = None;
     let mut restrictions_changed = false;
+    let mut invalid_restrictions = false;
+    let mut sync_default_restrictions = false;
     if active && keys.iter().any(|k| cm.contains_key(*k)) {
         if cm.contains_key("use_blueprint_restrictions_by_object_type") {
             let v = param_to_bool(cm.get("use_blueprint_restrictions_by_object_type"))?;
@@ -1715,33 +1817,55 @@ async fn plan_blueprint(
             use_by_type = v;
         }
         if let Some(p) = cm.get("blueprint_restrictions") {
-            let r = restrictions_param(p)?;
-            restrictions_changed |= !same_restrictions(&r, stored.as_ref().unwrap_or(&vec![]));
-            restrictions = r;
+            match restrictions_param(p) {
+                Ok(r) => {
+                    restrictions_changed |= !same_restrictions(&r, stored.as_ref().unwrap_or(&vec![]));
+                    restrictions = r;
+                }
+                Err(()) => {
+                    restrictions_changed = true;
+                    invalid_restrictions = true;
+                }
+            }
         }
         if let Some(p) = cm.get("blueprint_restrictions_by_object_type") {
-            let Param::Hash(h) = p else {
-                return Err(Fallback("course update blueprint restrictions shape"));
-            };
-            let mut parsed = Vec::new();
-            for (t, r) in h {
-                let class_name = match t.as_str() {
-                    "quiz" => "Quizzes::Quiz".to_string(),
-                    "assignment" => "Assignment".to_string(),
-                    "attachment" => "Attachment".to_string(),
-                    "discussion_topic" => "DiscussionTopic".to_string(),
-                    "wiki_page" => "WikiPage".to_string(),
-                    "course_pace" => "CoursePace".to_string(),
-                    _ => return Err(Fallback("course update blueprint invalid content type")),
-                };
-                debug_assert!(BLUEPRINT_OBJECT_TYPES.contains(&class_name.as_str()));
-                parsed.push((class_name, restrictions_param(r)?));
+            match p {
+                Param::Hash(h) => {
+                    let mut parsed = Vec::new();
+                    for (t, r) in h {
+                        let class_name = match t.as_str() {
+                            "quiz" => "Quizzes::Quiz".to_string(),
+                            "assignment" => "Assignment".to_string(),
+                            "attachment" => "Attachment".to_string(),
+                            "discussion_topic" => "DiscussionTopic".to_string(),
+                            "wiki_page" => "WikiPage".to_string(),
+                            "course_pace" => "CoursePace".to_string(),
+                            _ => {
+                                invalid_restrictions = true;
+                                break;
+                            }
+                        };
+                        debug_assert!(BLUEPRINT_OBJECT_TYPES.contains(&class_name.as_str()));
+                        match restrictions_param(r) {
+                            Ok(rr) => parsed.push((class_name, rr)),
+                            Err(()) => {
+                                invalid_restrictions = true;
+                                break;
+                            }
+                        }
+                    }
+                    if invalid_restrictions {
+                        restrictions_changed = true;
+                    } else {
+                        restrictions_changed |= !same_by_type(&parsed, &stored_by_type);
+                        by_type = Some(parsed);
+                    }
+                }
+                _ => {
+                    restrictions_changed = true;
+                    invalid_restrictions = true;
+                }
             }
-            if existing.as_ref().is_some_and(|t| t.default_restrictions_by_type.as_deref().is_some_and(|y| !y.trim().is_empty())) {
-                return Err(Fallback("course update blueprint stored restrictions by type"));
-            }
-            restrictions_changed |= !parsed.is_empty();
-            by_type = Some(parsed);
         }
         if restrictions_changed {
             let ok = match can_master {
@@ -1749,17 +1873,33 @@ async fn plan_blueprint(
                 None => can_manage_master_courses(perm, account, me).await?,
             };
             if !ok {
-                return Err(Fallback("course update blueprint restrictions unauthorized"));
+                return Ok(BlueprintPlanResult::Unauthorized);
             }
-            if existing.is_some() && cdb::blueprint_facts(pool, course.id).await?.has_default_restriction_tags {
-                return Err(Fallback("course update blueprint sync_default_restrictions"));
+            if invalid_restrictions {
+                errors.push(("master_course_restrictions", "Invalid restrictions".to_string()));
+                restrictions_changed = false;
+            } else if existing.is_some()
+                && cdb::blueprint_facts(pool, course.id).await?.has_default_restriction_tags
+            {
+                sync_default_restrictions = true;
             }
         }
     }
-    if !state_changed && !restrictions_changed {
-        return Ok(None);
-    }
-    Ok(Some(BlueprintPlan { existing, active, restrictions, use_by_type, by_type, restrictions_changed }))
+    let plan = if !state_changed && !restrictions_changed {
+        None
+    } else {
+        Some(BlueprintPlan {
+            existing,
+            active,
+            restrictions,
+            use_by_type,
+            by_type,
+            restrictions_changed,
+            destroy_subscriptions,
+            sync_default_restrictions,
+        })
+    };
+    Ok(BlueprintPlanResult::Ok { plan, errors })
 }
 
 async fn can_manage_master_courses(perm: &mut Perm<'_>, account: i64, me: i64) -> Result<bool, Fallback> {
@@ -4150,9 +4290,6 @@ async fn handle_course_event_only(
         "offer" => {
             if !matches!(course.workflow_state.as_str(), "created" | "claimed") {
                 return Err(Fallback("offer from non-unpublished state"));
-            }
-            if !cdb::master_course_ids(pool, &[course.id]).await?.is_empty() {
-                return Err(Fallback("offer blueprint course"));
             }
             invite_uninvited_students(&call, course.id).await?;
             let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;

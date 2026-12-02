@@ -831,9 +831,6 @@ async fn course_show_page(
         if pg.workflow_state == "deleted" {
             return Err(Fallback("courses#show wiki front_page deleted"));
         }
-        if pgdb::course_has_master_course(pool, cid).await? {
-            return Err(Fallback("courses#show wiki master course"));
-        }
         let block_ed = flag_enabled_on(&req, &shell, ContextRef::Course(cid), "block_editor").await?;
         let block_content_ed =
             flag_enabled_on(&req, &shell, ContextRef::Course(cid), "block_content_editor").await?;
@@ -958,7 +955,30 @@ async fn course_show_page(
                 (wr, pr, Ok(Value::Object(h)))
             })
             .await?;
-        let page_json = page_json_res?;
+        let mut page_json = page_json_res?;
+        let can_edit_page = page_rights
+            .iter()
+            .any(|(r, ok)| (*r == "update" || *r == "update_content") && *ok);
+        if can_edit_page {
+            let mc_status = canvas_db::master_courses::course_blueprint_status(pool, cid).await?;
+            if !matches!(mc_status, canvas_db::master_courses::BlueprintStatus::None) {
+                let mc_data = crate::master_courses::load_api_restriction_data(
+                    pool,
+                    cid,
+                    mc_status,
+                    "WikiPage",
+                    pg.id,
+                    pg.migration_id.as_deref(),
+                    canvas_db::master_courses::RestrictedModel::WikiPage,
+                )
+                .await?;
+                if let Some(obj) = page_json.as_object_mut() {
+                    for (k, v) in mc_data {
+                        obj.insert(k, v);
+                    }
+                }
+            }
+        }
         let latest_revision = pedb::wiki_page_max_version(pool, pg.id).await?;
 
         insert_js_rights(&mut env, "WIKI_RIGHTS", &wiki_rights);

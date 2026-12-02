@@ -920,7 +920,7 @@ pub async fn update_course_full(
              time_zone = $32, storage_quota = $33, group_weighting_scheme = $34,
              sis_source_id = $35, integration_id = $36, indexed = $37,
              default_wiki_editing_roles = $38, show_public_context_messages = $39,
-             settings = $40, updated_at = $41,
+             settings = NULLIF($40, ''), updated_at = $41,
              self_enrollment_code = $42,
              career_learning_library_only = $43
          WHERE id = $1",
