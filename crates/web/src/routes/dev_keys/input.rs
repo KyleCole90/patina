@@ -251,7 +251,7 @@ pub fn blank(s: &str) -> bool {
 /// returns unchanged: no surrounding whitespace, a scheme and a host, and
 /// only characters `URI.parse` takes. Anything else Rails would rewrite or
 /// reject.
-fn valid_url(v: &str) -> Result<(), Fallback> {
+pub(crate) fn valid_url(v: &str) -> Result<(), Fallback> {
     let ok = (|| {
         let (scheme, rest) = v.split_once("://")?;
         let mut sc = scheme.chars();

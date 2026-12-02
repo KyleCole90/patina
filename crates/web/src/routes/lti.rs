@@ -10,23 +10,33 @@
 //!   `destroy`, `all_visible_nav_tools`, `visible_course_nav_tools`, `mark/unmark_rce_favorite`).
 
 pub(crate) mod advantage;
+mod account_external_tools;
+mod account_lookup;
 mod ags_line_items;
 mod ags_results;
 mod ags_scores;
 mod ags_writes;
+mod asset_processor;
+mod asset_processor_eula;
+mod public_jwk;
 mod authorize;
+mod data_services;
 pub mod crypto;
 mod external_tools;
+mod feature_flags;
 mod finished;
 pub mod ims_services;
 mod launches;
 mod lti_api;
 mod lti_apps;
 mod migration_info;
+mod names_and_roles;
+mod notice_handlers;
 pub(crate) use external_tools::serialize_tools;
 pub(crate) use launches::{AssignmentLaunchArgs, TagLaunch, assignment_launch, assignment_launch_borderless, eula_launch_urls, tag_launch};
 pub(crate) use lti_apps::lti1_launch_definition;
 mod originality_reports;
+mod progress;
 pub mod settings;
 pub(crate) mod tool_finder;
 mod tool_settings;
@@ -191,6 +201,20 @@ pub fn routes() -> Router<AppState> {
         .route("/api/lti/courses/{course_id}/line_items/{line_item_id}/scores", ported(post(ags_scores::create)))
         .route("/api/lti/courses/{course_id}/line_items/{line_item_id}/results", ported(get(ags_results::index)))
         .route("/api/lti/courses/{course_id}/line_items/{line_item_id}/results/{id}", ported(get(ags_results::show)))
+        .route("/api/lti/courses/{course_id}/names_and_roles", ported(get(names_and_roles::course_index)))
+        .route("/api/lti/courses/{course_id}/progress/{id}", ported(get(progress::show)))
+        .route("/api/lti/notice-handlers/{tool_id}", ported(get(notice_handlers::index).put(notice_handlers::update)))
+        .route("/api/lti/developer_key/update_public_jwk", ported(put(public_jwk::update)))
+        .route("/api/lti/asset_processor_eulas/{tool_id}/user", ported(post(asset_processor_eula::create_acceptance).delete(asset_processor_eula::delete_acceptances)))
+        .route("/api/lti/accounts/{account_id}", ported(get(account_lookup::show)))
+        .route("/api/lti/accounts/{account_id}/feature_flags/{feature}", ported(get(feature_flags::account_show)))
+        .route("/api/lti/courses/{course_id}/feature_flags/{feature}", ported(get(feature_flags::course_show)))
+        .route("/api/lti/accounts/{account_id}/data_services", ported(get(data_services::index).post(data_services::create)))
+        .route("/api/lti/accounts/{account_id}/data_services/{id}", ported(get(data_services::show).put(data_services::update).delete(data_services::destroy)))
+        .route("/api/lti/accounts/{account_id}/external_tools", ported(get(account_external_tools::index)))
+        .route("/api/lti/accounts/{account_id}/external_tools/{external_tool_id}", ported(get(account_external_tools::show)))
+        .route("/api/lti/asset_processors/{asset_processor_id}/reports", ported(post(asset_processor::create_report)))
+        .route("/api/lti/asset_processors/{asset_processor_id}/assets/{asset_id}", ported(get(asset_processor::asset_show)))
         .route("/api/lti/courses/{course_id}/jwt_token", ported(get(launches::course_jwt_token)))
         .route(
             "/api/v1/accounts/{account_id}/lti_registrations",

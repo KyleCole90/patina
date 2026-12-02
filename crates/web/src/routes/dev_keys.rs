@@ -3,8 +3,8 @@
 //! `ScopesApiController#index`. LTI keys (a registration or tool
 //! configuration) and the HTML page stay on Rails.
 
-mod input;
-mod json;
+pub(crate) mod input;
+pub(crate) mod json;
 mod lti_config;
 mod scopes;
 

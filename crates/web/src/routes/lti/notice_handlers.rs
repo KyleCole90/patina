@@ -1,0 +1,179 @@
+//! `Lti::IMS::NoticeHandlersController` (LTI Platform Notification
+//! Service): `index` lists a tool's handlers, `update` subscribes or
+//! unsubscribes one notice type. The context is the tool's own. A
+//! subscription that would send a notice (hello world), or whose URL needs
+//! `matches_tool_domain?`'s looser matching, falls back before any write.
+
+use axum::extract::{Path, Request, State};
+use axum::http::StatusCode;
+use axum::response::Response;
+use canvas_db::{lti_ags as rows, lti_rows as db};
+use serde_json::{Map, Value, json};
+
+use super::advantage::{self, AuthedKey, all_of, render_error};
+use super::ags_line_items::cache_headers;
+use super::ims_services::{ServiceCall, serve_lti_service};
+use crate::AppState;
+use crate::api::{Fallback, Param};
+
+const PNS: &str = "https://purl.imsglobal.org/spec/lti/scope/noticehandlers";
+const HELLO_WORLD: &str = "LtiHelloWorldNotice";
+const ALL: [&str; 4] = [HELLO_WORLD, "LtiAssetProcessorSubmissionNotice", "LtiContextCopyNotice", "LtiAssetProcessorContributionNotice"];
+
+pub async fn index(State(app): State<AppState>, Path(tool_id): Path<String>, req: Request) -> Response {
+    cache_headers(serve_lti_service(app, req, move |call| async move { index_action(&call, &tool_id).await }).await)
+}
+
+pub async fn update(State(app): State<AppState>, Path(tool_id): Path<String>, req: Request) -> Response {
+    cache_headers(serve_lti_service(app, req, move |call| async move { update_action(&call, &tool_id).await }).await)
+}
+
+/// What the checks found.
+struct Checked {
+    key: AuthedKey,
+    tool: db::ExternalToolRow,
+    context_opaque: String,
+    account_id: i64,
+    root_account_id: i64,
+}
+
+/// `LtiServices`' token checks, then `verify_active_in_account`,
+/// `verify_context`, `verify_tool` and `validate_tool_id` against
+/// `ContextExternalTool.active.find(params[:context_external_tool_id])`.
+async fn check(call: &ServiceCall, raw_tool_id: &str) -> Result<Result<Checked, Response>, Fallback> {
+    let key = match advantage::authenticate(call, all_of(&[PNS])).await? {
+        Ok(k) => k,
+        Err(res) => return Ok(Err(res)),
+    };
+    // a missing tool renders 404, then raises on `nil.context`
+    let Some(t) = advantage::tool_context(call, raw_tool_id).await? else {
+        return Err(Fallback("PNS tool not found"));
+    };
+    if let Some(res) = advantage::verify_tool_context(call, &key, &t).await? {
+        return Ok(Err(res));
+    }
+    if t.tool.developer_key_id != Some(key.key.id) {
+        return Ok(Err(render_error(StatusCode::FORBIDDEN, "forbidden", "permission denied")));
+    }
+    let Some(context_opaque) = t.lti_context_id else {
+        return Err(Fallback("PNS tool context without lti_context_id (saved on read)"));
+    };
+    Ok(Ok(Checked { key, tool: t.tool, context_opaque, account_id: t.account_id, root_account_id: t.root_account_id }))
+}
+
+fn handler_json(notice_type: &str, url: &str, max_batch_size: Option<i32>) -> Value {
+    let mut m = Map::new();
+    m.insert("notice_type".into(), json!(notice_type));
+    m.insert("handler".into(), json!(url));
+    if let Some(n) = max_batch_size {
+        m.insert("max_batch_size".into(), json!(n));
+    }
+    Value::Object(m)
+}
+
+fn empty_json(notice_type: &str) -> Value {
+    json!({ "notice_type": notice_type, "handler": "" })
+}
+
+async fn index_action(call: &ServiceCall, raw_tool_id: &str) -> Result<Response, Fallback> {
+    let c = match check(call, raw_tool_id).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    let found = rows::notice_handlers(&call.pool, c.tool.id).await?;
+    let mut list: Vec<Value> = found.iter().map(|(t, u, n)| handler_json(t, u, *n)).collect();
+    for t in ALL.iter().filter(|t| !found.iter().any(|(f, _, _)| f == *t)) {
+        list.push(empty_json(t));
+    }
+    let body = json!({
+        "client_id": c.key.dk_global,
+        "deployment_id": format!("{}:{}", c.tool.id, c.context_opaque),
+        "notice_handlers": list,
+    });
+    Ok(call.json(StatusCode::OK, body))
+}
+
+/// An http(s) URL's lowercased scheme, host and explicit non-default port
+/// (`Addressable::URI#normalized_site`); `None` for anything else.
+fn site_parts(url: &str) -> Option<(String, String, Option<u16>)> {
+    let (scheme, rest) = url.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if !matches!(scheme.as_str(), "http" | "https") {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.contains('@') || authority.contains('[') {
+        return None;
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) => (h, Some(p.parse::<u16>().ok()?)),
+        None => (authority, None),
+    };
+    if host.is_empty() || !host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-') {
+        return None;
+    }
+    let default = if scheme == "http" { 80 } else { 443 };
+    Some((scheme, host.to_ascii_lowercase(), port.filter(|p| *p != default)))
+}
+
+fn site(url: &str) -> Option<String> {
+    site_parts(url).map(|(s, h, p)| match p {
+        Some(p) => format!("{s}://{h}:{p}"),
+        None => format!("{s}://{h}"),
+    })
+}
+
+async fn update_action(call: &ServiceCall, raw_tool_id: &str) -> Result<Response, Fallback> {
+    let c = match check(call, raw_tool_id).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    let notice_type = match call.params.value("notice_type") {
+        Some(Param::Str(s)) if !s.is_empty() => s.clone(),
+        _ => return Err(Fallback("PNS notice_type missing or not a string")),
+    };
+    let handler = match call.params.value("handler") {
+        None => None,
+        Some(Param::Str(s)) => Some(s.clone()),
+        Some(_) => return Err(Fallback("PNS non-string handler")),
+    };
+    let bad_request = |m: &str| render_error(StatusCode::BAD_REQUEST, "bad_request", m);
+    let Some(handler) = handler else {
+        return Ok(bad_request("handler must be a valid URL or an empty string"));
+    };
+    if handler.trim().is_empty() && !handler.is_empty() {
+        return Err(Fallback("PNS blank handler"));
+    }
+    if !ALL.contains(&notice_type.as_str()) {
+        return Ok(bad_request(&format!("Validation failed: Notice type unknown, must be one of [{}]", ALL.join(", "))));
+    }
+    let now = call.now_naive();
+    if handler.is_empty() {
+        rows::delete_notice_handlers(&call.pool, c.tool.id, &notice_type, now).await?;
+        return Ok(call.json(StatusCode::OK, empty_json(&notice_type)));
+    }
+    if notice_type == HELLO_WORLD {
+        return Err(Fallback("PNS hello world subscription (sends a notice)"));
+    }
+    let max_batch_size = match call.params.value("max_batch_size") {
+        None => None,
+        Some(Param::Str(s) | Param::Num(s)) if !s.is_empty() && s.len() < 9 && s.bytes().all(|b| b.is_ascii_digit()) => Some(s.parse::<i32>().unwrap_or(0)),
+        Some(_) => return Err(Fallback("PNS max_batch_size type")),
+    };
+    if max_batch_size.is_some_and(|n| n < 10) {
+        return Err(Fallback("PNS max_batch_size validation"));
+    }
+    // `validate_tool_url`: the tool's domain or a redirect URI's site
+    let Some(handler_site) = site(&handler) else {
+        return Err(Fallback("PNS handler URL validation"));
+    };
+    let host = site_parts(&handler).map(|(_, h, _)| h);
+    let domain_ok = c.tool.domain.as_deref().is_some_and(|d| Some(d.to_ascii_lowercase()) == host);
+    let redirect_ok = c.key.key.redirect_uris.iter().any(|r| *r == handler || site(r).as_deref() == Some(handler_site.as_str()));
+    if !domain_ok && !redirect_ok {
+        return Err(Fallback("PNS handler URL outside the tool's domain and redirect URIs"));
+    }
+    rows::delete_notice_handlers(&call.pool, c.tool.id, &notice_type, now).await?;
+    rows::insert_notice_handler(&call.pool, c.tool.id, c.account_id, c.root_account_id, &notice_type, &handler, max_batch_size, now).await?;
+    Ok(call.json(StatusCode::OK, handler_json(&notice_type, &handler, max_batch_size)))
+}
