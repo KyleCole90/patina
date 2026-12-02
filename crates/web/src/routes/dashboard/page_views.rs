@@ -46,7 +46,8 @@ pub async fn dashboard_redirect(State(app): State<AppState>, req: Request) -> Re
     page::serve(app, req, move |req| dashboard_redirect_action(req, cookie_hdr)).await
 }
 
-async fn dashboard_redirect_action(req: Req, cookie_hdr: Option<String>) -> Outcome {
+async fn dashboard_redirect_action(mut req: Req, cookie_hdr: Option<String>) -> Outcome {
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let pool = req.ctx.app.db.default_pool();
     let root_id = shell.root.id;
@@ -104,7 +105,7 @@ pub async fn user_dashboard(State(app): State<AppState>, req: Request) -> Respon
     crate::routes::auth::login_redirect::serve_user(app, req, move |req| user_dashboard_action(req, cookie_hdr)).await
 }
 
-async fn user_dashboard_action(req: Req, cookie_hdr: Option<String>) -> Outcome {
+async fn user_dashboard_action(mut req: Req, cookie_hdr: Option<String>) -> Outcome {
     // Allow clean `GET /`, `/?login_success=1` (when pseudonym present), and
     // `/?registration_success=1` (when user is not `pre_registered`).
     let mut has_reg_success = false;
@@ -131,6 +132,7 @@ async fn user_dashboard_action(req: Req, cookie_hdr: Option<String>) -> Outcome 
             }
         }
     }
+    req.ctx.localized = true;
     let shell = Shell::load_k5_observed_tz(&req, None, cookie_hdr.as_deref()).await?;
     // `reject_student_view_student` on `users#user_dashboard`
     if shell.fake_student() {
@@ -492,12 +494,23 @@ async fn user_dashboard_action(req: Req, cookie_hdr: Option<String>) -> Outcome 
         // View calls `js_bundle :past_global_alert` inside `shared/_dashboard_messages` AFTER `js_bundle :dashboard`.
         vec!["dashboard", "past_global_alert"]
     };
-    let title = if k5 { "Home" } else { "Dashboard" };
+    let l = shell.locale.as_str();
+    let title = if k5 {
+        crate::i18n::t_inferred(l, "Home", &[])
+    } else {
+        crate::i18n::t_inferred(l, "Dashboard", &[])
+    };
 
     // Atom feed auto-discovery link in <head>
     let uuid = shell.user.uuid.as_deref().unwrap_or("");
+    let atom_title = crate::redirect::html_escape(&crate::i18n::t(
+        l,
+        "users.user_atom_feed",
+        "User Atom Feed (All Courses)",
+        &[],
+    ));
     let head_extra = format!(
-        r#"<link rel="alternate" type="application/atom+xml" title="User Atom Feed (All Courses)" href="/feeds/users/user_{uuid}.atom" />"#
+        r#"<link rel="alternate" type="application/atom+xml" title="{atom_title}" href="/feeds/users/user_{uuid}.atom" />"#
     );
 
     // Build HTML content matching `app/views/users/user_dashboard.html.erb`
@@ -602,19 +615,49 @@ async fn user_dashboard_action(req: Req, cookie_hdr: Option<String>) -> Outcome 
     }
 
     content.push_str("<div id=\"dashboard\" class=\"ic-dashboard-app\">\n");
-    content.push_str(&format!("  <h1 class=\"screenreader-only\">{title}</h1>\n"));
+    if l != "en" && (!invitations.is_empty() || !announcements.is_empty()) {
+        return Err(Fallback("dashboard invitations/announcements in a locale"));
+    }
+    content.push_str(&format!(
+        "  <h1 class=\"screenreader-only\">{}</h1>\n",
+        crate::redirect::html_escape(&title)
+    ));
     content.push_str(&invitations_html);
     content.push_str(&format!("  <div id='announcementWrapper'>\n{announcements_html}</div>\n"));
 
+    let info_icon = crate::redirect::html_escape(&crate::i18n::t(
+        l,
+        "global_message_icons.information",
+        "information",
+        &[],
+    ));
     // users/_welcome
     if !facts.has_active_enrollment {
+        let welcome_title = crate::redirect::html_escape(&crate::i18n::t(
+            l,
+            "users.welcome.welcome_to_happiness",
+            "Welcome to Canvas!",
+            &[],
+        ));
         let msg = if facts.has_future_enrollment {
-            "You've enrolled in one or more courses that have not started yet. Once\nthose courses are available, you will see information about them here\nand in the navigation on the left side. In the meantime, feel free to sign up for\nmore courses or set up your profile.\n"
+            crate::i18n::t(
+                l,
+                "users.welcome.unpublished_courses_message",
+                "You've enrolled in one or more courses that have not started yet. Once\nthose courses are available, you will see information about them here\nand in the navigation on the left side. In the meantime, feel free to sign up for\nmore courses or set up your profile.\n",
+                &[],
+            )
         } else {
-            "You don't have any courses, so this page won't be very exciting for now.\nOnce you've created or signed up for courses, you'll start to see\nconversations from all of your classes.\n"
+            crate::i18n::t(
+                l,
+                "users.welcome.no_courses_message",
+                "You don't have any courses, so this page won't be very exciting for now.\nOnce you've created or signed up for courses, you'll start to see\nconversations from all of your classes.\n",
+                &[],
+            )
         };
-        content.push_str("<div class=\"ic-notification\">\n  <div class=\"ic-notification__icon\" role=\"presentation\">\n    <i class=\"icon-info\"></i>\n    <span class=\"screenreader-only\">\n      information\n    </span>\n  </div>\n  <div class=\"ic-notification__content\">\n    <div class=\"ic-notification__message\">\n      <h4 class=\"ic-notification__title\">\n        Welcome to Canvas!\n      </h4>\n      <span class=\"notification_message\">\n        ");
-        content.push_str(&msg.replace('\'', "&#39;"));
+        content.push_str(&format!(
+            "<div class=\"ic-notification\">\n  <div class=\"ic-notification__icon\" role=\"presentation\">\n    <i class=\"icon-info\"></i>\n    <span class=\"screenreader-only\">\n      {info_icon}\n    </span>\n  </div>\n  <div class=\"ic-notification__content\">\n    <div class=\"ic-notification__message\">\n      <h4 class=\"ic-notification__title\">\n        {welcome_title}\n      </h4>\n      <span class=\"notification_message\">\n        "
+        ));
+        content.push_str(&crate::redirect::html_escape(&msg));
         content.push_str("\n      <span>\n    </div>\n  </div>\n</div>\n");
     }
 
@@ -631,7 +674,16 @@ async fn user_dashboard_action(req: Req, cookie_hdr: Option<String>) -> Outcome 
         && !used_cc
         && !(k5 && roles.iter().all(|r| ["user", "student"].contains(r)));
     if show_cc {
-        content.push_str("<div class=\"ic-notification\">\n  <div class=\"ic-notification__icon\" role=\"presentation\">\n    <i class=\"icon-info\"></i>\n    <span class=\"screenreader-only\">\n      information\n    </span>\n  </div>\n  <div class=\"ic-notification__content\">\n    <div class=\"ic-notification__message\">\n      <h4 class=\"ic-notification__title\">\n        Notifications.\n      </h4>\n      <span class=\"notification_message\">\n        Tell us how and when you would like to be notified of events in Canvas.\n      </span>\n    </div>\n    <div class=\"ic-notification__actions\">\n      <a class=\"Button Button--small Button--primary element_toggler_inst_focus_ring\" role=\"button\" href=\"/profile/communication\">Notification Preferences</a>\n    </div>\n  </div>\n</div>\n");
+        let notif_title = crate::redirect::html_escape(&crate::i18n::t_inferred(l, "Notifications", &[]));
+        let notif_msg = crate::redirect::html_escape(&crate::i18n::t_inferred(
+            l,
+            "Tell us how and when you would like to be notified of events in Canvas.",
+            &[],
+        ));
+        let notif_btn = crate::redirect::html_escape(&crate::i18n::t_inferred(l, "Notification Preferences", &[]));
+        content.push_str(&format!(
+            "<div class=\"ic-notification\">\n  <div class=\"ic-notification__icon\" role=\"presentation\">\n    <i class=\"icon-info\"></i>\n    <span class=\"screenreader-only\">\n      {info_icon}\n    </span>\n  </div>\n  <div class=\"ic-notification__content\">\n    <div class=\"ic-notification__message\">\n      <h4 class=\"ic-notification__title\">\n        {notif_title}.\n      </h4>\n      <span class=\"notification_message\">\n        {notif_msg}\n      </span>\n    </div>\n    <div class=\"ic-notification__actions\">\n      <a class=\"Button Button--small Button--primary element_toggler_inst_focus_ring\" role=\"button\" href=\"/profile/communication\">{notif_btn}</a>\n    </div>\n  </div>\n</div>\n"
+        ));
     }
 
     if k5 {
@@ -643,6 +695,9 @@ async fn user_dashboard_action(req: Req, cookie_hdr: Option<String>) -> Outcome 
             if subacct_picker {
                 content.push_str("        <div id=\"create_course_modal_container\"></div>\n");
             } else {
+                if l != "en" {
+                    return Err(Fallback("dashboard new course form in a locale"));
+                }
                 content.push_str(&render_new_course_form(&req.ctx.csrf.token, can_manage_vis));
             }
         }
@@ -715,7 +770,7 @@ async fn user_dashboard_action(req: Req, cookie_hdr: Option<String>) -> Outcome 
     }
 
     let page = Page {
-        title: Some(title.into()),
+        title: Some(title),
         js_bundles,
         css_bundles,
         env,

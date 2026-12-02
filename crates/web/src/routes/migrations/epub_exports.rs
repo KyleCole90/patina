@@ -427,8 +427,9 @@ async fn index_html(State(app): State<AppState>, req: Request) -> Response {
     crate::page::serve(app, req, index_html_page).await
 }
 
-async fn index_html_page(req: crate::page::Req) -> Result<Response, Fallback> {
+async fn index_html_page(mut req: crate::page::Req) -> Result<Response, Fallback> {
     use crate::page::{Crumb, Page, Shell};
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let pool = req.ctx.app.db.default_pool();
     let fenv = canvas_flags::Env {
@@ -449,23 +450,25 @@ async fn index_html_page(req: crate::page::Req) -> Result<Response, Fallback> {
     if !allowed || shell.root_settings.truthy("enable_offline_web_export") {
         return Err(Fallback("epub_exports feature off 404 page"));
     }
-    let body = concat!(
-        "\n<div>\n  <h1>Download Course Content</h1>\n  <p>\n  ",
-        "Downloading course content allows access to content while offline. ",
-        "Content may include files, pages, assignments, discussion topics or ",
-        "quizzes. Click \"Generate ePub\" for each course and open with any ",
-        "eReader software to view.\n  </p>\n\n",
-        "  <div class=\"item-group-container\">\n    <div class=\"item-group-condensed\">\n",
-        "      <div class=\"ig-header\">\n        <h2 class=\"ig-header-title\">\n",
-        "          Current Courses\n        </h2>\n      </div>\n\n",
-        "      <div class=\"course-epub-exports-app\"></div>\n    </div>\n  </div>\n</div>\n",
+    let l = shell.locale.as_str();
+    let title = crate::i18n::t_inferred(l, "Download Course Content", &[]);
+    let title_esc = crate::redirect::html_escape(&title);
+    let intro = crate::redirect::html_escape(&crate::i18n::t_inferred(
+        l,
+        "Downloading course content allows access to content while offline. Content may include files, pages, assignments, discussion topics or quizzes. Click \"Generate ePub\" for each course and open with any eReader software to view.",
+        &[],
+    ));
+    let current = crate::redirect::html_escape(&crate::i18n::t_inferred(l, "Current Courses", &[]));
+    let body = format!(
+        "\n<div>\n  <h1>{title_esc}</h1>\n  <p>\n  {intro}\n  </p>\n\n  <div class=\"item-group-container\">\n    <div class=\"item-group-condensed\">\n      <div class=\"ig-header\">\n        <h2 class=\"ig-header-title\">\n          {current}\n        </h2>\n      </div>\n\n      <div class=\"course-epub-exports-app\"></div>\n    </div>\n  </div>\n</div>\n"
     );
     let page = Page {
-        title: Some("Download Course Content".into()),
+        title: Some(title.clone()),
         css_bundles: vec!["epub_exports"],
         js_bundles: vec!["epub_exports"],
-        crumbs: vec![Crumb::text("Download Course Content")],
-        content: body.into(),
+        crumbs: vec![Crumb::text(title)],
+        content: body,
+        js_env_from_view: true,
         ..Page::default()
     };
     crate::page::render(&req, &shell, page).await

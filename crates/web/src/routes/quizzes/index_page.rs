@@ -78,13 +78,14 @@ pub async fn quizzes_index(
     page::serve(app, req, move |req| quizzes_index_inner(req, course, cookie)).await
 }
 
-async fn quizzes_index_inner(req: Req, raw_course: String, cookie: Option<String>) -> Result<Response, Fallback> {
+async fn quizzes_index_inner(mut req: Req, raw_course: String, cookie: Option<String>) -> Result<Response, Fallback> {
     if raw_course.contains('.') {
         return Err(Fallback("quizzes#index format suffix"));
     }
     let Some(course_id) = parse_id(&raw_course)? else {
         return Err(Fallback("quizzes#index non-numeric course_id"));
     };
+    req.ctx.localized = true;
     let shell = if req.ctx.login.is_some() {
         Shell::load(&req).await?
     } else if login_redirect::anon_can_read_course(&req, course_id).await? {
@@ -597,12 +598,10 @@ async fn quizzes_index_inner(req: Req, raw_course: String, cookie: Option<String
     )
     .await?;
 
+    let l = shell.locale.as_str();
     let course_name = course_env.name.as_deref().unwrap_or("");
-    let title = if course_name.is_empty() {
-        "Quizzes".to_string()
-    } else {
-        format!("Quizzes: {course_name}")
-    };
+    let quizzes_title = crate::i18n::t(l, "quizzes.quizzes.index.page_titles", "Quizzes", &[]);
+    let title = format!("{quizzes_title}: {course_name}");
     let student_view_button = (ctx.can("use_student_view")
         && !ctx.tab_hidden(page::nav::TAB_QUIZZES))
     .then(|| format!("/courses/{course_id}/student_view/1"));
@@ -613,7 +612,10 @@ async fn quizzes_index_inner(req: Req, raw_course: String, cookie: Option<String
         css_bundles: vec!["quizzes"],
         env,
         body_classes: vec!["with_item_groups"],
-        crumbs: vec![Crumb::link("Quizzes", format!("/courses/{course_id}/quizzes"))],
+        crumbs: vec![Crumb::link(
+            crate::i18n::t(l, "crumbs.quizzes", "Quizzes", &[]),
+            format!("/courses/{course_id}/quizzes"),
+        )],
         active_tab: Some("quizzes"),
         context_in_env: true,
         content: String::new(),

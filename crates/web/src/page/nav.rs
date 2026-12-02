@@ -205,6 +205,8 @@ fn builtin_label_key(href: &str, css: &str, label: &str) -> Option<&'static str>
         ("apps", "Apps", "account.tab_apps"), ("admin_tools", "Admin Tools", "account.tab_admin_tools"),
         ("settings", "Settings", "account.tab_settings"), ("sis_import", "SIS Import", "account.tab_sis_import"),
         ("release_notes", "Release Notes", ""),
+        ("eportfolio_moderation", "ePortfolio Moderation", ""),
+        ("eportfolio_moderation", "ePortfolio Moderation (Legacy)", ""),
     ];
     const PROFILE: &[(&str, &str, &str)] = &[
         ("notifications", "Notifications", "user_profile.tabs.notifications"), ("files", "Files", "tabs.files"),

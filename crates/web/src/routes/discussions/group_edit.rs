@@ -61,7 +61,7 @@ fn flag_env<'a>(req: &'a Req, shell: &Shell) -> FlagEnv<'a> {
 }
 
 pub(crate) async fn group_topic_edit_or_new_inner(
-    req: Req,
+    mut req: Req,
     raw_group: String,
     raw_id: Option<String>,
     headers: axum::http::HeaderMap,
@@ -77,6 +77,7 @@ pub(crate) async fn group_topic_edit_or_new_inner(
         Some(ref s) => Some(parse_local_id(s, "topic_id")?),
         None => None,
     };
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     if !matches!(shell.time_zone.as_str(), "UTC" | "Etc/UTC") {
         return Err(Fallback("non-UTC user time zone"));
@@ -464,29 +465,49 @@ pub(crate) async fn group_topic_edit_or_new_inner(
     )
     .await?;
 
+    let l = shell.locale.as_str();
     let (active_tab, crumbs) = match &existing_topic {
         Some(topic) => {
             let (tab, sec) = if topic.is_announcement() {
-                ("announcements", Crumb::link("Announcements", format!("/groups/{group_id}/announcements")))
+                (
+                    "announcements",
+                    Crumb::link(
+                        crate::i18n::t(l, "crumbs.announcements", "Announcements", &[]),
+                        format!("/groups/{group_id}/announcements"),
+                    ),
+                )
             } else {
-                ("discussions", Crumb::link("Discussions", format!("/groups/{group_id}/discussion_topics")))
+                (
+                    "discussions",
+                    Crumb::link(
+                        crate::i18n::t(l, "crumbs.discussions", "Discussions", &[]),
+                        format!("/groups/{group_id}/discussion_topics"),
+                    ),
+                )
             };
             let tc = Crumb::link(
                 topic.title.clone().unwrap_or_default(),
                 format!("/groups/{group_id}/discussion_topics/{}", topic.id),
             );
-            (tab, vec![sec, tc, Crumb::text("Edit")])
+            (
+                tab,
+                vec![
+                    sec,
+                    tc,
+                    Crumb::text(crate::i18n::t(l, "discussion_topics.edit_crumb", "Edit", &[])),
+                ],
+            )
         }
         None => ("", vec![]),
     };
     let page_title = match (is_announcement, is_new) {
-        (true, true) => "New Announcement",
-        (true, false) => "Edit Announcement",
-        (false, true) => "New Discussion Topic",
-        (false, false) => "Edit Discussion Topic",
+        (true, true) => crate::i18n::t(l, "title.new_announcement", "New Announcement", &[]),
+        (true, false) => crate::i18n::t(l, "title.edit_announcement", "Edit Announcement", &[]),
+        (false, true) => crate::i18n::t(l, "title.new_topic", "New Discussion Topic", &[]),
+        (false, false) => crate::i18n::t(l, "title.edit_topic", "Edit Discussion Topic", &[]),
     };
     let page = ctx.page(Page {
-        title: Some(page_title.to_string()),
+        title: Some(page_title),
         js_bundles: vec!["discussion_topic_edit_v2"],
         css_bundles: vec!["discussions_index", "learning_outcomes", "conditional_release_editor"],
         env,

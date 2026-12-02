@@ -32,18 +32,23 @@ async fn index_html(State(app): State<AppState>, Path(raw_cid): Path<String>, re
     crate::page::serve(app, req, move |req| index_page(req, raw_cid)).await
 }
 
-const LEGACY_CONTENT: &str = "\
-  <form id=\"migrationConverterContainer\" class=\"form-horizontal\"></form>\n\
+fn legacy_content(locale: &str) -> String {
+    let uploading = crate::redirect::html_escape(&crate::i18n::t_inferred(locale, "Uploading...", &[]));
+    format!(
+        "  <form id=\"migrationConverterContainer\" class=\"form-horizontal\"></form>\n\
   <div id=\"migration_upload_progress_container\" style=\"width: 100%; display: none;\">\n\
     <div style=\"display: flex;\">\n\
-      <span>Uploading...&ensp;</span>\n\
+      <span>{uploading}&ensp;</span>\n\
       <span id=\"migration_upload_progress_bar\" style=\"flex-grow: 1;\"></span>\n\
     </div>\n\
   </div>\n\
-  <div id=\"progress\" class=\"span10\"></div>";
+  <div id=\"progress\" class=\"span10\"></div>"
+    )
+}
 
-async fn index_page(req: crate::page::Req, raw_cid: String) -> Result<Response, Fallback> {
+async fn index_page(mut req: crate::page::Req, raw_cid: String) -> Result<Response, Fallback> {
     let cid: i64 = raw_cid.parse().map_err(|_| Fallback("non-numeric id"))?;
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let pool = req.ctx.app.db.default_pool();
     let extra = &[
@@ -148,6 +153,7 @@ async fn index_page(req: crate::page::Req, raw_cid: String) -> Result<Response, 
     let show_select = show_course_copy_dropdown(pool, shell.user.id).await?;
     let missing_policy = db::course_missing_policy_enabled(pool, cid).await?;
 
+    let l = shell.locale.as_str();
     let mut env = Map::new();
     let content = if instui {
         env.insert("COURSE_ID".into(), json!(cid));
@@ -163,8 +169,8 @@ async fn index_page(req: crate::page::Req, raw_cid: String) -> Result<Response, 
         env.insert("CONTENT_MIGRATIONS_EXPIRE_DAYS".into(), json!(expire_days));
         // `datetime_string(date, :verbose)`; `Shell` and `CourseShell` keep
         // `Time.zone` at UTC.
-        env.insert("OLD_START_DATE".into(), json!(course.start_at.map(verbose_datetime)));
-        env.insert("OLD_END_DATE".into(), json!(course.conclude_at.map(verbose_datetime)));
+        env.insert("OLD_START_DATE".into(), json!(course.start_at.map(|dt| crate::i18n::datetime_string_verbose(l, dt))));
+        env.insert("OLD_END_DATE".into(), json!(course.conclude_at.map(|dt| crate::i18n::datetime_string_verbose(l, dt))));
         env.insert("SHOW_SELECT".into(), json!(show_select));
         env.insert("MISSING_POLICY_ENABLED".into(), json!(missing_policy));
         "<div id=\"instui_content_migrations\"></div>".to_string()
@@ -208,13 +214,14 @@ async fn index_page(req: crate::page::Req, raw_cid: String) -> Result<Response, 
             &[],
         )
         .await?;
+        let l = shell.locale.as_str();
         let mut select_options = vec![
-            json!({ "label": "Copy a Canvas Course", "id": "course_copy_importer" }),
-            json!({ "label": "Canvas Course Export Package", "id": "canvas_cartridge_importer" }),
-            json!({ "label": "Unzip .zip file into folder", "id": "zip_file_importer" }),
-            json!({ "label": "Common Cartridge 1.x Package", "id": "common_cartridge_importer" }),
-            json!({ "label": "Moodle 1.9/2.x", "id": "moodle_converter" }),
-            json!({ "label": "QTI .zip file", "id": "qti_converter" }),
+            json!({ "label": crate::i18n::t(l, "course_copy_file_description", "Copy a Canvas Course", &[]), "id": "course_copy_importer" }),
+            json!({ "label": crate::i18n::t(l, "canvas_cartridge_file_description", "Canvas Course Export Package", &[]), "id": "canvas_cartridge_importer" }),
+            json!({ "label": crate::i18n::t(l, "zip_file_file_description", "Unzip .zip file into folder", &[]), "id": "zip_file_importer" }),
+            json!({ "label": crate::i18n::t(l, "common_cartridge_file_description", "Common Cartridge 1.x Package", &[]), "id": "common_cartridge_importer" }),
+            json!({ "label": crate::i18n::t(l, "m2c_file_description", "Moodle 1.9/2.x", &[]), "id": "moodle_converter" }),
+            json!({ "label": crate::i18n::t(l, "qti_file_description", "QTI .zip file", &[]), "id": "qti_converter" }),
         ];
         for t in &tools {
             let s = canvas_policy::facts::Settings::parse(t.settings.as_deref());
@@ -251,8 +258,8 @@ async fn index_page(req: crate::page::Req, raw_cid: String) -> Result<Response, 
         env.insert("QUESTION_BANKS".into(), json!([]));
         env.insert("COURSE_ID".into(), json!(cid));
         env.insert("CONTENT_MIGRATIONS".into(), Value::Array(migrations_json));
-        env.insert("OLD_START_DATE".into(), json!(course.start_at.map(verbose_datetime)));
-        env.insert("OLD_END_DATE".into(), json!(course.conclude_at.map(verbose_datetime)));
+        env.insert("OLD_START_DATE".into(), json!(course.start_at.map(|dt| crate::i18n::datetime_string_verbose(l, dt))));
+        env.insert("OLD_END_DATE".into(), json!(course.conclude_at.map(|dt| crate::i18n::datetime_string_verbose(l, dt))));
         env.insert("SHOW_SELECT".into(), json!(show_select));
         env.insert("CONTENT_MIGRATIONS_EXPIRE_DAYS".into(), json!(expire_days));
         env.insert("QUIZZES_NEXT_ENABLED".into(), json!(quizzes_next_enabled));
@@ -264,16 +271,18 @@ async fn index_page(req: crate::page::Req, raw_cid: String) -> Result<Response, 
         env.insert("BLUEPRINT_ELIGIBLE_IMPORT".into(), json!(blueprint_eligible));
         env.insert("SHOW_BP_SETTINGS_IMPORT_OPTION".into(), json!(show_bp));
         env.insert("MISSING_POLICY_ENABLED".into(), json!(missing_policy));
-        LEGACY_CONTENT.to_string()
+        legacy_content(l)
     };
 
     insert_tutorial_js_env(&mut env, pool, &fenv, &shell, true, ctx.can("manage")).await?;
     env.insert("FOLDER_OPTIONS".into(), json!(folder_options));
 
-    let title = format!("Import Content: {}", course.name.as_deref().unwrap_or(""));
+    let l = shell.locale.as_str();
+    let import_title = crate::i18n::t(l, "content_migrations.index.page_title", "Import Content", &[]);
+    let title = crate::i18n::join_title(l, &[&import_title, course.name.as_deref().unwrap_or("")]);
     let page = ctx.page(Page {
         title: Some(title),
-        js_bundles: vec!["content_migrations"],
+        deferred_js_bundles: vec!["content_migrations"],
         css_bundles: vec!["content_migrations"],
         env,
         context_in_env: true,
@@ -325,16 +334,4 @@ async fn folder_options(pool: &PgPool, cid: i64) -> Result<String, Fallback> {
 
 async fn target(fenv: &Env<'_>, c: ContextRef) -> Result<Target, Fallback> {
     Target::load(fenv, c).await?.ok_or(Fallback("content_migrations#index flag target"))
-}
-
-/// `Utils::DatetimeRangePresenter` `:verbose` in UTC: the medium date
-/// (`%b %-d, %Y`), then `tiny` or `tiny_on_the_hour` time.
-fn verbose_datetime(dt: chrono::NaiveDateTime) -> String {
-    use chrono::Timelike;
-    let time = if dt.minute() == 0 {
-        dt.format("%-l%P")
-    } else {
-        dt.format("%-l:%M%P")
-    };
-    format!("{} at {}", dt.format("%b %-d, %Y"), time.to_string().trim())
 }

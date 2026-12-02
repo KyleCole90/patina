@@ -158,7 +158,7 @@ pub(crate) fn assignment_secure_params_jwt(jwt_key: &str) -> String {
 /// Shared implementation for `DiscussionTopicsController#new` (`raw_id: None`)
 /// and `#edit` (`raw_id: Some(id)`).
 pub(crate) async fn course_topic_edit_or_new_inner(
-    req: Req,
+    mut req: Req,
     raw_course: String,
     raw_id: Option<String>,
     headers: header::HeaderMap,
@@ -173,6 +173,7 @@ pub(crate) async fn course_topic_edit_or_new_inner(
         None => None,
     };
 
+    req.ctx.localized = true;
     let shell = if is_mobile_embed {
         Shell::load_allow_embed(&req).await?
     } else {
@@ -944,15 +945,16 @@ pub(crate) async fn course_topic_edit_or_new_inner(
         env.insert("CONDITIONAL_RELEASE_ENV".into(), Value::Object(m));
     }
 
+    let l = shell.locale.as_str();
     let (active_tab, crumbs) = if let Some(ref topic) = existing_topic {
         let sec = if topic.is_announcement() {
             Crumb::link(
-                "Announcements",
+                crate::i18n::t(l, "crumbs.announcements", "Announcements", &[]),
                 format!("/courses/{course_id}/announcements"),
             )
         } else {
             Crumb::link(
-                "Discussions",
+                crate::i18n::t(l, "crumbs.discussions", "Discussions", &[]),
                 format!("/courses/{course_id}/discussion_topics"),
             )
         };
@@ -966,7 +968,11 @@ pub(crate) async fn course_topic_edit_or_new_inner(
             } else {
                 "discussions"
             },
-            vec![sec, topic_crumb, Crumb::text("Edit")],
+            vec![
+                sec,
+                topic_crumb,
+                Crumb::text(crate::i18n::t(l, "discussion_topics.edit_crumb", "Edit", &[])),
+            ],
         )
     } else {
         // `#new` sets no active tab (`add_discussion_or_announcement_crumb` only runs on edit)
@@ -974,16 +980,16 @@ pub(crate) async fn course_topic_edit_or_new_inner(
     };
 
     let page_title = match (is_announcement, is_new) {
-        (true, true) => "New Announcement",
-        (true, false) => "Edit Announcement",
-        (false, true) => "New Discussion Topic",
-        (false, false) => "Edit Discussion Topic",
+        (true, true) => crate::i18n::t(l, "title.new_announcement", "New Announcement", &[]),
+        (true, false) => crate::i18n::t(l, "title.edit_announcement", "Edit Announcement", &[]),
+        (false, true) => crate::i18n::t(l, "title.new_topic", "New Discussion Topic", &[]),
+        (false, false) => crate::i18n::t(l, "title.edit_topic", "Edit Discussion Topic", &[]),
     };
 
     let page = ctx.page_k5_mode(
         &shell,
         Page {
-            title: Some(page_title.to_string()),
+            title: Some(page_title),
             js_bundles: vec!["discussion_topic_edit_v2"],
             css_bundles: vec![
                 "discussions_index",

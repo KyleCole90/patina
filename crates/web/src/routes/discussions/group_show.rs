@@ -95,7 +95,7 @@ fn unreadable_redirect(
 }
 
 pub(crate) async fn group_topic_show_inner(
-    req: Req,
+    mut req: Req,
     raw_group: String,
     raw_id: String,
     headers: header::HeaderMap,
@@ -107,6 +107,7 @@ pub(crate) async fn group_topic_show_inner(
     let is_mobile_embed = req.params.get("embed") == Some("true");
     let group_id = parse_local_id(&raw_group, "group_id")?;
     let topic_id = parse_local_id(&raw_id, "topic_id")?;
+    req.ctx.localized = true;
     let shell = if is_mobile_embed { Shell::load_allow_embed(&req).await? } else { Shell::load(&req).await? };
     if !matches!(shell.time_zone.as_str(), "UTC" | "Etc/UTC") {
         return Err(Fallback("non-UTC user time zone"));
@@ -562,32 +563,58 @@ pub(crate) async fn group_topic_show_inner(
     } else {
         None
     };
+    let l = shell.locale.as_str();
     if let Some(fc) = feed {
+        let atom_title = crate::i18n::t(
+            l,
+            "discussion_topics.discussion_atom_feed_title",
+            "Discussion Atom Feed",
+            &[],
+        );
         head_extra.push_str(&auto_discovery_link(
             "atom",
             &format!("/feeds/topics/{}/{fc}.atom", topic.id),
-            "Discussion Atom Feed",
+            &atom_title,
         ));
         if topic.podcast_enabled {
+            let rss_title = crate::i18n::t(
+                l,
+                "discussion_topics.discussion_podcast_feed_title",
+                "Discussion Podcast Feed",
+                &[],
+            );
             head_extra.push('\n');
             head_extra.push_str(&auto_discovery_link(
                 "rss",
                 &format!("/feeds/topics/{}/{fc}.rss", topic.id),
-                "Discussion Podcast Feed",
+                &rss_title,
             ));
         }
     }
 
     let title = topic.title.clone().unwrap_or_default();
     let (active_tab, section_crumb) = if topic.is_announcement() {
-        ("announcements", Crumb::link("Announcements", format!("/groups/{group_id}/announcements")))
+        (
+            "announcements",
+            Crumb::link(
+                crate::i18n::t(l, "crumbs.announcements", "Announcements", &[]),
+                format!("/groups/{group_id}/announcements"),
+            ),
+        )
     } else {
-        ("discussions", Crumb::link("Discussions", format!("/groups/{group_id}/discussion_topics")))
+        (
+            "discussions",
+            Crumb::link(
+                crate::i18n::t(l, "crumbs.discussions", "Discussions", &[]),
+                format!("/groups/{group_id}/discussion_topics"),
+            ),
+        )
     };
     let topic_crumb =
         Crumb::link(title.clone(), format!("/groups/{group_id}/discussion_topics/{}", topic.id));
+    let topic_prefix = crate::i18n::t(l, "titles.topic", "Topic", &[]);
     let page = ctx.page(Page {
-        title: Some(format!("Topic: {title}")),
+        title: Some(crate::i18n::join_title(l, &[&topic_prefix, &title])),
         js_bundles: vec!["discussion_topics_post"],
         css_bundles: vec!["discussions_index", "learning_outcomes", "enhanced_rubrics"],
         body_classes: if is_mobile_embed { vec!["mobile-embed"] } else { vec![] },

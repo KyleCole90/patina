@@ -913,12 +913,16 @@ struct Html {
 
 /// The before_actions in order: `check_ai_experiences_feature_flag` renders the
 /// 404, then `require_access_right` or `require_manage_rights` the 401.
-async fn html_gate(req: &Req, raw: &str, headers: &HeaderMap, manage_only: bool) -> Result<Result<Html, Response>, Fallback> {
+async fn html_gate(req: &mut Req, raw: &str, headers: &HeaderMap, manage_only: bool) -> Result<Result<Html, Response>, Fallback> {
+    req.ctx.localized = true;
     let h = load_html_course(req, raw).await?;
     if !h.enabled {
         return Ok(Err(render_404_page(req, &h.shell, h.ctx, headers).await?));
     }
     if !(h.can_manage || (!manage_only && h.read_as_member)) {
+        if h.shell.locale != "en" {
+            return Err(Fallback("ai_experiences unauthorized in a locale"));
+        }
         let opts = CourseUnauthOpts { halted_before_action: true, ..CourseUnauthOpts::default() };
         return Ok(Err(render_course_unauthorized(req, &h.shell, h.ctx, headers, opts).await?));
     }
@@ -926,16 +930,25 @@ async fn html_gate(req: &Req, raw: &str, headers: &HeaderMap, manage_only: bool)
 }
 
 /// `AiExperiencesController#render_404`: `shared/errors/404_message` in the course layout.
-async fn render_404_page(req: &Req, shell: &Shell, ctx: CourseShell, headers: &HeaderMap) -> Outcome {
+async fn render_404_page(req: &mut Req, shell: &Shell, ctx: CourseShell, headers: &HeaderMap) -> Outcome {
     // `send_broken_content!` reads the referer
     if headers.contains_key(axum::http::header::REFERER) {
         return Err(Fallback("ai_experiences 404 referer send_broken_content"));
     }
+    let l = shell.locale.as_str();
+    let heading = crate::redirect::html_escape(&crate::i18n::t(
+        l,
+        "shared.errors.404_message.headings.page",
+        "Page Not Found",
+        &[],
+    ));
     let page = ctx.page(Page {
-        title: Some("Page Not Found".into()),
+        title: Some(crate::i18n::t(l, "shared.errors.404_message.title", "Page Not Found", &[])),
         js_bundles: vec!["not_found_index"],
         css_bundles: vec!["not_found_index"],
-        content: "<div>\n  <div id=\"not_found_root\"></div>\n\n<div class=\"ic-Error-page\">\n  <h1>Page Not Found</h1>\n</div>\n</div>".into(),
+        content: format!(
+            "<div>\n  <div id=\"not_found_root\"></div>\n\n<div class=\"ic-Error-page\">\n  <h1>{heading}</h1>\n</div>\n</div>"
+        ),
         ..Page::default()
     });
     let mut res = page::render(req, shell, page).await?;
@@ -947,8 +960,8 @@ async fn render_404_page(req: &Req, shell: &Shell, ctx: CourseShell, headers: &H
     Ok(res)
 }
 
-async fn handle_html_index(req: Req, course_id_raw: String, headers: HeaderMap) -> Outcome {
-    let Html { shell, ctx, can_manage, read_as_member, .. } = match html_gate(&req, &course_id_raw, &headers, false).await? {
+async fn handle_html_index(mut req: Req, course_id_raw: String, headers: HeaderMap) -> Outcome {
+    let Html { shell, ctx, can_manage, read_as_member, .. } = match html_gate(&mut req, &course_id_raw, &headers, false).await? {
         Ok(h) => h,
         Err(res) => return Ok(res),
     };
@@ -964,15 +977,16 @@ async fn handle_html_index(req: Req, course_id_raw: String, headers: HeaderMap) 
             return Err(Fallback("sync_in_progress_index_statuses"));
         }
     }
+    let l = shell.locale.as_str();
     let mut env = Map::new();
     env.insert("COURSE_ID".into(), json!(course_id));
     let page = ctx.page(Page {
-        title: Some("AI Experiences".into()),
+        title: Some(crate::i18n::t(l, "page_title.ai_experiences", "AI Experiences", &[])),
         js_bundles: vec!["ai_experiences_index"],
         env,
         body_classes: vec!["with_item_groups"],
         keyboard_navigation: Some("true".into()),
-        crumbs: vec![Crumb::text("AI Experiences")],
+        crumbs: vec![Crumb::text(crate::i18n::t(l, "crumbs.ai_experiences", "AI Experiences", &[]))],
         active_tab: Some("ai_experiences"),
         content: "\n\n<div id=\"ai-experiences-index\"></div>".into(),
         ..Page::default()
@@ -980,8 +994,8 @@ async fn handle_html_index(req: Req, course_id_raw: String, headers: HeaderMap) 
     page::render(&req, &shell, page).await
 }
 
-async fn handle_html_show(req: Req, course_id_raw: String, id_raw: String, headers: HeaderMap) -> Outcome {
-    let Html { shell, ctx, can_manage, read_as_member, .. } = match html_gate(&req, &course_id_raw, &headers, false).await? {
+async fn handle_html_show(mut req: Req, course_id_raw: String, id_raw: String, headers: HeaderMap) -> Outcome {
+    let Html { shell, ctx, can_manage, read_as_member, .. } = match html_gate(&mut req, &course_id_raw, &headers, false).await? {
         Ok(h) => h,
         Err(res) => return Ok(res),
     };
@@ -1001,6 +1015,7 @@ async fn handle_html_show(req: Req, course_id_raw: String, id_raw: String, heade
     }
     let context_file_upload =
         page_course_flag(&req, &shell, course_id, "ai_experiences_context_file_upload").await?;
+    let l = shell.locale.as_str();
     let mut env = Map::new();
     env.insert("COURSE_ID".into(), json!(course_id));
     env.insert("AI_EXPERIENCE_ID".into(), json!(exp.id));
@@ -1013,7 +1028,10 @@ async fn handle_html_show(req: Req, course_id_raw: String, id_raw: String, heade
             json!(context_file_upload),
         )],
         crumbs: vec![
-            Crumb::link("AI Experiences", format!("/courses/{course_id}/ai_experiences")),
+            Crumb::link(
+                crate::i18n::t(l, "crumbs.ai_experiences", "AI Experiences", &[]),
+                format!("/courses/{course_id}/ai_experiences"),
+            ),
             Crumb::text(exp.title),
         ],
         active_tab: Some("ai_experiences"),
@@ -1023,19 +1041,20 @@ async fn handle_html_show(req: Req, course_id_raw: String, id_raw: String, heade
     page::render(&req, &shell, page).await
 }
 
-async fn handle_html_new(req: Req, course_id_raw: String, headers: HeaderMap) -> Outcome {
-    let Html { shell, ctx, .. } = match html_gate(&req, &course_id_raw, &headers, true).await? {
+async fn handle_html_new(mut req: Req, course_id_raw: String, headers: HeaderMap) -> Outcome {
+    let Html { shell, ctx, .. } = match html_gate(&mut req, &course_id_raw, &headers, true).await? {
         Ok(h) => h,
         Err(res) => return Ok(res),
     };
     let course_id = ctx.course.id;
     let context_file_upload =
         page_course_flag(&req, &shell, course_id, "ai_experiences_context_file_upload").await?;
+    let l = shell.locale.as_str();
     let mut env = Map::new();
     env.insert("COURSE_ID".into(), json!(course_id));
     env.insert("CONTEXT_FILE_MAX_SIZE_MB".into(), json!(CONTEXT_FILE_MAX_SIZE_MB));
     let page = ctx.page(Page {
-        title: Some("New AI Experience".into()),
+        title: Some(crate::i18n::t(l, "page_title.new_ai_experience", "New AI Experience", &[])),
         js_bundles: vec!["ai_experiences_edit"],
         env,
         extra_features: vec![(
@@ -1045,8 +1064,11 @@ async fn handle_html_new(req: Req, course_id_raw: String, headers: HeaderMap) ->
         body_classes: vec!["with_item_groups"],
         keyboard_navigation: Some("true".into()),
         crumbs: vec![
-            Crumb::link("AI Experiences", format!("/courses/{course_id}/ai_experiences")),
-            Crumb::text("New AI Experience"),
+            Crumb::link(
+                crate::i18n::t(l, "crumbs.ai_experiences", "AI Experiences", &[]),
+                format!("/courses/{course_id}/ai_experiences"),
+            ),
+            Crumb::text(crate::i18n::t(l, "crumbs.new_ai_experience", "New AI Experience", &[])),
         ],
         active_tab: Some("ai_experiences"),
         content: "\n\n<div id=\"ai-experience-edit\"></div>".into(),
@@ -1055,8 +1077,8 @@ async fn handle_html_new(req: Req, course_id_raw: String, headers: HeaderMap) ->
     page::render(&req, &shell, page).await
 }
 
-async fn handle_html_edit(req: Req, course_id_raw: String, id_raw: String, headers: HeaderMap) -> Outcome {
-    let Html { shell, ctx, .. } = match html_gate(&req, &course_id_raw, &headers, true).await? {
+async fn handle_html_edit(mut req: Req, course_id_raw: String, id_raw: String, headers: HeaderMap) -> Outcome {
+    let Html { shell, ctx, .. } = match html_gate(&mut req, &course_id_raw, &headers, true).await? {
         Ok(h) => h,
         Err(res) => return Ok(res),
     };
@@ -1073,12 +1095,18 @@ async fn handle_html_edit(req: Req, course_id_raw: String, id_raw: String, heade
     }
     let context_file_upload =
         page_course_flag(&req, &shell, course_id, "ai_experiences_context_file_upload").await?;
+    let l = shell.locale.as_str();
     let mut env = Map::new();
     env.insert("COURSE_ID".into(), json!(course_id));
     env.insert("AI_EXPERIENCE_ID".into(), json!(id_raw));
     env.insert("CONTEXT_FILE_MAX_SIZE_MB".into(), json!(CONTEXT_FILE_MAX_SIZE_MB));
     let page = ctx.page(Page {
-        title: Some(format!("Edit {}", exp.title)),
+        title: Some(crate::i18n::t(
+            l,
+            "page_title.edit_ai_experience",
+            "Edit %{title}",
+            &[("title", &exp.title)],
+        )),
         js_bundles: vec!["ai_experiences_edit"],
         env,
         extra_features: vec![(
@@ -1088,7 +1116,10 @@ async fn handle_html_edit(req: Req, course_id_raw: String, id_raw: String, heade
         body_classes: vec!["with_item_groups"],
         keyboard_navigation: Some("true".into()),
         crumbs: vec![
-            Crumb::link("AI Experiences", format!("/courses/{course_id}/ai_experiences")),
+            Crumb::link(
+                crate::i18n::t(l, "crumbs.ai_experiences", "AI Experiences", &[]),
+                format!("/courses/{course_id}/ai_experiences"),
+            ),
             Crumb::text(exp.title),
         ],
         active_tab: Some("ai_experiences"),

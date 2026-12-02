@@ -68,11 +68,12 @@ pub async fn assignments_index(
     page::serve(app, req, move |req| assignments_index_inner(req, course, headers)).await
 }
 
-async fn assignments_index_inner(req: Req, raw_course: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
+async fn assignments_index_inner(mut req: Req, raw_course: String, headers: axum::http::HeaderMap) -> Result<Response, Fallback> {
     if raw_course.contains('.') {
         return Err(Fallback("assignments#index format suffix"));
     }
     let course_id = parse_id(&raw_course, "course_id")?;
+    req.ctx.localized = true;
     let shell = if req.ctx.login.is_some() {
         Shell::load_k5(&req).await?
     } else if login_redirect::anon_can_read_course(&req, course_id).await? {
@@ -430,12 +431,10 @@ async fn assignments_index_inner(req: Req, raw_course: String, headers: axum::ht
         }
     }
 
+    let l = shell.locale.as_str();
     let course_name = course_env.name.as_deref().unwrap_or("");
-    let title = if course_name.is_empty() {
-        "Assignments".to_string()
-    } else {
-        format!("Assignments: {course_name}")
-    };
+    let title_assignments = crate::i18n::t(l, "titles.assignments", "Assignments", &[]);
+    let title = crate::i18n::join_title(l, &[&title_assignments, course_name]);
     let student_view_button = (ctx.can("use_student_view")
         && !ctx.tab_hidden(page::nav::TAB_ASSIGNMENTS))
     .then(|| format!("/courses/{course_id}/student_view/1"));
@@ -463,7 +462,10 @@ async fn assignments_index_inner(req: Req, raw_course: String, headers: axum::ht
             env,
             body_classes: vec!["with_item_groups"],
             keyboard_navigation: Some("true".into()),
-            crumbs: vec![Crumb::link("Assignments", format!("/courses/{course_id}/assignments"))],
+            crumbs: vec![Crumb::link(
+                crate::i18n::t(l, "crumbs.assignments", "Assignments", &[]),
+                format!("/courses/{course_id}/assignments"),
+            )],
             active_tab: Some("assignments"),
             context_in_env: true,
             content: "\n<div id=\"hidden\"></div>\n".into(),

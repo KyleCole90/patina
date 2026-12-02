@@ -29,7 +29,7 @@ pub async fn group_finished(State(app): State<AppState>, Path((id, _tool)): Path
 }
 
 /// `external_tools/finished.html.erb`
-fn content(req: &page::Req) -> Result<String, Fallback> {
+fn content(req: &page::Req, locale: &str) -> Result<String, Fallback> {
     let param = |k: &str| -> Result<Option<String>, Fallback> {
         match req.params.value(k) {
             None => Ok(None),
@@ -37,22 +37,41 @@ fn content(req: &page::Req) -> Result<String, Fallback> {
         }
     };
     let body = match param("lti_errormsg")? {
-        Some(err) => format!(
-            "    <h2>Tool Failed to Load</h2>\n    There was a problem loading the specified tool. Please contact your administrator if these problems persist.\n    <div class=\"error\" style=\"color: #a40; margin-top: 20px;\">\n      {}\n    </div>\n",
-            esc(&err)
-        ),
-        None => format!(
-            "    <h2>Tool Use Finished</h2>\n    You are free to navigate away from this page.\n    <div class=\"error\" style=\"color: #a40; margin-top: 20px;\">\n      {}\n    </div>\n",
-            esc(&param("lti_msg")?.unwrap_or_default())
-        ),
+        Some(err) => {
+            let title = esc(&crate::i18n::t(locale, "external_tools.finished.load_failure_title", "Tool Failed to Load", &[]));
+            let msg = esc(&crate::i18n::t(
+                locale,
+                "external_tools.finished.load_failure_message",
+                "There was a problem loading the specified tool. Please contact your administrator if these problems persist.",
+                &[],
+            ));
+            format!(
+                "    <h2>{title}</h2>\n    {msg}\n    <div class=\"error\" style=\"color: #a40; margin-top: 20px;\">\n      {}\n    </div>\n",
+                esc(&err)
+            )
+        }
+        None => {
+            let title = esc(&crate::i18n::t(locale, "external_tools.finished.load_success_title", "Tool Use Finished", &[]));
+            let msg = esc(&crate::i18n::t(
+                locale,
+                "external_tools.finished.load_success_message",
+                "You are free to navigate away from this page.",
+                &[],
+            ));
+            format!(
+                "    <h2>{title}</h2>\n    {msg}\n    <div class=\"error\" style=\"color: #a40; margin-top: 20px;\">\n      {}\n    </div>\n",
+                esc(&param("lti_msg")?.unwrap_or_default())
+            )
+        }
     };
     Ok(format!("\n\n<div style=\"margin: 50px auto; width: 400px;\">\n{body}</div>\n"))
 }
 
-async fn finished(req: page::Req, kind: Ctx, raw_id: String) -> Result<Response, Fallback> {
+async fn finished(mut req: page::Req, kind: Ctx, raw_id: String) -> Result<Response, Fallback> {
     let id = canvas_core::id::GlobalId::parse(&raw_id).ok_or(Fallback("non-numeric context id"))?.local();
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
-    let mut page = Page { content: content(&req)?, no_headers: true, ..Page::default() };
+    let mut page = Page { content: content(&req, &shell.locale)?, no_headers: true, ..Page::default() };
     // `require_context`, then `require_access_to_context`
     page = match kind {
         Ctx::Course => {

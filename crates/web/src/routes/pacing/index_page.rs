@@ -24,8 +24,9 @@ use crate::api::Fallback;
 use crate::page::{self, CourseShell, Crumb, Owner, Page, Req, Shell};
 use crate::policy_flags::PolicyFlags;
 
-pub async fn course_pacing_page(req: Req, raw_course: String) -> Result<Response, Fallback> {
+pub async fn course_pacing_page(mut req: Req, raw_course: String) -> Result<Response, Fallback> {
     let course_id: i64 = raw_course.parse().map_err(|_| Fallback("non-numeric id"))?;
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let extra_rights: &[&'static str] = &[
         "manage_course_content_add",
@@ -311,12 +312,14 @@ pub async fn course_pacing_page(req: Req, raw_course: String) -> Result<Response
     env.insert("PACES_PUBLISHING".into(), Value::Array(paces_publishing));
     env.insert("CONTEXT_URL_ROOT".into(), json!(format!("/courses/{course_id}")));
 
+    let l = shell.locale.as_str();
+    let pacing_label = crate::i18n::t_inferred(l, "Course Pacing", &[]);
     let page = ctx.page(Page {
-        title: Some("Course Pacing".into()),
+        title: Some(pacing_label.clone()),
         js_bundles: vec!["course_paces"],
         css_bundles: vec!["course_paces"],
         env,
-        crumbs: vec![Crumb::text("Course Pacing")],
+        crumbs: vec![Crumb::text(pacing_label)],
         active_tab: Some("course_paces"),
         context_in_env: true,
         content: r#"<div id="course_paces"></div>"#.into(),

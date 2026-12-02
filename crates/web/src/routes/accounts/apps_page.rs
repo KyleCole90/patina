@@ -23,7 +23,8 @@ pub async fn index_path(
     page::serve(app, req, move |req| index_page(req, account_id)).await
 }
 
-async fn index_page(req: Req, account_raw: String) -> Result<Response, Fallback> {
+async fn index_page(mut req: Req, account_raw: String) -> Result<Response, Fallback> {
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let account_id: i64 = account_raw.parse().map_err(|_| Fallback("apps non-numeric account id"))?;
     if account_id == shell.site_admin {
@@ -83,6 +84,7 @@ async fn index_page(req: Req, account_raw: String) -> Result<Response, Fallback>
         return Err(Fallback("apps turnitin asset processor client id"));
     }
 
+    let l = shell.locale.as_str();
     let mut env = Map::new();
     env.insert(
         "LTI_USAGE".into(),
@@ -91,7 +93,7 @@ async fn index_page(req: Req, account_raw: String) -> Result<Response, Fallback>
             "region": null,
             "canvasBaseUrl": shell.base_url,
             "firstName": shell.user.short_name(),
-            "locale": "en",
+            "locale": l,
             "rootAccountId": account_id,
             "rootAccountUuid": root.uuid,
             "isPremiumAccount": on("lti_usage_premium"),
@@ -109,7 +111,7 @@ async fn index_page(req: Req, account_raw: String) -> Result<Response, Fallback>
     env.insert("ACCOUNT_IS_SITE_ADMIN".into(), json!(false));
 
     let page = ctx.page(Page {
-        title: Some("Apps".into()),
+        title: Some(crate::i18n::t(l, "lti.registrations.index.title", "Apps", &[])),
         active_tab: Some("apps"),
         js_bundles: vec!["lti_registrations"],
         css_bundles: vec!["lti_registrations"],

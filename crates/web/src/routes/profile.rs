@@ -25,11 +25,12 @@ const PUSH_CATEGORIES: &str = "announcement,appointment_availability,appointment
 calendar,conversation_message,course_content,discussion_mention,reported_reply,due_date,grading,\
 invitation,student_appointment_signups,submission_comment,discussion,discussion_entry";
 
-async fn communication_page(req: Req) -> Result<Response, Fallback> {
+async fn communication_page(mut req: Req) -> Result<Response, Fallback> {
     // `require_password_session`
     if req.ctx.session.as_ref().is_some_and(|s| s.used_remember_me_token) {
         return Err(Fallback("require_password_session"));
     }
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     // reject_student_view_student
     if shell.fake_student() {
@@ -50,19 +51,29 @@ async fn communication_page(req: Req) -> Result<Response, Fallback> {
     let categories = canvas_db::settings::get(pool, "allowed_push_notification_categories")
         .await?
         .unwrap_or_else(|| PUSH_CATEGORIES.into());
+    let l = shell.locale.as_str();
     let grading = canvas_db::notifications::first_in_category(pool, "Grading").await?;
     let send_scores = match grading {
         Some(id) if shell.root_settings.not_false("allow_sending_scores_in_emails") => json!({
             "name": "send_scores_in_emails",
             "value": yaml_scalar(&shell.prefs, "send_scores_in_emails")?,
-            "label": "Include scores when alerting about grades.\nIf your email is not an institution email this means sensitive content will be sent outside of the institution.",
+            "label": crate::i18n::t(
+                l,
+                "include_scores_when_alerting_about_grades_if_your__b221c2c8",
+                "Include scores when alerting about grades.\nIf your email is not an institution email this means sensitive content will be sent outside of the institution.",
+                &[],
+            ),
             "id": format!("cat_{id}_option"),
         }),
         _ => Value::Null,
     };
     let login_account = canvas_db::users::first_login_account(pool, shell.user.id).await?.unwrap_or(0);
     let (weekday, start, end) =
-        weekly_range(req.ctx.clock.now(), weekly_bucket(shell.shard, login_account, shell.user.id));
+        weekly_range(l, req.ctx.clock.now(), weekly_bucket(shell.shard, login_account, shell.user.id));
+    let daily_dt = NaiveDate::from_ymd_opt(2020, 1, 1)
+        .expect("date")
+        .and_hms_opt(18, 0, 0)
+        .expect("6pm");
     let mut env = serde_json::Map::new();
     env.insert(
         "NOTIFICATION_PREFERENCES_OPTIONS".into(),
@@ -70,7 +81,7 @@ async fn communication_page(req: Req) -> Result<Response, Fallback> {
             "allowed_push_categories": categories.split(',').collect::<Vec<_>>(),
             "send_scores_in_emails_text": send_scores,
             // 6pm in the user's zone, America/Denver for a user without one
-            "daily_notification_time": "6pm",
+            "daily_notification_time": crate::i18n::time_string(l, daily_dt),
             "weekly_notification_range": { "weekday": weekday, "start_time": start, "end_time": end },
             "read_privacy_info": yaml_scalar(&shell.prefs, "read_notification_privacy_info")?,
             "account_privacy_notice": yaml_scalar(&shell.root_settings, "external_notification_warning")?,
@@ -78,10 +89,18 @@ async fn communication_page(req: Req) -> Result<Response, Fallback> {
     );
     let short_name = shell.user.short_name().to_string();
     let page = Page {
-        title: Some("Notification Settings".into()),
+        title: Some(crate::i18n::t(
+            l,
+            "profile.account_notification_settings_title",
+            "Notification Settings",
+            &[],
+        )),
         js_bundles: vec!["account_notification_settings"],
         env,
-        crumbs: vec![Crumb::link(short_name, "/profile"), Crumb::text("Notification Settings")],
+        crumbs: vec![
+            Crumb::link(short_name, "/profile"),
+            Crumb::text(crate::i18n::t_inferred(l, "Notification Settings", &[])),
+        ],
         tabs: Some(nav::profile_tabs(&shell)),
         active_tab: Some("notifications"),
         context_asset: Some(format!("user_{}", shell.user.id)),
@@ -92,8 +111,10 @@ async fn communication_page(req: Req) -> Result<Response, Fallback> {
     page::render(&req, &shell, page).await
 }
 
-async fn past_global_announcements_page(req: Req) -> Result<Response, Fallback> {
+async fn past_global_announcements_page(mut req: Req) -> Result<Response, Fallback> {
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
+    let l = shell.locale.as_str();
     let pool = req.ctx.app.db.default_pool();
     // `html_to_string`: the user's notifications, current and from the near
     // past, each in pages of 5 rendered `@for_display`
@@ -102,6 +123,9 @@ async fn past_global_announcements_page(req: Req) -> Result<Response, Fallback> 
         .ok_or(Fallback("root account row"))?;
     let list =
         crate::routes::accounts::notifications_for_user_and_account(&req.ctx, shell.user.id, &root_row, true).await?;
+    if !list.is_empty() && l != "en" {
+        return Err(Fallback("past_global_announcements non-empty in locale"));
+    }
     let now = req.ctx.clock.now_naive();
     let (current, past): (Vec<_>, Vec<_>) = list.into_iter().partition(|n| n.end_at >= now);
     let mut pages = serde_json::Map::new();
@@ -121,7 +145,10 @@ async fn past_global_announcements_page(req: Req) -> Result<Response, Fallback> 
     let page = Page {
         js_bundles: vec!["past_global_announcements"],
         env,
-        crumbs: vec![Crumb::link(short_name, "/profile"), Crumb::text("Global Announcements")],
+        crumbs: vec![
+            Crumb::link(short_name, "/profile"),
+            Crumb::text(crate::i18n::t_inferred(l, "Global Announcements", &[])),
+        ],
         tabs: Some(nav::profile_tabs(&shell)),
         active_tab: Some("past_global_announcements"),
         instui_topnav: true,
@@ -153,7 +180,7 @@ fn weekly_bucket(shard: i64, login_account: i64, user: i64) -> i64 {
 /// `User#weekly_notification_range` as the page prints it: the UTC weekday,
 /// and the start and end hours in America/Denver. The range is taken in
 /// January, so Eastern is UTC-5 and Denver UTC-7 with no DST.
-fn weekly_range(now: DateTime<Utc>, bucket: i64) -> (String, String, String) {
+fn weekly_range(locale: &str, now: DateTime<Utc>, bucket: i64) -> (String, String, String) {
     const EST: i64 = -5;
     const MST: i64 = -7;
     let year = (now + Duration::hours(EST)).year();
@@ -165,17 +192,12 @@ fn weekly_range(now: DateTime<Utc>, bucket: i64) -> (String, String, String) {
     let target = saturday + Duration::minutes(bucket) - Duration::minutes(30);
     let start = target.with_minute(0).and_then(|t| t.with_second(0)).expect("on the hour");
     let end = start + Duration::hours(2);
-    let tiny = |t: DateTime<Utc>| {
-        let h = (t + Duration::hours(MST)).hour();
-        let (h12, ampm) = match h {
-            0 => (12, "am"),
-            1..=11 => (h, "am"),
-            12 => (12, "pm"),
-            _ => (h - 12, "pm"),
-        };
-        format!("{h12}{ampm}")
-    };
-    (start.format("%A").to_string(), tiny(start), tiny(end))
+    let tiny = |t: DateTime<Utc>| crate::i18n::time_string(locale, (t + Duration::hours(MST)).naive_utc());
+    (
+        crate::i18n::date_format(locale, start.naive_utc(), "weekday", "%A"),
+        tiny(start),
+        tiny(end),
+    )
 }
 
 #[cfg(test)]
@@ -187,6 +209,6 @@ mod tests {
         // Rails printed Saturday 2am-4am for user 24791, login account 13426, shard 86
         let bucket = weekly_bucket(86, 13426, 24791);
         let now = Utc.with_ymd_and_hms(2026, 11, 23, 7, 0, 0).unwrap();
-        assert_eq!(weekly_range(now, bucket), ("Saturday".into(), "2am".into(), "4am".into()));
+        assert_eq!(weekly_range("en", now, bucket), ("Saturday".into(), "2am".into(), "4am".into()));
     }
 }

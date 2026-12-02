@@ -20,8 +20,9 @@ fn default_scheme_pairs() -> Value {
 }
 
 /// `GET /accounts/:account_id/grading_standards` (HTML).
-pub async fn account_grading_standards(req: Req, account: String) -> Result<Response, Fallback> {
+pub async fn account_grading_standards(mut req: Req, account: String) -> Result<Response, Fallback> {
     let account = id(&account)?;
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let ctx = AccountShell::load(&req, &shell, account, &["manage_grading_schemes"]).await?;
     if !ctx.can("manage_grading_schemes") {
@@ -49,11 +50,15 @@ pub async fn account_grading_standards(req: Req, account: String) -> Result<Resp
         "DELETE_GRADING_PERIOD_URL".into(),
         json!(format!("{base}/api/v1/accounts/{account}/grading_periods/%7B%7B%20id%20%7D%7D")),
     );
+    let l = shell.locale.as_str();
     let page = ctx.page(Page {
-        title: Some("Grading Standards".into()),
+        title: Some(crate::i18n::t(l, "grading_standards.account_index.title", "Grading Standards", &[])),
         css_bundles: vec!["grading_standards", "grading_period_sets", "enrollment_terms"],
         env,
-        crumbs: vec![Crumb::link("Grading", format!("/accounts/{account}/grading_standards"))],
+        crumbs: vec![Crumb::link(
+            crate::i18n::t(l, "crumbs.grading_standards", "Grading", &[]),
+            format!("/accounts/{account}/grading_standards"),
+        )],
         active_tab: Some("grading_standards"),
         content: r#"<div id="react_grading_tabs"></div>"#.into(),
         ..Page::default()
@@ -62,8 +67,9 @@ pub async fn account_grading_standards(req: Req, account: String) -> Result<Resp
 }
 
 /// `GET /courses/:course_id/grading_standards` (HTML).
-pub async fn course_grading_standards(req: Req, course: String) -> Result<Response, Fallback> {
+pub async fn course_grading_standards(mut req: Req, course: String) -> Result<Response, Fallback> {
     let course_id = id(&course)?;
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load(&req, &shell, course_id, &["manage_grading_schemes"]).await?;
     if !ctx.can("manage_grading_schemes") {
@@ -90,12 +96,16 @@ pub async fn course_grading_standards(req: Req, course: String) -> Result<Respon
     env.insert("CONTEXT_SETTINGS_URL".into(), json!(format!("/courses/{course_id}/settings")));
     env.insert("GRADING_PERIODS_URL".into(), json!(format!("{base}/api/v1/courses/{course_id}/grading_periods")));
     env.insert("GRADING_PERIODS_WEIGHTED".into(), json!(weighted));
+    let l = shell.locale.as_str();
     let page = ctx.page(Page {
-        title: Some("Grading Standards".into()),
+        title: Some(crate::i18n::t(l, "grading_standards.course_index.title", "Grading Standards", &[])),
         js_bundles: vec!["course_grading_standards"],
         css_bundles: vec!["grading_standards", "grading_periods"],
         env,
-        crumbs: vec![Crumb::link("Grading", format!("/courses/{course_id}/grading_standards"))],
+        crumbs: vec![Crumb::link(
+            crate::i18n::t(l, "crumbs.grading_standards", "Grading", &[]),
+            format!("/courses/{course_id}/grading_standards"),
+        )],
         active_tab: Some("grading_standards"),
         content: r#"<div id="react_grading_tabs"></div>"#.into(),
         ..Page::default()
@@ -104,8 +114,9 @@ pub async fn course_grading_standards(req: Req, course: String) -> Result<Respon
 }
 
 /// `GET /accounts/:account_id/grading_settings(/*path)` (HTML).
-pub async fn account_grading_settings(req: Req, account: String) -> Result<Response, Fallback> {
+pub async fn account_grading_settings(mut req: Req, account: String) -> Result<Response, Fallback> {
     let account = id(&account)?;
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let ctx = AccountShell::load(&req, &shell, account, &["read_as_admin"]).await?;
     if !ctx.can("read_as_admin") {
@@ -128,11 +139,15 @@ pub async fn account_grading_settings(req: Req, account: String) -> Result<Respo
     env.insert("IS_ROOT_ACCOUNT".into(), json!(true));
     env.insert("ROOT_ACCOUNT_ID".into(), json!(account.to_string()));
     env.insert("DEFAULT_ACCOUNT_GRADING_SCHEME_ENABLED".into(), json!(default_acct));
+    let l = shell.locale.as_str();
     let page = ctx.page(Page {
         title: None,
         css_bundles: vec!["grading_period_sets", "enrollment_terms"],
         env,
-        crumbs: vec![Crumb::link("Grading", format!("/accounts/{account}/grading_settings"))],
+        crumbs: vec![Crumb::link(
+            crate::i18n::t(l, "crumbs.grading_settings", "Grading", &[]),
+            format!("/accounts/{account}/grading_settings"),
+        )],
         active_tab: Some("grading_standards"),
         content: String::new(),
         ..Page::default()

@@ -815,7 +815,8 @@ async fn account_accessibility_html(
     crate::page::serve(app, req, move |req| account_accessibility_page(req, raw_account)).await
 }
 
-async fn account_accessibility_page(req: Req, raw_account: String) -> Result<Response, Fallback> {
+async fn account_accessibility_page(mut req: Req, raw_account: String) -> Result<Response, Fallback> {
+    req.ctx.localized = true;
     let shell = Shell::load(&req).await?;
     let pool = req.ctx.app.db.default_pool();
     let aid = match raw_account.as_str() {
@@ -853,13 +854,16 @@ async fn account_accessibility_page(req: Req, raw_account: String) -> Result<Res
     if !enabled {
         return Err(Fallback("account accessibility unauthorized"));
     }
+    let l = shell.locale.as_str();
+    let a11y_label = crate::i18n::t_inferred(l, "Accessibility", &[]);
     let page = ctx.page(HtmlPage {
-        title: Some("Accessibility".into()),
-        crumbs: vec![Crumb::text("Accessibility")],
+        title: Some(a11y_label.clone()),
+        crumbs: vec![Crumb::text(a11y_label)],
         instui_topnav: true,
         active_tab: Some("accessibility"),
         js_bundles: vec!["accessibility_course_statistics"],
         content: String::new(),
+        js_env_from_view: true,
         ..HtmlPage::default()
     });
     crate::page::render(&req, &shell, page).await
