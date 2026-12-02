@@ -184,12 +184,12 @@ async fn generate_sessionless_launch_action(e: &Env<'_>, ctx: ContextKind) -> Ou
                 if asgn.context_type != "Course" || asgn.context_id != course.id || asgn.workflow_state == "deleted" {
                     return e.render(ApiError::NotFound);
                 }
-                let is_admin = e.grants_course(course.id, "manage_assignments").await?
-                    || e.grants_course(course.id, "read_as_admin").await?;
-                if !is_admin && asgn.workflow_state != "published" {
+                if asgn.workflow_state != "published" && !e.grants_course(course.id, "read_as_admin").await? {
                     return e.render(e.unauthorized_error());
                 }
-                if !is_admin && e.grants_course(course.id, "participate_as_student").await? {
+                // Rails also asks for Course#manage_assignments, a right Course no
+                // longer defines, so that half of its check is always false.
+                if e.grants_course(course.id, "participate_as_student").await? {
                     return Err(Fallback("student assessment submit check"));
                 }
                 let Some(tag) = db::find_assignment_external_tool_tag(e.pool, asgn.id).await? else {

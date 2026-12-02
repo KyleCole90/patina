@@ -15,7 +15,7 @@ use crate::api::Fallback;
 use crate::page::{self, AccountShell, CourseShell, Req, Shell};
 use crate::routes::ported;
 
-const NQ_RIGHTS: &[&'static str] = &["read", "participate_as_student", "manage_assignments"];
+const NQ_RIGHTS: &[&'static str] = &["read", "participate_as_student"];
 
 pub fn routes() -> Router<AppState> {
     Router::new()
