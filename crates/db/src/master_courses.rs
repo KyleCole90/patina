@@ -1284,6 +1284,48 @@ pub async fn default_shard_label(pool: &PgPool) -> Result<String, sqlx::Error> {
     Ok(if id > 0 { id.to_string() } else { "default".to_string() })
 }
 
+/// Removes `:syllabus_master_template_id` from `courses.settings` YAML if present.
+/// Returns `true` if the key was present and cleared.
+pub async fn clear_syllabus_master_template_id(
+    pool: &PgPool,
+    course_id: i64,
+    now: NaiveDateTime,
+) -> Result<bool, sqlx::Error> {
+    let raw: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT settings FROM public.courses WHERE id = $1",
+    )
+    .bind(course_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some(Some(yaml_str)) = raw else {
+        return Ok(false);
+    };
+    let Ok(val) = yaml::decode(&yaml_str) else {
+        return Ok(false);
+    };
+    let mut entries = match val {
+        yaml::Value::Hash(e) | yaml::Value::HashWithIndifferentAccess(e) => e,
+        _ => return Ok(false),
+    };
+    let before = entries.len();
+    entries.retain(|(k, _)| {
+        !matches!(k, yaml::Value::Symbol(s) | yaml::Value::Str(s) if s == "syllabus_master_template_id")
+    });
+    if entries.len() == before {
+        return Ok(false);
+    }
+    let encoded = yaml::encode(&yaml::Value::Hash(entries));
+    sqlx::query(
+        "UPDATE public.courses SET settings = $2, updated_at = $3 WHERE id = $1",
+    )
+    .bind(course_id)
+    .bind(encoded)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(true)
+}
+
 /// `MasterCourses::MasterTemplate#destroy_subscriptions`
 /// Soft-deletes active child subscriptions, unlinks syllabus templates, and prepends
 /// `deletedsub_<sub_id>_` to migration_ids on child_content_tags and content tables.
@@ -1315,16 +1357,8 @@ pub async fn destroy_subscriptions_for_template(
         .execute(pool)
         .await?;
 
-        // `unlink_syllabus!`: only touches updated_at if syllabus_master_template_id was set
-        sqlx::query(
-            "UPDATE public.courses
-             SET syllabus_master_template_id = NULL, updated_at = $2
-             WHERE id = $1 AND syllabus_master_template_id IS NOT NULL",
-        )
-        .bind(child_course_id)
-        .bind(now)
-        .execute(pool)
-        .await?;
+        // `unlink_syllabus!`: removes `:syllabus_master_template_id` from `courses.settings` YAML
+        clear_syllabus_master_template_id(pool, child_course_id, now).await?;
 
         let deact = format!("deletedsub_{sub_id}_");
         let tags_updated = sqlx::query(

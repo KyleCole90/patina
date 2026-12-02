@@ -98,7 +98,7 @@ pub async fn check_child_write_restrictions(
     migration_id: Option<&str>,
     model: RestrictedModel,
     changed_cols: &[&str],
-) -> Result<Option<String>, sqlx::Error> {
+) -> Result<Option<String>, canvas_db::Error> {
     if !mdb::is_child_content(migration_id) || changed_cols.is_empty() {
         return Ok(None);
     }
@@ -112,7 +112,7 @@ pub async fn is_editing_restricted(
     migration_id: Option<&str>,
     model: RestrictedModel,
     edit_type: EditType,
-) -> Result<bool, sqlx::Error> {
+) -> Result<bool, canvas_db::Error> {
     if !mdb::is_child_content(migration_id) {
         return Ok(false);
     }
@@ -130,7 +130,7 @@ pub async fn mark_downstream_if_child(
     changed_cols: &[&str],
     deleted: bool,
     now: NaiveDateTime,
-) -> Result<bool, sqlx::Error> {
+) -> Result<bool, canvas_db::Error> {
     if !mdb::is_child_content(migration_id) {
         return Ok(false);
     }
@@ -148,7 +148,7 @@ pub async fn mark_collection_downstream_if_child(
     changed_cols: &[&str],
     is_create_or_destroy: bool,
     now: NaiveDateTime,
-) -> Result<bool, sqlx::Error> {
+) -> Result<bool, canvas_db::Error> {
     if !mdb::is_child_content(owner_migration_id) {
         return Ok(false);
     }
@@ -178,8 +178,9 @@ pub fn locked_error_reporter_json(msg: &str) -> Value {
 }
 
 /// ActiveModel `errors.as_json` format (`render json: @obj.errors, status: :bad_request`).
+/// Canvas overrides `ActiveModel::Errors#as_json` to delegate to `Api::Errors::Reporter.to_json`.
 pub fn locked_error_active_model_json(msg: &str) -> Value {
-    json!({ "base": [msg] })
+    locked_error_reporter_json(msg)
 }
 
 /// `CoursePacesController` format (`render json: { success: false, errors: @pace.errors.full_messages }`).
@@ -194,7 +195,7 @@ pub async fn content_tag_title_locked(
     pool: &PgPool,
     content_type: Option<&str>,
     content_id: Option<i64>,
-) -> Result<bool, sqlx::Error> {
+) -> Result<bool, canvas_db::Error> {
     let (Some(ct), Some(cid)) = (content_type, content_id) else {
         return Ok(false);
     };
