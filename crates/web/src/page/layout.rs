@@ -438,12 +438,16 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     let wizard_box = page.wizard_box.filter(|w| !w.trim().is_empty());
     let collapse_course_menu = page.collapse_course_menu || shell.collapse_course_nav();
     let collapse_global_nav = shell.collapse_global_nav();
+    let show_fixed_bottom = shell.acting_as().is_some() && (!page.no_headers || page.outer_frame);
     let mut body: Vec<String> = page.body_classes.into_iter().map(str::to_string).collect();
     if page.mobile_embed {
         if shell.flag(Owner::User, "underline_all_links") {
             body.push("Underline-All-Links__enabled".into());
         }
     } else {
+        if page.no_headers {
+            body.push("no-headers".into());
+        }
         if page.tabs.is_some() || left_side.is_some() {
             body.push("with-left-side".to_string());
             if !collapse_course_menu {
@@ -456,14 +460,11 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
         if page.padless {
             body.push("padless-content".into());
         }
-        if shell.acting_as().is_some() && !page.no_headers {
+        if show_fixed_bottom {
             body.push("with-fixed-bottom".into());
         }
         if js_env.get("WIKI_PAGE").is_some_and(|v| !v.is_null()) {
             body.push("pages".into());
-        }
-        if page.no_headers {
-            body.push("no-headers".into());
         }
         body.push(page.active_tab.unwrap_or_default().to_string());
         if shell.flag(Owner::User, "underline_all_links") {
@@ -620,6 +621,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                     page.remotes.as_ref().map(json_for_html).unwrap_or_else(|| "{}".into())
                 ),
                 no_headers => page.no_headers,
+                show_fixed_bottom,
                 head_scripts,
                 entries,
                 preloads,

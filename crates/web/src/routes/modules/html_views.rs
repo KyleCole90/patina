@@ -2164,9 +2164,6 @@ pub(super) async fn external_url_page(
     let cid = parse_id(&raw_course, "non-numeric course_id")?;
     let tag_id = parse_id(&raw_id, "non-numeric item id")?;
     let shell = Shell::load(&req).await?;
-    if shell.fake_student() {
-        return Err(Fallback("student view masquerade bar"));
-    }
     let pool = req.ctx.app.db.default_pool();
     let ctx = CourseShell::load(&req, &shell, cid, URL_SHOW_RIGHTS).await?;
     if !ctx.can("read") {
@@ -2302,6 +2299,7 @@ pub(super) async fn external_url_page(
             Crumb::text(title),
         ],
         active_tab: Some("modules"),
+        js_env_from_view: true,
         content,
         ..Page::default()
     });

@@ -57,9 +57,6 @@ pub(super) async fn pending(
     {
         return Err(Fallback(UNPORTED));
     }
-    if login.real.is_some() {
-        return Err(Fallback("invitation while masquerading"));
-    }
     if sess.get("accepted_enrollment_uuid").is_some()
         || sess.get_str("enrollment_uuid").is_some_and(|u| u != inv.uuid)
     {

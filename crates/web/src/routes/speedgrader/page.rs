@@ -130,10 +130,6 @@ async fn speed_grader_page_action(
     };
 
     let shell = Shell::load(&req).await?;
-    // `gradebooks#speed_grader` adds `ENV.masquerade` while masquerading
-    if shell.acting_as().is_some() {
-        return Err(Fallback("masquerading"));
-    }
     let course_shell = CourseShell::load(
         &req,
         &shell,
@@ -839,6 +835,7 @@ async fn speed_grader_page_action(
         context_in_env: true,
         content,
         no_headers: true,
+        outer_frame: true,
         remotes: Some(json!({
             "ams": {
                 "launch_url": Value::Null,

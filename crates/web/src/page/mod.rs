@@ -192,6 +192,9 @@ pub struct Page {
     /// `@headers = false`: omits global nav (`nav_header.html`), `navigation_header`
     /// JS bundle, and `.ic-Layout-watermark`, and adds `no-headers` to `<body>`.
     pub no_headers: bool,
+    /// `@outer_frame = true`: keeps `#fixed_bottom` (masquerade / student view bar)
+    /// visible even when `no_headers` is true (e.g. SpeedGrader).
+    pub outer_frame: bool,
     /// `remote_env(...)`: printed as `REMOTES = ...;` in `<head>` (defaults to `{}`).
     pub remotes: Option<Value>,
     /// K-5 subject course subpage header: replaces `#breadcrumbs` with

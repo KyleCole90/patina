@@ -24,9 +24,6 @@ pub(in crate::routes::modules) async fn external_tool_item_page(
     let cid = parse_id(&raw_course, "non-numeric course_id")?;
     let tag_id = parse_id(&raw_id, "non-numeric item id")?;
     let shell = Shell::load(&req).await?;
-    if shell.fake_student() {
-        return Err(Fallback("student view masquerade bar"));
-    }
     if req.params.get("display").is_some() {
         return Err(Fallback("item_redirect external tool display param"));
     }
