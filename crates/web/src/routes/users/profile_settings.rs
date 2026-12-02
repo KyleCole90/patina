@@ -998,13 +998,9 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response
         if !utc(shell.user.time_zone.as_deref()) || !utc(shell.root.default_time_zone.as_deref()) {
             return Err(Fallback("profile#settings access_tokens in a non-UTC zone"));
         }
-        // `_access_token` rows print localized dates and workflow states
-        if l != "en" {
-            return Err(Fallback("profile#settings access_tokens in a locale"));
-        }
     }
     let now_naive = req.ctx.clock.now_naive();
-    let token_rows: String = tokens.iter().map(|t| access_token_row(t, &req.base_url(), now_naive)).collect();
+    let token_rows: String = tokens.iter().map(|t| access_token_row(t, &req.base_url(), now_naive, l)).collect();
 
     let is_registered = user.workflow_state == "registered";
     let real_user_id = req
@@ -2258,6 +2254,8 @@ async fn settings_page_with_shell(req: Req, mut shell: Shell) -> Result<Response
             );
         }
 
+        let dir_left = crate::i18n::direction(l, "left");
+        let dir_right = crate::i18n::direction(l, "right");
         if !service_enabled(shell.root.allowed_services.as_deref(), "none") {
             let show_svc_checked = if user.show_user_services.unwrap_or(false) {
                 "checked"
@@ -2279,10 +2277,10 @@ you already use.  Click any of the services in &quot;Other Services&quot; to see
   <td class="services-cell">
     <div>
       <h3>⟦profile.profile.headers.registered_services⟧Registered Services⟦/⟧</h3>
-      <div style="margin-left: 20px; margin-bottom: 20px;">
+      <div style="margin-{dir_left}: 20px; margin-bottom: 20px;">
       <ul id="registered_services" class="unstyled_list">
         <li id="service_blank" class="service clearfix" style="display: none;">
-          <a href="{origin}/profile/user_services/%7B%7B%20id%20%7D%7D" class="delete_service_link no-hover" style="float: right;" title="⟦profile.profile.titles.unregister_service⟧Unregister Service⟦/⟧"><img alt="⟦⟧Unregister Service⟦/⟧" src="{delete_circle_img}" /></a>
+          <a href="{origin}/profile/user_services/%7B%7B%20id%20%7D%7D" class="delete_service_link no-hover" style="float: {dir_right};" title="⟦profile.profile.titles.unregister_service⟧Unregister Service⟦/⟧"><img alt="⟦⟧Unregister Service⟦/⟧" src="{delete_circle_img}" /></a>
           <span class="service">&nbsp;</span>
         </li>
       </ul>
@@ -2292,7 +2290,7 @@ you already use.  Click any of the services in &quot;Other Services&quot; to see
   </td>
   <td class="services-cell">
     <h3>⟦profile.profile.headers.other_services⟧Other Services⟦/⟧</h3>
-    <div style="margin-left: 20px;">
+    <div style="margin-{dir_left}: 20px;">
     ⟦:profile.profile.labels.other_services⟧Click any service below to register⟦/⟧
     <ul id="unregistered_services" class="unstyled_list">
       <li id="unregistered_service_google_drive" class="service" style="{gd_hide}">
@@ -2324,7 +2322,7 @@ you already use.  Click any of the services in &quot;Other Services&quot; to see
         let _ = write!(
             out,
             r##"<h2>⟦:profile.profile.labels.headers.approved_integrations⟧Approved Integrations⟦/⟧</h2>
-<div style="margin-left: 20px;">
+<div style="margin-{dir_left}: 20px;">
 {no_approved}  <div id="access_tokens_holder" style="{holder_style}">
     ⟦profile.profile.approved_integrations⟧These are the third-party applications you have authorized
 to access the Canvas site on your behalf:⟦/⟧
@@ -2404,7 +2402,7 @@ to access the Canvas site on your behalf:⟦/⟧
   <a href="{origin}/profile/profile_pictures" class="profile_pics_url" style="display: none;">&nbsp;</a>
   ⟦profile.profile.profile_pictures⟧Select the image you&#39;d like to use as your profile pic, or upload a new image:⟦/⟧
   <div class="profile_pic_list" style="background: #eee; padding: 5px; -moz-border-radius: 5px; margin: 5px 10px;">
-    <h3 style="padding-left: 10px; padding-top: 10px;">⟦profile.profile.headers.loading_images⟧Loading Images...⟦/⟧</h3>
+    <h3 style="padding-{dir_left}: 10px; padding-top: 10px;">⟦profile.profile.headers.loading_images⟧Loading Images...⟦/⟧</h3>
     <div class="clear"></div>
   </div>
   <a href="#" class="add_pic_link add">⟦profile.profile.links.upload_new_image⟧Upload a new Image⟦/⟧</a>
@@ -2786,11 +2784,16 @@ pub(crate) async fn profile_core_json(c: ProfileCore<'_>) -> Result<Map<String, 
 }
 
 /// One `profile/_access_token` row (not masquerading, so the owner may delete it).
-fn access_token_row(t: &canvas_db::users_profile_form::SettingsToken, origin: &str, now: chrono::NaiveDateTime) -> String {
-    use canvas_serializers::locked_for::datetime_string_event as dt_s;
-    let app = html_esc(t.app_name.as_deref().unwrap_or("No App"));
+fn access_token_row(
+    t: &canvas_db::users_profile_form::SettingsToken,
+    origin: &str,
+    now: chrono::NaiveDateTime,
+    locale: &str,
+) -> String {
+    let app_raw = t.app_name.as_deref().unwrap_or("No App");
+    let app = html_esc(app_raw);
     let expired = t.permanent_expires_at.is_some_and(|e| e < now);
-    let state = if expired {
+    let state_en = if expired {
         "expired"
     } else {
         match t.workflow_state.as_str() {
@@ -2799,16 +2802,43 @@ fn access_token_row(t: &canvas_db::users_profile_form::SettingsToken, origin: &s
             other => other,
         }
     };
+    let state = match state_en {
+        "expired" | "pending" | "active" => crate::i18n::t_inferred(locale, state_en, &[]),
+        other => other.to_string(),
+    };
     let hint = html_esc(t.token_hint.as_deref().unwrap_or(""));
     let mut row = format!(
         "<tr class=\"access_token \" style=\"\">\n  <td class=\"app_name\">{app}</td>\n  <td class=\"workflow_state\">\n    {}\n",
-        html_esc(state)
+        html_esc(&state)
     );
     let purpose = t.purpose.as_deref().map_or("&nbsp;".to_string(), html_esc);
-    let expires = t.permanent_expires_at.map_or("never".to_string(), |d| dt_s(d, now));
-    let used = t.last_used_at.map_or("--".to_string(), |d| dt_s(d, now));
+    let expires = t.permanent_expires_at.map_or_else(
+        || crate::i18n::t(locale, "profile.access_token.profile.token_never_expires", "never", &[]),
+        |d| crate::i18n::datetime_string_event(locale, d, now),
+    );
+    let used = t.last_used_at.map_or_else(
+        || "--".to_string(),
+        |d| crate::i18n::datetime_string_event(locale, d, now),
+    );
+    let expires_label = html_esc(&crate::i18n::before_label(
+        locale,
+        &crate::i18n::t(locale, "profile.access_token.labels.token_expires", "Expires", &[]),
+    ));
+    let last_used_label = html_esc(&crate::i18n::before_label(
+        locale,
+        &crate::i18n::t(locale, "profile.access_token.labels.token_last_used", "Last Used", &[]),
+    ));
+    let details_aria = html_esc(&crate::i18n::t_inferred(locale, "%{appName} Details", &[("appName", app_raw)]));
+    let details_link = html_esc(&crate::i18n::t(locale, "profile.access_token.links.token_details", "details", &[]));
+    let delete_aria = html_esc(&crate::i18n::t_inferred(locale, "Delete %{appName} Token", &[("appName", app_raw)]));
+    let delete_title = html_esc(&crate::i18n::t(
+        locale,
+        "profile.access_token.titles.delete_this_token",
+        "Delete this Token",
+        &[],
+    ));
     row.push_str(&format!(
-        "  </td>\n  <td class=\"purpose\">{purpose}</td>\n  <td class=\"dates\">\n    <table class=\"subtable\" role=\"presentation\">\n      <tr>\n        <td>Expires:</td>\n        <td class=\"expires nobr\">{}</td>\n      </tr><tr>\n        <td class=\"nobr\">Last Used:</td>\n        <td class=\"used nobr\">{}</td>\n      </tr>\n    </table>\n  </td>\n  <td>\n    <a href=\"#\" aria-label=\"{app} Details\" rel=\"{origin}/api/v1/users/self/tokens/{id}\" class=\"show_token_link\">details</a>\n  </td>\n  <td class=\"links\">\n      <a href=\"#\" aria-label=\"Delete {app} Token\" class=\"delete_key_link\" rel=\"{origin}/api/v1/users/self/tokens/{hint}\" title=\"Delete this Token\"><i class=\"icon-trash\" role=\"presentation\"></i></a>\n  </td>\n</tr>\n        ",
+        "  </td>\n  <td class=\"purpose\">{purpose}</td>\n  <td class=\"dates\">\n    <table class=\"subtable\" role=\"presentation\">\n      <tr>\n        <td>{expires_label}</td>\n        <td class=\"expires nobr\">{}</td>\n      </tr><tr>\n        <td class=\"nobr\">{last_used_label}</td>\n        <td class=\"used nobr\">{}</td>\n      </tr>\n    </table>\n  </td>\n  <td>\n    <a href=\"#\" aria-label=\"{details_aria}\" rel=\"{origin}/api/v1/users/self/tokens/{id}\" class=\"show_token_link\">{details_link}</a>\n  </td>\n  <td class=\"links\">\n      <a href=\"#\" aria-label=\"{delete_aria}\" class=\"delete_key_link\" rel=\"{origin}/api/v1/users/self/tokens/{hint}\" title=\"{delete_title}\"><i class=\"icon-trash\" role=\"presentation\"></i></a>\n  </td>\n</tr>\n        ",
         html_esc(&expires),
         html_esc(&used),
         id = t.id,

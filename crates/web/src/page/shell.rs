@@ -1091,9 +1091,10 @@ impl Shell {
     pub fn css_variant(&self, force_high_contrast: bool) -> String {
         let hc = self.flag(Owner::User, "high_contrast") || force_high_contrast;
         format!(
-            "new_styles{}{}",
+            "new_styles{}{}{}",
             if hc { "_high_contrast" } else { "_normal_contrast" },
             if self.flag(Owner::User, "use_dyslexic_font") { "_dyslexic" } else { "" },
+            if crate::i18n::rtl(&self.locale) { "_rtl" } else { "" },
         )
     }
 
@@ -1264,17 +1265,13 @@ async fn site_admin_id(req: &Req) -> Result<i64, Fallback> {
 }
 
 /// A page renders a locale other than English only when its handler put
-/// its strings through the catalogue ([`crate::ctx::Ctx::localized`]). Right-to-left
-/// locales (`dir="rtl"`, the RTL stylesheets) stay with Rails.
+/// its strings through the catalogue ([`crate::ctx::Ctx::localized`]).
 fn page_locale(req: &Req, locale: String) -> Result<String, Fallback> {
     if locale == "en" {
         return Ok(locale);
     }
     if !req.ctx.localized {
         return Err(Fallback("page in a locale"));
-    }
-    if crate::i18n::rtl(&locale) {
-        return Err(Fallback("right-to-left locale"));
     }
     Ok(locale)
 }

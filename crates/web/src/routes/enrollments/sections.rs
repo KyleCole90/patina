@@ -1517,39 +1517,9 @@ fn masked_csrf(token: &canvas_core::csrf::Raw) -> String {
     canvas_core::csrf::mask(token, pad)
 }
 
-fn section_datetime_string(dt: NaiveDateTime, now: NaiveDateTime) -> String {
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    let mon = MONTHS[(dt.month().saturating_sub(1)) as usize];
-    let day = dt.day();
-    let date_str = if dt.year() == now.year() {
-        format!("{mon} {day}")
-    } else {
-        format!("{mon} {day}, {}", dt.year())
-    };
-    let h24 = dt.hour();
-    let (ampm, h12) = if h24 == 0 {
-        ("am", 12)
-    } else if h24 < 12 {
-        ("am", h24)
-    } else if h24 == 12 {
-        ("pm", 12)
-    } else {
-        ("pm", h24 - 12)
-    };
-    let min = dt.minute();
-    let time_str = if min == 0 {
-        format!("{h12}{ampm}")
-    } else {
-        format!("{h12}:{min:02}{ampm}")
-    };
-    format!("{date_str} at {time_str}")
-}
-
-fn friendly_datetime_html(dt: NaiveDateTime, now: NaiveDateTime) -> String {
-    let text = section_datetime_string(dt, now);
-    format!("<time data-html-tooltip-title=\"\" data-tooltip=\"top\">{text}</time>")
+fn friendly_datetime_html(locale: &str, dt: NaiveDateTime, now: NaiveDateTime) -> String {
+    let text = html_escape(&crate::i18n::datetime_string_event(locale, dt, now));
+    format!("<time data-html-tooltip-title=\"{text}\" data-tooltip=\"top\">{text}</time>")
 }
 
 /// `t('<kind>_enrollment', {one: '1 <Kind> Enrollment', other: '%{count} <Kind> Enrollments'}, count:)`.
@@ -1733,7 +1703,7 @@ pub async fn web_show_html(req: Req, raw_course: String, raw_id: String) -> Resu
         || ctx.can("allow_course_admin_actions");
 
     let mut content = String::with_capacity(4096);
-    content.push_str(SECTION_SHOW_CSS);
+    content.push_str(&section_show_css(l));
     content.push_str(&format!(
         "<form class=\"edit_course_section\" id=\"edit_section_form\" style=\"display: none;\" action=\"/courses/{}/sections/{}\" accept-charset=\"UTF-8\" method=\"post\">\
          <input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" />\
@@ -1847,31 +1817,43 @@ pub async fn web_show_html(req: Req, raw_course: String, raw_id: String) -> Resu
         ));
     }
     if section.start_at.is_some() || section.end_at.is_some() {
-        if l != "en" {
-            // `friendly_datetime` in the locale's date and time formats
-            return Err(Fallback("section dates in a locale"));
-        }
         content.push_str("  <div>\n");
         match (section.start_at, section.end_at) {
             (Some(s), Some(e)) => {
-                content.push_str(&format!(
-                    "    Runs from {} to {}\n",
-                    friendly_datetime_html(s, now),
-                    friendly_datetime_html(e, now)
-                ));
+                let line = html_escape(&crate::i18n::t(
+                    l,
+                    "sections.show.run_dates",
+                    "Runs from %{start_date} to %{end_date}",
+                    &[("start_date", "\u{1}"), ("end_date", "\u{2}")],
+                ))
+                .replace('\u{1}', &friendly_datetime_html(l, s, now))
+                .replace('\u{2}', &friendly_datetime_html(l, e, now));
+                content.push_str(&format!("    {line}\n"));
             }
             (None, Some(e)) => {
-                content.push_str(&format!("    Runs until {}\n", friendly_datetime_html(e, now)));
+                let line = html_escape(&crate::i18n::t(
+                    l,
+                    "sections.show.runs_until",
+                    "Runs until %{end_date}",
+                    &[("end_date", "\u{1}")],
+                ))
+                .replace('\u{1}', &friendly_datetime_html(l, e, now));
+                content.push_str(&format!("    {line}\n"));
             }
             (Some(s), None) => {
-                content.push_str(&format!(
-                    "    Runs from {} with no end date\n",
-                    friendly_datetime_html(s, now)
-                ));
+                let line = html_escape(&crate::i18n::t(
+                    l,
+                    "sections.show.run_from",
+                    "Runs from %{start_date} with no end date",
+                    &[("start_date", "\u{1}")],
+                ))
+                .replace('\u{1}', &friendly_datetime_html(l, s, now));
+                content.push_str(&format!("    {line}\n"));
             }
             (None, None) => {}
         }
-        content.push_str("  </div>\n  <div style=\"margin-left: 10px; font-size: 0.8em;\">");
+        let dir_left = crate::i18n::direction(l, "left");
+        content.push_str(&format!("  </div>\n  <div style=\"margin-{dir_left}: 10px; font-size: 0.8em;\">"));
         if section.restrict_enrollments_to_section_dates.unwrap_or(false) {
             content.push_str(&ti("Students can only participate in the course between these dates"));
         }
@@ -1911,26 +1893,32 @@ pub async fn web_show_html(req: Req, raw_course: String, raw_id: String) -> Resu
     page::render(&req, &shell, page_spec).await
 }
 
-const SECTION_SHOW_CSS: &str = r#"<style>
-#course_form .course_form { display: none; }
-#course_form.editing .course_form { display: inline; }
-#course_form.editing .course_info { display: none; }
-#course_form .date_entry { width: 100px; }
-.user-list-wrapper { margin-bottom: 32px; min-height: 32px; position: relative; }
-ul.user_list { list-style: none; padding-left: 0px; margin-top: 0px; max-width: 400px; }
-ul.user_list li.user { padding-left: 10px; color: #444; line-height: 1.5em; -moz-border-radius: 5px; }
-ul.user_list li.user:hover { background-color: #eee; }
-ul.user_list li.user .email { font-size: 0.8em; margin: -5px 10px 5px; }
-ul.user_list li.user .section { font-size: 0.8em; margin: -5px 10px 5px; }
-ul.user_list li.user .short_name { font-size: 0.8em; margin: -2px 10px 0px; }
-ul.user_list li.user .enrollment_type { font-size: 0.8em; margin: -2px 10px 0px; }
-ul.user_list li.user .links { float: right; padding-right: 20px; padding-top: 5px; visibility: hidden; }
-ul.user_list li.user .links a { text-decoration: none; }
-ul.user_list li.user:hover .links { float: right; padding-right: 20px; visibility: visible; }
-ul.user_list li.user.pending { color: #888; font-style: italic; }
-h3 .tally { font-family: arial,sans-serif; font-size: 12px; padding-left: 5px; }
-.associated_user { display: none; }
-#edit_section_form { margin-bottom: 20px; }
-#edit_section_form .form-actions { background: none; border: 0; padding: 0; text-align: left; }
+fn section_show_css(locale: &str) -> String {
+    let left = crate::i18n::direction(locale, "left");
+    let right = crate::i18n::direction(locale, "right");
+    format!(
+        r#"<style>
+#course_form .course_form {{ display: none; }}
+#course_form.editing .course_form {{ display: inline; }}
+#course_form.editing .course_info {{ display: none; }}
+#course_form .date_entry {{ width: 100px; }}
+.user-list-wrapper {{ margin-bottom: 32px; min-height: 32px; position: relative; }}
+ul.user_list {{ list-style: none; padding-{left}: 0px; margin-top: 0px; max-width: 400px; }}
+ul.user_list li.user {{ padding-{left}: 10px; color: #444; line-height: 1.5em; -moz-border-radius: 5px; }}
+ul.user_list li.user:hover {{ background-color: #eee; }}
+ul.user_list li.user .email {{ font-size: 0.8em; margin: -5px 10px 5px; }}
+ul.user_list li.user .section {{ font-size: 0.8em; margin: -5px 10px 5px; }}
+ul.user_list li.user .short_name {{ font-size: 0.8em; margin: -2px 10px 0px; }}
+ul.user_list li.user .enrollment_type {{ font-size: 0.8em; margin: -2px 10px 0px; }}
+ul.user_list li.user .links {{ float: {right}; padding-{right}: 20px; padding-top: 5px; visibility: hidden; }}
+ul.user_list li.user .links a {{ text-decoration: none; }}
+ul.user_list li.user:hover .links {{ float: {right}; padding-{right}: 20px; visibility: visible; }}
+ul.user_list li.user.pending {{ color: #888; font-style: italic; }}
+h3 .tally {{ font-family: arial,sans-serif; font-size: 12px; padding-{left}: 5px; }}
+.associated_user {{ display: none; }}
+#edit_section_form {{ margin-bottom: 20px; }}
+#edit_section_form .form-actions {{ background: none; border: 0; padding: 0; text-align: {left}; }}
 </style>
-"#;
+"#
+    )
+}

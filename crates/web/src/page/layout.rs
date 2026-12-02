@@ -319,7 +319,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
             if let Value::Array(n) = &mut notices {
                 n.insert(0, json!({
                     "type": "warning",
-                    "content": { "html": UNSUPPORTED_BROWSER },
+                    "content": { "html": unsupported_browser(shell.locale.as_str()) },
                     "classes": "unsupported_browser",
                 }));
             }
@@ -656,6 +656,9 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 nav_name => crate::i18n::t_inferred(locale, nav::nav_name(path), &[]),
                 hide_menu_text => crate::i18n::t_inferred(locale, if collapse_course_menu { nav::show_menu_text(path) } else { nav::hide_menu_text(path) }, &[]),
                 locale,
+                dir => if crate::i18n::rtl(locale) { "rtl" } else { "ltr" },
+                dir_left => crate::i18n::direction(locale, "left"),
+                dir_right => crate::i18n::direction(locale, "right"),
                 crumbs_label => crate::i18n::t_inferred(locale, "breadcrumbs", &[]),
                 // the home crumb is built before `get_context`
                 my_dashboard => crate::i18n::t(&shell.crumb_locale, "links.dashboard", "My Dashboard", &[]),
@@ -735,8 +738,23 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     Ok(res)
 }
 
-/// `unsupported_browser`, in English.
-const UNSUPPORTED_BROWSER: &str = "Your browser does not meet the minimum requirements for Canvas. Please visit the <a href=\"https://community.canvaslms.com/t5/Canvas-Basics-Guide/What-are-the-browser-and-computer-requirements-for-Canvas/ta-p/66\">Canvas Community</a> for a complete list of supported browsers.";
+/// `ApplicationController#unsupported_browser` in `locale`.
+fn unsupported_browser(locale: &str) -> String {
+    let url = crate::i18n::t(
+        locale,
+        "community.basics_browser_requirements",
+        "https://community.canvaslms.com/t5/Canvas-Basics-Guide/What-are-the-browser-and-computer-requirements-for-Canvas/ta-p/66",
+        &[],
+    );
+    let wrapper = format!(r#"<a href="{}">\1</a>"#, crate::redirect::html_escape(&url));
+    crate::i18n::t_wrapped(
+        locale,
+        "",
+        "Your browser does not meet the minimum requirements for Canvas. Please visit the *Canvas Community* for a complete list of supported browsers.",
+        &[],
+        &[&wrapper],
+    )
+}
 
 /// `ApplicationController#browser_supported?`: a user agent the session
 /// hasn't checked is checked and stored in it.

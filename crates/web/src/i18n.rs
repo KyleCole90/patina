@@ -6,10 +6,17 @@
 //! each locale of `CanvasI18nFallbacks.fallbacks(locale)` then `en`, and the
 //! default when no file has the key.
 
+use chrono::{Datelike, NaiveDateTime, Timelike};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
-type Catalogue = Arc<HashMap<String, String>>;
+#[derive(Default)]
+struct CatalogueData {
+    scalars: HashMap<String, String>,
+    seqs: HashMap<String, Vec<Option<String>>>,
+}
+
+type Catalogue = Arc<CatalogueData>;
 
 /// `CanvasI18nFallbacks.fallbacks(locale)` plus the default locale, for the
 /// tag shapes `config/locales` has (`ll`, `ll-RR`, `ll-Ssss`, `ll-x-k12`).
@@ -53,20 +60,20 @@ fn root() -> std::path::PathBuf {
     std::path::PathBuf::from(std::env::var("CANVAS_ROOT").unwrap_or_else(|_| ".".into()))
 }
 
-/// The scalars under `root.<locale>` of a YAML document, by dotted path,
-/// read from parser events so a repeated key keeps its last value, as Psych
-/// does (`locales.yml` repeats keys, which `YamlLoader` refuses).
-/// Sequences are skipped.
-fn flatten_locale(text: &str, locale: &str, out: &mut HashMap<String, String>) {
+/// The scalars and scalar sequences under `root.<locale>` of a YAML document,
+/// by dotted path, read from parser events so a repeated key keeps its last
+/// value, as Psych does (`locales.yml` repeats keys, which `YamlLoader` refuses).
+fn flatten_locale(text: &str, locale: &str, out: &mut CatalogueData) {
     use yaml_rust2::parser::{Event, EventReceiver, Parser};
     use yaml_rust2::scanner::TScalarStyle;
     enum Frame {
         Map { path: String, key: Option<String>, seen: std::collections::HashSet<String> },
-        Seq,
+        Seq { path: Option<String>, items: Vec<Option<String>> },
+        Skip,
     }
     struct Flat<'a> {
         stack: Vec<Frame>,
-        out: &'a mut HashMap<String, String>,
+        out: &'a mut CatalogueData,
         want: String,
     }
     impl Flat<'_> {
@@ -89,13 +96,29 @@ fn flatten_locale(text: &str, locale: &str, out: &mut HashMap<String, String>) {
                 Event::MappingStart(..) => {
                     let frame = match self.child_path() {
                         Some(path) => Frame::Map { path, key: None, seen: Default::default() },
-                        None => Frame::Seq,
+                        None => Frame::Skip,
                     };
                     self.stack.push(frame);
                 }
-                Event::SequenceStart(..) => self.stack.push(Frame::Seq),
-                Event::MappingEnd | Event::SequenceEnd => {
+                Event::SequenceStart(..) => {
+                    let frame = match self.child_path() {
+                        Some(p) => Frame::Seq {
+                            path: p.strip_prefix(&self.want).map(str::to_string),
+                            items: Vec::new(),
+                        },
+                        None => Frame::Skip,
+                    };
+                    self.stack.push(frame);
+                }
+                Event::MappingEnd => {
                     self.stack.pop();
+                    self.value_done();
+                }
+                Event::SequenceEnd => {
+                    if let Some(Frame::Seq { path: Some(rest), items }) = self.stack.pop() {
+                        self.out.scalars.remove(&rest);
+                        self.out.seqs.insert(rest, items);
+                    }
                     self.value_done();
                 }
                 Event::Scalar(v, style, ..) => match self.stack.last_mut() {
@@ -105,7 +128,8 @@ fn flatten_locale(text: &str, locale: &str, out: &mut HashMap<String, String>) {
                             let full = if path.is_empty() { v.clone() } else { format!("{path}.{v}") };
                             if let Some(rest) = full.strip_prefix(&self.want) {
                                 let sub = format!("{rest}.");
-                                self.out.retain(|k, _| k != rest && !k.starts_with(&sub));
+                                self.out.scalars.retain(|k, _| k != rest && !k.starts_with(&sub));
+                                self.out.seqs.retain(|k, _| k != rest && !k.starts_with(&sub));
                             }
                         }
                         *k = Some(v);
@@ -114,13 +138,18 @@ fn flatten_locale(text: &str, locale: &str, out: &mut HashMap<String, String>) {
                         let path = self.child_path().unwrap_or_default();
                         let null = style == TScalarStyle::Plain && matches!(v.as_str(), "~" | "null" | "Null" | "NULL" | "");
                         if let Some(rest) = path.strip_prefix(&self.want) {
+                            self.out.seqs.remove(rest);
                             if null {
-                                self.out.remove(rest);
+                                self.out.scalars.remove(rest);
                             } else {
-                                self.out.insert(rest.to_string(), v);
+                                self.out.scalars.insert(rest.to_string(), v);
                             }
                         }
                         self.value_done();
+                    }
+                    Some(Frame::Seq { path: Some(_), items }) => {
+                        let null = style == TScalarStyle::Plain && matches!(v.as_str(), "~" | "null" | "Null" | "NULL" | "");
+                        items.push(if null { None } else { Some(v) });
                     }
                     _ => {}
                 },
@@ -143,16 +172,16 @@ fn catalogue(locale: &str) -> Catalogue {
     if let Some(c) = cache.lock().unwrap().get(locale) {
         return c.clone();
     }
-    let mut map = HashMap::new();
+    let mut data = CatalogueData::default();
     // only known locale names reach the file system
     if locale.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
         for file in [format!("config/locales/{locale}.yml"), "config/locales/locales.yml".to_string()] {
             if let Ok(text) = std::fs::read_to_string(root().join(file)) {
-                flatten_locale(&text, locale, &mut map);
+                flatten_locale(&text, locale, &mut data);
             }
         }
     }
-    let c = Arc::new(map);
+    let c = Arc::new(data);
     cache.lock().unwrap().insert(locale.to_string(), c.clone());
     c
 }
@@ -160,7 +189,7 @@ fn catalogue(locale: &str) -> Catalogue {
 /// `I18n.backend.send(:lookup, locale, key)`: the locale's own value, with
 /// no fallbacks (`bigeasy_locale`, `moment_locale`, `rtl`, ...).
 pub fn meta(locale: &str, key: &str) -> Option<String> {
-    catalogue(locale).get(key).cloned()
+    catalogue(locale).scalars.get(key).cloned()
 }
 
 /// `I18n.bigeasy_locale`.
@@ -183,6 +212,19 @@ pub fn rtl(locale: &str) -> bool {
     meta(locale, "rtl").as_deref() == Some("true")
 }
 
+/// `ApplicationHelper#direction`: flips `"left"` and `"right"` in RTL locales.
+pub fn direction(locale: &str, side: &str) -> &'static str {
+    match (rtl(locale), side) {
+        (true, "left") | (false, "right") => "right",
+        _ => "left",
+    }
+}
+
+/// `ApplicationHelper#join_title`: joins parts with `t("#title_separator", ": ")`.
+pub fn join_title(locale: &str, parts: &[&str]) -> String {
+    parts.join(&t(locale, "title_separator", ": ", &[]))
+}
+
 /// `I18n.fallbacks[locale]`, as `ENV.LOCALES` lists it.
 pub fn js_locales(locale: &str) -> Vec<String> {
     fallbacks(locale)
@@ -194,7 +236,18 @@ pub fn lookup(locale: &str, key: &str) -> Option<String> {
     if locale == "en" {
         return None;
     }
-    fallbacks(locale).iter().take_while(|l| *l != "en").find_map(|l| catalogue(l).get(key).cloned())
+    fallbacks(locale).iter().take_while(|l| *l != "en").find_map(|l| catalogue(l).scalars.get(key).cloned())
+}
+
+/// Scalar lookup along the full fallback chain including `en` (for date/time
+/// formats and `time.am`/`time.pm` defined in `en.yml`).
+pub fn lookup_with_en(locale: &str, key: &str) -> Option<String> {
+    fallbacks(locale).iter().find_map(|l| catalogue(l).scalars.get(key).cloned())
+}
+
+/// Sequence lookup along the full fallback chain including `en` (for month/day names).
+pub fn lookup_seq(locale: &str, key: &str) -> Option<Vec<Option<String>>> {
+    fallbacks(locale).iter().find_map(|l| catalogue(l).seqs.get(key).cloned())
 }
 
 /// `t(key, default, vars)`: the translation in `locale`, or the English
@@ -289,7 +342,7 @@ pub fn t_inferred(locale: &str, default: &str, vars: &[(&str, &str)]) -> String 
 /// `""`. `%{count}` is the count with the locale's delimiter.
 pub fn t_count(locale: &str, key: &str, one: &str, other: &str, count: i64, vars: &[(&str, &str)]) -> String {
     let form = |c: &Catalogue| -> Option<Option<String>> {
-        let get = |f: &str| c.get(&format!("{key}.{f}")).cloned();
+        let get = |f: &str| c.scalars.get(&format!("{key}.{f}")).cloned();
         let (zero, o, ot) = (get("zero"), get("one"), get("other"));
         if zero.is_none() && o.is_none() && ot.is_none() && get("few").is_none() && get("many").is_none() {
             return None;
@@ -455,6 +508,162 @@ fn html_unescape(s: &str) -> String {
     s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&")
 }
 
+const EN_ABBR_MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const EN_MONTHS: [&str; 12] = [
+    "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December",
+];
+const EN_ABBR_DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const EN_DAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+
+fn seq_item(locale: &str, key: &str, idx: usize) -> Option<String> {
+    lookup_seq(locale, key).and_then(|v| v.into_iter().nth(idx).flatten())
+}
+
+/// Formats `dt` with a Ruby/I18n `strftime` format string in `locale`,
+/// matching `I18n::Backend::Base#localize` (localized `%a`/`%A`/`%b`/`%B`/`%p`/`%P`).
+pub fn strftime(locale: &str, fmt: &str, dt: NaiveDateTime) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(fmt.len() + 16);
+    let mut chars = fmt.chars().peekable();
+    let h24 = dt.hour();
+    let h12 = match h24 % 12 {
+        0 => 12,
+        n => n,
+    };
+    let am = h24 < 12;
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        let mut flag = None;
+        if let Some(&f @ ('-' | '_' | '0')) = chars.peek() {
+            flag = Some(f);
+            chars.next();
+        }
+        let Some(spec) = chars.next() else {
+            out.push('%');
+            if let Some(f) = flag {
+                out.push(f);
+            }
+            break;
+        };
+        let push_num = |out: &mut String, val: u32, default_pad: char| {
+            let pad = flag.unwrap_or(default_pad);
+            match pad {
+                '-' => { let _ = write!(out, "{val}"); }
+                '_' => { let _ = write!(out, "{val:2}"); }
+                _ => { let _ = write!(out, "{val:02}"); }
+            }
+        };
+        match spec {
+            '%' => out.push('%'),
+            'Y' => { let _ = write!(out, "{:04}", dt.year()); }
+            'y' => { let _ = write!(out, "{:02}", dt.year().rem_euclid(100)); }
+            'm' => push_num(&mut out, dt.month(), '0'),
+            'd' => push_num(&mut out, dt.day(), '0'),
+            'e' => push_num(&mut out, dt.day(), '_'),
+            'H' => push_num(&mut out, h24, '0'),
+            'k' => push_num(&mut out, h24, '_'),
+            'I' => push_num(&mut out, h12, '0'),
+            'l' => push_num(&mut out, h12, '_'),
+            'M' => push_num(&mut out, dt.minute(), '0'),
+            'S' => push_num(&mut out, dt.second(), '0'),
+            'T' => { let _ = write!(out, "{:02}:{:02}:{:02}", h24, dt.minute(), dt.second()); }
+            'b' => {
+                let m = dt.month() as usize;
+                let name = seq_item(locale, "date.abbr_month_names", m)
+                    .unwrap_or_else(|| EN_ABBR_MONTHS[m.saturating_sub(1)].into());
+                out.push_str(&name);
+            }
+            'B' => {
+                let m = dt.month() as usize;
+                let name = seq_item(locale, "date.month_names", m)
+                    .unwrap_or_else(|| EN_MONTHS[m.saturating_sub(1)].into());
+                out.push_str(&name);
+            }
+            'a' => {
+                let w = dt.weekday().num_days_from_sunday() as usize;
+                let name = seq_item(locale, "date.abbr_day_names", w)
+                    .unwrap_or_else(|| EN_ABBR_DAYS[w].into());
+                out.push_str(&name);
+            }
+            'A' => {
+                let w = dt.weekday().num_days_from_sunday() as usize;
+                let name = seq_item(locale, "date.day_names", w)
+                    .unwrap_or_else(|| EN_DAYS[w].into());
+                out.push_str(&name);
+            }
+            'p' => {
+                let key = if am { "time.am" } else { "time.pm" };
+                let s = lookup_with_en(locale, key).unwrap_or_else(|| if am { "AM" } else { "PM" }.into());
+                out.push_str(&s);
+            }
+            'P' => {
+                let key = if am { "time.am" } else { "time.pm" };
+                let s = lookup_with_en(locale, key)
+                    .map(|v| v.to_lowercase())
+                    .unwrap_or_else(|| if am { "am" } else { "pm" }.into());
+                out.push_str(&s);
+            }
+            'Z' => out.push_str("UTC"),
+            'z' => out.push_str("+0000"),
+            other => {
+                out.push('%');
+                if let Some(f) = flag {
+                    out.push(f);
+                }
+                out.push(other);
+            }
+        }
+    }
+    out
+}
+
+/// `I18n.l(date, format: key)` for a named `date.formats.<name>` entry.
+pub fn date_format(locale: &str, dt: NaiveDateTime, format_name: &str, default_fmt: &str) -> String {
+    let key = format!("date.formats.{format_name}");
+    let fmt = lookup_with_en(locale, &key).unwrap_or_else(|| default_fmt.into());
+    strftime(locale, &fmt, dt)
+}
+
+/// `Utils::DatePresenter.new(dt.to_date, zone).as_string(:no_words)`:
+/// `date.formats.short` in `now`'s year, `date.formats.medium` otherwise.
+pub fn date_string(locale: &str, dt: NaiveDateTime, now: NaiveDateTime) -> String {
+    if dt.year() == now.year() {
+        date_format(locale, dt, "short", "%b %-d")
+    } else {
+        date_format(locale, dt, "medium", "%b %-d, %Y")
+    }
+}
+
+/// `Utils::TimePresenter#as_string`: `time.formats.tiny_on_the_hour` when
+/// `min == 0`, `time.formats.tiny` otherwise, stripped of outer whitespace.
+pub fn time_string(locale: &str, dt: NaiveDateTime) -> String {
+    let (key, default) = if dt.minute() == 0 {
+        ("time.formats.tiny_on_the_hour", "%l%P")
+    } else {
+        ("time.formats.tiny", "%l:%M%P")
+    };
+    let fmt = lookup_with_en(locale, key).unwrap_or_else(|| default.into());
+    strftime(locale, &fmt, dt).trim().to_string()
+}
+
+/// `datetime_string(dt)` (`Utils::DatetimeRangePresenter` with `:event`):
+/// `I18n.t("time.event", "%{date} at %{time}", date:, time:)`.
+pub fn datetime_string_event(locale: &str, dt: NaiveDateTime, now: NaiveDateTime) -> String {
+    let d = date_string(locale, dt, now);
+    let tm = time_string(locale, dt);
+    t(locale, "time.event", "%{date} at %{time}", &[("date", &d), ("time", &tm)])
+}
+
+/// `datetime_string(dt, :verbose)`: always `date.formats.medium` + `time_string`.
+pub fn datetime_string_verbose(locale: &str, dt: NaiveDateTime) -> String {
+    let d = date_format(locale, dt, "medium", "%b %-d, %Y");
+    let tm = time_string(locale, dt);
+    t(locale, "time.event", "%{date} at %{time}", &[("date", &d), ("time", &tm)])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -506,5 +715,44 @@ mod tests {
         assert_eq!(resolve(m, "es").as_deref(), Some("<b>Saltar al contenido</b> Mi tablero"));
         assert!(resolve("⟦x", "es").is_none());
         assert!(resolve("a⟧", "es").is_none());
+        assert_eq!(direction("ar", "left"), "right");
+        assert_eq!(direction("ar", "right"), "left");
+        assert_eq!(direction("es", "left"), "left");
+        assert_eq!(direction("es", "right"), "right");
+    }
+
+    #[test]
+    fn datetime_string_matches_rails_locales() {
+        // SAFETY: tests in this module set the same value
+        unsafe { std::env::set_var("CANVAS_ROOT", concat!(env!("CARGO_MANIFEST_DIR"), "/../../..")) };
+        let dt = |y, m, d, h, min| {
+            chrono::NaiveDate::from_ymd_opt(y, m, d).unwrap().and_hms_opt(h, min, 0).unwrap()
+        };
+        let now = dt(2026, 6, 1, 12, 0);
+        let t1 = dt(2026, 5, 3, 9, 5);
+        let t2 = dt(2025, 11, 20, 15, 0);
+        let t3 = dt(2026, 1, 15, 0, 0);
+        let cases: &[(&str, &str, &str, &str)] = &[
+            ("en", "May 3 at 9:05am", "Nov 20, 2025 at 3pm", "Jan 15 at 12am"),
+            ("es", "3 de mayo en 9:05", "20 de nov de 2025 en 15:00", "15 de ene en 0:00"),
+            ("en-GB", "3 May at 9:05", "20 Nov 2025 at 15:00", "15 Jan at 0:00"),
+            ("ca", "Maig 3 a les 9:05", "Nov 20, 2025 a les 15:00", "Gen 15 a les 0:00"),
+            ("de", "am 3. Mai um 9:05", "am 20. Nov 2025 um 15:00", "am 15. Jan um 0:00"),
+            ("ar", "3 مايو في 9:05", "20 نوفمبر 2025 في 15:00", "15 يناير في 0:00"),
+            ("he", "מאי 3 בשעה 9:05", "נוב׳ 20, 2025 בשעה 15:00", "ינו׳ 15 בשעה 0:00"),
+            ("ja", "5月 3日 9:05", "2025年11月20日 15:00", "1月 15日 0:00"),
+            ("ko", "5월3일 오전  9:05", "2025 11월20일 3오후", "1월15일 12오전"),
+            ("zh-Hans", "5月3日 9:05", "2025年11月20日 15:00", "1月15日 0:00"),
+            ("fr", "3 mai à 9:05", "20 nov. 2025 à 15:00", "15 janv. à 0:00"),
+            ("pt-BR", "3 mai em 9:05", "20 de nov de 2025 em 15:00", "15 jan em 0:00"),
+            ("sv", "3 maj kl 9.05", "20 nov 2025 kl 15:00", "15 jan kl 0:00"),
+            ("ru", "3 Май в 9:05", "20 Ноя 2025 r. в 15:00", "15 Янв в 0:00"),
+            ("nl", "3 mei op 9:05", "20 nov 2025 op 15:00", "15 jan op 0:00"),
+        ];
+        for &(loc, e1, e2, e3) in cases {
+            assert_eq!(datetime_string_event(loc, t1, now), e1, "t1 in {loc}");
+            assert_eq!(datetime_string_event(loc, t2, now), e2, "t2 in {loc}");
+            assert_eq!(datetime_string_event(loc, t3, now), e3, "t3 in {loc}");
+        }
     }
 }
