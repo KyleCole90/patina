@@ -163,7 +163,41 @@ pub async fn account_method_override(
 }
 
 pub async fn course_assoc_create(State(app): State<AppState>, Path(cid): Path<String>, req: Request) -> Response {
-    api::serve_json(app, req, move |call| assoc_upsert(call, ScopeKind::Course, cid, None, false)).await
+    let headers = req.headers().clone();
+    api::serve_json(app, req, move |call| async move {
+        let ctx = call.ctx.clone();
+        let enc = call.enc;
+        let logged_in = ctx.login.is_some();
+        match assoc_upsert(call, ScopeKind::Course, cid, None, false).await {
+            // logged out, Rails' authorized_action answers before the lookup
+            Err(Fallback("404 error page")) if !logged_in => Ok(api::ApiError::Unauthenticated.render(enc)),
+            Err(Fallback("404 error page")) => xhr_not_found(&ctx, enc, &headers),
+            other => other,
+        }
+    })
+    .await
+}
+
+/// `rescue_action_in_public` for `RecordNotFound` on an XHR
+/// (`render_xhr_exception`): no ErrorReport, so `session[:last_error_id]`
+/// is nil and the message has no id. Other formats render the 404 page.
+fn xhr_not_found(ctx: &crate::ctx::Ctx, enc: api::Encoding, headers: &axum::http::HeaderMap) -> Outcome {
+    use crate::routes::auth::session_cookie::{SessionHash, SessionVal};
+    let h = |n: &str| headers.get(n).and_then(|v| v.to_str().ok());
+    let xhr = h("x-requested-with").is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
+    if !xhr && !h("accept").is_some_and(|a| a.starts_with("text/plain")) {
+        return Err(Fallback("404 error page"));
+    }
+    let key = ctx.app.cookie_key.as_ref().ok_or(Fallback("404 error page"))?;
+    let mut res = enc.render(
+        axum::http::StatusCode::NOT_FOUND,
+        serde_json::json!({ "errors": { "base": "Unexpected error, ID: unknown" }, "status": "404 Not Found" }),
+    );
+    let now = ctx.clock.now().timestamp();
+    let mut sess = SessionHash::from_headers_with_expiry(key, headers, now, ctx.session_expire_after);
+    sess.set("last_error_id", SessionVal::Nil);
+    res.headers_mut().append(axum::http::header::SET_COOKIE, sess.to_set_cookie(key, now));
+    Ok(res)
 }
 
 pub async fn course_api_assoc_create(State(app): State<AppState>, Path(cid): Path<String>, req: Request) -> Response {
