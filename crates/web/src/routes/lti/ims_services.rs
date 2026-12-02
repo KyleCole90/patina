@@ -1007,7 +1007,7 @@ async fn tcp_show_action(
     };
     if let Ok(target) = Target::account(&flag_env, root_account.id).await {
         if flag_env.feature_enabled(&target, "lti2_rereg").await.unwrap_or(false) {
-            capabilities.push("ToolProxyReregistrationRequest".into());
+            capabilities.push("ToolProxyUpdateRequest".into());
         }
     }
 
