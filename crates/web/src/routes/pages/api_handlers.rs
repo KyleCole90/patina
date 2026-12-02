@@ -2133,6 +2133,203 @@ pub(crate) async fn accessibility_scan(
     Ok(call.json(a11y_scan_json(&final_scan, &page, &issues)?))
 }
 
+// ============================================================================
+// POST /api/v1/courses/:course_id/pages/:url_or_id/accessibility/queue_scan
+// ============================================================================
+
+pub(crate) async fn accessibility_queue_scan(
+    call: Call,
+    raw_id: String,
+    url_or_id: String,
+    lang: Option<String>,
+) -> Outcome {
+    let ctx = match load_context(&call, ContextKind::Course, &raw_id, lang.as_deref()).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    let course = ctx.course().unwrap();
+    let wiki = ensure_wiki(&call, &ctx).await?;
+    let pool = call.ctx.app.db.default_pool();
+    let perm = WikiPerm::load(&call, &ctx, wiki.id, &[]).await?;
+    let permanent_links = perm
+        .feature_enabled(ContextRef::Account(perm.site_admin), "permanent_page_links")
+        .await?;
+    let Some(page) = find_wiki_page(pool, wiki.id, &url_or_id, permanent_links).await? else {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::NOT_FOUND,
+            json!({ "message": "page not found" }),
+        )));
+    };
+
+    let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
+    let mut perm = perm;
+    let can_manage = perm
+        .ask(|p| {
+            let c = &p.facts.courses[&canvas_policy::ids::CourseId(course.id)];
+            GRANULAR_MANAGE_COURSE_CONTENT
+                .iter()
+                .any(|r| p.grants(c, me, r))
+        })
+        .await?;
+    if !can_manage {
+        return Ok(unauthorized(&call));
+    }
+
+    let acct_a11y = perm
+        .feature_enabled(ContextRef::Account(course.account_id), "a11y_checker")
+        .await?;
+    let eap = perm
+        .feature_enabled(ContextRef::Course(course.id), "a11y_checker_eap")
+        .await?;
+    let ga1 = perm
+        .feature_enabled(ContextRef::Account(course.account_id), "a11y_checker_ga1")
+        .await?;
+    if !((acct_a11y && eap) || ga1) {
+        return Ok(unauthorized(&call));
+    }
+
+    // `find_queued_or_in_progress_scan`
+    if let Some(scan) = db::find_queued_or_in_progress_a11y_scan(pool, page.id).await? {
+        return Ok(call.json(a11y_scan_json(&scan, &page, &[])?));
+    }
+
+    let now = call.ctx.clock.now_naive();
+    let default_shard = canvas_db::default_shard_id(pool).await?;
+    let shard_id = canvas_jobs::ruby::shard_id_from_default(default_shard);
+    let mut conn = pool.acquire().await?;
+    let scan = db::upsert_queued_page_a11y_scan(
+        &mut conn,
+        course.id,
+        course.root_account_id,
+        &page,
+        now,
+    )
+    .await?;
+
+    let acct_gid = default_shard * canvas_core::id::IDS_PER_SHARD + course.account_id;
+    let page_gid = default_shard * canvas_core::id::IDS_PER_SHARD + page.id;
+    let pm = canvas_jobs::ruby::PerformableMethod::on_object(
+        "Accessibility::ResourceScannerService",
+        vec![(
+            canvas_core::yaml::RubyValue::Str("resource".into()),
+            canvas_core::yaml::RubyValue::ActiveRecord {
+                class: "WikiPage".into(),
+                id: page.id,
+            },
+        )],
+        "scan_resource",
+    )
+    .kwarg(
+        "scan",
+        canvas_core::yaml::RubyValue::ActiveRecord {
+            class: "AccessibilityResourceScan".into(),
+            id: scan.id,
+        },
+    )
+    .sender(if call.ctx.app.test_mode {
+        canvas_jobs::ruby::Sender::SelfObject
+    } else {
+        canvas_jobs::ruby::Sender::Bypass
+    });
+    let opts = canvas_jobs::ruby::RubyOptions {
+        priority: canvas_jobs::queue::priority::LOW,
+        strand: canvas_jobs::queue::Strand::N(
+            "resource_accessibility_scan".into(),
+            Some(acct_gid.to_string()),
+        ),
+        singleton: Some(format!("resource_accessibility_scan_{page_gid}_wiki_page")),
+        shard_id,
+        ..Default::default()
+    };
+    canvas_jobs::ruby::enqueue(
+        &mut conn,
+        &canvas_jobs::ruby::RubyJob::PerformableMethod(pm),
+        &opts,
+        now,
+    )
+    .await
+    .map_err(|_| Fallback("accessibility_queue_scan enqueue"))?;
+
+    Ok(call.json(a11y_scan_json(&scan, &page, &[])?))
+}
+
+// ============================================================================
+// POST /api/v1/{courses,groups}/:id/pages_ai/alt_text
+// ============================================================================
+
+pub(crate) async fn ai_generate_alt_text(
+    call: Call,
+    kind: ContextKind,
+    raw_id: String,
+    lang: Option<String>,
+) -> Outcome {
+    if let Some(res) = crate::routes::courses::require_user(&call)? {
+        return Ok(res);
+    }
+    let ctx = match load_context(&call, kind, &raw_id, lang.as_deref()).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
+    let mut perm = WikiPerm::load(&call, &ctx, 0, &[]).await?;
+    let can_manage = perm
+        .ask(|p| match &ctx {
+            PageContext::Course(c) => {
+                let c = &p.facts.courses[&canvas_policy::ids::CourseId(c.id)];
+                GRANULAR_MANAGE_COURSE_CONTENT.iter().any(|r| p.grants(c, me, r))
+            }
+            PageContext::Group(g) => {
+                let g = &p.facts.group_facts.groups[&g.id];
+                GRANULAR_MANAGE_COURSE_CONTENT.iter().any(|r| p.grants(g, me, r))
+            }
+        })
+        .await?;
+    if !can_manage {
+        return Ok(unauthorized(&call));
+    }
+
+    let site_flag = perm
+        .feature_enabled(ContextRef::Account(perm.site_admin), "block_content_editor_ai_alt_text")
+        .await?;
+    let bce_enabled = if site_flag {
+        match &ctx {
+            PageContext::Course(c) => {
+                perm.feature_enabled(ContextRef::Account(c.account_id), "block_content_editor").await?
+                    && perm.feature_enabled(ContextRef::Course(c.id), "block_content_editor_eap").await?
+            }
+            PageContext::Group(g) => {
+                if g.context_type.as_deref() == Some("Course") {
+                    if let Some(cid) = g.context_id {
+                        if let Some(c) = db::find_course(call.ctx.app.db.default_pool(), cid).await? {
+                            perm.feature_enabled(ContextRef::Account(c.account_id), "block_content_editor").await?
+                                && perm.feature_enabled(ContextRef::Course(c.id), "block_content_editor_eap").await?
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
+        }
+    } else {
+        false
+    };
+    if !bce_enabled {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::FORBIDDEN,
+            json!({ "error": "The feature is not available" }),
+        )));
+    }
+    // `CedarClient.enabled?` is unconditionally `false` in OSS Canvas (`lib/cedar_client.rb`).
+    Ok(call.error(ApiError::Json(
+        StatusCode::FORBIDDEN,
+        json!({ "error": "AI client is not available" }),
+    )))
+}
+
 fn a11y_scan_json(
     scan: &db::A11yScanRow,
     page: &WikiPageRow,

@@ -1583,6 +1583,80 @@ pub struct A11yIssueRow {
     pub metadata: String,
 }
 
+pub async fn find_queued_or_in_progress_a11y_scan(
+    pool: &PgPool,
+    wiki_page_id: i64,
+) -> Result<Option<A11yScanRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, course_id, wiki_page_id, resource_name, resource_workflow_state,
+                resource_updated_at, workflow_state, error_message, issue_count
+         FROM public.accessibility_resource_scans
+         WHERE wiki_page_id = $1 AND workflow_state IN ('queued', 'in_progress')
+         ORDER BY id ASC LIMIT 1",
+    )
+    .bind(wiki_page_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn upsert_queued_page_a11y_scan(
+    conn: &mut PgConnection,
+    course_id: i64,
+    root_account_id: i64,
+    page: &WikiPageRow,
+    now: NaiveDateTime,
+) -> Result<A11yScanRow, sqlx::Error> {
+    let res_state = if page.workflow_state == "active" {
+        "published"
+    } else {
+        "unpublished"
+    };
+    let existing: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM public.accessibility_resource_scans WHERE wiki_page_id = $1 LIMIT 1",
+    )
+    .bind(page.id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if let Some(id) = existing {
+        sqlx::query_as(
+            "UPDATE public.accessibility_resource_scans SET
+                course_id = $2, workflow_state = 'queued', resource_name = $3,
+                resource_workflow_state = $4, resource_updated_at = $5,
+                issue_count = 0, error_message = NULL, updated_at = $6
+             WHERE id = $1
+             RETURNING id, course_id, wiki_page_id, resource_name, resource_workflow_state,
+                       resource_updated_at, workflow_state, error_message, issue_count",
+        )
+        .bind(id)
+        .bind(course_id)
+        .bind(&page.title)
+        .bind(res_state)
+        .bind(page.updated_at)
+        .bind(now)
+        .fetch_one(conn)
+        .await
+    } else {
+        sqlx::query_as(
+            "INSERT INTO public.accessibility_resource_scans
+                (course_id, root_account_id, wiki_page_id, workflow_state, resource_name,
+                 resource_workflow_state, resource_updated_at, issue_count, is_syllabus,
+                 created_at, updated_at)
+             VALUES ($1, $2, $3, 'queued', $4, $5, $6, 0, false, $7, $7)
+             RETURNING id, course_id, wiki_page_id, resource_name, resource_workflow_state,
+                       resource_updated_at, workflow_state, error_message, issue_count",
+        )
+        .bind(course_id)
+        .bind(root_account_id)
+        .bind(page.id)
+        .bind(&page.title)
+        .bind(res_state)
+        .bind(page.updated_at)
+        .bind(now)
+        .fetch_one(conn)
+        .await
+    }
+}
+
 pub async fn upsert_page_a11y_scan(
     conn: &mut PgConnection,
     course_id: i64,

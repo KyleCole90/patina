@@ -1186,6 +1186,111 @@ async fn course_edit_inner(
     page::render(&req, &shell, page).await
 }
 
+/// `GET /courses/:course_id/new_page` (`wiki_pages#new`).
+pub(crate) async fn course_new(
+    State(app): State<AppState>,
+    Path(course): Path<String>,
+    req: Request,
+) -> Response {
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| course_new_inner(req, course, headers)).await
+}
+
+async fn course_new_inner(
+    req: Req,
+    raw_course: String,
+    headers: header::HeaderMap,
+) -> Result<Response, Fallback> {
+    if raw_course.contains('.') {
+        return Err(Fallback("wiki_pages#new format suffix"));
+    }
+    let cid = parse_id(&raw_course)?;
+    let shell = Shell::load(&req).await?;
+    let ctx = CourseShell::load_any_root(&req, &shell, cid, WIKI_HTML_EXTRA_RIGHTS).await?;
+    let pool = req.ctx.app.db.default_pool();
+    let Some(course) = db::find_course(pool, cid).await? else {
+        return Err(Fallback("course not found"));
+    };
+    if course.locale.is_some() {
+        return Err(Fallback("course locale"));
+    }
+    let wiki = ensure_course_wiki(pool, &course, req.ctx.clock.now_naive()).await?;
+    let fenv = flag_env(&req, &shell);
+    let me = UserId(shell.user.id);
+    let facts = load_course_wiki_facts(pool, Some(me), shell.site_admin, shell.root.id, &course, wiki.id, &[]).await?;
+    let now = req.ctx.clock.now_naive();
+    let (wiki_rights, _, _) = eval_wiki_and_page_rights(&req, &fenv, &facts, wiki.id, None, me, now).await?;
+    let can_update_wiki = wiki_rights.iter().any(|&(k, v)| k == "update" && v);
+    let bce_enabled = flag_on(&fenv, ContextRef::Account(course.account_id), "block_content_editor").await?
+        && flag_on(&fenv, ContextRef::Course(course.id), "block_content_editor_eap").await?;
+
+    let account_chain = pedb::account_chain_settings(pool, course.account_id).await?;
+    let mut env = Map::new();
+    insert_js_rights(&mut env, "WIKI_RIGHTS", &wiki_rights);
+    insert_js_wiki_data(
+        &mut env,
+        &WikiDataInputs {
+            course_id: cid,
+            course_name: course.name.as_deref().unwrap_or(""),
+            default_wiki_editing_roles: course.default_wiki_editing_roles.as_deref(),
+            can_read_course: ctx.can("read"),
+            course_home: false,
+            page: None,
+        },
+    );
+    insert_rce_js_env(
+        &mut env,
+        &RceInputs {
+            pool,
+            test_mode: req.ctx.app.test_mode,
+            domain: &shell.host,
+            has_user: true,
+            context: RceContext::Course {
+                account_id: course.account_id,
+                can_upload_files: ctx.can("manage_files_add"),
+                can_edit_files: ctx.can("manage_files_edit"),
+                read_as_admin: ctx.can("read_as_admin"),
+                files_tab_enabled: ctx.tab_enabled(page::nav::TAB_FILES),
+            },
+            account_chain: Some(&account_chain),
+        },
+    )
+    .await?;
+
+    if !bce_enabled {
+        return crate::routes::discussions::pages::render_course_unauthorized(
+            &req,
+            &shell,
+            ctx,
+            &headers,
+            crate::routes::discussions::pages::CourseUnauthOpts {
+                env,
+                active_tab: Some("pages"),
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+    if !can_update_wiki {
+        // Rails calls `render_unauthorized_action` twice here (DoubleRenderError + ErrorReport).
+        return Err(Fallback("wiki_pages#new unauthorized double render"));
+    }
+
+    let pages_crumb = pages_crumb_for(&ctx, cid);
+    let page = ctx.page(Page {
+        title: Some(join_title("Pages", "New Page")),
+        js_bundles: vec!["pages"],
+        css_bundles: vec!["tinymce", "pages"],
+        env,
+        crumbs: vec![pages_crumb, Crumb::text("New Page")],
+        active_tab: Some("pages"),
+        collapse_course_menu: true,
+        content: String::new(),
+        ..Page::default()
+    });
+    page::render(&req, &shell, page).await
+}
+
 /// `GET /courses/:course_id/pages/:wiki_page_id/revisions` (`wiki_pages#revisions`).
 pub(crate) async fn course_revisions(
     State(app): State<AppState>,

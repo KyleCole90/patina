@@ -80,6 +80,14 @@ pub fn routes() -> Router<AppState> {
             ported(post(api_course_a11y_scan)),
         )
         .route(
+            "/api/v1/courses/{course_id}/pages/{url_or_id}/accessibility/queue_scan",
+            ported(post(api_course_a11y_queue_scan)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/pages_ai/alt_text",
+            ported(post(api_course_ai_alt_text)),
+        )
+        .route(
             "/api/v1/courses/{course_id}/pages/{url_or_id}/revisions",
             ported(get(api_course_revisions)),
         )
@@ -148,14 +156,21 @@ pub fn routes() -> Router<AppState> {
             "/api/v1/groups/{group_id}/pages/{url_or_id}/revisions/{revision_id}",
             ported(get(api_group_show_revision).post(api_group_revert)),
         )
+        .route(
+            "/api/v1/groups/{group_id}/pages_ai/alt_text",
+            ported(post(api_group_ai_alt_text)),
+        )
         // --- wiki_pages (HTML & redirects) ---
         .route("/courses/{course_id}/wiki", ported(get(html::course_front_page)))
+        .route("/courses/{course_id}/new_page", ported(get(html::course_new)))
         .route("/courses/{course_id}/wiki/{id}", ported(get(html::course_show_redirect)))
         .route("/courses/{course_id}/wiki/{id}/revisions", ported(get(html::course_revisions_redirect)))
         .route(
             "/courses/{course_id}/wiki/{id}/revisions/{revision_id}",
             ported(get(html::course_revision_redirect)),
         )
+        .route("/groups/{group_id}/wiki", ported(get(group_html::group_front_page)))
+        .route("/groups/{group_id}/new_page", ported(get(group_html::group_new)))
         .route("/groups/{group_id}/wiki/{id}", ported(get(html::group_show_redirect)))
         .route("/groups/{group_id}/wiki/{id}/revisions", ported(get(html::group_revisions_redirect)))
         .route(
@@ -176,6 +191,10 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/groups/{group_id}/pages/{id}/edit",
             ported(get(group_html::group_edit)),
+        )
+        .route(
+            "/groups/{group_id}/pages/{wiki_page_id}/revisions",
+            ported(get(group_html::group_revisions)),
         )
         // --- page_comments ---
         .route(
@@ -277,6 +296,18 @@ async fn api_course_duplicate(State(app): State<AppState>, Path((id, url)): Path
 async fn api_course_a11y_scan(State(app): State<AppState>, Path((id, url)): Path<(String, String)>, req: Request) -> Response {
     let lang = accept_language(&req);
     api::serve_json(app, req, move |call| api_handlers::accessibility_scan(call, id, url, lang)).await
+}
+async fn api_course_a11y_queue_scan(State(app): State<AppState>, Path((id, url)): Path<(String, String)>, req: Request) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| api_handlers::accessibility_queue_scan(call, id, url, lang)).await
+}
+async fn api_course_ai_alt_text(State(app): State<AppState>, Path(id): Path<String>, req: Request) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| api_handlers::ai_generate_alt_text(call, ContextKind::Course, id, lang)).await
+}
+async fn api_group_ai_alt_text(State(app): State<AppState>, Path(id): Path<String>, req: Request) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| api_handlers::ai_generate_alt_text(call, ContextKind::Group, id, lang)).await
 }
 async fn api_course_revisions(State(app): State<AppState>, Path((id, url)): Path<(String, String)>, req: Request) -> Response {
     let lang = accept_language(&req);
